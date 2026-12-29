@@ -1,8 +1,3 @@
-//! Graph mode on the fixture through the library API:
-//! per-reference observations (probes, directory memberships, reads) and opaque
-//! module identities.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
@@ -34,7 +29,6 @@ fn tracer(root: &Path) -> Tracer {
         .unwrap()
 }
 
-/// Observations of every reference whose edges include one of `kind`, merged.
 fn observed(fa: &turborepo_trace_core::FileAnalysis, spec: &str) -> Observations {
     let mut o = Observations::default();
     for g in &fa.groups {
@@ -58,8 +52,6 @@ fn records_probes_memberships_and_identities() {
     }]);
     let fa = &out[0];
 
-    // The import of a first-party package: its directory is a membership, and the
-    // module lookup probed for go.mod files below the module root.
     let util = observed(fa, "example.com/basic/internal/util");
     assert!(
         util.listings
@@ -67,13 +59,9 @@ fn records_probes_memberships_and_identities() {
         "{util:?}"
     );
     assert!(util.reads.contains(&root.join("go.mod")), "{util:?}");
-    // Files excluded by a build constraint are read inputs (their constraint may
-    // change).
     assert!(util.reads.contains(&root.join("internal/util/tagged.go")));
     assert!(util.reads.contains(&root.join("internal/util/ignored.go")));
 
-    // A module cache package: probes for the vendor directory (not vendored) and
-    // the package's directory membership.
     let dep = observed(fa, "github.com/Upper/dep/sub");
     assert!(
         dep.missing.contains(&root.join("vendor/modules.txt")),
@@ -82,8 +70,6 @@ fn records_probes_memberships_and_identities() {
     let sub_dir = root.join("modcache/github.com/!upper/dep@v1.2.0/sub");
     assert!(dep.listings.contains(&(sub_dir.clone(), "*".to_string())));
 
-    // Embed patterns are memberships relative to the package directory, matched
-    // directories are `**` memberships.
     let tmpl = observed(fa, "tmpl");
     assert!(tmpl.listings.contains(&(root.clone(), "tmpl".to_string())));
     assert!(
@@ -97,8 +83,6 @@ fn records_probes_memberships_and_identities() {
             .contains(&(root.clone(), "missing/*.txt".to_string()))
     );
 
-    // The same observations are reported again by a second file using the memoized
-    // steps.
     let out2 = t.analyze(vec![AnalyzeInput {
         path: root.join("version.go"),
         cached: None,
@@ -109,7 +93,6 @@ fn records_probes_memberships_and_identities() {
         "{pkg:?}"
     );
 
-    // Opaque identity of the module cache target, with its go.sum hash.
     let sums = identity::load_sums(t.fs(), &root);
     let sub = fa
         .edges
@@ -117,7 +100,6 @@ fn records_probes_memberships_and_identities() {
         .find(|e| &*e.edge.spec == "github.com/Upper/dep/sub" && e.edge.kind == RefKind::Import)
         .unwrap();
     let file = t.path_of(sub.succ[0]);
-    // The fixture's module cache is not below `pkg/mod`, so name it.
     assert!(identity::module_identity(t.fs(), &file, Some(&sums)).is_none());
     let mc = root.join("modcache");
     let id = identity::module_identity_in(t.fs(), &file, Some(&mc), Some(&sums)).unwrap();
@@ -127,7 +109,6 @@ fn records_probes_memberships_and_identities() {
         id.sum.as_deref(),
         Some("h1:UPPERDEPZIPHASH0000000000000000000000000000=")
     );
-    // First-party files have no module identity.
     assert!(identity::module_identity(t.fs(), &root.join("main.go"), Some(&sums)).is_none());
 }
 
@@ -246,8 +227,6 @@ fn package_members_are_listed_on_the_hub_only() {
             .map(|e| e.succ.len())
             .sum()
     };
-    // a.go is the hub: it lists the other 66 files. b.go and c.go point at the
-    // hub.
     assert!(package_succs(&out[0]) == 66, "{:?}", out[0].edges);
     assert_eq!(package_succs(&out[1]), 1, "{:?}", out[1].edges);
     assert_eq!(package_succs(&out[2]), 1, "{:?}", out[2].edges);

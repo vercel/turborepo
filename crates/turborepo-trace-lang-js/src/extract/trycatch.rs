@@ -1,14 +1,3 @@
-//! Which `try` blocks swallow their errors.
-//!
-//! A module load inside `try` is marked [`RefFlags::OPTIONAL`] by the extractor
-//! (the lexer's `IN_TRY` flag). The failure is only tolerated when the `catch`
-//! clause swallows it, so after extraction the flag is cleared again on module
-//! loads inside a `try` whose handler may rethrow: no `catch` clause (`try {}
-//! finally {}`), or a `catch` body containing `throw` anywhere (conservative: a
-//! `throw` in a nested function also counts).
-//!
-//! [`RefFlags::OPTIONAL`]: turborepo_trace_core::RefFlags::OPTIONAL
-
 use turborepo_trace_core::{RawRef, RefFlags, RefKind};
 
 use crate::{
@@ -16,8 +5,6 @@ use crate::{
     lexer::{Kw, Lexer, TokKind, Token},
 };
 
-/// Every `try` block: its byte range (`{` to `}`) and whether its errors may
-/// propagate.
 pub(crate) fn try_blocks(src: &[u8], dialect: Dialect) -> Vec<(u32, u32, bool)> {
     let mut lx = Lexer::new(src, dialect);
     let mut toks: Vec<Token> = Vec::new();
@@ -28,7 +15,6 @@ pub(crate) fn try_blocks(src: &[u8], dialect: Dialect) -> Vec<(u32, u32, bool)> 
         }
         toks.push(t);
     }
-    // Matching `}` for each `{`, and matching `)` for each `(`.
     let mut close = vec![usize::MAX; toks.len()];
     let mut close_paren = vec![usize::MAX; toks.len()];
     let mut stack = Vec::new();
@@ -50,8 +36,6 @@ pub(crate) fn try_blocks(src: &[u8], dialect: Dialect) -> Vec<(u32, u32, bool)> 
             _ => {}
         }
     }
-    // `throws[i]`: `throw` keywords among the first `i` tokens (linear handler
-    // checks).
     let mut throws = Vec::with_capacity(toks.len() + 1);
     throws.push(0u32);
     for t in &toks {
@@ -73,7 +57,6 @@ pub(crate) fn try_blocks(src: &[u8], dialect: Dialect) -> Vec<(u32, u32, bool)> 
         }
         let end = close[open];
         if end == usize::MAX {
-            // Unterminated: keep it optional only if we can tell; we can't.
             out.push((toks[open].start, u32::MAX, true));
             continue;
         }
@@ -84,12 +67,8 @@ pub(crate) fn try_blocks(src: &[u8], dialect: Dialect) -> Vec<(u32, u32, bool)> 
             continue;
         }
         k += 1;
-        // `catch (e)` / `catch ({ message })`: the parameter ends at its matching
-        // `)`, found from the precomputed table so an unterminated one costs
-        // nothing here instead of a scan to the end of the file.
         if toks.get(k).map(|t| t.kind) == Some(TokKind::LParen) {
             if close_paren[k] == usize::MAX {
-                // Unterminated: we can't tell what it swallows.
                 out.push((range.0, range.1, true));
                 continue;
             }
@@ -105,9 +84,6 @@ pub(crate) fn try_blocks(src: &[u8], dialect: Dialect) -> Vec<(u32, u32, bool)> 
     out
 }
 
-/// Clears [`RefFlags::OPTIONAL`] on module loads whose innermost enclosing
-/// `try` may rethrow. Only references without an uncertainty of their own are
-/// touched (special cases set `OPTIONAL` for other reasons and carry one).
 pub(crate) fn clear_unswallowed(src: &[u8], dialect: Dialect, refs: &mut [RawRef<'_>]) {
     let is_load = |r: &RawRef<'_>| {
         matches!(
@@ -119,8 +95,6 @@ pub(crate) fn clear_unswallowed(src: &[u8], dialect: Dialect, refs: &mut [RawRef
     if !refs.iter().any(is_load) {
         return;
     }
-    // Blocks are in source order and nest, so one sweep with a stack of the open
-    // blocks finds each reference's innermost block.
     let blocks = try_blocks(src, dialect);
     let mut order: Vec<usize> = (0..refs.len()).filter(|&i| is_load(&refs[i])).collect();
     order.sort_by_key(|&i| refs[i].span.start);
@@ -166,27 +140,19 @@ mod tests {
             blocks("try { a } catch ({ code }) { if (code) { throw new Error() } }"),
             ["{ a }"]
         );
-        // Nested: the inner one swallows, the outer one rethrows.
         assert_eq!(
             blocks("try { try { a } catch {} } catch (e) { throw e }"),
             ["{ try { a } catch {} }"]
         );
     }
 
-    /// A handler whose parameter never closes tells us nothing about what it
-    /// swallows, so the `try` stays as if it had no handler.
     #[test]
     fn unterminated_catch_parameter_counts_as_rethrowing() {
         assert_eq!(blocks("try { a } catch (e"), ["{ a }"]);
         assert_eq!(blocks("try { a } catch ({ code }"), ["{ a }"]);
-        // A `{` after an unterminated parameter is not its handler body.
         assert_eq!(blocks("try { a } catch (e { log(e) }"), ["{ a }"]);
     }
 
-    /// Every handler locates its parameter's end from the precomputed `)`
-    /// matches, so a file of unterminated parameters costs one pass instead of
-    /// one scan to the end of the file per handler. Sized so that scanning the
-    /// suffix per handler takes minutes.
     #[test]
     fn unterminated_catch_parameters_stay_linear() {
         let src = "try { a } catch (".repeat(100_000);

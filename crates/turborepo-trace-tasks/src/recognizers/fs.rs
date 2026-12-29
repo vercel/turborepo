@@ -7,6 +7,8 @@
 //! package.json`), which is recorded but does not make the task a producer;
 //! anything else is an artifact.
 
+use turborepo_trace_core::Fsx;
+
 use crate::{
     recognizers::util::{Arg, Args, add_path_input, positionals},
     registry::{Recognition, RecognizeCx, Recognizer},
@@ -38,11 +40,10 @@ impl Recognizer for Copy {
             "cpx",
             "copy",
             "install",
-            // Only `shx cp|mv|ln` (see `matches`).
             "shx",
         ]
     }
-    fn matches(&self, cmd: &Command) -> bool {
+    fn matches(&self, cmd: &Command, _fs: &Fsx) -> bool {
         match cmd.program_name() {
             Some("shx") => matches!(cmd.args().next(), Some("cp" | "mv" | "ln")),
             Some(p) => self.programs().contains(&p),
@@ -85,15 +86,14 @@ impl Recognizer for Copy {
                 partial = true;
                 continue;
             }
-            add_path_input(&cmd, s, &format!("{prog} source"), out);
+            add_path_input(cx.fs, &cmd, s, &format!("{prog} source"), out);
         }
         if !dest.contains("://") {
-            out.write(cmd.path(dest), cx.repo_root);
+            out.write(cx.fs, cmd.path(dest), cx.repo_root);
         }
         if prog == "mv" {
-            // Moving deletes the source: it is an output too.
             for s in &pos {
-                out.write(cmd.path(s), cx.repo_root);
+                out.write(cx.fs, cmd.path(s), cx.repo_root);
             }
         }
         if cmd.argv.iter().any(|w| w.dynamic) || partial {
@@ -130,11 +130,11 @@ impl Recognizer for Cat {
             "tac",
         ]
     }
-    fn recognize(&self, cmd: &Command, _cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
+    fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
         let args = Args::new(cmd, 0, &["-n", "-c"]).collect_all();
         for p in positionals(&args) {
             if p != "-" {
-                add_path_input(cmd, p, "read", out);
+                add_path_input(cx.fs, cmd, p, "read", out);
             }
         }
         if cmd.argv.iter().any(|w| w.dynamic) {
@@ -153,10 +153,9 @@ impl Recognizer for Touch {
         "touch"
     }
     fn programs(&self) -> &'static [&'static str] {
-        // `shx` only with `touch|mkdir` (see `matches`).
         &["touch", "mkdir", "mkdirp", "make-dir", "shx"]
     }
-    fn matches(&self, cmd: &Command) -> bool {
+    fn matches(&self, cmd: &Command, _fs: &Fsx) -> bool {
         match cmd.program_name() {
             Some("shx") => matches!(cmd.args().next(), Some("touch" | "mkdir")),
             Some(p) => self.programs().contains(&p),
@@ -168,7 +167,7 @@ impl Recognizer for Touch {
         let args = Args::new(&cmd, 0, &["-m", "-d", "-r", "-t"]).collect_all();
         if prog == "touch" {
             for p in positionals(&args) {
-                out.write(cmd.path(p), cx.repo_root);
+                out.write(cx.fs, cmd.path(p), cx.repo_root);
             }
         }
         Recognition::Ignored
@@ -198,7 +197,6 @@ impl Recognizer for Tar {
                 let mut pos = positionals(&args);
                 if file.is_none() && !mode.starts_with('-') && mode.contains('f') && pos.len() >= 2
                 {
-                    // `tar czf out.tgz dir`
                     pos.remove(0);
                     file = Some(pos.remove(0));
                 } else if !mode.starts_with('-') && !pos.is_empty() {
@@ -216,13 +214,13 @@ impl Recognizer for Tar {
                     if let Some(f) = file {
                         out.input(cmd.path(f));
                     }
-                    out.write(base, cx.repo_root);
+                    out.write(cx.fs, base, cx.repo_root);
                 } else {
                     if let Some(f) = file {
-                        out.write(cmd.path(f), cx.repo_root);
+                        out.write(cx.fs, cmd.path(f), cx.repo_root);
                     }
                     for p in pos {
-                        add_path_input(&sub, p, "archived", out);
+                        add_path_input(cx.fs, &sub, p, "archived", out);
                     }
                 }
                 Recognition::Full
@@ -231,10 +229,10 @@ impl Recognizer for Tar {
                 let args = Args::new(cmd, 0, &["-x", "-i"]).collect_all();
                 let mut pos = positionals(&args).into_iter();
                 if let Some(a) = pos.next() {
-                    out.write(cmd.path(a), cx.repo_root);
+                    out.write(cx.fs, cmd.path(a), cx.repo_root);
                 }
                 for p in pos {
-                    add_path_input(cmd, p, "archived", out);
+                    add_path_input(cx.fs, cmd, p, "archived", out);
                 }
                 Recognition::Full
             }
@@ -271,7 +269,6 @@ impl Recognizer for Ignore {
     }
 }
 
-/// For `shx <cmd> …`: the command without `shx`, and the real program name.
 fn shx(cmd: &Command) -> (Command, String) {
     if cmd.program_name() == Some("shx") {
         let c = cmd.shifted(1);

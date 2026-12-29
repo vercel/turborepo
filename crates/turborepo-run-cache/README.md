@@ -18,7 +18,7 @@ turborepo-run-cache
 ```
 
 Key responsibilities:
-- Log file handling and output mode management
+- Log file writing and replay (`LogWriter`, `replay_logs`) and output mode management
 - Task definition-aware output glob handling
 - Cache hit/miss telemetry
 

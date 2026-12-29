@@ -76,9 +76,6 @@ pub fn cycles_and_cut_candidates<N: Clone + Hash + Eq, E: Clone>(
         .collect()
 }
 
-/// The subgraph the component induces, with its nodes numbered `0..len` so its
-/// size and its visit maps follow the component. Copying the whole graph once
-/// per component is quadratic in the number of components.
 fn induced_subgraph<N: Clone, E: Clone>(graph: &Graph<N, E>, nodes: &[NodeIndex]) -> Graph<N, E> {
     let mut subgraph = Graph::with_capacity(nodes.len(), nodes.len());
     let mut positions = HashMap::with_capacity(nodes.len());
@@ -102,19 +99,8 @@ fn induced_subgraph<N: Clone, E: Clone>(graph: &Graph<N, E>, nodes: &[NodeIndex]
     subgraph
 }
 
-/// Given a graph that has a cycle, return all minimal sets of edges that result
-/// in a cycle no longer being present.
-/// Minimal here means that if the cycle can be broken by only removing n edges,
-/// then only sets containing n edges will be returned.
-///
-/// For large SCCs the powerset enumeration is O(2^E) which becomes infeasible.
-/// When the edge count exceeds `MAX_EDGES_FOR_CUT_ANALYSIS` we skip the
-/// cut-candidate computation and return an empty `cuts` vec so callers still
-/// get the cycle members without hanging.
 const MAX_EDGES_FOR_CUT_ANALYSIS: usize = 15;
 
-/// `MAX_EDGES_FOR_CUT_ANALYSIS` bounds one component, but a config can hold as
-/// many components as it holds edges, so the total needs a bound too.
 const MAX_CUT_ANALYSIS_SUBSETS: usize = 1 << 16;
 
 #[derive(Debug)]
@@ -131,7 +117,6 @@ impl Default for CutAnalysisBudget {
 }
 
 impl CutAnalysisBudget {
-    /// Charges one enumerated subset against the budget.
     fn try_consume(&mut self) -> bool {
         let Some(remaining) = self.remaining.checked_sub(1) else {
             return false;
@@ -152,7 +137,6 @@ fn edges_to_break_cycle<N: Clone + Hash + Eq, E: Clone>(
     let edge_sets = graph.edge_indices().powerset();
     let mut breaking_edge_sets = Vec::new();
 
-    // For each DFS
     let mut cycle_detector = CycleDetector::new(graph);
 
     let mut minimal_break_point = usize::MAX;
@@ -249,10 +233,6 @@ impl CycleDetector {
         Self { visited, finished }
     }
 
-    // A fast failing DFS approach to detecting if there is a cycle left in the
-    // graph
-    // Used over `petgraph::visit::depth_first_search` as it allows us to reuse
-    // visit maps.
     fn has_cycle<G, I>(&mut self, graph: G, starts: I) -> bool
     where
         G: IntoNeighbors + Visitable<Map = FixedBitSet>,
@@ -272,11 +252,9 @@ impl CycleDetector {
     where
         G: IntoNeighbors + Visitable,
     {
-        // We have already completed a DFS from this node
         if finished.is_visited(&u) {
             return false;
         }
-        // If not the first visit we have a cycle
         if !visited.visit(u) {
             return true;
         }
@@ -301,12 +279,6 @@ mod test {
 
     #[test]
     fn test_cycle_err_message() {
-        /*
-         a -> b --> c -> d
-         |    |\____/    |
-         |     \_______/ |
-          \_____________/
-        */
         let mut g = Graph::new();
         let a = g.add_node("a");
         let b = g.add_node("b");
@@ -334,7 +306,6 @@ mod test {
 
     #[test]
     fn test_basic_cycle_break() {
-        // Simple cycle where any edge would break the cycle
         let mut g = Graph::new();
         let a = g.add_node("a");
         let b = g.add_node("b");
@@ -362,19 +333,16 @@ mod test {
 
     #[test]
     fn test_double_cycle_break() {
-        // 2 cycles where only one edge would break the cycle
         let mut g = Graph::new();
         let a = g.add_node("a");
         let b = g.add_node("b");
         let c = g.add_node("c");
         let d = g.add_node("d");
 
-        // Cycle 1
         g.add_edge(a, b, ());
         g.add_edge(b, c, ());
         g.add_edge(c, a, ());
 
-        // Cycle 2
         g.add_edge(b, d, ());
         g.add_edge(d, a, ());
 
@@ -388,9 +356,6 @@ mod test {
 
     #[test]
     fn test_cycle_break_two_edges() {
-        // cycle where multiple edges required to break the cycle
-        // a,b,c form a cycle with
-        // a <-> c and b <-> c
         let mut g = Graph::new();
         let a = g.add_node("a");
         let b = g.add_node("b");
@@ -414,8 +379,6 @@ mod test {
 
     #[test]
     fn test_components_are_analyzed_independently() {
-        // a <-> b -> c <-> d: two components joined by an edge that belongs to
-        // neither cycle.
         let mut g = Graph::new();
         let a = g.add_node("a");
         let b = g.add_node("b");
@@ -463,9 +426,6 @@ mod test {
 
     #[test]
     fn test_cut_analysis_work_is_bounded_across_components() {
-        // A disjoint two-node cycle tests 3 subsets ([], [e0], [e1]) before
-        // stopping past the minimal cut size of 1, so the budget covers
-        // MAX_CUT_ANALYSIS_SUBSETS / 3 components.
         let budgeted = MAX_CUT_ANALYSIS_SUBSETS / 3;
         let components = budgeted + 1;
 
@@ -498,9 +458,6 @@ mod test {
 
     #[test]
     fn test_dense_cycles_with_small_cuts_do_not_starve_later_cycles() {
-        // Three 15-edge components that each have a 1-edge cut would have
-        // exhausted MAX_CUT_ANALYSIS_SUBSETS (3 * 2^15 > 2^16) if charged up
-        // front, starving later cycles even though each only tests 16 subsets.
         let mut g: Graph<String, ()> = Graph::new();
         for c in 0..3 {
             let nodes: Vec<_> = (0..15).map(|i| g.add_node(format!("c{c}_{i}"))).collect();

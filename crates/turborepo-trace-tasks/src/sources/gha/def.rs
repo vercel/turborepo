@@ -30,18 +30,11 @@ use serde_json::{Map, Value};
 
 use crate::sources::taskfile::{parse_yaml, scalar};
 
-/// Job keys that don't decide how the job executes.
 const JOB_STEERING: &[&str] = &["name", "if", "concurrency"];
-/// Workflow keys that don't decide how its jobs execute (`on` is filtered
-/// separately). (`true`: `on` as YAML 1.1 parsers read it.)
 const WORKFLOW_STEERING: &[&str] = &["name", "run-name", "concurrency", "jobs", "on", "true"];
-/// Action metadata keys that don't decide what the action does.
 const ACTION_STEERING: &[&str] = &["name", "description", "author", "branding"];
-/// Nesting limit for local actions.
 const MAX_DEPTH: usize = 8;
-/// Action embeddings one job's definition may walk.
 const MAX_DEF_WORK: u32 = 256;
-/// Bytes of action text one job's definition may embed.
 const MAX_DEF_BYTES: usize = 1 << 20;
 
 /// Whether `rel` (repo-relative) is a workflow file.
@@ -190,7 +183,6 @@ impl<'a> Defs<'a> {
         Value::Array(out)
     }
 
-    /// The definition of the local action in directory `dir` (repo-relative).
     fn action(&mut self, dir: &str, files: &mut BTreeSet<String>, depth: usize) -> Value {
         let dir = dir.trim_end_matches('/');
         let mut found = None;
@@ -251,7 +243,6 @@ impl<'a> Defs<'a> {
     }
 }
 
-/// The workflow-level part of every job's definition.
 fn workflow_part(doc: &Value) -> Value {
     let mut o = Map::new();
     let Value::Object(doc) = doc else {
@@ -262,8 +253,6 @@ fn workflow_part(doc: &Value) -> Value {
             o.insert(k.clone(), v.clone());
         }
     }
-    // Declared inputs and secrets: their types and defaults are values of
-    // `inputs.x`.
     if let Some(Value::Object(on)) = doc.get("on").or_else(|| doc.get("true")) {
         let mut decl = Map::new();
         for ev in ["workflow_call", "workflow_dispatch"] {
@@ -341,7 +330,6 @@ mod tests {
 
     #[test]
     fn steering_edits_change_no_job() {
-        // Comments, formatting, names, triggers, path filters, concurrency, job `if`.
         let edited = BASE
             .replace("name: CI", "# a comment\nname:   Continuous\nrun-name: x")
             .replace(
@@ -370,15 +358,12 @@ mod tests {
             changed(&BASE.replace("./deploy.sh", "./deploy.sh --prod"), ACTION),
             ["deploy"]
         );
-        // The runner image of one job.
         let edited = BASE.replacen("runs-on: ubuntu-latest", "runs-on: ubuntu-24.04", 1);
         assert_eq!(changed(&edited, ACTION), ["test"]);
-        // Workflow-level env reaches every job.
         assert_eq!(
             changed(&BASE.replace("A: 1", "A: 2"), ACTION),
             ["deploy", "test"]
         );
-        // A local action reaches the jobs that use it.
         assert_eq!(
             changed(
                 BASE,
@@ -386,12 +371,10 @@ mod tests {
             ),
             ["test"]
         );
-        // A pinned third-party action.
         assert_eq!(
             changed(&BASE.replace("checkout@v4", "checkout@v5"), ACTION),
             ["test"]
         );
-        // A new job.
         let added = format!("{BASE}  lint:\n    runs-on: x\n    steps: []\n");
         assert_eq!(changed(&added, ACTION), ["lint"]);
     }
@@ -433,8 +416,6 @@ jobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: ./.github/act
 runs:\n  using: composite\n  steps:\n    - uses: ./.github/actions/loop\n    - run: echo 1\n";
         let d = defs(&[(wf, workflow), (ac, action)]);
         assert!(d["t"].incomplete, "{:?}", d["t"].value);
-        // The same truncated tree on both sides still cannot prove the job is
-        // unchanged.
         assert_eq!(changed_jobs(Some(&d), &d), ["t"]);
     }
 

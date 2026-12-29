@@ -17,7 +17,7 @@ use turborepo_trace_lang_js::{
 };
 
 /// [`JsLanguage`] with nft-only options.
-pub struct NftJs {
+pub(crate) struct NftJs {
     /// nft `exportsOnly`.
     pub exports_only: bool,
     /// nft `paths`: `(specifier or prefix ending in '/', absolute

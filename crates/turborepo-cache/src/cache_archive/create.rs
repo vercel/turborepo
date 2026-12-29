@@ -12,9 +12,8 @@ use turbopath::{
 };
 
 use super::{Error, RestoreManifest, zstd_sink::ZstdSink};
-use crate::format::generate_temp_path;
+use crate::{ArchivePathRemap, format::generate_temp_path};
 
-/// Most worker threads zstd uses to compress one cache archive.
 const MAX_ZSTD_WORKERS: usize = 4;
 
 /// Creates the zstd encoder for cache archives: level 3, multithreaded.
@@ -36,8 +35,19 @@ fn archive_encoder_with_workers<W: Write>(
     writer: W,
     workers: usize,
 ) -> Result<zstd::Encoder<'static, W>, Error> {
-    let mut encoder = zstd::Encoder::new(writer, 0)?;
-    encoder.multithread(u32::try_from(workers).unwrap_or(1))?;
+    let mut encoder =
+        zstd::Encoder::new(writer, 0).map_err(|source| crate::cache_archive::Error::IO {
+            operation: "archive_encoder_with_workers",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
+    encoder
+        .multithread(u32::try_from(workers).unwrap_or(1))
+        .map_err(|source| crate::cache_archive::Error::IO {
+            operation: "archive_encoder_with_workers",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
     Ok(encoder)
 }
 
@@ -51,7 +61,13 @@ struct ArchiveAnchor {
 impl ArchiveAnchor {
     fn open(anchor: &AbsoluteSystemPath) -> Result<Self, Error> {
         Ok(Self {
-            directory: fs::File::open(anchor.as_std_path())?,
+            directory: fs::File::open(anchor.as_std_path()).map_err(|source| {
+                crate::cache_archive::Error::IO {
+                    operation: "open",
+                    source,
+                    backtrace: std::backtrace::Backtrace::capture(),
+                }
+            })?,
             real_path: anchor.to_realpath()?,
         })
     }
@@ -77,8 +93,6 @@ impl WindowsArchiveAnchor {
     }
 }
 
-/// A directory opened while walking from the archive anchor to an output's
-/// parent, kept so later outputs in the same directory can reuse it.
 #[cfg(unix)]
 struct OpenDir {
     name: String,
@@ -87,10 +101,8 @@ struct OpenDir {
 }
 
 enum ArchivedEntry {
-    /// A regular file, with the metadata of the opened file that was archived.
     File(fs::Metadata),
     Directory,
-    /// A symlink, with the target it was archived with, in Unix form.
     Symlink(camino::Utf8PathBuf),
     Other,
 }
@@ -110,45 +122,21 @@ enum ArchiveSource {
     },
 }
 
-/// A writer for creating cache archives with atomic writes.
-///
-/// Uses write-to-temp-then-rename pattern for concurrent safety. When created
-/// via [`CacheWriter::create`], writes go to a temporary file which is
-/// atomically renamed to the final path on [`CacheWriter::finish`].
-///
-/// # Resource Management
-///
-/// Implements [`Drop`] to clean up temporary files if `finish()` is not called.
-/// This ensures no orphaned temp files remain on disk after errors or panics.
-pub struct CacheWriter<'a> {
+pub(crate) struct CacheWriter<'a> {
     builder: tar::Builder<ArchiveSink<'a>>,
-    /// The temporary path where the archive is being written.
-    /// On `finish()`, this will be atomically renamed to `final_path`.
     temp_path: Option<AbsoluteSystemPathBuf>,
-    /// The final destination path for the archive.
     final_path: Option<AbsoluteSystemPathBuf>,
-    // Retains a verified anchor for this archive so every output does not need
-    // to reopen and canonicalize the same root directory.
     #[cfg(unix)]
     anchor: Option<ArchiveAnchor>,
-    // Directories opened (from the anchor down) for the previous output.
-    // Task outputs are added in sorted order, so consecutive outputs share
-    // most of this chain and only the differing suffix is reopened. Any order
-    // is correct; an unsorted one just reopens more directories.
     #[cfg(unix)]
     dir_stack: Vec<OpenDir>,
     #[cfg(windows)]
     windows_anchor: Option<WindowsArchiveAnchor>,
 }
 
-/// Where the tar stream goes.
 enum ArchiveSink<'a> {
     Writer(Box<dyn Write + 'a>),
-    /// Compressed archives written to the local cache. Must be finished
-    /// explicitly; see [`CacheWriter::finish`].
     ZstdFile(ZstdSink<BufWriter<fs::File>>),
-    /// Compressed archives built in a spool for upload; see
-    /// [`CacheWriter::spooled`].
     ZstdSpool(ZstdSink<BufWriter<tempfile::SpooledTempFile>>),
 }
 
@@ -172,25 +160,26 @@ impl Write for ArchiveSink<'_> {
 
 impl Drop for CacheWriter<'_> {
     fn drop(&mut self) {
-        // Clean up temp file if finish() was not called (e.g., due to error or panic).
-        // We take() the path to avoid double-cleanup if Drop is called multiple times.
         if let Some(temp_path) = self.temp_path.take() {
-            // Best-effort cleanup - ignore errors since we may be in a panic
-            // or the file may have already been cleaned up/moved.
             let _ = temp_path.remove_file();
         }
     }
 }
 
 impl<'a> CacheWriter<'a> {
-    // Appends data to tar builder.
     fn append_data(
         &mut self,
         header: &mut Header,
         path: impl AsRef<Path>,
         body: impl Read,
     ) -> Result<(), Error> {
-        Ok(self.builder.append_data(header, path, body)?)
+        self.builder
+            .append_data(header, path, body)
+            .map_err(|source| crate::cache_archive::Error::IO {
+                operation: "append_data",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })
     }
 
     fn append_link(
@@ -199,49 +188,65 @@ impl<'a> CacheWriter<'a> {
         path: impl AsRef<Path>,
         target: impl AsRef<Path>,
     ) -> Result<(), Error> {
-        Ok(self.builder.append_link(header, path, target)?)
+        self.builder
+            .append_link(header, path, target)
+            .map_err(|source| crate::cache_archive::Error::IO {
+                operation: "append_link",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })
     }
 
-    /// Finish writing the archive.
-    ///
-    /// If the archive was created with `create()`, this will atomically rename
-    /// the temporary file to the final destination path. This ensures that
-    /// concurrent readers will either see the complete old file or the complete
-    /// new file, never a partially written file.
-    ///
-    /// After calling this method, the `Drop` implementation will not attempt
-    /// to clean up the temp file since it has been successfully renamed.
-    pub fn finish(mut self) -> Result<(), Error> {
-        // Finish the tar archive - this writes the tar footer.
-        self.builder.finish()?;
+    pub(crate) fn finish(mut self) -> Result<(), Error> {
+        self.builder
+            .finish()
+            .map_err(|source| crate::cache_archive::Error::IO {
+                operation: "finish",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         // Compressed local archives are completed and flushed before the
         // rename, so the final path never names a partially written file.
         // Other writers' zstd encoders (if used) have `auto_finish()`, which
         // finalizes compression when the encoder is dropped.
         match self.builder.get_mut() {
-            ArchiveSink::ZstdFile(sink) => drop(sink.finish()?),
-            ArchiveSink::ZstdSpool(sink) => drop(sink.finish()?),
+            ArchiveSink::ZstdFile(sink) => {
+                drop(
+                    sink.finish()
+                        .map_err(|source| crate::cache_archive::Error::IO {
+                            operation: "finish",
+                            source,
+                            backtrace: std::backtrace::Backtrace::capture(),
+                        })?,
+                )
+            }
+            ArchiveSink::ZstdSpool(sink) => {
+                drop(
+                    sink.finish()
+                        .map_err(|source| crate::cache_archive::Error::IO {
+                            operation: "finish",
+                            source,
+                            backtrace: std::backtrace::Backtrace::capture(),
+                        })?,
+                )
+            }
             ArchiveSink::Writer(_) => {}
         }
 
-        // Take the paths before the rename. If rename succeeds, Drop won't try
-        // to clean up. If rename fails, we return the error and Drop will clean up.
         if let (Some(temp_path), Some(final_path)) = (self.temp_path.take(), self.final_path.take())
         {
-            // Atomically rename temp file to final destination.
-            // The builder (and its file handle) will be dropped when `self` goes
-            // out of scope at the end of this function.
-            temp_path.rename(&final_path)?;
+            temp_path
+                .rename(&final_path)
+                .map_err(|source| crate::cache_archive::Error::IO {
+                    operation: "finish",
+                    source,
+                    backtrace: std::backtrace::Backtrace::capture(),
+                })?;
         }
 
-        // Drop runs here - temp_path is None so no cleanup attempted
         Ok(())
     }
 
-    /// Makes a compressed archive in memory that moves to an anonymous
-    /// temporary file once it exceeds `memory_threshold` bytes. Large archives
-    /// are compressed on a dedicated thread like [`CacheWriter::create`]'s.
-    /// Get the archive with [`CacheWriter::finish_spooled`].
     pub(crate) fn spooled(memory_threshold: usize) -> Result<CacheWriter<'static>, Error> {
         let spool = BufWriter::new(tempfile::spooled_tempfile(memory_threshold));
         let zw = archive_encoder(spool)?;
@@ -258,25 +263,45 @@ impl<'a> CacheWriter<'a> {
         })
     }
 
-    /// Finishes an archive made by [`CacheWriter::spooled`] and returns the
-    /// complete compressed archive, positioned at its end.
     pub(crate) fn finish_spooled(mut self) -> Result<tempfile::SpooledTempFile, Error> {
-        self.builder.finish()?;
+        self.builder
+            .finish()
+            .map_err(|source| crate::cache_archive::Error::IO {
+                operation: "finish_spooled",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         let ArchiveSink::ZstdSpool(sink) = self.builder.get_mut() else {
-            return Err(std::io::Error::other(
-                "finish_spooled called on an archive not made by CacheWriter::spooled",
-            )
-            .into());
+            return Err(Error::IO {
+                operation: "finish_spooled",
+                source: std::io::Error::other(
+                    "finish_spooled called on an archive not made by CacheWriter::spooled",
+                ),
+                backtrace: std::backtrace::Backtrace::capture(),
+            });
         };
         let spool = sink
-            .finish()?
+            .finish()
+            .map_err(|source| crate::cache_archive::Error::IO {
+                operation: "finish_spooled",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?
             .into_inner()
-            .map_err(|err| err.into_error())?;
+            .map_err(|err| err.into_error())
+            .map_err(|source| crate::cache_archive::Error::IO {
+                operation: "finish_spooled",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         Ok(spool)
     }
 
     #[cfg(test)]
-    pub fn from_writer(writer: impl Write + 'a, use_compression: bool) -> Result<Self, Error> {
+    pub(crate) fn from_writer(
+        writer: impl Write + 'a,
+        use_compression: bool,
+    ) -> Result<Self, Error> {
         if use_compression {
             let zw = archive_encoder(writer)?.auto_finish();
             Ok(CacheWriter {
@@ -305,22 +330,20 @@ impl<'a> CacheWriter<'a> {
         }
     }
 
-    // Makes a new CacheArchive at the specified path
-    // Wires up the chain of writers:
-    // tar::Builder -> ZstdFileSink (optional) -> BufWriter -> File
-    //
-    // Uses atomic write pattern: writes to a temporary file, then renames
-    // to the final path on `finish()`. This ensures concurrent safety when
-    // multiple processes may be writing to the same cache location.
-    pub fn create(path: &AbsoluteSystemPath) -> Result<Self, Error> {
+    pub(crate) fn create(path: &AbsoluteSystemPath) -> Result<Self, Error> {
         let temp_path = generate_temp_path(path);
 
         let mut options = OpenOptions::new();
         options.write(true).create(true).truncate(true);
 
-        let file = temp_path.open_with_options(options)?;
+        let file = temp_path.open_with_options(options).map_err(|source| {
+            crate::cache_archive::Error::IO {
+                operation: "create",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            }
+        })?;
 
-        // Flush to disk in 1mb chunks.
         let file_buffer = BufWriter::with_capacity(2usize.pow(20), file);
 
         let is_compressed = path.extension() == Some("zst");
@@ -383,36 +406,88 @@ impl<'a> CacheWriter<'a> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn add_files(
         &mut self,
         anchor: &AbsoluteSystemPath,
         files: &[AnchoredSystemPathBuf],
     ) -> Result<RestoreManifest, Error> {
+        self.add_files_with_remap(anchor, files, &ArchivePathRemap::none())
+    }
+
+    pub(crate) fn add_files_with_remap(
+        &mut self,
+        anchor: &AbsoluteSystemPath,
+        files: &[AnchoredSystemPathBuf],
+        remap: &ArchivePathRemap,
+    ) -> Result<RestoreManifest, Error> {
+        let mut pairs: Vec<(
+            &AnchoredSystemPath,
+            &AnchoredSystemPath,
+            turbopath::RelativeUnixPathBuf,
+        )> = files
+            .iter()
+            .map(|disk_path| {
+                let archive_path = remap
+                    .disk_to_archive(disk_path)
+                    .unwrap_or(disk_path.as_ref());
+                let archive_unix = archive_path.to_unix();
+                (disk_path.as_ref(), archive_path, archive_unix)
+            })
+            .collect();
+
+        if !remap.is_empty() {
+            pairs.sort_by(|a, b| a.2.as_str().cmp(b.2.as_str()));
+
+            for window in pairs.windows(2) {
+                if window[0].2 == window[1].2 {
+                    return Err(Error::DuplicateArchivePath(
+                        window[0].2.as_str().to_owned(),
+                        Backtrace::capture(),
+                    ));
+                }
+            }
+        }
+
         let mut manifest = RestoreManifest::new();
-        for file in files {
-            let entry = self.add_file(anchor, file)?;
-            let unix_path = file.to_unix();
+        for (disk_path, archive_path, archive_unix) in pairs {
+            let is_remapped = disk_path != archive_path;
+            let entry = self.add_file_remapped(anchor, disk_path, archive_path, is_remapped)?;
+            let disk_unix = disk_path.to_unix().into_inner();
             match entry {
                 ArchivedEntry::File(metadata) => {
-                    let _ = manifest.record_file_metadata(unix_path.as_str().to_owned(), &metadata);
+                    let _ = manifest.record_file_metadata(disk_unix.clone(), &metadata);
                 }
                 ArchivedEntry::Directory => {
-                    manifest.record_dir(unix_path.as_str().to_owned());
+                    manifest.record_dir(disk_unix.clone());
                 }
                 ArchivedEntry::Symlink(target) => {
-                    manifest.record_symlink(unix_path.as_str().to_owned(), target.as_str());
+                    manifest.record_symlink(disk_unix.clone(), target.as_str());
                 }
                 ArchivedEntry::Other => {}
+            }
+            if is_remapped {
+                manifest.record_remap(archive_unix.into_inner(), disk_unix);
             }
         }
         Ok(manifest)
     }
 
-    // Adds a user-cached item to the tar
+    #[cfg(test)]
     fn add_file(
         &mut self,
         anchor: &AbsoluteSystemPath,
         file_path: &AnchoredSystemPath,
+    ) -> Result<ArchivedEntry, Error> {
+        self.add_file_remapped(anchor, file_path, file_path, false)
+    }
+
+    fn add_file_remapped(
+        &mut self,
+        anchor: &AbsoluteSystemPath,
+        disk_path: &AnchoredSystemPath,
+        archive_path: &AnchoredSystemPath,
+        is_remapped: bool,
     ) -> Result<ArchivedEntry, Error> {
         #[cfg(unix)]
         let source = {
@@ -420,13 +495,21 @@ impl<'a> CacheWriter<'a> {
             let Some(archive_anchor) = self.anchor.as_ref() else {
                 unreachable!("archive anchor must be initialized")
             };
-            archive_source(archive_anchor, &mut self.dir_stack, file_path)?
+            archive_source(archive_anchor, &mut self.dir_stack, disk_path)?
         };
         #[cfg(windows)]
-        let source = archive_source(self.windows_archive_anchor(anchor)?, file_path)?;
+        let source = archive_source(self.windows_archive_anchor(anchor)?, disk_path)?;
         #[cfg(not(any(unix, windows)))]
-        let source = archive_source(anchor, file_path)?;
-        let mut file_path = file_path.to_unix();
+        let source = archive_source(anchor, disk_path)?;
+
+        if is_remapped && !matches!(source, ArchiveSource::Regular { .. }) {
+            return Err(Error::MappedNonRegularEntry(
+                disk_path.to_string(),
+                Backtrace::capture(),
+            ));
+        }
+
+        let mut tar_path = archive_path.to_unix();
 
         match source {
             ArchiveSource::Regular {
@@ -434,22 +517,22 @@ impl<'a> CacheWriter<'a> {
                 file_info,
                 mut header,
             } => {
-                file_path.make_canonical_for_tar(false);
-                self.append_data(&mut header, file_path.as_str(), file)?;
+                tar_path.make_canonical_for_tar(false);
+                self.append_data(&mut header, tar_path.as_str(), file)?;
                 Ok(ArchivedEntry::File(file_info))
             }
             ArchiveSource::Symlink { target, mut header } => {
-                file_path.make_canonical_for_tar(false);
+                tar_path.make_canonical_for_tar(false);
                 // We convert to a Unix path because all paths in tar should be
                 // Unix-style. This will get restored to a system path.
                 let target = target.into_unix();
-                self.append_link(&mut header, file_path.as_str(), &target)?;
+                self.append_link(&mut header, tar_path.as_str(), &target)?;
                 Ok(ArchivedEntry::Symlink(target))
             }
             ArchiveSource::Other { mut header } => {
                 let is_dir = matches!(header.entry_type(), EntryType::Directory);
-                file_path.make_canonical_for_tar(is_dir);
-                self.append_data(&mut header, file_path.as_str(), &mut std::io::empty())?;
+                tar_path.make_canonical_for_tar(is_dir);
+                self.append_data(&mut header, tar_path.as_str(), &mut std::io::empty())?;
                 Ok(if is_dir {
                     ArchivedEntry::Directory
                 } else {
@@ -488,8 +571,6 @@ impl<'a> CacheWriter<'a> {
             header.set_entry_type(EntryType::Regular);
             header.set_size(file_info.len());
         } else {
-            // Throw an error if trying to create a cache that contains a type we don't
-            // support.
             return Err(Error::CreateUnsupportedFileType(Backtrace::capture()));
         }
 
@@ -516,7 +597,14 @@ fn archive_source(
             header,
         })
     } else if path_info.is_symlink() {
-        let target = source_path.read_link()?.into_unix();
+        let target = source_path
+            .read_link()
+            .map_err(|source| Error::IO {
+                operation: "archive_source",
+                source,
+                backtrace: Backtrace::capture(),
+            })?
+            .into_unix();
         let header = CacheWriter::create_header(&path_info)?;
         Ok(ArchiveSource::Symlink { target, header })
     } else {
@@ -544,7 +632,14 @@ fn archive_source(
         })
     } else if path_info.is_symlink() {
         ensure_windows_parent_is_under_anchor(&anchor.real_path, &source_path)?;
-        let target = source_path.read_link()?.into_unix();
+        let target = source_path
+            .read_link()
+            .map_err(|source| Error::IO {
+                operation: "archive_source",
+                source,
+                backtrace: Backtrace::capture(),
+            })?
+            .into_unix();
         let header = CacheWriter::create_header(&path_info)?;
         Ok(ArchiveSource::Symlink { target, header })
     } else {
@@ -568,7 +663,13 @@ fn archive_source(
 
     if file_type == libc::S_IFREG {
         let file = open_file_at(parent.as_raw_fd(), file_name)?;
-        let file_info = file.metadata()?;
+        let file_info = file
+            .metadata()
+            .map_err(|source| crate::cache_archive::Error::IO {
+                operation: "archive_source",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         if !file_info.is_file() {
             return Err(Error::CreateUnsupportedFileType(Backtrace::capture()));
         }
@@ -589,10 +690,6 @@ fn archive_source(
     }
 }
 
-/// Opens the parent directory of `file_path` one component at a time from
-/// the anchor, reusing the directories in `dir_stack` that the previous output
-/// shares with this one. Every directory on the stack was opened by this same
-/// walk, so reuse keeps the no-follow and internal-symlink checks intact.
 #[cfg(unix)]
 fn open_parent_dir<'a, 'p>(
     anchor: &'a ArchiveAnchor,
@@ -656,7 +753,7 @@ fn open_dir_at_allowing_internal_symlink(
             let path = parent_path.join_component(component);
             Ok((file, path))
         }
-        Err(Error::IO(err, _)) if err.kind() == std::io::ErrorKind::NotADirectory => {
+        Err(Error::IO { source: err, .. }) if err.kind() == std::io::ErrorKind::NotADirectory => {
             let link_target = read_link_at(parent_fd, component)?;
             let target_path = if link_target.is_absolute() {
                 AbsoluteSystemPathBuf::new(link_target.as_str())?
@@ -664,8 +761,22 @@ fn open_dir_at_allowing_internal_symlink(
                 parent_path.resolve(AnchoredSystemPath::new(link_target.as_str())?)
             };
 
-            let file = fs::File::open(target_path.as_std_path())?;
-            if !file.metadata()?.is_dir() {
+            let file = fs::File::open(target_path.as_std_path()).map_err(|source| {
+                crate::cache_archive::Error::IO {
+                    operation: "open_dir_at_allowing_internal_symlink",
+                    source,
+                    backtrace: std::backtrace::Backtrace::capture(),
+                }
+            })?;
+            if !file
+                .metadata()
+                .map_err(|source| crate::cache_archive::Error::IO {
+                    operation: "open_dir_at_allowing_internal_symlink",
+                    source,
+                    backtrace: std::backtrace::Backtrace::capture(),
+                })?
+                .is_dir()
+            {
                 return Err(Error::CreateUnsupportedFileType(Backtrace::capture()));
             }
 
@@ -685,9 +796,13 @@ fn open_dir_at_allowing_internal_symlink(
 
 #[cfg(unix)]
 fn file_realpath(file: &fs::File) -> Result<AbsoluteSystemPathBuf, Error> {
-    Ok(AbsoluteSystemPathBuf::try_from(turbopath::file_realpath(
-        file,
-    )?)?)
+    Ok(AbsoluteSystemPathBuf::try_from(
+        turbopath::file_realpath(file).map_err(|source| crate::cache_archive::Error::IO {
+            operation: "file_realpath",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?,
+    )?)
 }
 
 #[cfg(unix)]
@@ -698,7 +813,11 @@ fn open_dir_at(parent_fd: i32, component: &str) -> Result<fs::File, Error> {
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     let fd = unsafe { libc::openat(parent_fd, component.as_ptr(), flags) };
     if fd == -1 {
-        return Err(std::io::Error::last_os_error().into());
+        return Err(Error::IO {
+            operation: "open_dir_at",
+            source: std::io::Error::last_os_error(),
+            backtrace: std::backtrace::Backtrace::capture(),
+        });
     }
 
     // SAFETY: openat returned a new owned file descriptor.
@@ -713,7 +832,11 @@ fn open_file_at(parent_fd: i32, component: &str) -> Result<fs::File, Error> {
     let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
     let fd = unsafe { libc::openat(parent_fd, component.as_ptr(), flags) };
     if fd == -1 {
-        return Err(std::io::Error::last_os_error().into());
+        return Err(Error::IO {
+            operation: "open_file_at",
+            source: std::io::Error::last_os_error(),
+            backtrace: std::backtrace::Backtrace::capture(),
+        });
     }
 
     // SAFETY: openat returned a new owned file descriptor.
@@ -735,7 +858,11 @@ fn fstatat_no_follow(parent_fd: i32, component: &str) -> Result<libc::stat, Erro
         )
     };
     if result == -1 {
-        return Err(std::io::Error::last_os_error().into());
+        return Err(Error::IO {
+            operation: "fstatat_no_follow",
+            source: std::io::Error::last_os_error(),
+            backtrace: std::backtrace::Backtrace::capture(),
+        });
     }
 
     // SAFETY: fstatat initialized stat when it returned success.
@@ -758,7 +885,11 @@ fn read_link_at(parent_fd: i32, component: &str) -> Result<camino::Utf8PathBuf, 
             )
         };
         if len == -1 {
-            return Err(std::io::Error::last_os_error().into());
+            return Err(Error::IO {
+                operation: "read_link_at",
+                source: std::io::Error::last_os_error(),
+                backtrace: std::backtrace::Backtrace::capture(),
+            });
         }
 
         let len = len as usize;
@@ -774,12 +905,13 @@ fn read_link_at(parent_fd: i32, component: &str) -> Result<camino::Utf8PathBuf, 
 
 #[cfg(unix)]
 fn path_component_cstring(component: &str) -> Result<std::ffi::CString, Error> {
-    std::ffi::CString::new(component).map_err(|_| {
-        std::io::Error::new(
+    std::ffi::CString::new(component).map_err(|_| Error::IO {
+        operation: "path_component_cstring",
+        source: std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("path component contains NUL byte: {component:?}"),
-        )
-        .into()
+        ),
+        backtrace: std::backtrace::Backtrace::capture(),
     })
 }
 
@@ -856,8 +988,18 @@ fn open_regular_file_for_archive(
     options.read(true);
     set_no_follow(&mut options);
 
-    let file = source_path.open_with_options(options)?;
-    let file_info = file.metadata()?;
+    let file = source_path
+        .open_with_options(options)
+        .map_err(|source| Error::IO {
+            operation: "open_regular_file_for_archive",
+            source,
+            backtrace: Backtrace::capture(),
+        })?;
+    let file_info = file.metadata().map_err(|source| Error::IO {
+        operation: "open_regular_file_for_archive",
+        source,
+        backtrace: Backtrace::capture(),
+    })?;
     if !file_info.is_file() {
         return Err(Error::CreateUnsupportedFileType(Backtrace::capture()));
     }
@@ -910,7 +1052,11 @@ fn ensure_windows_path_is_under_anchor(
 
 #[cfg(windows)]
 fn windows_final_path(file: &fs::File) -> Result<std::path::PathBuf, Error> {
-    Ok(turbopath::file_realpath(file)?)
+    turbopath::file_realpath(file).map_err(|source| Error::IO {
+        operation: "file_realpath",
+        source,
+        backtrace: Backtrace::capture(),
+    })
 }
 
 #[cfg(windows)]
@@ -1059,7 +1205,7 @@ mod tests {
     #[test_case(
       vec![
          CreateFileDefinition {
-           path: AnchoredSystemPathBuf::from_raw("hello world.txt").unwrap(),
+           path: AnchoredSystemPathBuf::try_from("hello world.txt").unwrap(),
            mode: 0o644,
            file_type: FileType::File,
          }
@@ -1070,22 +1216,22 @@ mod tests {
     #[test_case(
         vec![
             CreateFileDefinition {
-                path: AnchoredSystemPathBuf::from_raw("one").unwrap(),
+                path: AnchoredSystemPathBuf::try_from("one").unwrap(),
                 mode: 0o777,
                 file_type: FileType::Symlink { linkname: "two".to_string() },
             },
             CreateFileDefinition {
-                path: AnchoredSystemPathBuf::from_raw("two").unwrap(),
+                path: AnchoredSystemPathBuf::try_from("two").unwrap(),
                 mode: 0o777,
                 file_type: FileType::Symlink { linkname: "three".to_string() },
             },
             CreateFileDefinition {
-                path: AnchoredSystemPathBuf::from_raw("three").unwrap(),
+                path: AnchoredSystemPathBuf::try_from("three").unwrap(),
                 mode: 0o777,
                 file_type: FileType::Symlink { linkname: "real".to_string() },
             },
             CreateFileDefinition {
-                path: AnchoredSystemPathBuf::from_raw("real").unwrap(),
+                path: AnchoredSystemPathBuf::try_from("real").unwrap(),
                 mode: 0o777,
                 file_type: FileType::File,
             }
@@ -1096,12 +1242,12 @@ mod tests {
     #[test_case(
         vec![
             CreateFileDefinition {
-                path: AnchoredSystemPathBuf::from_raw("parent").unwrap(),
+                path: AnchoredSystemPathBuf::try_from("parent").unwrap(),
                 mode: 0o777,
                 file_type: FileType::Dir,
             },
             CreateFileDefinition {
-                path: AnchoredSystemPathBuf::from_raw("parent/child").unwrap(),
+                path: AnchoredSystemPathBuf::try_from("parent/child").unwrap(),
                 mode: 0o644,
                 file_type: FileType::File,
             },
@@ -1112,7 +1258,7 @@ mod tests {
     #[test_case(
         vec![
             CreateFileDefinition {
-                path: AnchoredSystemPathBuf::from_raw("one").unwrap(),
+                path: AnchoredSystemPathBuf::try_from("one").unwrap(),
                 mode: 0o644,
                 file_type: FileType::Symlink { linkname: "two".to_string() },
             },
@@ -1123,7 +1269,7 @@ mod tests {
     #[test_case(
         vec![
             CreateFileDefinition {
-                path: AnchoredSystemPathBuf::from_raw("one").unwrap(),
+                path: AnchoredSystemPathBuf::try_from("one").unwrap(),
                 mode: 0o644,
                 file_type: FileType::Fifo,
             }
@@ -1186,7 +1332,7 @@ mod tests {
         link.symlink_to_dir(outside_dir_path.as_str())?;
 
         let mut cache_archive = CacheWriter::create(&archive_path)?;
-        let file_path = AnchoredSystemPathBuf::from_raw("linked/secret.txt")?;
+        let file_path = AnchoredSystemPathBuf::try_from("linked/secret.txt")?;
         assert!(cache_archive.add_file(&input_dir_path, &file_path).is_err());
 
         Ok(())
@@ -1210,7 +1356,7 @@ mod tests {
         link.symlink_to_dir("actual-dist")?;
 
         let mut cache_archive = CacheWriter::create(&archive_path)?;
-        let file_path = AnchoredSystemPathBuf::from_raw("dist/file.txt")?;
+        let file_path = AnchoredSystemPathBuf::try_from("dist/file.txt")?;
         cache_archive.add_file(&input_dir_path, &file_path)?;
         cache_archive.finish()?;
 
@@ -1254,7 +1400,7 @@ mod tests {
         link.symlink_to_dir("actual-dist")?;
 
         let mut cache_archive = CacheWriter::create(&archive_path)?;
-        let file_path = AnchoredSystemPathBuf::from_raw("packages/app/dist/file.txt")?;
+        let file_path = AnchoredSystemPathBuf::try_from("packages/app/dist/file.txt")?;
         cache_archive.add_file(&repo_dir_path, &file_path)?;
         cache_archive.finish()?;
 
@@ -1280,7 +1426,7 @@ mod tests {
             .symlink_to_dir("actual-dist")?;
 
         let mut cache_archive = CacheWriter::create(&archive_path)?;
-        let file_path = AnchoredSystemPathBuf::from_raw("packages/app/dist/")?;
+        let file_path = AnchoredSystemPathBuf::try_from("packages/app/dist/")?;
         cache_archive.add_file(&repo_dir_path, &file_path)?;
         cache_archive.finish()?;
 
@@ -1309,7 +1455,7 @@ mod tests {
         link.symlink_to_dir("../outside")?;
 
         let mut cache_archive = CacheWriter::create(&archive_path)?;
-        let file_path = AnchoredSystemPathBuf::from_raw("linked/secret.txt")?;
+        let file_path = AnchoredSystemPathBuf::try_from("linked/secret.txt")?;
         assert!(cache_archive.add_file(&input_dir_path, &file_path).is_err());
 
         Ok(())
@@ -1323,7 +1469,6 @@ mod tests {
         path.push("");
         assert_eq!(path.to_string_lossy(), "foo/bar/");
 
-        // Confirm that this is idempotent
         path.push("");
         assert_eq!(path.to_string_lossy(), "foo/bar/");
     }
@@ -1336,7 +1481,6 @@ mod tests {
         path.push("");
         assert_eq!(path.to_string_lossy(), "foo\\bar\\");
 
-        // Confirm that this is idempotent
         path.push("");
         assert_eq!(path.to_string_lossy(), "foo\\bar\\");
     }
@@ -1393,20 +1537,18 @@ mod tests {
 
     #[test]
     fn large_compressed_archive_matches_single_pass_encoding() -> Result<()> {
-        // Larger than the zstd sink's pipeline threshold, so `create` moves
-        // compression to a worker thread partway through the archive.
         let input_dir = tempdir()?;
         let anchor = AbsoluteSystemPathBuf::try_from(input_dir.path())?;
         let dist = anchor.join_component("dist");
         dist.create_dir_all()?;
-        let mut files = vec![AnchoredSystemPathBuf::from_raw("dist")?];
+        let mut files = vec![AnchoredSystemPathBuf::try_from("dist")?];
         for i in 0..6 {
             let contents: String = (0..60_000)
                 .map(|line| format!("export const value_{i}_{line} = {};\n", line * 31 % 977))
                 .collect();
             dist.join_component(&format!("chunk-{i}.js"))
                 .create_with_contents(contents)?;
-            files.push(AnchoredSystemPathBuf::from_raw(format!(
+            files.push(AnchoredSystemPathBuf::try_from(format!(
                 "dist/chunk-{i}.js"
             ))?);
         }
@@ -1453,7 +1595,6 @@ mod tests {
         let mut buffer = Vec::new();
         let mut encoder = zstd::Encoder::new(&mut buffer, 0)?.auto_finish();
         encoder.write_all(b"hello world")?;
-        // Should finish encoding on drop
         drop(encoder);
 
         let mut decoder = zstd::Decoder::new(&buffer[..])?;
@@ -1465,12 +1606,8 @@ mod tests {
         Ok(())
     }
 
-    /// Machines with different core counts must write identical artifacts, so
-    /// the compressed bytes can't depend on the zstd worker count.
     #[test]
     fn test_archive_compression_independent_of_worker_count() -> Result<()> {
-        // Compressible but non-repeating input that spans several zstd jobs, so
-        // the multithreaded encoder really splits it.
         let mut state: u32 = 1;
         let mut input = Vec::with_capacity(20 << 20);
         while input.len() < 20 << 20 {
@@ -1491,8 +1628,6 @@ mod tests {
         Ok(())
     }
 
-    /// Test that temp files are cleaned up when CacheWriter is dropped without
-    /// calling finish().
     #[test]
     fn test_cachewriter_cleanup_on_drop() -> Result<()> {
         let archive_dir = tempdir()?;
@@ -1500,12 +1635,9 @@ mod tests {
             AbsoluteSystemPathBuf::try_from(archive_dir.path().join("test.tar.zst"))?;
 
         {
-            // Create a CacheWriter but don't call finish()
             let _writer = CacheWriter::create(&archive_path)?;
-            // Writer is dropped here without finish()
         }
 
-        // Verify no orphaned temp files remain
         let entries: Vec<_> = std::fs::read_dir(archive_dir.path())?
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
@@ -1519,8 +1651,6 @@ mod tests {
         Ok(())
     }
 
-    /// Test that temp files are cleaned up when CacheWriter errors during
-    /// writing.
     #[test]
     fn test_cachewriter_cleanup_on_error() -> Result<()> {
         let archive_dir = tempdir()?;
@@ -1533,15 +1663,11 @@ mod tests {
         {
             let mut writer = CacheWriter::create(&archive_path)?;
 
-            // Try to add a file that doesn't exist - this will error
-            let nonexistent_file = AnchoredSystemPathBuf::from_raw("nonexistent.txt")?;
+            let nonexistent_file = AnchoredSystemPathBuf::try_from("nonexistent.txt")?;
             let result = writer.add_file(&input_dir_path, &nonexistent_file);
             assert!(result.is_err());
-
-            // Writer is dropped here without finish()
         }
 
-        // Verify no orphaned temp files remain
         let entries: Vec<_> = std::fs::read_dir(archive_dir.path())?
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
@@ -1555,13 +1681,11 @@ mod tests {
         Ok(())
     }
 
-    /// Test that temp file paths are unique even when generated concurrently.
     #[test]
     fn test_generate_temp_path_uniqueness() -> Result<()> {
         let archive_dir = tempdir()?;
         let base_path = AbsoluteSystemPathBuf::try_from(archive_dir.path().join("hash.tar.zst"))?;
 
-        // Generate many temp paths and verify uniqueness
         let paths: Vec<_> = (0..100).map(|_| generate_temp_path(&base_path)).collect();
 
         let unique_count = paths.iter().collect::<std::collections::HashSet<_>>().len();
@@ -1574,7 +1698,6 @@ mod tests {
         Ok(())
     }
 
-    /// Test that successful finish() properly renames temp file to final path.
     #[test]
     fn test_cachewriter_finish_renames_file() -> Result<()> {
         let archive_dir = tempdir()?;
@@ -1584,19 +1707,16 @@ mod tests {
         let input_dir = tempdir()?;
         let input_dir_path = AbsoluteSystemPathBuf::try_from(input_dir.path())?;
 
-        // Create a test file
         let test_file = input_dir_path.join_component("test.txt");
         test_file.create_with_contents("test content")?;
 
         let mut writer = CacheWriter::create(&archive_path)?;
-        let file_path = AnchoredSystemPathBuf::from_raw("test.txt")?;
+        let file_path = AnchoredSystemPathBuf::try_from("test.txt")?;
         writer.add_file(&input_dir_path, &file_path)?;
         writer.finish()?;
 
-        // Verify final file exists
         assert!(archive_path.exists(), "Final archive should exist");
 
-        // Verify no temp files remain
         let temp_files: Vec<_> = std::fs::read_dir(archive_dir.path())?
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
@@ -1615,7 +1735,7 @@ mod tests {
     fn cache_writer_refreshes_windows_anchor_before_checking_junction() -> Result<()> {
         let root_dir = tempdir()?;
         let root = AbsoluteSystemPathBuf::try_from(root_dir.path())?;
-        let first_file = AnchoredSystemPathBuf::from_raw("first.txt")?;
+        let first_file = AnchoredSystemPathBuf::try_from("first.txt")?;
         root.resolve(&first_file).create_with_contents("first")?;
 
         let input = root.join_component("input");
@@ -1634,7 +1754,7 @@ mod tests {
 
         let mut writer = CacheWriter::from_writer(std::io::sink(), false)?;
         writer.add_file(&root, &first_file)?;
-        let escaping_file = AnchoredSystemPathBuf::from_raw("linked/secret.txt")?;
+        let escaping_file = AnchoredSystemPathBuf::try_from("linked/secret.txt")?;
         assert!(writer.add_file(&input, &escaping_file).is_err());
 
         std::fs::remove_dir(junction.as_std_path())?;
@@ -1648,7 +1768,7 @@ mod tests {
         let first_dir_path = AbsoluteSystemPathBuf::try_from(first_dir.path())?;
         let second_dir = tempdir()?;
         let second_dir_path = AbsoluteSystemPathBuf::try_from(second_dir.path())?;
-        let file = AnchoredSystemPathBuf::from_raw("output.txt")?;
+        let file = AnchoredSystemPathBuf::try_from("output.txt")?;
 
         first_dir_path
             .resolve(&file)

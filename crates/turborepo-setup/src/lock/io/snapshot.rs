@@ -13,6 +13,7 @@ use super::{
     read_nested, read_optional, records, rust_toolchain,
 };
 use crate::{
+    AdapterId,
     go_discovery::{GO_MOD, GO_WORK, GoRequirements, MAX_MANIFEST_BYTES as GO_LIMIT},
     lock::{
         Tool,
@@ -52,7 +53,6 @@ pub struct Snapshot {
     incomplete: BTreeMap<String, CatalogRequest>,
 }
 
-// Raw manifests may contain unrelated secrets. Never print snapshot contents.
 impl fmt::Debug for Snapshot {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_struct("Snapshot").finish_non_exhaustive()
@@ -68,8 +68,6 @@ fn inputs(root: &Path, ecosystems: Ecosystems) -> io::Result<Inputs> {
     SOURCES
         .into_iter()
         .chain(GO_SOURCES.into_iter().filter(|_| ecosystems.go))
-        // Preserve flags/policy and inactive declarations without interpreting
-        // config or enabling an adapter. Presence changes also invalidate CAS.
         .chain(
             turborepo_types::CONFIG_FILES
                 .map(|file| (file, crate::node_discovery::MAX_MANIFEST_BYTES)),
@@ -107,11 +105,30 @@ impl Snapshot {
     /// No storage initialization, resolver, network, or binary execution.
     /// Rust files remain covered when disabled; Python files are not read.
     pub fn capture_with(root: &Path, ecosystems: Ecosystems) -> Result<Self, StorageError> {
-        let root = root.canonicalize()?;
-        let root_identity = Arc::new(same_file::Handle::from_path(&root)?);
-        let bytes = read_optional(&root, LOCK_NAME, MAX_LOCK_BYTES)?;
+        let root = root
+            .canonicalize()
+            .map_err(|source| crate::lock::io::StorageError::Io {
+                operation: "capture_with",
+                source,
+            })?;
+        let root_identity = Arc::new(same_file::Handle::from_path(&root).map_err(|source| {
+            crate::lock::io::StorageError::Io {
+                operation: "capture_with",
+                source,
+            }
+        })?);
+        let bytes = read_optional(&root, LOCK_NAME, MAX_LOCK_BYTES).map_err(|source| {
+            crate::lock::io::StorageError::Io {
+                operation: "capture_with",
+                source,
+            }
+        })?;
         let previous = bytes.as_deref().map(Lock::parse).transpose()?;
-        let captured = inputs(&root, ecosystems)?;
+        let captured =
+            inputs(&root, ecosystems).map_err(|source| crate::lock::io::StorageError::Io {
+                operation: "capture_with",
+                source,
+            })?;
         let mut native = probe_native_with(ecosystems, |file, _| {
             captured
                 .get(file)
@@ -120,10 +137,13 @@ impl Snapshot {
         })?;
         if ecosystems.python {
             if let Some(uv) = read_uv(&captured)? {
-                native.insert("uv".into(), vec![uv.declaration()]);
+                native.insert(AdapterId::Uv.as_str().into(), vec![uv.declaration()]);
             }
             if let Some(python) = read_python(&captured)? {
-                native.insert("python".into(), vec![python.declaration()]);
+                native.insert(
+                    AdapterId::Python.as_str().into(),
+                    vec![python.declaration()],
+                );
             }
         }
         let additional::Projection {
@@ -131,12 +151,23 @@ impl Snapshot {
             tools: additional,
             unresolved,
             incomplete,
-        } = project_additional(&captured, previous.as_ref())?;
-        // Fail closed on a change observed during unlocked read-only capture.
-        // Publication validates again under the stable writer guard.
-        if same_file::Handle::from_path(&root)? != *root_identity
-            || read_optional(&root, LOCK_NAME, MAX_LOCK_BYTES)? != bytes
-            || inputs(&root, ecosystems)? != captured
+        } = project_additional(&root, &captured, previous.as_ref())?;
+        if same_file::Handle::from_path(&root).map_err(|source| {
+            crate::lock::io::StorageError::Io {
+                operation: "capture_with",
+                source,
+            }
+        })? != *root_identity
+            || read_optional(&root, LOCK_NAME, MAX_LOCK_BYTES).map_err(|source| {
+                crate::lock::io::StorageError::Io {
+                    operation: "capture_with",
+                    source,
+                }
+            })? != bytes
+            || inputs(&root, ecosystems).map_err(|source| crate::lock::io::StorageError::Io {
+                operation: "capture_with",
+                source,
+            })? != captured
         {
             return Err(StorageError::Conflict);
         }
@@ -276,7 +307,7 @@ impl Snapshot {
         let locked: BTreeMap<_, _> = lock
             .tools()
             .iter()
-            .filter(|(_, tool)| tool.adapter == additional::ADAPTER)
+            .filter(|(_, tool)| tool.adapter == AdapterId::Artifact.as_str())
             .collect();
         let ids = locked.keys().copied().chain(self.additional.keys());
         ids.filter(|id| locked.get(*id).copied() != self.additional.get(*id))
@@ -314,7 +345,11 @@ impl Snapshot {
 
     /// The enabled root toolchain request, parsed from the captured bytes.
     pub fn rust_toolchain(&self) -> Result<Option<crate::rust_discovery::Toolchain>, StorageError> {
-        let Some(declaration) = self.native.get("rust").and_then(|values| values.first()) else {
+        let Some(declaration) = self
+            .native
+            .get(AdapterId::Rust.as_str())
+            .and_then(|values| values.first())
+        else {
             return Ok(None);
         };
         let file = RUST_TOOLCHAIN_FILES
@@ -362,18 +397,41 @@ impl Snapshot {
     }
 
     fn matches(&self, guard: &WriterStorage) -> Result<bool, StorageError> {
-        // Compare the pinned guard before reading its lock: equal bytes alone
-        // cannot authorize a different repository, even when both locks are absent.
-        Ok(guard.matches_root(&self.root_identity)?
-            && same_file::Handle::from_path(&self.root)? == *self.root_identity
-            && guard.read_lock()? == self.bytes
-            && inputs(&self.root, self.ecosystems)? == self.inputs)
+        Ok(guard.matches_root(&self.root_identity).map_err(|source| {
+            crate::lock::io::StorageError::Io {
+                operation: "matches",
+                source,
+            }
+        })? && same_file::Handle::from_path(&self.root).map_err(|source| {
+            crate::lock::io::StorageError::Io {
+                operation: "matches",
+                source,
+            }
+        })? == *self.root_identity
+            && guard
+                .read_lock()
+                .map_err(|source| crate::lock::io::StorageError::Io {
+                    operation: "matches",
+                    source,
+                })?
+                == self.bytes
+            && inputs(&self.root, self.ecosystems).map_err(|source| {
+                crate::lock::io::StorageError::Io {
+                    operation: "matches",
+                    source,
+                }
+            })? == self.inputs)
     }
 
     /// Hold this writer guard through frozen preparation and inventory
     /// selection.
     pub fn guard(&self) -> Result<WriterStorage, StorageError> {
-        let guard = WriterStorage::acquire(&self.root)?;
+        let guard = WriterStorage::acquire(&self.root).map_err(|source| {
+            crate::lock::io::StorageError::Io {
+                operation: "guard",
+                source,
+            }
+        })?;
         self.check_guard(&guard)?;
         Ok(guard)
     }
@@ -387,9 +445,24 @@ impl Snapshot {
 
     /// Read-only revalidation for frozen/no-lock transactions, without storage.
     pub fn ensure_current(&self) -> Result<(), StorageError> {
-        if same_file::Handle::from_path(&self.root)? != *self.root_identity
-            || read_optional(&self.root, LOCK_NAME, MAX_LOCK_BYTES)? != self.bytes
-            || inputs(&self.root, self.ecosystems)? != self.inputs
+        if same_file::Handle::from_path(&self.root).map_err(|source| {
+            crate::lock::io::StorageError::Io {
+                operation: "ensure_current",
+                source,
+            }
+        })? != *self.root_identity
+            || read_optional(&self.root, LOCK_NAME, MAX_LOCK_BYTES).map_err(|source| {
+                crate::lock::io::StorageError::Io {
+                    operation: "ensure_current",
+                    source,
+                }
+            })? != self.bytes
+            || inputs(&self.root, self.ecosystems).map_err(|source| {
+                crate::lock::io::StorageError::Io {
+                    operation: "ensure_current",
+                    source,
+                }
+            })? != self.inputs
         {
             return Err(StorageError::Conflict);
         }
@@ -405,7 +478,6 @@ impl Snapshot {
             return Err(StorageError::Conflict);
         }
         let mut published = self.clone();
-        // An equivalent lock was left as is, so its exact bytes stay expected.
         let bytes = candidate.canonical_bytes()?;
         if !records(self.bytes.as_deref(), &bytes) {
             published.bytes = Some(bytes);
@@ -419,8 +491,6 @@ impl Snapshot {
         &self,
         candidate: Option<&Lock>,
     ) -> Result<(), StorageError> {
-        // Only canonical native IDs and these fixed input files are covered.
-        // Refuse to publish or silently remove aliases/extra sources.
         let python = self.ecosystems.python;
         let covered = |file: &str| {
             SOURCES.iter().any(|(source, _)| file == *source)
@@ -429,13 +499,16 @@ impl Snapshot {
         };
         for lock in candidate.into_iter().chain(self.previous.as_ref()) {
             if lock.tools().iter().any(|(id, tool)| {
-                if tool.adapter == additional::ADAPTER {
+                if tool.adapter == AdapterId::Artifact.as_str() {
                     return !additional::covered(id, tool);
                 }
                 id != &tool.adapter
-                    || !NATIVE.contains(&tool.adapter.as_str())
-                    || (matches!(tool.adapter.as_str(), "uv" | "python") && !python)
-                    || (tool.adapter == "go" && !self.ecosystems.go)
+                    || !AdapterId::parse(&tool.adapter).is_some_and(|id| NATIVE.contains(&id))
+                    || (matches!(
+                        AdapterId::parse(&tool.adapter),
+                        Some(AdapterId::Uv | AdapterId::Python)
+                    ) && !python)
+                    || (tool.adapter == AdapterId::Go.as_str() && !self.ecosystems.go)
                     || tool
                         .declarations
                         .iter()
@@ -466,9 +539,20 @@ impl Snapshot {
         }
         let bytes = candidate.canonical_bytes()?;
         self.ensure_current()?;
-        before_check()?;
-        let mut guard = WriterStorage::acquire(&self.root)?;
-        before_check()?;
+        before_check().map_err(|source| crate::lock::io::StorageError::Io {
+            operation: "commit_checked",
+            source,
+        })?;
+        let mut guard = WriterStorage::acquire(&self.root).map_err(|source| {
+            crate::lock::io::StorageError::Io {
+                operation: "commit_checked",
+                source,
+            }
+        })?;
+        before_check().map_err(|source| crate::lock::io::StorageError::Io {
+            operation: "commit_checked",
+            source,
+        })?;
         if !self.matches(&guard)? {
             return Err(StorageError::Conflict);
         }
@@ -490,7 +574,10 @@ impl Snapshot {
         if conflict {
             return Err(StorageError::Conflict);
         }
-        result?;
+        result.map_err(|source| crate::lock::io::StorageError::Io {
+            operation: "commit_checked",
+            source,
+        })?;
         Ok(WriteOutcome::Written)
     }
 }
@@ -498,6 +585,7 @@ impl Snapshot {
 /// Additional tools come from the same captured root configuration and lock
 /// bytes as the CAS, never from a separate read of current disk state.
 fn project_additional(
+    root: &Path,
     inputs: &Inputs,
     previous: Option<&Lock>,
 ) -> Result<additional::Projection, StorageError> {
@@ -507,9 +595,8 @@ fn project_additional(
     match (configs.next(), configs.next()) {
         (None, _) => Ok(additional::Projection::default()),
         (Some((file, bytes)), None) => {
-            additional::project(file, bytes, previous).ok_or(StorageError::Declarations)
+            additional::project(root, file, bytes, previous).ok_or(StorageError::Declarations)
         }
-        // turbo rejects ambiguous root configuration.
         (Some(_), Some(_)) => Err(StorageError::Declarations),
     }
 }

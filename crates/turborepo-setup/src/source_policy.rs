@@ -54,9 +54,6 @@ impl ToolDownloadPolicy {
     }
 }
 
-// Only owned fixtures supply a boundary, so their ancestor checks cannot read
-// configuration outside the fixture. Production checks lexical and canonical
-// invocation ancestors without consulting home, Node, or ecosystem settings.
 fn inspect_inputs(invocation: &Path, boundary: Option<&Path>) -> Result<ToolDownloadPolicy, Error> {
     if !invocation.is_absolute() {
         return Err(Error::Locations);

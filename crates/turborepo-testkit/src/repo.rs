@@ -9,6 +9,7 @@ use tempfile::TempDir;
 
 use crate::{
     command::{turbo_command, turbo_command_with_binary},
+    run::{RunOutcome, run_in_process},
     setup::{
         copy_fixture, corepack_dir_for_test_dir, git, git_commit_staged_if_changed, init_git,
         install_deps, read_package_manager_from_package_json, setup_corepack,
@@ -111,6 +112,19 @@ impl TestRepo {
         let mut cmd = turbo_command_with_binary(binary, self.root());
         cmd.env("TURBO_CONFIG_DIR_PATH", self.config_dir());
         cmd
+    }
+
+    /// Runs a `turbo` command in this process and returns its typed outcome.
+    ///
+    /// `args` are the words after `turbo`, such as `["run", "build"]`.
+    pub fn run(&self, args: &[&str]) -> Result<RunOutcome> {
+        self.run_with_env(args, &[])
+    }
+
+    /// Runs a `turbo` command in this process with `env` set for the run, and
+    /// returns its typed outcome.
+    pub fn run_with_env(&self, args: &[&str], env: &[(&str, &str)]) -> Result<RunOutcome> {
+        run_in_process(self, args, env)
     }
 }
 

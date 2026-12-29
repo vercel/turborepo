@@ -9,6 +9,7 @@
 //! prone than deserialization and analysis.
 
 #![deny(clippy::all)]
+#![allow(clippy::disallowed_macros)]
 // the pest proc macro adds an empty doc comment.
 #![allow(clippy::empty_docs)]
 
@@ -16,7 +17,9 @@ mod berry;
 mod bun;
 mod cargo;
 mod closure_dp;
+pub mod diff;
 mod error;
+pub mod js;
 mod npm;
 mod pnpm;
 mod uv;
@@ -30,18 +33,23 @@ use std::{
     sync::Arc,
 };
 
-pub use berry::{Error as BerryError, *};
-pub use bun::{BunLockfile, bun_global_change};
+pub use berry::*;
+pub use bun::BunLockfile;
 pub use cargo::{
     CargoExternalClosures, Error as CargoLockError, PrunedCargoLock,
     cargo_external_closure_indices, cargo_external_closures, cargo_prune_lock,
 };
 use dashmap::DashMap;
+pub use diff::{
+    AffectedPackages, ChangedFields, DirectDep, DirectDepChange, ImporterDiff, ImporterStatus,
+    LockDiff, LockfileView, PackageChange, VersionChange, diff, diff_views, view,
+};
 pub use error::Error;
+pub use js::{JsLockfileKind, detect_js, parse_js, parse_js_named};
 pub use npm::*;
-pub use pnpm::{PnpmLockfile, pnpm_global_change, pnpm_subgraph};
+pub use pnpm::PnpmLockfile;
 use rayon::prelude::*;
-use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashSet};
 use serde::Serialize;
 use turbopath::RelativeUnixPathBuf;
 pub use uv::{
@@ -49,30 +57,14 @@ pub use uv::{
     uv_package_keys, uv_prune_lock,
 };
 pub use vlt::VltLockfile;
-pub use yarn1::{Yarn1Lockfile, yarn_subgraph};
+pub use yarn1::Yarn1Lockfile;
 
-// The closure walk visits every edge of every workspace's dependency closure,
-// so these caches are probed millions of times on large repos. They use
-// FxHash instead of the DoS-resistant default: lockfile contents are developer
-// tooling input, not an adversarial hash-flooding vector, and the long string
-// keys make SipHash a measurable cost.
-//
-// Resolutions cache interned package ids (plus a shared `Arc` of the package)
-// so a cache hit is a refcount bump instead of cloning the package's strings.
-type ResolveCache = DashMap<String, Option<(u32, Arc<Package>)>, FxBuildHasher>;
-// Dependency maps are shared behind an `Arc` so cache hits are a refcount bump
-// instead of a deep clone of the map. The cache is shared across all
-// workspaces, so each package's dependency map would otherwise be cloned once
-// per workspace whose closure contains it. Keyed by interned package id to
-// avoid re-hashing package key strings on every node visit.
+type ResolveCache = DashMap<String, Option<(u32, Arc<Package>)>>;
 type DepsCache = DashMap<u32, Option<Arc<BTreeMap<String, String>>>, FxBuildHasher>;
 
-/// Assigns dense integer ids to resolved packages. Distinct cache keys (e.g.
-/// the same package reached from different workspaces) intern to the same id,
-/// letting visited-set checks hash a `u32` instead of two heap strings.
 #[derive(Default)]
 struct PackageInterner {
-    ids: DashMap<Package, (u32, Arc<Package>), FxBuildHasher>,
+    ids: DashMap<Package, (u32, Arc<Package>)>,
     next: std::sync::atomic::AtomicU32,
 }
 
@@ -130,7 +122,7 @@ pub enum PackageSource {
     Patch,
 }
 
-pub fn package_source_from_identifier(identifier: &str) -> PackageSource {
+pub(crate) fn package_source_from_identifier(identifier: &str) -> PackageSource {
     if identifier.starts_with("patch:") || identifier.contains("patch_hash=") {
         PackageSource::Patch
     } else if identifier.contains("@workspace:") || identifier.starts_with("workspace:") {
@@ -285,8 +277,7 @@ pub trait Lockfile: Send + Sync + Any + std::fmt::Debug {
     /// Usually of the form `package@version`, but version might include
     /// additional information to convey difference from other packages in
     /// the lockfile e.g. differing peer dependencies.
-    #[allow(unused)]
-    fn human_name(&self, package: &Package) -> Option<String> {
+    fn human_name(&self, _package: &Package) -> Option<String> {
         None
     }
 
@@ -313,7 +304,7 @@ pub trait Lockfile: Send + Sync + Any + std::fmt::Debug {
 
     /// A resolver for transitive dependency edges whose resolution can be
     /// proven identical across workspaces, enabling the shared closure DP
-    /// in [`all_transitive_closures`]. `None` (the default) means the
+    /// in `all_transitive_closures`. `None` (the default) means the
     /// format cannot make that promise and closures use the per-workspace
     /// walk.
     fn transitive_edge_resolver(&self) -> Option<Box<dyn TransitiveEdgeResolver + '_>> {
@@ -346,9 +337,7 @@ pub trait TransitiveEdgeResolver: Sync {
     }
 }
 
-/// Takes a lockfile, and a map of workspace directory paths -> (package name,
-/// version) and calculates the transitive closures for all of them
-pub fn all_transitive_closures<L: Lockfile + ?Sized>(
+pub(crate) fn all_transitive_closures<L: Lockfile + ?Sized>(
     lockfile: &L,
     workspaces: HashMap<String, BTreeMap<String, String>>,
     ignore_missing_packages: bool,
@@ -366,7 +355,7 @@ pub fn all_transitive_closures<L: Lockfile + ?Sized>(
 /// `Arc`.
 pub type SortedClosures = HashMap<String, Vec<Arc<Package>>>;
 
-/// Like [`all_transitive_closures`], but each closure is a `Vec` sorted by
+/// Like `all_transitive_closures`, but each closure is a `Vec` sorted by
 /// `Package`'s `(key, version)` ordering with members shared via `Arc`.
 /// The sorted form lets consumers hash or diff closures without re-sorting,
 /// and the `Arc` sharing avoids cloning two `String`s per closure member per
@@ -395,8 +384,7 @@ pub struct IndexedClosures {
 }
 
 impl IndexedClosures {
-    /// Materialize each closure as shared `Arc<Package>` members.
-    pub fn into_sorted(self) -> SortedClosures {
+    pub(crate) fn into_sorted(self) -> SortedClosures {
         let Self { packages, closures } = self;
         closures
             .into_iter()
@@ -410,12 +398,8 @@ impl IndexedClosures {
             .collect()
     }
 
-    /// Convert the legacy walk's per-workspace closures. They allocate their
-    /// members per workspace, so dedupe by value with one hash lookup per
-    /// member and sort only the distinct table; ranks are monotone in value,
-    /// so each (sorted) closure maps to ascending indices.
     fn from_sorted(closures: SortedClosures) -> Self {
-        let mut slot_of: FxHashMap<&Package, u32> = FxHashMap::default();
+        let mut slot_of: HashMap<&Package, u32> = HashMap::new();
         let mut unique: Vec<&Arc<Package>> = Vec::new();
         let slots: Vec<(&String, Vec<u32>)> = closures
             .iter()
@@ -471,10 +455,6 @@ pub fn all_transitive_closures_indexed<L: Lockfile + ?Sized>(
     )?))
 }
 
-/// Shared DP fast path: computes each closure once over the global package
-/// graph instead of once per workspace. Only sound when the lockfile proves
-/// every transitive edge resolves identically across workspaces; any
-/// sensitive edge returns `None` so callers fall through to the legacy walk.
 fn shared_dp_closures<L: Lockfile + ?Sized>(
     lockfile: &L,
     workspaces: &HashMap<String, BTreeMap<String, String>>,
@@ -605,13 +585,6 @@ impl<L: Lockfile + ?Sized> ClosureContext<'_, L> {
         let mut newly_resolved = Vec::new();
 
         for (name, specifier) in unresolved_deps {
-            // Always include workspace_path in the cache key because
-            // resolve_package() receives it and some lockfile implementations
-            // (e.g. Bun) use it for workspace-scoped resolution even for
-            // transitive dependencies. Without this, parallel workspace
-            // processing in all_transitive_closures() can produce
-            // non-deterministic results when one workspace's cached resolution
-            // is incorrectly reused by another workspace.
             self.make_cache_key(Some(self.workspace_path), name, specifier);
 
             let pkg = match self.resolve_cache.get(self.key_buf.as_str()) {
@@ -652,31 +625,56 @@ impl<L: Lockfile + ?Sized> ClosureContext<'_, L> {
         ignore_missing_packages: bool,
         is_workspace_root_deps: bool,
     ) -> Result<(), Error> {
+        enum Step {
+            Resolve(Arc<BTreeMap<String, String>>),
+            Visit(u32, Arc<Package>),
+        }
+
+        let mut stack = Vec::new();
         let newly_resolved = self.resolve_deps(
             unresolved_deps,
             ignore_missing_packages,
             is_workspace_root_deps,
         )?;
+        stack.extend(
+            newly_resolved
+                .into_iter()
+                .rev()
+                .map(|(id, pkg)| Step::Visit(id, pkg)),
+        );
 
-        for (id, pkg) in newly_resolved {
-            if !visited.insert(id) {
-                continue;
-            }
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Resolve(deps) => {
+                    let newly_resolved = self.resolve_deps(&deps, false, false)?;
+                    stack.extend(
+                        newly_resolved
+                            .into_iter()
+                            .rev()
+                            .map(|(id, pkg)| Step::Visit(id, pkg)),
+                    );
+                }
+                Step::Visit(id, pkg) => {
+                    if !visited.insert(id) {
+                        continue;
+                    }
 
-            let all_deps = if let Some(cached) = self.deps_cache.get(&id) {
-                cached.clone()
-            } else {
-                let deps = self
-                    .lockfile
-                    .all_dependencies(&pkg.key)?
-                    .map(|cow| Arc::new(cow.into_owned()));
-                self.deps_cache.insert(id, deps.clone());
-                deps
-            };
+                    let all_deps = if let Some(cached) = self.deps_cache.get(&id) {
+                        cached.clone()
+                    } else {
+                        let deps = self
+                            .lockfile
+                            .all_dependencies(&pkg.key)?
+                            .map(|cow| Arc::new(cow.into_owned()));
+                        self.deps_cache.insert(id, deps.clone());
+                        deps
+                    };
 
-            resolved_deps.insert((*pkg).clone());
-            if let Some(deps) = all_deps {
-                self.walk(&deps, resolved_deps, visited, false, false)?;
+                    resolved_deps.insert((*pkg).clone());
+                    if let Some(deps) = all_deps {
+                        stack.push(Step::Resolve(deps));
+                    }
+                }
             }
         }
 

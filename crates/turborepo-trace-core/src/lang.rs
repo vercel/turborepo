@@ -11,7 +11,7 @@ use std::{
 use smallvec::SmallVec;
 
 use crate::{
-    Base, FileId, RawRef, RefKind, Target, TraceOptions, Uncertainty, fs::DirCache,
+    Base, EdgeMark, Fact, FileId, RawRef, RefKind, Target, TraceOptions, Uncertainty, fs::DirCache,
     intern::PathInterner,
 };
 
@@ -22,6 +22,114 @@ pub struct LangId(pub &'static str);
 impl fmt::Display for LangId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.0)
+    }
+}
+
+/// What the store and the graph know about a language besides its name: the
+/// questions they answer about a file's language.
+///
+/// [`LangTraits::of`] is the one place a language's name is matched. A language
+/// it does not name is an ordinary source language whose imports resolve
+/// through its own package manifests, and has none of these traits.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct LangTraits {
+    /// A module the tool attaches to a test or a file (a setup file, a mapper
+    /// target, a linked crate) is loaded with a runtime `require`:
+    /// [`RefKind::Require`] rather than [`RefKind::Import`].
+    pub require_edges: bool,
+    /// A test runner's configuration can rewrite the module requests of the
+    /// files below it (module mappers, aliases, haste mocks), so every file of
+    /// the project is asked about it.
+    pub rewrites_modules: bool,
+    /// The test runner's configuration files are evaluated by the adapter: the
+    /// references it models are not the config file's own reads.
+    pub config_evaluated: bool,
+    /// Extraction records what the file does with the test runners' mock APIs
+    /// as a fact (`mock:`).
+    pub mock_facts: bool,
+    /// A test runs in the directory of its runner's configuration file.
+    pub config_dir_cwd: bool,
+    /// The graph joins the file's environment facts (`env:`) into its
+    /// registry.
+    pub env_facts: bool,
+    /// A module load through a pattern below the working directory can name
+    /// files of the repository.
+    pub cwd_pattern_loads: bool,
+    /// The language's source extensions: what a data read of a program of this
+    /// language lands on is read as data, not run (even when the target is
+    /// source of the same language).
+    pub source_extensions: &'static [&'static str],
+    /// An unresolved specifier is a probe: only a file appearing where its
+    /// resolution looked can resolve it.
+    pub probes_unresolved: bool,
+    /// An unresolved specifier is a probe when a dependency manifest above the
+    /// file declares the module.
+    pub declares_unresolved: bool,
+    /// An unresolved specifier of a script (a command it runs) is a probe when
+    /// it is not anchored at the working directory.
+    pub script_probes: bool,
+    /// A read whose path comes from the environment stays open: an external
+    /// variable can name a file of the repository.
+    pub open_env_reads: bool,
+    /// A read whose path is computed, depends on the working directory or is a
+    /// pattern too broad to expand is bounded by the names of the code loaded
+    /// with it.
+    pub named_reads: bool,
+    /// A module load whose target is not known is bounded by the packages its
+    /// file's package declares.
+    pub declared_loads: bool,
+    /// Dependencies a file loads without declaring them are reported.
+    pub declared_packages: bool,
+    /// A probe rests on the assumption that the environment has the packages
+    /// declared above the file installed.
+    pub assumed_environment: bool,
+    /// A string with parent steps is taken from the working directory a test
+    /// starts in.
+    pub climbs_from_cwd: bool,
+}
+
+impl LangTraits {
+    /// The traits of the language `id`.
+    pub fn of(id: &str) -> LangTraits {
+        match id {
+            "js" => LangTraits {
+                require_edges: true,
+                rewrites_modules: true,
+                config_evaluated: true,
+                mock_facts: true,
+                config_dir_cwd: true,
+                env_facts: true,
+                cwd_pattern_loads: true,
+                probes_unresolved: true,
+                open_env_reads: true,
+                named_reads: true,
+                declared_loads: true,
+                declared_packages: true,
+                ..LangTraits::default()
+            },
+            "python" => LangTraits {
+                source_extensions: &["py", "pyi", "pyw"],
+                declares_unresolved: true,
+                assumed_environment: true,
+                ..LangTraits::default()
+            },
+            "go" => LangTraits {
+                source_extensions: &["go"],
+                named_reads: true,
+                climbs_from_cwd: true,
+                ..LangTraits::default()
+            },
+            "rust" => LangTraits {
+                source_extensions: &["rs"],
+                named_reads: true,
+                ..LangTraits::default()
+            },
+            "shell" => LangTraits {
+                script_probes: true,
+                ..LangTraits::default()
+            },
+            _ => LangTraits::default(),
+        }
     }
 }
 
@@ -60,6 +168,14 @@ pub trait Language: Send + Sync + 'static {
     /// Creates the resolver for one tracer. It runs on all worker threads and
     /// shares the core fs cache through [`ResolveCx`].
     fn resolver(&self, project: &ProjectCx<'_>) -> Box<dyn Resolver>;
+
+    /// The reference a module `request` is for this language: how the graph's
+    /// test-framework adapters resolve a setup file, a runner, or a module
+    /// mapper's target without writing source. `None` for a language without
+    /// module requests.
+    fn module_ref(&self, _request: &str) -> Option<ModuleRef> {
+        None
+    }
 
     /// A stable description of the language's own options that affect results
     /// (build tags, cargo features, extra search roots), for cache keys
@@ -102,7 +218,7 @@ pub trait Resolver: Send + Sync {
     /// and `GOROOT`, the cargo registry and git checkouts. Files below them
     /// are reported per root instead of with
     /// one [`crate::UncertaintyKind::OutsideBase`] record per file (see
-    /// [`crate::Trace::environment_roots`]). Called once, when the tracer is
+    /// `Trace::environment_roots`). Called once, when the tracer is
     /// built. Default: none.
     fn environment_roots(&self) -> Vec<EnvRoot> {
         Vec::new()
@@ -203,10 +319,11 @@ impl<'s> RefSink<'s> {
     }
 
     /// Records a fact about the file that other files' analyses need (see
-    /// [`crate::env`]): a tagged string, a pure function of the file's text.
-    /// Facts are cached with the extraction and ignored by the tracer.
-    pub fn fact(&mut self, fact: String) {
-        self.facts.push(fact);
+    /// [`Fact`]): a pure function of the file's text, stored as its kind's
+    /// tagged string. Facts are cached with the extraction and ignored by the
+    /// tracer.
+    pub fn fact<F: Fact>(&mut self, fact: &F) {
+        self.facts.push(fact.encode());
     }
 
     /// Takes the facts recorded so far.
@@ -259,6 +376,19 @@ pub struct ProjectCx<'a> {
 /// a `require` of a test runner's request, `__turbotrace_task__.js`,
 /// `__turbotrace_link__.js`), analyzed as if it were a file in a directory.
 pub const SYNTHETIC_PREFIX: &str = "__turbotrace_";
+
+/// A module request as a language's resolver reads it
+/// ([`Language::module_ref`]): a reference the tool writes itself, in a
+/// synthetic file of the requesting directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleRef {
+    /// Name of the file the request is written in ([`SYNTHETIC_PREFIX`]): it
+    /// decides which manifests govern the request and how a path that leaves
+    /// the repository is judged ([`ResolveCx::names_host_path`]).
+    pub file: &'static str,
+    /// The reference.
+    pub raw: RawRef<'static>,
+}
 
 /// Context for [`Resolver::resolve`].
 #[derive(Copy, Clone, Debug)]
@@ -414,9 +544,11 @@ pub struct ExtraEdge {
     pub kind: RefKind,
     /// Where it points.
     pub target: Target,
-    /// Display form for reports, such as `special-case bindings:
-    /// build/Release/*.node`.
+    /// Display form for reports, such as `bindings: build/Release/*.node`,
+    /// without [`ExtraEdge::mark`]'s prefix.
     pub spec: Box<str>,
+    /// The typed kind of display label, if `spec` is not a source specifier.
+    pub mark: EdgeMark,
     /// Why this edge is uncertain, if it is.
     pub uncertainty: Option<Uncertainty>,
     /// Qualifiers. For an edge of a reference they are added to the reference's
@@ -439,10 +571,22 @@ impl ExtraEdge {
             kind,
             target,
             spec: spec.into(),
+            mark: EdgeMark::None,
             uncertainty: None,
             flags: crate::RefFlags::empty(),
             phase: None,
         }
+    }
+
+    /// A package special-case edge whose specifier is `label`.
+    pub fn special_case(kind: RefKind, target: Target, label: impl fmt::Display) -> Self {
+        Self::new(kind, target, label.to_string()).with_mark(EdgeMark::SpecialCase)
+    }
+
+    /// Sets the typed mark of the edge's display specifier.
+    pub fn with_mark(mut self, mark: EdgeMark) -> Self {
+        self.mark = mark;
+        self
     }
 
     /// Attaches an uncertainty record.
@@ -565,8 +709,6 @@ impl LanguageSet {
     pub fn by_extension(&self, path: &Path) -> Option<usize> {
         use crate::os::OsStrExt;
         let name = path.file_name()?.as_bytes();
-        // Candidate suffixes after each '.', longest first. A leading dot (dotfile) is
-        // not an extension separator.
         for (i, _) in name.iter().enumerate().skip(1).filter(|(_, b)| **b == b'.') {
             let ext = &name[i + 1..];
             if ext.is_empty() {
@@ -595,5 +737,39 @@ impl LanguageSet {
             Some(i) if !self.langs[i].disowns(path, head) => Some(i),
             _ => self.sniff(path, head),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LangTraits;
+
+    #[test]
+    fn traits_answer_for_their_languages() {
+        let js = LangTraits::of("js");
+        assert!(js.require_edges && js.rewrites_modules && js.config_evaluated);
+        assert!(js.mock_facts && js.config_dir_cwd && js.env_facts && js.cwd_pattern_loads);
+        assert!(js.probes_unresolved && js.open_env_reads && js.named_reads);
+        assert!(js.declared_loads && js.declared_packages);
+        assert!(!js.climbs_from_cwd && !js.script_probes && !js.declares_unresolved);
+        assert!(js.source_extensions.is_empty());
+
+        let go = LangTraits::of("go");
+        assert!(go.named_reads && go.climbs_from_cwd);
+        assert!(!go.require_edges && !go.mock_facts);
+        assert_eq!(go.source_extensions, ["go"].as_slice());
+
+        let rust = LangTraits::of("rust");
+        assert!(rust.named_reads && !rust.climbs_from_cwd);
+        assert_eq!(rust.source_extensions, ["rs"].as_slice());
+
+        let python = LangTraits::of("python");
+        assert!(python.declares_unresolved && python.assumed_environment);
+        assert_eq!(python.source_extensions, ["py", "pyi", "pyw"].as_slice());
+
+        assert!(LangTraits::of("shell").script_probes);
+
+        assert_eq!(LangTraits::of("wgsl"), LangTraits::default());
+        assert_eq!(LangTraits::of("unknown"), LangTraits::default());
     }
 }

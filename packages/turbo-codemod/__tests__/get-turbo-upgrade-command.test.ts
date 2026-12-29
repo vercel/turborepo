@@ -1,6 +1,7 @@
 import path from "node:path";
 import * as turboWorkspaces from "@turbo/workspaces";
-import * as turboUtils from "@turbo/utils";
+import * as managers from "@turbo/utils/managers";
+import type { PackageManager } from "@turbo/utils/types";
 import { setupTestFixtures } from "@turbo/test-utils";
 import { describe, it, expect, jest, afterEach } from "@jest/globals";
 import { getTurboUpgradeCommand } from "../src/commands/migrate/steps/get-turbo-upgrade-command";
@@ -15,14 +16,13 @@ jest.mock<typeof import("@turbo/workspaces")>("@turbo/workspaces", () => ({
 
 interface TestCase {
   version: string;
-  packageManager: turboUtils.PackageManager;
+  packageManager: PackageManager;
   packageManagerVersion: string;
   fixture: string;
   expected: string;
 }
 
 const LOCAL_INSTALL_COMMANDS: Array<TestCase> = [
-  // npm - workspaces
   {
     version: "latest",
     packageManager: "npm",
@@ -51,7 +51,6 @@ const LOCAL_INSTALL_COMMANDS: Array<TestCase> = [
     fixture: "normal-workspaces",
     expected: "npm install turbo@latest"
   },
-  // npm - single package
   {
     version: "latest",
     packageManager: "npm",
@@ -66,7 +65,6 @@ const LOCAL_INSTALL_COMMANDS: Array<TestCase> = [
     fixture: "single-package",
     expected: "npm install turbo@latest"
   },
-  // pnpm - workspaces
   {
     version: "latest",
     packageManager: "pnpm",
@@ -95,7 +93,6 @@ const LOCAL_INSTALL_COMMANDS: Array<TestCase> = [
     fixture: "pnpm-workspaces",
     expected: "pnpm add turbo@latest -w"
   },
-  // pnpm - single package
   {
     version: "latest",
     packageManager: "pnpm",
@@ -110,7 +107,6 @@ const LOCAL_INSTALL_COMMANDS: Array<TestCase> = [
     fixture: "single-package",
     expected: "pnpm add turbo@latest"
   },
-  // yarn 1.x - workspaces
   {
     version: "latest",
     packageManager: "yarn",
@@ -139,7 +135,6 @@ const LOCAL_INSTALL_COMMANDS: Array<TestCase> = [
     fixture: "normal-workspaces-dev-install",
     expected: "yarn add turbo@canary --dev -W"
   },
-  // yarn 1.x - single package
   {
     version: "latest",
     packageManager: "yarn",
@@ -154,7 +149,6 @@ const LOCAL_INSTALL_COMMANDS: Array<TestCase> = [
     fixture: "single-package",
     expected: "yarn add turbo@latest"
   },
-  // yarn 2.x - workspaces
   {
     version: "latest",
     packageManager: "yarn",
@@ -183,7 +177,6 @@ const LOCAL_INSTALL_COMMANDS: Array<TestCase> = [
     fixture: "normal-workspaces-dev-install",
     expected: "yarn add turbo@canary --dev"
   },
-  // yarn 2.x - single package
   {
     version: "latest",
     packageManager: "yarn",
@@ -198,7 +191,6 @@ const LOCAL_INSTALL_COMMANDS: Array<TestCase> = [
     fixture: "single-package",
     expected: "yarn add turbo@latest"
   },
-  // yarn 3.x - workspaces
   {
     version: "latest",
     packageManager: "yarn",
@@ -227,7 +219,6 @@ const LOCAL_INSTALL_COMMANDS: Array<TestCase> = [
     fixture: "normal-workspaces-dev-install",
     expected: "yarn add turbo@canary --dev"
   },
-  // yarn 3.x - single package
   {
     version: "latest",
     packageManager: "yarn",
@@ -242,7 +233,6 @@ const LOCAL_INSTALL_COMMANDS: Array<TestCase> = [
     fixture: "single-package",
     expected: "yarn add turbo@latest"
   },
-  // yarn 4.x - workspaces
   {
     version: "latest",
     packageManager: "yarn",
@@ -257,7 +247,6 @@ const LOCAL_INSTALL_COMMANDS: Array<TestCase> = [
     fixture: "normal-workspaces",
     expected: "yarn add turbo@latest"
   },
-  // yarn 4.x - single package
   {
     version: "latest",
     packageManager: "yarn",
@@ -272,7 +261,6 @@ const LOCAL_INSTALL_COMMANDS: Array<TestCase> = [
     fixture: "single-package",
     expected: "yarn add turbo@latest"
   },
-  // vlt - workspaces
   {
     version: "latest",
     packageManager: "vlt",
@@ -294,7 +282,6 @@ const LOCAL_INSTALL_COMMANDS: Array<TestCase> = [
     fixture: "normal-workspaces",
     expected: "vlt install turbo@latest"
   },
-  // vlt - single package
   {
     version: "latest",
     packageManager: "vlt",
@@ -309,7 +296,6 @@ const LOCAL_INSTALL_COMMANDS: Array<TestCase> = [
     fixture: "single-package",
     expected: "vlt install turbo@latest"
   },
-  // nub - workspaces
   {
     version: "latest",
     packageManager: "nub",
@@ -324,7 +310,6 @@ const LOCAL_INSTALL_COMMANDS: Array<TestCase> = [
     fixture: "pnpm-workspaces",
     expected: "nub add turbo@latest -w"
   },
-  // nub - single package
   {
     version: "latest",
     packageManager: "nub",
@@ -342,7 +327,6 @@ const LOCAL_INSTALL_COMMANDS: Array<TestCase> = [
 ];
 
 const GLOBAL_INSTALL_COMMANDS: Array<TestCase> = [
-  // npm
   {
     version: "latest",
     packageManager: "npm",
@@ -378,7 +362,6 @@ const GLOBAL_INSTALL_COMMANDS: Array<TestCase> = [
     fixture: "single-package-dev-install",
     expected: "npm install turbo@latest --global"
   },
-  // pnpm
   {
     version: "latest",
     packageManager: "pnpm",
@@ -414,7 +397,6 @@ const GLOBAL_INSTALL_COMMANDS: Array<TestCase> = [
     fixture: "single-package-dev-install",
     expected: "pnpm add turbo@latest --global"
   },
-  // yarn 1.x
   {
     version: "latest",
     packageManager: "yarn",
@@ -551,7 +533,6 @@ const GLOBAL_INSTALL_COMMANDS: Array<TestCase> = [
     fixture: "single-package-dev-install",
     expected: "yarn add turbo@latest --dev"
   },
-  // vlt
   {
     version: "latest",
     packageManager: "vlt",
@@ -566,7 +547,6 @@ const GLOBAL_INSTALL_COMMANDS: Array<TestCase> = [
     fixture: "single-package",
     expected: "vlt install turbo@1.6.3 --global"
   },
-  // nub
   {
     version: "latest",
     packageManager: "nub",
@@ -609,13 +589,12 @@ describe("get-turbo-upgrade-command", () => {
       const mockedExec = jest
         .spyOn(utils, "exec")
         .mockImplementation((command: string) => {
-          // fail the check for global turbo
           if (command.includes("bin")) {
             return undefined;
           }
         });
       const mockGetPackageManagersBinPaths = jest
-        .spyOn(turboUtils, "getPackageManagersBinPaths")
+        .spyOn(managers, "getPackageManagersBinPaths")
         .mockResolvedValue({
           pnpm: undefined,
           npm: undefined,
@@ -626,7 +605,7 @@ describe("get-turbo-upgrade-command", () => {
           vlt: undefined
         });
       const mockGetAvailablePackageManagers = jest
-        .spyOn(turboUtils, "getAvailablePackageManagers")
+        .spyOn(managers, "getAvailablePackageManagers")
         .mockResolvedValue({
           pnpm: packageManager === "pnpm" ? packageManagerVersion : undefined,
           npm: packageManager === "npm" ? packageManagerVersion : undefined,
@@ -646,7 +625,6 @@ describe("get-turbo-upgrade-command", () => {
         .spyOn(turboWorkspaces, "getWorkspaceDetails")
         .mockResolvedValue(project);
 
-      // get the command
       const upgradeCommand = await getTurboUpgradeCommand({
         project,
         to: version === "latest" ? undefined : version
@@ -683,7 +661,7 @@ describe("get-turbo-upgrade-command", () => {
           return undefined;
         });
       const mockGetPackageManagersBinPaths = jest
-        .spyOn(turboUtils, "getPackageManagersBinPaths")
+        .spyOn(managers, "getPackageManagersBinPaths")
         .mockResolvedValue({
           pnpm: `/global/pnpm/bin`,
           npm: `/global/npm/bin`,
@@ -695,7 +673,7 @@ describe("get-turbo-upgrade-command", () => {
         });
 
       const mockGetAvailablePackageManagers = jest
-        .spyOn(turboUtils, "getAvailablePackageManagers")
+        .spyOn(managers, "getAvailablePackageManagers")
         .mockResolvedValue({
           pnpm: packageManager === "pnpm" ? packageManagerVersion : undefined,
           npm: packageManager === "npm" ? packageManagerVersion : undefined,
@@ -714,7 +692,6 @@ describe("get-turbo-upgrade-command", () => {
         .spyOn(turboWorkspaces, "getWorkspaceDetails")
         .mockResolvedValue(project);
 
-      // get the command
       const upgradeCommand = await getTurboUpgradeCommand({
         project,
         to: version === "latest" ? undefined : version
@@ -850,14 +827,13 @@ describe("get-turbo-upgrade-command", () => {
       const mockedExec = jest
         .spyOn(utils, "exec")
         .mockImplementation((command: string) => {
-          // fail the check for the turbo to force local
           if (command.includes("bin")) {
             return undefined;
           }
         });
 
       const mockGetAvailablePackageManagers = jest
-        .spyOn(turboUtils, "getAvailablePackageManagers")
+        .spyOn(managers, "getAvailablePackageManagers")
         .mockResolvedValue({
           pnpm: "8.0.0",
           npm: undefined,
@@ -876,7 +852,6 @@ describe("get-turbo-upgrade-command", () => {
         .spyOn(turboWorkspaces, "getWorkspaceDetails")
         .mockResolvedValue(project);
 
-      // get the command
       const upgradeCommand = await getTurboUpgradeCommand({
         project
       });
@@ -911,14 +886,13 @@ describe("get-turbo-upgrade-command", () => {
         const mockedExec = jest
           .spyOn(utils, "exec")
           .mockImplementation((command: string) => {
-            // fail the check for the turbo to force local
             if (command.includes("bin")) {
               return undefined;
             }
           });
 
         const mockGetAvailablePackageManagers = jest
-          .spyOn(turboUtils, "getAvailablePackageManagers")
+          .spyOn(managers, "getAvailablePackageManagers")
           .mockResolvedValue({
             pnpm: "8.0.0",
             npm: undefined,
@@ -937,7 +911,6 @@ describe("get-turbo-upgrade-command", () => {
           .spyOn(turboWorkspaces, "getWorkspaceDetails")
           .mockResolvedValue(project);
 
-        // get the command
         const upgradeCommand = await getTurboUpgradeCommand({
           project
         });

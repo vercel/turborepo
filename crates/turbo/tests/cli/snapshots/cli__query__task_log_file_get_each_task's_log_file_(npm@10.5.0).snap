@@ -1,0 +1,31 @@
+---
+source: crates/turborepo/tests/cli/query.rs
+expression: query_output
+---
+{
+  "data": {
+    "packages": {
+      "items": [
+        {
+          "tasks": {
+            "items": []
+          }
+        },
+        {
+          "tasks": {
+            "items": [
+              {
+                "fullName": "web#build",
+                "logFile": ".turbo/task-logs/turbo-web-build-97c48d7e306beb83.log"
+              },
+              {
+                "fullName": "web#dev",
+                "logFile": null
+              }
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

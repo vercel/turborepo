@@ -9,6 +9,7 @@
 //!
 //! The `rustls-tls` feature is what gives a client its TLS configuration, so
 //! without it both certificate policies produce the same client.
+#![allow(clippy::disallowed_macros)]
 
 mod client;
 mod crypto;

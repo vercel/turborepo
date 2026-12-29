@@ -161,9 +161,6 @@ pub struct ExtractOptions {
     pub helper_depth: u32,
 }
 
-/// Converts a Playwright URL glob (`**/team/*/settings`, `/x/**`) to pieces: a
-/// leading `**/` is read as "any origin" (heuristic), `*` as an unknown segment
-/// part, a trailing `**` as an open tail.
 fn glob_pieces(g: &str) -> Vec<Piece> {
     let mut s = g;
     let mut out = Vec::new();
@@ -205,7 +202,6 @@ struct Ctx<'a, 'r> {
     files: &'a Files<'r>,
     out: SpecVisits,
     seen_methods: HashSet<(PathBuf, String, String)>,
-    /// Fixture names of the test callbacks, per file.
     fixtures: std::collections::HashMap<PathBuf, Rc<HashSet<String>>>,
 }
 
@@ -223,8 +219,6 @@ impl Ctx<'_, '_> {
         soft: bool,
         text: &str,
     ) {
-        // An argument the evaluator has no value for at all (a `let` that a hook
-        // assigns) is as unknown as one it gives up on.
         let no_value = tpls.is_empty() && matches!(kind, VisitKind::Goto | VisitKind::Request);
         if no_value || all_unknown(tpls) {
             self.out.unresolved.push(UnresolvedNav {
@@ -290,9 +284,6 @@ impl Ctx<'_, '_> {
         }
     }
 
-    /// URLs a page-object method navigates to: `this.page.goto(x)` calls in its
-    /// body and, when it calls other methods of the class, theirs (one
-    /// level).
     fn class_navs(&mut self, f: &Rc<JsFile>, cls: &str, method: &str, depth: u32) -> Vec<Tpl> {
         if depth > 3 {
             return Vec::new();
@@ -333,8 +324,6 @@ impl Ctx<'_, '_> {
         out
     }
 
-    /// All URLs a page object builds (its `path`/`url` methods and fields, and
-    /// every `goto` in its methods).
     fn class_paths(&mut self, f: &Rc<JsFile>, cls: &str) -> Vec<Tpl> {
         let mut out = Vec::new();
         if let Some(v) = self.eval().class_method(f, cls, "path", 0) {
@@ -376,9 +365,7 @@ impl Ctx<'_, '_> {
         out
     }
 
-    /// A `.click()` whose receiver chain contains a selector with `href`.
     fn click(&mut self, f: &Rc<JsFile>, cs: &CallSite) {
-        // Look back from the callee start over the statement for string tokens.
         let mut k = cs.at;
         let mut steps = 0;
         while k > 0 && steps < 40 {
@@ -443,7 +430,6 @@ impl Ctx<'_, '_> {
                     );
                     continue;
                 }
-                // Other page-object methods: their gotos and link clicks.
                 let navs = self.class_navs(f, cls, m, 0);
                 if !navs.is_empty() {
                     self.add(
@@ -544,10 +530,6 @@ impl Ctx<'_, '_> {
     }
 }
 
-/// The names a test callback takes from its fixtures: the destructured first
-/// parameter of a function passed to the test runner (`test('x', async ({ page,
-/// team }) => …)`, hooks, steps, `test.extend({ f: async ({ page }, use) => …
-/// })`).
 fn fixture_names(f: &JsFile) -> HashSet<&str> {
     let mut out = HashSet::new();
     for fd in &f.funcs {
@@ -583,7 +565,6 @@ fn fixture_names(f: &JsFile) -> HashSet<&str> {
     out
 }
 
-/// The identifier an expression starts with (`team` of `team.slug`).
 fn root_identifier(expr: &str) -> &str {
     let end = expr
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
@@ -591,10 +572,8 @@ fn root_identifier(expr: &str) -> &str {
     &expr[..end]
 }
 
-/// How many levels of helper modules are walked at most ([`extract_visits`]).
 const MAX_HELPER_DEPTH: u32 = 6;
 
-/// Expands Playwright URL globs in string alternatives.
 fn globbed(v: Vec<Tpl>) -> Vec<Tpl> {
     v.into_iter()
         .map(|t| {
@@ -610,8 +589,6 @@ fn globbed(v: Vec<Tpl>) -> Vec<Tpl> {
         .collect()
 }
 
-/// The link target named in a selector: `a[href="/x"]` (exact), `a[href^="/x"]`
-/// (prefix).
 fn href_in_selector(s: &str) -> Option<Tpl> {
     let i = s.find("href")?;
     let rest = &s[i + 4..];
@@ -680,10 +657,6 @@ pub fn extract_visits_cached(
         return ctx.out;
     };
     ctx.scan_file(&f, true);
-    // Helper modules (not page objects), breadth first.
-    // Two levels of whatever the spec imports; further (a helper package behind its
-    // index files) only through barrels and modules that import Playwright,
-    // which is where a helper that navigates lives.
     let depth = if opts.helper_depth == 0 {
         MAX_HELPER_DEPTH
     } else {
@@ -716,7 +689,6 @@ pub fn extract_visits_cached(
                 if !h.classes.is_empty() {
                     continue;
                 }
-                // What a helper contributes does not depend on the spec that imports it.
                 let found = cache.0.borrow().get(&p).cloned();
                 let found = match found {
                     Some(f) => f,

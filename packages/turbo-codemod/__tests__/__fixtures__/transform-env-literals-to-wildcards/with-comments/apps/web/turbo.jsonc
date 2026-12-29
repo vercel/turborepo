@@ -1,0 +1,12 @@
+{
+  // Workspace web comment
+  "extends": ["//"],
+  "pipeline": {
+    // Workspace task comment
+    "dev": {
+      /* Workspace env comment */
+      "env": ["WEB_*"],
+      "passThroughEnv": ["!WEB_PASS*"]
+    }
+  }
+}

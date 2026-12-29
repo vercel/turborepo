@@ -2,7 +2,8 @@
 
 import picocolors from "picocolors";
 import { Command, Option } from "commander";
-import { logger, createNotifyUpdate } from "@turbo/utils";
+import * as logger from "@turbo/utils/logger";
+import { createNotifyUpdate } from "@turbo/utils/notify-update";
 import {
   type CreateTurboTelemetry,
   initTelemetry,
@@ -13,12 +14,10 @@ import { create } from "./commands";
 
 const notifyUpdate = createNotifyUpdate({ packageInfo: cliPkg });
 
-// Global telemetry client
 let telemetryClient: CreateTurboTelemetry | undefined;
 
 const createTurboCli = new Command();
 
-// create
 createTurboCli
   .name(picocolors.bold(logger.turboGradient("create-turbo")))
   .description("Create a new Turborepo")
@@ -30,7 +29,6 @@ createTurboCli
         version: cliPkg.version
       }
     });
-    // inject telemetry into the action as an option
     thisAction.addOption(
       new Option("--telemetry").default(telemetry).hideHelp()
     );
@@ -83,7 +81,6 @@ createTurboCli
   .helpOption("-h, --help", "Display help for command")
   .action(create);
 
-// Add telemetry command to the CLI
 withTelemetryCommand(createTurboCli);
 
 createTurboCli

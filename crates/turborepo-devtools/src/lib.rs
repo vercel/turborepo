@@ -5,6 +5,7 @@
 //! via file watching and pushed to connected clients.
 
 #![deny(clippy::all)]
+#![allow(clippy::disallowed_macros)]
 
 mod graph;
 mod server;

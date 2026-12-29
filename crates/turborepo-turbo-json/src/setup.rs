@@ -13,9 +13,8 @@ use std::{collections::BTreeMap, sync::Arc};
 use biome_deserialize_macros::Deserializable;
 use schemars::JsonSchema;
 use serde::Serialize;
-use ts_rs::TS;
-use turborepo_errors::{Spanned, WithMetadata};
 use turborepo_repository::toolchain::ToolchainId;
+use turborepo_spanned::{Spanned, WithMetadata};
 
 pub use self::{
     additional_tools::{
@@ -25,8 +24,8 @@ pub use self::{
     },
     mirrors::{RawSetupMirrors, SetupMirrors, mirror_url},
     registries::{
-        BUILTIN_REGISTRY, BuiltinRegistry, RawSetupRegistry, RawSetupRegistryDeclaration,
-        SetupRegistry, registry_package,
+        BUILTIN_REGISTRY, BuiltinRegistry, MAX_PACKAGE_ID_BYTES, RawSetupRegistry,
+        RawSetupRegistryDeclaration, SetupRegistry, registry_package,
     },
 };
 use crate::{error::Error, future_flags::FutureFlags};
@@ -39,7 +38,7 @@ mod registries;
 /// locked version for this repository. `skip` neither
 /// provisions nor verifies the tool, which also skips the toolchain's
 /// dependencies.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserializable, JsonSchema, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserializable, JsonSchema)]
 pub enum ToolPolicy {
     #[serde(rename = "managed")]
     Managed,
@@ -50,7 +49,7 @@ pub enum ToolPolicy {
 /// How `turbo setup` prepares a toolchain's dependencies. `locked` installs
 /// them from the committed ecosystem lockfile without changing it. `skip`
 /// does not install them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserializable, JsonSchema, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserializable, JsonSchema)]
 pub enum DependencyPolicy {
     #[serde(rename = "locked")]
     Locked,
@@ -84,9 +83,21 @@ pub struct RawToolchainSetupPolicy {
 #[deserializable(unknown_fields = "deny")]
 pub struct RawSetupPolicy {
     /// How `turbo setup` prepares tools for every toolchain.
+    ///
+    /// - `"managed"`: Provision the locked version for this repository.
+    /// - `"skip"`: Neither provision nor verify the tool, which also skips the
+    ///   toolchain's dependencies.
+    ///
+    /// Without `setup`, `turbo setup` infers what to prepare from native
+    /// declaration files, and detected tools are managed. Toolchain keys
+    /// override root values.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<Spanned<ToolPolicy>>,
     /// How `turbo setup` prepares dependencies for every toolchain.
+    ///
+    /// - `"locked"`: Install from the committed ecosystem lockfile without
+    ///   changing it.
+    /// - `"skip"`: Do not install dependencies.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dependencies: Option<Spanned<DependencyPolicy>>,
     /// Setup policy for the JavaScript toolchain.
@@ -124,7 +135,8 @@ pub struct RawSetupPolicy {
     /// one at a time. Without it, every toolchain's installer runs at the
     /// same time. Set it when one ecosystem's install needs another's
     /// dependencies, such as a Python build hook that runs npm. It must list
-    /// each of the repository's toolchains exactly once.
+    /// each of the repository's toolchains exactly once; a missing, unknown,
+    /// or repeated toolchain is an error.
     #[serde(
         rename = "dependencyInstallOrder",
         skip_serializing_if = "Option::is_none"
@@ -294,12 +306,9 @@ impl SetupPolicy {
 
 /// The workspace flag that gates `toolchain`, when it is disabled.
 fn missing_flag(toolchain: &ToolchainId, flags: &FutureFlags) -> Option<&'static str> {
-    match toolchain.as_str() {
-        "rust" if !flags.experimental_cargo_workspaces => Some("experimentalCargoWorkspaces"),
-        "python" if !flags.experimental_python_workspaces => Some("experimentalPythonWorkspaces"),
-        "go" if !flags.experimental_go_workspaces => Some("experimentalGoWorkspaces"),
-        _ => None,
-    }
+    toolchain
+        .future_flag()
+        .filter(|flag| !flags.is_enabled(flag))
 }
 
 fn check_dependencies(

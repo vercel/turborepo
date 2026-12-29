@@ -1,9 +1,3 @@
-//! Tests of fact extraction and binding. The fixtures keep the shapes of real
-//! sites (a token reader behind a two-hop chain ending in the environment, a
-//! seeding helper that reads a field of each element of an array argument, a
-//! class that reads a constructor argument, a callback of an imported cache
-//! wrapper) with other names.
-
 use std::path::Path;
 
 use super::{file_facts, show};
@@ -254,7 +248,6 @@ fn field_of_each_element() {
 fn uses_of_imported_bindings() {
     let f = facts(USES, "uses.ts");
     println!("{f}");
-    // `h` is handed to `map`: the file does more than read and call it.
     assert!(f.contains("import ./m escapes h writes\n"), "{f}");
     assert!(f.contains("import ./n\n"), "{f}");
     assert!(!f.contains("import ./t"), "{f}");
@@ -293,7 +286,6 @@ fn callback_of_an_imported_wrapper() {
     let w = facts(WRAP, "wrap.ts");
     println!("{w}");
     assert!(w.contains("export wrapCache = fn wrapCache"), "{w}");
-    // The returned closure forwards its arguments to the callback.
     assert!(w.contains("wrapCache#1(...function#0[])"), "{w}");
 }
 
@@ -315,7 +307,6 @@ fn facts_survive_the_cache_format() {
         let f = file_facts(src.as_bytes(), Path::new(name)).expect(name);
         let bytes = encode(&f);
         assert_eq!(decode(&bytes).as_ref(), Some(&f), "{name}");
-        // Damaged or foreign data is rejected, never misread.
         assert_eq!(decode(&bytes[..bytes.len() - 1]), None, "{name}");
         let mut other = bytes.clone();
         other[0] ^= 0x40;
@@ -326,7 +317,6 @@ fn facts_survive_the_cache_format() {
 
 #[test]
 fn shared_values_do_not_unfold_exponentially() {
-    // Each step uses the previous value twice: 40 steps are 2^40 leaves as a tree.
     let mut src = String::from("import { f } from './m';\nexport function g(v0: string) {\n");
     for i in 1..=40 {
         src.push_str(&format!("  const v{i} = v{} + '/' + v{};\n", i - 1, i - 1));
@@ -335,8 +325,6 @@ fn shared_values_do_not_unfold_exponentially() {
     let t = std::time::Instant::now();
     let f = facts(&src, "deep.ts");
     assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
-    // The argument is too large to describe: it ends in an unknown, which keeps
-    // what depends on it open, and the facts stay small.
     assert!(f.contains("import(./m#f)("), "{f}");
     assert!(f.contains("?unknown"), "{f}");
     assert!(f.len() < 20_000, "{}", f.len());
@@ -349,25 +337,19 @@ fn unanalyzable_files_have_no_facts() {
     assert_eq!(facts("export const = ;", "a.ts"), "none");
 }
 
-// ---- binding ----
-
 mod replay;
 
 use std::sync::Arc;
 
 use super::{
-    bind::{Importer, Select, World, bind},
+    bind::{Importer, Reads, Select, World, bind},
     facts::FileFacts,
 };
 
-/// A repository in memory: files by path, with relative and aliased imports
-/// resolved by name.
 struct Repo {
     files: Vec<(String, Option<Arc<FileFacts>>)>,
     aliases: Vec<(&'static str, &'static str)>,
-    /// `(importer, target)`: loads that are not static declarations.
     dynamic: Vec<(&'static str, &'static str)>,
-    /// Working directories of tests.
     cwds: Vec<&'static str>,
 }
 
@@ -500,11 +482,11 @@ impl World for Repo {
 
 const LOADS: Select = Select {
     loads: true,
-    reads: false,
+    reads: Reads::Off,
 };
 const ALL: Select = Select {
     loads: true,
-    reads: true,
+    reads: Reads::All,
 };
 
 fn routes_repo(extra: &[(&'static str, &'static str)]) -> Repo {
@@ -562,7 +544,6 @@ fn an_unknown_key_selects_every_value_at_that_caller() {
         !b.contains("dep pkg/a.test.ts:2 require spec services/svc-b"),
         "{b}"
     );
-    // A key from the command line selects every value, at the file that passes it.
     assert!(
         b.contains("dep tools/lifecycle.ts:2 require spec services/svc-a/src/routes <-"),
         "{b}"
@@ -609,8 +590,6 @@ fn a_load_the_facts_do_not_describe_is_bound_at_the_loader() {
     r.dynamic.push(("pkg/d.test.ts", "helpers/index.ts"));
     let b = r.bound(&["helpers/start-service.ts"], LOADS);
     println!("{b}");
-    // The barrel is loaded with `require`: whoever does it may call anything with
-    // anything.
     assert!(
         b.contains("dep pkg/d.test.ts:0 require spec services/svc-a/src/routes <-"),
         "{b}"
@@ -692,10 +671,7 @@ fn a_module_path_parameter_is_bound_to_its_callers() {
         ),
         "{b}"
     );
-    // Nothing calls `entries`: it adds nothing.
     assert!(!b.contains("checks/entries.ts"), "{b}");
-    // Once something loads its module in a way the facts do not describe, the
-    // unknown argument is an open record of that loader.
     r.dynamic
         .push(("framework/generate.test.ts", "checks/entries.ts"));
     let b = r.bound(&["framework/generate.ts"], LOADS);
@@ -707,8 +683,6 @@ fn a_module_path_parameter_is_bound_to_its_callers() {
     );
 }
 
-/// An array method over a parameter: the receiver it needs and the elements it
-/// hands out are reads of their own, not property names.
 const ARRAY_READS: &str = r#"export function pick(o: { list: string[] }) {
   let found;
   o.list.map((x: string) => {
@@ -718,9 +692,6 @@ const ARRAY_READS: &str = r#"export function pick(o: { list: string[] }) {
 }
 "#;
 
-/// A helper that loads the module a property of its options names. The key
-/// reads like the tracer's name for an array read, and is a property like any
-/// other.
 const MARKED: &str = r#"export function loadConfig(options: { configPath: string }) {
   return require(options['\u0000array']);
 }
@@ -763,9 +734,7 @@ fn reads_are_bound_only_when_selected() {
     let b = r.bound(&["lib/reader.ts"], ALL);
     println!("{b}");
     assert!(b.contains("closed lib/reader.ts record"), "{b}");
-    // The environment alternative belongs to the caller that reads it.
     assert!(b.contains("dep lib/index.ts:12 fs_read open env"), "{b}");
-    // The option comes from whoever loads the module with `require`.
     assert!(b.contains("dep app/main.js:0 fs_read open param"), "{b}");
 }
 
@@ -806,8 +775,6 @@ fn constructor_and_exported_constant() {
         b.contains("dep app/main.ts:3 fs_read path lib/data/config.json <- lib/config-map.ts:11"),
         "{b}"
     );
-    // `/etc/config/local.json` (the `new` in the file itself) is outside the
-    // repository.
     assert!(!b.contains("etc/config"), "{b}");
 }
 
@@ -839,13 +806,10 @@ fn return_summaries_and_constants_of_other_files() {
         b.contains("dep app/load.ts:4 require path lib/configs/default.js <- app/load.ts:4"),
         "{b}"
     );
-    // The call of a function of a module without facts stays the file's own record;
-    // a function that returns nothing loads nothing.
     let load = r.id("app/load.ts").unwrap();
     let bound = bind(&r, &[load], LOADS);
     assert_eq!(bound.closed.len(), 3, "{b}");
     assert!(!b.contains("app/load.ts:5"), "{b}");
-    // The same values for a consumer with its own sinks.
     let facts = r.facts(r.id("app/load.ts").unwrap()).unwrap();
     let call = facts
         .calls
@@ -859,8 +823,6 @@ fn return_summaries_and_constants_of_other_files() {
 
 #[test]
 fn thousands_of_callers_with_distinct_options() {
-    // Every caller passes a different options object; the option the table is read
-    // with has two values.
     let mut files: Vec<(String, String)> = vec![
         ("helpers/start-service.ts".to_owned(), ROUTES.to_owned()),
         (
@@ -895,7 +857,6 @@ fn thousands_of_callers_with_distinct_options() {
         .collect();
     assert_eq!(b.closed.len(), 1, "deps {} opens {:?}", b.deps.len(), opens);
     assert_eq!(b.tables.len(), 1);
-    // One dependency per caller: the module its key selects.
     assert_eq!(b.deps.len(), 1500);
     let t7 = r.id("pkg/t7.test.ts").unwrap();
     let of_t7: Vec<_> = b.deps.iter().filter(|d| d.file == t7).collect();
@@ -908,9 +869,6 @@ fn thousands_of_callers_with_distinct_options() {
 
 #[test]
 fn too_many_combinations_keep_the_site_open() {
-    // Three parameters with 40 values each: the callers pass 40 triples, a join of
-    // the parameters is 64,000 combinations. Nothing is dropped silently: the
-    // site's own record stays.
     let mut files: Vec<(String, String)> = vec![(
         "lib/load.ts".to_owned(),
         "import { join } from 'path';\nexport function load(a: string, b: string, c: string) {\n  \
@@ -935,8 +893,6 @@ fn too_many_combinations_keep_the_site_open() {
     let root = r.id("lib/load.ts").unwrap();
     let b = bind(&r, &[root], LOADS);
     assert!(b.closed.is_empty());
-    // With few callers the site closes; each combination is some caller's
-    // dependency.
     let mut r = Repo::new(&refs[..4]);
     r.aliases.push(("@scope/load", "lib/load.ts"));
     let b = bind(&r, &[root], LOADS);
@@ -949,9 +905,6 @@ fn too_many_combinations_keep_the_site_open() {
     );
 }
 
-/// The shape of an endpoint harness and a framework: the harness loads the
-/// route modules a key selects and the one of the working directory, and hands
-/// their tables to the framework, which loads every handler they name.
 const HARNESS: &str = r#"import { mountAll } from '@scope/framework';
 
 const TABLES = {
@@ -1038,8 +991,6 @@ fn a_bound_require_is_followed_into_the_module() {
     let mut r = harness_repo();
     let b = r.bound(&["framework/index.ts"], LOADS);
     println!("{b}");
-    // The framework's site is closed: the handler a key selects is a literal of the
-    // route module, which supplies it.
     assert!(b.contains("closed framework/index.ts record"), "{b}");
     assert!(
         b.contains(
@@ -1049,17 +1000,12 @@ fn a_bound_require_is_followed_into_the_module() {
         "{b}"
     );
     assert!(!b.contains("svc-b/src/endpoints"), "{b}");
-    // The route module of the working directory: evaluated for the tests' working
-    // directories; the record on the harness does not count for tests.
     assert!(
         b.contains("dep helpers/start-service.ts:20 dynamic_import cwd-per-test"),
         "{b}"
     );
     assert!(!b.contains(" open "), "{b}");
 
-    // A test that runs in `services/svc-b`, and one in `services/svc-c`, whose
-    // table has a handler that is not a literal: that module has the open
-    // record.
     r.cwds = vec!["services/svc-b", "services/svc-c", "pkg"];
     let b = r.bound(&["framework/index.ts"], LOADS);
     println!("{b}");
@@ -1077,8 +1023,6 @@ fn a_bound_require_is_followed_into_the_module() {
     );
 }
 
-// ---- soundness review: nothing that is given up may close a site ----
-
 const LOAD_BY_NAME: &str = "export function load(name: string) {\n  return require(name);\n}\n";
 
 fn caller(import: &str, call: &str) -> String {
@@ -1087,8 +1031,6 @@ fn caller(import: &str, call: &str) -> String {
 
 #[test]
 fn a_derived_value_is_unknown_at_every_caller() {
-    // Some function of the argument: every caller supplies an unknown, not only
-    // one.
     let a = caller("load", "load('./mods/A')");
     let b = caller("load", "load('./mods/B')");
     let r = Repo::new(&[
@@ -1185,15 +1127,11 @@ fn a_module_outside_the_repository_exports_something_unknown() {
     let r = Repo::new(&[("lib/helper.ts", LOAD_PLUGIN_OF), ("lib/t.test.ts", &t)]);
     let out = r.bound(&["lib/helper.ts"], LOADS);
     println!("{out}");
-    // What the module names as its plugin is not known: an open record of the
-    // caller.
     assert!(out.contains("dep lib/t.test.ts:2 require open"), "{out}");
 }
 
 #[test]
 fn the_file_that_loads_a_module_is_a_caller_of_its_exports() {
-    // `plugin.ts` is only loaded through the bound site of `helper.ts`: the graph
-    // has no edge for it, but `helper.ts` calls its export with an argument.
     let t = caller("run", "run('./plugin')");
     let r = Repo::new(&[
         (
@@ -1213,8 +1151,6 @@ fn the_file_that_loads_a_module_is_a_caller_of_its_exports() {
         out.contains("dep lib/t.test.ts:2 require spec ./plugin"),
         "{out}"
     );
-    // The argument of `setup` is not known: the loader holds the module and may
-    // call anything with anything.
     assert!(
         out.contains("dep lib/helper.ts:0 require open param"),
         "{out}"
@@ -1231,8 +1167,6 @@ fn a_table_value_that_leaves_another_way_keeps_the_table() {
     let out = r.bound(&["lib/helper.ts"], LOADS);
     println!("{out}");
     assert!(out.contains("table lib/helper.ts"), "{out}");
-    // The same table, also read by a function that returns the value: whoever gets
-    // it may load it, so the references of the literal have to stay.
     let r = Repo::new(&[("lib/helper.ts", &leaky), ("lib/t.test.ts", &t)]);
     let out = r.bound(&["lib/helper.ts"], LOADS);
     println!("{out}");
@@ -1246,7 +1180,6 @@ fn a_table_value_that_leaves_another_way_keeps_the_table() {
 #[test]
 fn an_object_the_callee_changes_is_not_the_callers() {
     let t = caller("load", "load({ name: './mods/a' })");
-    // Written in the reading file.
     let r = Repo::new(&[
         (
             "lib/helper.ts",
@@ -1258,7 +1191,6 @@ fn an_object_the_callee_changes_is_not_the_callers() {
     let out = r.bound(&["lib/helper.ts"], LOADS);
     println!("{out}");
     assert!(!out.contains("closed"), "{out}");
-    // Handed to a function of another file that writes the property.
     let helper = "import { prepare } from './prepare';\nexport function load(opts: { name?: \
                   string }) {\n  prepare(opts);\n  return require(opts.name);\n}\n";
     let r = Repo::new(&[
@@ -1273,7 +1205,6 @@ fn an_object_the_callee_changes_is_not_the_callers() {
     let out = r.bound(&["lib/helper.ts"], LOADS);
     println!("{out}");
     assert!(!out.contains("closed"), "{out}");
-    // Handed to a function that hands it on to one that writes it.
     let r = Repo::new(&[
         ("lib/helper.ts", helper),
         (
@@ -1290,7 +1221,6 @@ fn an_object_the_callee_changes_is_not_the_callers() {
     let out = r.bound(&["lib/helper.ts"], LOADS);
     println!("{out}");
     assert!(!out.contains("closed"), "{out}");
-    // Handed to a function that only looks at it: the caller's value stands.
     let r = Repo::new(&[
         ("lib/helper.ts", helper),
         (
@@ -1307,7 +1237,6 @@ fn an_object_the_callee_changes_is_not_the_callers() {
         out.contains("dep lib/t.test.ts:2 require spec ./mods/a"),
         "{out}"
     );
-    // Handed to something that is not a function with facts.
     let r = Repo::new(&[
         (
             "lib/helper.ts",
@@ -1338,12 +1267,10 @@ fn exports_another_file_can_change_are_unknown_where_that_file_ran() {
     let r = files("import cfg from './config';\ncfg.plugin = './mods/z';\n");
     let out = r.bound(&["lib/helper.ts"], LOADS);
     println!("{out}");
-    // The literal of the module is supplied by the module...
     assert!(
         out.contains("dep lib/config.ts:0 require spec ./mods/a"),
         "{out}"
     );
-    // ...and whatever the other file made of it by the file that did.
     assert!(
         out.contains("dep lib/other.test.ts:0 require open"),
         "{out}"
@@ -1388,14 +1315,11 @@ fn a_partly_unknown_alternative_keeps_the_record() {
     ]);
     let out = r.bound(&["lib/helper.ts"], LOADS);
     println!("{out}");
-    // The record stays, so every test that reaches the helper is selected on every
-    // change: what the callers pass adds nothing and is not evaluated.
     assert_eq!(out, "");
 }
 
 #[test]
 fn what_is_not_a_string_at_a_module_load() {
-    // `import()` takes the string form of its argument.
     let helper = "export function load(spec: unknown) {\n  return import(spec as string);\n}\n";
     let bound = |call: &str| {
         let t = caller("load", call);
@@ -1412,14 +1336,12 @@ fn what_is_not_a_string_at_a_module_load() {
         bound("load({ toString() { return './mods/a'; } })")
             .contains("dep lib/t.test.ts:2 dynamic_import open")
     );
-    // `require` of anything but a string throws.
     let helper = "export function load(spec: any) {\n  return require(spec);\n}\n";
     let t = caller("load", "load(['./mods/a'])");
     let r = Repo::new(&[("lib/helper.ts", helper), ("lib/t.test.ts", &t)]);
     let out = r.bound(&["lib/helper.ts"], LOADS);
     println!("{out}");
     assert!(!out.contains("dep "), "{out}");
-    // A character of a string is a string: `.` names the directory's index.
     let helper = "export function load(spec: string) {\n  return require(spec[0]);\n}\n";
     let t = caller("load", "load('./mods/a')");
     let r = Repo::new(&[("lib/helper.ts", helper), ("lib/t.test.ts", &t)]);
@@ -1430,7 +1352,6 @@ fn what_is_not_a_string_at_a_module_load() {
 
 #[test]
 fn a_method_can_change_its_receiver_a_function_read_from_it_cannot() {
-    // `o.fix()` runs the caller's method with the object as `this`.
     let t = caller(
         "load",
         "load({ name: './mods/a', fix() { this.name = './mods/b'; } })",
@@ -1446,7 +1367,6 @@ fn a_method_can_change_its_receiver_a_function_read_from_it_cannot() {
     let out = r.bound(&["lib/helper.ts"], LOADS);
     println!("{out}");
     assert!(!out.contains("closed"), "{out}");
-    // A hook taken out of the options and called on its own gets no `this`.
     let t = caller(
         "load",
         "load({ name: './mods/a', before: (f: () => void) => f() })",
@@ -1493,8 +1413,6 @@ const UTIL: &str = "export function isFunction(x: unknown) {\n  return typeof x 
 fn a_function_that_walks_its_argument_by_calling_itself() {
     let f = facts(NORMALIZE, "expand.ts");
     println!("{f}");
-    // The binding that the recursion fills is everything its reads reach, not
-    // unknown.
     assert!(f.contains("reach(expand#0"), "{f}");
     let test = "import { expand } from '../framework/expand';\nconst combine = (s: any) => (h: \
                 any) => ({ ...s, ...h });\nexpand({ entry: [{ traced: true, handler: [{ method: \
@@ -1515,15 +1433,12 @@ fn a_function_that_walks_its_argument_by_calling_itself() {
     };
     let out = repo(UTIL, &[]).bound(&["framework/expand.ts"], LOADS);
     println!("{out}");
-    // The handlers at every depth, and nothing else of the table: no method, path
-    // or tag, no object, array or function.
     assert_eq!(
         out,
         "closed framework/expand.ts record\ndep app/a.test.ts:3 dynamic_import spec \
          ./handlers/get <- framework/expand.ts:11\ndep app/a.test.ts:3 dynamic_import spec \
          ./handlers/post <- framework/expand.ts:11"
     );
-    // A caller whose value is not known keeps its own record.
     let out = repo(
         UTIL,
         &[(
@@ -1543,7 +1458,6 @@ fn a_function_that_walks_its_argument_by_calling_itself() {
         out.contains("dep app/a.test.ts:3 dynamic_import spec ./handlers/get"),
         "{out}"
     );
-    // A helper that changes what it is handed makes the walk unknown.
     let out = repo(
         "export function isFunction(x: any) {\n  x.handler = './handlers/other';\n  return \
          false;\n}\nexport function isString(x: unknown) {\n  return typeof x === 'string';\n}\n",
@@ -1554,9 +1468,6 @@ fn a_function_that_walks_its_argument_by_calling_itself() {
     assert!(!out.contains("closed"), "{out}");
 }
 
-/// `{ ...rest, name: v }`: a property written by name after the last spread is
-/// `v`, whatever the spread brings. Written before the spread, the spread can
-/// replace it.
 #[test]
 fn a_property_written_after_a_spread_is_what_was_written() {
     let helper =
@@ -1580,7 +1491,6 @@ fn a_property_written_after_a_spread_is_what_was_written() {
         out,
         "closed lib/helper.ts record\ndep lib/caller.ts:3 require spec ./mods/a <- lib/helper.ts:2"
     );
-    // The spread comes last: it can bring its own `name`.
     let out = bound("{ name: './mods/a', ...base }");
     println!("{out}");
     assert!(out.contains("dep lib/caller.ts:3 require open"), "{out}");
@@ -1588,12 +1498,9 @@ fn a_property_written_after_a_spread_is_what_was_written() {
         out.contains("dep lib/caller.ts:3 require spec ./mods/a"),
         "{out}"
     );
-    // A second spread after the property can replace it.
     let out = bound("{ ...base, name: './mods/a', ...base }");
     println!("{out}");
     assert!(out.contains("dep lib/caller.ts:3 require open"), "{out}");
-    // A computed key after it can be the property: its value is one more
-    // alternative, and what the first spread brings still is not.
     let out = bound("{ ...base, name: './mods/a', [process.env.KEY!]: './mods/b' }");
     println!("{out}");
     assert_eq!(
@@ -1601,19 +1508,12 @@ fn a_property_written_after_a_spread_is_what_was_written() {
         "closed lib/helper.ts record\ndep lib/caller.ts:3 require spec ./mods/a <- \
          lib/helper.ts:2\ndep lib/caller.ts:3 require spec ./mods/b <- lib/helper.ts:2"
     );
-    // A property that is not written is whatever the spread brings.
     let out = bound("{ ...base, other: './mods/a' }");
     println!("{out}");
     assert!(out.contains("dep lib/caller.ts:3 require open"), "{out}");
     assert!(!out.contains("./mods/a"), "{out}");
 }
 
-// ---- the floor of the route normalizer: what keeps a walk over route tables
-// open ----
-
-/// A method called on the result of an imported function (`load(x).filter(f)`)
-/// is no hidden use of the import: the call itself is recorded, and a function
-/// the module hands out in its result has its unknown callers at home.
 #[test]
 fn a_method_of_a_call_result_is_no_escape() {
     let helper = "export function many(specs: string[]) {\n  return specs.map((s) => \
@@ -1633,24 +1533,18 @@ fn a_method_of_a_call_result_is_no_escape() {
         "{out}"
     );
     assert!(!out.contains("open"), "{out}");
-    // Two methods in a row, and a method with a callback.
     let out = bound("many", "many(['./mods/a']).map((m) => m).filter(Boolean)");
     println!("{out}");
     assert!(!out.contains("open"), "{out}");
-    // A member of the binding itself is a call the facts do not show.
     let out = bound("many", "many.call(null, ['./mods/a'])");
     println!("{out}");
     assert!(out.contains("dep lib/t.test.ts:0 require open"), "{out}");
-    // A function of the module reached through a result: `load` is used as a value
-    // in its own file, so its site stays open there whatever the caller does.
     let out = bound("api", "api().go('./mods/b')");
     println!("{out}");
     assert!(!out.contains("./mods/b"), "{out}");
     assert_eq!(out.matches("closed").count(), 1, "{out}");
 }
 
-/// A load behind a test that its argument is a string takes strings only: the
-/// arrays and objects a walk passes through do not reach it.
 #[test]
 fn a_site_behind_a_test_for_a_string_takes_strings_only() {
     let is = "export function isString(v: unknown): v is string {\n  return typeof v === \
@@ -1665,7 +1559,6 @@ fn a_site_behind_a_test_for_a_string_takes_strings_only() {
         facts.contains("fn isString: named") && facts.contains("tests #0 for a string"),
         "{facts}"
     );
-    // `other` tests its second parameter; the others are no such test.
     assert!(
         facts.contains("fn other: named returns ?unknown tests #1"),
         "{facts}"
@@ -1703,8 +1596,6 @@ fn a_site_behind_a_test_for_a_string_takes_strings_only() {
         );
         assert!(!out.contains("open"), "{test}: {out}");
     }
-    // Not such a test: the nested array reaches the load (the string form of
-    // `[['x']]` is `x`).
     for test in [
         "loose(spec)",
         "other(spec, 'x')",
@@ -1723,8 +1614,6 @@ fn a_site_behind_a_test_for_a_string_takes_strings_only() {
             "{test}: {out}"
         );
     }
-    // The binding is assigned behind the test, or the load is not inside the
-    // branch.
     for body in [
         "  if (isString(spec)) {\n    spec = alt;\n    return import(spec);\n  }\n",
         "  if (isString(spec)) console.log(spec);\n  return import(spec);\n",
@@ -1747,7 +1636,6 @@ fn a_site_behind_a_test_for_a_string_takes_strings_only() {
         println!("{body}:\n{out}");
         assert!(out.contains("dynamic_import open"), "{body}: {out}");
     }
-    // A function made behind the test still sees the string.
     let lazy = "import { isString } from './is';\nexport function lazy(spec: any) {\n  if \
                 (isString(spec)) return () => import(spec);\n  return () => null;\n}\n";
     let out = Repo::new(&[
@@ -1767,9 +1655,6 @@ fn a_site_behind_a_test_for_a_string_takes_strings_only() {
     );
 }
 
-/// A chain of helpers that passes repeated copies of its parameter to
-/// `path.join`: the text doubles at every hop, and the budgets that bound a
-/// binding count operations, not bytes.
 #[test]
 fn a_path_join_chain_does_not_grow_a_string_without_bound() {
     let hops = 12;
@@ -1801,15 +1686,10 @@ fn a_path_join_chain_does_not_grow_a_string_without_bound() {
         .collect();
     let out = Repo::new(&refs).bound(&["lib/sink.ts"], LOADS);
     println!("{out}");
-    // Longer than a path: what the sink loads is unknown, not a spec that grows by
-    // a factor of two at every hop.
     assert!(out.contains("dep lib/t.test.ts:2 require open"), "{out}");
     assert!(out.len() < 4_096, "{}", out.len());
 }
 
-/// An array method hands the elements of its receiver, and what they hold, to
-/// its callback: a callback the caller supplies can change them before the
-/// helper reads them.
 #[test]
 fn an_array_method_hands_its_elements_to_a_callback() {
     let each = "export function each(list: { name: string }[], fix: (o: any) => void) {\n  \
@@ -1823,7 +1703,6 @@ fn an_array_method_hands_its_elements_to_a_callback() {
         ])
         .bound(&["lib/helper.ts"], LOADS)
     };
-    // The callback writes the property: the caller's literal is not all there is.
     let out = bound(
         each,
         "each([{ name: './mods/a' }], (it) => {\n  it.name = process.env.NAME;\n})",
@@ -1836,7 +1715,6 @@ fn an_array_method_hands_its_elements_to_a_callback() {
     );
     println!("{out}");
     assert!(out.contains("dep lib/t.test.ts:2 require open"), "{out}");
-    // A callback that writes nothing leaves it alone.
     for helper in [each, wrap] {
         let arg = if helper == each {
             "[{ name: './mods/a' }]"
@@ -1851,14 +1729,11 @@ fn an_array_method_hands_its_elements_to_a_callback() {
              lib/helper.ts:3"
         );
     }
-    // A function written in the helper is part of the helper's own writes.
     let own = "export function each(list: { name: string }[]) {\n  list.forEach((it) => {\n    \
                it.name = './mods/b';\n  });\n  return require(list[0].name);\n}\n";
     let out = bound(own, "each([{ name: './mods/a' }])");
     println!("{out}");
     assert!(!out.contains("closed"), "{out}");
-    // The list is a copy, or the builtin is not a method of the list: what the
-    // expression of the list mentions is handed all the same.
     for walk in [
         "[...list].forEach(fix)",
         "new Set(list).forEach(fix)",
@@ -1893,8 +1768,6 @@ fn an_array_method_hands_its_elements_to_a_callback() {
     }
 }
 
-/// More than 16 distinct handoffs of a parameter turn its handoffs and the
-/// reads through it unknown, rather than listing all of them.
 #[test]
 fn handoffs_past_the_cap_are_unknown() {
     let build = |n: usize| {
@@ -1920,9 +1793,6 @@ fn handoffs_past_the_cap_are_unknown() {
     assert!(over.contains("hands #0 to [] and unknown code"), "{over}");
 }
 
-/// A parameter handed to many imported calls and read through many distinct
-/// properties stays linear: the handoff set saturates instead of being rebuilt
-/// for every property read.
 #[test]
 fn many_handoffs_and_property_reads_stay_linear() {
     const N: usize = 3_000;

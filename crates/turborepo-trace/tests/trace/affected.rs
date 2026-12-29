@@ -1,6 +1,3 @@
-//! `affected` and `fingerprint` end to end on small JS
-//! repos.
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -41,7 +38,6 @@ fn lines(s: &str) -> Vec<&str> {
 fn git(root: &Path, args: &[&str]) {
     let o = Command::new("git")
         .args(["-c", "user.email=t@t", "-c", "user.name=t"])
-        // Independent of the developer's signing setup.
         .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
         .args(args)
         .current_dir(root)
@@ -54,7 +50,6 @@ fn git(root: &Path, args: &[&str]) {
     );
 }
 
-/// A jest repo: a setup file, a module mapper, a snapshot and three tests.
 fn jest_repo() -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
@@ -107,7 +102,6 @@ fn jest_tests_and_inputs() {
     let d = jest_repo();
     let r = d.path();
     let all = ["test/a.test.js", "test/c.test.js", "test/m.test.js"];
-    // Discovery through the jest adapter.
     let o = ok(
         r,
         &["affected", "--tests", "jest", "--changed", "jest.config.js"],
@@ -132,7 +126,6 @@ fn jest_tests_and_inputs() {
     );
     assert!(affected(r, &["README.md"]).is_empty());
 
-    // Explicit entries, globs and --entries-from.
     let o = ok(r, &["affected", "test/*.test.js", "--changed", "src/b.js"]);
     assert_eq!(lines(&o), ["test/a.test.js"]);
     write(r, "entries.txt", "test/a.test.js\ntest/c.test.js\n");
@@ -151,7 +144,6 @@ fn jest_tests_and_inputs() {
     );
     assert_eq!(lines(&o), ["test/c.test.js"]);
 
-    // JSON verdicts with witness chains.
     let o = ok(
         r,
         &[
@@ -175,7 +167,6 @@ fn jest_tests_and_inputs() {
         .collect();
     assert_eq!(w, ["src/b.js", "src/a.js", "test/a.test.js"]);
 
-    // --explain.
     let o = ok(
         r,
         &[
@@ -189,7 +180,6 @@ fn jest_tests_and_inputs() {
         ],
     );
     assert!(o.contains("src/b.js → src/a.js → test/a.test.js"), "{o}");
-    // --explain alone: the explained entry is the entry set.
     let o = ok(
         r,
         &[
@@ -213,7 +203,6 @@ fn jest_tests_and_inputs() {
     );
     assert_eq!(o.trim(), "unaffected test/c.test.js\n  a test of: jest");
 
-    // --exit-code.
     let o = run(
         r,
         &[
@@ -237,8 +226,6 @@ fn jest_tests_and_inputs() {
     );
     assert_eq!(o.status.code(), Some(1));
 
-    // A deleted file: the graph is refreshed after the change, where a.js probes
-    // it.
     std::fs::remove_file(r.join("src/b.js")).unwrap();
     write(r, "changes.txt", "D\tsrc/b.js\n");
     let o = ok(
@@ -252,7 +239,6 @@ fn jest_tests_and_inputs() {
         ],
     );
     assert_eq!(lines(&o), ["test/a.test.js"]);
-    // Re-adding it is seen through the new node.
     write(r, "src/b.js", "module.exports = 1;\n");
     write(r, "changes.txt", "A\tsrc/b.js\n");
     let o = ok(
@@ -267,7 +253,6 @@ fn jest_tests_and_inputs() {
     );
     assert_eq!(lines(&o), ["test/a.test.js"]);
 
-    // A new test file becomes a test after the refresh.
     write(r, "test/new.test.js", "require('../src/c');\n");
     let o = ok(
         r,
@@ -283,11 +268,50 @@ fn jest_tests_and_inputs() {
 }
 
 #[test]
+fn plain_changed_from_paths_normalize_like_changed() {
+    let d = jest_repo();
+    let r = d.path();
+    write(r, "notes.txt", "notes\n");
+    write(r, "plain.txt", "./notes.txt\n");
+    let o = ok(
+        r,
+        &[
+            "affected",
+            "--tests",
+            "jest",
+            "--changed-from",
+            "plain.txt",
+            "--format",
+            "json",
+        ],
+    );
+    let v: serde_json::Value = serde_json::from_str(&o).unwrap();
+    assert_eq!(v["changes"][0]["path"], "notes.txt");
+    assert_eq!(
+        v["changes"][0]["kind"], "added",
+        "a path with no node in the graph may be new"
+    );
+    let o = ok(
+        r,
+        &[
+            "affected",
+            "--tests",
+            "jest",
+            "--changed",
+            "notes.txt",
+            "--format",
+            "json",
+        ],
+    );
+    let v: serde_json::Value = serde_json::from_str(&o).unwrap();
+    assert_eq!(v["changes"][0]["kind"], "added");
+}
+
+#[test]
 fn config_edits_invalidate_framework_inputs() {
     let d = jest_repo();
     let r = d.path();
     assert_eq!(affected(r, &["src/mapped.js"]), ["test/m.test.js"]);
-    // Point the mapper elsewhere: the stored framework edges must be rebuilt.
     write(r, "src/other/mapped.js", "module.exports = 4;\n");
     write(
         r,
@@ -296,7 +320,6 @@ fn config_edits_invalidate_framework_inputs() {
          '^@app/(.*)$': '<rootDir>/src/other/$1' },\n};\n",
     );
     assert_eq!(affected(r, &["src/other/mapped.js"]), ["test/m.test.js"]);
-    // Drop the setup file from the config: it stops being an input of every test.
     write(
         r,
         "jest.config.js",
@@ -306,7 +329,6 @@ fn config_edits_invalidate_framework_inputs() {
     assert!(affected(r, &["test/setup.js"]).is_empty());
 }
 
-/// npm lockfile with dep-a → dep-b, and dep-c.
 fn lock(b_version: &str, d_version: &str) -> String {
     format!(
         r#"{{
@@ -358,12 +380,10 @@ fn lockfile_diffs_mark_packages() {
     git(r, &["add", "-A"]);
     git(r, &["commit", "-qm", "base"]);
 
-    // Transitive bump of dep-b (through dep-a).
     write(r, "package-lock.json", &lock("1.1.0", "1.0.0"));
     pkg(r, "dep-b", "1.1.0");
     let o = ok(r, &["affected", "--tests", "jest", "--since", "HEAD"]);
     assert_eq!(lines(&o), ["test/a.test.js"], "closure-changed dep-a");
-    // Without the old lockfile: every npm package is changed.
     let o = ok(
         r,
         &[
@@ -375,7 +395,46 @@ fn lockfile_diffs_mark_packages() {
         ],
     );
     assert_eq!(lines(&o), ["test/a.test.js", "test/c.test.js"]);
-    // The same with --changed-from and --since (the harness's selector template).
+    let v: serde_json::Value = serde_json::from_str(&ok(
+        r,
+        &[
+            "affected",
+            "--tests",
+            "jest",
+            "--changed",
+            "package-lock.json",
+            "--format",
+            "json",
+        ],
+    ))
+    .unwrap();
+    let packages = v["packages"].as_array().unwrap();
+    assert!(
+        packages.iter().any(|p| p["name"] == "dep-a"),
+        "lockfile packages missing from JSON: {v}"
+    );
+    assert!(
+        packages.iter().all(|p| p["source"] == "package-lock.json"
+            && p["reason"] == "lockfile changed, no base"
+            && p["importers"]
+                .as_array()
+                .is_some_and(|importers| !importers.is_empty())),
+        "lockfile packages lost scope or source: {v}"
+    );
+    let o = run(
+        r,
+        &[
+            "affected",
+            "--tests",
+            "jest",
+            "--changed",
+            "package-lock.json",
+            "--stats",
+        ],
+    );
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("changed package link(s)"), "{err}");
+    assert!(!err.contains(", 0 changed package link(s)"), "{err}");
     write(r, "changes.txt", "M\tpackage-lock.json\n");
     let o = ok(
         r,
@@ -391,14 +450,12 @@ fn lockfile_diffs_mark_packages() {
     );
     assert_eq!(lines(&o), ["test/a.test.js"]);
 
-    // A bump of a package no test loads.
     write(r, "package-lock.json", &lock("1.0.0", "1.0.1"));
     pkg(r, "dep-b", "1.0.0");
     pkg(r, "dep-d", "1.0.1");
     let o = ok(r, &["affected", "--tests", "jest", "--since", "HEAD"]);
     assert_eq!(o, "", "nothing loads dep-d");
 
-    // A range edit in package.json without a lockfile change.
     write(r, "package-lock.json", &lock("1.0.0", "1.0.0"));
     pkg(r, "dep-d", "1.0.0");
     write(
@@ -429,12 +486,6 @@ fn lockfile_diffs_mark_packages() {
     assert!(hit.contains(&"test/c.test.js"), "{o}");
 }
 
-/// Regression: a cold build over many workspace packages whose tests all share
-/// one deep directory membership (the root jest config's `**/__mocks__/**`)
-/// deadlocked when the membership listing (nested rayon work) ran inside a
-/// `OnceLock` initializer and a waiting worker stole a job that hit the same
-/// cell. Timing-dependent, so it runs a cold and several warm builds with small
-/// and large pools, each under a timeout.
 #[test]
 fn shared_memberships_do_not_deadlock() {
     use std::time::{Duration, Instant};
@@ -470,9 +521,6 @@ fn shared_memberships_do_not_deadlock() {
             "module.exports = 2;\n",
         );
     }
-    // Cold, then warm builds after a change: the warm path re-validates every
-    // package's stored membership digests in parallel (where the hang was
-    // seen).
     for threads in ["2", "16"] {
         let _ = std::fs::remove_dir_all(r.join(".turbo/trace"));
         for round in 0..4 {
@@ -505,7 +553,6 @@ fn shared_memberships_do_not_deadlock() {
             assert!(status.success(), "threads {threads}, round {round}");
         }
     }
-    // The graph built under contention is right.
     let o = ok(
         r,
         &[
@@ -533,11 +580,6 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-/// Regression: a CI workflow job that rewrites the
-/// root `package.json` in place (`jq … > package.json.tmp && mv
-/// package.json.tmp package.json`) and runs an unknown command (whole-repo
-/// input) must not become the producer of `package.json`. Otherwise every
-/// change reaches every test through the job.
 #[test]
 fn ci_job_in_place_edit_does_not_select_everything() {
     let d = tempfile::tempdir().unwrap();
@@ -547,18 +589,13 @@ fn ci_job_in_place_edit_does_not_select_everything() {
             .join("../turborepo-trace-testkit/fixtures/tasks/outputs"),
         r,
     );
-    // Control: a real dependency still selects the test.
     assert_eq!(affected(r, &["src/index.ts"]), vec!["src/index.test.ts"]);
-    // An unrelated file only reaches the workflow job's whole-repo input.
     assert!(
         affected(r, &["assets/logo.svg"]).is_empty(),
         "unrelated change selected tests"
     );
 }
 
-/// M1: a jest config that default-exports an async function wrapping
-/// `nextJest({ dir })(own)()` in an async config used to yield zero tests,
-/// silently.
 #[test]
 fn next_jest_async_config_discovers_tests() {
     let d = tempfile::tempdir().unwrap();
@@ -588,7 +625,6 @@ export default async (): Promise<Config> => {
 };
 "#,
     );
-    // Installed packages, as in a real checkout.
     for (pkg, main) in [("next", "jest.js"), ("jest", "index.js")] {
         write(
             r,
@@ -614,10 +650,6 @@ export default async (): Promise<Config> => {
     assert!(affected(r, &["src/b.ts"]).is_empty());
 }
 
-/// P10: an optional load in a global jest setup file (`try {
-/// require.resolve(x); jest.mock(x, ...) } catch {}`) whose module doesn't
-/// exist is no uncertainty, so it doesn't make every test affected; adding the
-/// module later still selects (its path was probed).
 #[test]
 fn optional_requires_in_jest_setup_are_not_uncertain() {
     let d = tempfile::tempdir().unwrap();
@@ -652,7 +684,6 @@ try { require('./local-optional'); } catch (e) {}
     );
     assert!(affected(r, &["src/b.js"]).is_empty(), "no uncertainty");
     assert_eq!(affected(r, &["src/a.js"]), ["tests/a.test.js"]);
-    // Sound: the missing optional module was probed.
     write(r, "tests/local-optional.js", "module.exports = 1;\n");
     assert_eq!(
         affected(r, &["tests/local-optional.js"]),
@@ -660,10 +691,6 @@ try { require('./local-optional'); } catch (e) {}
     );
 }
 
-/// P13: only the tsconfig that governs a file (and its `extends` chain) is a
-/// content input. Project references checked on the way (and configs above the
-/// governing level) are not: editing a referenced package's tsconfig used to
-/// reach every file below the referencing config.
 #[test]
 fn only_the_governing_tsconfig_is_an_input() {
     let d = tempfile::tempdir().unwrap();
@@ -719,7 +746,6 @@ fn only_the_governing_tsconfig_is_an_input() {
         "import { a } from '@/a';\ntest('a', () => {});\n",
     );
     let test = ["apps/site/src/a.test.ts"];
-    // The governing config and its `extends` chain still select (sound).
     assert_eq!(affected(r, &["apps/site/tsconfig.json"]), test);
     assert_eq!(affected(r, &["apps/site/tsconfig.paths.json"]), test);
     assert_eq!(
@@ -727,12 +753,7 @@ fn only_the_governing_tsconfig_is_an_input() {
         test,
         "paths alias edge"
     );
-    // The solution above the governing config is not consulted: no input.
     assert!(affected(r, &["tsconfig.json"]).is_empty());
-    // References that don't govern the file, and their bases, are not inputs
-    // either: an edit that leaves alone what they include selects nothing. That
-    // is decided against the base revision
-    // (`crates/turborepo-trace/src/tsgovern.rs`).
     write(r, ".gitignore", ".turbo/trace/\n");
     git(r, &["init", "-q"]);
     git(r, &["add", "-A"]);
@@ -760,19 +781,12 @@ fn only_the_governing_tsconfig_is_an_input() {
         write(r, c, edited);
         assert!(since(r).is_empty(), "{c}: {:?}", since(r));
         git(r, &["checkout", "-q", "--", c]);
-        // Named as changed without a base revision, nothing says what the project
-        // included before: the files that consulted it count as changed.
         assert_eq!(affected(r, &[c]), test, "{c} without a base");
     }
-    // A config added between the file and its governing config is probed.
     write(r, "apps/site/src/tsconfig.json", "{}\n");
     assert_eq!(affected(r, &["apps/site/src/tsconfig.json"]), test);
 }
 
-/// Scoped uncertainty: a read of a directory's files truncated at
-/// `--max-glob` is covered by its directory. Edits, additions and deletions
-/// inside it select the test; edits outside don't. An open uncertainty still
-/// selects on any change, and `eval` is ignored unless `--strict-eval`.
 #[test]
 fn covered_uncertainty_selects_only_inside_its_scope() {
     let d = tempfile::tempdir().unwrap();
@@ -811,16 +825,13 @@ fn covered_uncertainty_selects_only_inside_its_scope() {
     }
     ok(r, &["graph", "build", "--max-glob", "2"]);
 
-    // Outside every scope: only the open uncertainty selects.
     assert_eq!(affected(r, &["other/x.txt"]), ["test/open.test.js"]);
-    // Inside the scope: an edit, an addition, a deletion.
     let both = ["test/open.test.js", "test/scan.test.js"];
     assert_eq!(affected(r, &["data/a.txt"]), both, "edit");
     write(r, "data/d.txt", "d");
     assert_eq!(affected(r, &["data/d.txt"]), both, "add");
     std::fs::remove_file(r.join("data/b.txt")).unwrap();
     assert_eq!(affected(r, &["data/b.txt"]), both, "delete");
-    // The open uncertainty selects on any change; eval only with --strict-eval.
     assert_eq!(
         affected(r, &["src/plain.js"]),
         ["test/open.test.js", "test/plain.test.js"]
@@ -845,7 +856,6 @@ fn covered_uncertainty_selects_only_inside_its_scope() {
         ]
     );
 
-    // Reported: --explain names the scope or the ignored eval, JSON counts them.
     let ex = ok(
         r,
         &[
@@ -892,13 +902,8 @@ fn covered_uncertainty_selects_only_inside_its_scope() {
     assert_eq!(json["uncertainty"]["open"], 1, "{json}");
 }
 
-/// Uncertainty that something else already covers doesn't put a test on the
-/// "always selected" floor: an import that
-/// doesn't resolve is covered by the paths its resolution probed, and a read of
-/// a path from the environment is an input from outside the repository.
-/// `--strict` counts both.
 #[test]
-fn unresolved_imports_and_env_reads_are_not_open() {
+fn unresolved_imports_are_probed_but_env_reads_stay_open() {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
     write(r, "package.json", r#"{"name":"r","version":"1.0.0"}"#);
@@ -911,8 +916,6 @@ fn unresolved_imports_and_env_reads_are_not_open() {
     write(
         r,
         "src/env-read.js",
-        // A value derived from the variable: the env registry does not resolve it (a bare
-        // `process.env.DATA_FILE` that nothing assigns would leave no record at all).
         "const fs = require('fs');\nmodule.exports = \
          fs.readFileSync(process.env.DATA_FILE.split(':')[0], 'utf8');\n",
     );
@@ -932,28 +935,38 @@ fn unresolved_imports_and_env_reads_are_not_open() {
     write(r, "docs/readme.txt", "x");
     ok(r, &["graph", "build"]);
 
-    // An unrelated change selects only the test that loads a module named by the
-    // environment: that one executes code nothing bounds.
-    assert_eq!(affected(r, &["docs/readme.txt"]), ["test/env-load.test.js"]);
+    assert_eq!(
+        affected(r, &["docs/readme.txt"]),
+        ["test/env-load.test.js", "test/env-read.test.js"]
+    );
     assert_eq!(
         affected(r, &["src/plain.js"]),
-        ["test/env-load.test.js", "test/plain.test.js"]
+        [
+            "test/env-load.test.js",
+            "test/env-read.test.js",
+            "test/plain.test.js"
+        ]
     );
-    // The missing module appears: the import now resolves, and its test is
-    // selected.
     write(r, "src/not-there.js", "module.exports = 2;\n");
     assert_eq!(
         affected(r, &["src/not-there.js"]),
-        ["test/env-load.test.js", "test/missing-dep.test.js"]
+        [
+            "test/env-load.test.js",
+            "test/env-read.test.js",
+            "test/missing-dep.test.js"
+        ]
     );
     std::fs::remove_file(r.join("src/not-there.js")).unwrap();
     assert_eq!(
         affected(r, &["src/not-there.js"]),
-        ["test/env-load.test.js", "test/missing-dep.test.js"],
+        [
+            "test/env-load.test.js",
+            "test/env-read.test.js",
+            "test/missing-dep.test.js"
+        ],
         "deleted again"
     );
 
-    // --strict: every record counts.
     let strict = ok(
         r,
         &[
@@ -974,7 +987,6 @@ fn unresolved_imports_and_env_reads_are_not_open() {
         ]
     );
 
-    // Reported: --explain says why they don't count, and the JSON counts them.
     let ex = ok(
         r,
         &[
@@ -996,7 +1008,7 @@ fn unresolved_imports_and_env_reads_are_not_open() {
         "{ex}"
     );
     assert!(
-        ex.contains("ignored by default src/env-read.js:2 env_dependent (--strict counts it)"),
+        ex.contains("uncertain (env_dependent) src/env-read.js"),
         "{ex}"
     );
     let json = ok(
@@ -1012,7 +1024,7 @@ fn unresolved_imports_and_env_reads_are_not_open() {
         ],
     );
     let v: serde_json::Value = serde_json::from_str(&json).unwrap();
-    assert_eq!(v["uncertainty"]["open"], 1, "{json}");
+    assert_eq!(v["uncertainty"]["open"], 2, "{json}");
     assert_eq!(v["uncertainty"]["probed"], 1, "{json}");
-    assert_eq!(v["uncertainty"]["ignored"], 1, "{json}");
+    assert_eq!(v["uncertainty"]["ignored"], 0, "{json}");
 }

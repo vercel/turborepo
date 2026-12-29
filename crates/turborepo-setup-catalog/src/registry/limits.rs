@@ -18,6 +18,7 @@
 use std::{collections::BTreeSet, fmt};
 
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+use turborepo_turbo_json::MAX_PACKAGE_ID_BYTES;
 
 use super::{Position, Problem};
 
@@ -26,6 +27,7 @@ const MAX_EXPRESSION_BYTES: usize = 512;
 const MAX_EXPRESSION_DEPTH: usize = 16;
 const MAX_VERSION_PREFIXES: usize = 32;
 const MAX_VERSION_PREFIX_BYTES: usize = 128;
+pub(super) const MAX_ALIASES: usize = 4096;
 
 /// The words and operators of the expressions in the bundled registry. A
 /// catalog refresh that needs another one fails the test that loads the
@@ -74,6 +76,10 @@ pub enum Limit {
     VersionPrefixes,
     #[error("a version prefix is longer than {MAX_VERSION_PREFIX_BYTES} bytes")]
     VersionPrefixTooLong,
+    #[error("a package ID is longer than {MAX_PACKAGE_ID_BYTES} bytes")]
+    PackageIdTooLong,
+    #[error("a registry has more than {MAX_ALIASES} aliases")]
+    AliasesTooMany,
 }
 
 /// What a value is to the recipe reader, by the key it is under.
@@ -85,6 +91,8 @@ enum Node {
     Constraint,
     Filter,
     VersionPrefix,
+    Aliases,
+    AliasItem,
     Other,
 }
 
@@ -97,6 +105,7 @@ impl Node {
             "version_constraint" => Self::Constraint,
             "version_filter" => Self::Filter,
             "version_prefix" => Self::VersionPrefix,
+            "aliases" => Self::Aliases,
             _ => Self::Other,
         }
     }
@@ -106,11 +115,21 @@ impl Node {
 struct Walked {
     /// The distinct version prefixes of the package being walked.
     prefixes: Option<BTreeSet<String>>,
+    /// How many alias entries the document carries, after alias expansion.
+    aliases: usize,
     /// The limit that stopped the walk. The decoder's error carries only text.
     broken: Option<Limit>,
 }
 
 impl Walked {
+    fn alias(&mut self) -> Result<(), Limit> {
+        self.aliases = self.aliases.saturating_add(1);
+        match self.aliases > MAX_ALIASES {
+            true => Err(Limit::AliasesTooMany),
+            false => Ok(()),
+        }
+    }
+
     fn text(&mut self, node: Node, text: &str) -> Result<(), Limit> {
         if text.contains("{{") {
             if !text.is_ascii() {
@@ -284,6 +303,7 @@ impl<'de> Visitor<'de> for Walk<'_> {
     fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<Node, A::Error> {
         let item = match self.node {
             Node::Packages => Node::Package,
+            Node::Aliases => Node::AliasItem,
             _ => Node::Other,
         };
         while seq.next_element_seed(self.at(item))?.is_some() {}
@@ -291,6 +311,12 @@ impl<'de> Visitor<'de> for Walk<'_> {
     }
 
     fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Node, A::Error> {
+        if self.node == Node::AliasItem
+            && let Err(limit) = self.walked.alias()
+        {
+            self.walked.broken = Some(limit);
+            return Err(<A::Error as de::Error>::custom(limit));
+        }
         let package = self.node == Node::Package;
         if package {
             self.walked.prefixes = Some(BTreeSet::new());

@@ -15,8 +15,12 @@ pub enum SocketOpenError {
     /// Returned when there is an IO error opening the socket,
     /// such as the path being too long, or the path being
     /// invalid.
-    #[error("IO error: {0}")]
-    Io(#[from] std::io::Error),
+    #[error("IO error: {source}")]
+    Io {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("pidlock error: {0}")]
     LockError(#[from] pidlock::PidlockError),
 }
@@ -87,13 +91,14 @@ pub async fn listen_socket(
     SocketOpenError,
 > {
     #[cfg(any(unix, windows))]
-    secure_socket_dir(sock_path)?;
+    secure_socket_dir(sock_path).map_err(|source| crate::endpoint::SocketOpenError::Io {
+        operation: "listen_socket",
+        source,
+    })?;
 
     let mut lock = pidlock::Pidlock::new(pid_path.as_std_path().to_owned());
 
     trace!("acquiring pidlock");
-    // this will fail if the pid is already owned
-    // todo: make sure we fall back and handle this
     lock.acquire()?;
     sock_path.remove_file().ok();
 
@@ -102,8 +107,18 @@ pub async fn listen_socket(
 
     #[cfg(unix)]
     {
-        let listener = tokio::net::UnixListener::bind(sock_path)?;
-        set_private_socket_permissions(sock_path)?;
+        let listener = tokio::net::UnixListener::bind(sock_path).map_err(|source| {
+            crate::endpoint::SocketOpenError::Io {
+                operation: "listen_socket",
+                source,
+            }
+        })?;
+        set_private_socket_permissions(sock_path).map_err(|source| {
+            crate::endpoint::SocketOpenError::Io {
+                operation: "listen_socket",
+                source,
+            }
+        })?;
 
         Ok((
             lock,
@@ -128,16 +143,28 @@ pub async fn listen_socket(
     {
         use tokio_util::compat::FuturesAsyncReadCompatExt;
 
-        let listener = Arc::new(uds_windows::UnixListener::bind(sock_path)?);
+        let listener = Arc::new(
+            uds_windows::UnixListener::bind(sock_path).map_err(|source| SocketOpenError::Io {
+                operation: "listen_socket",
+                source,
+            })?,
+        );
         if sock_path.exists() {
-            secure_socket_file(sock_path)?;
+            secure_socket_file(sock_path).map_err(|source| SocketOpenError::Io {
+                operation: "listen_socket",
+                source,
+            })?;
         }
-        listener.set_nonblocking(true)?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|source| SocketOpenError::Io {
+                operation: "listen_socket",
+                source,
+            })?;
 
         let stream = futures::stream::unfold(listener, move |listener| {
             let task_running = running.clone();
             async move {
-                // ensure the underlying thread is aborted on drop
                 let task_listener = listener.clone();
                 let task = tokio::task::spawn_blocking(move || {
                     loop {
@@ -234,7 +261,9 @@ mod windows_security {
         System::Threading::{GetCurrentProcess, OpenProcessToken},
     };
 
-    pub fn ensure_current_user_owns_path(path: &AbsoluteSystemPath) -> Result<(), std::io::Error> {
+    pub(crate) fn ensure_current_user_owns_path(
+        path: &AbsoluteSystemPath,
+    ) -> Result<(), std::io::Error> {
         let current_user = current_user_sid()?;
         let owner = path_owner_sid(path)?;
 
@@ -248,7 +277,7 @@ mod windows_security {
         }
     }
 
-    pub fn set_owner_only_dacl(
+    pub(crate) fn set_owner_only_dacl(
         path: &AbsoluteSystemPath,
         inherit_to_children: bool,
     ) -> Result<(), std::io::Error> {
@@ -696,7 +725,6 @@ mod test {
         let repo_root = AbsoluteSystemPathBuf::try_from(tmp_dir.path()).unwrap();
         let paths = Paths::from_repo_root(&repo_root).unwrap();
         paths.pid_file.ensure_dir().unwrap();
-        // A pid that will never be running and is guaranteed not to be us
         paths.pid_file.create_with_contents("100000").unwrap();
 
         let running = Arc::new(AtomicBool::new(true));
@@ -815,11 +843,6 @@ mod test {
         let running = Arc::new(AtomicBool::new(true));
         let result = listen_socket(&paths.pid_file, &paths.sock_file, running).await;
 
-        // Note: PidLock doesn't implement Debug, so we can't unwrap_err()
-
-        // todo: update this test. we should delete the socket file first, remove the
-        // pid file, and start a new daemon. the old one should just time
-        // out, and this should not error.
         if let Err(err) = result {
             assert_matches!(err, SocketOpenError::LockError(PidlockError::AlreadyOwned));
         } else {

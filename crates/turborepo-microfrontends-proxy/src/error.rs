@@ -9,8 +9,12 @@ pub enum ProxyError {
     #[error("HTTP error: {0}")]
     Http(#[from] hyper::http::Error),
 
-    #[error("IO error: {0}")]
-    Io(#[from] std::io::Error),
+    #[error("IO error: {source}")]
+    Io {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
 
     #[error("Configuration error: {0}")]
     Config(String),

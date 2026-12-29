@@ -2,20 +2,19 @@ use std::{collections::HashSet, fs, sync::Arc};
 
 use serde_json::json;
 use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
-use turborepo_engine::Building;
-use turborepo_filewatch::PackageChangeEvent;
 use turborepo_repository::{
     discovery::{DiscoveryResponse, WorkspaceData},
-    package_graph::{PackageGraph, PackageName},
+    package_graph::PackageName,
     package_json::PackageJson,
-    package_manager::PackageManager,
+    package_manager::JsPackageManager,
     toolchain::{
-        DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
-        DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId,
-        WorkspaceRoot,
+        DiscoveredPackage, DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor,
+        ToolchainId, WorkspaceRoot,
     },
 };
-use turborepo_task_filter::Engine;
+use turborepo_repository_watcher::PackageChangeEvent;
+use turborepo_task_filter::TaskGraph;
+use turborepo_task_graph::Building;
 use turborepo_task_id::TaskId;
 use turborepo_types::{TaskDefinition, TaskInputs};
 
@@ -33,39 +32,45 @@ impl RepositoryContributor for NativeContributor {
         self.toolchain.clone()
     }
 
-    fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-        Box::pin(async move {
-            let manifest = self
-                .root
-                .join_components(&self.manifest.split('/').collect::<Vec<_>>());
-            Ok(DiscoveredPackages::new(
-                vec![DiscoveredPackage::package(
-                    Some(self.package.into()),
-                    manifest,
-                )],
-                vec![WorkspaceRoot::new(
-                    self.toolchain.as_str(),
-                    self.root.clone(),
-                )],
-            ))
-        })
+    fn discover_packages(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackages,
+        turborepo_repository::toolchain::Error,
+    > {
+        let manifest = self
+            .root
+            .join_components(&self.manifest.split('/').collect::<Vec<_>>());
+        Ok(DiscoveredPackages::new(
+            vec![DiscoveredPackage::package(
+                Some(self.package.into()),
+                manifest,
+            )],
+            vec![WorkspaceRoot::new(
+                self.toolchain.as_str(),
+                self.root.clone(),
+            )],
+        ))
     }
 
-    fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-        Box::pin(async move {
-            let packages = self.discover_packages().await?;
-            Ok(DiscoveredPackageScopes::from_full_observation(
-                packages.packages(),
-                packages.workspace_roots(),
-            ))
-        })
+    fn discover_package_scopes(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackageScopes,
+        turborepo_repository::toolchain::Error,
+    > {
+        let packages = self.discover_packages()?;
+        Ok(DiscoveredPackageScopes::from_full_observation(
+            packages.packages(),
+            packages.workspace_roots(),
+        ))
     }
 }
 
 fn changed(paths: &[&str]) -> HashSet<AnchoredSystemPathBuf> {
     paths
         .iter()
-        .map(|path| AnchoredSystemPathBuf::from_raw(path).unwrap())
+        .map(|path| AnchoredSystemPathBuf::try_from(*path).unwrap())
         .collect()
 }
 
@@ -94,10 +99,10 @@ async fn mixed_toolchain_watch_selects_impacted_tasks_and_partial_reruns_without
 
     let web_manifest = root.join_components(&["packages", "web", "package.json"]);
     let discovery = DiscoveryResponse {
-        package_manager: PackageManager::Npm,
+        package_manager: JsPackageManager::npm(),
         workspaces: vec![WorkspaceData::new(web_manifest.clone(), None).unwrap()],
     };
-    let mut builder = PackageGraph::builder(&root, PackageJson::default())
+    let mut builder = turborepo_javascript::graph_builder(&root, PackageJson::default())
         .with_package_discovery(move || {
             let discovery = discovery.clone();
             async move { Ok(discovery) }
@@ -105,8 +110,9 @@ async fn mixed_toolchain_watch_selects_impacted_tasks_and_partial_reruns_without
         .with_package_json_loader(move |path: &turbopath::AbsoluteSystemPath| {
             (path == web_manifest.as_ref())
                 .then(|| PackageJson::from_value(json!({"name": "web"})).unwrap())
-                .ok_or_else(|| {
-                    std::io::Error::new(std::io::ErrorKind::NotFound, "unknown manifest").into()
+                .ok_or_else(|| turborepo_repository::package_json::Error::Io {
+                    operation: "manifest_loader",
+                    source: std::io::Error::new(std::io::ErrorKind::NotFound, "unknown manifest"),
                 })
         });
     for (toolchain, package, manifest) in [
@@ -151,7 +157,7 @@ async fn mixed_toolchain_watch_selects_impacted_tasks_and_partial_reruns_without
         inputs: TaskInputs::new(vec![pattern.into()]),
         ..Default::default()
     };
-    let mut engine: Engine<Building> = Engine::new();
+    let mut engine: TaskGraph<Building> = TaskGraph::new();
     for (id, definition) in [
         (web.clone(), input("src/main.ts")),
         (
@@ -231,15 +237,11 @@ async fn mixed_toolchain_watch_selects_impacted_tasks_and_partial_reruns_without
         );
     }
 
-    // A persistent, non-interruptible dev task cannot restart on input changes.
     let dev_only = task_input_selection
         .impacted_by(&packages(&["web"]), &changed(&["packages/web/dev.config"]));
     assert!(dev_only.packages.is_empty());
     assert!(dev_only.stoppable_ids.is_empty());
 
-    // A file outside an interruptible persistent task's inputs must not
-    // restart it. This pure selection decision used to cost a live watcher
-    // plus three ten-second negative assertions in the CLI suite.
     let outside_inputs =
         task_input_selection.impacted_by(&packages(&["web"]), &changed(&["packages/web/notes.md"]));
     assert!(outside_inputs.packages.is_empty());
@@ -260,8 +262,6 @@ async fn mixed_toolchain_watch_selects_impacted_tasks_and_partial_reruns_without
         "deleted files do not match existing task inputs"
     );
 
-    // A package-aware run (and the task-input fallback without file paths)
-    // restarts only the affected task graph's package owners.
     let package_selection = WatchTaskSelection {
         task_inputs: false,
         ..task_input_selection
@@ -297,9 +297,6 @@ async fn mixed_toolchain_watch_selects_impacted_tasks_and_partial_reruns_without
         matches!(partial, ChangedPackages::Some { ref packages, .. } if names(packages) == HashSet::from(["go-app".into()]))
     );
 
-    // A root task configuration change affects all restartable domains; a
-    // Rediscover event supersedes pending partial work and bypasses the watched
-    // package filter, ready for RunBuilder's full-graph path.
     let all = task_input_selection.impacted_by(&packages(&["web"]), &changed(&["turbo.json"]));
     assert_eq!(
         names(&all.packages),
@@ -319,7 +316,10 @@ async fn mixed_toolchain_watch_selects_impacted_tasks_and_partial_reruns_without
     assert!(matches!(rediscovered, ChangedPackages::All));
     assert!(package_graph_invalidated(
         &changed(&["crates/cargo/Cargo.toml"]),
-        graph.package_manager().map(|pm| pm.lockfile_name()),
+        graph
+            .javascript()
+            .package_manager()
+            .map(|pm| pm.lockfile_name()),
         &turborepo_repository::toolchain::WatchSpec {
             definition_file_names: vec![
                 "Cargo.toml".into(),

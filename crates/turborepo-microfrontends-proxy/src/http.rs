@@ -42,7 +42,6 @@ pub(crate) async fn forward_request(
     remote_addr: SocketAddr,
     http_client: HttpClient,
 ) -> Result<Response<Incoming>, Box<dyn std::error::Error + Send + Sync>> {
-    // Validate port to prevent SSRF attacks
     validate_port(port).map_err(|e| {
         warn!(
             "Port validation failed for {} (port {}): {}",
@@ -212,36 +211,33 @@ fn normalize_fallback_url(
     fallback_base: &str,
     path: &str,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    // Ensure the base has a scheme
     let base = if fallback_base.starts_with("http://") || fallback_base.starts_with("https://") {
         fallback_base.to_string()
     } else {
         format!("https://{fallback_base}")
     };
 
-    // Parse the base URL - this validates it's well-formed
     let base_url = url::Url::parse(&base).map_err(|e| format!("Invalid fallback base URL: {e}"))?;
 
-    // Store the original host for validation
     let original_host = base_url
         .host()
         .ok_or("Fallback base URL must have a host")?;
 
-    // Normalize the path - if empty, use "/"
     let normalized_path = if path.is_empty() { "/" } else { path };
 
-    // Use join() to safely combine base with path
-    // This automatically normalizes .. segments and prevents directory traversal
     let final_url = base_url
         .join(normalized_path)
         .map_err(|e| format!("Invalid path for fallback URL: {e}"))?;
 
-    // Security check: verify the host hasn't changed
-    // This prevents attacks using absolute URLs or protocol-relative URLs in the
-    // path
     let final_host = final_url.host().ok_or("Final URL must have a host")?;
     if final_host != original_host {
         return Err("Path must not change the fallback host".into());
+    }
+    if final_url.scheme() != base_url.scheme() {
+        return Err("Path must not change the fallback scheme".into());
+    }
+    if final_url.port_or_known_default() != base_url.port_or_known_default() {
+        return Err("Path must not change the fallback port".into());
     }
 
     Ok(final_url.to_string())
@@ -318,19 +314,15 @@ mod tests {
 
     #[test]
     fn test_normalize_fallback_url_path_traversal_prevention() {
-        // Test basic path traversal attempt with ../
         let result = normalize_fallback_url("example.com", "/docs/../etc/passwd");
         assert!(result.is_ok());
         // The url crate normalizes this to /etc/passwd (which is still on example.com)
         assert_eq!(result.unwrap(), "https://example.com/etc/passwd");
 
-        // Test multiple .. segments
         let result = normalize_fallback_url("example.com/app/api", "/../../../etc/passwd");
         assert!(result.is_ok());
-        // Normalized to root, then etc/passwd
         assert_eq!(result.unwrap(), "https://example.com/etc/passwd");
 
-        // Test that we stay on the same host even with traversal
         let result = normalize_fallback_url("https://example.com/base", "/../../test");
         assert!(result.is_ok());
         let url = result.unwrap();
@@ -340,7 +332,6 @@ mod tests {
 
     #[test]
     fn test_normalize_fallback_url_absolute_url_rejection() {
-        // Test that absolute URLs in path are rejected if they change the host
         let result = normalize_fallback_url("example.com", "https://evil.com/attack");
         assert!(result.is_err());
         let err = result.unwrap_err();
@@ -349,7 +340,6 @@ mod tests {
                 .contains("Path must not change the fallback host")
         );
 
-        // Test protocol-relative URL
         let result = normalize_fallback_url("example.com", "//evil.com/attack");
         assert!(result.is_err());
         let err = result.unwrap_err();
@@ -360,8 +350,46 @@ mod tests {
     }
 
     #[test]
+    fn test_normalize_fallback_url_rejects_authority_change() {
+        let result = normalize_fallback_url("http://localhost:8080", "//localhost:3001/secret");
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Path must not change the fallback port")
+        );
+
+        let result = normalize_fallback_url("https://example.com", "//example.com:8443/attack");
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Path must not change the fallback port")
+        );
+
+        let result = normalize_fallback_url("https://example.com", "http://example.com/attack");
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Path must not change the fallback scheme")
+        );
+
+        assert_eq!(
+            normalize_fallback_url("http://localhost", "//localhost:80/docs").unwrap(),
+            "http://localhost/docs"
+        );
+        assert_eq!(
+            normalize_fallback_url("https://example.com", "//example.com:443/docs").unwrap(),
+            "https://example.com/docs"
+        );
+    }
+
+    #[test]
     fn test_normalize_fallback_url_encoded_traversal() {
-        // Test URL-encoded path traversal (the url crate handles decoding)
         let result = normalize_fallback_url("example.com", "/docs/%2e%2e/etc/passwd");
         assert!(result.is_ok());
         // The url crate will decode and normalize this
@@ -372,7 +400,6 @@ mod tests {
 
     #[test]
     fn test_normalize_fallback_url_stays_on_host() {
-        // Verify that various path manipulations keep us on the same host
         let test_cases = vec![
             ("example.com", "/normal/path"),
             ("example.com", "/path/./with/./dots"),
@@ -389,7 +416,6 @@ mod tests {
                 url.contains("example.com"),
                 "URL {url} doesn't contain example.com"
             );
-            // Ensure no .. remains in the final URL
             assert!(!url.contains(".."), "URL {url} still contains ..");
         }
     }

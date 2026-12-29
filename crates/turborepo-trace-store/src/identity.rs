@@ -146,18 +146,11 @@ pub const LOCKFILES: &[&str] = &[
     "bun.lock",
 ];
 
-/// Parses the JS lockfile on first use.
-type LockLoader = Box<dyn Fn() -> Option<Lockfile> + Send + Sync>;
-
 /// Resolves identities, memoized per package root.
 pub struct Identities {
     boundaries: Vec<PackageBoundary>,
-    /// The repository root ([`Identities::with_repo`]).
     repo: Option<PathBuf>,
-    /// The JS lockfile, parsed when first needed (a warm refresh that reuses
-    /// every shard never parses it).
-    lock: std::sync::OnceLock<Option<Lockfile>>,
-    lock_loader: Option<LockLoader>,
+    lock: Option<Lockfile>,
     locks: Locks,
     provider: Option<Arc<dyn IdentityProvider>>,
     memo: Mutex<HashMap<PathBuf, Option<Identity>>>,
@@ -167,7 +160,7 @@ impl std::fmt::Debug for Identities {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Identities")
             .field("boundaries", &self.boundaries)
-            .field("lock", &self.lock.get().map(|l| l.is_some()))
+            .field("lock", &self.lock.is_some())
             .field("locks", &self.locks.locks.len())
             .field("provider", &self.provider.is_some())
             .finish()
@@ -180,34 +173,11 @@ impl Identities {
         Identities {
             boundaries,
             repo: None,
-            lock: std::sync::OnceLock::from(lock),
-            lock_loader: None,
+            lock,
             locks: Locks::default(),
             provider: None,
             memo: Mutex::new(HashMap::new()),
         }
-    }
-
-    /// Identities whose JS lockfile is parsed by `loader` on first use.
-    pub fn with_lazy_lock(
-        boundaries: Vec<PackageBoundary>,
-        loader: impl Fn() -> Option<Lockfile> + Send + Sync + 'static,
-    ) -> Self {
-        Identities {
-            boundaries,
-            repo: None,
-            lock: std::sync::OnceLock::new(),
-            lock_loader: Some(Box::new(loader)),
-            locks: Locks::default(),
-            provider: None,
-            memo: Mutex::new(HashMap::new()),
-        }
-    }
-
-    fn lock(&self) -> Option<&Lockfile> {
-        self.lock
-            .get_or_init(|| self.lock_loader.as_ref().and_then(|f| f()))
-            .as_ref()
     }
 
     /// Adds a language identity provider (see the module docs).
@@ -266,7 +236,6 @@ impl Identities {
         self
     }
 
-    /// Where the part of `path` starts that marker segments are looked for in.
     fn local_offset(&self, path: &Path) -> usize {
         self.repo
             .as_deref()
@@ -328,7 +297,7 @@ impl Identities {
     /// The lockfile integrity of `name@version`: the first entry with an
     /// integrity, by lockfile id, so peer-dependency variants agree.
     pub fn integrity(&self, name: &str, version: &str) -> Option<String> {
-        let lock = self.lock()?;
+        let lock = self.lock.as_ref()?;
         let mut cands: Vec<_> = lock
             .packages_named(name)
             .filter(|p| p.version == version)
@@ -344,7 +313,7 @@ impl Identities {
     /// the root `node_modules`). Used when nothing is installed: the
     /// package node is then keyed by the lockfile entry alone.
     pub fn lock_resolve(&self, importer: &str, name: &str) -> Option<LockTarget> {
-        let lock = self.lock()?;
+        let lock = self.lock.as_ref()?;
         let imp = if importer.is_empty() { "." } else { importer };
         let r = lock
             .resolve(imp, name)
@@ -382,20 +351,8 @@ pub fn load_lockfiles(
     root: &Path,
     files: &[String],
 ) -> (Option<Lockfile>, Locks, Vec<(String, String)>) {
-    load_lockfiles_inner(root, files, true)
-}
-
-fn load_lockfiles_inner(
-    root: &Path,
-    files: &[String],
-    parse_js: bool,
-) -> (Option<Lockfile>, Locks, Vec<(String, String)>) {
     use turborepo_trace_lockfile::{LockfileKind, gosum, parse};
-    let (lock, mut hashes) = if parse_js {
-        load_lockfile(root)
-    } else {
-        (None, lockfile_hashes(root))
-    };
+    let (lock, mut hashes) = load_lockfile(root);
     let mut locks = Locks::default();
     let hash = |b: &[u8]| format!("{:032x}", xxhash_rust::xxh3::xxh3_128(b));
     for f in files {
@@ -411,7 +368,6 @@ fn load_lockfiles_inner(
         hashes.push((f.clone(), hash(&bytes)));
         let text = String::from_utf8_lossy(&bytes);
         let parsed = if kind == LockfileKind::GoSum {
-            // `go.sum` hashes are keyed through the module's `go.mod` requirements.
             let go_mod = f.strip_suffix("go.sum").map(|d| format!("{d}go.mod"));
             match go_mod.and_then(|m| std::fs::read_to_string(root.join(m)).ok()) {
                 Some(m) => gosum::parse(&m, Some(&text)),
@@ -429,37 +385,6 @@ fn load_lockfiles_inner(
     (lock, locks, hashes)
 }
 
-/// [`load_lockfiles`] without parsing the JS lockfile: returns the root and a
-/// loader for it (the first of [`LOCKFILES`] that parses, as [`load_lockfile`])
-/// instead.
-pub fn load_lockfiles_deferred(
-    root: &Path,
-    files: &[String],
-) -> (
-    impl Fn() -> Option<Lockfile> + Send + Sync + 'static,
-    Locks,
-    Vec<(String, String)>,
-) {
-    let (_, locks, hashes) = load_lockfiles_inner(root, files, false);
-    let root = root.to_path_buf();
-    (move || load_lockfile(&root).0, locks, hashes)
-}
-
-/// `(file name, xxh3-128 hex)` of every JS lockfile present at `root`.
-fn lockfile_hashes(root: &Path) -> Vec<(String, String)> {
-    LOCKFILES
-        .iter()
-        .filter_map(|name| {
-            let bytes =
-                read_regular_file_bounded_bytes(root.join(name), MAX_METADATA_FILE_BYTES).ok()?;
-            Some((
-                name.to_string(),
-                format!("{:032x}", xxhash_rust::xxh3::xxh3_128(&bytes)),
-            ))
-        })
-        .collect()
-}
-
 /// Finds and parses the repository lockfile. Returns the parsed lockfile (if
 /// any parses) and `(file name, xxh3-128 hex)` for every lockfile present.
 pub fn load_lockfile(root: &Path) -> (Option<Lockfile>, Vec<(String, String)>) {
@@ -467,7 +392,7 @@ pub fn load_lockfile(root: &Path) -> (Option<Lockfile>, Vec<(String, String)>) {
     let mut lock = None;
     for name in LOCKFILES {
         let p = root.join(name);
-        let Ok(bytes) = std::fs::read(&p) else {
+        let Ok(bytes) = read_regular_file_bounded_bytes(&p, MAX_METADATA_FILE_BYTES) else {
             continue;
         };
         hashes.push((

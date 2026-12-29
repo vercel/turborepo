@@ -13,6 +13,12 @@
     },
     "test": {
       "command": ["pnpm", "exec", "jest"],
+      // The conformance table lives with the Rust crate that owns repository
+      // facts; the TypeScript suite reads the same rows.
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/crates/turborepo-repository/tests/fixtures/repository-conformance/**"
+      ],
       "tags": ["ci"]
     },
     "lint:prettier": {

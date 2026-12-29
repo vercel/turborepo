@@ -5,8 +5,8 @@ use std::{
 
 use miette::NamedSource;
 use tracing::info_span;
-use turborepo_errors::Spanned;
 use turborepo_repository::package_graph::{PackageName, PackageNode};
+use turborepo_spanned::Spanned;
 
 use crate::{
     BoundariesContext, BoundariesDiagnostic, Error, PackageGraphProvider, Permissions, Rule,
@@ -79,10 +79,6 @@ where
     G: PackageGraphProvider,
     T: TurboJsonProvider,
 {
-    // We allow "punning" the package name as a tag, so if the allow list contains
-    // the package name, then we have a tag in the allow list
-    // Likewise, if the allow list is empty, then we vacuously have a tag in the
-    // allow list
     let matching_name = |list: &Spanned<HashSet<String>>| {
         package_names(ctx.pkg_dep_graph, relation_package_name).find(|name| list.contains(*name))
     };
@@ -92,14 +88,9 @@ where
         && let Some(name) = matching_name(deny_list)
     {
         let (span, text) = package_name_source
-            .map(|name| name.span_and_text("package.json"))
-            .map(|(span, text)| (span, crate::into_shared_source(text)))
+            .map(|name| name.span_and_shared_text("package.json"))
             .unwrap_or_else(|| (None, NamedSource::new("package.json", Arc::from(""))));
-        let deny_list_spanned = deny_list.to(());
-        let (deny_list_span, deny_list_text) = {
-            let (span, text) = deny_list_spanned.span_and_text("turbo.json");
-            (span, crate::into_shared_source(text))
-        };
+        let (deny_list_span, deny_list_text) = deny_list.to(()).span_and_shared_text("turbo.json");
 
         return Ok(Some(BoundariesDiagnostic::DeniedTag {
             source_package_name: package_name.clone(),
@@ -124,15 +115,9 @@ where
         if let Some(deny_list) = deny_list
             && deny_list.contains(tag.as_inner())
         {
-            let (span, text) = {
-                let (span, text) = tag.span_and_text("turbo.json");
-                (span, crate::into_shared_source(text))
-            };
-            let deny_list_spanned = deny_list.to(());
-            let (deny_list_span, deny_list_text) = {
-                let (span, text) = deny_list_spanned.span_and_text("turbo.json");
-                (span, crate::into_shared_source(text))
-            };
+            let (span, text) = tag.span_and_shared_text("turbo.json");
+            let (deny_list_span, deny_list_text) =
+                deny_list.to(()).span_and_shared_text("turbo.json");
 
             return Ok(Some(BoundariesDiagnostic::DeniedTag {
                 source_package_name: package_name.clone(),
@@ -149,10 +134,7 @@ where
     }
 
     if !has_tag_in_allowlist {
-        let (span, text) = {
-            let (span, text) = tags_span.span_and_text("turbo.json");
-            (span, crate::into_shared_source(text))
-        };
+        let (span, text) = tags_span.span_and_shared_text("turbo.json");
         let help = span.is_none().then(|| {
             format!("`{relation_package_name}` doesn't any tags defined in its `turbo.json` file")
         });
@@ -160,10 +142,8 @@ where
         let allow_list_spanned = allow_list
             .map(|allow_list| allow_list.to(()))
             .unwrap_or_default();
-        let (allow_list_span, allow_list_text) = {
-            let (span, text) = allow_list_spanned.span_and_text("turbo.json");
-            (span, crate::into_shared_source(text))
-        };
+        let (allow_list_span, allow_list_text) =
+            allow_list_spanned.span_and_shared_text("turbo.json");
 
         return Ok(Some(BoundariesDiagnostic::NoTagInAllowlist {
             source_package_name: package_name.clone(),
@@ -181,9 +161,9 @@ where
     Ok(None)
 }
 
-struct CachedRelations<'a, 'b> {
-    dependencies: &'a [&'b PackageNode],
-    ancestors: &'a [&'b PackageNode],
+struct CachedRelations<'a> {
+    dependencies: &'a [PackageName],
+    ancestors: &'a [PackageName],
 }
 
 /// Check tag rules against precomputed dependency/ancestor sets.
@@ -199,7 +179,7 @@ fn check_tag_with_cache<G, T>(
     dependents: Option<&ProcessedPermissions>,
     pkg: &PackageNode,
     package_name_source: Option<&Spanned<()>>,
-    cached: &CachedRelations<'_, '_>,
+    cached: &CachedRelations<'_>,
 ) -> Result<(), Error>
 where
     G: PackageGraphProvider,
@@ -207,19 +187,13 @@ where
 {
     if let Some(dependency_permissions) = dependencies {
         for dependency in cached.dependencies {
-            if matches!(dependency, PackageNode::Root) {
-                continue;
-            }
-
-            let dependency_tags = ctx
-                .turbo_json_provider
-                .package_tags(dependency.as_package_name());
+            let dependency_tags = ctx.turbo_json_provider.package_tags(dependency);
 
             diagnostics.extend(validate_relation(
                 ctx,
                 pkg.as_package_name(),
                 package_name_source,
-                dependency.as_package_name(),
+                dependency,
                 dependency_tags,
                 dependency_permissions.allow.as_ref(),
                 dependency_permissions.deny.as_ref(),
@@ -229,17 +203,12 @@ where
 
     if let Some(dependent_permissions) = dependents {
         for dependent in cached.ancestors {
-            if matches!(dependent, PackageNode::Root) {
-                continue;
-            }
-            let dependent_tags = ctx
-                .turbo_json_provider
-                .package_tags(dependent.as_package_name());
+            let dependent_tags = ctx.turbo_json_provider.package_tags(dependent);
             diagnostics.extend(validate_relation(
                 ctx,
                 pkg.as_package_name(),
                 package_name_source,
-                dependent.as_package_name(),
+                dependent,
                 dependent_tags,
                 dependent_permissions.allow.as_ref(),
                 dependent_permissions.deny.as_ref(),
@@ -258,13 +227,9 @@ fn check_if_package_name_is_tag(
 ) -> Option<BoundariesDiagnostic> {
     let (tag, rule) = package_names(graph, pkg.as_package_name())
         .find_map(|name| tags_rules.get_key_value(name))?;
-    let (tag_span, tag_text) = {
-        let (span, text) = rule.span.span_and_text("turbo.json");
-        (span, crate::into_shared_source(text))
-    };
+    let (tag_span, tag_text) = rule.span.span_and_shared_text("turbo.json");
     let (package_span, package_text) = package_name_source
-        .map(|name| name.span_and_text("package.json"))
-        .map(|(span, text)| (span, crate::into_shared_source(text)))
+        .map(|name| name.span_and_shared_text("package.json"))
         .unwrap_or_else(|| (None, NamedSource::new("package.json", Arc::from(""))));
     Some(BoundariesDiagnostic::TagSharesPackageName {
         tag: tag.clone(),
@@ -373,23 +338,21 @@ where
     let _span = info_span!("check_package_tags", package = %pkg.as_package_name()).entered();
     let mut diagnostics = Vec::new();
 
-    // Compute transitive dependencies and ancestors once, then reuse across
-    // all tag rules for this package. Each call to `dependencies()` /
-    // `ancestors()` does a full DFS — caching them here avoids O(tags * (V+E))
-    // redundant traversals.
-    let cached_deps: Vec<&PackageNode> =
+    let cached_deps: Vec<PackageName> =
         if needs_dependencies(ctx, &pkg, current_package_tags, tags_rules) {
             let _span =
                 info_span!("compute_dependencies", package = %pkg.as_package_name()).entered();
-            ctx.pkg_dep_graph.dependencies(&pkg).collect()
+            ctx.pkg_dep_graph
+                .dependencies(pkg.as_package_name())
+                .collect()
         } else {
             Vec::new()
         };
 
-    let cached_ancestors: Vec<&PackageNode> =
+    let cached_ancestors: Vec<PackageName> =
         if needs_ancestors(ctx, &pkg, current_package_tags, tags_rules) {
             let _span = info_span!("compute_ancestors", package = %pkg.as_package_name()).entered();
-            ctx.pkg_dep_graph.ancestors(&pkg).collect()
+            ctx.pkg_dep_graph.ancestors(pkg.as_package_name()).collect()
         } else {
             Vec::new()
         };
@@ -399,17 +362,13 @@ where
         ancestors: &cached_ancestors,
     };
 
-    // Load boundaries config for this package (matches original behavior)
     let package_boundaries = ctx
         .turbo_json_provider
         .boundaries_config(pkg.as_package_name());
 
     if let Some(boundaries) = package_boundaries {
         if let Some(tags) = &boundaries.tags {
-            let (span, text) = {
-                let (span, text) = tags.span_and_text("turbo.json");
-                (span, crate::into_shared_source(text))
-            };
+            let (span, text) = tags.span_and_shared_text("turbo.json");
             diagnostics.push(BoundariesDiagnostic::PackageBoundariesHasTags { span, text });
         }
         let dependencies = boundaries
@@ -433,8 +392,6 @@ where
     }
 
     if let Some(tags_rules) = tags_rules {
-        // We don't allow tags to share the same name as the package
-        // because we allow package names to be used as a tag
         diagnostics.extend(check_if_package_name_is_tag(
             ctx.pkg_dep_graph,
             tags_rules,
@@ -462,18 +419,17 @@ where
 
 #[cfg(test)]
 mod tests {
-    use turborepo_repository::package_graph::{PackageGraphNodeKind, PackageName, PackageNode};
+    use turborepo_repository::{
+        package_graph::{PackageGraphNodeKind, PackageName, PackageNode},
+        task_contracts::ScopeTaskContract,
+    };
 
     use super::*;
     use crate::{BoundariesConfig, BoundariesContext, PackageGraphProvider, TurboJsonProvider};
 
-    // Minimal mock graph that tracks packages, dependencies, and ancestors.
     struct MockGraph {
-        packages: Vec<(
-            PackageName,
-            turbopath::AnchoredSystemPathBuf,
-            turbopath::AnchoredSystemPathBuf,
-        )>,
+        packages: Vec<(PackageName, turbopath::AnchoredSystemPathBuf)>,
+        contract: ScopeTaskContract,
         deps: HashMap<PackageNode, Vec<PackageNode>>,
         ancestors: HashMap<PackageNode, Vec<PackageNode>>,
     }
@@ -482,6 +438,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 packages: Vec::new(),
+                contract: ScopeTaskContract::javascript(),
                 deps: HashMap::new(),
                 ancestors: HashMap::new(),
             }
@@ -491,9 +448,7 @@ mod tests {
             let pkg_name = PackageName::Other(name.into());
             self.packages.push((
                 pkg_name,
-                turbopath::AnchoredSystemPathBuf::from_raw(format!("packages/{name}")).unwrap(),
-                turbopath::AnchoredSystemPathBuf::from_raw(format!("packages/{name}/package.json"))
-                    .unwrap(),
+                turbopath::AnchoredSystemPathBuf::try_from(format!("packages/{name}")).unwrap(),
             ));
         }
 
@@ -519,32 +474,61 @@ mod tests {
             Box::new(
                 self.packages
                     .iter()
-                    .map(|(name, directory, definition_path)| crate::PackageScope {
+                    .map(|(name, directory)| crate::PackageScope {
                         name: name.clone(),
                         name_source: None,
                         directory,
-                        definition_path,
                         kind: PackageGraphNodeKind::Package,
+                        task_contract: &self.contract,
                     }),
             )
         }
 
-        fn immediate_dependencies(&self, node: &PackageNode) -> Option<HashSet<&PackageNode>> {
-            self.deps.get(node).map(|deps| deps.iter().collect())
+        fn immediate_dependencies(&self, package: &PackageName) -> Option<HashSet<PackageName>> {
+            let node = PackageNode::Workspace(package.clone());
+            self.deps.get(&node).map(|deps| {
+                deps.iter()
+                    .filter_map(|node| match node {
+                        PackageNode::Workspace(name) => Some(name.clone()),
+                        PackageNode::Root => None,
+                    })
+                    .collect()
+            })
         }
 
-        fn dependencies(&self, node: &PackageNode) -> Box<dyn Iterator<Item = &PackageNode> + '_> {
-            match self.deps.get(node) {
-                Some(deps) => Box::new(deps.iter()),
-                None => Box::new(std::iter::empty()),
-            }
+        fn dependencies(
+            &self,
+            package: &PackageName,
+        ) -> Box<dyn Iterator<Item = PackageName> + '_> {
+            let node = PackageNode::Workspace(package.clone());
+            Box::new(
+                self.deps
+                    .get(&node)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|node| match node {
+                        PackageNode::Workspace(name) => Some(name.clone()),
+                        PackageNode::Root => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter(),
+            )
         }
 
-        fn ancestors(&self, node: &PackageNode) -> Box<dyn Iterator<Item = &PackageNode> + '_> {
-            match self.ancestors.get(node) {
-                Some(anc) => Box::new(anc.iter()),
-                None => Box::new(std::iter::empty()),
-            }
+        fn ancestors(&self, package: &PackageName) -> Box<dyn Iterator<Item = PackageName> + '_> {
+            let node = PackageNode::Workspace(package.clone());
+            Box::new(
+                self.ancestors
+                    .get(&node)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|node| match node {
+                        PackageNode::Workspace(name) => Some(name.clone()),
+                        PackageNode::Root => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter(),
+            )
         }
 
         fn find_cycles(&self) -> Vec<Vec<PackageName>> {
@@ -748,8 +732,6 @@ mod tests {
         assert_eq!(text.name(), "packages/pkg-a/package.json");
     }
 
-    // -- needs_dependencies / needs_ancestors tests --
-
     #[test]
     fn needs_traversal_false_when_no_rules() {
         let graph = MockGraph::new();
@@ -879,14 +861,8 @@ mod tests {
         assert!(need_anc);
     }
 
-    // -- DFS caching / check_package_tags tests --
-
     #[test]
     fn cached_deps_used_across_multiple_tag_rules() {
-        // Graph: pkg-a -> pkg-b, pkg-a -> pkg-c
-        // pkg-b has tag "lib", pkg-c has tag "util"
-        // pkg-a has two tags: "tag1" (allow deps with "lib") and "tag2" (allow deps
-        // with "util") Both rules should see the same cached dependency set.
         let mut graph = MockGraph::new();
         graph.add_package("pkg-a");
         graph.add_package("pkg-b");
@@ -909,7 +885,6 @@ mod tests {
             filtered_pkgs: &filtered,
         };
 
-        // tag1 allows only "lib", tag2 allows only "util"
         let tag_rules: ProcessedRulesMap = [
             (
                 "tag1".into(),
@@ -941,9 +916,6 @@ mod tests {
 
         let diagnostics = check_package_tags(&ctx, pkg, None, tags, Some(&tag_rules)).unwrap();
 
-        // tag1 allows "lib": pkg-b has "lib" (ok), pkg-c has "util" (violation)
-        // tag2 allows "util": pkg-c has "util" (ok), pkg-b has "lib" (violation)
-        // So we expect 2 NoTagInAllowlist diagnostics
         let allowlist_violations: Vec<_> = diagnostics
             .iter()
             .filter(|d| matches!(d, BoundariesDiagnostic::NoTagInAllowlist { .. }))
@@ -958,9 +930,6 @@ mod tests {
 
     #[test]
     fn no_dfs_when_no_rules_need_it() {
-        // If no rules require dependency/ancestor checks, the DFS should be skipped.
-        // We verify by giving pkg-a dependencies but no rules that would trigger
-        // checking.
         let mut graph = MockGraph::new();
         graph.add_package("pkg-a");
         graph.add_package("pkg-b");
@@ -979,7 +948,6 @@ mod tests {
             filtered_pkgs: &filtered,
         };
 
-        // Tag rule has no dependencies or dependents fields
         let tag_rules: ProcessedRulesMap = [(
             "my-tag".into(),
             ProcessedRule {
@@ -995,7 +963,6 @@ mod tests {
 
         let diagnostics = check_package_tags(&ctx, pkg, None, tags, Some(&tag_rules)).unwrap();
 
-        // No dependency/dependent rules → no violations possible from tag checking
         let tag_violations: Vec<_> = diagnostics
             .iter()
             .filter(|d| {
@@ -1013,7 +980,7 @@ mod tests {
     }
 
     #[test]
-    fn check_tag_with_cache_skips_root_nodes() {
+    fn check_tag_with_cache_validates_shared_root_namespace_dependency() {
         let graph = MockGraph::new();
         let turbo_json = MockTurboJson::new();
         let repo_root = make_repo_root();
@@ -1032,9 +999,7 @@ mod tests {
             deny: None,
         };
 
-        // Include Root in the cached deps — it should be skipped
-        let root = PackageNode::Root;
-        let cached_deps = vec![&root];
+        let cached_deps = vec![PackageName::Root];
         let mut diagnostics = Vec::new();
 
         check_tag_with_cache(
@@ -1051,9 +1016,135 @@ mod tests {
         )
         .unwrap();
 
-        assert!(
-            diagnostics.is_empty(),
-            "Root node should be skipped, producing no diagnostics"
-        );
+        assert_eq!(diagnostics.len(), 1);
+        assert!(matches!(
+            &diagnostics[0],
+            crate::BoundariesDiagnostic::NoTagInAllowlist { package_name, .. }
+                if package_name == &PackageName::Root
+        ));
+    }
+
+    #[test]
+    fn tag_diagnostics_share_configuration_source_buffer() {
+        let mut graph = MockGraph::new();
+        graph.add_package("pkg-a");
+        graph.add_package("pkg-b");
+        graph.add_dep("pkg-a", "pkg-b");
+
+        let dependency_source: Arc<str> = Arc::from(r#"{"tags":["lib"]}"#);
+        let root_source: Arc<str> =
+            Arc::from(r#"{"boundaries":{"tags":{"tag1":{"dependencies":{"allow":["allowed"]}}}}}"#);
+
+        let dependency_tags = Spanned::new(vec![
+            Spanned::new("lib".to_string())
+                .with_range(10..13)
+                .with_text(Arc::clone(&dependency_source)),
+        ])
+        .with_range(1..14)
+        .with_text(Arc::clone(&dependency_source))
+        .with_path("packages/pkg-b/turbo.json".into());
+
+        let mut turbo_json = MockTurboJson::new();
+        turbo_json.set_tags("pkg-a", vec!["tag1", "tag2"]);
+        turbo_json
+            .tags
+            .insert(PackageName::Other("pkg-b".into()), dependency_tags);
+
+        let allow = Spanned::new(HashSet::from(["allowed".to_string()]))
+            .with_range(50..60)
+            .with_text(Arc::clone(&root_source));
+        let tag_rules: ProcessedRulesMap = [
+            (
+                "tag1".into(),
+                ProcessedRule {
+                    span: Spanned::new(()).with_text(Arc::clone(&root_source)),
+                    dependencies: Some(ProcessedPermissions {
+                        allow: Some(allow.clone()),
+                        deny: None,
+                    }),
+                    dependents: None,
+                },
+            ),
+            (
+                "tag2".into(),
+                ProcessedRule {
+                    span: Spanned::new(()).with_text(Arc::clone(&root_source)),
+                    dependencies: Some(ProcessedPermissions {
+                        allow: Some(allow),
+                        deny: None,
+                    }),
+                    dependents: None,
+                },
+            ),
+        ]
+        .into();
+
+        let repo_root = make_repo_root();
+        let filtered = HashSet::new();
+        let ctx = BoundariesContext {
+            repo_root: &repo_root,
+            pkg_dep_graph: &graph,
+            turbo_json_provider: &turbo_json,
+            root_boundaries_config: None,
+            filtered_pkgs: &filtered,
+        };
+        let pkg = PackageNode::Workspace(PackageName::Other("pkg-a".into()));
+        let tags = turbo_json.package_tags(&PackageName::Other("pkg-a".into()));
+
+        let diagnostics = check_package_tags(&ctx, pkg, None, tags, Some(&tag_rules)).unwrap();
+        assert_eq!(diagnostics.len(), 2);
+
+        let mut relation_texts = Vec::new();
+        let mut allowlist_texts = Vec::new();
+        for diagnostic in &diagnostics {
+            let BoundariesDiagnostic::NoTagInAllowlist {
+                text, secondary, ..
+            } = diagnostic
+            else {
+                panic!("expected allowlist diagnostic, got {diagnostic:?}");
+            };
+            let SecondaryDiagnostic::Allowlist {
+                text: allow_text, ..
+            } = &secondary[0]
+            else {
+                panic!("expected allowlist provenance");
+            };
+            relation_texts.push(text.inner());
+            allowlist_texts.push(allow_text.inner());
+        }
+
+        assert!(Arc::ptr_eq(&dependency_source, relation_texts[0]));
+        assert!(Arc::ptr_eq(relation_texts[0], relation_texts[1]));
+        assert!(Arc::ptr_eq(&root_source, allowlist_texts[0]));
+        assert!(Arc::ptr_eq(allowlist_texts[0], allowlist_texts[1]));
+
+        let deny = Spanned::new(HashSet::from(["lib".to_string()]))
+            .with_range(50..53)
+            .with_text(Arc::clone(&root_source));
+        let denied = validate_relation(
+            &ctx,
+            &PackageName::Other("pkg-a".into()),
+            None,
+            &PackageName::Other("pkg-b".into()),
+            turbo_json.package_tags(&PackageName::Other("pkg-b".into())),
+            None,
+            Some(&deny),
+        )
+        .unwrap()
+        .unwrap();
+        let BoundariesDiagnostic::DeniedTag {
+            text, secondary, ..
+        } = denied
+        else {
+            panic!("expected denied-tag diagnostic");
+        };
+        let SecondaryDiagnostic::Denylist {
+            text: deny_text, ..
+        } = &secondary[0]
+        else {
+            panic!("expected denylist provenance");
+        };
+        assert!(Arc::ptr_eq(&dependency_source, text.inner()));
+        assert!(Arc::ptr_eq(&root_source, deny_text.inner()));
     }
 }

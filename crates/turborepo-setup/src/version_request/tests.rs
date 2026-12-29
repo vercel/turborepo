@@ -177,7 +177,6 @@ fn prerelease_opt_in_is_per_branch_not_per_term_or_request() -> TestResult {
     assert!(!VersionRequest::parse(">=1.2.3-alpha <1.2.3-beta")?.matches(&release));
     assert!(!VersionRequest::parse(">=1.2.3-alpha <1 || >=1 <2")?.matches(&release));
     assert!(!VersionRequest::parse("^1.2.3-alpha")?.matches(&Version::parse("1.2.4-alpha")?));
-    // Numeric prerelease ordering is exact, not lossy JavaScript Number ordering.
     assert!(
         !VersionRequest::parse("=1.2.3-9007199254740992")?
             .matches(&Version::parse("1.2.3-9007199254740993")?)
@@ -226,8 +225,6 @@ fn constraints_obey_boolean_algebra() -> TestResult {
                     a_request.matches(&release) || b_request.matches(&release),
                     "{a} || {b}: {release}"
                 );
-                // Prerelease opt-in belongs to the whole conjunction, not each
-                // separate request; stable releases have ordinary AND semantics.
                 if release.pre.is_empty() {
                     assert_eq!(
                         and.matches(&release),
@@ -283,7 +280,6 @@ fn parser_limits_are_inclusive_and_overflow_never_wraps() -> TestResult {
         );
     }
     let full = vec![vec!["^1"; MAX_BRANCH_TERMS].join(" "); MAX_REQUEST_BRANCHES].join("||");
-    // Bytes bound the combined work even when each branch/term count is allowed.
     assert_eq!(
         VersionRequest::parse(&full).err(),
         Some(VersionRequestError::TooComplex)
@@ -453,8 +449,6 @@ fn bounded_prerelease_successor_is_the_least_supported_release() -> TestResult {
             candidate.pre = next;
             assert!(is_valid_release(&candidate));
             assert!(lower.cmp_precedence(&candidate).is_lt());
-            // A bounded successor cannot skip any supported witness: the
-            // strict gap is empty, while its inclusive endpoint is reachable.
             let gap = VersionRequest::parse(&format!(">{lower} <{candidate}"))?;
             assert!(!gap.intersects(&gap), "{lower} to {candidate}");
             let endpoint = VersionRequest::parse(&format!(">{lower} <={candidate}"))?;
@@ -519,8 +513,6 @@ fn overlap_witnesses_carry_safe_components_and_never_overflow() -> TestResult {
 
 #[test]
 fn range_overlap_agrees_with_a_finite_release_oracle() -> TestResult {
-    // These requests use only the enumerated core tuples and prerelease
-    // boundaries; the catalog contains their possible least witnesses.
     let inputs = [
         "*",
         ">*",

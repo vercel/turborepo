@@ -1,5 +1,3 @@
-//! Dense node sets as bitsets.
-
 use crate::view::NodeId;
 
 /// A set of nodes of one graph, stored as a bitset over `0..universe`.

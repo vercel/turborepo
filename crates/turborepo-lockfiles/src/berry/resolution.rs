@@ -10,7 +10,6 @@ use super::identifiers::{Descriptor, Ident, Locator};
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("Unable to parse: {0}")]
-    // Boxed due to this enum variant being much larger than the others
     Pest(#[from] Box<pest::error::Error<Rule>>),
     #[error("Unexpected end of input.")]
     UnexpectedEOI,
@@ -20,15 +19,12 @@ pub enum Error {
     InvalidSpecifier(#[from] super::identifiers::Error),
 }
 
-/// A resolution that can appear in the resolutions field of the top level
-/// package.json
 #[derive(Debug, PartialEq, Clone, Eq, PartialOrd, Ord, Hash)]
 pub struct Resolution {
     from: Option<Specifier>,
     descriptor: Specifier,
 }
 
-// This is essentially an Ident with an optional semver range
 #[derive(Debug, PartialEq, Clone, Eq, PartialOrd, Ord, Hash)]
 struct Specifier {
     full_name: String,
@@ -40,7 +36,7 @@ struct Specifier {
 #[grammar = "src/berry/resolution.pest"]
 struct ResolutionParser;
 
-pub fn parse_resolution(resolution: &str) -> Result<Resolution, Error> {
+pub(crate) fn parse_resolution(resolution: &str) -> Result<Resolution, Error> {
     let resolution = ResolutionParser::parse(Rule::resolution, resolution)
         .map_err(Box::new)?
         .next()
@@ -88,26 +84,14 @@ fn parse_specifier(specifier: Pair<'_, Rule>) -> Result<Option<Specifier>, Error
 }
 
 impl Resolution {
-    /// The unscoped name of the dependency this resolution overrides.
-    /// [`Resolution::reduce_dependency`] can only match a dependency with
-    /// this exact ident, so callers may bucket resolutions by name instead
-    /// of scanning every resolution for every dependency edge.
     pub fn target_name(&self) -> &str {
         self.descriptor.ident.name()
     }
 
-    /// The ident of the depending package this resolution is scoped to
-    /// (`parent/dependency`), if any. Only scoped resolutions consult the
-    /// depending package's locator in [`Resolution::reduce_dependency`], and
-    /// they can only match a locator with this exact ident.
     pub fn parent_ident(&self) -> Option<&Ident<'static>> {
         self.from.as_ref().map(Specifier::ident)
     }
 
-    /// Returns a new descriptor if an override is applicable
-    // reference: version that this resolution resolves to
-    // locator: package that depends on the dependency
-    // dependency: package that we are considering overriding
     pub fn reduce_dependency<'b>(
         &self,
         reference: &str,
@@ -118,14 +102,10 @@ impl Resolution {
         // ::locator={ROOT_WORKSPACE}@workspace:. ( with @ and : escaped)
         if let Some(from) = &self.from {
             let from_ident = from.ident();
-            // If the from doesn't match the locator we skip
             if from_ident != &locator.ident {
                 return None;
             }
 
-            // Since we have already checked the ident portion of the locator for equality
-            // we can avoid an allocation caused by constructing a locator by just checking
-            // the reference portion.
             if let Some(desc) = &from.description
                 && !Self::eq_with_protocol(&locator.reference, desc, "npm:")
             {
@@ -151,7 +131,6 @@ impl Resolution {
             return None;
         }
 
-        // We have a match an we now override the dependency
         let mut dependency_override = dependency.clone();
         dependency_override.range = reference.to_string().into();
         if Self::needs_default_protocol(reference) {
@@ -186,32 +165,26 @@ impl Resolution {
             || regex!(r"^[^v][a-z0-9._-]*$").is_match(reference)
     }
 
-    // Checks if two references are equal with a default protocol
-    // Avoids any allocations
     fn eq_with_protocol(
         reference: &str,
         incomplete_reference: &str,
         default_protocol: &str,
     ) -> bool {
         match Self::needs_default_protocol(incomplete_reference) {
-            // We need to inject a protocol
             true => {
                 if let Some(stripped_reference) = reference.strip_prefix(default_protocol) {
                     stripped_reference == incomplete_reference
                 } else {
-                    // The reference doesn't use the default protocol so adding it to the incomplete
-                    // reference would result in the references being different
                     false
                 }
             }
-            // The protocol is already present
             false => reference == incomplete_reference,
         }
     }
 }
 
 impl Specifier {
-    pub fn new(full_name: &str, description: Option<&str>) -> Result<Specifier, Error> {
+    pub(crate) fn new(full_name: &str, description: Option<&str>) -> Result<Specifier, Error> {
         let ident = Ident::try_from(full_name)?.to_owned();
 
         Ok(Specifier {
@@ -221,7 +194,7 @@ impl Specifier {
         })
     }
 
-    pub fn ident(&self) -> &Ident<'static> {
+    pub(crate) fn ident(&self) -> &Ident<'static> {
         &self.ident
     }
 }

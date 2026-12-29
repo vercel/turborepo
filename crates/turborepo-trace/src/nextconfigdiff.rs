@@ -1,151 +1,20 @@
-//! What a `next/jest` test can observe of its Next.js config: the file, its
-//! fields and the modules it loads.
-//!
-//! `next/jest` loads `next.config.*` in the jest process before it returns the
-//! jest config (`next/src/build/jest/jest.ts`), and hands `transpilePackages`,
-//! `modularizeImports`, `compiler` and `experimental.swcPlugins` to the
-//! transform every test file goes through. So the config is an input of every
-//! jest test of the project (`crates/turborepo-trace-frameworks/src/jest.rs`
-//! records the file as a content input), and so is everything the config's
-//! process loads while the module runs: a module that the config imports can
-//! compute one of those fields, break the load, or set a variable of the
-//! process the tests run in.
-//!
-//! One table says what counts. It is the same for an edit of the config and for
-//! a change to something the config loads:
-//!
-//! | Part of the config | Can a `next/jest` test observe it? |
-//! |---|---|
-//! | `transpilePackages`, `modularizeImports`, `compiler`, `experimental.swcPlugins` | yes: options of the transform |
-//! | the value of any other field | yes: loading validates the config (an invalid `basePath` or `i18n` throws, and then every test fails), so values are not compared |
-//! | code of the module's top level, of any function it calls there | yes |
-//! | the bodies of `rewrites()`, `redirects()` and `headers()` | no: Next.js calls them when it builds its routes (`next build`, `next dev`, the server); loading the config for the test phase does not |
-//! | a module the config loads (an import, a `require`, a file it reads) outside those bodies | yes, with everything that module loads in turn |
-//! | a load written inside one of those bodies | no: it never runs |
-//! | an imported module whose bindings are used only inside those bodies | only through what loading it does: no, when the module and every module it loads at its top level only define things; yes otherwise |
-//! | a package the config imports | yes ([`crate::configdiff::config_imports`]): what loading a package does is not known |
-//!
-//! # An edit of the config: [`effects`]
-//!
-//! When the base revision and the working tree differ only *inside the bodies*
-//! of route functions, the module does the same at load time, the loaded config
-//! has the same values, and `next/jest` returns the same jest config. The edit
-//! is then not a change of the tests' content input. [`route_rules_only`]
-//! decides that with [`crate::jsblank`]:
-//!
-//! 1. both revisions parse without syntax or early errors (a syntax error in a
-//!    body breaks the load, and with it every test);
-//! 2. a *route function* is a function that is the value of a property named
-//!    `rewrites`, `redirects` or `headers` in an object literal (a method, a
-//!    function expression or an arrow function; not a getter). Nothing else in
-//!    the module may be able to call one: outside the bodies, no member access
-//!    `.rewrites`, no string `'rewrites'` (a computed access) and no
-//!    destructuring `{ rewrites } = ...`;
-//! 3. with the bodies blanked, both revisions have the same runtime JavaScript
-//!    ([`crate::erase::erased_equal`]: types, comments and formatting don't
-//!    count).
-//!
-//! Everything else the change does stays: the file is seeded as modified (its
-//! importers, such as a test of the config itself, and the tasks that read it
-//! are affected), and so are the nodes that have it as an input for another
-//! reason and the uncertain reads that cover it. Only the jest tests that read
-//! it through `next/jest` are left out: tests whose jest config sits next to
-//! the file and imports `next/jest`.
-//!
-//! # A change to what the config loads: [`prepare`]
-//!
-//! The graph keeps the config a content input of the tests and gives the
-//! config's own node the edges to what it loads; no edge leads from a test to
-//! those modules. [`prepare`] closes that: for every Next.js config that jest
-//! tests read, it evaluates the modules and files the config loads as entries
-//! of their own, in one more evaluation with the rules of the
-//! tests (no type-only edges, erased-equal files, barrels), and a test is
-//! affected when one of them is, with the chain through the config as its
-//! witness. The config's node itself is evaluated too: when it is a seed for
-//! another reason than its own edit (a file appears where its resolution
-//! looked, a path inside a directory it lists changes), or carries an
-//! open load, the tests get that verdict. A file read or a directory listing of
-//! the config that is relative to the working directory
-//! (`path.join(process.cwd(), 'data.json')`) with a literal path is resolved
-//! with the working directories of the tests, in whose process the config
-//! loads: that path, and what lies below it, is an input, and nothing else is.
-//! Any other read relative to the working directory (a pattern, a module load)
-//! keeps the engine's verdict for a file with no working directory: uncertain
-//! within the package.
-//!
-//! The entries of that evaluation get what every entry gets after the engine:
-//! the names of the code loaded with a read whose path is computed
-//! (`crate::names`) and the bound on loads with an unknown target
-//! (`crate::loads`) are evaluated for them too, since the engine's options take
-//! such reads and loads as bounded by those layers. The layers see the config
-//! with all its imports. Their result for a module the config loads counts as
-//! it is. Their result for the config itself counts when a file of the config's
-//! process (what it reaches without the imports that are left out) holds a read
-//! with a computed path, for names, or a load with an unknown target, for
-//! loads: when none does, no such read runs while the config loads (the ones in
-//! a left-out import sit in functions that only route functions call), and a
-//! name has nothing to be the path of. A layer is not run for these entries at
-//! all when no config's process holds a site of its kind.
-//!
-//! The rows of the table narrow it, by proof:
-//!
-//! - a load whose reference lies inside a route function body is left out;
-//! - an `import` declaration (or a top-level `const ... =
-//!   require('<literal>')`) is left out for a change when two things hold. (a)
-//!   *Its values reach nothing that runs at load*: with the route function
-//!   bodies blanked no reference to any of its bindings is left, the module has
-//!   no `eval`, and its specifier appears nowhere else in the module. (b)
-//!   *Loading it does the same before and after the change.* The imported file
-//!   and every file of the repository it loads at its top level, transitively,
-//!   is *inert* ([`crate::loadcode`]): its top level calls nothing of the
-//!   repository, so no function body of those files runs at load, and a read
-//!   that is written inside a function (a directory the function lists) is not
-//!   part of the load. Then the load can only differ if the code outside
-//!   function bodies of one of those files differs
-//!   ([`crate::loadcode::same_load`], or both revisions are side-effect free
-//!   modules that load the same modules), if one of them is added or deleted,
-//!   resolves differently (a changed manifest or tsconfig it resolved through,
-//!   a file that appears where its resolution looked), or loads a package that
-//!   changed. Each of these makes the import count for that change; without a
-//!   base revision a modified file counts.
-//!
-//! No value flow is followed beyond that: an import that the top level so much
-//! as names (an alias, an argument of a wrapper) counts.
-//!
-//! # The premise both parts share
-//!
-//! That nothing calls a route function while the config loads. Inside the
-//! module this is checked (2). A package the config hands its object to
-//! (`withPlugin(config)`) could call them; the ones in use wrap them in
-//! functions of their own, which Next.js calls later. That is an assumption
-//! about those packages: the notes of a change say when it was used, `--strict`
-//! does not make it (every edit of the config and every module it loads
-//! counts), and `TURBO_TRACE_DEBUG_CONFIG_FIELDS=0` (edits) and
-//! `TURBO_TRACE_DEBUG_CONFIG_IMPORTS=all` (loads) turn the narrowing off.
-//! `TURBO_TRACE_DEBUG_CONFIG_IMPORTS=0` turns [`prepare`] off altogether: the
-//! reading before it existed, for A/B measurements.
-
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
 };
 
+use turborepo_scm::GitBase;
 use turborepo_trace_graph::{
     AffectedOptions, AffectedReport, Cause, Change, ChangeKind, ChangeSet, Engine, EntryResult,
     GraphView, NodeId, NodeSet, RefFlags, RefKind, UncertainSite, UncertaintyKind, Verdict,
 };
-use turborepo_trace_lang_js::{Dialect, extract::exports::scan_shape};
+use turborepo_trace_lang_js::extract::exports::Shape;
 use turborepo_trace_store::Graph;
 
-use crate::lockdiff::Git;
-
-/// The graph the CLI's engine runs on (node ids are the store graph's).
 type View<'g> = turborepo_trace_graph::Patched<'g, Graph>;
 
-/// The functions of a Next.js config that only route building calls.
 const ROUTE_FUNCTIONS: &[&str] = &["rewrites", "redirects", "headers"];
 
-/// `next.config` file names.
 const CONFIG_NAMES: &[&str] = &[
     "next.config.js",
     "next.config.mjs",
@@ -155,10 +24,8 @@ const CONFIG_NAMES: &[&str] = &[
     "next.config.cts",
 ];
 
-/// What the route-rule edits of `next.config.*` files change in an `affected`
-/// query.
 #[derive(Debug, Default)]
-pub struct Effects {
+pub(crate) struct Effects {
     /// File changes that are applied through `seeds` instead.
     pub drop: BTreeSet<String>,
     /// The nodes to seed, each with its cause.
@@ -167,11 +34,11 @@ pub struct Effects {
     pub notes: Vec<String>,
 }
 
-/// Whether the base and head revisions of the Next.js config at `path` differ
-/// only inside the bodies of route functions (see the module docs): the names
-/// of the route functions of the head revision; the error says why the change
-/// is not of that kind.
-pub fn route_rules_only(path: &str, base: &str, head: &str) -> Result<Vec<&'static str>, String> {
+pub(crate) fn route_rules_only(
+    path: &str,
+    base: &str,
+    head: &str,
+) -> Result<Vec<&'static str>, String> {
     let sites = crate::jsblank::Sites {
         props: ROUTE_FUNCTIONS,
         what: crate::jsblank::What::FunctionBodies,
@@ -189,15 +56,10 @@ fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// Among the nodes that have the Next.js config at `path` as an input: the jest
-/// tests that read it through `next/jest` (their jest config is in the config's
-/// directory and imports `next/jest`), sorted.
 fn next_jest_tests(engine: &Engine<'_, View<'_>>, path: &str) -> Vec<NodeId> {
     let view = engine.graph();
     let g = view.base();
     let dir = dir_of(path);
-    // jest config node → whether it imports `next/jest` and sits next to the Next
-    // config.
     let mut configs: HashMap<NodeId, bool> = HashMap::new();
     let mut out = Vec::new();
     engine.match_inputs(path, &mut |n| {
@@ -225,15 +87,11 @@ fn next_jest_tests(engine: &Engine<'_, View<'_>>, path: &str) -> Vec<NodeId> {
     out
 }
 
-/// Applies the modified `next.config.*` files of `changes` whose edits are
-/// route rules only (see the module docs). `skip` names changes that are
-/// handled elsewhere. With `strict` every edit counts (the premise about
-/// wrappers is not assumed).
-pub fn effects(
+pub(crate) fn effects(
     engine: &Engine<'_, View<'_>>,
     root: &Path,
     changes: &[Change],
-    base: Option<&Git>,
+    base: Option<&GitBase>,
     strict: bool,
     skip: &dyn Fn(&str) -> bool,
 ) -> Effects {
@@ -262,8 +120,6 @@ pub fn effects(
         ) else {
             continue;
         };
-        // The same runtime JavaScript at both revisions: the rule for such files
-        // applies (crate::erase).
         if crate::erase::erased_equal(&c.path, &old, &new).is_ok() {
             continue;
         }
@@ -279,7 +135,6 @@ pub fn effects(
                 continue;
             }
         };
-        // Everything the file change does, except the input of those tests.
         let modified = || Cause::Modified {
             path: c.path.clone(),
         };
@@ -312,20 +167,14 @@ pub fn effects(
     fx
 }
 
-/// How the modules a config loads count for the tests that read it
-/// (`TURBO_TRACE_DEBUG_CONFIG_IMPORTS`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum Loads {
-    /// Not at all (`0`): the reading before [`prepare`] existed.
+pub(crate) enum Loads {
     Off,
-    /// Every load counts (`all`, and `--strict`).
     All,
-    /// Loads that provably cannot matter are left out (the default).
     Proven,
 }
 
-/// The mode the environment and `--strict` ask for.
-pub fn loads_mode(strict: bool) -> Loads {
+pub(crate) fn loads_mode(strict: bool) -> Loads {
     let v = turborepo_trace_core::debug::var_os("CONFIG_IMPORTS");
     match v.as_ref().and_then(|v| v.to_str()) {
         _ if strict => Loads::All,
@@ -335,7 +184,6 @@ pub fn loads_mode(strict: bool) -> Loads {
     }
 }
 
-/// The references of a config module that load something when the module runs.
 const LOAD_KINDS: &[RefKind] = &[
     RefKind::Import,
     RefKind::Require,
@@ -348,11 +196,6 @@ const LOAD_KINDS: &[RefKind] = &[
     RefKind::ChildProcess,
 ];
 
-/// The specifiers of the `import` declarations of `code` (a config module with
-/// its route function bodies blanked) that nothing in it refers to: every
-/// binding of every declaration of the specifier has no reference, and the
-/// specifier is written nowhere else. `None` when the module cannot be
-/// analysed.
 fn unused_imports(path: &str, code: &str) -> Option<BTreeSet<String>> {
     use oxc_ast::ast::{ImportDeclarationSpecifier, Statement};
     let st = oxc_span::SourceType::from_path(path).ok()?;
@@ -363,8 +206,6 @@ fn unused_imports(path: &str, code: &str) -> Option<BTreeSet<String>> {
     }
     let sem = oxc_semantic::SemanticBuilder::new().build(&ret.program);
     let scoping = sem.semantic.scoping();
-    // A direct `eval` reads bindings without naming them where the analysis can
-    // see.
     if scoping
         .root_unresolved_references()
         .keys()
@@ -399,7 +240,6 @@ fn unused_imports(path: &str, code: &str) -> Option<BTreeSet<String>> {
         slot.0 += 1;
         slot.1 &= unused;
     }
-    // `const { a, b } = require('./x')` at the top level, the same way.
     for s in &ret.program.body {
         let Statement::VariableDeclaration(v) = s else {
             continue;
@@ -418,10 +258,6 @@ fn unused_imports(path: &str, code: &str) -> Option<BTreeSet<String>> {
             let (true, Some(spec)) = (callee.name == "require", arg.value.as_str()) else {
                 continue;
             };
-            // A default or a nested pattern runs against the required value
-            // (`const { a = f() } = require(x)`, `const { a: { b } } = require(x)`).
-            // That is a load-time use unless the pattern is a flat list of
-            // identifiers, which only reads properties.
             let unused = pattern_independent(&d.id)
                 && d.id.get_binding_identifiers().iter().all(|b| {
                     scoping
@@ -443,9 +279,6 @@ fn unused_imports(path: &str, code: &str) -> Option<BTreeSet<String>> {
     )
 }
 
-/// A destructure whose evaluation does not depend on exported values beyond
-/// reading a flat list of properties: no defaults, no nesting, no computed
-/// keys, no rest.
 fn pattern_independent(p: &oxc_ast::ast::BindingPattern<'_>) -> bool {
     use oxc_ast::ast::BindingPattern;
     match p {
@@ -476,9 +309,6 @@ fn is_js(path: &str) -> bool {
     })
 }
 
-/// The files of the repository that loading the module `start` loads, itself
-/// included, when every one of them is inert ([`crate::loadcode`]); else which
-/// file stands against it.
 fn inert_closure(
     engine: &Engine<'_, View<'_>>,
     root: &Path,
@@ -498,7 +328,6 @@ fn inert_closure(
         if g.is_external(n) || turborepo_trace_store::tasks::is_pseudo_lang(g.lang(n)) {
             return Err(format!("{path} is not a file of the repository"));
         }
-        // A data file (JSON): loading it defines a value.
         if !is_js(path) {
             continue;
         }
@@ -525,8 +354,6 @@ fn inert_closure(
                 }
                 if let Some(to) = e.to {
                     resolved = true;
-                    // A package is not followed: it counts when it changes
-                    // ([`load_changed`]).
                     if !g.is_external(to) && !seen.contains(&to) {
                         seen.push(to);
                     }
@@ -540,10 +367,6 @@ fn inert_closure(
     Ok(seen)
 }
 
-/// What the change does to the nodes of the graph directly, as far as
-/// [`load_changed`] needs it: the nodes whose resolution read a changed file or
-/// probed a path that appeared or went away, and the nodes seeded by the
-/// caller's field-level rules.
 struct Direct {
     nodes: BTreeSet<NodeId>,
 }
@@ -561,19 +384,12 @@ impl Direct {
                 });
             }
         }
-        // Not the seeds that only type resolution observes: a config and what it loads
-        // are transpiled, not checked.
         nodes.extend(cs.seeds.iter().map(|(n, _)| *n));
         Direct { nodes }
     }
 }
 
-/// Names an ES module asks of another module at link time: named imports and
-/// named re-exports. A namespace import and a `require` of the whole module
-/// ask for no name.
-fn link_asks(
-    s: &turborepo_trace_lang_js::extract::exports::Shape<'_>,
-) -> BTreeSet<(String, String)> {
+fn link_asks(s: &Shape<'_>) -> BTreeSet<(String, String)> {
     use turborepo_trace_lang_js::extract::exports::{Names, ReExportKind};
     let mut out = BTreeSet::new();
     if !s.uses_all {
@@ -598,13 +414,13 @@ fn link_asks(
     out
 }
 
-/// Whether two revisions of one module still link the same way. `false` when
-/// the export set or the names asked of other modules differ, or when either
-/// side does not fully describe them.
-fn linkage_same(
-    base: &turborepo_trace_lang_js::extract::exports::Shape<'_>,
-    head: &turborepo_trace_lang_js::extract::exports::Shape<'_>,
-) -> bool {
+fn shape<'s>(path: &str, src: &'s str) -> Shape<'s> {
+    turborepo_trace_lang_js::extract::exports::scan_shape(path, src)
+        .map(|(shape, _)| shape)
+        .unwrap_or_default()
+}
+
+fn linkage_same(base: &Shape<'_>, head: &Shape<'_>) -> bool {
     if !base.understood
         || !head.understood
         || base.exports_open
@@ -617,15 +433,12 @@ fn linkage_same(
     base.exports == head.exports && link_asks(base) == link_asks(head)
 }
 
-/// Whether every named import in the loaded closure is still exported by its
-/// target at the head revision. A target whose exports are not fully known, or
-/// a relative specifier that does not resolve, keeps the helper affected.
 fn closure_links(
     engine: &Engine<'_, View<'_>>,
     root: &Path,
     files: &[NodeId],
     changes: &[Change],
-    base: Option<&Git>,
+    base: Option<&GitBase>,
 ) -> bool {
     let view = engine.graph();
     let g = view.base();
@@ -646,8 +459,7 @@ fn closure_links(
         .zip(files)
         .map(|(src, f)| {
             let path = g.path(*f);
-            src.as_deref()
-                .map(|s| scan_shape(s.as_bytes(), Dialect::from_path(Path::new(path))))
+            src.as_deref().map(|s| shape(path, s))
         })
         .collect();
     for (i, shape) in shapes.iter().enumerate() {
@@ -709,7 +521,7 @@ fn closure_links(
         let Some(head) = &shapes[i] else {
             return false;
         };
-        let old_shape = scan_shape(old.as_bytes(), Dialect::from_path(Path::new(path)));
+        let old_shape = shape(path, &old);
         if !linkage_same(&old_shape, head) {
             return false;
         }
@@ -717,8 +529,6 @@ fn closure_links(
     true
 }
 
-/// Whether the change can make the load of the inert files `files` differ
-/// (module docs, b): the file and the reason, or `None`.
 fn load_changed(
     engine: &Engine<'_, View<'_>>,
     root: &Path,
@@ -726,7 +536,7 @@ fn load_changed(
     cs: &ChangeSet,
     changes: &[Change],
     direct: &Direct,
-    base: Option<&Git>,
+    base: Option<&GitBase>,
 ) -> Option<(NodeId, String)> {
     let view = engine.graph();
     let g = view.base();
@@ -744,15 +554,7 @@ fn load_changed(
                     if crate::loadcode::same_load(path, &old, &new) {
                         return true;
                     }
-                    // Both revisions only define things and load the same modules,
-                    // and ESM linking still resolves: a renamed export or a new
-                    // named import breaks the load even when the specifier list
-                    // is unchanged.
-                    let dialect = Dialect::from_path(Path::new(path));
-                    let (b, h) = (
-                        scan_shape(old.as_bytes(), dialect),
-                        scan_shape(new.as_bytes(), dialect),
-                    );
+                    let (b, h) = (shape(path, &old), shape(path, &new));
                     b.understood
                         && h.understood
                         && b.side_effect_free
@@ -775,7 +577,6 @@ fn load_changed(
                 "it resolves differently, or a field-level rule seeds it".to_owned(),
             ));
         }
-        // A package it loads changed.
         let own = g.package(f);
         for e in view.out_edges(f) {
             let Some(to) = e.to.filter(|t| g.is_external(*t)) else {
@@ -801,20 +602,6 @@ fn load_changed(
     None
 }
 
-/// The paths that the working-directory reads of the config `c` name
-/// (`path.join(process.cwd(), 'data.json')`), relative to the working
-/// directories of `tests`: the config loads in their process. A changed path
-/// counts when it is one of them or lies below one (a directory that is read or
-/// listed). Reads inside `bodies` (route functions) never run.
-///
-/// `None` when the engine's verdict about the config's uncertainty has to
-/// stand: a working directory is not known, or one of the reads is not a file
-/// read or a directory listing with one literal path below the working
-/// directory (a pattern, alternatives, a guessed value, a module load, whose
-/// own imports would count). The per-test layer of the graph
-/// (`turborepo_trace_store` `compose/cwd.rs`) resolves the same references for
-/// the files a test runs; the config is not one of them, it is read by
-/// `next/jest`.
 fn cwd_reads(
     view: &View<'_>,
     c: NodeId,
@@ -844,8 +631,6 @@ fn cwd_reads(
     }
     let mut out = Vec::new();
     for u in records {
-        // A guessed value (the wording of the extractor's records, as the per-test
-        // layer reads it).
         if u.detail.contains("initial value is used") || u.detail.contains("assumed to be `path.") {
             return None;
         }
@@ -894,38 +679,29 @@ fn cwd_reads(
     Some(out)
 }
 
-/// A test selected because something its Next.js config loads is affected.
 #[derive(Clone, Debug)]
-pub struct Hit {
-    /// The chain from the changed (or uncertain) node to the config, both
-    /// inclusive.
+pub(crate) struct Hit {
     witness: Vec<NodeId>,
     verdict: Verdict,
     cause: Option<Cause>,
     uncertain: Option<UncertainSite>,
 }
 
-/// What the modules that Next.js configs load add to an `affected` query.
 #[derive(Debug, Default)]
-pub struct Loaded {
+pub(crate) struct Loaded {
     /// The tests, each with the chain that selects it.
     pub tests: BTreeMap<NodeId, Hit>,
     /// Readable notes for `--stats`, `--explain` and JSON.
     pub notes: Vec<String>,
 }
 
-/// The evaluation of what the configs load, before the layers that select
-/// entries after the engine have run for it ([`prepare`], [`Pending::finish`]).
-pub struct Pending {
-    /// (config, its tests, its loads, the byte ranges of its route function
-    /// bodies)
+pub(crate) struct Pending {
     #[allow(clippy::type_complexity)]
     configs: Vec<(NodeId, Vec<NodeId>, Vec<Load>, Vec<(u32, u32)>)>,
     /// The entries of the evaluation: the configs and the loads that count.
     /// They are evaluated without type-only edges, like the tests they
     /// stand for.
     pub set: NodeSet,
-    /// The engine's results for them.
     evaluated: Vec<EntryResult>,
     /// What the layers that select entries after the engine add for them. The
     /// options of the evaluation take a read with a computed path as
@@ -937,12 +713,9 @@ pub struct Pending {
     pub named: AffectedReport,
     /// See [`Pending::named`].
     pub bounded: AffectedReport,
-    /// Per config, the files of its process ([`process_files`]); computed when
-    /// a layer asks ([`Pending::holds`]).
     process: Option<Vec<NodeSet>>,
 }
 
-/// The imports of a config that are left out.
 fn left_out(loads: &[Load]) -> Vec<NodeId> {
     loads
         .iter()
@@ -951,11 +724,6 @@ fn left_out(loads: &[Load]) -> Vec<NodeId> {
         .collect()
 }
 
-/// The files of the process that loads the config `c`: what `c` reaches over
-/// any edge when the imports in `left_out` are not followed from it (with none
-/// left out, all it reaches). A superset of what the process loads (every kind
-/// of edge is followed), which is the safe side for "no file of the process
-/// holds such a read".
 fn process_files(view: &View<'_>, c: NodeId, left_out: &[NodeId]) -> NodeSet {
     let mut seen = NodeSet::new(view.node_count());
     seen.insert(c);
@@ -974,33 +742,21 @@ fn process_files(view: &View<'_>, c: NodeId, left_out: &[NodeId]) -> NodeSet {
     seen
 }
 
-/// One load of a config.
 struct Load {
     target: NodeId,
-    /// Why it is left out, if it is, and the files that loading it loads.
     removed: Option<(&'static str, Vec<NodeId>)>,
-    /// A change to what loading it does, found without the engine: the file and
-    /// why.
     forced: Option<(NodeId, String)>,
 }
 
-/// Evaluates what the Next.js configs of `next/jest` projects load (see the
-/// module docs). `opts` are the options of the main evaluation, `entries` its
-/// entries. `None`: nothing to evaluate. The caller runs the names and the
-/// loads layer for [`Pending::set`] into [`Pending::layered`], then
-/// [`Pending::finish`].
-pub fn prepare(
+pub(crate) fn prepare(
     engine: &Engine<'_, View<'_>>,
     root: &Path,
     cs: &ChangeSet,
     opts: &AffectedOptions,
-    git: Option<&Git>,
+    git: Option<&GitBase>,
     entries: &NodeSet,
     strict: bool,
 ) -> Option<Pending> {
-    // The file changes that no field-level rule replaced by seeds (a manifest whose
-    // changed dependencies were applied per consumer is not a change of every
-    // file that resolved through it).
     let changes: &[Change] = &cs.files;
     let mode = loads_mode(strict);
     if mode == Loads::Off {
@@ -1008,9 +764,6 @@ pub fn prepare(
     }
     let view = engine.graph();
     let g = view.base();
-    // The configs that jest tests among the entries read, with those tests and the
-    // loads. (config, its tests, its loads, the byte ranges of its route
-    // function bodies)
     #[allow(clippy::type_complexity)]
     let mut configs: Vec<(NodeId, Vec<NodeId>, Vec<Load>, Vec<(u32, u32)>)> = Vec::new();
     let mut set = NodeSet::new(g.node_count());
@@ -1028,7 +781,6 @@ pub fn prepare(
         if tests.is_empty() {
             continue;
         }
-        // The route function bodies and the imports only they use.
         let blanked = (mode == Loads::Proven)
             .then(|| std::fs::read_to_string(root.join(path)).ok())
             .flatten()
@@ -1094,7 +846,6 @@ pub fn prepare(
                 (None, None)
             };
             match loads.iter_mut().find(|l| l.target == to) {
-                // One counting reference makes the module count.
                 Some(l) => {
                     if removed.is_none() {
                         l.removed = None;
@@ -1120,10 +871,6 @@ pub fn prepare(
     if configs.is_empty() {
         return None;
     }
-    // One evaluation of the loads, with the rules of a test that transpiles file by
-    // file. Without the graph's mock facts: changed exports then takes no
-    // definition-level shortcut for these few entries (a modified file counts
-    // with all its exports).
     let outcome = crate::barrel::evaluate(engine, root, cs, &set, opts, git, Some(&set), None);
     let mut named = outcome.report;
     let mut evaluated: Vec<EntryResult> = std::mem::take(&mut named.entries);
@@ -1135,15 +882,8 @@ pub fn prepare(
         reached_count: 0,
         unmatched: Vec::new(),
     };
-    // A loaded module that is itself modified is affected, whatever it exports (the
-    // barrel rule defers a modified module to the entries that use its exports,
-    // and here the module is the entry), unless its runtime JavaScript did not
-    // change.
     for (_, _, loads, _) in &configs {
         for l in loads.iter().filter(|l| l.removed.is_none()) {
-            // What loading an import does changed (found by `load_changed`): the engine may
-            // not connect the file to the import (a read inside a function is no edge of
-            // the load), so the verdict is made here.
             if let Some((f, _)) = &l.forced
                 && !evaluated
                     .iter()
@@ -1196,13 +936,7 @@ pub fn prepare(
 }
 
 impl Pending {
-    /// Whether a layer whose sites are `sites` (the files with a read that
-    /// names bound, or with a load that the declared packages bound) can
-    /// select anything here: whether a file of some config's process is one
-    /// of them. When none is, no such read or load runs while a config
-    /// loads, the layer's results would not count ([`Pending::finish`]) and
-    /// the caller need not run it for [`Pending::set`].
-    pub fn holds(&mut self, engine: &Engine<'_, View<'_>>, sites: &[NodeId]) -> bool {
+    pub(crate) fn holds(&mut self, engine: &Engine<'_, View<'_>>, sites: &[NodeId]) -> bool {
         if sites.is_empty() {
             return false;
         }
@@ -1217,9 +951,7 @@ impl Pending {
         process.iter().any(|p| sites.iter().any(|s| p.contains(*s)))
     }
 
-    /// The tests that what their config loads selects, once the layers have
-    /// run: `names_opts` and `loads_opts` are the options they ran with.
-    pub fn finish(
+    pub(crate) fn finish(
         self,
         engine: &Engine<'_, View<'_>>,
         cs: &ChangeSet,
@@ -1237,7 +969,6 @@ impl Pending {
             .filter(|e| e.verdict != Verdict::Unaffected)
             .map(|e| (e.entry, e))
             .collect();
-        // What the names and the loads layer select.
         fn of(report: &AffectedReport, n: NodeId) -> Vec<&EntryResult> {
             report
                 .entries
@@ -1245,8 +976,6 @@ impl Pending {
                 .filter(|e| e.entry == n && e.verdict != Verdict::Unaffected)
                 .collect()
         }
-        // The files with a read that names bound, and with a load that the declared
-        // packages bound.
         let named_sites = if self.named.entries.is_empty() {
             Vec::new()
         } else {
@@ -1257,7 +986,6 @@ impl Pending {
         } else {
             engine.declared_sites(loads_opts)
         };
-        // The tests' working directories, when a config reads relative to one.
         let cwds: HashMap<u32, Vec<&str>> = if configs.iter().any(|(c, _, _, _)| {
             view.uncertainties(*c)
                 .any(|u| u.kind == UncertaintyKind::CwdDependent)
@@ -1268,8 +996,6 @@ impl Pending {
         };
         for (i, (c, tests, loads, bodies)) in configs.iter().enumerate() {
             let path = g.path(*c);
-            // Reads relative to the working directory: the config loads in the tests'
-            // process, so they are files of the tests' working directories.
             let cwd_paths = cwd_reads(view, *c, bodies, tests, &cwds);
             let cwd_hit = cwd_paths.as_ref().and_then(|paths| {
                 let p = paths.iter().find(|p| {
@@ -1287,15 +1013,11 @@ impl Pending {
                     uncertain: None,
                 })
             });
-            // The config's node as a seed of its own: anything but its own edit, which is
-            // the content input's business ([`effects`]).
             let own = results.get(c).filter(|r| {
                 r.witness.as_slice() == [*c]
                     && match &r.cause {
                         Some(Cause::Modified { path: p } | Cause::Deleted { path: p }) => p != path,
                         Some(_) => true,
-                        // Its own uncertainty, unless that is the working-directory reads
-                        // resolved above.
                         None => r.uncertain.as_ref().is_some_and(|u| {
                             u.node == *c
                                 && !(cwd_paths.is_some()
@@ -1308,12 +1030,6 @@ impl Pending {
             let own = own.copied().or(cwd_hit.as_ref());
             let mut found: Vec<&EntryResult> = Vec::new();
             found.extend(own);
-            // The layers see the config with everything it imports, also the imports that
-            // are left out: their reads sit in functions that do not run when the config
-            // loads. A layer's result for the config counts when a file of the config's
-            // process holds a read (a load) of the layer's kind; when none does, nothing
-            // of that kind runs at load, whatever the names say. (One result per entry is
-            // all a layer gives, so a result is not judged by the read it happens to cite.)
             let (by_name, by_load) = (of(&self.named, *c), of(&self.bounded, *c));
             let runs = |sites: &[NodeId]| {
                 self.process
@@ -1331,7 +1047,6 @@ impl Pending {
                 found.extend(of(&self.named, l.target));
                 found.extend(of(&self.bounded, l.target));
             }
-            // A change is a stronger reason than uncertainty.
             let hit = found
                 .into_iter()
                 .min_by_key(|r| (r.cause.is_none(), r.witness.len()));
@@ -1357,7 +1072,6 @@ impl Pending {
                 }
                 continue;
             }
-            // Why a changed module did not select them.
             for l in loads {
                 if let Some((why, files)) = &l.removed
                     && let Some(changed) = files
@@ -1381,9 +1095,7 @@ impl Pending {
 }
 
 impl Loaded {
-    /// Adds the verdicts to `report`: among `entries`, the tests whose config
-    /// loads something affected.
-    pub fn apply(&self, g: &Graph, entries: &NodeSet, report: &mut AffectedReport) {
+    pub(crate) fn apply(&self, g: &Graph, entries: &NodeSet, report: &mut AffectedReport) {
         if self.tests.is_empty() {
             return;
         }
@@ -1406,7 +1118,6 @@ impl Loaded {
                 uncertain: hit.uncertain.clone(),
             };
             match at.get(&test) {
-                // A change is a stronger reason than uncertainty.
                 Some(&i) if report.entries[i].cause.is_none() && result.cause.is_some() => {
                     report.entries[i] = result;
                 }
@@ -1450,7 +1161,6 @@ mod tests {
         let base = config(&format!("{ENTRY_A}{ENTRY_B}"), "");
         let head = config(ENTRY_A, "");
         assert_eq!(route_rules_only(P, &base, &head), Ok(vec!["rewrites"]));
-        // Function expressions and arrows, with a block or an expression.
         let shape = |body: &str| {
             format!(
                 "module.exports = {{\n  redirects: async function () {{ return [{body}]; }},\n  \
@@ -1465,7 +1175,6 @@ mod tests {
             ),
             Ok(vec!["headers", "redirects", "rewrites"])
         );
-        // Comments and formatting outside don't count either.
         let head = config(ENTRY_A, "  // served by the proxy now\n");
         assert_eq!(route_rules_only(P, &base, &head), Ok(vec!["rewrites"]));
     }
@@ -1474,7 +1183,6 @@ mod tests {
     fn everything_else_is_a_change() {
         let base = config(ENTRY_A, "");
         let err = |head: &str| route_rules_only(P, &base, head).unwrap_err();
-        // A field next/jest reads, and one it does not read (loading validates it).
         let head = base.replace("['@acme/ui']", "['@acme/ui', '@acme/icons']");
         assert!(
             err(&head).contains("runtime code differs"),
@@ -1487,14 +1195,12 @@ mod tests {
             "{}",
             err(&head)
         );
-        // Code that runs when the module loads.
         let head = base.replace("const nextConfig", "check();\nconst nextConfig");
         assert!(
             err(&head).contains("runtime code differs"),
             "{}",
             err(&head)
         );
-        // The function's parameters and the property itself are outside the body.
         let head = base.replace("async rewrites()", "async rewrites(extra = load())");
         assert!(
             err(&head).contains("runtime code differs"),
@@ -1507,14 +1213,11 @@ mod tests {
             "{}",
             err(&head)
         );
-        // A syntax error inside a body breaks the load.
         let head = config("        { source: '/a' destination: '/b' },\n", "");
         assert!(err(&head).contains("head: parse errors"), "{}", err(&head));
-        // A getter runs when the property is read.
         let getter =
             |v: &str| format!("module.exports = {{ get rewrites() {{ return {v}; }} }};\n");
         assert!(route_rules_only("next.config.js", &getter("[1]"), &getter("[2]")).is_err());
-        // A route function defined elsewhere is ordinary code.
         let named = |v: &str| {
             format!(
                 "async function rules() {{ return {v}; }}\nmodule.exports = {{ rewrites: rules \
@@ -1548,7 +1251,6 @@ mod tests {
                 "{tail}: {e}"
             );
         }
-        // A variable of that name is not the function.
         let tail = "const redirects = [];\nconsole.log(redirects.length);";
         assert_eq!(
             route_rules_only(P, &with(tail, "[1]"), &with(tail, "[2]")),
@@ -1559,9 +1261,7 @@ mod tests {
     #[test]
     fn require_destructuring_defaults_stay_in_the_load() {
         let unused = |code: &str| unused_imports("next.config.js", code).unwrap();
-        // A flat unused destructure is not a load-time use of the values.
         assert!(unused("const { a, b } = require('./cfg.js');\n").contains("./cfg.js"));
-        // A default, a nested pattern, a computed key or a rest reads the export.
         for code in [
             "const { a = 1 } = require('./cfg.js');\n",
             "const { a: { b } } = require('./cfg.js');\n",
@@ -1577,18 +1277,16 @@ mod tests {
 
     #[test]
     fn a_renamed_export_is_not_the_same_link() {
-        let dialect = Dialect::from_path(Path::new("helper.mjs"));
-        let base = scan_shape(
-            b"export function routes() { return 1; }\nexport function extra() { return 2; }\n",
-            dialect,
+        let shape = |text| shape("helper.mjs", text);
+        let base = shape(
+            "export function routes() { return 1; }\nexport function extra() { return 2; }\n",
         );
-        let head = scan_shape(
-            b"export function routes() { return 1; }\nexport function other() { return 2; }\n",
-            dialect,
+        let head = shape(
+            "export function routes() { return 1; }\nexport function other() { return 2; }\n",
         );
         assert!(!linkage_same(&base, &head));
         assert!(linkage_same(&base, &base));
-        let open = scan_shape(b"module.exports = { routes() { return 1; } };\n", dialect);
+        let open = shape("module.exports = { routes() { return 1; } };\n");
         assert!(!linkage_same(&open, &open));
     }
 }

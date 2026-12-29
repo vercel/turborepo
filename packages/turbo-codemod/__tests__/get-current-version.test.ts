@@ -1,4 +1,4 @@
-import type { PackageManager } from "@turbo/utils";
+import type { PackageManager } from "@turbo/utils/types";
 import { describe, it, expect, jest, afterEach } from "@jest/globals";
 import { getCurrentVersion } from "../src/commands/migrate/steps/get-current-version";
 import { shutdownDaemon } from "../src/commands/migrate/steps/shutdown-daemon";
@@ -70,7 +70,6 @@ describe("get-current-version", () => {
       const mockedExec = jest
         .spyOn(utils, "exec")
         .mockImplementation((command: string) =>
-          // fail the check for global turbo
           command === "turbo --version" ? undefined : "2.5.0"
         );
       const project = getWorkspaceDetailsMockReturnValue({

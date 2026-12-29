@@ -5,17 +5,37 @@ use std::{
 };
 
 use sysinfo::{RefreshKind, System, SystemExt};
-use turborepo_repository::{package_json::PackageJson, package_manager::PackageManager};
+use turborepo_daemon::{DaemonConnector, DaemonConnectorError};
+use turborepo_repository::{
+    bootstrap::javascript::{JavaScriptWorkspace, PackageManagerFallback},
+    package_json::PackageJson,
+    repo_files::RepoFiles,
+};
+use turborepo_telemetry::events::command::CommandEventBuilder;
 
-use super::CommandBase;
-use crate::{DaemonConnector, DaemonConnectorError};
+use super::ConfigCtx;
+use crate::cli::{CliCommand, Error as CliError};
 
 // https://superuser.com/questions/1749781/how-can-i-check-if-the-environment-is-wsl-from-a-shell-script/1749811#1749811
 fn is_wsl() -> bool {
     Path::new("/proc/sys/fs/binfmt_misc/WSLInterop").exists()
 }
 
-pub async fn run(base: CommandBase) {
+/// Prints debugging information about the current environment.
+pub(crate) struct Info;
+
+impl CliCommand for Info {
+    type Context = ConfigCtx;
+    const NAME: &'static str = "info";
+
+    async fn run(self, base: ConfigCtx, event: CommandEventBuilder) -> Result<i32, CliError> {
+        event.track_ui_mode(base.ui_mode());
+        run(base).await;
+        Ok(0)
+    }
+}
+
+async fn run(base: ConfigCtx) {
     // Only available memory is reported. Refreshing everything would also
     // enumerate every process, disk, network interface, and sensor.
     let system = System::new_with_specifics(RefreshKind::new().with_memory());
@@ -30,9 +50,14 @@ pub async fn run(base: CommandBase) {
     let package_manager = PackageJson::load(&base.repo_root.join_component("package.json"))
         .ok()
         .and_then(|package_json| {
-            PackageManager::read_or_detect_package_manager_info(&package_json, &base.repo_root)
-                .ok()
-                .map(|info| info.to_string())
+            JavaScriptWorkspace::resolve(
+                &base.repo_root,
+                &package_json,
+                &RepoFiles::new(),
+                PackageManagerFallback::InvalidDeclaration,
+            )
+            .ok()
+            .map(|resolved| resolved.package_manager_display())
         })
         .unwrap_or_else(|| "Not found".to_owned());
 

@@ -97,7 +97,6 @@ impl Mirrors {
             python: select(PYTHON_MIRROR_ENV, "setup.mirrors.python", &policy.python)?,
             go: select(GO_MIRROR_ENV, "setup.mirrors.go", &policy.go)?,
             rust: select(RUST_MIRROR_ENV, "setup.mirrors.rust", &policy.rust)?,
-            // Environment only: there is no committed policy for this mirror.
             artifact: var(ARTIFACT_MIRROR_ENV)
                 .filter(|value| !value.is_empty())
                 .map(|value| Mirror::parse(ARTIFACT_MIRROR_ENV, value, false))
@@ -110,7 +109,6 @@ impl Mirror {
     fn parse(name: &'static str, value: OsString, loopback: bool) -> Result<Self, Error> {
         let invalid = || Error(name);
         let value = value.into_string().map_err(|_| invalid())?;
-        // The same rule validates committed `setup.mirrors` values.
         let url = mirror_url(&value).ok_or_else(invalid)?;
         let origin = url.origin().ascii_serialization();
         let approved = if loopback {
@@ -195,7 +193,6 @@ mod tests {
             base(mirrors.registry).as_deref(),
             Some("https://policy.example/npm")
         );
-        // Release hosts follow the same rule with their own variables.
         let var = |name: &str| (name == UV_MIRROR_ENV).then(|| "https://env.example/uv".into());
         let mirrors = Mirrors::resolve(var, &committed).unwrap();
         assert_eq!(base(mirrors.uv).as_deref(), Some("https://env.example/uv"));
@@ -204,7 +201,6 @@ mod tests {
             Some("https://policy.example/astral")
         );
         assert!(mirrors.bun.is_none());
-        // Go and Rust each have one base, also overridable separately.
         let var = |name: &str| (name == GO_MIRROR_ENV).then(|| "https://env.example/go/".into());
         let mirrors = Mirrors::resolve(var, &committed).unwrap();
         assert_eq!(base(mirrors.go).as_deref(), Some("https://env.example/go"));
@@ -218,13 +214,11 @@ mod tests {
             base(mirrors.rust).as_deref(),
             Some("https://env.example/rs")
         );
-        // An empty variable is unset, so the policy still applies.
         let mirrors = Mirrors::resolve(env(""), &committed).unwrap();
         assert_eq!(
             base(mirrors.node).as_deref(),
             Some("https://policy.example/node")
         );
-        // Explicit official bases opt out of a policy mirror for one run.
         let official = Mirrors::resolve(env("https://nodejs.org/dist"), &committed).unwrap();
         assert_eq!(
             base(official.node).as_deref(),
@@ -240,7 +234,6 @@ mod tests {
         );
         let error = Mirrors::resolve(env(""), &committed).unwrap_err();
         assert_eq!(error, Error(NPM_REGISTRY_POLICY));
-        // A valid policy never masks an invalid override.
         let error = Mirrors::resolve(env("http://s3cret.example"), &committed).unwrap_err();
         assert_eq!(error, Error(NODE_MIRROR_ENV));
         assert!(!error.to_string().contains("s3cret"));

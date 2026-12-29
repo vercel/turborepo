@@ -1,14 +1,14 @@
 use camino::Utf8Path;
 use serde::Serialize;
 use turbopath::AbsoluteSystemPathBuf;
-use turborepo_package_watcher::repository_graph::RepositoryGraphFeatures;
-use turborepo_repository::package_graph::PackageGraph;
-use turborepo_turbo_json::RawTurboJson;
+use turborepo_ecosystems::repository_loader::{LoadOptions, RepositoryLoader};
+use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_types::{EnvMode, UIMode};
 
+use super::ResolvedConfigCtx;
 use crate::{
-    Args,
-    cli::{self, resolve_configuration_from_args},
+    cli::{self, CliCommand, Error as CliError},
+    config::ResolvedConfig,
 };
 
 #[derive(Debug, Serialize)]
@@ -24,8 +24,6 @@ struct ConfigOutput<'a> {
     upload_timeout: u64,
     enabled: bool,
     ui: UIMode,
-    // Absent for a pure Cargo workspace, which has no JavaScript package
-    // manager.
     #[serde(skip_serializing_if = "Option::is_none")]
     package_manager: Option<&'static str>,
     daemon: Option<bool>,
@@ -36,24 +34,41 @@ struct ConfigOutput<'a> {
     concurrency: Option<&'a str>,
 }
 
-pub async fn run(
+/// Prints the resolved configuration as JSON.
+pub(crate) struct Config;
+
+impl CliCommand for Config {
+    type Context = ResolvedConfigCtx;
+    const NAME: &'static str = "config";
+
+    async fn run(
+        self,
+        context: ResolvedConfigCtx,
+        _event: CommandEventBuilder,
+    ) -> Result<i32, CliError> {
+        print_config(context.repo_root, &context.config).await?;
+        Ok(0)
+    }
+}
+
+async fn print_config(
     repo_root: AbsoluteSystemPathBuf,
-    args: Args,
-    env: &crate::Env,
+    config: &ResolvedConfig,
 ) -> Result<(), cli::Error> {
-    let config = resolve_configuration_from_args(&repo_root, &args, env)?;
-    let root_turbo_json_path = config.root_turbo_json_path(&repo_root)?;
-    let future_flags = RawTurboJson::read(&repo_root, &root_turbo_json_path, true)?
-        .and_then(|raw| raw.future_flags.map(|flags| flags.into_inner()))
-        .unwrap_or_default();
-    let features = RepositoryGraphFeatures::new(&future_flags);
-    let root_package_json = features.load_root_package_json(&repo_root)?;
+    let future_flags = config.future_flags();
+    let features = RepositoryLoader::new(&future_flags);
+    let observation = features.observe_root(&repo_root)?;
+    let package_graph = features
+        .load(
+            observation,
+            LoadOptions::new().with_allow_no_package_manager(config.allow_no_package_manager()),
+        )
+        .await?;
 
-    let builder = PackageGraph::builder_optional(&repo_root, root_package_json)
-        .with_allow_no_package_manager(config.allow_no_package_manager());
-    let package_graph = features.configure(builder).build().await?;
-
-    let package_manager = package_graph.package_manager().map(|pm| pm.name());
+    let package_manager = package_graph
+        .javascript()
+        .package_manager()
+        .map(|pm| pm.name());
 
     turborepo_stdio::stdoutln!(
         "{}",
@@ -69,13 +84,77 @@ pub async fn run(
             enabled: config.enabled(),
             ui: config.ui(),
             package_manager,
-            daemon: config.daemon,
+            daemon: config.configured_daemon(),
             env_mode: config.env_mode(),
             scm_base: config.scm_base(),
             scm_head: config.scm_head(),
             cache_dir: config.cache_dir(),
-            concurrency: config.concurrency.as_deref()
+            concurrency: config.configured_concurrency()
         })?
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+
+    use tempfile::TempDir;
+    use turbopath::AbsoluteSystemPathBuf;
+    use turborepo_turbo_json::RootConfig;
+
+    use crate::{
+        Env,
+        cli::{Args, resolve_configuration_from_args_and_root},
+    };
+
+    #[test]
+    fn config_command_resolution_reuses_root_config_and_honors_custom_path_precedence() {
+        let tmp = TempDir::new().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        root.join_component("turbo.json")
+            .create_with_contents(r#"{"futureFlags": {"experimentalCargoWorkspaces": false}}"#)
+            .unwrap();
+        let custom = root.join_component("custom.json");
+        custom
+            .create_with_contents(
+                r#"{"futureFlags": {"experimentalCargoWorkspaces": true}, "daemon": false}"#,
+            )
+            .unwrap();
+
+        let args = Args::parse_args(
+            ["turbo", "--root-turbo-json", custom.as_str(), "config"]
+                .into_iter()
+                .map(OsString::from)
+                .collect(),
+        )
+        .unwrap();
+        let (config, root_config) =
+            resolve_configuration_from_args_and_root(&root, &args, &Env::default()).unwrap();
+        let flags = root_config
+            .as_ref()
+            .map(RootConfig::future_flags)
+            .unwrap_or_default();
+        assert_eq!(root_config.unwrap().path, custom);
+        assert!(flags.experimental_cargo_workspaces);
+        assert_eq!(config.configured_daemon(), Some(false));
+    }
+
+    #[test]
+    fn config_command_resolution_reports_invalid_root_config() {
+        let tmp = TempDir::new().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        root.join_component("turbo.json")
+            .create_with_contents(r#"{"futureFlags": {"notARealFlag": true}}"#)
+            .unwrap();
+
+        let args = Args::parse_args(
+            ["turbo", "config"]
+                .into_iter()
+                .map(OsString::from)
+                .collect(),
+        )
+        .unwrap();
+        assert!(resolve_configuration_from_args_and_root(&root, &args, &Env::default()).is_err());
+    }
 }

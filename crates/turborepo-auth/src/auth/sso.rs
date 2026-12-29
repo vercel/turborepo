@@ -5,7 +5,7 @@ use std::{
 };
 
 use tracing::warn;
-use turborepo_api_client::{Client, TokenClient};
+use turborepo_api_client::{Attempt, Client, SessionOutcome, TokenClient, is_vercel_url};
 use turborepo_secret::Credential;
 use turborepo_style::{ColorConfig, start_spinner};
 use url::Url;
@@ -15,8 +15,8 @@ use crate::{
     Error, LoginOptions, Token,
     auth::{
         ExistingTokenSource, classify_existing_vercel_token, ensure_non_vercel_redirect_allowed,
-        ensure_trusted_vercel_api, generate_csrf_state, is_vercel,
-        should_attempt_vercel_token_refresh, should_skip_existing_token_for_login,
+        ensure_trusted_vercel_api, generate_csrf_state, should_attempt_vercel_token_refresh,
+        should_skip_existing_token_for_login,
     },
     device_flow::TokenSet,
     error,
@@ -26,7 +26,7 @@ use crate::{
 const DEFAULT_SSO_PROVIDER: &str = "SAML/OIDC Single Sign-On";
 const DEFAULT_HOST_NAME: &str = "127.0.0.1";
 const DEFAULT_PORT: u16 = 9789;
-const SSO_REDIRECT_TIMEOUT: Duration = Duration::from_secs(300); // 5 minutes
+const SSO_REDIRECT_TIMEOUT: Duration = Duration::from_secs(300);
 
 enum ExistingSSOTokenAction {
     Reuse(Token),
@@ -77,68 +77,46 @@ async fn classify_existing_sso_token_with_recovery<T: Client + TokenClient>(
     color_config: &ColorConfig,
     remote_cache_hint: RemoteCacheHint,
 ) -> Result<ExistingSSOTokenAction, Error> {
-    match classify_existing_sso_token(
-        token.clone(),
-        api_client,
-        sso_team,
-        Some(valid_token_callback(
-            valid_message,
-            color_config,
-            remote_cache_hint,
-        )),
-    )
-    .await
-    {
-        Ok(ExistingSSOTokenAction::Reuse(token)) => Ok(ExistingSSOTokenAction::Reuse(token)),
-        Ok(ExistingSSOTokenAction::Discard) => {
-            let Some(recovered_token) =
-                crate::auth::recover_token_after_forbidden(token.into_inner()).await?
-            else {
-                return Ok(ExistingSSOTokenAction::Discard);
-            };
-
-            match classify_existing_sso_token(
-                Token::existing_secret(recovered_token),
-                api_client,
-                sso_team,
-                Some(valid_token_callback(
-                    valid_message,
-                    color_config,
-                    remote_cache_hint,
-                )),
-            )
-            .await
-            {
-                Ok(result) => Ok(result),
-                Err(err) if err.is_auth_rejection() => Ok(ExistingSSOTokenAction::Discard),
-                Err(err) => Err(err),
+    let session = crate::auth::api_session_for_token(token.into_inner());
+    let outcome = session
+        .run(|auth| {
+            let token = Token::existing_secret(auth.token);
+            async move {
+                match classify_existing_sso_token(
+                    token,
+                    api_client,
+                    sso_team,
+                    Some(valid_token_callback(
+                        valid_message,
+                        color_config,
+                        remote_cache_hint,
+                    )),
+                )
+                .await
+                {
+                    Ok(ExistingSSOTokenAction::Reuse(token)) => {
+                        Attempt::Done(ExistingSSOTokenAction::Reuse(token))
+                    }
+                    Ok(ExistingSSOTokenAction::Discard) => {
+                        Attempt::Rejected(crate::auth::TokenAttemptError::Rejected)
+                    }
+                    Err(err) if err.is_auth_rejection() => {
+                        Attempt::Rejected(crate::auth::TokenAttemptError::Rejected)
+                    }
+                    Err(err) => Attempt::Failed(crate::auth::TokenAttemptError::Error(err)),
+                }
             }
-        }
-        Err(err) if err.is_auth_rejection() => {
-            let Some(recovered_token) =
-                crate::auth::recover_token_after_forbidden(token.into_inner()).await?
-            else {
-                return Ok(ExistingSSOTokenAction::Discard);
-            };
+        })
+        .await;
 
-            match classify_existing_sso_token(
-                Token::existing_secret(recovered_token),
-                api_client,
-                sso_team,
-                Some(valid_token_callback(
-                    valid_message,
-                    color_config,
-                    remote_cache_hint,
-                )),
-            )
-            .await
-            {
-                Ok(result) => Ok(result),
-                Err(err) if err.is_auth_rejection() => Ok(ExistingSSOTokenAction::Discard),
-                Err(err) => Err(err),
-            }
+    match outcome {
+        SessionOutcome::Done(action) | SessionOutcome::Recovered(action) => Ok(action),
+        SessionOutcome::Failed(crate::auth::TokenAttemptError::Error(err)) => Err(err),
+        SessionOutcome::Failed(crate::auth::TokenAttemptError::Rejected)
+        | SessionOutcome::Rejected(_) => Ok(ExistingSSOTokenAction::Discard),
+        SessionOutcome::RecoveryFailed { error, .. } => {
+            Err(crate::auth::credential_recovery_error(error))
         }
-        Err(err) => Err(err),
     }
 }
 
@@ -178,23 +156,16 @@ pub async fn sso_login<T: Client + TokenClient>(
     } = *options;
 
     let sso_team = sso_team.ok_or(Error::EmptySSOTeam)?;
-    let is_vercel_login = is_vercel(login_url_configuration);
+    let is_vercel_login = is_vercel_url(login_url_configuration);
     let remote_cache_hint =
         RemoteCacheHint::for_login(is_vercel_login, linked_team_id, linked_team_slug);
     if is_vercel_login {
         ensure_trusted_vercel_api(api_client)?;
     }
 
-    // Check if token exists first. Must be there for the user and contain the
-    // sso_team passed into this function.
-    // For Vercel logins, --force is silently ignored.
     if !force || is_vercel_login {
         if let Some(token) = existing_token {
-            let token_source = if token.is_saved_vercel() {
-                classify_existing_vercel_token(token.expose())?
-            } else {
-                ExistingTokenSource::Other
-            };
+            let token_source = classify_existing_vercel_token(token);
             let skip_existing_token = should_skip_existing_token_for_login(
                 token_source,
                 is_vercel_login,
@@ -204,7 +175,7 @@ pub async fn sso_login<T: Client + TokenClient>(
             if is_vercel_login && should_attempt_vercel_token_refresh(token_source) {
                 match crate::auth::get_token_with_refresh_for_login().await {
                     Ok(Some(token_secret)) => {
-                        if classify_existing_vercel_token(token_secret.expose())?
+                        if classify_existing_vercel_token(&token_secret)
                             != ExistingTokenSource::LegacyAuth
                         {
                             match classify_existing_sso_token_with_recovery(
@@ -262,7 +233,7 @@ pub async fn sso_login<T: Client + TokenClient>(
         } else if is_vercel_login {
             match crate::auth::get_token_with_refresh_for_login().await {
                 Ok(Some(token_secret)) => {
-                    if classify_existing_vercel_token(token_secret.expose())?
+                    if classify_existing_vercel_token(&token_secret)
                         != ExistingTokenSource::LegacyAuth
                     {
                         match classify_existing_sso_token_with_recovery(
@@ -319,7 +290,6 @@ pub async fn sso_login<T: Client + TokenClient>(
     )
     .await?;
 
-    // Verify the SSO token with the API
     let secret_verification_token = Credential::from(verification_token.clone());
 
     let token_name = make_token_name()?;
@@ -449,7 +419,6 @@ fn wait_for_sso_redirect(listener: TcpListener, expected_state: &str) -> Result<
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
 
-        // Only process requests that look like the real callback
         let is_callback = params.contains_key("token") || params.contains_key("loginError");
         if !is_callback {
             let mut write_stream = stream;
@@ -850,15 +819,12 @@ mod tests {
         let handle = std::thread::spawn({
             let state = state.to_string();
             move || {
-                // First: a request without token/loginError (e.g. favicon).
-                // Listener responds with 204 and keeps waiting.
                 let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
                 let request = format!("GET /?state={state} HTTP/1.1\r\nHost: localhost\r\n\r\n");
                 stream.write_all(request.as_bytes()).unwrap();
                 let mut buf = [0u8; 256];
                 let _ = std::io::Read::read(&mut stream, &mut buf);
 
-                // Second: the real callback with a token.
                 let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
                 let request = format!(
                     "GET /?token=my-sso-token&state={state} HTTP/1.1\r\nHost: localhost\r\n\r\n"

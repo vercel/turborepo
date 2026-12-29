@@ -139,7 +139,6 @@ impl Fixture {
         )
         .unwrap();
         fs::create_dir_all(root.join("apps/web/src")).unwrap();
-        // A real PE image stands in for node.exe so activated launchers run.
         let npm = r#"{"name":"npm","version":"11.6.1","bin":{"npm":"bin/npm-cli.js","npx":"bin/npx-cli.js"}}"#;
         let node = zip(&[
             ("node.exe", fs::read(system32().join("cmd.exe")).unwrap()),
@@ -179,7 +178,6 @@ impl Fixture {
         }});
         fs::write(self.owned.root().join("turbo.lock"), lock.to_string()).unwrap();
     }
-    // Official metadata routes: only the win-x64 archive is ever served.
     fn upstream(&self) -> LoopbackServer {
         self.upstream_with([])
     }
@@ -312,7 +310,6 @@ fn frozen_setup_installs_pathext_exports_that_activate_and_repeat_reuses() {
         .collect();
     names.sort();
     assert_eq!(names, ["node.exe", "pnpm.cmd", "pnpx.cmd"]);
-    // `.exe` exports are hard links into the store's trees, on its volume.
     let installed = f.installed();
     let (node, pnpm) = (&installed.trees["node"], &installed.trees["pnpm"]);
     assert!(same_file::is_same_file(bin.join("node.exe"), node.join("node.exe")).unwrap());
@@ -321,7 +318,6 @@ fn frozen_setup_installs_pathext_exports_that_activate_and_repeat_reuses() {
         fs::read(pnpm.join("dist/resource")).unwrap(),
         b"pnpm resource"
     );
-    // `.cmd` forwarders name the trees by absolute, non-verbatim paths.
     let forwarder = fs::read_to_string(bin.join("pnpm.cmd")).unwrap();
     assert_eq!(
         forwarder,
@@ -333,8 +329,6 @@ fn frozen_setup_installs_pathext_exports_that_activate_and_repeat_reuses() {
     );
     assert!(!forwarder.contains(r"\\?\"), "{forwarder}");
 
-    // Activation prepends the ordinary (non-verbatim) bin spelling, and
-    // PATHEXT reaches the managed node.exe through both launcher layers.
     let path = activation.path(Some(system32().as_os_str())).unwrap();
     let first = std::env::split_paths(&path).next().unwrap();
     assert_eq!(first, bin);
@@ -359,7 +353,7 @@ fn local_setup_creates_portable_lock_then_frozen_and_check_reuse() {
     let f = Fixture::new(false);
     let u = f.upstream();
     assert_eq!(f.run(&u, LOCAL).unwrap(), 0);
-    assert_eq!(u.hits(), 7); // Four resolution reads, then exact provisioning.
+    assert_eq!(u.hits(), 7);
     let lock: Value =
         serde_json::from_slice(&fs::read(f.owned.root().join("turbo.lock")).unwrap()).unwrap();
     let artifacts = &lock["tools"]["node"]["installation"]["artifacts"];
@@ -384,8 +378,6 @@ fn interrupted_promotion_leftovers_and_damage_recover_through_setup() {
     let u = f.upstream();
     assert_eq!(f.run(&u, FROZEN).unwrap(), 0);
     let manifest = f.manifest();
-    // An interrupted setup can leave private tree and environment staging in
-    // the store and a staged lock write behind.
     let tmp = f.trust().store().root().join("tmp");
     for (dir, file) in [
         ("tree-interrupted/root", "node.exe"),
@@ -405,8 +397,6 @@ fn interrupted_promotion_leftovers_and_damage_recover_through_setup() {
     assert_eq!(f.manifest(), manifest);
     assert!(!f.owned.root().join(".turbo/setup-lock/staged").exists());
 
-    // A damaged export is rebuilt from the sealed trees: no download, and the
-    // record still names the same environment.
     let bin = f.activation().bin().to_path_buf();
     fs::remove_file(bin.join("pnpm.cmd")).unwrap();
     assert!(f.run(&u, CHECK).is_err());

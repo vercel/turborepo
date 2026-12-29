@@ -1,5 +1,3 @@
-//! Typed, consumer-oriented projections of normalized package relationships.
-
 use std::{collections::HashMap, sync::Arc};
 
 use super::PackageName;
@@ -44,6 +42,7 @@ struct RelationshipIndex {
     names: Box<[PackageName]>,
     non_root_lookup: HashMap<Box<str>, ScopeId>,
     ordering: Adjacency,
+    ordering_kinds: Box<[Box<[DependencyKind]>]>,
     reverse_ordering: Adjacency,
     inputs: Adjacency,
     reverse_inputs: Adjacency,
@@ -59,7 +58,6 @@ struct RelationshipIndex {
 
 impl RelationshipIndex {
     fn build(repository: &RepositoryKnowledge, relationships: &RelationshipKnowledge) -> Self {
-        // Root is the always-present Turbo task namespace, not PackageNode::Root.
         let mut names = vec![PackageName::Root];
         names.extend(
             repository
@@ -78,13 +76,11 @@ impl RelationshipIndex {
             .collect();
         let root = ScopeId(0);
         let mut ordering = vec![Vec::new(); names.len()];
+        let mut ordering_kinds = vec![Vec::new(); names.len()];
         let mut inputs = vec![Vec::new(); names.len()];
         let mut prune_all = vec![Vec::new(); names.len()];
         let mut prune_production = vec![Vec::new(); names.len()];
 
-        // Peer declarations use package.json names, not graph IDs. Build the
-        // index only when a required peer is encountered. Native namesakes
-        // are never installable JavaScript peers.
         let mut peer_workspaces = None;
         for group in relationships.groups() {
             let Some(source) = lookup_identity(&non_root_lookup, root, group.source()) else {
@@ -99,12 +95,6 @@ impl RelationshipIndex {
             let mut required_peers = Vec::new();
 
             for relationship in group.relationships() {
-                // Existing prune semantics intentionally use the required peer's
-                // declaration name, independently of classification and ordinary
-                // declaration precedence. This retains an authoritative same-name
-                // workspace even when the peer specifier was classified external
-                // or a duplicate dev declaration won the graph projection.
-                // Optional peers are never retained here.
                 if relationship.kind() == (DependencyKind::Peer { optional: false }) {
                     let peers = peer_workspaces.get_or_insert_with(|| {
                         repository
@@ -148,6 +138,12 @@ impl RelationshipIndex {
             }
 
             ordering[source.index()].extend(effective_ordering.iter().map(|(target, _)| *target));
+            ordering_kinds[source.index()].extend(effective_ordering.iter().map(|(_, kind)| {
+                match kind {
+                    DependencyKind::Optional => DependencyKind::Production,
+                    kind => *kind,
+                }
+            }));
             inputs[source.index()].extend(effective_inputs.iter().map(|(target, _)| *target));
             prune_all[source.index()].extend(effective_ordering.iter().map(|(target, _)| *target));
             prune_all[source.index()].extend(required_peers.iter().copied());
@@ -162,7 +158,7 @@ impl RelationshipIndex {
             prune_production[source.index()].extend(required_peers);
         }
 
-        let ordering = normalize_adjacency(ordering);
+        let (ordering, ordering_kinds) = normalize_adjacency_with_kinds(ordering, ordering_kinds);
         let inputs = normalize_adjacency(inputs);
         let prune_all = normalize_adjacency(prune_all);
         let prune_production = normalize_adjacency(prune_production);
@@ -181,7 +177,9 @@ impl RelationshipIndex {
                     PackageName::Root => RootDependencyInputs::for_namespace(true, None),
                     PackageName::Other(identity) => RootDependencyInputs::for_namespace(
                         false,
-                        repository.scope(identity).map(|scope| scope.toolchain()),
+                        repository
+                            .scope(identity)
+                            .map(|scope| scope.task_contract()),
                     ),
                 };
                 inputs == RootDependencyInputs::Inherited
@@ -192,6 +190,7 @@ impl RelationshipIndex {
             names,
             non_root_lookup,
             ordering,
+            ordering_kinds,
             reverse_ordering,
             inputs,
             reverse_inputs,
@@ -307,6 +306,44 @@ fn normalize_adjacency(mut adjacency: Vec<Vec<ScopeId>>) -> Adjacency {
         .into_boxed_slice()
 }
 
+fn normalize_adjacency_with_kinds(
+    adjacency: Vec<Vec<ScopeId>>,
+    kinds: Vec<Vec<DependencyKind>>,
+) -> (Adjacency, Box<[Box<[DependencyKind]>]>) {
+    let mut pairs: Vec<Vec<(ScopeId, DependencyKind)>> = adjacency
+        .into_iter()
+        .zip(kinds)
+        .map(|(targets, kinds)| targets.into_iter().zip(kinds).collect())
+        .collect();
+    for targets in &mut pairs {
+        targets.sort_unstable_by_key(|(target, _)| target.index());
+        targets.dedup_by_key(|(target, _)| *target);
+    }
+    let adjacency = pairs
+        .iter()
+        .map(|targets| {
+            targets
+                .iter()
+                .map(|(target, _)| *target)
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        })
+        .collect::<Vec<_>>()
+        .into_boxed_slice();
+    let kinds = pairs
+        .into_iter()
+        .map(|targets| {
+            targets
+                .into_iter()
+                .map(|(_, kind)| kind)
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        })
+        .collect::<Vec<_>>()
+        .into_boxed_slice();
+    (adjacency, kinds)
+}
+
 fn reverse_adjacency(scope_count: usize, adjacency: &Adjacency) -> Adjacency {
     let mut reverse = vec![Vec::new(); scope_count];
     for (source, targets) in adjacency.iter().enumerate() {
@@ -329,7 +366,6 @@ fn closure_members(adjacency: &Adjacency, seeds: &[ScopeId]) -> Vec<bool> {
     while let Some(current) = stack.pop() {
         for target in &adjacency[current.index()] {
             if !visited[target.index()] {
-                // Mark on enqueue so duplicate paths cannot grow the stack.
                 visited[target.index()] = true;
                 stack.push(*target);
             }
@@ -381,6 +417,55 @@ impl OrderingRelationships {
         Ok(self.0.ordering[id.index()]
             .iter()
             .map(|dependency| &self.0.names[dependency.index()]))
+    }
+
+    /// Returns direct internal dependents in the same ordering graph as
+    /// [`Self::direct_dependencies`], or an explicit unknown-package error.
+    pub fn direct_dependents(
+        &self,
+        package: &PackageName,
+    ) -> Result<
+        impl ExactSizeIterator<Item = &PackageName> + DoubleEndedIterator + Clone + '_,
+        RelationshipProjectionError,
+    > {
+        let id = self.0.id(package)?;
+        Ok(self.0.reverse_ordering[id.index()]
+            .iter()
+            .map(|dependent| &self.0.names[dependent.index()]))
+    }
+
+    /// Returns direct internal dependencies paired with their graph-forming
+    /// dependency kind.
+    pub fn direct_dependencies_with_kind(
+        &self,
+        package: &PackageName,
+    ) -> Result<
+        impl ExactSizeIterator<Item = (&PackageName, DependencyKind)> + DoubleEndedIterator + Clone + '_,
+        RelationshipProjectionError,
+    > {
+        let id = self.0.id(package)?;
+        Ok(self.0.ordering[id.index()]
+            .iter()
+            .zip(self.0.ordering_kinds[id.index()].iter().copied())
+            .map(|(dependency, kind)| (&self.0.names[dependency.index()], kind)))
+    }
+
+    /// Iterates every ordering edge in this relationship generation.
+    pub fn dependency_edges(
+        &self,
+    ) -> impl Iterator<Item = (&PackageName, &PackageName, DependencyKind)> + '_ {
+        self.0
+            .ordering
+            .iter()
+            .enumerate()
+            .flat_map(move |(source, dependencies)| {
+                dependencies
+                    .iter()
+                    .zip(self.0.ordering_kinds[source].iter().copied())
+                    .map(move |(target, kind)| {
+                        (&self.0.names[source], &self.0.names[target.index()], kind)
+                    })
+            })
     }
 }
 
@@ -444,8 +529,6 @@ impl FilteringRelationships {
 pub struct AffectedRelationships(Arc<RelationshipIndex>);
 
 impl AffectedRelationships {
-    /// Extend only this affectedness query with conservative manifest inputs.
-    /// The authoritative relationship index and task ordering remain unchanged.
     pub(crate) fn affected_by_with_inputs(
         &self,
         packages: &[PackageName],
@@ -691,6 +774,11 @@ mod tests {
                 definition_path: root.join_components(&[identity, "package.json"]),
                 toolchain: toolchain.clone(),
                 scope_kind: ScopeKind::Package,
+                task_contract: if with_javascript_root {
+                    crate::task_contracts::ScopeTaskContract::javascript()
+                } else {
+                    crate::task_contracts::ScopeTaskContract::empty()
+                },
             })
             .collect();
         let repository = RepositoryKnowledge::build(
@@ -719,10 +807,6 @@ mod tests {
                         "optional-peer",
                         DependencyKind::Peer { optional: true },
                     ),
-                    // The same-name dev declaration wins graph precedence, but
-                    // production prune still retains the authoritative workspace
-                    // by the required peer's declaration name. Its incompatible
-                    // specifier/classification is intentionally irrelevant.
                     Relationship::new(
                         "required-peer",
                         DependencyKind::Peer { optional: false },

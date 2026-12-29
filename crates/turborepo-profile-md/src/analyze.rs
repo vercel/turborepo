@@ -4,7 +4,7 @@ use crate::parse::TraceEvent;
 
 /// Uniquely identifies a function by its name and source location.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct FunctionId {
+pub(crate) struct FunctionId {
     pub name: String,
     pub category: String,
     pub file: String,
@@ -12,7 +12,7 @@ pub struct FunctionId {
 }
 
 impl FunctionId {
-    pub fn location(&self) -> String {
+    pub(crate) fn location(&self) -> String {
         if self.file.is_empty() {
             self.category.clone()
         } else if self.line > 0 {
@@ -25,7 +25,7 @@ impl FunctionId {
 
 /// Aggregated timing data for a single function.
 #[derive(Debug, Clone)]
-pub struct FunctionStats {
+pub(crate) struct FunctionStats {
     pub id: FunctionId,
     /// Total wall time spent in this function (including children).
     pub total_time_us: f64,
@@ -47,7 +47,7 @@ struct ResolvedSpan {
 
 /// Full analysis result.
 #[derive(Debug)]
-pub struct ProfileAnalysis {
+pub(crate) struct ProfileAnalysis {
     pub total_duration_us: f64,
     pub span_count: u64,
     pub functions: Vec<FunctionStats>,
@@ -55,7 +55,7 @@ pub struct ProfileAnalysis {
     pub call_edges: HashMap<(FunctionId, FunctionId), u64>,
 }
 
-pub fn analyze(events: &[TraceEvent]) -> ProfileAnalysis {
+pub(crate) fn analyze(events: &[TraceEvent]) -> ProfileAnalysis {
     let spans = resolve_spans(events);
     let total_duration_us = compute_total_duration(&spans);
     let span_count = spans.len() as u64;
@@ -73,7 +73,6 @@ pub fn analyze(events: &[TraceEvent]) -> ProfileAnalysis {
 
 /// Match async "b"/"e" pairs into resolved spans.
 fn resolve_spans(events: &[TraceEvent]) -> Vec<ResolvedSpan> {
-    // Group begin events by (tid, id, name) to match with end events.
     // For async spans, the `id` field is the correlation key.
     let mut pending: HashMap<(u64, u64, String), PendingSpan> = HashMap::new();
     let mut resolved = Vec::new();
@@ -133,7 +132,6 @@ fn resolve_spans(events: &[TraceEvent]) -> Vec<ResolvedSpan> {
         }
     }
 
-    // Sort by start time for parent assignment
     resolved.sort_by(|a, b| {
         a.start_us
             .partial_cmp(&b.start_us)
@@ -170,19 +168,15 @@ fn compute_total_duration(spans: &[ResolvedSpan]) -> f64 {
 fn assign_parents(spans: &[ResolvedSpan]) -> Vec<ResolvedSpan> {
     let mut result = spans.to_vec();
 
-    // Group spans by tid
     let mut by_tid: HashMap<u64, Vec<usize>> = HashMap::new();
     for (i, span) in result.iter().enumerate() {
         by_tid.entry(span.tid).or_default().push(i);
     }
 
     for indices in by_tid.values() {
-        // Within each thread, use a stack to track nesting.
-        // Spans are already sorted by start time globally.
         let mut stack: Vec<usize> = Vec::new();
 
         for &idx in indices {
-            // Pop spans from the stack that have ended before this span starts
             while let Some(&top_idx) = stack.last() {
                 if result[top_idx].end_us <= result[idx].start_us {
                     stack.pop();
@@ -191,14 +185,11 @@ fn assign_parents(spans: &[ResolvedSpan]) -> Vec<ResolvedSpan> {
                 }
             }
 
-            // The top of the stack (if any) is our parent
-            if let Some(&parent_idx) = stack.last() {
-                // Only set parent if this span is fully contained
-                if result[parent_idx].start_us <= result[idx].start_us
-                    && result[idx].end_us <= result[parent_idx].end_us
-                {
-                    result[idx].parent_idx = Some(parent_idx);
-                }
+            if let Some(&parent_idx) = stack.last()
+                && result[parent_idx].start_us <= result[idx].start_us
+                && result[idx].end_us <= result[parent_idx].end_us
+            {
+                result[idx].parent_idx = Some(parent_idx);
             }
 
             stack.push(idx);
@@ -214,18 +205,16 @@ fn compute_function_stats(
     let mut stats_map: HashMap<FunctionId, (f64, f64, u64)> = HashMap::new();
     let mut call_edges: HashMap<(FunctionId, FunctionId), u64> = HashMap::new();
 
-    // First pass: accumulate total time and call count
     for span in spans {
         let duration = span.end_us - span.start_us;
         let entry = stats_map
             .entry(span.func_id.clone())
             .or_insert((0.0, 0.0, 0));
-        entry.0 += duration; // total_time
-        entry.1 += duration; // self_time (will subtract children below)
-        entry.2 += 1; // call_count
+        entry.0 += duration;
+        entry.1 += duration;
+        entry.2 += 1;
     }
 
-    // Second pass: subtract child time from parent's self time, record call edges
     for span in spans {
         if let Some(parent_idx) = span.parent_idx {
             let parent = &spans[parent_idx];
@@ -241,7 +230,6 @@ fn compute_function_stats(
         }
     }
 
-    // Clamp negative self-times (can happen with overlapping async spans)
     for stats in stats_map.values_mut() {
         if stats.1 < 0.0 {
             stats.1 = 0.0;
@@ -258,7 +246,6 @@ fn compute_function_stats(
         })
         .collect();
 
-    // Sort by self time descending
     functions.sort_by(|a, b| {
         b.self_time_us
             .partial_cmp(&a.self_time_us)
@@ -289,7 +276,6 @@ mod tests {
         assert_eq!(analysis.span_count, 2);
         assert!((analysis.total_duration_us - 500.0).abs() < 0.01);
 
-        // "run" has total=500, self=500-200=300
         let run = analysis
             .functions
             .iter()
@@ -298,7 +284,6 @@ mod tests {
         assert!((run.total_time_us - 500.0).abs() < 0.01);
         assert!((run.self_time_us - 300.0).abs() < 0.01);
 
-        // "hash" has total=200, self=200
         let hash = analysis
             .functions
             .iter()

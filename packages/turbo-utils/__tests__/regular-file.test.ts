@@ -47,8 +47,6 @@ describe("readRegularFile", () => {
     expect(() => readRegularFile(filePath)).toThrow(/maximum size/);
   });
 
-  // The reported shape: a committed link to a host stream. It is refused on the
-  // opened descriptor, so the read never starts.
   it("refuses a symlink to a device", () => {
     if (process.platform === "win32") {
       return;

@@ -123,8 +123,6 @@ export function updateDependencies({
   logger: Logger;
   options?: Options;
 }): void {
-  // moving between yarn / npm / bun only requires removing `workspace:` for the
-  // ones that can't read it
   if (
     INTERCHANGEABLE_MANAGERS.includes(to.name) &&
     INTERCHANGEABLE_MANAGERS.includes(project.packageManager) &&
@@ -133,12 +131,10 @@ export function updateDependencies({
     return;
   }
 
-  // update all dependencies
   const workspacePackageJson = getPackageJson({
     workspaceRoot: workspace.paths.root
   });
 
-  // collect stats as we go for consolidated output at the end
   const stats: Record<keyof DependencyGroups, Array<string>> = {
     dependencies: [],
     devDependencies: [],

@@ -25,13 +25,13 @@ const NAPI_PREFIXES = computeNapiCratePrefixes(REPO_ROOT);
 
 test("computeNapiCratePrefixes includes direct and transitive turborepo-napi workspace crates", () => {
   for (const expected of [
-    "packages/turbo-repository/rust/",
-    "crates/turborepo-paths/",
+    "crates/turborepo-napi/",
+    "crates/turbopath/",
     "crates/turborepo-lockfiles/",
     "crates/turborepo-repository/",
     "crates/turborepo-scm/",
     "crates/turborepo-turbo-json/",
-    "crates/turborepo-errors/",
+    "crates/turborepo-spanned/",
     "crates/turborepo-types/"
   ]) {
     assert.ok(
@@ -150,10 +150,10 @@ test("skips the test matrices only for known documentation paths", () => {
     runRust: false
   });
   for (const file of [
-    "crates/turborepo/README.md",
+    "crates/turbo/README.md",
     "turborepo-tests/integration/fixtures/test.json",
     "packages/turbo-types/src/json/frameworks.json",
-    "packages/turbo-repository/rust/src/lib.rs",
+    "crates/turborepo-napi/src/lib.rs",
     "scripts/partition-rust-tests.mjs",
     "apps/docs/package.json",
     "unknown"
@@ -166,7 +166,37 @@ test("skips the test matrices only for known documentation paths", () => {
   }
 });
 
-test("CLI classifies both sides of renames and runs everything without a base", (t) => {
+test("docs site sources do not trigger package or Rust tests", () => {
+  const docs = [
+    "apps/docs/app/page.tsx",
+    "apps/docs/components/diagram/layout.test.mjs",
+    "apps/docs/lib/sitemap/pages.ts",
+    "apps/docs/app/globals.css"
+  ];
+  assert.deepEqual(classifyPrJobs(docs, NAPI_PREFIXES), {
+    runJsTests: false,
+    runJsNative: false,
+    runRust: false
+  });
+  for (const file of [
+    "apps/docs/public/install",
+    "apps/docs/turbo.json",
+    "apps/docs/package.json",
+    "apps/docs/lib/remote-cache-openapi.json",
+    "apps/docs/components/package.json",
+    "pnpm-lock.yaml",
+    "packages/turbo-utils/src/index.ts",
+    "crates/turborepo-scm/src/lib.rs"
+  ]) {
+    assert.deepEqual(
+      classifyPrJobs([...docs, file], NAPI_PREFIXES),
+      classifyPrJobs([file], NAPI_PREFIXES),
+      file
+    );
+  }
+});
+
+function setupPr(t) {
   const cwd = mkdtempSync(path.join(tmpdir(), "classify-pr-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const git = (...args) =>
@@ -198,12 +228,17 @@ test("CLI classifies both sides of renames and runs everything without a base", 
     return result.stdout.trim();
   };
   git("init", "-q");
-  const napi = path.join(cwd, "packages/turbo-repository/rust");
+  const napi = path.join(cwd, "crates/turborepo-napi");
   mkdirSync(napi, { recursive: true });
   writeFileSync(
     path.join(napi, "Cargo.toml"),
     '[package]\nname = "turborepo-napi"\n'
   );
+  return { cwd, napi, commit, classify };
+}
+
+test("CLI classifies both sides of renames and runs everything without a base", (t) => {
+  const { cwd, napi, commit, classify } = setupPr(t);
   writeFileSync(path.join(napi, "lib.rs"), "rust");
   const base = commit();
   renameSync(path.join(napi, "lib.rs"), path.join(cwd, "README.md"));
@@ -220,8 +255,37 @@ test("CLI classifies both sides of renames and runs everything without a base", 
   );
   assert.equal(
     classify(""),
-    "run-js-tests=true\nrun-js-native=true\nrun-rust=true"
+    "run-docs-tests=true\nrun-js-tests=true\nrun-js-native=true\nrun-rust=true"
   );
+});
+
+test("CLI runs docs tests instead of the matrices for a docs test script change", (t) => {
+  const { cwd, commit, classify } = setupPr(t);
+  const docs = path.join(cwd, "apps/docs");
+  mkdirSync(docs, { recursive: true });
+  const manifest = path.join(docs, "package.json");
+  writeFileSync(manifest, JSON.stringify({ scripts: { build: "next build" } }));
+  const beforeTest = commit();
+  const scripts = { build: "next build", test: "node --test" };
+  writeFileSync(manifest, JSON.stringify({ scripts }));
+  const withTest = commit();
+  assert.equal(
+    classify(beforeTest),
+    `scm-base=${beforeTest}\nrun-docs-tests=true\nrun-js-tests=false\nrun-js-native=false\nrun-rust=false`
+  );
+  const changed = { ...scripts, test: "node --test tests.mjs" };
+  for (const contents of [
+    JSON.stringify({ scripts: { ...changed, postinstall: "generate" } }),
+    JSON.stringify({ scripts: changed, dependencies: { lib: "1" } }),
+    "invalid JSON"
+  ]) {
+    writeFileSync(manifest, contents);
+    commit();
+    assert.match(
+      classify(withTest),
+      /run-js-tests=true\nrun-js-native=true\nrun-rust=true$/
+    );
+  }
 });
 
 test("a shallow PR merge uses its first parent even when the event base is missing", (t) => {
@@ -235,7 +299,7 @@ test("a shallow PR merge uses its first parent even when the event base is missi
   git("init", "-q", "-b", "main");
   git("config", "user.name", "Test");
   git("config", "user.email", "test@example.com");
-  const napi = path.join(source, "packages/turbo-repository/rust");
+  const napi = path.join(source, "crates/turborepo-napi");
   mkdirSync(napi, { recursive: true });
   writeFileSync(
     path.join(napi, "Cargo.toml"),
@@ -245,7 +309,9 @@ test("a shallow PR merge uses its first parent even when the event base is missi
   git("commit", "-qm", "event base");
   const stale = git("rev-parse", "HEAD");
   git("switch", "-qc", "topic");
-  writeFileSync(path.join(source, "README.md"), "docs only");
+  const components = path.join(source, "apps/docs/components");
+  mkdirSync(components, { recursive: true });
+  writeFileSync(path.join(components, "diagram.tsx"), "docs only");
   git("add", ".");
   git("commit", "-qm", "PR");
   git("switch", "-q", "main");
@@ -274,6 +340,6 @@ test("a shallow PR merge uses its first parent even when the event base is missi
   );
   assert.equal(
     result.trim(),
-    `scm-base=${parent}\nrun-js-tests=false\nrun-js-native=false\nrun-rust=false`
+    `scm-base=${parent}\nrun-docs-tests=true\nrun-js-tests=false\nrun-js-native=false\nrun-rust=false`
   );
 });

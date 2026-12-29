@@ -1,5 +1,5 @@
 import picocolors from "picocolors";
-import { logger } from "@turbo/utils";
+import * as logger from "@turbo/utils/logger";
 import { Logger } from "../utils/logger";
 import type { UtilityArgs } from "../types";
 import { FileTransform } from "./file-transform";
@@ -34,7 +34,6 @@ export class Runner {
     };
   }
 
-  // add a file to be transformed
   modifyFile(args: ModifyFileArgs): void {
     this.modifications[args.filePath] = new FileTransform({
       rootPath: this.rootPath,
@@ -42,10 +41,8 @@ export class Runner {
     });
   }
 
-  // execute all transforms and track results for reporting
   finish(): TransformerResults {
     const results: TransformerResults = { changes: {} };
-    // perform all actions and track results
     for (const filePath of Object.keys(this.modifications)) {
       const mod = this.modifications[filePath];
       const result: FileResult = {

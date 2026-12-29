@@ -28,8 +28,6 @@ function oneWayHashWithSalt({ input, salt }: { input: string; salt: string }) {
   return crypto.createHash("sha256").update(`${salt}${input}`).digest("hex");
 }
 
-// Exported asn an object instead of export keyword, so that these functions
-// can be mocked in tests.
 export default {
   buildUserAgent,
   oneWayHashWithSalt,

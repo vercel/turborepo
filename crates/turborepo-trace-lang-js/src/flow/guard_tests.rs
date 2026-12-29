@@ -1,15 +1,9 @@
-//! Tests of guards ([`super::guard`]) through the extractor: what a test around
-//! a load bounds, and the shapes that only look like one and must leave the
-//! load open.
-
 use super::tests::show;
 
-/// A load of an escaping function's parameter: open.
 const OPEN: &str = "require dir:<unknown> !computed_specifier/param";
 
 #[test]
 fn a_prefix_test_that_exits_bounds_the_load() {
-    // throw, return, continue and break, bare or as the end of a block.
     for exit in [
         "throw new Error('outside');",
         "return null;",
@@ -39,9 +33,6 @@ fn a_prefix_test_that_exits_bounds_the_load() {
 #[test]
 fn a_prefix_test_around_the_load_bounds_it() {
     let bounded = "require dir:./handlers/* !partial_specifier/unknown";
-    // The consequent of an `if`, of a conditional expression, the right side of
-    // `&&`, the alternate of a negated test, the right side of `||` of a
-    // negated test.
     for body in
         [
             "if (name.startsWith('./handlers/')) { return require(name); }\n  return null;",
@@ -69,7 +60,6 @@ fn a_prefix_test_around_the_load_bounds_it() {
 
 #[test]
 fn a_test_holds_inside_a_function_made_behind_it() {
-    // The shape of a framework that turns a handler path into a lazy loader.
     assert_eq!(
         show(
             "export function normalize(spec: unknown) {\n  if (typeof spec === 'string') {\n    \
@@ -78,7 +68,6 @@ fn a_test_holds_inside_a_function_made_behind_it() {
         ),
         "dynamic_import dir:./handlers/* !partial_specifier/unknown"
     );
-    // The test inside the function that loads.
     assert_eq!(
         show(
             "export function normalize(spec: string) {\n  return [{ handler: async () => {\n    \
@@ -91,7 +80,6 @@ fn a_test_holds_inside_a_function_made_behind_it() {
 
 #[test]
 fn the_prefix_is_evaluated_like_any_expression() {
-    // A constant, a path below the file's directory, several values.
     assert_eq!(
         show(
             "const DIR = './plugins/';\nexport function load(name: string) {\n  if \
@@ -114,7 +102,6 @@ fn the_prefix_is_evaluated_like_any_expression() {
         ),
         "require dir:./a/* | ./b/* !partial_specifier/unknown"
     );
-    // The value flows on: a binding made from the tested one.
     assert_eq!(
         show(
             "export function load(name: string) {\n  if (!name.startsWith('./handlers/')) throw \
@@ -245,7 +232,6 @@ fn shapes_that_only_look_like_a_guard_leave_the_load_open() {
 
 #[test]
 fn a_binding_that_can_change_is_not_narrowed() {
-    // Assigned after the test.
     assert_eq!(
         show(
             "export function load(name: any, other: any) {\n  if \
@@ -254,7 +240,6 @@ fn a_binding_that_can_change_is_not_narrowed() {
         ),
         OPEN
     );
-    // A `let` is not a fixed binding even when nothing assigns it.
     assert!(
         show(
             "export function load(input: any) {\n  let name = input;\n  if \
@@ -262,7 +247,6 @@ fn a_binding_that_can_change_is_not_narrowed() {
         )
         .contains("computed_specifier")
     );
-    // A parameter of a function that uses `arguments`.
     let out = show(
         "export function load(name: any) {\n  if (!name.startsWith('./handlers/')) throw new \
          Error('x');\n  arguments[0] = arguments[1];\n  return require(name);\n}\n",
@@ -275,7 +259,6 @@ fn a_binding_that_can_change_is_not_narrowed() {
 
 #[test]
 fn an_exit_in_front_of_a_function_declaration_says_nothing_about_its_body() {
-    // `inner` is hoisted: it can be called before the test runs.
     assert_eq!(
         show(
             "export function outer(name: any) {\n  if (!name.startsWith('./handlers/')) throw new \
@@ -283,7 +266,6 @@ fn an_exit_in_front_of_a_function_declaration_says_nothing_about_its_body() {
         ),
         "require dir:<unknown> !computed_specifier/param"
     );
-    // A function expression exists only once control reached it.
     assert_eq!(
         show(
             "export function outer(name: any) {\n  if (!name.startsWith('./handlers/')) throw new \
@@ -295,7 +277,6 @@ fn an_exit_in_front_of_a_function_declaration_says_nothing_about_its_body() {
 
 #[test]
 fn a_list_changed_by_code_that_is_not_evaluated_bounds_nothing() {
-    // The list is handed to an unknown function before the test.
     assert!(
         show(
             "import { fill } from './fill';\nconst ALLOWED = ['./a'];\nfill(ALLOWED);\nexport \
@@ -304,7 +285,6 @@ fn a_list_changed_by_code_that_is_not_evaluated_bounds_nothing() {
         )
         .contains("computed_specifier")
     );
-    // An object with its own `includes` is no list.
     assert_eq!(
         show(
             "const ALLOWED = { includes: () => true };\nexport function load(name: string) {\n  \
@@ -316,8 +296,6 @@ fn a_list_changed_by_code_that_is_not_evaluated_bounds_nothing() {
 
 #[test]
 fn known_alternatives_stay_next_to_the_bound() {
-    // The function also has a call in the file: its literal argument stays an
-    // alternative.
     let out = show(
         "export function load(name: string) {\n  if (!name.startsWith('./handlers/')) throw new \
          Error('x');\n  return require(name);\n}\nload('./handlers/first');\n",
@@ -326,10 +304,6 @@ fn known_alternatives_stay_next_to_the_bound() {
     assert!(!out.contains("computed_specifier"), "{out}");
 }
 
-/// Loads after a long prefix of empty statements do not rescan the prefix for
-/// every load: the enclosing statement is found by bisection, the leaving
-/// `if`s are collected once per list, and every scanned guard is charged to the
-/// evaluation budget.
 #[test]
 fn many_loads_after_a_long_statement_prefix_stay_linear() {
     const PREFIX: usize = 1_000_000;
@@ -357,8 +331,6 @@ fn many_loads_after_a_long_statement_prefix_stay_linear() {
     );
 }
 
-/// A long run of leaving `if`s before many loads charges each scanned guard to
-/// the evaluation budget instead of copying the cached prefix for every load.
 #[test]
 fn many_exit_guards_before_loads_stay_linear() {
     const GUARDS: usize = 200_000;
@@ -377,7 +349,6 @@ fn many_exit_guards_before_loads_stay_linear() {
     let t = std::time::Instant::now();
     let out = show(&src);
     assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
-    // The budget runs out inside the run of guards, so the loads stay open.
     assert_eq!(out.lines().count(), LOADS);
     assert!(
         out.lines().all(|l| l == OPEN),

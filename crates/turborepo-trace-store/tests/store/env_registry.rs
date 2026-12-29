@@ -1,8 +1,3 @@
-//! The environment registry (`turborepo_trace_store::compose::env`) on a built
-//! graph: the patch it derives, and the cross-file evaluator hook for
-//! assignments the per-file facts leave unknown.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -28,6 +23,7 @@ fn graph(r: &Path) -> Graph {
     let out = r.join(".turbotrace");
     let opts = GraphOptions {
         root: r.to_path_buf(),
+        members: crate::support::members(r),
         out: Some(out.clone()),
         threads: 2,
         ..Default::default()
@@ -37,14 +33,10 @@ fn graph(r: &Path) -> Graph {
     Graph::open(&out).unwrap()
 }
 
-/// The reader: a fixture path from the environment, through a const and a
-/// guard.
 const CLIENT: &str = "import { readFileSync } from 'node:fs';\nconst pricesPath = \
                       process.env.PRICES_FIXTURE;\nexport const prices = pricesPath\n  ? \
                       JSON.parse(readFileSync(pricesPath, 'utf8'))\n  : undefined;\n";
 
-/// A test server passes the variable to the processes it starts; the value is a
-/// constructor parameter with a default from an imported helper.
 const SERVER: &str = "import { scratchFile } from './scratch';\nexport class PriceBook {\n  \
                       constructor(private readonly catalogFile = scratchFile({ prefix: 'prices-' \
                       })) {}\n  async childEnv() {\n    return { PRICES_FIXTURE: this.catalogFile \
@@ -60,8 +52,6 @@ fn repo() -> tempfile::TempDir {
     t
 }
 
-/// Whether `from` depends on the content of `path`: an edge when the path is a
-/// graph node, a config input otherwise.
 fn depends_on(g: &impl GraphView, from: &str, path: &str) -> bool {
     let n = g.node_by_path(from).unwrap();
     let target = g.node_by_path(path);
@@ -93,7 +83,6 @@ fn assigned_fixture_becomes_an_edge_and_the_record_goes() {
     assert_eq!(env_records(&p, "src/client.ts"), 0);
     assert!(depends_on(&p, "src/client.ts", "fixtures/prices.json"));
     assert!(!depends_on(&g, "src/client.ts", "fixtures/prices.json"));
-    // The assigning file is a config input: its content, not its imports.
     let client = p.node_by_path("src/client.ts").unwrap();
     assert!(p.inputs(client).any(|i| i == "test/setup.ts"));
 }
@@ -111,18 +100,13 @@ fn unevaluable_assignment_keeps_the_record_until_an_evaluator_answers() {
          path.resolve(__dirname, '../.scratch', `${prefix ?? ''}${randomUUID()}`);\n}\n",
     );
     let g = graph(&r);
-    // The class is exported: its constructor argument is bound by callers the file
-    // does not see, so the file's own facts cannot evaluate the assignment.
     let (patch, stats) = g.env_patch(&[]);
     assert_eq!((stats.uses, stats.resolved), (1, 0), "{stats:?}");
     let p = Patched::new(&g, patch);
     assert_eq!(env_records(&p, "src/client.ts"), 1);
-    // The assigning file is an input of the reader either way.
     let client = p.node_by_path("src/client.ts").unwrap();
     assert!(p.inputs(client).any(|i| i == "server/prices.ts"));
 
-    // A cross-file evaluator is asked for the assigned expression, by file and
-    // span.
     let server = g.node_by_path("server/prices.ts").unwrap();
     let helper = g.node_by_path("server/scratch.ts").unwrap();
     let text = std::fs::read_to_string(r.join("server/prices.ts")).unwrap();
@@ -131,8 +115,6 @@ fn unevaluable_assignment_keeps_the_record_until_an_evaluator_answers() {
         asked
             .borrow_mut()
             .push((n, text[span[0] as usize..span[1] as usize].to_owned()));
-        // `<root>/.scratch/prices-<unknown>`, or below a temporary directory that a
-        // variable names.
         Some(EnvAnswer {
             alts: vec![
                 EnvAlt::Term(EnvTerm {
@@ -153,25 +135,20 @@ fn unevaluable_assignment_keeps_the_record_until_an_evaluator_answers() {
     );
     let p = Patched::new(&g, patch);
     assert_eq!(env_records(&p, "src/client.ts"), 0);
-    // The file the evaluator read is an input of the reader too.
     assert!(p.inputs(client).any(|i| i == "server/scratch.ts"));
     let members: Vec<(String, String)> = p
         .memberships(client)
         .map(|m| (m.dir.to_owned(), m.pattern.to_owned()))
         .collect();
-    // The file itself, or anything below a directory of that name.
     assert!(
         members.contains(&(".scratch".to_owned(), "prices-*{,/**}".to_owned())),
         "{members:?}"
     );
 }
 
-/// The reader whose path comes from the top of a chain.
 const CHAIN_READER: &str = "import { readFileSync } from 'node:fs';\nexport const prices = \
                             JSON.parse(readFileSync(process.env.CHAIN_A1!, 'utf8'));\n";
 
-/// The chain the test's files repeat: `CHAIN_A1` is `CHAIN_A2` is ... is the
-/// fixture path.
 fn chain_files() -> String {
     let mut s = String::new();
     for i in 1..8 {
@@ -213,14 +190,9 @@ fn a_chain_of_assignments_shared_by_many_files_resolves_once() {
         assert_eq!(env_records(&p, "test/reader.ts"), 0);
         assert!(depends_on(&p, "test/reader.ts", "fixtures/prices.json"));
     }
-    // Without a kept value of each variable, every file multiplies the paths
-    // through the chain: eight such files take 18 seconds in a debug build, and
-    // twenty do not finish.
     assert!(elapsed[1] < Duration::from_secs(10), "{elapsed:?}");
 }
 
-/// Assignments of the chain's variables to each other, closing the cycle: no
-/// variable has a complete value, so the step budget is what stops evaluation.
 fn cycle_files() -> String {
     let mut s = String::new();
     for i in 1..8 {
@@ -244,8 +216,6 @@ fn an_exhausted_step_budget_keeps_the_files_that_assign_the_variable() {
     for i in 0..6 {
         write(&r, &format!("test/setup{i}.ts"), &cycle_files());
     }
-    // Last of the variable's assignment files, so a budget spent inside the first
-    // one is what leaves it out of the reader's inputs.
     write(
         &r,
         "test/zz-direct.ts",
@@ -274,9 +244,6 @@ fn a_spent_budget_keeps_the_files_a_skipped_expression_reads() {
     for i in 0..12 {
         write(&r, &format!("test/cycle{i:02}.ts"), &cycle_files());
     }
-    // The budget is spent on the cycle files above, so the last assignment of
-    // `CHAIN_A1` is never evaluated: the variable it names is only reachable by
-    // reading the expression it is written in.
     write(
         &r,
         "test/zz-late.ts",
@@ -303,8 +270,6 @@ fn a_spent_budget_recovers_a_variable_the_walk_never_reached() {
     write(&r, ".gitignore", ".turbotrace\n");
     write(&r, "package.json", r#"{"name":"root","version":"1.0.0"}"#);
     write(&r, "fixtures/prices.json", "{}\n");
-    // The first variable of the read spends the budget, so the second one is never
-    // evaluated: it is only reachable from the use's own expression.
     write(
         &r,
         "test/reader.ts",
@@ -340,8 +305,6 @@ fn a_spent_budget_recovers_a_variable_a_helper_binds_from_an_argument() {
         "export function getEnv(key: string): string | undefined {\n  return \
          process.env[key];\n}\n",
     );
-    // Both reads name the variable through the helper's argument, and the first one
-    // spends the budget.
     write(
         &r,
         "test/reader.ts",
@@ -372,8 +335,6 @@ fn a_spent_budget_recovers_a_variable_a_nested_helper_binds() {
     write(&r, ".gitignore", ".turbotrace\n");
     write(&r, "package.json", r#"{"name":"root","version":"1.0.0"}"#);
     write(&r, "fixtures/prices.json", "{}\n");
-    // `pathFor` forwards its argument to `getEnv`, so the name arrives through two
-    // bindings.
     write(
         &r,
         "test/helper.ts",
@@ -411,8 +372,6 @@ fn a_spent_budget_recovers_a_variable_a_cross_file_nested_helper_binds() {
     write(&r, ".gitignore", ".turbotrace\n");
     write(&r, "package.json", r#"{"name":"root","version":"1.0.0"}"#);
     write(&r, "fixtures/prices.json", "{}\n");
-    // `pathFor` and `getEnv` live in separate modules, so the wrapper's summary
-    // forwards its argument through the imported helper instead of inlining it.
     write(
         &r,
         "test/getenv.ts",
@@ -569,8 +528,6 @@ fn a_spent_budget_takes_the_files_and_variables_an_oracle_answer_names() {
     for i in 0..12 {
         write(&r, &format!("test/cycle{i:02}.ts"), &cycle_files());
     }
-    // The last assignment of the variable is one the file's own facts cannot read,
-    // so only a cross-file evaluator can answer for it.
     write(
         &r,
         "test/scratch.ts",
@@ -592,8 +549,6 @@ fn a_spent_budget_takes_the_files_and_variables_an_oracle_answer_names() {
          '../fixtures/prices.json');\n",
     );
     let g = graph(&r);
-    // The budget is spent on the cycle files, so the answer is asked for by name
-    // recovery rather than by the evaluation that stopped.
     let scratch = g.node_by_path("test/scratch.ts").unwrap();
     let oracle = |_, _: [u32; 2]| {
         Some(EnvAnswer {
@@ -637,7 +592,6 @@ fn declared_values_and_known_variables() {
         p.memberships(client)
             .any(|m| m.dir == "fixtures" && m.pattern == "*.json")
     );
-    // `GITHUB_WORKSPACE` is the repository root; `HOME` is outside the repository.
     assert!(depends_on(&p, "scripts/report.ts", "fixtures/prices.json"));
     assert!(!depends_on(&g, "scripts/report.ts", "fixtures/prices.json"));
     let report = p.node_by_path("scripts/report.ts").unwrap();

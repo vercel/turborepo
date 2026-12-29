@@ -51,13 +51,22 @@ fn populate(tool: &InstalledTool, tree: &Path) -> Result<(), turborepo_tool_inst
             std::os::unix::fs::symlink(
                 format!("../lib/node_modules/npm/bin/{name}-cli.js"),
                 tree.join(format!("bin/{name}")),
-            )?;
+            )
+            .map_err(|source| turborepo_tool_install::Error::Io {
+                operation: "populate",
+                source,
+            })?;
         }
-        fs::write(package.join("package.json"), json!({"name":"npm","version":"11.6.1","bin":{"npm":"bin/npm-cli.js","npx":"bin/npx-cli.js"}}).to_string())?;
+        fs::write(package.join("package.json"), json!({"name":"npm","version":"11.6.1","bin":{"npm":"bin/npm-cli.js","npx":"bin/npx-cli.js"}}).to_string()).map_err(|source| turborepo_tool_install::Error::Io { operation: "populate", source })?;
     } else if tool.id == "pnpm" {
-        fs::write(tree.join("package.json"), json!({"name":"pnpm","version":tool.version,"bin":{"pnpm":"bin/pnpm.cjs","pnpx":"bin/pnpx.cjs"}}).to_string())?;
+        fs::write(tree.join("package.json"), json!({"name":"pnpm","version":tool.version,"bin":{"pnpm":"bin/pnpm.cjs","pnpx":"bin/pnpx.cjs"}}).to_string()).map_err(|source| turborepo_tool_install::Error::Io { operation: "populate", source })?;
     }
-    fs::write(tree.join("resource"), b"adjacent resource")?;
+    fs::write(tree.join("resource"), b"adjacent resource").map_err(|source| {
+        turborepo_tool_install::Error::Io {
+            operation: "populate",
+            source,
+        }
+    })?;
     Ok(())
 }
 fn assert_installed(store: &TestStore, root: &Path) {
@@ -85,7 +94,11 @@ fn publish(
     let outcome = store
         .reconcile(next.desired(), |tool, tree| {
             populate(tool, tree)?;
-            Ok(next.verify(tool, tree)?)
+            next.verify(tool, tree)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "publish",
+                    source,
+                })
         })
         .unwrap();
     *record = Some(next.selection_bytes().to_vec());
@@ -128,7 +141,6 @@ fn healthy_repeat_preserves_floating_pins_and_resources_with_zero_metadata_after
             .unwrap(),
         Outcome::Unchanged
     );
-    // A forced setup re-verifies the healthy trees without restaging them.
     assert_eq!(
         store
             .force_reconcile(selection.desired(), |_, _| panic!("healthy trees verify"))
@@ -212,7 +224,6 @@ fn missing_trees_repair_the_exact_recorded_selection_not_refreshed_floating_requ
         publish(next, &snapshot, &store, &mut record);
         assert!(store.is_current(&current.tools).unwrap());
         assert_installed(&store, p);
-        // A corrupt record never silently becomes a fresh resolution.
         assert!(staged(&snapshot, Some(b"corrupt"), &world).is_err());
         assert!(world.paths().is_empty());
     }
@@ -255,5 +266,5 @@ fn foreign_roots_real_locks_and_unsupported_integrity_fail_closed() {
     let snapshot = Snapshot::capture_with(repo.path(), Ecosystems::default()).unwrap();
     let world = fixture(&["24.0.0"]);
     assert!(staged(&snapshot, Some(&record), &world).is_err());
-    assert!(world.paths().is_empty()); // Unsupported record constraints preflight before traffic.
+    assert!(world.paths().is_empty());
 }

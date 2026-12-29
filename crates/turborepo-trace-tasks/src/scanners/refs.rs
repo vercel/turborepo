@@ -4,8 +4,7 @@
 
 use std::path::Path;
 
-use turborepo_trace_core::UncertaintyKind;
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 
 use crate::{
     recognizers::{
@@ -20,7 +19,7 @@ use crate::{
 /// uncertainties (with a membership of `cfg_dir`), a glob is a membership, a
 /// directory a `**` membership. Returns false when something was not statically
 /// known.
-pub fn add_spec(base: &Path, s: &str, cfg_dir: &Path, out: &mut TaskSpec) -> bool {
+pub fn add_spec(fs: &Fsx, base: &Path, s: &str, cfg_dir: &Path, out: &mut TaskSpec) -> bool {
     if is_url(s) {
         unknown(
             out,
@@ -31,11 +30,11 @@ pub fn add_spec(base: &Path, s: &str, cfg_dir: &Path, out: &mut TaskSpec) -> boo
         return false;
     }
     if crate::glob::is_glob(s) || s.starts_with('!') {
-        add_glob(base, s, "API spec", out);
+        add_glob(fs, base, s, "API spec", out);
         return true;
     }
     let p = fsx::join(base, s);
-    if fsx::is_dir(&p) {
+    if fs.is_dir(&p) {
         out.membership(p, "**", "API spec directory");
         return true;
     }
@@ -47,7 +46,7 @@ pub fn add_spec(base: &Path, s: &str, cfg_dir: &Path, out: &mut TaskSpec) -> boo
             continue;
         }
         out.input(f.clone());
-        let Ok(text) = fsx::read_to_string(&f) else {
+        let Ok(text) = fs.read_to_string(&f) else {
             continue;
         };
         let dir = f.parent().unwrap_or(base).to_path_buf();
@@ -66,9 +65,6 @@ pub fn add_spec(base: &Path, s: &str, cfg_dir: &Path, out: &mut TaskSpec) -> boo
     complete
 }
 
-/// Whether the `$ref` at `i` opens a reference, as `$ref:`, `"$ref":` or
-/// `$ref :` do, giving the index just past its `:`. A `$ref` that runs on into
-/// a name, as in `$ref.json`, is part of a file name rather than a marker.
 fn opens_ref(b: &[u8], i: usize) -> Option<usize> {
     if !b[i..].starts_with(b"$ref") {
         return None;
@@ -83,9 +79,6 @@ fn opens_ref(b: &[u8], i: usize) -> Option<usize> {
     }
 }
 
-/// Where an unquoted value ends: at a delimiter, or at the marker that follows
-/// it. Stopping at the next marker keeps a line of adjacent markers from being
-/// rescanned once per marker.
 fn value_end(b: &[u8], start: usize) -> usize {
     let mut j = start;
     while j < b.len()
@@ -97,9 +90,6 @@ fn value_end(b: &[u8], start: usize) -> usize {
     j
 }
 
-/// A quote that a newline or the next marker reaches first closes nothing, as
-/// the apostrophe in a description does, and the caller reads the value by the
-/// plain rules instead of running it over a real reference later on the line.
 fn quoted_end(b: &[u8], from: usize, q: u8) -> Option<usize> {
     let mut j = from;
     while j < b.len() && b[j] != b'\n' && opens_ref(b, j).is_none() {
@@ -117,9 +107,6 @@ fn quoted_end(b: &[u8], from: usize, q: u8) -> Option<usize> {
 pub fn spec_refs(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let b = text.as_bytes();
-    // Where the next marker may start: past the value the previous one consumed.
-    // Scanning every marker from its own offset instead copies the same suffix
-    // once per marker, which is quadratic in a comment of adjacent markers.
     let mut resume = 0;
     for (i, _) in text.match_indices("$ref") {
         if i < resume {
@@ -132,8 +119,6 @@ pub fn spec_refs(text: &str) -> Vec<String> {
             j += 1;
         }
         if matches!(b.get(j).copied(), Some(b'{' | b'[')) {
-            // `{"$ref": {"$ref": "x"}}`: the value is structure, so this marker
-            // names no file and the marker inside it is read on its own.
             continue;
         }
         let quote = b.get(j).copied().filter(|c| matches!(c, b'"' | b'\''));
@@ -141,8 +126,6 @@ pub fn spec_refs(text: &str) -> Vec<String> {
             j += 1;
         }
         let start = j;
-        // A quoted value ends at its closing quote and may name a file that
-        // holds `$ref` (`"./defs$ref.json"`).
         let end = match quote {
             Some(q) => quoted_end(b, j, q).unwrap_or_else(|| value_end(b, j)),
             None => value_end(b, j),
@@ -155,7 +138,6 @@ pub fn spec_refs(text: &str) -> Vec<String> {
         resume = end;
     }
     for line in text.lines() {
-        // graphql-import style: `# import * from "x.graphql"` / `#import "./f.graphql"`
         let t = line.trim_start();
         if let Some(rest) = t.strip_prefix('#')
             && rest.trim_start().starts_with("import")
@@ -187,9 +169,6 @@ mod tests {
         );
     }
 
-    /// Adjacent markers in a comment have no delimiter between them, so each
-    /// one's value runs to the end of the line. Resuming past the value keeps
-    /// one marker from copying what the next one also reads.
     #[test]
     fn adjacent_markers_stay_linear() {
         let markers = "$ref:".repeat(20_000);

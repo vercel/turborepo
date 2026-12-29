@@ -14,6 +14,7 @@ use turborepo_tool_install::{
 };
 
 use crate::{
+    AdapterId,
     go_discovery::GoVersion,
     go_resolution::{self, ARTIFACT_ORIGIN, GoTransport},
     lock::{self, Installation, Lock, Platform},
@@ -67,14 +68,17 @@ impl GoPlan {
     /// without modifying the lock or inferring executables.
     pub fn from_lock(lock: &Lock, platform: Platform) -> Result<Self, Error> {
         let (_, spelling) = crate::node::lock_target(platform).ok_or(Error::UnsupportedTarget)?;
-        let go = lock.tools().get("go").ok_or(Error::InvalidLock)?;
+        let go = lock
+            .tools()
+            .get(AdapterId::Go.as_str())
+            .ok_or(Error::InvalidLock)?;
         let version = GoVersion::parse(&go.version)
             .filter(|v| v.is_toolchain() && v.to_string() == go.version)
             .ok_or(Error::InvalidLock)?;
         let Installation::Managed { artifacts } = &go.installation else {
             return Err(Error::InvalidLock);
         };
-        if go.adapter != "go" || !go.options.is_empty() {
+        if go.adapter != AdapterId::Go.as_str() || !go.options.is_empty() {
             return Err(Error::InvalidLock);
         }
         let parts = artifacts.get(&platform).ok_or(Error::MissingTarget)?;
@@ -99,17 +103,18 @@ impl GoPlan {
         // with another release's standard library and tools.
         let vars = BTreeMap::from([
             (ManagedVar::Gotoolchain, VarValue::Word("local".into())),
-            (ManagedVar::Goroot, VarValue::Tree(TreeRef::new("go", ""))),
+            (
+                ManagedVar::Goroot,
+                VarValue::Tree(TreeRef::new(AdapterId::Go.as_str(), "")),
+            ),
         ]);
-        // Unix launchers set them for every invocation. A Windows `go.exe` is
-        // a hard link that relies on activation, which also gives it `GOROOT`
-        // to find its tree.
         let executables = if matches!(platform, Platform::WindowsX64 | Platform::WindowsArm64) {
             Export::files(&artifact.executables)
         } else {
             (artifact.executables.iter())
                 .map(|(name, path)| {
-                    let program = LaunchProgram::Tree(TreeRef::new("go", path.clone()));
+                    let program =
+                        LaunchProgram::Tree(TreeRef::new(AdapterId::Go.as_str(), path.clone()));
                     let launch = Launch {
                         program,
                         args: Vec::new(),
@@ -121,7 +126,7 @@ impl GoPlan {
         };
         Ok(Self {
             tool: Tool {
-                id: "go".into(),
+                id: AdapterId::Go.as_str().into(),
                 version: go.version.clone(),
                 platform: spelling.into(),
                 artifact_sha256: artifact.sha256_or(Error::InvalidLock)?.to_owned(),
@@ -157,15 +162,12 @@ impl GoPlan {
         transport: &GoTransport,
         preparation: crate::Preparation,
     ) -> Result<Option<PreparedGo>, Error> {
-        // Unix trees promote on Unix and Windows x64 trees only on native
-        // Windows; Windows arm64 stays unqualified, as for Node.
         if !crate::node_provision::promotable(&self.tool) {
             return Err(Error::UnsupportedTarget);
         }
         if !desired.contains(&self.tool) {
             return Err(Error::InventoryMismatch);
         }
-        // Fresh skips reuse, never validation of the complete desired cohort.
         let reusable = store.reusable_tree(&self.tool, desired)?.is_some();
         if preparation == crate::Preparation::IfNeeded && reusable {
             return Ok(None);
@@ -188,7 +190,6 @@ impl GoPlan {
                 turborepo_download::Limits::new(256 * 1024 * 1024, Duration::from_secs(300))?,
             )
             .await?;
-        // `from_lock` bound the format to the platform's official archive.
         let format = match self.artifact.format {
             lock::Format::TarGz => turborepo_archive::Format::TarGz,
             lock::Format::Zip => turborepo_archive::Format::Zip,
@@ -240,12 +241,29 @@ impl PreparedGo {
         destination: &std::path::Path,
     ) -> Result<(), turborepo_tool_install::Error> {
         if tool != &self.tool
-            || fs::read_dir(destination)?.next().is_some()
-            || fs::symlink_metadata(destination)?.file_type().is_symlink()
+            || fs::read_dir(destination)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                })?
+                .next()
+                .is_some()
+            || fs::symlink_metadata(destination)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                })?
+                .file_type()
+                .is_symlink()
         {
             return Err(turborepo_tool_install::Error::InvalidInventory);
         }
-        crate::node_provision::move_tree(&self.tree.root_path(), destination)?;
+        crate::node_provision::move_tree(&self.tree.root_path(), destination).map_err(
+            |source| turborepo_tool_install::Error::Io {
+                operation: "stage",
+                source,
+            },
+        )?;
         Ok(())
     }
 }

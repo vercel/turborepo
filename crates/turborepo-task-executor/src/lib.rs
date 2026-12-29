@@ -4,12 +4,11 @@
 //!
 //! # Architecture
 //!
-//! The executor is designed to be decoupled from turborepo-run
-//! through trait abstractions:
+//! The executor runs one task of a graph and the scheduler dispatches the
+//! tasks of that graph to it. The executor is decoupled from turborepo-run and
+//! from automatic task caching through one trait:
 //!
-//! - [`TaskAccessProvider`]: Abstraction for task access tracing
-//! - [`TaskErrorCollector`]: Abstraction for error collection
-//! - [`TaskWarningCollector`]: Abstraction for warning collection
+//! - [`TaskHook`]: Hook for task access tracing and cache eligibility
 //!
 //! The main execution logic is in [`TaskExecutor`], which handles:
 //! - Cache checking and restoration
@@ -17,40 +16,43 @@
 //! - Cache saving on success
 //! - Error and warning collection
 //!
-//! A finished task's cache facts come back as a [`CacheRecord`], which the
-//! caller records; this crate names no hash tracker.
+//! A finished task's execution and cache facts come back as a [`TaskOutcome`],
+//! which the caller collects for the run summary; this crate names no hash
+//! tracker.
 
 mod command;
 mod exec;
-mod managed;
-mod output;
+mod exec_config;
+mod schedule;
 
-pub use managed::ManagedEnvironment;
-mod visitor;
+use std::{future::Future, pin::Pin};
 
 pub use command::{
     CommandFactory, CommandProvider, CommandProviderError, MicroFrontendProxyProvider,
     ToolchainCommandProvider,
 };
 pub use exec::{
-    CacheRecord, DryRunExecutor, ExecOutcome, InternalError, SuccessOutcome, TaskErrorCollector,
-    TaskExecutor, TaskWarningCollector,
+    CacheRecord, DryRunExecutor, ExecOutcome, InternalError, SuccessOutcome, TaskExecutor,
+    TaskOutcome,
 };
-pub use output::{StdWriter, TaskOutput};
+pub use exec_config::ExecConfig;
+pub use schedule::{Error as ScheduleError, Scheduler, TaskRunner, command_invokes_turbo};
 use turbopath::AbsoluteSystemPathBuf;
-pub use visitor::{
-    EngineExecutor, EngineMessage, EngineProvider, TaskCallback, command_invokes_turbo,
-};
+pub use turborepo_setup_engine::ManagedEnvironment;
 
-/// Trait for task access tracing provider.
+type TaskGraph =
+    turborepo_task_graph::TaskGraph<turborepo_task_graph::Built, turborepo_types::TaskDefinition>;
+
+/// Hook for task access tracing and cache eligibility.
 ///
 /// This trait abstracts task access tracing to allow the executor to work with
 /// automatic caching features without depending on the full TaskAccess
-/// implementation in `turborepo-task-access`.
+/// implementation in `turborepo-task-access`. The run hands the executor one
+/// hook instead of a type parameter so the executor names no concrete owner.
 ///
 /// # Implementors
 /// - `TaskAccess` in `turborepo-task-access`
-pub trait TaskAccessProvider: Clone + Send + Sync {
+pub trait TaskHook: Send + Sync + 'static {
     /// Returns true if task access tracing is enabled
     fn is_enabled(&self) -> bool;
 
@@ -66,48 +68,68 @@ pub trait TaskAccessProvider: Clone + Send + Sync {
     fn can_cache(&self, task_hash: &str, task_id: &str) -> Option<bool>;
 
     /// Saves the task access trace results
-    fn save(&self) -> impl Future<Output = ()> + Send;
-}
-
-/// A no-op implementation of TaskAccessProvider for when task access tracing is
-/// disabled.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NoTaskAccess;
-
-impl TaskAccessProvider for NoTaskAccess {
-    fn is_enabled(&self) -> bool {
-        false
-    }
-
-    fn get_env_var(&self, _task_hash: &str) -> (String, AbsoluteSystemPathBuf) {
-        // This should never be called when tracing is disabled
-        (String::new(), AbsoluteSystemPathBuf::default())
-    }
-
-    fn can_cache(&self, _task_hash: &str, _task_id: &str) -> Option<bool> {
-        None
-    }
-
-    async fn save(&self) {
-        // No-op
-    }
+    fn save(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::path::MAIN_SEPARATOR_STR;
+
+    use pretty_assertions::assert_eq;
+    use turbopath::{AnchoredSystemPath, AnchoredSystemPathBuf};
+    use turborepo_types::{TaskDefinition, TaskDefinitionExt, TaskLogSpec, TaskOutputs};
 
     #[test]
-    fn test_no_task_access() {
-        let provider = NoTaskAccess;
+    fn test_relative_output_globs() {
+        let task_defn = TaskDefinition {
+            outputs: TaskOutputs {
+                inclusions: vec![".next/**/*".to_string()],
+                exclusions: vec![".next/bad-file".to_string()],
+            },
+            ..Default::default()
+        };
 
-        assert!(!provider.is_enabled());
-        assert!(provider.can_cache("hash", "task").is_none());
+        let workspace_dir = AnchoredSystemPath::new(match cfg!(windows) {
+            true => "apps\\foo",
+            false => "apps/foo",
+        })
+        .unwrap();
+
+        let relative_outputs = task_defn.repo_relative_user_outputs(workspace_dir);
+        let relative_prefix = match cfg!(windows) {
+            true => "apps\\foo\\",
+            false => "apps/foo/",
+        };
+        assert_eq!(
+            relative_outputs,
+            TaskOutputs {
+                inclusions: vec![format!("{relative_prefix}.next/**/*")],
+                exclusions: vec![format!("{relative_prefix}.next/bad-file")],
+            }
+        );
     }
 
-    #[tokio::test]
-    async fn test_no_task_access_save() {
-        let provider = NoTaskAccess;
-        provider.save().await; // Should not panic
+    #[test]
+    fn test_escape_log_file() {
+        let empty = AnchoredSystemPath::empty();
+        let build_log = TaskLogSpec::new("foo", empty, "build", None);
+        let build_expected =
+            AnchoredSystemPathBuf::try_from([".turbo", "turbo-build.log"].join(MAIN_SEPARATOR_STR))
+                .unwrap();
+        assert_eq!(build_log.archive_path(), &*build_expected);
+
+        let build_log = TaskLogSpec::new("foo", empty, "build:prod", None);
+        let build_expected = AnchoredSystemPathBuf::try_from(
+            [".turbo", "turbo-build$colon$prod.log"].join(MAIN_SEPARATOR_STR),
+        )
+        .unwrap();
+        assert_eq!(build_log.archive_path(), &*build_expected);
+
+        let build_log = TaskLogSpec::new("foo", empty, "build:prod:extra", None);
+        let build_expected = AnchoredSystemPathBuf::try_from(
+            [".turbo", "turbo-build$colon$prod$colon$extra.log"].join(MAIN_SEPARATOR_STR),
+        )
+        .unwrap();
+        assert_eq!(build_log.archive_path(), &*build_expected);
     }
 }

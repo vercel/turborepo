@@ -1,6 +1,7 @@
 // miette's derive macro causes false positives for this lint
 #![allow(unused_assignments)]
 #![deny(clippy::all)]
+#![allow(clippy::disallowed_macros)]
 //! Turborepo's library for authenticating with the Vercel API.
 //! Handles logging into Vercel, verifying SSO, and storing the token.
 mod auth;
@@ -20,7 +21,7 @@ use turbopath::AbsoluteSystemPath;
 use turborepo_api_client::{CacheClient, Client, TokenClient};
 use turborepo_http::{Certificates, ClientConfig, Redirects};
 use turborepo_json_rewrite::{set_path, unset_path};
-use turborepo_secret::{Credential, SecretString};
+use turborepo_secret::{Credential, CredentialOrigin, SecretString};
 use turborepo_vercel_api::{User, token::ResponseTokenMetadata};
 
 pub struct TeamInfo<'a> {
@@ -33,7 +34,7 @@ pub const VERCEL_DPOP_CREDENTIALS_FILE: &str = "credentials.json";
 
 const VERCEL_OAUTH_TOKEN_URL: &str = "https://api.vercel.com/login/oauth/token";
 const VERCEL_OAUTH_INTROSPECT_URL: &str = "https://api.vercel.com/login/oauth/token/introspect";
-const DEFAULT_TOKEN_EXPIRY_SECS: u64 = 8 * 60 * 60; // 8 hours
+const DEFAULT_TOKEN_EXPIRY_SECS: u64 = 8 * 60 * 60;
 const TOKEN_EXCHANGE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 const ACCESS_TOKEN_SUBJECT_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
 const AUTH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -78,13 +79,9 @@ fn build_auth_http_client_with_timeout(
     request_timeout: Duration,
 ) -> Result<reqwest::Client, Error> {
     Ok(ClientConfig {
-        // A token request reaches the endpoint its credential was checked
-        // against, so a redirect is a different destination, not a hop.
         redirects: Redirects::Refuse,
         connect_timeout: Some(connect_timeout),
         timeout: Some(request_timeout),
-        // The same trust as the remote cache: the platform store, falling back
-        // to the bundled roots.
         certificates: Certificates::Platform,
         ..ClientConfig::default()
     }
@@ -137,7 +134,9 @@ impl Token {
             token: Option<String>,
         }
 
-        match path.read_existing_to_string()? {
+        match path.read_existing_to_string().map_err(|source| {
+            crate::error::Error::Io(turbopath::IoError::new("from_file", source))
+        })? {
             Some(content) => {
                 let wrapper = serde_json::from_str::<TokenWrapper>(&content).map_err(|err| {
                     Error::InvalidTokenFileFormat {
@@ -157,7 +156,9 @@ impl Token {
 
     /// Reads token, refresh token, and expiration metadata from a JSON file.
     pub fn from_auth_file(path: &AbsoluteSystemPath) -> Result<AuthTokens, Error> {
-        match path.read_existing_to_string()? {
+        match path.read_existing_to_string().map_err(|source| {
+            crate::error::Error::Io(turbopath::IoError::new("from_auth_file", source))
+        })? {
             Some(content) => Self::parse_auth_file_contents(path, &content),
             None => Ok(AuthTokens {
                 token: None,
@@ -207,17 +208,9 @@ impl Token {
     /// * `client` - The client to use for API calls.
     /// * `valid_message_fn` - An optional callback that gets called if the
     ///   token is valid. It will be passed the user's email.
-    // TODO(voz): This should do a `get_user` or `get_teams` instead of the caller
-    // doing it. The reason we don't do it here is because the caller
-    // needs to do printing and requires the user struct, which we don't want to
-    // return here.
     pub async fn is_valid<T: Client + TokenClient>(
         &self,
         client: &T,
-        // Making this optional since there are cases where we don't want to do anything after
-        // validation.
-        // A callback that gets called if the token is valid. This will be
-        // passed in a user's email if the token is valid.
         valid_message_fn: Option<impl FnOnce(&str)>,
     ) -> Result<bool, Error> {
         let is_active = self.is_active(client).await?;
@@ -241,8 +234,6 @@ impl Token {
             .status()
             .is_some_and(turborepo_api_client::is_auth_rejection_status)
         {
-            // If we can successfully fetch metadata, the token is valid but
-            // lacks permission for this operation.
             let _metadata = self.fetch_metadata(client).await?;
             return Err(Error::APIError(turborepo_api_client::Error::InvalidToken {
                 status: error
@@ -274,10 +265,6 @@ impl Token {
         &self,
         client: &T,
         sso_team: &str,
-        // Making this optional since there are cases where we don't want to do anything after
-        // validation.
-        // A callback that gets called if the token is valid. This will be
-        // passed in a user's email if the token is valid.
         valid_message_fn: Option<impl FnOnce(&str)>,
     ) -> Result<bool, Error> {
         let is_active = self.is_active(client).await?;
@@ -341,13 +328,7 @@ impl Token {
             .get_caching_status(self.into_inner(), team_id, team_slug)
             .await
         {
-            // If we get a successful response, we have cache access and therefore consider it good.
-            // TODO: In the future this response should include something that tells us what actions
-            // this token can perform.
             Ok(_) => Ok(true),
-            // An error can mean that we were unable to fetch the cache status, or that the token is
-            // forbidden from accessing the cache. A forbidden means we should return a `false`,
-            // otherwise we return an actual error.
             Err(e) if e.is_auth_rejection() => Ok(false),
             Err(e) => Err(e.into()),
         }
@@ -396,8 +377,6 @@ pub(crate) fn current_unix_time_secs() -> u64 {
         .map_or(0, |duration| duration.as_secs())
 }
 
-// As of the time of writing, this should always be true, since a token that
-// isn't active returns an error when fetching metadata for the token.
 fn is_token_active(metadata: &ResponseTokenMetadata, current_time: u128) -> bool {
     let active_at = metadata.active_at;
 
@@ -407,15 +386,17 @@ fn is_token_active(metadata: &ResponseTokenMetadata, current_time: u128) -> bool
         .filter_map(|scope| scope.expires_at)
         .min();
 
-    // Not all scopes have an expiration date, so we need to check if all of them
-    // are expired. If there isn't an expiration date, we assume they are infinite
-    // and therefore cannot be expired.
     let all_scopes_active = earliest_expiration.is_none_or(|expiration| current_time < expiration);
 
     all_scopes_active && (active_at <= current_time)
 }
 
 impl AuthTokens {
+    pub(crate) fn with_token_origin(mut self, origin: CredentialOrigin) -> Self {
+        self.token = self.token.map(|token| token.with_origin(origin));
+        self
+    }
+
     /// Checks if the access token has expired based on expiresAt field
     pub fn is_expired(&self) -> bool {
         if let Some(expires_at) = self.expires_at {
@@ -430,7 +411,10 @@ impl AuthTokens {
     /// unrelated config fields already stored there.
     pub fn write_to_config_file(&self, path: &AbsoluteSystemPath) -> Result<(), Error> {
         let before = path
-            .read_existing_to_string()?
+            .read_existing_to_string()
+            .map_err(|source| {
+                crate::error::Error::Io(turbopath::IoError::new("write_to_config_file", source))
+            })?
             .unwrap_or_else(|| String::from("{}"));
 
         let token = self
@@ -457,13 +441,20 @@ impl AuthTokens {
             None => unset_path(&after, &["expiresAt"], false)?.unwrap_or(after),
         };
 
-        path.ensure_dir()?;
-        path.create_with_contents_secret(after)?;
+        path.ensure_dir().map_err(|source| {
+            crate::error::Error::Io(turbopath::IoError::new("write_to_config_file", source))
+        })?;
+        path.create_with_contents_secret(after).map_err(|source| {
+            crate::error::Error::Io(turbopath::IoError::new("write_to_config_file", source))
+        })?;
         Ok(())
     }
 
     pub fn clear_from_config_file(path: &AbsoluteSystemPath) -> Result<(), Error> {
-        let Some(before) = path.read_existing_to_string()? else {
+        let Some(before) = path.read_existing_to_string().map_err(|source| {
+            crate::error::Error::Io(turbopath::IoError::new("clear_from_config_file", source))
+        })?
+        else {
             return Ok(());
         };
 
@@ -471,8 +462,12 @@ impl AuthTokens {
         let after = unset_path(&after, &["refreshToken"], false)?.unwrap_or(after);
         let after = unset_path(&after, &["expiresAt"], false)?.unwrap_or(after);
 
-        path.ensure_dir()?;
-        path.create_with_contents_secret(after)?;
+        path.ensure_dir().map_err(|source| {
+            crate::error::Error::Io(turbopath::IoError::new("clear_from_config_file", source))
+        })?;
+        path.create_with_contents_secret(after).map_err(|source| {
+            crate::error::Error::Io(turbopath::IoError::new("clear_from_config_file", source))
+        })?;
         Ok(())
     }
 
@@ -486,7 +481,6 @@ impl AuthTokens {
 
         let client = build_auth_http_client()?;
 
-        // Introspect the refresh token to discover its client_id
         let credential = Credential::saved_vercel(refresh_token.clone());
         let client_id = Self::introspect_client_id(&client, &credential).await?;
 
@@ -599,8 +593,13 @@ impl AuthTokens {
         });
 
         let json_string = serde_json::to_string_pretty(&content)?;
-        path.ensure_dir()?;
-        path.create_with_contents_secret(json_string)?;
+        path.ensure_dir().map_err(|source| {
+            crate::error::Error::Io(turbopath::IoError::new("write_to_auth_file", source))
+        })?;
+        path.create_with_contents_secret(json_string)
+            .map_err(|source| {
+                crate::error::Error::Io(turbopath::IoError::new("write_to_auth_file", source))
+            })?;
         Ok(())
     }
 }
@@ -774,7 +773,6 @@ mod tests {
         assert_passed(&untrusted);
     }
 
-    // Shared mock client that can be reused across tests
     struct MockUserClient {
         should_succeed: bool,
     }
@@ -862,23 +860,18 @@ mod tests {
         };
 
         let cases = vec![
-            // Case: Token active, no scopes (implicitly infinite)
             (current_time - 100, vec![], true),
-            // Case: Token active, one scope without expiration
             (current_time - 100, vec![quick_scope(None)], true),
-            // Case: Token active, one scope expired
             (
                 current_time - 100,
                 vec![quick_scope(Some(current_time - 1))],
                 false,
             ),
-            // Case: Token active, one scope not expired
             (
                 current_time - 100,
                 vec![quick_scope(Some(current_time + 11))],
                 true,
             ),
-            // Case: Token active, all scopes not expired
             (
                 current_time - 100,
                 vec![
@@ -887,7 +880,6 @@ mod tests {
                 ],
                 true,
             ),
-            // Case: Token inactive (future `active_at`)
             (
                 current_time + 1000,
                 vec![quick_scope(Some(current_time + 20))],
@@ -931,7 +923,6 @@ mod tests {
         let result = Token::from_file(&file_path);
         let mut err = result.unwrap_err();
         if let Error::InvalidTokenFileFormat { path, .. } = &mut err {
-            // Overriding temporary path so we can use snapshot for error message
             *path = "/path/to/bad.json".to_owned();
         }
         assert_snapshot!(err, @"'/path/to/bad.json' is an invalid token file: expected ident at line 1 column 2");
@@ -940,7 +931,7 @@ mod tests {
     #[test]
     fn test_from_file_with_no_file() {
         let tmp_dir = tempdir().expect("Failed to create temp dir");
-        let tmp_path = tmp_dir.path().join("nonexistent.json"); // No need to create this file
+        let tmp_path = tmp_dir.path().join("nonexistent.json");
 
         let file_path = AbsoluteSystemPathBuf::try_from(tmp_path)
             .expect("Failed to create AbsoluteSystemPathBuf");
@@ -953,7 +944,6 @@ mod tests {
     fn test_auth_tokens_is_expired() {
         let current_time = current_unix_time_secs();
 
-        // Test with no expiry (should not be expired)
         let tokens_no_expiry = AuthTokens {
             token: Some(Credential::from("test_token".to_string())),
             refresh_token: Some(SecretString::new("refresh_token".to_string())),
@@ -961,23 +951,20 @@ mod tests {
         };
         assert!(!tokens_no_expiry.is_expired());
 
-        // Test with future expiry (should not be expired)
         let tokens_future_expiry = AuthTokens {
             token: Some(Credential::from("test_token".to_string())),
             refresh_token: Some(SecretString::new("refresh_token".to_string())),
-            expires_at: Some(current_time + 3600), // 1 hour in the future
+            expires_at: Some(current_time + 3600),
         };
         assert!(!tokens_future_expiry.is_expired());
 
-        // Test with past expiry (should be expired)
         let tokens_past_expiry = AuthTokens {
             token: Some(Credential::from("test_token".to_string())),
             refresh_token: Some(SecretString::new("refresh_token".to_string())),
-            expires_at: Some(current_time - 3600), // 1 hour in the past
+            expires_at: Some(current_time - 3600),
         };
         assert!(tokens_past_expiry.is_expired());
 
-        // Test edge case: exactly at expiry time (should be expired)
         let tokens_exact_expiry = AuthTokens {
             token: Some(Credential::from("test_token".to_string())),
             refresh_token: Some(SecretString::new("refresh_token".to_string())),
@@ -1020,7 +1007,6 @@ mod tests {
         let file_path = AbsoluteSystemPathBuf::try_from(tmp_path)
             .expect("Failed to create AbsoluteSystemPathBuf");
 
-        // Test with only token field
         let auth_content = r#"{"token": "legacy_token_123"}"#;
         file_path.create_with_contents(auth_content).unwrap();
 
@@ -1065,7 +1051,6 @@ mod tests {
             .write_to_auth_file(&file_path)
             .expect("Failed to write auth file");
 
-        // Read back and verify
         let content = file_path
             .read_to_string()
             .expect("Failed to read auth file");
@@ -1075,7 +1060,6 @@ mod tests {
         assert_eq!(parsed["refreshToken"], "test_refresh_token");
         assert_eq!(parsed["expiresAt"], 1234567890);
 
-        // Verify the JSON structure includes the expected comments
         assert!(content.contains("This is your Vercel credentials file"));
         assert!(content.contains(
             "https://vercel.com/docs/projects/project-configuration/global-configuration#auth.json"
@@ -1114,7 +1098,7 @@ mod tests {
     async fn test_refresh_token_missing_refresh_token() {
         let tokens = AuthTokens {
             token: Some(Credential::from("vca_test_token".to_string())),
-            refresh_token: None, // No refresh token
+            refresh_token: None,
             expires_at: Some(current_unix_time_secs() - 3600),
         };
 
@@ -1202,15 +1186,12 @@ mod tests {
             expires_at: Some(1234567890),
         };
 
-        // Write tokens to file
         original_tokens
             .write_to_auth_file(&file_path)
             .expect("Failed to write auth file");
 
-        // Read tokens back from file
         let read_tokens = Token::from_auth_file(&file_path).expect("Failed to read auth file");
 
-        // Verify they match
         assert_eq!(
             original_tokens.token.as_ref().map(|t| t.expose()),
             read_tokens.token.as_ref().map(|t| t.expose())
@@ -1543,14 +1524,12 @@ mod tests {
     async fn test_token_invalidate() {
         let token = Token::new("test-token".to_string());
 
-        // Test successful invalidation
         let client = MockTokenClient {
             metadata_response: None,
             should_fail: false,
         };
         assert!(token.invalidate(&client).await.is_ok());
 
-        // Test failed invalidation
         let client = MockTokenClient {
             metadata_response: None,
             should_fail: true,
@@ -1563,7 +1542,6 @@ mod tests {
         let token = Token::new("test-token".to_string());
         let current_time = current_unix_time();
 
-        // Test active token
         let client = MockTokenClient {
             metadata_response: Some(ResponseTokenMetadata {
                 scopes: vec![],
@@ -1574,7 +1552,6 @@ mod tests {
         };
         assert!(token.is_active(&client).await.unwrap());
 
-        // Test inactive token (future active_at)
         let client = MockTokenClient {
             metadata_response: Some(ResponseTokenMetadata {
                 active_at: current_time + 1000,
@@ -1585,7 +1562,6 @@ mod tests {
         };
         assert!(!token.is_active(&client).await.unwrap());
 
-        // Test failed metadata fetch
         let client = MockTokenClient {
             metadata_response: None,
             should_fail: true,
@@ -1702,7 +1678,6 @@ mod tests {
     async fn test_token_user_fetch() {
         let token = Token::new("valid-token".to_string());
 
-        // Test successful user fetch
         let success_client = MockUserClient::new(true);
         let user_result = token.user(&success_client).await;
         assert!(user_result.is_ok());
@@ -1715,7 +1690,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_token_user_fetch_with_empty_token() {
-        // Test with empty token
         let empty_token = Token::new("".to_string());
         let user_result = empty_token.user(&MockUserClient::new(true)).await;
         assert!(user_result.is_err());

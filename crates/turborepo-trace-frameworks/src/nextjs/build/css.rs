@@ -142,8 +142,6 @@ pub struct CssVerdict {
     pub custom_properties: usize,
 }
 
-/// Whether `sel` is one class with optional pseudo-classes or pseudo-elements
-/// (`.underline`, `.hover\:bg-\[\#bada55\]:hover`, `.a::before`).
 fn is_utility(sel: &str) -> bool {
     let b = sel.as_bytes();
     if b.first() != Some(&b'.') {
@@ -161,8 +159,6 @@ fn is_utility(sel: &str) -> bool {
     if i == class_start || i > b.len() {
         return false;
     }
-    // Pseudo suffixes: `:name` or `::name`, each with an optional `(...)` without
-    // nesting.
     while i < b.len() {
         if b[i] != b':' {
             return false;
@@ -197,7 +193,6 @@ fn declarations(blocks: &[String]) -> BTreeSet<&str> {
         .collect()
 }
 
-/// The name of a custom property declaration (`--x: 1` → `--x`).
 fn custom_property(decl: &str) -> Option<&str> {
     let (name, _) = decl.split_once(':')?;
     let name = name.trim();
@@ -249,7 +244,6 @@ pub fn compare(a: &CssRules, b: &CssRules) -> CssVerdict {
             _ => v.other.push(key.clone()),
         }
     }
-    // A custom property that an unchanged rule reads changes that rule's rendering.
     for name in &vars {
         let (plain, with_fallback) = (format!("var({name})"), format!("var({name},"));
         if unchanged
@@ -341,17 +335,13 @@ mod tests {
     #[test]
     fn other_changes_affect_every_route() {
         let base = rules(BASE);
-        // A changed declaration of an existing rule.
         assert!(
             !compare(&base, &rules(&BASE.replace("padding:1rem", "padding:2rem"))).utilities_only
         );
-        // An element selector.
         assert!(!compare(&base, &rules(&format!("{BASE}h1{{margin:0}}"))).utilities_only);
-        // A custom property that an unchanged rule reads.
         let v = compare(&base, &rules(&BASE.replace("--font:ui", "--font:serif")));
         assert!(!v.utilities_only);
         assert!(v.other[0].contains("--font"), "{v:?}");
-        // The same set.
         let same = compare(&base, &base);
         assert!(same.utilities_only && same.added.is_empty() && same.removed.is_empty());
     }

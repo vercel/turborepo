@@ -46,20 +46,20 @@
 //!
 //! # File access
 //!
-//! Every adapter reads the filesystem through [`fsx`]. Inside [`fsx::with_fs`]
-//! that is the tracer's shared dir cache, so the probes of config discovery
-//! (`jest.config.*` next to and above tests, `conftest.py` candidates, helper
-//! extension probing) and config reads are recorded like resolver probes.
+//! Every adapter reads the filesystem through a [`turborepo_trace_core::Fsx`]
+//! handle that carries the tracer's shared dir cache, so the probes of config
+//! discovery (`jest.config.*` next to and above tests, `conftest.py`
+//! candidates, helper extension probing) and config reads are recorded like
+//! resolver probes.
 
-// Every public item is documented.
 #![warn(missing_docs)]
 
 #[cfg(feature = "rust")]
 pub mod cargotest;
 pub mod common;
-pub mod fsx;
 #[cfg(feature = "go")]
 pub mod gotest;
+#[cfg(feature = "python")]
 pub mod iniconf;
 pub mod inputs;
 pub mod jest;
@@ -86,6 +86,7 @@ pub use inputs::{
     Replaced, ResolutionOverrides, SnapshotPolicy, Target, TestDiscovery, TestInputs, TestPattern,
 };
 pub use pattern::JsRegex;
+pub use turborepo_trace_core::Fsx;
 
 /// A test framework adapter (compiled in, like a language).
 ///
@@ -101,16 +102,16 @@ pub trait Framework: Send + Sync {
 
     /// Whether `path` is a config file of this framework (a `package.json` only
     /// if it holds the framework's key).
-    fn is_config_file(&self, path: &Path) -> bool;
+    fn is_config_file(&self, path: &Path, fs: &Fsx) -> bool;
 
     /// Every config file under `root` (skipping `node_modules`, `.git`).
-    fn discover(&self, root: &Path) -> Vec<PathBuf>;
+    fn discover(&self, root: &Path, fs: &Fsx) -> Vec<PathBuf>;
 
     /// The config that governs `test` (nearest ancestor with a config), if any.
-    fn config_for(&self, test: &Path) -> Option<PathBuf>;
+    fn config_for(&self, test: &Path, fs: &Fsx) -> Option<PathBuf>;
 
     /// Loads and statically evaluates a config file.
-    fn load(&self, config: &Path) -> FrameworkInputs;
+    fn load(&self, config: &Path, fs: &Fsx) -> FrameworkInputs;
 
     /// Per-test inputs for `test` (with source `src`) in `project`. `resolver`
     /// resolves mocked module requests (aliases are applied first).
@@ -120,6 +121,7 @@ pub trait Framework: Send + Sync {
         test: &Path,
         src: &[u8],
         resolver: &dyn ModuleResolver,
+        fs: &Fsx,
     ) -> TestInputs;
 
     /// [`Framework::test_inputs`] when the caller already has what the file
@@ -133,8 +135,9 @@ pub trait Framework: Send + Sync {
         src: &[u8],
         resolver: &dyn ModuleResolver,
         _mocks: Option<&mocks::MockScan>,
+        fs: &Fsx,
     ) -> TestInputs {
-        self.test_inputs(project, test, src, resolver)
+        self.test_inputs(project, test, src, resolver, fs)
     }
 
     /// The directories the runner may be in while it runs `test` of `project`:
@@ -172,28 +175,28 @@ pub const PYTHON: bool = cfg!(feature = "python");
 
 /// pytest's config file for a test at `probe` (`None` without the `python`
 /// feature).
-pub fn pytest_config_for(probe: &Path) -> Option<PathBuf> {
+pub fn pytest_config_for(fs: &Fsx, probe: &Path) -> Option<PathBuf> {
     #[cfg(feature = "python")]
     {
-        pytest::Pytest.config_for(probe)
+        pytest::Pytest.config_for(probe, fs)
     }
     #[cfg(not(feature = "python"))]
     {
-        let _ = probe;
+        let _ = (fs, probe);
         None
     }
 }
 
 /// What pytest reads of the config file `config` (`None` without the `python`
 /// feature: unknown).
-pub fn pytest_inputs(config: &Path) -> Option<FrameworkInputs> {
+pub fn pytest_inputs(fs: &Fsx, config: &Path) -> Option<FrameworkInputs> {
     #[cfg(feature = "python")]
     {
-        Some(pytest::Pytest.load(config))
+        Some(pytest::Pytest.load(config, fs))
     }
     #[cfg(not(feature = "python"))]
     {
-        let _ = config;
+        let _ = (fs, config);
         None
     }
 }

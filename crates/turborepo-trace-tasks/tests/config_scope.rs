@@ -1,8 +1,3 @@
-//! Extracting a config's values must not copy the enclosing config into every
-//! item: a generator config with N entries stays O(N) memory instead of growing
-//! to O(N²) while `turbo trace` reads it.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -20,18 +15,14 @@ use turborepo_trace_tasks::{
     spec::TaskSpec,
 };
 
-/// Entries in the config. Each one is two extracted values, so a per-value copy
-/// of the config is what makes memory quadratic.
+fn test_fs() -> &'static turborepo_trace_core::Fsx {
+    Box::leak(Box::new(turborepo_trace_core::Fsx::default()))
+}
+
 const ENTRIES: usize = 1000;
 
-/// Ceiling for [`ENTRIES`]'s config, which costs about 2 MB with the enclosing
-/// config shared. A copy per value costs hundreds of megabytes at this size.
 const BUDGET: usize = 64 * 1024 * 1024;
 
-/// A directory of our own in the system temporary directory, removed when the
-/// test ends. `create_dir` refuses a path that exists, so a directory another
-/// local user prepared is never written into, and the mode keeps them from
-/// writing into ours.
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -67,9 +58,6 @@ impl TempDir {
         &self.0
     }
 
-    /// Writes `contents` to `name` in this directory. `create_new` refuses an
-    /// entry that is already there, so a link another local user planted is
-    /// never written through.
     fn write_file(&self, name: &str, contents: &str) {
         let path = self.0.join(name);
         let mut file = std::fs::OpenOptions::new()
@@ -87,7 +75,6 @@ impl Drop for TempDir {
     }
 }
 
-/// The live heap, and its high-water mark, so one extraction can be measured.
 struct Counted;
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
@@ -150,7 +137,10 @@ fn a_large_config_is_extracted_without_copying_it_per_value() {
     let cmd = shell::parse("sqlc generate", dir.path(), &env)
         .commands
         .remove(0);
+    let __ws_152 =
+        turborepo_trace_tasks::sources::Workspace::from_roots(dir.path(), Vec::<String>::new());
     let cx = RecognizeCx {
+        workspace: &__ws_152,
         repo_root: dir.path(),
         package_root: dir.path(),
         env: &env,
@@ -158,6 +148,7 @@ fn a_large_config_is_extracted_without_copying_it_per_value() {
         scripts: &[],
         depth: 0,
         budget: &Budget::default(),
+        fs: test_fs(),
     };
     let before = LIVE.load(Ordering::Relaxed);
     PEAK.store(before, Ordering::Relaxed);

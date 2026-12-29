@@ -38,7 +38,6 @@
 //!   resolution, identities.
 //! - [`resolve`]: the [`Resolver`].
 
-// Every public item is documented (the workspace lint, kept per crate here).
 #![warn(missing_docs)]
 
 use std::{
@@ -54,6 +53,7 @@ use turborepo_trace_core::{
 };
 
 pub mod cfg;
+mod equivalent;
 pub mod extract;
 pub mod lexer;
 pub mod manifest;
@@ -70,7 +70,6 @@ pub use resolve::RustResolver;
 /// path segment (`fs::read`, `File::open`, imported names through `use`), the
 /// macro name, or the attribute key; see [`extract`].
 pub const APIS: &[ApiEntry] = &[
-    // Compile-time embeds, relative to the invoking file.
     ApiEntry::new(&[], "include", RefKind::Embed)
         .style(CallStyle::Macro)
         .base(BaseRule::FileDir),
@@ -83,7 +82,6 @@ pub const APIS: &[ApiEntry] = &[
     ApiEntry::new(&["doc_comment"], "doctest", RefKind::Embed)
         .style(CallStyle::Macro)
         .base(BaseRule::FileDir),
-    // Crate-root relative embeds.
     ApiEntry::new(&["include_dir"], "include_dir", RefKind::Embed)
         .style(CallStyle::Macro)
         .base(BaseRule::PackageRoot),
@@ -99,11 +97,9 @@ pub const APIS: &[ApiEntry] = &[
     ApiEntry::new(&["askama", "rinja"], "template.path", RefKind::Embed)
         .style(CallStyle::Attribute)
         .base(BaseRule::PackageRoot),
-    // Test snapshots (`snapshots/*.snap` next to the file).
     ApiEntry::new(&["insta"], "assert_*_snapshot", RefKind::FsRead)
         .style(CallStyle::Macro)
         .base(BaseRule::FileDir),
-    // Runtime reads (std, tokio, async-std, fs-err), cwd-relative unless anchored.
     ApiEntry::new(&["fs"], "read", RefKind::FsRead),
     ApiEntry::new(&["fs"], "read_to_string", RefKind::FsRead),
     ApiEntry::new(&["fs"], "read_dir", RefKind::FsReadDir),
@@ -117,7 +113,6 @@ pub const APIS: &[ApiEntry] = &[
     ApiEntry::new(&["fs_err"], "hard_link", RefKind::FsRead),
     ApiEntry::new(&["File"], "open", RefKind::FsRead),
     ApiEntry::new(&["File"], "open_buffered", RefKind::FsRead),
-    // Build scripts: C sources and include directories compiled by the `cc` crate.
     ApiEntry::new(&["cc::Build"], "file", RefKind::FsRead)
         .phase(Phase::Build)
         .base(BaseRule::PackageRoot),
@@ -126,14 +121,7 @@ pub const APIS: &[ApiEntry] = &[
         .base(BaseRule::PackageRoot),
 ];
 
-/// Version of what the cargo project model records, part of the
-/// language's `config_key`: a graph stored by an older model is not reused.
-/// (1: a crate's target directories are recorded for every file of the crate,
-/// also when the workspace's crate graph was the first to read the crate. 2:
-/// the toolchain file is an input of every file of a first-party crate. 3:
-/// canonical parent lookups record ordinary directories as well as links.
-/// 4: module and embed resolution respects host-path confinement.)
-const MODEL_VERSION: u32 = 4;
+const MODEL_VERSION: u32 = 5;
 
 /// Where third-party crates live: the cargo registry, git checkouts and
 /// `vendor/`.
@@ -145,15 +133,7 @@ pub const ASSET_RULES: AssetRules = AssetRules {
     ..AssetRules::new(BOUNDARY)
 };
 
-/// Version of what the Rust extractor records about a file: the names fact
-/// ([`names::names`]) and the test mark of its references
-/// (`RefFlags::TEST`). Part of [`Language::config_key`], so a change to it
-/// extracts every file again.
-/// Version 10 adds Pest grammars, doctest embeds, and macro-generated modules.
-/// Version 11 scopes path bindings and recognizes fresh temporary directories.
-/// Version 12 decodes Rust unicode escapes in `#[path]` and does not treat an
-/// undecodable attribute as absent.
-const FACTS_VERSION: u32 = 12;
+const FACTS_VERSION: u32 = 23;
 
 /// Rust-specific options (cargo's flags). Including items and dependencies for
 /// every target is the shared [`TraceOptions::all_targets`] (`--all-targets`).
@@ -214,7 +194,6 @@ impl Language for RustLanguage {
     }
 
     fn sniff(&self, _path: &Path, head: &[u8]) -> bool {
-        // `cargo -Zscript` files: `#!/usr/bin/env -S cargo +nightly -Zscript`.
         head.starts_with(b"#!")
             && memchr::memmem::find(&head[..head.len().min(128)], b"cargo").is_some()
     }
@@ -279,9 +258,6 @@ pub fn build_script_inputs(src: &[u8], path: &Path, options: &TraceOptions) -> B
         })
         .map(|r| to_static(r.clone()))
         .collect();
-    // Only a printed directive counts. A comment or other string that merely
-    // contains the key must not disable cargo's whole-package fallback, and
-    // neither does a parse that did not finish.
     let proved = !refs.is_empty() && sink.diagnostics().is_empty();
     BuildScriptInputs {
         declares_inputs: proved,

@@ -1,7 +1,3 @@
-//! Port of pnpm `next_format/read/unbound.rs`: the peers declared below a
-//! snapshot that nothing binds, which v9 `transitivePeerDependencies` lists
-//! beside the bound ones.
-
 use std::collections::{BTreeSet, HashSet};
 
 use super::{super::tarjan, Graph, Sid};
@@ -12,7 +8,7 @@ pub(in crate::pnpm::data::next) struct UnboundPeers<'a> {
 }
 
 impl<'a> Graph<'_, 'a> {
-    pub fn unbound_peers(&self) -> Result<UnboundPeers<'a>, NextFormatError> {
+    pub(crate) fn unbound_peers(&self) -> Result<UnboundPeers<'a>, NextFormatError> {
         let own: Vec<Vec<&'a str>> = (0..self.keys.len())
             .map(|sid| self.own_unbound_peers(sid))
             .collect();
@@ -47,7 +43,7 @@ impl<'a> Graph<'_, 'a> {
         Ok(UnboundPeers { below })
     }
 
-    pub fn unbound_below(&self, sid: Sid, unbound: &UnboundPeers<'a>) -> BTreeSet<&'a str> {
+    pub(crate) fn unbound_below(&self, sid: Sid, unbound: &UnboundPeers<'a>) -> BTreeSet<&'a str> {
         let declared = &self.doc.packages[self.slots[sid].0].peer_ranges;
         unbound.below[sid]
             .iter()
@@ -77,19 +73,11 @@ impl<'a> Graph<'_, 'a> {
     }
 }
 
-/// Every snapshot of a peer cycle lists the peers the whole cycle leaves
-/// unbound, so a document of linear size restores to a model whose unbound peer
-/// entries grow with its square. Each entry the inference appends or copies is
-/// charged against a budget that grows with the document, so a cycle wide
-/// enough to exhaust memory is refused instead.
 struct Budget {
     limit: usize,
     spent: usize,
 }
 
-/// Unbound peer entries the inference may record per snapshot, edge and
-/// declared peer of the document it reads. Every pnpm v13 lockfile in
-/// `lockfile-tests/fixtures` spends under a hundredth of it.
 const EXPANSION_BUDGET_FACTOR: usize = 32;
 
 impl Budget {

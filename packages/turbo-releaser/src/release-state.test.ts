@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { NpmSpawn } from "./npm";
-import { releasePackageNames, selectReleaseVersion } from "./release-state";
+import {
+  releasePackageNames,
+  publishOrder,
+  selectReleaseVersion
+} from "./release-state";
 
 // A registry where every release package has `everywhere`, plus whatever
 // `overrides` says for individual packages. `null` means never published.
@@ -26,6 +30,17 @@ describe("releasePackageNames", () => {
     assert.equal(names.length, 15);
     assert.equal(names[0], "@turbo/darwin-64");
     assert.equal(names.at(-1), "turbo");
+  });
+
+  it("separates native, supporting, and main publish stages", () => {
+    const order = publishOrder();
+
+    assert.equal(order.main, "turbo");
+    assert.equal(order.supporting.includes("turbo"), false);
+    assert.deepEqual(
+      [...order.native, ...order.supporting, order.main],
+      releasePackageNames()
+    );
   });
 });
 

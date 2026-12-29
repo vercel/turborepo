@@ -18,8 +18,9 @@ pub use traits::TurboHash;
 use turborepo_types::{EnvMode, TaskOutputs};
 
 // `scripts/generate-capnp.sh` writes `proto_capnp.rs` from `proto.capnp`.
-// Generated Cap'n Proto setters use infallible unwraps.
-#[allow(dead_code, clippy::unwrap_used)]
+// Generated Cap'n Proto setters use infallible unwraps and mark every item pub
+// in a private module.
+#[allow(dead_code, clippy::unwrap_used, unreachable_pub)]
 mod proto_capnp {
     use turborepo_types::EnvMode;
 
@@ -53,37 +54,26 @@ pub type EnvironmentVariablePairs = Vec<String>;
 
 #[derive(Debug)]
 pub struct TaskHashable<'a> {
-    // hashes
     pub global_hash: &'a str,
     pub task_dependency_hashes: Vec<Arc<str>>,
     pub hash_of_files: &'a str,
     pub external_deps_hash: Option<&'a str>,
 
-    // task
     pub package_dir: Option<turbopath::RelativeUnixPathBuf>,
     pub task: &'a str,
     pub outputs: TaskOutputs,
     pub pass_through_args: &'a [String],
 
-    // env
     pub env: &'a [String],
     pub resolved_env_vars: EnvVarPairs,
     pub pass_through_env: &'a [String],
     pub env_mode: EnvMode,
 
-    // The task's resolved `command` override: the argv when one applies
-    // (empty otherwise), plus whether the task is an explicit opt-out.
-    // Changing what a task runs must invalidate its cached results.
     pub command_override: &'a [String],
     pub command_opt_out: bool,
 
-    // The resolved `experimentalCI` configuration. Changing CI execution
-    // requirements must invalidate cached task results.
     pub experimental_ci: Option<&'a turborepo_types::ExperimentalCIConfig>,
 
-    // The arguments the run adds to the command the toolchain resolves. A
-    // task narrowed to the tests a change can affect must not share a hash
-    // with the task that runs every test.
     pub added_args: &'a [String],
 }
 
@@ -104,7 +94,6 @@ impl TaskHashable<'_> {
 pub struct GlobalHashable<'a> {
     pub global_cache_key: &'a str,
     pub global_file_hash_map: &'a HashMap<turbopath::RelativeUnixPathBuf, String>,
-    // These are None in single package mode
     pub root_external_dependencies_hash: Option<&'a str>,
     pub root_internal_dependencies_hash: Option<&'a str>,
     pub engines: HashMap<&'a str, &'a str>,
@@ -395,9 +384,6 @@ impl HashableMessage for GlobalHashable<'_> {
                 .reborrow()
                 .init_global_file_hash_map(hashable.global_file_hash_map.len() as u32);
 
-            // get a sorted iterator over keys and values of the hashmap
-            // and set the entries in the capnp message
-
             let mut hashable: Vec<_> = hashable.global_file_hash_map.iter().collect();
             hashable.sort_unstable_by(|a, b| a.0.cmp(b.0));
 
@@ -412,9 +398,6 @@ impl HashableMessage for GlobalHashable<'_> {
             let mut entries = builder
                 .reborrow()
                 .init_engines(hashable.engines.len() as u32);
-
-            // get a sorted iterator over keys and values of the hashmap
-            // and set the entries in the capnp message
 
             let mut hashable: Vec<_> = hashable.engines.iter().collect();
             hashable.sort_unstable_by(|a, b| a.0.cmp(b.0));
@@ -571,8 +554,6 @@ mod test {
         let other = ["--exclude".to_string(), "b".to_string()];
         assert_ne!(calculate(&[]), calculate(&one));
         assert_ne!(calculate(&one), calculate(&other));
-        // Not the hash of a `command` with the same arguments, nor that of
-        // the same pass-through arguments.
         let command = TaskHashable {
             global_hash: "global_hash",
             task_dependency_hashes: vec![],
@@ -624,7 +605,6 @@ mod test {
 
         let hash = task_hashable.hash();
         assert!(!hash.is_empty());
-        // Pin the hash so any serialization change is caught
         assert_eq!(hash, "7676d7bb7c86d257");
     }
 
@@ -738,7 +718,6 @@ mod test {
         FileHashes(v)
     }
 
-    // OID-sized test hashes (40 hex chars each)
     const OID_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const OID_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const OID_C: &str = "cccccccccccccccccccccccccccccccccccccccc";
@@ -768,8 +747,6 @@ mod test {
 
     #[test]
     fn file_hashes_ref_large() {
-        // Verify reference-based hashing with a larger dataset.
-        // Zero-padded so lexicographic order matches numeric order.
         let file_hashes = FileHashes(
             (0..500)
                 .map(|i| {
@@ -787,8 +764,6 @@ mod test {
         assert_eq!(ref_hash, owned_hash);
     }
 
-    // Regression: FileHashes constructed from a pre-sorted Vec must produce
-    // identical hashes regardless of input order.
     #[test]
     fn file_hashes_sorted_vec_pinned_values() {
         let pairs = vec![
@@ -801,18 +776,14 @@ mod test {
         let fh = sorted_file_hashes(pairs.clone());
         let hash = fh.hash();
 
-        // Verify ref and owned produce same hash
         let fh2 = sorted_file_hashes(pairs);
         assert_eq!((&fh2).hash(), hash);
     }
 
-    // Regression: large FileHashes must produce deterministic hashes regardless
-    // of original insertion order.
     #[test]
     fn file_hashes_large_deterministic() {
         let pairs_forward: Vec<_> = (0..1000)
             .map(|i| {
-                // Leak to get &'static str for the test helper
                 let path: &str = Box::leak(format!("pkg/file_{i:04}").into_boxed_str());
                 let hash: &str = Box::leak(format!("{i:040x}").into_boxed_str());
                 (path, hash)

@@ -1,6 +1,3 @@
-# openapi-typescript: `openapi-typescript <spec>… [-o out]`, else the APIs of a Redocly config
-# (`--redocly`, `redocly.yaml`): `apis.*.root` specs, `apis.*.x-openapi-ts.output` outputs.
-# Every local spec is an input with the files its `$ref`s reach; URLs are uncertain.
 id = "openapi-typescript"
 programs = ["openapi-typescript"]
 toolchain = ["npm:openapi-typescript"]

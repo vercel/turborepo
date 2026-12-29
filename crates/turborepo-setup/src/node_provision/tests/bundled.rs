@@ -179,8 +179,6 @@ async fn bundled_native_resolution_publication_execution_and_one_owner_generatio
             Outcome::Unchanged
         );
         assert_eq!(upstream.requests.load(Ordering::SeqCst), 1);
-        // The loopback server only accepts Node distribution requests; no registry
-        // transport exists anywhere in this path, including a network-free repeat.
         upstream.task.abort();
         let mut sibling = plan.inventory_tool().clone();
         sibling.id = "fixture".into();
@@ -196,11 +194,11 @@ async fn bundled_native_resolution_publication_execution_and_one_owner_generatio
             store
                 .reconcile(&desired, |tool, path| {
                     assert_eq!(tool.id, "fixture");
-                    fs::create_dir(path.join("bin"))?;
+                    fs::create_dir(path.join("bin")).map_err(|source| turborepo_tool_install::Error::Io { operation: "bundled_native_resolution_publication_execution_and_one_owner_generation", source })?;
                     use std::os::unix::fs::PermissionsExt;
                     let executable = path.join("bin/fixture");
-                    fs::write(&executable, "#!/bin/sh\nexit 0\n")?;
-                    fs::set_permissions(executable, fs::Permissions::from_mode(0o755))?;
+                    fs::write(&executable, "#!/bin/sh\nexit 0\n").map_err(|source| turborepo_tool_install::Error::Io { operation: "bundled_native_resolution_publication_execution_and_one_owner_generation", source })?;
+                    fs::set_permissions(executable, fs::Permissions::from_mode(0o755)).map_err(|source| turborepo_tool_install::Error::Io { operation: "bundled_native_resolution_publication_execution_and_one_owner_generation", source })?;
                     Ok(())
                 })
                 .unwrap(),
@@ -324,8 +322,6 @@ async fn invalid_verified_packages_never_promote_and_legacy_inventory_cannot_ass
             Err(Error::InvalidBundledNpm)
         ));
         assert_eq!(store.published(), before);
-        // A legacy inventory can have this SAME Node artifact/mappings with no
-        // semantic npm identity. Reuse must verify resources, not trust inventory.
         let mut legacy = lock.document().clone();
         legacy.tools.remove("npm");
         legacy.tools.get_mut("node").unwrap().options.clear();

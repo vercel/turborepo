@@ -1,20 +1,3 @@
-//! Diagnostics: what a first-party key was computed from, item by item.
-//!
-//! With `TURBO_TRACE_DEBUG_KEY_DUMP=<file>` a build appends one tab-separated
-//! line per input of every first-party key it computes:
-//!
-//! ```text
-//! <phase> \t <package root> \t <component> \t <item> \t <value>
-//! ```
-//!
-//! `phase` is `validate` (the previous shard's observations against the current
-//! tree: what decides whether the shard is reused) or `assemble` (a shard
-//! traced by this build). Two dumps of one shard (the build that traced it, a
-//! later refresh that validated it) differ in exactly the inputs that re-keyed
-//! it.
-//!
-//! The values are digests and states, never file contents.
-
 use std::{
     collections::BTreeSet,
     io::Write,
@@ -44,12 +27,10 @@ fn sink() -> Option<&'static Mutex<std::fs::File>> {
     .as_ref()
 }
 
-/// Whether a dump was asked for.
 pub(crate) fn enabled() -> bool {
     sink().is_some()
 }
 
-/// Appends the inputs of the key of `def`'s shard `s` in the current tree.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dump(
     cx: &Cx,
@@ -92,8 +73,6 @@ pub(crate) fn dump(
     }
     line("options", "", &cx.opts_digest);
     line("fw-configs", "", &hex(cx.fw_configs.digest_for(&def.root)));
-    // The place of the checkout, where it decides a project's tests
-    // (`crate::located`).
     for l in s.located.iter() {
         line(
             "located",
@@ -101,8 +80,6 @@ pub(crate) fn dump(
             &cx.places.state(l.spec.as_str()),
         );
     }
-    // The place of the checkout, where a tsconfig with aliases governs
-    // (`crate::fw::place_state`).
     if let Some(below) = crate::fw::place_state(cx, s) {
         line("aliased", "", crate::fw::place_word(below));
     }
@@ -111,12 +88,7 @@ pub(crate) fn dump(
     for (p, x) in entries {
         line("entry", p, &x.map_or("unreadable".into(), hex));
     }
-    // With TURBO_TRACE_DEBUG_KEY_DUMP_FILES: which table entries each file's
-    // references read (`p<i>`, `m<i>`, `c<i>`; an `f` suffix for a framework
-    // group, a `k` suffix for a set of key observations), and the entries'
-    // names.
     let files = turborepo_trace_core::debug::var_os("KEY_DUMP_FILES").is_some();
-    // Probes and guards: only the paths that exist enter the digest.
     let mut present: BTreeSet<(&str, String, std::borrow::Cow<'static, str>)> = BTreeSet::new();
     let mut present_ix: BTreeSet<(String, usize)> = BTreeSet::new();
     let mut paths = Vec::new();
@@ -187,7 +159,6 @@ pub(crate) fn dump(
                 );
                 toks.extend(r.configs.iter().map(|i| format!("c{}{fw}", i.to_native())));
             }
-            // The entries of the file's sets of key observations: a `k` suffix.
             for g in f.key_groups.iter() {
                 let g = &s.key_groups[g.to_native() as usize];
                 toks.extend(g.probes.iter().map(|i| format!("p{}k", i.to_native())));
@@ -198,8 +169,6 @@ pub(crate) fn dump(
             line("file-refs", f.path.as_str(), &toks.join(" "));
         }
     }
-    // Who reads each membership: the languages of the referencing files, and the
-    // pseudo-files by name.
     let mut readers: Vec<BTreeSet<String>> = vec![BTreeSet::new(); s.memberships.len()];
     for f in s.files.iter() {
         let who = match f.lang.as_ref().map(|l| l.as_str()) {
@@ -241,7 +210,6 @@ pub(crate) fn dump(
     }
     for (i, m) in s.memberships.iter().enumerate() {
         let item = format!("{} :: {}", m.dir.as_str(), m.pattern.as_str());
-        // A listing only hubs reference is keyed by the hubs' states.
         if s.hub_members.binary_search(&(i as u32).into()).is_ok() {
             line("member", &item, "hub-only");
         } else if s.key_only.binary_search(&(i as u32).into()).is_ok() {
@@ -282,11 +250,9 @@ pub(crate) fn dump(
     let path_only = |i: usize| s.path_configs.binary_search(&(i as u32).into()).is_ok();
     for (i, c) in s.configs.iter().enumerate() {
         let p = abs(&root, crate::normalize::config_path(c.as_str()));
-        // Repo-relative, so one config read by many packages is one item.
         let shown = rel_to(&cx.repo, &cx.repo, &p);
         if crate::normalize::view_config(c.as_str()).is_some() {
             line(
-                // (The resolution view of a manifest, or a config loader's.)
                 if crate::normalize::loader_config(c.as_str()).is_some() {
                     "config-loader"
                 } else {

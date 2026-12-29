@@ -24,8 +24,6 @@ type TestResult = Result<(), Box<dyn StdError>>;
 const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc";
 
-// Real loopback HTTP only. A pause between prefix/suffix can delay headers or
-// the body; the task and listening socket are dropped at the end of each test.
 struct Fixture {
     origin: String,
     hits: Arc<AtomicUsize>,
@@ -285,8 +283,6 @@ async fn bounds_declared_chunked_and_close_delimited_bodies() -> TestResult {
 #[tokio::test]
 async fn chunked_writes_require_completion_and_keep_total_deadline() -> TestResult {
     let header = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
-    // The unterminated case contains all of `abc`, matching the pinned digest.
-    // The slow case advances every 200ms, but must still exhaust its 300ms budget.
     for (end, gap_ms, budget_ms, failure) in [
         ("0\r\n\r\n", 10, 2000, None),
         ("", 0, 2000, Some(Error::RequestFailed)),

@@ -13,10 +13,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use turborepo_trace_frameworks::{
-    fsx,
-    iniconf::{IniValue, toml_table_limited},
-};
+use turborepo_trace_core::{Fsx, fsx};
+use turborepo_trace_frameworks::iniconf::{IniValue, toml_table_limited};
 
 use crate::{registry::RecognizeCx, spec::Command};
 
@@ -33,10 +31,8 @@ pub struct ConsoleScript {
     pub probe: PathBuf,
 }
 
-/// Workspace globs expanded for one lookup, and member pyprojects kept.
 const MAX_GLOBS: usize = 64;
 const MAX_MEMBERS: usize = 1024;
-/// Directory entries read while expanding those globs.
 const MAX_DIR_ENTRIES: usize = 4096;
 
 /// A console-script lookup that stopped because a pyproject or its workspace
@@ -62,7 +58,7 @@ pub fn find(
         .take_while(|d| d.starts_with(cx.repo_root))
     {
         let p = d.join("pyproject.toml");
-        if fsx::is_file(&p) {
+        if cx.fs.is_file(&p) {
             projects.push(p);
         }
     }
@@ -71,7 +67,7 @@ pub fn find(
     let mut seen_globs: BTreeSet<(PathBuf, String)> = BTreeSet::new();
     let mut dir_entries = 0usize;
     for p in &projects {
-        let Ok(text) = fsx::read_to_string(p) else {
+        let Ok(text) = cx.fs.read_to_string(p) else {
             continue;
         };
         let t = toml_table_limited(&text, "tool.uv.workspace").map_err(|_| LookupLimited)?;
@@ -88,7 +84,7 @@ pub fn find(
                     if !seen_globs.insert((dir.to_path_buf(), g.clone())) {
                         continue;
                     }
-                    let found = expand_one_level(dir, &g);
+                    let found = expand_one_level(cx.fs, dir, &g);
                     dir_entries += found.len();
                     if dir_entries > MAX_DIR_ENTRIES {
                         return Err(LookupLimited);
@@ -112,7 +108,7 @@ pub fn find(
         }
     }
     for p in projects {
-        let Ok(text) = fsx::read_to_string(&p) else {
+        let Ok(text) = cx.fs.read_to_string(&p) else {
             continue;
         };
         if text.len() > 1024 * 1024 {
@@ -137,7 +133,7 @@ pub fn find(
                 if module.is_empty() || module.starts_with('{') {
                     continue;
                 }
-                let (module_file, probe) = module_file(&dir, module);
+                let (module_file, probe) = module_file(cx.fs, &dir, module);
                 return Ok(Some(ConsoleScript {
                     pyproject: p.clone(),
                     target: target.clone(),
@@ -150,32 +146,28 @@ pub fn find(
     Ok(None)
 }
 
-/// `dir/<glob>` with `*` only in the last segment (`packages/*`), or a plain
-/// path; the `pyproject.toml` of each match.
-fn expand_one_level(dir: &Path, g: &str) -> Vec<PathBuf> {
+fn expand_one_level(fs: &Fsx, dir: &Path, g: &str) -> Vec<PathBuf> {
     let g = g.trim_end_matches('/');
     match g.rsplit_once('/') {
-        Some((parent, "*")) if !parent.contains('*') => fsx::read_dir(&fsx::join(dir, parent))
+        Some((parent, "*")) if !parent.contains('*') => fs
+            .read_dir(&fsx::join(dir, parent))
             .unwrap_or_default()
             .into_iter()
             .filter(|(_, d)| *d)
             .map(|(p, _)| p.join("pyproject.toml"))
-            .filter(|p| fsx::is_file(p))
+            .filter(|p| fs.is_file(p))
             .collect(),
-        _ if g == "*" => fsx::read_dir(dir)
+        _ if g == "*" => fs
+            .read_dir(dir)
             .unwrap_or_default()
             .into_iter()
             .filter(|(_, d)| *d)
             .map(|(p, _)| p.join("pyproject.toml"))
-            .filter(|p| fsx::is_file(p))
+            .filter(|p| fs.is_file(p))
             .collect(),
         _ if !g.contains('*') => {
             let p = fsx::join(dir, g).join("pyproject.toml");
-            if fsx::is_file(&p) {
-                vec![p]
-            } else {
-                Vec::new()
-            }
+            if fs.is_file(&p) { vec![p] } else { Vec::new() }
         }
         _ => Vec::new(),
     }
@@ -183,13 +175,13 @@ fn expand_one_level(dir: &Path, g: &str) -> Vec<PathBuf> {
 
 /// The module file of `module` (dotted) under a project directory, and the
 /// probe to record when it is missing.
-pub fn module_file(dir: &Path, module: &str) -> (Option<PathBuf>, PathBuf) {
+pub fn module_file(fs: &Fsx, dir: &Path, module: &str) -> (Option<PathBuf>, PathBuf) {
     let rel = module.replace('.', "/");
     let mut cands = Vec::new();
     for base in [dir.join("src"), dir.to_path_buf()] {
         cands.push(base.join(format!("{rel}.py")));
         cands.push(base.join(&rel).join("__init__.py"));
     }
-    let found = cands.iter().find(|c| fsx::is_file(c)).cloned();
+    let found = cands.iter().find(|c| fs.is_file(c)).cloned();
     (found, dir.join(format!("{rel}.py")))
 }

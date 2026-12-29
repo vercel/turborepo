@@ -1,6 +1,3 @@
-//! Hand-checked expectations for every fixture under `fixtures/lockfile`.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::PathBuf;
@@ -38,7 +35,6 @@ fn closure_names(lock: &Lockfile, id: &str) -> Vec<String> {
         .collect()
 }
 
-/// No package edge may point at an id that does not exist.
 fn assert_no_dangling(lock: &Lockfile) {
     for p in lock.packages() {
         for e in &p.dependencies {
@@ -88,7 +84,6 @@ fn pnpm_v9() {
     let paths: Vec<&str> = lock.importers().iter().map(|i| i.path.as_str()).collect();
     assert_eq!(paths, [".", "packages/app", "packages/lib"]);
 
-    // Importer resolution: link, alias, peer suffix, optional, dev.
     let app = lock.importer("packages/app").unwrap();
     assert_eq!(
         app.dependency("@fx/lib").unwrap().target,
@@ -119,7 +114,6 @@ fn pnpm_v9() {
         matches!(lock.resolve("./packages/app", "@fx/lib"), Some(Resolved::Importer(i)) if i.path == "packages/lib")
     );
 
-    // Package fields.
     let fsevents = lock.package("fsevents@2.3.3").unwrap();
     assert_eq!(fsevents.platform.os, ["darwin"]);
     assert!(fsevents.flags.contains(PackageFlags::OPTIONAL));
@@ -149,7 +143,6 @@ fn pnpm_v9() {
     );
     assert_eq!(tb.integrity, None);
 
-    // Closure and dependents.
     assert_eq!(
         closure_names(&lock, "react-dom@18.3.1(react@18.3.1)"),
         [
@@ -186,7 +179,6 @@ fn pnpm_v9() {
     assert!(app_closure.contains(&"ms@2.1.2"));
     assert!(!app_closure.contains(&"typescript@5.4.5"));
 
-    // Metadata.
     let meta = lock.meta();
     assert_eq!(
         meta.overrides.get("ms@<2.1.2").map(String::as_str),
@@ -226,8 +218,6 @@ fn pnpm_v6_matches_v9() {
     );
     assert_eq!(v6.meta().patched_dependencies["left-pad@1.3.0"].len(), 64);
 
-    // Same tree in both versions: ids differ only for the tarball package, and no
-    // content identity or closure changed.
     let v9 = load("pnpm/v9/pnpm-lock.yaml");
     let d = diff(&v6, &v9);
     assert!(
@@ -267,9 +257,10 @@ fn pnpm_env_document_is_skipped() {
 }
 
 #[test]
-fn pnpm_unsupported_version() {
-    let err = parse(LockfileKind::Pnpm, "lockfileVersion: 5.4\n").unwrap_err();
-    assert!(matches!(err, Error::UnsupportedVersion { .. }), "{err}");
+fn pnpm_v5_lockfile_is_read_by_the_shared_parser() {
+    let lock = parse(LockfileKind::Pnpm, "lockfileVersion: 5.4\n").unwrap();
+    assert_eq!(lock.format(), LockfileFormat::Pnpm);
+    assert_eq!(lock.lockfile_version(), "5.4");
 }
 
 #[test]
@@ -299,7 +290,6 @@ fn npm_v3() {
     );
     let paths: Vec<&str> = lock.importers().iter().map(|i| i.path.as_str()).collect();
     assert_eq!(paths, [".", "packages/app", "packages/lib"]);
-    // Nested resolution walks up from the dependent's own node_modules.
     assert_eq!(
         resolved_id(lock.resolve_from_package("node_modules/debug", "ms")),
         "node_modules/debug/node_modules/ms"
@@ -321,7 +311,6 @@ fn npm_v3() {
     assert!(
         matches!(lock.resolve("packages/app", "@fx/lib"), Some(Resolved::Importer(i)) if i.path == "packages/lib")
     );
-    // Alias: folder name is the edge name, the package keeps its real name.
     let sw = lock.package("node_modules/string-width-cjs").unwrap();
     assert_eq!(
         (sw.name.as_str(), sw.version.as_str()),
@@ -390,6 +379,24 @@ fn npm_v1_is_unsupported() {
 }
 
 #[test]
+fn npm_unsupported_version_reports_the_input_version() {
+    for (src, expected) in [
+        (r#"{"lockfileVersion": 0, "packages": {}}"#, "0"),
+        (r#"{"lockfileVersion": -1, "packages": {}}"#, "-1"),
+        (
+            r#"{"lockfileVersion": 3, "dependencies": {"foo": {"version": "1.0.0"}}}"#,
+            "3",
+        ),
+    ] {
+        let err = parse(LockfileKind::Npm, src).unwrap_err();
+        assert!(
+            matches!(err, Error::UnsupportedVersion { ref version, .. } if version == expected),
+            "{src}: {err}"
+        );
+    }
+}
+
+#[test]
 fn yarn_classic() {
     let mut lock = load("yarn/classic/yarn.lock");
     assert_eq!(lock.format(), LockfileFormat::YarnClassic);
@@ -432,7 +439,6 @@ fn yarn_classic() {
         "react@18.3.1"
     );
 
-    // Importers come from manifests.
     lock.add_manifest_importers(&[
         ("", r#"{"name": "fx-root", "devDependencies": {"typescript": "^5.4.0"}}"#),
         (
@@ -457,8 +463,6 @@ fn yarn_classic() {
         resolved_id(lock.resolve(".", "typescript")),
         "typescript@5.4.5"
     );
-    // Regression: the resolved importer-edge tables are rebuilt after attaching
-    // manifests.
     assert!(diff(&lock, &lock).is_empty());
     let app_closure = lock.importer_closure("packages/app", false);
     assert!(
@@ -467,7 +471,6 @@ fn yarn_classic() {
     );
 }
 
-// rustfmt's `format_strings` would change this item's string literals.
 #[rustfmt::skip]
 #[test]
 fn yarn_classic_disambiguates_same_version_from_different_sources() {
@@ -601,7 +604,6 @@ fn bun_v1() {
         ("string-width", "4.2.3")
     );
     assert_eq!(lock.package("fsevents").unwrap().platform.os, ["darwin"]);
-    // The unmet optional peer `supports-color` is dropped, the met peer kept.
     assert!(
         lock.package("debug")
             .unwrap()
@@ -654,8 +656,6 @@ fn detection() {
 
 #[test]
 fn equivalent_trees_across_formats() {
-    // The same logical tree in every format: identical name@version sets (modulo
-    // yarn classic's extra chokidar-lite and pnpm's tarball naming).
     let set = |lock: &Lockfile| -> std::collections::BTreeSet<String> {
         lock.packages()
             .iter()
@@ -671,6 +671,22 @@ fn equivalent_trees_across_formats() {
     ] {
         assert_eq!(set(&load(rel)), pnpm, "{rel}");
     }
-    // Berry has both the unpatched and the patched left-pad.
     assert_eq!(set(&load("yarn/berry-v8/yarn.lock")), pnpm);
+}
+
+#[test]
+fn pnpm_metadata_expansion_is_refused() {
+    let integrity = "a".repeat(4 * 1024);
+    let mut yaml = format!(
+        "lockfileVersion: '9.0'\nimporters:\n  .: {{}}\npackages:\n  foo@1.0.0:\n    resolution: \
+         {{integrity: {integrity}}}\nsnapshots:\n"
+    );
+    for variant in 0..500 {
+        yaml.push_str(&format!("  foo@1.0.0(peer{variant}@1.0.0): {{}}\n"));
+    }
+    let err = parse(LockfileKind::Pnpm, &yaml).unwrap_err();
+    assert!(
+        matches!(err, Error::Unsupported(ref message) if message.contains("package metadata")),
+        "{err}"
+    );
 }

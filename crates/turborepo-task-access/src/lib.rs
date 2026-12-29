@@ -1,7 +1,11 @@
+#![allow(clippy::disallowed_macros)]
+
 use std::{
     collections::HashMap,
     fs::File,
+    future::Future,
     io::Write,
+    pin::Pin,
     sync::{Arc, Mutex},
 };
 
@@ -9,30 +13,30 @@ use serde::Deserialize;
 use tracing::{debug, warn};
 use turbopath::{AbsoluteSystemPathBuf, PathRelation};
 use turborepo_cache::AsyncCache;
-use turborepo_errors::Spanned;
 use turborepo_gitignore::ensure_turbo_is_gitignored;
 use turborepo_repository::native_tasks::ScopeNativeTasks;
 use turborepo_run_cache::ConfigCache;
 use turborepo_scm::{LazyGitState, SCM};
-use turborepo_task_executor::TaskAccessProvider;
+use turborepo_spanned::Spanned;
+use turborepo_task_executor::TaskHook;
 use turborepo_task_id::TaskName;
 use turborepo_turbo_json::{Pipeline, RawTaskDefinition, RawTurboJson, TASK_ACCESS_CONFIG_PATH};
 use turborepo_unescape::UnescapedString;
 
-// Environment variable key that will be used to enable, and set the expected
-// trace location
 const TASK_ACCESS_ENV_KEY: &str = "TURBOREPO_TRACE_FILE";
-/// File name where the task is expected to leave a trace result
 const TASK_ACCESS_TRACE_NAME: &str = "trace.json";
-/// File name where the task is expected to leave a trace result
 const TURBO_CONFIG_FILE: &str = "turbo.json";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ToFileError {
     #[error("Unable to serialize traced config: {0}")]
     Serialize(#[from] serde_json::Error),
-    #[error("Unable to write traced config: {0}")]
-    IO(#[from] std::io::Error),
+    #[error("Unable to write traced config: {source}")]
+    IO {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("Unable to cache traced config: {0}")]
     Cache(#[from] turborepo_cache::CacheError),
 }
@@ -141,7 +145,6 @@ impl TaskAccessTraceFile {
     }
 
     pub fn can_cache(&self, repo_root: &AbsoluteSystemPathBuf) -> bool {
-        // network
         if self.accessed.network {
             turborepo_log::warn(
                 turborepo_log::Source::turbo(turborepo_log::Subsystem::TaskAccess),
@@ -151,12 +154,10 @@ impl TaskAccessTraceFile {
             return false;
         }
 
-        // file system
         for unescaped_str in &self.accessed.file_paths {
             match AbsoluteSystemPathBuf::new(unescaped_str.to_string()) {
                 Ok(path) => {
                     let relation = path.relation_to_path(repo_root);
-                    // only paths within the repo can be automatically cached
                     if relation == PathRelation::Parent || relation == PathRelation::Divergent {
                         turborepo_log::warn(
                             turborepo_log::Source::turbo(turborepo_log::Subsystem::TaskAccess),
@@ -235,9 +236,7 @@ impl TaskAccess {
         let trace_by_task = Arc::new(Mutex::new(HashMap::<String, TaskAccessTraceFile>::new()));
         let mut config_cache = Option::<ConfigCache>::None;
 
-        // we only want to setup the config cacher if task access tracing is enabled
         if enabled {
-            // make sure .turbo is ignored
             match ensure_turbo_is_gitignored(&repo_root) {
                 Ok(_) => debug!("Automatically added .turbo to .gitignore"),
                 Err(e) => {
@@ -336,8 +335,6 @@ impl TaskAccess {
         }
     }
 
-    // Whether we can cache the given task, returning None if task access isn't
-    // enabled or the trace can't be found
     pub fn can_cache(&self, task_hash: &str, task_id: &str) -> Option<bool> {
         if !self.is_enabled() {
             return None;
@@ -352,7 +349,6 @@ impl TaskAccess {
     }
 
     async fn to_file(&self) -> Result<(), ToFileError> {
-        // if task access tracing is not enabled, we don't need to do anything
         if !self.is_enabled() {
             return Ok(());
         }
@@ -366,12 +362,20 @@ impl TaskAccess {
                 RawTurboJson::from_task_access_trace(&trace_by_task)
             };
             if traced_config.is_some() {
-                // convert the traced_config to json and write the file to disk
                 let traced_config_json = serde_json::to_string_pretty(&traced_config)?;
                 let file_path = self.repo_root.join_components(&TASK_ACCESS_CONFIG_PATH);
-                let mut file = File::create(file_path)?;
-                write!(file, "{traced_config_json}")?;
-                file.flush()?;
+                let mut file = File::create(file_path).map_err(|source| ToFileError::IO {
+                    operation: "to_file",
+                    source,
+                })?;
+                write!(file, "{traced_config_json}").map_err(|source| ToFileError::IO {
+                    operation: "to_file",
+                    source,
+                })?;
+                file.flush().map_err(|source| ToFileError::IO {
+                    operation: "to_file",
+                    source,
+                })?;
                 config_cache.save().await?;
             }
         }
@@ -380,7 +384,7 @@ impl TaskAccess {
     }
 }
 
-impl TaskAccessProvider for TaskAccess {
+impl TaskHook for TaskAccess {
     fn is_enabled(&self) -> bool {
         TaskAccess::is_enabled(self)
     }
@@ -393,8 +397,8 @@ impl TaskAccessProvider for TaskAccess {
         TaskAccess::can_cache(self, task_hash, task_id)
     }
 
-    async fn save(&self) {
-        TaskAccess::save(self).await
+    fn save(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(TaskAccess::save(self))
     }
 }
 
@@ -403,8 +407,8 @@ mod tests {
     use std::collections::BTreeMap;
 
     use tempfile::tempdir;
-    use turborepo_errors::Spanned;
     use turborepo_repository::native_tasks::{ScopeNativeTasks, observation_from_scripts};
+    use turborepo_spanned::Spanned;
 
     use super::*;
 

@@ -1,0 +1,11 @@
+{
+  // Root schema comment
+  "$schema": "https://turborepo.dev/schema.json",
+  // Legacy docs: https://turborepo.dev/schema.json
+  "tasks": {
+    // Build task comment
+    "build": {
+      "outputs": ["dist/**"] // keep build output note
+    }
+  }
+}

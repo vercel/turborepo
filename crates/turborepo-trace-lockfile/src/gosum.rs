@@ -175,9 +175,6 @@ pub fn is_local_path(s: &str) -> bool {
     s == "." || s == ".." || s.starts_with("./") || s.starts_with("../") || s.starts_with('/')
 }
 
-/// Splits one line into tokens: bare words, `"interpreted"` and `` `raw` ``
-/// strings, and the `=>`, `(` and `)` punctuation. Returns the tokens and the
-/// trailing `//` comment, if any.
 fn tokenize(line: &str) -> Result<(Vec<String>, Option<&str>), String> {
     let b = line.as_bytes();
     let mut toks = Vec::new();
@@ -224,12 +221,8 @@ fn tokenize(line: &str) -> Result<(Vec<String>, Option<&str>), String> {
     Ok((toks, None))
 }
 
-/// Bytes of materialized directive arguments one parse may allocate. A block
-/// verb is shared, not copied per row; unknown bodies are not materialized.
 const DIRECTIVE_BUDGET: usize = 32 * 1024 * 1024;
 
-/// One logical directive line: the verb (from the line or the enclosing block),
-/// its arguments, the trailing comment and the 1-based line number.
 struct Directive<'a> {
     verb: std::rc::Rc<str>,
     args: Vec<String>,
@@ -244,9 +237,6 @@ fn known_verb(verb: &str) -> bool {
     )
 }
 
-/// An interpreted Go string starting at the opening quote `at`. The index after
-/// the closing quote. Every index is a char boundary: a `\` is followed by one
-/// scalar, never by a raw second byte.
 fn interpreted_string(line: &str, at: usize) -> Result<(String, usize), String> {
     let mut out = String::new();
     let mut chars = line[at + 1..].char_indices();
@@ -313,10 +303,6 @@ fn decode_escape(chars: &mut std::str::CharIndices<'_>, esc: char) -> Result<cha
     char::from_u32(code).ok_or_else(|| "unsupported escape".into())
 }
 
-/// Splits a `go.mod`/`go.work` file into directives, expanding `verb ( ... )`
-/// blocks. The block verb is one shared string. An unknown verb's body is
-/// skipped before any entry is stored. Materialized argument text past
-/// [`DIRECTIVE_BUDGET`] is a syntax error, not a partial parse.
 fn directives(src: &str) -> Result<Vec<Directive<'_>>, (usize, String)> {
     let mut out = Vec::new();
     let mut block: Option<std::rc::Rc<str>> = None;
@@ -363,7 +349,6 @@ fn directives(src: &str) -> Result<Vec<Directive<'_>>, (usize, String)> {
             }
             continue;
         }
-        // `verb ( )` on one line, or a one-line block `verb ( a b )`.
         if toks.len() >= 3 && toks[1] == "(" && toks.last().is_some_and(|t| t == ")") {
             if known_verb(&toks[0]) && toks.len() > 3 {
                 let args = toks[2..toks.len() - 1].to_vec();
@@ -525,8 +510,6 @@ pub fn parse_go_sum(src: &str) -> crate::Result<GoSum> {
     Ok(s)
 }
 
-/// Normalizes a local replacement directory into an importer path (`./a/b/` →
-/// `a/b`).
 fn local_importer_path(dir: &str) -> String {
     crate::model::normalize_importer_path(dir.trim_end_matches('/'))
 }
@@ -744,14 +727,12 @@ godebug default=go1.21
         assert!(parse_go_mod("require (\n x v1\n").is_err());
         assert!(parse_go_mod("module \"m\n").is_err());
         assert!(parse_go_sum("x\n").is_err());
-        // Unknown directives are fine, including a block whose body is not stored.
         assert!(parse_go_mod("module m\nfrobnicate a b c\nignore ./x\n").is_ok());
         assert!(parse_go_mod("module m\nignore (\n\t./a\n\t./b\n)\nrequire x v1.0.0\n").is_ok());
     }
 
     #[test]
     fn malformed_escape_before_a_multibyte_character_is_a_syntax_error() {
-        // `é` is two bytes. A byte-wise skip after `\` used to index into it.
         let go_mod = "module \"\\\u{00e9}\"\n";
         let go_work = "go 1.22\nuse \"\\\u{00e9}\"\n";
         assert!(parse_go_mod(go_mod).is_err());
@@ -824,7 +805,6 @@ godebug default=go1.21
                 .contains("github.com/a/b@v1.3.0")
         );
         assert_eq!(d.affected_packages().identity_changed.len(), 1);
-        // Changing a replacement target is an identity change of the replaced module.
         let new_mod = MOD.replace("github.com/fork/d v0.1.1", "github.com/fork/d v0.1.2");
         let new_sum = format!("{SUM}github.com/fork/d v0.1.2 h1:F2=\n");
         let d = diff(&old, &parse(&new_mod, Some(&new_sum)).unwrap());
@@ -833,14 +813,12 @@ godebug default=go1.21
                 .identity_changed
                 .contains("github.com/c/d@v0.1.0")
         );
-        // A go.sum hash change alone (tampering, re-tag) is an identity change too.
         let d = diff(&old, &parse(MOD, Some(&SUM.replace("AAA", "BBB"))).unwrap());
         assert!(
             d.affected_packages()
                 .identity_changed
                 .contains("github.com/a/b@v1.2.3")
         );
-        // Reformatting is not a change.
         let d = diff(&old, &parse(&MOD.replace('\t', "    "), Some(SUM)).unwrap());
         assert!(d.affected_packages().identity_changed.is_empty());
     }

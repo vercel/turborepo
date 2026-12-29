@@ -111,8 +111,6 @@ fn a_deleted_repositorys_environment_is_reclaimed_and_its_state_survives() {
     let mut second = Fixture::new();
     change_node(&mut second);
     let store_path = first.owned.home().to_path_buf();
-    // The second repository installs the oldest generation, so the first
-    // repository's replaced one is newer and stays.
     let second_upstream = Upstream::new(&second, false, None);
     assert_eq!(
         second

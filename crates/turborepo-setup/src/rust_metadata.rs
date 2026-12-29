@@ -91,7 +91,6 @@ impl Manifest {
         {
             return Err(Error::Invalid);
         }
-        // Bound each profile before anything is resolved from it.
         if manifest
             .profiles
             .values()
@@ -331,8 +330,6 @@ pub(crate) mod tests {
         assert!(padded.len() < MAX_MANIFEST_BYTES);
         let manifest = Manifest::parse(padded.as_bytes()).unwrap();
         assert_eq!(manifest.tarball("rustc", host), None);
-        // The same manifest resolves its other packages: one oversized entry is
-        // absent, not a reason to refuse the manifest.
         assert!(manifest.tarball("cargo", host).is_some());
     }
 }

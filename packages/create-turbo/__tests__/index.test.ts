@@ -3,12 +3,12 @@ import { readFileSync } from "node:fs";
 import childProcess from "node:child_process";
 import picocolors from "picocolors";
 import { setupTestFixtures, spyConsole, spyExit } from "@turbo/test-utils";
-import { logger } from "@turbo/utils";
-import type { PackageManager } from "@turbo/utils";
-// imports for mocks
+import * as logger from "@turbo/utils/logger";
+import type { PackageManager } from "@turbo/utils/types";
 import * as turboWorkspaces from "@turbo/workspaces";
 import { CreateTurboTelemetry, TelemetryConfig } from "@turbo/telemetry";
-import * as turboUtils from "@turbo/utils";
+import * as managers from "@turbo/utils/managers";
+import * as createProjectUtils from "@turbo/utils/create-project";
 import { describe, it, expect, jest } from "@jest/globals";
 import type { CreateCommandArgument } from "../src/commands/create/types";
 import * as gitUtils from "../src/utils/git";
@@ -72,7 +72,7 @@ describe("create-turbo", () => {
       const availableScripts = ["build", "test", "dev"];
 
       const mockAvailablePackageManagers = jest
-        .spyOn(turboUtils, "getAvailablePackageManagers")
+        .spyOn(managers, "getAvailablePackageManagers")
         .mockResolvedValue({
           npm: "8.19.2",
           yarn: "1.22.10",
@@ -84,7 +84,7 @@ describe("create-turbo", () => {
         });
 
       const mockCreateProject = jest
-        .spyOn(turboUtils, "createProject")
+        .spyOn(createProjectUtils, "createProject")
         .mockResolvedValue({
           cdPath: "",
           hasPackageJson: true,
@@ -149,8 +149,6 @@ describe("create-turbo", () => {
         "- Run a command twice to hit cache"
       );
 
-      // Package-manager detection is shared between the create flow and the
-      // package-manager prompt, so the version checks run exactly once.
       expect(mockAvailablePackageManagers).toHaveBeenCalledTimes(1);
       mockAvailablePackageManagers.mockRestore();
       mockCreateProject.mockRestore();
@@ -175,7 +173,7 @@ describe("create-turbo", () => {
       const availableScripts = ["build", "test", "dev"];
 
       const mockAvailablePackageManagers = jest
-        .spyOn(turboUtils, "getAvailablePackageManagers")
+        .spyOn(managers, "getAvailablePackageManagers")
         .mockResolvedValue({
           npm: "8.19.2",
           yarn: "1.22.10",
@@ -187,7 +185,7 @@ describe("create-turbo", () => {
         });
 
       const mockCreateProject = jest
-        .spyOn(turboUtils, "createProject")
+        .spyOn(createProjectUtils, "createProject")
         .mockResolvedValue({
           cdPath: "",
           hasPackageJson: true,
@@ -251,8 +249,6 @@ describe("create-turbo", () => {
       expect(mockConsole.log).toHaveBeenCalledWith(
         "- Run a command twice to hit cache"
       );
-      // Package-manager detection is shared between the create flow and the
-      // package-manager prompt, so the version checks run exactly once.
       expect(mockAvailablePackageManagers).toHaveBeenCalledTimes(1);
       mockAvailablePackageManagers.mockRestore();
       mockCreateProject.mockRestore();
@@ -265,7 +261,7 @@ describe("create-turbo", () => {
     const { root } = useFixture({ fixture: "create-turbo" });
     const packageManager = "pnpm";
     const mockAvailablePackageManagers = jest
-      .spyOn(turboUtils, "getAvailablePackageManagers")
+      .spyOn(managers, "getAvailablePackageManagers")
       .mockResolvedValue({
         npm: "8.19.2",
         yarn: "1.22.10",
@@ -277,8 +273,10 @@ describe("create-turbo", () => {
       });
 
     const mockCreateProject = jest
-      .spyOn(turboUtils, "createProject")
-      .mockRejectedValue(new turboUtils.DownloadError("Could not connect"));
+      .spyOn(createProjectUtils, "createProject")
+      .mockRejectedValue(
+        new createProjectUtils.DownloadError("Could not connect")
+      );
 
     const mockGetWorkspaceDetails = jest
       .spyOn(turboWorkspaces, "getWorkspaceDetails")
@@ -331,7 +329,7 @@ describe("create-turbo", () => {
     const packageManager = "npm";
 
     const mockAvailablePackageManagers = jest
-      .spyOn(turboUtils, "getAvailablePackageManagers")
+      .spyOn(managers, "getAvailablePackageManagers")
       .mockResolvedValue({
         npm: "8.19.2",
         yarn: "1.22.10",
@@ -343,7 +341,7 @@ describe("create-turbo", () => {
       });
 
     const mockCreateProject = jest
-      .spyOn(turboUtils, "createProject")
+      .spyOn(createProjectUtils, "createProject")
       .mockResolvedValue({
         cdPath: "",
         hasPackageJson: true,
@@ -395,7 +393,7 @@ describe("create-turbo", () => {
     const packageManager = "npm";
 
     const mockAvailablePackageManagers = jest
-      .spyOn(turboUtils, "getAvailablePackageManagers")
+      .spyOn(managers, "getAvailablePackageManagers")
       .mockResolvedValue({
         npm: "8.19.2",
         yarn: "1.22.10",
@@ -407,7 +405,7 @@ describe("create-turbo", () => {
       });
 
     const mockCreateProject = jest
-      .spyOn(turboUtils, "createProject")
+      .spyOn(createProjectUtils, "createProject")
       .mockResolvedValue({
         cdPath: "",
         hasPackageJson: true,

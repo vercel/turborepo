@@ -4,8 +4,12 @@ use semver::Version;
 use serde::Deserialize;
 use thiserror::Error;
 use turborepo_http::ClientConfig;
+use turborepo_telemetry::events::command::CommandEventBuilder;
 
-use crate::get_version;
+use crate::{
+    cli::{CliCommand, Error as CliError},
+    get_version,
+};
 
 const DOCS_SEARCH_PATH: &str = "/api/search";
 const MIN_DOCS_VERSION: &str = "2.7.5-canary.12";
@@ -68,7 +72,27 @@ fn build_client() -> Result<reqwest::Client, Error> {
     Ok(ClientConfig::default().build()?)
 }
 
-pub async fn run(query: &str, docs_version: Option<&str>) -> Result<(), Error> {
+/// Searches the Turborepo documentation.
+pub(crate) struct Docs {
+    pub query: String,
+    pub docs_version: Option<String>,
+}
+
+impl CliCommand for Docs {
+    type Context = ();
+    const NAME: &'static str = "docs";
+
+    async fn run(self, (): (), _event: CommandEventBuilder) -> Result<i32, CliError> {
+        let Docs {
+            query,
+            docs_version,
+        } = self;
+        run(&query, docs_version.as_deref()).await?;
+        Ok(0)
+    }
+}
+
+async fn run(query: &str, docs_version: Option<&str>) -> Result<(), Error> {
     let version = match docs_version {
         Some(v) => {
             validate_version(v)?;
@@ -85,7 +109,6 @@ pub async fn run(query: &str, docs_version: Option<&str>) -> Result<(), Error> {
     let base_url = get_docs_base_url(&version);
     let results = search(&client, &base_url, query).await?;
 
-    // Filter to only show "page" type results with non-empty content, limit to 10
     let page_results: Vec<_> = results
         .iter()
         .filter(|r| r.result_type == "page" && !r.content.is_empty())
@@ -186,29 +209,23 @@ mod tests {
 
     #[test]
     fn test_validate_version_valid() {
-        // Exact minimum version should pass
         assert!(validate_version("2.7.5-canary.12").is_ok());
 
-        // Higher canary should pass
         assert!(validate_version("2.7.5-canary.13").is_ok());
         assert!(validate_version("2.7.5-canary.100").is_ok());
 
-        // Higher patch should pass
         assert!(validate_version("2.7.5").is_ok());
         assert!(validate_version("2.7.6").is_ok());
         assert!(validate_version("2.7.6-canary.1").is_ok());
 
-        // Higher minor should pass
         assert!(validate_version("2.8.0").is_ok());
         assert!(validate_version("2.8.0-canary.1").is_ok());
 
-        // Higher major should pass
         assert!(validate_version("3.0.0").is_ok());
     }
 
     #[test]
     fn test_validate_version_too_old() {
-        // Lower canary should fail
         assert!(matches!(
             validate_version("2.7.5-canary.11"),
             Err(Error::VersionTooOld { .. })
@@ -218,7 +235,6 @@ mod tests {
             Err(Error::VersionTooOld { .. })
         ));
 
-        // Lower patch should fail
         assert!(matches!(
             validate_version("2.7.4"),
             Err(Error::VersionTooOld { .. })
@@ -228,13 +244,11 @@ mod tests {
             Err(Error::VersionTooOld { .. })
         ));
 
-        // Lower minor should fail
         assert!(matches!(
             validate_version("2.6.0"),
             Err(Error::VersionTooOld { .. })
         ));
 
-        // Lower major should fail
         assert!(matches!(
             validate_version("1.0.0"),
             Err(Error::VersionTooOld { .. })

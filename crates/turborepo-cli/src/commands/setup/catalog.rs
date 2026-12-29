@@ -8,7 +8,7 @@ use turborepo_setup_catalog::{Catalog, CatalogTransport, Registry};
 use turborepo_turbo_json::SetupRegistry;
 
 use super::{
-    Error, LockMode, Mode, SetupRequest,
+    CatalogError, CatalogResolver, Error, LockMode, Mode, SetupRequest,
     output::{LeftOut, ResolvedTool},
     provision,
 };
@@ -84,14 +84,18 @@ pub(super) fn resolve(
     let plans = requests
         .iter()
         .map(|request| catalog.plan(request))
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(CatalogError::new)?;
     let transport = match fixture {
         Some(transport) => transport,
-        None => CatalogTransport::new(policy, &plans)?,
+        None => CatalogTransport::new(policy, &plans).map_err(CatalogError::new)?,
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()?;
+        .build()
+        .map_err(|source| {
+            crate::commands::setup::Error::Io(turbopath::IoError::new("resolve", source))
+        })?;
     let mut tools = BTreeMap::new();
     let mut resolved = Vec::new();
     for (request, plan) in requests.iter().zip(&plans) {
@@ -99,9 +103,11 @@ pub(super) fn resolve(
             "Resolving {} {}",
             request.id, request.version
         )));
-        let tool = runtime.block_on(turborepo_setup_catalog::resolve(
-            request, plan, host, &transport,
-        ))?;
+        let tool = runtime
+            .block_on(turborepo_setup_catalog::resolve(
+                request, plan, host, &transport,
+            ))
+            .map_err(CatalogError::new)?;
         resolved.push(ResolvedTool {
             id: request.id.clone(),
             version: request.version.clone(),
@@ -120,4 +126,56 @@ pub(super) fn resolve(
     }
     status(None);
     Ok((snapshot.with_catalog_tools(tools)?, resolved))
+}
+
+/// Production catalog resolution: configured registries and official
+/// transport.
+pub(super) struct Resolver;
+
+impl CatalogResolver for Resolver {
+    fn resolve(
+        &self,
+        snapshot: Snapshot,
+        request: &SetupRequest,
+        policy: &ToolDownloadPolicy,
+        status: &dyn Fn(Option<&str>),
+    ) -> Result<(Snapshot, Vec<ResolvedTool>), Error> {
+        resolve(snapshot, request, None, policy, status)
+    }
+}
+
+/// One fixture catalog consumed by a single setup invocation.
+#[cfg(test)]
+pub(super) struct FixtureCatalog(std::cell::RefCell<Option<Fixture>>);
+
+#[cfg(test)]
+impl FixtureCatalog {
+    pub(super) fn boxed(
+        aqua: Registry<'static>,
+        transport: CatalogTransport,
+    ) -> Box<dyn CatalogResolver> {
+        Box::new(Self(std::cell::RefCell::new(Some(Fixture {
+            aqua,
+            transport,
+        }))))
+    }
+}
+
+#[cfg(test)]
+impl CatalogResolver for FixtureCatalog {
+    fn resolve(
+        &self,
+        snapshot: Snapshot,
+        request: &SetupRequest,
+        policy: &ToolDownloadPolicy,
+        status: &dyn Fn(Option<&str>),
+    ) -> Result<(Snapshot, Vec<ResolvedTool>), Error> {
+        resolve(
+            snapshot,
+            request,
+            self.0.borrow_mut().take(),
+            policy,
+            status,
+        )
+    }
 }

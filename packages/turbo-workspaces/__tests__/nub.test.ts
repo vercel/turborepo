@@ -4,11 +4,6 @@ import fs from "fs-extra";
 import { describe, it, expect } from "@jest/globals";
 import { Logger } from "../src/logger";
 import { getWorkspaceDetails } from "../src/get-workspace-details";
-import {
-  getUnderlyingLockfileManager,
-  getUnderlyingLockfileName,
-  getWorkspacePackageManager
-} from "../src/utils";
 import { MANAGERS } from "../src/managers";
 
 function makeWorkspace(files: Record<string, unknown>): string {
@@ -30,16 +25,20 @@ function makeWorkspace(files: Record<string, unknown>): string {
 }
 
 describe("nub", () => {
-  describe("getWorkspacePackageManager", () => {
-    it("reads nub from packageManager field", () => {
+  describe("package manager resolution", () => {
+    it("reads nub from packageManager field", async () => {
       const workspaceRoot = makeWorkspace({
         "package.json": { packageManager: "nub@0.1.0" }
       });
 
-      expect(getWorkspacePackageManager({ workspaceRoot })).toEqual("nub");
+      await expect(
+        getWorkspaceDetails({ root: workspaceRoot })
+      ).resolves.toMatchObject({
+        packageManager: "nub"
+      });
     });
 
-    it("reads nub from devEngines.packageManager", () => {
+    it("reads nub from devEngines.packageManager", async () => {
       const workspaceRoot = makeWorkspace({
         "package.json": {
           devEngines: {
@@ -51,89 +50,103 @@ describe("nub", () => {
         }
       });
 
-      expect(getWorkspacePackageManager({ workspaceRoot })).toEqual("nub");
+      await expect(
+        getWorkspaceDetails({ root: workspaceRoot })
+      ).resolves.toMatchObject({
+        packageManager: "nub"
+      });
     });
   });
 
   describe("underlying lockfile resolution", () => {
-    it("defaults to npm when no lockfile exists", () => {
+    it("defaults to npm when no lockfile exists", async () => {
       const workspaceRoot = makeWorkspace({
         "package.json": { packageManager: "nub@0.1.0" }
       });
 
-      expect(getUnderlyingLockfileManager({ workspaceRoot })).toEqual("npm");
-      expect(getUnderlyingLockfileName({ workspaceRoot })).toEqual(
-        "package-lock.json"
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
+      expect(project.paths.lockfile).toEqual(
+        path.join(workspaceRoot, "package-lock.json")
       );
     });
 
-    it("prefers bun over other lockfiles", () => {
+    it("prefers bun over other lockfiles", async () => {
       const workspaceRoot = makeWorkspace({
         "package.json": { packageManager: "nub@0.1.0" },
         "bun.lock": "",
-        "pnpm-lock.yaml": "",
-        "yarn.lock": "",
+        "pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
+        "yarn.lock": "# yarn lockfile v1\n",
         "package-lock.json": "{}"
       });
 
-      expect(getUnderlyingLockfileManager({ workspaceRoot })).toEqual("bun");
-      expect(getUnderlyingLockfileName({ workspaceRoot })).toEqual("bun.lock");
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
+      expect(project.paths.lockfile).toEqual(
+        path.join(workspaceRoot, "bun.lock")
+      );
     });
 
-    it("detects pnpm when pnpm lockfile is present", () => {
+    it("detects pnpm when pnpm lockfile is present", async () => {
       const workspaceRoot = makeWorkspace({
         "package.json": { packageManager: "nub@0.1.0" },
         "pnpm-lock.yaml": "lockfileVersion: '9.0'\n"
       });
 
-      expect(getUnderlyingLockfileManager({ workspaceRoot })).toEqual("pnpm");
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
+      expect(project.paths.lockfile).toEqual(
+        path.join(workspaceRoot, "pnpm-lock.yaml")
+      );
     });
 
-    it("uses nub.lock as a pnpm-compatible native lockfile", () => {
+    it("uses nub.lock as a pnpm-compatible native lockfile", async () => {
       const workspaceRoot = makeWorkspace({
         "package.json": { packageManager: "nub@0.6.0" },
         "nub.lock": "lockfileVersion: '9.0'\n"
       });
 
-      expect(getUnderlyingLockfileManager({ workspaceRoot })).toEqual("pnpm");
-      expect(getUnderlyingLockfileName({ workspaceRoot })).toEqual("nub.lock");
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
+      expect(project.paths.lockfile).toEqual(
+        path.join(workspaceRoot, "nub.lock")
+      );
     });
 
-    it("continues to support the legacy lock.yaml filename", () => {
+    it("continues to support the legacy lock.yaml filename", async () => {
       const workspaceRoot = makeWorkspace({
         "package.json": { packageManager: "nub@0.1.0" },
         "lock.yaml": "lockfileVersion: '9.0'\n"
       });
 
-      expect(getUnderlyingLockfileManager({ workspaceRoot })).toEqual("pnpm");
-      expect(getUnderlyingLockfileName({ workspaceRoot })).toEqual("lock.yaml");
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
+      expect(project.paths.lockfile).toEqual(
+        path.join(workspaceRoot, "lock.yaml")
+      );
     });
   });
 
   describe("detection", () => {
-    it("detects nub only via packageManager field", async () => {
+    it("requires a declaration", async () => {
       const workspaceRoot = makeWorkspace({
         "package.json": {},
         "package-lock.json": "{}"
       });
 
-      await expect(MANAGERS.nub.detect({ workspaceRoot })).resolves.toEqual(
-        false
-      );
-      await expect(MANAGERS.npm.detect({ workspaceRoot })).resolves.toEqual(
-        true
+      await expect(
+        getWorkspaceDetails({ root: workspaceRoot })
+      ).rejects.toThrow(
+        "Missing `devEngines.packageManager` or legacy `packageManager` field in package.json"
       );
     });
 
-    it("detects nub when packageManager field is set", async () => {
+    it("resolves nub when packageManager field is set", async () => {
       const workspaceRoot = makeWorkspace({
         "package.json": { packageManager: "nub@0.1.0" },
         "package-lock.json": "{}"
       });
 
-      await expect(MANAGERS.nub.detect({ workspaceRoot })).resolves.toEqual(
-        true
-      );
+      await expect(
+        getWorkspaceDetails({ root: workspaceRoot })
+      ).resolves.toMatchObject({
+        packageManager: "nub"
+      });
     });
   });
 
@@ -187,7 +200,7 @@ describe("nub", () => {
         },
         "package-lock.json": "{}"
       });
-      const project = await MANAGERS.npm.read({ workspaceRoot });
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
       const packageJsonPath = path.join(workspaceRoot, "package.json");
 
       await MANAGERS.nub.create({
@@ -217,7 +230,7 @@ describe("nub", () => {
           workspaces: ["packages/*"]
         }
       });
-      const project = await MANAGERS.nub.read({ workspaceRoot });
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
 
       await MANAGERS.nub.remove({
         project,
@@ -240,7 +253,7 @@ describe("nub", () => {
         },
         "package-lock.json": "{}"
       });
-      const project = await MANAGERS.nub.read({ workspaceRoot });
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
 
       await MANAGERS.nub.clean({
         project,
@@ -260,7 +273,7 @@ describe("nub", () => {
         },
         "pnpm-lock.yaml": "lockfileVersion: '9.0'\n"
       });
-      const project = await MANAGERS.pnpm.read({ workspaceRoot });
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
 
       await MANAGERS.nub.convertLock({
         project,
@@ -283,24 +296,13 @@ describe("nub", () => {
         "pnpm-workspace.yaml": "packages:\n  - packages/*\n"
       });
 
-      const project = await MANAGERS.nub.read({ workspaceRoot });
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
 
       expect(project.packageManager).toEqual("nub");
       expect(project.paths.lockfile).toEqual(
         path.join(workspaceRoot, "pnpm-lock.yaml")
       );
       expect(project.workspaceData.globs).toEqual(["packages/*"]);
-    });
-
-    it("throws when read is called on a non-nub project", async () => {
-      const workspaceRoot = makeWorkspace({
-        "package.json": { packageManager: "npm@10.0.0" },
-        "package-lock.json": "{}"
-      });
-
-      await expect(MANAGERS.nub.read({ workspaceRoot })).rejects.toThrow(
-        "Not a nub project"
-      );
     });
 
     it("creates nub metadata without workspaces", async () => {
@@ -311,7 +313,7 @@ describe("nub", () => {
         },
         "package-lock.json": "{}"
       });
-      const project = await MANAGERS.npm.read({ workspaceRoot });
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
 
       await MANAGERS.nub.create({
         project: { ...project, workspaceData: { globs: [], workspaces: [] } },

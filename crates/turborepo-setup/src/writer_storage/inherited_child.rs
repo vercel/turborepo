@@ -53,7 +53,6 @@ impl InheritedChild {
                         events: libc::POLLIN,
                         revents: 0,
                     };
-                    // Child watchdog also bounds parent cleanup after a panic.
                     if libc::poll(&mut poll, 1, 10_000) != 1 {
                         return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
                     }
@@ -98,7 +97,6 @@ impl InheritedChild {
 
 impl Drop for InheritedChild {
     fn drop(&mut self) {
-        // Always release/reap our child, including on a regression assertion.
         let _ = self.control.write_all(&[0]);
         if let Some(spawning) = self.spawning.take() {
             let result = spawning.join().unwrap();

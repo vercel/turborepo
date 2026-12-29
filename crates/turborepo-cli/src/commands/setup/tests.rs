@@ -20,17 +20,18 @@ const UNSUPPORTED_SETUP: &str =
 fn run_overrides(
     owned: &OwnedSetupFixture,
 ) -> Result<(turborepo_run::EnvironmentVariableMap, PathBuf), String> {
-    use crate::commands::managed::{ManagedTools, context};
+    use crate::commands::managed::{context, inspect};
     let root = owned.root();
-    let tools = ManagedTools::inspect(
+    let tools = inspect(
         root,
         &root.join("turbo.json"),
         true,
         Some(owned.home()),
         context,
-    )?
+    )
+    .map_err(|error| error.to_string())?
     .ok_or("unmanaged")?;
-    let env = tools.revalidate()?;
+    let env = tools.revalidate().map_err(|error| error.to_string())?;
     let bin = std::env::split_paths(&env["PATH"]).next().unwrap();
     Ok((env, bin))
 }
@@ -81,7 +82,6 @@ impl Fixture {
         };
         let prefix = format!("node-v24.0.0-{spelling}");
         let node_path = format!("/dist/v24.0.0/{prefix}.tar.gz");
-        // Would visibly fail if any tool probe, task, or install hook executed.
         let node = archive(
             &prefix,
             &[
@@ -225,8 +225,8 @@ impl Fixture {
         let Some(crate::cli::Command::Setup { setup_args }) = &args.command else {
             unreachable!("setup words");
         };
-        let request = SetupRequest::new(setup_args, false).unwrap();
-        let discovery = root::Discovery::capture(&args, self.git.clone()).unwrap();
+        let request = setup_request(setup_args, false).unwrap();
+        let discovery = discovery(&args, self.git.clone()).unwrap();
         let javascript = [turborepo_repository::toolchain::ToolchainId::JAVASCRIPT];
         let plan = effective::Plan::new(discovery.policy(), javascript, request.tools_only);
         let snapshot = self.sources().unwrap();
@@ -315,7 +315,10 @@ impl Installed {
     }
     fn current(&self) -> Result<Option<Current>, turborepo_tool_install::Error> {
         let installed = super::recorded_installation_for_tests(&self.root, self.store.root())
-            .map_err(|e| turborepo_tool_install::Error::Io(std::io::Error::other(e)))?;
+            .map_err(|e| turborepo_tool_install::Error::Io {
+                operation: "current",
+                source: std::io::Error::other(e),
+            })?;
         Ok(installed.map(|installed| Current {
             tools: installed.tools,
             bin: installed.bin,
@@ -435,7 +438,7 @@ fn authored_pins_fail_before_mutation_and_dev_integrity_cannot_reuse_unverified_
         }}}),
     );
     assert!(f.run(&u, FROZEN).is_err());
-    assert_eq!(u.hits(), 4); // Reused Node, but the new dev pin requires registry verification.
+    assert_eq!(u.hits(), 4);
     assert_eq!(f.manifest().unwrap(), before);
     f.no_execution();
 }
@@ -460,7 +463,6 @@ fn authoritative_pnpm_keeps_wrong_manager_advisories_in_frozen_local_and_check()
             snapshot.previous_lock().unwrap().canonical_bytes().unwrap(),
         )
         .unwrap();
-        // Plain --check needs the lockfile pnpm would install from.
         fs::write(f.owned.root().join("pnpm-lock.yaml"), "").unwrap();
         let u = Upstream::new(&f, false, None);
         assert_eq!(f.run(&u, FROZEN).unwrap(), 0);
@@ -511,7 +513,6 @@ fn root_policy_and_cli_overrides_select_the_effective_setup() {
             format!(r#"{{"futureFlags":{{"experimentalSetup":true{flags}}},"setup":{setup}}}"#);
         fs::write(f.owned.root().join("turbo.json"), json).unwrap();
     };
-    // A repository-chosen tools-only setup needs no --tools-only.
     let f = Fixture::new();
     configure(&f, "", r#"{"dependencies":"skip"}"#);
     let u = Upstream::new(&f, false, None);
@@ -520,11 +521,9 @@ fn root_policy_and_cli_overrides_select_the_effective_setup() {
     assert_eq!(u.hits(), 3);
     f.no_execution();
 
-    // --tools-only overrides locked dependencies for one invocation.
     let f = Fixture::new();
     configure(&f, "", r#"{"dependencies":"locked"}"#);
     let u = Upstream::new(&f, false, None);
-    // Locked pnpm dependencies need pnpm-lock.yaml before any download.
     assert!(matches!(
         f.run(&u, &["--frozen"]),
         Err(Error::Dependencies(_))
@@ -544,7 +543,6 @@ fn root_policy_and_cli_overrides_select_the_effective_setup() {
     assert_eq!(u.hits(), 3);
     f.no_execution();
 
-    // Explicitly skipped Rust is not interpreted while JavaScript proceeds.
     let f = Fixture::new();
     configure(&f, cargo, r#"{"rust":{"tools":"skip"}}"#);
     fs::write(f.owned.root().join("rust-toolchain.toml"), "invalid = [").unwrap();
@@ -553,7 +551,6 @@ fn root_policy_and_cli_overrides_select_the_effective_setup() {
     assert_eq!(u.hits(), 3);
     f.no_execution();
 
-    // Skipped JavaScript tools prepare nothing and never hide locked tools.
     let f = Fixture::new();
     configure(&f, "", r#"{"javascript":{"tools":"skip"}}"#);
     let u = Upstream::new(&f, false, None);
@@ -587,7 +584,6 @@ fn unsupported_modes_and_policy_fail_before_traffic_or_storage() {
             assert_eq!(f.run(&u, &flags).unwrap(), 0);
             assert_eq!(u.hits(), 3);
         } else if flags == ["--check"] {
-            // Like --check --tools-only: nothing installed is an error, read-only.
             let result = f.run(&u, &flags);
             assert!(result.is_err() && !matches!(result, Err(Error::NotImplemented)));
             assert_eq!(u.hits(), 0);
@@ -595,12 +591,9 @@ fn unsupported_modes_and_policy_fail_before_traffic_or_storage() {
         } else {
             let result = f.run(&u, &flags);
             match flags.as_slice() {
-                // Plain and offline setup and plans need the fixture's missing
-                // pnpm-lock.yaml.
                 ["--plan"] | ["--frozen"] | ["--frozen", "--offline"] => {
                     assert!(matches!(result, Err(Error::Dependencies(_))));
                 }
-                // It cannot install locked dependencies (#14486).
                 ["--no-lock"] => {
                     assert!(
                         matches!(&result, Err(Error::Unsupported(_))),
@@ -746,7 +739,6 @@ fn late_failures_preserve_previous_inventory_and_never_publish_partial_node() {
         let first = Upstream::new(&f, false, None);
         assert_eq!(f.run(&first, FROZEN).unwrap(), 0);
         let selected = f.manifest().unwrap();
-        // Change the desired artifact, leaving the prior generation healthy.
         let prefix = f
             .node_path
             .rsplit('/')
@@ -765,8 +757,6 @@ fn late_failures_preserve_previous_inventory_and_never_publish_partial_node() {
             .unwrap();
         artifacts.values_mut().next().unwrap()["distribution"]["sha256"] =
             json!(format!("{:x}", Sha256::digest(&f.node)));
-        // pnpm's tree does not depend on Node, so change it too: the late
-        // failures below happen while its new artifact downloads.
         f.pnpm = archive(
             "package",
             &[
@@ -815,7 +805,6 @@ fn late_failures_preserve_previous_inventory_and_never_publish_partial_node() {
     assert!(f.run(&u, FROZEN).is_err());
     assert_eq!(u.hits(), 3);
     assert!(f.manifest().is_none());
-    // Verification failed before publication: no tree, partial or whole.
     let trees = fs::read_dir(f.owned.home().join("trees"));
     assert_eq!(trees.map_or(0, |trees| trees.count()), 0);
 }
@@ -831,13 +820,18 @@ fn telemetry_report_counts_artifact_bytes_and_reuse() {
         let mut report = telemetry::Report::default();
         let result = crate::cli::dispatch_setup(&f.args(flags), |args, setup_args| {
             let transports = f.transports(u.origin());
+            let session = turborepo_setup::SetupSession::new();
             run_reporting(
                 args,
                 setup_args,
-                Some(transports),
-                f.git.clone(),
+                SetupServices {
+                    git: f.git.clone(),
+                    transports: Some(transports),
+                    host_config: None,
+                },
                 &mut report,
                 &output::Console::capture(output::Mode::Plain).0,
+                &session,
                 || Ok(f.owned.policy_at(&f.owned.root().join("apps/web/src"))?),
             )
             .map(|completed| completed.exit_code())
@@ -857,7 +851,6 @@ fn telemetry_report_counts_artifact_bytes_and_reuse() {
         tools_installed,
         tools_reused,
     };
-    // First ready state downloads both verified artifacts; a repeat reuses them.
     let artifacts = (f.node.len() + f.pnpm.len()) as u64;
     assert_eq!(run(FROZEN), (Ok(0), ready(artifacts, 2, 0)));
     assert_eq!(run(FROZEN), (Ok(0), ready(0, 0, 2)));
@@ -899,7 +892,6 @@ fn telemetry_report_counts_artifact_bytes_and_reuse() {
         run(FROZEN),
         (Err(SetupFailure::LockMissing), ready(0, 0, 0))
     );
-    // The gate decides whether anything is recorded at all.
     fs::write(f.owned.root().join("turbo.json"), "{}").unwrap();
     assert_eq!(
         run(FROZEN),

@@ -1,15 +1,8 @@
-# Prisma: `prisma generate|migrate|db|format|validate`.
-# Schema location, in Prisma's order: `--schema`; `schema` in `prisma.config.*` (relative to
-# it); `prisma.schema` in the nearest package.json; `./prisma/schema.prisma`,
-# `./schema.prisma`, then the folder `./prisma/schema/` (missing defaults are probes).
-# The `prisma-*` scanners read the schema: folders, generator outputs (the default client is
-# the packages `@prisma/client` and `.prisma/client`), datasource `env("X")` names.
 id = "prisma"
 programs = ["prisma"]
 toolchain = ["npm:prisma"]
 flags = ["--schema", "--config", "--generator", "--name|-n", "--file", "--url", "--output|-o", "--from-schema-datamodel", "--to-schema-datamodel", "--from-schema", "--to-schema", "--from-migrations", "--to-migrations", "--from-url", "--to-url", "--from-schema-datasource", "--to-schema-datasource", "--from-config-datasource", "--to-config-datasource", "--shadow-database-url", "--applied", "--rolled-back", "--port|-p", "--browser|-b"]
 ignore = ["", "version", "-v", "--version", "help", "debug", "studio", "init", "platform", "mcp", "login", "logout"]
-# Every recognized subcommand reads the schema and the config's extra directories.
 always = [{ scan = "prisma-schema", on = "schema" }, { membership = "config_dirs", reason = "prisma config" }]
 
 [config]
@@ -29,7 +22,6 @@ diff_migrations = { flag = ["--from-migrations", "--to-migrations"] }
 generate = [{ tool = "npm:@prisma/client" }, { scan = "prisma-generators", on = "schema" }]
 env = [{ scan = "prisma-env", on = "schema" }]
 migrations = [{ membership = "migrations", reason = "prisma migrations" }]
-# The seed command is recognized like any other command line.
 seed = [{ run = "seed" }]
 
 [sub]

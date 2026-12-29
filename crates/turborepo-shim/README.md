@@ -14,12 +14,12 @@ User runs `turbo`
         └── If not found: run current binary directly
 ```
 
-Uses trait-based dependency injection (`TurboRunner`) to avoid circular dependencies with `turborepo-cli`.
+`plan` returns what the invocation should do and `turborepo-cli` carries that plan out.
 
 Key components:
 - `ShimArgs` - Parsed arguments needed for shim decisions
-- `TurboState` - Tracks which turbo binary should execute
-- `run()` - Main entry point for shim logic
+- `LocalTurboState` - Finds the repository's local turbo installation
+- `plan()` - Decides whether to run the current CLI or hand off
 
 ## Notes
 

@@ -113,15 +113,12 @@ fn exec_check_and_hook_expose_the_tool_and_stale_states_never_fall_back() {
         "fixture resource a b\n"
     );
 
-    // `--check` accepts the locked tool without writing anything.
     assert_eq!(f.check(super::super::checks::CHECK).unwrap(), 0);
-    // The hook activates the bin directory setup recorded for this root.
     let store = turborepo_tool_install::UserStore::at(f.owned.home(), root).unwrap();
     let trust = TrustStore::new(&store, &root.canonicalize().unwrap()).unwrap();
     let recorded = trust.recorded().unwrap().unwrap();
     assert!(!recorded.stale && recorded.activation.bin().join("fixture").is_file());
 
-    // A deleted export is a repair, never a download or a host fallback.
     fs::remove_file(recorded.activation.bin().join("fixture")).unwrap();
     let error = select(&f).err().unwrap();
     assert!(error.contains("run turbo setup to repair"), "{error}");
@@ -130,11 +127,9 @@ fn exec_check_and_hook_expose_the_tool_and_stale_states_never_fall_back() {
         Err(exec::Error::Stale(_))
     ));
     assert_eq!(u.hits(), 4);
-    // Frozen setup repairs it from the unchanged lock.
     assert_eq!(f.run(&u, &["--frozen", "--tools-only"]).unwrap(), 0);
     assert!(select(&f).unwrap().is_some());
 
-    // Removing the declaration is drift until local setup reconciles it.
     declare(&f, "");
     let hits = u.hits();
     let error = select(&f).err().unwrap();
@@ -166,7 +161,6 @@ fn executables_owned_by_built_in_tools_are_rejected_before_any_download() {
 fn task_hashes_follow_the_tool_artifact_and_never_the_clone_location() {
     const HASH: &str = "#!/bin/sh\nprintf '%s' \"$TURBO_HASH\" > managed-result\n";
     let mut runs = vec![];
-    // The first two are separate clones with identical declarations.
     for resource in ["fixture resource", "fixture resource", "other bytes"] {
         let files = [("bin/fixture", TOOL), ("share/data.txt", resource)];
         let (f, _u) = prepared_with(HASH, archive("fixture-1.2.3", &files));

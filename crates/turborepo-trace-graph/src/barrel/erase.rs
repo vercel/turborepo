@@ -55,7 +55,6 @@ use crate::{
     vocab::{EdgeFilter, RefKind},
 };
 
-/// File extensions of JS modules a transpiling runner loads.
 const JS_EXTS: &[&str] = &["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"];
 
 fn is_js(path: &str) -> bool {
@@ -63,10 +62,6 @@ fn is_js(path: &str) -> bool {
         .is_some_and(|(_, ext)| JS_EXTS.contains(&ext))
 }
 
-/// Roles of framework edges (`<framework>:<role> <target>`) that the test
-/// runner loads as modules of the test, through its transform: setup files,
-/// mocks, and imports that a module mapper or alias rewrites
-/// (`jest:moduleNameMapper <spec> -> <request>`).
 const RUNNER_LOADS: &[&str] = &[
     "setup_file",
     "setup_file_after_env",
@@ -78,23 +73,16 @@ const RUNNER_LOADS: &[&str] = &[
     "resolve.alias",
 ];
 
-/// How an edge reads its target.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Hop {
-    /// Loads it as a module through the test's transform.
     Load,
-    /// Reads its bytes.
     Data,
-    /// Anything else.
     Other,
 }
 
-/// How a query or loader on an import specifier reads the file.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum QueryKind {
-    /// The import is the source bytes (`?raw`, `raw-loader`).
     Bytes,
-    /// A query or loader whose effect on the text is not known.
     Unknown,
 }
 
@@ -105,8 +93,6 @@ fn note_query(kind: &mut Option<QueryKind>, next: QueryKind) {
     });
 }
 
-/// `?raw` / `raw-loader` are byte reads. Any other `?` query or loader prefix
-/// is unknown. `None` when the text is an ordinary module specifier.
 fn query_kind(text: &str) -> Option<QueryKind> {
     let mut kind = None;
     let before_query = text.split('?').next().unwrap_or(text);
@@ -152,8 +138,6 @@ fn query_kind(text: &str) -> Option<QueryKind> {
     kind
 }
 
-/// `Data` for a raw-source import, `Other` for an unknown query or loader.
-/// `None` when the specifier is an ordinary module load.
 fn query_hop(spec: &str, request: Option<&str>) -> Option<Hop> {
     let mut kind = None;
     for text in [Some(spec), request].into_iter().flatten() {
@@ -168,7 +152,6 @@ fn query_hop(spec: &str, request: Option<&str>) -> Option<Hop> {
     }
 }
 
-/// Classifies an edge of the JS or non-JS file at `from`.
 pub(crate) fn hop(from: &str, e: &Edge<'_>) -> Hop {
     match e.kind() {
         RefKind::Import | RefKind::Require | RefKind::DynamicImport | RefKind::ReExport => {
@@ -178,12 +161,6 @@ pub(crate) fn hop(from: &str, e: &Edge<'_>) -> Hop {
             if !is_js(from) {
                 return Hop::Other;
             }
-            // Framework edges are labelled `<framework>:<role> <target>`; a plain module
-            // specifier has no space.
-            // A query or loader reads bytes, or has semantics this pass cannot
-            // prove are a transpiled module load. Either way the change stays
-            // selected. Checked on the specifier and on the original request of
-            // an alias-labelled edge.
             if let Some(hop) = query_hop(spec, e.request) {
                 return hop;
             }
@@ -204,9 +181,6 @@ pub(crate) fn hop(from: &str, e: &Edge<'_>) -> Hop {
     }
 }
 
-/// The readers of the erased-equal files `cands` (see the module documentation)
-/// that some entry of `pending` reaches, each with a path from a candidate to
-/// the reader (candidate first, reader last).
 pub(crate) fn readers<G: GraphView>(
     engine: &Engine<'_, G>,
     filter: EdgeFilter,
@@ -215,12 +189,8 @@ pub(crate) fn readers<G: GraphView>(
 ) -> Vec<(NodeId, Vec<NodeId>)> {
     let g = engine.graph();
     let is_cand = NodeSet::from_iter_in(g.node_count(), cands.iter().copied());
-    // Everything that reaches a candidate over any edge.
     let (_, order) = super::bfs(engine, filter, cands.iter().copied());
     let reach = NodeSet::from_iter_in(g.node_count(), order.iter().copied());
-    // Of those, what the pending entries depend on: only these can stand between an
-    // entry and a candidate, and only their edges are read below (the expensive
-    // part).
     let fwd = engine.forward();
     let mut order: Vec<NodeId> = Vec::new();
     let mut seen = NodeSet::new(g.node_count());
@@ -241,8 +211,6 @@ pub(crate) fn readers<G: GraphView>(
             }
         }
     }
-    // Per target in `reach`: the sources that load it as a module, and the edges
-    // that read it another way.
     let mut loaders: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
     let mut others: Vec<(NodeId, NodeId)> = Vec::new();
     let mut per: Vec<(NodeId, bool, bool)> = Vec::new();
@@ -256,7 +224,6 @@ pub(crate) fn readers<G: GraphView>(
             }
             let (load, other) = match hop(from, &e) {
                 Hop::Load => (true, false),
-                // The bytes of an unchanged module are the same.
                 Hop::Data => (false, is_cand.contains(t)),
                 Hop::Other => (false, true),
             };
@@ -276,7 +243,6 @@ pub(crate) fn readers<G: GraphView>(
             }
         }
     }
-    // The module region, with the hop towards a candidate.
     let mut towards: HashMap<NodeId, NodeId> = HashMap::new();
     let mut region = is_cand.clone();
     let mut work: Vec<NodeId> = cands.to_vec();

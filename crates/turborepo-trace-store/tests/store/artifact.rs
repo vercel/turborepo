@@ -1,10 +1,3 @@
-//! Graph artifacts (`turborepo_trace_store::artifact`): a graph packed at one
-//! checkout, unpacked at another and refreshed is byte-identical (JSON export
-//! and shard keys) to a fresh build there, whatever was edited in between; the
-//! artifact's bytes are a function of the tree; and an artifact that does not
-//! fit installs nothing.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -41,7 +34,6 @@ fn canonical(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap()
 }
 
-/// Installs lodash `version` pnpm-style and writes the lockfile.
 fn lodash(r: &Path, version: &str, integrity: &str) {
     let dir = format!("node_modules/.pnpm/lodash@{version}/node_modules/lodash");
     write(
@@ -64,8 +56,6 @@ fn lodash(r: &Path, version: &str, integrity: &str) {
     );
 }
 
-/// A workspace with packages, a pnpm-style install, a lockfile, tasks with
-/// outputs, membership hubs and files that are no module.
 fn fixture(r: &Path) {
     write(r, ".gitignore", "node_modules\n.turbotrace\n");
     write(
@@ -115,14 +105,14 @@ fn fixture(r: &Path) {
 fn opts(root: &Path, out: &Path) -> GraphOptions {
     GraphOptions {
         root: root.to_path_buf(),
+        members: crate::support::members(root),
         out: Some(out.to_path_buf()),
-        externals: Externals::Opaque,
+        externals: Externals::Stop,
         threads: 2,
         ..Default::default()
     }
 }
 
-/// The JSON export and the shard keys of the graph in `out`.
 fn export(out: &Path) -> (String, Vec<String>) {
     let g = Graph::open(out).unwrap();
     let mut buf = Vec::new();
@@ -136,9 +126,6 @@ fn export(out: &Path) -> (String, Vec<String>) {
     (String::from_utf8(buf).unwrap(), keys)
 }
 
-/// The primary store of the graph in `out` as bytes: its packed file. Equal for
-/// two graphs exactly when their manifests, walked-file lists and every shard's
-/// bytes are equal.
 fn store_bytes(out: &Path) -> Vec<u8> {
     let t = tempfile::tempdir().unwrap();
     let file = t.path().join("store.tta");
@@ -154,8 +141,6 @@ fn store_bytes(out: &Path) -> Vec<u8> {
     std::fs::read(file).unwrap()
 }
 
-/// Copies a tree (files, directories, symbolic links as links) without its
-/// graph directory.
 fn copy_tree(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for e in std::fs::read_dir(from).unwrap() {
@@ -175,8 +160,6 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
-/// What the CLI passes to `unpack`: the digest this binary computes for the
-/// artifact's options at `root`.
 fn expect<'a>(root: &'a Path, out: &'a Path) -> impl Fn(&Header) -> Result<String, String> + 'a {
     move |_| {
         turborepo_trace_store::build::options_digest_of(&opts(root, out), &langs())
@@ -188,7 +171,6 @@ fn unpack(file: &Path, root: &Path, out: &Path) -> Result<artifact::UnpackReport
     artifact::unpack(file, out, root, &expect(root, out), &[], false)
 }
 
-/// A repository with a built graph, and a place for artifacts.
 struct Packed {
     _t: tempfile::TempDir,
     root: PathBuf,
@@ -227,7 +209,6 @@ impl Packed {
         file
     }
 
-    /// The same tree at another location, without a graph.
     fn elsewhere(&self, name: &str) -> PathBuf {
         let to = self.scratch.join(name).join("deeper/other-checkout");
         copy_tree(&self.root, &to);
@@ -235,11 +216,9 @@ impl Packed {
     }
 }
 
-/// Refreshes the restored graph of `root` and compares it with a fresh build of
-/// the tree.
 fn refreshed_equals_cold(root: &Path, what: &str) -> turborepo_trace_store::BuildReport {
     let out = root.join(".turbotrace");
-    let r = build(&opts(root, &out), &langs()).unwrap();
+    let mut r = build(&opts(root, &out), &langs()).unwrap();
     let fresh = tempfile::tempdir().unwrap();
     build(&opts(root, fresh.path()), &langs()).unwrap();
     let (got_json, got_keys) = export(&out);
@@ -263,12 +242,11 @@ fn refreshed_equals_cold(root: &Path, what: &str) -> turborepo_trace_store::Buil
         );
     }
     assert_eq!(got_keys, fresh_keys, "{what}: shard keys");
-    // Same keys, same bytes: what a store keeps under a key is what a fresh build
-    // writes.
     assert!(
         store_bytes(&out) == store_bytes(fresh.path()),
         "{what}: the stores differ in bytes under equal keys"
     );
+    r.wait_for_writes();
     r
 }
 
@@ -292,7 +270,6 @@ fn a_graph_restored_at_another_location_is_reused_whole() {
     let out = there.join(".turbotrace");
     let r = unpack(&file, &there, &out).unwrap();
     assert_eq!(r.header, h);
-    // Only primary files: nothing keyed by the first checkout's file stamps.
     assert!(!out.join("cache").exists());
     assert!(!out.join("store/pack.log").exists());
     let m = turborepo_trace_store::Manifest::read(&out).unwrap();
@@ -304,9 +281,6 @@ fn a_graph_restored_at_another_location_is_reused_whole() {
     assert!(r.reused > 2);
 }
 
-/// A checkout can hold a link where the graph directory keeps its caches:
-/// installing a graph there replaces and removes cache files, so nothing is
-/// installed, and the files behind the link stay.
 #[test]
 fn installing_a_graph_leaves_unrelated_staging_files_alone() {
     let p = Packed::new(fixture);
@@ -348,7 +322,6 @@ fn a_linked_cache_directory_installs_nothing_and_removes_nothing() {
     }
     assert!(turborepo_trace_store::Manifest::read(&out).is_none());
 
-    // Without the link the same artifact installs.
     std::fs::remove_file(out.join("cache")).unwrap();
     unpack(&file, &there, &out).unwrap();
 }
@@ -371,11 +344,9 @@ fn the_artifact_is_a_function_of_the_tree() {
     let p = Packed::new(fixture);
     let first = std::fs::read(p.pack("one.tta", false)).unwrap();
     let first_caches = std::fs::read(p.pack("one-caches.tta", true)).unwrap();
-    // A no-op refresh and another pack: the same bytes.
     build(&opts(&p.root, &p.root.join(".turbotrace")), &langs()).unwrap();
     assert_eq!(first, std::fs::read(p.pack("again.tta", false)).unwrap());
 
-    // The same tree somewhere else, built with another thread count.
     let there = p.elsewhere("c");
     let out = there.join(".turbotrace");
     build(
@@ -409,8 +380,6 @@ fn the_artifact_is_a_function_of_the_tree() {
 fn what_is_checked_against_its_graph_travels_when_it_is_there() {
     let p = Packed::new(fixture);
     let plain = std::fs::read(p.pack("plain.tta", false)).unwrap();
-    // A query's recorded binding run, as far as the store is concerned: bytes it
-    // carries.
     let name = artifact::CHECKED[0];
     assert_eq!(name, "cache/xfile-trace");
     let kept = p.root.join(".turbotrace").join(name);
@@ -426,27 +395,20 @@ fn what_is_checked_against_its_graph_travels_when_it_is_there() {
             .collect::<Vec<_>>(),
         ["graph.json", "files", "pack", name]
     );
-    // Elsewhere, and on a tree that was edited since: installed as it is (its
-    // reader checks it), next to a graph that is the graph of a fresh build.
     let there = p.elsewhere("b");
     write(&there, "packages/b/src/index.ts", "export default 3;\n");
     let out = there.join(".turbotrace");
     unpack(&file, &there, &out).unwrap();
     assert_eq!(std::fs::read(out.join(name)).unwrap(), b"a recorded run");
     assert!(!out.join("cache/composed").exists());
-    // (The comparison packs both stores: without the file, which only this one
-    // has.)
     std::fs::remove_file(out.join(name)).unwrap();
     refreshed_equals_cold(&there, "restored with a recorded run, then edited");
-    // An artifact without one leaves the one of a graph it replaces where it is.
     std::fs::write(out.join(name), b"another run").unwrap();
     let plain_file = p.scratch.join("plain.tta");
     artifact::unpack(&plain_file, &out, &there, &expect(&there, &out), &[], true).unwrap();
     assert_eq!(std::fs::read(out.join(name)).unwrap(), b"another run");
-    // An empty file is nothing to carry.
     std::fs::write(&kept, b"").unwrap();
     assert!(plain == std::fs::read(p.pack("empty.tta", false)).unwrap());
-    // A damaged section installs nothing.
     let mut bytes = std::fs::read(&file).unwrap();
     let n = bytes.len();
     bytes[n - 1] ^= 0x55;
@@ -469,14 +431,12 @@ fn packed_caches_answer_the_first_open() {
     unpack(&file, &there, &out).unwrap();
     let r = refreshed_equals_cold(&there, "restored with caches");
     assert_eq!(r.traced, 0);
-    // A graph restored a second time: the composed graph comes from the artifact.
     let again = p.elsewhere("d");
     let out = again.join(".turbotrace");
     unpack(&file, &again, &out).unwrap();
     build(&opts(&again, &out), &langs()).unwrap();
     let g = Graph::open(&out).unwrap();
     assert_eq!(g.load_stats().link_us, 0, "composed parts were not rebuilt");
-    // After an edit the packed caches are stale and ignored.
     let edited = p.elsewhere("e");
     write(
         &edited,
@@ -488,7 +448,6 @@ fn packed_caches_answer_the_first_open() {
     refreshed_equals_cold(&edited, "restored with caches, then edited");
 }
 
-/// Rewrites the header of an artifact (and its checksum).
 fn with_header(bytes: &[u8], edit: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
     let n = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
     let mut h: serde_json::Value = serde_json::from_slice(&bytes[12..12 + n]).unwrap();
@@ -512,7 +471,6 @@ fn an_artifact_that_does_not_fit_installs_nothing() {
     let try_bytes = |bytes: &[u8]| {
         std::fs::write(&file, bytes).unwrap();
         let r = unpack(&file, &there, &out);
-        // Nothing a build or a query would pick up.
         assert!(turborepo_trace_store::Manifest::read(&out).is_none());
         assert!(!out.join("store/pack").exists());
         assert!(!out.join("cache/composed").exists());
@@ -524,7 +482,6 @@ fn an_artifact_that_does_not_fit_installs_nothing() {
         try_bytes(b"not an artifact at all"),
         ArtifactError::NotAnArtifact(_)
     ));
-    // Cut off: in the header, and in the chunks.
     assert!(matches!(try_bytes(&good[..40]), ArtifactError::Corrupt(_)));
     assert!(matches!(
         try_bytes(&good[..good.len() - 1]),
@@ -533,8 +490,6 @@ fn an_artifact_that_does_not_fit_installs_nothing() {
     let mut longer = good.clone();
     longer.push(0);
     assert!(matches!(try_bytes(&longer), ArtifactError::Corrupt(_)));
-    // A flipped bit in the header, and in a chunk (every bit of every byte:
-    // `no_damaged_byte_installs_anything`).
     let n = u32::from_le_bytes(good[8..12].try_into().unwrap()) as usize;
     let mut bad = good.clone();
     bad[12 + n / 2] ^= 1;
@@ -543,25 +498,20 @@ fn an_artifact_that_does_not_fit_installs_nothing() {
     bad[12 + n + 8 + 20] ^= 0x10;
     let e = try_bytes(&bad);
     assert!(matches!(e, ArtifactError::Corrupt(_)), "{e}");
-    // Another binary, shard format, schema version.
     let e = try_bytes(&with_header(&good, |h| h["build_id"] = "0000".into()));
     assert!(matches!(e, ArtifactError::Incompatible(_)), "{e}");
     let e = try_bytes(&with_header(&good, |h| h["format"] = 1.into()));
     assert!(matches!(e, ArtifactError::Incompatible(_)), "{e}");
     let e = try_bytes(&with_header(&good, |h| h["version"] = 99.into()));
     assert!(matches!(e, ArtifactError::NotAnArtifact(_)), "{e}");
-    // Options this host computes another digest for (another platform, other
-    // flags).
     let e = try_bytes(&with_header(&good, |h| {
         h["options_digest"] = "00000000000000000000000000000000".into()
     }));
     assert!(matches!(e, ArtifactError::Incompatible(_)), "{e}");
-    // A chunk table that does not add up.
     let e = try_bytes(&with_header(&good, |h| {
         h["sections"][2]["raw"] = 7.into();
     }));
     assert!(matches!(e, ArtifactError::Corrupt(_)), "{e}");
-    // A digest that cannot be computed here.
     std::fs::write(&file, &good).unwrap();
     assert!(
         matches!(
@@ -579,15 +529,10 @@ fn an_artifact_that_does_not_fit_installs_nothing() {
     );
     assert!(turborepo_trace_store::Manifest::read(&out).is_none());
 
-    // After all of that a build is a normal cold build, and the good artifact still
-    // works.
     let r = refreshed_equals_cold(&there, "after rejected artifacts");
     assert!(r.traced > 0 && r.analyzed_files > 0);
 }
 
-/// Where byte `at` of the artifact `bytes` lies: the fixed head, the header,
-/// its checksum, or a chunk of a section (with the offset in the chunk's
-/// frame).
 fn place(bytes: &[u8], h: &Header, at: usize) -> String {
     let n = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
     if at < 8 {
@@ -620,10 +565,6 @@ fn place(bytes: &[u8], h: &Header, at: usize) -> String {
     format!("after the last chunk, byte {}", at - pos)
 }
 
-/// Whether `file`, tried as an artifact for the checkout `root`, is accepted:
-/// `unpack` succeeds, or leaves something of a graph in `out` (which is then
-/// removed). `digest` is the options digest of this host for the checkout
-/// (computed once: this runs often).
 fn installs(file: &Path, root: &Path, out: &Path, digest: &str) -> bool {
     let ok = artifact::unpack(file, out, root, &|_| Ok(digest.to_owned()), &[], false).is_ok();
     let left = turborepo_trace_store::Manifest::read(out).is_some()
@@ -637,26 +578,11 @@ fn installs(file: &Path, root: &Path, out: &Path, digest: &str) -> bool {
     ok || left
 }
 
-/// A workflow whose command lines name the checkout's directory: the root
-/// package's shard then holds that path ([`artifact::Located`]).
 const WORKFLOW_NAMING_THE_ROOT: &str =
     "name: ci\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: \
      actions/checkout@v4\n      - run: cat ${{ github.workspace }}/docs/guide.md\n      - run: \
      REPORT=\"${{ github.workspace }}/report.json\" node gen.js\n";
 
-/// `unpack` fails closed for every damaged byte: an artifact that differs from
-/// a packed one in one byte, whichever byte of the file it is, or that is cut
-/// off where a section or a chunk ends (or a byte before or after), installs
-/// nothing. Every byte is flipped in one bit (which bit follows the offset, so
-/// each of the eight is used throughout), and in each of its bits at the places
-/// with a structure of their own: the magic, the header length, and the first
-/// bytes of every frame (bit 4 of a zstd frame's fifth byte is unused, and a
-/// decoder accepts either value: the content checksum alone let it pass).
-///
-/// Twice: an artifact with the caches and a recorded run
-/// ([`artifact::CHECKED`]), every byte; and one whose root shard names its
-/// checkout, restored elsewhere, where the caches are not installed: their
-/// bytes, and the recorded run's after them.
 #[test]
 fn no_damaged_byte_installs_anything() {
     for located in [false, true] {
@@ -666,7 +592,6 @@ fn no_damaged_byte_installs_anything() {
                 write(r, ".github/workflows/ci.yml", WORKFLOW_NAMING_THE_ROOT);
             }
         });
-        // What a query leaves next to the graph, as far as the store is concerned.
         let run: Vec<u8> = (0..600u32)
             .flat_map(|i| (i * i % 251).to_le_bytes())
             .collect();
@@ -687,14 +612,11 @@ fn no_damaged_byte_installs_anything() {
             "the artifact as it was packed is installed"
         );
 
-        // One byte of the file at a time, written in place.
         let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         let put = |at: usize, byte: u8| {
             use turborepo_trace_core::os::FileExt;
             file.write_all_at(&[byte], at as u64).unwrap();
         };
-        // Where the chunks start, and where each one ends; the first chunk of each
-        // section.
         let n = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
         let mut ends = vec![12 + n + 8];
         let mut sections = Vec::new();
@@ -706,8 +628,6 @@ fn no_damaged_byte_installs_anything() {
         }
         assert_eq!(*ends.last().unwrap(), bytes.len());
         let start_of = |name: &str| sections.iter().find(|s| s.0 == name).map(|s| s.1);
-        // Elsewhere, the caches of a located artifact are the sections that are not
-        // used.
         let from = match located {
             false => 0,
             true => start_of("cache/composed").expect("packed with the caches"),
@@ -733,7 +653,6 @@ fn no_damaged_byte_installs_anything() {
                 ));
             }
         }
-        // Cut off.
         let cut = p.scratch.join("cut.tta");
         for end in ends {
             for len in [end - 1, end, end + 1] {
@@ -780,8 +699,6 @@ fn an_existing_graph_is_kept_unless_forced() {
         Err(ArtifactError::Exists(_))
     ));
     assert_eq!(before, std::fs::read(out.join("graph.json")).unwrap());
-    // Forced: the artifact's graph replaces it, and a refresh brings it to the tree
-    // again.
     artifact::unpack(&file, &out, &there, &expect(&there, &out), &[], true).unwrap();
     assert_ne!(before, std::fs::read(out.join("graph.json")).unwrap());
     let r = refreshed_equals_cold(&there, "forced over an existing graph");
@@ -821,7 +738,6 @@ fn extra_files_travel_by_name_only_when_asked_for() {
         std::fs::read_to_string(out.join("lang-args.json")).unwrap(),
         "{\"tags\":[\"x\"]}"
     );
-    // Not asked for: not written, whatever the header names.
     let other = p.elsewhere("c");
     let out = other.join(".turbotrace");
     unpack(&file, &other, &out).unwrap();
@@ -856,18 +772,6 @@ fn the_digest_computed_without_a_build_is_the_builds() {
     }
 }
 
-/// A shard's bytes are a function of its key, also for what a walk-up did not
-/// look at.
-///
-/// At a level of a `node_modules` walk-up the resolver looks for
-/// `<name><suffix>` files only where the `node_modules` directory exists and,
-/// for `@scope/name`, the scope directory does. So a `node_modules` or scope
-/// directory that appears (another package gets installed or linked there)
-/// changes what a trace records, although no path anything probed exists yet. A
-/// refresh has to notice, or a shard kept across the change (in a store, or in
-/// an artifact packed before it) differs from the one a fresh build writes.
-/// For example `/// <reference types="@types/x" />` in a package whose
-/// `node_modules/@types` appears with a workspace link.
 #[test]
 fn a_marker_or_scope_directory_that_appears_retraces_its_walk_ups() {
     let t = tempfile::tempdir().unwrap();
@@ -892,15 +796,12 @@ fn a_marker_or_scope_directory_that_appears_retraces_its_walk_ups() {
         "packages/b/index.ts",
         "import m from 'missing-pkg';\nexport default m;\n",
     );
-    // `packages/a` has a `node_modules` directory (a workspace link); nothing above
-    // `packages/b` has one.
     symlink(&r, "../../b", "packages/a/node_modules/b");
     let out = r.join(".turbotrace");
     build(&opts(&r, &out), &langs()).unwrap();
     let file = base.join("before.tta");
     artifact::pack(&out, &file, &PackOptions::default()).unwrap();
 
-    // Other packages of the two scopes are installed in `packages/a`.
     for scope in ["@types", "@scope"] {
         write(
             &r,
@@ -910,7 +811,6 @@ fn a_marker_or_scope_directory_that_appears_retraces_its_walk_ups() {
     }
     let report = refreshed_equals_cold(&r, "scope directories appeared");
     assert_eq!(report.traced, 1, "packages/a");
-    // A first `node_modules` directory above `packages/b`.
     write(
         &r,
         "packages/b/node_modules/zzz/package.json",
@@ -918,25 +818,15 @@ fn a_marker_or_scope_directory_that_appears_retraces_its_walk_ups() {
     );
     let report = refreshed_equals_cold(&r, "a node_modules directory appeared");
     assert_eq!(report.traced, 1, "packages/b");
-    // The artifact packed before all of it, restored now.
     std::fs::remove_dir_all(&out).unwrap();
     unpack(&file, &r, &out).unwrap();
     let report = refreshed_equals_cold(&r, "restored from before the directories appeared");
     assert_eq!(report.traced, 2);
-    // And gone again.
     std::fs::remove_dir_all(r.join("packages/a/node_modules/@types")).unwrap();
     std::fs::remove_dir_all(r.join("packages/b/node_modules")).unwrap();
     refreshed_equals_cold(&r, "the directories are gone again");
 }
 
-/// A shard that names the directory of its checkout is not reused in another
-/// one.
-///
-/// A CI workflow's `${{ github.workspace }}` is stored expanded in the task's
-/// command lines. The key does not see it (the same tree elsewhere has the same
-/// keys), so an artifact would carry the first checkout's path into the second.
-/// `pack` lists such shards, and `unpack` at another root makes the store
-/// forget them.
 #[test]
 fn a_shard_that_names_its_checkout_is_traced_again_elsewhere() {
     let p = Packed::new(|r| {
@@ -951,7 +841,6 @@ fn a_shard_that_names_its_checkout_is_traced_again_elsewhere() {
         .expect("the workflow's shard names the root");
     assert_eq!(located.shards.len(), 1, "the root package's shard");
 
-    // The same location (a fresh graph directory): nothing is left out.
     let same = p.scratch.join("g-same");
     let r = artifact::unpack(&file, &same, &p.root, &expect(&p.root, &same), &[], false).unwrap();
     assert_eq!(r.relocated, 0);
@@ -959,8 +848,6 @@ fn a_shard_that_names_its_checkout_is_traced_again_elsewhere() {
     let r = build(&opts(&p.root, &same), &langs()).unwrap();
     assert_eq!((r.traced, r.written), (0, 0));
 
-    // Another location: the shard is traced again, with this checkout's path, and
-    // the packed caches (composed from the other one) stay behind.
     let there = p.elsewhere("b");
     let out = there.join(".turbotrace");
     let r = unpack(&file, &there, &out).unwrap();
@@ -968,7 +855,6 @@ fn a_shard_that_names_its_checkout_is_traced_again_elsewhere() {
     assert!(!out.join("cache/composed").exists());
     let r = refreshed_equals_cold(&there, "a shard that names its checkout");
     assert_eq!((r.traced, r.written), (1, 1));
-    // Packed here, the artifact names this checkout.
     let again = there.join("../again.tta");
     artifact::pack(&out, &again, &PackOptions::default()).unwrap();
     let h2 = artifact::read_header(&again).unwrap();
@@ -977,7 +863,6 @@ fn a_shard_that_names_its_checkout_is_traced_again_elsewhere() {
     assert_ne!(l2.root, located.root);
 }
 
-/// The jest tests of a graph (repo-relative).
 fn jest_tests(out: &Path) -> Vec<String> {
     use turborepo_trace_graph::GraphView;
     let g = Graph::open(out).unwrap();
@@ -987,15 +872,6 @@ fn jest_tests(out: &Path) -> Vec<String> {
         .collect()
 }
 
-/// jest matches its test patterns against the absolute path of a file:
-/// `testMatch: ['**/src/**/*.test.js']` takes every `*.test.js` of a checkout
-/// below a directory called `src`. At a place the pattern does not name,
-/// nothing about the place is part of the graph: the shard holds no root and is
-/// reused wherever the place decides nothing either. Restored below a directory
-/// called `src`, the shard is traced again (its key covers what the place
-/// decides there), the graph is the one a build there makes, and
-/// its shard holds that root: packed there and restored at an ordinary place,
-/// it is traced again once more.
 #[test]
 fn a_pattern_that_the_place_decides_is_evaluated_where_the_graph_is_restored() {
     let p = Packed::new(|r| {
@@ -1024,14 +900,12 @@ fn a_pattern_that_the_place_decides_is_evaluated_where_the_graph_is_restored() {
     let h = artifact::read_header(&file).unwrap();
     assert!(h.located.is_none(), "an ordinary place is in no shard");
 
-    // Another ordinary place: reused whole.
     let same = p.elsewhere("ordinary");
     let u = unpack(&file, &same, &same.join(".turbotrace")).unwrap();
     assert_eq!(u.relocated, 0);
     let r = refreshed_equals_cold(&same, "a pattern at another ordinary place");
     assert_eq!((r.traced, r.written), (0, 0));
 
-    // Below a directory called `src`: every `*.test.js` is a test there.
     let there = p.scratch.join("named/src/checkout");
     copy_tree(&p.root, &there);
     let out = there.join(".turbotrace");
@@ -1040,8 +914,6 @@ fn a_pattern_that_the_place_decides_is_evaluated_where_the_graph_is_restored() {
     assert_eq!((r.traced, r.written), (1, 1));
     assert_eq!(jest_tests(&out), ["src/a.test.js", "tools/x.test.js"]);
 
-    // Packed there, the shard names its checkout; at an ordinary place it is traced
-    // again.
     let again = p.scratch.join("named.tta");
     artifact::pack(&out, &again, &PackOptions::default()).unwrap();
     let h = artifact::read_header(&again).unwrap();
@@ -1057,7 +929,6 @@ fn a_pattern_that_the_place_decides_is_evaluated_where_the_graph_is_restored() {
     assert_eq!((r.traced, r.written), (1, 1));
     assert_eq!(jest_tests(&back.join(".turbotrace")), ["src/a.test.js"]);
 
-    // And between two places that both decide: another root, another key.
     let other = p.scratch.join("other/src/deeper/checkout");
     copy_tree(&p.root, &other);
     let u = unpack(&again, &other, &other.join(".turbotrace")).unwrap();
@@ -1070,8 +941,6 @@ fn a_pattern_that_the_place_decides_is_evaluated_where_the_graph_is_restored() {
     );
 }
 
-/// Every task fixture: restored elsewhere it is reused whole and equals a fresh
-/// build.
 #[test]
 fn task_fixtures_restore_like_a_cold_build() {
     let dir =
@@ -1093,7 +962,6 @@ fn task_fixtures_restore_like_a_cold_build() {
         let there = p.elsewhere("b");
         let u = unpack(&file, &there, &there.join(".turbotrace")).unwrap();
         let r = refreshed_equals_cold(&there, &name);
-        // Every shard is reused, but those that name the first checkout's directory.
         assert_eq!(
             (r.traced, r.written),
             (u.relocated, u.relocated),
@@ -1101,8 +969,6 @@ fn task_fixtures_restore_like_a_cold_build() {
         );
     }
 }
-
-// ---- Random edits between the artifact and the working tree ----
 
 #[derive(Clone, Debug)]
 enum Edit {
@@ -1113,9 +979,6 @@ enum Edit {
     Tsconfig(bool),
     Uninstall,
     Script(bool),
-    /// Another package of a scope is installed in (or removed from)
-    /// `packages/a`: the scope directory appears, no path anything looked
-    /// for does.
     Scope(bool),
 }
 
@@ -1223,8 +1086,6 @@ fn created_file_mode(dir: &Path) -> u32 {
     mode
 }
 
-/// Artifact packs and the graph files they install are shared outputs. The
-/// manifest cache stays owner-only; these do not.
 #[cfg(unix)]
 #[test]
 fn a_packed_artifact_and_its_graph_follow_the_process_umask() {
@@ -1247,8 +1108,6 @@ fn a_packed_artifact_and_its_graph_follow_the_process_umask() {
     }
 }
 
-/// `gc` still removes an interrupted store write named `<file>.tmp.<token>` and
-/// leaves a checkout file, including one named like tempfile's default.
 #[test]
 fn gc_removes_an_interrupted_store_write_and_leaves_checkout_files() {
     let p = Packed::new(fixture);
@@ -1272,8 +1131,6 @@ fn gc_removes_an_interrupted_store_write_and_leaves_checkout_files() {
 proptest! {
     #![proptest_config(ProptestConfig { cases: 24, ..ProptestConfig::default() })]
 
-    /// The artifact of one tree, restored into a checkout that is any number of edits
-    /// away (before and after the restore), then refreshed: a fresh build of that tree.
     #[test]
     fn restored_then_refreshed_equals_fresh(
         before in proptest::collection::vec(edit(), 0..5),

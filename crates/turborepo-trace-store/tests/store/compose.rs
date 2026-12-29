@@ -1,10 +1,3 @@
-//! End-to-end graph builds on a generated pnpm-style workspace and on a
-//! mixed-language repository (JS, Go, Rust, and Python files, which no language
-//! traces here), and the composition property tests: after random edits,
-//! the graph composed from an incrementally rebuilt store is byte-identical
-//! (JSON export and shard keys) to a fresh full build of the same tree.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 #![allow(clippy::disallowed_methods)]
 
@@ -40,7 +33,6 @@ const A_INDEX: &str = "import { u } from './util';\nimport b from 'b';\nimport _
                        require('./locales/' + lang + '.json');\nfs.readFileSync(__dirname + \
                        '/data.json');\nexport const x = 1;\n";
 
-/// A two-package workspace with a pnpm-style `node_modules` and a lockfile.
 fn fixture() -> tempfile::TempDir {
     let t = tempfile::tempdir().unwrap();
     let r = t.path();
@@ -77,7 +69,6 @@ fn fixture() -> tempfile::TempDir {
     t
 }
 
-/// Installs lodash `version` pnpm-style and writes the lockfile.
 fn lodash(r: &Path, version: &str, integrity: &str) {
     let dir = format!("node_modules/.pnpm/lodash@{version}/node_modules/lodash");
     write(
@@ -108,6 +99,7 @@ fn lodash(r: &Path, version: &str, integrity: &str) {
 fn opts(root: &Path, out: &Path, externals: Externals) -> GraphOptions {
     GraphOptions {
         root: root.to_path_buf(),
+        members: crate::support::members(root),
         out: Some(out.to_path_buf()),
         externals,
         threads: 2,
@@ -137,7 +129,7 @@ fn builds_composes_and_queries() {
     let t = fixture();
     let r = canonical(t.path());
     let out = r.join(".turbotrace");
-    let rep = build(&opts(&r, &out, Externals::Opaque), &langs()).unwrap();
+    let rep = build(&opts(&r, &out, Externals::Stop), &langs()).unwrap();
     assert_eq!(rep.first_party, 3, "root, a, b");
     assert_eq!(rep.third_party, 1, "lodash");
     assert_eq!(rep.reused, 0);
@@ -147,7 +139,6 @@ fn builds_composes_and_queries() {
         .collect();
     assert!(paths.contains(&"node_modules/lodash@4.17.21"), "{paths:?}");
     assert!(paths.contains(&"packages/a/src/data.json"), "{paths:?}");
-    // Paths are sorted (dense ids follow path order).
     assert!(paths.windows(2).all(|w| w[0] < w[1]));
 
     let index = g.node_by_path("packages/a/src/index.ts").unwrap();
@@ -166,8 +157,6 @@ fn builds_composes_and_queries() {
     ] {
         assert!(targets.contains(&want), "{want} not in {targets:?}");
     }
-    // Probes: extension probing for './missing' and the lodash walk-up are
-    // recorded.
     let probes: Vec<&str> = g.probes(index).collect();
     assert!(probes.contains(&"packages/a/src/missing.ts"), "{probes:?}");
     assert!(probes.contains(&"packages/a/src/missing"), "{probes:?}");
@@ -179,7 +168,6 @@ fn builds_composes_and_queries() {
         probes.contains(&"packages/a/src/package.json"),
         "{probes:?}"
     );
-    // The glob is a membership with its precise pattern.
     let members: Vec<(String, String)> = g
         .memberships(index)
         .map(|m| (m.dir.to_string(), m.pattern.to_string()))
@@ -209,15 +197,12 @@ fn builds_composes_and_queries() {
         .unwrap();
     assert_eq!(res.affected.unwrap().entries.len(), 1);
 
-    // A warm build reuses everything and composes the same graph.
     let before = export(&out);
-    let rep = build(&opts(&r, &out, Externals::Opaque), &langs()).unwrap();
+    let rep = build(&opts(&r, &out, Externals::Stop), &langs()).unwrap();
     assert_eq!(rep.traced, 0, "{rep:?}");
     assert_eq!(rep.analyzed_files, 0);
     assert_eq!(export(&out), before);
 
-    // gc keeps exactly the referenced shards and the snapshot's walked-file list,
-    // and leaves what no build of the graph wrote there alone.
     let stale = "0123456789abcdef0123456789abcdef";
     std::fs::write(out.join("store").join(stale), "x").unwrap();
     std::fs::write(out.join("store/notes.txt"), "keep").unwrap();
@@ -228,23 +213,16 @@ fn builds_composes_and_queries() {
     assert!(out.join("store/notes.txt").exists(), "not a graph artifact");
 }
 
-/// The graph directory follows age and size limits: `gc` runs first, so a
-/// superseded shard version goes and the snapshot's shards stay, and the limits
-/// are applied to what the snapshot does not need.
 #[test]
 fn eviction_keeps_the_snapshot_and_trims_the_rest() {
     let t = fixture();
     let r = canonical(t.path());
     let out = r.join(".turbotrace");
-    build(&opts(&r, &out, Externals::Opaque), &langs()).unwrap();
-    // An edit re-keys a shard: the store holds the previous version of it.
+    build(&opts(&r, &out, Externals::Stop), &langs()).unwrap();
     write(&r, "packages/b/src/index.ts", "export default 3;\n");
-    build(&opts(&r, &out, Externals::Opaque), &langs()).unwrap();
-    turborepo_trace_store::wait_for_cache_writes();
+    build(&opts(&r, &out, Externals::Stop), &langs()).unwrap();
     let before = export(&out);
-    let cache = turborepo_trace_store::cache_dir(&out);
-    // The caches this build wrote, whatever they are, and a file of the user's
-    // that no build wrote: only the former is the cleanup's to delete.
+    let cache = turborepo_trace_store::cache_dir(&out, None);
     let mut written: Vec<String> = std::fs::read_dir(&cache)
         .unwrap()
         .filter_map(|e| e.ok())
@@ -254,7 +232,6 @@ fn eviction_keeps_the_snapshot_and_trims_the_rest() {
     written.sort();
     assert!(!written.is_empty(), "the build wrote caches");
     std::fs::write(cache.join("notes.txt"), "keep").unwrap();
-    // The cache written longest ago, by its mtime, as an unchanged tree leaves it.
     let old = written[0].clone();
     std::fs::File::options()
         .write(true)
@@ -263,7 +240,6 @@ fn eviction_keeps_the_snapshot_and_trims_the_rest() {
         .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
         .unwrap();
 
-    // Age: the cache last written an hour ago goes, the others stay.
     let aged = turborepo_trace_store::evict(&out, Some(std::time::Duration::from_secs(600)), None)
         .unwrap();
     assert_eq!(aged.cached, 1, "{aged:?}");
@@ -278,7 +254,6 @@ fn eviction_keeps_the_snapshot_and_trims_the_rest() {
     );
     assert_eq!(export(&out), before, "the snapshot is untouched");
 
-    // Size: over the limit, the caches go and the store stays.
     let sized = turborepo_trace_store::evict(&out, None, Some(1)).unwrap();
     assert!(sized.cached >= 1, "{sized:?}");
     for name in &written {
@@ -288,7 +263,6 @@ fn eviction_keeps_the_snapshot_and_trims_the_rest() {
         cache.join("notes.txt").exists(),
         "not a cache a build writes"
     );
-    // Nothing left to reclaim: a second run removes nothing.
     let again = turborepo_trace_store::evict(&out, None, Some(1)).unwrap();
     assert_eq!(
         (again.cached, again.removed, again.bytes),
@@ -303,21 +277,18 @@ fn touching_one_file_retraces_one_shard() {
     let t = fixture();
     let r = canonical(t.path());
     let out = r.join(".turbotrace");
-    build(&opts(&r, &out, Externals::Opaque), &langs()).unwrap();
+    build(&opts(&r, &out, Externals::Stop), &langs()).unwrap();
     write(&r, "packages/b/src/index.ts", "export default 3;\n");
-    let rep = build(&opts(&r, &out, Externals::Opaque), &langs()).unwrap();
+    let rep = build(&opts(&r, &out, Externals::Stop), &langs()).unwrap();
     assert_eq!(rep.traced, 1, "{rep:?}");
     assert_eq!(rep.analyzed_files, 1);
 
-    // A lockfile bump re-keys only the shard that links lodash (and adds its opaque
-    // shard).
     lodash(&r, "4.17.22", "sha512-new");
-    let rep = build(&opts(&r, &out, Externals::Opaque), &langs()).unwrap();
+    let rep = build(&opts(&r, &out, Externals::Stop), &langs()).unwrap();
     assert_eq!(
         rep.traced, 2,
         "package a and the new opaque lodash: {rep:?}"
     );
-    // Unchanged files of the re-traced package reuse their extraction.
     assert_eq!(rep.reused_extractions, rep.analyzed_files, "{rep:?}");
 }
 
@@ -352,7 +323,7 @@ fn lockfile_only_packages_without_install() {
     let r = canonical(t.path());
     std::fs::remove_file(r.join("packages/a/node_modules/lodash")).unwrap();
     let out = r.join(".turbotrace");
-    let rep = build(&opts(&r, &out, Externals::Opaque), &langs()).unwrap();
+    let rep = build(&opts(&r, &out, Externals::Stop), &langs()).unwrap();
     assert_eq!(rep.third_party, 1, "{rep:?}");
     let g = Graph::open(&out).unwrap();
     let index = g.node_by_path("packages/a/src/index.ts").unwrap();
@@ -365,18 +336,15 @@ fn lockfile_only_packages_without_install() {
         targets.contains(&"node_modules/lodash@4.17.21"),
         "{targets:?}"
     );
-    // No unresolved-specifier uncertainty for it.
     assert!(
         !g.uncertainties(index)
             .any(|u| u.detail.contains("'lodash'"))
     );
-    // Installing it later re-keys package a (the walk-up probe matches).
     lodash(&r, "4.17.21", "sha512-old");
-    let rep = build(&opts(&r, &out, Externals::Opaque), &langs()).unwrap();
+    let rep = build(&opts(&r, &out, Externals::Stop), &langs()).unwrap();
     assert_eq!(rep.traced, 1, "{rep:?}");
 }
 
-/// One random edit.
 #[derive(Clone, Debug)]
 enum Edit {
     Write(usize, Vec<usize>),
@@ -464,12 +432,12 @@ proptest! {
         let t = fixture();
         let r = canonical(t.path());
         let out = r.join(".turbotrace");
-        build(&opts(&r, &out, Externals::Opaque), &langs()).unwrap();
+        build(&opts(&r, &out, Externals::Stop), &langs()).unwrap();
         for e in &edits {
             apply(&r, e);
-            build(&opts(&r, &out, Externals::Opaque), &langs()).unwrap();
+            build(&opts(&r, &out, Externals::Stop), &langs()).unwrap();
             let fresh = tempfile::tempdir().unwrap();
-            build(&opts(&r, fresh.path(), Externals::Opaque), &langs()).unwrap();
+            build(&opts(&r, fresh.path(), Externals::Stop), &langs()).unwrap();
             let (inc_json, inc_keys) = export(&out);
             let (fresh_json, fresh_keys) = export(fresh.path());
             if inc_json != fresh_json {
@@ -488,11 +456,6 @@ proptest! {
     }
 }
 
-// ---- Mixed-language repository ----
-
-/// A repository with a JS, a Python, a Go and a Rust package, plus environments
-/// outside it: a Python site directory, a Go module cache and a cargo home
-/// (sibling directories of the repository, as on a developer machine or CI).
 struct Mixed {
     _t: tempfile::TempDir,
     repo: PathBuf,
@@ -527,7 +490,6 @@ impl Mixed {
         ]
     }
 
-    /// Installs `requests` `version` into the site directory (in place).
     fn requests(&self, version: &str) {
         let site = self.site();
         if let Ok(rd) = std::fs::read_dir(&site) {
@@ -557,7 +519,6 @@ impl Mixed {
         write(&site, &format!("{di}/top_level.txt"), "requests\n");
     }
 
-    /// Requires `golang.org/x/text` `version` and puts it in the module cache.
     fn x_text(&self, version: &str) {
         let dir = format!("golang.org/x/text@{version}");
         write(
@@ -585,7 +546,6 @@ impl Mixed {
         );
     }
 
-    /// Locks `serde` `version` and puts it in the registry.
     fn serde(&self, version: &str) {
         let reg = self
             .cargo_home()
@@ -684,7 +644,7 @@ fn targets_of(g: &Graph, path: &str) -> Vec<String> {
 fn mixed_language_graph() {
     let m = mixed();
     let out = m.repo.join(".turbotrace");
-    let rep = build(&opts(&m.repo, &out, Externals::Opaque), &m.langs()).unwrap();
+    let rep = build(&opts(&m.repo, &out, Externals::Stop), &m.langs()).unwrap();
     let g = Graph::open(&out).unwrap();
     let mut shards: Vec<(String, String)> = g
         .manifest()
@@ -693,8 +653,6 @@ fn mixed_language_graph() {
         .map(|s| (s.kind.clone(), s.name.clone()))
         .collect();
     shards.sort();
-    // The Python project is a workspace package with or without the language; only
-    // the language reaches the distribution it imports.
     let want: Vec<(String, String)> = vec![
         ("first-party".into(), "crates:rsapp".into()),
         ("first-party".into(), "go:example.com/svc".into()),
@@ -705,7 +663,6 @@ fn mixed_language_graph() {
         ("opaque".into(), "go:golang.org/x/text".into()),
     ];
     assert_eq!(shards, want, "{rep:?}");
-    // Go: the package in the same module and the module from the module cache.
     let go = targets_of(&g, "svc/main.go");
     for want in [
         "svc/lib/lib.go",
@@ -714,7 +671,6 @@ fn mixed_language_graph() {
     ] {
         assert!(go.iter().any(|t| t == want), "{want} not in {go:?}");
     }
-    // Rust: the module file and the registry crate.
     let rs = targets_of(&g, "rs/src/main.rs");
     for want in ["rs/src/util.rs", "crates:serde@1.0.200", "rs/Cargo.toml"] {
         assert!(rs.iter().any(|t| t == want), "{want} not in {rs:?}");
@@ -723,7 +679,6 @@ fn mixed_language_graph() {
     assert!(g.is_external(serde));
     let info = g.package_info(g.package(serde));
     assert_eq!(info.name, "crates:serde");
-    // Integrity per ecosystem: Cargo.lock checksum, go.sum hash.
     let key_of = |name: &str| {
         g.manifest()
             .shards
@@ -732,7 +687,6 @@ fn mixed_language_graph() {
             .map(|s| s.key.clone())
             .unwrap()
     };
-    // Lockfiles of every ecosystem are recorded.
     let locks: Vec<&str> = g
         .manifest()
         .lockfiles
@@ -741,17 +695,15 @@ fn mixed_language_graph() {
         .collect();
     assert_eq!(locks, ["rs/Cargo.lock", "svc/go.sum"]);
 
-    // Warm rebuild reuses everything.
     let before = export(&out);
-    let rep = build(&opts(&m.repo, &out, Externals::Opaque), &m.langs()).unwrap();
+    let rep = build(&opts(&m.repo, &out, Externals::Stop), &m.langs()).unwrap();
     assert_eq!(rep.traced, 0, "{rep:?}");
     assert_eq!(export(&out), before);
 
-    // Bumps re-key exactly the linking shard (plus the new opaque shard).
     let svc = key_of("go:example.com/svc");
     let rs_key = key_of("crates:rsapp");
     m.serde("1.0.201");
-    let rep = build(&opts(&m.repo, &out, Externals::Opaque), &m.langs()).unwrap();
+    let rep = build(&opts(&m.repo, &out, Externals::Stop), &m.langs()).unwrap();
     assert_eq!(rep.traced, 2, "rsapp and the new serde: {rep:?}");
     let g = Graph::open(&out).unwrap();
     assert!(g.node_by_path("crates:serde@1.0.201").is_some());
@@ -774,16 +726,14 @@ fn mixed_language_graph() {
         svc
     );
     m.requests("2.32.0");
-    let rep = build(&opts(&m.repo, &out, Externals::Opaque), &m.langs()).unwrap();
-    // (Without the language nothing reaches the site directory.)
+    let rep = build(&opts(&m.repo, &out, Externals::Stop), &m.langs()).unwrap();
     let traced = 0;
     assert_eq!(rep.traced, traced, "pyapp and the new requests: {rep:?}");
     m.x_text("v0.15.0");
-    let rep = build(&opts(&m.repo, &out, Externals::Opaque), &m.langs()).unwrap();
+    let rep = build(&opts(&m.repo, &out, Externals::Stop), &m.langs()).unwrap();
     assert_eq!(rep.traced, 2, "svc and the new x/text: {rep:?}");
 }
 
-/// One random edit of the mixed repository.
 #[derive(Clone, Debug)]
 enum MixedEdit {
     Write(usize, Vec<usize>),
@@ -803,16 +753,11 @@ const MIXED_FILES: &[&str] = &[
     "rs/src/main.rs",
     "rs/src/util.rs",
     "rs/src/extra.rs",
-    // What could come to provide the module of `import missing_module`: a module file next
-    // to the importer, a package on the project's search path, a file of that name
-    // elsewhere in the repository. An unresolved Python import is covered by the places a
-    // module of its name could appear, so each of them re-traces the importers.
     "py/app/missing_module.py",
     "py/missing_module/__init__.py",
     "tools/missing_module.py",
 ];
 
-/// Lines per language: (python, go, rust).
 const MIXED_LINES: &[(&str, &str, &str)] = &[
     (
         "import requests",
@@ -890,8 +835,6 @@ fn apply_mixed(m: &Mixed, e: &MixedEdit) {
     }
 }
 
-/// The cases of [`mixed_composed_equals_fresh`]: 12, or
-/// `TURBO_TRACE_DEBUG_MIXED_CASES` for a gate run.
 fn mixed_cases() -> u32 {
     std::env::var("TURBO_TRACE_DEBUG_MIXED_CASES")
         .ok()
@@ -907,12 +850,12 @@ proptest! {
         let m = mixed();
         let out = m.repo.join(".turbotrace");
         let langs = m.langs();
-        build(&opts(&m.repo, &out, Externals::Opaque), &langs).unwrap();
+        build(&opts(&m.repo, &out, Externals::Stop), &langs).unwrap();
         for e in &edits {
             apply_mixed(&m, e);
-            build(&opts(&m.repo, &out, Externals::Opaque), &m.langs()).unwrap();
+            build(&opts(&m.repo, &out, Externals::Stop), &m.langs()).unwrap();
             let fresh = tempfile::tempdir().unwrap();
-            build(&opts(&m.repo, fresh.path(), Externals::Opaque), &m.langs()).unwrap();
+            build(&opts(&m.repo, fresh.path(), Externals::Stop), &m.langs()).unwrap();
             let (inc_json, inc_keys) = export(&out);
             let (fresh_json, fresh_keys) = export(fresh.path());
             if inc_json != fresh_json {
@@ -931,26 +874,17 @@ proptest! {
     }
 }
 
-// ---- The composed graph reused across an edit ----
-
-/// Opens the graph in `out` with its tables, waits for the cache files, and
-/// says whether the composed parts were the previous snapshot's.
 fn open_warm(out: &Path) -> bool {
     let g = Graph::open(out).unwrap();
     let reused = g.load_stats().reused;
     g.warm();
     drop(g);
-    turborepo_trace_store::wait_for_cache_writes();
     reused
 }
 
-/// The incrementally refreshed graph in `out` against a fresh build of `r`: the
-/// export, both cache files byte for byte, and the derived mock layer
-/// ([`mocks_same`]). Returns the number of edges of that layer and whether the
-/// cache answered the first read of it.
 fn same_as_fresh(r: &Path, out: &Path) -> Result<(usize, bool), String> {
     let fresh = tempfile::tempdir().unwrap();
-    build(&opts(r, fresh.path(), Externals::Opaque), &langs()).unwrap();
+    build(&opts(r, fresh.path(), Externals::Stop), &langs()).unwrap();
     if open_warm(fresh.path()) {
         return Err("a fresh build reused something".into());
     }
@@ -966,13 +900,6 @@ fn same_as_fresh(r: &Path, out: &Path) -> Result<(usize, bool), String> {
     mocks_same(out, fresh.path())
 }
 
-/// The derived mock layer (`Graph::mock_patch`: the edges from modules to the
-/// manual mocks that helpers register, and the tags of the files with markers)
-/// of the incrementally refreshed graph in `out` against the one of the fresh
-/// build in `fresh`: the layer the store's cache answers with is the layer
-/// computed from the graph as it is now, both equal the fresh build's byte for
-/// byte, and so does the cache file. Returns the number of edges and whether
-/// the first read came from the cache.
 fn mocks_same(out: &Path, fresh: &Path) -> Result<(usize, bool), String> {
     let layer = |dir: &Path| {
         let g = Graph::open(dir).unwrap();
@@ -990,7 +917,6 @@ fn mocks_same(out: &Path, fresh: &Path) -> Result<(usize, bool), String> {
     if computed != fresh_computed || cached != fresh_cached {
         return Err("the mock layer differs from a fresh build's".into());
     }
-    // A second read is answered by the cache, with the same layer.
     let (again, _, _, _, hit_again) = layer(out);
     if !hit_again || again != cached {
         return Err("the mock layer was not kept in the cache".into());
@@ -1002,10 +928,6 @@ fn mocks_same(out: &Path, fresh: &Path) -> Result<(usize, bool), String> {
     Ok((n, hit))
 }
 
-/// A derived layer across an edit ([`Graph::carried_patch`]): when the composed
-/// graph was kept, the layer's owner is offered the stored layer of the
-/// snapshot before with the files whose contents changed, and what it accepts
-/// is this graph's layer from then on.
 #[test]
 fn a_derived_layer_is_carried_across_an_edit_when_its_owner_says_so() {
     use turborepo_trace_graph::{NodeId, Patch};
@@ -1013,9 +935,7 @@ fn a_derived_layer_is_carried_across_an_edit_when_its_owner_says_so() {
     let t = fixture();
     let r = canonical(t.path());
     let out = r.join(".turbotrace");
-    let rebuild = || build(&opts(&r, &out, Externals::Opaque), &langs()).unwrap();
-    // The layer of a graph: how it came about, its numbers, and what its owner was
-    // asked.
+    let rebuild = || build(&opts(&r, &out, Externals::Stop), &langs()).unwrap();
     let layer = |g: &Graph, key: u128, say: bool| {
         let mut asked = None;
         let (_, meta, kept) = g.carried_patch(
@@ -1037,7 +957,6 @@ fn a_derived_layer_is_carried_across_an_edit_when_its_owner_says_so() {
     let settle = |g: Graph| {
         g.warm();
         drop(g);
-        turborepo_trace_store::wait_for_cache_writes();
     };
     rebuild();
     let g = Graph::open(&out).unwrap();
@@ -1047,8 +966,6 @@ fn a_derived_layer_is_carried_across_an_edit_when_its_owner_says_so() {
     assert_eq!(layer(&g, 7, true), (Kept::Cached, vec![nodes, 42], None));
     settle(g);
 
-    // An edit that keeps every reference: the composed graph is kept, and the graph
-    // names the file that changed. An owner that read it computes again.
     let index = "packages/a/src/index.ts";
     write(&r, index, &format!("// one more line\n\n{A_INDEX}"));
     rebuild();
@@ -1064,9 +981,6 @@ fn a_derived_layer_is_carried_across_an_edit_when_its_owner_says_so() {
     assert_eq!(layer(&g, 7, true), (Kept::Cached, vec![nodes, 42], None));
     settle(g);
 
-    // Another such edit, and an owner that did not read the file: the stored layer
-    // is this graph's, and is stored as such. A layer with other inputs is not
-    // offered.
     write(
         &r,
         index,
@@ -1084,14 +998,11 @@ fn a_derived_layer_is_carried_across_an_edit_when_its_owner_says_so() {
     assert_eq!(layer(&g, 7, true), (Kept::Carried, vec![nodes, 42], asked));
     assert_eq!(layer(&g, 7, false), (Kept::Cached, vec![nodes, 42], None));
     settle(g);
-    // The same manifest again: nothing was carried, and the layer is there.
     let g = Graph::open(&out).unwrap();
     assert!(g.carried().is_none());
     assert_eq!(layer(&g, 7, false), (Kept::Cached, vec![nodes, 42], None));
     settle(g);
 
-    // A layer with other inputs of its own (another key) is not the stored one: its
-    // owner is not asked.
     write(&r, index, &format!("// two more lines\n\n\n{A_INDEX}"));
     rebuild();
     let g = Graph::open(&out).unwrap();
@@ -1099,8 +1010,6 @@ fn a_derived_layer_is_carried_across_an_edit_when_its_owner_says_so() {
     assert_eq!(layer(&g, 8, true), (Kept::Computed, vec![nodes, 42], None));
     settle(g);
 
-    // An edit that composition sees (a new reference): composed again, nothing to
-    // carry.
     write(
         &r,
         "packages/b/src/index.ts",
@@ -1118,7 +1027,7 @@ fn an_edit_that_keeps_references_reuses_the_composed_graph() {
     let t = fixture();
     let r = canonical(t.path());
     let out = r.join(".turbotrace");
-    let rebuild = || build(&opts(&r, &out, Externals::Opaque), &langs()).unwrap();
+    let rebuild = || build(&opts(&r, &out, Externals::Stop), &langs()).unwrap();
     rebuild();
     assert!(!open_warm(&out), "the first open composes");
     assert!(
@@ -1126,8 +1035,6 @@ fn an_edit_that_keeps_references_reuses_the_composed_graph() {
         "an unchanged manifest reads its own cache"
     );
 
-    // A comment above every reference of a file: the shard's key and every line
-    // change.
     write(
         &r,
         "packages/a/src/index.ts",
@@ -1139,7 +1046,6 @@ fn an_edit_that_keeps_references_reuses_the_composed_graph() {
         "the same references: composed parts reused"
     );
     same_as_fresh(&r, &out).unwrap();
-    // A body edit below them, and one in another package at once.
     write(
         &r,
         "packages/a/src/index.ts",
@@ -1150,7 +1056,6 @@ fn an_edit_that_keeps_references_reuses_the_composed_graph() {
     assert!(open_warm(&out));
     same_as_fresh(&r, &out).unwrap();
 
-    // One more reference: composed again.
     write(
         &r,
         "packages/b/src/index.ts",
@@ -1159,8 +1064,6 @@ fn an_edit_that_keeps_references_reuses_the_composed_graph() {
     rebuild();
     assert!(!open_warm(&out), "a new reference");
     same_as_fresh(&r, &out).unwrap();
-    // A new file (another walked-file list): composed again, and after it reuse
-    // works.
     write(&r, "packages/b/src/other.ts", "export {};\n");
     rebuild();
     assert!(!open_warm(&out), "a new file");
@@ -1168,8 +1071,6 @@ fn an_edit_that_keeps_references_reuses_the_composed_graph() {
     rebuild();
     assert!(open_warm(&out));
     same_as_fresh(&r, &out).unwrap();
-    // Without the shard that was replaced (the store was garbage-collected after
-    // the refresh) there is nothing to compare with.
     write(&r, "packages/b/src/other.ts", "// same again\nexport {};\n");
     rebuild();
     turborepo_trace_store::gc(&out).unwrap();
@@ -1177,17 +1078,12 @@ fn an_edit_that_keeps_references_reuses_the_composed_graph() {
     same_as_fresh(&r, &out).unwrap();
 }
 
-// ---- Mock calls across edits: the markers, the reuse and the derived mock
-// layer ----
-
 const MOCK_TEST: &str = "import { u } from '../packages/a/src/util';\nimport { db } from \
                          '../packages/b/src/db';\ntest('a', () => { u; db; });\n";
 const MOCK_HELPER: &str = "export const h = 1;\n";
 const FACTORY: &str = "jest.mock('../packages/a/src/util', () => ({ u: 2 }));";
 const BARE: &str = "jest.mock('../packages/b/src/db');";
 
-/// The files the mock steps edit: two tests, a helper a test imports, the
-/// configured setup file and a helper of its closure.
 const MOCK_FILES: &[&str] = &[
     "test/a.test.ts",
     "test/b.test.ts",
@@ -1196,9 +1092,6 @@ const MOCK_FILES: &[&str] = &[
     "test/env.ts",
 ];
 
-/// Calls of the mock APIs, one per line. Each form leaves another marker (a
-/// replacement with its line, a manual mock, a real load, a hazard with its
-/// line) or none.
 const MOCK_CALLS: &[&str] = &[
     FACTORY,
     BARE,
@@ -1209,10 +1102,6 @@ const MOCK_CALLS: &[&str] = &[
     "jest.unmock('../packages/a/src/util');",
 ];
 
-/// [`fixture`] with a jest project at the root: two tests that import a module
-/// of each package, a helper one of them imports, a setup file and a helper of
-/// its closure, and a manual mock next to `packages/b/src/db.ts`. No file calls
-/// a mock API yet.
 fn mock_fixture() -> tempfile::TempDir {
     let t = fixture();
     let r = t.path();
@@ -1240,7 +1129,6 @@ fn mock_fixture() -> tempfile::TempDir {
     t
 }
 
-/// The marker edges of `file` in the graph in `out`, sorted.
 fn markers(out: &Path, file: &str) -> Vec<String> {
     let g = Graph::open(out).unwrap();
     let n = g.node_by_path(file).unwrap();
@@ -1253,21 +1141,12 @@ fn markers(out: &Path, file: &str) -> Vec<String> {
     v
 }
 
-/// A mock call added to a file, removed from it or moved in it changes the
-/// file's marker edges. Composition sees every change of a marker, so the
-/// composed graph is not reused across one; where a move leaves the markers as
-/// they are (a marker that names no line), it is reused. The derived mock layer
-/// is computed again for every new manifest, from the graph as it is then.
-/// After each step everything equals a fresh build.
 #[test]
 fn mock_calls_and_the_composed_graph() {
     let t = mock_fixture();
     let r = canonical(t.path());
     let out = r.join(".turbotrace");
-    let rebuild = || build(&opts(&r, &out, Externals::Opaque), &langs()).unwrap();
-    // Everything equals a fresh build; the edges of the mock layer. The first read
-    // of the layer after a refresh is never answered by the cache: the manifest
-    // is new.
+    let rebuild = || build(&opts(&r, &out, Externals::Stop), &langs()).unwrap();
     let check = |what: &str| -> usize {
         let (n, hit) = same_as_fresh(&r, &out).unwrap_or_else(|e| panic!("{what}: {e}"));
         assert!(!hit, "{what}: the layer of another manifest answered");
@@ -1278,7 +1157,6 @@ fn mock_calls_and_the_composed_graph() {
     assert_eq!(check("no mock call"), 0);
     assert!(markers(&out, "test/a.test.ts").is_empty());
 
-    // Added to a test: a replacement marker (it names the call's line).
     write(
         &r,
         "test/a.test.ts",
@@ -1291,7 +1169,6 @@ fn mock_calls_and_the_composed_graph() {
         markers(&out, "test/a.test.ts"),
         ["mock:replaces jest path packages/a/src/util.ts @ test/a.test.ts:5"]
     );
-    // Moved in the test (a line above it): the marker names another line.
     write(
         &r,
         "test/a.test.ts",
@@ -1304,8 +1181,6 @@ fn mock_calls_and_the_composed_graph() {
         markers(&out, "test/a.test.ts"),
         ["mock:replaces jest path packages/a/src/util.ts @ test/a.test.ts:6"]
     );
-    // An edit below the call keeps the marker: reused, and the layer is this
-    // manifest's.
     write(
         &r,
         "test/a.test.ts",
@@ -1315,8 +1190,6 @@ fn mock_calls_and_the_composed_graph() {
     assert!(open_warm(&out), "the same markers: composed parts reused");
     check("an edit below the mock call");
 
-    // Added to a helper: the marker of a manual mock, which the derived layer turns
-    // into an edge from the module to the mock.
     write(&r, "test/helper.ts", &format!("{BARE}\n{MOCK_HELPER}"));
     rebuild();
     assert!(!open_warm(&out), "a new marker: composed again");
@@ -1331,21 +1204,16 @@ fn mock_calls_and_the_composed_graph() {
         module
     );
     assert_eq!(markers(&out, "test/helper.ts"), [manual.as_str()]);
-    // Moved in the helper: this marker names no line, so nothing that composition
-    // reads changed. The composed parts are reused and the new manifest's layer
-    // has the edge.
     write(&r, "test/helper.ts", &format!("{MOCK_HELPER}\n{BARE}\n"));
     rebuild();
     assert!(open_warm(&out), "the same marker: composed parts reused");
     assert_eq!(check("a helper's manual mock moved"), 1);
     assert_eq!(markers(&out, "test/helper.ts"), [manual.as_str()]);
-    // Removed from the helper: the edge goes with the marker.
     write(&r, "test/helper.ts", &format!("{MOCK_HELPER}\n"));
     rebuild();
     assert!(!open_warm(&out), "a marker less: composed again");
     assert_eq!(check("a helper's manual mock removed"), 0);
     assert!(markers(&out, "test/helper.ts").is_empty());
-    // Removed from the test.
     write(
         &r,
         "test/a.test.ts",
@@ -1357,22 +1225,13 @@ fn mock_calls_and_the_composed_graph() {
     assert!(markers(&out, "test/a.test.ts").is_empty());
 }
 
-/// A step of the reuse property: an edit that keeps a file's references (a line
-/// above them, a line below them), a call of a mock API added to a file,
-/// removed from it or moved in it, or any other edit.
 #[derive(Clone, Debug)]
 enum Step {
     Above(usize),
     Below(usize, u8),
-    /// `(file, call, at the top)`: one more call of a mock API.
     MockAdd(usize, usize, bool),
-    /// The file's first mock call goes.
     MockRemove(usize),
-    /// The file's first mock call moves to the end of the file (from there: to
-    /// the top).
     MockMove(usize),
-    /// A line above everything in a file that may hold mock calls: every call
-    /// moves down.
     MockShift(usize),
     Other(Edit),
 }
@@ -1393,7 +1252,6 @@ fn step() -> impl Strategy<Value = Step> {
 fn apply_step(r: &Path, s: &Step) {
     let rewrite = |rel: &str, edit: &dyn Fn(String) -> String| {
         let p = r.join(rel);
-        // A file that is not there (yet, or any more) stays away: only content changes.
         if let Ok(text) = std::fs::read_to_string(&p)
             && !rel.ends_with(".json")
         {
@@ -1440,21 +1298,16 @@ fn apply_step(r: &Path, s: &Step) {
 proptest! {
     #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
 
-    /// Incremental equals from scratch for the composed graph: after every step the graph
-    /// opened from the refreshed store (its composed parts reused or not) exports what a
-    /// fresh build exports, its composed and tables caches are byte-identical to a fresh
-    /// build's, and so is its derived mock layer. The steps add, remove and move calls of
-    /// the mock APIs in tests, helpers and setup files.
     #[test]
     fn a_reused_composition_equals_a_fresh_one(steps in proptest::collection::vec(step(), 1..7)) {
         let t = mock_fixture();
         let r = canonical(t.path());
         let out = r.join(".turbotrace");
-        build(&opts(&r, &out, Externals::Opaque), &langs()).unwrap();
+        build(&opts(&r, &out, Externals::Stop), &langs()).unwrap();
         open_warm(&out);
         for (i, s) in steps.iter().enumerate() {
             apply_step(&r, s);
-            build(&opts(&r, &out, Externals::Opaque), &langs()).unwrap();
+            build(&opts(&r, &out, Externals::Stop), &langs()).unwrap();
             let reused = open_warm(&out);
             if let Err(e) = same_as_fresh(&r, &out) {
                 prop_assert!(false, "step {i} {s:?} (reused: {reused}): {e}");

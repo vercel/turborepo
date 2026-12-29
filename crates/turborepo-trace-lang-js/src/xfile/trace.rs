@@ -63,8 +63,6 @@ pub fn encoded_facts_digest(encoded: &[u8]) -> u64 {
     xxh3_64(encoded).max(1)
 }
 
-/// A question with its answer, as the world of the run gave it (file ids of
-/// that world).
 enum Raw {
     Facts(u32),
     Targets(u32, u32, Vec<u32>),
@@ -84,7 +82,6 @@ struct Log {
     module_at: HashSet<String>,
     is_code: HashSet<u32>,
     cwds: bool,
-    /// Each distinct question, in the order first asked.
     asks: Vec<Raw>,
 }
 
@@ -109,7 +106,6 @@ impl<'w> Recorder<'w> {
     /// asked about.
     pub fn finish(self, roots: &[u32], bound: &Bound) -> Option<Trace> {
         let log = self.log.into_inner();
-        // Every file the run saw, in the order of the ids.
         let mut ids: Vec<u32> = roots.to_vec();
         for a in &log.asks {
             match a {
@@ -268,15 +264,11 @@ impl World for Recorder<'_> {
     }
 }
 
-/// A recorded question with a digest of its answer. Files are indices into
-/// [`Trace::files`].
 #[derive(Clone, Debug, PartialEq)]
 enum Ask {
     Facts {
         file: u32,
-        /// What the facts were a function of ([`World::facts_source`]).
         source: Option<u128>,
-        /// [`World::facts_digest`].
         digest: u64,
     },
     Targets {
@@ -310,19 +302,15 @@ enum Ask {
 /// (see the module documentation).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Trace {
-    /// The paths of the files the run saw, in the order of their ids.
     files: Vec<String>,
-    /// The roots, in the order they were bound.
     roots: Vec<u32>,
     asks: Vec<Ask>,
-    /// The result; its file ids are indices into `files`.
     bound: Bound,
 }
 
 fn digest_ids(ids: impl Iterator<Item = Option<u32>>) -> u64 {
     let mut h = Xxh3::new();
     for id in ids {
-        // A file outside the trace has no index: it never equals a recorded answer.
         h.update(&id.map_or(u64::MAX, u64::from).to_le_bytes());
     }
     h.digest()
@@ -346,8 +334,6 @@ fn digest_strings(xs: &[String]) -> u64 {
     h.digest()
 }
 
-/// `b` with every file id replaced by `f` of it; `None` when `f` has none for
-/// one.
 fn map_bound(b: &Bound, f: &dyn Fn(u32) -> Option<u32>) -> Option<Bound> {
     Some(Bound {
         deps: b
@@ -410,7 +396,6 @@ pub fn replay(trace: &mut Trace, w: &dyn World, roots: &[u32]) -> Option<Replaye
     static TARGETS: Span = Span::new("replay: targets of imports");
     static IMPORTERS: Span = Span::new("replay: importers");
     static RESOLVE: Span = Span::new("replay: specifiers and paths");
-    // The files, in the same relative order.
     let files_time = FILES.enter();
     let mut ids: Vec<u32> = Vec::with_capacity(trace.files.len());
     for path in &trace.files {
@@ -434,11 +419,8 @@ pub fn replay(trace: &mut Trace, w: &dyn World, roots: &[u32]) -> Option<Replaye
     }
     drop(files_time);
     let mut updated = false;
-    // The facts first: they are what an edit changes most often, and each takes a
-    // comparison of two numbers.
     for facts in [true, false] {
         if !facts {
-            // The importers of the modules the run asked about, in one pass over the edges.
             let _t = IMPORTERS.enter();
             let asked: Vec<u32> = trace
                 .asks
@@ -471,8 +453,6 @@ pub fn replay(trace: &mut Trace, w: &dyn World, roots: &[u32]) -> Option<Replaye
                     if source.is_some() && *source == now {
                         true
                     } else if w.facts_digest(f) == *digest {
-                        // (A file without a nameable source stays without one: nothing
-                        // to store again.)
                         if *source != now {
                             *source = now;
                             updated = true;
@@ -504,8 +484,6 @@ pub fn replay(trace: &mut Trace, w: &dyn World, roots: &[u32]) -> Option<Replaye
         files: ids,
     })
 }
-
-// ---- the stored form ----
 
 const MAGIC: &[u8; 8] = b"DTXTRAC1";
 
@@ -568,7 +546,6 @@ impl R<'_> {
         self.at += 8;
         Some(u64::from_le_bytes(b.try_into().ok()?))
     }
-    /// A count of items that each take at least one byte.
     fn len(&mut self) -> Option<usize> {
         let n = self.u32()? as usize;
         (n <= self.b.len() - self.at).then_some(n)

@@ -56,8 +56,12 @@ pub enum DaemonConnectorError {
 pub enum ForkError {
     #[error("daemon exited before we could connect")]
     Exited,
-    #[error("unable to spawn daemon: {0}")]
-    Spawn(#[from] std::io::Error),
+    #[error("unable to spawn daemon: {source}")]
+    Spawn {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -118,7 +122,6 @@ impl DaemonConnector {
             let conn = match self.get_connection(self.paths.sock_file.clone()).await {
                 Err(DaemonConnectorError::Watcher(_)) => continue,
                 Err(DaemonConnectorError::Socket(e)) => {
-                    // assume the server is not yet ready
                     debug!("socket error: {}", e);
                     tokio::time::sleep(DaemonConnector::SOCKET_ERROR_WAIT).await;
                     continue;
@@ -171,8 +174,12 @@ impl DaemonConnector {
 
     /// Starts the daemon process, returning its PID.
     async fn start_daemon(&self) -> Result<sysinfo::Pid, DaemonConnectorError> {
-        let binary_path =
-            std::env::current_exe().map_err(|e| DaemonConnectorError::Fork(e.into()))?;
+        let binary_path = std::env::current_exe().map_err(|e| {
+            DaemonConnectorError::Fork(ForkError::Spawn {
+                operation: "start_daemon",
+                source: e,
+            })
+        })?;
         let mut command =
             Self::daemon_command(binary_path, &self.repo_root, &self.custom_turbo_json_path);
 
@@ -182,7 +189,12 @@ impl DaemonConnector {
             .group()
             .kill_on_drop(false)
             .spawn()
-            .map_err(|e| DaemonConnectorError::Fork(e.into()))?;
+            .map_err(|e| {
+                DaemonConnectorError::Fork(ForkError::Spawn {
+                    operation: "start_daemon",
+                    source: e,
+                })
+            })?;
 
         group
             .inner()
@@ -248,7 +260,6 @@ impl DaemonConnector {
 
         #[cfg(not(target_os = "windows"))]
         let make_service = move |_| {
-            // we clone the reference counter here and move it into the async closure
             let path = path.clone();
             async move {
                 let stream = tokio::net::UnixStream::connect(path.as_path()).await?;
@@ -266,8 +277,6 @@ impl DaemonConnector {
             }
         };
 
-        // note, this endpoint is just a placeholder. the actual path is passed in via
-        // make_service
         Endpoint::from_static("http://[::]:50051")
             .timeout(Self::CONNECT_TIMEOUT)
             .connect_with_connector(tower::service_fn(make_service))
@@ -312,7 +321,6 @@ impl DaemonConnector {
             .get_owner()?
             .and_then(|p| system.process(sysinfo::Pid::from(p as usize)));
 
-        // if the pidfile is owned by the same pid as the one we found, kill it
         match owner {
             Some(owner) if pid == owner.pid() => {
                 debug!("killing dead server with pid: {}", pid);
@@ -324,18 +332,12 @@ impl DaemonConnector {
                 debug!("pidfile is owned by another process, ignoring");
                 Err(DaemonConnectorError::WrongPidProcess(pid, owner.pid()))
             }
-            // pidfile has no owner and has been cleaned up so we're ok
             None => Ok(()),
         }
     }
 
     #[tracing::instrument(skip(self))]
     async fn wait_for_socket(&self) -> Result<(), DaemonConnectorError> {
-        // Note that we don't care if this is our daemon
-        // or not. We started a process, but someone else could beat
-        // use to listening. That's fine, we'll check the version
-        // later. However, we need to ensure that _some_ pid file
-        // exists to protect against stale .sock files
         timeout(
             Self::SOCKET_TIMEOUT,
             wait_for_file(&self.paths.pid_file, WaitAction::Exists),
@@ -375,8 +377,12 @@ fn win(
 pub enum FileWaitError {
     #[error("failed to register notifier {0}")]
     Notify(#[from] notify::Error),
-    #[error("failed to wait for event {0}")]
-    Io(#[from] std::io::Error),
+    #[error("failed to wait for event {source}")]
+    Io {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("invalid path {0}")]
     InvalidPath(turbopath::AbsoluteSystemPathBuf),
 }
@@ -427,8 +433,6 @@ async fn wait_for_file(
             }) =>
             {
                 futures::executor::block_on(async {
-                    // if the receiver is dropped, it is because the future has
-                    // been cancelled, so we don't need to do anything
                     tx.send(()).await.ok();
                 })
             }
@@ -438,7 +442,12 @@ async fn wait_for_file(
     )?;
 
     debug!("creating {:?}", parent);
-    std::fs::create_dir_all(parent.as_path())?;
+    std::fs::create_dir_all(parent.as_path()).map_err(|source| {
+        crate::connector::FileWaitError::Io {
+            operation: "wait_for_file",
+            source,
+        }
+    })?;
 
     debug!("watching {:?}", parent);
     watcher.watch(parent.as_std_path(), notify::RecursiveMode::NonRecursive)?;
@@ -449,9 +458,6 @@ async fn wait_for_file(
         _ => return Ok(()),
     };
 
-    // this can only fail if the channel has been closed, which will
-    // always happen either after this call ends, or after this future
-    // is cancelled
     let _ = rx.recv().await;
 
     Ok(())
@@ -473,17 +479,12 @@ mod test {
         select,
         sync::{Mutex, oneshot::Sender},
     };
-    use tokio_stream::wrappers::ReceiverStream;
-    use tonic::{Request, Response, Status};
     use tower::ServiceBuilder;
     use tracing::info;
     use turbopath::AbsoluteSystemPathBuf;
 
     use super::*;
-    use crate::{
-        default_timeout_layer::DefaultTimeoutLayer,
-        proto::{self, PackageChangesRequest},
-    };
+    use crate::{default_timeout_layer::DefaultTimeoutLayer, proto};
 
     #[cfg(not(target_os = "windows"))]
     const NODE_EXE: &str = "node";
@@ -707,46 +708,10 @@ mod test {
             unimplemented!()
         }
 
-        async fn notify_outputs_written(
-            &self,
-            _req: tonic::Request<proto::NotifyOutputsWrittenRequest>,
-        ) -> tonic::Result<tonic::Response<proto::NotifyOutputsWrittenResponse>> {
-            unimplemented!()
-        }
-
-        async fn get_changed_outputs(
-            &self,
-            _req: tonic::Request<proto::GetChangedOutputsRequest>,
-        ) -> tonic::Result<tonic::Response<proto::GetChangedOutputsResponse>> {
-            unimplemented!()
-        }
-
-        async fn discover_packages(
-            &self,
-            _req: tonic::Request<proto::DiscoverPackagesRequest>,
-        ) -> Result<tonic::Response<proto::DiscoverPackagesResponse>, tonic::Status> {
-            unimplemented!()
-        }
-
         async fn discover_packages_blocking(
             &self,
             _req: tonic::Request<proto::DiscoverPackagesRequest>,
         ) -> Result<tonic::Response<proto::DiscoverPackagesResponse>, tonic::Status> {
-            unimplemented!()
-        }
-
-        type PackageChangesStream = ReceiverStream<Result<proto::PackageChangeEvent, Status>>;
-        async fn package_changes(
-            &self,
-            _req: Request<PackageChangesRequest>,
-        ) -> Result<Response<Self::PackageChangesStream>, Status> {
-            unimplemented!()
-        }
-
-        async fn get_file_hashes(
-            &self,
-            _req: tonic::Request<proto::GetFileHashesRequest>,
-        ) -> Result<tonic::Response<proto::GetFileHashesResponse>, tonic::Status> {
             unimplemented!()
         }
     }
@@ -757,7 +722,6 @@ mod test {
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
 
-        // set up the server
         let stream = async_stream::stream! {
             loop {
                 let Some(item) = rx.recv().await else { break };
@@ -782,12 +746,9 @@ mod test {
         let mut client = Endpoint::try_from("http://[::]:50051")
             .expect("this is a valid uri")
             .connect_with_connector(tower::service_fn(move |_| {
-                // when a connection is made, create a duplex stream and send it to the server
                 let tx = tx.clone();
                 async move {
                     let (client, server) = tokio::io::duplex(1024);
-                    // Server expects tokio::io::DuplexStream (implements Connected + AsyncRead +
-                    // AsyncWrite)
                     let server: Result<_, anyhow::Error> = Ok(server);
                     let client = hyper_util::rt::TokioIo::new(client);
                     tx.send(server).await.unwrap();
@@ -798,8 +759,6 @@ mod test {
             .map(TurbodClient::new)
             .unwrap();
 
-        // spawn the future for the server so that it responds to
-        // the hello request
         let server_fut = tokio::spawn(server_fut);
 
         let hello_resp: DaemonError = client
@@ -815,7 +774,6 @@ mod test {
 
         let shutdown_fut = connector.kill_live_server(client, Pid::from(1000));
 
-        // drive the futures to completion
         select! {
             _ = shutdown_fut => {}
             _ = server_fut => panic!("server should not have shut down first"),

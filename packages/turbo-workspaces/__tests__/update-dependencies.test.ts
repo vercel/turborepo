@@ -4,6 +4,7 @@ import fs from "fs-extra";
 import semver from "semver";
 import { describe, it, expect, jest } from "@jest/globals";
 import { Logger } from "../src/logger";
+import { getWorkspaceDetails } from "../src/get-workspace-details";
 import { MANAGERS } from "../src/managers";
 import type { PackageManager } from "../src/types";
 
@@ -67,7 +68,7 @@ async function convert(
   to: TestManager,
   version: string = VERSIONS[to]
 ) {
-  const project = await MANAGERS[from].read({ workspaceRoot: root });
+  const project = await getWorkspaceDetails({ root });
   await MANAGERS[to].create({
     project,
     to: { name: to, version },

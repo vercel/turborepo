@@ -4,10 +4,13 @@ version = "0.1.0"
 edition = { workspace = true }
 license = "MIT"
 
+[package.metadata]
+concept = "The record of a run: tracked while tasks execute, then printed, saved, or exported."
+
 [dependencies]
 chrono = { workspace = true }
 itertools = { workspace = true }
-rayon = "1"
+rayon = { workspace = true }
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true }
 svix-ksuid = { version = "0.7.0", features = ["serde"] }
@@ -16,13 +19,13 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "rt"] }
 tracing = { workspace = true }
 turbopath = { workspace = true }
+turborepo-blocking = { workspace = true }
 turborepo-cache = { workspace = true }
 turborepo-ci = { workspace = true }
-turborepo-config = { path = "../turborepo-config" }
+turborepo-config = { workspace = true }
 turborepo-env = { workspace = true }
-turborepo-log = { path = "../turborepo-log" }
+turborepo-log = { workspace = true }
 turborepo-otel = { workspace = true }
-turborepo-rayon-compat = { workspace = true }
 turborepo-repository = { workspace = true }
 turborepo-scm = { workspace = true }
 turborepo-secret = { workspace = true }
@@ -36,7 +39,10 @@ url = { workspace = true }
 pretty_assertions = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
-turborepo-errors = { workspace = true }
+turborepo-cargo = { workspace = true }
+turborepo-go = { workspace = true }
+turborepo-javascript = { workspace = true }
+turborepo-spanned = { workspace = true }
 
 [lints]
 workspace = true

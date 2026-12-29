@@ -64,21 +64,44 @@ pub fn stored_zip_entries(entries: &[(&str, &[u8])]) -> Vec<u8> {
     zip
 }
 
-/// Observe the real writer's root lock, without arbitrary sleeps or changing
-/// the contributor's environment. Only used by owned concurrent CLI fixtures.
+#[cfg(unix)]
+fn writer_lock(root: &Path) -> io::Result<Option<std::fs::File>> {
+    let Some(anchor) = crate::writer_storage::existing_lock_anchor(root)? else {
+        return Ok(None);
+    };
+    match std::fs::File::open(anchor) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(unix))]
+fn writer_lock(root: &Path) -> io::Result<Option<std::fs::File>> {
+    match std::fs::File::open(root.join(".turbo/setup-lock/writer")) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Observe the real writer's private lock anchor, without arbitrary sleeps or
+/// changing the contributor's environment. Only used by owned concurrent CLI
+/// fixtures.
 #[cfg(unix)]
 pub fn wait_for_writer(root: &Path) -> io::Result<()> {
     use std::{
         fs::TryLockError,
         time::{Duration, Instant},
     };
-    let file = fs::File::open(root)?;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        match file.try_lock() {
-            Err(TryLockError::WouldBlock) => return Ok(()),
-            Err(TryLockError::Error(error)) => return Err(error),
-            Ok(()) => file.unlock()?,
+        if let Some(file) = writer_lock(root)? {
+            match file.try_lock() {
+                Err(TryLockError::WouldBlock) => return Ok(()),
+                Err(TryLockError::Error(error)) => return Err(error),
+                Ok(()) => file.unlock()?,
+            }
         }
         if Instant::now() >= deadline {
             return Err(io::Error::new(
@@ -90,11 +113,13 @@ pub fn wait_for_writer(root: &Path) -> io::Result<()> {
     }
 }
 
-/// Whether a setup writer holds `root`'s lock right now. Like
+/// Whether a setup writer holds `root`'s writer lock right now. Like
 /// `wait_for_writer`, but never waits, so a Git hook on the writer's own
 /// thread can ask.
 pub fn writer_held(root: &Path) -> io::Result<bool> {
-    let file = fs::File::open(root)?;
+    let Some(file) = writer_lock(root)? else {
+        return Ok(false);
+    };
     match file.try_lock() {
         Err(fs::TryLockError::WouldBlock) => Ok(true),
         Err(fs::TryLockError::Error(error)) => Err(error),

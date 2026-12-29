@@ -6,13 +6,11 @@ use turborepo_env::EnvironmentVariablePairs;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-// Contains the environment variable inputs for the global hash
 pub struct GlobalEnvConfiguration<'a> {
     pub env: &'a [String],
     pub pass_through_env: Option<&'a [String]>,
 }
 
-// Contains the environment variables that impacted the global hash
 #[derive(Debug, Serialize)]
 pub struct GlobalEnvVarSummary<'a> {
     pub specified: GlobalEnvConfiguration<'a>,

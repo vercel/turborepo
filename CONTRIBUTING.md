@@ -35,7 +35,7 @@ You will need to have these dependencies installed on your machine to work on th
 ### Optional dependencies
 
 - [Bun](https://bun.sh) is required to build `@turbo/gen` (the `turbo gen` code generator). The `@turbo/gen` package is compiled into a standalone binary using `bun build --compile`.
-- [uv](https://docs.astral.sh/uv/getting-started/installation/) is required to run the Python workspace integration tests (`crates/turborepo/tests/uv_workspace_test.rs`); tests that execute uv skip when it is not installed.
+- [uv](https://docs.astral.sh/uv/getting-started/installation/) is required to run the Python workspace integration tests (`crates/turbo/tests/uv_workspace_test.rs`); tests that execute uv skip when it is not installed.
 - For running tests locally, `jq` and `zstd` are also required.
   - macOS: `brew install jq zstd`
   - Linux: `sudo apt update && sudo apt install jq zstd`
@@ -176,7 +176,7 @@ All output in Turborepo flows through `turborepo-log`. Use the following decisio
 
 | What you're writing              | Use this                                                               | Why                                                                                                                                        |
 | -------------------------------- | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| Internal debug/trace info        | `tracing::{debug,trace,info,warn}!`                                    | Developer diagnostics, filtered by `TURBO_LOG_VERBOSITY`. Not user-facing.                                                                 |
+| Internal debug/trace info        | `tracing::{debug,trace}!`                                              | Developer diagnostics, filtered by `TURBO_LOG_VERBOSITY`. Not user-facing.                                                                 |
 | User-facing warning/error/status | `turborepo_log::{warn,error,info}(Source::turbo(Subsystem::X), ...)`   | Renders in both terminal and TUI via sinks. Structured, sanitized.                                                                         |
 | Task child process output        | `TaskHandle::task_output(channel, bytes)`                              | Routes through `GroupingLayer` for grouped/passthrough buffering, then to sinks for rendering. `TerminalSink` adds per-line task prefixes. |
 | Task-scoped error/warning        | `task_handle.emit(LogEvent::new(Level::Error, Source::task(id), msg))` | Appears inline in the task's output stream (grouped with child process bytes).                                                             |

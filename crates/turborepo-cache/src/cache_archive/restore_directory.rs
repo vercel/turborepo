@@ -32,9 +32,7 @@ use turbopath::{
 
 use super::Error;
 
-/// Cache artifacts must never modify Git metadata, including nested
-/// repositories and case variants on case-insensitive filesystems.
-pub(super) fn validate_restore_path(path: &AnchoredSystemPath) -> Result<(), Error> {
+pub(crate) fn validate_restore_path(path: &AnchoredSystemPath) -> Result<(), Error> {
     if path
         .components()
         .any(|component| turbopath::is_git_metadata_component(component.as_str()))
@@ -47,22 +45,38 @@ pub(super) fn validate_restore_path(path: &AnchoredSystemPath) -> Result<(), Err
     Ok(())
 }
 
-pub fn restore_directory(
+pub(crate) fn restore_directory(
     dir_cache: &mut CachedDirTree,
     anchor: &AbsoluteSystemPath,
     entry: &Entry<impl io::Read>,
 ) -> Result<AnchoredSystemPathBuf, Error> {
-    let processed_name = AnchoredSystemPathBuf::from_system_path(&entry.path()?)?;
+    let processed_name =
+        AnchoredSystemPathBuf::from_system_path(&entry.path().map_err(|source| {
+            crate::cache_archive::Error::IO {
+                operation: "restore_directory",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            }
+        })?)?;
 
-    dir_cache.safe_mkdir_all(anchor, &processed_name, entry.header().mode()?)?;
+    dir_cache.safe_mkdir_all(
+        anchor,
+        &processed_name,
+        entry
+            .header()
+            .mode()
+            .map_err(|source| crate::cache_archive::Error::IO {
+                operation: "restore_directory",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?,
+    )?;
 
     Ok(processed_name)
 }
 
 #[cfg(any(unix, windows))]
 struct RestoredSymlink {
-    // Where the raw target resolved as of this entry, used to place entries
-    // written through the link.
     target: AnchoredSystemPathBuf,
     // The target exactly as written. Restoring it verbatim means the kernel,
     // not this restore, decides where the link points once every entry has
@@ -70,25 +84,15 @@ struct RestoredSymlink {
     raw: String,
 }
 
-pub struct CachedDirTree {
-    // Every supported platform derives restoration from a locked root directory.
+pub(crate) struct CachedDirTree {
     #[cfg(unix)]
     root: Rc<File>,
     #[cfg(windows)]
     root: File,
     #[cfg(windows)]
     root_path: AbsoluteSystemPathBuf,
-    // Directories opened for the most recent restore path, outermost first.
-    // Archives list entries in walk order, so consecutive entries share most
-    // of their parents. Reusing the already-opened descriptors avoids
-    // re-walking every component from the root per entry. Each descriptor was
-    // opened beneath its parent without following symlinks, exactly as a
-    // fresh walk would; the chain is cleared whenever this restore changes
-    // which symlinks it has created, since that can retarget a cached path.
     #[cfg(unix)]
     open_chain: RefCell<Vec<(String, Rc<File>)>>,
-    // Keys are physical, root-relative locations. This preserves
-    // archive-created internal symlinks without following their mutable paths.
     #[cfg(any(unix, windows))]
     restored_symlinks: HashMap<AnchoredSystemPathBuf, RestoredSymlink>,
     #[cfg(not(any(unix, windows)))]
@@ -100,10 +104,16 @@ pub struct CachedDirTree {
 }
 
 impl CachedDirTree {
-    pub fn new(initial_anchor: AbsoluteSystemPathBuf) -> Result<Self, Error> {
+    pub(crate) fn new(initial_anchor: AbsoluteSystemPathBuf) -> Result<Self, Error> {
         #[cfg(unix)]
         {
-            let root = open_restore_root(&initial_anchor)?;
+            let root = open_restore_root(&initial_anchor).map_err(|source| {
+                crate::cache_archive::Error::IO {
+                    operation: "new",
+                    source,
+                    backtrace: std::backtrace::Backtrace::capture(),
+                }
+            })?;
             Ok(Self {
                 root: Rc::new(root),
                 open_chain: RefCell::new(Vec::new()),
@@ -113,7 +123,11 @@ impl CachedDirTree {
 
         #[cfg(windows)]
         {
-            let root = open_windows_restore_root(&initial_anchor)?;
+            let root = open_windows_restore_root(&initial_anchor).map_err(|source| Error::IO {
+                operation: "restore_root",
+                source,
+                backtrace: Backtrace::capture(),
+            })?;
             Ok(Self {
                 root,
                 root_path: initial_anchor,
@@ -132,7 +146,7 @@ impl CachedDirTree {
     }
 
     #[cfg(any(unix, windows))]
-    pub fn record_symlink(
+    pub(crate) fn record_symlink(
         &mut self,
         path: AnchoredSystemPathBuf,
         logical_target: AnchoredSystemPathBuf,
@@ -159,8 +173,6 @@ impl CachedDirTree {
                 raw: raw_target.to_owned(),
             },
         );
-        // The symlink about to be written may replace a directory held open
-        // in the chain.
         #[cfg(unix)]
         self.open_chain.get_mut().clear();
         Ok(physical_target)
@@ -178,11 +190,10 @@ impl CachedDirTree {
     }
 
     #[cfg(any(unix, windows))]
-    pub fn forget_symlink(&mut self, path: &AnchoredSystemPath) -> Result<(), Error> {
+    pub(crate) fn forget_symlink(&mut self, path: &AnchoredSystemPath) -> Result<(), Error> {
         let physical_path = self.physical_entry_path(path)?;
         #[cfg_attr(windows, allow(unused_variables))]
         let removed = self.restored_symlinks.remove(&physical_path).is_some();
-        // Paths beneath the forgotten symlink no longer expand through it.
         #[cfg(unix)]
         if removed {
             self.open_chain.get_mut().clear();
@@ -191,17 +202,17 @@ impl CachedDirTree {
     }
 
     #[cfg(unix)]
-    pub fn symlink_target_is_dir(&self, _target: &AnchoredSystemPath) -> bool {
+    pub(crate) fn symlink_target_is_dir(&self, _target: &AnchoredSystemPath) -> bool {
         false
     }
 
     #[cfg(windows)]
-    pub fn symlink_target_is_dir(&self, target: &AnchoredSystemPath) -> bool {
+    pub(crate) fn symlink_target_is_dir(&self, target: &AnchoredSystemPath) -> bool {
         self.root_path.resolve(target).as_path().is_dir()
     }
 
     #[cfg(any(unix, windows))]
-    pub fn safe_mkdir_all(
+    pub(crate) fn safe_mkdir_all(
         &mut self,
         _anchor: &AbsoluteSystemPath,
         processed_name: &AnchoredSystemPath,
@@ -214,8 +225,6 @@ impl CachedDirTree {
         Ok(())
     }
 
-    /// Opens and retains the destination's parent directory so a later path
-    /// swap cannot redirect the final filesystem operation.
     #[cfg(any(unix, windows))]
     pub(crate) fn destination(
         &self,
@@ -239,7 +248,13 @@ impl CachedDirTree {
             let directory = self.open_or_create_directory(&expanded_parent, 0o755)?;
             Ok(RestoreDestination {
                 directory,
-                file_name: path_component_cstring(file_name)?,
+                file_name: path_component_cstring(file_name).map_err(|source| {
+                    crate::cache_archive::Error::IO {
+                        operation: "destination",
+                        source,
+                        backtrace: std::backtrace::Backtrace::capture(),
+                    }
+                })?,
             })
         }
 
@@ -325,14 +340,11 @@ impl CachedDirTree {
         Ok(expanded)
     }
 
-    /// Resolves every link this restore wrote against the finished tree. A
-    /// later entry can replace a directory that an earlier link's target
-    /// climbed through, which retargets that accepted link, so only the
-    /// complete link graph says where each link really points. A link that
-    /// leaves the anchor is removed rather than left behind for the next
-    /// reader to follow.
     #[cfg(any(unix, windows))]
-    pub fn validate_restored_symlinks(&self, anchor: &AbsoluteSystemPath) -> Result<(), Error> {
+    pub(crate) fn validate_restored_symlinks(
+        &self,
+        anchor: &AbsoluteSystemPath,
+    ) -> Result<(), Error> {
         let real_anchor = anchor.to_realpath()?;
         let mut failure = None;
 
@@ -381,11 +393,14 @@ impl CachedDirTree {
                 continue;
             }
             chain.truncate(depth);
-            directory = Rc::new(open_or_create_directory_at(
-                directory.as_raw_fd(),
-                component,
-                mode & 0o777,
-            )?);
+            directory = Rc::new(
+                open_or_create_directory_at(directory.as_raw_fd(), component, mode & 0o777)
+                    .map_err(|source| crate::cache_archive::Error::IO {
+                        operation: "open_or_create_directory",
+                        source,
+                        backtrace: std::backtrace::Backtrace::capture(),
+                    })?,
+            );
             chain.push((component.to_owned(), directory.clone()));
         }
         Ok(directory)
@@ -398,10 +413,20 @@ impl CachedDirTree {
         _mode: u32,
     ) -> Result<WindowsDirectory, Error> {
         let mut current_path = self.root_path.clone();
-        let mut handles = vec![self.root.try_clone()?];
+        let mut handles = vec![self.root.try_clone().map_err(|source| Error::IO {
+            operation: "open_or_create_directory",
+            source,
+            backtrace: Backtrace::capture(),
+        })?];
         for component in path.components() {
             current_path = current_path.join_component(component.as_str());
-            handles.push(open_or_create_windows_directory(&current_path)?);
+            handles.push(
+                open_or_create_windows_directory(&current_path).map_err(|source| Error::IO {
+                    operation: "open_or_create_directory",
+                    source,
+                    backtrace: Backtrace::capture(),
+                })?,
+            );
         }
         Ok(WindowsDirectory {
             handles,
@@ -463,7 +488,7 @@ impl CachedDirTree {
 
         for (idx, component) in components.iter().enumerate() {
             current_anchored = Some(match &current_anchored {
-                None => AnchoredSystemPathBuf::from_raw(component.as_str())?,
+                None => AnchoredSystemPathBuf::try_from(component.as_str())?,
                 Some(p) => AnchoredSystemPath::new(p.as_str())?.join_component(component.as_str()),
             });
 
@@ -508,9 +533,6 @@ impl CachedDirTree {
     }
 }
 
-/// Removes a link the restore wrote, without following it. A link left behind
-/// by a failed restore is worse than a missing one, because it still points
-/// where it pointed when it was accepted.
 #[cfg(any(unix, windows))]
 fn remove_restored_symlink(anchor: &AbsoluteSystemPath, path: &AnchoredSystemPath) {
     let link = anchor.resolve(path);
@@ -615,34 +637,43 @@ pub(crate) struct RestoreDestination {
 
 #[cfg(unix)]
 impl RestoreDestination {
-    /// Writes the file and returns its metadata as of the final write, when
-    /// available, so callers need not stat the path again.
-    pub fn write_regular(
+    pub(crate) fn write_regular(
         &self,
         reader: &mut impl io::Read,
         mode: u32,
     ) -> Result<Option<std::fs::Metadata>, Error> {
-        // Always write a new inode. Opening an existing leaf directly could
-        // modify an out-of-tree hardlink or follow a symlink. Staging under a
-        // temporary name is avoided because a killed restore would leave that
-        // name behind for the next cache save to archive.
-        let mut file = create_new_file_at(self.directory.as_raw_fd(), &self.file_name, mode)?;
+        let mut file = create_new_file_at(self.directory.as_raw_fd(), &self.file_name, mode)
+            .map_err(|source| crate::cache_archive::Error::IO {
+                operation: "write_regular",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         if let Err(error) = io::copy(reader, &mut file) {
             drop(file);
             unlink_at(self.directory.as_raw_fd(), &self.file_name, 0).ok();
-            return Err(error.into());
+            return Err(crate::cache_archive::Error::IO {
+                operation: "write_regular",
+                source: error,
+                backtrace: std::backtrace::Backtrace::capture(),
+            });
         }
 
         Ok(file.metadata().ok())
     }
 
-    pub fn write_symlink(&self, target: &str, _target_is_dir: bool) -> Result<(), Error> {
-        let target = CString::new(target).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "symlink target contains NUL byte",
-            )
-        })?;
+    pub(crate) fn write_symlink(&self, target: &str, _target_is_dir: bool) -> Result<(), Error> {
+        let target = CString::new(target)
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "symlink target contains NUL byte",
+                )
+            })
+            .map_err(|source| crate::cache_archive::Error::IO {
+                operation: "write_symlink",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         let parent_fd = self.directory.as_raw_fd();
         for _ in 0..16 {
             let result =
@@ -652,17 +683,29 @@ impl RestoreDestination {
             }
             let error = io::Error::last_os_error();
             if error.kind() != io::ErrorKind::AlreadyExists {
-                return Err(error.into());
+                return Err(crate::cache_archive::Error::IO {
+                    operation: "write_symlink",
+                    source: error,
+                    backtrace: std::backtrace::Backtrace::capture(),
+                });
             }
-            // An empty directory may be replaced by a symlink, as before.
-            remove_entry_at(parent_fd, &self.file_name, true)?;
+            remove_entry_at(parent_fd, &self.file_name, true).map_err(|source| {
+                crate::cache_archive::Error::IO {
+                    operation: "write_symlink",
+                    source,
+                    backtrace: std::backtrace::Backtrace::capture(),
+                }
+            })?;
         }
 
-        Err(io::Error::other(format!(
-            "cache restore destination changed repeatedly: {:?}",
-            self.file_name
-        ))
-        .into())
+        Err(Error::IO {
+            operation: "write_symlink",
+            source: io::Error::other(format!(
+                "cache restore destination changed repeatedly: {:?}",
+                self.file_name
+            )),
+            backtrace: std::backtrace::Backtrace::capture(),
+        })
     }
 }
 
@@ -677,24 +720,31 @@ pub(crate) struct RestoreDestination {
 
 #[cfg(windows)]
 impl RestoreDestination {
-    /// Returns `None` for the metadata: callers stat the final path instead.
-    pub fn write_regular(
+    pub(crate) fn write_regular(
         &self,
         reader: &mut impl io::Read,
         _mode: u32,
     ) -> Result<Option<std::fs::Metadata>, Error> {
         let destination = self.parent_path.join_component(&self.file_name);
-        let mut file = create_new_windows_file(&destination)?;
+        let mut file = create_new_windows_file(&destination).map_err(|source| Error::IO {
+            operation: "write_regular",
+            source,
+            backtrace: Backtrace::capture(),
+        })?;
         if let Err(error) = io::copy(reader, &mut file) {
             drop(file);
             remove_windows_entry(&destination).ok();
-            return Err(error.into());
+            return Err(Error::IO {
+                operation: "write_regular",
+                source: error,
+                backtrace: Backtrace::capture(),
+            });
         }
 
         Ok(None)
     }
 
-    pub fn write_symlink(&self, target: &str, target_is_dir: bool) -> Result<(), Error> {
+    pub(crate) fn write_symlink(&self, target: &str, target_is_dir: bool) -> Result<(), Error> {
         let destination = self.parent_path.join_component(&self.file_name);
         for _ in 0..16 {
             let result = if target_is_dir {
@@ -705,22 +755,32 @@ impl RestoreDestination {
             match result {
                 Ok(()) => return Ok(()),
                 Err(error) if error.is_io_error(io::ErrorKind::AlreadyExists) => {
-                    remove_existing_windows_entry(&destination)?;
+                    remove_existing_windows_entry(&destination).map_err(|source| Error::IO {
+                        operation: "write_symlink",
+                        source,
+                        backtrace: Backtrace::capture(),
+                    })?;
                 }
-                Err(error) => return Err(io::Error::other(error).into()),
+                Err(error) => {
+                    return Err(Error::IO {
+                        operation: "write_symlink",
+                        source: io::Error::other(error),
+                        backtrace: Backtrace::capture(),
+                    });
+                }
             }
         }
 
-        Err(io::Error::other(format!(
-            "cache restore destination changed repeatedly: {destination}"
-        ))
-        .into())
+        Err(Error::IO {
+            operation: "write_symlink",
+            source: io::Error::other(format!(
+                "cache restore destination changed repeatedly: {destination}"
+            )),
+            backtrace: Backtrace::capture(),
+        })
     }
 }
 
-/// Creates `path` as a new file, removing any existing entry first. Creating
-/// with `CREATE_NEW` guarantees the handle refers to a file this call created,
-/// so restored bytes can never reach an existing hardlink or reparse point.
 #[cfg(windows)]
 fn create_new_windows_file(path: &AbsoluteSystemPath) -> io::Result<File> {
     use windows_sys::Win32::Storage::FileSystem::{
@@ -758,8 +818,6 @@ fn create_new_windows_file(path: &AbsoluteSystemPath) -> io::Result<File> {
     )))
 }
 
-/// Removes an entry without following it. An entry that is already gone
-/// counts as removed.
 #[cfg(windows)]
 fn remove_existing_windows_entry(path: &AbsoluteSystemPath) -> io::Result<()> {
     match remove_windows_entry(path) {
@@ -852,11 +910,6 @@ fn unlink_at(parent_fd: i32, component: &CString, flags: i32) -> io::Result<()> 
     Ok(())
 }
 
-/// Creates `name` as a new regular file beneath `parent_fd`, removing any
-/// existing non-directory entry first. `O_EXCL` guarantees the returned
-/// descriptor refers to an inode this call created, so restored bytes can
-/// never reach an existing hardlink or follow a symlink, even if the entry is
-/// swapped between the removal and the create.
 #[cfg(unix)]
 fn create_new_file_at(parent_fd: i32, name: &CString, mode: u32) -> io::Result<File> {
     let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
@@ -879,9 +932,6 @@ fn create_new_file_at(parent_fd: i32, name: &CString, mode: u32) -> io::Result<F
     )))
 }
 
-/// Removes the entry `name` beneath `parent_fd` without following it. A
-/// directory is removed only when `allow_empty_directory` is set and it is
-/// empty. An entry that is already gone counts as removed.
 #[cfg(unix)]
 fn remove_entry_at(parent_fd: i32, name: &CString, allow_empty_directory: bool) -> io::Result<()> {
     let error = match unlink_at(parent_fd, name, 0) {
@@ -940,18 +990,13 @@ fn check_path(
 
     let combined_path = accumulated_anchor.resolve(segment);
     let Ok(file_info) = combined_path.symlink_metadata() else {
-        // Getting an error here means we failed to stat the path.
-        // Assume that means we're safe and continue.
         return Ok(combined_path);
     };
 
-    // If we don't have a symlink, it's safe
     if !file_info.is_symlink() {
         return Ok(combined_path);
     }
 
-    // Check the real target of any existing path prefix so archive-created
-    // symlink chains cannot hide an escape behind lexical cleaning.
     let link_target = combined_path.read_link()?;
     debug!(
         "link source: {:?}, link target {:?}",

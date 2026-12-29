@@ -2,8 +2,6 @@
 
 use super::*;
 
-// A stand-in for the managed toolchain: it logs its environment and arguments,
-// then follows the scenario written next to it.
 #[cfg(unix)]
 const FAKE_GO: (&str, &str) = (
     "bin/go",
@@ -129,7 +127,6 @@ fn prefetch_downloads_modules_with_the_locked_toolchain_only() {
         "GOTOOLCHAIN=local GOPROXY=inherited list -mod=readonly -m -f \
          {{.GoMod}}\nGOTOOLCHAIN=local GOPROXY=inherited mod download\n"
     );
-    // go runs in the ordinary canonical root, never a Windows `\\?\` path.
     let root = canonical(&f.temp.path().join("repo")).unwrap();
     assert_eq!(f.read("cwd").trim_end(), root.to_str().unwrap());
     assert_eq!(f.committed(), before);

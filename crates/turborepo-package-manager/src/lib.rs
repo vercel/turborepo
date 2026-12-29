@@ -4,9 +4,17 @@
 //! installation capabilities, filesystem access, or runtime invocation lives
 //! here. Consumers retain their own grammar, bounds, policy, and diagnostics.
 
+use serde::Serialize;
 use serde_json::Value;
+use ts_rs::TS;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A JavaScript package manager family, named after the binary it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(
+    rename = "PackageManagerFamily",
+    export_to = "../../../packages/turbo-utils/src/generated/repo-description.ts"
+)]
 pub enum Family {
     Aube,
     Bun,

@@ -1,9 +1,7 @@
-//! Manifest-derived package inputs, separate from authoritative task knowledge.
-
 use std::collections::HashMap;
 
+use globwalk::PatternSet;
 use turbopath::AbsoluteSystemPathBuf;
-use wax::Program;
 
 /// Match changed paths, including deletions, rather than testing existence on
 /// disk. Ignoring exclusions over-approximates global inputs without false
@@ -17,10 +15,8 @@ pub fn global_inputs_changed(patterns: &[String], files: &[String]) -> bool {
             if pattern.contains('$') {
                 return true;
             }
-            match wax::Glob::new(pattern) {
-                Ok(glob) => files
-                    .iter()
-                    .any(|file| glob.is_match(std::path::Path::new(file))),
+            match PatternSet::new(&[pattern], &[] as &[&str]).matcher() {
+                Ok(matcher) => files.iter().any(|file| matcher.is_match(file)),
                 Err(_) => true,
             }
         })
@@ -28,7 +24,7 @@ pub fn global_inputs_changed(patterns: &[String], files: &[String]) -> bool {
 
 use crate::package_graph::{PackageGraph, PackageName};
 
-pub(crate) fn ancestor_configuration_paths(
+pub fn ancestor_configuration_paths(
     root: &turbopath::AbsoluteSystemPath,
     manifest: &turbopath::AbsoluteSystemPath,
     files: &[&str],
@@ -156,5 +152,46 @@ impl StaticAffectedness {
         graph
             .affected_relationships()
             .affected_by_with_inputs(seeds, &inputs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::global_inputs_changed;
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn global_inputs_changed_matches_patterns_and_is_conservative_for_invalid() {
+        assert!(global_inputs_changed(
+            &strings(&["config/*.yaml"]),
+            &strings(&["config/ci.yaml"])
+        ));
+        assert!(!global_inputs_changed(
+            &strings(&["config/*.yaml"]),
+            &strings(&["src/index.ts"])
+        ));
+        assert!(global_inputs_changed(
+            &strings(&["config"]),
+            &strings(&["config/nested/ci.yaml"])
+        ));
+        assert!(
+            !global_inputs_changed(&strings(&["!config/*.yaml"]), &strings(&["config/ci.yaml"])),
+            "exclusions do not cause a global change"
+        );
+        assert!(global_inputs_changed(
+            &strings(&["[invalid"]),
+            &strings(&["config/ci.yaml"])
+        ));
+        assert!(global_inputs_changed(
+            &strings(&["$TURBO_ROOT$/config/*.yaml"]),
+            &strings(&["config/ci.yaml"])
+        ));
+        assert!(global_inputs_changed(
+            &strings(&["$ENV_VAR/config.yaml"]),
+            &strings(&["config/ci.yaml"])
+        ));
     }
 }

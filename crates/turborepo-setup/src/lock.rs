@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
-use crate::node_discovery::UniqueJson;
+use crate::{AdapterId, node_discovery::UniqueJson};
 
 pub mod additional;
 mod io;
@@ -238,7 +238,6 @@ impl Lock {
         if bytes.len() > MAX_LOCK_BYTES {
             return Err(Error::TooLarge);
         }
-        // The recursive duplicate-key visitor keeps serde_json's depth limit.
         let UniqueJson(value) = serde_json::from_slice(bytes).map_err(|_| Error::Json)?;
         if value
             .get("tools")
@@ -274,11 +273,15 @@ impl Lock {
             {
                 return Err(Error::Invalid("expected exact release identity"));
             }
-            // Current builtins share npm exact identity. Other adapters own their
-            // normalization (Rust nightlies and Go prereleases are not npm ranges).
             if matches!(
-                tool.adapter.as_str(),
-                "node" | "npm" | "pnpm" | "yarn" | "bun"
+                AdapterId::parse(&tool.adapter),
+                Some(
+                    AdapterId::Node
+                        | AdapterId::Npm
+                        | AdapterId::Pnpm
+                        | AdapterId::Yarn
+                        | AdapterId::Bun
+                )
             ) {
                 let version = crate::VersionRequest::parse(&tool.version)
                     .map_err(|_| Error::Invalid("expected canonical exact builtin version"))?;
@@ -289,13 +292,14 @@ impl Lock {
                     return Err(Error::Invalid("expected canonical exact builtin version"));
                 }
             }
-            // uv and CPython releases share canonical `X.Y.Z` identities.
-            if matches!(tool.adapter.as_str(), "uv" | "python")
-                && crate::uv::exact_release(&tool.version).is_none()
+            if matches!(
+                AdapterId::parse(&tool.adapter),
+                Some(AdapterId::Uv | AdapterId::Python)
+            ) && crate::uv::exact_release(&tool.version).is_none()
             {
                 return Err(Error::Invalid("expected canonical exact release"));
             }
-            if tool.adapter == "go"
+            if tool.adapter == AdapterId::Go.as_str()
                 && crate::go_discovery::GoVersion::parse(&tool.version)
                     .is_none_or(|v| !v.is_toolchain() || v.to_string() != tool.version)
             {
@@ -308,7 +312,7 @@ impl Lock {
                 return Err(Error::Invalid("too many semantic options"));
             }
             for (key, values) in &tool.options {
-                if tool.adapter == additional::ADAPTER && key == additional::SOURCE {
+                if tool.adapter == AdapterId::Artifact.as_str() && key == additional::SOURCE {
                     if !matches!(values.as_slice(), [source]
                         if turborepo_turbo_json::registry_package(source).is_some())
                     {
@@ -347,8 +351,8 @@ impl Lock {
                             return Err(Error::Invalid("invalid artifact part name"));
                         }
                         validate_artifact(artifact)?;
-                        // Every other part keeps the SHA-256 its adapter verifies.
-                        if artifact.sha512.is_some() && (tool.adapter != "pnpm" || part != "native")
+                        if artifact.sha512.is_some()
+                            && (tool.adapter != AdapterId::Pnpm.as_str() || part != "native")
                         {
                             return Err(Error::Invalid("only native pnpm parts may pin SHA-512"));
                         }
@@ -392,7 +396,6 @@ impl Lock {
                 }
             }
         }
-        // Constructors obey the same raw document bound as parsing.
         if serde_json::to_vec(&document)
             .map_err(|_| Error::Json)?
             .len()
@@ -447,8 +450,6 @@ fn declarations(values: &[Declaration]) -> Result<(), Error> {
     Ok(())
 }
 pub fn validate_source(source: &str) -> Result<(), Error> {
-    // Never echo source metadata in diagnostics. Query parameters can carry
-    // secrets.
     let authority = source
         .strip_prefix("https://")
         .and_then(|rest| rest.split('/').next())
@@ -544,7 +545,6 @@ pub fn validate_artifact(value: &Artifact) -> Result<(), Error> {
     Ok(())
 }
 
-// Conservative root-relative ASCII paths, portable across every supported OS.
 fn portable_path(value: &str) -> bool {
     if value.is_empty() || value.len() > 1024 || value.split('/').count() > 32 {
         return false;

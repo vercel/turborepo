@@ -253,9 +253,6 @@ pub struct Wrapper {
     pub via: String,
 }
 
-/// Whether an unknown URL expression is the current URL: the request's own URL
-/// (server code reading the incoming request), or an empty or query-only URL
-/// (relative to the current page). It adds no route.
 pub(crate) fn is_self_url(reason: &str) -> bool {
     let reason = Source::split(reason).0;
     if reason == "empty URL" || reason.starts_with("query-only URL") {
@@ -304,7 +301,6 @@ pub fn to_patterns(tpls: &[Tpl], prefix: Option<&str>) -> (Vec<UrlPat>, Vec<Stri
         if let Some(p) = prefix {
             apply_prefix(&mut t, p);
         }
-        // Not a URL: an opaque string (an SWR cache key, a name).
         if let Some(Piece::Lit(l)) = t.first() {
             let url_like = l.is_empty()
                 || ["/", "?", "#", "http:", "https:"]
@@ -315,8 +311,6 @@ pub fn to_patterns(tpls: &[Tpl], prefix: Option<&str>) -> (Vec<UrlPat>, Vec<Stri
             }
         }
         match UrlPat::from_pieces(&t) {
-            // Only an origin-relative wildcard (`${origin}${path}`, `http://localhost:${port}/${p}`):
-            // pins down nothing, so an uncertainty rather than a match of every route.
             Ok(u)
                 if u.open_tail
                     && !u.segs.iter().flatten().any(|p| matches!(p, Part::Lit(_)))
@@ -331,8 +325,6 @@ pub fn to_patterns(tpls: &[Tpl], prefix: Option<&str>) -> (Vec<UrlPat>, Vec<Stri
             {
                 unresolved.push(path_source(&t).tag(&format!("origin-relative wildcard `{u}`")));
             }
-            // A prefix glued to an unknown path that the request, storage or an input
-            // supplies (`/api${location.pathname}`): any URL, whatever the code contains.
             Ok(u)
                 if u.open_tail
                     && matches!(
@@ -354,9 +346,6 @@ pub fn to_patterns(tpls: &[Tpl], prefix: Option<&str>) -> (Vec<UrlPat>, Vec<Stri
     (urls, unresolved)
 }
 
-/// How deep function-valued URL arguments are expanded, and how many expansions
-/// one [`arg_value`] call may make. Past either limit the argument is an
-/// unresolved URL, not another recursive step.
 const MAX_ARG_DEPTH: u32 = 32;
 const MAX_ARG_WORK: u32 = 256;
 const ARG_BUDGET_REASON: &str = "function-valued URL argument exceeded the static scan budget";
@@ -394,9 +383,6 @@ fn arg_value_limited(
         return unresolved_url_arg();
     }
     let (a, b) = range;
-    // A function argument (SWR infinite `getKey`): its results. Nested function
-    // values share this call's depth and work budget. Exceeding it keeps an
-    // unresolved URL instead of walking further.
     if let Some(rs) = f.function_results(a, b) {
         let mut v = Vec::new();
         for (x, y) in rs {
@@ -409,7 +395,6 @@ fn arg_value_limited(
         return v;
     }
     use turborepo_trace_lang_js::lexer::TokKind;
-    // An array key (`useSWR([url, id], ...)`): the first element.
     if f.kind(a) == TokKind::LBracket
         && f.closer(a) == Some(b - 1)
         && let Some(&(x, y)) = f.split_commas(a + 1, b - 1).first()
@@ -455,7 +440,6 @@ pub fn scan_file(
     let sites = call_sites(&f);
     for cs in &sites {
         let style = if cs.is_new { Style::New } else { Style::Call };
-        // A table entry, or a wrapper.
         let (api_name, kind, arg, field, prefix) = if let Some(a) = apis.iter().find(|a| {
             a.style == style && a.name == cs.path && a.module.as_deref() == cs.module.as_deref()
         }) {
@@ -552,9 +536,6 @@ fn wrapper_matches(
     }
 }
 
-/// If the URL argument is a parameter of the enclosing function:
-/// `Some(Some(wrapper))` for a named function, `Some(None)` for an anonymous
-/// callback passed to another URL site, `None` otherwise.
 #[allow(clippy::too_many_arguments)]
 fn forward(
     files: &Files<'_>,
@@ -569,7 +550,6 @@ fn forward(
 ) -> Option<Option<Wrapper>> {
     use turborepo_trace_lang_js::lexer::TokKind;
     let (mut a, mut b) = range;
-    // `x as string`, `x!`, `String(x)`, `x.toString()`.
     while b > a + 1 {
         if f.kind(b - 1) == TokKind::Bang {
             b -= 1;
@@ -612,7 +592,6 @@ fn forward(
             }))
         }
         None => {
-            // An anonymous callback: forwarded if it is an argument of a URL site.
             let c = f.enclosing_call(fd.start)?;
             let mut start = c;
             while start >= 2
@@ -643,7 +622,6 @@ fn forward(
     }
 }
 
-/// `<Tag ... attr=...>` sites for JSX table entries.
 pub(crate) fn scan_jsx(ev: &Eval<'_, '_>, f: &Rc<JsFile>, apis: &[UrlApi]) -> Vec<UrlSite> {
     let jsx: Vec<&UrlApi> = apis.iter().filter(|a| a.style == Style::Jsx).collect();
     if jsx.is_empty() {
@@ -654,7 +632,6 @@ pub(crate) fn scan_jsx(ev: &Eval<'_, '_>, f: &Rc<JsFile>, apis: &[UrlApi]) -> Ve
     let mut i = 0;
     while let Some(k) = memchr_lt(src, i) {
         i = k + 1;
-        // Tag name.
         let mut e = k + 1;
         while e < src.len() && (src[e].is_ascii_alphanumeric() || src[e] == b'.' || src[e] == b'_')
         {
@@ -664,7 +641,6 @@ pub(crate) fn scan_jsx(ev: &Eval<'_, '_>, f: &Rc<JsFile>, apis: &[UrlApi]) -> Ve
             continue;
         }
         let tag = String::from_utf8_lossy(&src[k + 1..e]).into_owned();
-        // Resolve the tag: an import, or a lowercase intrinsic.
         let (module, name) = if tag.chars().next().is_some_and(char::is_lowercase) {
             (None, tag.clone())
         } else {
@@ -674,12 +650,6 @@ pub(crate) fn scan_jsx(ev: &Eval<'_, '_>, f: &Rc<JsFile>, apis: &[UrlApi]) -> Ve
         let known = jsx
             .iter()
             .find(|a| a.module.as_deref() == module.as_deref() && a.name == name);
-        // A component that is given an `href` is a link of the app: a wrapper that
-        // hands its props to `next/link` (`<Link {...props}>`), a link or
-        // button of a design system, a package's component. Where it sends the
-        // visitor is the attribute at its use, whatever the component does with
-        // it, so the use is the site; nothing is assumed about names other than
-        // `href`, the DOM's own.
         let component = tag.contains('.') || tag.starts_with(|c: char| c.is_ascii_uppercase());
         let (attr, kind, prefix) = match known {
             Some(a) => (
@@ -690,7 +660,6 @@ pub(crate) fn scan_jsx(ev: &Eval<'_, '_>, f: &Rc<JsFile>, apis: &[UrlApi]) -> Ve
             None if component => ("href", UrlUse::Navigation, None),
             None => continue,
         };
-        // Attributes until `>` at brace depth 0.
         let mut j = e;
         let mut depth = 0i32;
         let mut found = None;
@@ -738,11 +707,9 @@ pub(crate) fn scan_jsx(ev: &Eval<'_, '_>, f: &Rc<JsFile>, apis: &[UrlApi]) -> Ve
                 )]]
             }
             Some(b'{') => {
-                // Find the token range inside the braces.
                 let start_off = v as u32 + 1;
                 let a_tok = f.toks.iter().position(|t| t.start >= start_off);
                 let Some(a_tok) = a_tok else { continue };
-                // The opening brace token may or may not exist; use the expression end.
                 let b_tok = f.expr_end(a_tok, f.toks.len());
                 if b_tok <= a_tok {
                     continue;
@@ -752,8 +719,6 @@ pub(crate) fn scan_jsx(ev: &Eval<'_, '_>, f: &Rc<JsFile>, apis: &[UrlApi]) -> Ve
             _ => continue,
         };
         let (urls, unresolved) = if all_unknown(&tpls) {
-            // `<form action={serverAction}>`: a function (a server action reached by
-            // import), not a URL.
             if attr == "action" {
                 continue;
             }
@@ -793,7 +758,10 @@ mod tests {
 
     fn fetch_arg(code: &str) -> Vec<Tpl> {
         let resolver = SimpleResolver::default();
-        let files = Files::new(&resolver);
+        let fs = turborepo_trace_core::Fsx::new(std::sync::Arc::new(
+            turborepo_trace_core::DirCache::new(),
+        ));
+        let files = Files::new(&resolver, &fs);
         let f = files.insert(JsFile::parse(
             Path::new("/app/x.tsx"),
             code.as_bytes().to_vec(),
