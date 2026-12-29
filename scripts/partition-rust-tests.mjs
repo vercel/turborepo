@@ -166,12 +166,35 @@ function targetNames(names) {
     : undefined;
 }
 
+function exactSkipArgs(names) {
+  if (!Array.isArray(names) || !names.length) return [];
+  const args = ["--", "--exact"];
+  // The workflow splits on whitespace. Count the entire ASCII suffix, spaces included.
+  let bytes = " -- --exact".length;
+  let previous = "";
+  for (const name of names) {
+    if (typeof name !== "string") return [];
+    bytes += " --skip=".length + name.length;
+    if (
+      bytes > 8 * 1024 ||
+      name <= previous ||
+      !/^[a-zA-Z_][a-zA-Z0-9_]*(?:::[a-zA-Z_][a-zA-Z0-9_]*)*$/.test(name)
+    ) {
+      return [];
+    }
+    args.push(`--skip=${name}`);
+    previous = name;
+  }
+  return args;
+}
+
 function cargoInvocations({
   crates,
   shard,
   total,
   binaries,
   libraries,
+  skipExact,
   features,
   platform
 }) {
@@ -235,19 +258,14 @@ function cargoInvocations({
   if (lib.length) filtered.push([...lib, "--lib"]);
   if (doc.length) filtered.push([...doc, "--doc"]);
   const invocations = [full, ...filtered].filter((args) => args.length);
+  const skips = exactSkipArgs(skipExact);
   // The CLI suite also contains non-trace tests. Keep those running.
   for (const args of invocations) {
     if (
       args.some((arg, i) => arg === "-p" && args[i + 1] === "turbo") &&
       (!args.includes("--test") || args.includes("cli"))
     ) {
-      args.push(
-        "--",
-        "--skip",
-        "experimental_trace_test::",
-        "--skip",
-        "trace_task_definitions_test::"
-      );
+      args.push("--", "--skip", "experimental_trace_test::");
       if (splitCli) {
         for (const filter of WINDOWS_CLI_FILTERS) {
           if (shard === 1) args.push("--skip");
@@ -255,6 +273,8 @@ function cargoInvocations({
         }
       }
     }
+    // --exact would also change the meaning of existing substring filters.
+    if (!args.includes("--") && !args.includes("--doc")) args.push(...skips);
   }
   return invocations;
 }
@@ -295,7 +315,8 @@ export function selectionFromDryRun(dryRun, allCrates) {
   return {
     crates: cratesFromDryRun(dryRun, allCrates),
     binaries: definition?.cargoTestBinaries,
-    libraries: definition?.cargoTestLibraries
+    libraries: definition?.cargoTestLibraries,
+    skipExact: definition?.cargoTestSkipExact
   };
 }
 
