@@ -26,14 +26,7 @@ pub(super) fn refine(
     plan: Option<&TestPlan>,
     doc: &Document,
 ) -> Option<Selection> {
-    if doc.run == Run::All
-        || changes.is_empty()
-        || changes.len() > 128
-        || inputs
-            .seeds
-            .iter()
-            .any(|(n, _)| graph.lang(*n) != Some("task-members"))
-    {
+    if doc.run == Run::All || changes.is_empty() || changes.len() > 128 {
         return None;
     }
     let mut modified = BTreeSet::new();
@@ -53,14 +46,6 @@ pub(super) fn refine(
     {
         return None;
     }
-    if doc
-        .packages
-        .iter()
-        .flat_map(|p| &p.tasks)
-        .any(|task| task.unmapped.is_some())
-    {
-        return None;
-    }
     let mut selected = BTreeSet::new();
     for test in doc.packages.iter().flat_map(|p| &p.selected) {
         if !test.frameworks.iter().any(|f| f == "cargo-test") {
@@ -73,6 +58,19 @@ pub(super) fn refine(
             return None;
         }
         selected.insert(test.path.as_str());
+    }
+    let isolated = selected.len() == 1
+        && selected == modified
+        && changes.iter().all(|c| inputs.test_body_edit(graph, c));
+    // A reader outside the test binary can still require its own harness.
+    // Never filter that harness using only the edited test's references.
+    if inputs
+        .seeds
+        .iter()
+        .any(|(n, _)| graph.lang(*n) != Some("task-members"))
+        && !isolated
+    {
+        return None;
     }
     if selected.is_empty() {
         return None;

@@ -62,10 +62,99 @@ struct Function {
 struct File {
     functions: Vec<Function>,
     modules: Vec<Module>,
+    local_imports: HashSet<usize>,
     aliases: Vec<(String, String)>,
+    source_reads: HashSet<String>,
+    source_aliases: HashMap<String, String>,
+    type_aliases: Vec<(String, HashSet<String>)>,
     imports: Vec<String>,
     types: Vec<(String, TypeInfo)>,
     tokens: Vec<Tok>,
+}
+
+fn source_read(word: &str) -> bool {
+    matches!(
+        word,
+        "fs" | "fs_err"
+            | "File"
+            | "OpenOptions"
+            | "Read"
+            | "open"
+            | "open_buffered"
+            | "read"
+            | "read_to_string"
+            | "read_dir"
+            | "read_to_end"
+            | "read_exact"
+            | "read_line"
+            | "read_until"
+            | "copy"
+            | "hard_link"
+            | "metadata"
+    )
+}
+
+impl File {
+    fn resolve_source_types(&mut self) {
+        loop {
+            let additions: Vec<(String, String)> = self
+                .type_aliases
+                .iter()
+                .filter(|(name, _)| !self.source_reads.contains(name))
+                .filter_map(|(name, references)| {
+                    let reference = references
+                        .iter()
+                        .find(|r| source_read(r) || self.source_reads.contains(r.as_str()))?;
+                    let canonical = if source_read(reference) {
+                        reference.clone()
+                    } else {
+                        self.source_aliases
+                            .get(reference)
+                            .cloned()
+                            .unwrap_or_else(|| reference.clone())
+                    };
+                    Some((name.clone(), canonical))
+                })
+                .collect();
+            if additions.is_empty() {
+                break;
+            }
+            for (name, canonical) in additions {
+                self.source_reads.insert(name.clone());
+                self.source_aliases.insert(name, canonical);
+            }
+        }
+    }
+    fn resolved_import(&self, path: &[String]) -> Option<String> {
+        let mut first = path.first()?.as_str();
+        for _ in 0..32 {
+            let Some(next) = self.source_aliases.get(first) else {
+                break;
+            };
+            if next == first {
+                break;
+            }
+            first = next.as_str();
+        }
+        if path.len() == 1 {
+            Some(first.to_owned())
+        } else {
+            path.last().cloned()
+        }
+    }
+
+    fn note_source_import(&mut self, path: &[String], local: &str) {
+        if local == "_" || local == "test" || builtin_macro(local) {
+            return;
+        }
+        let Some(imported) = self.resolved_import(path) else {
+            return;
+        };
+        if source_read(&imported) {
+            self.source_reads.insert(local.to_owned());
+            self.source_aliases.insert(local.to_owned(), imported);
+        }
+    }
 }
 
 fn qualify(module: &str, name: &str) -> String {
@@ -88,6 +177,7 @@ fn builtin_macro(word: &str) -> bool {
             | "debug_assert_ne"
             | "vec"
             | "format"
+            | "env"
             | "panic"
     )
 }
@@ -384,6 +474,7 @@ impl File {
         }
         ordinary(&parsed.attrs)?;
         file.items(&parsed.items, module, &mut Vec::new())?;
+        file.resolve_source_types();
         // An impl nested in a block is visible outside that function. A
         // body edit could therefore affect callers with no reference to it.
         let mut functions = file.functions.iter().peekable();
@@ -396,7 +487,8 @@ impl File {
                 continue;
             }
             if token.is_punct(b'#')
-                || ["impl", "macro_rules", "use", "unsafe"]
+                || (token.is_ident(text.as_bytes(), "use") && !file.local_imports.contains(&offset))
+                || ["impl", "macro_rules", "unsafe"]
                     .iter()
                     .any(|word| token.is_ident(text.as_bytes(), word))
             {
@@ -466,6 +558,8 @@ impl File {
                         self.function(&f.sig, &f.attrs, &f.block, module)?;
                     }
                 }
+                // A literal fixture cannot hide a function pointer.
+                Item::Const(c) if matches!(*c.expr, syn::Expr::Lit(_)) => ordinary(&c.attrs)?,
                 Item::Struct(s) => {
                     ordinary(&s.attrs)?;
                     let mut info = TypeInfo::default();
@@ -497,7 +591,10 @@ impl File {
                     let mut generics = HashSet::new();
                     collect_generics(&t.generics, &mut info, &mut generics);
                     collect_type(&t.ty, &mut info, &generics);
+                    self.type_aliases
+                        .push((t.ident.to_string(), info.references.clone()));
                     self.types.push((t.ident.to_string(), info));
+                    self.resolve_source_types();
                 }
                 // Trait dispatch, generated items, statics and constants may
                 // reference functions without an ordinary call expression.
@@ -508,18 +605,47 @@ impl File {
     }
 
     fn import(&mut self, tree: &UseTree) -> Option<()> {
+        self.import_path(Vec::new(), tree)
+    }
+
+    fn import_path(&mut self, mut path: Vec<String>, tree: &UseTree) -> Option<()> {
         let name = match tree {
             UseTree::Rename(r) => {
-                self.aliases
-                    .push((r.ident.to_string(), r.rename.to_string()));
-                &r.rename
+                let name = r.ident.to_string();
+                let local = r.rename.to_string();
+                self.aliases.push((name.clone(), local.clone()));
+                if name == "self" {
+                    self.note_source_import(&path, &local);
+                } else {
+                    path.push(name);
+                    self.note_source_import(&path, &local);
+                }
+                local
             }
-            UseTree::Group(group) => return group.items.iter().try_for_each(|t| self.import(t)),
-            UseTree::Path(p) => return self.import(&p.tree),
+            UseTree::Group(group) => {
+                return group
+                    .items
+                    .iter()
+                    .try_for_each(|t| self.import_path(path.clone(), t));
+            }
+            UseTree::Path(p) => {
+                path.push(p.ident.to_string());
+                return self.import_path(path, &p.tree);
+            }
             UseTree::Glob(_) => return None,
-            UseTree::Name(n) => &n.ident,
+            UseTree::Name(n) => {
+                let name = n.ident.to_string();
+                if name == "self" {
+                    let local = path.last()?.clone();
+                    self.note_source_import(&path, &local);
+                    local
+                } else {
+                    path.push(name.clone());
+                    self.note_source_import(&path, &name);
+                    name
+                }
+            }
         };
-        let name = name.to_string();
         if name == "test" || builtin_macro(&name) {
             return None;
         }
@@ -538,6 +664,16 @@ impl File {
         if sig.abi.is_some() || sig.unsafety.is_some() || sig.constness.is_some() {
             return None;
         }
+        // Validate block imports just like module imports. Nested imports
+        // not inspected here still cause the token scan to fall back.
+        for stmt in &block.stmts {
+            if let syn::Stmt::Item(Item::Use(u)) = stmt {
+                ordinary(&u.attrs)?;
+                self.import(&u.tree)?;
+                self.local_imports
+                    .insert(u.use_token.span.byte_range().start);
+            }
+        }
         let name = sig.ident.to_string();
         let test = attrs
             .iter()
@@ -555,7 +691,8 @@ impl File {
         before: &str,
         module: &str,
         changed: &mut HashSet<String>,
-    ) -> Option<()> {
+    ) -> Option<bool> {
+        let mut only_tests = true;
         let old = Self::parse(before, module)?;
         if old.functions.len() != self.functions.len() {
             return None;
@@ -566,12 +703,22 @@ impl File {
                 return None;
             }
             if before.get(left.body.clone())? != text.get(right.body.clone())? {
+                only_tests &= right.test.is_some();
                 changed.insert(right.name.clone());
             }
             (a, b) = (left.body.end, right.body.end);
         }
-        (before.get(a..)? == text.get(b..)?).then_some(())
+        (before.get(a..)? == text.get(b..)?).then_some(only_tests)
     }
+}
+
+/// Rust removes `#[test]` functions from the production build. Only
+/// classify edits to their bodies, never attributes, signatures or helpers.
+pub fn only_test_bodies_changed(before: &str, after: &str) -> bool {
+    let mut changed = HashSet::new();
+    File::parse(after, "").and_then(|file| file.changed(after, before, "", &mut changed))
+        == Some(true)
+        && !changed.is_empty()
 }
 
 impl Index {
@@ -611,6 +758,7 @@ impl Index {
             }
             self.callers.entry(from).or_default().push(alias);
         }
+        let source_reads = file.source_reads;
         let bytes = text.as_bytes();
         let mut start = 0;
         for function in file.functions {
@@ -690,6 +838,31 @@ impl Index {
                     continue;
                 }
                 let word = std::str::from_utf8(token.bytes(bytes)).ok()?;
+                // A block-local import can shadow an assertion macro. A
+                // subprocess can invoke another test by name, not by path.
+                if matches!(
+                    word,
+                    "use"
+                        | "env"
+                        | "current_exe"
+                        | "Command"
+                        | "OpenOptions"
+                        | "File"
+                        | "Read"
+                        | "open"
+                        | "open_buffered"
+                        | "read"
+                        | "read_to_string"
+                        | "read_dir"
+                        | "read_to_end"
+                        | "read_exact"
+                        | "read_line"
+                        | "read_until"
+                        | "fs"
+                ) || source_reads.contains(word)
+                {
+                    self.opaque.insert(name.clone());
+                }
                 // Follow references, not just calls: paths, method receivers,
                 // aliases, callbacks and assertion arguments all count.
                 self.callers
@@ -800,6 +973,8 @@ impl Index {
             return None;
         }
         live.extend(self.opaque);
+        // Imported and external call roots can still check source bytes or
+        // reach runtime behavior. Keep them live even for a single harness.
         live.extend(self.calls.difference(&self.definitions).cloned());
         live.extend(self.unresolved);
         close(&mut live);
@@ -944,6 +1119,9 @@ mod tests {
             "#[custom] fn wrapper() {}",
             "generate_tests!();",
             "use custom::assert_eq;",
+            "fn shadow() { use custom::assert; assert!(); }",
+            "fn shadow_env() { use custom::env; env!(); }",
+            "fn glob() { use custom::*; }",
             "fn nested() { impl Price { fn amount() {} } }",
             "impl Drop for Price { fn drop(&mut self) {} }",
         ] {
@@ -1211,6 +1389,130 @@ mod tests {
             let with_macro = old.replace(macro_call, "assert_eq!(1, 1);");
             assert!(edit(&old, &with_macro).is_none(), "adding {macro_call}");
         }
+    }
+
+    #[test]
+    fn isolated_test_body_edits_keep_module_imported_source_reads() {
+        for (import, call) in [
+            ("use std::fs::read;", r#"read("tests/prices.rs")"#),
+            (
+                "use std::fs::read as read_source;",
+                r#"read_source("tests/prices.rs")"#,
+            ),
+            (
+                "use std::fs::File as Source;",
+                r#"Source::open("tests/prices.rs")"#,
+            ),
+            (
+                "type Source = std::fs::File;",
+                r#"Source::open("tests/prices.rs")"#,
+            ),
+            (
+                "use std::fs::File as FileAlias; type Source = FileAlias;",
+                r#"Source::open("tests/prices.rs")"#,
+            ),
+            (
+                "type Source = std::fs::File; type Open = Source;",
+                r#"Open::open("tests/prices.rs")"#,
+            ),
+            (
+                "type Options = std::fs::OpenOptions; use std::io::Read;",
+                r#"Options::new().read(true).open("tests/prices.rs").unwrap().read_to_end(&mut Vec::new())"#,
+            ),
+            (
+                "use std::fs as file_system;",
+                r#"file_system::read("tests/prices.rs")"#,
+            ),
+            (
+                "use std::fs::{self, read_to_string as rts};",
+                r#"rts("tests/prices.rs")"#,
+            ),
+            (
+                "use std::fs::OpenOptions; use std::io::Read;",
+                r#"OpenOptions::new().read(true).open("tests/prices.rs").unwrap().read_to_end(&mut Vec::new())"#,
+            ),
+            (
+                "use std::{fs::File, io::Read};",
+                r#"File::open("tests/prices.rs").unwrap().read_to_end(&mut Vec::new())"#,
+            ),
+            (
+                "use std::fs::OpenOptions as Options; use std::io::Read as ReadBytes;",
+                r#"Options::new().read(true).open("tests/prices.rs").unwrap().read_to_end(&mut Vec::new())"#,
+            ),
+            (
+                "",
+                r#"std::fs::OpenOptions::new().read(true).open("tests/prices.rs").unwrap().read_to_end(&mut Vec::new())"#,
+            ),
+            (
+                "use std::fs::read_dir; const DIR: &str = \"tests\";",
+                r#"read_dir(DIR)"#,
+            ),
+            (
+                "use std::fs::read_dir as entries; const DIR: &str = \"tests\";",
+                r#"entries(DIR)"#,
+            ),
+            (
+                "use std::fs as f; use f::read as r;",
+                r#"r("tests/prices.rs")"#,
+            ),
+            (
+                "use std::fs as f; use f::OpenOptions; use std::io::Read;",
+                r#"OpenOptions::new().read(true).open("tests/prices.rs").unwrap().read_to_end(&mut Vec::new())"#,
+            ),
+            (
+                "use std::fs as f; use f::File as Source; use std::io::Read;",
+                r#"Source::open("tests/prices.rs").unwrap().read_to_end(&mut Vec::new())"#,
+            ),
+            (
+                "use std::fs as f; use f as g; const DIR: &str = \"tests\";",
+                r#"g::read_dir(DIR)"#,
+            ),
+            ("use std::io::Read as R; use R as Bytes;", "Bytes"),
+        ] {
+            let before = format!(
+                "{import}\n#[test] fn changed() {{ assert_eq!(1, 1); }}\n#[test] fn validates() \
+                 {{ let _ = {call}; }}\n#[test] fn independent() {{ 4; }}\n"
+            );
+            let after = before.replace("1, 1", "1, 2");
+            let mut index = Index::default();
+            assert!(
+                index
+                    .add("tests/prices.rs", "", &after, Some(&before))
+                    .is_some(),
+                "{import}"
+            );
+            let Some(plan) = index.finish(&BTreeSet::from(["tests/prices.rs"])) else {
+                panic!("expected exact selection for {import}")
+            };
+            assert_eq!(plan.skip, ["independent".to_owned()].into(), "{import}");
+            assert_eq!(
+                plan.selected["tests/prices.rs"],
+                ["changed", "validates"],
+                "{import}"
+            );
+        }
+    }
+
+    #[test]
+    fn isolated_test_body_edits_keep_imported_source_validators() {
+        let before = r#"
+            use validation::check_source;
+            #[test] fn changed() { assert_eq!(1, 1); }
+            #[test] fn validates() { check_source(); }
+            #[test] fn independent() { 4; }
+        "#;
+        let after = before.replace("1, 1", "1, 2");
+        let mut index = Index::default();
+        assert!(
+            index
+                .add("tests/prices.rs", "", &after, Some(before))
+                .is_some()
+        );
+        let Some(plan) = index.finish(&BTreeSet::from(["tests/prices.rs"])) else {
+            panic!("expected exact selection")
+        };
+        assert_eq!(plan.skip, ["independent".to_owned()].into());
+        assert_eq!(plan.selected["tests/prices.rs"], ["changed", "validates"]);
     }
 
     #[test]

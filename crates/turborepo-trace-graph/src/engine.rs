@@ -728,9 +728,11 @@ impl<'g, G: GraphView> Engine<'g, G> {
                             test_seeds.as_deref_mut(),
                         ) {
                             (ChangeKind::Modified, Some(crate::SourceEdit::Text), _) => {}
-                            (ChangeKind::Modified, Some(crate::SourceEdit::Tests), Some(own)) => {
-                                own.push(n)
-                            }
+                            (
+                                ChangeKind::Modified,
+                                Some(crate::SourceEdit::Tests | crate::SourceEdit::TestBody),
+                                Some(own),
+                            ) => own.push(n),
                             _ => add(
                                 n,
                                 &|| Cause::Modified {
@@ -810,7 +812,7 @@ impl<'g, G: GraphView> Engine<'g, G> {
             self.match_scopes(&c.path, &mut |n, dir, pattern| {
                 // Reading a directory observes its listing. A truncated
                 // listing is not evidence of a byte read of every descendant.
-                if changes.text_edit(g, c)
+                if (changes.text_edit(g, c) || changes.test_body_edit(g, c))
                     && g.uncertainties(n)
                         .filter(|u| {
                             u.scope.is_some_and(|scope| {
@@ -1061,11 +1063,13 @@ impl<'g, G: GraphView> Engine<'g, G> {
                 witness.reverse();
                 let first = witness[0];
                 let cause = cause_of.get(&first.0).map(|c| (*c).clone()).or_else(|| {
-                    (changes.source_edits.get(&first) == Some(&crate::SourceEdit::Tests)).then(
-                        || Cause::Modified {
-                            path: g.path(first).to_owned(),
-                        },
+                    matches!(
+                        changes.source_edits.get(&first),
+                        Some(crate::SourceEdit::Tests | crate::SourceEdit::TestBody)
                     )
+                    .then(|| Cause::Modified {
+                        path: g.path(first).to_owned(),
+                    })
                 });
                 results.push(EntryResult {
                     entry: n,
