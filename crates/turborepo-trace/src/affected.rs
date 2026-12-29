@@ -1707,7 +1707,12 @@ fn select<'a>(input: SelectInput<'a>) -> Result<SelectOutput<'a>> {
         && source_edits.seeds.is_empty()
         && n_aff == 0
         && n_unk == 0;
-    let known_tests_only = !changes.is_empty()
+    // Only a Rust-only request can treat the known tests as the complete set.
+    // With other frameworks (or `all`), unknown test files may read the edited
+    // Rust source.
+    let rust_only = !tests.is_empty() && tests.iter().all(|t| t == "cargo-test");
+    let known_tests_only = rust_only
+        && !changes.is_empty()
         && changes
             .iter()
             .all(|c| source_edits.test_body_edit(g, c) && affected.contains(&c.path.as_str()))
