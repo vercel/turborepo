@@ -15,7 +15,9 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
+    future::Future,
     sync::{Arc, Mutex, MutexGuard, OnceLock},
+    time::Duration,
 };
 
 use itertools::Itertools;
@@ -329,6 +331,27 @@ fn package_sort_key(package: &LspPackage) -> (u8, &str) {
     }
 }
 
+const DAEMON_CONNECT_RETRIES: usize = 5;
+const DAEMON_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+async fn retry<T, E, F, Fut>(retries: usize, delay: Duration, mut action: F) -> Result<T, E>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, E>>,
+{
+    let mut retried = 0;
+    loop {
+        match action().await {
+            Ok(value) => return Ok(value),
+            Err(_) if retried < retries => {
+                retried += 1;
+                tokio::time::sleep(delay).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 pub struct Backend {
     client: Client,
     repo_root: Arc<Mutex<Option<AbsoluteSystemPathBuf>>>,
@@ -404,8 +427,9 @@ impl LanguageServer for Backend {
             let (_, daemon) = tokio::join!(
                 self.client
                     .log_message(MessageType::INFO, format!("root uri: {}", paths.sock_file),),
-                tokio_retry::Retry::spawn(
-                    tokio_retry::strategy::FixedInterval::from_millis(100).take(5),
+                retry(
+                    DAEMON_CONNECT_RETRIES,
+                    DAEMON_CONNECT_RETRY_DELAY,
                     || async {
                         let can_start_server = true;
                         let can_kill_server = true;
@@ -1266,7 +1290,11 @@ mod tests {
     use std::{
         borrow::Cow,
         collections::{HashMap, HashSet},
-        sync::Arc,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
     };
 
     use jsonc_parser::{ast::StringLit, common::Range};
@@ -1278,9 +1306,9 @@ mod tests {
     };
 
     use super::{
-        GLOB_VALIDATION_CACHE_LIMIT, GlobValidationCache, LspPackageCache, LspPackages,
-        PackageSource, collect_transit_node_tasks, is_turbo_extends_sentinel,
-        report_invalid_packages_and_tasks, retain_unique_named,
+        DAEMON_CONNECT_RETRIES, GLOB_VALIDATION_CACHE_LIMIT, GlobValidationCache, LspPackageCache,
+        LspPackages, PackageSource, collect_transit_node_tasks, is_turbo_extends_sentinel,
+        report_invalid_packages_and_tasks, retain_unique_named, retry,
     };
 
     struct TestRepository {
@@ -1826,6 +1854,69 @@ mod tests {
             assert!(cache.error(&format!("dist{i}/**")).is_none());
         }
         assert!(cache.0.lock().expect("lock").len() <= GLOB_VALIDATION_CACHE_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn retry_succeeds_after_transient_failures() {
+        let mut attempts = 0;
+        let result = retry(DAEMON_CONNECT_RETRIES, Duration::from_millis(1), || {
+            attempts += 1;
+            let attempt = attempts;
+            async move {
+                if attempt < 3 {
+                    Err(attempt)
+                } else {
+                    Ok(attempt)
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(result, Ok(3));
+        assert_eq!(attempts, 3);
+    }
+
+    #[tokio::test]
+    async fn retry_returns_last_error_when_retries_are_exhausted() {
+        let mut attempts = 0;
+        let result: Result<(), usize> =
+            retry(DAEMON_CONNECT_RETRIES, Duration::from_millis(1), || {
+                attempts += 1;
+                let attempt = attempts;
+                async move { Err(attempt) }
+            })
+            .await;
+
+        assert_eq!(result, Err(6));
+        assert_eq!(attempts, 6);
+    }
+
+    #[tokio::test]
+    async fn retry_stops_when_cancelled_during_backoff() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let task = tokio::spawn({
+            let attempts = attempts.clone();
+            let started = started.clone();
+            async move {
+                retry(DAEMON_CONNECT_RETRIES, Duration::from_secs(60), || {
+                    let attempts = attempts.clone();
+                    let started = started.clone();
+                    async move {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        started.notify_one();
+                        Err::<(), &'static str>("unavailable")
+                    }
+                })
+                .await
+            }
+        });
+
+        started.notified().await;
+        task.abort();
+        let error = task.await.expect_err("retry task should be cancelled");
+        assert!(error.is_cancelled());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 
     fn diagnostic_code(diagnostic: &Diagnostic) -> Option<&str> {
