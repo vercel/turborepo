@@ -21,6 +21,7 @@ pub struct AffectedTestsContext<'a> {
     pub cache_dir: &'a AbsoluteSystemPath,
     pub scm_base: Option<&'a str>,
     pub scm_head: Option<&'a str>,
+    pub has_pass_through_args: bool,
     pub probe_env: &'a ProbeEnv,
     pub cache: Option<&'a AsyncCache>,
     pub cache_opts: &'a CacheOpts,

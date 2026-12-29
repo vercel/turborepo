@@ -55,6 +55,7 @@ use turborepo_trace_core::{
 pub mod cfg;
 mod equivalent;
 pub mod extract;
+pub mod functions;
 pub mod lexer;
 pub mod manifest;
 pub mod names;

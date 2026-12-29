@@ -2810,6 +2810,20 @@ pub(crate) fn product(input: ProductInput<'_>, out: &mut dyn Write) -> Result<Pr
         let doc = selection
             .document
             .context("--format selection produced no document")?;
+        #[cfg(feature = "rust")]
+        let doc = {
+            let mut doc = doc;
+            if !strict
+                && let Some(base) = git.as_ref()
+                && let Some(functions) =
+                    crate::rust_functions::refine(&root, &g, base, &changes, &cs, cargo, &doc)
+            {
+                doc.skip_exact = functions.skip;
+                doc.harness_names = functions.harness_names;
+                doc.functions = functions.selected;
+            }
+            doc
+        };
         turborepo_trace_core::timing::mark("affected: output");
         return Ok(ProductOutput::Selection(Box::new(doc)));
     }

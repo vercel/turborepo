@@ -254,11 +254,11 @@ pub enum Error {
     AffectedTasks,
 }
 
-/// An error with source location information from a GraphQL query.
+/// An error with optional source location information from a GraphQL query.
 pub struct QueryErrorLocation {
     pub message: String,
-    pub line: usize,
-    pub column: usize,
+    pub line: Option<usize>,
+    pub column: Option<usize>,
 }
 
 /// The result of executing a GraphQL query.

@@ -979,6 +979,7 @@ impl RunBuilder {
                     cache_dir: &cache_dir,
                     scm_base: self.opts.scm_base(),
                     scm_head: self.opts.scm_head(),
+                    has_pass_through_args: !self.opts.run_opts.pass_through_args.is_empty(),
                     probe_env,
                     cache: cache.map(CacheHandle::async_cache),
                     cache_opts: &self.opts.cache_opts,
