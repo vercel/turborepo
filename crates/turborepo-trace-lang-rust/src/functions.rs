@@ -45,6 +45,7 @@ pub struct Index {
     fixture_reads: BTreeSet<u32>,
     read_aliases: HashSet<String>,
     qualifier_aliases: HashSet<String>,
+    process_aliases: HashSet<String>,
     opaque: HashSet<String>,
     tests: BTreeMap<String, Vec<(String, String)>>,
 }
@@ -64,6 +65,7 @@ struct File {
     imports: Vec<(String, String)>,
     read_aliases: HashSet<String>,
     qualifier_aliases: HashSet<String>,
+    process_aliases: HashSet<String>,
     tokens: Vec<Tok>,
 }
 
@@ -103,6 +105,33 @@ fn is_read_qualifier(name: &str) -> bool {
         name,
         "fs" | "fs_err" | "File" | "OpenOptions" | "Read" | "BufRead" | "BufReader" | "io"
     )
+}
+
+fn is_process_api(name: &str) -> bool {
+    matches!(
+        name,
+        "Command"
+            | "CommandExt"
+            | "process"
+            | "current_exe"
+            | "new"
+            | "spawn"
+            | "status"
+            | "output"
+            | "exec"
+            | "execv"
+            | "execvp"
+            | "execve"
+            | "exit"
+            | "abort"
+    )
+}
+
+#[derive(Clone, Copy)]
+enum AliasKind {
+    Read,
+    Qualifier,
+    Process,
 }
 
 fn builtin_macro(word: &str) -> bool {
@@ -351,6 +380,9 @@ impl File {
             if is_read_qualifier(terminal) {
                 self.qualifier_aliases.insert(local.clone());
             }
+            if is_process_api(terminal) {
+                self.process_aliases.insert(local.clone());
+            }
             if terminal != local {
                 edges
                     .entry(terminal.clone())
@@ -358,28 +390,33 @@ impl File {
                     .push(local.clone());
             }
         }
-        let mut pending: Vec<(String, bool)> = self
+        let mut pending: Vec<(String, AliasKind)> = self
             .read_aliases
             .iter()
-            .map(|name| (name.clone(), true))
+            .map(|name| (name.clone(), AliasKind::Read))
             .chain(
                 self.qualifier_aliases
                     .iter()
-                    .map(|name| (name.clone(), false)),
+                    .map(|name| (name.clone(), AliasKind::Qualifier)),
+            )
+            .chain(
+                self.process_aliases
+                    .iter()
+                    .map(|name| (name.clone(), AliasKind::Process)),
             )
             .collect();
-        while let Some((source, is_read)) = pending.pop() {
+        while let Some((source, kind)) = pending.pop() {
             let Some(targets) = edges.get(&source) else {
                 continue;
             };
             for target in targets {
-                let inserted = if is_read {
-                    self.read_aliases.insert(target.clone())
-                } else {
-                    self.qualifier_aliases.insert(target.clone())
+                let inserted = match kind {
+                    AliasKind::Read => self.read_aliases.insert(target.clone()),
+                    AliasKind::Qualifier => self.qualifier_aliases.insert(target.clone()),
+                    AliasKind::Process => self.process_aliases.insert(target.clone()),
                 };
                 if inserted {
-                    pending.push((target.clone(), is_read));
+                    pending.push((target.clone(), kind));
                 }
             }
         }
@@ -489,6 +526,7 @@ impl Index {
         }
         self.read_aliases.extend(file.read_aliases);
         self.qualifier_aliases.extend(file.qualifier_aliases);
+        self.process_aliases.extend(file.process_aliases);
         let bytes = text.as_bytes();
         let mut start = 0;
         for function in file.functions {
@@ -536,6 +574,7 @@ impl Index {
                 let word = std::str::from_utf8(token.bytes(bytes)).ok()?;
                 // Check each read separately. A resolved fixture alongside
                 // a dynamic read or a read of the changed test isn't enough.
+                let process_alias = self.process_aliases.contains(word);
                 let read_qualifier = word == "fs" || self.qualifier_aliases.contains(word);
                 let read_direct = self.read_aliases.contains(word)
                     || matches!(
@@ -581,6 +620,9 @@ impl Index {
                                     && args[3].is_punct(b')')
                             })
                     }
+                    "process" | "spawn" | "status" | "output" | "exec" | "execv" | "execvp"
+                    | "execve" | "CommandExt" => true,
+                    _ if process_alias => true,
                     _ if read_qualifier => {
                         !fixture
                             || !body.get(i + 1..i + 4).is_some_and(|path| {
@@ -1229,5 +1271,131 @@ use std::io::Read as Reader;
             assert!(plan.skip.contains("fixture_reader"), "{imports}: {plan:?}");
             assert!(plan.skip.contains("unrelated"), "{imports}: {plan:?}");
         }
+    }
+
+    #[test]
+    fn aliased_subprocess_launchers_disable_fixture_exemptions() {
+        for imports in [
+            "use std::process::Command as Process;\n",
+            "use std::process as p;\nuse p::Command as Process;\n",
+            "use std::process as p;\nuse p as q;\nuse q::Command as Process;\n",
+        ] {
+            for launch in [
+                "let _ = Process::new(\"sh\").args([\"-c\", \"true\"]);",
+                "let _ = Process::new(\"sh\").args([\"-c\", \"true\"]).status().unwrap();",
+            ] {
+                let source = format!(
+                    r#"{imports}
+#[test] fn edited() {{ assert_eq!(1, 1); }}
+#[test] fn process_reader() {{
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+    {launch}
+}}
+#[test] fn fixture_reader() {{
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+}}
+#[test] fn unrelated() {{}}
+"#
+                );
+                let fixture_reads = source
+                    .match_indices("read_to_string(&fixture)")
+                    .map(|(offset, _)| offset as u32)
+                    .collect();
+                let after = source.replace("1, 1", "2, 1");
+                let mut index = Index::isolated_test(fixture_reads);
+                assert!(
+                    index
+                        .add("tests/reads.rs", "", &after, Some(&source))
+                        .is_some(),
+                    "{imports}"
+                );
+                let plan = index
+                    .finish(&BTreeSet::from(["tests/reads.rs"]))
+                    .expect("expected exact selection");
+                assert!(
+                    plan.selected["tests/reads.rs"]
+                        .iter()
+                        .any(|name| name == "process_reader"),
+                    "{imports} / {launch}: {plan:?}"
+                );
+                assert!(plan.skip.contains("fixture_reader"), "{imports}: {plan:?}");
+                assert!(plan.skip.contains("unrelated"), "{imports}: {plan:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn fixture_reads_do_not_suppress_aliased_source_reader_tests() {
+        let source = r#"use std::fs::read_to_string as load;
+
+#[test] fn edited() { assert_eq!(1, 1); }
+#[test] fn aliased_source_reader() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reads.rs");
+    let _ = load(&path).unwrap();
+}
+#[test] fn fixture_reader() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+}
+#[test] fn unrelated() {}
+"#;
+        let fixture_reads = source
+            .match_indices("read_to_string(&fixture)")
+            .map(|(offset, _)| offset as u32)
+            .collect();
+        let after = source.replace("1, 1", "2, 1");
+        let mut index = Index::isolated_test(fixture_reads);
+        assert!(
+            index
+                .add("tests/reads.rs", "", &after, Some(source))
+                .is_some()
+        );
+        let plan = index
+            .finish(&BTreeSet::from(["tests/reads.rs"]))
+            .expect("expected exact selection");
+        assert!(
+            plan.selected["tests/reads.rs"]
+                .iter()
+                .any(|name| name == "aliased_source_reader"),
+            "{plan:?}"
+        );
+        assert!(plan.skip.contains("fixture_reader"), "{plan:?}");
+        assert!(plan.skip.contains("unrelated"), "{plan:?}");
+
+        let source = r#"use std::fs::read_to_string as load;
+
+#[test] fn edited() { assert_eq!(1, 1); }
+#[test] fn aliased_source_reader() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = load(&fixture).unwrap();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reads.rs");
+    let _ = load(&path).unwrap();
+}
+#[test] fn unrelated() {}
+"#;
+        let fixture_reads = source
+            .match_indices("load(&fixture)")
+            .map(|(offset, _)| offset as u32)
+            .collect();
+        let after = source.replace("1, 1", "2, 1");
+        let mut index = Index::isolated_test(fixture_reads);
+        assert!(
+            index
+                .add("tests/reads.rs", "", &after, Some(source))
+                .is_some()
+        );
+        let plan = index
+            .finish(&BTreeSet::from(["tests/reads.rs"]))
+            .expect("expected exact selection");
+        assert!(
+            plan.selected["tests/reads.rs"]
+                .iter()
+                .any(|name| name == "aliased_source_reader"),
+            "{plan:?}"
+        );
     }
 }
