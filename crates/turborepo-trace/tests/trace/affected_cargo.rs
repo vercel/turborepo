@@ -1533,6 +1533,53 @@ fn module_imported_read_aliases_disable_fixture_exemptions() {
 }
 
 #[test]
+fn child_module_read_alias_disables_fixture_exemptions() {
+    let (tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    write(&root, "crates/lib-a/src/lib.rs", "pub fn greeting() {}\n");
+    write(&root, "crates/lib-a/fixture.txt", "data\n");
+    write(
+        &root,
+        "crates/lib-a/tests/child.rs",
+        "pub use std::fs::read_to_string as load;\n",
+    );
+    let path = "crates/lib-a/tests/reads.rs";
+    let source = r#"mod child;
+use child::load;
+
+#[test] fn edited() { assert_eq!(1, 1); }
+#[test] fn fixture_reader() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+}
+#[test] fn child_source_validator() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reads.rs");
+    let _ = load(&source).unwrap();
+}
+#[test] fn unrelated() {}
+"#;
+    write(&root, path, source);
+    commit(&root, "child fixture alias suite");
+    write(&root, path, &source.replace("1, 1", "2, 1"));
+    let env = ProbeEnv::from_managed_overrides([(
+        "CARGO_HOME".to_owned(),
+        tmp.path().to_str().unwrap().to_owned(),
+    )]);
+    let plan = selection(&root, &env).expect("expected exact selection");
+    assert!(
+        !plan.skip_exact.contains("child_source_validator"),
+        "{plan:?}"
+    );
+    assert!(plan.skip_exact.contains("fixture_reader"), "{plan:?}");
+    assert!(plan.skip_exact.contains("unrelated"), "{plan:?}");
+}
+
+#[test]
 fn integration_test_body_edits_preserve_constant_directory_readers() {
     let (_tmp, root) = temp_repo();
     workspace(

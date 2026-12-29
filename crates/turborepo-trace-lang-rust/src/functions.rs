@@ -44,6 +44,9 @@ pub struct Index {
     isolated_test: bool,
     fixture_reads: BTreeSet<u32>,
     fixture_functions: HashSet<String>,
+    fixture_references: HashMap<String, HashSet<String>>,
+    fixture_unsafe_references: HashMap<String, HashSet<String>>,
+    alias_edges: HashMap<String, Vec<String>>,
     read_aliases: HashSet<String>,
     qualifier_aliases: HashSet<String>,
     process_aliases: HashSet<String>,
@@ -924,9 +927,33 @@ impl Index {
             }
             self.callers.entry(from).or_default().push(alias);
         }
-        self.read_aliases.extend(file.read_aliases);
-        self.qualifier_aliases.extend(file.qualifier_aliases);
-        self.process_aliases.extend(file.process_aliases);
+        let mut alias_seeds = Vec::new();
+        for name in file.read_aliases {
+            if self.read_aliases.insert(name.clone()) {
+                alias_seeds.push((name, AliasKind::Read));
+            }
+        }
+        for name in file.qualifier_aliases {
+            if self.qualifier_aliases.insert(name.clone()) {
+                alias_seeds.push((name, AliasKind::Qualifier));
+            }
+        }
+        for name in file.process_aliases {
+            if self.process_aliases.insert(name.clone()) {
+                alias_seeds.push((name, AliasKind::Process));
+            }
+        }
+        let mut new_edges = Vec::new();
+        for (terminal, local) in file.alias_imports {
+            if terminal != local {
+                self.alias_edges
+                    .entry(terminal.clone())
+                    .or_default()
+                    .push(local.clone());
+                new_edges.push((terminal, local));
+            }
+        }
+        self.propagate_import_aliases(&alias_seeds, &new_edges);
         let source_reads = file.source_reads;
         let bytes = text.as_bytes();
         let mut start = 0;
@@ -1080,31 +1107,67 @@ impl Index {
                             | "BufRead"
                             | "BufReader"
                     );
+                let fixture_env = body.get(i + 1..i + 5).is_some_and(|args| {
+                    args[0].is_punct(b'!')
+                        && args[1].is_punct(b'(')
+                        && matches!(args[2].kind, TokKind::Str(_))
+                        && args[2].bytes(bytes) == b"CARGO_MANIFEST_DIR"
+                        && args[3].is_punct(b')')
+                });
+                let fixture_qualifier = body.get(i + 1..i + 4).is_some_and(|path| {
+                    path[0].is_punct(b':')
+                        && path[1].is_punct(b':')
+                        && self.fixture_reads.contains(&path[2].start)
+                });
+                let fixture_independent = self.fixture_reads.contains(&token.start)
+                    || (read_qualifier && fixture_qualifier)
+                    || fixture_env;
+                let fixture_safe = fixture
+                    && (fixture_independent
+                        || matches!(
+                            word,
+                            "Path"
+                                | "PathBuf"
+                                | "new"
+                                | "from"
+                                | "join"
+                                | "to_path_buf"
+                                | "as_path"
+                                | "display"
+                                | "unwrap"
+                                | "expect"
+                                | "ok"
+                                | "contains"
+                                | "as_bytes"
+                                | "String"
+                                | "str"
+                                | "from_utf8"
+                                | "std"
+                                | "env"
+                                | "var"
+                                | "current_dir"
+                        ));
+                if fixture && !fixture_independent {
+                    self.fixture_references
+                        .entry(name.clone())
+                        .or_default()
+                        .insert(word.to_owned());
+                    if !fixture_safe {
+                        self.fixture_unsafe_references
+                            .entry(name.clone())
+                            .or_default()
+                            .insert(word.to_owned());
+                    }
+                }
                 let opaque = base_opaque
                     || match word {
                         "current_exe" | "Command" => true,
                         "use" => !fixture,
-                        "env" => {
-                            !fixture
-                                || !body.get(i + 1..i + 5).is_some_and(|args| {
-                                    args[0].is_punct(b'!')
-                                        && args[1].is_punct(b'(')
-                                        && matches!(args[2].kind, TokKind::Str(_))
-                                        && args[2].bytes(bytes) == b"CARGO_MANIFEST_DIR"
-                                        && args[3].is_punct(b')')
-                                })
-                        }
+                        "env" => !fixture || !fixture_env,
                         "process" | "spawn" | "status" | "output" | "exec" | "execv" | "execvp"
                         | "execve" | "CommandExt" => true,
                         _ if process_alias => true,
-                        _ if read_qualifier => {
-                            !fixture
-                                || !body.get(i + 1..i + 4).is_some_and(|path| {
-                                    path[0].is_punct(b':')
-                                        && path[1].is_punct(b':')
-                                        && self.fixture_reads.contains(&path[2].start)
-                                })
-                        }
+                        _ if read_qualifier => !fixture || !fixture_qualifier,
                         _ if read_direct => !fixture || !self.fixture_reads.contains(&token.start),
                         _ => false,
                     };
@@ -1137,7 +1200,7 @@ impl Index {
                     && ["crate", "self", "Self", "super"]
                         .iter()
                         .any(|keyword| body[root].is_ident(bytes, keyword));
-                if called && !fixture {
+                if called && (!fixture || !fixture_safe) {
                     self.calls.insert(word.into());
                 }
                 if !fixture && qualified && !local {
@@ -1154,6 +1217,44 @@ impl Index {
             }
         }
         Some(file.modules)
+    }
+
+    fn propagate_import_aliases(
+        &mut self,
+        seeds: &[(String, AliasKind)],
+        new_edges: &[(String, String)],
+    ) {
+        let mut pending = seeds.to_vec();
+        for (source, target) in new_edges {
+            if self.read_aliases.contains(source) && self.read_aliases.insert(target.clone()) {
+                pending.push((target.clone(), AliasKind::Read));
+            }
+            if self.qualifier_aliases.contains(source)
+                && self.qualifier_aliases.insert(target.clone())
+            {
+                pending.push((target.clone(), AliasKind::Qualifier));
+            }
+            if self.process_aliases.contains(source) && self.process_aliases.insert(target.clone())
+            {
+                pending.push((target.clone(), AliasKind::Process));
+            }
+        }
+        while let Some((source, kind)) = pending.pop() {
+            let Some(targets) = self.alias_edges.get(&source) else {
+                continue;
+            };
+            let targets = targets.clone();
+            for target in targets {
+                let inserted = match kind {
+                    AliasKind::Read => self.read_aliases.insert(target.clone()),
+                    AliasKind::Qualifier => self.qualifier_aliases.insert(target.clone()),
+                    AliasKind::Process => self.process_aliases.insert(target.clone()),
+                };
+                if inserted {
+                    pending.push((target, kind));
+                }
+            }
+        }
     }
 
     fn resolve_types(&mut self) {
@@ -1197,9 +1298,18 @@ impl Index {
 
     /// Close the reverse call graph. A candidate exclusion is invalid if the
     /// same exact name must run in even one other harness.
-    pub fn finish(self, targets: &BTreeSet<&str>) -> Option<Selection> {
+    pub fn finish(mut self, targets: &BTreeSet<&str>) -> Option<Selection> {
         if self.changed.is_empty() {
             return None;
+        }
+        for (caller, references) in &self.fixture_references {
+            if references.iter().any(|reference| {
+                self.read_aliases.contains(reference)
+                    || self.qualifier_aliases.contains(reference)
+                    || self.process_aliases.contains(reference)
+            }) {
+                self.opaque.insert(caller.clone());
+            }
         }
         let mut live = self.changed;
         let close = |live: &mut HashSet<String>| {
@@ -1231,11 +1341,37 @@ impl Index {
             .cloned()
             .chain(self.unresolved.iter().cloned())
             .collect();
+        let mut tainted: HashSet<String> = self
+            .read_aliases
+            .iter()
+            .cloned()
+            .chain(self.qualifier_aliases.iter().cloned())
+            .chain(self.process_aliases.iter().cloned())
+            .collect();
+        let mut taint_pending: Vec<String> = tainted.iter().cloned().collect();
+        while let Some(symbol) = taint_pending.pop() {
+            for caller in self.callers.get(&symbol).into_iter().flatten() {
+                if tainted.insert(caller.clone()) {
+                    taint_pending.push(caller.clone());
+                }
+            }
+        }
         while let Some(symbol) = pending.pop() {
             live.insert(symbol.clone());
             for caller in self.callers.get(&symbol).into_iter().flatten() {
                 if self.fixture_functions.contains(caller) {
-                    continue;
+                    let unsafe_reference = self
+                        .fixture_unsafe_references
+                        .get(caller)
+                        .is_some_and(|references| references.contains(&symbol));
+                    let tainted_reference = tainted.contains(&symbol)
+                        && self
+                            .fixture_references
+                            .get(caller)
+                            .is_some_and(|references| references.contains(&symbol));
+                    if !unsafe_reference && !tainted_reference {
+                        continue;
+                    }
                 }
                 if live.insert(caller.clone()) {
                     pending.push(caller.clone());
@@ -2297,5 +2433,161 @@ use std::io::Read as Reader;
                 .any(|name| name == "aliased_source_reader"),
             "{plan:?}"
         );
+    }
+
+    #[test]
+    fn child_module_renamed_read_alias_does_not_let_fixture_exemption_skip_validator() {
+        let source = r#"mod child;
+use child::load;
+use std::path::Path;
+
+#[test] fn edited() { assert_eq!(1, 1); }
+#[test] fn child_source_validator() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reads.rs");
+    let _ = load(&path).unwrap();
+}
+#[test] fn fixture_reader() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+}
+#[test] fn unrelated() {}
+"#;
+        let fixture_reads = source
+            .match_indices("read_to_string(&fixture)")
+            .map(|(offset, _)| offset as u32)
+            .collect();
+        let after = source.replace("1, 1", "2, 1");
+        let mut index = Index::isolated_test(fixture_reads);
+        assert!(
+            index
+                .add("tests/reads.rs", "", &after, Some(source))
+                .is_some()
+        );
+        // The child module is discovered after the root fixture validator.
+        assert!(
+            index
+                .add(
+                    "tests/reads/child.rs",
+                    "child",
+                    "pub use std::fs::read_to_string as load;\n",
+                    None,
+                )
+                .is_some()
+        );
+        let plan = index
+            .finish(&BTreeSet::from(["tests/reads.rs"]))
+            .expect("expected exact selection");
+        assert!(
+            plan.selected["tests/reads.rs"]
+                .iter()
+                .any(|name| name == "child_source_validator"),
+            "{plan:?}"
+        );
+        assert!(plan.skip.contains("fixture_reader"), "{plan:?}");
+        assert!(plan.skip.contains("unrelated"), "{plan:?}");
+    }
+
+    #[test]
+    fn nested_child_module_functions_are_source_readers() {
+        let source = r#"mod child {
+    pub mod nested {
+        use std::fs::read_to_string as load;
+        pub fn read_source(path: &std::path::Path) -> String {
+            load(path).unwrap()
+        }
+    }
+}
+
+#[test] fn edited() { assert_eq!(1, 1); }
+#[test] fn child_source_validator() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reads.rs");
+    let _ = child::nested::read_source(&path);
+}
+#[test] fn fixture_reader() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+}
+#[test] fn unrelated() {}
+"#;
+        let fixture_reads = source
+            .match_indices("read_to_string(&fixture)")
+            .map(|(offset, _)| offset as u32)
+            .collect();
+        let after = source.replace("1, 1", "2, 1");
+        let mut index = Index::isolated_test(fixture_reads);
+        assert!(
+            index
+                .add("tests/reads.rs", "", &after, Some(source))
+                .is_some()
+        );
+        let plan = index
+            .finish(&BTreeSet::from(["tests/reads.rs"]))
+            .expect("expected exact selection");
+        assert!(
+            plan.selected["tests/reads.rs"]
+                .iter()
+                .any(|name| name == "child_source_validator"),
+            "{plan:?}"
+        );
+        assert!(plan.skip.contains("fixture_reader"), "{plan:?}");
+        assert!(plan.skip.contains("unrelated"), "{plan:?}");
+    }
+
+    #[test]
+    fn external_child_module_source_reader_is_preserved_with_fixture() {
+        let source = r#"mod child;
+use child::read_source;
+
+#[test] fn edited() { assert_eq!(1, 1); }
+#[test] fn child_source_validator() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reads.rs");
+    let _ = read_source(&path);
+}
+#[test] fn fixture_reader() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+}
+#[test] fn unrelated() {}
+"#;
+        let fixture_reads = source
+            .match_indices("read_to_string(&fixture)")
+            .map(|(offset, _)| offset as u32)
+            .collect();
+        let after = source.replace("1, 1", "2, 1");
+        let mut index = Index::isolated_test(fixture_reads);
+        assert!(
+            index
+                .add("tests/reads.rs", "", &after, Some(source))
+                .is_some()
+        );
+        assert!(
+            index
+                .add(
+                    "tests/reads/child.rs",
+                    "child",
+                    r#"use std::fs::read_to_string as load;
+pub fn read_source(path: &std::path::Path) -> String { load(path).unwrap() }
+"#,
+                    None,
+                )
+                .is_some()
+        );
+        let plan = index
+            .finish(&BTreeSet::from(["tests/reads.rs"]))
+            .expect("expected exact selection");
+        assert!(
+            plan.selected["tests/reads.rs"]
+                .iter()
+                .any(|name| name == "child_source_validator"),
+            "{plan:?}"
+        );
+        assert!(plan.skip.contains("fixture_reader"), "{plan:?}");
+        assert!(plan.skip.contains("unrelated"), "{plan:?}");
     }
 }
