@@ -6,7 +6,9 @@ pub(crate) struct Pos {
     pub column: usize,
 }
 
-#[derive(Clone, Debug)]
+pub(crate) const MAX_NESTING_DEPTH: usize = 64;
+
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum AstValue {
     Null,
     Bool(bool),
@@ -58,8 +60,16 @@ pub(crate) enum Selection {
 pub(crate) type SelectionSet = Vec<Selection>;
 
 #[derive(Clone, Debug)]
+pub(crate) struct TypeRef {
+    pub named_type: String,
+    pub non_null: bool,
+    pub display: String,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct VariableDef {
     pub name: String,
+    pub type_ref: TypeRef,
     pub default: Option<AstValue>,
     pub pos: Pos,
 }
@@ -347,6 +357,7 @@ impl<'a> Lexer<'a> {
                     out.push(c);
                 }
             }
+            let out = block_string_value(&out);
             return Ok(Token {
                 tok: Tok::Str(out),
                 pos,
@@ -433,6 +444,40 @@ impl<'a> Lexer<'a> {
     }
 }
 
+fn block_string_value(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<&str> = normalized.split('\n').collect();
+    let mut common_indent: Option<usize> = None;
+    for line in lines.iter().skip(1) {
+        let indent = line
+            .bytes()
+            .take_while(|byte| matches!(byte, b' ' | b'\t'))
+            .count();
+        if indent == line.len() {
+            continue;
+        }
+        common_indent = Some(match common_indent {
+            Some(current) => current.min(indent),
+            None => indent,
+        });
+    }
+    if let Some(indent) = common_indent {
+        for line in lines.iter_mut().skip(1) {
+            let remove = indent.min(line.len());
+            *line = &line[remove..];
+        }
+    }
+    let mut start = 0;
+    while start < lines.len() && lines[start].trim().is_empty() {
+        start += 1;
+    }
+    let mut end = lines.len();
+    while end > start && lines[end - 1].trim().is_empty() {
+        end -= 1;
+    }
+    lines[start..end].join("\n")
+}
+
 pub(crate) fn parse(src: &str) -> Result<Document, ParseError> {
     let mut parser = Parser {
         lexer: Lexer::new(src),
@@ -440,6 +485,7 @@ pub(crate) fn parse(src: &str) -> Result<Document, ParseError> {
             tok: Tok::Eof,
             pos: Pos { line: 1, column: 1 },
         },
+        nesting_depth: 0,
     };
     parser.current = parser.lexer.next_token()?;
     parser.parse_document()
@@ -448,6 +494,7 @@ pub(crate) fn parse(src: &str) -> Result<Document, ParseError> {
 struct Parser<'a> {
     lexer: Lexer<'a>,
     current: Token,
+    nesting_depth: usize,
 }
 
 impl Parser<'_> {
@@ -469,6 +516,19 @@ impl Parser<'_> {
 
     fn is_punct(&self, c: char) -> bool {
         matches!(&self.current.tok, Tok::Punct(p) if *p == c)
+    }
+
+    fn with_nesting<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, ParseError>,
+    ) -> Result<T, ParseError> {
+        if self.nesting_depth >= MAX_NESTING_DEPTH {
+            return self.error("query is too deeply nested");
+        }
+        self.nesting_depth += 1;
+        let result = f(self);
+        self.nesting_depth -= 1;
+        result
     }
 
     fn eat_punct(&mut self, c: char) -> Result<bool, ParseError> {
@@ -569,7 +629,7 @@ impl Parser<'_> {
                 self.expect_punct('$')?;
                 let (var_name, var_pos) = self.name()?;
                 self.expect_punct(':')?;
-                self.parse_type()?;
+                let type_ref = self.parse_type()?;
                 let default = if self.eat_punct('=')? {
                     Some(self.parse_value()?)
                 } else {
@@ -578,6 +638,7 @@ impl Parser<'_> {
                 self.parse_directives()?;
                 variable_defs.push(VariableDef {
                     name: var_name,
+                    type_ref,
                     default,
                     pos: var_pos,
                 });
@@ -613,28 +674,45 @@ impl Parser<'_> {
         })
     }
 
-    fn parse_type(&mut self) -> Result<(), ParseError> {
-        if self.eat_punct('[')? {
-            self.parse_type()?;
-            self.expect_punct(']')?;
-        } else {
-            self.name()?;
-        }
-        self.eat_punct('!')?;
-        Ok(())
+    fn parse_type(&mut self) -> Result<TypeRef, ParseError> {
+        self.with_nesting(|parser| {
+            let mut type_ref = if parser.eat_punct('[')? {
+                let inner = parser.parse_type()?;
+                parser.expect_punct(']')?;
+                TypeRef {
+                    named_type: inner.named_type,
+                    non_null: false,
+                    display: format!("[{}]", inner.display),
+                }
+            } else {
+                let (name, _) = parser.name()?;
+                TypeRef {
+                    named_type: name.clone(),
+                    non_null: false,
+                    display: name,
+                }
+            };
+            if parser.eat_punct('!')? {
+                type_ref.non_null = true;
+                type_ref.display.push('!');
+            }
+            Ok(type_ref)
+        })
     }
 
     fn parse_selection_set(&mut self) -> Result<SelectionSet, ParseError> {
-        self.expect_punct('{')?;
-        let mut selections = Vec::new();
-        while !self.is_punct('}') {
-            if matches!(self.current.tok, Tok::Eof) {
-                return self.error("unterminated selection set");
+        self.with_nesting(|parser| {
+            parser.expect_punct('{')?;
+            let mut selections = Vec::new();
+            while !parser.is_punct('}') {
+                if matches!(parser.current.tok, Tok::Eof) {
+                    return parser.error("unterminated selection set");
+                }
+                selections.push(parser.parse_selection()?);
             }
-            selections.push(self.parse_selection()?);
-        }
-        self.expect_punct('}')?;
-        Ok(selections)
+            parser.expect_punct('}')?;
+            Ok(selections)
+        })
     }
 
     fn parse_selection(&mut self) -> Result<Selection, ParseError> {
@@ -732,62 +810,64 @@ impl Parser<'_> {
     }
 
     fn parse_value(&mut self) -> Result<AstValue, ParseError> {
-        if self.is_punct('$') {
-            self.advance()?;
-            let (name, _) = self.name()?;
-            return Ok(AstValue::Variable(name));
-        }
-        match self.current.tok.clone() {
-            Tok::Int(value) => {
-                self.advance()?;
-                Ok(AstValue::Int(value))
+        self.with_nesting(|parser| {
+            if parser.is_punct('$') {
+                parser.advance()?;
+                let (name, _) = parser.name()?;
+                return Ok(AstValue::Variable(name));
             }
-            Tok::Float(value) => {
-                self.advance()?;
-                Ok(AstValue::Float(value))
-            }
-            Tok::Str(value) => {
-                self.advance()?;
-                Ok(AstValue::String(value))
-            }
-            Tok::Name(name) => {
-                self.advance()?;
-                match name.as_str() {
-                    "true" => Ok(AstValue::Bool(true)),
-                    "false" => Ok(AstValue::Bool(false)),
-                    "null" => Ok(AstValue::Null),
-                    _ => Ok(AstValue::Enum(name)),
+            match parser.current.tok.clone() {
+                Tok::Int(value) => {
+                    parser.advance()?;
+                    Ok(AstValue::Int(value))
                 }
-            }
-            Tok::Punct('[') => {
-                self.advance()?;
-                let mut values = Vec::new();
-                while !self.is_punct(']') {
-                    if matches!(self.current.tok, Tok::Eof) {
-                        return self.error("unterminated list");
+                Tok::Float(value) => {
+                    parser.advance()?;
+                    Ok(AstValue::Float(value))
+                }
+                Tok::Str(value) => {
+                    parser.advance()?;
+                    Ok(AstValue::String(value))
+                }
+                Tok::Name(name) => {
+                    parser.advance()?;
+                    match name.as_str() {
+                        "true" => Ok(AstValue::Bool(true)),
+                        "false" => Ok(AstValue::Bool(false)),
+                        "null" => Ok(AstValue::Null),
+                        _ => Ok(AstValue::Enum(name)),
                     }
-                    values.push(self.parse_value()?);
                 }
-                self.expect_punct(']')?;
-                Ok(AstValue::List(values))
-            }
-            Tok::Punct('{') => {
-                self.advance()?;
-                let mut fields = Vec::new();
-                while !self.is_punct('}') {
-                    if matches!(self.current.tok, Tok::Eof) {
-                        return self.error("unterminated input object");
+                Tok::Punct('[') => {
+                    parser.advance()?;
+                    let mut values = Vec::new();
+                    while !parser.is_punct(']') {
+                        if matches!(parser.current.tok, Tok::Eof) {
+                            return parser.error("unterminated list");
+                        }
+                        values.push(parser.parse_value()?);
                     }
-                    let (name, _) = self.name()?;
-                    self.expect_punct(':')?;
-                    let value = self.parse_value()?;
-                    fields.push((name, value));
+                    parser.expect_punct(']')?;
+                    Ok(AstValue::List(values))
                 }
-                self.expect_punct('}')?;
-                Ok(AstValue::Object(fields))
+                Tok::Punct('{') => {
+                    parser.advance()?;
+                    let mut fields = Vec::new();
+                    while !parser.is_punct('}') {
+                        if matches!(parser.current.tok, Tok::Eof) {
+                            return parser.error("unterminated input object");
+                        }
+                        let (name, _) = parser.name()?;
+                        parser.expect_punct(':')?;
+                        let value = parser.parse_value()?;
+                        fields.push((name, value));
+                    }
+                    parser.expect_punct('}')?;
+                    Ok(AstValue::Object(fields))
+                }
+                _ => parser.error("expected value"),
             }
-            _ => self.error("expected value"),
-        }
+        })
     }
 }
 
@@ -819,5 +899,70 @@ mod tests {
         };
         assert!(matches!(package.args[0].1, AstValue::Variable(_)));
         assert_eq!(package.selection_set.len(), 2);
+    }
+
+    #[test]
+    fn retains_variable_type_references() {
+        let doc = parse(r#"query($name: [Strng!]!) { package(name: $name) { name } }"#).unwrap();
+        let def = &doc.operations[0].variable_defs[0];
+        assert_eq!(def.type_ref.named_type, "Strng");
+        assert!(def.type_ref.non_null);
+        assert_eq!(def.type_ref.display, "[Strng!]!");
+    }
+
+    #[test]
+    fn normalizes_block_string_values() {
+        let doc = parse("{ package(name: \"\"\"\n    my-app\n    \"\"\") { name } }").unwrap();
+        let Selection::Field(package) = &doc.operations[0].selection_set[0] else {
+            panic!("expected package field");
+        };
+        assert!(matches!(
+            &package.args[0].1,
+            AstValue::String(value) if value == "my-app"
+        ));
+
+        let doc = parse("{ package(name: \"\"\"first\r\n  second\r\n\"\"\") { name } }").unwrap();
+        let Selection::Field(package) = &doc.operations[0].selection_set[0] else {
+            panic!("expected package field");
+        };
+        assert!(matches!(
+            &package.args[0].1,
+            AstValue::String(value) if value == "first\nsecond"
+        ));
+    }
+
+    #[test]
+    fn rejects_deeply_nested_types() {
+        let nested = format!(
+            "{}String{}",
+            "[".repeat(super::MAX_NESTING_DEPTH + 1),
+            "]".repeat(super::MAX_NESTING_DEPTH + 1)
+        );
+        let query = format!("query($value: {nested}) {{ version }}");
+        let error = parse(&query).unwrap_err();
+        assert!(error.message.contains("deeply nested"), "{error}");
+    }
+
+    #[test]
+    fn rejects_deeply_nested_selections() {
+        let mut query = "value".to_string();
+        for _ in 0..super::MAX_NESTING_DEPTH {
+            query = format!("field {{ {query} }}");
+        }
+        let query = format!("{{ {query} }}");
+        let error = parse(&query).unwrap_err();
+        assert!(error.message.contains("deeply nested"), "{error}");
+    }
+
+    #[test]
+    fn rejects_deeply_nested_input_values() {
+        let nested = format!(
+            "{}1{}",
+            "[".repeat(super::MAX_NESTING_DEPTH + 1),
+            "]".repeat(super::MAX_NESTING_DEPTH + 1)
+        );
+        let query = format!("{{ packages(filter: {nested}) {{ length }} }}");
+        let error = parse(&query).unwrap_err();
+        assert!(error.message.contains("deeply nested"), "{error}");
     }
 }

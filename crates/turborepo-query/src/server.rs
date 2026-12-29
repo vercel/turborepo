@@ -1,14 +1,54 @@
 use std::{collections::HashMap, sync::Arc};
 
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
 };
 
 use crate::{QueryRun, graphql};
 
+const MAX_REQUEST_LINE: usize = 8 * 1024;
 const MAX_HEADER_LINE: usize = 16 * 1024;
+const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+enum BoundedLine {
+    Eof,
+    Line(String),
+    TooLong,
+}
+
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    limit: usize,
+) -> std::io::Result<BoundedLine> {
+    let mut line = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if line.is_empty() {
+                return Ok(BoundedLine::Eof);
+            }
+            return String::from_utf8(line)
+                .map(BoundedLine::Line)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error));
+        }
+        let (take, done) = match available.iter().position(|&byte| byte == b'\n') {
+            Some(index) => (index + 1, true),
+            None => (available.len(), false),
+        };
+        if line.len().saturating_add(take) > limit {
+            return Ok(BoundedLine::TooLong);
+        }
+        line.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if done {
+            return String::from_utf8(line)
+                .map(BoundedLine::Line)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error));
+        }
+    }
+}
 
 struct Response {
     status: u16,
@@ -184,22 +224,34 @@ async fn handle_connection(stream: TcpStream, run: Arc<dyn QueryRun>) -> std::io
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
 
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).await? == 0 {
-        return Ok(());
-    }
+    let request_line = match read_bounded_line(&mut reader, MAX_REQUEST_LINE).await? {
+        BoundedLine::Eof => return Ok(()),
+        BoundedLine::TooLong => {
+            let resp = response(400, None, Vec::new());
+            write_response(&mut write_half, &resp).await?;
+            return Ok(());
+        }
+        BoundedLine::Line(line) => line,
+    };
     let request_line = request_line.trim_end_matches(['\r', '\n']);
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("").to_string();
 
     let mut headers = HashMap::new();
+    let mut header_bytes = 0usize;
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).await? == 0 {
-            break;
-        }
-        if line.len() > MAX_HEADER_LINE {
+        let line = match read_bounded_line(&mut reader, MAX_HEADER_LINE).await? {
+            BoundedLine::Eof => break,
+            BoundedLine::TooLong => {
+                let resp = response(400, None, Vec::new());
+                write_response(&mut write_half, &resp).await?;
+                return Ok(());
+            }
+            BoundedLine::Line(line) => line,
+        };
+        header_bytes = header_bytes.saturating_add(line.len());
+        if header_bytes > MAX_HEADER_BYTES {
             let resp = response(400, None, Vec::new());
             write_response(&mut write_half, &resp).await?;
             return Ok(());
@@ -213,28 +265,65 @@ async fn handle_connection(stream: TcpStream, run: Arc<dyn QueryRun>) -> std::io
         }
     }
 
+    let expects_continue = headers.get("expect").is_some_and(|value| {
+        value
+            .split(',')
+            .any(|token| token.trim().eq_ignore_ascii_case("100-continue"))
+    });
+    if expects_continue {
+        write_half
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .await?;
+        write_half.flush().await?;
+    }
+
     let chunked = headers
         .get("transfer-encoding")
         .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
     let mut body = Vec::new();
     if chunked {
         loop {
-            let mut size_line = String::new();
-            if reader.read_line(&mut size_line).await? == 0 {
-                break;
-            }
+            let size_line = match read_bounded_line(&mut reader, MAX_HEADER_LINE).await? {
+                BoundedLine::Eof => break,
+                BoundedLine::TooLong => {
+                    let resp = response(400, None, Vec::new());
+                    write_response(&mut write_half, &resp).await?;
+                    return Ok(());
+                }
+                BoundedLine::Line(line) => line,
+            };
             let size_text = size_line.trim().split(';').next().unwrap_or("").trim();
-            let size = usize::from_str_radix(size_text, 16).unwrap_or(0);
+            let Ok(size) = usize::from_str_radix(size_text, 16) else {
+                let resp = response(400, None, Vec::new());
+                write_response(&mut write_half, &resp).await?;
+                return Ok(());
+            };
             if size == 0 {
+                let mut trailer_bytes = 0usize;
                 loop {
-                    let mut trailing = String::new();
-                    if reader.read_line(&mut trailing).await? == 0 || trailing.trim().is_empty() {
-                        break;
+                    match read_bounded_line(&mut reader, MAX_HEADER_LINE).await? {
+                        BoundedLine::Eof => break,
+                        BoundedLine::TooLong => {
+                            let resp = response(400, None, Vec::new());
+                            write_response(&mut write_half, &resp).await?;
+                            return Ok(());
+                        }
+                        BoundedLine::Line(line) => {
+                            trailer_bytes = trailer_bytes.saturating_add(line.len());
+                            if trailer_bytes > MAX_HEADER_BYTES {
+                                let resp = response(400, None, Vec::new());
+                                write_response(&mut write_half, &resp).await?;
+                                return Ok(());
+                            }
+                            if line.trim().is_empty() {
+                                break;
+                            }
+                        }
                     }
                 }
                 break;
             }
-            if body.len() + size > MAX_BODY_BYTES {
+            if size > MAX_BODY_BYTES.saturating_sub(body.len()) {
                 let resp = response(413, None, Vec::new());
                 write_response(&mut write_half, &resp).await?;
                 return Ok(());
@@ -296,7 +385,9 @@ async fn write_response(
 
 #[cfg(test)]
 mod tests {
-    use super::{head_response, html_response, is_allowed_host};
+    use tokio::io::BufReader;
+
+    use super::{BoundedLine, head_response, html_response, is_allowed_host, read_bounded_line};
 
     #[tokio::test]
     async fn serves_pinned_graphiql_page() {
@@ -331,5 +422,29 @@ mod tests {
         assert!(!is_allowed_host("localhost.example.com:8000"));
         assert!(!is_allowed_host("127.0.0.1:8000:extra"));
         assert!(!is_allowed_host("127.0.0.1:not-a-port"));
+    }
+
+    #[tokio::test]
+    async fn bounded_line_read_rejects_overlong_input() {
+        let data = [b'a'; 128];
+        let mut reader = BufReader::new(&data[..]);
+        assert!(matches!(
+            read_bounded_line(&mut reader, 64).await.unwrap(),
+            BoundedLine::TooLong
+        ));
+    }
+
+    #[tokio::test]
+    async fn bounded_line_read_returns_line_within_limit() {
+        let data = b"GET / HTTP/1.1\r\n";
+        let mut reader = BufReader::new(&data[..]);
+        match read_bounded_line(&mut reader, 64).await.unwrap() {
+            BoundedLine::Line(line) => assert_eq!(line, "GET / HTTP/1.1\r\n"),
+            _ => panic!("expected line"),
+        }
+        assert!(matches!(
+            read_bounded_line(&mut reader, 64).await.unwrap(),
+            BoundedLine::Eof
+        ));
     }
 }

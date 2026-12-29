@@ -2,11 +2,16 @@ pub(crate) mod parser;
 pub(crate) mod resolve;
 pub(crate) mod schema;
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use parser::{AstValue, Fragment, Pos, Selection, SelectionSet};
 
 use crate::QueryRun;
+
+pub(crate) const MAX_TRAVERSAL_DEPTH: usize = 128;
 
 #[derive(Clone, Debug)]
 pub(crate) enum InputValue {
@@ -165,6 +170,7 @@ impl Args {
     pub(crate) fn opt_string_list(&self, name: &str) -> Result<Option<Vec<String>>, String> {
         match self.get(name) {
             None | Some(InputValue::Null) => Ok(None),
+            Some(InputValue::String(s)) => Ok(Some(vec![s.clone()])),
             Some(InputValue::List(items)) => items
                 .iter()
                 .map(|item| {
@@ -286,24 +292,58 @@ fn selection_has_path(
     path: &[&str],
     fragments: &HashMap<String, Fragment>,
 ) -> bool {
+    selection_has_path_inner(selections, path, fragments, &mut HashSet::new(), 0)
+}
+
+fn selection_has_path_inner(
+    selections: &[Selection],
+    path: &[&str],
+    fragments: &HashMap<String, Fragment>,
+    visited_fragments: &mut HashSet<String>,
+    depth: usize,
+) -> bool {
+    if depth > MAX_TRAVERSAL_DEPTH {
+        return false;
+    }
     let Some((first, rest)) = path.split_first() else {
         return true;
     };
     for selection in selections {
         match selection {
             Selection::Field(field) if field.name == *first => {
-                if rest.is_empty() || selection_has_path(&field.selection_set, rest, fragments) {
+                if rest.is_empty()
+                    || selection_has_path_inner(
+                        &field.selection_set,
+                        rest,
+                        fragments,
+                        &mut HashSet::new(),
+                        depth + 1,
+                    )
+                {
                     return true;
                 }
             }
             Selection::InlineFragment(fragment) => {
-                if selection_has_path(&fragment.selection_set, path, fragments) {
+                if selection_has_path_inner(
+                    &fragment.selection_set,
+                    path,
+                    fragments,
+                    visited_fragments,
+                    depth + 1,
+                ) {
                     return true;
                 }
             }
             Selection::FragmentSpread { name, .. } => {
-                if let Some(fragment) = fragments.get(name)
-                    && selection_has_path(&fragment.selection_set, path, fragments)
+                if visited_fragments.insert(name.clone())
+                    && let Some(fragment) = fragments.get(name)
+                    && selection_has_path_inner(
+                        &fragment.selection_set,
+                        path,
+                        fragments,
+                        visited_fragments,
+                        depth + 1,
+                    )
                 {
                     return true;
                 }
@@ -312,6 +352,47 @@ fn selection_has_path(
         }
     }
     false
+}
+
+fn prepare_variables(
+    operation: &parser::Operation,
+    variables: Option<serde_json::Value>,
+) -> Result<HashMap<String, InputValue>, ExecError> {
+    let mut variable_values: HashMap<String, InputValue> = match variables {
+        None | Some(serde_json::Value::Null) => HashMap::new(),
+        Some(serde_json::Value::Object(map)) => map
+            .iter()
+            .map(|(key, value)| (key.clone(), InputValue::from_json(value)))
+            .collect(),
+        Some(_) => {
+            return Err(ExecError {
+                message: "Variables must be a JSON object.".to_string(),
+                locations: Vec::new(),
+                path: Vec::new(),
+            });
+        }
+    };
+    for def in &operation.variable_defs {
+        if variable_values.contains_key(&def.name) {
+            continue;
+        }
+        if let Some(default) = &def.default {
+            let value = eval_ast_value(default, &HashMap::new(), def.pos)?;
+            variable_values.insert(def.name.clone(), value);
+        } else if def.type_ref.non_null {
+            return Err(ExecError {
+                message: format!(
+                    "Variable \"${}\" of required type \"{}\" was not provided.",
+                    def.name, def.type_ref.display
+                ),
+                locations: vec![def.pos],
+                path: Vec::new(),
+            });
+        } else {
+            variable_values.insert(def.name.clone(), InputValue::Null);
+        }
+    }
+    Ok(variable_values)
 }
 
 pub(crate) async fn execute(
@@ -360,32 +441,10 @@ pub(crate) async fn execute(
         }]);
     };
 
-    let mut variable_values: HashMap<String, InputValue> = match variables {
-        None | Some(serde_json::Value::Null) => HashMap::new(),
-        Some(serde_json::Value::Object(map)) => map
-            .iter()
-            .map(|(key, value)| (key.clone(), InputValue::from_json(value)))
-            .collect(),
-        Some(_) => {
-            return error_response(vec![ExecError {
-                message: "Variables must be a JSON object.".to_string(),
-                locations: Vec::new(),
-                path: Vec::new(),
-            }]);
-        }
+    let variable_values = match prepare_variables(operation, variables) {
+        Ok(values) => values,
+        Err(error) => return error_response(vec![error]),
     };
-    for def in &operation.variable_defs {
-        if !variable_values.contains_key(&def.name)
-            && let Some(default) = &def.default
-        {
-            match eval_ast_value(default, &HashMap::new(), def.pos) {
-                Ok(value) => {
-                    variable_values.insert(def.name.clone(), value);
-                }
-                Err(error) => return error_response(vec![error]),
-            }
-        }
-    }
 
     let fragments: HashMap<String, Fragment> = doc
         .fragments
@@ -432,3 +491,58 @@ fn error_response(errors: Vec<ExecError>) -> serde_json::Value {
 
 #[allow(dead_code)]
 fn _assert_selection_set_used(_: &SelectionSet) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coerces_singleton_string_to_list_argument() {
+        let args = Args::new(vec![(
+            "tasks".to_string(),
+            InputValue::String("build".to_string()),
+        )]);
+        assert_eq!(
+            args.opt_string_list("tasks").unwrap(),
+            Some(vec!["build".to_string()])
+        );
+    }
+
+    #[test]
+    fn omitted_nullable_variables_default_to_null() {
+        let doc = parser::parse(
+            r#"query($filter: PackagePredicate) { packages(filter: $filter) { length } }"#,
+        )
+        .unwrap();
+        let variables = prepare_variables(&doc.operations[0], None).unwrap();
+        assert!(matches!(variables.get("filter"), Some(InputValue::Null)));
+    }
+
+    #[test]
+    fn omitted_required_variables_are_rejected() {
+        let doc =
+            parser::parse(r#"query($name: String!) { package(name: $name) { name } }"#).unwrap();
+        let error = prepare_variables(&doc.operations[0], None).unwrap_err();
+        assert!(
+            error.message.contains("required type \"String!\""),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn lookahead_handles_cyclic_fragments() {
+        let doc =
+            parser::parse(r#"query { ...A } fragment A on RepositoryQuery { ...A }"#).unwrap();
+        let fragments = doc
+            .fragments
+            .iter()
+            .map(|fragment| (fragment.name.clone(), fragment.clone()))
+            .collect();
+        let lookahead = Lookahead {
+            fragments: &fragments,
+            selections: &doc.operations[0].selection_set,
+        };
+        assert!(!lookahead.has_field("name"));
+    }
+}

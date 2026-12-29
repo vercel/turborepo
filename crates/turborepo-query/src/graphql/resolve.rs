@@ -1,7 +1,13 @@
-use std::{collections::HashMap, fmt, future::Future, pin::Pin, sync::Mutex};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+    future::Future,
+    pin::Pin,
+    sync::Mutex,
+};
 
 use super::{
-    Args, ExecError, InputValue, Lookahead, PathSeg, eval_ast_value,
+    Args, ExecError, InputValue, Lookahead, MAX_TRAVERSAL_DEPTH, PathSeg, eval_ast_value,
     parser::{AstValue, Fragment, Pos, Selection},
     schema::{self, SchemaData},
 };
@@ -209,6 +215,14 @@ impl Obj {
                 .cloned()
                 .ok_or_else(|| unknown_field(obj.typename, field)),
             Obj::Intro { typename, json } => {
+                let completed = if *typename == "__Type" {
+                    json.get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(|name| schema::find_type_json(schema::schema_data(), name))
+                } else {
+                    None
+                };
+                let json = completed.as_ref().unwrap_or(json);
                 let raw = json.get(field).cloned().unwrap_or(serde_json::Value::Null);
                 let child = intro_child_typename(typename, field);
                 Ok(intro_value(&raw, child))
@@ -333,12 +347,59 @@ fn directives_pass(
     Ok(true)
 }
 
+fn same_value(left: &AstValue, right: &AstValue) -> bool {
+    match (left, right) {
+        (AstValue::Null, AstValue::Null) => true,
+        (AstValue::Bool(left), AstValue::Bool(right)) => left == right,
+        (AstValue::Int(left), AstValue::Int(right)) => left == right,
+        (AstValue::Float(left), AstValue::Float(right)) => left == right,
+        (AstValue::String(left), AstValue::String(right)) => left == right,
+        (AstValue::Enum(left), AstValue::Enum(right)) => left == right,
+        (AstValue::Variable(left), AstValue::Variable(right)) => left == right,
+        (AstValue::List(left), AstValue::List(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right.iter())
+                    .all(|(left, right)| same_value(left, right))
+        }
+        (AstValue::Object(left), AstValue::Object(right)) => {
+            left.len() == right.len()
+                && left.iter().all(|(name, value)| {
+                    right
+                        .iter()
+                        .find(|(other, _)| other == name)
+                        .is_some_and(|(_, other)| same_value(value, other))
+                })
+        }
+        _ => false,
+    }
+}
+
+fn same_args(left: &[(String, AstValue)], right: &[(String, AstValue)]) -> bool {
+    left.len() == right.len()
+        && left.iter().all(|(name, value)| {
+            right
+                .iter()
+                .find(|(other, _)| other == name)
+                .is_some_and(|(_, other)| same_value(value, other))
+        })
+}
+
 fn collect_fields(
     typename: &str,
     selections: &[Selection],
     ctx: &ExecCtx,
     out: &mut Vec<CollectedField>,
+    visited_fragments: &mut HashSet<String>,
+    depth: usize,
 ) -> Result<(), ExecError> {
+    if depth > MAX_TRAVERSAL_DEPTH {
+        return Err(ExecError::new(
+            "Query is too deeply nested.",
+            Pos { line: 1, column: 1 },
+        ));
+    }
     for selection in selections {
         match selection {
             Selection::Field(field) => {
@@ -350,6 +411,27 @@ fn collect_fields(
                     .iter_mut()
                     .find(|collected| collected.response_key == response_key)
                 {
+                    if existing.name != field.name || !same_args(&existing.args, &field.args) {
+                        let reason = if existing.name != field.name {
+                            format!(
+                                "Fields \"{response_key}\" conflict because \"{}\" and \"{}\" are \
+                                 different fields.",
+                                existing.name, field.name
+                            )
+                        } else {
+                            format!(
+                                "Fields \"{response_key}\" conflict because they have differing \
+                                 arguments."
+                            )
+                        };
+                        return Err(ExecError::new(
+                            format!(
+                                "{reason} Use different aliases on the fields to fetch both if \
+                                 this was intentional."
+                            ),
+                            field.pos,
+                        ));
+                    }
                     existing
                         .selections
                         .extend(field.selection_set.iter().cloned());
@@ -371,6 +453,9 @@ fn collect_fields(
                 if !directives_pass(directives, ctx)? {
                     continue;
                 }
+                if !visited_fragments.insert(name.clone()) {
+                    continue;
+                }
                 let fragment = ctx
                     .fragments
                     .get(name)
@@ -381,7 +466,14 @@ fn collect_fields(
                 if !schema::type_condition_applies(ctx.data, &fragment.type_condition, typename) {
                     continue;
                 }
-                collect_fields(typename, &fragment.selection_set, ctx, out)?;
+                collect_fields(
+                    typename,
+                    &fragment.selection_set,
+                    ctx,
+                    out,
+                    visited_fragments,
+                    depth + 1,
+                )?;
             }
             Selection::InlineFragment(fragment) => {
                 if !directives_pass(&fragment.directives, ctx)? {
@@ -392,7 +484,14 @@ fn collect_fields(
                 {
                     continue;
                 }
-                collect_fields(typename, &fragment.selection_set, ctx, out)?;
+                collect_fields(
+                    typename,
+                    &fragment.selection_set,
+                    ctx,
+                    out,
+                    visited_fragments,
+                    depth + 1,
+                )?;
             }
         }
     }
@@ -408,7 +507,15 @@ pub(crate) fn execute_selection_set<'a>(
     Box::pin(async move {
         let typename = obj.typename();
         let mut collected = Vec::new();
-        collect_fields(typename, &selections, ctx, &mut collected)?;
+        let mut visited_fragments = HashSet::new();
+        collect_fields(
+            typename,
+            &selections,
+            ctx,
+            &mut collected,
+            &mut visited_fragments,
+            0,
+        )?;
         let mut map = serde_json::Map::new();
         for field in collected {
             let mut field_path = path.clone();
@@ -1091,7 +1198,7 @@ fn parse_package_predicate(value: &InputValue) -> Result<PackagePredicate, Strin
                 .map(parse_package_predicate)
                 .collect::<Result<Vec<_>, _>>()
                 .map(Some),
-            Some(_) => Err(format!("{key} must be a list of PackagePredicate")),
+            Some(item) => parse_package_predicate(item).map(|predicate| Some(vec![predicate])),
         }
     };
     let parse_pair = |key: &str| -> Result<Option<crate::FieldValuePair>, String> {
@@ -1163,7 +1270,7 @@ fn parse_task_predicate(value: &InputValue) -> Result<TaskPredicate, String> {
                 .map(parse_task_predicate)
                 .collect::<Result<Vec<_>, _>>()
                 .map(Some),
-            Some(_) => Err(format!("{key} must be a list of TaskPredicate")),
+            Some(item) => parse_task_predicate(item).map(|predicate| Some(vec![predicate])),
         }
     };
     let parse_pair = |key: &str| -> Result<Option<TaskFieldValuePair>, String> {
@@ -1202,3 +1309,128 @@ fn req_task_predicate(args: &Args, name: &str) -> Result<TaskPredicate, ResolveE
 
 #[allow(dead_code)]
 fn _assert_types(_: Option<&DependencyKindGraphQL>) {}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, HashSet};
+
+    use super::{
+        Args, ExecCtx, Lookahead, Obj, Value, collect_fields, parse_package_predicate,
+        parse_task_predicate,
+    };
+    use crate::graphql::{
+        InputValue,
+        parser::{Selection, parse},
+        schema::schema_data,
+    };
+
+    fn selections(
+        query: &str,
+    ) -> (
+        Vec<Selection>,
+        HashMap<String, crate::graphql::parser::Fragment>,
+    ) {
+        let doc = parse(query).unwrap();
+        let fragments = doc
+            .fragments
+            .iter()
+            .map(|fragment| (fragment.name.clone(), fragment.clone()))
+            .collect();
+        (doc.operations[0].selection_set.clone(), fragments)
+    }
+
+    #[test]
+    fn collect_fields_deduplicates_repeated_and_cyclic_fragments() {
+        let (selection_set, fragments) = selections(
+            r#"
+            query { ...A }
+            fragment A on Package { ...B ...B ...A }
+            fragment B on Package { name }
+            "#,
+        );
+        let ctx = ExecCtx::new(fragments, HashMap::new(), schema_data());
+        let mut collected = Vec::new();
+        let mut visited = HashSet::new();
+        collect_fields(
+            "Package",
+            &selection_set,
+            &ctx,
+            &mut collected,
+            &mut visited,
+            0,
+        )
+        .unwrap();
+        let names: Vec<&str> = collected.iter().map(|field| field.name.as_str()).collect();
+        assert_eq!(names, vec!["name"]);
+    }
+
+    #[test]
+    fn collect_fields_rejects_conflicting_arguments() {
+        let (selection_set, fragments) = selections(
+            r#"
+            query {
+              package(name: "my-app") { name }
+              package(name: "util") { name }
+            }
+            "#,
+        );
+        let ctx = ExecCtx::new(fragments, HashMap::new(), schema_data());
+        let mut collected = Vec::new();
+        let mut visited = HashSet::new();
+        let error = collect_fields(
+            "RepositoryQuery",
+            &selection_set,
+            &ctx,
+            &mut collected,
+            &mut visited,
+            0,
+        )
+        .unwrap_err();
+        assert!(error.message.contains("conflict"), "{}", error.message);
+    }
+
+    #[test]
+    fn coerces_singleton_predicate_lists() {
+        let package = InputValue::from_json(&serde_json::json!({
+            "or": { "equal": { "field": "NAME", "value": "my-app" } }
+        }));
+        let predicate = parse_package_predicate(&package).unwrap();
+        assert_eq!(predicate.or.unwrap().len(), 1);
+
+        let task = InputValue::from_json(&serde_json::json!({
+            "or": { "equal": { "field": "NAME", "value": "build" } }
+        }));
+        let predicate = parse_task_predicate(&task).unwrap();
+        assert_eq!(predicate.or.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn introspection_type_reference_resolves_complete_type() {
+        let json = serde_json::json!({ "name": "RepositoryQuery" });
+        let obj = Obj::Intro {
+            typename: "__Type",
+            json,
+        };
+        let fragments = HashMap::new();
+        let lookahead = Lookahead {
+            fragments: &fragments,
+            selections: &[],
+        };
+        let kind = match obj
+            .resolve_field("kind", &Args::default(), &lookahead)
+            .await
+        {
+            Ok(kind) => kind,
+            Err(error) => panic!("{error}"),
+        };
+        assert!(matches!(kind, Value::String(kind) if kind == "OBJECT"));
+        let fields = match obj
+            .resolve_field("fields", &Args::default(), &lookahead)
+            .await
+        {
+            Ok(fields) => fields,
+            Err(error) => panic!("{error}"),
+        };
+        assert!(matches!(fields, Value::List(items) if !items.is_empty()));
+    }
+}

@@ -209,6 +209,7 @@ pub(crate) fn validate(doc: &super::parser::Document, data: &SchemaData) -> Vec<
         fragments,
         errors: Vec::new(),
         validated_fragments: HashSet::new(),
+        active_fragments: Vec::new(),
     };
     for operation in &doc.operations {
         if operation.operation_type != super::parser::OperationType::Query {
@@ -218,7 +219,15 @@ pub(crate) fn validate(doc: &super::parser::Document, data: &SchemaData) -> Vec<
             );
             continue;
         }
-        validator.validate_selection_set(&data.root_type, &operation.selection_set);
+        for def in &operation.variable_defs {
+            if !data.types.contains_key(&def.type_ref.named_type) {
+                validator.error(
+                    def.pos,
+                    format!("Unknown type \"{}\".", def.type_ref.named_type),
+                );
+            }
+        }
+        validator.validate_selection_set(&data.root_type, &operation.selection_set, 0);
     }
     validator.errors
 }
@@ -228,6 +237,7 @@ struct Validator<'a> {
     fragments: HashMap<&'a str, &'a super::parser::Fragment>,
     errors: Vec<ExecError>,
     validated_fragments: HashSet<String>,
+    active_fragments: Vec<String>,
 }
 
 impl Validator<'_> {
@@ -239,7 +249,19 @@ impl Validator<'_> {
         });
     }
 
-    fn validate_selection_set(&mut self, typename: &str, selection_set: &SelectionSet) {
+    fn validate_selection_set(
+        &mut self,
+        typename: &str,
+        selection_set: &SelectionSet,
+        depth: usize,
+    ) {
+        if depth > super::MAX_TRAVERSAL_DEPTH {
+            self.error(
+                Pos { line: 1, column: 1 },
+                "Query is too deeply nested.".to_string(),
+            );
+            return;
+        }
         let Some(type_meta) = self.data.types.get(typename) else {
             let pos = Pos { line: 1, column: 1 };
             self.error(pos, format!("Unknown type \"{typename}\"."));
@@ -248,16 +270,23 @@ impl Validator<'_> {
         let kind = type_meta.kind;
         for selection in selection_set {
             match selection {
-                Selection::Field(field) => self.validate_field(typename, kind, field),
+                Selection::Field(field) => self.validate_field(typename, kind, field, depth),
                 Selection::InlineFragment(fragment) => {
                     let condition = fragment.type_condition.as_deref().unwrap_or(typename);
                     if !self.data.types.contains_key(condition) {
                         self.error(fragment.pos, format!("Unknown type \"{condition}\"."));
                         continue;
                     }
-                    self.validate_selection_set(condition, &fragment.selection_set);
+                    self.validate_selection_set(condition, &fragment.selection_set, depth + 1);
                 }
                 Selection::FragmentSpread { name, pos, .. } => {
+                    if self.active_fragments.iter().any(|active| active == name) {
+                        self.error(
+                            *pos,
+                            format!("Cannot spread fragment \"{name}\" within itself."),
+                        );
+                        continue;
+                    }
                     let Some(fragment) = self.fragments.get(name.as_str()).copied() else {
                         self.error(*pos, format!("Unknown fragment \"{name}\"."));
                         continue;
@@ -269,14 +298,16 @@ impl Validator<'_> {
                             continue;
                         }
                         let selection_set = fragment.selection_set.clone();
-                        self.validate_selection_set(&condition, &selection_set);
+                        self.active_fragments.push(name.clone());
+                        self.validate_selection_set(&condition, &selection_set, depth + 1);
+                        self.active_fragments.pop();
                     }
                 }
             }
         }
     }
 
-    fn validate_field(&mut self, typename: &str, kind: Kind, field: &Field) {
+    fn validate_field(&mut self, typename: &str, kind: Kind, field: &Field, depth: usize) {
         if field.name == "__typename" {
             return;
         }
@@ -290,7 +321,7 @@ impl Validator<'_> {
                             .to_string(),
                     );
                 } else {
-                    self.validate_selection_set("__Schema", &field.selection_set);
+                    self.validate_selection_set("__Schema", &field.selection_set, depth + 1);
                 }
                 return;
             }
@@ -303,7 +334,7 @@ impl Validator<'_> {
                             .to_string(),
                     );
                 } else {
-                    self.validate_selection_set("__Type", &field.selection_set);
+                    self.validate_selection_set("__Type", &field.selection_set, depth + 1);
                 }
                 return;
             }
@@ -356,7 +387,11 @@ impl Validator<'_> {
                         ),
                     );
                 } else {
-                    self.validate_selection_set(&field_meta.named_type, &field.selection_set);
+                    self.validate_selection_set(
+                        &field_meta.named_type,
+                        &field.selection_set,
+                        depth + 1,
+                    );
                 }
             }
             _ => {
@@ -426,3 +461,40 @@ impl Validator<'_> {
 
 #[allow(dead_code)]
 fn _assert_operation_used(_: &Operation) {}
+
+#[cfg(test)]
+mod tests {
+    use super::{schema_data, validate};
+    use crate::graphql::parser::parse;
+
+    #[test]
+    fn rejects_cyclic_fragments() {
+        let doc = parse(
+            r#"
+            query { package(name: "app") { ...A } }
+            fragment A on Package { ...B }
+            fragment B on Package { ...A }
+            "#,
+        )
+        .unwrap();
+        let errors = validate(&doc, schema_data());
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.message.contains("Cannot spread fragment")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_variable_types() {
+        let doc = parse(r#"query($name: Strng!) { package(name: $name) { name } }"#).unwrap();
+        let errors = validate(&doc, schema_data());
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.message.contains("Unknown type \"Strng\"")),
+            "{errors:?}"
+        );
+    }
+}
