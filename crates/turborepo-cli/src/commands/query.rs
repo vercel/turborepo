@@ -41,15 +41,21 @@ impl QueryError {
         for line in query.lines().take(row.saturating_sub(1)) {
             index += line.len() + 1;
         }
-        index + column - 1
+        index + column.saturating_sub(1)
     }
 
     fn from_query_error(error: turborepo_query_api::QueryErrorLocation, query: String) -> Self {
-        let idx = Self::get_index_from_row_column(&query, error.line, error.column);
+        let span = match (error.line, error.column) {
+            (Some(line), Some(column)) => {
+                let idx = Self::get_index_from_row_column(&query, line, column);
+                Some((idx, idx + 1).into())
+            }
+            _ => None,
+        };
         QueryError {
             message: error.message,
             query,
-            span: Some((idx, idx + 1).into()),
+            span,
             span2: None,
             span3: None,
         }
@@ -593,8 +599,8 @@ mod tests {
                         .fail
                         .then(|| turborepo_query_api::QueryErrorLocation {
                             message: "fixture error".to_string(),
-                            line: 1,
-                            column: 1,
+                            line: Some(1),
+                            column: Some(1),
                         })
                         .into_iter()
                         .collect(),
