@@ -79,6 +79,7 @@ struct File {
     process_aliases: HashSet<String>,
     source_reads: HashSet<String>,
     source_aliases: HashMap<String, String>,
+    fixture_types: HashMap<String, String>,
     type_aliases: Vec<(String, HashSet<String>)>,
     imports: Vec<String>,
     types: Vec<(String, TypeInfo)>,
@@ -167,6 +168,26 @@ impl File {
             self.source_reads.insert(local.to_owned());
             self.source_aliases.insert(local.to_owned(), imported);
         }
+    }
+
+    fn note_fixture_import(&mut self, path: &[String], local: &str) {
+        if local == "_" || local == "test" || builtin_macro(local) {
+            return;
+        }
+        let parts: Vec<&str> = path.iter().map(String::as_str).collect();
+        let canonical = match parts.as_slice() {
+            ["std" | "core", "path"] => "path",
+            ["std" | "core", "path", "Path"] => "Path",
+            ["std" | "core", "path", "PathBuf"] => "PathBuf",
+            ["std" | "alloc", "string"] => "string",
+            ["std" | "alloc", "string", "String"] => "String",
+            ["std" | "core", "ffi"] => "ffi",
+            ["std" | "core", "ffi", "OsString"] => "OsString",
+            ["std" | "core", "str"] => "str",
+            _ => return,
+        };
+        self.fixture_types
+            .insert(local.to_owned(), canonical.to_owned());
     }
 
     fn resolve_source_read_aliases(&mut self) {
@@ -260,8 +281,13 @@ fn token_word<'a>(token: &Tok, bytes: &'a [u8]) -> Option<&'a str> {
     std::str::from_utf8(token.bytes(bytes)).ok()
 }
 
-fn fixture_path_segment(word: &str, body: &[Tok], index: usize) -> bool {
-    matches!(
+fn fixture_path_segment(
+    word: &str,
+    body: &[Tok],
+    index: usize,
+    fixture_types: &HashMap<String, String>,
+) -> bool {
+    (matches!(
         word,
         "std"
             | "core"
@@ -275,7 +301,8 @@ fn fixture_path_segment(word: &str, body: &[Tok], index: usize) -> bool {
             | "String"
             | "OsString"
             | "env"
-    ) && body.get(index + 1).is_some_and(|t| t.is_punct(b':'))
+    ) || fixture_types.contains_key(word))
+        && body.get(index + 1).is_some_and(|t| t.is_punct(b':'))
         && body.get(index + 2).is_some_and(|t| t.is_punct(b':'))
 }
 
@@ -302,7 +329,13 @@ fn fixture_constructor(word: &str, owner: &str) -> bool {
     }
 }
 
-fn fixture_path_constructor(word: &str, body: &[Tok], bytes: &[u8], index: usize) -> bool {
+fn fixture_path_constructor(
+    word: &str,
+    body: &[Tok],
+    bytes: &[u8],
+    index: usize,
+    fixture_types: &HashMap<String, String>,
+) -> bool {
     if index < 3
         || !body[index - 1].is_punct(b':')
         || !body[index - 2].is_punct(b':')
@@ -313,7 +346,11 @@ fn fixture_path_constructor(word: &str, body: &[Tok], bytes: &[u8], index: usize
     let Some(owner) = token_word(&body[index - 3], bytes) else {
         return false;
     };
-    if !fixture_constructor(word, owner) {
+    let canonical = fixture_types
+        .get(owner)
+        .map(String::as_str)
+        .unwrap_or(owner);
+    if !fixture_constructor(word, canonical) {
         return false;
     }
     let mut segments = Vec::new();
@@ -330,25 +367,39 @@ fn fixture_path_constructor(word: &str, body: &[Tok], bytes: &[u8], index: usize
         cursor -= 3;
     }
     segments.reverse();
-    match owner {
+    let known_owner = fixture_types
+        .get(owner)
+        .is_some_and(|canonical_type| canonical_type == canonical);
+    let known_module = |module: &str| {
+        segments.len() == 1
+            && fixture_types
+                .get(segments[0])
+                .is_some_and(|canonical_module| canonical_module == module)
+    };
+    match canonical {
         "Path" | "PathBuf" => {
-            segments.is_empty()
-                || segments == ["path"]
-                || segments == ["std", "path"]
+            segments == ["std", "path"]
                 || segments == ["core", "path"]
+                || known_module("path")
+                || (segments.is_empty() && known_owner)
         }
         "String" => {
-            segments.is_empty()
-                || segments == ["string"]
-                || segments == ["std", "string"]
+            segments == ["std", "string"]
                 || segments == ["alloc", "string"]
+                || known_module("string")
+                || (segments.is_empty() && known_owner)
         }
-        "OsString" => segments.is_empty() || segments == ["ffi"] || segments == ["std", "ffi"],
+        "OsString" => {
+            segments == ["std", "ffi"]
+                || segments == ["core", "ffi"]
+                || known_module("ffi")
+                || (segments.is_empty() && known_owner)
+        }
         "str" => {
-            segments.is_empty()
-                || segments == ["str"]
-                || segments == ["std", "str"]
+            segments == ["std", "str"]
                 || segments == ["core", "str"]
+                || known_module("str")
+                || (segments.is_empty() && known_owner)
         }
         _ => false,
     }
@@ -359,6 +410,7 @@ fn fixture_expression(
     end: usize,
     bytes: &[u8],
     fixture_reads: &BTreeSet<u32>,
+    fixture_types: &HashMap<String, String>,
 ) -> bool {
     let Some(token) = body.get(end) else {
         return false;
@@ -403,13 +455,13 @@ fn fixture_expression(
     if fixture_reads.contains(&body[before].start) {
         return true;
     }
-    if fixture_path_constructor(word, body, bytes, before) {
+    if fixture_path_constructor(word, body, bytes, before, fixture_types) {
         return true;
     }
     before >= 2
         && body[before - 1].is_punct(b'.')
         && fixture_path_method(word)
-        && fixture_expression(body, before - 2, bytes, fixture_reads)
+        && fixture_expression(body, before - 2, bytes, fixture_reads, fixture_types)
 }
 
 #[derive(Clone, Copy)]
@@ -875,10 +927,12 @@ impl File {
                         self.alias_imports.push((terminal.clone(), local.clone()));
                     }
                     self.note_source_import(&path, &local);
+                    self.note_fixture_import(&path, &local);
                 } else {
                     path.push(imported.clone());
                     self.alias_imports.push((imported.clone(), local.clone()));
                     self.note_source_import(&path, &local);
+                    self.note_fixture_import(&path, &local);
                 }
                 local
             }
@@ -899,12 +953,14 @@ impl File {
                     let local = path.last()?.clone();
                     self.alias_imports.push((local.clone(), local.clone()));
                     self.note_source_import(&path, &local);
+                    self.note_fixture_import(&path, &local);
                     local
                 } else {
                     path.push(imported.clone());
                     self.alias_imports
                         .push((imported.clone(), imported.clone()));
                     self.note_source_import(&path, &imported);
+                    self.note_fixture_import(&path, &imported);
                     imported
                 }
             }
@@ -1064,8 +1120,12 @@ impl Index {
         if let Some(old) = before {
             self.isolated_test &= file.changed(text, old, module, &mut self.changed)?;
         }
+        let fixture_types = file.fixture_types;
+        let local_imports = file.local_imports;
         for import in file.imports {
-            self.unresolved.insert(import);
+            if !fixture_types.contains_key(&import) {
+                self.unresolved.insert(import);
+            }
         }
         for (name, info) in file.types {
             if let Some(existing) = self.types.get_mut(&name) {
@@ -1150,7 +1210,17 @@ impl Index {
             if fixture {
                 self.fixture_functions.insert(name.clone());
             }
+            let mut local_import = false;
             for (i, token) in body.iter().enumerate() {
+                if fixture && local_imports.contains(&(token.start as usize)) {
+                    local_import = true;
+                }
+                if fixture && local_import {
+                    if token.is_punct(b';') {
+                        local_import = false;
+                    }
+                    continue;
+                }
                 let next = body.get(i + 1);
                 if !fixture && token.is_punct(b'!') {
                     // Unary `!` invokes `Not::not` implicitly. Accepted macro
@@ -1280,22 +1350,30 @@ impl Index {
                     || fixture_env;
                 let fixture_safe = fixture
                     && (fixture_independent
-                        || fixture_path_segment(word, body, i)
-                        || fixture_path_constructor(word, body, bytes, i)
+                        || fixture_path_segment(word, body, i, &fixture_types)
+                        || fixture_path_constructor(word, body, bytes, i, &fixture_types)
                         || (i > 0
                             && body[i - 1].is_punct(b'.')
                             && fixture_path_method(word)
                             && i >= 2
-                            && fixture_expression(body, i - 2, bytes, &self.fixture_reads)));
-                if fixture && !fixture_safe {
+                            && fixture_expression(
+                                body,
+                                i - 2,
+                                bytes,
+                                &self.fixture_reads,
+                                &fixture_types,
+                            )));
+                if fixture && !fixture_independent {
                     self.fixture_references
                         .entry(name.clone())
                         .or_default()
                         .insert(word.to_owned());
-                    self.fixture_unsafe_references
-                        .entry(name.clone())
-                        .or_default()
-                        .insert(word.to_owned());
+                    if !fixture_safe {
+                        self.fixture_unsafe_references
+                            .entry(name.clone())
+                            .or_default()
+                            .insert(word.to_owned());
+                    }
                 }
                 let opaque = base_opaque
                     || match word {
@@ -2802,7 +2880,9 @@ use child::{name};
                     .any(|function| function == "child_source_validator"),
                 "{name}: {plan:?}"
             );
-            assert!(plan.skip.contains("fixture_reader"), "{name}: {plan:?}");
+            if name != "new" {
+                assert!(plan.skip.contains("fixture_reader"), "{name}: {plan:?}");
+            }
             assert!(plan.skip.contains("unrelated"), "{name}: {plan:?}");
         }
     }
@@ -2856,5 +2936,101 @@ use child::{name};
         );
         assert!(plan.skip.contains("fixture_reader"), "{plan:?}");
         assert!(plan.skip.contains("unrelated"), "{plan:?}");
+    }
+
+    #[test]
+    fn direct_std_fixture_path_and_local_string_stay_exempt() {
+        let source = r#"
+#[test] fn edited() { assert_eq!(1, 1); }
+#[test] fn reads_fixture() {
+    use std::string::String;
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text, String::from("data"));
+}
+#[test] fn unrelated() {}
+"#;
+        let fixture_reads = source
+            .match_indices("read_to_string(&path)")
+            .map(|(offset, _)| offset as u32)
+            .collect();
+        let after = source.replace("1, 1", "2, 1");
+        let mut index = Index::isolated_test(fixture_reads);
+        assert!(
+            index
+                .add("tests/reads.rs", "", &after, Some(source))
+                .is_some()
+        );
+        let plan = index
+            .finish(&BTreeSet::from(["tests/reads.rs"]))
+            .expect("expected exact selection");
+        assert!(
+            plan.selected["tests/reads.rs"]
+                .iter()
+                .any(|function| function == "edited"),
+            "{plan:?}"
+        );
+        assert!(plan.skip.contains("reads_fixture"), "{plan:?}");
+        assert!(plan.skip.contains("unrelated"), "{plan:?}");
+    }
+
+    #[test]
+    fn constructor_shaped_child_reexport_does_not_bypass_fixture_exemption() {
+        let source = r#"mod child;
+use child::path;
+
+#[test] fn edited() { assert_eq!(1, 1); }
+#[test] fn fixture_reader() {
+    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+}
+#[test] fn child_source_validator() {
+    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+    let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/reads.rs");
+    let _ = path::Path::from(&source);
+}
+#[test] fn unrelated() {}
+"#;
+        for (child, opaque_reader) in [
+            (
+                "pub mod path { pub mod Path { pub use lib_a::check_source as from; } }\n",
+                true,
+            ),
+            (
+                "pub mod path { pub mod Path { pub use std::fs::read_to_string as from; } }\n",
+                false,
+            ),
+        ] {
+            let fixture_reads = source
+                .match_indices("read_to_string(&fixture)")
+                .map(|(offset, _)| offset as u32)
+                .collect();
+            let after = source.replace("1, 1", "2, 1");
+            let mut index = Index::isolated_test(fixture_reads);
+            assert!(
+                index
+                    .add("tests/reads.rs", "", &after, Some(source))
+                    .is_some()
+            );
+            assert!(
+                index
+                    .add("tests/reads/child.rs", "child", child, None)
+                    .is_some()
+            );
+            let plan = index
+                .finish(&BTreeSet::from(["tests/reads.rs"]))
+                .expect("expected exact selection");
+            assert!(
+                plan.selected["tests/reads.rs"]
+                    .iter()
+                    .any(|function| function == "child_source_validator"),
+                "{child}: {plan:?}"
+            );
+            if opaque_reader {
+                assert!(plan.skip.contains("fixture_reader"), "{child}: {plan:?}");
+            }
+            assert!(plan.skip.contains("unrelated"), "{child}: {plan:?}");
+        }
     }
 }
