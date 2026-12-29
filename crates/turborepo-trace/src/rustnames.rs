@@ -9,7 +9,7 @@ pub(crate) fn scope_source_edits<V: GraphView>(
     engine: &Engine<'_, V>,
     base: &GitBase,
     changes: &mut turborepo_trace_graph::ChangeSet,
-    targets: &[NodeId],
+    graph: &Graph,
 ) {
     use turbopath::{MAX_CONFIG_FILE_BYTES, read_regular_file_bounded};
     use turborepo_trace_graph::{ChangeKind, SourceEdit};
@@ -19,6 +19,7 @@ pub(crate) fn scope_source_edits<V: GraphView>(
     let Some(read_base) = base.reader() else {
         return;
     };
+    let targets = graph.tests(Some("cargo-test"));
     let links = base.links_at_base();
     let mut remaining = MAX_CONFIG_FILE_BYTES;
     let mut candidates = Vec::new();
@@ -64,63 +65,7 @@ pub(crate) fn scope_source_edits<V: GraphView>(
         return;
     }
     base.preload(&paths);
-    let packages = candidates
-        .iter()
-        .map(|(_, n, _)| g.package(*n))
-        .collect::<std::collections::HashSet<_>>();
-    let edited: Vec<_> = candidates.iter().map(|(_, n, _)| *n).collect();
-    let panic_observer = std::cell::LazyCell::new(|| {
-        // Follow compiled dependencies only. Task input globs are not Rust callers.
-        let mut pending = edited;
-        let mut visited = engine.empty();
-        let mut budget = MAX_CONFIG_FILE_BYTES;
-        while let Some(id) = pending.pop() {
-            if !visited.insert(id) || g.is_external(id) {
-                continue;
-            }
-            if g.lang(id) == Some("rust") {
-                let Ok(source) = read_regular_file_bounded(root.join(g.path(id)), budget) else {
-                    return true;
-                };
-                budget -= source.len() as u64;
-                if turborepo_trace_lang_rust::names::observes_panic_location(&source) {
-                    return true;
-                }
-            }
-            let (readers, attrs) = engine.reverse().neighbors(id);
-            for (&reader, attr) in readers.iter().zip(attrs) {
-                if matches!(attr.kind(), RefKind::Mod | RefKind::Package) {
-                    pending.push(NodeId(reader));
-                }
-            }
-        }
-        false
-    });
-    // Ordinary calls can expose a caller location through another module.
-    // Only inspect packages with a candidate edit; never read task pseudo-paths.
-    let position_sensitive = std::cell::LazyCell::new(|| {
-        let mut sensitive = std::collections::HashSet::new();
-        let mut budget = MAX_CONFIG_FILE_BYTES;
-        for id in (0..g.node_count()).map(NodeId) {
-            let package = g.package(id);
-            if !packages.contains(&package)
-                || sensitive.contains(&package)
-                || g.lang(id) != Some("rust")
-                || g.is_external(id)
-            {
-                continue;
-            }
-            let Ok(source) = read_regular_file_bounded(root.join(g.path(id)), budget) else {
-                sensitive.insert(package);
-                continue;
-            };
-            budget -= source.len() as u64;
-            if turborepo_trace_lang_rust::names::observes_position(&source) {
-                sensitive.insert(package);
-            }
-        }
-        sensitive
-    });
+    let observations = Observations::new(graph, engine);
     for (path, n, text) in candidates {
         let Some(old) = read_base(path).and_then(|bytes| String::from_utf8(bytes).ok()) else {
             continue;
@@ -133,11 +78,18 @@ pub(crate) fn scope_source_edits<V: GraphView>(
             .iter()
             .zip(attrs)
             .any(|(_, attr)| attr.kind() == RefKind::Embed && attr.is_test());
+        if observations.docs.contains(&g.package(n))
+            && (old.contains("///")
+                || old.contains("//!")
+                || old.contains("/**")
+                || old.contains("/*!"))
+        {
+            continue;
+        }
         let effect = if old != text
             && (runtime_equivalent(&old, &text)
-                || (!position_sensitive.contains(&g.package(n))
-                    && turborepo_trace_lang_rust::names::test_equivalent(&old, &text)
-                    && !*panic_observer))
+                || (!observations.sensitive.contains(&g.package(n))
+                    && turborepo_trace_lang_rust::names::test_equivalent(&old, &text)))
         {
             // A test-only reader observes the bytes in its test build; keep
             // that seed in test scope instead of promoting it to production.
@@ -169,6 +121,100 @@ pub(crate) fn scope_source_edits<V: GraphView>(
                 ));
             }
         }
+    }
+}
+
+#[cfg(feature = "rust")]
+#[derive(Default)]
+struct Observations {
+    sensitive: std::collections::HashSet<turborepo_trace_graph::PackageId>,
+    docs: std::collections::HashSet<turborepo_trace_graph::PackageId>,
+}
+
+#[cfg(feature = "rust")]
+impl Observations {
+    fn new<V: GraphView>(graph: &Graph, engine: &Engine<'_, V>) -> Self {
+        use std::collections::{HashMap, HashSet};
+
+        use turborepo_trace_core::Fact;
+        use turborepo_trace_lang_rust::names::Observer;
+        let g = engine.graph();
+        let mut result = Self::default();
+        let mut callers = HashSet::new();
+        let mut hooks = HashSet::new();
+        let mut locations = HashSet::new();
+        for (node, observation) in graph.map_facts(Observer::TAG, &|node, raw| {
+            Some((node, Observer::decode(raw)?))
+        }) {
+            let package = g.package(node);
+            match observation {
+                Observer::Position => {
+                    result.sensitive.insert(package);
+                }
+                Observer::Caller | Observer::Derive => {
+                    callers.insert(package);
+                }
+                Observer::Hook => {
+                    hooks.insert(node);
+                }
+                Observer::Location => {
+                    locations.insert(node);
+                }
+                Observer::Docs => {
+                    result.docs.insert(package);
+                }
+            }
+        }
+        // Cargo edges connect target roots. Group modules by package so a
+        // sibling of the calling module can supply the observer too.
+        let mut dependencies = HashMap::new();
+        let mut dependents = HashMap::new();
+        for from in (0..g.node_count()).map(NodeId) {
+            if g.lang(from) != Some("rust") || g.is_external(from) {
+                continue;
+            }
+            let (targets, attrs) = engine.forward().neighbors(from);
+            for (&target, attr) in targets.iter().zip(attrs) {
+                if !matches!(attr.kind(), RefKind::Mod | RefKind::Package) {
+                    continue;
+                }
+                let (a, b) = (g.package(from), g.package(NodeId(target)));
+                if a != b {
+                    dependencies.entry(a).or_insert_with(HashSet::new).insert(b);
+                    dependents.entry(b).or_insert_with(HashSet::new).insert(a);
+                }
+            }
+        }
+        // A caller-location helper observes its dependents. A panic hook
+        // observes the dependencies of the consumer that installs it.
+        let ancestors = |mut sites: HashSet<NodeId>| {
+            let mut pending: Vec<_> = sites.iter().copied().collect();
+            while let Some(id) = pending.pop() {
+                let (readers, attrs) = engine.reverse().neighbors(id);
+                for (&reader, attr) in readers.iter().zip(attrs) {
+                    if attr.kind() == RefKind::Mod && sites.insert(NodeId(reader)) {
+                        pending.push(NodeId(reader));
+                    }
+                }
+            }
+            sites
+        };
+        let panic_sites = ancestors(hooks)
+            .intersection(&ancestors(locations))
+            .map(|&id| g.package(id))
+            .collect::<HashSet<_>>();
+        for (mut seen, edges) in [(callers, dependents), (panic_sites, dependencies)] {
+            let mut pending: Vec<_> = seen.iter().copied().collect();
+            while let Some(package) = pending.pop() {
+                for &next in edges.get(&package).into_iter().flatten() {
+                    if seen.insert(next) {
+                        pending.push(next);
+                    }
+                }
+            }
+            result.sensitive.extend(seen);
+        }
+        result
     }
 }
 

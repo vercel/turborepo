@@ -1209,13 +1209,7 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
             .any(|t| matches!(t.as_str(), "cargo-test" | "all"))
         && let Some(base) = git.as_ref()
     {
-        crate::rustnames::scope_source_edits(
-            root,
-            engine,
-            base,
-            &mut cs,
-            &g.tests(Some("cargo-test")),
-        );
+        crate::rustnames::scope_source_edits(root, engine, base, &mut cs, g);
     }
 
     let text_only = |c: &Change| cs.text_edit(dg, c);
@@ -1361,7 +1355,7 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
             if !text_only(change) {
                 return true;
             }
-            let mut named = false;
+            let mut named = layer.test_names_source(&change.path);
             layer.index.named(&change.path, &mut |at, by| {
                 use turborepo_trace_graph::NamedBy;
                 named |= match by {

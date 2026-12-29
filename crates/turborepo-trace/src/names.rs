@@ -250,6 +250,30 @@ struct FileNames {
     ups: u32,
 }
 
+impl Layer {
+    /// Test-only names are added to a target-specific index later. Retain
+    /// source edits named by such a test, including reads of directory entries.
+    pub(crate) fn test_names_source(&self, path: &str) -> bool {
+        self.scoped.iter().any(|(dir, files)| {
+            files.iter().any(|f| {
+                f.overflow
+                    || f.paths.iter().any(|(p, _, _)| p == path)
+                    || f.shapes
+                        .iter()
+                        .any(|(shape, _, _, _)| turborepo_trace_graph::join_rel(dir, shape) == path)
+                    || f.cwd_dirs.iter().any(|(rel, pattern, _, _)| {
+                        let base = turborepo_trace_graph::join_rel(dir, rel);
+                        pattern == facts::EVERYTHING_BELOW
+                            && (base.is_empty()
+                                || path
+                                    .strip_prefix(&base)
+                                    .is_some_and(|rest| rest.starts_with('/')))
+                    })
+            })
+        })
+    }
+}
+
 impl FileNames {
     fn names_something(&self) -> bool {
         self.overflow

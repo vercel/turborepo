@@ -121,9 +121,7 @@ use turborepo_trace_core::names::{
     Anchored, Collector, EVERYTHING_BELOW, MAX_STRING, MAX_UPS, Names, separates, ups_of, words,
 };
 
-pub use crate::equivalent::{
-    observes_panic_location, observes_position, runtime_equivalent, test_equivalent,
-};
+pub use crate::equivalent::{Observer, runtime_equivalent, test_equivalent};
 use crate::lexer::{Tok, TokKind, tokenize};
 
 const MESSAGE_MACROS: &[&str] = &[
@@ -390,6 +388,7 @@ struct Literal {
 
 #[derive(Default)]
 struct Found {
+    directories: Vec<(usize, Anchored)>,
     literals: Vec<Literal>,
     steps: Vec<(usize, u32)>,
     cwd: Vec<(usize, u32)>,
@@ -542,6 +541,14 @@ impl<'a> Scan<'a> {
         let mut names = c.finish();
         names.ups = parts.found.steps_in(0, self.toks.len());
         names.anchored = self.entries(&parts.followed, &parts.found, has);
+        names.anchored.extend(
+            parts
+                .found
+                .directories
+                .iter()
+                .filter(|(i, _)| has(*i))
+                .map(|(_, a)| a.clone()),
+        );
         names.cwd = parts
             .found
             .cwd
@@ -788,6 +795,26 @@ impl<'a> Scan<'a> {
 
     fn strings(&self, used: &[bool]) -> Found {
         let mut out = Found::default();
+        // A wrapper around read_dir can receive a single path component.
+        // Treat literals at its call sites like direct read_dir arguments.
+        let reads: Vec<_> = self
+            .toks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, token)| {
+                (token.is_ident(self.src, "read_dir") && self.punct(i + 1, b'(')).then_some(i)
+            })
+            .collect();
+        let mut readers = std::collections::HashSet::new();
+        if !reads.is_empty() {
+            for function in self.functions() {
+                let first = reads.partition_point(|&i| i <= function.open);
+                if !function.no_parameters && reads.get(first).is_some_and(|&i| i < function.close)
+                {
+                    readers.insert(function.name);
+                }
+            }
+        }
         let mut groups: Vec<Group> = Vec::new();
         for (i, t) in self.toks.iter().enumerate() {
             match t.kind {
@@ -863,6 +890,27 @@ impl<'a> Scan<'a> {
                         }
                     }
                     let path_arg = group.is_some_and(|g| g.role == Role::Path);
+                    if !value.is_empty()
+                        && value.len() <= MAX_STRING
+                        && !value.starts_with('/')
+                        && group.is_some_and(|g| {
+                            self.callee(g.open).is_some_and(|(name, is_macro, _)| {
+                                !is_macro && (name == "read_dir" || readers.contains(name))
+                            })
+                        })
+                    {
+                        out.directories.push((
+                            i,
+                            Anchored {
+                                cwd: true,
+                                line: self.line(t.start),
+                                rel: join("", &value).into(),
+                                pattern: EVERYTHING_BELOW.into(),
+                                conditional: false,
+                                raised: false,
+                            },
+                        ));
+                    }
                     let open = group.map_or(usize::MAX, |g| g.open);
                     if path_arg && self.continues(out.literals.last(), i, open) {
                         if let Some(last) = out.literals.last_mut() {

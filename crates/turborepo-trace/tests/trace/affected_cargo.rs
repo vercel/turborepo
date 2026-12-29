@@ -337,6 +337,166 @@ fn caller_locations_in_another_module_keep_the_call_site_live() {
 }
 
 #[test]
+fn a_dependency_can_observe_the_callers_position() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nhelper={path='.\
+         ./helper'}\n",
+    );
+    write(
+        &root,
+        "crates/helper/Cargo.toml",
+        "[package]\nname='helper'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        &root,
+        "crates/helper/src/lib.rs",
+        "mod inner; pub use inner::here;\n",
+    );
+    write(
+        &root,
+        "crates/helper/src/inner.rs",
+        "#[track_caller] pub fn here() -> u32 { std::panic::Location::caller().line() }\n",
+    );
+    let source = "pub fn greeting() -> u32 { helper::here() }\n";
+    write(&root, "crates/lib-a/src/lib.rs", source);
+    write(
+        &root,
+        "crates/app/src/main.rs",
+        "fn main() {} #[test] fn line() { assert_eq!(lib_a::greeting(), 1); }\n",
+    );
+    commit(&root, "base");
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        &format!("// shift\n{source}"),
+    );
+    assert!(selected(&root).unwrap().contains_key("app"));
+}
+
+#[test]
+fn a_sibling_module_can_install_the_consumers_panic_hook() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let source = "pub fn div(a: u32, b: u32) -> u32 { a / b }\n";
+    write(&root, "crates/lib-a/src/lib.rs", source);
+    write(
+        &root,
+        "crates/app/src/main.rs",
+        r#"mod hooks; fn main() {}
+        #[test] fn check() { assert_eq!(hooks::line(|| lib_a::div(1, 0)), 1); }"#,
+    );
+    write(
+        &root,
+        "crates/app/src/hooks.rs",
+        r#"pub fn line(f: fn() -> u32) -> u32 {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let old = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| tx.send(info.location().unwrap().line()).unwrap()));
+        let _ = std::panic::catch_unwind(f);
+        std::panic::set_hook(old);
+        rx.try_recv().unwrap()
+    }"#,
+    );
+    commit(&root, "base");
+    write(&root, "crates/lib-a/src/lib.rs", &format!("\n{source}"));
+    assert!(selected(&root).unwrap().contains_key("app"));
+}
+
+#[test]
+fn computed_source_readers_see_test_scoped_paths_and_directories() {
+    for body in [
+        r#"fn bytes(p: &str) -> String { std::fs::read_to_string(p).unwrap() }
+        #[test] fn check() { assert!(!bytes("src/lib.rs").contains("FORBIDDEN")); }"#,
+        r#"fn check_dir(dir: &str) {
+            for file in std::fs::read_dir(dir).unwrap() {
+                let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+                assert!(!text.contains("FORBIDDEN"));
+            }
+        }
+        #[test] fn check() { check_dir("src"); }"#,
+    ] {
+        let (_tmp, root) = temp_repo();
+        workspace(
+            &root,
+            "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        write(&root, "crates/lib-a/src/lib.rs", "pub fn greeting() {}\n");
+        write(&root, "crates/lib-a/tests/reader.rs", body);
+        commit(&root, "base");
+        change(&root, "crates/lib-a/src/lib.rs", "// FORBIDDEN\n");
+        assert!(selected(&root).unwrap().contains_key("lib-a"), "{body}");
+    }
+}
+
+#[test]
+fn a_workspace_macro_can_override_a_familiar_derive_name() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nserde={path='..\
+         /derive'}\n",
+    );
+    write(
+        &root,
+        "crates/derive/Cargo.toml",
+        "[package]\nname='serde'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n",
+    );
+    write(
+        &root,
+        "crates/derive/src/lib.rs",
+        r#"extern crate proc_macro;
+        use proc_macro::TokenStream;
+        #[proc_macro_derive(Serialize)]
+        pub fn derive(input: TokenStream) -> TokenStream {
+            format!("impl Value {{ pub const DOC: bool = {}; }}", input.to_string().contains("old")).parse().unwrap()
+        }"#,
+    );
+    let code = "use serde::Serialize;\n/// old\n#[derive(Serialize)] pub struct Value;\npub fn \
+                greeting() -> bool { Value::DOC }\n";
+    write(&root, "crates/lib-a/src/lib.rs", code);
+    write(
+        &root,
+        "crates/app/src/main.rs",
+        "fn main() {} #[test] fn docs() { assert!(lib_a::greeting()); }\n",
+    );
+    commit(&root, "base");
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        &code.replace("old", "new"),
+    );
+    assert!(selected(&root).unwrap().contains_key("app"));
+}
+
+#[test]
+fn missing_docs_in_a_submodule_can_break_the_build() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        "//! Crate.\n#![deny(missing_docs)]\nmod api; pub use api::greeting;\n",
+    );
+    let code = "pub fn greeting() { helper(); } fn helper() {}\n";
+    write(
+        &root,
+        "crates/lib-a/src/api.rs",
+        &format!("/// API docs\n{code}"),
+    );
+    commit(&root, "base");
+    write(&root, "crates/lib-a/src/api.rs", code);
+    assert!(selected(&root).unwrap().contains_key("lib-a"));
+}
+
+#[test]
 fn directory_names_and_test_membership_are_not_source_byte_reads() {
     let (_tmp, root) = temp_repo();
     workspace(
