@@ -1,7 +1,11 @@
 use std::ffi::OsString;
 
-use turborepo_repository::package_graph::{
-    PackageName, PackageTaskContext, PackageTaskContextKind,
+use turborepo_repository::{
+    package_graph::{PackageName, PackageTaskContext, PackageTaskContextKind},
+    test_support::{
+        assert_conformance_dependencies, assert_conformance_scopes, ecosystem_conformance_cases,
+        materialize_conformance_files,
+    },
 };
 
 use super::{contributor::*, discovery::*, manifest::*, prune::*, resolution::*, tasks::*, *};
@@ -1540,27 +1544,29 @@ fn test_manifest_fallback_allows_member_and_non_local_sources() {
 }
 
 #[test]
-fn test_package_scope_inventory_reports_members_and_aggregate() {
-    let tempdir = tempfile::tempdir().unwrap();
-    let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
-    write_workspace(&root);
-
-    let (members, aggregate) = package_scope_inventory(&root)
-        .expect("the inventory must not require uv or python")
-        .expect("a workspace with members has an aggregate scope");
-    let names = members
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .collect::<Vec<_>>();
-    assert_eq!(names, ["py-app", "py-lib"]);
-    assert_eq!(aggregate, "acme");
-    for (name, manifest_path) in &members {
-        assert_eq!(
-            manifest_path,
-            &root
-                .join_components(&["packages", name.as_str()])
-                .join_component(PYPROJECT_TOML)
-        );
+fn uv_matches_shared_ecosystem_conformance_cases() {
+    for case in ecosystem_conformance_cases("uv") {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
+        materialize_conformance_files(&root, &case.files).unwrap();
+        let contributor = UvContributor::new(root.clone());
+        let scopes = contributor
+            .discover_package_scopes()
+            .expect("the inventory must not require uv or python");
+        assert_conformance_scopes(&case, &root, &scopes);
+        if case.expected.dependencies.is_some() {
+            let dependencies = contributor
+                .discover_static_dependencies()
+                .unwrap()
+                .expect("uv provides static dependencies");
+            assert_conformance_dependencies(
+                &case,
+                dependencies
+                    .into_iter()
+                    .map(|dependency| (dependency.package, dependency.dependencies))
+                    .collect(),
+            );
+        }
     }
 }
 
