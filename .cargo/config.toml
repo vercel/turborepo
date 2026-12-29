@@ -35,3 +35,16 @@ rustflags = [
   "-Csymbol-mangling-version=v0",
   "-Clink-arg=-fuse-ld=lld"
 ]
+
+# Link with rust-lld to fold identical code and pack dynamic relocations, trimming the release binary.
+[target.x86_64-unknown-linux-musl]
+rustflags = [
+  "--cfg",
+  "tokio_unstable",
+  "-Zshare-generics=y",
+  "-Zthreads=8",
+  "-Csymbol-mangling-version=v0",
+  "-Clinker=rust-lld",
+  "-Clink-arg=--icf=all",
+  "-Clink-arg=--pack-dyn-relocs=relr"
+]
