@@ -265,10 +265,12 @@ pub fn enforces_docs(text: &str, workspace: bool) -> Option<bool> {
         let value = rust?.get(name)?;
         value.as_str().or_else(|| value.get("level")?.as_str())
     };
+    // A module can enable missing_docs locally. A manifest-wide warning
+    // denial therefore matters even without a manifest missing_docs entry.
     let missing = level("missing_docs").or_else(|| level("missing-docs"));
     Some(
         matches!(missing, Some("deny" | "forbid"))
-            || (missing == Some("warn") && matches!(level("warnings"), Some("deny" | "forbid"))),
+            || matches!(level("warnings"), Some("deny" | "forbid")),
     )
 }
 

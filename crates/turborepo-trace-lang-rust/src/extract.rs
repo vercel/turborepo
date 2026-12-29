@@ -139,6 +139,7 @@ pub fn extract<'s>(src: &'s [u8], cx: &ExtractCx<'_>, out: &mut RefSink<'s>) {
             "hook",
             "location",
             "missing_docs",
+            "warnings",
             "proc_macro",
             "enum",
             "struct",

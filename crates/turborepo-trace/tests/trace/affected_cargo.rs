@@ -530,6 +530,42 @@ fn cargo_documentation_lints_keep_removed_docs() {
 }
 
 #[test]
+fn cargo_and_source_lint_levels_apply_together() {
+    for (manifest, source) in [
+        ("missing_docs='warn'", "#![deny(warnings)]"),
+        ("warnings='forbid'", "#![warn(missing_docs)]"),
+    ] {
+        let (_tmp, root) = temp_repo();
+        workspace(
+            &root,
+            "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        change(
+            &root,
+            "crates/lib-a/Cargo.toml",
+            &format!("[lints.rust]\n{manifest}\n"),
+        );
+        write(
+            &root,
+            "crates/lib-a/src/lib.rs",
+            &format!("//! Crate.\n{source}\nmod api; pub use api::greeting;\n"),
+        );
+        let code = "pub fn greeting() { helper(); } fn helper() {}\n";
+        write(
+            &root,
+            "crates/lib-a/src/api.rs",
+            &format!("/// API docs\n{code}"),
+        );
+        commit(&root, "base");
+        write(&root, "crates/lib-a/src/api.rs", code);
+        assert!(
+            selected(&root).unwrap().contains_key("lib-a"),
+            "{manifest}: {source}"
+        );
+    }
+}
+
+#[test]
 fn public_wrapper_forwards_caller_location_to_restricted_helper() {
     let (_tmp, root) = temp_repo();
     workspace(

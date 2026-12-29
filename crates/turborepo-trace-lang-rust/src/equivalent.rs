@@ -119,7 +119,9 @@ pub(crate) fn observers(bytes: &[u8], tokens: &[Tok], mut emit: impl FnMut(Obser
         }
         match ident_word(bytes, token) {
             Some(b"deny" | b"forbid") => deny = true,
-            Some(b"missing_docs" | b"missing_docs_in_private_items") if deny => {
+            // Cargo can enable missing_docs even if the source only promotes
+            // warnings to errors. Do not require both settings in one file.
+            Some(b"warnings" | b"missing_docs" | b"missing_docs_in_private_items") if deny => {
                 emit(Observer::Docs)
             }
             Some(b"proc_macro_derive" | b"proc_macro_attribute" | b"proc_macro")
