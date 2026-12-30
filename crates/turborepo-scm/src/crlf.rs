@@ -211,6 +211,12 @@ fn scan_file(reader: &mut impl Read, detect_binary: bool) -> std::io::Result<Sca
     scan_file_and_feed(reader, detect_binary, |_| {})
 }
 
+/// Files are hashed on rayon workers, which may already be deep in stolen jobs,
+/// so read buffers live on the heap instead of the worker's stack.
+fn read_buffer() -> Vec<u8> {
+    vec![0u8; BUF_SIZE]
+}
+
 fn scan_file_and_feed(
     reader: &mut impl Read,
     detect_binary: bool,
@@ -220,7 +226,7 @@ fn scan_file_and_feed(
     let mut crlf_count: u64 = 0;
     let mut binary_stats = BinaryStats::default();
     let mut prev_was_cr = false;
-    let mut buf = [0u8; BUF_SIZE];
+    let mut buf = read_buffer();
 
     loop {
         let n = reader.read(&mut buf)?;
@@ -261,7 +267,7 @@ fn scan_file_and_feed(
 }
 
 fn stream_normalized(reader: &mut impl Read, mut update: impl FnMut(&[u8])) -> std::io::Result<()> {
-    let mut buf = [0u8; BUF_SIZE];
+    let mut buf = read_buffer();
     let mut out = Vec::with_capacity(BUF_SIZE);
     let mut prev_was_cr = false;
 
@@ -629,6 +635,37 @@ mod tests {
                 .unwrap()
                 .unwrap(),
             hash_bytes_as_blob(&oversized).unwrap()
+        );
+    }
+
+    /// Bytes of stack between this frame and the callback that `read` runs.
+    #[inline(never)]
+    fn stack_depth_at_callback(read: impl FnOnce(&mut dyn FnMut())) -> usize {
+        let outer = 0u8;
+        let outer = std::hint::black_box(&raw const outer).addr();
+        let mut depth = 0;
+        read(&mut || {
+            let inner = 0u8;
+            let inner = std::hint::black_box(&raw const inner).addr();
+            depth = depth.max(outer.abs_diff(inner));
+        });
+        depth
+    }
+
+    #[test]
+    fn test_read_buffers_stay_off_the_stack() {
+        let content = "line\r\n".repeat(BUF_SIZE);
+        let scan = stack_depth_at_callback(|on_data| {
+            scan_file_and_feed(&mut content.as_bytes(), true, |_| on_data()).unwrap();
+        });
+        let normalize = stack_depth_at_callback(|on_data| {
+            stream_normalized(&mut content.as_bytes(), |_| on_data()).unwrap();
+        });
+
+        assert!((1..BUF_SIZE).contains(&scan), "scan used {scan} bytes");
+        assert!(
+            (1..BUF_SIZE).contains(&normalize),
+            "normalize used {normalize} bytes"
         );
     }
 

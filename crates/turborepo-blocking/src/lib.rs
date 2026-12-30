@@ -25,6 +25,28 @@ pub fn scale_thread_count(cpus: usize) -> usize {
     cpus.clamp(1, MAX_RAYON_THREADS)
 }
 
+/// Stack size for the workers in rayon's global pool.
+///
+/// A worker that waits in `join` runs stolen jobs on top of its own stack, so
+/// its depth depends on scheduling and has no fixed limit. Rayon's 2 MiB
+/// default has overflowed on many-core machines in large repositories. See
+/// [issue].
+///
+/// [issue]: https://github.com/vercel/turborepo/issues/16058
+pub const RAYON_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+/// Pick the rayon worker stack size, given the value of `RUST_MIN_STACK`.
+///
+/// Threads with an explicit stack size ignore `RUST_MIN_STACK`, so honor it
+/// here when it asks for more than [`RAYON_STACK_BYTES`].
+pub fn rayon_stack_size(rust_min_stack: Option<&str>) -> usize {
+    rust_min_stack
+        .and_then(|value| value.parse().ok())
+        .map_or(RAYON_STACK_BYTES, |bytes: usize| {
+            bytes.max(RAYON_STACK_BYTES)
+        })
+}
+
 /// Run a blocking closure, notifying the tokio runtime when possible.
 ///
 /// On a multi-threaded tokio runtime this calls `tokio::task::block_in_place`
@@ -61,6 +83,14 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rayon_stack_size_only_grows_with_rust_min_stack() {
+        assert_eq!(rayon_stack_size(None), RAYON_STACK_BYTES);
+        assert_eq!(rayon_stack_size(Some("lots")), RAYON_STACK_BYTES);
+        assert_eq!(rayon_stack_size(Some("131072")), RAYON_STACK_BYTES);
+        assert_eq!(rayon_stack_size(Some("67108864")), 64 * 1024 * 1024);
+    }
 
     #[test]
     fn scale_thread_count_always_at_least_one() {

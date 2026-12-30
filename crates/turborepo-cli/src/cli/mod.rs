@@ -84,6 +84,9 @@ fn rayon_pool_size() -> usize {
 /// If `RAYON_NUM_THREADS` is set, its value is still clamped to
 /// [`turborepo_blocking::MAX_RAYON_THREADS`] to prevent the known
 /// deadlock on high-core-count machines.
+///
+/// Workers get [`turborepo_blocking::RAYON_STACK_BYTES`] of stack, or
+/// `RUST_MIN_STACK` if that is larger.
 #[allow(clippy::disallowed_methods)]
 fn init_rayon_pool() {
     let pool_size = match std::env::var("RAYON_NUM_THREADS")
@@ -110,7 +113,11 @@ fn init_rayon_pool() {
         "initializing rayon global pool"
     );
 
-    let builder = rayon::ThreadPoolBuilder::new().num_threads(pool_size);
+    let builder = rayon::ThreadPoolBuilder::new()
+        .num_threads(pool_size)
+        .stack_size(turborepo_blocking::rayon_stack_size(
+            std::env::var("RUST_MIN_STACK").ok().as_deref(),
+        ));
     if let Err(e) = builder.build_global() {
         tracing::warn!("rayon global pool already initialized: {e}");
     }
