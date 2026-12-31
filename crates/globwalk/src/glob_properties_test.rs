@@ -604,7 +604,11 @@ fn reference_collapse(raw: &str) -> Option<String> {
         return Some(raw.to_owned());
     }
     Some(if is_root {
-        format!("/{}", stack.join("/"))
+        if stack.is_empty() {
+            String::new()
+        } else {
+            format!("/{}", stack.join("/"))
+        }
     } else {
         stack.join("/")
     })
@@ -614,7 +618,7 @@ fn verify_collapse(case: &CollapseCase) -> Result<(), String> {
     let input = case.input();
     let actual = collapse_path(&input).map(|(collapsed, _)| collapsed.into_owned());
     let expected = reference_collapse(&input);
-    if actual != expected && !(input.starts_with('/') && expected.as_deref() == Some("/")) {
+    if actual != expected {
         return Err(format!(
             "input={input:?} expected={expected:?} actual={actual:?}"
         ));
