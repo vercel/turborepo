@@ -12,6 +12,7 @@ pub(super) struct Scopes {
     externs: HashMap<String, HashMap<String, String>>,
     definitions: HashSet<String>,
     imports: HashMap<String, String>,
+    relative_imports: Vec<(String, String)>,
     parent_globs: HashSet<String>,
 }
 
@@ -70,6 +71,16 @@ impl Scopes {
                 }
             }
         }
+        // In edition 2015, an unqualified import inside a submodule can refer
+        // to the crate root rather than the module-relative item. Reject when
+        // both definitions exist so the import origin is unambiguous.
+        for (root, local) in &self.relative_imports {
+            let root_exists = self.definitions.contains(root) || self.imports.contains_key(root);
+            let local_exists = self.definitions.contains(local) || self.imports.contains_key(local);
+            if root_exists && local_exists {
+                return None;
+            }
+        }
         // Even an unused import could introduce an external trait or macro.
         for (alias, path) in &self.imports {
             if self.definitions.contains(alias) || self.canonical(path).is_none() {
@@ -115,6 +126,17 @@ impl Scopes {
         let mut parts = parts.clone();
         parts.push(name.to_string());
         let path = self.anchor(m, &parts)?;
+        if !m.path.is_empty() {
+            let first = &parts[0];
+            let is_external = self
+                .externs
+                .get(m.target)
+                .is_some_and(|deps| deps.contains_key(first));
+            if !matches!(first.as_str(), "crate" | "self" | "super") && !is_external {
+                self.relative_imports
+                    .push((qualify(m.target, first), qualify(&m.scope, first)));
+            }
+        }
         self.imports
             .insert(qualify(&m.scope, &alias.to_string()), path)
             .is_none()

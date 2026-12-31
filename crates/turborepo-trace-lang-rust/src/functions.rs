@@ -4233,6 +4233,223 @@ fn persist<T:Store>(db:T) -> u32 { db.check() }
     }
 
     #[test]
+    fn dispatch_tracks_trait_interface_through_trait_object_upcasts() {
+        let source = r#"
+            trait Parent { fn check(&self) -> u32; }
+            trait Child: Parent { fn check(&self) -> u32; }
+            struct A;
+            impl Parent for A { fn check(&self) -> u32 { 1 } }
+            impl Child for A { fn check(&self) -> u32 { 2 } }
+            fn upcast(x: &dyn Child) -> &dyn Parent { x }
+            fn from_child(child: &dyn Child) -> u32 {
+                let parent: &dyn Parent = child;
+                parent.check()
+            }
+            fn from_parent(parent: &dyn Parent) -> u32 { parent.check() }
+            #[test] fn smoke() { assert_eq!(from_parent(&A), 1); }
+            #[test] fn typed_local() { assert_eq!(from_child(&A), 1); }
+            #[test] fn returned() { assert_eq!(upcast(&A).check(), 1); }
+            #[test] fn child_ok() { let child: &dyn Child = &A; assert_eq!(child.check(), 2); }
+        "#;
+        let Some(plan) = edit(source, &source.replace("{ 1 }", "{ 0 }")) else {
+            panic!("missing dispatch plan")
+        };
+        assert_eq!(
+            plan.selected["lib.rs"],
+            ["returned", "smoke", "typed_local"],
+            "trait-object upcasts must preserve the target trait interface"
+        );
+        assert_eq!(plan.skip, ["child_ok".into()].into());
+    }
+
+    #[test]
+    fn dispatch_resolves_self_calls_in_trait_defaults() {
+        let source = r#"
+            trait Store {
+                fn save(&self) -> u32 { 11 }
+                fn check(&self) -> u32 { Self::save(self) }
+            }
+            struct A;
+            impl A { fn save(_: &Self) -> u32 { 99 } }
+            impl Store for A {}
+            #[test] fn check() { assert_eq!(A.check(), 11); }
+            #[test] fn explicit() { assert_eq!(Store::save(&A), 11); }
+            #[test] fn unrelated() { 4; }
+        "#;
+        let Some(plan) = edit(source, &source.replace("{ 11 }", "{ 0 }")) else {
+            panic!("missing dispatch plan")
+        };
+        assert_eq!(
+            plan.selected["lib.rs"],
+            ["check", "explicit"],
+            "Self::method in a trait default must resolve to the trait method"
+        );
+        assert_eq!(plan.skip, ["unrelated".into()].into());
+    }
+
+    #[test]
+    fn dispatch_retains_associated_calls_shadowed_by_generic_parameters() {
+        let source = r#"
+            trait Check { fn check(&self); }
+            struct T;
+            impl T { fn check(value: &T) {} }
+            impl Check for T { fn check(&self) {} }
+            struct Db;
+            impl Check for Db { fn check(&self) { 1; } }
+            fn run<T: Check>(x: &T) { T::check(x); }
+            #[test] fn direct() { Db.check(); }
+            #[test] fn affected() { run(&Db); }
+            #[test] fn unrelated() { 4; }
+        "#;
+        let Some(plan) = edit(source, &source.replace("1;", "2;")) else {
+            panic!("missing dispatch plan")
+        };
+        assert_eq!(
+            plan.selected["lib.rs"],
+            ["affected", "direct"],
+            "shadowed generic associated calls must retain their test"
+        );
+        assert_eq!(plan.skip, ["unrelated".into()].into());
+    }
+
+    #[test]
+    fn dispatch_clears_generic_trait_bounds_from_returned_values() {
+        let source = r#"
+            trait Read { fn check(&self); }
+            mod write { pub trait Write { fn check(self); } }
+            struct Db;
+            impl Read for Db { fn check(&self) { 1; } }
+            impl write::Write for Db { fn check(self) { 2; } }
+            fn pass<T: write::Write>(db: T) -> T { db }
+            fn pass_ref<T: write::Write>(db: &T) -> &T { db }
+            fn read(db: &dyn Read) { db.check(); }
+            mod tests {
+                use super::{Db, Read, pass, pass_ref, read};
+                #[test] fn direct() { read(&Db); }
+                #[test] fn returned_by_value() { let db = pass(Db); db.check(); }
+                #[test] fn returned_by_reference() { let db = Db; let db = pass_ref(&db); db.check(); }
+                #[test] fn unrelated() { 4; }
+            }
+        "#;
+        let Some(plan) = edit(source, &source.replace("1;", "3;")) else {
+            panic!("missing dispatch plan")
+        };
+        assert_eq!(
+            plan.selected["lib.rs"],
+            [
+                "tests::direct",
+                "tests::returned_by_reference",
+                "tests::returned_by_value"
+            ],
+            "returned concrete values must not keep helper-local generic bounds"
+        );
+        assert_eq!(plan.skip, ["tests::unrelated".into()].into());
+    }
+
+    #[test]
+    fn dispatch_retains_calls_after_reference_clone_dispatch() {
+        let source = r#"
+            trait CloneInto { fn clone(self) -> Other; }
+            struct Db;
+            struct Other;
+            impl CloneInto for Db { fn clone(self) -> Other { Other } }
+            impl Other { fn check(&self) {} }
+            impl Db { fn check(&self) { 1; } }
+            #[test] fn direct() { Db.check(); }
+            #[test] fn affected() { let db = &Db; let cloned = db.clone(); cloned.check(); }
+            #[test] fn unrelated() { 4; }
+        "#;
+        let Some(plan) = edit(source, &source.replace("1;", "2;")) else {
+            panic!("missing dispatch plan")
+        };
+        assert_eq!(
+            plan.selected["lib.rs"],
+            ["affected", "direct"],
+            "reference Clone calls must keep the test selected"
+        );
+        assert_eq!(plan.skip, ["unrelated".into()].into());
+    }
+
+    #[test]
+    fn dispatch_retains_calls_after_ref_pattern_clone_dispatch() {
+        let source = r#"
+            trait CloneInto { fn clone(self) -> Other; }
+            struct Db;
+            struct Other;
+            impl CloneInto for Db { fn clone(self) -> Other { Other } }
+            impl Other { fn check(&self) {} }
+            impl Db { fn check(&self) { 1; } }
+            #[test] fn direct() { Db.check(); }
+            #[test] fn affected() { let ref db = Db; let cloned = db.clone(); cloned.check(); }
+            #[test] fn typed() { let db: &Db = &Db; let cloned = db.clone(); cloned.check(); }
+            #[test] fn unrelated() { 4; }
+        "#;
+        let Some(plan) = edit(source, &source.replace("1;", "2;")) else {
+            panic!("missing dispatch plan")
+        };
+        assert_eq!(
+            plan.selected["lib.rs"],
+            ["affected", "direct", "typed"],
+            "ref and typed reference bindings must keep clone tests selected"
+        );
+        assert_eq!(plan.skip, ["unrelated".into()].into());
+    }
+
+    #[test]
+    fn dispatch_retains_calls_after_typed_receiver_clone_dispatch() {
+        let source = r#"
+            trait CloneInto { fn clone(self) -> Other; }
+            struct Db;
+            struct Other;
+            impl CloneInto for Db { fn clone(self) -> Other { Other } }
+            impl Other { fn check(&self) {} }
+            impl Db {
+                fn check(&self) { 1; }
+                fn run(self: &Self) { let cloned = self.clone(); cloned.check(); }
+            }
+            #[test] fn direct() { Db.check(); }
+            #[test] fn affected() { Db.run(); }
+            #[test] fn unrelated() { 4; }
+        "#;
+        let Some(plan) = edit(source, &source.replace("1;", "2;")) else {
+            panic!("missing dispatch plan")
+        };
+        assert_eq!(
+            plan.selected["lib.rs"],
+            ["affected", "direct"],
+            "typed &Self receivers must keep clone tests selected"
+        );
+        assert_eq!(plan.skip, ["unrelated".into()].into());
+    }
+
+    #[test]
+    fn dispatch_retains_calls_after_prelude_conversion_trait_candidates() {
+        let source = r#"
+            trait Convert { fn into(self) -> Other; }
+            struct Db;
+            struct Other;
+            impl Convert for Db { fn into(self) -> Other { Other } }
+            impl Other { fn check(&self) {} }
+            impl Db { fn check(&self) { 1; } }
+            mod tests {
+                use super::Db;
+                #[test] fn affected() { let db: Db = Db.into(); db.check(); }
+            }
+            #[test] fn direct() { Db.check(); }
+            #[test] fn unrelated() { 4; }
+        "#;
+        let Some(plan) = edit(source, &source.replace("1;", "2;")) else {
+            panic!("missing dispatch plan")
+        };
+        assert_eq!(
+            plan.selected["lib.rs"],
+            ["direct", "tests::affected"],
+            "prelude conversion names must not use unrelated local trait candidates"
+        );
+        assert_eq!(plan.skip, ["unrelated".into()].into());
+    }
+
+    #[test]
     fn dispatch_offsets_are_local_to_each_file() {
         let mut index = Index::default();
         let root = "trait Save {fn save(&self);} mod a; mod b; #[test] fn one() { a::Db.save(); } \
@@ -4267,6 +4484,128 @@ fn persist<T:Store>(db:T) -> u32 { db.check() }
             edit(source, &source.replace("1;", "2;")).is_none(),
             "signature-scoped Drop implementations must retain the whole harness"
         );
+    }
+
+    #[test]
+    fn dispatch_rejects_where_clause_supertraits() {
+        let source = r#"
+            trait Parent { fn check(&self); }
+            trait Child where Self: Parent { fn check(self); }
+            struct A;
+            impl Parent for A { fn check(&self) { 1; } }
+            impl Child for A { fn check(self) {} }
+            fn direct<T: Parent>(x: &T) { x.check(); }
+            fn inherited<T: Child>(x: &T) { x.check(); }
+            #[test] fn smoke() { direct(&A); }
+            #[test] fn regression() { inherited(&A); }
+        "#;
+        assert!(
+            edit(source, &source.replace("1;", "2;")).is_none(),
+            "where-clause supertraits must retain the whole harness"
+        );
+    }
+
+    #[test]
+    fn rust_2015_ambiguous_import_roots_disable_dispatch() {
+        let root = r#"
+            trait Save { fn check(&self); }
+            struct Db;
+            impl Save for Db { fn check(&self) { 1; } }
+            mod checks;
+            #[test] fn root() { Db.check(); }
+        "#;
+        let checks = r#"
+            use Db as Other;
+            use super::Save;
+            struct Db;
+            impl Save for Db { fn check(&self) { 3; } }
+            #[test] fn affected() { Other.check(); }
+        "#;
+        let mut index = Index::default();
+        assert!(
+            index
+                .add("lib.rs", "", &root.replace("1;", "2;"), Some(root))
+                .is_some()
+        );
+        assert!(index.add("lib.rs", "checks", checks, None).is_some());
+        assert!(
+            index.finish(&BTreeSet::from(["lib.rs"])).is_none(),
+            "ambiguous edition import roots must retain the harness"
+        );
+    }
+
+    #[test]
+    fn rust_2015_inline_module_ambiguous_import_roots_disable_dispatch() {
+        let source = r#"
+            trait Save { fn check(&self); }
+            struct Db;
+            impl Save for Db { fn check(&self) { 1; } }
+            mod checks {
+                use Db as Other;
+                use super::Save;
+                struct Db;
+                impl Save for Db { fn check(&self) { 3; } }
+                #[test] fn affected() { Other.check(); }
+            }
+            #[test] fn root() { Db.check(); }
+        "#;
+        assert!(
+            edit(source, &source.replace("1;", "2;")).is_none(),
+            "ambiguous 2015 inline-module import roots must retain the harness"
+        );
+    }
+
+    #[test]
+    fn rust_2015_imported_root_alias_ambiguity_disables_dispatch() {
+        let source = r#"
+            trait Save { fn check(&self); }
+            mod model {
+                use super::Save;
+                pub struct Db;
+                impl Save for Db { fn check(&self) { 1; } }
+            }
+            use model::Db;
+            mod checks {
+                use Db as Other;
+                use super::Save;
+                struct Db;
+                impl Save for Db { fn check(&self) { 3; } }
+                #[test] fn affected() { Other.check(); }
+            }
+            #[test] fn root() { Db.check(); }
+        "#;
+        assert!(
+            edit(source, &source.replace("1;", "2;")).is_none(),
+            "ambiguous 2015 imported-root aliases must retain the harness"
+        );
+    }
+
+    #[test]
+    fn dispatch_rejects_generic_type_shadowing_qualified_calls() {
+        let source = r#"
+            trait Save { fn check(&self); }
+            mod T {
+                pub fn check(_: &u8) -> u32 { 3; }
+            }
+            struct A;
+            impl Save for A { fn check(&self) { 1; } }
+            fn direct<T: Save>(x: &T) { x.check(); }
+            fn helper<T: Save>(db: &T) { T::check(db); }
+            #[test] fn smoke() { direct(&A); }
+            #[test] fn regression() { helper(&A); }
+            #[test] fn unrelated() {}
+        "#;
+        let Some(plan) = edit(source, &source.replace("1;", "2;")) else {
+            panic!("expected selection")
+        };
+        assert!(
+            plan.selected["lib.rs"]
+                .iter()
+                .any(|function| function == "regression"),
+            "{plan:?}"
+        );
+        assert!(!plan.skip.contains("regression"), "{plan:?}");
+        assert_eq!(plan.skip, ["unrelated".to_string()].into());
     }
 
     #[test]

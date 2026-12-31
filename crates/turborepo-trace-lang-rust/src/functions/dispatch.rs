@@ -112,7 +112,11 @@ impl Sources {
                                 return None;
                             };
                             ordinary(&method.attrs)?;
-                            if method.sig.receiver().is_none() || conditional(&method.attrs) {
+                            if method.sig.receiver().is_none()
+                                || conditional(&method.attrs)
+                                || !method.sig.generics.params.is_empty()
+                                || method.sig.generics.where_clause.is_some()
+                            {
                                 return None;
                             }
                             let default = method.default.as_ref().map(|body| {
@@ -123,6 +127,7 @@ impl Sources {
                                     location: index,
                                     signature: &method.sig,
                                     body,
+                                    default: true,
                                 }
                             });
                             if methods
@@ -175,7 +180,15 @@ impl Sources {
                 let Type::Path(ty) = &*i.self_ty else {
                     return None;
                 };
-                if ty.qself.is_some() || !i.generics.params.is_empty() {
+                if ty.qself.is_some()
+                    || !i.generics.params.is_empty()
+                    || i.generics.where_clause.is_some()
+                    || ty
+                        .path
+                        .segments
+                        .iter()
+                        .any(|segment| !matches!(segment.arguments, syn::PathArguments::None))
+                {
                     return None;
                 }
                 let owner = self.scopes.resolve(m, &ty.path)?;
@@ -200,6 +213,14 @@ impl Sources {
                     }
                     continue;
                 };
+                if path
+                    .segments
+                    .iter()
+                    .any(|segment| !matches!(segment.arguments, syn::PathArguments::None))
+                    || is_foreign_trait_path(path)
+                {
+                    return None;
+                }
                 let interface = self.scopes.resolve(m, path)?;
                 let methods = traits.get(&interface)?;
                 if negative.is_some()
@@ -218,6 +239,8 @@ impl Sources {
                     let name = f.sig.ident.to_string();
                     if conditional(&f.attrs)
                         || !methods.contains_key(&name)
+                        || !f.sig.generics.params.is_empty()
+                        || f.sig.generics.where_clause.is_some()
                         || overrides
                             .insert(
                                 name,
@@ -225,6 +248,7 @@ impl Sources {
                                     location: index,
                                     signature: &f.sig,
                                     body: &f.block,
+                                    default: false,
                                 },
                             )
                             .is_some()
@@ -263,6 +287,7 @@ impl Sources {
             inherent,
             helpers,
             types,
+            supers,
             changed,
             remaining: 65_536,
         };
@@ -270,12 +295,13 @@ impl Sources {
         let mut names = BTreeSet::new();
         let mut results = Vec::new();
         let mut reached = false;
+        let generics = HashSet::new();
         for (index, test) in tests {
             let m = &model.modules[index];
             let name = qualify(&m.path, &test.sig.ident.to_string());
             let selected = targets.contains(m.target);
             let target = m.target;
-            let hit = model.block(index, &test.block, Bindings::new(), 0);
+            let hit = model.block(index, &test.block, Bindings::new(), 0, &generics, None);
             if hit.is_err() {
                 keep.insert(name.clone());
             }
@@ -312,6 +338,7 @@ struct Method<'a> {
     location: usize,
     signature: &'a Signature,
     body: &'a Block,
+    default: bool,
 }
 
 type Implementations<'a> = HashMap<(String, String), HashMap<String, Method<'a>>>;
@@ -327,14 +354,26 @@ struct Dispatch<'a> {
     inherent: HashMap<(String, String), (usize, &'a syn::ImplItemFn)>,
     implementations: Implementations<'a>,
     helpers: HashMap<String, (usize, &'a ItemFn)>,
+    supers: HashMap<String, Vec<String>>,
     changed: HashSet<(usize, usize)>,
     remaining: usize,
 }
 
 #[derive(Clone)]
+struct Interface {
+    name: String,
+    /// A bound introduced by a generic type parameter belongs only to the
+    /// helper using that parameter, never to a concrete returned value.
+    generic: bool,
+}
+
+#[derive(Clone)]
 struct Receiver {
     owner: String,
-    interface: Option<String>,
+    interface: Option<Interface>,
+    /// `Some(false)` is a known owned value, `Some(true)` is a reference, and
+    /// `None` means the provenance could not be established.
+    reference: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -348,6 +387,7 @@ impl Value {
         Self::Instance(Receiver {
             owner,
             interface: None,
+            reference: Some(false),
         })
     }
     fn receiver(self) -> Result<Receiver, Stop> {
@@ -379,25 +419,135 @@ fn binding(pat: &Pat) -> Option<String> {
     match pat {
         Pat::Ident(p) if p.subpat.is_none() => Some(p.ident.to_string()),
         Pat::Type(p) => binding(&p.pat),
+        Pat::Reference(p) => binding(&p.pat),
         _ => None,
     }
 }
 
+fn pattern_reference(pat: &Pat) -> bool {
+    match pat {
+        Pat::Ident(p) => p.by_ref.is_some(),
+        Pat::Type(p) => is_reference(&p.ty) || pattern_reference(&p.pat),
+        Pat::Reference(p) => pattern_reference(&p.pat),
+        _ => false,
+    }
+}
+
+fn mark_pattern_reference(pat: &Pat, value: &mut Value) {
+    if pattern_reference(pat)
+        && let Value::Instance(receiver) = value
+    {
+        receiver.reference = Some(true);
+    }
+}
+
+fn shadows_generic(path: &syn::Path, generics: &HashSet<String>) -> bool {
+    path.segments
+        .first()
+        .is_some_and(|segment| generics.contains(&segment.ident.to_string()))
+}
+
+fn is_reference(ty: &Type) -> bool {
+    match ty {
+        Type::Reference(_) => true,
+        Type::Group(group) => is_reference(&group.elem),
+        Type::Paren(paren) => is_reference(&paren.elem),
+        _ => false,
+    }
+}
+
+fn is_foreign_trait_path(path: &syn::Path) -> bool {
+    path.segments.first().is_some_and(|segment| {
+        matches!(
+            segment.ident.to_string().as_str(),
+            "std" | "core" | "alloc" | "prelude"
+        )
+    })
+}
+
+fn is_prelude_trait_name(interface: &str) -> bool {
+    matches!(
+        interface.rsplit("::").next().unwrap_or(interface),
+        "Clone"
+            | "Copy"
+            | "Default"
+            | "Drop"
+            | "Eq"
+            | "PartialEq"
+            | "Ord"
+            | "PartialOrd"
+            | "Hash"
+            | "Debug"
+            | "Display"
+            | "From"
+            | "Into"
+            | "TryFrom"
+            | "TryInto"
+            | "AsRef"
+            | "AsMut"
+            | "Borrow"
+            | "BorrowMut"
+            | "ToOwned"
+            | "ToString"
+            | "IntoIterator"
+            | "Iterator"
+            | "Extend"
+            | "FromIterator"
+    )
+}
+
+fn is_prelude_method(name: &str) -> bool {
+    matches!(
+        name,
+        "clone"
+            | "clone_from"
+            | "clone_into"
+            | "from"
+            | "into"
+            | "try_from"
+            | "try_into"
+            | "as_ref"
+            | "as_mut"
+            | "borrow"
+            | "borrow_mut"
+            | "to_owned"
+            | "to_string"
+            | "into_iter"
+            | "default"
+            | "drop"
+            | "eq"
+            | "ne"
+            | "partial_cmp"
+            | "lt"
+            | "le"
+            | "gt"
+            | "ge"
+            | "cmp"
+            | "hash"
+            | "fmt"
+            | "deref"
+            | "deref_mut"
+            | "next"
+            | "size_hint"
+            | "nth"
+    )
+}
+
 impl Dispatch<'_> {
-    fn interface(&self, scope: usize, helper: &Signature, mut ty: &Type) -> Option<String> {
+    fn interface(&self, scope: usize, helper: &Signature, mut ty: &Type) -> Option<Interface> {
         while let Type::Reference(r) = ty {
             ty = &r.elem;
         }
-        let bounds = match ty {
-            Type::TraitObject(t) => &t.bounds,
-            Type::ImplTrait(t) => &t.bounds,
+        let (bounds, generic) = match ty {
+            Type::TraitObject(t) => (&t.bounds, false),
+            Type::ImplTrait(t) => (&t.bounds, false),
             Type::Path(p) if p.qself.is_none() && helper.generics.where_clause.is_none() => {
                 let ident = p.path.get_ident()?;
-                &helper
-                    .generics
-                    .type_params()
-                    .find(|t| t.ident == *ident)?
-                    .bounds
+                let bound = helper.generics.type_params().find(|t| t.ident == *ident)?;
+                if bound.default.is_some() {
+                    return None;
+                }
+                (&bound.bounds, true)
             }
             _ => return None,
         };
@@ -407,7 +557,63 @@ impl Dispatch<'_> {
         if bounds.len() != 1 || !matches!(bound.modifier, syn::TraitBoundModifier::None) {
             return None;
         }
-        self.scopes.resolve(&self.modules[scope], &bound.path)
+        let name = self.scopes.resolve(&self.modules[scope], &bound.path)?;
+        Some(Interface { name, generic })
+    }
+
+    fn concrete_interface(&self, scope: usize, ty: &Type) -> Result<Option<Interface>, Stop> {
+        match ty {
+            Type::Group(group) => self.concrete_interface(scope, &group.elem),
+            Type::Paren(paren) => self.concrete_interface(scope, &paren.elem),
+            Type::Reference(reference) => self.concrete_interface(scope, &reference.elem),
+            Type::TraitObject(object) => self.bounds_interface(scope, &object.bounds).map(Some),
+            Type::ImplTrait(imp) => self.bounds_interface(scope, &imp.bounds).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    fn bounds_interface(
+        &self,
+        scope: usize,
+        bounds: &Punctuated<syn::TypeParamBound, syn::Token![+]>,
+    ) -> Result<Interface, Stop> {
+        let mut trait_bound = None;
+        for bound in bounds {
+            match bound {
+                syn::TypeParamBound::Trait(bound) => {
+                    if trait_bound.replace(bound).is_some() {
+                        return Err(Stop::Unknown);
+                    }
+                }
+                syn::TypeParamBound::Lifetime(_) => {}
+                _ => return Err(Stop::Unknown),
+            }
+        }
+        let bound = trait_bound.ok_or(Stop::Unknown)?;
+        if !matches!(bound.modifier, syn::TraitBoundModifier::None) {
+            return Err(Stop::Unknown);
+        }
+        let name = self
+            .scopes
+            .resolve(&self.modules[scope], &bound.path)
+            .ok_or(Stop::Unknown)?;
+        Ok(Interface {
+            name,
+            generic: false,
+        })
+    }
+
+    fn pattern_interface(&self, scope: usize, pat: &Pat) -> Result<Option<Interface>, Stop> {
+        match pat {
+            Pat::Type(typed) => {
+                if let Some(interface) = self.concrete_interface(scope, &typed.ty)? {
+                    return Ok(Some(interface));
+                }
+                self.pattern_interface(scope, &typed.pat)
+            }
+            Pat::Reference(reference) => self.pattern_interface(scope, &reference.pat),
+            _ => Ok(None),
+        }
     }
 
     fn block(
@@ -416,6 +622,8 @@ impl Dispatch<'_> {
         block: &Block,
         mut vars: Bindings,
         depth: usize,
+        generics: &HashSet<String>,
+        default_trait: Option<&str>,
     ) -> Evaluation {
         if depth > 12 {
             return Err(Stop::Unknown);
@@ -432,15 +640,24 @@ impl Dispatch<'_> {
                     if init.diverge.is_some() {
                         return Err(Stop::Unknown);
                     }
-                    let value = self.expr(scope, &init.expr, &vars, depth)?;
+                    let mut value =
+                        self.expr(scope, &init.expr, &vars, depth, generics, default_trait)?;
+                    mark_pattern_reference(&local.pat, &mut value);
+                    if let Some(interface) = self.pattern_interface(scope, &local.pat)?
+                        && let Value::Instance(receiver) = &mut value
+                    {
+                        receiver.interface = Some(interface);
+                    }
                     vars.insert(binding(&local.pat).ok_or(Stop::Unknown)?, value);
                     Value::Plain
                 }
                 Stmt::Expr(e, semi) => {
-                    let value = self.expr(scope, e, &vars, depth)?;
+                    let value = self.expr(scope, e, &vars, depth, generics, default_trait)?;
                     if semi.is_some() { Value::Plain } else { value }
                 }
-                Stmt::Macro(m) => self.assertion(scope, &m.mac, &vars, depth)?,
+                Stmt::Macro(m) => {
+                    self.assertion(scope, &m.mac, &vars, depth, generics, default_trait)?
+                }
                 _ => return Err(Stop::Unknown),
             };
         }
@@ -453,6 +670,8 @@ impl Dispatch<'_> {
         mac: &Macro,
         vars: &Bindings,
         depth: usize,
+        generics: &HashSet<String>,
+        default_trait: Option<&str>,
     ) -> Evaluation {
         let arity = match mac
             .path
@@ -472,16 +691,25 @@ impl Dispatch<'_> {
             return Err(Stop::Unknown);
         }
         for arg in args {
-            self.expr(scope, &arg, vars, depth + 1)?;
+            self.expr(scope, &arg, vars, depth + 1, generics, default_trait)?;
         }
         Ok(Value::Plain)
     }
 
-    fn name(&self, scope: usize, path: &syn::Path, vars: &Bindings) -> Result<String, Stop> {
+    fn name(
+        &self,
+        scope: usize,
+        path: &syn::Path,
+        vars: &Bindings,
+        generics: &HashSet<String>,
+    ) -> Result<String, Stop> {
         if path.is_ident("Self")
             && let Some(Value::Instance(r)) = vars.get("Self")
         {
             return Ok(r.owner.clone());
+        }
+        if shadows_generic(path, generics) {
+            return Err(Stop::Unknown);
         }
         self.scopes
             .resolve(&self.modules[scope], path)
@@ -490,14 +718,14 @@ impl Dispatch<'_> {
 
     fn invoke(
         &mut self,
-        location: usize,
-        sig: &Signature,
-        body: &Block,
+        method: Method<'_>,
         mut bound: Bindings,
         args: Vec<Value>,
         depth: usize,
+        default_trait: Option<&str>,
     ) -> Evaluation {
-        let inputs = sig
+        let inputs = method
+            .signature
             .inputs
             .iter()
             .skip(usize::from(bound.contains_key("self")));
@@ -509,11 +737,50 @@ impl Dispatch<'_> {
                 return Err(Stop::Unknown);
             };
             if let Value::Instance(r) = &mut value {
-                r.interface = self.interface(location, sig, &param.ty);
+                r.interface = self.interface(method.location, method.signature, &param.ty);
+                if is_reference(&param.ty) || pattern_reference(&param.pat) {
+                    r.reference = Some(true);
+                }
             }
             bound.insert(binding(&param.pat).ok_or(Stop::Unknown)?, value);
         }
-        self.block(location, body, bound, depth + 1)
+        let generics = method
+            .signature
+            .generics
+            .params
+            .iter()
+            .filter_map(|param| match param {
+                syn::GenericParam::Type(param) => Some(param.ident.to_string()),
+                syn::GenericParam::Const(param) => Some(param.ident.to_string()),
+                syn::GenericParam::Lifetime(_) => None,
+            })
+            .collect();
+        let mut result = self.block(
+            method.location,
+            method.body,
+            bound,
+            depth + 1,
+            &generics,
+            default_trait,
+        )?;
+        if let Value::Instance(receiver) = &mut result {
+            if let syn::ReturnType::Type(_, ty) = &method.signature.output {
+                if is_reference(ty) {
+                    receiver.reference = Some(true);
+                }
+                if let Some(interface) = self.concrete_interface(method.location, ty)? {
+                    receiver.interface = Some(interface);
+                }
+            }
+            if receiver
+                .interface
+                .as_ref()
+                .is_some_and(|interface| interface.generic)
+            {
+                receiver.interface = None;
+            }
+        }
+        Ok(result)
     }
 
     fn method(
@@ -524,49 +791,147 @@ impl Dispatch<'_> {
         args: Vec<Value>,
         depth: usize,
     ) -> Evaluation {
+        if name == "clone" && receiver.reference != Some(false) {
+            return Err(Stop::Unknown);
+        }
         let key = (receiver.owner.clone(), name);
         let candidates = self.implementations.get(&key);
-        let method = match (explicit, self.inherent.get(&key), candidates) {
-            (Some(interface), _, Some(ms)) => ms.get(interface).copied(),
-            (None, Some(&(location, f)), None) => Some(Method {
-                location,
-                signature: &f.sig,
-                body: &f.block,
-            }),
-            (None, None, Some(ms)) if ms.len() == 1 => ms.values().next().copied(),
-            (None, None, Some(ms)) => receiver.interface.as_ref().and_then(|t| ms.get(t)).copied(),
-            _ => None,
+        if explicit.is_none()
+            && !self.inherent.contains_key(&key)
+            && let Some(methods) = candidates
+            && (is_prelude_method(&key.1)
+                || methods
+                    .keys()
+                    .any(|interface| is_prelude_trait_name(interface)))
+        {
+            // Prelude traits and blanket impls are visible everywhere but are
+            // not modeled in the local method table. Never accept a local
+            // trait candidate for those method names.
+            return Err(Stop::Unknown);
         }
-        .ok_or(Stop::Unknown)?;
-        method.signature.receiver().ok_or(Stop::Unknown)?;
-        let this = Value::instance(receiver.owner);
+        let (trait_interface, method) = match (explicit, self.inherent.get(&key), candidates) {
+            (Some(interface), _, Some(ms)) => {
+                (Some(interface.to_string()), ms.get(interface).copied())
+            }
+            (None, Some(&(location, f)), None) => (
+                None,
+                Some(Method {
+                    location,
+                    signature: &f.sig,
+                    body: &f.block,
+                    default: false,
+                }),
+            ),
+            (None, None, Some(ms)) if ms.len() == 1 => {
+                let (interface, method) = ms.iter().next().ok_or(Stop::Unknown)?;
+                (Some(interface.clone()), Some(*method))
+            }
+            (None, None, Some(ms)) => {
+                let interface = receiver.interface.as_ref().ok_or(Stop::Unknown)?;
+                (
+                    Some(interface.name.clone()),
+                    ms.get(&interface.name).copied(),
+                )
+            }
+            _ => (None, None),
+        };
+        let method = method.ok_or(Stop::Unknown)?;
+        let method_receiver = method.signature.receiver().ok_or(Stop::Unknown)?;
+        let method_borrows =
+            method_receiver.reference.is_some() || is_reference(&method_receiver.ty);
+        if receiver.reference != Some(false) && !method_borrows {
+            // A reference cannot call a method that consumes its referent by
+            // value; the standard blanket impl may apply instead, so keep the
+            // test.
+            return Err(Stop::Unknown);
+        }
+        let default_trait = method
+            .default
+            .then_some(trait_interface.as_deref())
+            .flatten();
+        let mut this = Value::instance(receiver.owner);
+        if let Value::Instance(receiver) = &mut this {
+            receiver.reference = Some(method_borrows);
+            if let Some(interface) = default_trait {
+                receiver.interface = Some(Interface {
+                    name: interface.to_string(),
+                    generic: false,
+                });
+            }
+        }
         let vars = [("self".into(), this.clone()), ("Self".into(), this)].into();
-        self.invoke(
-            method.location,
-            method.signature,
-            method.body,
-            vars,
-            args,
-            depth,
-        )
+        self.invoke(method, vars, args, depth, default_trait)
     }
 
-    fn expr(&mut self, scope: usize, e: &Expr, vars: &Bindings, depth: usize) -> Evaluation {
+    fn default_self_interface(
+        &self,
+        root: &str,
+        owner: &str,
+        method: &str,
+    ) -> Result<String, Stop> {
+        let candidates = self
+            .implementations
+            .get(&(owner.to_string(), method.to_string()));
+        let mut order = Vec::new();
+        let mut seen = HashSet::new();
+        let mut stack = vec![root.to_string()];
+        while let Some(interface) = stack.pop() {
+            if !seen.insert(interface.clone()) {
+                continue;
+            }
+            order.push(interface.clone());
+            if let Some(parents) = self.supers.get(&interface) {
+                for parent in parents.iter().rev() {
+                    stack.push(parent.clone());
+                }
+            }
+        }
+        let mut selected = None;
+        for interface in order {
+            if candidates.is_some_and(|methods| methods.contains_key(&interface)) {
+                if interface == root {
+                    return Ok(interface);
+                }
+                if selected.is_some() {
+                    return Err(Stop::Unknown);
+                }
+                selected = Some(interface);
+            }
+        }
+        selected.ok_or(Stop::Unknown)
+    }
+
+    fn expr(
+        &mut self,
+        scope: usize,
+        e: &Expr,
+        vars: &Bindings,
+        depth: usize,
+        generics: &HashSet<String>,
+        default_trait: Option<&str>,
+    ) -> Evaluation {
         if depth > 12 {
             return Err(Stop::Unknown);
         }
         match e {
             Expr::Lit(_) => Ok(Value::Plain),
-            Expr::Macro(m) => self.assertion(scope, &m.mac, vars, depth),
-            Expr::Paren(p) => self.expr(scope, &p.expr, vars, depth + 1),
-            Expr::Reference(r) => self.expr(scope, &r.expr, vars, depth + 1),
+            Expr::Macro(m) => self.assertion(scope, &m.mac, vars, depth, generics, default_trait),
+            Expr::Paren(p) => self.expr(scope, &p.expr, vars, depth + 1, generics, default_trait),
+            Expr::Reference(r) => {
+                let mut value =
+                    self.expr(scope, &r.expr, vars, depth + 1, generics, default_trait)?;
+                if let Value::Instance(receiver) = &mut value {
+                    receiver.reference = Some(true);
+                }
+                Ok(value)
+            }
             Expr::Path(p) if p.qself.is_none() => {
                 if let Some(id) = p.path.get_ident()
                     && let Some(value) = vars.get(&id.to_string())
                 {
                     return Ok(value.clone());
                 }
-                let owner = self.name(scope, &p.path, vars)?;
+                let owner = self.name(scope, &p.path, vars, generics)?;
                 if !matches!(self.types.get(&owner), Some(syn::Fields::Unit)) {
                     return Err(Stop::Unknown);
                 }
@@ -574,27 +939,42 @@ impl Dispatch<'_> {
             }
             Expr::Field(f) => {
                 // The indexed structs contain only scalar fields.
-                self.expr(scope, &f.base, vars, depth + 1)?.receiver()?;
+                self.expr(scope, &f.base, vars, depth + 1, generics, default_trait)?
+                    .receiver()?;
                 Ok(Value::Plain)
             }
             Expr::Struct(s) if s.qself.is_none() && s.rest.is_none() => {
-                let owner = self.name(scope, &s.path, vars)?;
+                let owner = self.name(scope, &s.path, vars, generics)?;
                 if !self.types.contains_key(&owner) {
                     return Err(Stop::Unknown);
                 }
                 for field in &s.fields {
-                    self.expr(scope, &field.expr, vars, depth + 1)?;
+                    self.expr(scope, &field.expr, vars, depth + 1, generics, default_trait)?;
                 }
                 Ok(Value::instance(owner))
             }
             Expr::MethodCall(call) if call.turbofish.is_none() => {
                 let receiver = self
-                    .expr(scope, &call.receiver, vars, depth + 1)?
+                    .expr(
+                        scope,
+                        &call.receiver,
+                        vars,
+                        depth + 1,
+                        generics,
+                        default_trait,
+                    )?
                     .receiver()?;
+                if call.method == "clone" && receiver.reference != Some(false) {
+                    // A reference's `.clone()` uses the standard blanket impl
+                    // and keeps the reference. Never model it as a local
+                    // by-value clone that returns a different concrete type,
+                    // and keep unknown provenance conservative.
+                    return Err(Stop::Unknown);
+                }
                 let args = call
                     .args
                     .iter()
-                    .map(|arg| self.expr(scope, arg, vars, depth + 1))
+                    .map(|arg| self.expr(scope, arg, vars, depth + 1, generics, default_trait))
                     .collect::<Result<Vec<_>, _>>()?;
                 self.method(receiver, call.method.to_string(), None, args, depth)
             }
@@ -605,34 +985,63 @@ impl Dispatch<'_> {
                 if p.path
                     .get_ident()
                     .is_some_and(|id| id != "Self" && vars.contains_key(&id.to_string()))
+                    || shadows_generic(&p.path, generics)
                 {
                     return Err(Stop::Unknown);
                 }
                 let args = call
                     .args
                     .iter()
-                    .map(|arg| self.expr(scope, arg, vars, depth + 1))
+                    .map(|arg| self.expr(scope, arg, vars, depth + 1, generics, default_trait))
                     .collect::<Result<Vec<_>, _>>()?;
                 if p.qself.is_none()
-                    && let Ok(name) = self.name(scope, &p.path, vars)
+                    && let Ok(name) = self.name(scope, &p.path, vars, generics)
                 {
                     if matches!(self.types.get(&name), Some(syn::Fields::Unnamed(_))) {
                         return Ok(Value::instance(name));
                     }
                     let &(location, helper) = self.helpers.get(&name).ok_or(Stop::Unknown)?;
+                    if helper.sig.generics.where_clause.is_some()
+                        || helper.sig.generics.const_params().next().is_some()
+                    {
+                        return Err(Stop::Unknown);
+                    }
                     return self.invoke(
-                        location,
-                        &helper.sig,
-                        &helper.block,
+                        Method {
+                            location,
+                            signature: &helper.sig,
+                            body: &helper.block,
+                            default: false,
+                        },
                         Bindings::new(),
                         args,
                         depth,
+                        None,
                     );
                 }
                 let mut path = p.path.clone();
                 let method = path.segments.pop().ok_or(Stop::Unknown)?.into_value();
                 path.segments.pop_punct().ok_or(Stop::Unknown)?;
-                let owner = self.name(scope, &path, vars)?;
+                if let Some(default_trait) = default_trait
+                    && p.qself.is_none()
+                    && path.is_ident("Self")
+                {
+                    let mut args = args.into_iter();
+                    let receiver = args.next().ok_or(Stop::Unknown)?.receiver()?;
+                    let interface = self.default_self_interface(
+                        default_trait,
+                        &receiver.owner,
+                        &method.ident.to_string(),
+                    )?;
+                    return self.method(
+                        receiver,
+                        method.ident.to_string(),
+                        Some(&interface),
+                        args.collect(),
+                        depth,
+                    );
+                }
+                let owner = self.name(scope, &path, vars, generics)?;
                 if !self.types.contains_key(&owner) {
                     let mut args = args.into_iter();
                     let receiver = args.next().ok_or(Stop::Unknown)?.receiver()?;
@@ -642,7 +1051,7 @@ impl Dispatch<'_> {
                         };
                         if q.position != path.segments.len()
                             || ty.qself.is_some()
-                            || self.name(scope, &ty.path, vars)? != receiver.owner
+                            || self.name(scope, &ty.path, vars, generics)? != receiver.owner
                         {
                             return Err(Stop::Unknown);
                         }
@@ -663,7 +1072,18 @@ impl Dispatch<'_> {
                     .get(&(owner.clone(), method.ident.to_string()))
                     .ok_or(Stop::Unknown)?;
                 let vars = [("Self".into(), Value::instance(owner))].into();
-                self.invoke(location, &f.sig, &f.block, vars, args, depth)
+                self.invoke(
+                    Method {
+                        location,
+                        signature: &f.sig,
+                        body: &f.block,
+                        default: false,
+                    },
+                    vars,
+                    args,
+                    depth,
+                    None,
+                )
             }
             _ => Err(Stop::Unknown),
         }
