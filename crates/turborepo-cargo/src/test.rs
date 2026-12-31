@@ -6,9 +6,11 @@ use turborepo_repository::{
     package_json::DependencyKind,
     relationships::Relationship,
     task_contracts::TaskContract,
-    toolchain::{
-        self, DiscoveredPackage, ProbeEnv, RepositoryContributor, ToolchainId, WorkspaceRoot,
+    test_support::{
+        assert_conformance_dependencies, assert_conformance_scopes, ecosystem_conformance_cases,
+        materialize_conformance_files,
     },
+    toolchain::{self, DiscoveredPackage, ProbeEnv, RepositoryContributor, ToolchainId},
 };
 
 use super::{
@@ -3396,31 +3398,30 @@ edition = "2021"
     assert_eq!(inline_form.crates, table_form.crates);
 }
 
-/// The inventory reports scope identity only: member names, their
-/// manifests, and the aggregate. Manifest parsing only — no Cargo, rustc,
-/// or `which` subprocess.
 #[test]
-fn test_package_scope_inventory_reports_members_and_aggregate() {
-    let (_tmp, root) = tempdir_root();
-    write_fixture_workspace(&root);
-
-    let (members, aggregate) = package_scope_inventory(&root)
-        .expect("the inventory must not require cargo or rustc")
-        .expect("a workspace with crates has an aggregate scope");
-    let mut names = members
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .collect::<Vec<_>>();
-    names.sort();
-    assert_eq!(names, ["app", "lib-a", "lib-a-test-util"]);
-    assert_eq!(aggregate, "fixture-ws");
-    for (name, manifest_path) in &members {
-        assert_eq!(
-            manifest_path,
-            &root
-                .join_components(&["crates", name.as_str()])
-                .join_component(CARGO_TOML)
-        );
+fn cargo_matches_shared_ecosystem_conformance_cases() {
+    for case in ecosystem_conformance_cases("cargo") {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
+        materialize_conformance_files(&root, &case.files).unwrap();
+        let contributor = CargoContributor::new(root.clone());
+        let scopes = contributor
+            .discover_package_scopes()
+            .expect("the inventory must not require cargo or rustc");
+        assert_conformance_scopes(&case, &root, &scopes);
+        if case.expected.dependencies.is_some() {
+            let dependencies = contributor
+                .discover_static_dependencies()
+                .unwrap()
+                .expect("Cargo provides static dependencies");
+            assert_conformance_dependencies(
+                &case,
+                dependencies
+                    .into_iter()
+                    .map(|dependency| (dependency.package, dependency.dependencies))
+                    .collect(),
+            );
+        }
     }
 }
 
@@ -3448,32 +3449,6 @@ fn test_package_scope_inventory_requires_workspace_name() {
     assert!(matches!(
         package_scope_inventory(&root),
         Err(Error::MissingWorkspaceName)
-    ));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_discover_package_scopes_reports_roots_and_aggregate() {
-    let (_tmp, root) = tempdir_root();
-    write_fixture_workspace(&root);
-
-    let (scopes, workspace_roots) = CargoContributor::new(root.clone())
-        .discover_package_scopes()
-        .expect("the inventory must not require cargo or rustc")
-        .into_parts();
-    assert_eq!(
-        workspace_roots,
-        vec![WorkspaceRoot::new("cargo", root.clone())]
-    );
-    assert_eq!(scopes.len(), 4);
-    let aggregate = scopes.last().unwrap();
-    assert_eq!(aggregate.name(), Some("fixture-ws"));
-    assert_eq!(
-        aggregate.manifest_path().as_str(),
-        root.join_component(CARGO_TOML).as_str()
-    );
-    assert!(matches!(
-        aggregate.scope_kind(),
-        toolchain::DiscoveredScopeKind::Aggregate
     ));
 }
 

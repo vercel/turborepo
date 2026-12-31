@@ -1220,10 +1220,20 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
         crate::rustnames::scope_source_edits(root, engine, base, &mut cs, g, probe_env);
     }
 
-    let text_only = |c: &Change| cs.text_edit(dg, c);
+    let scoped_source = |c: &Change| cs.text_edit(dg, c) || cs.test_body_edit(dg, c);
     // The uncertainty floor covers unresolved executable changes. Concrete
-    // data readers remain seeds even if no compiler input changed.
-    let eval_opts = if !changes.is_empty() && changes.iter().all(text_only) && cs.seeds.is_empty() {
+    // data readers remain seeds even if no compiler input changed. Ignore the
+    // floor only when the selection is exclusively Rust tests; other
+    // frameworks (and all-framework selection) can still read the bytes.
+    let rust_only = !tests.is_empty() && tests.iter().all(|t| t == "cargo-test");
+    let isolated_tests =
+        rust_only && !changes.is_empty() && changes.iter().all(|c| cs.test_body_edit(dg, c));
+    let eval_opts = if isolated_tests
+        || (rust_only
+            && !changes.is_empty()
+            && changes.iter().all(scoped_source)
+            && cs.seeds.is_empty())
+    {
         eval_opts.policy(Policy::Ignore)
     } else {
         eval_opts
@@ -1360,7 +1370,7 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
         // a computed read consumes a source file as data. Keep explicit paths
         // in code; Cargo manifests name the compiler's targets, not byte reads.
         named_changes.retain(|change| {
-            if !text_only(change) {
+            if !scoped_source(change) {
                 return true;
             }
             let mut named = layer.names_source(&change.path);
@@ -1523,7 +1533,7 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
     let loads_applied = {
         let load_paths: Vec<Change> = changes
             .iter()
-            .filter(|c| !text_only(c) && !steer.is_steering(&c.path))
+            .filter(|c| !scoped_source(c) && !steer.is_steering(&c.path))
             .cloned()
             .collect();
         let runtime = pruned
@@ -1697,6 +1707,17 @@ fn select<'a>(input: SelectInput<'a>) -> Result<SelectOutput<'a>> {
         && source_edits.seeds.is_empty()
         && n_aff == 0
         && n_unk == 0;
+    // Only a Rust-only request can treat the known tests as the complete set.
+    // With other frameworks (or `all`), unknown test files may read the edited
+    // Rust source.
+    let rust_only = !tests.is_empty() && tests.iter().all(|t| t == "cargo-test");
+    let known_tests_only = rust_only
+        && !changes.is_empty()
+        && changes
+            .iter()
+            .all(|c| source_edits.test_body_edit(g, c) && affected.contains(&c.path.as_str()))
+        && n_unk == 0
+        && n_aff == changes.len();
     let (unknown_tests, selection_entries): (NodeSet, NodeSet) = if explain.is_empty() && !why {
         (NodeSet::new(0), NodeSet::new(0))
     } else {
@@ -1707,7 +1728,7 @@ fn select<'a>(input: SelectInput<'a>) -> Result<SelectOutput<'a>> {
             selection.set.insert(n);
         }
         let mut unknown = NodeSet::new(g.node_count());
-        if !source_only {
+        if !source_only && !known_tests_only {
             for n in crate::selection::unknown_tests(g, &selection.set, tests, &not_tests) {
                 unknown.insert(n);
             }
@@ -1726,6 +1747,7 @@ fn select<'a>(input: SelectInput<'a>) -> Result<SelectOutput<'a>> {
             report,
             entries: &entries.set,
             source_only,
+            known_tests_only,
             missing: &entries.missing,
             missing_verdict,
             changes,

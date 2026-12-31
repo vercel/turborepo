@@ -27,6 +27,7 @@ bench = false
 default = ["go", "rust"]
 go = ["dep:turborepo-trace-lang-go", "turborepo-trace-frameworks/go"]
 rust = [
+  "dep:same-file",
   "dep:turborepo-cargo",
   "dep:turborepo-env",
   "dep:turborepo-trace-lang-rust",
@@ -48,6 +49,7 @@ oxc_semantic = { workspace = true }
 oxc_span = { workspace = true }
 oxc_transformer = { workspace = true }
 rayon = { workspace = true }
+same-file = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml_ng = { workspace = true }

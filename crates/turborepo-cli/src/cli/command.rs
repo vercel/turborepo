@@ -1,4 +1,4 @@
-use std::future::Future;
+use std::{future::Future, pin::Pin};
 
 use turborepo_telemetry::events::{
     EventBuilder, command::CommandEventBuilder, generic::GenericEventBuilder,
@@ -27,16 +27,21 @@ pub(crate) trait CliCommand {
 
 /// Starts the command's telemetry event before building its context, then runs
 /// the command and returns its exit code or error.
-pub(crate) async fn dispatch<C: CliCommand>(
+pub(crate) fn dispatch<'a, C: CliCommand + 'a>(
     command: C,
-    root_telemetry: &GenericEventBuilder,
-    build_context: impl FnOnce() -> Result<C::Context, Error>,
-) -> Result<i32, Error> {
-    let event =
-        CommandEventBuilder::new(C::NAME, root_telemetry.telemetry()).with_parent(root_telemetry);
-    event.track_call();
-    let context = build_context()?;
-    command.run(context, event).await
+    root_telemetry: &'a GenericEventBuilder,
+    build_context: impl FnOnce() -> Result<C::Context, Error> + 'a,
+) -> Pin<Box<impl Future<Output = Result<i32, Error>> + 'a>>
+where
+    C::Context: 'a,
+{
+    Box::pin(async move {
+        let event = CommandEventBuilder::new(C::NAME, root_telemetry.telemetry())
+            .with_parent(root_telemetry);
+        event.track_call();
+        let context = build_context()?;
+        command.run(context, event).await
+    })
 }
 
 /// A command that must finish before the runtime, telemetry, and version

@@ -4,7 +4,6 @@ use std::{
     process,
 };
 
-use sysinfo::{RefreshKind, System, SystemExt};
 use turborepo_daemon::{DaemonConnector, DaemonConnectorError};
 use turborepo_repository::{
     bootstrap::javascript::{JavaScriptWorkspace, PackageManagerFallback},
@@ -14,7 +13,10 @@ use turborepo_repository::{
 use turborepo_telemetry::events::command::CommandEventBuilder;
 
 use super::ConfigCtx;
-use crate::cli::{CliCommand, Error as CliError};
+use crate::{
+    cli::{CliCommand, Error as CliError},
+    host_info,
+};
 
 // https://superuser.com/questions/1749781/how-can-i-check-if-the-environment-is-wsl-from-a-shell-script/1749811#1749811
 fn is_wsl() -> bool {
@@ -36,9 +38,6 @@ impl CliCommand for Info {
 }
 
 async fn run(base: ConfigCtx) {
-    // Only available memory is reported. Refreshing everything would also
-    // enumerate every process, disk, network interface, and sensor.
-    let system = System::new_with_specifics(RefreshKind::new().with_memory());
     let daemon_status = match DaemonConnector::new(false, false, &base.repo_root, None) {
         Ok(connector) => match connector.connect().await {
             Ok(_status) => "Running",
@@ -80,7 +79,7 @@ async fn run(base: ConfigCtx) {
     turborepo_stdio::stdoutln!("   WSL: {}", is_wsl());
     turborepo_stdio::stdoutln!(
         "   Available memory (MB): {}",
-        system.available_memory() / 1024 / 1024
+        host_info::available_memory() / 1024 / 1024
     );
     turborepo_stdio::stdoutln!(
         "   Available CPU cores: {}",
