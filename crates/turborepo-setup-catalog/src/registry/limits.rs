@@ -713,18 +713,25 @@ fn block_scalar_parent_indent(line: &str) -> Option<usize> {
     is_block_scalar_indicator(value).then_some(active)
 }
 
-fn tag_node_boundary(line: &str, tag: usize, flow_depth: usize) -> bool {
-    let prefix = line[..tag].trim_end_matches([' ', '\t']);
-    let trimmed = prefix.trim_start_matches([' ', '\t']);
-    if trimmed.is_empty() || trimmed.ends_with(':') {
-        return true;
+fn note_boundary_byte(b: u8, last_non_space: &mut Option<u8>, count: &mut usize) {
+    if !matches!(b, b' ' | b'\t') {
+        *last_non_space = Some(b);
+        *count = count.saturating_add(1);
     }
-    if flow_depth > 0 && matches!(trimmed.as_bytes().last(), Some(b'[' | b'{' | b',' | b'?')) {
-        return true;
+}
+
+fn tag_node_boundary(
+    last_non_space: Option<u8>,
+    non_space_count: usize,
+    flow_depth: usize,
+) -> bool {
+    match last_non_space {
+        None => true,
+        Some(b':') => true,
+        Some(b'[' | b'{' | b',' | b'?') if flow_depth > 0 => true,
+        Some(b'-') if non_space_count == 1 => true,
+        _ => false,
     }
-    trimmed
-        .strip_suffix('-')
-        .is_some_and(|before| before.trim_end_matches([' ', '\t']).is_empty())
 }
 
 fn tag_position(line: &str) -> Option<usize> {
@@ -733,44 +740,67 @@ fn tag_position(line: &str) -> Option<usize> {
     let mut in_single = false;
     let mut in_double = false;
     let mut flow_depth = 0usize;
+    let mut last_non_space = None;
+    let mut non_space_count = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
         if in_single {
             if b == b'\'' {
                 if bytes.get(i + 1) == Some(&b'\'') {
+                    note_boundary_byte(b, &mut last_non_space, &mut non_space_count);
+                    note_boundary_byte(b'\'', &mut last_non_space, &mut non_space_count);
                     i += 2;
                     continue;
                 }
                 in_single = false;
             }
+            note_boundary_byte(b, &mut last_non_space, &mut non_space_count);
             i += 1;
             continue;
         }
         if in_double {
             if b == b'\\' {
+                note_boundary_byte(b, &mut last_non_space, &mut non_space_count);
+                if let Some(&next) = bytes.get(i + 1) {
+                    note_boundary_byte(next, &mut last_non_space, &mut non_space_count);
+                }
                 i += 2;
                 continue;
             }
             if b == b'"' {
                 in_double = false;
             }
+            note_boundary_byte(b, &mut last_non_space, &mut non_space_count);
             i += 1;
             continue;
         }
         match b {
-            b'"' => in_double = true,
-            b'\'' => in_single = true,
+            b'"' => {
+                note_boundary_byte(b, &mut last_non_space, &mut non_space_count);
+                in_double = true;
+            }
+            b'\'' => {
+                note_boundary_byte(b, &mut last_non_space, &mut non_space_count);
+                in_single = true;
+            }
             b'#' => return None,
-            b'[' | b'{' => flow_depth += 1,
-            b']' | b'}' => flow_depth = flow_depth.saturating_sub(1),
+            b'[' | b'{' => {
+                note_boundary_byte(b, &mut last_non_space, &mut non_space_count);
+                flow_depth += 1;
+            }
+            b']' | b'}' => {
+                note_boundary_byte(b, &mut last_non_space, &mut non_space_count);
+                flow_depth = flow_depth.saturating_sub(1);
+            }
             b'!' if line[i..].starts_with("!!binary") => {
                 let after = bytes.get(i + "!!binary".len()).copied();
                 let ends = after.is_none_or(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
-                if ends && tag_node_boundary(line, i, flow_depth) {
+                if ends && tag_node_boundary(last_non_space, non_space_count, flow_depth) {
                     return Some(i);
                 }
+                note_boundary_byte(b, &mut last_non_space, &mut non_space_count);
             }
-            _ => {}
+            _ => note_boundary_byte(b, &mut last_non_space, &mut non_space_count),
         }
         i += 1;
     }
@@ -865,4 +895,32 @@ fn decode_base64(s: &str) -> Result<Vec<u8>, ()> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        borrow::Cow,
+        time::{Duration, Instant},
+    };
+
+    use super::decode_binary;
+
+    #[test]
+    fn rejected_binary_tags_after_large_indent_are_linear() {
+        let mut yaml = " ".repeat(200_000);
+        yaml.push('x');
+        for _ in 0..20_000 {
+            yaml.push_str(" !!binary");
+        }
+        yaml.push('\n');
+        let started = Instant::now();
+        let decoded = decode_binary(&yaml).unwrap();
+        assert!(matches!(decoded, Cow::Borrowed(_)));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "binary boundary scan took {:?}",
+            started.elapsed()
+        );
+    }
 }
