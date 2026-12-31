@@ -1,11 +1,8 @@
-use std::{
-    collections::{BTreeSet, HashMap, HashSet},
-    sync::LazyLock,
-};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use petgraph::visit::EdgeRef;
 use proptest::prelude::*;
-use turborepo_graph_utils::Error as GraphError;
+use turborepo_graph_utils::{Error as GraphError, Walker};
 
 use super::*;
 use crate::{Building, TaskDefinitionInfo, TaskInfo};
@@ -16,6 +13,41 @@ const DEFAULT_DAG_CASES: u32 = 24;
 const DEFAULT_CYCLE_CASES: u32 = 16;
 const EXTENDED_DAG_CASES: u32 = 512;
 const EXTENDED_CYCLE_CASES: u32 = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GeneratedTaskInfo {
+    cache: bool,
+    persistent: bool,
+    interruptible: bool,
+}
+
+impl Default for GeneratedTaskInfo {
+    fn default() -> Self {
+        Self {
+            cache: true,
+            persistent: false,
+            interruptible: false,
+        }
+    }
+}
+
+impl TaskDefinitionInfo for GeneratedTaskInfo {
+    fn cache(&self) -> bool {
+        self.cache
+    }
+
+    fn persistent(&self) -> bool {
+        self.persistent
+    }
+
+    fn interruptible(&self) -> bool {
+        self.interruptible
+    }
+
+    fn interactive(&self) -> bool {
+        false
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct GraphSpec {
@@ -50,7 +82,7 @@ fn dag_spec_for(node_count: usize) -> impl Strategy<Value = GraphSpec> {
         .flat_map(|dependent| (0..dependent).map(move |dependency| (dependent, dependency)))
         .collect();
     (
-        prop::sample::subsequence(labels, node_count),
+        Just(labels).prop_shuffle(),
         prop::collection::vec(prop::bool::weighted(0.35), pairs.len()),
     )
         .prop_map(move |(order, kept)| {
@@ -67,11 +99,31 @@ fn dag_spec() -> impl Strategy<Value = GraphSpec> {
     (1usize..=MAX_DAG_NODES).prop_flat_map(dag_spec_for)
 }
 
+fn generated_task_info() -> impl Strategy<Value = GeneratedTaskInfo> {
+    (any::<bool>(), any::<bool>(), any::<bool>()).prop_map(|(cache, persistent, interruptible)| {
+        GeneratedTaskInfo {
+            cache,
+            persistent,
+            interruptible,
+        }
+    })
+}
+
+fn watch_dag_spec() -> impl Strategy<Value = (GraphSpec, Vec<GeneratedTaskInfo>)> {
+    dag_spec().prop_flat_map(|spec| {
+        let node_count = spec.node_count;
+        (
+            Just(spec),
+            prop::collection::vec(generated_task_info(), node_count),
+        )
+    })
+}
+
 fn cycle_spec_for(node_count: usize) -> impl Strategy<Value = GraphSpec> {
     let labels: Vec<usize> = (0..node_count).collect();
     (
         dag_spec_for(node_count),
-        prop::sample::subsequence(labels, node_count),
+        Just(labels).prop_shuffle(),
         2usize..=node_count,
     )
         .prop_map(move |(dag, cycle_order, cycle_len)| {
@@ -279,22 +331,74 @@ fn check_edges(spec: &GraphSpec, actual_edges: &BTreeSet<(usize, usize)>) -> Res
     Ok(())
 }
 
-fn check_edges_and_topology(
-    spec: &GraphSpec,
-    actual_edges: &BTreeSet<(usize, usize)>,
-) -> Result<(), String> {
-    check_edges(spec, actual_edges)?;
-    let order = topological_order(spec.node_count, actual_edges.iter().copied())
-        .ok_or_else(|| format!("expected an acyclic graph, got edges {actual_edges:?}"))?;
-    validate_topological_order(&order, spec.node_count, actual_edges)
+fn walk_production_order<T: TaskDefinitionInfo + Clone>(
+    engine: &TaskGraph<Built, T>,
+) -> Result<Vec<usize>, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .map_err(|error| format!("failed to build tokio runtime for walker: {error}"))?;
+    runtime.block_on(async {
+        let graph = engine.task_graph();
+        let (walker, mut node_emitter) = Walker::new(graph).walk();
+        let mut order = Vec::new();
+        let mut saw_root = false;
+        while let Some((index, done)) = node_emitter.recv().await {
+            let weight = graph
+                .node_weight(index)
+                .ok_or_else(|| format!("walker emitted missing node {index:?}"))?;
+            match weight {
+                TaskNode::Root => {
+                    if saw_root {
+                        return Err("walker emitted root node more than once".to_string());
+                    }
+                    saw_root = true;
+                }
+                TaskNode::Task(task) => {
+                    let node = parse_task_index(task)
+                        .ok_or_else(|| format!("unexpected walker task {task}"))?;
+                    order.push(node);
+                }
+            }
+            done.send(true)
+                .map_err(|_| format!("walker dropped completion receiver for {weight}"))?;
+        }
+        walker
+            .wait()
+            .await
+            .map_err(|error| format!("walker failed: {error}"))?;
+        if !saw_root {
+            return Err("walker never emitted root node".to_string());
+        }
+        Ok(order)
+    })
 }
 
-fn build_direct_engine(spec: &GraphSpec) -> TaskGraph<Built, TaskInfo> {
-    let mut engine: TaskGraph<Building, TaskInfo> = TaskGraph::new();
+fn check_edges_and_topology<T: TaskDefinitionInfo + Clone>(
+    spec: &GraphSpec,
+    engine: &TaskGraph<Built, T>,
+) -> Result<(), String> {
+    let actual_edges = production_edges(engine)?;
+    check_edges(spec, &actual_edges)?;
+    topological_order(spec.node_count, actual_edges.iter().copied())
+        .ok_or_else(|| format!("expected an acyclic graph, got edges {actual_edges:?}"))?;
+    let walked_order = walk_production_order(engine)?;
+    validate_topological_order(&walked_order, spec.node_count, &actual_edges)
+}
+
+fn build_direct_engine_with_info<T: TaskDefinitionInfo + Default + Clone>(
+    spec: &GraphSpec,
+    infos: &[T],
+) -> TaskGraph<Built, T> {
+    assert_eq!(
+        infos.len(),
+        spec.node_count,
+        "task info length must match spec node count"
+    );
+    let mut engine: TaskGraph<Building, T> = TaskGraph::new();
     let ids: Vec<TaskId<'static>> = (0..spec.node_count).map(task_id).collect();
-    for id in &ids {
+    for (id, info) in ids.iter().zip(infos.iter()) {
         engine.get_index(id);
-        engine.add_definition(id.clone(), TaskInfo::default());
+        engine.add_definition(id.clone(), info.clone());
     }
     for &(from, to) in &spec.edges {
         let from_index = engine.get_index(&ids[from]);
@@ -307,6 +411,11 @@ fn build_direct_engine(spec: &GraphSpec) -> TaskGraph<Built, TaskInfo> {
         }
     }
     engine.seal()
+}
+
+fn build_direct_engine(spec: &GraphSpec) -> TaskGraph<Built, TaskInfo> {
+    let infos = vec![TaskInfo::default(); spec.node_count];
+    build_direct_engine_with_info(spec, &infos)
 }
 
 fn production_edges<T: TaskDefinitionInfo + Clone>(
@@ -326,7 +435,9 @@ fn production_edges<T: TaskDefinitionInfo + Clone>(
         };
         let from = parse_task_index(from).ok_or_else(|| format!("unexpected graph task {from}"))?;
         let to = parse_task_index(to).ok_or_else(|| format!("unexpected graph task {to}"))?;
-        edges.insert((from, to));
+        if !edges.insert((from, to)) {
+            return Err(format!("duplicate graph edge ({from}, {to})"));
+        }
     }
     Ok(edges)
 }
@@ -375,8 +486,10 @@ fn neighbor_indices<T: TaskDefinitionInfo + Clone>(
     let mut indices = BTreeSet::new();
     for node in nodes {
         if let TaskNode::Task(task) = node {
-            indices
-                .insert(parse_task_index(task).ok_or_else(|| format!("unexpected task {task}"))?);
+            let index = parse_task_index(task).ok_or_else(|| format!("unexpected task {task}"))?;
+            if !indices.insert(index) {
+                return Err(format!("duplicate neighbor {index} for {id}"));
+            }
         }
     }
     Ok(indices)
@@ -525,6 +638,17 @@ fn check_retained_edges<T: TaskDefinitionInfo + Clone>(
             "{label}: expected lookup {expected_ids:?}, got {lookup_ids:?}"
         ));
     }
+    let graph = engine.task_graph();
+    for (id, &index) in engine.task_lookup() {
+        match graph.node_weight(index) {
+            Some(TaskNode::Task(weight)) if weight == id => {}
+            other => {
+                return Err(format!(
+                    "{label}: task_lookup[{id}] points to {other:?} instead of {id}"
+                ));
+            }
+        }
+    }
     let definition_ids: BTreeSet<TaskId<'static>> =
         engine.task_definitions().keys().cloned().collect();
     if definition_ids != expected_ids {
@@ -546,6 +670,55 @@ fn check_retained_edges<T: TaskDefinitionInfo + Clone>(
         return Err(format!(
             "{label}: edges differ: expected {expected_edges:?}, got {actual_edges:?}"
         ));
+    }
+
+    let mut induced_deps = vec![BTreeSet::new(); spec.node_count];
+    let mut induced_dependents = vec![BTreeSet::new(); spec.node_count];
+    let mut induced_dependents_adj = vec![Vec::new(); spec.node_count];
+    for &(from, to) in &expected_edges {
+        induced_deps[from].insert(to);
+        induced_dependents[to].insert(from);
+        induced_dependents_adj[to].push(from);
+    }
+    let all_packages: HashSet<PackageName> = (0..spec.node_count)
+        .map(|node| PackageName::from(format!("p{node}")))
+        .collect();
+    let actual_pkg_tasks: BTreeSet<TaskId<'static>> = engine
+        .task_ids_for_packages(&all_packages)
+        .into_iter()
+        .collect();
+    if actual_pkg_tasks != expected_ids {
+        return Err(format!(
+            "{label}: task_ids_for_packages differs: expected {expected_ids:?}, got \
+             {actual_pkg_tasks:?}"
+        ));
+    }
+    for &node in expected_nodes {
+        let id = task_id(node);
+        let actual_deps = neighbor_indices(engine, &id, true)?;
+        if actual_deps != induced_deps[node] {
+            return Err(format!(
+                "{label}: pruned dependencies of {id}: expected {:?}, got {actual_deps:?}",
+                induced_deps[node]
+            ));
+        }
+        let actual_dependents = neighbor_indices(engine, &id, false)?;
+        if actual_dependents != induced_dependents[node] {
+            return Err(format!(
+                "{label}: pruned dependents of {id}: expected {:?}, got {actual_dependents:?}",
+                induced_dependents[node]
+            ));
+        }
+        let pkg = HashSet::from([PackageName::from(format!("p{node}"))]);
+        let expected_impacted = mask_indices(&reachable(&induced_dependents_adj, [node]));
+        let actual_impacted =
+            node_indices(engine.tasks_impacted_by_packages(&pkg).into_iter().cloned())?;
+        if actual_impacted != expected_impacted {
+            return Err(format!(
+                "{label}: pruned tasks_impacted_by_packages(p{node}): expected \
+                 {expected_impacted:?}, got {actual_impacted:?}"
+            ));
+        }
     }
     Ok(())
 }
@@ -623,13 +796,101 @@ fn reachable_closure_mask(
     )
 }
 
-fn check_direct_spec(spec: &GraphSpec) -> Result<(), String> {
+fn watch_closure_mask(
+    spec: &GraphSpec,
+    deps_adj: &[Vec<usize>],
+    dependents_adj: &[Vec<usize>],
+    infos: &[GeneratedTaskInfo],
+    seeds: &[usize],
+) -> Vec<bool> {
+    let mut seen = reachable(dependents_adj, seeds.iter().copied());
+    let mut stack: Vec<usize> = (0..spec.node_count).filter(|&node| seen[node]).collect();
+    while let Some(node) = stack.pop() {
+        for &dep in &deps_adj[node] {
+            if infos[dep].cache && !seen[dep] {
+                seen[dep] = true;
+                stack.push(dep);
+            }
+        }
+    }
+    for (node, flag) in seen.iter_mut().enumerate() {
+        if infos[node].persistent && !infos[node].interruptible {
+            *flag = false;
+        }
+    }
+    seen
+}
+
+fn check_watch_spec(spec: &GraphSpec, infos: &[GeneratedTaskInfo]) -> Result<(), String> {
+    let engine = build_direct_engine_with_info(spec, infos);
+    let deps_adj = adjacency(spec, false);
+    let dependents_adj = adjacency(spec, true);
+    for (label, seed_nodes) in subsets(spec.node_count) {
+        let seed_ids: HashSet<TaskId<'static>> = seed_nodes.iter().copied().map(task_id).collect();
+        let packages: HashSet<PackageName> = seed_nodes
+            .iter()
+            .map(|&node| PackageName::from(format!("p{node}")))
+            .collect();
+
+        let expected_mask =
+            watch_closure_mask(spec, &deps_adj, &dependents_adj, infos, &seed_nodes);
+        let expected_nodes = mask_indices(&expected_mask);
+        let expected_closure = index_set_from_mask(&expected_mask);
+
+        let actual_closure = engine.watch_execution_closure_for_affected(&seed_ids);
+        if actual_closure != expected_closure {
+            return Err(format!(
+                "watch_execution_closure_for_affected({label}): expected {expected_closure:?}, \
+                 got {actual_closure:?}"
+            ));
+        }
+
+        let retained_watch =
+            build_direct_engine_with_info(spec, infos).retain_watch_affected_tasks(&seed_ids);
+        check_retained_edges(
+            spec,
+            &retained_watch,
+            &expected_nodes,
+            &format!("watch retain_watch_affected_tasks({label})"),
+        )?;
+        if retained_watch.has_non_interruptible_tasks {
+            return Err(format!(
+                "watch retain_watch_affected_tasks({label}): retained non-interruptible \
+                 persistent task"
+            ));
+        }
+
+        let retained_subgraph =
+            build_direct_engine_with_info(spec, infos).create_engine_for_subgraph(&packages);
+        check_retained_edges(
+            spec,
+            &retained_subgraph,
+            &expected_nodes,
+            &format!("watch create_engine_for_subgraph({label})"),
+        )?;
+        if retained_subgraph.has_non_interruptible_tasks {
+            return Err(format!(
+                "watch create_engine_for_subgraph({label}): retained non-interruptible persistent \
+                 task"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_direct_spec(spec: &GraphSpec, expect_acyclic: bool) -> Result<(), String> {
     let engine = build_direct_engine(spec);
     check_read_traversals(spec, &engine)?;
-    let edges = production_edges(&engine)?;
-    check_edges(spec, &edges)?;
-    if let Some(order) = topological_order(spec.node_count, edges.iter().copied()) {
-        validate_topological_order(&order, spec.node_count, &edges)?;
+    if expect_acyclic {
+        check_edges_and_topology(spec, &engine)?;
+    } else {
+        let edges = production_edges(&engine)?;
+        check_edges(spec, &edges)?;
+        if topological_order(spec.node_count, edges.iter().copied()).is_some() {
+            return Err(format!(
+                "expected a cyclic graph, got acyclic edges {edges:?}"
+            ));
+        }
     }
     check_retains(spec)
 }
@@ -665,8 +926,7 @@ fn check_builder_spec(fixture: &BuilderFixture, spec: &GraphSpec) -> Result<(), 
         (Some(kind), Ok(_)) => Err(format!("expected {kind} rejection, build succeeded")),
         (None, Ok(engine)) => {
             check_read_traversals(spec, &engine)?;
-            let edges = production_edges(&engine)?;
-            check_edges_and_topology(spec, &edges)
+            check_edges_and_topology(spec, &engine)
         }
         (None, Err(error)) => Err(format!("valid DAG was rejected: {error:?}")),
     }
@@ -682,7 +942,7 @@ struct BuilderFixture {
 impl BuilderFixture {
     fn new(package_count: usize) -> Self {
         let repo = TempDir::with_prefix("generated-task-graph").unwrap();
-        let repo_root = AbsoluteSystemPathBuf::new(repo.path().to_str().unwrap()).unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(repo.path()).unwrap();
         let mut jsons = HashMap::new();
         for node in 0..package_count {
             let name = format!("p{node}");
@@ -740,12 +1000,6 @@ impl BuilderFixture {
     }
 }
 
-fn builder_fixture() -> &'static BuilderFixture {
-    static FIXTURE: LazyLock<BuilderFixture> =
-        LazyLock::new(|| BuilderFixture::new(MAX_DAG_NODES.max(MAX_CYCLE_NODES)));
-    &FIXTURE
-}
-
 fn assert_checked(label: &str, result: Result<(), String>) {
     if let Err(message) = result {
         panic!("{label}: {message}");
@@ -754,73 +1008,87 @@ fn assert_checked(label: &str, result: Result<(), String>) {
 
 #[test]
 fn named_dag_shapes_match_simple_traversals() {
+    let fixture = BuilderFixture::new(MAX_DAG_NODES);
     for (name, spec) in named_dag_specs() {
-        assert_checked(name, check_direct_spec(&spec));
+        assert_checked(name, check_direct_spec(&spec, true));
+        assert_checked(name, check_builder_spec(&fixture, &spec));
     }
 }
 
 #[test]
 fn named_cycle_shapes_are_rejected_at_the_task_graph_builder() {
-    let fixture = builder_fixture();
+    let fixture = BuilderFixture::new(MAX_DAG_NODES.max(MAX_CYCLE_NODES));
     for (name, spec) in named_cycle_specs() {
-        assert_checked(name, check_direct_spec(&spec));
-        assert_checked(name, check_builder_spec(fixture, &spec));
+        assert_checked(name, check_direct_spec(&spec, false));
+        assert_checked(name, check_builder_spec(&fixture, &spec));
     }
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig { cases: DEFAULT_DAG_CASES, ..ProptestConfig::default() })]
-
-    #[test]
-    fn generated_dags_match_simple_traversals(spec in dag_spec()) {
-        prop_assert_eq!(check_direct_spec(&spec), Ok(()));
-    }
-
-    #[test]
-    fn generated_dags_build_through_the_engine_builder(spec in dag_spec()) {
-        prop_assert_eq!(check_builder_spec(builder_fixture(), &spec), Ok(()));
-    }
+#[test]
+fn generated_dags_match_simple_traversals() {
+    proptest!(ProptestConfig::with_cases(DEFAULT_DAG_CASES), |(spec in dag_spec())| {
+        prop_assert_eq!(check_direct_spec(&spec, true), Ok(()));
+    });
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig { cases: DEFAULT_CYCLE_CASES, ..ProptestConfig::default() })]
-
-    #[test]
-    fn generated_cycles_are_rejected_at_the_task_graph_builder(spec in cycle_spec()) {
-        prop_assert_eq!(check_direct_spec(&spec), Ok(()));
-        prop_assert_eq!(check_builder_spec(builder_fixture(), &spec), Ok(()));
-    }
-
-    #[test]
-    fn generated_self_loops_are_rejected_at_the_task_graph_builder(spec in self_loop_spec()) {
-        prop_assert_eq!(check_builder_spec(builder_fixture(), &spec), Ok(()));
-    }
+#[test]
+fn generated_dags_build_through_the_engine_builder() {
+    let fixture = BuilderFixture::new(MAX_DAG_NODES);
+    proptest!(ProptestConfig::with_cases(DEFAULT_DAG_CASES), |(spec in dag_spec())| {
+        prop_assert_eq!(check_builder_spec(&fixture, &spec), Ok(()));
+    });
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig { cases: EXTENDED_DAG_CASES, ..ProptestConfig::default() })]
-
-    #[test]
-    #[ignore = "extended generated DAG exploration; run with --ignored"]
-    fn extended_generated_dag_exploration(spec in dag_spec()) {
-        prop_assert_eq!(check_direct_spec(&spec), Ok(()));
-        prop_assert_eq!(check_builder_spec(builder_fixture(), &spec), Ok(()));
-    }
+#[test]
+fn generated_watch_pruning_matches_simple_traversals() {
+    proptest!(ProptestConfig::with_cases(DEFAULT_DAG_CASES), |((spec, infos) in watch_dag_spec())| {
+        prop_assert_eq!(check_watch_spec(&spec, &infos), Ok(()));
+    });
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig { cases: EXTENDED_CYCLE_CASES, ..ProptestConfig::default() })]
+#[test]
+fn generated_cycles_are_rejected_at_the_task_graph_builder() {
+    let fixture = BuilderFixture::new(MAX_CYCLE_NODES);
+    proptest!(ProptestConfig::with_cases(DEFAULT_CYCLE_CASES), |(spec in cycle_spec())| {
+        prop_assert_eq!(check_direct_spec(&spec, false), Ok(()));
+        prop_assert_eq!(check_builder_spec(&fixture, &spec), Ok(()));
+    });
+}
 
-    #[test]
-    #[ignore = "extended generated cycle exploration; run with --ignored"]
-    fn extended_generated_cycle_exploration(spec in cycle_spec()) {
-        prop_assert_eq!(check_direct_spec(&spec), Ok(()));
-        prop_assert_eq!(check_builder_spec(builder_fixture(), &spec), Ok(()));
-    }
+#[test]
+fn generated_self_loops_are_rejected_at_the_task_graph_builder() {
+    let fixture = BuilderFixture::new(MAX_DAG_NODES);
+    proptest!(ProptestConfig::with_cases(DEFAULT_CYCLE_CASES), |(spec in self_loop_spec())| {
+        prop_assert_eq!(check_builder_spec(&fixture, &spec), Ok(()));
+    });
+}
 
-    #[test]
-    #[ignore = "extended generated self-loop exploration; run with --ignored"]
-    fn extended_generated_self_loop_exploration(spec in self_loop_spec()) {
-        prop_assert_eq!(check_builder_spec(builder_fixture(), &spec), Ok(()));
-    }
+#[test]
+#[ignore = "extended generated DAG exploration; run with --ignored"]
+fn extended_generated_dag_exploration() {
+    let fixture = BuilderFixture::new(MAX_DAG_NODES);
+    proptest!(ProptestConfig::with_cases(EXTENDED_DAG_CASES), |((spec, infos) in watch_dag_spec())| {
+        prop_assert_eq!(check_direct_spec(&spec, true), Ok(()));
+        prop_assert_eq!(check_watch_spec(&spec, &infos), Ok(()));
+        prop_assert_eq!(check_builder_spec(&fixture, &spec), Ok(()));
+    });
+}
+
+#[test]
+#[ignore = "extended generated cycle exploration; run with --ignored"]
+fn extended_generated_cycle_exploration() {
+    let fixture = BuilderFixture::new(MAX_CYCLE_NODES);
+    proptest!(ProptestConfig::with_cases(EXTENDED_CYCLE_CASES), |(spec in cycle_spec())| {
+        prop_assert_eq!(check_direct_spec(&spec, false), Ok(()));
+        prop_assert_eq!(check_builder_spec(&fixture, &spec), Ok(()));
+    });
+}
+
+#[test]
+#[ignore = "extended generated self-loop exploration; run with --ignored"]
+fn extended_generated_self_loop_exploration() {
+    let fixture = BuilderFixture::new(MAX_DAG_NODES);
+    proptest!(ProptestConfig::with_cases(EXTENDED_CYCLE_CASES), |(spec in self_loop_spec())| {
+        prop_assert_eq!(check_builder_spec(&fixture, &spec), Ok(()));
+    });
 }
