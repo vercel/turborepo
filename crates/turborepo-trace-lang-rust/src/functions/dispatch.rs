@@ -221,12 +221,13 @@ impl Sources {
         let mut names = BTreeSet::new();
         let mut results = Vec::new();
         let mut reached = false;
+        let generics = HashSet::new();
         for (index, test) in tests {
             let m = &model.modules[index];
             let name = qualify(&m.path, &test.sig.ident.to_string());
             let selected = targets.contains(m.target);
             let target = m.target;
-            let hit = model.block(index, &test.block, Bindings::new(), 0);
+            let hit = model.block(index, &test.block, Bindings::new(), 0, &generics);
             if hit.is_err() {
                 keep.insert(name.clone());
             }
@@ -272,9 +273,17 @@ struct Dispatch<'a> {
 }
 
 #[derive(Clone)]
+struct Interface {
+    name: String,
+    /// A bound introduced by a generic type parameter belongs only to the
+    /// helper using that parameter, never to a concrete returned value.
+    generic: bool,
+}
+
+#[derive(Clone)]
 struct Receiver {
     owner: String,
-    interface: Option<String>,
+    interface: Option<Interface>,
 }
 
 #[derive(Clone)]
@@ -323,21 +332,27 @@ fn binding(pat: &Pat) -> Option<String> {
     }
 }
 
+fn shadows_generic(path: &syn::Path, generics: &HashSet<String>) -> bool {
+    path.segments
+        .first()
+        .is_some_and(|segment| generics.contains(&segment.ident.to_string()))
+}
+
 impl Dispatch<'_> {
-    fn interface(&self, scope: usize, helper: &Signature, mut ty: &Type) -> Option<String> {
+    fn interface(&self, scope: usize, helper: &Signature, mut ty: &Type) -> Option<Interface> {
         while let Type::Reference(r) = ty {
             ty = &r.elem;
         }
-        let bounds = match ty {
-            Type::TraitObject(t) => &t.bounds,
-            Type::ImplTrait(t) => &t.bounds,
+        let (bounds, generic) = match ty {
+            Type::TraitObject(t) => (&t.bounds, false),
+            Type::ImplTrait(t) => (&t.bounds, false),
             Type::Path(p) if p.qself.is_none() && helper.generics.where_clause.is_none() => {
                 let ident = p.path.get_ident()?;
-                &helper
+                let bound = helper
                     .generics
                     .type_params()
-                    .find(|t| t.ident == *ident)?
-                    .bounds
+                    .find(|t| t.ident == *ident)?;
+                (&bound.bounds, true)
             }
             _ => return None,
         };
@@ -347,7 +362,8 @@ impl Dispatch<'_> {
         if bounds.len() != 1 || !matches!(bound.modifier, syn::TraitBoundModifier::None) {
             return None;
         }
-        self.scopes.resolve(&self.modules[scope], &bound.path)
+        let name = self.scopes.resolve(&self.modules[scope], &bound.path)?;
+        Some(Interface { name, generic })
     }
 
     fn block(
@@ -356,6 +372,7 @@ impl Dispatch<'_> {
         block: &Block,
         mut vars: Bindings,
         depth: usize,
+        generics: &HashSet<String>,
     ) -> Evaluation {
         if depth > 12 {
             return Err(Stop::Unknown);
@@ -372,15 +389,15 @@ impl Dispatch<'_> {
                     if init.diverge.is_some() {
                         return Err(Stop::Unknown);
                     }
-                    let value = self.expr(scope, &init.expr, &vars, depth)?;
+                    let value = self.expr(scope, &init.expr, &vars, depth, generics)?;
                     vars.insert(binding(&local.pat).ok_or(Stop::Unknown)?, value);
                     Value::Plain
                 }
                 Stmt::Expr(e, semi) => {
-                    let value = self.expr(scope, e, &vars, depth)?;
+                    let value = self.expr(scope, e, &vars, depth, generics)?;
                     if semi.is_some() { Value::Plain } else { value }
                 }
-                Stmt::Macro(m) => self.assertion(scope, &m.mac, &vars, depth)?,
+                Stmt::Macro(m) => self.assertion(scope, &m.mac, &vars, depth, generics)?,
                 _ => return Err(Stop::Unknown),
             };
         }
@@ -393,6 +410,7 @@ impl Dispatch<'_> {
         mac: &Macro,
         vars: &Bindings,
         depth: usize,
+        generics: &HashSet<String>,
     ) -> Evaluation {
         let arity = match mac
             .path
@@ -412,16 +430,25 @@ impl Dispatch<'_> {
             return Err(Stop::Unknown);
         }
         for arg in args {
-            self.expr(scope, &arg, vars, depth + 1)?;
+            self.expr(scope, &arg, vars, depth + 1, generics)?;
         }
         Ok(Value::Plain)
     }
 
-    fn name(&self, scope: usize, path: &syn::Path, vars: &Bindings) -> Result<String, Stop> {
+    fn name(
+        &self,
+        scope: usize,
+        path: &syn::Path,
+        vars: &Bindings,
+        generics: &HashSet<String>,
+    ) -> Result<String, Stop> {
         if path.is_ident("Self")
             && let Some(Value::Instance(r)) = vars.get("Self")
         {
             return Ok(r.owner.clone());
+        }
+        if shadows_generic(path, generics) {
+            return Err(Stop::Unknown);
         }
         self.scopes
             .resolve(&self.modules[scope], path)
@@ -453,25 +480,51 @@ impl Dispatch<'_> {
             }
             bound.insert(binding(&param.pat).ok_or(Stop::Unknown)?, value);
         }
-        self.block(location, body, bound, depth + 1)
+        let generics = sig
+            .generics
+            .params
+            .iter()
+            .filter_map(|param| match param {
+                syn::GenericParam::Type(param) => Some(param.ident.to_string()),
+                syn::GenericParam::Const(param) => Some(param.ident.to_string()),
+                syn::GenericParam::Lifetime(_) => None,
+            })
+            .collect();
+        let mut result = self.block(location, body, bound, depth + 1, &generics)?;
+        if let Value::Instance(receiver) = &mut result
+            && receiver
+                .interface
+                .as_ref()
+                .is_some_and(|interface| interface.generic)
+        {
+            receiver.interface = None;
+        }
+        Ok(result)
     }
 
-    fn expr(&mut self, scope: usize, e: &Expr, vars: &Bindings, depth: usize) -> Evaluation {
+    fn expr(
+        &mut self,
+        scope: usize,
+        e: &Expr,
+        vars: &Bindings,
+        depth: usize,
+        generics: &HashSet<String>,
+    ) -> Evaluation {
         if depth > 12 {
             return Err(Stop::Unknown);
         }
         match e {
             Expr::Lit(_) => Ok(Value::Plain),
-            Expr::Macro(m) => self.assertion(scope, &m.mac, vars, depth),
-            Expr::Paren(p) => self.expr(scope, &p.expr, vars, depth + 1),
-            Expr::Reference(r) => self.expr(scope, &r.expr, vars, depth + 1),
+            Expr::Macro(m) => self.assertion(scope, &m.mac, vars, depth, generics),
+            Expr::Paren(p) => self.expr(scope, &p.expr, vars, depth + 1, generics),
+            Expr::Reference(r) => self.expr(scope, &r.expr, vars, depth + 1, generics),
             Expr::Path(p) if p.qself.is_none() => {
                 if let Some(id) = p.path.get_ident()
                     && let Some(value) = vars.get(&id.to_string())
                 {
                     return Ok(value.clone());
                 }
-                let owner = self.name(scope, &p.path, vars)?;
+                let owner = self.name(scope, &p.path, vars, generics)?;
                 if !matches!(self.types.get(&owner), Some(syn::Fields::Unit)) {
                     return Err(Stop::Unknown);
                 }
@@ -479,34 +532,38 @@ impl Dispatch<'_> {
             }
             Expr::Field(f) => {
                 // The indexed structs contain only scalar fields.
-                self.expr(scope, &f.base, vars, depth + 1)?.receiver()?;
+                self.expr(scope, &f.base, vars, depth + 1, generics)?
+                    .receiver()?;
                 Ok(Value::Plain)
             }
             Expr::Struct(s) if s.qself.is_none() && s.rest.is_none() => {
-                let owner = self.name(scope, &s.path, vars)?;
+                let owner = self.name(scope, &s.path, vars, generics)?;
                 if !self.types.contains_key(&owner) {
                     return Err(Stop::Unknown);
                 }
                 for field in &s.fields {
-                    self.expr(scope, &field.expr, vars, depth + 1)?;
+                    self.expr(scope, &field.expr, vars, depth + 1, generics)?;
                 }
                 Ok(Value::instance(owner))
             }
             Expr::MethodCall(call) if call.turbofish.is_none() => {
                 let receiver = self
-                    .expr(scope, &call.receiver, vars, depth + 1)?
+                    .expr(scope, &call.receiver, vars, depth + 1, generics)?
                     .receiver()?;
                 let args = call
                     .args
                     .iter()
-                    .map(|arg| self.expr(scope, arg, vars, depth + 1))
+                    .map(|arg| self.expr(scope, arg, vars, depth + 1, generics))
                     .collect::<Result<Vec<_>, _>>()?;
                 let key = (receiver.owner.clone(), call.method.to_string());
                 let candidates = self.implementations.get(&key);
                 let method = match (self.inherent.get(&key), candidates) {
                     (Some(m), None) => Some(m),
                     (None, Some(ms)) if ms.len() == 1 => ms.values().next(),
-                    (None, Some(ms)) => receiver.interface.as_ref().and_then(|t| ms.get(t)),
+                    (None, Some(ms)) => receiver
+                        .interface
+                        .as_ref()
+                        .and_then(|interface| ms.get(&interface.name)),
                     // Inherent and trait methods may compete after auto-borrow.
                     _ => None,
                 };
@@ -524,15 +581,16 @@ impl Dispatch<'_> {
                     || p.path
                         .get_ident()
                         .is_some_and(|id| id != "Self" && vars.contains_key(&id.to_string()))
+                    || shadows_generic(&p.path, generics)
                 {
                     return Err(Stop::Unknown);
                 }
                 let args = call
                     .args
                     .iter()
-                    .map(|arg| self.expr(scope, arg, vars, depth + 1))
+                    .map(|arg| self.expr(scope, arg, vars, depth + 1, generics))
                     .collect::<Result<Vec<_>, _>>()?;
-                if let Ok(name) = self.name(scope, &p.path, vars) {
+                if let Ok(name) = self.name(scope, &p.path, vars, generics) {
                     if matches!(self.types.get(&name), Some(syn::Fields::Unnamed(_))) {
                         return Ok(Value::instance(name));
                     }
@@ -549,7 +607,7 @@ impl Dispatch<'_> {
                 let mut path = p.path.clone();
                 let method = path.segments.pop().ok_or(Stop::Unknown)?.into_value();
                 path.segments.pop_punct().ok_or(Stop::Unknown)?;
-                let owner = self.name(scope, &path, vars)?;
+                let owner = self.name(scope, &path, vars, generics)?;
                 let &(location, f) = self
                     .inherent
                     .get(&(owner.clone(), method.ident.to_string()))

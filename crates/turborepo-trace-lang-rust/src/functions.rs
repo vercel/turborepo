@@ -4178,6 +4178,61 @@ fn helper() -> Source<{ include_str!("tests/prices.rs").len() }> { Source }
     }
 
     #[test]
+    fn dispatch_retains_associated_calls_shadowed_by_generic_parameters() {
+        let source = r#"
+            trait Check { fn check(&self); }
+            struct T;
+            impl T { fn check(value: &T) {} }
+            impl Check for T { fn check(&self) {} }
+            struct Db;
+            impl Check for Db { fn check(&self) { 1; } }
+            fn run<T: Check>(x: &T) { T::check(x); }
+            #[test] fn direct() { Db.check(); }
+            #[test] fn affected() { run(&Db); }
+            #[test] fn unrelated() { 4; }
+        "#;
+        let Some(plan) = edit(source, &source.replace("1;", "2;")) else {
+            panic!("missing dispatch plan")
+        };
+        assert_eq!(
+            plan.selected["lib.rs"],
+            ["affected", "direct"],
+            "shadowed generic associated calls must retain their test"
+        );
+        assert_eq!(plan.skip, ["unrelated".into()].into());
+    }
+
+    #[test]
+    fn dispatch_clears_generic_trait_bounds_from_returned_values() {
+        let source = r#"
+            trait Read { fn check(&self); }
+            mod write { pub trait Write { fn check(self); } }
+            struct Db;
+            impl Read for Db { fn check(&self) { 1; } }
+            impl write::Write for Db { fn check(self) { 2; } }
+            fn pass<T: write::Write>(db: T) -> T { db }
+            fn pass_ref<T: write::Write>(db: &T) -> &T { db }
+            fn read(db: &dyn Read) { db.check(); }
+            mod tests {
+                use super::{Db, Read, pass, pass_ref, read};
+                #[test] fn direct() { read(&Db); }
+                #[test] fn returned_by_value() { let db = pass(Db); db.check(); }
+                #[test] fn returned_by_reference() { let db = Db; let db = pass_ref(&db); db.check(); }
+                #[test] fn unrelated() { 4; }
+            }
+        "#;
+        let Some(plan) = edit(source, &source.replace("1;", "3;")) else {
+            panic!("missing dispatch plan")
+        };
+        assert_eq!(
+            plan.selected["lib.rs"],
+            ["tests::direct", "tests::returned_by_reference", "tests::returned_by_value"],
+            "returned concrete values must not keep helper-local generic bounds"
+        );
+        assert_eq!(plan.skip, ["tests::unrelated".into()].into());
+    }
+
+    #[test]
     fn dispatch_offsets_are_local_to_each_file() {
         let mut index = Index::default();
         let root = "trait Save {fn save(&self);} mod a; mod b; #[test] fn one() { a::Db.save(); } \
