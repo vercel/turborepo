@@ -81,7 +81,12 @@ pub(super) fn refine(
     };
     let read_base = base.reader()?;
     let links = base.links_at_base();
-    let mut index = Index::default();
+    let mut index = if isolated && targets.len() == 1 {
+        let source = *selected.first()?;
+        Index::isolated_test(fixture_reads(root, graph, source))
+    } else {
+        Index::default()
+    };
     let mut budget = MAX_CONFIG_FILE_BYTES;
     let mut seen = HashSet::new();
     let mut manifests = HashSet::new();
@@ -157,4 +162,45 @@ pub(super) fn refine(
         result.harness_names = None;
     }
     Some(result)
+}
+
+/// An isolated test edit has exactly one modified source. A read is
+/// independent only if its call site resolves to one other regular file.
+/// Check identity as well as graph paths: fixtures can be links to the test.
+fn fixture_reads(root: &Path, graph: &Graph, source: &str) -> BTreeSet<u32> {
+    let mut reads = BTreeSet::new();
+    let Some(id) = graph.node_by_path(source) else {
+        return reads;
+    };
+    let mut seen = HashSet::new();
+    for edge in graph.out_edges(id).filter(|e| e.kind() == RefKind::FsRead) {
+        let Some(span) = edge.span else {
+            continue;
+        };
+        if !seen.insert(span.start) {
+            reads.remove(&span.start);
+            continue;
+        }
+        if seen.len() > 256 {
+            return BTreeSet::new();
+        }
+        let Some(to) = edge.to else {
+            continue;
+        };
+        if to == id || graph.is_external(to) {
+            continue;
+        }
+        let path = root.join(graph.path(to));
+        if path.symlink_metadata().is_ok_and(|m| m.is_file())
+            && matches!(same_file::is_same_file(root.join(source), &path), Ok(false))
+        {
+            reads.insert(span.start);
+        }
+    }
+    for issue in graph.uncertainties(id) {
+        if let Some(span) = issue.span {
+            reads.remove(&span.start);
+        }
+    }
+    reads
 }
