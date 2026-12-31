@@ -4179,6 +4179,82 @@ fn helper() -> Source<{ include_str!("tests/prices.rs").len() }> { Source }
     }
 
     #[test]
+    fn dispatch_rejects_where_clause_supertraits() {
+        let source = r#"
+            trait Parent { fn check(&self); }
+            trait Child where Self: Parent { fn check(self); }
+            struct A;
+            impl Parent for A { fn check(&self) { 1; } }
+            impl Child for A { fn check(self) {} }
+            fn direct<T: Parent>(x: &T) { x.check(); }
+            fn inherited<T: Child>(x: &T) { x.check(); }
+            #[test] fn smoke() { direct(&A); }
+            #[test] fn regression() { inherited(&A); }
+        "#;
+        assert!(
+            edit(source, &source.replace("1;", "2;")).is_none(),
+            "where-clause supertraits must retain the whole harness"
+        );
+    }
+
+    #[test]
+    fn rust_2015_ambiguous_import_roots_disable_dispatch() {
+        let root = r#"
+            trait Save { fn check(&self); }
+            struct Db;
+            impl Save for Db { fn check(&self) { 1; } }
+            mod checks;
+            #[test] fn root() { Db.check(); }
+        "#;
+        let checks = r#"
+            use Db as Other;
+            use super::Save;
+            struct Db;
+            impl Save for Db { fn check(&self) { 3; } }
+            #[test] fn affected() { Other.check(); }
+        "#;
+        let mut index = Index::default();
+        assert!(
+            index
+                .add("lib.rs", "", &root.replace("1;", "2;"), Some(root))
+                .is_some()
+        );
+        assert!(index.add("lib.rs", "checks", checks, None).is_some());
+        assert!(
+            index.finish(&BTreeSet::from(["lib.rs"])).is_none(),
+            "ambiguous edition import roots must retain the harness"
+        );
+    }
+
+    #[test]
+    fn dispatch_rejects_generic_type_shadowing_qualified_calls() {
+        let source = r#"
+            trait Save { fn check(&self); }
+            mod T {
+                pub fn check(_: &u8) -> u32 { 3; }
+            }
+            struct A;
+            impl Save for A { fn check(&self) { 1; } }
+            fn direct<T: Save>(x: &T) { x.check(); }
+            fn helper<T: Save>(db: &T) { T::check(db); }
+            #[test] fn smoke() { direct(&A); }
+            #[test] fn regression() { helper(&A); }
+            #[test] fn unrelated() {}
+        "#;
+        let Some(plan) = edit(source, &source.replace("1;", "2;")) else {
+            panic!("expected selection")
+        };
+        assert!(
+            plan.selected["lib.rs"]
+                .iter()
+                .any(|function| function == "regression"),
+            "{plan:?}"
+        );
+        assert!(!plan.skip.contains("regression"), "{plan:?}");
+        assert_eq!(plan.skip, ["unrelated".to_string()].into());
+    }
+
+    #[test]
     fn type_position_keywords_preserve_narrowing() {
         let source = r#"
             fn unused(_: impl Sized) {}

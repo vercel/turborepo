@@ -90,7 +90,10 @@ impl Sources {
                 match item {
                     Item::Trait(t) => {
                         ordinary(&t.attrs)?;
-                        if !t.supertraits.is_empty() || !t.generics.params.is_empty() {
+                        if !t.supertraits.is_empty()
+                            || !t.generics.params.is_empty()
+                            || t.generics.where_clause.is_some()
+                        {
                             return None;
                         }
                         let mut methods = HashSet::new();
@@ -101,6 +104,8 @@ impl Sources {
                             ordinary(&method.attrs)?;
                             if method.default.is_some()
                                 || method.sig.receiver().is_none()
+                                || !method.sig.generics.params.is_empty()
+                                || method.sig.generics.where_clause.is_some()
                                 || !methods.insert(method.sig.ident.to_string())
                             {
                                 return None;
@@ -134,7 +139,19 @@ impl Sources {
                 let Type::Path(ty) = &*i.self_ty else {
                     return None;
                 };
-                if ty.qself.is_some() || !i.generics.params.is_empty() {
+                if ty.qself.is_some()
+                    || !i.generics.params.is_empty()
+                    || i.generics.where_clause.is_some()
+                    || path
+                        .segments
+                        .iter()
+                        .any(|segment| !matches!(segment.arguments, syn::PathArguments::None))
+                    || ty
+                        .path
+                        .segments
+                        .iter()
+                        .any(|segment| !matches!(segment.arguments, syn::PathArguments::None))
+                {
                     return None;
                 }
                 let interface = self.scopes.resolve(m, path)?;
@@ -149,7 +166,10 @@ impl Sources {
                         return None;
                     };
                     let name = f.sig.ident.to_string();
-                    if !methods.contains(&name) {
+                    if !methods.contains(&name)
+                        || !f.sig.generics.params.is_empty()
+                        || f.sig.generics.where_clause.is_some()
+                    {
                         return None;
                     }
                     // Offsets are file-local. Never compare an edit in one
@@ -190,7 +210,7 @@ impl Sources {
             let name = qualify(&m.path, &test.sig.ident.to_string());
             let selected = targets.contains(m.target);
             let target = m.target;
-            let hit = model.block(index, &test.block, Bindings::new(), 0);
+            let hit = model.block(index, &test.block, Bindings::new(), 0, &HashSet::new());
             if hit != Some(false) {
                 keep.insert(name.clone());
             }
@@ -268,12 +288,15 @@ impl Dispatch<'_> {
             Type::ImplTrait(t) => &t.bounds,
             Type::Path(p) if p.qself.is_none() && helper.sig.generics.where_clause.is_none() => {
                 let ident = p.path.get_ident()?;
-                &helper
+                let bound = helper
                     .sig
                     .generics
                     .type_params()
-                    .find(|t| t.ident == *ident)?
-                    .bounds
+                    .find(|t| t.ident == *ident)?;
+                if bound.default.is_some() {
+                    return None;
+                }
+                &bound.bounds
             }
             _ => return None,
         };
@@ -286,15 +309,25 @@ impl Dispatch<'_> {
         self.scopes.resolve(&self.modules[scope], &bound.path)
     }
 
-    fn receiver(&self, scope: usize, expr: &Expr, vars: &Bindings) -> Option<Receiver> {
+    fn receiver(
+        &self,
+        scope: usize,
+        expr: &Expr,
+        vars: &Bindings,
+        generics: &HashSet<String>,
+    ) -> Option<Receiver> {
         match expr {
-            Expr::Reference(r) => self.receiver(scope, &r.expr, vars),
-            Expr::Paren(p) => self.receiver(scope, &p.expr, vars),
+            Expr::Reference(r) => self.receiver(scope, &r.expr, vars, generics),
+            Expr::Paren(p) => self.receiver(scope, &p.expr, vars, generics),
             Expr::Path(p) if p.qself.is_none() => {
                 if let Some(ident) = p.path.get_ident()
                     && let Some(value) = vars.get(&ident.to_string())
                 {
                     return Some(value.clone());
+                }
+                let root = p.path.segments.first()?.ident.to_string();
+                if generics.contains(&root) {
+                    return None;
                 }
                 let name = self.scopes.resolve(&self.modules[scope], &p.path)?;
                 self.types.contains(&name).then_some(Receiver {
@@ -314,6 +347,7 @@ impl Dispatch<'_> {
         block: &Block,
         mut vars: Bindings,
         depth: usize,
+        generics: &HashSet<String>,
     ) -> Option<bool> {
         if depth > 12 {
             return None;
@@ -329,12 +363,12 @@ impl Dispatch<'_> {
                     if init.diverge.is_some() {
                         return None;
                     }
-                    let owner = self.receiver(scope, &init.expr, &vars)?;
+                    let owner = self.receiver(scope, &init.expr, &vars, generics)?;
                     vars.insert(binding(&local.pat)?, owner);
                     false
                 }
-                Stmt::Expr(e, _) => self.expr(scope, e, &vars, depth)?,
-                Stmt::Macro(m) => self.assertion(scope, &m.mac, &vars, depth)?,
+                Stmt::Expr(e, _) => self.expr(scope, e, &vars, depth, generics)?,
+                Stmt::Macro(m) => self.assertion(scope, &m.mac, &vars, depth, generics)?,
                 _ => return None,
             };
             if hit {
@@ -350,6 +384,7 @@ impl Dispatch<'_> {
         mac: &Macro,
         vars: &Bindings,
         depth: usize,
+        generics: &HashSet<String>,
     ) -> Option<bool> {
         let arity = match mac.path.get_ident()?.to_string().as_str() {
             "assert_eq" | "assert_ne" => 2,
@@ -363,26 +398,33 @@ impl Dispatch<'_> {
             return None;
         }
         for arg in args {
-            if self.expr(scope, &arg, vars, depth + 1)? {
+            if self.expr(scope, &arg, vars, depth + 1, generics)? {
                 return Some(true);
             }
         }
         Some(false)
     }
 
-    fn expr(&mut self, scope: usize, e: &Expr, vars: &Bindings, depth: usize) -> Option<bool> {
+    fn expr(
+        &mut self,
+        scope: usize,
+        e: &Expr,
+        vars: &Bindings,
+        depth: usize,
+        generics: &HashSet<String>,
+    ) -> Option<bool> {
         if depth > 12 {
             return None;
         }
         match e {
             Expr::Lit(_) => Some(false),
-            Expr::Macro(m) => self.assertion(scope, &m.mac, vars, depth),
-            Expr::Paren(p) => self.expr(scope, &p.expr, vars, depth + 1),
+            Expr::Macro(m) => self.assertion(scope, &m.mac, vars, depth, generics),
+            Expr::Paren(p) => self.expr(scope, &p.expr, vars, depth + 1, generics),
             Expr::MethodCall(call) if call.turbofish.is_none() => {
                 if !call.args.iter().all(|arg| matches!(arg, Expr::Lit(_))) {
                     return None;
                 }
-                let receiver = self.receiver(scope, &call.receiver, vars)?;
+                let receiver = self.receiver(scope, &call.receiver, vars, generics)?;
                 let candidates = self
                     .implementations
                     .get(&(receiver.owner.clone(), call.method.to_string()))?;
@@ -402,6 +444,7 @@ impl Dispatch<'_> {
                     implementation,
                     [("self".into(), this)].into(),
                     depth + 1,
+                    &HashSet::new(),
                 )
             }
             Expr::Call(call) => {
@@ -415,9 +458,20 @@ impl Dispatch<'_> {
                 {
                     return None;
                 }
+                // A helper type/const parameter shadows a module or extern
+                // binding with the same name. Never resolve that path as a
+                // free function; an associated trait call needs full bound
+                // modeling, so keep the test.
+                let root = p.path.segments.first()?.ident.to_string();
+                if generics.contains(&root) {
+                    return None;
+                }
                 let name = self.scopes.resolve(&self.modules[scope], &p.path)?;
                 let (location, helper) = *self.helpers.get(&name)?;
-                if helper.sig.inputs.len() != call.args.len() {
+                if helper.sig.inputs.len() != call.args.len()
+                    || helper.sig.generics.where_clause.is_some()
+                    || helper.sig.generics.const_params().next().is_some()
+                {
                     return None;
                 }
                 let mut bound = Bindings::new();
@@ -425,11 +479,24 @@ impl Dispatch<'_> {
                     let FnArg::Typed(param) = input else {
                         return None;
                     };
-                    let mut receiver = self.receiver(scope, arg, vars)?;
+                    let mut receiver = self.receiver(scope, arg, vars, generics)?;
                     receiver.interface = self.interface(location, helper, &param.ty);
                     bound.insert(binding(&param.pat)?, receiver);
                 }
-                self.block(location, &helper.block, bound, depth + 1)
+                let helper_generics: HashSet<String> = helper
+                    .sig
+                    .generics
+                    .type_params()
+                    .map(|param| param.ident.to_string())
+                    .chain(
+                        helper
+                            .sig
+                            .generics
+                            .const_params()
+                            .map(|param| param.ident.to_string()),
+                    )
+                    .collect();
+                self.block(location, &helper.block, bound, depth + 1, &helper_generics)
             }
             _ => None,
         }
