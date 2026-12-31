@@ -1297,7 +1297,8 @@ fn check_document(
     let actual_comments = collect_text_comments(text)?;
     if actual_comments != expected_comments {
         return Err(format!(
-            "comments changed\nexpected: {expected_comments:?}\nactual: {actual_comments:?}\nresult:\n{text}"
+            "comments changed\nexpected: {expected_comments:?}\nactual: \
+             {actual_comments:?}\nresult:\n{text}"
         ));
     }
     check_style_invariants(previous_text, text)?;
@@ -1351,7 +1352,10 @@ fn check_case(case: &Case) -> Result<(), String> {
         let edit = edit_spec.to_edit();
         rust_edits.push(edit.clone());
         let next = apply_edits(&current, std::slice::from_ref(&edit)).map_err(|error| {
-            format!("edit {index} failed: {error}\nsource:\n{source}\ncurrent:\n{current}\nedit: {edit:?}")
+            format!(
+                "edit {index} failed: {error}\nsource:\n{source}\ncurrent:\n{current}\nedit: \
+                 {edit:?}"
+            )
         })?;
         if let Err(error) = check_document(&model, &current, &next, &mut source_raw, &relaxed) {
             return Err(format!(
@@ -1362,7 +1366,9 @@ fn check_case(case: &Case) -> Result<(), String> {
             && cumulative != next
         {
             return Err(format!(
-                "cumulative edit {index} differed from incremental result\nsource:\n{source}\nedits: {rust_edits:?}\nincremental:\n{next}\ncumulative:\n{cumulative}"
+                "cumulative edit {index} differed from incremental \
+                 result\nsource:\n{source}\nedits: \
+                 {rust_edits:?}\nincremental:\n{next}\ncumulative:\n{cumulative}"
             ));
         }
         if edit_spec.repeated_is_idempotent() {
@@ -1371,7 +1377,8 @@ fn check_case(case: &Case) -> Result<(), String> {
             })?;
             if repeated != next {
                 return Err(format!(
-                    "repeated edit {index} changed the document\nafter one:\n{next}\nafter two:\n{repeated}\nedit: {edit:?}"
+                    "repeated edit {index} changed the document\nafter one:\n{next}\nafter \
+                     two:\n{repeated}\nedit: {edit:?}"
                 ));
             }
             let mut doubled = rust_edits.clone();
@@ -1380,7 +1387,8 @@ fn check_case(case: &Case) -> Result<(), String> {
                 Ok(result) if result == next => {}
                 Ok(result) => {
                     return Err(format!(
-                        "repeated edit {index} in a batch differed\nexpected:\n{next}\ngot:\n{result}"
+                        "repeated edit {index} in a batch \
+                         differed\nexpected:\n{next}\ngot:\n{result}"
                     ));
                 }
                 Err(error) => {
