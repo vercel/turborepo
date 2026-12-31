@@ -1,8 +1,14 @@
 use std::{fs, time::Instant};
 
 use turborepo_repository::{
-    discovery::DiscoveryResponse, package_graph::PackageName, package_json::PackageJson,
-    package_manager::JsPackageManager, test_support::StaticPackageDiscovery,
+    discovery::DiscoveryResponse,
+    package_graph::PackageName,
+    package_json::PackageJson,
+    package_manager::JsPackageManager,
+    test_support::{
+        StaticPackageDiscovery, assert_conformance_scopes, ecosystem_conformance_cases,
+        materialize_conformance_files,
+    },
     toolchain::DiscoveredPackageScopes,
 };
 
@@ -14,6 +20,27 @@ fn go_domain_constants_are_stable() {
     assert_eq!(PRUNE_DOMAIN.as_str(), "go");
     assert_eq!(GO_WORK, "go.work");
     assert_eq!(GO_MOD, "go.mod");
+}
+
+#[test]
+fn go_matches_shared_ecosystem_conformance_cases() {
+    for case in ecosystem_conformance_cases("go") {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
+        materialize_conformance_files(&root, &case.files).unwrap();
+        let contributor = GoContributor::new(root.clone());
+        let scopes = contributor
+            .discover_package_scopes()
+            .expect("the inventory must not require go");
+        assert_conformance_scopes(&case, &root, &scopes);
+        assert!(
+            contributor
+                .discover_static_dependencies()
+                .unwrap()
+                .is_none(),
+            "Go dependency edges remain toolchain-discovered"
+        );
+    }
 }
 
 #[test]
