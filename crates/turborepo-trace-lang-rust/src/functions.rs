@@ -343,7 +343,17 @@ enum FixtureValue {
 
 fn fixture_method_result(receiver: FixtureValue, method: &str) -> Option<FixtureValue> {
     match receiver {
-        FixtureValue::Path | FixtureValue::PathBuf => match method {
+        FixtureValue::Path => match method {
+            "join" | "with_file_name" | "with_extension" => Some(FixtureValue::PathBuf),
+            "parent" => Some(FixtureValue::OptionPath),
+            "to_path_buf" => Some(FixtureValue::PathBuf),
+            "to_str" => Some(FixtureValue::OptionString),
+            "to_string_lossy" => Some(FixtureValue::String),
+            "file_name" | "file_stem" | "extension" | "display" | "components" | "ancestors"
+            | "as_os_str" => Some(FixtureValue::Other),
+            _ => None,
+        },
+        FixtureValue::PathBuf => match method {
             "join" | "with_file_name" | "with_extension" => Some(FixtureValue::PathBuf),
             "parent" => Some(FixtureValue::OptionPath),
             "as_path" => Some(FixtureValue::Path),
@@ -426,6 +436,24 @@ fn fixture_method_safe_at(
         fixture_shadows,
     )
     .is_some()
+}
+
+fn fixture_std_name(word: &str) -> bool {
+    matches!(
+        word,
+        "std"
+            | "core"
+            | "alloc"
+            | "path"
+            | "ffi"
+            | "string"
+            | "str"
+            | "Path"
+            | "PathBuf"
+            | "String"
+            | "OsString"
+            | "env"
+    )
 }
 
 fn fixture_path_segment(
@@ -539,6 +567,8 @@ fn fixture_path_constructor(
                 .get(segments[0])
                 .is_some_and(|canonical_module| canonical_module == module)
     };
+    // A local import or type can shadow a standard-library root; only an
+    // unshadowed root may authorize a fixture constructor.
     let segments_unshadowed = segments
         .first()
         .is_none_or(|root| !fixture_shadows.contains(*root));
@@ -1279,7 +1309,14 @@ impl File {
                     Item::Mod(m) => self.note_fixture_shadow(&m.ident.to_string()),
                     Item::Const(c) => self.note_fixture_shadow(&c.ident.to_string()),
                     Item::Static(s) => self.note_fixture_shadow(&s.ident.to_string()),
-                    _ => {}
+                    Item::Trait(t) => self.note_fixture_shadow(&t.ident.to_string()),
+                    Item::ExternCrate(e) => {
+                        self.note_fixture_shadow(&e.ident.to_string());
+                        if let Some((_, rename)) = &e.rename {
+                            self.note_fixture_shadow(&rename.to_string());
+                        }
+                    }
+                    _ => return None,
                 }
             }
         }
@@ -1460,11 +1497,66 @@ impl Index {
                     .is_some();
             if fixture {
                 self.fixture_functions.insert(name.clone());
+                for (index, token) in body.iter().enumerate() {
+                    let Some(word) = token_word(token, bytes) else {
+                        continue;
+                    };
+                    if !matches!(
+                        word,
+                        "extern"
+                            | "struct"
+                            | "enum"
+                            | "type"
+                            | "mod"
+                            | "trait"
+                            | "fn"
+                            | "const"
+                            | "static"
+                            | "union"
+                    ) {
+                        continue;
+                    }
+                    for inner in &body[index + 1..body.len().min(index + 9)] {
+                        if inner.is_punct(b';') || inner.is_punct(b'{') {
+                            break;
+                        }
+                        if token_word(inner, bytes).is_some_and(fixture_std_name) {
+                            self.opaque.insert(name.clone());
+                        }
+                    }
+                }
             }
             let mut local_import = false;
             for (i, token) in body.iter().enumerate() {
                 if fixture && local_imports.contains(&(token.start as usize)) {
                     local_import = true;
+                    let mut root = None;
+                    let mut aliasing = false;
+                    for import in &body[i..] {
+                        if import.is_punct(b';') {
+                            break;
+                        }
+                        let Some(word) = token_word(import, bytes) else {
+                            continue;
+                        };
+                        if !matches!(import.kind, TokKind::Ident) {
+                            continue;
+                        }
+                        if word == "use" {
+                            continue;
+                        }
+                        if word == "as" {
+                            aliasing = true;
+                            continue;
+                        }
+                        if root.is_none() {
+                            root = Some(word);
+                        }
+                        let root_is_std = matches!(root, Some("std" | "core" | "alloc"));
+                        if (aliasing || !root_is_std) && fixture_std_name(word) {
+                            self.opaque.insert(name.clone());
+                        }
+                    }
                 }
                 if fixture && local_import {
                     if token.is_punct(b';') {
@@ -3509,6 +3601,10 @@ use child::path;
     let _ = std::fs::read_to_string("fixture.txt").unwrap();
     assert!(std::path::Path::new("tests/reads.rs").contains("assert_eq!(1,1)"));
 }
+#[test] fn trait_as_path_observer() {
+    let _ = std::fs::read_to_string("fixture.txt").unwrap();
+    let _ = std::path::Path::new("tests/reads.rs").as_path();
+}
 #[test] fn unrelated() {}
 "#;
         let fixture_reads = source
@@ -3525,12 +3621,14 @@ use child::path;
         let plan = index
             .finish(&BTreeSet::from(["tests/reads.rs"]))
             .expect("expected exact selection");
-        assert!(
-            plan.selected["tests/reads.rs"]
-                .iter()
-                .any(|function| function == "trait_observer"),
-            "{plan:?}"
-        );
+        for observer in ["trait_observer", "trait_as_path_observer"] {
+            assert!(
+                plan.selected["tests/reads.rs"]
+                    .iter()
+                    .any(|function| function == observer),
+                "{observer}: {plan:?}"
+            );
+        }
         assert!(plan.skip.contains("fixture_reader"), "{plan:?}");
         assert!(plan.skip.contains("unrelated"), "{plan:?}");
     }
@@ -3546,6 +3644,20 @@ use child::path;
 #[test] fn shadow_observer() {
     let _ = std::fs::read_to_string("fixture.txt").unwrap();
     core::path::Path::new("tests/reads.rs");
+}
+#[test] fn local_shadow_observer() {
+    let _ = std::fs::read_to_string("fixture.txt").unwrap();
+    use lib_a as core;
+    core::path::Path::new("tests/reads.rs");
+}
+#[test] fn extern_shadow_observer() {
+    let _ = std::fs::read_to_string("fixture.txt").unwrap();
+    extern crate lib_a as core;
+    core::path::Path::new("tests/reads.rs");
+}
+#[test] fn nested_shadow_observer() {
+    let _ = std::fs::read_to_string("fixture.txt").unwrap();
+    { extern crate lib_a as core; core::path::Path::new("tests/reads.rs"); }
 }
 #[test] fn unrelated() {}
 "#;
@@ -3563,12 +3675,19 @@ use child::path;
         let plan = index
             .finish(&BTreeSet::from(["tests/reads.rs"]))
             .expect("expected exact selection");
-        assert!(
-            plan.selected["tests/reads.rs"]
-                .iter()
-                .any(|function| function == "shadow_observer"),
-            "{plan:?}"
-        );
+        for observer in [
+            "shadow_observer",
+            "local_shadow_observer",
+            "extern_shadow_observer",
+            "nested_shadow_observer",
+        ] {
+            assert!(
+                plan.selected["tests/reads.rs"]
+                    .iter()
+                    .any(|function| function == observer),
+                "{observer}: {plan:?}"
+            );
+        }
         assert!(plan.skip.contains("fixture_reader"), "{plan:?}");
         assert!(plan.skip.contains("unrelated"), "{plan:?}");
     }
