@@ -1,6 +1,10 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    sync::LazyLock,
+};
 
 use petgraph::visit::EdgeRef;
+use proptest::prelude::*;
 use turborepo_graph_utils::Error as GraphError;
 
 use super::*;
@@ -8,11 +12,10 @@ use crate::{Building, TaskDefinitionInfo, TaskInfo};
 
 const MAX_DAG_NODES: usize = 8;
 const MAX_CYCLE_NODES: usize = 6;
-const DEFAULT_DAG_CASES: usize = 24;
-const DEFAULT_CYCLE_CASES: usize = 16;
-const EXTENDED_DAG_CASES: usize = 512;
-const EXTENDED_CYCLE_CASES: usize = 256;
-const MAX_CASES: usize = 4096;
+const DEFAULT_DAG_CASES: u32 = 24;
+const DEFAULT_CYCLE_CASES: u32 = 16;
+const EXTENDED_DAG_CASES: u32 = 512;
+const EXTENDED_CYCLE_CASES: u32 = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct GraphSpec {
@@ -41,78 +44,59 @@ impl GraphSpec {
     }
 }
 
-struct Rng(u64);
-
-impl Rng {
-    fn new(seed: u64) -> Self {
-        Self(seed.wrapping_add(0x9E37_79B9_7F4A_7C15))
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        let mut z = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        self.0 = z;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn below(&mut self, upper: usize) -> usize {
-        (self.next_u64() % upper as u64) as usize
-    }
-
-    fn shuffle<T>(&mut self, items: &mut [T]) {
-        for i in (1..items.len()).rev() {
-            let j = self.below(i + 1);
-            items.swap(i, j);
-        }
-    }
+fn dag_spec_for(node_count: usize) -> impl Strategy<Value = GraphSpec> {
+    let labels: Vec<usize> = (0..node_count).collect();
+    let pairs: Vec<(usize, usize)> = (1..node_count)
+        .flat_map(|dependent| (0..dependent).map(move |dependency| (dependent, dependency)))
+        .collect();
+    (
+        prop::sample::subsequence(labels, node_count),
+        prop::collection::vec(prop::bool::weighted(0.35), pairs.len()),
+    )
+        .prop_map(move |(order, kept)| {
+            let edges = pairs
+                .iter()
+                .zip(kept)
+                .filter(|&(_, keep)| keep)
+                .map(|(&(dependent, dependency), _)| (order[dependent], order[dependency]));
+            GraphSpec::new(node_count, edges)
+        })
 }
 
-fn random_dag(seed: u64) -> GraphSpec {
-    let mut rng = Rng::new(seed ^ 0xD6E8_FEB8_6659_FD93);
-    let node_count = 1 + rng.below(MAX_DAG_NODES);
-    let mut order: Vec<usize> = (0..node_count).collect();
-    rng.shuffle(&mut order);
-    let density = [15, 35, 60][rng.below(3)];
-    let mut edges = Vec::new();
-    for later in 1..node_count {
-        for earlier in 0..later {
-            if rng.below(100) < density {
-                edges.push((order[later], order[earlier]));
+fn dag_spec() -> impl Strategy<Value = GraphSpec> {
+    (1usize..=MAX_DAG_NODES).prop_flat_map(dag_spec_for)
+}
+
+fn cycle_spec_for(node_count: usize) -> impl Strategy<Value = GraphSpec> {
+    let labels: Vec<usize> = (0..node_count).collect();
+    (
+        dag_spec_for(node_count),
+        prop::sample::subsequence(labels, node_count),
+        2usize..=node_count,
+    )
+        .prop_map(move |(dag, cycle_order, cycle_len)| {
+            let mut edges = dag.edges;
+            for index in 0..cycle_len {
+                edges.push((cycle_order[index], cycle_order[(index + 1) % cycle_len]));
             }
-        }
-    }
-    GraphSpec::new(node_count, edges)
+            GraphSpec::new(node_count, edges)
+        })
 }
 
-fn random_cycle(seed: u64) -> GraphSpec {
-    let mut rng = Rng::new(seed ^ 0xA5A5_5A5A_C3C3_3C3C);
-    let node_count = 2 + rng.below(MAX_CYCLE_NODES - 1);
-    let mut order: Vec<usize> = (0..node_count).collect();
-    rng.shuffle(&mut order);
-    let mut edges = Vec::new();
-    for later in 1..node_count {
-        for earlier in 0..later {
-            if rng.below(100) < 25 {
-                edges.push((order[later], order[earlier]));
-            }
-        }
-    }
-    let cycle_len = 2 + rng.below(node_count - 1);
-    let cycle_nodes = &order[..cycle_len];
-    for i in 0..cycle_len {
-        edges.push((cycle_nodes[i], cycle_nodes[(i + 1) % cycle_len]));
-    }
-    GraphSpec::new(node_count, edges)
+fn cycle_spec() -> impl Strategy<Value = GraphSpec> {
+    (2usize..=MAX_CYCLE_NODES).prop_flat_map(cycle_spec_for)
 }
 
-fn random_self_loop(seed: u64) -> GraphSpec {
-    let base = random_dag(seed);
-    let mut rng = Rng::new(seed ^ 0x1357_9BDF_2468_ACE0);
-    let node = rng.below(base.node_count);
-    let mut edges = base.edges.clone();
-    edges.push((node, node));
-    GraphSpec::new(base.node_count, edges)
+fn self_loop_spec_for(node_count: usize) -> impl Strategy<Value = GraphSpec> {
+    (dag_spec_for(node_count), 0..node_count).prop_map(move |(dag, node)| {
+        let mut edges = dag.edges;
+        edges.push((node, node));
+        GraphSpec::new(node_count, edges)
+    })
+}
+
+fn self_loop_spec() -> impl Strategy<Value = GraphSpec> {
+    (1usize..=MAX_DAG_NODES).prop_flat_map(self_loop_spec_for)
 }
 
 fn named_dag_specs() -> Vec<(&'static str, GraphSpec)> {
@@ -688,76 +672,6 @@ fn check_builder_spec(fixture: &BuilderFixture, spec: &GraphSpec) -> Result<(), 
     }
 }
 
-fn shrink_spec(
-    mut spec: GraphSpec,
-    check: &impl Fn(&GraphSpec) -> Result<(), String>,
-) -> (GraphSpec, String) {
-    loop {
-        let message = check(&spec).err().unwrap_or_else(|| {
-            panic!("shrink_spec called on a passing spec: {spec:?}");
-        });
-        let mut improved = false;
-        for edge_index in 0..spec.edges.len() {
-            let mut candidate = spec.clone();
-            candidate.edges.remove(edge_index);
-            if check(&candidate).is_err() {
-                spec = candidate;
-                improved = true;
-                break;
-            }
-        }
-        if improved {
-            continue;
-        }
-        if spec.node_count > 1 {
-            let last = spec.node_count - 1;
-            let mut candidate = spec.clone();
-            candidate.node_count -= 1;
-            candidate
-                .edges
-                .retain(|&(from, to)| from != last && to != last);
-            if check(&candidate).is_err() {
-                spec = candidate;
-                improved = true;
-            }
-        }
-        if !improved {
-            return (spec, message);
-        }
-    }
-}
-
-fn run_case(
-    label: &str,
-    seed: u64,
-    spec: GraphSpec,
-    check: impl Fn(&GraphSpec) -> Result<(), String>,
-) {
-    if check(&spec).is_err() {
-        let (minimized, message) = shrink_spec(spec, &check);
-        panic!(
-            "{label} failed for seed {seed} (replay with TURBO_TASK_GRAPH_SEED={seed}): \
-             {message}\nminimized spec: {minimized:?}"
-        );
-    }
-}
-
-#[allow(clippy::disallowed_methods)]
-fn configured_seed() -> Option<u64> {
-    std::env::var("TURBO_TASK_GRAPH_SEED")
-        .ok()
-        .and_then(|value| value.parse().ok())
-}
-
-#[allow(clippy::disallowed_methods)]
-fn configured_cases(default: usize) -> usize {
-    std::env::var("TURBO_TASK_GRAPH_CASES")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(default)
-        .min(MAX_CASES)
-}
-
 struct BuilderFixture {
     _repo: TempDir,
     repo_root: AbsoluteSystemPathBuf,
@@ -826,83 +740,87 @@ impl BuilderFixture {
     }
 }
 
-fn run_dag_cases(default_cases: usize) {
+fn builder_fixture() -> &'static BuilderFixture {
+    static FIXTURE: LazyLock<BuilderFixture> =
+        LazyLock::new(|| BuilderFixture::new(MAX_DAG_NODES.max(MAX_CYCLE_NODES)));
+    &FIXTURE
+}
+
+fn assert_checked(label: &str, result: Result<(), String>) {
+    if let Err(message) = result {
+        panic!("{label}: {message}");
+    }
+}
+
+#[test]
+fn named_dag_shapes_match_simple_traversals() {
     for (name, spec) in named_dag_specs() {
-        run_case(name, 0, spec, check_direct_spec);
-    }
-    let seed = configured_seed();
-    let cases = if seed.is_some() {
-        1
-    } else {
-        configured_cases(default_cases)
-    };
-    for index in 0..cases {
-        let case_seed = seed.unwrap_or(index as u64);
-        let spec = random_dag(case_seed);
-        run_case(
-            "generated-dag-traversals",
-            case_seed,
-            spec,
-            check_direct_spec,
-        );
-    }
-    let fixture = BuilderFixture::new(MAX_DAG_NODES);
-    for index in 0..cases {
-        let case_seed = seed.unwrap_or(index as u64);
-        let spec = random_dag(case_seed);
-        let check = |spec: &GraphSpec| check_builder_spec(&fixture, spec);
-        run_case("generated-dag-builder", case_seed, spec, check);
+        assert_checked(name, check_direct_spec(&spec));
     }
 }
 
-fn run_cycle_cases(default_cases: usize) {
+#[test]
+fn named_cycle_shapes_are_rejected_at_the_task_graph_builder() {
+    let fixture = builder_fixture();
     for (name, spec) in named_cycle_specs() {
-        run_case(name, 0, spec, check_direct_spec);
-    }
-    let fixture = BuilderFixture::new(MAX_CYCLE_NODES.max(MAX_DAG_NODES));
-    for (name, spec) in named_cycle_specs() {
-        let check = |spec: &GraphSpec| check_builder_spec(&fixture, spec);
-        run_case(name, 0, spec, check);
-    }
-    let seed = configured_seed();
-    let cases = if seed.is_some() {
-        1
-    } else {
-        configured_cases(default_cases)
-    };
-    for index in 0..cases {
-        let case_seed = seed.unwrap_or(index as u64);
-        let spec = random_cycle(case_seed);
-        run_case(
-            "generated-cycle-direct",
-            case_seed,
-            spec.clone(),
-            check_direct_spec,
-        );
-        let check = |spec: &GraphSpec| check_builder_spec(&fixture, spec);
-        run_case("generated-cycle-builder", case_seed, spec, check);
-    }
-    for index in 0..cases {
-        let case_seed = seed.unwrap_or(index as u64);
-        let spec = random_self_loop(case_seed);
-        let check = |spec: &GraphSpec| check_builder_spec(&fixture, spec);
-        run_case("generated-self-loop-builder", case_seed, spec, check);
+        assert_checked(name, check_direct_spec(&spec));
+        assert_checked(name, check_builder_spec(fixture, &spec));
     }
 }
 
-#[test]
-fn generated_dags_match_simple_traversals() {
-    run_dag_cases(DEFAULT_DAG_CASES);
+proptest! {
+    #![proptest_config(ProptestConfig { cases: DEFAULT_DAG_CASES, ..ProptestConfig::default() })]
+
+    #[test]
+    fn generated_dags_match_simple_traversals(spec in dag_spec()) {
+        prop_assert_eq!(check_direct_spec(&spec), Ok(()));
+    }
+
+    #[test]
+    fn generated_dags_build_through_the_engine_builder(spec in dag_spec()) {
+        prop_assert_eq!(check_builder_spec(builder_fixture(), &spec), Ok(()));
+    }
 }
 
-#[test]
-fn generated_cycles_are_rejected_at_the_task_graph_builder() {
-    run_cycle_cases(DEFAULT_CYCLE_CASES);
+proptest! {
+    #![proptest_config(ProptestConfig { cases: DEFAULT_CYCLE_CASES, ..ProptestConfig::default() })]
+
+    #[test]
+    fn generated_cycles_are_rejected_at_the_task_graph_builder(spec in cycle_spec()) {
+        prop_assert_eq!(check_direct_spec(&spec), Ok(()));
+        prop_assert_eq!(check_builder_spec(builder_fixture(), &spec), Ok(()));
+    }
+
+    #[test]
+    fn generated_self_loops_are_rejected_at_the_task_graph_builder(spec in self_loop_spec()) {
+        prop_assert_eq!(check_builder_spec(builder_fixture(), &spec), Ok(()));
+    }
 }
 
-#[test]
-#[ignore = "extended generated exploration; run with --ignored"]
-fn extended_generated_task_graph_exploration() {
-    run_dag_cases(EXTENDED_DAG_CASES);
-    run_cycle_cases(EXTENDED_CYCLE_CASES);
+proptest! {
+    #![proptest_config(ProptestConfig { cases: EXTENDED_DAG_CASES, ..ProptestConfig::default() })]
+
+    #[test]
+    #[ignore = "extended generated DAG exploration; run with --ignored"]
+    fn extended_generated_dag_exploration(spec in dag_spec()) {
+        prop_assert_eq!(check_direct_spec(&spec), Ok(()));
+        prop_assert_eq!(check_builder_spec(builder_fixture(), &spec), Ok(()));
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: EXTENDED_CYCLE_CASES, ..ProptestConfig::default() })]
+
+    #[test]
+    #[ignore = "extended generated cycle exploration; run with --ignored"]
+    fn extended_generated_cycle_exploration(spec in cycle_spec()) {
+        prop_assert_eq!(check_direct_spec(&spec), Ok(()));
+        prop_assert_eq!(check_builder_spec(builder_fixture(), &spec), Ok(()));
+    }
+
+    #[test]
+    #[ignore = "extended generated self-loop exploration; run with --ignored"]
+    fn extended_generated_self_loop_exploration(spec in self_loop_spec()) {
+        prop_assert_eq!(check_builder_spec(builder_fixture(), &spec), Ok(()));
+    }
 }
