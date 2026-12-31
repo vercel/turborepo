@@ -4233,6 +4233,42 @@ fn persist<T:Store>(db:T) -> u32 { db.check() }
     }
 
     #[test]
+    fn dispatch_clears_default_trait_interfaces_from_concrete_returns() {
+        let source = r#"
+            trait OutOfScope {
+                fn me_ref(&self) -> &Self { self }
+                fn me_value(self) -> Self { self }
+                fn check(&self) -> u32 { 2 }
+            }
+            trait Imported { fn check(&self) -> u32; }
+            struct A;
+            impl OutOfScope for A {}
+            impl Imported for A { fn check(&self) -> u32 { 1 } }
+            mod hidden {
+                use super::{A, OutOfScope};
+                pub fn via_ref(a: &A) -> &A { a.me_ref() }
+                pub fn via_value(a: A) -> A { a.me_value() }
+            }
+            mod tests {
+                use super::{A, Imported, hidden};
+                #[test] fn by_ref() { let value = hidden::via_ref(&A); assert_eq!(value.check(), 1); }
+                #[test] fn by_value() { let value = hidden::via_value(A); assert_eq!(value.check(), 1); }
+                #[test] fn direct() { assert_eq!(Imported::check(&A), 1); }
+                #[test] fn unrelated() { 4; }
+            }
+        "#;
+        let Some(plan) = edit(source, &source.replace("1 }", "0 }")) else {
+            panic!("missing dispatch plan")
+        };
+        assert_eq!(
+            plan.selected["lib.rs"],
+            ["tests::by_ref", "tests::by_value", "tests::direct"],
+            "default Self/&Self returns must not leak the declaring trait interface"
+        );
+        assert_eq!(plan.skip, ["tests::unrelated".into()].into());
+    }
+
+    #[test]
     fn dispatch_tracks_trait_interface_through_trait_object_upcasts() {
         let source = r#"
             trait Parent { fn check(&self) -> u32; }
@@ -4445,6 +4481,58 @@ fn persist<T:Store>(db:T) -> u32 { db.check() }
             plan.selected["lib.rs"],
             ["direct", "tests::affected"],
             "prelude conversion names must not use unrelated local trait candidates"
+        );
+        assert_eq!(plan.skip, ["unrelated".into()].into());
+    }
+
+    #[test]
+    fn dispatch_retains_identity_conversion_after_borrowed_inherent_into() {
+        let source = r#"
+            trait Check { fn check(&self); }
+            struct Db;
+            struct Other;
+            impl Check for Db { fn check(&self) { 1; } }
+            impl Other { fn check(&self) {} }
+            impl Db { fn into(&self) -> Other { Other } }
+            #[test] fn direct() { Db.check(); }
+            #[test] fn affected() { let db: Db = Db.into(); db.check(); }
+            #[test] fn unrelated() { 4; }
+        "#;
+        let Some(plan) = edit(source, &source.replace("1;", "2;")) else {
+            panic!("missing dispatch plan")
+        };
+        assert_eq!(
+            plan.selected["lib.rs"],
+            ["affected", "direct"],
+            "borrowed inherent into must not model the standard by-value identity conversion"
+        );
+        assert_eq!(plan.skip, ["unrelated".into()].into());
+    }
+
+    #[test]
+    fn dispatch_ignores_test_only_inherent_methods() {
+        let source = r#"
+            trait Make { fn make(&self) -> Db; }
+            struct Db;
+            struct Other;
+            impl Make for Db { fn make(&self) -> Db { Db } }
+            impl Db {
+                fn check(&self) { 1; }
+                #[cfg(test)]
+                fn make(_db: &Db) -> Other { Other }
+            }
+            impl Other { fn check(&self) {} }
+            #[test] fn direct() { Db.check(); }
+            #[test] fn affected() { Db::make(&Db).check(); }
+            #[test] fn unrelated() { 4; }
+        "#;
+        let Some(plan) = edit(source, &source.replace("1;", "2;")) else {
+            panic!("missing dispatch plan")
+        };
+        assert_eq!(
+            plan.selected["lib.rs"],
+            ["affected", "direct"],
+            "test-only inherent methods must not shadow the production trait method"
         );
         assert_eq!(plan.skip, ["unrelated".into()].into());
     }

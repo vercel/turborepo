@@ -27,12 +27,23 @@ struct Source {
 }
 
 impl Source {
-    fn modules<'a>(&'a self, path: String, items: &'a [Item], out: &mut Vec<Module<'a>>) {
+    fn modules<'a>(
+        &'a self,
+        path: String,
+        items: &'a [Item],
+        cfg_test: bool,
+        out: &mut Vec<Module<'a>>,
+    ) {
         for item in items {
             if let Item::Mod(m) = item
                 && let Some((_, content)) = &m.content
             {
-                self.modules(qualify(&path, &m.ident.to_string()), content, out);
+                self.modules(
+                    qualify(&path, &m.ident.to_string()),
+                    content,
+                    cfg_test || has_cfg_test(&m.attrs),
+                    out,
+                );
             }
         }
         let scope = if path.is_empty() {
@@ -46,8 +57,18 @@ impl Source {
             scope,
             items,
             edits: &self.edits,
+            cfg_test,
         });
     }
+}
+
+fn has_cfg_test(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("cfg")
+            && attr
+                .parse_args::<syn::Ident>()
+                .is_ok_and(|ident| ident == "test")
+    })
 }
 
 impl Sources {
@@ -80,7 +101,7 @@ impl Sources {
                 return None;
             }
             edits += file.edits.len();
-            file.modules(file.module.clone(), &file.items, &mut modules);
+            file.modules(file.module.clone(), &file.items, false, &mut modules);
         }
         self.scopes.bind(&modules)?;
         let mut traits = HashMap::new();
@@ -196,10 +217,16 @@ impl Sources {
                     return None;
                 }
                 let Some((negative, path, _)) = &i.trait_ else {
+                    if m.cfg_test || has_cfg_test(&i.attrs) {
+                        continue;
+                    }
                     for member in &i.items {
                         let syn::ImplItem::Fn(f) = member else {
                             return None;
                         };
+                        if has_cfg_test(&f.attrs) {
+                            continue;
+                        }
                         if inherent
                             .insert((owner.clone(), f.sig.ident.to_string()), (index, f))
                             .is_some()
@@ -764,13 +791,21 @@ impl Dispatch<'_> {
             default_trait,
         )?;
         if let Value::Instance(receiver) = &mut result {
+            let mut explicit_interface = false;
             if let syn::ReturnType::Type(_, ty) = &method.signature.output {
                 if is_reference(ty) {
                     receiver.reference = Some(true);
                 }
                 if let Some(interface) = self.concrete_interface(method.location, ty)? {
                     receiver.interface = Some(interface);
+                    explicit_interface = true;
                 }
+            }
+            if !explicit_interface && default_trait.is_some() {
+                // A trait default's receiver interface is local to the
+                // default body; concrete Self/&Self returns must not leak the
+                // declaring trait to callers.
+                receiver.interface = None;
             }
             if receiver
                 .interface
@@ -797,16 +832,18 @@ impl Dispatch<'_> {
         let key = (receiver.owner.clone(), name);
         let candidates = self.implementations.get(&key);
         if explicit.is_none()
-            && !self.inherent.contains_key(&key)
-            && let Some(methods) = candidates
             && (is_prelude_method(&key.1)
-                || methods
-                    .keys()
-                    .any(|interface| is_prelude_trait_name(interface)))
+                || candidates.is_some_and(|methods| {
+                    methods
+                        .keys()
+                        .any(|interface| is_prelude_trait_name(interface))
+                }))
         {
-            // Prelude traits and blanket impls are visible everywhere but are
-            // not modeled in the local method table. Never accept a local
-            // trait candidate for those method names.
+            // Prelude traits, blanket impls, and standard by-value conversion
+            // methods are visible everywhere. An inherent method borrowing
+            // `&self` can lose to a standard by-value conversion on an owned
+            // receiver, so never model prelude method names through inherent
+            // or local trait candidates.
             return Err(Stop::Unknown);
         }
         let (trait_interface, method) = match (explicit, self.inherent.get(&key), candidates) {

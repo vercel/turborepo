@@ -64,15 +64,27 @@ fn assert_single_package_affected_tasks(affected_using_task_inputs: bool) {
     assert_eq!(tasks["length"], 1);
     assert_eq!(tasks["items"][0]["fullName"], "//#build");
 
-    for changed_file in [None, Some("README.md"), Some("src/index.js")] {
-        if let Some(file) = changed_file {
+    for changed_files in [
+        &[][..],
+        &["README.md"][..],
+        &["src/index.js"][..],
+        &["README.md", "src/index.js"][..],
+    ] {
+        git(dir, &["checkout", "--", "README.md", "src/index.js"]);
+        for &file in changed_files {
             fs::write(dir.join(file), "Changed\n").unwrap();
         }
+        let source_changed = changed_files.contains(&"src/index.js");
         let expected_count = usize::from(
-            changed_file.is_some()
-                && (!affected_using_task_inputs || changed_file == Some("src/index.js")),
+            !changed_files.is_empty() && (!affected_using_task_inputs || source_changed),
         );
-        for explicit_flag in [false, true] {
+        // --single-package aliases inferred mode; check parity on one selected edit.
+        let explicit_flags: &[bool] = if changed_files == &["src/index.js"][..] {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        for &explicit_flag in explicit_flags {
             let mut args = vec!["query", "affected", "--base=HEAD", "--exit-code"];
             if explicit_flag {
                 args.push("--single-package");
@@ -81,7 +93,7 @@ fn assert_single_package_affected_tasks(affected_using_task_inputs: bool) {
             assert_eq!(
                 output.status.code(),
                 Some(expected_count as i32),
-                "affected query failed: {}",
+                "affected query failed for {changed_files:?} (explicit_flag={explicit_flag}): {}",
                 String::from_utf8_lossy(&output.stderr)
             );
             let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -92,7 +104,7 @@ fn assert_single_package_affected_tasks(affected_using_task_inputs: bool) {
                 assert_eq!(affected["items"][0]["fullName"], "//#build");
                 assert_eq!(
                     affected["items"][0]["reason"]["__typename"],
-                    if changed_file == Some("src/index.js") {
+                    if source_changed {
                         "TaskFileChanged"
                     } else {
                         "TaskAllChanged"
