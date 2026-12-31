@@ -584,7 +584,7 @@ impl<'a> Parser<'a> {
             if line.indent == 0 && is_doc_end(line.content) {
                 return Err(self.error_at("did not find expected node content", line.start));
             }
-            self.parse_root_content(line)?
+            self.parse_root_content(line, 0)?
         };
 
         self.skip_ignorable()?;
@@ -610,7 +610,11 @@ impl<'a> Parser<'a> {
     fn parse_root_content(
         &mut self,
         line: LineInfo<'a>,
+        depth: usize,
     ) -> Result<BTreeMap<String, Entry>, ParseError> {
+        if depth > MAX_DEPTH {
+            return Err(self.error_at("recursion limit exceeded", line.start));
+        }
         if line.content.starts_with('{')
             || line.content.starts_with('[')
             || line.content.starts_with('*')
@@ -619,27 +623,42 @@ impl<'a> Parser<'a> {
             return decode_root_map(node);
         }
         if line.content.starts_with('&') || line.content.starts_with('!') {
-            let (_, _, after_props) = self.parse_properties_at(line.content_start, &line)?;
-            let mut cursor = after_props;
-            while cursor < line.end && matches!(self.input.as_bytes()[cursor], b' ' | b'\t') {
-                cursor += 1;
-            }
-            if cursor >= line.end || self.input.as_bytes()[cursor] == b'#' {
-                self.pos = line.next;
-                self.skip_ignorable()?;
-                if self.pos >= self.input.len() {
-                    return decode_root_map(Node::empty_scalar(None));
+            let mut current_line = line;
+            let mut current_depth = depth;
+            loop {
+                if current_depth > MAX_DEPTH {
+                    return Err(self.error_at("recursion limit exceeded", current_line.start));
                 }
-                let next = self.current_line()?;
-                if next.indent == 0 && is_doc_end(next.content) {
-                    return Err(self.error_at("did not find expected node content", next.start));
+                let (_, _, after_props) =
+                    self.parse_properties_at(current_line.content_start, &current_line)?;
+                let mut cursor = after_props;
+                while cursor < current_line.end
+                    && matches!(self.input.as_bytes()[cursor], b' ' | b'\t')
+                {
+                    cursor += 1;
                 }
-                return self.parse_root_content(next);
+                if cursor >= current_line.end || self.input.as_bytes()[cursor] == b'#' {
+                    self.pos = current_line.next;
+                    self.skip_ignorable()?;
+                    if self.pos >= self.input.len() {
+                        return decode_root_map(Node::empty_scalar(None));
+                    }
+                    let next = self.current_line()?;
+                    if next.indent == 0 && is_doc_end(next.content) {
+                        return Err(self.error_at("did not find expected node content", next.start));
+                    }
+                    if next.content.starts_with('&') || next.content.starts_with('!') {
+                        current_depth += 1;
+                        current_line = next;
+                        continue;
+                    }
+                    return self.parse_root_content(next, current_depth + 1);
+                }
+                let rest_line = self.line_at(cursor)?;
+                self.pos = cursor;
+                self.line_cache.set(Some(rest_line));
+                return self.parse_root_content(rest_line, current_depth + 1);
             }
-            let rest_line = self.line_at(cursor)?;
-            self.pos = cursor;
-            self.line_cache.set(Some(rest_line));
-            return self.parse_root_content(rest_line);
         }
         if line.indent == 0 && is_doc_end(line.content) {
             return Err(self.error_at("did not find expected node content", line.start));
@@ -4535,6 +4554,31 @@ mod tests {
         let data = parse_data(source);
         assert_eq!(data.metadata.version, "8");
         assert_eq!(package(&data, "a@npm:^1").resolution, "x");
+    }
+
+    #[test]
+    fn root_property_only_lines_are_depth_bounded() {
+        let mut source = String::new();
+        for _ in 0..10_000 {
+            source.push_str("&a\n");
+        }
+        source.push_str("__metadata:\n  version: 8\n");
+        let (error, elapsed) = std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(move || {
+                let start = std::time::Instant::now();
+                let error = LockfileData::from_bytes(source.as_bytes())
+                    .expect_err("property chain exceeds recursion limit");
+                (error.to_string(), start.elapsed())
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(error.contains("recursion limit exceeded"), "{error}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "property validation took {elapsed:?}"
+        );
     }
 
     #[test]
