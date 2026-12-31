@@ -3900,15 +3900,15 @@ fn rust_function_selection_matches_full_cargo_for_fixture_and_source_reads() {
 #[test] fn edited() { assert_eq!(1, 1); }
 #[test] fn reads_fixture() {
     use std::string::String;
-    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
     let text = std::fs::read_to_string(&path).unwrap();
-    assert_eq!(text, String::from("data"));
+    assert_eq!(text, "data");
 }
 #[test] fn reads_source() {
     // Resolving one fixture must not clear the second read in this test.
-    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
     assert_eq!(std::fs::read_to_string(&fixture).unwrap(), "data");
-    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/reads.rs");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reads.rs");
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(!text.contains(&["2,", " 1"].concat()));
 }
