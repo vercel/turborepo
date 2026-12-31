@@ -51,6 +51,8 @@ pub struct Index {
     qualifier_aliases: HashSet<String>,
     process_aliases: HashSet<String>,
     opaque: HashSet<String>,
+    trait_methods: HashSet<String>,
+    has_trait_impl: bool,
     types: HashMap<String, TypeInfo>,
     tests: BTreeMap<String, Vec<(String, String)>>,
 }
@@ -72,6 +74,8 @@ struct File {
     functions: Vec<Function>,
     modules: Vec<Module>,
     local_imports: HashSet<usize>,
+    trait_methods: HashSet<String>,
+    has_trait_impl: bool,
     aliases: Vec<(String, String)>,
     alias_imports: Vec<(String, String)>,
     read_aliases: HashSet<String>,
@@ -234,6 +238,11 @@ fn qualify(module: &str, name: &str) -> String {
     } else {
         format!("{module}::{name}")
     }
+}
+
+// A field initializer like `items: vec![]` has a single colon, not `::`.
+fn qualified(tokens: &[Tok], index: usize) -> bool {
+    index >= 2 && tokens[index - 2].is_punct(b':') && tokens[index - 1].is_punct(b':')
 }
 
 fn is_read_api(name: &str) -> bool {
@@ -766,6 +775,22 @@ fn primitive(word: &str) -> bool {
     )
 }
 
+fn benign_container(word: &str) -> bool {
+    primitive(word)
+        || matches!(
+            word,
+            "Vec"
+                | "Option"
+                | "Result"
+                | "String"
+                | "Box"
+                | "BTreeMap"
+                | "BTreeSet"
+                | "HashMap"
+                | "HashSet"
+        )
+}
+
 fn collect_generics(generics: &syn::Generics, info: &mut TypeInfo, names: &mut HashSet<String>) {
     for param in &generics.params {
         match param {
@@ -896,6 +921,19 @@ fn ordinary(attrs: &[Attribute]) -> Option<()> {
     attrs
         .iter()
         .all(|a| {
+            if a.path().is_ident("cfg_attr") {
+                // Only lint allowances, never conditional code generation.
+                type Args = syn::punctuated::Punctuated<syn::Meta, syn::Token![,]>;
+                let Ok(args) = a.parse_args_with(Args::parse_terminated) else {
+                    return false;
+                };
+                let mut args = args.iter();
+                return matches!(args.next(), Some(syn::Meta::Path(path)) if path.is_ident("test"))
+                    && args.len() > 0
+                    && args.all(
+                        |arg| matches!(arg, syn::Meta::List(list) if list.path.is_ident("allow")),
+                    );
+            }
             if a.path().is_ident("cfg") {
                 return a
                     .parse_args::<syn::Ident>()
@@ -990,14 +1028,14 @@ impl File {
             while functions.peek().is_some_and(|f| f.body.end <= offset) {
                 functions.next();
             }
-            if !functions.peek().is_some_and(|f| f.body.start <= offset) {
-                continue;
-            }
-            if token.is_punct(b'#')
-                || (token.is_ident(text.as_bytes(), "use") && !file.local_imports.contains(&offset))
-                || ["impl", "macro_rules", "unsafe"]
-                    .iter()
-                    .any(|word| token.is_ident(text.as_bytes(), word))
+            let in_body = functions.peek().is_some_and(|f| f.body.start <= offset);
+            if in_body
+                && (token.is_punct(b'#')
+                    || (token.is_ident(text.as_bytes(), "use")
+                        && !file.local_imports.contains(&offset))
+                    || ["impl", "macro_rules", "unsafe"]
+                        .iter()
+                        .any(|word| token.is_ident(text.as_bytes(), word)))
             {
                 return None;
             }
@@ -1012,15 +1050,19 @@ impl File {
                 // A macro invocation is an identifier followed by `!` and a
                 // delimited token tree. Keywords can precede unary negation
                 // (`if !(flag)`), which is not a macro call.
+                if keyword(word) {
+                    continue;
+                }
+                // Macros outside indexed function bodies (signatures, const
+                // generics, array type expressions, attributes) can read source
+                // bytes without entering the dependency graph.
+                if !in_body {
+                    return None;
+                }
                 // An opaque macro can expand to a non-local implementation or
                 // otherwise reference code outside this function. Without
                 // expanding it, no exact test exclusion is safe.
-                if !keyword(word)
-                    && (!builtin_macro(word)
-                        || index
-                            .checked_sub(1)
-                            .is_some_and(|n| file.tokens[n].is_punct(b':')))
-                {
+                if !builtin_macro(word) || qualified(&file.tokens, index) {
                     return None;
                 }
             }
@@ -1060,12 +1102,21 @@ impl File {
                     }
                     path.pop();
                 }
-                Item::Impl(i) if i.trait_.is_none() => {
+                Item::Impl(i) if i.unsafety.is_none() => {
                     ordinary(&i.attrs)?;
+                    if i.trait_.is_some() {
+                        // Trait implementations can introduce implicit calls
+                        // (Drop, operators, default methods) that no lexical
+                        // call site names. Retain the whole plan.
+                        self.has_trait_impl = true;
+                    }
                     for member in &i.items {
                         let syn::ImplItem::Fn(f) = member else {
                             return None;
                         };
+                        if i.trait_.is_some() {
+                            self.trait_methods.insert(f.sig.ident.to_string());
+                        }
                         self.function(&f.sig, &f.attrs, &f.block, module)?;
                     }
                 }
@@ -1110,7 +1161,7 @@ impl File {
                     self.types.push((t.ident.to_string(), info));
                     self.resolve_source_types();
                 }
-                // Trait dispatch, generated items, statics and constants may
+                // Generated items, statics and non-literal constants may
                 // reference functions without an ordinary call expression.
                 _ => return None,
             }
@@ -1345,6 +1396,8 @@ impl Index {
         if let Some(old) = before {
             self.isolated_test &= file.changed(text, old, module, &mut self.changed)?;
         }
+        self.trait_methods.extend(file.trait_methods);
+        self.has_trait_impl |= file.has_trait_impl;
         let fixture_types = file.fixture_types;
         let fixture_shadows = file.fixture_shadows;
         let local_imports = file.local_imports;
@@ -1703,8 +1756,7 @@ impl Index {
                     .or_default()
                     .push(name.clone());
                 let called = next.is_some_and(|t| t.is_punct(b'('));
-                let qualified = i.checked_sub(1).is_some_and(|n| body[n].is_punct(b':'))
-                    && i.checked_sub(2).is_some_and(|n| body[n].is_punct(b':'));
+                let qualified = qualified(body, i);
                 // Turbofish calls like `value::<u32>()` do not have `(` right
                 // after the identifier, so detect the `::<` spelling too.
                 let generic = next.is_some_and(|t| t.is_punct(b':'))
@@ -1788,7 +1840,7 @@ impl Index {
                 let external = info.external
                     || info.references.iter().any(|reference| {
                         self.unresolved.contains(reference)
-                            || (!primitive(reference)
+                            || (!benign_container(reference)
                                 && !matches!(
                                     reference.as_str(),
                                     "crate" | "self" | "Self" | "super"
@@ -1822,6 +1874,12 @@ impl Index {
     /// same exact name must run in even one other harness.
     pub fn finish(mut self, targets: &BTreeSet<&str>) -> Option<Selection> {
         if self.changed.is_empty() {
+            return None;
+        }
+        if self.has_trait_impl {
+            // Trait implementations (including external traits with inherited
+            // default methods) can run implicitly at arbitrary call sites.
+            // Without complete trait-method indexing, retain the original plan.
             return None;
         }
         for (caller, references) in &self.fixture_references {
@@ -1899,6 +1957,14 @@ impl Index {
                     pending.push(caller.clone());
                 }
             }
+        }
+        // Drop, operators and other trait calls need not name their method.
+        // We can exclude tests only if the edit is isolated to a test binary
+        // and no trait method can reach an edited test or an opaque read.
+        if !self.trait_methods.is_empty()
+            && (!self.isolated_test || !self.trait_methods.is_disjoint(&live))
+        {
+            return None;
         }
         let mut result = Selection {
             harness_names: Some(
@@ -3658,5 +3724,154 @@ use lib_a as std;
         );
         assert!(plan.skip.contains("fixture_reader"), "{plan:?}");
         assert!(plan.skip.contains("unrelated"), "{plan:?}");
+    }
+
+    #[test]
+    fn trait_implementations_only_allow_isolated_edits_outside_implicit_calls() {
+        fn isolate(source: &str) -> Option<Selection> {
+            let mut index = Index::isolated_test(BTreeSet::new());
+            index.add(
+                "tests/prices.rs",
+                "",
+                &source.replace("1, 1", "2, 1"),
+                Some(source),
+            )?;
+            index.finish(&BTreeSet::from(["tests/prices.rs"]))
+        }
+        let source = r#"#![cfg_attr(test, allow(clippy::unwrap_used))]
+            struct Guard;
+            struct State { items: Vec<usize> }
+            impl Drop for Guard { fn drop(&mut self) { cleanup(); } }
+            fn cleanup() {}
+            #[test] fn edited() { assert_eq!(1, 1); }
+            #[test] fn other() {
+                let _guard = Guard;
+                let _state = State { items: vec![] };
+                let _ = std::fs::create_dir_all("tmp");
+            }
+        "#;
+        assert!(
+            isolate(source).is_none(),
+            "trait implementations must retain the original test plan"
+        );
+        assert!(
+            isolate(&source.replace("fn cleanup() {}", "fn cleanup() { edited(); }")).is_none()
+        );
+        assert!(
+            isolate(&source.replace("allow(clippy::unwrap_used)", "custom_attribute")).is_none()
+        );
+        assert!(isolate(&source.replace("cleanup();", "assert_eq!(1, 1);")).is_none());
+        assert!(isolate(&source.replace("create_dir_all", "read_dir")).is_none());
+        assert!(isolate(&source.replace("items: vec!", "items: custom::vec!")).is_none());
+        assert!(edit(source, &source.replace("1, 1", "2, 1")).is_none());
+    }
+
+    #[test]
+    fn extension_method_name_collision_keeps_source_validators_selected() {
+        let source = r#"use helper::VerifySource;
+fn verify_source() {}
+#[test] fn edited() { 1; }
+#[test] fn other() { "tests/example.rs".verify_source(); }
+#[test] fn unrelated() { 4; }
+"#;
+        let mut index = Index::isolated_test(BTreeSet::new());
+        assert!(
+            index
+                .add(
+                    "tests/example.rs",
+                    "",
+                    &source.replace("1;", "2;"),
+                    Some(source),
+                )
+                .is_some()
+        );
+        let plan = index
+            .finish(&BTreeSet::from(["tests/example.rs"]))
+            .expect("expected exact selection");
+        assert!(
+            plan.selected["tests/example.rs"]
+                .iter()
+                .any(|function| function == "other"),
+            "{plan:?}"
+        );
+        assert!(plan.skip.contains("unrelated"), "{plan:?}");
+        assert!(!plan.skip.contains("other"), "{plan:?}");
+    }
+
+    #[test]
+    fn formatting_capture_with_trait_impl_retains_tests() {
+        let source = r#"use helper::CHECK;
+struct Guard;
+impl Drop for Guard { fn drop(&mut self) {} }
+#[test] fn edited() { 1; }
+#[test] fn other() { format!("{CHECK}"); }
+"#;
+        let mut index = Index::isolated_test(BTreeSet::new());
+        assert!(
+            index
+                .add(
+                    "tests/prices.rs",
+                    "",
+                    &source.replace("1;", "2;"),
+                    Some(source),
+                )
+                .is_some()
+        );
+        assert!(
+            index.finish(&BTreeSet::from(["tests/prices.rs"])).is_none(),
+            "trait implementation must not allow formatting-based skips"
+        );
+    }
+
+    #[test]
+    fn formatting_macro_captures_stay_opaque_in_isolated_tests() {
+        let source = r#"use helper::CHECK;
+#[test] fn edited() { 1; }
+#[test] fn other() { format!("{CHECK}"); }
+#[test] fn unrelated() { 4; }
+"#;
+        let mut index = Index::isolated_test(BTreeSet::new());
+        assert!(
+            index
+                .add(
+                    "tests/prices.rs",
+                    "",
+                    &source.replace("1;", "2;"),
+                    Some(source),
+                )
+                .is_some()
+        );
+        let plan = index
+            .finish(&BTreeSet::from(["tests/prices.rs"]))
+            .expect("expected exact selection");
+        assert!(
+            plan.selected["tests/prices.rs"]
+                .iter()
+                .any(|function| function == "other"),
+            "{plan:?}"
+        );
+        assert!(plan.skip.contains("unrelated"), "{plan:?}");
+        assert!(!plan.skip.contains("other"), "{plan:?}");
+    }
+
+    #[test]
+    fn macro_in_const_generic_signature_rejects_isolated_refinement() {
+        let source = r#"struct Source<const N: usize>;
+fn helper() -> Source<{ include_str!("tests/prices.rs").len() }> { Source }
+#[test] fn edited() { 1; }
+#[test] fn other() { helper(); }
+"#;
+        let mut index = Index::isolated_test(BTreeSet::new());
+        assert!(
+            index
+                .add(
+                    "tests/prices.rs",
+                    "",
+                    &source.replace("1;", "2;"),
+                    Some(source),
+                )
+                .is_none(),
+            "signature macros are outside the dependency graph"
+        );
     }
 }
