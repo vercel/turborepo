@@ -4340,6 +4340,58 @@ fn helper() -> Source<{ include_str!("tests/prices.rs").len() }> { Source }
     }
 
     #[test]
+    fn dispatch_retains_identity_conversion_after_borrowed_inherent_into() {
+        let source = r#"
+            trait Check { fn check(&self); }
+            struct Db;
+            struct Other;
+            impl Check for Db { fn check(&self) { 1; } }
+            impl Other { fn check(&self) {} }
+            impl Db { fn into(&self) -> Other { Other } }
+            #[test] fn direct() { Db.check(); }
+            #[test] fn affected() { let db: Db = Db.into(); db.check(); }
+            #[test] fn unrelated() { 4; }
+        "#;
+        let Some(plan) = edit(source, &source.replace("1;", "2;")) else {
+            panic!("missing dispatch plan")
+        };
+        assert_eq!(
+            plan.selected["lib.rs"],
+            ["affected", "direct"],
+            "borrowed inherent into must not model the standard by-value identity conversion"
+        );
+        assert_eq!(plan.skip, ["unrelated".into()].into());
+    }
+
+    #[test]
+    fn dispatch_ignores_test_only_inherent_methods() {
+        let source = r#"
+            trait Make { fn make(&self) -> Db; }
+            struct Db;
+            struct Other;
+            impl Make for Db { fn make(&self) -> Db { Db } }
+            impl Db {
+                fn check(&self) { 1; }
+                #[cfg(test)]
+                fn make(_db: &Db) -> Other { Other }
+            }
+            impl Other { fn check(&self) {} }
+            #[test] fn direct() { Db.check(); }
+            #[test] fn affected() { Db::make(&Db).check(); }
+            #[test] fn unrelated() { 4; }
+        "#;
+        let Some(plan) = edit(source, &source.replace("1;", "2;")) else {
+            panic!("missing dispatch plan")
+        };
+        assert_eq!(
+            plan.selected["lib.rs"],
+            ["affected", "direct"],
+            "test-only inherent methods must not shadow the production trait method"
+        );
+        assert_eq!(plan.skip, ["unrelated".into()].into());
+    }
+
+    #[test]
     fn dispatch_offsets_are_local_to_each_file() {
         let mut index = Index::default();
         let root = "trait Save {fn save(&self);} mod a; mod b; #[test] fn one() { a::Db.save(); } \
