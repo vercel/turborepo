@@ -1,5 +1,6 @@
 mod de;
 mod identifiers;
+mod parse;
 mod protocol_resolver;
 mod resolution;
 mod ser;
@@ -11,7 +12,6 @@ use std::{
     sync::Arc,
 };
 
-use de::Entry;
 use identifiers::{Descriptor, Ident, Locator};
 use percent_encoding::percent_decode_str;
 use protocol_resolver::DescriptorResolver;
@@ -30,7 +30,7 @@ use super::Lockfile;
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("Unable to parse yaml: {0}")]
-    Parse(#[from] serde_yaml_ng::Error),
+    Parse(#[from] parse::ParseError),
     #[error("Unable to parse identifier: {0}")]
     Identifiers(#[from] identifiers::Error),
     #[error("Unable to find original package in patch locator {0}")]
@@ -159,8 +159,7 @@ pub struct BerryLockfile {
     catalogs: Arc<CatalogMap>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(try_from = "Map<String, Entry>")]
+#[derive(Debug, Clone)]
 pub struct LockfileData {
     metadata: Metadata,
     packages: Map<String, BerryPackage>,
@@ -187,8 +186,8 @@ struct BerryPackage {
     conditions: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord, Clone, Copy)]
-struct DependencyMeta {
+#[derive(Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Clone, Copy)]
+pub(crate) struct DependencyMeta {
     optional: Option<bool>,
     unplugged: Option<bool>,
     built: Option<bool>,
@@ -1024,13 +1023,14 @@ impl Lockfile for BerryLockfile {
 
 impl LockfileData {
     pub fn from_bytes(s: &[u8]) -> Result<Self, Error> {
-        if let Ok(text) = std::str::from_utf8(s)
-            && let Some(entries) = de::fast_parse::parse(text)
-            && let Ok(data) = Self::try_from(entries)
-        {
-            return Ok(data);
-        }
-        serde_yaml_ng::from_slice(s).map_err(Error::from)
+        let text = std::str::from_utf8(s).map_err(|error| {
+            Error::Parse(parse::ParseError::message(format!(
+                "invalid utf-8: {error}"
+            )))
+        })?;
+        let entries = parse::parse(text).map_err(Error::Parse)?;
+        Self::try_from(entries)
+            .map_err(|error| Error::Parse(parse::ParseError::message(error.to_string())))
     }
 }
 
