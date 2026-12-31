@@ -87,6 +87,7 @@ fn io_error(
 struct Fixture {
     owned: OwnedSetupFixture,
     git: Arc<FakeGit>,
+    lock: serde_json::Value,
     node_path: String,
 }
 
@@ -128,6 +129,7 @@ impl Fixture {
         Self {
             owned,
             git: FakeGit::shared(),
+            lock,
             node_path,
         }
     }
@@ -241,6 +243,22 @@ impl Fixture {
             self.node_path,
             pnpm.display(),
         )
+    }
+
+    fn save_lock(&self) {
+        fs::write(self.owned.root().join("turbo.lock"), self.lock.to_string()).unwrap();
+    }
+
+    fn activation_bin(&self) -> PathBuf {
+        let store = trust::user_store(Some(self.owned.home()), self.owned.root()).unwrap();
+        trust::TrustStore::new(&store, self.owned.root())
+            .unwrap()
+            .recorded()
+            .unwrap()
+            .unwrap()
+            .activation
+            .bin()
+            .to_path_buf()
     }
 
     fn no_execution(&self) {
@@ -580,4 +598,148 @@ fn describe_pairs_dev_engines_and_labels_multi_part_artifacts() {
         render(Platform::LinuxX64Gnu)
             .ends_with("\n  Source: https://n.example/one.tgz\n  SHA-256: cc")
     );
+}
+
+#[test]
+fn damaged_plans_never_change_any_owned_bytes() {
+    for case in 0..5 {
+        let mut f = Fixture::new();
+        let upstream = LoopbackServer::new([], |_| {}).unwrap();
+        f.install();
+        let (node, pnpm) = f.installed_trees();
+        match case {
+            0 => turborepo_setup::test_support::damage(&node.join("resource"), "damage"),
+            1 => fs::remove_file(pnpm.join("resource")).unwrap(),
+            2 => fs::remove_dir_all(f.activation_bin().parent().unwrap()).unwrap(),
+            3 => {
+                turborepo_setup::test_support::damage(&node.join("resource"), "damage");
+                let bin = f.activation_bin();
+                fs::remove_file(bin.join("node")).unwrap();
+                std::os::unix::fs::symlink(pnpm.join("bin/pnpm.cjs"), bin.join("node")).unwrap();
+            }
+            _ => {
+                f.lock["tools"]["node"]["installation"]["artifacts"]
+                    .as_object_mut()
+                    .unwrap()
+                    .values_mut()
+                    .next()
+                    .unwrap()["distribution"]["sha256"] = json!("0".repeat(64));
+                f.save_lock();
+            }
+        }
+        let before = snapshot(f.owned.root().parent().unwrap());
+        for force in [false, true] {
+            let request = request(
+                RequestFlags {
+                    force,
+                    ..plan_flags()
+                },
+                false,
+            );
+            let action = match case {
+                _ if force => "re-verify (--force)",
+                2 | 3 => "repair (damaged installation)",
+                4 => "repair (installation does not match turbo.lock)",
+                _ => "reuse",
+            };
+            let report = f.plan_report(&request, &upstream).unwrap();
+            assert!(
+                report.contains(action),
+                "case {case} force={force}: {report}"
+            );
+        }
+        assert_eq!(snapshot(f.owned.root().parent().unwrap()), before);
+        assert_eq!(upstream.hits(), 0);
+        f.no_execution();
+    }
+}
+
+#[test]
+fn missing_stale_and_invalid_plan_selections_fail_without_writes_or_traffic() {
+    for case in 0..8 {
+        let mut f = Fixture::new();
+        let upstream = LoopbackServer::new([], |_| {}).unwrap();
+        let mut flags = plan_flags();
+        match case {
+            0 => {
+                fs::remove_file(f.owned.root().join("turbo.lock")).unwrap();
+                flags.frozen = true;
+            }
+            1 => {
+                fs::write(f.owned.root().join(".nvmrc"), "26.x").unwrap();
+                flags.frozen = true;
+            }
+            2 => {
+                f.lock["tools"]["node"]["adapter"] = json!("generic-download");
+                f.save_lock();
+            }
+            3 => {
+                f.lock["tools"]["pnpm"]["version"] = json!("11.0.0");
+                f.save_lock();
+            }
+            4 => {
+                fs::write(
+                    f.owned.root().join("turbo.json"),
+                    r#"{"futureFlags":{"experimentalSetup":true},"setup":{}}"#,
+                )
+                .unwrap();
+            }
+            5 => {
+                let artifacts = f.lock["tools"]["node"]["installation"]["artifacts"]
+                    .as_object_mut()
+                    .unwrap();
+                let value = artifacts.values().next().unwrap().clone();
+                artifacts.clear();
+                artifacts.insert("windows-x64".into(), value);
+                f.save_lock();
+            }
+            6 => {
+                f.lock["tools"]["node"]["installation"]["artifacts"]
+                    .as_object_mut()
+                    .unwrap()
+                    .values_mut()
+                    .next()
+                    .unwrap()["distribution"]["url"] = json!("https://evil.test/node.tar.gz");
+                f.save_lock();
+            }
+            _ => {
+                fs::write(f.owned.root().join("turbo.lock"), "invalid").unwrap();
+                let error = Snapshot::capture_with(f.owned.root(), Ecosystems::default())
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("invalid turbo.lock"), "{error}");
+                continue;
+            }
+        }
+        let before = snapshot(f.owned.root().parent().unwrap());
+        let request = request(flags, false);
+        let error = f
+            .plan_report(&request, &upstream)
+            .expect_err(&format!("case {case}"));
+        assert!(!error.to_string().is_empty(), "case {case}");
+        if case == 0 {
+            assert!(
+                error
+                    .to_string()
+                    .contains("frozen setup requires turbo.lock"),
+                "{error}"
+            );
+        }
+        if case == 1 {
+            assert!(
+                error
+                    .to_string()
+                    .contains("turbo.lock declarations changed"),
+                "{error}"
+            );
+        }
+        assert_eq!(snapshot(f.owned.root().parent().unwrap()), before);
+        assert_eq_no_traffic(&upstream);
+        assert!(!f.owned.root().join(".turbo").exists());
+        f.no_execution();
+    }
+}
+
+fn assert_eq_no_traffic(upstream: &LoopbackServer) {
+    assert_eq!(upstream.hits(), 0);
 }

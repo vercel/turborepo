@@ -45,7 +45,9 @@ turborepo-types = { workspace = true }
 which = { workspace = true }
 
 [dev-dependencies]
+flate2 = { workspace = true }
 insta = { version = "1.40.0", features = ["json", "filters", "redactions"] }
+tar = { workspace = true }
 test-case = { workspace = true }
 turborepo-setup = { workspace = true, features = ["test-support"] }
 
