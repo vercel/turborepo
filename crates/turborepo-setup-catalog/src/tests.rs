@@ -642,10 +642,31 @@ fn binary_yaml_preserves_newlines_suffixes_and_node_boundaries() {
         );
     }
 
+    for flow_two in [
+        format!(
+            "packages:\n  - {{name: !!binary dG9vbA==, type: http, url: !!binary {binary}, \
+             format: raw}}\n"
+        ),
+        format!(
+            "packages:\n  - {{name: !!binary \"dG9vbA==\", type: http, url: !!binary \
+             \"{binary}\", format: raw}}\n"
+        ),
+    ] {
+        assert_eq!(
+            linux_url(&planned(&flow_two)),
+            "https://e.test/tool",
+            "{flow_two}"
+        );
+    }
+
     let (first, rest) = ("aHR0cHM6Ly9lLnRl", "c3QvdG9vbA==");
     for fields in [
         format!("    url: !!binary \"{first}\n      {rest}\"\n    version_constraint: true\n"),
         format!("    url: !!binary '{first}\n      {rest}'\n    version_constraint: true\n"),
+        format!("    url: !!binary {first}\n      {rest}\n    version_constraint: true\n"),
+        format!(
+            "    url: !!binary {first}\n      {rest} # comment\n    version_constraint: true\n"
+        ),
     ] {
         let plan = planned(&tool(&fields));
         assert_eq!(linux_url(&plan), "https://e.test/tool", "{fields}");
