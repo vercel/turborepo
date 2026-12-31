@@ -12,7 +12,7 @@
     "dev": "next dev",
     "postinstall": "fumadocs-mdx",
     "start": "next start",
-    "test": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test components/diagram/layout.test.mjs"
+    "test": "node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test components/diagram/layout.test.mjs lib/geistdocs/changelog-github.test.mjs"
   },
   "dependencies": {
     "@icons-pack/react-simple-icons": "^13.8.0",

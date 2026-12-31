@@ -25,6 +25,11 @@ export const nav = [
     href: "/docs"
   },
   {
+    label: "Changelog",
+    href: "/changelog",
+    prefetch: false
+  },
+  {
     label: "Blog",
     href: "/blog"
   },
@@ -41,6 +46,7 @@ export const nav = [
 export const footerLinks = {
   resources: [
     { href: "/blog", label: "Blog" },
+    { href: "/changelog", label: "Changelog" },
     { href: "https://github.com/vercel/turborepo/releases", label: "Releases" },
     { href: "/docs", label: "Docs" }
   ],
@@ -108,9 +114,15 @@ export const agent = {
       description: "Source repository for Turborepo"
     },
     {
+      label: "Changelog",
+      href: "/changelog",
+      description:
+        "On-site Turborepo release notes (also available as Markdown at /changelog.md)"
+    },
+    {
       label: "Releases",
       href: `https://github.com/${github.owner}/${github.repo}/releases`,
-      description: "Turborepo release notes and changelogs"
+      description: "GitHub Releases and standalone binary archives for Turborepo"
     }
   ]
 } satisfies GeistdocsAgentReadinessConfig;

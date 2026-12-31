@@ -4,6 +4,13 @@ import { trackMdRequest } from "@/lib/md-tracking";
 
 const proxy = createProxy({
   config: geistdocsConfig,
+  additionalMarkdownRoutes: [
+    {
+      from: "/changelog/page/*path",
+      to: "/[lang]/changelog-pages.mdx/*path"
+    },
+    { from: "/changelog", to: "/[lang]/changelog.md" }
+  ],
   markdownRoutes: [
     {
       from: "/docs/openapi/*path",

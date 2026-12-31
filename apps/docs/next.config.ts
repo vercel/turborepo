@@ -79,7 +79,7 @@ const config: NextConfig = {
       },
       {
         source: "/docs/changelog",
-        destination: "https://github.com/vercel/turbo/releases",
+        destination: "/changelog",
         permanent: true
       },
       {
