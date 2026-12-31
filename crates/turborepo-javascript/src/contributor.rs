@@ -587,12 +587,58 @@ impl JavaScriptToolchain for JavaScriptContributor {
 #[cfg(test)]
 mod tests {
     use turborepo_repository::{
+        discovery::LocalPackageDiscovery,
         relationships::{DependencyKind, Relationship, RelationshipTarget},
-        test_support::StaticPackageDiscovery,
+        test_support::{
+            StaticPackageDiscovery, assert_conformance_dependencies, assert_conformance_scopes,
+            ecosystem_conformance_cases, materialize_conformance_files,
+        },
         toolchain::ToolchainId,
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn javascript_matches_shared_ecosystem_conformance_cases() {
+        for case in ecosystem_conformance_cases("javascript") {
+            let temp = tempfile::tempdir().unwrap();
+            let repo_root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
+            materialize_conformance_files(&repo_root, &case.files).unwrap();
+            let discovery = CachingPackageDiscovery::new(LocalPackageDiscovery::new(
+                repo_root.clone(),
+                JsPackageManager::npm(),
+            ));
+            let toolchain = JavaScriptContributor::new(
+                discovery,
+                repo_root.clone(),
+                Some(JsPackageManager::npm()),
+                Some(PackageJson::load(&repo_root.join_component("package.json")).unwrap()),
+            );
+            let scopes = toolchain.discover_package_scopes().await.unwrap();
+            assert_conformance_scopes(&case, &repo_root, &scopes);
+            if case.expected.dependencies.is_some() {
+                let packages = toolchain.discover_packages().await.unwrap();
+                let dependencies = packages
+                    .packages()
+                    .iter()
+                    .filter_map(|package| {
+                        let parts = package.clone().into_parts();
+                        let name = parts.name?;
+                        let dependencies = parts
+                            .native_relationships
+                            .iter()
+                            .filter_map(|relationship| match relationship.target() {
+                                RelationshipTarget::Internal(name) => Some(name.clone()),
+                                _ => None,
+                            })
+                            .collect();
+                        Some((name, dependencies))
+                    })
+                    .collect();
+                assert_conformance_dependencies(&case, dependencies);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn javascript_discovery_reports_only_the_base_canonical_manager_root() {

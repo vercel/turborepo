@@ -32,8 +32,8 @@ pub use command::{
     ToolchainCommandProvider,
 };
 pub use exec::{
-    CacheRecord, DryRunExecutor, ExecOutcome, InternalError, SuccessOutcome, TaskExecutor,
-    TaskOutcome,
+    CacheRecord, CancelReason, DryRunExecutor, ExecOutcome, InternalError, SuccessOutcome,
+    TaskExecutor, TaskOutcome, TaskOutcomeResult,
 };
 pub use exec_config::ExecConfig;
 pub use schedule::{Error as ScheduleError, Scheduler, TaskRunner, command_invokes_turbo};
