@@ -1,8 +1,7 @@
-use rayon::prelude::*;
 use tracing::{debug, info};
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf, RelativeUnixPath, RelativeUnixPathBuf};
 
-use crate::{Error, GitHashes, OidHash};
+use crate::{Error, GitHashes};
 
 const MAX_RETRIES: u32 = 10;
 const BASE_DELAY_MS: u64 = 10;
@@ -98,63 +97,56 @@ fn hash_objects_inner(
     let attrs = crate::crlf::resolve_or_load(cached_attrs, git_root, &mut owned_attrs);
 
     hashes.reserve(to_hash.len());
-    let results: Vec<Result<Option<(RelativeUnixPathBuf, OidHash)>, Error>> = to_hash
-        .into_par_iter()
-        .map_init(
-            || attrs.map(|a| a.new_outcome()),
-            |outcome, filename| {
-                let full_file_path = git_root.join_unix_path(&filename);
+    let results = crate::parallel::flat_par_try_map_init(
+        &to_hash,
+        || attrs.map(|a| a.new_outcome()),
+        |outcome, filename| {
+            let full_file_path = git_root.join_unix_path(filename);
 
-                let text_attr = match (attrs, outcome.as_mut()) {
-                    (Some(a), Some(o)) => a.resolve_text_attr_with(filename.as_str(), o),
-                    _ => crate::crlf::TextAttr::Unspecified,
-                };
+            let text_attr = match (attrs, outcome.as_mut()) {
+                (Some(a), Some(o)) => a.resolve_text_attr_with(filename.as_str(), o),
+                _ => crate::crlf::TextAttr::Unspecified,
+            };
 
-                let _guard = slowest_files.map(|sf| sf.start(filename.clone()));
-                let hash_result = with_emfile_retry(|| {
-                    crate::crlf::hash_file_as_git_blob(root, &full_file_path, text_attr)
-                });
-                drop(_guard);
+            let _guard = slowest_files.map(|sf| sf.start(filename.clone()));
+            let hash_result = with_emfile_retry(|| {
+                crate::crlf::hash_file_as_git_blob(root, &full_file_path, text_attr)
+            });
+            drop(_guard);
 
-                match hash_result {
-                    Ok(Some(hash)) => {
-                        let package_relative_path = pkg_prefix
-                            .as_ref()
-                            .and_then(|prefix| {
-                                RelativeUnixPath::strip_prefix(&filename, prefix)
-                                    .ok()
-                                    .map(|stripped| stripped.to_owned())
-                            })
-                            .unwrap_or_else(|| {
-                                AnchoredSystemPathBuf::relative_path_between(
-                                    pkg_path,
-                                    &full_file_path,
-                                )
+            match hash_result {
+                Ok(Some(hash)) => {
+                    let package_relative_path = pkg_prefix
+                        .as_ref()
+                        .and_then(|prefix| {
+                            RelativeUnixPath::strip_prefix(filename, prefix)
+                                .ok()
+                                .map(|stripped| stripped.to_owned())
+                        })
+                        .unwrap_or_else(|| {
+                            AnchoredSystemPathBuf::relative_path_between(pkg_path, &full_file_path)
                                 .to_unix()
-                            });
-                        Ok(Some((package_relative_path, hash)))
-                    }
-                    Ok(None) => {
-                        info!(path = %full_file_path, "skipping non-regular hash candidate");
-                        Ok(None)
-                    }
-                    Err(error)
-                        if matches!(missing_files, MissingFiles::Ignore)
-                            && error.kind() == std::io::ErrorKind::NotFound =>
-                    {
-                        info!(path = %full_file_path, "discovered hash candidate disappeared");
-                        Ok(None)
-                    }
-                    Err(error) => Err(Error::hash_file(full_file_path, error)),
+                        });
+                    Ok(Some((package_relative_path, hash)))
                 }
-            },
-        )
-        .collect();
+                Ok(None) => {
+                    info!(path = %full_file_path, "skipping non-regular hash candidate");
+                    Ok(None)
+                }
+                Err(error)
+                    if matches!(missing_files, MissingFiles::Ignore)
+                        && error.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    info!(path = %full_file_path, "discovered hash candidate disappeared");
+                    Ok(None)
+                }
+                Err(error) => Err(Error::hash_file(full_file_path, error)),
+            }
+        },
+    )?;
 
-    for result in results {
-        if let Some((path, hash)) = result? {
-            hashes.insert(path, hash);
-        }
+    for (path, hash) in results.into_iter().flatten() {
+        hashes.insert(path, hash);
     }
     Ok(())
 }

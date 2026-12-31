@@ -1,12 +1,10 @@
 use std::{any::Any, str::FromStr, sync::Arc};
 
 use semver::Version;
-use serde::Deserialize;
 
 use crate::Lockfile;
 
-mod de;
-mod fast_parse;
+mod parse;
 mod ser;
 
 type Map<K, V> = std::collections::BTreeMap<K, V>;
@@ -22,8 +20,8 @@ pub enum Error {
          its size can hold"
     )]
     Expands { spent: usize, limit: usize },
-    #[error("Unable to convert to structured syml: {0}")]
-    SymlStructure(#[from] serde_json::Error),
+    #[error("Unable to convert from json: {0}")]
+    InvalidEntry(String),
     #[error("Unexpected non-utf8 yarn.lock")]
     NonUTF8(#[from] std::str::Utf8Error),
 }
@@ -33,8 +31,7 @@ pub struct Yarn1Lockfile {
     inner: Map<String, Entry>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 struct Entry {
     name: Option<String>,
     version: String,
@@ -57,12 +54,7 @@ impl FromStr for Yarn1Lockfile {
     type Err = super::Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if let Some(inner) = fast_parse::parse(s) {
-            return Ok(Self { inner });
-        }
-        tracing::debug!("yarn1 fast parse declined, using general parser");
-        let value = de::parse_syml(s)?;
-        let inner = serde_json::from_value(value)?;
+        let inner = parse::parse(s)?;
         Ok(Self { inner })
     }
 }

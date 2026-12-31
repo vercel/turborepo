@@ -37,7 +37,7 @@ pub struct Selection {
 /// One invocation, including all harnesses that share its filter arguments.
 #[derive(Default)]
 pub struct Index {
-    dispatch: Option<Selection>,
+    dispatch: dispatch::Sources,
     tokens: usize,
     callers: HashMap<String, Vec<String>>,
     definitions: HashSet<String>,
@@ -74,7 +74,8 @@ struct Function {
 
 #[derive(Default)]
 struct File {
-    local_trait: Option<syn::File>,
+    items: Vec<Item>,
+    local_trait: bool,
     functions: Vec<Function>,
     modules: Vec<Module>,
     local_imports: HashSet<usize>,
@@ -1202,13 +1203,7 @@ impl File {
                 }
             }
         }
-        if parsed
-            .items
-            .iter()
-            .any(|item| matches!(item, Item::Trait(_)))
-        {
-            file.local_trait = Some(parsed);
-        }
+        file.items = parsed.items;
         Some(file)
     }
 
@@ -1216,7 +1211,7 @@ impl File {
         for item in items {
             match item {
                 // Local trait declarations require a closed dispatch analysis.
-                Item::Trait(_) if module.is_empty() => {}
+                Item::Trait(_) => self.local_trait = true,
                 Item::Fn(f) => {
                     self.note_fixture_shadow(&f.sig.ident.to_string());
                     self.function(&f.sig, &f.attrs, &f.block, module)?;
@@ -1499,7 +1494,7 @@ impl File {
 /// classify edits to their bodies, never attributes, signatures or helpers.
 pub fn only_test_bodies_changed(before: &str, after: &str) -> bool {
     File::parse(after, "").is_some_and(|file| {
-        file.local_trait.is_none()
+        !file.local_trait
             && file.changed(after, before, "").is_some_and(|changed| {
                 !changed.is_empty() && changed.iter().all(|f| f.test.is_some())
             })
@@ -1518,6 +1513,12 @@ impl Index {
         }
     }
 
+    /// Cargo's extern names are scoped to the importing target. Never
+    /// infer a binding from a package or directory spelling.
+    pub fn add_dependency(&mut self, target: &str, name: &str, library: &str) {
+        self.dispatch.dependency(target, name, library);
+    }
+
     /// Add one harness module. Discard the entire index on `None`. If the
     /// module changed, `before` must be its contents from the same SCM base.
     pub fn add(
@@ -1527,28 +1528,21 @@ impl Index {
         text: &str,
         before: Option<&str>,
     ) -> Option<Vec<Module>> {
-        if self.dispatch.is_some() {
-            return None;
-        }
         let file = File::parse(text, module)?;
-        if let Some(syntax) = &file.local_trait {
-            if self.tokens != 0 || !file.modules.is_empty() {
-                return None;
-            }
-            let changed = file.changed(text, before?, module)?;
-            self.dispatch = Some(dispatch::select(target, syntax, &changed)?);
-            return Some(Vec::new());
-        }
         self.tokens += file.tokens.len();
         if self.tokens > 262_144 {
             return None;
         }
+        let mut edits = HashSet::new();
         if let Some(old) = before {
             for function in file.changed(text, old, module)? {
+                edits.insert(function.body.start);
                 self.isolated_test &= function.test.is_some();
                 self.changed.insert(function.name.clone());
             }
         }
+        self.dispatch
+            .add(target, module, file.items, edits, file.local_trait);
         self.trait_methods.extend(file.trait_methods);
         self.has_trait_impl |= file.has_trait_impl;
         let fixture_types = file.fixture_types;
@@ -2026,11 +2020,8 @@ impl Index {
     /// Close the reverse call graph. A candidate exclusion is invalid if the
     /// same exact name must run in even one other harness.
     pub fn finish(mut self, targets: &BTreeSet<&str>) -> Option<Selection> {
-        if let Some(result) = self.dispatch {
-            if targets.len() != 1 || !result.selected.contains_key(*targets.first()?) {
-                return None;
-            }
-            return result.bounded();
+        if self.dispatch.has_traits {
+            return self.dispatch.select(targets)?.bounded();
         }
         if self.changed.is_empty() {
             return None;
@@ -4083,7 +4074,7 @@ fn helper() -> Source<{ include_str!("tests/prices.rs").len() }> { Source }
             "mod external;",
             "use another::A;",
             "trait Other { fn save(&self); }",
-            "fn helper() {} mod tests { #[test] fn helper() { super::A.save(); } }",
+            "mod tests { use super::A as B; struct B; }",
         ] {
             let source = format!("{base} {extra}");
             assert!(
@@ -4091,17 +4082,83 @@ fn helper() -> Source<{ include_str!("tests/prices.rs").len() }> { Source }
                 "{extra}"
             );
         }
+        let shadow = format!(
+            "{base} fn helper() {{}} mod tests {{ #[test] fn helper() {{ super::A.save(); }} }}"
+        );
+        let Some(plan) = edit(&shadow, &shadow.replace("1;", "2;")) else {
+            panic!("separate module scopes")
+        };
+        assert_eq!(plan.selected["lib.rs"], ["hit", "tests::helper"]);
+    }
+
+    #[test]
+    fn dispatch_shares_exclusions_across_cargo_harnesses() {
+        let source = "pub trait Save { fn save(&self); } pub struct A; impl Save for A { fn \
+                      save(&self) { 1; } } #[test] fn shared() {} #[test] fn local() {}";
         let mut index = Index::default();
+        index.add_dependency("app.rs", "renamed", "lib.rs");
         assert!(
             index
-                .add("lib.rs", "", &base.replace("1;", "2;"), Some(base))
+                .add(
+                    "app.rs",
+                    "",
+                    "use renamed::{A, Save}; #[test] fn shared() { A.save(); }",
+                    None
+                )
                 .is_some()
         );
         assert!(
             index
-                .add("other.rs", "", "#[test] fn unrelated() {}", None)
-                .is_none()
+                .add("lib.rs", "", &source.replace("1;", "2;"), Some(source))
+                .is_some()
         );
+        let Some(plan) = index.finish(&BTreeSet::from(["app.rs", "lib.rs"])) else {
+            panic!("missing plan")
+        };
+        assert_eq!(plan.skip, ["local".into()].into());
+        assert_eq!(plan.selected["lib.rs"], ["shared"]);
+        assert_eq!(plan.selected["app.rs"], ["shared"]);
+    }
+
+    #[test]
+    fn dispatch_resolves_equal_method_names_by_trait_bound() {
+        let source = r#"
+            trait Write { fn check(&self); }
+            trait Read { fn check(&self); }
+            struct Db;
+            impl Write for Db { fn check(&self) { 1; } }
+            impl Read for Db { fn check(&self) { 2; } }
+            fn write<T: Write>(db: T) { db.check(); }
+            fn read(db: &dyn Read) { db.check(); }
+            #[test] fn writing() { write(Db); }
+            #[test] fn reading() { read(&Db); }
+            #[test] fn uncertain() { if true { write(Db); } }
+        "#;
+        let Some(plan) = edit(source, &source.replace("1;", "3;")) else {
+            panic!("missing plan")
+        };
+        assert_eq!(plan.selected["lib.rs"], ["uncertain", "writing"]);
+        assert_eq!(plan.skip, ["reading".into()].into());
+    }
+
+    #[test]
+    fn dispatch_offsets_are_local_to_each_file() {
+        let mut index = Index::default();
+        let root = "trait Save {fn save(&self);} mod a; mod b; #[test] fn one() { a::Db.save(); } \
+                    #[test] fn two() { b::Db.save(); }";
+        let body = "use super::Save; pub struct Db; impl Save for Db {fn save(&self){1;}}";
+        assert!(index.add("lib.rs", "", root, None).is_some());
+        assert!(index.add("lib.rs", "b", body, None).is_some());
+        assert!(
+            index
+                .add("lib.rs", "a", &body.replace("1;", "2;"), Some(body))
+                .is_some()
+        );
+        let Some(plan) = index.finish(&BTreeSet::from(["lib.rs"])) else {
+            panic!("missing plan")
+        };
+        assert_eq!(plan.selected["lib.rs"], ["one"]);
+        assert_eq!(plan.skip, ["two".into()].into());
     }
 
     #[test]
@@ -4119,6 +4176,128 @@ fn helper() -> Source<{ include_str!("tests/prices.rs").len() }> { Source }
             edit(source, &source.replace("1;", "2;")).is_none(),
             "signature-scoped Drop implementations must retain the whole harness"
         );
+    }
+
+    #[test]
+    fn dispatch_rejects_where_clause_supertraits() {
+        let source = r#"
+            trait Parent { fn check(&self); }
+            trait Child where Self: Parent { fn check(self); }
+            struct A;
+            impl Parent for A { fn check(&self) { 1; } }
+            impl Child for A { fn check(self) {} }
+            fn direct<T: Parent>(x: &T) { x.check(); }
+            fn inherited<T: Child>(x: &T) { x.check(); }
+            #[test] fn smoke() { direct(&A); }
+            #[test] fn regression() { inherited(&A); }
+        "#;
+        assert!(
+            edit(source, &source.replace("1;", "2;")).is_none(),
+            "where-clause supertraits must retain the whole harness"
+        );
+    }
+
+    #[test]
+    fn rust_2015_ambiguous_import_roots_disable_dispatch() {
+        let root = r#"
+            trait Save { fn check(&self); }
+            struct Db;
+            impl Save for Db { fn check(&self) { 1; } }
+            mod checks;
+            #[test] fn root() { Db.check(); }
+        "#;
+        let checks = r#"
+            use Db as Other;
+            use super::Save;
+            struct Db;
+            impl Save for Db { fn check(&self) { 3; } }
+            #[test] fn affected() { Other.check(); }
+        "#;
+        let mut index = Index::default();
+        assert!(
+            index
+                .add("lib.rs", "", &root.replace("1;", "2;"), Some(root))
+                .is_some()
+        );
+        assert!(index.add("lib.rs", "checks", checks, None).is_some());
+        assert!(
+            index.finish(&BTreeSet::from(["lib.rs"])).is_none(),
+            "ambiguous edition import roots must retain the harness"
+        );
+    }
+
+    #[test]
+    fn rust_2015_inline_module_ambiguous_import_roots_disable_dispatch() {
+        let source = r#"
+            trait Save { fn check(&self); }
+            struct Db;
+            impl Save for Db { fn check(&self) { 1; } }
+            mod checks {
+                use Db as Other;
+                use super::Save;
+                struct Db;
+                impl Save for Db { fn check(&self) { 3; } }
+                #[test] fn affected() { Other.check(); }
+            }
+            #[test] fn root() { Db.check(); }
+        "#;
+        assert!(
+            edit(source, &source.replace("1;", "2;")).is_none(),
+            "ambiguous 2015 inline-module import roots must retain the harness"
+        );
+    }
+
+    #[test]
+    fn rust_2015_imported_root_alias_ambiguity_disables_dispatch() {
+        let source = r#"
+            trait Save { fn check(&self); }
+            mod model {
+                use super::Save;
+                pub struct Db;
+                impl Save for Db { fn check(&self) { 1; } }
+            }
+            use model::Db;
+            mod checks {
+                use Db as Other;
+                use super::Save;
+                struct Db;
+                impl Save for Db { fn check(&self) { 3; } }
+                #[test] fn affected() { Other.check(); }
+            }
+            #[test] fn root() { Db.check(); }
+        "#;
+        assert!(
+            edit(source, &source.replace("1;", "2;")).is_none(),
+            "ambiguous 2015 imported-root aliases must retain the harness"
+        );
+    }
+
+    #[test]
+    fn dispatch_rejects_generic_type_shadowing_qualified_calls() {
+        let source = r#"
+            trait Save { fn check(&self); }
+            mod T {
+                pub fn check(_: &u8) -> u32 { 3; }
+            }
+            struct A;
+            impl Save for A { fn check(&self) { 1; } }
+            fn direct<T: Save>(x: &T) { x.check(); }
+            fn helper<T: Save>(db: &T) { T::check(db); }
+            #[test] fn smoke() { direct(&A); }
+            #[test] fn regression() { helper(&A); }
+            #[test] fn unrelated() {}
+        "#;
+        let Some(plan) = edit(source, &source.replace("1;", "2;")) else {
+            panic!("expected selection")
+        };
+        assert!(
+            plan.selected["lib.rs"]
+                .iter()
+                .any(|function| function == "regression"),
+            "{plan:?}"
+        );
+        assert!(!plan.skip.contains("regression"), "{plan:?}");
+        assert_eq!(plan.skip, ["unrelated".to_string()].into());
     }
 
     #[test]

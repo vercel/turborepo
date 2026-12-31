@@ -1,167 +1,269 @@
-//! Resolve calls in a single file with a local trait and concrete unit structs.
-//! A helper is analyzed separately at each call site. An unknown expression
-//! keeps its test, rather than guessing which implementation it dispatches to.
+//! Resolve trait calls across verified harness modules. Each call site binds
+//! its own concrete arguments. An unknown expression keeps its test.
+
+mod scopes;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use scopes::{Module, Scopes};
 use syn::{Block, Expr, FnArg, Item, ItemFn, Macro, Pat, Stmt, Type, punctuated::Punctuated};
 
-use super::{Function, Selection, ordinary, qualify};
+use super::{Selection, ordinary, qualify};
 
-struct Dispatch<'a> {
-    implementations: HashMap<String, HashMap<String, &'a Block>>,
-    helpers: HashMap<String, &'a ItemFn>,
-    changed: HashSet<usize>,
-    remaining: usize,
+#[derive(Default)]
+pub(super) struct Sources {
+    pub has_traits: bool,
+    files: Vec<Source>,
+    scopes: Scopes,
 }
 
-type Bindings = HashMap<String, String>;
-
-fn start(block: &Block) -> usize {
-    block.brace_token.span.join().byte_range().start
+struct Source {
+    target: String,
+    module: String,
+    items: Vec<Item>,
+    edits: HashSet<usize>,
 }
 
-pub(super) fn select(target: &str, file: &syn::File, edits: &[&Function]) -> Option<Selection> {
-    let mut traits = file.items.iter().filter_map(|item| match item {
-        Item::Trait(t) => Some(t),
-        _ => None,
-    });
-    let interface = traits.next()?;
-    ordinary(&interface.attrs)?;
-    if traits.next().is_some()
-        || !interface.supertraits.is_empty()
-        || !interface.generics.params.is_empty()
-    {
-        return None;
-    }
-    let mut methods = HashSet::new();
-    for item in &interface.items {
-        let syn::TraitItem::Fn(method) = item else {
-            return None;
-        };
-        ordinary(&method.attrs)?;
-        if method.default.is_some()
-            || method.sig.receiver().is_none()
-            || !methods.insert(method.sig.ident.to_string())
-        {
-            return None;
-        }
-    }
-    let mut model = Dispatch {
-        implementations: HashMap::new(),
-        helpers: HashMap::new(),
-        changed: edits.iter().map(|f| f.body.start).collect(),
-        remaining: 65_536,
-    };
-    let mut types = HashSet::new();
-    let mut tests = Vec::new();
-    for item in &file.items {
-        match item {
-            Item::Trait(_) => {}
-            Item::Struct(s) if matches!(s.fields, syn::Fields::Unit) => {
-                types.insert(s.ident.to_string());
+impl Source {
+    fn modules<'a>(&'a self, path: String, items: &'a [Item], out: &mut Vec<Module<'a>>) {
+        for item in items {
+            if let Item::Mod(m) = item
+                && let Some((_, content)) = &m.content
+            {
+                self.modules(qualify(&path, &m.ident.to_string()), content, out);
             }
-            Item::Impl(i) => {
+        }
+        let scope = if path.is_empty() {
+            self.target.clone()
+        } else {
+            qualify(&self.target, &path)
+        };
+        out.push(Module {
+            target: &self.target,
+            path,
+            scope,
+            items,
+            edits: &self.edits,
+        });
+    }
+}
+
+impl Sources {
+    pub(super) fn dependency(&mut self, target: &str, name: &str, library: &str) {
+        self.scopes.dependency(target, name, library);
+    }
+
+    pub(super) fn add(
+        &mut self,
+        target: &str,
+        module: &str,
+        items: Vec<Item>,
+        edits: HashSet<usize>,
+        has_traits: bool,
+    ) {
+        self.has_traits |= has_traits;
+        self.files.push(Source {
+            target: target.into(),
+            module: module.into(),
+            items,
+            edits,
+        });
+    }
+
+    pub(super) fn select(mut self, targets: &BTreeSet<&str>) -> Option<Selection> {
+        let mut modules = Vec::new();
+        let mut edits = 0;
+        for file in &self.files {
+            if file.target.contains("::") {
+                return None;
+            }
+            edits += file.edits.len();
+            file.modules(file.module.clone(), &file.items, &mut modules);
+        }
+        self.scopes.bind(&modules)?;
+        let mut traits = HashMap::new();
+        let mut types = HashSet::new();
+        let mut helpers = HashMap::new();
+        let mut tests = Vec::new();
+        for (index, m) in modules.iter().enumerate() {
+            for item in m.items {
+                match item {
+                    Item::Trait(t) => {
+                        ordinary(&t.attrs)?;
+                        if !t.supertraits.is_empty()
+                            || !t.generics.params.is_empty()
+                            || t.generics.where_clause.is_some()
+                        {
+                            return None;
+                        }
+                        let mut methods = HashSet::new();
+                        for member in &t.items {
+                            let syn::TraitItem::Fn(method) = member else {
+                                return None;
+                            };
+                            ordinary(&method.attrs)?;
+                            if method.default.is_some()
+                                || method.sig.receiver().is_none()
+                                || !method.sig.generics.params.is_empty()
+                                || method.sig.generics.where_clause.is_some()
+                                || !methods.insert(method.sig.ident.to_string())
+                            {
+                                return None;
+                            }
+                        }
+                        traits.insert(qualify(&m.scope, &t.ident.to_string()), methods);
+                    }
+                    Item::Struct(s) if matches!(s.fields, syn::Fields::Unit) => {
+                        types.insert(qualify(&m.scope, &s.ident.to_string()));
+                    }
+                    Item::Fn(f) if is_test(f) => tests.push((index, f)),
+                    Item::Fn(f) => {
+                        helpers.insert(qualify(&m.scope, &f.sig.ident.to_string()), (index, f));
+                    }
+                    Item::Use(_) | Item::Mod(_) | Item::Impl(_) => {}
+                    _ => return None,
+                }
+            }
+        }
+        let mut implementations = Implementations::new();
+        let mut implemented = HashSet::new();
+        let mut changed = HashSet::new();
+        for (index, m) in modules.iter().enumerate() {
+            for item in m.items {
+                let Item::Impl(i) = item else {
+                    continue;
+                };
                 let (None, path, _) = i.trait_.as_ref()? else {
                     return None;
                 };
                 let Type::Path(ty) = &*i.self_ty else {
                     return None;
                 };
-                if path.get_ident()? != &interface.ident
-                    || ty.qself.is_some()
+                if ty.qself.is_some()
                     || !i.generics.params.is_empty()
+                    || i.generics.where_clause.is_some()
+                    || path
+                        .segments
+                        .iter()
+                        .any(|segment| !matches!(segment.arguments, syn::PathArguments::None))
+                    || ty
+                        .path
+                        .segments
+                        .iter()
+                        .any(|segment| !matches!(segment.arguments, syn::PathArguments::None))
                 {
                     return None;
                 }
-                let owner = ty.path.get_ident()?.to_string();
-                let mut bodies = HashMap::new();
+                let interface = self.scopes.resolve(m, path)?;
+                let methods = traits.get(&interface)?;
+                let owner = self.scopes.resolve(m, &ty.path)?;
+                if !types.contains(&owner) || methods.len() != i.items.len() {
+                    return None;
+                }
+                implemented.insert(interface.clone());
                 for member in &i.items {
                     let syn::ImplItem::Fn(f) = member else {
                         return None;
                     };
                     let name = f.sig.ident.to_string();
-                    if !methods.contains(&name) || bodies.insert(name, &f.block).is_some() {
+                    if !methods.contains(&name)
+                        || !f.sig.generics.params.is_empty()
+                        || f.sig.generics.where_clause.is_some()
+                    {
+                        return None;
+                    }
+                    // Offsets are file-local. Never compare an edit in one
+                    // module with a method at the same offset in another.
+                    let offset = start(&f.block);
+                    if m.edits.contains(&offset) {
+                        changed.insert((index, offset));
+                    }
+                    if implementations
+                        .entry((owner.clone(), name))
+                        .or_default()
+                        .insert(interface.clone(), (index, &f.block))
+                        .is_some()
+                    {
                         return None;
                     }
                 }
-                if bodies.len() != methods.len()
-                    || model.implementations.insert(owner, bodies).is_some()
-                {
-                    return None;
-                }
             }
-            Item::Fn(f) if is_test(f) => tests.push((f.sig.ident.to_string(), f)),
-            Item::Fn(f) => {
-                if model.helpers.insert(f.sig.ident.to_string(), f).is_some() {
-                    return None;
-                }
-            }
-            Item::Mod(m) => {
-                // An inline test module may import its parent but not shadow it.
-                for item in &m.content.as_ref()?.1 {
-                    match item {
-                        Item::Use(u) => {
-                            let syn::UseTree::Path(path) = &u.tree else {
-                                return None;
-                            };
-                            if path.ident != "super" || !matches!(*path.tree, syn::UseTree::Glob(_))
-                            {
-                                return None;
-                            }
-                        }
-                        Item::Fn(f) if is_test(f) => {
-                            tests.push((qualify(&m.ident.to_string(), &f.sig.ident.to_string()), f))
-                        }
-                        _ => return None,
-                    }
-                }
-            }
-            _ => return None,
         }
-    }
-    // Only implementation bodies may have changed. A helper edit could
-    // affect every instantiation, including ones outside the model.
-    if model.changed.is_empty()
-        || model
-            .implementations
-            .keys()
-            .any(|name| !types.contains(name))
-        || model
-            .implementations
-            .values()
-            .flat_map(|methods| methods.values())
-            .filter(|b| model.changed.contains(&start(b)))
-            .count()
-            != model.changed.len()
-    {
-        return None;
-    }
-    let mut keep = BTreeSet::new();
-    let mut skip = BTreeSet::new();
-    let mut reached = false;
-    for (name, test) in tests {
-        if model.helpers.contains_key(&test.sig.ident.to_string()) {
+        if edits == 0 || changed.len() != edits || implemented.len() != traits.len() {
             return None;
         }
-        match model.block(&test.block, Bindings::new(), 0) {
-            Some(false) => {
-                skip.insert(name);
+        let mut model = Dispatch {
+            modules,
+            scopes: self.scopes,
+            implementations,
+            helpers,
+            types,
+            changed,
+            remaining: 65_536,
+        };
+        let mut keep = BTreeSet::new();
+        let mut names = BTreeSet::new();
+        let mut results = Vec::new();
+        let mut reached = false;
+        for (index, test) in tests {
+            let m = &model.modules[index];
+            let name = qualify(&m.path, &test.sig.ident.to_string());
+            let selected = targets.contains(m.target);
+            let target = m.target;
+            let hit = model.block(index, &test.block, Bindings::new(), 0, &HashSet::new());
+            if hit != Some(false) {
+                keep.insert(name.clone());
             }
-            result => {
-                reached |= result == Some(true);
-                keep.insert(name);
+            reached |= selected && hit == Some(true);
+            names.insert(name.clone());
+            if selected {
+                results.push((target, name));
             }
         }
+        if !reached {
+            return None;
+        }
+        let mut result = Selection {
+            harness_names: Some(names),
+            ..Selection::default()
+        };
+        for (target, name) in results {
+            let selected = result.selected.entry(target.into()).or_default();
+            if keep.contains(&name) {
+                selected.push(name);
+            } else {
+                result.skip.insert(name);
+            }
+        }
+        for tests in result.selected.values_mut() {
+            tests.sort();
+        }
+        Some(result)
     }
-    if !reached || !keep.is_disjoint(&skip) {
-        return None;
-    }
-    Some(Selection {
-        harness_names: Some(keep.union(&skip).cloned().collect()),
-        skip,
-        selected: [(target.to_owned(), keep.into_iter().collect())].into(),
-    })
+}
+
+type Implementations<'a> = HashMap<(String, String), HashMap<String, (usize, &'a Block)>>;
+
+struct Dispatch<'a> {
+    modules: Vec<Module<'a>>,
+    scopes: Scopes,
+    types: HashSet<String>,
+    implementations: Implementations<'a>,
+    helpers: HashMap<String, (usize, &'a ItemFn)>,
+    changed: HashSet<(usize, usize)>,
+    remaining: usize,
+}
+
+#[derive(Clone)]
+struct Receiver {
+    owner: String,
+    interface: Option<String>,
+}
+
+type Bindings = HashMap<String, Receiver>;
+
+fn start(block: &Block) -> usize {
+    block.brace_token.span.join().byte_range().start
 }
 
 fn is_test(f: &ItemFn) -> bool {
@@ -177,15 +279,61 @@ fn binding(pat: &Pat) -> Option<String> {
 }
 
 impl Dispatch<'_> {
-    fn receiver(&self, expr: &Expr, vars: &Bindings) -> Option<String> {
+    fn interface(&self, scope: usize, helper: &ItemFn, mut ty: &Type) -> Option<String> {
+        while let Type::Reference(r) = ty {
+            ty = &r.elem;
+        }
+        let bounds = match ty {
+            Type::TraitObject(t) => &t.bounds,
+            Type::ImplTrait(t) => &t.bounds,
+            Type::Path(p) if p.qself.is_none() && helper.sig.generics.where_clause.is_none() => {
+                let ident = p.path.get_ident()?;
+                let bound = helper
+                    .sig
+                    .generics
+                    .type_params()
+                    .find(|t| t.ident == *ident)?;
+                if bound.default.is_some() {
+                    return None;
+                }
+                &bound.bounds
+            }
+            _ => return None,
+        };
+        let syn::TypeParamBound::Trait(bound) = bounds.first()? else {
+            return None;
+        };
+        if bounds.len() != 1 || !matches!(bound.modifier, syn::TraitBoundModifier::None) {
+            return None;
+        }
+        self.scopes.resolve(&self.modules[scope], &bound.path)
+    }
+
+    fn receiver(
+        &self,
+        scope: usize,
+        expr: &Expr,
+        vars: &Bindings,
+        generics: &HashSet<String>,
+    ) -> Option<Receiver> {
         match expr {
-            Expr::Reference(r) => self.receiver(&r.expr, vars),
-            Expr::Paren(p) => self.receiver(&p.expr, vars),
+            Expr::Reference(r) => self.receiver(scope, &r.expr, vars, generics),
+            Expr::Paren(p) => self.receiver(scope, &p.expr, vars, generics),
             Expr::Path(p) if p.qself.is_none() => {
-                let name = p.path.get_ident()?.to_string();
-                vars.get(&name)
-                    .cloned()
-                    .or_else(|| self.implementations.contains_key(&name).then_some(name))
+                if let Some(ident) = p.path.get_ident()
+                    && let Some(value) = vars.get(&ident.to_string())
+                {
+                    return Some(value.clone());
+                }
+                let root = p.path.segments.first()?.ident.to_string();
+                if generics.contains(&root) {
+                    return None;
+                }
+                let name = self.scopes.resolve(&self.modules[scope], &p.path)?;
+                self.types.contains(&name).then_some(Receiver {
+                    owner: name,
+                    interface: None,
+                })
             }
             _ => None,
         }
@@ -193,11 +341,18 @@ impl Dispatch<'_> {
 
     // Some(false) is the only result that can justify a skip. Recursion,
     // unresolved receivers and exhausted analysis budgets all return None.
-    fn block(&mut self, block: &Block, mut vars: Bindings, depth: usize) -> Option<bool> {
+    fn block(
+        &mut self,
+        scope: usize,
+        block: &Block,
+        mut vars: Bindings,
+        depth: usize,
+        generics: &HashSet<String>,
+    ) -> Option<bool> {
         if depth > 12 {
             return None;
         }
-        if self.changed.contains(&start(block)) {
+        if self.changed.contains(&(scope, start(block))) {
             return Some(true);
         }
         for stmt in &block.stmts {
@@ -208,12 +363,12 @@ impl Dispatch<'_> {
                     if init.diverge.is_some() {
                         return None;
                     }
-                    let owner = self.receiver(&init.expr, &vars)?;
+                    let owner = self.receiver(scope, &init.expr, &vars, generics)?;
                     vars.insert(binding(&local.pat)?, owner);
                     false
                 }
-                Stmt::Expr(e, _) => self.expr(e, &vars, depth)?,
-                Stmt::Macro(m) => self.assertion(&m.mac, &vars, depth)?,
+                Stmt::Expr(e, _) => self.expr(scope, e, &vars, depth, generics)?,
+                Stmt::Macro(m) => self.assertion(scope, &m.mac, &vars, depth, generics)?,
                 _ => return None,
             };
             if hit {
@@ -223,7 +378,14 @@ impl Dispatch<'_> {
         Some(false)
     }
 
-    fn assertion(&mut self, mac: &Macro, vars: &Bindings, depth: usize) -> Option<bool> {
+    fn assertion(
+        &mut self,
+        scope: usize,
+        mac: &Macro,
+        vars: &Bindings,
+        depth: usize,
+        generics: &HashSet<String>,
+    ) -> Option<bool> {
         let arity = match mac.path.get_ident()?.to_string().as_str() {
             "assert_eq" | "assert_ne" => 2,
             "assert" => 1,
@@ -236,46 +398,80 @@ impl Dispatch<'_> {
             return None;
         }
         for arg in args {
-            if self.expr(&arg, vars, depth + 1)? {
+            if self.expr(scope, &arg, vars, depth + 1, generics)? {
                 return Some(true);
             }
         }
         Some(false)
     }
 
-    fn expr(&mut self, e: &Expr, vars: &Bindings, depth: usize) -> Option<bool> {
+    fn expr(
+        &mut self,
+        scope: usize,
+        e: &Expr,
+        vars: &Bindings,
+        depth: usize,
+        generics: &HashSet<String>,
+    ) -> Option<bool> {
         if depth > 12 {
             return None;
         }
         match e {
             Expr::Lit(_) => Some(false),
-            Expr::Macro(m) => self.assertion(&m.mac, vars, depth),
-            Expr::Paren(p) => self.expr(&p.expr, vars, depth + 1),
+            Expr::Macro(m) => self.assertion(scope, &m.mac, vars, depth, generics),
+            Expr::Paren(p) => self.expr(scope, &p.expr, vars, depth + 1, generics),
             Expr::MethodCall(call) if call.turbofish.is_none() => {
                 if !call.args.iter().all(|arg| matches!(arg, Expr::Lit(_))) {
                     return None;
                 }
-                let owner = self.receiver(&call.receiver, vars)?;
-                let implementation = *self
+                let receiver = self.receiver(scope, &call.receiver, vars, generics)?;
+                let candidates = self
                     .implementations
-                    .get(&owner)?
-                    .get(&call.method.to_string())?;
-                self.block(implementation, [("self".into(), owner)].into(), depth + 1)
+                    .get(&(receiver.owner.clone(), call.method.to_string()))?;
+                // A single declared bound distinguishes equally named methods
+                // on the same concrete type. Never choose by insertion order.
+                let &(location, implementation) = if candidates.len() == 1 {
+                    candidates.values().next()?
+                } else {
+                    candidates.get(receiver.interface.as_ref()?)?
+                };
+                let this = Receiver {
+                    owner: receiver.owner,
+                    interface: None,
+                };
+                self.block(
+                    location,
+                    implementation,
+                    [("self".into(), this)].into(),
+                    depth + 1,
+                    &HashSet::new(),
+                )
             }
             Expr::Call(call) => {
                 let Expr::Path(p) = &*call.func else {
                     return None;
                 };
-                if p.qself.is_some() || p.path.leading_colon.is_some() || p.path.segments.len() != 1
+                if p.qself.is_some()
+                    || p.path
+                        .get_ident()
+                        .is_some_and(|id| vars.contains_key(&id.to_string()))
                 {
                     return None;
                 }
-                let name = p.path.segments.first()?.ident.to_string();
-                if vars.contains_key(&name) {
+                // A helper type/const parameter shadows a module or extern
+                // binding with the same name. Never resolve that path as a
+                // free function; an associated trait call needs full bound
+                // modeling, so keep the test.
+                let root = p.path.segments.first()?.ident.to_string();
+                if generics.contains(&root) {
                     return None;
                 }
-                let helper = *self.helpers.get(&name)?;
-                if helper.sig.inputs.len() != call.args.len() {
+                let name = self.scopes.resolve(&self.modules[scope], &p.path)?;
+                let (location, helper) = *self.helpers.get(&name)?;
+                if helper.sig.inputs.len() != call.args.len()
+                    || helper.sig.generics.where_clause.is_some()
+                    || helper.sig.generics.const_params().next().is_some()
+                {
                     return None;
                 }
                 let mut bound = Bindings::new();
@@ -283,9 +479,24 @@ impl Dispatch<'_> {
                     let FnArg::Typed(param) = input else {
                         return None;
                     };
-                    bound.insert(binding(&param.pat)?, self.receiver(arg, vars)?);
+                    let mut receiver = self.receiver(scope, arg, vars, generics)?;
+                    receiver.interface = self.interface(location, helper, &param.ty);
+                    bound.insert(binding(&param.pat)?, receiver);
                 }
-                self.block(&helper.block, bound, depth + 1)
+                let helper_generics: HashSet<String> = helper
+                    .sig
+                    .generics
+                    .type_params()
+                    .map(|param| param.ident.to_string())
+                    .chain(
+                        helper
+                            .sig
+                            .generics
+                            .const_params()
+                            .map(|param| param.ident.to_string()),
+                    )
+                    .collect();
+                self.block(location, &helper.block, bound, depth + 1, &helper_generics)
             }
             _ => None,
         }

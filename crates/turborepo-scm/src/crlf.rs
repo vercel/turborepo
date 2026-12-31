@@ -211,6 +211,87 @@ fn scan_file(reader: &mut impl Read, detect_binary: bool) -> std::io::Result<Sca
     scan_file_and_feed(reader, detect_binary, |_| {})
 }
 
+thread_local! {
+    /// Per-thread reusable 64 KiB heap buffer for file hashing reads.
+    /// Kept off the stack so worker frames stay small, and reused across files
+    /// to avoid allocating and zeroing 64 KiB per file.
+    static READ_BUF: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+    /// Per-thread reusable output buffer for CRLF normalization.
+    static NORM_OUT_BUF: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+struct ReadBuffer(Vec<u8>);
+
+impl ReadBuffer {
+    fn acquire() -> Self {
+        let mut buf = READ_BUF.with(std::cell::Cell::take);
+        if buf.len() != BUF_SIZE {
+            buf.resize(BUF_SIZE, 0);
+        }
+        Self(buf)
+    }
+}
+
+impl std::ops::Deref for ReadBuffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ReadBuffer {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
+impl Drop for ReadBuffer {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.0);
+        if buf.len() == BUF_SIZE {
+            let _ = READ_BUF.try_with(|cell| cell.set(buf));
+        }
+    }
+}
+
+struct NormOutBuffer(Vec<u8>);
+
+impl NormOutBuffer {
+    fn acquire() -> Self {
+        let mut buf = NORM_OUT_BUF.with(std::cell::Cell::take);
+        buf.clear();
+        if buf.capacity() < BUF_SIZE {
+            buf.reserve(BUF_SIZE - buf.capacity());
+        }
+        Self(buf)
+    }
+}
+
+impl std::ops::Deref for NormOutBuffer {
+    type Target = Vec<u8>;
+
+    fn deref(&self) -> &Vec<u8> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for NormOutBuffer {
+    fn deref_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.0
+    }
+}
+
+impl Drop for NormOutBuffer {
+    fn drop(&mut self) {
+        let mut buf = std::mem::take(&mut self.0);
+        buf.clear();
+        if buf.capacity() <= BUF_SIZE * 2 {
+            let _ = NORM_OUT_BUF.try_with(|cell| cell.set(buf));
+        }
+    }
+}
+
 fn scan_file_and_feed(
     reader: &mut impl Read,
     detect_binary: bool,
@@ -220,7 +301,7 @@ fn scan_file_and_feed(
     let mut crlf_count: u64 = 0;
     let mut binary_stats = BinaryStats::default();
     let mut prev_was_cr = false;
-    let mut buf = [0u8; BUF_SIZE];
+    let mut buf = ReadBuffer::acquire();
 
     loop {
         let n = reader.read(&mut buf)?;
@@ -261,8 +342,8 @@ fn scan_file_and_feed(
 }
 
 fn stream_normalized(reader: &mut impl Read, mut update: impl FnMut(&[u8])) -> std::io::Result<()> {
-    let mut buf = [0u8; BUF_SIZE];
-    let mut out = Vec::with_capacity(BUF_SIZE);
+    let mut buf = ReadBuffer::acquire();
+    let mut out = NormOutBuffer::acquire();
     let mut prev_was_cr = false;
 
     loop {
@@ -630,6 +711,67 @@ mod tests {
                 .unwrap(),
             hash_bytes_as_blob(&oversized).unwrap()
         );
+    }
+
+    /// Bytes of stack between this frame and the callback that `read` runs.
+    #[inline(never)]
+    fn stack_depth_at_callback(read: impl FnOnce(&mut dyn FnMut())) -> usize {
+        let outer = 0u8;
+        let outer = std::hint::black_box(&raw const outer).addr();
+        let mut depth = 0;
+        read(&mut || {
+            let inner = 0u8;
+            let inner = std::hint::black_box(&raw const inner).addr();
+            depth = depth.max(outer.abs_diff(inner));
+        });
+        depth
+    }
+
+    #[test]
+    fn test_read_buffers_stay_off_the_stack() {
+        let content = "line\r\n".repeat(BUF_SIZE);
+        let scan = stack_depth_at_callback(|on_data| {
+            scan_file_and_feed(&mut content.as_bytes(), true, |_| on_data()).unwrap();
+        });
+        let normalize = stack_depth_at_callback(|on_data| {
+            stream_normalized(&mut content.as_bytes(), |_| on_data()).unwrap();
+        });
+
+        assert!((1..BUF_SIZE).contains(&scan), "scan used {scan} bytes");
+        assert!(
+            (1..BUF_SIZE).contains(&normalize),
+            "normalize used {normalize} bytes"
+        );
+    }
+
+    #[test]
+    fn test_read_buffers_reused_across_calls() {
+        let content = b"hello\r\nworld\r\n";
+        let mut first_scan_ptr = 0usize;
+        let mut second_scan_ptr = 0usize;
+        scan_file_and_feed(&mut &content[..], true, |chunk| {
+            first_scan_ptr = chunk.as_ptr().addr();
+        })
+        .unwrap();
+        scan_file_and_feed(&mut &content[..], true, |chunk| {
+            second_scan_ptr = chunk.as_ptr().addr();
+        })
+        .unwrap();
+        assert_ne!(first_scan_ptr, 0);
+        assert_eq!(first_scan_ptr, second_scan_ptr);
+
+        let mut first_out_ptr = 0usize;
+        let mut second_out_ptr = 0usize;
+        stream_normalized(&mut &content[..], |chunk| {
+            first_out_ptr = chunk.as_ptr().addr();
+        })
+        .unwrap();
+        stream_normalized(&mut &content[..], |chunk| {
+            second_out_ptr = chunk.as_ptr().addr();
+        })
+        .unwrap();
+        assert_ne!(first_out_ptr, 0);
+        assert_eq!(first_out_ptr, second_out_ptr);
     }
 
     #[test]
