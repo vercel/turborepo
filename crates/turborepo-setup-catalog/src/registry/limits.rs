@@ -491,7 +491,8 @@ pub(super) fn decode_binary(yaml: &str) -> Result<Cow<'_, str>, Problem> {
         let mut is_block = false;
         let (value_text, consumed_lines, token_end) = if let Some(rest) = trimmed.strip_prefix('"')
         {
-            let Some(end) = find_quote_end(rest, '"') else {
+            let Some((value, consumed, suffix)) = quoted_binary_value(&lines, index, rest, '"')
+            else {
                 return Err(Problem::Malformed {
                     at: Some(Position {
                         line: line_no as u64,
@@ -499,9 +500,10 @@ pub(super) fn decode_binary(yaml: &str) -> Result<Cow<'_, str>, Problem> {
                     }),
                 });
             };
-            (rest[..end].to_owned(), 1, value_start + 1 + end + 1)
+            (value, consumed, suffix)
         } else if let Some(rest) = trimmed.strip_prefix('\'') {
-            let Some(end) = find_single_quote_end(rest) else {
+            let Some((value, consumed, suffix)) = quoted_binary_value(&lines, index, rest, '\'')
+            else {
                 return Err(Problem::Malformed {
                     at: Some(Position {
                         line: line_no as u64,
@@ -509,7 +511,7 @@ pub(super) fn decode_binary(yaml: &str) -> Result<Cow<'_, str>, Problem> {
                     }),
                 });
             };
-            (rest[..end].to_owned(), 1, value_start + 1 + end + 1)
+            (value, consumed, suffix)
         } else if trimmed_eol.starts_with('|')
             || trimmed_eol.starts_with('>')
             || trimmed_eol.is_empty()
@@ -534,7 +536,7 @@ pub(super) fn decode_binary(yaml: &str) -> Result<Cow<'_, str>, Problem> {
             }
             (block, used, line.trim_end_matches(['\r', '\n']).len())
         } else {
-            let end = trimmed_eol.find(" #").unwrap_or(trimmed_eol.len());
+            let end = plain_binary_end(trimmed_eol);
             (trimmed_eol[..end].trim().to_owned(), 1, value_start + end)
         };
         let bytes = decode_base64(&value_text).map_err(|()| Problem::Malformed {
@@ -552,8 +554,21 @@ pub(super) fn decode_binary(yaml: &str) -> Result<Cow<'_, str>, Problem> {
         let out = out.get_or_insert_with(|| yaml[..offsets[index]].to_owned());
         out.push_str(&line[..at]);
         out.push_str(&yaml_quote(&decoded));
-        if consumed_lines == 1 && !is_block {
-            out.push_str(&line[token_end..]);
+        if !is_block {
+            if consumed_lines == 1 {
+                out.push_str(&line[token_end..]);
+            } else {
+                let last = lines[index + consumed_lines - 1];
+                out.push_str(&last[token_end..]);
+                for offset in 0..consumed_lines - 1 {
+                    let consumed = lines[index + offset];
+                    if consumed.ends_with("\r\n") {
+                        out.push_str("\r\n");
+                    } else if consumed.ends_with('\n') {
+                        out.push('\n');
+                    }
+                }
+            }
         } else {
             if line.ends_with("\r\n") {
                 out.push_str("\r\n");
@@ -807,34 +822,62 @@ fn tag_position(line: &str) -> Option<usize> {
     None
 }
 
-fn find_single_quote_end(s: &str) -> Option<usize> {
-    let mut chars = s.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        if c == '\'' {
-            if matches!(chars.peek(), Some((_, '\''))) {
-                chars.next();
+fn plain_binary_end(s: &str) -> usize {
+    let mut end = s.len();
+    if let Some(at) = s.find(" #") {
+        end = end.min(at);
+    }
+    for delimiter in [',', ']', '}'] {
+        if let Some(at) = s.find(delimiter) {
+            end = end.min(at);
+        }
+    }
+    end
+}
+
+fn find_quoted_end(s: &str, quote: char) -> Option<usize> {
+    let quote = quote as u8;
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote == b'"' && b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if b == quote {
+            if quote == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
                 continue;
             }
             return Some(i);
         }
+        i += 1;
     }
     None
 }
 
-fn find_quote_end(s: &str, quote: char) -> Option<usize> {
-    let mut escaped = false;
-    for (i, c) in s.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
+fn quoted_binary_value(
+    lines: &[&str],
+    index: usize,
+    first: &str,
+    quote: char,
+) -> Option<(String, usize, usize)> {
+    let mut value = String::new();
+    let mut consumed = 0usize;
+    let mut current = first;
+    loop {
+        let line = *lines.get(index + consumed)?;
+        let base = line.len().checked_sub(current.len())?;
+        if let Some(end) = find_quoted_end(current, quote) {
+            value.push_str(&current[..end]);
+            consumed += 1;
+            return Some((value, consumed, base + end + 1));
         }
-        if c == '\\' {
-            escaped = true;
-        } else if c == quote {
-            return Some(i);
-        }
+        value.push_str(current);
+        consumed += 1;
+        current = *lines.get(index + consumed)?;
     }
-    None
 }
 
 fn yaml_quote(s: &str) -> String {
