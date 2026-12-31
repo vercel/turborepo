@@ -165,6 +165,9 @@ struct Target {
 #[derive(Deserialize)]
 struct Dependency {
     index: usize,
+    #[cfg(feature = "rust")]
+    #[serde(default)]
+    extern_crate_name: Option<String>,
 }
 
 struct TestRoot {
@@ -247,6 +250,8 @@ pub(crate) struct TestPlan {
     roots: HashMap<String, Vec<TestRoot>>,
     features: BTreeMap<String, BTreeSet<String>>,
     deps: BTreeMap<String, BTreeSet<(String, bool)>>,
+    #[cfg(feature = "rust")]
+    pub(crate) externs: BTreeMap<String, BTreeSet<(String, String)>>,
     excluded: Vec<String>,
 }
 
@@ -334,6 +339,8 @@ impl TestPlan {
             .collect();
         let mut roots = HashMap::<String, Vec<_>>::new();
         let mut deps = BTreeMap::<String, BTreeSet<_>>::new();
+        #[cfg(feature = "rust")]
+        let mut externs = BTreeMap::<String, BTreeSet<_>>::new();
         let path = |unit: &Unit| -> anyhow::Result<String> {
             let src = turborepo_trace_core::fs::normalize(Path::new(&unit.target.src_path));
             let path = cargo_relative(&src, root).with_context(|| {
@@ -409,6 +416,15 @@ impl TestPlan {
                     .get(dep.index)
                     .context("invalid Cargo dependency")?;
                 if members.contains_key(&target.pkg_id) {
+                    #[cfg(feature = "rust")]
+                    if let Some(name) = &dep.extern_crate_name
+                        && target.target.kind == ["lib"]
+                    {
+                        externs
+                            .entry(path(unit)?)
+                            .or_default()
+                            .insert((name.clone(), path(target)?));
+                    }
                     edges.insert((path(target)?, test));
                 }
             }
@@ -422,6 +438,8 @@ impl TestPlan {
             probe_env: probe_env.clone(),
             roots,
             deps,
+            #[cfg(feature = "rust")]
+            externs,
             features,
             excluded: excluded.to_vec(),
         })

@@ -95,6 +95,29 @@ pub(super) fn refine(
     for target in targets {
         let doctests = plan.is_some_and(|p| p.runs_doctests(target));
         let entry = graph.node_by_path(target)?;
+        if let Some(plan) = plan {
+            for (name, library) in plan.externs.get(target).into_iter().flatten() {
+                index.add_dependency(target, name, library);
+            }
+        } else {
+            // Standalone `trace affected` has no Cargo unit graph. Only use
+            // library edges already resolved by RustResolver::dep_edge.
+            for edge in graph
+                .out_edges(entry)
+                .filter(|e| e.kind() == RefKind::Package)
+            {
+                let (Some(to), Some(label)) = (edge.to, edge.specifier) else {
+                    continue;
+                };
+                if let Some(name) = label
+                    .strip_prefix("crate ")
+                    .or_else(|| label.strip_prefix("lib "))
+                    .and_then(|s| s.split_whitespace().next())
+                {
+                    index.add_dependency(target, &name.replace('-', "_"), graph.path(to));
+                }
+            }
+        }
         let dir = crate::rustnames::crate_dir(graph, entry)?;
         if manifests.insert(dir.clone()) {
             let package = root.join(&dir);
