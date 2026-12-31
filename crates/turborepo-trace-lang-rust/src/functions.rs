@@ -1252,7 +1252,14 @@ impl File {
                     Item::Mod(m) => self.note_fixture_shadow(&m.ident.to_string()),
                     Item::Const(c) => self.note_fixture_shadow(&c.ident.to_string()),
                     Item::Static(s) => self.note_fixture_shadow(&s.ident.to_string()),
-                    _ => {}
+                    Item::Trait(t) => self.note_fixture_shadow(&t.ident.to_string()),
+                    Item::ExternCrate(e) => {
+                        self.note_fixture_shadow(&e.ident.to_string());
+                        if let Some((_, rename)) = &e.rename {
+                            self.note_fixture_shadow(&rename.to_string());
+                        }
+                    }
+                    _ => return None,
                 }
             }
         }
@@ -3495,6 +3502,11 @@ use child::path;
     use lib_a as core;
     core::path::Path::new("tests/reads.rs");
 }
+#[test] fn extern_shadow_observer() {
+    let _ = std::fs::read_to_string("fixture.txt").unwrap();
+    extern crate lib_a as core;
+    core::path::Path::new("tests/reads.rs");
+}
 #[test] fn unrelated() {}
 "#;
         let fixture_reads = source
@@ -3511,7 +3523,11 @@ use child::path;
         let plan = index
             .finish(&BTreeSet::from(["tests/reads.rs"]))
             .expect("expected exact selection");
-        for observer in ["shadow_observer", "local_shadow_observer"] {
+        for observer in [
+            "shadow_observer",
+            "local_shadow_observer",
+            "extern_shadow_observer",
+        ] {
             assert!(
                 plan.selected["tests/reads.rs"]
                     .iter()
