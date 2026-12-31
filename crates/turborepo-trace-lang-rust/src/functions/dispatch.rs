@@ -406,6 +406,9 @@ struct Receiver {
     /// `Some(false)` is a known owned value, `Some(true)` is a reference, and
     /// `None` means the provenance could not be established.
     reference: Option<bool>,
+    /// `Some(true)` is a mutable reference, `Some(false)` is an immutable
+    /// reference, and `None` is an owned value or unknown mutability.
+    mutable: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -420,6 +423,7 @@ impl Value {
             owner,
             interface: None,
             reference: Some(false),
+            mutable: None,
         })
     }
     fn receiver(self) -> Result<Receiver, Stop> {
@@ -465,11 +469,23 @@ fn pattern_reference(pat: &Pat) -> bool {
     }
 }
 
+fn pattern_mutability(pat: &Pat) -> Option<bool> {
+    match pat {
+        Pat::Ident(p) if p.by_ref.is_some() => Some(p.mutability.is_some()),
+        Pat::Type(p) => reference_mutability(&p.ty).or_else(|| pattern_mutability(&p.pat)),
+        Pat::Reference(p) => pattern_mutability(&p.pat),
+        _ => None,
+    }
+}
+
 fn mark_pattern_reference(pat: &Pat, value: &mut Value) {
     if pattern_reference(pat)
         && let Value::Instance(receiver) = value
     {
         receiver.reference = Some(true);
+        if let Some(mutable) = pattern_mutability(pat) {
+            receiver.mutable = Some(mutable);
+        }
     }
 }
 
@@ -486,6 +502,50 @@ fn is_reference(ty: &Type) -> bool {
         Type::Paren(paren) => is_reference(&paren.elem),
         _ => false,
     }
+}
+
+fn reference_mutability(ty: &Type) -> Option<bool> {
+    match ty {
+        Type::Reference(reference) => Some(reference.mutability.is_some()),
+        Type::Group(group) => reference_mutability(&group.elem),
+        Type::Paren(paren) => reference_mutability(&paren.elem),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Applicability {
+    Yes,
+    No,
+    Unknown,
+}
+
+fn method_receiver_borrows(signature: &Signature) -> Option<(bool, Option<bool>)> {
+    let receiver = signature.receiver()?;
+    let borrows = receiver.reference.is_some() || is_reference(&receiver.ty);
+    let mutability = if receiver.reference.is_some() {
+        Some(receiver.mutability.is_some())
+    } else {
+        reference_mutability(&receiver.ty)
+    };
+    Some((borrows, mutability))
+}
+
+fn method_applicability(signature: &Signature, receiver: &Receiver) -> Applicability {
+    let Some((borrows, mutability)) = method_receiver_borrows(signature) else {
+        return Applicability::Unknown;
+    };
+    if receiver.reference != Some(false) && !borrows {
+        return Applicability::No;
+    }
+    if borrows && mutability == Some(true) {
+        return match receiver.mutable {
+            Some(true) => Applicability::Yes,
+            Some(false) => Applicability::No,
+            None => Applicability::Unknown,
+        };
+    }
+    Applicability::Yes
 }
 
 fn is_foreign_trait_path(path: &syn::Path) -> bool {
@@ -770,8 +830,14 @@ impl Dispatch<'_> {
             };
             if let Value::Instance(r) = &mut value {
                 r.interface = self.interface(method.location, method.signature, &param.ty);
-                if is_reference(&param.ty) || pattern_reference(&param.pat) {
+                if let Some(mutable) = reference_mutability(&param.ty) {
                     r.reference = Some(true);
+                    r.mutable = Some(mutable);
+                } else if is_reference(&param.ty) || pattern_reference(&param.pat) {
+                    r.reference = Some(true);
+                    if let Some(mutable) = pattern_mutability(&param.pat) {
+                        r.mutable = Some(mutable);
+                    }
                 }
             }
             bound.insert(binding(&param.pat).ok_or(Stop::Unknown)?, value);
@@ -798,7 +864,10 @@ impl Dispatch<'_> {
         if let Value::Instance(receiver) = &mut result {
             let mut explicit_interface = false;
             if let syn::ReturnType::Type(_, ty) = &method.signature.output {
-                if is_reference(ty) {
+                if let Some(mutable) = reference_mutability(ty) {
+                    receiver.reference = Some(true);
+                    receiver.mutable = Some(mutable);
+                } else if is_reference(ty) {
                     receiver.reference = Some(true);
                 }
                 if let Some(interface) = self.concrete_interface(method.location, ty)? {
@@ -856,38 +925,36 @@ impl Dispatch<'_> {
         }
         let (trait_interface, method) = match (explicit, self.inherent.get(&key), candidates) {
             (Some(interface), _, Some(ms)) => {
-                (Some(interface.to_string()), ms.get(interface).copied())
+                let method = ms.get(interface).copied().ok_or(Stop::Unknown)?;
+                (Some(interface.to_string()), method)
             }
             (None, Some(&(location, f)), None) => (
                 None,
-                Some(Method {
+                Method {
                     location,
                     signature: &f.sig,
                     body: &f.block,
                     default: false,
-                }),
+                },
             ),
             (None, None, Some(ms)) if ms.len() == 1 => {
                 let (interface, method) = ms.iter().next().ok_or(Stop::Unknown)?;
-                (Some(interface.clone()), Some(*method))
+                (Some(interface.clone()), *method)
             }
             (None, None, Some(ms)) => {
-                let interface = receiver.interface.as_ref().ok_or(Stop::Unknown)?;
-                (
-                    Some(interface.name.clone()),
-                    ms.get(&interface.name).copied(),
-                )
+                let (interface, method) = self.select_trait_method(&receiver, ms)?;
+                (Some(interface), method)
             }
-            _ => (None, None),
+            _ => return Err(Stop::Unknown),
         };
-        let method = method.ok_or(Stop::Unknown)?;
-        let method_receiver = method.signature.receiver().ok_or(Stop::Unknown)?;
-        let method_borrows =
-            method_receiver.reference.is_some() || is_reference(&method_receiver.ty);
-        if receiver.reference != Some(false) && !method_borrows {
+        let Some((method_borrows, method_mutability)) = method_receiver_borrows(method.signature)
+        else {
+            return Err(Stop::Unknown);
+        };
+        if method_applicability(method.signature, &receiver) == Applicability::No {
             // A reference cannot call a method that consumes its referent by
-            // value; the standard blanket impl may apply instead, so keep the
-            // test.
+            // value or requires a mutable borrow, and the standard blanket impl
+            // may apply instead, so keep the test.
             return Err(Stop::Unknown);
         }
         let default_trait = method
@@ -897,6 +964,7 @@ impl Dispatch<'_> {
         let mut this = Value::instance(receiver.owner);
         if let Value::Instance(receiver) = &mut this {
             receiver.reference = Some(method_borrows);
+            receiver.mutable = method_mutability;
             if let Some(interface) = default_trait {
                 receiver.interface = Some(Interface {
                     name: interface.to_string(),
@@ -906,6 +974,53 @@ impl Dispatch<'_> {
         }
         let vars = [("self".into(), this.clone()), ("Self".into(), this)].into();
         self.invoke(method, vars, args, depth, default_trait)
+    }
+
+    fn select_trait_method<'a>(
+        &self,
+        receiver: &Receiver,
+        methods: &HashMap<String, Method<'a>>,
+    ) -> Result<(String, Method<'a>), Stop> {
+        let root = receiver
+            .interface
+            .as_ref()
+            .ok_or(Stop::Unknown)?
+            .name
+            .clone();
+        if let Some(method) = methods.get(&root).copied() {
+            match method_applicability(method.signature, receiver) {
+                Applicability::Yes => return Ok((root, method)),
+                Applicability::Unknown => return Err(Stop::Unknown),
+                Applicability::No => {}
+            }
+        }
+        let mut seen = HashSet::new();
+        seen.insert(root.clone());
+        let mut stack = self.supers.get(&root).cloned().unwrap_or_default();
+        let mut selected = None;
+        while let Some(interface) = stack.pop() {
+            if !seen.insert(interface.clone()) {
+                continue;
+            }
+            if let Some(parents) = self.supers.get(&interface) {
+                stack.extend(parents.iter().cloned());
+            }
+            if let Some(method) = methods.get(&interface).copied() {
+                match method_applicability(method.signature, receiver) {
+                    Applicability::No => {}
+                    Applicability::Unknown => return Err(Stop::Unknown),
+                    Applicability::Yes => {
+                        if selected.is_some() {
+                            // Multiple applicable supertrait methods with the
+                            // same name are ambiguous after receiver lookup.
+                            return Err(Stop::Unknown);
+                        }
+                        selected = Some((interface, method));
+                    }
+                }
+            }
+        }
+        selected.ok_or(Stop::Unknown)
     }
 
     fn default_self_interface(
@@ -967,6 +1082,7 @@ impl Dispatch<'_> {
                     self.expr(scope, &r.expr, vars, depth + 1, generics, default_trait)?;
                 if let Value::Instance(receiver) = &mut value {
                     receiver.reference = Some(true);
+                    receiver.mutable = Some(r.mutability.is_some());
                 }
                 Ok(value)
             }

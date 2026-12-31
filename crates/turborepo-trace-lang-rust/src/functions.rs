@@ -4233,6 +4233,39 @@ fn persist<T:Store>(db:T) -> u32 { db.check() }
     }
 
     #[test]
+    fn dispatch_retains_parent_method_under_mut_supertrait_collision() {
+        let source = r#"
+            trait Parent { fn check(&self) -> u32; }
+            trait Child: Parent { fn check(&mut self) -> u32; }
+            struct A;
+            impl Parent for A { fn check(&self) -> u32 { 1 } }
+            impl Child for A { fn check(&mut self) -> u32 { 2 } }
+            fn via_ref<T: Child>(x: &T) -> u32 { x.check() }
+            fn via_mut<T: Child>(x: &mut T) -> u32 { x.check() }
+            fn via_dyn(x: &dyn Child) -> u32 { x.check() }
+            #[test] fn direct() { assert_eq!(Parent::check(&A), 1); }
+            #[test] fn regression() { assert_eq!(via_ref(&A), 1); }
+            #[test] fn dynamic() { assert_eq!(via_dyn(&A), 1); }
+            #[test] fn mutating() { let mut a = A; assert_eq!(via_mut(&mut a), 2); }
+            #[test] fn unrelated() { 4; }
+        "#;
+        let Some(plan) = edit(source, &source.replace("{ 1 }", "{ 0 }")) else {
+            panic!("missing dispatch plan")
+        };
+        assert_eq!(
+            plan.selected["lib.rs"],
+            ["direct", "dynamic", "regression"],
+            "immutable child bounds must resolve a parent &self method over a child &mut self \
+             collision"
+        );
+        assert_eq!(
+            plan.skip,
+            ["mutating".into(), "unrelated".into()].into(),
+            "mutable receivers must still resolve the child &mut self method"
+        );
+    }
+
+    #[test]
     fn dispatch_clears_default_trait_interfaces_from_concrete_returns() {
         let source = r#"
             trait OutOfScope {
