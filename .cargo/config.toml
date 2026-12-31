@@ -36,7 +36,7 @@ rustflags = [
   "-Clink-arg=-fuse-ld=lld"
 ]
 
-# Link with rust-lld to fold identical code and pack dynamic relocations, trimming the release binary.
+# Link with rust-lld to fold identical code and data safely and pack dynamic relocations.
 [target.x86_64-unknown-linux-musl]
 rustflags = [
   "--cfg",
@@ -44,7 +44,8 @@ rustflags = [
   "-Zshare-generics=y",
   "-Zthreads=8",
   "-Csymbol-mangling-version=v0",
+  "-Cllvm-args=-addrsig",
   "-Clinker=rust-lld",
-  "-Clink-arg=--icf=all",
+  "-Clink-arg=--icf=safe",
   "-Clink-arg=--pack-dyn-relocs=relr"
 ]
