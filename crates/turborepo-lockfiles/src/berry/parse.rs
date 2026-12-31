@@ -8,6 +8,8 @@ use super::{DependencyMeta, de::Entry};
 
 const PARALLEL_PARSE_MIN_BYTES: usize = 256 * 1024;
 const MAX_DEPTH: usize = 64;
+const MAX_ALIAS_EXPANSION_BYTES: usize = 8 * 1024 * 1024;
+const NODE_OVERHEAD: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseError {
@@ -421,7 +423,10 @@ impl<'a> Parser<'a> {
             pos: 0,
             line_cache: Cell::new(None),
             anchors: HashMap::new(),
-            alias_budget: input.len().saturating_mul(100).max(1024),
+            alias_budget: input
+                .len()
+                .saturating_mul(100)
+                .clamp(64 * 1024, MAX_ALIAS_EXPANSION_BYTES),
         }
     }
 
@@ -983,6 +988,7 @@ impl<'a> Parser<'a> {
                     style,
                     tag,
                 });
+                Node::charge_budget(&mut self.alias_budget, node.allocation_bytes())?;
                 self.anchors.insert(anchor.to_string(), node);
             }
         } else {
@@ -2727,7 +2733,7 @@ impl<'a> Parser<'a> {
         pos: usize,
         depth: usize,
     ) -> Result<Node, ParseError> {
-        let Some(node) = self.anchors.get(name).cloned() else {
+        let Some(node) = self.anchors.get(name) else {
             return Err(self.error_at("unknown anchor", pos));
         };
         if matches!(node, Node::Pending) {
@@ -3066,33 +3072,57 @@ impl<'a> Parser<'a> {
 }
 
 impl Node {
+    fn allocation_bytes(&self) -> usize {
+        match self {
+            Node::Pending => 0,
+            Node::Scalar(scalar) => scalar
+                .value
+                .len()
+                .saturating_add(scalar.tag.as_deref().map_or(0, str::len))
+                .saturating_add(NODE_OVERHEAD),
+            Node::Mapping(entries) => entries
+                .len()
+                .saturating_mul(std::mem::size_of::<(Node, Node)>())
+                .saturating_add(NODE_OVERHEAD),
+            Node::Sequence(items) => items
+                .len()
+                .saturating_mul(std::mem::size_of::<Node>())
+                .saturating_add(NODE_OVERHEAD),
+        }
+    }
+
+    fn charge_budget(budget: &mut usize, bytes: usize) -> Result<(), ParseError> {
+        if *budget < bytes {
+            return Err(ParseError::message("repetition limit exceeded"));
+        }
+        *budget -= bytes;
+        Ok(())
+    }
+
     fn clone_with_budget(&self, budget: &mut usize, depth: usize) -> Result<Node, ParseError> {
         if depth > MAX_DEPTH {
             return Err(ParseError::message("recursion limit exceeded"));
         }
-        if *budget == 0 {
-            return Err(ParseError::message("repetition limit exceeded"));
-        }
-        *budget -= 1;
+        Self::charge_budget(budget, self.allocation_bytes())?;
         Ok(match self {
             Node::Scalar(scalar) => Node::Scalar(scalar.clone()),
-            Node::Mapping(entries) => Node::Mapping(
-                entries
-                    .iter()
-                    .map(|(key, value)| {
-                        Ok((
-                            key.clone_with_budget(budget, depth + 1)?,
-                            value.clone_with_budget(budget, depth + 1)?,
-                        ))
-                    })
-                    .collect::<Result<Vec<_>, ParseError>>()?,
-            ),
-            Node::Sequence(items) => Node::Sequence(
-                items
-                    .iter()
-                    .map(|item| item.clone_with_budget(budget, depth + 1))
-                    .collect::<Result<Vec<_>, ParseError>>()?,
-            ),
+            Node::Mapping(entries) => {
+                let mut cloned = Vec::with_capacity(entries.len());
+                for (key, value) in entries {
+                    cloned.push((
+                        key.clone_with_budget(budget, depth + 1)?,
+                        value.clone_with_budget(budget, depth + 1)?,
+                    ));
+                }
+                Node::Mapping(cloned)
+            }
+            Node::Sequence(items) => {
+                let mut cloned = Vec::with_capacity(items.len());
+                for item in items {
+                    cloned.push(item.clone_with_budget(budget, depth + 1)?);
+                }
+                Node::Sequence(cloned)
+            }
             Node::Pending => Node::Pending,
         })
     }
@@ -4519,6 +4549,36 @@ mod tests {
             alias_error.contains("repetition limit exceeded")
                 || alias_error.contains("recursion limit exceeded"),
             "{alias_error}"
+        );
+    }
+
+    #[test]
+    fn alias_expansion_budget_counts_copied_bytes() {
+        let scalar = "x".repeat(1024 * 1024);
+        let mut source = lockfile(
+            "8",
+            Some("10c0"),
+            "\"a@npm:^1\":\n  version: 1.0.0\n  resolution: x\n  future:\n    anchor: &big ",
+        );
+        source.push_str(&format!("\"{scalar}\"\n    refs: ["));
+        for index in 0..1024 {
+            if index > 0 {
+                source.push(',');
+            }
+            source.push_str("*big");
+        }
+        source.push_str("]\n");
+        let start = std::time::Instant::now();
+        let error = LockfileData::from_bytes(source.as_bytes())
+            .expect_err("alias expansion exceeds budget");
+        let elapsed = start.elapsed();
+        assert!(
+            error.to_string().contains("repetition limit exceeded"),
+            "{error}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "alias expansion took {elapsed:?}"
         );
     }
 
