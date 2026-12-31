@@ -165,6 +165,7 @@ impl Sources {
         let mut implementations = Implementations::new();
         let mut implemented = HashSet::new();
         let mut inherent = HashMap::new();
+        let mut test_only_inherent = HashSet::new();
         let mut changed = HashSet::new();
         for (index, m) in modules.iter().enumerate() {
             for item in m.items {
@@ -190,20 +191,22 @@ impl Sources {
                     return None;
                 }
                 let Some((negative, path, _)) = &i.trait_ else {
-                    if m.cfg_test || has_cfg_test(&i.attrs) {
-                        continue;
-                    }
+                    let impl_test_only = m.cfg_test || has_cfg_test(&i.attrs);
                     for member in &i.items {
                         let syn::ImplItem::Fn(f) = member else {
                             return None;
                         };
-                        if has_cfg_test(&f.attrs) {
+                        let key = (owner.clone(), f.sig.ident.to_string());
+                        if impl_test_only || has_cfg_test(&f.attrs) {
+                            // A cfg(test) inherent method can shadow a
+                            // production trait method in unit-test builds
+                            // while not existing for downstream dependents.
+                            // Remember the collision so calls keep their test
+                            // instead of choosing either return type.
+                            test_only_inherent.insert(key);
                             continue;
                         }
-                        if inherent
-                            .insert((owner.clone(), f.sig.ident.to_string()), (index, f))
-                            .is_some()
-                        {
+                        if inherent.insert(key, (index, f)).is_some() {
                             return None;
                         }
                         let offset = start(&f.block);
@@ -263,6 +266,7 @@ impl Sources {
             scopes: self.scopes,
             implementations,
             inherent,
+            test_only_inherent,
             helpers,
             types,
             changed,
@@ -317,6 +321,7 @@ struct Dispatch<'a> {
     scopes: Scopes,
     types: HashMap<String, &'a syn::Fields>,
     inherent: HashMap<(String, String), (usize, &'a syn::ImplItemFn)>,
+    test_only_inherent: HashSet<(String, String)>,
     implementations: Implementations<'a>,
     helpers: HashMap<String, (usize, &'a ItemFn)>,
     changed: HashSet<(usize, usize)>,
@@ -739,6 +744,9 @@ impl Dispatch<'_> {
                     .collect::<Result<Vec<_>, _>>()?;
                 let method_name = call.method.to_string();
                 let key = (receiver.owner.clone(), method_name.clone());
+                if self.test_only_inherent.contains(&key) {
+                    return Err(Stop::Unknown);
+                }
                 let candidates = self.implementations.get(&key);
                 if is_prelude_method(&method_name)
                     || candidates.is_some_and(|methods| {
@@ -821,10 +829,11 @@ impl Dispatch<'_> {
                 let method = path.segments.pop().ok_or(Stop::Unknown)?.into_value();
                 path.segments.pop_punct().ok_or(Stop::Unknown)?;
                 let owner = self.name(scope, &path, vars, generics)?;
-                let &(location, f) = self
-                    .inherent
-                    .get(&(owner.clone(), method.ident.to_string()))
-                    .ok_or(Stop::Unknown)?;
+                let key = (owner.clone(), method.ident.to_string());
+                if self.test_only_inherent.contains(&key) {
+                    return Err(Stop::Unknown);
+                }
+                let &(location, f) = self.inherent.get(&key).ok_or(Stop::Unknown)?;
                 let vars = [("Self".into(), Value::instance(owner))].into();
                 self.invoke(location, &f.sig, &f.block, vars, args, depth)
             }
