@@ -546,6 +546,8 @@ fn fixture_path_constructor(
                 .get(segments[0])
                 .is_some_and(|canonical_module| canonical_module == module)
     };
+    // A local import or type can shadow a standard-library root; only an
+    // unshadowed root may authorize a fixture constructor.
     let segments_unshadowed = segments
         .first()
         .is_none_or(|root| !fixture_shadows.contains(*root));
