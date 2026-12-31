@@ -9,6 +9,8 @@ use std::{
 
 use syn::{Attribute, Item, UseTree};
 
+mod dispatch;
+
 use crate::lexer::{Tok, TokKind, tokenize};
 
 /// A module declaration whose source is in another file.
@@ -35,6 +37,7 @@ pub struct Selection {
 /// One invocation, including all harnesses that share its filter arguments.
 #[derive(Default)]
 pub struct Index {
+    dispatch: Option<Selection>,
     tokens: usize,
     callers: HashMap<String, Vec<String>>,
     definitions: HashSet<String>,
@@ -71,6 +74,7 @@ struct Function {
 
 #[derive(Default)]
 struct File {
+    local_trait: Option<syn::File>,
     functions: Vec<Function>,
     modules: Vec<Module>,
     local_imports: HashSet<usize>,
@@ -741,6 +745,122 @@ fn keyword(word: &str) -> bool {
     )
 }
 
+fn item_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "impl"
+            | "trait"
+            | "struct"
+            | "enum"
+            | "union"
+            | "mod"
+            | "use"
+            | "macro_rules"
+            | "fn"
+            | "const"
+            | "static"
+            | "type"
+            | "extern"
+            | "unsafe"
+    )
+}
+
+fn type_position_keyword(tokens: &[Tok], index: usize, word: &str, src: &[u8]) -> bool {
+    let prev = index.checked_sub(1).and_then(|i| tokens.get(i));
+    let next = tokens.get(index + 1);
+    match word {
+        // `impl Trait` in argument, return, generic and reference positions.
+        "impl" => prev.is_some_and(|t| {
+            matches!(
+                t.kind,
+                TokKind::Punct(b':' | b'<' | b',' | b'&' | b'(' | b'+' | b'=' | b'>' | b'|')
+            ) || (match t.kind {
+                TokKind::Lifetime => true,
+                TokKind::Ident => !["unsafe", "pub", "extern", "default", "trait"]
+                    .iter()
+                    .any(|word| t.is_ident(src, word)),
+                _ => false,
+            })
+        }),
+        // `fn()` pointer types, distinct from `fn name(...)` items.
+        "fn" => next.is_some_and(|t| t.is_punct(b'(')),
+        // `const N: usize` generic parameters follow `<` or `,`; `*const T`
+        // and `const fn` are type/qualifier positions, not const items.
+        "const" => {
+            prev.is_some_and(|t| matches!(t.kind, TokKind::Punct(b'<' | b',' | b'*')))
+                || next.is_some_and(|t| {
+                    t.is_ident(src, "fn") || t.is_ident(src, "unsafe") || t.is_ident(src, "extern")
+                })
+        }
+        // `'static` is a lifetime, not a static item declaration.
+        "static" => prev.is_some_and(|t| t.is_punct(b'\'') || t.bytes(src).starts_with(b"'")),
+        "unsafe" => next.is_some_and(|t| t.is_ident(src, "fn") || t.is_ident(src, "extern")),
+        "extern" => {
+            next.is_some_and(|t| t.is_ident(src, "fn"))
+                || (next.is_some_and(|t| matches!(t.kind, TokKind::Str(_)))
+                    && tokens.get(index + 2).is_some_and(|t| t.is_ident(src, "fn")))
+        }
+        _ => false,
+    }
+}
+
+fn collect_item_starts(items: &[Item], starts: &mut HashSet<usize>) {
+    for item in items {
+        match item {
+            Item::Fn(f) => {
+                starts.insert(f.sig.fn_token.span.byte_range().start);
+            }
+            Item::Mod(m) => {
+                starts.insert(m.mod_token.span.byte_range().start);
+                if let Some((_, content)) = &m.content {
+                    collect_item_starts(content, starts);
+                }
+            }
+            Item::Impl(i) => {
+                starts.insert(i.impl_token.span.byte_range().start);
+                for item in &i.items {
+                    if let syn::ImplItem::Fn(f) = item {
+                        starts.insert(f.sig.fn_token.span.byte_range().start);
+                    }
+                }
+            }
+            Item::Trait(t) => {
+                starts.insert(t.trait_token.span.byte_range().start);
+                for item in &t.items {
+                    if let syn::TraitItem::Fn(f) = item {
+                        starts.insert(f.sig.fn_token.span.byte_range().start);
+                    }
+                }
+            }
+            Item::Struct(s) => {
+                starts.insert(s.struct_token.span.byte_range().start);
+            }
+            Item::Enum(e) => {
+                starts.insert(e.enum_token.span.byte_range().start);
+            }
+            Item::Union(u) => {
+                starts.insert(u.union_token.span.byte_range().start);
+            }
+            Item::Use(u) => {
+                starts.insert(u.use_token.span.byte_range().start);
+            }
+            Item::ExternCrate(e) => {
+                starts.insert(e.extern_token.span.byte_range().start);
+            }
+            Item::Const(c) => {
+                starts.insert(c.const_token.span.byte_range().start);
+            }
+            Item::Static(s) => {
+                starts.insert(s.static_token.span.byte_range().start);
+            }
+            Item::Type(t) => {
+                starts.insert(t.type_token.span.byte_range().start);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn is_macro_bang(tokens: &[Tok], bang: usize, src: &[u8]) -> bool {
     let Some(prev) = bang.checked_sub(1).and_then(|index| tokens.get(index)) else {
         return false;
@@ -1020,6 +1140,12 @@ impl File {
         for shadow in shadows {
             file.fixture_types.remove(&shadow);
         }
+        // Items outside function bodies (for example in signature const
+        // expressions) are not indexed, yet their implementations can run
+        // implicitly. Only item declaration keywords at their real top-level
+        // or module/impl/trait-method positions are allowed.
+        let mut item_starts = HashSet::new();
+        collect_item_starts(&parsed.items, &mut item_starts);
         // An impl nested in a block is visible outside that function. A
         // body edit could therefore affect callers with no reference to it.
         let mut functions = file.functions.iter().peekable();
@@ -1038,6 +1164,15 @@ impl File {
                         .any(|word| token.is_ident(text.as_bytes(), word)))
             {
                 return None;
+            }
+            if !in_body && matches!(token.kind, TokKind::Ident) {
+                let word = std::str::from_utf8(token.bytes(text.as_bytes())).ok()?;
+                if item_keyword(word)
+                    && !item_starts.contains(&offset)
+                    && !type_position_keyword(&file.tokens, index, word, text.as_bytes())
+                {
+                    return None;
+                }
             }
             if matches!(token.kind, TokKind::Ident)
                 && file.tokens.get(index + 1).is_some_and(|t| t.is_punct(b'!'))
@@ -1067,12 +1202,21 @@ impl File {
                 }
             }
         }
+        if parsed
+            .items
+            .iter()
+            .any(|item| matches!(item, Item::Trait(_)))
+        {
+            file.local_trait = Some(parsed);
+        }
         Some(file)
     }
 
     fn items(&mut self, items: &[Item], module: &str, path: &mut Vec<String>) -> Option<()> {
         for item in items {
             match item {
+                // Local trait declarations require a closed dispatch analysis.
+                Item::Trait(_) if module.is_empty() => {}
                 Item::Fn(f) => {
                     self.note_fixture_shadow(&f.sig.ident.to_string());
                     self.function(&f.sig, &f.attrs, &f.block, module)?;
@@ -1331,14 +1475,8 @@ impl File {
         Some(())
     }
 
-    fn changed(
-        &self,
-        text: &str,
-        before: &str,
-        module: &str,
-        changed: &mut HashSet<String>,
-    ) -> Option<bool> {
-        let mut only_tests = true;
+    fn changed(&self, text: &str, before: &str, module: &str) -> Option<Vec<&Function>> {
+        let mut changed = Vec::new();
         let old = Self::parse(before, module)?;
         if old.functions.len() != self.functions.len() {
             return None;
@@ -1349,22 +1487,23 @@ impl File {
                 return None;
             }
             if before.get(left.body.clone())? != text.get(right.body.clone())? {
-                only_tests &= right.test.is_some();
-                changed.insert(right.name.clone());
+                changed.push(right);
             }
             (a, b) = (left.body.end, right.body.end);
         }
-        (before.get(a..)? == text.get(b..)?).then_some(only_tests)
+        (before.get(a..)? == text.get(b..)?).then_some(changed)
     }
 }
 
 /// Rust removes `#[test]` functions from the production build. Only
 /// classify edits to their bodies, never attributes, signatures or helpers.
 pub fn only_test_bodies_changed(before: &str, after: &str) -> bool {
-    let mut changed = HashSet::new();
-    File::parse(after, "").and_then(|file| file.changed(after, before, "", &mut changed))
-        == Some(true)
-        && !changed.is_empty()
+    File::parse(after, "").is_some_and(|file| {
+        file.local_trait.is_none()
+            && file.changed(after, before, "").is_some_and(|changed| {
+                !changed.is_empty() && changed.iter().all(|f| f.test.is_some())
+            })
+    })
 }
 
 impl Index {
@@ -1388,13 +1527,27 @@ impl Index {
         text: &str,
         before: Option<&str>,
     ) -> Option<Vec<Module>> {
+        if self.dispatch.is_some() {
+            return None;
+        }
         let file = File::parse(text, module)?;
+        if let Some(syntax) = &file.local_trait {
+            if self.tokens != 0 || !file.modules.is_empty() {
+                return None;
+            }
+            let changed = file.changed(text, before?, module)?;
+            self.dispatch = Some(dispatch::select(target, syntax, &changed)?);
+            return Some(Vec::new());
+        }
         self.tokens += file.tokens.len();
         if self.tokens > 262_144 {
             return None;
         }
         if let Some(old) = before {
-            self.isolated_test &= file.changed(text, old, module, &mut self.changed)?;
+            for function in file.changed(text, old, module)? {
+                self.isolated_test &= function.test.is_some();
+                self.changed.insert(function.name.clone());
+            }
         }
         self.trait_methods.extend(file.trait_methods);
         self.has_trait_impl |= file.has_trait_impl;
@@ -1873,6 +2026,12 @@ impl Index {
     /// Close the reverse call graph. A candidate exclusion is invalid if the
     /// same exact name must run in even one other harness.
     pub fn finish(mut self, targets: &BTreeSet<&str>) -> Option<Selection> {
+        if let Some(result) = self.dispatch {
+            if targets.len() != 1 || !result.selected.contains_key(*targets.first()?) {
+                return None;
+            }
+            return result.bounded();
+        }
         if self.changed.is_empty() {
             return None;
         }
@@ -1991,15 +2150,21 @@ impl Index {
             names.sort();
             names.dedup();
         }
-        let bytes = result
+        result.bounded()
+    }
+}
+
+impl Selection {
+    fn bounded(self) -> Option<Self> {
+        let bytes = self
             .skip
             .iter()
             .map(|s| s.len() + " --skip=".len())
             .sum::<usize>();
-        if result.skip.is_empty() || bytes + " -- --exact".len() > 8192 {
+        if self.skip.is_empty() || bytes + " -- --exact".len() > 8192 {
             return None;
         }
-        Some(result)
+        Some(self)
     }
 }
 
@@ -3873,5 +4038,106 @@ fn helper() -> Source<{ include_str!("tests/prices.rs").len() }> { Source }
                 .is_none(),
             "signature macros are outside the dependency graph"
         );
+    }
+    #[test]
+    fn dispatch_distinguishes_methods_and_retains_unknown_receivers() {
+        let source = r#"
+            trait Store { fn save(&mut self); fn load(&mut self); }
+            struct A; struct B;
+            impl Store for A { fn save(&mut self) { 1; } fn load(&mut self) {} }
+            impl Store for B { fn save(&mut self) {} fn load(&mut self) { A.save(); } }
+            fn persist<S: Store>(s: &mut S) { s.save(); }
+            fn forward<S: Store>(s: &mut S) { persist(s); }
+            #[test] fn edited() { let mut db = A; forward(&mut db); }
+            #[test] fn same_receiver() { A.load(); }
+            #[test] fn same_method() { let mut db = B; forward(&mut db); }
+            #[test] fn delegates() { B.load(); }
+            #[test] fn unknown() { let db: &mut dyn Store = if true { &mut A } else { &mut B }; db.save(); }
+        "#;
+        let Some(plan) = edit(source, &source.replace("1;", "2;")) else {
+            panic!("expected dispatch selection")
+        };
+        assert_eq!(plan.selected["lib.rs"], ["delegates", "edited", "unknown"]);
+        assert_eq!(
+            plan.skip,
+            ["same_method".into(), "same_receiver".into()].into()
+        );
+        assert!(edit(source, &source.replace("persist(s);", "s.load();")).is_none());
+        assert!(
+            edit(
+                source,
+                &source
+                    .replace("1;", "2;")
+                    .replace("struct A;", "pub struct A;")
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn trait_dispatch_requires_a_closed_harness() {
+        let base = "trait Save { fn save(&self); } struct A; impl Save for A { fn save(&self) { \
+                    1; } } #[test] fn hit() { A.save(); } #[test] fn unrelated() {}";
+        for extra in [
+            "impl Drop for A { fn drop(&mut self) {} }",
+            "mod external;",
+            "use another::A;",
+            "trait Other { fn save(&self); }",
+            "fn helper() {} mod tests { #[test] fn helper() { super::A.save(); } }",
+        ] {
+            let source = format!("{base} {extra}");
+            assert!(
+                edit(&source, &source.replace("1;", "2;")).is_none(),
+                "{extra}"
+            );
+        }
+        let mut index = Index::default();
+        assert!(
+            index
+                .add("lib.rs", "", &base.replace("1;", "2;"), Some(base))
+                .is_some()
+        );
+        assert!(
+            index
+                .add("other.rs", "", "#[test] fn unrelated() {}", None)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn signature_scoped_drop_impl_disables_dispatch() {
+        let source = r#"
+            trait Store { fn save(&self); }
+            struct A; struct B;
+            impl Store for A { fn save(&self) { 1; } }
+            impl Store for B { fn save(&self) { A.save(); } }
+            fn helper(x: [u8; { struct Guard; impl Drop for Guard { fn drop(&mut self) { A.save(); } } 0 }]) -> u8 { x[0] }
+            #[test] fn smoke() { A.save(); }
+            #[test] fn destructor() { let _ = B; }
+        "#;
+        assert!(
+            edit(source, &source.replace("1;", "2;")).is_none(),
+            "signature-scoped Drop implementations must retain the whole harness"
+        );
+    }
+
+    #[test]
+    fn type_position_keywords_preserve_narrowing() {
+        let source = r#"
+            fn unused(_: impl Sized) {}
+            fn pointer(_: fn() -> ()) {}
+            fn generic<const N: usize>() {}
+            fn return_impl() -> impl Sized { () }
+            fn lifetime(_: &'static impl Sized) {}
+            fn raw(_: *const u8) {}
+            fn price() -> u32 { 1 }
+            #[test] fn hit() { price(); }
+            #[test] fn other() {}
+        "#;
+        let Some(plan) = edit(source, &source.replace("{ 1 }", "{ 2 }")) else {
+            panic!("type-position keywords must not disable refinement")
+        };
+        assert_eq!(plan.skip, ["other".to_string()].into());
+        assert_eq!(plan.selected["lib.rs"], ["hit"]);
     }
 }
