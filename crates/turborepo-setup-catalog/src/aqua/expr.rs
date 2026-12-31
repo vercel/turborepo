@@ -18,6 +18,60 @@ enum Tok {
     Or,
 }
 
+fn decode_escaped(raw: &str) -> Result<String, String> {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            let ch = raw[i..].chars().next().ok_or("invalid unicode")?;
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        i += 1;
+        let escaped = *bytes.get(i).ok_or("unterminated escape")?;
+        i += 1;
+        match escaped {
+            b'"' => out.push('"'),
+            b'\\' => out.push('\\'),
+            b'/' => out.push('/'),
+            b'b' => out.push('\u{0008}'),
+            b'f' => out.push('\u{000C}'),
+            b'n' => out.push('\n'),
+            b'r' => out.push('\r'),
+            b't' => out.push('\t'),
+            b'u' => {
+                let hex = bytes.get(i..i + 4).ok_or("unterminated unicode escape")?;
+                let hex = std::str::from_utf8(hex).map_err(|_| "invalid unicode escape")?;
+                let first = u16::from_str_radix(hex, 16).map_err(|_| "invalid unicode escape")?;
+                i += 4;
+                let code = if (0xD800..=0xDBFF).contains(&first) {
+                    if bytes.get(i..i + 2) != Some(b"\\u".as_slice()) {
+                        return Err("unpaired unicode surrogate".into());
+                    }
+                    let hex = bytes
+                        .get(i + 2..i + 6)
+                        .ok_or("unterminated unicode escape")?;
+                    let hex = std::str::from_utf8(hex).map_err(|_| "invalid unicode escape")?;
+                    let second =
+                        u16::from_str_radix(hex, 16).map_err(|_| "invalid unicode escape")?;
+                    if !(0xDC00..=0xDFFF).contains(&second) {
+                        return Err("unpaired unicode surrogate".into());
+                    }
+                    i += 6;
+                    0x1_0000 + (((first as u32) - 0xD800) << 10) + ((second as u32) - 0xDC00)
+                } else {
+                    first as u32
+                };
+                out.push(char::from_u32(code).ok_or("invalid unicode escape")?);
+            }
+            _ => return Err("invalid escape".into()),
+        }
+    }
+    Ok(out)
+}
+
 fn lex(code: &str) -> Result<Vec<Tok>, String> {
     let mut tokens = Vec::new();
     let bytes = code.as_bytes();
@@ -92,13 +146,7 @@ fn lex(code: &str) -> Result<Vec<Tok>, String> {
                             }
                         }
                         b'"' => {
-                            let raw = &code[start..i];
-                            let value = raw
-                                .replace("\\\\", "\\")
-                                .replace("\\n", "\n")
-                                .replace("\\r", "\r")
-                                .replace("\\t", "\t")
-                                .replace("\\\"", "\"");
+                            let value = decode_escaped(&code[start..i])?;
                             tokens.push(Tok::Str(value));
                             i += 1;
                             break;

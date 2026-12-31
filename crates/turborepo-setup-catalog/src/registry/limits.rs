@@ -450,13 +450,35 @@ pub(super) fn decode_binary(yaml: &str) -> Result<Cow<'_, str>, Problem> {
         return Ok(Cow::Borrowed(yaml));
     }
     let lines: Vec<&str> = yaml.split_inclusive('\n').collect();
+    let mut offsets = Vec::with_capacity(lines.len());
+    let mut total = 0usize;
+    for line in &lines {
+        offsets.push(total);
+        total += line.len();
+    }
     let mut out: Option<String> = None;
+    let mut block_indent: Option<usize> = None;
     let mut index = 0;
     while index < lines.len() {
         let line = lines[index];
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        if let Some(active) = block_indent {
+            if line.trim().is_empty() || indent > active {
+                if let Some(out) = out.as_mut() {
+                    out.push_str(line);
+                }
+                index += 1;
+                continue;
+            }
+            block_indent = None;
+        }
         let Some(at) = tag_position(line) else {
             if let Some(out) = out.as_mut() {
                 out.push_str(line);
+            }
+            let trimmed = line.trim_end();
+            if trimmed.ends_with('|') || trimmed.ends_with('>') {
+                block_indent = Some(indent);
             }
             index += 1;
             continue;
@@ -465,9 +487,11 @@ pub(super) fn decode_binary(yaml: &str) -> Result<Cow<'_, str>, Problem> {
         let column = line[..at].chars().count() + 1;
         let after = &line[at + "!!binary".len()..];
         let trimmed = after.trim_start_matches([' ', '\t']);
-        let (value_text, consumed_lines) = if let Some(rest) = trimmed.strip_prefix('"') {
-            let end = find_quote_end(rest, '"');
-            let Some(end) = end else {
+        let value_start = at + "!!binary".len() + (after.len() - trimmed.len());
+        let mut is_block = false;
+        let (value_text, consumed_lines, token_end) = if let Some(rest) = trimmed.strip_prefix('"')
+        {
+            let Some(end) = find_quote_end(rest, '"') else {
                 return Err(Problem::Malformed {
                     at: Some(Position {
                         line: line_no as u64,
@@ -475,12 +499,12 @@ pub(super) fn decode_binary(yaml: &str) -> Result<Cow<'_, str>, Problem> {
                     }),
                 });
             };
-            (rest[..end].to_owned(), 1)
+            (rest[..end].to_owned(), 1, value_start + 1 + end + 1)
         } else if let Some(rest) = trimmed.strip_prefix('\'') {
             let end = rest.find('\'').unwrap_or(rest.len());
-            (rest[..end].to_owned(), 1)
+            (rest[..end].to_owned(), 1, value_start + 1 + end + 1)
         } else if trimmed.starts_with('|') || trimmed.starts_with('>') || trimmed.is_empty() {
-            let indent = line.len() - line.trim_start_matches(' ').len();
+            is_block = true;
             let mut block = String::new();
             let mut used = 1;
             while index + used < lines.len() {
@@ -497,10 +521,10 @@ pub(super) fn decode_binary(yaml: &str) -> Result<Cow<'_, str>, Problem> {
                     break;
                 }
             }
-            (block, used)
+            (block, used, line.trim_end_matches(['\r', '\n']).len())
         } else {
             let end = trimmed.find(" #").unwrap_or(trimmed.len());
-            (trimmed[..end].trim().to_owned(), 1)
+            (trimmed[..end].trim().to_owned(), 1, value_start + end)
         };
         let bytes = decode_base64(&value_text).map_err(|()| Problem::Malformed {
             at: Some(Position {
@@ -514,19 +538,23 @@ pub(super) fn decode_binary(yaml: &str) -> Result<Cow<'_, str>, Problem> {
                 column: column as u64,
             }),
         })?;
-        let prefix_len: usize = lines[..index].iter().map(|l| l.len()).sum();
-        let out = out.get_or_insert_with(|| yaml[..prefix_len].to_owned());
+        let out = out.get_or_insert_with(|| yaml[..offsets[index]].to_owned());
         out.push_str(&line[..at]);
         out.push_str(&yaml_quote(&decoded));
-        if let Some(newline) = line.strip_suffix('\n') {
-            let _ = newline;
-            out.push_str(if line.ends_with("\r\n") { "\r\n" } else { "\n" });
-        }
-        for offset in 1..consumed_lines {
-            if let Some(line) = lines.get(index + offset)
-                && line.ends_with('\n')
-            {
-                out.push_str(if line.ends_with("\r\n") { "\r\n" } else { "\n" });
+        if consumed_lines == 1 && !is_block {
+            out.push_str(&line[token_end..]);
+        } else {
+            if line.ends_with("\r\n") {
+                out.push_str("\r\n");
+            } else if line.ends_with('\n') {
+                out.push('\n');
+            }
+            for offset in 1..consumed_lines {
+                if let Some(line) = lines.get(index + offset)
+                    && line.ends_with('\n')
+                {
+                    out.push_str(if line.ends_with("\r\n") { "\r\n" } else { "\n" });
+                }
             }
         }
         index += consumed_lines;
@@ -575,11 +603,12 @@ fn tag_position(line: &str) -> Option<usize> {
             b'\'' => in_single = true,
             b'#' => in_comment = true,
             b'!' if line[i..].starts_with("!!binary") => {
-                let boundary = i == 0
-                    || matches!(
-                        bytes[i - 1],
-                        b' ' | b'\t' | b':' | b'-' | b'[' | b'{' | b','
-                    );
+                let mut before = i;
+                while before > 0 && matches!(bytes[before - 1], b' ' | b'\t') {
+                    before -= 1;
+                }
+                let boundary = before == 0
+                    || matches!(bytes[before - 1], b':' | b'-' | b',' | b'[' | b'{' | b'?');
                 let after = bytes.get(i + "!!binary".len()).copied();
                 let ends = after.is_none_or(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
                 if boundary && ends {
