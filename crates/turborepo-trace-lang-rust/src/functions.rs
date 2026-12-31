@@ -1235,7 +1235,16 @@ impl File {
         for item in items {
             match item {
                 // Local trait declarations require a closed dispatch analysis.
-                Item::Trait(_) => self.local_trait = true,
+                Item::Trait(t) => {
+                    self.local_trait = true;
+                    for member in &t.items {
+                        if let syn::TraitItem::Fn(f) = member
+                            && let Some(block) = &f.default
+                        {
+                            self.function(&f.sig, &f.attrs, block, module)?;
+                        }
+                    }
+                }
                 Item::Fn(f) => {
                     self.note_fixture_shadow(&f.sig.ident.to_string());
                     self.function(&f.sig, &f.attrs, &f.block, module)?;
@@ -4219,6 +4228,239 @@ fn helper() -> Source<{ include_str!("tests/prices.rs").len() }> { Source }
         );
         let opaque = source.replace("n: u32 }", "n: External }");
         assert!(edit(&opaque, &opaque.replace("self.n", "0")).is_none());
+    }
+
+    #[test]
+    fn dispatch_separates_defaults_overrides_and_supertrait_calls() {
+        let source = r#"trait Base { fn value(&self) -> u32; }
+trait Store: Base {
+ fn save(&self) -> u32 { 11 }
+ fn check(&self) -> u32 { self.save() }
+ fn load(&self) -> u32 { self.value() }
+}
+struct A; struct B;
+impl Base for A { fn value(&self) -> u32 { 21 } }
+impl Base for B { fn value(&self) -> u32 { 22 } }
+impl Store for A {}
+impl Store for B { fn save(&self) -> u32 { 12 } }
+fn persist<T:Store>(db:T) -> u32 { db.check() }
+#[test] fn inherited() { assert_eq!(A.save(),11); }
+#[test] fn overridden() { assert_eq!(B.save(),12); }
+#[test] fn through_a() { assert_eq!(persist(A),11); }
+#[test] fn through_b() { assert_eq!(persist(B),12); }
+#[test] fn parent_a() { assert_eq!(A.load(),21); }
+#[test] fn parent_b() { assert_eq!(B.load(),22); }
+#[test] fn explicit() { assert_eq!(Store::save(&A), 11); }
+#[test] fn qualified() { assert_eq!(<B as Store>::save(&B), 12); }
+"#;
+        for (value, expected) in [
+            (11, vec!["explicit", "inherited", "through_a"]),
+            (12, vec!["overridden", "qualified", "through_b"]),
+            (21, vec!["parent_a"]),
+            (22, vec!["parent_b"]),
+        ] {
+            let Some(plan) = edit(source, &source.replace(&format!("{{ {value} }}"), "{ 0 }"))
+            else {
+                panic!("missing dispatch for {value}")
+            };
+            assert_eq!(plan.selected["lib.rs"], expected);
+        }
+        for unsupported in [
+            source.replace("Store: Base", "Store: External"),
+            source.replace(
+                "fn save(&self) -> u32 { 12 }",
+                "#[cfg(test)] fn save(&self) -> u32 { 12 }",
+            ),
+        ] {
+            assert!(edit(&unsupported, &unsupported.replace("{ 11 }", "{ 0 }")).is_none());
+        }
+    }
+
+    #[test]
+    fn dispatch_retains_parent_method_under_mut_supertrait_collision() {
+        let source = r#"
+            trait Parent { fn check(&self) -> u32; }
+            trait Child: Parent { fn check(&mut self) -> u32; }
+            struct A;
+            impl Parent for A { fn check(&self) -> u32 { 1 } }
+            impl Child for A { fn check(&mut self) -> u32 { 2 } }
+            fn via_ref<T: Child>(x: &T) -> u32 { x.check() }
+            fn via_mut<T: Child>(x: &mut T) -> u32 { x.check() }
+            fn via_dyn(x: &dyn Child) -> u32 { x.check() }
+            #[test] fn direct() { assert_eq!(Parent::check(&A), 1); }
+            #[test] fn regression() { assert_eq!(via_ref(&A), 1); }
+            #[test] fn dynamic() { assert_eq!(via_dyn(&A), 1); }
+            #[test] fn mutating() { let mut a = A; assert_eq!(via_mut(&mut a), 2); }
+            #[test] fn unrelated() { 4; }
+        "#;
+        let Some(plan) = edit(source, &source.replace("{ 1 }", "{ 0 }")) else {
+            panic!("missing dispatch plan")
+        };
+        assert_eq!(
+            plan.selected["lib.rs"],
+            ["direct", "dynamic", "mutating", "regression"],
+            "supertrait method collisions must retain tests for every receiver mutability"
+        );
+        assert_eq!(plan.skip, ["unrelated".into()].into());
+    }
+
+    #[test]
+    fn dispatch_retains_parent_method_under_reverse_supertrait_collision() {
+        let source = r#"
+            trait Parent { fn check(&mut self) -> u32; }
+            trait Child: Parent { fn check(&self) -> u32; }
+            struct A;
+            impl Parent for A { fn check(&mut self) -> u32 { 1 } }
+            impl Child for A { fn check(&self) -> u32 { 2 } }
+            fn via_ref<T: Child>(x: &T) -> u32 { x.check() }
+            fn via_mut<T: Child>(x: &mut T) -> u32 { x.check() }
+            #[test] fn direct() { assert_eq!(Parent::check(&mut A), 1); }
+            #[test] fn immutable() { assert_eq!(via_ref(&A), 2); }
+            #[test] fn regression() { let mut a = A; assert_eq!(via_mut(&mut a), 1); }
+            #[test] fn unrelated() { 4; }
+        "#;
+        let Some(plan) = edit(source, &source.replace("{ 1 }", "{ 0 }")) else {
+            panic!("missing dispatch plan")
+        };
+        assert_eq!(
+            plan.selected["lib.rs"],
+            ["direct", "immutable", "regression"],
+            "reverse child &self and parent &mut self collisions must retain tests"
+        );
+        assert_eq!(plan.skip, ["unrelated".into()].into());
+    }
+
+    #[test]
+    fn dispatch_bounds_dense_supertrait_graph_traversal() {
+        let part = format!("m{}", "a".repeat(200));
+        let module = format!("{part}::{part}::{part}");
+        let mut source = format!("mod {part} {{ mod {part} {{ mod {part} {{\n");
+        source.push_str("pub struct A;\n");
+        source.push_str("pub trait T0 { fn check(&self) -> u32; fn changed(&self) -> u32; }\n");
+        for i in 1..100 {
+            let parents = (0..i)
+                .map(|j| format!("T{j}"))
+                .collect::<Vec<_>>()
+                .join(" + ");
+            source.push_str(&format!("pub trait T{i}: {parents} {{}}\n"));
+        }
+        source.push_str("pub trait Unrelated { fn check(&self) -> u32; }\n");
+        source.push_str(
+            "impl T0 for A { fn check(&self) -> u32 { 2 } fn changed(&self) -> u32 { 1 } }\n",
+        );
+        for i in 1..100 {
+            source.push_str(&format!("impl T{i} for A {{}}\n"));
+        }
+        source.push_str("impl Unrelated for A { fn check(&self) -> u32 { 3 } }\n");
+        source.push_str("fn call<T: T99>(x: &T) -> u32 { x.check() }\n");
+        source.push_str("#[test] fn direct() { assert_eq!(T0::changed(&A), 1); }\n");
+        source.push_str("#[test] fn unrelated() { 4; }\n");
+        source.push_str("#[test] fn dense() { ");
+        for _ in 0..1000 {
+            source.push_str("call(&A); ");
+        }
+        source.push_str("}\n}\n}\n}\n");
+        let Some(plan) = edit(&source, &source.replace("{ 1 }", "{ 0 }")) else {
+            panic!("missing dispatch plan")
+        };
+        assert_eq!(
+            plan.selected["lib.rs"],
+            [format!("{module}::dense"), format!("{module}::direct")],
+            "dense supertrait walks must charge the shared evaluation budget"
+        );
+        assert_eq!(plan.skip, [format!("{module}::unrelated")].into());
+    }
+
+    #[test]
+    fn dispatch_clears_default_trait_interfaces_from_concrete_returns() {
+        let source = r#"
+            trait OutOfScope {
+                fn me_ref(&self) -> &Self { self }
+                fn me_value(self) -> Self { self }
+                fn check(&self) -> u32 { 2 }
+            }
+            trait Imported { fn check(&self) -> u32; }
+            struct A;
+            impl OutOfScope for A {}
+            impl Imported for A { fn check(&self) -> u32 { 1 } }
+            mod hidden {
+                use super::{A, OutOfScope};
+                pub fn via_ref(a: &A) -> &A { a.me_ref() }
+                pub fn via_value(a: A) -> A { a.me_value() }
+            }
+            mod tests {
+                use super::{A, Imported, hidden};
+                #[test] fn by_ref() { let value = hidden::via_ref(&A); assert_eq!(value.check(), 1); }
+                #[test] fn by_value() { let value = hidden::via_value(A); assert_eq!(value.check(), 1); }
+                #[test] fn direct() { assert_eq!(Imported::check(&A), 1); }
+                #[test] fn unrelated() { 4; }
+            }
+        "#;
+        let Some(plan) = edit(source, &source.replace("1 }", "0 }")) else {
+            panic!("missing dispatch plan")
+        };
+        assert_eq!(
+            plan.selected["lib.rs"],
+            ["tests::by_ref", "tests::by_value", "tests::direct"],
+            "default Self/&Self returns must not leak the declaring trait interface"
+        );
+        assert_eq!(plan.skip, ["tests::unrelated".into()].into());
+    }
+
+    #[test]
+    fn dispatch_tracks_trait_interface_through_trait_object_upcasts() {
+        let source = r#"
+            trait Parent { fn check(&self) -> u32; }
+            trait Child: Parent { fn check(&self) -> u32; }
+            struct A;
+            impl Parent for A { fn check(&self) -> u32 { 1 } }
+            impl Child for A { fn check(&self) -> u32 { 2 } }
+            fn upcast(x: &dyn Child) -> &dyn Parent { x }
+            fn from_child(child: &dyn Child) -> u32 {
+                let parent: &dyn Parent = child;
+                parent.check()
+            }
+            fn from_parent(parent: &dyn Parent) -> u32 { parent.check() }
+            #[test] fn smoke() { assert_eq!(from_parent(&A), 1); }
+            #[test] fn typed_local() { assert_eq!(from_child(&A), 1); }
+            #[test] fn returned() { assert_eq!(upcast(&A).check(), 1); }
+            #[test] fn child_ok() { let child: &dyn Child = &A; assert_eq!(child.check(), 2); }
+            #[test] fn unrelated() { 4; }
+        "#;
+        let Some(plan) = edit(source, &source.replace("{ 1 }", "{ 0 }")) else {
+            panic!("missing dispatch plan")
+        };
+        assert_eq!(
+            plan.selected["lib.rs"],
+            ["child_ok", "returned", "smoke", "typed_local"],
+            "supertrait method collisions must retain affected tests"
+        );
+        assert_eq!(plan.skip, ["unrelated".into()].into());
+    }
+
+    #[test]
+    fn dispatch_resolves_self_calls_in_trait_defaults() {
+        let source = r#"
+            trait Store {
+                fn save(&self) -> u32 { 11 }
+                fn check(&self) -> u32 { Self::save(self) }
+            }
+            struct A;
+            impl A { fn save(_: &Self) -> u32 { 99 } }
+            impl Store for A {}
+            #[test] fn check() { assert_eq!(A.check(), 11); }
+            #[test] fn explicit() { assert_eq!(Store::save(&A), 11); }
+            #[test] fn unrelated() { 4; }
+        "#;
+        let Some(plan) = edit(source, &source.replace("{ 11 }", "{ 0 }")) else {
+            panic!("missing dispatch plan")
+        };
+        assert_eq!(
+            plan.selected["lib.rs"],
+            ["check", "explicit"],
+            "Self::method in a trait default must resolve to the trait method"
+        );
+        assert_eq!(plan.skip, ["unrelated".into()].into());
     }
 
     #[test]
