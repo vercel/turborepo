@@ -239,14 +239,16 @@ impl GlobCase {
 }
 
 fn glob_case() -> impl Strategy<Value = GlobCase> {
-    let pattern = prop::collection::vec(pattern_segment(), 1..5).prop_filter(
-        "no adjacent ** segments",
-        |segments| {
-            !segments
-                .windows(2)
-                .any(|window| window[0] == "**" && window[1] == "**")
-        },
-    );
+    let pattern = prop::collection::vec(pattern_segment(), 1..5).prop_map(|segments| {
+        let mut normalized: Vec<String> = Vec::with_capacity(segments.len());
+        for segment in segments {
+            if segment == "**" && normalized.last().map(String::as_str) == Some("**") {
+                continue;
+            }
+            normalized.push(segment);
+        }
+        normalized
+    });
     let path = prop::collection::vec(owned_segments(PATH_SEGMENTS), 0..5);
     (pattern, path).prop_map(|(pattern_segments, path_segments)| GlobCase {
         pattern_segments,
@@ -465,11 +467,26 @@ fn verify_fix_idempotent(tokens: &PatternTokens) -> Result<(), String> {
     Ok(())
 }
 
+const NORMALIZED_WITHOUT_GLOBSTAR: &[&str] = &["*", "a", "猫", "?", "*.ts", "a*"];
 const NORMALIZED_REWRITE_SEGMENTS: &[&str] = &["**", "*", "a", "猫", "?", "*.ts", "a*"];
 const MALFORMED_REWRITE_SEGMENTS: &[&str] = &["**a", "a**", "a**b", "**a**"];
 
 fn is_malformed_rewrite_segment(segment: &str) -> bool {
     MALFORMED_REWRITE_SEGMENTS.contains(&segment)
+}
+
+// `fix_glob_pattern` uses single-match regex `.replace` passes rather than
+// `.replace_all`, so idempotence only holds for patterns requiring at most one
+// malformed-segment rewrite and no separate `**` / `**/**` collisions.
+fn supported_rewrite_tokens(tokens: &[&'static str]) -> bool {
+    let malformed = tokens
+        .iter()
+        .filter(|segment| is_malformed_rewrite_segment(segment))
+        .count();
+    let adjacent_globstars = tokens
+        .windows(2)
+        .any(|window| window[0] == "**" && window[1] == "**");
+    malformed <= 1 && !adjacent_globstars && !(malformed == 1 && tokens.contains(&"**"))
 }
 
 #[test]
@@ -481,14 +498,7 @@ fn fix_glob_pattern_is_idempotent_on_supported_rewrites() {
         .collect();
     let mut checked = 0;
     for tokens in token_sequences(&alphabet, 3) {
-        let malformed = tokens
-            .iter()
-            .filter(|segment| is_malformed_rewrite_segment(segment))
-            .count();
-        let adjacent_globstars = tokens
-            .windows(2)
-            .any(|window| window[0] == "**" && window[1] == "**");
-        if malformed > 1 || adjacent_globstars || (malformed == 1 && tokens.contains(&"**")) {
+        if !supported_rewrite_tokens(&tokens) {
             continue;
         }
         verify_fix_idempotent(&tokens).unwrap();
@@ -518,63 +528,72 @@ fn fix_glob_pattern_is_idempotent_on_supported_rewrites() {
     }
 }
 
-fn rewrite_segment() -> impl Strategy<Value = &'static str> {
+fn rewrite_tokens() -> impl Strategy<Value = PatternTokens> {
+    let normalized_only = prop::collection::vec(
+        prop::sample::select(NORMALIZED_REWRITE_SEGMENTS.to_vec()),
+        1..7,
+    )
+    .prop_map(|tokens| {
+        let mut out: PatternTokens = Vec::with_capacity(tokens.len());
+        for token in tokens {
+            if token == "**" && out.last() == Some(&"**") {
+                continue;
+            }
+            out.push(token);
+        }
+        out
+    });
+    let single_malformed = (
+        prop::collection::vec(
+            prop::sample::select(NORMALIZED_WITHOUT_GLOBSTAR.to_vec()),
+            0..6,
+        ),
+        prop::sample::select(MALFORMED_REWRITE_SEGMENTS.to_vec()),
+        any::<prop::sample::Index>(),
+    )
+        .prop_map(|(mut tokens, malformed, index)| {
+            let insert_at = index.index(tokens.len() + 1);
+            tokens.insert(insert_at, malformed);
+            tokens
+        });
     prop_oneof![
-        3 => prop::sample::select(NORMALIZED_REWRITE_SEGMENTS.to_vec()),
-        1 => prop::sample::select(MALFORMED_REWRITE_SEGMENTS.to_vec()),
+        1 => normalized_only,
+        1 => single_malformed,
     ]
 }
 
-fn supported_rewrite_tokens(tokens: &[&'static str]) -> bool {
-    let malformed = tokens
-        .iter()
-        .filter(|segment| is_malformed_rewrite_segment(segment))
-        .count();
-    let adjacent_globstars = tokens
-        .windows(2)
-        .any(|window| window[0] == "**" && window[1] == "**");
-    malformed <= 1 && !adjacent_globstars && !(malformed == 1 && tokens.contains(&"**"))
-}
-
-fn rewrite_tokens() -> impl Strategy<Value = PatternTokens> {
-    prop::collection::vec(rewrite_segment(), 1..7)
-        .prop_filter("supported rewrite tokens", |tokens| {
-            supported_rewrite_tokens(tokens)
-        })
-}
-
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
-
     #[test]
     fn fix_glob_pattern_is_idempotent_on_generated_rewrites(tokens in rewrite_tokens()) {
+        prop_assert!(supported_rewrite_tokens(&tokens));
         verify_fix_idempotent(&tokens).map_err(TestCaseError::fail)?;
     }
 }
 
 #[derive(Clone, Debug)]
-struct CollapseCase {
+struct SlashPathCase {
     leading_slash: bool,
     segments: Vec<&'static str>,
 }
 
 const GENERATED_PATH_SEGMENTS: &[&str] = &["a", "b", ".", "..", "", "猫"];
+// `:` is intentionally excluded: `ValidatedGlob::from_str` unconditionally
+// escapes `:` to `\:` on Unix (so repeated parsing is not idempotent) and
+// rejects `:` on Windows.
+const VALIDATED_GLOB_SEGMENTS: &[&str] = &["a", "b", ".", "..", "", "猫", "*", "?", "**"];
 
-fn collapse_case() -> impl Strategy<Value = CollapseCase> {
+fn slash_path_case(alphabet: &'static [&'static str]) -> impl Strategy<Value = SlashPathCase> {
     (
         any::<bool>(),
-        prop::collection::vec(
-            prop::sample::select(GENERATED_PATH_SEGMENTS.to_vec()),
-            1..10,
-        ),
+        prop::collection::vec(prop::sample::select(alphabet.to_vec()), 1..10),
     )
-        .prop_map(|(leading_slash, segments)| CollapseCase {
+        .prop_map(|(leading_slash, segments)| SlashPathCase {
             leading_slash,
             segments,
         })
 }
 
-impl CollapseCase {
+impl SlashPathCase {
     fn input(&self) -> String {
         format!(
             "{}{}",
@@ -584,42 +603,55 @@ impl CollapseCase {
     }
 }
 
-fn reference_collapse(raw: &str) -> Option<String> {
+fn reference_collapse(raw: &str) -> Option<(String, usize)> {
     let is_root = raw.starts_with('/');
     let mut changed = false;
+    let mut lowest_index: Option<usize> = None;
     let mut stack: Vec<&str> = Vec::new();
     for segment in raw.trim_start_matches('/').split('/') {
         match segment {
             ".." => {
                 stack.pop()?;
                 changed = true;
+                lowest_index = Some(lowest_index.map_or(stack.len(), |prev| prev.min(stack.len())));
             }
             "." => {
                 changed = true;
+                lowest_index = Some(lowest_index.map_or(stack.len(), |prev| prev.min(stack.len())));
             }
-            other => stack.push(other),
+            other => {
+                stack.push(other);
+                if let Some(lowest) = lowest_index.as_mut() {
+                    *lowest = (*lowest).min(stack.len());
+                }
+            }
         }
     }
+    let lowest = lowest_index.unwrap_or(stack.len());
     if !changed {
-        return Some(raw.to_owned());
+        return Some((raw.to_owned(), lowest));
     }
-    Some(if is_root {
+    // When a rooted path collapses all the way to an empty stack (e.g. `/.` or
+    // `/a/..`), `collapse_path` joins `once("").chain([])` to `""` rather than
+    // `"/"`.
+    let collapsed = if is_root && !stack.is_empty() {
         format!("/{}", stack.join("/"))
     } else {
         stack.join("/")
-    })
+    };
+    Some((collapsed, lowest))
 }
 
-fn verify_collapse(case: &CollapseCase) -> Result<(), String> {
+fn verify_collapse(case: &SlashPathCase) -> Result<(), String> {
     let input = case.input();
-    let actual = collapse_path(&input).map(|(collapsed, _)| collapsed.into_owned());
+    let actual = collapse_path(&input).map(|(collapsed, lowest)| (collapsed.into_owned(), lowest));
     let expected = reference_collapse(&input);
-    if actual != expected && !(input.starts_with('/') && expected.as_deref() == Some("/")) {
+    if actual != expected {
         return Err(format!(
             "input={input:?} expected={expected:?} actual={actual:?}"
         ));
     }
-    if let Some(normalized) = actual {
+    if let Some((normalized, _)) = actual {
         let again = collapse_path(&normalized).map(|(collapsed, _)| collapsed.into_owned());
         if again.as_deref() != Some(normalized.as_str()) {
             return Err(format!(
@@ -636,7 +668,7 @@ fn collapse_path_matches_reference_and_is_idempotent() {
     let mut checked = 0;
     for leading_slash in [false, true] {
         for segments in token_sequences(&alphabet, 3) {
-            verify_collapse(&CollapseCase {
+            verify_collapse(&SlashPathCase {
                 leading_slash,
                 segments,
             })
@@ -648,47 +680,15 @@ fn collapse_path_matches_reference_and_is_idempotent() {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
-
     #[test]
     fn collapse_path_matches_reference_and_is_idempotent_on_generated_cases(
-        case in collapse_case(),
+        case in slash_path_case(GENERATED_PATH_SEGMENTS),
     ) {
         verify_collapse(&case).map_err(TestCaseError::fail)?;
     }
 }
 
-#[derive(Clone, Debug)]
-struct ValidatedGlobCase {
-    leading_slash: bool,
-    segments: Vec<&'static str>,
-}
-
-fn validated_glob_case() -> impl Strategy<Value = ValidatedGlobCase> {
-    (
-        any::<bool>(),
-        prop::collection::vec(
-            prop::sample::select(GENERATED_PATH_SEGMENTS.to_vec()),
-            1..10,
-        ),
-    )
-        .prop_map(|(leading_slash, segments)| ValidatedGlobCase {
-            leading_slash,
-            segments,
-        })
-}
-
-impl ValidatedGlobCase {
-    fn input(&self) -> String {
-        format!(
-            "{}{}",
-            if self.leading_slash { "/" } else { "" },
-            self.segments.join("/")
-        )
-    }
-}
-
-fn verify_validated_glob(case: &ValidatedGlobCase) -> Result<(), String> {
+fn verify_validated_glob(case: &SlashPathCase) -> Result<(), String> {
     let input = case.input();
     let first = ValidatedGlob::from_str(&input).map_err(|error| error.to_string())?;
     let second = ValidatedGlob::from_str(first.as_str()).map_err(|error| error.to_string())?;
@@ -704,11 +704,11 @@ fn verify_validated_glob(case: &ValidatedGlobCase) -> Result<(), String> {
 
 #[test]
 fn validated_glob_normalization_is_idempotent() {
-    let alphabet = ["a", "b", ".", "..", ""];
+    let alphabet = ["a", "b", ".", "..", "", "*"];
     let mut checked = 0;
     for leading_slash in [false, true] {
         for segments in token_sequences(&alphabet, 3) {
-            verify_validated_glob(&ValidatedGlobCase {
+            verify_validated_glob(&SlashPathCase {
                 leading_slash,
                 segments,
             })
@@ -716,23 +716,19 @@ fn validated_glob_normalization_is_idempotent() {
             checked += 1;
         }
     }
-    assert!(checked > 300, "checked={checked}");
+    assert!(checked > 500, "checked={checked}");
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
-
     #[test]
     fn validated_glob_normalization_is_idempotent_on_generated_cases(
-        case in validated_glob_case(),
+        case in slash_path_case(VALIDATED_GLOB_SEGMENTS),
     ) {
         verify_validated_glob(&case).map_err(TestCaseError::fail)?;
     }
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
-
     #[test]
     fn independent_matcher_agrees_on_generated_cases(case in glob_case()) {
         verify_glob_case(&case).map_err(TestCaseError::fail)?;

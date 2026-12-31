@@ -233,7 +233,11 @@ fn from_system_path_normalizes_supported_relative_paths() {
             };
             assert_eq!(anchored.as_str(), expected, "input={input:?}");
             assert_eq!(anchored.to_unix().as_str(), base, "input={input:?}");
-            let again = AnchoredSystemPathBuf::from_system_path(Path::new(&input)).unwrap();
+            // Feed the normalized unix representation back in to check idempotence
+            // across platforms (`from_system_path` rejects `\` on Windows).
+            let normalized = anchored.to_unix();
+            let again =
+                AnchoredSystemPathBuf::from_system_path(Path::new(normalized.as_str())).unwrap();
             assert_eq!(again, anchored, "input={input:?}");
             checked += 1;
         }
@@ -270,8 +274,6 @@ fn owned_segments(segments: &'static [&'static str]) -> impl Strategy<Value = St
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
-
     #[test]
     fn generated_paths_keep_round_trips_under_long_sequences(
         base in prop::collection::vec(owned_segments(GENERATED_SEGMENTS), 0..4),
