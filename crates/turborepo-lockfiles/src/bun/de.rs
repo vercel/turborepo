@@ -1,6 +1,9 @@
 use std::collections::VecDeque;
 
-use serde::Deserialize;
+use serde::{
+    Deserialize,
+    de::{self, MapAccess, Visitor},
+};
 
 use super::{PackageEntry, PackageInfo, is_git_or_github_package};
 use crate::bun::RootInfo;
@@ -9,13 +12,46 @@ impl<'de> Deserialize<'de> for PackageEntry {
     where
         D: serde::Deserializer<'de>,
     {
-        use serde::de;
-        #[derive(Deserialize)]
-        #[serde(untagged)]
         enum Vals {
             Str(String),
             Info(Box<PackageInfo>),
         }
+
+        impl<'de> Deserialize<'de> for Vals {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct ValsVisitor;
+
+                impl<'de> Visitor<'de> for ValsVisitor {
+                    type Value = Vals;
+
+                    fn expecting(
+                        &self,
+                        formatter: &mut std::fmt::Formatter<'_>,
+                    ) -> std::fmt::Result {
+                        formatter.write_str("a string or package info map")
+                    }
+
+                    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                        Ok(Vals::Str(value.to_owned()))
+                    }
+
+                    fn visit_string<E: serde::de::Error>(
+                        self,
+                        value: String,
+                    ) -> Result<Self::Value, E> {
+                        Ok(Vals::Str(value))
+                    }
+
+                    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                        PackageInfo::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                            .map(|info| Vals::Info(Box::new(info)))
+                    }
+                }
+
+                deserializer.deserialize_any(ValsVisitor)
+            }
+        }
+
         let mut vals = VecDeque::<Vals>::deserialize(deserializer)?;
 
         let key = vals
@@ -36,11 +72,19 @@ impl<'de> Deserialize<'de> for PackageEntry {
 
         if key.ends_with("@root:") {
             let root = vals.pop_front().and_then(|val| {
-                serde_json::from_value::<RootInfo>(match val {
-                    Vals::Info(info) => serde_json::to_value(info.other).ok()?,
-                    _ => return None,
-                })
-                .ok()
+                let Vals::Info(info) = val else {
+                    return None;
+                };
+                let bin = match info.other.get("bin") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(value) => Some(value.clone()),
+                };
+                let bin_dir = match info.other.get("binDir") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(value)) => Some(value.clone()),
+                    Some(_) => return None,
+                };
+                Some(RootInfo { bin, bin_dir })
             });
             return Ok(Self {
                 ident: key,

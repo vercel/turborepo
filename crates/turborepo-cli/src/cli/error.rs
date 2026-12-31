@@ -23,78 +23,78 @@ pub enum Error {
     NoCommand,
     #[error(transparent)]
     #[diagnostic(transparent)]
-    Setup(#[from] crate::commands::setup::Error),
+    Setup(Box<crate::commands::setup::Error>),
     #[error(transparent)]
     #[diagnostic(transparent)]
-    Exec(#[from] crate::commands::exec::Error),
+    Exec(Box<crate::commands::exec::Error>),
     #[error("Query server not available. The turbo query command requires the full turbo binary.")]
     QueryNotAvailable,
     #[error("{0}")]
-    Bin(#[from] bin::Error),
+    Bin(#[source] Box<bin::Error>),
     #[error(transparent)]
-    Boundaries(#[from] turborepo_boundaries::Error),
-    #[error(transparent)]
-    #[diagnostic(transparent)]
-    Trace(#[from] turborepo_trace::Error),
-    #[error(transparent)]
-    Path(#[from] turbopath::PathError),
+    Boundaries(Box<turborepo_boundaries::Error>),
     #[error(transparent)]
     #[diagnostic(transparent)]
-    Config(#[from] crate::config::Error),
+    Trace(Box<turborepo_trace::Error>),
     #[error(transparent)]
-    ChromeTracing(#[from] turborepo_tracing::Error),
-    #[error(transparent)]
-    #[diagnostic(transparent)]
-    BuildPackageGraph(#[from] package_graph::builder::Error),
-    #[error(transparent)]
-    Rewrite(#[from] RewriteError),
-    #[error(transparent)]
-    Auth(#[from] turborepo_auth::Error),
+    Path(Box<turbopath::PathError>),
     #[error(transparent)]
     #[diagnostic(transparent)]
-    Daemon(#[from] DaemonError),
+    Config(Box<crate::config::Error>),
     #[error(transparent)]
-    Docs(#[from] docs::Error),
-    #[error(transparent)]
-    Generate(#[from] generate::Error),
-    #[error(transparent)]
-    GetMfePort(#[from] get_mfe_port::Error),
+    ChromeTracing(Box<turborepo_tracing::Error>),
     #[error(transparent)]
     #[diagnostic(transparent)]
-    Ls(#[from] ls::Error),
+    BuildPackageGraph(Box<package_graph::builder::Error>),
     #[error(transparent)]
-    Login(#[from] login::Error),
+    Rewrite(Box<RewriteError>),
     #[error(transparent)]
-    Link(#[from] link::Error),
-    #[error(transparent)]
-    #[diagnostic(transparent)]
-    Prune(#[from] prune::Error),
+    Auth(Box<turborepo_auth::Error>),
     #[error(transparent)]
     #[diagnostic(transparent)]
-    PackageJson(#[from] turborepo_repository::package_json::Error),
+    Daemon(Box<DaemonError>),
+    #[error(transparent)]
+    Docs(Box<docs::Error>),
+    #[error(transparent)]
+    Generate(Box<generate::Error>),
+    #[error(transparent)]
+    GetMfePort(Box<get_mfe_port::Error>),
     #[error(transparent)]
     #[diagnostic(transparent)]
-    PackageManager(#[from] turborepo_repository::package_manager::Error),
+    Ls(Box<ls::Error>),
+    #[error(transparent)]
+    Login(Box<login::Error>),
+    #[error(transparent)]
+    Link(Box<link::Error>),
     #[error(transparent)]
     #[diagnostic(transparent)]
-    Run(#[from] run::Error),
+    Prune(Box<prune::Error>),
     #[error(transparent)]
     #[diagnostic(transparent)]
-    Query(#[from] turborepo_query_api::Error),
-    #[error(transparent)]
-    SerdeJson(#[from] serde_json::Error),
+    PackageJson(Box<turborepo_repository::package_json::Error>),
     #[error(transparent)]
     #[diagnostic(transparent)]
-    TurboJson(#[from] turborepo_turbo_json::Error),
+    PackageManager(Box<turborepo_repository::package_manager::Error>),
     #[error(transparent)]
     #[diagnostic(transparent)]
-    Watch(#[from] watch::Error),
+    Run(Box<run::Error>),
+    #[error(transparent)]
+    #[diagnostic(transparent)]
+    Query(Box<turborepo_query_api::Error>),
+    #[error(transparent)]
+    SerdeJson(Box<serde_json::Error>),
+    #[error(transparent)]
+    #[diagnostic(transparent)]
+    TurboJson(Box<turborepo_turbo_json::Error>),
+    #[error(transparent)]
+    #[diagnostic(transparent)]
+    Watch(Box<watch::Error>),
     #[error("Devtools error: {0}")]
     Devtools(Box<turborepo_devtools::ServerError>),
     #[error(transparent)]
-    Opts(#[from] turborepo_run::opts::Error),
+    Opts(Box<turborepo_run::opts::Error>),
     #[error(transparent)]
-    SignalListener(#[from] turborepo_signals::listeners::Error),
+    SignalListener(Box<turborepo_signals::listeners::Error>),
     #[error("Failed to read user input. {0}")]
     UserInput(#[from] turbopath::IoError),
     #[error("Task picker failed: {0}")]
@@ -108,6 +108,47 @@ pub enum Error {
     #[error("Failed to build Tokio runtime: {0}")]
     Runtime(#[source] std::io::Error),
 }
+
+macro_rules! boxed_error_from {
+    ($variant:ident, $ty:ty) => {
+        impl From<$ty> for Error {
+            fn from(error: $ty) -> Self {
+                Self::$variant(Box::new(error))
+            }
+        }
+    };
+}
+
+boxed_error_from!(Setup, crate::commands::setup::Error);
+boxed_error_from!(Exec, crate::commands::exec::Error);
+boxed_error_from!(Bin, bin::Error);
+boxed_error_from!(Boundaries, turborepo_boundaries::Error);
+boxed_error_from!(Trace, turborepo_trace::Error);
+boxed_error_from!(Path, turbopath::PathError);
+boxed_error_from!(Config, crate::config::Error);
+boxed_error_from!(ChromeTracing, turborepo_tracing::Error);
+boxed_error_from!(BuildPackageGraph, package_graph::builder::Error);
+boxed_error_from!(Rewrite, RewriteError);
+boxed_error_from!(Auth, turborepo_auth::Error);
+boxed_error_from!(Daemon, DaemonError);
+boxed_error_from!(Docs, docs::Error);
+boxed_error_from!(Generate, generate::Error);
+boxed_error_from!(GetMfePort, get_mfe_port::Error);
+boxed_error_from!(Ls, ls::Error);
+boxed_error_from!(Login, login::Error);
+boxed_error_from!(Link, link::Error);
+boxed_error_from!(Prune, prune::Error);
+boxed_error_from!(PackageJson, turborepo_repository::package_json::Error);
+boxed_error_from!(PackageManager, turborepo_repository::package_manager::Error);
+boxed_error_from!(Run, run::Error);
+boxed_error_from!(Query, turborepo_query_api::Error);
+boxed_error_from!(SerdeJson, serde_json::Error);
+boxed_error_from!(TurboJson, turborepo_turbo_json::Error);
+boxed_error_from!(Watch, watch::Error);
+boxed_error_from!(Opts, turborepo_run::opts::Error);
+boxed_error_from!(SignalListener, turborepo_signals::listeners::Error);
+
+const _: () = assert!(std::mem::size_of::<Error>() <= 32);
 
 const MAX_CHARS_PER_TASK_LINE: usize = 100;
 
@@ -231,7 +272,7 @@ mod tests {
         match cli_err {
             Error::GetMfePort(inner) => {
                 assert!(matches!(
-                    inner,
+                    inner.as_ref(),
                     get_mfe_port::Error::PortResolution(PortResolutionError::NoPackageJson)
                 ));
             }
@@ -239,10 +280,34 @@ mod tests {
         }
     }
     #[test]
+    fn test_bin_error_keeps_its_source_chain() {
+        let err: Error = bin::Error::NoCurrentExe {
+            operation: "print_current_exe",
+            source: std::io::Error::new(std::io::ErrorKind::NotFound, "gone"),
+        }
+        .into();
+        assert_eq!(
+            err.to_string(),
+            "Could not get path to `turbo` binary: gone"
+        );
+        let Some(source) = std::error::Error::source(&err) else {
+            panic!("bin error keeps its source");
+        };
+        assert_eq!(
+            source.to_string(),
+            "Could not get path to `turbo` binary: gone"
+        );
+        assert_eq!(
+            source.source().map(|cause| cause.to_string()),
+            Some("gone".to_string())
+        );
+    }
+
+    #[test]
     fn test_wrapped_diagnostics_are_forwarded() {
         use miette::{Diagnostic, NamedSource, SourceSpan};
 
-        let err = Error::Daemon(DaemonError::VersionMismatch("0.1.0".to_string()));
+        let err = Error::Daemon(Box::new(DaemonError::VersionMismatch("0.1.0".to_string())));
         assert_eq!(
             err.help().map(|help| help.to_string()),
             Some("try restarting the daemon with `turbo daemon restart`.".to_string())
@@ -251,7 +316,7 @@ mod tests {
         let parse_err =
             turborepo_repository::package_json::PackageJson::load_from_str("{", "package.json")
                 .unwrap_err();
-        let err = Error::PackageJson(parse_err);
+        let err = Error::PackageJson(Box::new(parse_err));
         assert_eq!(
             err.code().map(|code| code.to_string()),
             Some("package_json_parse_error".to_string())
@@ -266,7 +331,7 @@ mod tests {
             span: Some(SourceSpan::new(1.into(), 3)),
             text: NamedSource::new("package.json", "{\"packageManager\":\"bad\"}".to_string()),
         };
-        let err = Error::PackageManager(manager_err);
+        let err = Error::PackageManager(Box::new(manager_err));
         assert_eq!(
             err.code().map(|code| code.to_string()),
             Some("invalid_package_manager_field".to_string())
@@ -285,7 +350,7 @@ mod tests {
                 env_pipeline_delimiter: "_",
             },
         ));
-        let err = Error::TurboJson(turbo_err);
+        let err = Error::TurboJson(Box::new(turbo_err));
         assert_eq!(
             err.code().map(|code| code.to_string()),
             Some("invalid_env_prefix".to_string())

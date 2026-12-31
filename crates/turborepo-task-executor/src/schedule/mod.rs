@@ -54,12 +54,31 @@ use turborepo_types::{
 
 use crate::{
     ExecConfig, ExecOutcome, InternalError as TaskInternalError, SuccessOutcome, TaskGraph,
-    TaskHook, TaskOutcome,
+    TaskHook, TaskOutcome, TaskOutcomeResult,
 };
 
 pub(crate) type TaskJoinHandle = tokio::task::JoinHandle<Result<TaskOutcome, TaskInternalError>>;
 
 type TaskSignalCallback = Box<dyn FnOnce(Result<(), StopExecution>) + Send>;
+
+/// What a dispatched task told the scheduler when it released its slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TaskReport {
+    /// The executor reported the task's stop result.
+    Reported(Result<(), StopExecution>),
+    /// The task was dropped before it reported; the graph walk continues as it
+    /// did for a dropped result sender.
+    Unreported,
+}
+
+impl TaskReport {
+    fn stop_result(self) -> Result<(), StopExecution> {
+        match self {
+            Self::Reported(result) => result,
+            Self::Unreported => Ok(()),
+        }
+    }
+}
 
 pub(crate) struct TaskSignal {
     on_finish: Option<TaskSignalCallback>,
@@ -73,15 +92,49 @@ impl TaskSignal {
     }
 
     pub(crate) fn finish(&mut self, result: Result<(), StopExecution>) {
+        self.report(TaskReport::Reported(result));
+    }
+
+    fn report(&mut self, report: TaskReport) {
         if let Some(on_finish) = self.on_finish.take() {
-            on_finish(result);
+            on_finish(report.stop_result());
         }
     }
 }
 
 impl Drop for TaskSignal {
     fn drop(&mut self) {
-        self.finish(Ok(()));
+        self.report(TaskReport::Unreported);
+    }
+}
+
+#[cfg(test)]
+mod task_signal_tests {
+    use turborepo_types::StopExecution;
+
+    use super::TaskSignal;
+
+    #[tokio::test]
+    async fn finished_signal_reports_once_and_drops_quietly() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut signal = TaskSignal::new(move |result| {
+            tx.send(result).ok();
+        });
+        signal.finish(Err(StopExecution::DependentTasks));
+        drop(signal);
+
+        assert_eq!(rx.await.unwrap(), Err(StopExecution::DependentTasks));
+    }
+
+    #[tokio::test]
+    async fn unreported_signal_reports_success_on_drop() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let signal = TaskSignal::new(move |result| {
+            tx.send(result).ok();
+        });
+        drop(signal);
+
+        assert_eq!(rx.await.unwrap(), Ok(()));
     }
 }
 
@@ -677,13 +730,13 @@ fn summary_state_from_outcomes(outcomes: &[TaskOutcome], internal_attempts: usiz
     };
     for outcome in outcomes {
         match &outcome.result {
-            ExecOutcome::DryRun => {
+            TaskOutcomeResult::DryRun => {
                 state.tasks.push(TaskState {
                     task_id: outcome.task_id.clone(),
                     execution: None,
                 });
             }
-            ExecOutcome::Success(success) => {
+            TaskOutcomeResult::Executed(ExecOutcome::Success(success)) => {
                 state.attempted += 1;
                 match success {
                     SuccessOutcome::CacheHit => state.cached += 1,
@@ -694,7 +747,7 @@ fn summary_state_from_outcomes(outcomes: &[TaskOutcome], internal_attempts: usiz
                     execution: outcome.execution.clone(),
                 });
             }
-            ExecOutcome::Task { .. } => {
+            TaskOutcomeResult::Executed(ExecOutcome::Task { .. }) => {
                 state.attempted += 1;
                 state.failed += 1;
                 state.tasks.push(TaskState {
@@ -702,7 +755,7 @@ fn summary_state_from_outcomes(outcomes: &[TaskOutcome], internal_attempts: usiz
                     execution: outcome.execution.clone(),
                 });
             }
-            ExecOutcome::Shutdown | ExecOutcome::Restarted => {
+            TaskOutcomeResult::Executed(ExecOutcome::Canceled(_)) => {
                 state.attempted += 1;
             }
         }
@@ -775,7 +828,7 @@ mod outcome_summary_tests {
     use turborepo_types::HashTrackerInfo;
 
     use super::{ExecOutcome, SuccessOutcome, SummaryHashes, summary_state_from_outcomes};
-    use crate::{CacheRecord, TaskOutcome};
+    use crate::{CacheRecord, CancelReason, TaskOutcome, TaskOutcomeResult};
 
     fn task(name: &str) -> TaskId<'static> {
         TaskId::new("pkg", name).into_owned()
@@ -797,9 +850,20 @@ mod outcome_summary_tests {
     ) -> TaskOutcome {
         TaskOutcome {
             task_id: task(name),
-            result,
+            result: TaskOutcomeResult::Executed(result),
             cache: CacheRecord::default(),
             execution,
+            errors: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    fn dry_run_outcome(name: &str) -> TaskOutcome {
+        TaskOutcome {
+            task_id: task(name),
+            result: TaskOutcomeResult::DryRun,
+            cache: CacheRecord::default(),
+            execution: None,
             errors: Vec::new(),
             warnings: Vec::new(),
         }
@@ -808,7 +872,7 @@ mod outcome_summary_tests {
     #[test]
     fn outcomes_build_the_same_summary_counts_and_entries_as_task_events() {
         let outcomes = vec![
-            outcome("dry", ExecOutcome::DryRun, None),
+            dry_run_outcome("dry"),
             outcome(
                 "hit",
                 ExecOutcome::Success(SuccessOutcome::CacheHit),
@@ -827,7 +891,11 @@ mod outcome_summary_tests {
                 },
                 Some(execution(Some(2), Some("boom"))),
             ),
-            outcome("shutdown", ExecOutcome::Shutdown, None),
+            outcome(
+                "shutdown",
+                ExecOutcome::Canceled(CancelReason::Shutdown),
+                None,
+            ),
         ];
 
         let state = summary_state_from_outcomes(&outcomes, 1);
@@ -874,13 +942,27 @@ mod outcome_summary_tests {
 
     #[test]
     fn dry_run_outcomes_do_not_count_as_attempted() {
-        let outcomes = vec![outcome("dry", ExecOutcome::DryRun, None)];
+        let outcomes = vec![dry_run_outcome("dry")];
 
         let state = summary_state_from_outcomes(&outcomes, 0);
 
         assert_eq!(state.attempted, 0);
         assert_eq!(state.tasks.len(), 1);
         assert!(state.tasks[0].execution.is_none());
+    }
+
+    #[test]
+    fn restarted_task_counts_as_attempted_without_an_entry() {
+        let outcomes = vec![outcome(
+            "restarted",
+            ExecOutcome::Canceled(CancelReason::Restarted),
+            None,
+        )];
+
+        let state = summary_state_from_outcomes(&outcomes, 0);
+
+        assert_eq!(state.attempted, 1);
+        assert!(state.tasks.is_empty());
     }
 
     #[test]
