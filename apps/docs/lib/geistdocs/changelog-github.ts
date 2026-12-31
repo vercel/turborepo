@@ -21,25 +21,35 @@ const INLINE_CODE_OR_LINK_PATTERN =
   /(`[^`\n]+`|\[[^\]]+\]\([^)\s]+\)|<https?:\/\/[^>\s]+>)/g;
 const GITHUB_MENTION_PATTERN =
   /\bby @([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?)(?![\w-[])/g;
-const NEXT_LINK_PATTERN = /<[^>]+>;\s*rel="next"/i;
+const NEXT_LINK_PATTERN = /<([^>]+)>;\s*rel="next"/i;
 
-export function hasNextGitHubPage(linkHeader: string | null): boolean {
-  return linkHeader !== null && NEXT_LINK_PATTERN.test(linkHeader);
+export function getNextGitHubPageUrl(
+  linkHeader: string | null,
+  expectedOrigin: string
+): string | null {
+  if (!linkHeader) {
+    return null;
+  }
+
+  const match = NEXT_LINK_PATTERN.exec(linkHeader);
+  if (!match?.[1]) {
+    return null;
+  }
+
+  try {
+    const parsed = new URL(match[1]);
+    return parsed.origin === expectedOrigin ? parsed.toString() : null;
+  } catch {
+    return null;
+  }
 }
 
-export function isStableGitHubRelease(release: GitHubRelease): boolean {
-  if (release.draft || release.prerelease) {
+export function isPublishedGitHubRelease(release: GitHubRelease): boolean {
+  if (release.draft) {
     return false;
   }
 
-  const tag = release.tag_name?.trim();
-  if (!tag) {
-    return false;
-  }
-
-  // Exclude prerelease tags (e.g. v2.11.18-canary.1, -alpha, -beta, -rc) even
-  // if an older release did not set GitHub's `prerelease` flag.
-  return !tag.includes("-");
+  return Boolean(release.tag_name?.trim());
 }
 
 export function toChangelogEntryId(tagName: string): string | null {
@@ -185,7 +195,7 @@ export function mapGitHubReleasesToEntries(
   const entries: ChangelogEntry[] = [];
 
   for (const release of releases) {
-    if (!isStableGitHubRelease(release)) {
+    if (!isPublishedGitHubRelease(release)) {
       continue;
     }
 

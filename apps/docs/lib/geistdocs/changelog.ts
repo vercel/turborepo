@@ -7,16 +7,12 @@ import { cacheLife } from "next/cache";
 import { github } from "@/geistdocs";
 import {
   type GitHubRelease,
-  hasNextGitHubPage,
+  getNextGitHubPageUrl,
   mapGitHubReleasesToEntries
 } from "./changelog-github";
 import { config } from "./config";
 
 const GITHUB_RELEASES_PER_PAGE = 100;
-// Turborepo publishes frequent canary prereleases alongside stable releases;
-// 5 pages (500 GitHub releases) yields ~80 stable releases (~8 changelog pages)
-// while keeping unauthenticated API usage low per hourly cache refresh.
-const MAX_GITHUB_PAGES = 5;
 
 const getGitHubApiBaseUrl = (): string =>
   (process.env.GITHUB_API_URL ?? "https://api.github.com").replace(/\/+$/, "");
@@ -38,13 +34,17 @@ const readChangelogEntries = async (): Promise<ChangelogEntry[]> => {
   let hadFailure = false;
 
   const apiBaseUrl = getGitHubApiBaseUrl();
+  const expectedOrigin = new URL(apiBaseUrl).origin;
+  const visitedUrls = new Set<string>();
+  let nextUrl: string | null =
+    `${apiBaseUrl}/repos/${github.owner}/${github.repo}/releases?per_page=${GITHUB_RELEASES_PER_PAGE}&page=1`;
 
-  for (let page = 1; page <= MAX_GITHUB_PAGES; page += 1) {
-    const url = `${apiBaseUrl}/repos/${github.owner}/${github.repo}/releases?per_page=${GITHUB_RELEASES_PER_PAGE}&page=${page}`;
+  while (nextUrl && !visitedUrls.has(nextUrl)) {
+    visitedUrls.add(nextUrl);
 
     let response: Response;
     try {
-      response = await fetch(url, { headers: getGitHubHeaders() });
+      response = await fetch(nextUrl, { headers: getGitHubHeaders() });
     } catch (error) {
       console.warn("Failed to fetch Turborepo GitHub releases:", error);
       hadFailure = true;
@@ -53,7 +53,7 @@ const readChangelogEntries = async (): Promise<ChangelogEntry[]> => {
 
     if (!response.ok) {
       console.warn(
-        `Failed to fetch Turborepo GitHub releases (page ${page}): ${response.status}`
+        `Failed to fetch Turborepo GitHub releases (${nextUrl}): ${response.status}`
       );
       hadFailure = true;
       break;
@@ -68,12 +68,14 @@ const readChangelogEntries = async (): Promise<ChangelogEntry[]> => {
 
     releases.push(...(batch as GitHubRelease[]));
 
-    if (
-      batch.length < GITHUB_RELEASES_PER_PAGE ||
-      !hasNextGitHubPage(response.headers.get("link"))
-    ) {
+    if (batch.length < GITHUB_RELEASES_PER_PAGE) {
       break;
     }
+
+    nextUrl = getNextGitHubPageUrl(
+      response.headers.get("link"),
+      expectedOrigin
+    );
   }
 
   if (hadFailure) {

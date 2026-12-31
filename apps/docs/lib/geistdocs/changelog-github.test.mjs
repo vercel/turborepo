@@ -3,41 +3,49 @@ import test from "node:test";
 
 import {
   formatGitHubReleaseBody,
-  hasNextGitHubPage,
-  isStableGitHubRelease,
+  getNextGitHubPageUrl,
+  isPublishedGitHubRelease,
   mapGitHubReleasesToEntries,
   toChangelogEntryId
 } from "./changelog-github.ts";
 
-test("filters drafts, prereleases, and hyphenated tags", () => {
+test("includes published stable and canary releases while excluding drafts", () => {
   assert.equal(
-    isStableGitHubRelease({ tag_name: "v2.11.18", draft: false, prerelease: false }),
+    isPublishedGitHubRelease({
+      tag_name: "v2.11.18",
+      draft: false,
+      prerelease: false
+    }),
     true
   );
   assert.equal(
-    isStableGitHubRelease({ tag_name: "v2.11.18", draft: true, prerelease: false }),
-    false
-  );
-  assert.equal(
-    isStableGitHubRelease({
-      tag_name: "v2.11.18-canary.1",
-      draft: false,
-      prerelease: true
-    }),
-    false
-  );
-  assert.equal(
-    isStableGitHubRelease({
-      tag_name: "v2.11.18-rc.1",
-      draft: false,
+    isPublishedGitHubRelease({
+      tag_name: "v2.11.18",
+      draft: true,
       prerelease: false
     }),
     false
   );
-  assert.equal(isStableGitHubRelease({ tag_name: "   " }), false);
+  assert.equal(
+    isPublishedGitHubRelease({
+      tag_name: "v2.11.18-canary.1",
+      draft: false,
+      prerelease: true
+    }),
+    true
+  );
+  assert.equal(
+    isPublishedGitHubRelease({
+      tag_name: "v2.11.18-rc.1",
+      draft: false,
+      prerelease: false
+    }),
+    true
+  );
+  assert.equal(isPublishedGitHubRelease({ tag_name: "   " }), false);
 });
 
-test("maps standard releases to version headings and preserves custom titles", () => {
+test("maps stable and canary releases to version headings and preserves custom titles", () => {
   const entries = mapGitHubReleasesToEntries(
     [
       {
@@ -52,7 +60,12 @@ test("maps standard releases to version headings and preserves custom titles", (
         name: "Turborepo v2.11.18-canary.12",
         prerelease: true,
         published_at: "2026-12-28T19:57:45Z",
-        body: "Canary"
+        body: "**Full Changelog**: https://github.com/vercel/turborepo/compare/v2.11.18-canary.11...v2.11.18-canary.12"
+      },
+      {
+        tag_name: "v2.11.18-draft",
+        draft: true,
+        body: "Draft should be skipped."
       },
       {
         tag_name: "v2.0.0",
@@ -64,7 +77,7 @@ test("maps standard releases to version headings and preserves custom titles", (
     { owner: "vercel", repo: "turborepo" }
   );
 
-  assert.equal(entries.length, 2);
+  assert.equal(entries.length, 3);
   assert.deepEqual(entries[0], {
     id: "v2.11.18",
     version: "v2.11.18",
@@ -72,6 +85,12 @@ test("maps standard releases to version headings and preserves custom titles", (
     body: "### Changelog\n* fix: Caching by [@anthonyshew](https://github.com/anthonyshew) in [#15467](https://github.com/vercel/turborepo/pull/15467)"
   });
   assert.deepEqual(entries[1], {
+    id: "v2.11.18-canary.12",
+    version: "v2.11.18-canary.12",
+    publishedAt: "2026-12-28T19:57:45Z",
+    body: "**Full Changelog**: [v2.11.18-canary.11...v2.11.18-canary.12](https://github.com/vercel/turborepo/compare/v2.11.18-canary.11...v2.11.18-canary.12)"
+  });
+  assert.deepEqual(entries[2], {
     id: "v2.0.0",
     version: "v2.0.0",
     title: "Turborepo 2.0",
@@ -144,22 +163,32 @@ test("falls back cleanly when release body is empty and deduplicates IDs", () =>
   ]);
 });
 
-test("sanitizes entry IDs and detects GitHub pagination Link headers", () => {
+test("sanitizes entry IDs and resolves GitHub pagination Link headers", () => {
   assert.equal(toChangelogEntryId("v2.11.18"), "v2.11.18");
+  assert.equal(toChangelogEntryId("v2.11.18-canary.12"), "v2.11.18-canary.12");
   assert.equal(toChangelogEntryId("  @v2/11+18  "), "v2-11-18");
   assert.equal(toChangelogEntryId("---"), null);
 
   assert.equal(
-    hasNextGitHubPage(
-      '<https://api.github.com/repositories/1/releases?page=2>; rel="next", <https://api.github.com/repositories/1/releases?page=5>; rel="last"'
+    getNextGitHubPageUrl(
+      '<https://api.github.com/repositories/1/releases?page=2>; rel="next", <https://api.github.com/repositories/1/releases?page=11>; rel="last"',
+      "https://api.github.com"
     ),
-    true
+    "https://api.github.com/repositories/1/releases?page=2"
   );
   assert.equal(
-    hasNextGitHubPage(
-      '<https://api.github.com/repositories/1/releases?page=1>; rel="prev"'
+    getNextGitHubPageUrl(
+      '<https://evil.example/releases?page=2>; rel="next"',
+      "https://api.github.com"
     ),
-    false
+    null
   );
-  assert.equal(hasNextGitHubPage(null), false);
+  assert.equal(
+    getNextGitHubPageUrl(
+      '<https://api.github.com/repositories/1/releases?page=1>; rel="prev"',
+      "https://api.github.com"
+    ),
+    null
+  );
+  assert.equal(getNextGitHubPageUrl(null, "https://api.github.com"), null);
 });
