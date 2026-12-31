@@ -1,93 +1,9 @@
-use std::{fmt::Debug, path::MAIN_SEPARATOR_STR, str::FromStr};
+use std::{path::MAIN_SEPARATOR_STR, str::FromStr};
 
+use proptest::prelude::*;
 use turbopath::{AnchoredSystemPathBuf, RelativeUnixPathBuf};
 
 use crate::{PatternSet, ValidatedGlob, collapse_path, fix_glob_pattern};
-
-const DEFAULT_SEED: u64 = 0x243f_6a88_85a3_08d3;
-
-struct Rng(u64);
-
-impl Rng {
-    fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-
-    fn next(&mut self) -> u64 {
-        self.0 = self
-            .0
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        self.0
-    }
-
-    fn below(&mut self, upper: usize) -> usize {
-        (self.next() >> 33) as usize % upper
-    }
-}
-
-#[allow(clippy::disallowed_methods)]
-fn settings(default_cases: usize) -> (u64, usize) {
-    let seed = std::env::var("TURBO_GLOB_TEST_SEED")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(DEFAULT_SEED);
-    let cases = std::env::var("TURBO_GLOB_TEST_CASES")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(default_cases);
-    (seed, cases)
-}
-
-fn minimize<T>(
-    initial: &T,
-    verify: &mut impl FnMut(&T) -> Result<(), String>,
-    shrink: &mut impl FnMut(&T) -> Vec<T>,
-) -> T
-where
-    T: Clone,
-{
-    let mut current = initial.clone();
-    loop {
-        let mut improved = false;
-        for candidate in shrink(&current) {
-            if verify(&candidate).is_err() {
-                current = candidate;
-                improved = true;
-                break;
-            }
-        }
-        if !improved {
-            return current;
-        }
-    }
-}
-
-fn run_cases<T, G, V, S>(
-    label: &str,
-    seed: u64,
-    cases: usize,
-    mut generate: G,
-    mut verify: V,
-    mut shrink: S,
-) where
-    T: Clone + Debug,
-    G: FnMut(&mut Rng) -> T,
-    V: FnMut(&T) -> Result<(), String>,
-    S: FnMut(&T) -> Vec<T>,
-{
-    let mut rng = Rng::new(seed);
-    for index in 0..cases {
-        let case = generate(&mut rng);
-        if let Err(failure) = verify(&case) {
-            let minimal = minimize(&case, &mut verify, &mut shrink);
-            panic!(
-                "{label} failed at case {index} with seed {seed} ({failure}); input {case:?}; \
-                 minimized {minimal:?}"
-            );
-        }
-    }
-}
 
 fn token_sequences(alphabet: &[&'static str], max_len: usize) -> Vec<Vec<&'static str>> {
     let mut all = vec![Vec::new()];
@@ -282,21 +198,28 @@ const PATH_SEGMENTS: &[&str] = &[
 
 #[cfg(not(windows))]
 const ESCAPED_SEGMENTS: &[&str] = &[r"\*", r"\?", r"a\*b", r"a\?b", r"\[a\]", r"\{a\}", r"a\*"];
-#[cfg(windows)]
-const ESCAPED_SEGMENTS: &[&str] = &[];
 
-fn random_pattern_segment(rng: &mut Rng, previous_tree: bool) -> String {
-    let pick = rng.below(100);
-    if !previous_tree && pick < 20 {
-        return "**".to_owned();
-    }
-    if pick < 55 {
-        return LITERAL_SEGMENTS[rng.below(LITERAL_SEGMENTS.len())].to_owned();
-    }
-    if pick < 85 || ESCAPED_SEGMENTS.is_empty() {
-        return WILDCARD_SEGMENTS[rng.below(WILDCARD_SEGMENTS.len())].to_owned();
-    }
-    ESCAPED_SEGMENTS[rng.below(ESCAPED_SEGMENTS.len())].to_owned()
+fn owned_segments(segments: &'static [&'static str]) -> impl Strategy<Value = String> {
+    prop::sample::select(segments.to_vec()).prop_map(|segment| segment.to_owned())
+}
+
+#[cfg(not(windows))]
+fn pattern_segment() -> impl Strategy<Value = String> {
+    prop_oneof![
+        20 => Just("**".to_owned()),
+        35 => owned_segments(LITERAL_SEGMENTS),
+        30 => owned_segments(WILDCARD_SEGMENTS),
+        15 => owned_segments(ESCAPED_SEGMENTS),
+    ]
+}
+
+#[cfg(windows)]
+fn pattern_segment() -> impl Strategy<Value = String> {
+    prop_oneof![
+        25 => Just("**".to_owned()),
+        42 => owned_segments(LITERAL_SEGMENTS),
+        33 => owned_segments(WILDCARD_SEGMENTS),
+    ]
 }
 
 #[derive(Clone, Debug)]
@@ -313,49 +236,22 @@ impl GlobCase {
     fn path(&self) -> String {
         self.path_segments.join("/")
     }
+}
 
-    fn shrink(&self) -> Vec<Self> {
-        let mut out = Vec::new();
-        if self.pattern_segments.len() > 1 {
-            for index in 0..self.pattern_segments.len() {
-                let mut pattern_segments = self.pattern_segments.clone();
-                pattern_segments.remove(index);
-                out.push(Self {
-                    pattern_segments,
-                    path_segments: self.path_segments.clone(),
-                });
-            }
-        }
-        for index in 0..self.path_segments.len() {
-            let mut path_segments = self.path_segments.clone();
-            path_segments.remove(index);
-            out.push(Self {
-                pattern_segments: self.pattern_segments.clone(),
-                path_segments,
-            });
-        }
-        for (index, segment) in self.pattern_segments.iter().enumerate() {
-            if segment != "a" {
-                let mut pattern_segments = self.pattern_segments.clone();
-                pattern_segments[index] = "a".to_owned();
-                out.push(Self {
-                    pattern_segments,
-                    path_segments: self.path_segments.clone(),
-                });
-            }
-        }
-        for (index, segment) in self.path_segments.iter().enumerate() {
-            if segment != "a" {
-                let mut path_segments = self.path_segments.clone();
-                path_segments[index] = "a".to_owned();
-                out.push(Self {
-                    pattern_segments: self.pattern_segments.clone(),
-                    path_segments,
-                });
-            }
-        }
-        out
-    }
+fn glob_case() -> impl Strategy<Value = GlobCase> {
+    let pattern = prop::collection::vec(pattern_segment(), 1..5).prop_filter(
+        "no adjacent ** segments",
+        |segments| {
+            !segments
+                .windows(2)
+                .any(|window| window[0] == "**" && window[1] == "**")
+        },
+    );
+    let path = prop::collection::vec(owned_segments(PATH_SEGMENTS), 0..5);
+    (pattern, path).prop_map(|(pattern_segments, path_segments)| GlobCase {
+        pattern_segments,
+        path_segments,
+    })
 }
 
 fn verify_glob_case(case: &GlobCase) -> Result<(), String> {
@@ -569,25 +465,6 @@ fn verify_fix_idempotent(tokens: &PatternTokens) -> Result<(), String> {
     Ok(())
 }
 
-fn shrink_tokens(tokens: &PatternTokens) -> Vec<PatternTokens> {
-    let mut out = Vec::new();
-    if tokens.len() > 1 {
-        for index in 0..tokens.len() {
-            let mut candidate = tokens.clone();
-            candidate.remove(index);
-            out.push(candidate);
-        }
-    }
-    for (index, token) in tokens.iter().enumerate() {
-        if *token != "a" {
-            let mut candidate = tokens.clone();
-            candidate[index] = "a";
-            out.push(candidate);
-        }
-    }
-    out
-}
-
 const NORMALIZED_REWRITE_SEGMENTS: &[&str] = &["**", "*", "a", "猫", "?", "*.ts", "a*"];
 const MALFORMED_REWRITE_SEGMENTS: &[&str] = &["**a", "a**", "a**b", "**a**"];
 
@@ -639,44 +516,62 @@ fn fix_glob_pattern_is_idempotent_on_supported_rewrites() {
             "input={input:?} should be idempotent"
         );
     }
+}
 
-    let (seed, cases) = settings(256);
-    run_cases(
-        "fix_glob_pattern idempotence",
-        seed,
-        cases,
-        |rng| {
-            let len = rng.below(6) + 1;
-            let mut tokens: PatternTokens = Vec::with_capacity(len);
-            let mut has_malformed = false;
-            while tokens.len() < len {
-                let can_malformed = !has_malformed && !tokens.contains(&"**");
-                let segment = if can_malformed && rng.below(2) == 0 {
-                    has_malformed = true;
-                    MALFORMED_REWRITE_SEGMENTS[rng.below(MALFORMED_REWRITE_SEGMENTS.len())]
-                } else {
-                    let segment =
-                        NORMALIZED_REWRITE_SEGMENTS[rng.below(NORMALIZED_REWRITE_SEGMENTS.len())];
-                    let adjacent = segment == "**" && tokens.last() == Some(&"**");
-                    if segment == "**" && (adjacent || has_malformed) {
-                        "a"
-                    } else {
-                        segment
-                    }
-                };
-                tokens.push(segment);
-            }
-            tokens
-        },
-        verify_fix_idempotent,
-        shrink_tokens,
-    );
+fn rewrite_segment() -> impl Strategy<Value = &'static str> {
+    prop_oneof![
+        3 => prop::sample::select(NORMALIZED_REWRITE_SEGMENTS.to_vec()),
+        1 => prop::sample::select(MALFORMED_REWRITE_SEGMENTS.to_vec()),
+    ]
+}
+
+fn supported_rewrite_tokens(tokens: &[&'static str]) -> bool {
+    let malformed = tokens
+        .iter()
+        .filter(|segment| is_malformed_rewrite_segment(segment))
+        .count();
+    let adjacent_globstars = tokens
+        .windows(2)
+        .any(|window| window[0] == "**" && window[1] == "**");
+    malformed <= 1 && !adjacent_globstars && !(malformed == 1 && tokens.contains(&"**"))
+}
+
+fn rewrite_tokens() -> impl Strategy<Value = PatternTokens> {
+    prop::collection::vec(rewrite_segment(), 1..7)
+        .prop_filter("supported rewrite tokens", |tokens| {
+            supported_rewrite_tokens(tokens)
+        })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn fix_glob_pattern_is_idempotent_on_generated_rewrites(tokens in rewrite_tokens()) {
+        verify_fix_idempotent(&tokens).map_err(TestCaseError::fail)?;
+    }
 }
 
 #[derive(Clone, Debug)]
 struct CollapseCase {
     leading_slash: bool,
     segments: Vec<&'static str>,
+}
+
+const GENERATED_PATH_SEGMENTS: &[&str] = &["a", "b", ".", "..", "", "猫"];
+
+fn collapse_case() -> impl Strategy<Value = CollapseCase> {
+    (
+        any::<bool>(),
+        prop::collection::vec(
+            prop::sample::select(GENERATED_PATH_SEGMENTS.to_vec()),
+            1..10,
+        ),
+    )
+        .prop_map(|(leading_slash, segments)| CollapseCase {
+            leading_slash,
+            segments,
+        })
 }
 
 impl CollapseCase {
@@ -686,25 +581,6 @@ impl CollapseCase {
             if self.leading_slash { "/" } else { "" },
             self.segments.join("/")
         )
-    }
-
-    fn shrink(&self) -> Vec<Self> {
-        let mut out = Vec::new();
-        if self.leading_slash {
-            out.push(Self {
-                leading_slash: false,
-                segments: self.segments.clone(),
-            });
-        }
-        for index in 0..self.segments.len() {
-            let mut segments = self.segments.clone();
-            segments.remove(index);
-            out.push(Self {
-                leading_slash: self.leading_slash,
-                segments,
-            });
-        }
-        out
     }
 }
 
@@ -769,31 +645,37 @@ fn collapse_path_matches_reference_and_is_idempotent() {
         }
     }
     assert!(checked > 300, "checked={checked}");
+}
 
-    let (seed, cases) = settings(256);
-    let segments_alphabet = ["a", "b", ".", "..", "", "猫"];
-    run_cases(
-        "collapse_path",
-        seed,
-        cases,
-        |rng| {
-            let len = rng.below(9) + 1;
-            CollapseCase {
-                leading_slash: rng.below(2) == 0,
-                segments: (0..len)
-                    .map(|_| segments_alphabet[rng.below(segments_alphabet.len())])
-                    .collect(),
-            }
-        },
-        verify_collapse,
-        |case| case.shrink(),
-    );
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn collapse_path_matches_reference_and_is_idempotent_on_generated_cases(
+        case in collapse_case(),
+    ) {
+        verify_collapse(&case).map_err(TestCaseError::fail)?;
+    }
 }
 
 #[derive(Clone, Debug)]
 struct ValidatedGlobCase {
     leading_slash: bool,
     segments: Vec<&'static str>,
+}
+
+fn validated_glob_case() -> impl Strategy<Value = ValidatedGlobCase> {
+    (
+        any::<bool>(),
+        prop::collection::vec(
+            prop::sample::select(GENERATED_PATH_SEGMENTS.to_vec()),
+            1..10,
+        ),
+    )
+        .prop_map(|(leading_slash, segments)| ValidatedGlobCase {
+            leading_slash,
+            segments,
+        })
 }
 
 impl ValidatedGlobCase {
@@ -803,25 +685,6 @@ impl ValidatedGlobCase {
             if self.leading_slash { "/" } else { "" },
             self.segments.join("/")
         )
-    }
-
-    fn shrink(&self) -> Vec<Self> {
-        let mut out = Vec::new();
-        if self.leading_slash {
-            out.push(Self {
-                leading_slash: false,
-                segments: self.segments.clone(),
-            });
-        }
-        for index in 0..self.segments.len() {
-            let mut segments = self.segments.clone();
-            segments.remove(index);
-            out.push(Self {
-                leading_slash: self.leading_slash,
-                segments,
-            });
-        }
-        out
     }
 }
 
@@ -854,55 +717,26 @@ fn validated_glob_normalization_is_idempotent() {
         }
     }
     assert!(checked > 300, "checked={checked}");
-
-    let (seed, cases) = settings(256);
-    let segments_alphabet = ["a", "b", ".", "..", "", "猫"];
-    run_cases(
-        "validated glob normalization",
-        seed,
-        cases,
-        |rng| {
-            let len = rng.below(9) + 1;
-            ValidatedGlobCase {
-                leading_slash: rng.below(2) == 0,
-                segments: (0..len)
-                    .map(|_| segments_alphabet[rng.below(segments_alphabet.len())])
-                    .collect(),
-            }
-        },
-        verify_validated_glob,
-        |case| case.shrink(),
-    );
 }
 
-#[test]
-fn independent_matcher_agrees_on_generated_cases() {
-    let (seed, cases) = settings(256);
-    run_cases(
-        "independent glob matcher",
-        seed,
-        cases,
-        |rng| {
-            let pattern_len = rng.below(4) + 1;
-            let mut pattern_segments = Vec::new();
-            let mut previous_tree = false;
-            for _ in 0..pattern_len {
-                let segment = random_pattern_segment(rng, previous_tree);
-                previous_tree = segment == "**";
-                pattern_segments.push(segment);
-            }
-            let path_len = rng.below(5);
-            let path_segments = (0..path_len)
-                .map(|_| PATH_SEGMENTS[rng.below(PATH_SEGMENTS.len())].to_owned())
-                .collect();
-            GlobCase {
-                pattern_segments,
-                path_segments,
-            }
-        },
-        verify_glob_case,
-        |case| case.shrink(),
-    );
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn validated_glob_normalization_is_idempotent_on_generated_cases(
+        case in validated_glob_case(),
+    ) {
+        verify_validated_glob(&case).map_err(TestCaseError::fail)?;
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn independent_matcher_agrees_on_generated_cases(case in glob_case()) {
+        verify_glob_case(&case).map_err(TestCaseError::fail)?;
+    }
 }
 
 #[cfg(not(windows))]

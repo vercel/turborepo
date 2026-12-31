@@ -1,7 +1,6 @@
-use std::{
-    fmt::Debug,
-    path::{MAIN_SEPARATOR_STR, Path},
-};
+use std::path::{MAIN_SEPARATOR_STR, Path};
+
+use proptest::prelude::*;
 
 use crate::{
     AbsoluteSystemPathBuf, AnchoredSystemPathBuf, RelativeUnixPath, RelativeUnixPathBuf,
@@ -12,91 +11,6 @@ use crate::{
 const ROOT: &str = "C:\\";
 #[cfg(not(windows))]
 const ROOT: &str = "/";
-
-const DEFAULT_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
-
-struct Rng(u64);
-
-impl Rng {
-    fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-
-    fn next(&mut self) -> u64 {
-        self.0 = self
-            .0
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        self.0
-    }
-
-    fn below(&mut self, upper: usize) -> usize {
-        (self.next() >> 33) as usize % upper
-    }
-}
-
-#[allow(clippy::disallowed_methods)]
-fn settings(default_cases: usize) -> (u64, usize) {
-    let seed = std::env::var("TURBO_PATH_TEST_SEED")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(DEFAULT_SEED);
-    let cases = std::env::var("TURBO_PATH_TEST_CASES")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(default_cases);
-    (seed, cases)
-}
-
-fn minimize<T>(
-    initial: &T,
-    verify: &mut impl FnMut(&T) -> Result<(), String>,
-    shrink: &mut impl FnMut(&T) -> Vec<T>,
-) -> T
-where
-    T: Clone,
-{
-    let mut current = initial.clone();
-    loop {
-        let mut improved = false;
-        for candidate in shrink(&current) {
-            if verify(&candidate).is_err() {
-                current = candidate;
-                improved = true;
-                break;
-            }
-        }
-        if !improved {
-            return current;
-        }
-    }
-}
-
-fn run_cases<T, G, V, S>(
-    label: &str,
-    seed: u64,
-    cases: usize,
-    mut generate: G,
-    mut verify: V,
-    mut shrink: S,
-) where
-    T: Clone + Debug,
-    G: FnMut(&mut Rng) -> T,
-    V: FnMut(&T) -> Result<(), String>,
-    S: FnMut(&T) -> Vec<T>,
-{
-    let mut rng = Rng::new(seed);
-    for index in 0..cases {
-        let case = generate(&mut rng);
-        if let Err(failure) = verify(&case) {
-            let minimal = minimize(&case, &mut verify, &mut shrink);
-            panic!(
-                "{label} failed at case {index} with seed {seed} ({failure}); input {case:?}; \
-                 minimized {minimal:?}"
-            );
-        }
-    }
-}
 
 fn token_sequences(alphabet: &[&'static str], max_len: usize) -> Vec<Vec<&'static str>> {
     let mut all = vec![Vec::new()];
@@ -349,65 +263,47 @@ fn relative_unix_strip_prefix_round_trips() {
     }
 }
 
-#[test]
-fn generated_paths_keep_round_trips_under_long_sequences() {
-    let (seed, cases) = settings(256);
-    run_cases(
-        "path round trips",
-        seed,
-        cases,
-        |rng| {
-            let alphabet = ["a", "b", "foo", "..", "é"];
-            let base_len = rng.below(4);
-            let anchored_len = rng.below(6);
-            (
-                (0..base_len)
-                    .map(|_| alphabet[rng.below(alphabet.len())])
-                    .collect::<Vec<_>>(),
-                (0..anchored_len)
-                    .map(|_| alphabet[rng.below(alphabet.len())])
-                    .collect::<Vec<_>>(),
-            )
-        },
-        |(base, anchored)| {
-            let base_raw = format!("{ROOT}{}", base.join(MAIN_SEPARATOR_STR));
-            let anchored_raw = anchored.join(MAIN_SEPARATOR_STR);
-            let base = AbsoluteSystemPathBuf::new(base_raw.as_str()).map_err(|e| e.to_string())?;
-            let anchored = AnchoredSystemPathBuf::try_from(anchored_raw.as_str())
-                .map_err(|e| e.to_string())?;
-            let resolved = base.resolve(&anchored);
-            let round_trip = base.anchor(&resolved).map_err(|e| e.to_string())?;
-            if round_trip != anchored {
-                return Err(format!(
-                    "base={base_raw:?} anchored={anchored_raw:?} round_trip={round_trip:?}"
-                ));
-            }
-            let unix = anchored.to_unix();
-            if unix.to_anchored_system_path_buf() != anchored {
-                return Err(format!("anchored={anchored_raw:?} unix={}", unix.as_str()));
-            }
-            Ok(())
-        },
-        |(base, anchored)| {
-            let mut out = Vec::new();
-            for index in 0..base.len() {
-                let mut candidate = base.clone();
-                candidate.remove(index);
-                out.push((candidate, anchored.clone()));
-            }
-            for index in 0..anchored.len() {
-                let mut candidate = anchored.clone();
-                candidate.remove(index);
-                out.push((base.clone(), candidate));
-            }
-            if anchored.last().is_some_and(|last| *last != "a") {
-                let mut candidate = anchored.clone();
-                *candidate.last_mut().unwrap() = "a";
-                out.push((base.clone(), candidate));
-            }
-            out
-        },
-    );
+const GENERATED_SEGMENTS: &[&str] = &["a", "b", "foo", "..", "é"];
+
+fn owned_segments(segments: &'static [&'static str]) -> impl Strategy<Value = String> {
+    prop::sample::select(segments.to_vec()).prop_map(|segment| segment.to_owned())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn generated_paths_keep_round_trips_under_long_sequences(
+        base in prop::collection::vec(owned_segments(GENERATED_SEGMENTS), 0..4),
+        anchored in prop::collection::vec(owned_segments(GENERATED_SEGMENTS), 0..6),
+    ) {
+        let base_raw = format!("{ROOT}{}", base.join(MAIN_SEPARATOR_STR));
+        let anchored_raw = anchored.join(MAIN_SEPARATOR_STR);
+        let base = AbsoluteSystemPathBuf::new(base_raw.as_str())
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let anchored = AnchoredSystemPathBuf::try_from(anchored_raw.as_str())
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let resolved = base.resolve(&anchored);
+        let round_trip = base
+            .anchor(&resolved)
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        prop_assert_eq!(
+            &round_trip,
+            &anchored,
+            "base={:?} anchored={:?} round_trip={:?}",
+            base_raw,
+            anchored_raw,
+            round_trip
+        );
+        let unix = anchored.to_unix();
+        prop_assert_eq!(
+            &unix.to_anchored_system_path_buf(),
+            &anchored,
+            "anchored={:?} unix={}",
+            anchored_raw,
+            unix.as_str()
+        );
+    }
 }
 
 #[cfg(windows)]
