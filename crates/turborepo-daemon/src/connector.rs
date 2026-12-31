@@ -8,7 +8,6 @@ use std::{
 use command_group::AsyncCommandGroup;
 use notify::{Config, Event, EventKind, Watcher};
 use pidlock::PidFileError;
-use sysinfo::{Pid, ProcessExt, ProcessRefreshKind, RefreshKind, SystemExt};
 use thiserror::Error;
 use tokio::{sync::mpsc, time::timeout};
 use tonic::transport::Endpoint;
@@ -25,7 +24,7 @@ pub enum DaemonConnectorError {
     Fork(ForkError),
     /// There was a problem reading the pid file.
     #[error("the process in the pid is not the daemon ({0}) and still running ({1})")]
-    WrongPidProcess(Pid, Pid),
+    WrongPidProcess(u32, u32),
     /// The daemon is not running and will not be started.
     #[error("daemon is not running")]
     NotRunning,
@@ -154,7 +153,7 @@ impl DaemonConnector {
     /// Gets the PID of the daemon process.
     ///
     /// If a daemon is not running, it starts one.
-    async fn get_or_start_daemon(&self) -> Result<sysinfo::Pid, DaemonConnectorError> {
+    async fn get_or_start_daemon(&self) -> Result<u32, DaemonConnectorError> {
         debug!("looking for pid in lockfile: {:?}", self.paths.pid_file);
 
         let pidfile = self.pid_lock();
@@ -162,7 +161,7 @@ impl DaemonConnector {
         match pidfile.get_owner()? {
             Some(pid) => {
                 debug!("found pid: {}", pid);
-                Ok(sysinfo::Pid::from(pid as usize))
+                Ok(pid)
             }
             None if self.can_start_server => {
                 debug!("no pid found, starting daemon");
@@ -173,7 +172,7 @@ impl DaemonConnector {
     }
 
     /// Starts the daemon process, returning its PID.
-    async fn start_daemon(&self) -> Result<sysinfo::Pid, DaemonConnectorError> {
+    async fn start_daemon(&self) -> Result<u32, DaemonConnectorError> {
         let binary_path = std::env::current_exe().map_err(|e| {
             DaemonConnectorError::Fork(ForkError::Spawn {
                 operation: "start_daemon",
@@ -199,7 +198,6 @@ impl DaemonConnector {
         group
             .inner()
             .id()
-            .map(|id| sysinfo::Pid::from(id as usize))
             .ok_or(DaemonConnectorError::Fork(ForkError::Exited))
     }
 
@@ -291,7 +289,7 @@ impl DaemonConnector {
     async fn kill_live_server(
         &self,
         client: DaemonClient<()>,
-        pid: sysinfo::Pid,
+        pid: u32,
     ) -> Result<(), DaemonConnectorError> {
         if client.stop().await.is_err() {
             self.kill_dead_server(pid).await?;
@@ -310,27 +308,20 @@ impl DaemonConnector {
 
     /// Kills a server that is not responding.
     #[tracing::instrument(skip(self))]
-    async fn kill_dead_server(&self, pid: sysinfo::Pid) -> Result<(), DaemonConnectorError> {
+    async fn kill_dead_server(&self, pid: u32) -> Result<(), DaemonConnectorError> {
         let lock = self.pid_lock();
 
-        let system = sysinfo::System::new_with_specifics(
-            RefreshKind::new().with_processes(ProcessRefreshKind::new()),
-        );
-
-        let owner = lock
-            .get_owner()?
-            .and_then(|p| system.process(sysinfo::Pid::from(p as usize)));
-
-        match owner {
-            Some(owner) if pid == owner.pid() => {
+        // `get_owner` validates that the pid still names a running process and
+        // clears stale pidfiles, so only ownership needs to be compared here.
+        match lock.get_owner()? {
+            Some(owner) if owner == pid => {
                 debug!("killing dead server with pid: {}", pid);
-                owner.kill();
-
+                kill_process(pid);
                 Ok(())
             }
             Some(owner) => {
                 debug!("pidfile is owned by another process, ignoring");
-                Err(DaemonConnectorError::WrongPidProcess(pid, owner.pid()))
+                Err(DaemonConnectorError::WrongPidProcess(pid, owner))
             }
             None => Ok(()),
         }
@@ -354,6 +345,27 @@ impl DaemonConnector {
     fn pid_lock(&self) -> pidlock::Pidlock {
         pidlock::Pidlock::new(self.paths.pid_file.clone().into())
     }
+}
+
+fn kill_process(pid: u32) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::{
+            Foundation::CloseHandle,
+            System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess},
+        };
+        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if !handle.is_null() {
+            TerminateProcess(handle, 1);
+            CloseHandle(handle);
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = pid;
 }
 
 #[cfg(target_os = "windows")]
@@ -562,10 +574,7 @@ mod test {
         let repo_root = AbsoluteSystemPathBuf::try_from(tmp_dir.path()).unwrap();
         let connector = DaemonConnector::new(false, false, &repo_root, None).unwrap();
 
-        assert_matches!(
-            connector.kill_dead_server(Pid::from(usize::MAX)).await,
-            Ok(())
-        );
+        assert_matches!(connector.kill_dead_server(u32::MAX).await, Ok(()));
     }
 
     #[tokio::test]
@@ -583,10 +592,7 @@ mod test {
         connector.paths.sock_file.ensure_dir().unwrap();
         connector.paths.sock_file.create_with_contents("").unwrap();
 
-        assert_matches!(
-            connector.kill_dead_server(Pid::from(usize::MAX)).await,
-            Ok(())
-        );
+        assert_matches!(connector.kill_dead_server(u32::MAX).await, Ok(()));
 
         assert!(
             !connector.paths.pid_file.exists(),
@@ -618,8 +624,8 @@ mod test {
         connector.paths.sock_file.ensure_dir().unwrap();
         connector.paths.sock_file.create_with_contents("").unwrap();
 
-        let kill_pid = Pid::from(usize::MAX);
-        let proc_id = Pid::from(proc.id().unwrap() as usize);
+        let kill_pid = u32::MAX;
+        let proc_id = proc.id().unwrap();
 
         assert_matches!(
             connector.kill_dead_server(kill_pid).await,
@@ -656,12 +662,7 @@ mod test {
         connector.paths.sock_file.ensure_dir().unwrap();
         connector.paths.sock_file.create_with_contents("").unwrap();
 
-        assert_matches!(
-            connector
-                .kill_dead_server(Pid::from(proc.id().unwrap() as usize))
-                .await,
-            Ok(())
-        );
+        assert_matches!(connector.kill_dead_server(proc.id().unwrap()).await, Ok(()));
 
         assert!(
             connector.paths.pid_file.exists(),
@@ -772,7 +773,7 @@ mod test {
         assert_matches!(hello_resp, DaemonError::VersionMismatch(_));
         let client = DaemonClient::new(client);
 
-        let shutdown_fut = connector.kill_live_server(client, Pid::from(1000));
+        let shutdown_fut = connector.kill_live_server(client, 1000);
 
         select! {
             _ = shutdown_fut => {}
