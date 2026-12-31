@@ -3,12 +3,11 @@
 
 use std::collections::BTreeMap;
 
+use proptest::prelude::*;
 use turborepo_env::{CompiledWildcards, EnvironmentVariableMap, WildcardMapCache, WildcardMaps};
 
-const DEFAULT_GENERATED_CASES: usize = 64;
-const EXTENDED_GENERATED_CASES: usize = 2_000;
-const MAX_CASES: usize = 100_000;
-const BASE_SEED: u64 = 0x0E4F_2C0D_E5EE_D001;
+const DEFAULT_GENERATED_CASES: u32 = 64;
+const EXTENDED_GENERATED_CASES: u32 = 2_000;
 
 const CANDIDATE_NAMES: &[&str] = &[
     "",
@@ -346,160 +345,66 @@ fn check_case(case: &Case) -> Result<(), String> {
     Ok(())
 }
 
-fn shrink_case(mut case: Case, check: &impl Fn(&Case) -> Result<(), String>) -> (Case, String) {
-    loop {
-        let message = check(&case).err().unwrap_or_else(|| {
-            panic!("shrink_case called on a passing case: {case:#?}");
-        });
-        let mut improved = false;
-        for index in 0..case.patterns.len() {
-            let mut candidate = case.clone();
-            candidate.patterns.remove(index);
-            if check(&candidate).is_err() {
-                case = candidate;
-                improved = true;
-                break;
+fn pattern_strategy() -> impl Strategy<Value = String> {
+    prop_oneof![
+        1 => (0..WEIRD_PATTERNS.len())
+            .prop_map(|index| WEIRD_PATTERNS[index].to_string()),
+        5 => (
+            0..PATTERN_BASES.len(),
+            0..PATTERN_SUFFIXES.len(),
+            0u8..7,
+            any::<bool>(),
+        )
+            .prop_map(|(base, suffix, shape, negated)| {
+                let base = PATTERN_BASES[base];
+                let suffix = PATTERN_SUFFIXES[suffix];
+                let body = match shape {
+                    0 => base.to_string(),
+                    1 => format!("{base}*"),
+                    2 => format!("{base}*{suffix}"),
+                    3 => format!("{base}{suffix}"),
+                    4 => format!("\\!{base}{suffix}"),
+                    5 => format!("{base}\\*{suffix}"),
+                    _ => format!("{}*{suffix}", base.replace('*', "\\*")),
+                };
+                if negated { format!("!{body}") } else { body }
+            }),
+    ]
+}
+
+fn case_strategy() -> impl Strategy<Value = Case> {
+    (
+        prop::collection::vec(
+            (0..CANDIDATE_NAMES.len(), 0..GENERATED_VALUES.len()),
+            0..7,
+        ),
+        prop::option::of((0u8..4, 0..GENERATED_VALUES.len())),
+        prop::collection::vec(pattern_strategy(), 0..6),
+    )
+        .prop_map(|(entries, extra, patterns)| {
+            let mut env = BTreeMap::new();
+            for (name, value) in entries {
+                env.insert(
+                    CANDIDATE_NAMES[name].to_string(),
+                    GENERATED_VALUES[value].to_string(),
+                );
             }
-        }
-        if improved {
-            continue;
-        }
-        for index in 0..case.env.len() {
-            let mut candidate = case.clone();
-            candidate.env.remove(index);
-            if check(&candidate).is_err() {
-                case = candidate;
-                improved = true;
-                break;
+            if let Some((index, value)) = extra {
+                env.insert(
+                    format!("EXTRA_{index}"),
+                    GENERATED_VALUES[value].to_string(),
+                );
             }
-        }
-        if !improved {
-            return (case, message);
-        }
-    }
-}
-
-struct Rng(u64);
-
-impl Rng {
-    fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut value = self.0;
-        value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        value ^ (value >> 31)
-    }
-
-    fn below(&mut self, bound: usize) -> usize {
-        if bound == 0 {
-            0
-        } else {
-            (self.next_u64() % bound as u64) as usize
-        }
-    }
-
-    fn chance(&mut self, numerator: u64, denominator: u64) -> bool {
-        self.next_u64() % denominator < numerator
-    }
-
-    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
-        &items[self.below(items.len())]
-    }
-}
-
-fn generate_pattern(rng: &mut Rng) -> String {
-    if rng.chance(1, 3) {
-        return (*rng.pick(WEIRD_PATTERNS)).to_string();
-    }
-    let base = *rng.pick(PATTERN_BASES);
-    let suffix = *rng.pick(PATTERN_SUFFIXES);
-    let body = match rng.below(7) {
-        0 => base.to_string(),
-        1 => format!("{base}*"),
-        2 => format!("{base}*{suffix}"),
-        3 => format!("{base}{suffix}"),
-        4 => format!("\\!{base}{suffix}"),
-        5 => format!("{base}\\*{suffix}"),
-        _ => format!("{}*{suffix}", base.replace('*', "\\*")),
-    };
-    if rng.chance(1, 3) {
-        format!("!{body}")
-    } else {
-        body
-    }
-}
-
-fn generate_case(seed: u64) -> Case {
-    let mut rng = Rng::new(seed);
-    let env_count = rng.below(7);
-    let mut env = Vec::new();
-    for _ in 0..env_count {
-        let name = (*rng.pick(CANDIDATE_NAMES)).to_string();
-        if env.iter().any(|(existing, _)| existing == &name) {
-            continue;
-        }
-        let value = (*rng.pick(GENERATED_VALUES)).to_string();
-        env.push((name, value));
-    }
-    if rng.chance(1, 2) {
-        let name = format!("EXTRA_{}", rng.below(4));
-        if !env.iter().any(|(existing, _)| existing == &name) {
-            let value = (*rng.pick(GENERATED_VALUES)).to_string();
-            env.push((name, value));
-        }
-    }
-    env.sort();
-    let pattern_count = rng.below(6);
-    let patterns = (0..pattern_count)
-        .map(|_| generate_pattern(&mut rng))
-        .collect();
-    Case { env, patterns }
-}
-
-#[allow(clippy::disallowed_methods)]
-fn configured_seed() -> Option<u64> {
-    std::env::var("TURBO_ENV_SEED")
-        .ok()
-        .map(|value| value.parse().expect("TURBO_ENV_SEED must be an integer"))
-}
-
-#[allow(clippy::disallowed_methods)]
-fn configured_cases(default: usize) -> usize {
-    std::env::var("TURBO_ENV_CASES")
-        .ok()
-        .map(|value| {
-            value
-                .parse::<usize>()
-                .expect("TURBO_ENV_CASES must be a positive integer")
+            Case {
+                env: env.into_iter().collect(),
+                patterns,
+            }
         })
-        .filter(|&count| count > 0)
-        .unwrap_or(default)
-        .min(MAX_CASES)
 }
 
-fn run_generated_cases(cases: usize) {
-    let seeds: Vec<u64> = if let Some(seed) = configured_seed() {
-        vec![seed]
-    } else {
-        (0..cases)
-            .map(|index| BASE_SEED.wrapping_add((index as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)))
-            .collect()
-    };
-    for seed in seeds {
-        let case = generate_case(seed);
-        if let Err(failure) = check_case(&case) {
-            let (minimized, minimized_failure) = shrink_case(case, &check_case);
-            panic!(
-                "wildcard selection invariant failed for seed {seed} (replay with \
-                 TURBO_ENV_SEED={seed}):\n{failure}\nminimized \
-                 failure:\n{minimized_failure}\nminimized case: {minimized:#?}"
-            );
-        }
-    }
+fn check_generated_case(case: &Case) -> Result<(), TestCaseError> {
+    check_case(case)
+        .map_err(|failure| TestCaseError::fail(format!("{failure}\ncase: {case:#?}")))
 }
 
 fn named_case(env: &[(&str, &str)], patterns: &[&str]) -> Case {
@@ -608,13 +513,27 @@ fn named_cases_match_independent_matching() {
     }
 }
 
-#[test]
-fn generated_cases_match_independent_matching() {
-    run_generated_cases(configured_cases(DEFAULT_GENERATED_CASES));
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: DEFAULT_GENERATED_CASES,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn generated_cases_match_independent_matching(case in case_strategy()) {
+        check_generated_case(&case)?;
+    }
 }
 
-#[test]
-#[ignore = "extended generated exploration; run with --ignored"]
-fn extended_generated_env_selection() {
-    run_generated_cases(configured_cases(EXTENDED_GENERATED_CASES));
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: EXTENDED_GENERATED_CASES,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    #[ignore = "extended generated exploration; run with --ignored"]
+    fn extended_generated_env_selection(case in case_strategy()) {
+        check_generated_case(&case)?;
+    }
 }
