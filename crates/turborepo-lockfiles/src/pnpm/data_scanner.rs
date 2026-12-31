@@ -1131,7 +1131,6 @@ impl<'a> Parser<'a> {
                         }
                         None => Cow::Borrowed(&text[start + 1..i]),
                     };
-                    self.pos = self.line_after_offset(end);
                     return Ok((value, end));
                 }
                 b'\n' | b'\r' => {
@@ -1198,7 +1197,6 @@ impl<'a> Parser<'a> {
                         }
                         None => Cow::Borrowed(&text[start + 1..i]),
                     };
-                    self.pos = self.line_after_offset(end);
                     return Ok((value, end));
                 }
                 b'\\' => {
@@ -1287,10 +1285,14 @@ impl<'a> Parser<'a> {
                             };
                             i += 1;
                             let hex_end = i + digits;
-                            if hex_end > bytes.len() {
+                            let Some(hex_bytes) = bytes.get(i..hex_end) else {
                                 return Err(syntax("short hex escape"));
+                            };
+                            if !hex_bytes.iter().all(u8::is_ascii_hexdigit) {
+                                return Err(syntax("invalid hex escape"));
                             }
-                            let hex = &text[i..hex_end];
+                            let hex = std::str::from_utf8(hex_bytes)
+                                .map_err(|_| syntax("invalid hex escape"))?;
                             let value = u32::from_str_radix(hex, 16)
                                 .map_err(|_| syntax("invalid hex escape"))?;
                             let ch = char::from_u32(value)
@@ -1343,18 +1345,6 @@ impl<'a> Parser<'a> {
                 }
                 _ => i += 1,
             }
-        }
-    }
-
-    fn line_after_offset(&self, offset: usize) -> usize {
-        let Some(rel) = memchr::memchr2(b'\n', b'\r', &self.bytes[offset..]) else {
-            return self.bytes.len();
-        };
-        let at = offset + rel;
-        if self.bytes[at] == b'\r' && self.bytes.get(at + 1) == Some(&b'\n') {
-            at + 2
-        } else {
-            at + 1
         }
     }
 
@@ -1600,7 +1590,6 @@ impl<'a> Parser<'a> {
             }
         }
         self.events.push(Event::MappingEnd);
-        self.pos = self.line_after_offset(pos);
         Ok(pos)
     }
 
@@ -1642,7 +1631,6 @@ impl<'a> Parser<'a> {
             }
         }
         self.events.push(Event::SequenceEnd);
-        self.pos = self.line_after_offset(pos);
         Ok(pos)
     }
 

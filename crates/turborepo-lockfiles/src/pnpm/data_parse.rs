@@ -1,4 +1,8 @@
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, HashMap},
+    rc::Rc,
+};
 
 use serde_yaml_ng::{
     Mapping, Number, Value,
@@ -273,7 +277,7 @@ enum RawDep {
 struct Reader<'ctx, 'a: 'ctx> {
     doc: &'ctx Document<'a>,
     pos: usize,
-    jumpcount: usize,
+    jumpcount: Rc<Cell<usize>>,
     depth: usize,
 }
 
@@ -282,9 +286,22 @@ impl<'ctx, 'a: 'ctx> Reader<'ctx, 'a> {
         Self {
             doc,
             pos: 0,
-            jumpcount: 0,
+            jumpcount: Rc::new(Cell::new(0)),
             depth: 0,
         }
+    }
+
+    fn alias_limit(&self) -> usize {
+        self.doc.events.len().saturating_mul(100).max(1)
+    }
+
+    fn bump_alias_count(&mut self) -> PResult<()> {
+        let jumps = self.jumpcount.get().saturating_add(1);
+        if jumps > self.alias_limit() {
+            return Err(syntax("alias expansion limit exceeded"));
+        }
+        self.jumpcount.set(jumps);
+        Ok(())
     }
 
     fn at_end(&self) -> bool {
@@ -311,17 +328,14 @@ impl<'ctx, 'a: 'ctx> Reader<'ctx, 'a> {
         };
         let target = *target;
         self.pos += 1;
-        self.jumpcount += 1;
-        if self.jumpcount > self.doc.events.len().saturating_mul(100).max(1) {
-            return Err(syntax("alias expansion limit exceeded"));
-        }
+        self.bump_alias_count()?;
         if self.depth >= MAX_DEPTH {
             return Err(syntax("nesting exceeds the supported depth"));
         }
         Ok(Some(Reader {
             doc: self.doc,
             pos: target,
-            jumpcount: self.jumpcount,
+            jumpcount: Rc::clone(&self.jumpcount),
             depth: self.depth + 1,
         }))
     }
@@ -467,17 +481,16 @@ impl<'ctx, 'a: 'ctx> Reader<'ctx, 'a> {
     fn is_next_empty_scalar(&mut self) -> PResult<bool> {
         if let Some(Event::Alias(target)) = self.peek_event() {
             let target = *target;
+            self.bump_alias_count()?;
+            if self.depth + 1 >= MAX_DEPTH {
+                return Err(syntax("alias expansion limit exceeded"));
+            }
             let mut probe = Reader {
                 doc: self.doc,
                 pos: target,
-                jumpcount: self.jumpcount + 1,
+                jumpcount: Rc::clone(&self.jumpcount),
                 depth: self.depth + 1,
             };
-            if probe.depth >= MAX_DEPTH
-                || probe.jumpcount > self.doc.events.len().saturating_mul(100).max(1)
-            {
-                return Err(syntax("alias expansion limit exceeded"));
-            }
             if probe.is_next_empty_scalar()? {
                 self.pos += 1;
                 return Ok(true);
@@ -1958,17 +1971,16 @@ impl<'ctx, 'a: 'ctx> Reader<'ctx, 'a> {
     fn is_next_null(&mut self) -> PResult<bool> {
         if let Some(Event::Alias(target)) = self.peek_event() {
             let target = *target;
+            self.bump_alias_count()?;
+            if self.depth + 1 >= MAX_DEPTH {
+                return Err(syntax("alias expansion limit exceeded"));
+            }
             let mut probe = Reader {
                 doc: self.doc,
                 pos: target,
-                jumpcount: self.jumpcount + 1,
+                jumpcount: Rc::clone(&self.jumpcount),
                 depth: self.depth + 1,
             };
-            if probe.depth >= MAX_DEPTH
-                || probe.jumpcount > self.doc.events.len().saturating_mul(100).max(1)
-            {
-                return Err(syntax("alias expansion limit exceeded"));
-            }
             if probe.is_next_null()? {
                 self.pos += 1;
                 return Ok(true);
@@ -2674,6 +2686,71 @@ snapshots:
         let encoded = lockfile.encode().unwrap();
         let reparsed = PnpmLockfile::from_bytes(&encoded).unwrap();
         assert_eq!(reparsed.importers, lockfile.importers);
+    }
+
+    #[test]
+    fn malformed_double_quoted_hex_escapes_are_rejected() {
+        for escape in [
+            "\\x0\u{00e9}",
+            "\\u000\u{00e9}",
+            "\\U0000000\u{00e9}",
+            "\\u12g4",
+            "\\x0",
+            "\\u123",
+            "\\U1234567",
+        ] {
+            let yaml = format!(
+                "lockfileVersion: '9.0'\nimporters:\n  .: {{}}\nsettings:\n  future: \
+                 \"{escape}\"\n"
+            );
+            let result = std::panic::catch_unwind(|| PnpmLockfile::from_bytes(yaml.as_bytes()));
+            assert!(result.is_ok(), "panicked for malformed escape {escape:?}");
+            assert!(
+                result.unwrap().is_err(),
+                "accepted malformed escape {escape:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn alias_expansion_limit_is_shared_across_the_document() {
+        let mut yaml =
+            String::from("lockfileVersion: '9.0'\nimporters:\n  .: {}\nsettings:\n  a0: &a0 [1]\n");
+        for level in 1..=8 {
+            yaml.push_str(&format!("  a{level}: &a{level} ["));
+            for child in 0..4 {
+                if child > 0 {
+                    yaml.push(',');
+                }
+                yaml.push_str(&format!("*a{}", level - 1));
+            }
+            yaml.push_str("]\n");
+        }
+        let err = PnpmLockfile::from_bytes(yaml.as_bytes()).unwrap_err();
+        assert!(
+            err.to_string().contains("alias expansion limit exceeded"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn long_flow_lines_with_many_quoted_scalars_parse() {
+        let mut values = String::new();
+        for index in 0..10_000 {
+            if index > 0 {
+                values.push(',');
+            }
+            values.push_str(&format!("\"v{index}\""));
+        }
+        let yaml = format!(
+            "---\nvalues: [{values}]\n---\nlockfileVersion: '9.0'\nimporters:\n  .: {{}}\n"
+        );
+        let lockfile = parse(&yaml);
+        assert_eq!(lockfile.leading_documents.len(), 1);
+        let Value::Sequence(values) = &lockfile.leading_documents[0]["values"] else {
+            panic!("expected a sequence");
+        };
+        assert_eq!(values.len(), 10_000);
     }
 
     fn arb_package_name() -> impl Strategy<Value = String> {
