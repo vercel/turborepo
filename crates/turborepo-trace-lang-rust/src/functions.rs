@@ -384,6 +384,7 @@ fn fixture_method_value(
     bytes: &[u8],
     fixture_reads: &BTreeSet<u32>,
     fixture_types: &HashMap<String, String>,
+    fixture_shadows: &HashSet<String>,
 ) -> Option<FixtureValue> {
     if dot == 0 {
         return None;
@@ -393,7 +394,14 @@ fn fixture_method_value(
         return None;
     }
     let word = token_word(method, bytes)?;
-    let receiver = fixture_expression_value(body, dot - 1, bytes, fixture_reads, fixture_types)?;
+    let receiver = fixture_expression_value(
+        body,
+        dot - 1,
+        bytes,
+        fixture_reads,
+        fixture_types,
+        fixture_shadows,
+    )?;
     fixture_method_result(receiver, word)
 }
 
@@ -403,8 +411,17 @@ fn fixture_method_safe_at(
     bytes: &[u8],
     fixture_reads: &BTreeSet<u32>,
     fixture_types: &HashMap<String, String>,
+    fixture_shadows: &HashSet<String>,
 ) -> bool {
-    fixture_method_value(body, dot, bytes, fixture_reads, fixture_types).is_some()
+    fixture_method_value(
+        body,
+        dot,
+        bytes,
+        fixture_reads,
+        fixture_types,
+        fixture_shadows,
+    )
+    .is_some()
 }
 
 fn fixture_path_segment(
@@ -412,70 +429,28 @@ fn fixture_path_segment(
     body: &[Tok],
     index: usize,
     fixture_types: &HashMap<String, String>,
+    fixture_shadows: &HashSet<String>,
 ) -> bool {
-    (matches!(
-        word,
-        "std"
-            | "core"
-            | "alloc"
-            | "path"
-            | "ffi"
-            | "string"
-            | "str"
-            | "Path"
-            | "PathBuf"
-            | "String"
-            | "OsString"
-            | "env"
-    ) || fixture_types.contains_key(word))
+    let qualified = index >= 2 && body[index - 1].is_punct(b':') && body[index - 2].is_punct(b':');
+    ((qualified || !fixture_shadows.contains(word))
+        && matches!(
+            word,
+            "std"
+                | "core"
+                | "alloc"
+                | "path"
+                | "ffi"
+                | "string"
+                | "str"
+                | "Path"
+                | "PathBuf"
+                | "String"
+                | "OsString"
+                | "env"
+        )
+        || fixture_types.contains_key(word))
         && body.get(index + 1).is_some_and(|t| t.is_punct(b':'))
         && body.get(index + 2).is_some_and(|t| t.is_punct(b':'))
-}
-
-fn fixture_path_method(word: &str) -> bool {
-    matches!(
-        word,
-        "join"
-            | "with_file_name"
-            | "with_extension"
-            | "parent"
-            | "file_name"
-            | "file_stem"
-            | "extension"
-            | "as_path"
-            | "to_path_buf"
-            | "to_str"
-            | "to_string_lossy"
-            | "display"
-            | "components"
-            | "ancestors"
-            | "as_os_str"
-            | "unwrap"
-            | "expect"
-            | "ok"
-            | "contains"
-            | "starts_with"
-            | "ends_with"
-            | "find"
-            | "rfind"
-            | "as_bytes"
-            | "as_str"
-            | "trim"
-            | "trim_start"
-            | "trim_end"
-            | "lines"
-            | "split"
-            | "split_whitespace"
-            | "chars"
-            | "bytes"
-            | "len"
-            | "is_empty"
-            | "strip_prefix"
-            | "strip_suffix"
-            | "replace"
-            | "to_lowercase"
-            | "to_uppercase"
-    )
 }
 
 fn fixture_constructor_value(
@@ -484,8 +459,9 @@ fn fixture_constructor_value(
     bytes: &[u8],
     index: usize,
     fixture_types: &HashMap<String, String>,
+    fixture_shadows: &HashSet<String>,
 ) -> Option<FixtureValue> {
-    if !fixture_path_constructor(word, body, bytes, index, fixture_types) {
+    if !fixture_path_constructor(word, body, bytes, index, fixture_types, fixture_shadows) {
         return None;
     }
     let owner = token_word(&body[index - 3], bytes)?;
@@ -517,6 +493,7 @@ fn fixture_path_constructor(
     bytes: &[u8],
     index: usize,
     fixture_types: &HashMap<String, String>,
+    fixture_shadows: &HashSet<String>,
 ) -> bool {
     if index < 3
         || !body[index - 1].is_punct(b':')
@@ -558,29 +535,36 @@ fn fixture_path_constructor(
                 .get(segments[0])
                 .is_some_and(|canonical_module| canonical_module == module)
     };
+    let segments_unshadowed = segments
+        .first()
+        .is_none_or(|root| !fixture_shadows.contains(*root));
     match canonical {
         "Path" | "PathBuf" => {
-            segments == ["std", "path"]
-                || segments == ["core", "path"]
-                || known_module("path")
+            segments_unshadowed
+                && (segments == ["std", "path"]
+                    || segments == ["core", "path"]
+                    || known_module("path"))
                 || (segments.is_empty() && known_owner)
         }
         "String" => {
-            segments == ["std", "string"]
-                || segments == ["alloc", "string"]
-                || known_module("string")
+            segments_unshadowed
+                && (segments == ["std", "string"]
+                    || segments == ["alloc", "string"]
+                    || known_module("string"))
                 || (segments.is_empty() && known_owner)
         }
         "OsString" => {
-            segments == ["std", "ffi"]
-                || segments == ["core", "ffi"]
-                || known_module("ffi")
+            segments_unshadowed
+                && (segments == ["std", "ffi"]
+                    || segments == ["core", "ffi"]
+                    || known_module("ffi"))
                 || (segments.is_empty() && known_owner)
         }
         "str" => {
-            segments == ["std", "str"]
-                || segments == ["core", "str"]
-                || known_module("str")
+            segments_unshadowed
+                && (segments == ["std", "str"]
+                    || segments == ["core", "str"]
+                    || known_module("str"))
                 || (segments.is_empty() && known_owner)
         }
         _ => false,
@@ -593,6 +577,7 @@ fn fixture_expression_value(
     bytes: &[u8],
     fixture_reads: &BTreeSet<u32>,
     fixture_types: &HashMap<String, String>,
+    fixture_shadows: &HashSet<String>,
 ) -> Option<FixtureValue> {
     let token = body.get(end)?;
     if !token.is_punct(b')') {
@@ -636,12 +621,20 @@ fn fixture_expression_value(
             FixtureValue::ResultString
         });
     }
-    if let Some(value) = fixture_constructor_value(word, body, bytes, before, fixture_types) {
+    if let Some(value) =
+        fixture_constructor_value(word, body, bytes, before, fixture_types, fixture_shadows)
+    {
         return Some(value);
     }
-    if before >= 2 && body[before - 1].is_punct(b'.') && fixture_path_method(word) {
-        let receiver =
-            fixture_expression_value(body, before - 2, bytes, fixture_reads, fixture_types)?;
+    if before >= 2 && body[before - 1].is_punct(b'.') {
+        let receiver = fixture_expression_value(
+            body,
+            before - 2,
+            bytes,
+            fixture_reads,
+            fixture_types,
+            fixture_shadows,
+        )?;
         return fixture_method_result(receiver, word);
     }
     None
@@ -1355,6 +1348,7 @@ impl Index {
         }
         self.trait_methods.extend(file.trait_methods);
         let fixture_types = file.fixture_types;
+        let fixture_shadows = file.fixture_shadows;
         let local_imports = file.local_imports;
         for import in file.imports {
             if !fixture_types.contains_key(&import) {
@@ -1507,6 +1501,7 @@ impl Index {
                                     bytes,
                                     &self.fixture_reads,
                                     &fixture_types,
+                                    &fixture_shadows,
                                 ))
                             || (token.is_punct(b'&')
                                 && next.is_some_and(|t| matches!(t.kind, TokKind::Ident))
@@ -1629,8 +1624,15 @@ impl Index {
                     || fixture_env;
                 let fixture_safe = fixture
                     && (fixture_independent
-                        || fixture_path_segment(word, body, i, &fixture_types)
-                        || fixture_path_constructor(word, body, bytes, i, &fixture_types)
+                        || fixture_path_segment(word, body, i, &fixture_types, &fixture_shadows)
+                        || fixture_path_constructor(
+                            word,
+                            body,
+                            bytes,
+                            i,
+                            &fixture_types,
+                            &fixture_shadows,
+                        )
                         || (i > 0
                             && body[i - 1].is_punct(b'.')
                             && fixture_method_safe_at(
@@ -1639,6 +1641,7 @@ impl Index {
                                 bytes,
                                 &self.fixture_reads,
                                 &fixture_types,
+                                &fixture_shadows,
                             )));
                 if fixture && !fixture_independent {
                     self.fixture_references
@@ -3165,7 +3168,7 @@ use child::{name};
                     .any(|function| function == "child_source_validator"),
                 "{name}: {plan:?}"
             );
-            if name != "new" {
+            if !matches!(name, "new" | "std") {
                 assert!(plan.skip.contains("fixture_reader"), "{name}: {plan:?}");
             }
             assert!(plan.skip.contains("unrelated"), "{name}: {plan:?}");
@@ -3492,6 +3495,44 @@ use child::path;
             plan.selected["tests/reads.rs"]
                 .iter()
                 .any(|function| function == "trait_observer"),
+            "{plan:?}"
+        );
+        assert!(plan.skip.contains("fixture_reader"), "{plan:?}");
+        assert!(plan.skip.contains("unrelated"), "{plan:?}");
+    }
+
+    #[test]
+    fn shadowed_std_root_constructor_is_not_fixture_exempt() {
+        let source = r#"use lib_a as core;
+
+#[test] fn edited() { assert_eq!(1, 1); }
+#[test] fn fixture_reader() {
+    let _ = std::fs::read_to_string("fixture.txt").unwrap().contains("data");
+}
+#[test] fn shadow_observer() {
+    let _ = std::fs::read_to_string("fixture.txt").unwrap();
+    core::path::Path::new("tests/reads.rs");
+}
+#[test] fn unrelated() {}
+"#;
+        let fixture_reads = source
+            .match_indices("read_to_string")
+            .map(|(offset, _)| offset as u32)
+            .collect();
+        let after = source.replace("1, 1", "2, 2");
+        let mut index = Index::isolated_test(fixture_reads);
+        assert!(
+            index
+                .add("tests/reads.rs", "", &after, Some(source))
+                .is_some()
+        );
+        let plan = index
+            .finish(&BTreeSet::from(["tests/reads.rs"]))
+            .expect("expected exact selection");
+        assert!(
+            plan.selected["tests/reads.rs"]
+                .iter()
+                .any(|function| function == "shadow_observer"),
             "{plan:?}"
         );
         assert!(plan.skip.contains("fixture_reader"), "{plan:?}");
