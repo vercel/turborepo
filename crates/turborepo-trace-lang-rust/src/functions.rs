@@ -4510,7 +4510,7 @@ fn persist<T:Store>(db:T) -> u32 { db.check() }
     }
 
     #[test]
-    fn dispatch_ignores_test_only_inherent_methods() {
+    fn dispatch_retains_downstream_test_only_inherent_collision() {
         let source = r#"
             trait Make { fn make(&self) -> Db; }
             struct Db;
@@ -4532,7 +4532,35 @@ fn persist<T:Store>(db:T) -> u32 { db.check() }
         assert_eq!(
             plan.selected["lib.rs"],
             ["affected", "direct"],
-            "test-only inherent methods must not shadow the production trait method"
+            "test-only inherent collisions must retain downstream affected tests"
+        );
+        assert_eq!(plan.skip, ["unrelated".into()].into());
+    }
+
+    #[test]
+    fn dispatch_retains_unit_test_shadowing_of_trait_method() {
+        let source = r#"
+            trait Make { fn make(&self) -> Db; }
+            struct Db;
+            struct Other;
+            impl Make for Db { fn make(&self) -> Db { Db } }
+            impl Db {
+                fn check(&self) {}
+                #[cfg(test)]
+                fn make(&self) -> Other { Other }
+            }
+            impl Other { fn check(&self) { 1; } }
+            #[test] fn direct() { Other.check(); }
+            #[test] fn affected() { Db.make().check(); }
+            #[test] fn unrelated() { 4; }
+        "#;
+        let Some(plan) = edit(source, &source.replace("1;", "2;")) else {
+            panic!("missing dispatch plan")
+        };
+        assert_eq!(
+            plan.selected["lib.rs"],
+            ["affected", "direct"],
+            "cfg(test) inherent methods active in unit-test builds must retain affected tests"
         );
         assert_eq!(plan.skip, ["unrelated".into()].into());
     }
