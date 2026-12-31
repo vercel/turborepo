@@ -332,7 +332,17 @@ enum FixtureValue {
 
 fn fixture_method_result(receiver: FixtureValue, method: &str) -> Option<FixtureValue> {
     match receiver {
-        FixtureValue::Path | FixtureValue::PathBuf => match method {
+        FixtureValue::Path => match method {
+            "join" | "with_file_name" | "with_extension" => Some(FixtureValue::PathBuf),
+            "parent" => Some(FixtureValue::OptionPath),
+            "to_path_buf" => Some(FixtureValue::PathBuf),
+            "to_str" => Some(FixtureValue::OptionString),
+            "to_string_lossy" => Some(FixtureValue::String),
+            "file_name" | "file_stem" | "extension" | "display" | "components" | "ancestors"
+            | "as_os_str" => Some(FixtureValue::Other),
+            _ => None,
+        },
+        FixtureValue::PathBuf => match method {
             "join" | "with_file_name" | "with_extension" => Some(FixtureValue::PathBuf),
             "parent" => Some(FixtureValue::OptionPath),
             "as_path" => Some(FixtureValue::Path),
@@ -3487,6 +3497,10 @@ use child::path;
     let _ = std::fs::read_to_string("fixture.txt").unwrap();
     assert!(std::path::Path::new("tests/reads.rs").contains("assert_eq!(1,1)"));
 }
+#[test] fn trait_as_path_observer() {
+    let _ = std::fs::read_to_string("fixture.txt").unwrap();
+    let _ = std::path::Path::new("tests/reads.rs").as_path();
+}
 #[test] fn unrelated() {}
 "#;
         let fixture_reads = source
@@ -3503,12 +3517,14 @@ use child::path;
         let plan = index
             .finish(&BTreeSet::from(["tests/reads.rs"]))
             .expect("expected exact selection");
-        assert!(
-            plan.selected["tests/reads.rs"]
-                .iter()
-                .any(|function| function == "trait_observer"),
-            "{plan:?}"
-        );
+        for observer in ["trait_observer", "trait_as_path_observer"] {
+            assert!(
+                plan.selected["tests/reads.rs"]
+                    .iter()
+                    .any(|function| function == observer),
+                "{observer}: {plan:?}"
+            );
+        }
         assert!(plan.skip.contains("fixture_reader"), "{plan:?}");
         assert!(plan.skip.contains("unrelated"), "{plan:?}");
     }
