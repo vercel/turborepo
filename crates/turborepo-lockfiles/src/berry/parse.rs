@@ -655,7 +655,10 @@ impl<'a> Parser<'a> {
                     return self.parse_root_content(next, current_depth + 1);
                 }
                 let rest = &self.input[cursor..current_line.end];
-                if find_mapping_colon(rest, false).is_some() || is_explicit_key_line(rest) {
+                let flow_root = rest.starts_with('{') || rest.starts_with('[');
+                if !flow_root
+                    && (find_mapping_colon(rest, false).is_some() || is_explicit_key_line(rest))
+                {
                     return self.parse_root_block_entries(current_line.indent);
                 }
                 let rest_line = self.line_at(cursor)?;
@@ -4601,6 +4604,18 @@ mod tests {
             let data = parse_data(&source);
             assert_eq!(data.metadata.version, "8", "{prefix:?}");
             assert_eq!(package(&data, "a@npm:^1").resolution, "x", "{prefix:?}");
+        }
+    }
+
+    #[test]
+    fn parses_property_prefixed_flow_root_mapping() {
+        for source in [
+            "&root {__metadata: {version: 8}, \"a@npm:^1\": {version: 1.0.0, resolution: x}}\n",
+            "!!map {__metadata: {version: 8}, \"a@npm:^1\": {version: 1.0.0, resolution: x}}\n",
+        ] {
+            let data = parse_data(source);
+            assert_eq!(data.metadata.version, "8", "{source}");
+            assert_eq!(package(&data, "a@npm:^1").resolution, "x", "{source}");
         }
     }
 
