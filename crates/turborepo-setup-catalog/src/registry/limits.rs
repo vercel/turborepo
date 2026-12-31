@@ -450,15 +450,11 @@ pub(super) fn decode_binary(yaml: &str) -> Result<Cow<'_, str>, Problem> {
         return Ok(Cow::Borrowed(yaml));
     }
     let lines: Vec<&str> = yaml.split_inclusive('\n').collect();
-    let mut offsets = Vec::with_capacity(lines.len());
-    let mut total = 0usize;
-    for line in &lines {
-        offsets.push(total);
-        total += line.len();
-    }
     let mut out: Option<String> = None;
     let mut block_indent: Option<usize> = None;
+    let mut flow_depth = 0usize;
     let mut index = 0;
+    let mut index_offset = 0usize;
     while index < lines.len() {
         let line = lines[index];
         if let Some(active) = block_indent {
@@ -467,12 +463,13 @@ pub(super) fn decode_binary(yaml: &str) -> Result<Cow<'_, str>, Problem> {
                 if let Some(out) = out.as_mut() {
                     out.push_str(line);
                 }
+                index_offset += line.len();
                 index += 1;
                 continue;
             }
             block_indent = None;
         }
-        let mut positions = tag_positions(line, 0);
+        let (mut positions, mut line_end_flow_depth) = tag_positions(line, flow_depth);
         if positions.is_empty() {
             if let Some(out) = out.as_mut() {
                 out.push_str(line);
@@ -480,11 +477,14 @@ pub(super) fn decode_binary(yaml: &str) -> Result<Cow<'_, str>, Problem> {
             if let Some(active) = block_scalar_parent_indent(line) {
                 block_indent = Some(active);
             }
+            flow_depth = line_end_flow_depth;
+            index_offset += line.len();
             index += 1;
             continue;
         }
         let mut current_index = index;
         let mut current_line = line;
+        let mut current_line_end = current_line.trim_end_matches(['\r', '\n']).len();
         let mut active_indent = node_parent_indent(current_line);
         let mut cursor = 0usize;
         let mut pos_index = 0usize;
@@ -498,8 +498,12 @@ pub(super) fn decode_binary(yaml: &str) -> Result<Cow<'_, str>, Problem> {
             let line_no = current_index + 1;
             let after = &current_line[at + "!!binary".len()..];
             let trimmed = after.trim_start_matches([' ', '\t']);
-            let trimmed_eol = trimmed.trim_end_matches(['\r', '\n']);
             let value_start = at + "!!binary".len() + (after.len() - trimmed.len());
+            let trimmed_eol = if value_start <= current_line_end {
+                &current_line[value_start..current_line_end]
+            } else {
+                ""
+            };
             let mut is_block = false;
             let (value_text, consumed, token_end) = if let Some(rest) = trimmed.strip_prefix('"') {
                 let Some((value, consumed, suffix)) =
@@ -536,17 +540,19 @@ pub(super) fn decode_binary(yaml: &str) -> Result<Cow<'_, str>, Problem> {
                         break;
                     }
                 }
-                (
-                    block,
-                    used,
-                    current_line.trim_end_matches(['\r', '\n']).len(),
-                )
+                (block, used, current_line_end)
             } else {
+                let plain_limit = positions
+                    .get(pos_index)
+                    .map_or(trimmed_eol.len(), |&(next, _)| {
+                        next.saturating_sub(value_start).min(trimmed_eol.len())
+                    });
                 plain_binary_value(
                     &lines,
                     current_index,
                     active_indent,
                     trimmed_eol,
+                    plain_limit,
                     value_start,
                 )
             };
@@ -554,7 +560,7 @@ pub(super) fn decode_binary(yaml: &str) -> Result<Cow<'_, str>, Problem> {
                 decode_base64(&value_text).map_err(|()| malformed(line_no, current_line, at))?;
             let decoded =
                 String::from_utf8(bytes).map_err(|_| malformed(line_no, current_line, at))?;
-            let out = out.get_or_insert_with(|| yaml[..offsets[index]].to_owned());
+            let out = out.get_or_insert_with(|| yaml[..index_offset].to_owned());
             out.push_str(&current_line[cursor..at]);
             out.push_str(&yaml_quote(&decoded));
             if !is_block {
@@ -568,13 +574,17 @@ pub(super) fn decode_binary(yaml: &str) -> Result<Cow<'_, str>, Problem> {
                 }
                 current_index = last_index;
                 current_line = lines[last_index];
+                current_line_end = current_line.trim_end_matches(['\r', '\n']).len();
                 active_indent = node_parent_indent(current_line);
                 cursor = token_end;
                 let suffix = &current_line[cursor..];
-                positions = tag_positions(suffix, tag_flow_depth)
+                let (suffix_positions, suffix_end_flow_depth) =
+                    tag_positions(suffix, tag_flow_depth);
+                positions = suffix_positions
                     .into_iter()
-                    .map(|(at, flow_depth)| (cursor + at, flow_depth))
+                    .map(|(at, depth)| (cursor + at, depth))
                     .collect();
+                line_end_flow_depth = suffix_end_flow_depth;
                 pos_index = 0;
                 continue;
             }
@@ -588,6 +598,10 @@ pub(super) fn decode_binary(yaml: &str) -> Result<Cow<'_, str>, Problem> {
         if let Some(out) = out.as_mut() {
             out.push_str(&current_line[cursor..]);
             out.push_str(&pending_newlines);
+        }
+        flow_depth = line_end_flow_depth;
+        for consumed_line in &lines[index..=current_index] {
+            index_offset += consumed_line.len();
         }
         index = current_index + 1;
     }
@@ -772,7 +786,7 @@ fn tag_node_boundary(
     }
 }
 
-fn tag_positions(line: &str, initial_flow_depth: usize) -> Vec<(usize, usize)> {
+fn tag_positions(line: &str, initial_flow_depth: usize) -> (Vec<(usize, usize)>, usize) {
     let bytes = line.as_bytes();
     let mut positions = Vec::new();
     let mut i = 0;
@@ -843,7 +857,7 @@ fn tag_positions(line: &str, initial_flow_depth: usize) -> Vec<(usize, usize)> {
         }
         i += 1;
     }
-    positions
+    (positions, flow_depth)
 }
 
 fn plain_binary_end(s: &str) -> usize {
@@ -912,13 +926,15 @@ fn plain_binary_value(
     index: usize,
     active: usize,
     first: &str,
+    first_limit: usize,
     value_start: usize,
 ) -> (String, usize, usize) {
-    let first_end = plain_binary_end(first);
-    let mut value = first[..first_end].trim().to_owned();
+    let first_part = &first[..first_limit.min(first.len())];
+    let first_end = plain_binary_end(first_part);
+    let mut value = first_part[..first_end].trim().to_owned();
     let mut used = 1usize;
     let mut suffix = value_start + first_end;
-    let mut continuation = first_end == first.len();
+    let mut continuation = first_end == first_part.len() && first_limit >= first.len();
     while continuation && index + used < lines.len() {
         let next = lines[index + used];
         let next_indent = leading_spaces(next);
@@ -1051,6 +1067,66 @@ mod tests {
         assert!(decoded.contains("\"https://e.test/tool\""));
         assert!(decoded.contains("\"tool\""));
         assert!(!decoded.contains("!!binary"));
+    }
+
+    #[test]
+    fn binary_tags_in_multiline_flow_sequences_are_decoded() {
+        let yaml = "packages:\n  - {name: tool, type: http, format: raw, url: \
+                    https://e.test/tool, aliases: [\n      !!binary \"dA\n      ==\", !!binary \
+                    \"dA\n      ==\"]}\n";
+        let decoded = decode_binary(yaml).unwrap();
+        assert_eq!(decoded.matches("\"t\"").count(), 2);
+        assert!(!decoded.contains("!!binary"));
+    }
+
+    #[test]
+    fn long_carriage_return_tail_with_plain_binary_nodes_is_linear() {
+        let mut yaml = String::from(
+            "packages:\n  - {name: tool, type: http, format: raw, url: https://e.test/tool, \
+             aliases: [",
+        );
+        for i in 0..2_000 {
+            if i > 0 {
+                yaml.push_str(", ");
+            }
+            yaml.push_str("!!binary dA==");
+        }
+        yaml.push_str("]}");
+        yaml.push_str(&"\r".repeat(500_000));
+        yaml.push('\n');
+        let started = Instant::now();
+        let decoded = decode_binary(&yaml).unwrap();
+        assert_eq!(decoded.matches("\"t\"").count(), 2_000);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "carriage-return tail scan took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn many_multiline_scalar_suffixes_are_linear() {
+        let mut yaml = String::from(
+            "packages:\n  - {name: tool, type: http, format: raw, url: https://e.test/tool, \
+             aliases: [\n    !!binary \"dA\n",
+        );
+        for i in 0..2_000 {
+            yaml.push_str("      ==\"");
+            if i + 1 < 2_000 {
+                yaml.push_str(", !!binary \"dA\n");
+            } else {
+                yaml.push_str("]}\n");
+            }
+        }
+        let started = Instant::now();
+        let decoded = decode_binary(&yaml).unwrap();
+        assert_eq!(decoded.matches("\"t\"").count(), 2_000);
+        assert!(!decoded.contains("!!binary"));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "multiline suffix scan took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
