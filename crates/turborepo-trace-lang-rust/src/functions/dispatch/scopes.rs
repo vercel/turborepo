@@ -75,7 +75,9 @@ impl Scopes {
         // to the crate root rather than the module-relative item. Reject when
         // both definitions exist so the import origin is unambiguous.
         for (root, local) in &self.relative_imports {
-            if self.definitions.contains(root) && self.definitions.contains(local) {
+            let root_exists = self.definitions.contains(root) || self.imports.contains_key(root);
+            let local_exists = self.definitions.contains(local) || self.imports.contains_key(local);
+            if root_exists && local_exists {
                 return None;
             }
         }
