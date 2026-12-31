@@ -4233,6 +4233,55 @@ fn persist<T:Store>(db:T) -> u32 { db.check() }
     }
 
     #[test]
+    fn dispatch_preserves_known_pointer_owners_but_not_dynamic_choices() {
+        let source = r#"use std::sync::Arc as Shared;
+use std::rc::Rc;
+trait Store { fn value(&self) -> u32; }
+struct A; struct B;
+impl Store for A { fn value(&self) -> u32 { 11 } }
+impl Store for B { fn value(&self) -> u32 { 22 } }
+fn read(db:&dyn Store)->u32 { db.value() }
+#[test] fn a() { let a = Box::new(A); assert_eq!(a.value(),11); }
+#[test] fn b() { let b = Shared::new(B); assert_eq!(b.value(),22); }
+#[test] fn shared_a() { let a = Shared::new(A); assert_eq!(read(a.as_ref()),11); }
+#[test] fn rc_b() { let b = Rc::new(B); assert_eq!((*b).value(),22); }
+#[test] fn boxed_b() { let b: Box<dyn Store> = Box::new(B); assert_eq!(read(&*b),22); }
+#[test] fn cloned_a() { let a = Shared::new(A); let b = Shared::clone(&a); assert_eq!(b.value(),11); }
+#[test] fn uncertain() { let db: Box<dyn Store> = if true { Box::new(A) } else { Box::new(B) }; db.value(); }
+"#;
+        let Some(plan) = edit(source, &source.replace("{ 11 }", "{ 0 }")) else {
+            panic!("missing pointer plan")
+        };
+        assert_eq!(
+            plan.selected["lib.rs"],
+            ["a", "cloned_a", "shared_a", "uncertain"]
+        );
+        assert_eq!(
+            plan.skip,
+            ["b".into(), "boxed_b".into(), "rc_b".into()].into()
+        );
+        let shadowed = format!("mod std {{}} {source}");
+        assert!(edit(&shadowed, &shadowed.replace("{ 11 }", "{ 0 }")).is_none());
+    }
+
+    #[test]
+    fn a_local_box_constructor_can_change_the_receiver() {
+        let source = r#"trait Store { fn value(&self) -> u32; }
+struct A; struct B; struct Box;
+impl Store for A { fn value(&self) -> u32 { 11 } }
+impl Store for B { fn value(&self) -> u32 { 22 } }
+impl Box { fn new(input:B) -> A { A } }
+#[test] fn direct() { A.value(); }
+#[test] fn local() { Box::new(B).value(); }
+#[test] fn other() { B.value(); }
+"#;
+        let Some(plan) = edit(source, &source.replace("{ 11 }", "{ 0 }")) else {
+            panic!("missing local plan")
+        };
+        assert_eq!(plan.selected["lib.rs"], ["direct", "local"]);
+    }
+
+    #[test]
     fn dispatch_offsets_are_local_to_each_file() {
         let mut index = Index::default();
         let root = "trait Save {fn save(&self);} mod a; mod b; #[test] fn one() { a::Db.save(); } \

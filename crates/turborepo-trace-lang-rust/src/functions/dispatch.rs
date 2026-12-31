@@ -337,10 +337,43 @@ struct Receiver {
     interface: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pointer {
+    Box,
+    Rc,
+    Arc,
+}
+
+impl Pointer {
+    fn standard(path: &str) -> Option<Self> {
+        match path {
+            "std::boxed::Box" => Some(Self::Box),
+            "std::rc::Rc" => Some(Self::Rc),
+            "std::sync::Arc" => Some(Self::Arc),
+            _ => None,
+        }
+    }
+
+    fn call(self, name: &str, mut args: Vec<Value>) -> Evaluation {
+        if args.len() != 1 {
+            return Err(Stop::Unknown);
+        }
+        let value = args.pop().ok_or(Stop::Unknown)?;
+        match (name, value) {
+            ("new", Value::Instance(r)) => Ok(Value::Pointer(self, r)),
+            ("clone", Value::Pointer(kind, r)) if kind == self && kind != Self::Box => {
+                Ok(Value::Pointer(kind, r))
+            }
+            _ => Err(Stop::Unknown),
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Value {
     Plain,
     Instance(Receiver),
+    Pointer(Pointer, Receiver),
 }
 
 impl Value {
@@ -352,7 +385,7 @@ impl Value {
     }
     fn receiver(self) -> Result<Receiver, Stop> {
         match self {
-            Self::Instance(r) => Ok(r),
+            Self::Instance(r) | Self::Pointer(_, r) => Ok(r),
             Self::Plain => Err(Stop::Unknown),
         }
     }
@@ -572,6 +605,12 @@ impl Dispatch<'_> {
                 }
                 Ok(Value::instance(owner))
             }
+            Expr::Unary(u) if matches!(u.op, syn::UnOp::Deref(_)) => {
+                match self.expr(scope, &u.expr, vars, depth + 1)? {
+                    Value::Pointer(_, r) => Ok(Value::Instance(r)),
+                    _ => Err(Stop::Unknown),
+                }
+            }
             Expr::Field(f) => {
                 // The indexed structs contain only scalar fields.
                 self.expr(scope, &f.base, vars, depth + 1)?.receiver()?;
@@ -588,9 +627,28 @@ impl Dispatch<'_> {
                 Ok(Value::instance(owner))
             }
             Expr::MethodCall(call) if call.turbofish.is_none() => {
-                let receiver = self
-                    .expr(scope, &call.receiver, vars, depth + 1)?
-                    .receiver()?;
+                let value = self.expr(scope, &call.receiver, vars, depth + 1)?;
+                if let Value::Pointer(kind, receiver) = &value
+                    && call.args.is_empty()
+                {
+                    // Don't erase an equally named method on the wrapped type.
+                    let key = (receiver.owner.clone(), call.method.to_string());
+                    if call.method == "as_ref" || call.method == "clone" {
+                        if self.inherent.contains_key(&key)
+                            || self.implementations.contains_key(&key)
+                        {
+                            return Err(Stop::Unknown);
+                        }
+                        if call.method == "as_ref" {
+                            return Ok(Value::Instance(receiver.clone()));
+                        }
+                        if *kind != Pointer::Box {
+                            return Ok(value);
+                        }
+                        return Err(Stop::Unknown);
+                    }
+                }
+                let receiver = value.receiver()?;
                 let args = call
                     .args
                     .iter()
@@ -633,6 +691,11 @@ impl Dispatch<'_> {
                 let method = path.segments.pop().ok_or(Stop::Unknown)?.into_value();
                 path.segments.pop_punct().ok_or(Stop::Unknown)?;
                 let owner = self.name(scope, &path, vars)?;
+                if let Some(pointer) = Pointer::standard(&owner)
+                    && p.qself.is_none()
+                {
+                    return pointer.call(&method.ident.to_string(), args);
+                }
                 if !self.types.contains_key(&owner) {
                     let mut args = args.into_iter();
                     let receiver = args.next().ok_or(Stop::Unknown)?.receiver()?;
