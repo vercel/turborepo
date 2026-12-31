@@ -4010,6 +4010,59 @@ use backend::providers::{Postgres as Pg, Redis};
 }
 
 #[test]
+fn rust_dispatch_tracks_constructor_inputs_and_factory_returns() {
+    let tmp = cargo_tempdir();
+    let dir = tmp.path();
+    setup_cargo_pure_workspace(dir);
+    let app = dir.join("crates/app/src");
+    fs::remove_file(app.join("main.rs")).unwrap();
+    let file = app.join("lib.rs");
+    let original = r#"trait Score { fn score(&self) -> i32; }
+struct Named { value: i32 }
+struct Tuple(i32);
+impl Named { fn new(value:i32) -> Self { Self { value } } }
+impl Tuple { fn new(value:i32) -> Self { Self(value) } }
+impl Score for Named { fn score(&self) -> i32 { self.value } }
+impl Score for Tuple { fn score(&self) -> i32 { self.0 } }
+fn make() -> impl Score { let row = Tuple::new(7); row }
+#[test] fn named() { assert_eq!(Named::new(7).score(), 7); }
+#[test] fn factory() { assert_eq!(make().score(), 7); }
+#[test] fn nested() { assert_eq!(Tuple(Named { value: 7 }.score()).score(), 7); }
+"#;
+    fs::write(&file, original).unwrap();
+    commit_changes(dir);
+    for (body, expected, filtered) in [
+        ("self.value", "named", "factory"),
+        ("self.0", "factory", "named"),
+    ] {
+        fs::write(&file, original.replace(body, "0")).unwrap();
+        let selected = inferred_test_run(dir, &["run", "acme#test", "--force"]);
+        let full = std::process::Command::new("cargo")
+            .current_dir(dir)
+            .env("RUSTUP_TOOLCHAIN", active_rustup_toolchain().unwrap())
+            .args(["test", "--locked", "-p", "app", "--lib"])
+            .output()
+            .unwrap();
+        for run in [&selected, &full] {
+            let log = String::from_utf8_lossy(&run.stdout);
+            assert!(
+                log.contains(&format!("test {expected} ... FAILED")),
+                "{run:?}"
+            );
+            assert!(log.contains("test nested ... FAILED"), "{run:?}");
+        }
+        assert!(
+            String::from_utf8_lossy(&full.stdout).contains(&format!("test {filtered} ... ok")),
+            "{full:?}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&selected.stdout).contains(&format!("test {filtered} ...")),
+            "{selected:?}"
+        );
+    }
+}
+
+#[test]
 fn rust_dispatch_follows_the_concrete_receiver_through_a_generic_helper() {
     let tmp = cargo_tempdir();
     let dir = tmp.path();

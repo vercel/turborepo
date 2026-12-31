@@ -6,7 +6,9 @@ mod scopes;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use scopes::{Module, Scopes};
-use syn::{Block, Expr, FnArg, Item, ItemFn, Macro, Pat, Stmt, Type, punctuated::Punctuated};
+use syn::{
+    Block, Expr, FnArg, Item, ItemFn, Macro, Pat, Signature, Stmt, Type, punctuated::Punctuated,
+};
 
 use super::{Selection, ordinary, qualify};
 
@@ -82,7 +84,7 @@ impl Sources {
         }
         self.scopes.bind(&modules)?;
         let mut traits = HashMap::new();
-        let mut types = HashSet::new();
+        let mut types = HashMap::new();
         let mut helpers = HashMap::new();
         let mut tests = Vec::new();
         for (index, m) in modules.iter().enumerate() {
@@ -108,8 +110,22 @@ impl Sources {
                         }
                         traits.insert(qualify(&m.scope, &t.ident.to_string()), methods);
                     }
-                    Item::Struct(s) if matches!(s.fields, syn::Fields::Unit) => {
-                        types.insert(qualify(&m.scope, &s.ident.to_string()));
+                    Item::Struct(s) if s.generics.params.is_empty() => {
+                        // A field with an unmodeled destructor could invoke a
+                        // changed method when the containing value goes away.
+                        for f in &s.fields {
+                            let Type::Path(ty) = &f.ty else {
+                                return None;
+                            };
+                            if !f.attrs.is_empty()
+                                || ty.qself.is_some()
+                                || !super::primitive(&ty.path.get_ident()?.to_string())
+                                || self.scopes.resolve(m, &ty.path).is_some()
+                            {
+                                return None;
+                            }
+                        }
+                        types.insert(qualify(&m.scope, &s.ident.to_string()), &s.fields);
                     }
                     Item::Fn(f) if is_test(f) => tests.push((index, f)),
                     Item::Fn(f) => {
@@ -122,14 +138,12 @@ impl Sources {
         }
         let mut implementations = Implementations::new();
         let mut implemented = HashSet::new();
+        let mut inherent = HashMap::new();
         let mut changed = HashSet::new();
         for (index, m) in modules.iter().enumerate() {
             for item in m.items {
                 let Item::Impl(i) = item else {
                     continue;
-                };
-                let (None, path, _) = i.trait_.as_ref()? else {
-                    return None;
                 };
                 let Type::Path(ty) = &*i.self_ty else {
                     return None;
@@ -137,10 +151,31 @@ impl Sources {
                 if ty.qself.is_some() || !i.generics.params.is_empty() {
                     return None;
                 }
+                let owner = self.scopes.resolve(m, &ty.path)?;
+                if !types.contains_key(&owner) {
+                    return None;
+                }
+                let Some((negative, path, _)) = &i.trait_ else {
+                    for member in &i.items {
+                        let syn::ImplItem::Fn(f) = member else {
+                            return None;
+                        };
+                        if inherent
+                            .insert((owner.clone(), f.sig.ident.to_string()), (index, f))
+                            .is_some()
+                        {
+                            return None;
+                        }
+                        let offset = start(&f.block);
+                        if m.edits.contains(&offset) {
+                            changed.insert((index, offset));
+                        }
+                    }
+                    continue;
+                };
                 let interface = self.scopes.resolve(m, path)?;
                 let methods = traits.get(&interface)?;
-                let owner = self.scopes.resolve(m, &ty.path)?;
-                if !types.contains(&owner) || methods.len() != i.items.len() {
+                if negative.is_some() || methods.len() != i.items.len() {
                     return None;
                 }
                 implemented.insert(interface.clone());
@@ -161,7 +196,7 @@ impl Sources {
                     if implementations
                         .entry((owner.clone(), name))
                         .or_default()
-                        .insert(interface.clone(), (index, &f.block))
+                        .insert(interface.clone(), (index, f))
                         .is_some()
                     {
                         return None;
@@ -176,6 +211,7 @@ impl Sources {
             modules,
             scopes: self.scopes,
             implementations,
+            inherent,
             helpers,
             types,
             changed,
@@ -191,10 +227,10 @@ impl Sources {
             let selected = targets.contains(m.target);
             let target = m.target;
             let hit = model.block(index, &test.block, Bindings::new(), 0);
-            if hit != Some(false) {
+            if hit.is_err() {
                 keep.insert(name.clone());
             }
-            reached |= selected && hit == Some(true);
+            reached |= selected && matches!(hit, Err(Stop::Changed));
             names.insert(name.clone());
             if selected {
                 results.push((target, name));
@@ -222,12 +258,13 @@ impl Sources {
     }
 }
 
-type Implementations<'a> = HashMap<(String, String), HashMap<String, (usize, &'a Block)>>;
+type Implementations<'a> = HashMap<(String, String), HashMap<String, (usize, &'a syn::ImplItemFn)>>;
 
 struct Dispatch<'a> {
     modules: Vec<Module<'a>>,
     scopes: Scopes,
-    types: HashSet<String>,
+    types: HashMap<String, &'a syn::Fields>,
+    inherent: HashMap<(String, String), (usize, &'a syn::ImplItemFn)>,
     implementations: Implementations<'a>,
     helpers: HashMap<String, (usize, &'a ItemFn)>,
     changed: HashSet<(usize, usize)>,
@@ -240,7 +277,35 @@ struct Receiver {
     interface: Option<String>,
 }
 
-type Bindings = HashMap<String, Receiver>;
+#[derive(Clone)]
+enum Value {
+    Plain,
+    Instance(Receiver),
+}
+
+impl Value {
+    fn instance(owner: String) -> Self {
+        Self::Instance(Receiver {
+            owner,
+            interface: None,
+        })
+    }
+    fn receiver(self) -> Result<Receiver, Stop> {
+        match self {
+            Self::Instance(r) => Ok(r),
+            Self::Plain => Err(Stop::Unknown),
+        }
+    }
+}
+
+// Only a completed evaluation proves a test can be skipped. An unknown
+// result keeps its test but cannot count as a confirmed path to the edit.
+enum Stop {
+    Changed,
+    Unknown,
+}
+type Evaluation = Result<Value, Stop>;
+type Bindings = HashMap<String, Value>;
 
 fn start(block: &Block) -> usize {
     block.brace_token.span.join().byte_range().start
@@ -259,17 +324,16 @@ fn binding(pat: &Pat) -> Option<String> {
 }
 
 impl Dispatch<'_> {
-    fn interface(&self, scope: usize, helper: &ItemFn, mut ty: &Type) -> Option<String> {
+    fn interface(&self, scope: usize, helper: &Signature, mut ty: &Type) -> Option<String> {
         while let Type::Reference(r) = ty {
             ty = &r.elem;
         }
         let bounds = match ty {
             Type::TraitObject(t) => &t.bounds,
             Type::ImplTrait(t) => &t.bounds,
-            Type::Path(p) if p.qself.is_none() && helper.sig.generics.where_clause.is_none() => {
+            Type::Path(p) if p.qself.is_none() && helper.generics.where_clause.is_none() => {
                 let ident = p.path.get_ident()?;
                 &helper
-                    .sig
                     .generics
                     .type_params()
                     .find(|t| t.ident == *ident)?
@@ -286,62 +350,41 @@ impl Dispatch<'_> {
         self.scopes.resolve(&self.modules[scope], &bound.path)
     }
 
-    fn receiver(&self, scope: usize, expr: &Expr, vars: &Bindings) -> Option<Receiver> {
-        match expr {
-            Expr::Reference(r) => self.receiver(scope, &r.expr, vars),
-            Expr::Paren(p) => self.receiver(scope, &p.expr, vars),
-            Expr::Path(p) if p.qself.is_none() => {
-                if let Some(ident) = p.path.get_ident()
-                    && let Some(value) = vars.get(&ident.to_string())
-                {
-                    return Some(value.clone());
-                }
-                let name = self.scopes.resolve(&self.modules[scope], &p.path)?;
-                self.types.contains(&name).then_some(Receiver {
-                    owner: name,
-                    interface: None,
-                })
-            }
-            _ => None,
-        }
-    }
-
-    // Some(false) is the only result that can justify a skip. Recursion,
-    // unresolved receivers and exhausted analysis budgets all return None.
     fn block(
         &mut self,
         scope: usize,
         block: &Block,
         mut vars: Bindings,
         depth: usize,
-    ) -> Option<bool> {
+    ) -> Evaluation {
         if depth > 12 {
-            return None;
+            return Err(Stop::Unknown);
         }
         if self.changed.contains(&(scope, start(block))) {
-            return Some(true);
+            return Err(Stop::Changed);
         }
+        let mut result = Value::Plain;
         for stmt in &block.stmts {
-            self.remaining = self.remaining.checked_sub(1)?;
-            let hit = match stmt {
+            self.remaining = self.remaining.checked_sub(1).ok_or(Stop::Unknown)?;
+            result = match stmt {
                 Stmt::Local(local) => {
-                    let init = local.init.as_ref()?;
+                    let init = local.init.as_ref().ok_or(Stop::Unknown)?;
                     if init.diverge.is_some() {
-                        return None;
+                        return Err(Stop::Unknown);
                     }
-                    let owner = self.receiver(scope, &init.expr, &vars)?;
-                    vars.insert(binding(&local.pat)?, owner);
-                    false
+                    let value = self.expr(scope, &init.expr, &vars, depth)?;
+                    vars.insert(binding(&local.pat).ok_or(Stop::Unknown)?, value);
+                    Value::Plain
                 }
-                Stmt::Expr(e, _) => self.expr(scope, e, &vars, depth)?,
+                Stmt::Expr(e, semi) => {
+                    let value = self.expr(scope, e, &vars, depth)?;
+                    if semi.is_some() { Value::Plain } else { value }
+                }
                 Stmt::Macro(m) => self.assertion(scope, &m.mac, &vars, depth)?,
-                _ => return None,
+                _ => return Err(Stop::Unknown),
             };
-            if hit {
-                return Some(true);
-            }
         }
-        Some(false)
+        Ok(result)
     }
 
     fn assertion(
@@ -350,88 +393,171 @@ impl Dispatch<'_> {
         mac: &Macro,
         vars: &Bindings,
         depth: usize,
-    ) -> Option<bool> {
-        let arity = match mac.path.get_ident()?.to_string().as_str() {
+    ) -> Evaluation {
+        let arity = match mac
+            .path
+            .get_ident()
+            .ok_or(Stop::Unknown)?
+            .to_string()
+            .as_str()
+        {
             "assert_eq" | "assert_ne" => 2,
             "assert" => 1,
-            _ => return None,
+            _ => return Err(Stop::Unknown),
         };
         let args = mac
             .parse_body_with(Punctuated::<Expr, syn::Token![,]>::parse_terminated)
-            .ok()?;
+            .map_err(|_| Stop::Unknown)?;
         if args.len() != arity {
-            return None;
+            return Err(Stop::Unknown);
         }
         for arg in args {
-            if self.expr(scope, &arg, vars, depth + 1)? {
-                return Some(true);
-            }
+            self.expr(scope, &arg, vars, depth + 1)?;
         }
-        Some(false)
+        Ok(Value::Plain)
     }
 
-    fn expr(&mut self, scope: usize, e: &Expr, vars: &Bindings, depth: usize) -> Option<bool> {
+    fn name(&self, scope: usize, path: &syn::Path, vars: &Bindings) -> Result<String, Stop> {
+        if path.is_ident("Self")
+            && let Some(Value::Instance(r)) = vars.get("Self")
+        {
+            return Ok(r.owner.clone());
+        }
+        self.scopes
+            .resolve(&self.modules[scope], path)
+            .ok_or(Stop::Unknown)
+    }
+
+    fn invoke(
+        &mut self,
+        location: usize,
+        sig: &Signature,
+        body: &Block,
+        mut bound: Bindings,
+        args: Vec<Value>,
+        depth: usize,
+    ) -> Evaluation {
+        let inputs = sig
+            .inputs
+            .iter()
+            .skip(usize::from(bound.contains_key("self")));
+        if inputs.len() != args.len() {
+            return Err(Stop::Unknown);
+        }
+        for (input, mut value) in inputs.zip(args) {
+            let FnArg::Typed(param) = input else {
+                return Err(Stop::Unknown);
+            };
+            if let Value::Instance(r) = &mut value {
+                r.interface = self.interface(location, sig, &param.ty);
+            }
+            bound.insert(binding(&param.pat).ok_or(Stop::Unknown)?, value);
+        }
+        self.block(location, body, bound, depth + 1)
+    }
+
+    fn expr(&mut self, scope: usize, e: &Expr, vars: &Bindings, depth: usize) -> Evaluation {
         if depth > 12 {
-            return None;
+            return Err(Stop::Unknown);
         }
         match e {
-            Expr::Lit(_) => Some(false),
+            Expr::Lit(_) => Ok(Value::Plain),
             Expr::Macro(m) => self.assertion(scope, &m.mac, vars, depth),
             Expr::Paren(p) => self.expr(scope, &p.expr, vars, depth + 1),
-            Expr::MethodCall(call) if call.turbofish.is_none() => {
-                if !call.args.iter().all(|arg| matches!(arg, Expr::Lit(_))) {
-                    return None;
+            Expr::Reference(r) => self.expr(scope, &r.expr, vars, depth + 1),
+            Expr::Path(p) if p.qself.is_none() => {
+                if let Some(id) = p.path.get_ident()
+                    && let Some(value) = vars.get(&id.to_string())
+                {
+                    return Ok(value.clone());
                 }
-                let receiver = self.receiver(scope, &call.receiver, vars)?;
-                let candidates = self
-                    .implementations
-                    .get(&(receiver.owner.clone(), call.method.to_string()))?;
-                // A single declared bound distinguishes equally named methods
-                // on the same concrete type. Never choose by insertion order.
-                let &(location, implementation) = if candidates.len() == 1 {
-                    candidates.values().next()?
-                } else {
-                    candidates.get(receiver.interface.as_ref()?)?
+                let owner = self.name(scope, &p.path, vars)?;
+                if !matches!(self.types.get(&owner), Some(syn::Fields::Unit)) {
+                    return Err(Stop::Unknown);
+                }
+                Ok(Value::instance(owner))
+            }
+            Expr::Field(f) => {
+                // The indexed structs contain only scalar fields.
+                self.expr(scope, &f.base, vars, depth + 1)?.receiver()?;
+                Ok(Value::Plain)
+            }
+            Expr::Struct(s) if s.qself.is_none() && s.rest.is_none() => {
+                let owner = self.name(scope, &s.path, vars)?;
+                if !self.types.contains_key(&owner) {
+                    return Err(Stop::Unknown);
+                }
+                for field in &s.fields {
+                    self.expr(scope, &field.expr, vars, depth + 1)?;
+                }
+                Ok(Value::instance(owner))
+            }
+            Expr::MethodCall(call) if call.turbofish.is_none() => {
+                let receiver = self
+                    .expr(scope, &call.receiver, vars, depth + 1)?
+                    .receiver()?;
+                let args = call
+                    .args
+                    .iter()
+                    .map(|arg| self.expr(scope, arg, vars, depth + 1))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let key = (receiver.owner.clone(), call.method.to_string());
+                let candidates = self.implementations.get(&key);
+                let method = match (self.inherent.get(&key), candidates) {
+                    (Some(m), None) => Some(m),
+                    (None, Some(ms)) if ms.len() == 1 => ms.values().next(),
+                    (None, Some(ms)) => receiver.interface.as_ref().and_then(|t| ms.get(t)),
+                    // Inherent and trait methods may compete after auto-borrow.
+                    _ => None,
                 };
-                let this = Receiver {
-                    owner: receiver.owner,
-                    interface: None,
-                };
-                self.block(
-                    location,
-                    implementation,
-                    [("self".into(), this)].into(),
-                    depth + 1,
-                )
+                let &(location, f) = method.ok_or(Stop::Unknown)?;
+                f.sig.receiver().ok_or(Stop::Unknown)?;
+                let this = Value::instance(receiver.owner);
+                let vars = [("self".into(), this.clone()), ("Self".into(), this)].into();
+                self.invoke(location, &f.sig, &f.block, vars, args, depth)
             }
             Expr::Call(call) => {
                 let Expr::Path(p) = &*call.func else {
-                    return None;
+                    return Err(Stop::Unknown);
                 };
                 if p.qself.is_some()
                     || p.path
                         .get_ident()
-                        .is_some_and(|id| vars.contains_key(&id.to_string()))
+                        .is_some_and(|id| id != "Self" && vars.contains_key(&id.to_string()))
                 {
-                    return None;
+                    return Err(Stop::Unknown);
                 }
-                let name = self.scopes.resolve(&self.modules[scope], &p.path)?;
-                let (location, helper) = *self.helpers.get(&name)?;
-                if helper.sig.inputs.len() != call.args.len() {
-                    return None;
+                let args = call
+                    .args
+                    .iter()
+                    .map(|arg| self.expr(scope, arg, vars, depth + 1))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if let Ok(name) = self.name(scope, &p.path, vars) {
+                    if matches!(self.types.get(&name), Some(syn::Fields::Unnamed(_))) {
+                        return Ok(Value::instance(name));
+                    }
+                    let &(location, helper) = self.helpers.get(&name).ok_or(Stop::Unknown)?;
+                    return self.invoke(
+                        location,
+                        &helper.sig,
+                        &helper.block,
+                        Bindings::new(),
+                        args,
+                        depth,
+                    );
                 }
-                let mut bound = Bindings::new();
-                for (input, arg) in helper.sig.inputs.iter().zip(&call.args) {
-                    let FnArg::Typed(param) = input else {
-                        return None;
-                    };
-                    let mut receiver = self.receiver(scope, arg, vars)?;
-                    receiver.interface = self.interface(location, helper, &param.ty);
-                    bound.insert(binding(&param.pat)?, receiver);
-                }
-                self.block(location, &helper.block, bound, depth + 1)
+                let mut path = p.path.clone();
+                let method = path.segments.pop().ok_or(Stop::Unknown)?.into_value();
+                path.segments.pop_punct().ok_or(Stop::Unknown)?;
+                let owner = self.name(scope, &path, vars)?;
+                let &(location, f) = self
+                    .inherent
+                    .get(&(owner.clone(), method.ident.to_string()))
+                    .ok_or(Stop::Unknown)?;
+                let vars = [("Self".into(), Value::instance(owner))].into();
+                self.invoke(location, &f.sig, &f.block, vars, args, depth)
             }
-            _ => None,
+            _ => Err(Stop::Unknown),
         }
     }
 }

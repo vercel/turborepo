@@ -4142,6 +4142,42 @@ fn helper() -> Source<{ include_str!("tests/prices.rs").len() }> { Source }
     }
 
     #[test]
+    fn dispatch_follows_struct_initializers_constructors_and_factory_results() {
+        let source = r#"
+            trait Score { fn score(&self) -> u32; }
+            struct X { n: u32 }
+            struct Y(u32);
+            impl X { fn new(n: u32) -> Self { Self { n } } }
+            impl Y { fn new(n: u32) -> Self { Self(n) } }
+            impl Score for X { fn score(&self) -> u32 { self.n } }
+            impl Score for Y { fn score(&self) -> u32 { self.0 } }
+            fn factory() -> impl Score { let y = Y::new(1); y }
+            #[test] fn direct() { X { n: 1 }.score(); }
+            #[test] fn constructor() { X::new(1).score(); }
+            #[test] fn nested() { Y(X::new(1).score()).score(); }
+            #[test] fn dynamic() { let n = if true { 1 } else { 2 }; Y(n).score(); }
+            #[test] fn tuple() { Y(1).score(); }
+            #[test] fn returned() { factory().score(); }
+        "#;
+        let Some(plan) = edit(source, &source.replace("self.n", "0")) else {
+            panic!("missing dispatch plan")
+        };
+        assert_eq!(
+            plan.selected["lib.rs"],
+            ["constructor", "direct", "dynamic", "nested"]
+        );
+        let Some(plan) = edit(source, &source.replace("self.0", "0")) else {
+            panic!("missing tuple plan")
+        };
+        assert_eq!(
+            plan.selected["lib.rs"],
+            ["dynamic", "nested", "returned", "tuple"]
+        );
+        let opaque = source.replace("n: u32 }", "n: External }");
+        assert!(edit(&opaque, &opaque.replace("self.n", "0")).is_none());
+    }
+
+    #[test]
     fn dispatch_offsets_are_local_to_each_file() {
         let mut index = Index::default();
         let root = "trait Save {fn save(&self);} mod a; mod b; #[test] fn one() { a::Db.save(); } \
