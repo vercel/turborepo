@@ -4322,6 +4322,51 @@ fn helper() -> Source<{ include_str!("tests/prices.rs").len() }> { Source }
     }
 
     #[test]
+    fn rust_2015_inline_module_ambiguous_import_roots_disable_dispatch() {
+        let source = r#"
+            trait Save { fn check(&self); }
+            struct Db;
+            impl Save for Db { fn check(&self) { 1; } }
+            mod checks {
+                use Db as Other;
+                use super::Save;
+                struct Db;
+                impl Save for Db { fn check(&self) { 3; } }
+                #[test] fn affected() { Other.check(); }
+            }
+            #[test] fn root() { Db.check(); }
+        "#;
+        assert!(
+            edit(source, &source.replace("1;", "2;")).is_none(),
+            "ambiguous 2015 inline-module import roots must retain the harness"
+        );
+    }
+
+    #[test]
+    fn rust_2015_imported_root_alias_ambiguity_disables_dispatch() {
+        let source = r#"
+            mod model {
+                pub struct Db;
+                impl Save for Db { fn check(&self) { 1; } }
+            }
+            trait Save { fn check(&self); }
+            use model::Db;
+            mod checks {
+                use Db as Other;
+                use super::Save;
+                struct Db;
+                impl Save for Db { fn check(&self) { 3; } }
+                #[test] fn affected() { Other.check(); }
+            }
+            #[test] fn root() { Db.check(); }
+        "#;
+        assert!(
+            edit(source, &source.replace("1;", "2;")).is_none(),
+            "ambiguous 2015 imported-root aliases must retain the harness"
+        );
+    }
+
+    #[test]
     fn dispatch_rejects_generic_type_shadowing_qualified_calls() {
         let source = r#"
             trait Save { fn check(&self); }
