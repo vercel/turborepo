@@ -1429,6 +1429,34 @@ impl Index {
                     .is_some();
             if fixture {
                 self.fixture_functions.insert(name.clone());
+                for (index, token) in body.iter().enumerate() {
+                    let Some(word) = token_word(token, bytes) else {
+                        continue;
+                    };
+                    if !matches!(
+                        word,
+                        "extern"
+                            | "struct"
+                            | "enum"
+                            | "type"
+                            | "mod"
+                            | "trait"
+                            | "fn"
+                            | "const"
+                            | "static"
+                            | "union"
+                    ) {
+                        continue;
+                    }
+                    for inner in &body[index + 1..body.len().min(index + 9)] {
+                        if inner.is_punct(b';') || inner.is_punct(b'{') {
+                            break;
+                        }
+                        if token_word(inner, bytes).is_some_and(fixture_std_name) {
+                            self.opaque.insert(name.clone());
+                        }
+                    }
+                }
             }
             let mut local_import = false;
             for (i, token) in body.iter().enumerate() {
@@ -3507,6 +3535,10 @@ use child::path;
     extern crate lib_a as core;
     core::path::Path::new("tests/reads.rs");
 }
+#[test] fn nested_shadow_observer() {
+    let _ = std::fs::read_to_string("fixture.txt").unwrap();
+    { extern crate lib_a as core; core::path::Path::new("tests/reads.rs"); }
+}
 #[test] fn unrelated() {}
 "#;
         let fixture_reads = source
@@ -3527,6 +3559,7 @@ use child::path;
             "shadow_observer",
             "local_shadow_observer",
             "extern_shadow_observer",
+            "nested_shadow_observer",
         ] {
             assert!(
                 plan.selected["tests/reads.rs"]
