@@ -745,6 +745,83 @@ fn keyword(word: &str) -> bool {
     )
 }
 
+fn item_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "impl"
+            | "trait"
+            | "struct"
+            | "enum"
+            | "union"
+            | "mod"
+            | "use"
+            | "macro_rules"
+            | "fn"
+            | "const"
+            | "static"
+            | "type"
+            | "extern"
+            | "unsafe"
+    )
+}
+
+fn collect_item_starts(items: &[Item], starts: &mut HashSet<usize>) {
+    for item in items {
+        match item {
+            Item::Fn(f) => {
+                starts.insert(f.sig.fn_token.span.byte_range().start);
+            }
+            Item::Mod(m) => {
+                starts.insert(m.mod_token.span.byte_range().start);
+                if let Some((_, content)) = &m.content {
+                    collect_item_starts(content, starts);
+                }
+            }
+            Item::Impl(i) => {
+                starts.insert(i.impl_token.span.byte_range().start);
+                for item in &i.items {
+                    if let syn::ImplItem::Fn(f) = item {
+                        starts.insert(f.sig.fn_token.span.byte_range().start);
+                    }
+                }
+            }
+            Item::Trait(t) => {
+                starts.insert(t.trait_token.span.byte_range().start);
+                for item in &t.items {
+                    if let syn::TraitItem::Fn(f) = item {
+                        starts.insert(f.sig.fn_token.span.byte_range().start);
+                    }
+                }
+            }
+            Item::Struct(s) => {
+                starts.insert(s.struct_token.span.byte_range().start);
+            }
+            Item::Enum(e) => {
+                starts.insert(e.enum_token.span.byte_range().start);
+            }
+            Item::Union(u) => {
+                starts.insert(u.union_token.span.byte_range().start);
+            }
+            Item::Use(u) => {
+                starts.insert(u.use_token.span.byte_range().start);
+            }
+            Item::ExternCrate(e) => {
+                starts.insert(e.extern_token.span.byte_range().start);
+            }
+            Item::Const(c) => {
+                starts.insert(c.const_token.span.byte_range().start);
+            }
+            Item::Static(s) => {
+                starts.insert(s.static_token.span.byte_range().start);
+            }
+            Item::Type(t) => {
+                starts.insert(t.type_token.span.byte_range().start);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn is_macro_bang(tokens: &[Tok], bang: usize, src: &[u8]) -> bool {
     let Some(prev) = bang.checked_sub(1).and_then(|index| tokens.get(index)) else {
         return false;
@@ -1024,6 +1101,12 @@ impl File {
         for shadow in shadows {
             file.fixture_types.remove(&shadow);
         }
+        // Items outside function bodies (for example in signature const
+        // expressions) are not indexed, yet their implementations can run
+        // implicitly. Only item declaration keywords at their real top-level
+        // or module/impl/trait-method positions are allowed.
+        let mut item_starts = HashSet::new();
+        collect_item_starts(&parsed.items, &mut item_starts);
         // An impl nested in a block is visible outside that function. A
         // body edit could therefore affect callers with no reference to it.
         let mut functions = file.functions.iter().peekable();
@@ -1042,6 +1125,12 @@ impl File {
                         .any(|word| token.is_ident(text.as_bytes(), word)))
             {
                 return None;
+            }
+            if !in_body && matches!(token.kind, TokKind::Ident) {
+                let word = std::str::from_utf8(token.bytes(text.as_bytes())).ok()?;
+                if item_keyword(word) && !item_starts.contains(&offset) {
+                    return None;
+                }
             }
             if matches!(token.kind, TokKind::Ident)
                 && file.tokens.get(index + 1).is_some_and(|t| t.is_punct(b'!'))
@@ -3969,6 +4058,23 @@ fn helper() -> Source<{ include_str!("tests/prices.rs").len() }> { Source }
             index
                 .add("other.rs", "", "#[test] fn unrelated() {}", None)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn signature_scoped_drop_impl_disables_dispatch() {
+        let source = r#"
+            trait Store { fn save(&self); }
+            struct A; struct B;
+            impl Store for A { fn save(&self) { 1; } }
+            impl Store for B { fn save(&self) { A.save(); } }
+            fn helper(x: [u8; { struct Guard; impl Drop for Guard { fn drop(&mut self) { A.save(); } } 0 }]) -> u8 { x[0] }
+            #[test] fn smoke() { A.save(); }
+            #[test] fn destructor() { let _ = B; }
+        "#;
+        assert!(
+            edit(source, &source.replace("1;", "2;")).is_none(),
+            "signature-scoped Drop implementations must retain the whole harness"
         );
     }
 }
