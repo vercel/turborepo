@@ -4369,11 +4369,12 @@ fn helper() -> Source<{ include_str!("tests/prices.rs").len() }> { Source }
     #[test]
     fn rust_2015_imported_root_alias_ambiguity_disables_dispatch() {
         let source = r#"
+            trait Save { fn check(&self); }
             mod model {
+                use super::Save;
                 pub struct Db;
                 impl Save for Db { fn check(&self) { 1; } }
             }
-            trait Save { fn check(&self); }
             use model::Db;
             mod checks {
                 use Db as Other;
