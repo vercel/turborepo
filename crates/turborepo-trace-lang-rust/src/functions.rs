@@ -765,6 +765,31 @@ fn item_keyword(word: &str) -> bool {
     )
 }
 
+fn type_position_keyword(tokens: &[Tok], index: usize, word: &str, src: &[u8]) -> bool {
+    let prev = index.checked_sub(1).and_then(|i| tokens.get(i));
+    let next = tokens.get(index + 1);
+    match word {
+        // `impl Trait` in argument, return, generic and reference positions.
+        "impl" => prev.is_some_and(|t| {
+            matches!(
+                t.kind,
+                TokKind::Punct(b':' | b'<' | b',' | b'&' | b'(' | b'+' | b'=' | b'>' | b'|')
+            )
+        }),
+        // `fn()` pointer types, distinct from `fn name(...)` items.
+        "fn" => next.is_some_and(|t| t.is_punct(b'(')),
+        // `const N: usize` generic parameters follow `<` or `,`.
+        "const" => prev.is_some_and(|t| matches!(t.kind, TokKind::Punct(b'<' | b','))),
+        "unsafe" => next.is_some_and(|t| t.is_ident(src, "fn") || t.is_ident(src, "extern")),
+        "extern" => {
+            next.is_some_and(|t| t.is_ident(src, "fn"))
+                || (next.is_some_and(|t| matches!(t.kind, TokKind::Str(_)))
+                    && tokens.get(index + 2).is_some_and(|t| t.is_ident(src, "fn")))
+        }
+        _ => false,
+    }
+}
+
 fn collect_item_starts(items: &[Item], starts: &mut HashSet<usize>) {
     for item in items {
         match item {
@@ -1128,7 +1153,10 @@ impl File {
             }
             if !in_body && matches!(token.kind, TokKind::Ident) {
                 let word = std::str::from_utf8(token.bytes(text.as_bytes())).ok()?;
-                if item_keyword(word) && !item_starts.contains(&offset) {
+                if item_keyword(word)
+                    && !item_starts.contains(&offset)
+                    && !type_position_keyword(&file.tokens, index, word, text.as_bytes())
+                {
                     return None;
                 }
             }
@@ -3888,6 +3916,7 @@ use lib_a as std;
         assert!(isolate(&source.replace("items: vec!", "items: custom::vec!")).is_none());
         assert!(edit(source, &source.replace("1, 1", "2, 1")).is_none());
     }
+
     #[test]
     fn extension_method_name_collision_keeps_source_validators_selected() {
         let source = r#"use helper::VerifySource;
@@ -4076,5 +4105,23 @@ fn helper() -> Source<{ include_str!("tests/prices.rs").len() }> { Source }
             edit(source, &source.replace("1;", "2;")).is_none(),
             "signature-scoped Drop implementations must retain the whole harness"
         );
+    }
+
+    #[test]
+    fn type_position_keywords_preserve_narrowing() {
+        let source = r#"
+            fn unused(_: impl Sized) {}
+            fn pointer(_: fn() -> ()) {}
+            fn generic<const N: usize>() {}
+            fn return_impl() -> impl Sized { () }
+            fn price() -> u32 { 1 }
+            #[test] fn hit() { price(); }
+            #[test] fn other() {}
+        "#;
+        let Some(plan) = edit(source, &source.replace("{ 1 }", "{ 2 }")) else {
+            panic!("type-position keywords must not disable refinement")
+        };
+        assert_eq!(plan.skip, ["other".to_string()].into());
+        assert_eq!(plan.selected["lib.rs"], ["hit"]);
     }
 }
