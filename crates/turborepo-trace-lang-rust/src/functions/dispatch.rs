@@ -24,6 +24,7 @@ struct Source {
     module: String,
     items: Vec<Item>,
     edits: HashSet<usize>,
+    cfg_test: bool,
 }
 
 impl Source {
@@ -83,6 +84,7 @@ impl Sources {
         items: Vec<Item>,
         edits: HashSet<usize>,
         has_traits: bool,
+        cfg_test: bool,
     ) {
         self.has_traits |= has_traits;
         self.files.push(Source {
@@ -90,6 +92,7 @@ impl Sources {
             module: module.into(),
             items,
             edits,
+            cfg_test,
         });
     }
 
@@ -101,7 +104,12 @@ impl Sources {
                 return None;
             }
             edits += file.edits.len();
-            file.modules(file.module.clone(), &file.items, false, &mut modules);
+            file.modules(
+                file.module.clone(),
+                &file.items,
+                file.cfg_test,
+                &mut modules,
+            );
         }
         self.scopes.bind(&modules)?;
         let mut traits = HashMap::new();
@@ -987,16 +995,8 @@ impl Dispatch<'_> {
             .ok_or(Stop::Unknown)?
             .name
             .clone();
-        if let Some(method) = methods.get(&root).copied() {
-            match method_applicability(method.signature, receiver) {
-                Applicability::Yes => return Ok((root, method)),
-                Applicability::Unknown => return Err(Stop::Unknown),
-                Applicability::No => {}
-            }
-        }
         let mut seen = HashSet::new();
-        seen.insert(root.clone());
-        let mut stack = self.supers.get(&root).cloned().unwrap_or_default();
+        let mut stack = vec![root];
         let mut selected = None;
         while let Some(interface) = stack.pop() {
             if !seen.insert(interface.clone()) {
@@ -1006,21 +1006,20 @@ impl Dispatch<'_> {
                 stack.extend(parents.iter().cloned());
             }
             if let Some(method) = methods.get(&interface).copied() {
-                match method_applicability(method.signature, receiver) {
-                    Applicability::No => {}
-                    Applicability::Unknown => return Err(Stop::Unknown),
-                    Applicability::Yes => {
-                        if selected.is_some() {
-                            // Multiple applicable supertrait methods with the
-                            // same name are ambiguous after receiver lookup.
-                            return Err(Stop::Unknown);
-                        }
-                        selected = Some((interface, method));
-                    }
+                if selected.is_some() {
+                    // A same-named method in a trait and a supertrait (or
+                    // multiple supertraits) can resolve differently by
+                    // mutability and receiver lookup. Never choose one.
+                    return Err(Stop::Unknown);
                 }
+                selected = Some((interface, method));
             }
         }
-        selected.ok_or(Stop::Unknown)
+        let (interface, method) = selected.ok_or(Stop::Unknown)?;
+        if method_applicability(method.signature, receiver) != Applicability::Yes {
+            return Err(Stop::Unknown);
+        }
+        Ok((interface, method))
     }
 
     fn default_self_interface(
@@ -1049,9 +1048,6 @@ impl Dispatch<'_> {
         let mut selected = None;
         for interface in order {
             if candidates.is_some_and(|methods| methods.contains_key(&interface)) {
-                if interface == root {
-                    return Ok(interface);
-                }
                 if selected.is_some() {
                     return Err(Stop::Unknown);
                 }

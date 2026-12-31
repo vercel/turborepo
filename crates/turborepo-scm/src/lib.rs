@@ -41,6 +41,7 @@ mod ls_tree;
 pub mod manual;
 mod oid_hash;
 pub mod package_deps;
+pub mod parallel;
 mod repo_index;
 pub mod slowest_files;
 pub mod source_view;

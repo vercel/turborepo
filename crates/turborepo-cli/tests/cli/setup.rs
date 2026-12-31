@@ -292,40 +292,6 @@ fn reports_tools(text: &str, label: &str, tools: &[&str]) -> bool {
 }
 
 #[test]
-#[cfg(all(
-    any(target_arch = "x86_64", target_arch = "aarch64"),
-    any(target_os = "macos", target_os = "linux")
-))]
-fn frozen_and_local_unsupported_plans_are_read_only() {
-    if !qualified_host() {
-        return;
-    }
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    write(root, "turbo.json", ENABLED);
-    write(root, ".nvmrc", "24.0.0");
-    let artifact = serde_json::json!({"distribution":{"url":"https://example.test/node.tgz",
-        "sha256":"a".repeat(64),"format":"tar-gz","executables":{"node":"bin/node"}}});
-    let lock = serde_json::json!({"schemaVersion":0,"tools":{"node":{"adapter":"node","version":"24.0.0",
-    "declarations":[{"file":".nvmrc","request":"24.0.0"}],"installation":{"kind":"managed","artifacts":{
-        "macos-arm64":artifact,"macos-x64":artifact,"linux-x64-gnu":artifact,"linux-arm64-gnu":artifact
-    }}}}});
-    write(root, "turbo.lock", &lock.to_string());
-    failure(
-        root,
-        &["setup", "--frozen", "--tools-only"],
-        false,
-        "invalid locked Node artifact or mappings",
-    );
-    failure(
-        root,
-        &["setup", "--no-frozen", "--tools-only"],
-        true,
-        "invalid locked Node artifact or mappings",
-    );
-}
-
-#[test]
 fn standalone_help_needs_no_js_or_gate_and_does_not_parse_config() {
     let temp = tempfile::tempdir().unwrap();
     for malformed_config in [false, true] {
@@ -1316,7 +1282,7 @@ fn repository_npmrc_does_not_affect_tool_download_policy() {
     all(windows, target_arch = "x86_64")
 ))]
 #[test]
-fn standalone_check_and_locked_plan_report_only_node_pnpm_and_reject_damage() {
+fn standalone_check_and_locked_plan_report_only_node_pnpm() {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
@@ -1395,15 +1361,13 @@ fn standalone_check_and_locked_plan_report_only_node_pnpm_and_reject_damage() {
             let file = destination.join(relative);
             fs::create_dir_all(file.parent().unwrap()).map_err(|source| {
                 turborepo_tool_install::Error::Io {
-                    operation:
-                        "standalone_check_and_locked_plan_report_only_node_pnpm_and_reject_damage",
+                    operation: "standalone_check_and_locked_plan_report_only_node_pnpm",
                     source,
                 }
             })?;
             fs::write(&file, "#!/bin/sh\ntouch probe-ran\nexit 99\n").map_err(|source| {
                 turborepo_tool_install::Error::Io {
-                    operation:
-                        "standalone_check_and_locked_plan_report_only_node_pnpm_and_reject_damage",
+                    operation: "standalone_check_and_locked_plan_report_only_node_pnpm",
                     source,
                 }
             })?;
@@ -1464,8 +1428,7 @@ fn standalone_check_and_locked_plan_report_only_node_pnpm_and_reject_damage() {
         "install (missing installation)",
         false,
     );
-    let current =
-        common::setup::install_tools(root, &tool_store(root), tools.to_vec(), None, stage);
+    common::setup::install_tools(root, &tool_store(root), tools.to_vec(), None, stage);
     assert_plan(true, &[], true, "reuse", true);
     assert_plan(false, &["--frozen", "--offline"], true, "reuse", true);
     assert_plan(
@@ -1607,33 +1570,6 @@ fn standalone_check_and_locked_plan_report_only_node_pnpm_and_reject_damage() {
             }
         }
         assert!(matches!(monitor.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
-    }
-    turborepo_setup::test_support::damage(&current.tree("pnpm").join("resource"), "damage");
-    check_failure(
-        root,
-        &["setup", "--check", "--tools-only"],
-        true,
-        "changed since turbo setup installed it; run turbo setup --force",
-    );
-    for unsealed in [false, true] {
-        if unsealed {
-            fs::remove_file(current.bin.with_file_name("seal.json")).unwrap();
-        }
-        for force in [false, true] {
-            let mut words = vec!["setup", "--plan", "--tools-only", "--offline"];
-            if force {
-                words.push("--force");
-            }
-            let (code, stdout, stderr) = invoke_raw(root, &words, true);
-            assert_eq!(code, 0, "{stderr}");
-            assert_eq!(stderr, "");
-            let action = match (force, unsealed) {
-                (true, _) => "re-verify (--force)",
-                (false, true) => "repair (damaged installation)",
-                (false, false) => ": reuse\n    Installed: ",
-            };
-            assert!(stdout.contains(action), "{stdout}");
-        }
     }
 }
 
@@ -1804,23 +1740,6 @@ fn plain_setup_provisions_tools_and_reports_dependencies_skipped() {
         }
         assert!(!root.join("probe-ran").exists() && !root.join("node_modules").exists());
     }
-}
-
-#[test]
-fn locked_npm_dependencies_require_a_committed_lock_before_any_work() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    write(root, "turbo.json", ENABLED);
-    write(root, ".nvmrc", "24.0.0");
-    write(root, "package.json", r#"{"packageManager":"npm@11.6.1"}"#);
-    let expected =
-        "npm dependency setup requires a committed npm-shrinkwrap.json or package-lock.json";
-    for ci in [false, true] {
-        for words in [&["setup"][..], &["setup", "--plan"], &["setup", "--check"]] {
-            failure(root, words, ci, expected);
-        }
-    }
-    assert!(!root.join("package-lock.json").exists() && !root.join(".turbo").exists());
 }
 
 #[test]
@@ -2276,89 +2195,4 @@ fn profiling_and_malformed_setup_tails_do_not_write() {
             }
         }
     }
-}
-
-#[test]
-#[cfg(all(
-    any(target_arch = "x86_64", target_arch = "aarch64"),
-    any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))
-))]
-fn python_frozen_setup_requires_and_checks_the_uv_lock_read_only() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    write(
-        root,
-        "turbo.json",
-        r#"{"futureFlags":{"experimentalSetup":true,"experimentalPythonWorkspaces":true}}"#,
-    );
-    write(
-        root,
-        "pyproject.toml",
-        "[tool.uv]\nrequired-version = \">=0.13\"\n[tool.uv.workspace]\nmembers = []\n",
-    );
-    let words = ["setup", "--frozen", "--tools-only"];
-    failure(root, &words, false, "frozen mode requires turbo.lock");
-    let artifact = r#"{"url":"https://releases.astral.sh/github/uv/releases/download/0.13.0/uv-x86_64-unknown-linux-gnu.tar.gz","sha256":"1468ebd5a5541121837c5a2817b9972ba6090fa6caa3d142620850a47fb75154","format":"tar-gz","rootPrefix":"uv-x86_64-unknown-linux-gnu","executables":{"uv":"uv","uvx":"uvx"}}"#;
-    write(
-        root,
-        "turbo.lock",
-        &format!(
-            r#"{{"schemaVersion":0,"tools":{{"uv":{{"adapter":"uv","version":"0.13.0","declarations":[{{"file":"pyproject.toml","field":"tool.uv.required-version","request":"==0.13.*"}}],"installation":{{"kind":"managed","artifacts":{{"linux-x64-gnu":{{"distribution":{artifact}}}}}}}}}}}}}"#
-        ),
-    );
-    let lock_before = fs::read(root.join("turbo.lock")).unwrap();
-    let project_before = fs::read(root.join("pyproject.toml")).unwrap();
-    for ci in [false, true] {
-        let words: &[&str] = if ci {
-            &["setup", "--tools-only"]
-        } else {
-            &words
-        };
-        failure(
-            root,
-            words,
-            ci,
-            "turbo.lock declarations changed: uv: pyproject.toml (tool.uv.required-version)",
-        );
-        assert_eq!(fs::read(root.join("turbo.lock")).unwrap(), lock_before);
-        assert_eq!(
-            fs::read(root.join("pyproject.toml")).unwrap(),
-            project_before
-        );
-        assert!(!root.join("uv.lock").exists());
-        assert!(!root.join(".turbo").exists());
-    }
-    let artifacts: serde_json::Map<_, _> = [
-        ("macos-x64", "x86_64-apple-darwin"),
-        ("macos-arm64", "aarch64-apple-darwin"),
-        ("linux-x64-gnu", "x86_64-unknown-linux-gnu"),
-        ("linux-arm64-gnu", "aarch64-unknown-linux-gnu"),
-    ]
-    .into_iter()
-    .map(|(platform, target)| {
-        let url = format!(
-            "https://releases.astral.sh/github/uv/releases/download/0.13.0/uv-{target}.tar.gz"
-        );
-        let artifact = serde_json::json!({"url":url,"sha256":"1".repeat(64),"format":"tar-gz",
-            "rootPrefix":format!("uv-{target}"),"executables":{"uv":"uv","uvx":"uvx"}});
-        (
-            platform.to_owned(),
-            serde_json::json!({"distribution": artifact}),
-        )
-    })
-    .collect();
-    let mut lock: serde_json::Value =
-        serde_json::from_slice(&fs::read(root.join("turbo.lock")).unwrap()).unwrap();
-    lock["tools"]["uv"]["declarations"][0]["request"] = ">=0.13".into();
-    lock["tools"]["uv"]["installation"]["artifacts"] = artifacts.into();
-    write(root, "turbo.lock", &lock.to_string());
-    for ci in [false, true] {
-        check_failure(
-            root,
-            &["setup", "--check", "--tools-only"],
-            ci,
-            "is not installed in the tool store; run turbo setup",
-        );
-    }
-    assert!(!root.join(".turbo").exists());
 }

@@ -17,7 +17,6 @@ use std::{
 use dashmap::DashMap;
 pub use global_hash::*;
 pub use plan::*;
-use rayon::prelude::*;
 use serde::Serialize;
 use thiserror::Error;
 use tracing::debug;
@@ -202,52 +201,50 @@ impl PackageInputsHashes {
 
         let hash_span = tracing::info_span!("hash_unique_inputs").entered();
         type FileHashesAndKey = (Arc<FileHashes<OidHash>>, String);
-        let file_hash_results: Vec<Result<FileHashesAndKey, Error>> = unique_keys
-            .into_par_iter()
-            .map(|(package_path, effective_inputs)| {
-                let inputs = effective_inputs.declared;
-                let mut file_hashes = if !inputs.eager {
-                    Arc::new(FileHashes(Vec::new()))
-                } else {
-                    let all_globs: Vec<_> = inputs.all_globs().collect();
-                    let mut hashes = scm.get_package_file_hashes(
-                        repo_root,
-                        &package_path,
-                        &all_globs,
-                        inputs.default,
-                        None,
-                    )?;
-                    if let Some(authored) = inputs.explicit_override_globs() {
-                        hashes.extend(scm.get_explicit_input_file_hashes(
+        let file_hash_results: Vec<FileHashesAndKey> =
+            turborepo_scm::parallel::flat_par_try_map_init(
+                &unique_keys,
+                || (),
+                |_, (package_path, effective_inputs)| {
+                    let inputs = effective_inputs.declared;
+                    let mut file_hashes = if !inputs.eager {
+                        Arc::new(FileHashes(Vec::new()))
+                    } else {
+                        let all_globs: Vec<_> = inputs.all_globs().collect();
+                        let mut hashes = scm.get_package_file_hashes(
                             repo_root,
-                            &package_path,
-                            authored,
-                        )?);
+                            package_path,
+                            &all_globs,
+                            inputs.default,
+                            None,
+                        )?;
+                        if let Some(authored) = inputs.explicit_override_globs() {
+                            hashes.extend(scm.get_explicit_input_file_hashes(
+                                repo_root,
+                                package_path,
+                                authored,
+                            )?);
+                        }
+                        let mut hashes: Vec<_> = hashes.into_iter().collect();
+                        hashes.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+                        Arc::new(FileHashes(hashes))
+                    };
+                    let tracked_outputs = scm.get_tracked_output_hashes(
+                        repo_root,
+                        package_path,
+                        &effective_inputs.tracked_outputs.inclusions,
+                        &effective_inputs.tracked_outputs.exclusions,
+                    )?;
+                    if !tracked_outputs.is_empty() {
+                        file_hashes = combine_file_hashes(
+                            &file_hashes,
+                            &FileHashes(tracked_outputs.into_iter().collect()),
+                        );
                     }
-                    let mut hashes: Vec<_> = hashes.into_iter().collect();
-                    hashes.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-                    Arc::new(FileHashes(hashes))
-                };
-                let tracked_outputs = scm.get_tracked_output_hashes(
-                    repo_root,
-                    &package_path,
-                    &effective_inputs.tracked_outputs.inclusions,
-                    &effective_inputs.tracked_outputs.exclusions,
-                )?;
-                if !tracked_outputs.is_empty() {
-                    file_hashes = combine_file_hashes(
-                        &file_hashes,
-                        &FileHashes(tracked_outputs.into_iter().collect()),
-                    );
-                }
-                let hash = file_hashes.as_ref().hash();
-                Ok((file_hashes, hash))
-            })
-            .collect();
-
-        let file_hash_results: Vec<FileHashesAndKey> = file_hash_results
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()?;
+                    let hash = file_hashes.as_ref().hash();
+                    Ok::<_, Error>((file_hashes, hash))
+                },
+            )?;
         drop(hash_span);
 
         let _span = tracing::info_span!("distribute_task_file_hashes").entered();
@@ -845,9 +842,10 @@ pub fn get_internal_deps_hash(
         return Ok("".into());
     }
 
-    let mut file_hashes = package_dirs
-        .into_par_iter()
-        .map(|package_dir| {
+    let per_package = turborepo_scm::parallel::flat_par_try_map_init(
+        &package_dirs,
+        || (),
+        |_, &package_dir| {
             let hashes =
                 scm.get_package_file_hashes::<&str>(root, package_dir, &[], false, None)?;
             let package_prefix = package_dir.to_unix();
@@ -862,15 +860,14 @@ pub fn get_internal_deps_hash(
                     Ok((key, hash))
                 })
                 .collect::<Result<Vec<_>, Error>>()
-        })
-        .reduce(
-            || Ok(Vec::new()),
-            |acc, hashes| {
-                let mut acc = acc?;
-                acc.extend(hashes?);
-                Ok(acc)
-            },
-        )?;
+        },
+    )?;
+
+    let total_files: usize = per_package.iter().map(Vec::len).sum();
+    let mut file_hashes = Vec::with_capacity(total_files);
+    for hashes in per_package {
+        file_hashes.extend(hashes);
+    }
 
     file_hashes.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
     Ok(FileHashes(file_hashes).try_hash()?)

@@ -201,7 +201,7 @@ hyper-rustls = { version = "0.27.7", default-features = false }
 
 anyhow = "1.0.69"
 assert_cmd = "2.0.8"
-axum = "0.8.4"
+axum = { version = "0.8.4", default-features = false }
 base64 = "0.22.1"
 biome_deserialize = { version = "0.6.0", features = ["serde"] }
 biome_deserialize_macros = { version = "0.6.0" }

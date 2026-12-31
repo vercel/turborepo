@@ -7,14 +7,13 @@
 use std::sync::Arc;
 
 use globwalk::{PackageInput, ValidatedGlob};
-use rayon::prelude::*;
 use tracing::info;
 use turbopath::{
     AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf,
     RelativeUnixPathBuf,
 };
 
-use crate::{Error, GitHashes, OidHash, SlowestFiles, source_view::SourceView};
+use crate::{Error, GitHashes, SlowestFiles, source_view::SourceView};
 
 #[derive(Clone, Debug)]
 pub(crate) struct ResolvedInput {
@@ -624,53 +623,49 @@ pub fn hash(
     let attrs =
         crate::crlf::resolve_or_load(policy.cached_attrs, policy.attrs_root, &mut owned_attrs);
 
-    let results: Vec<Result<Option<(RelativeUnixPathBuf, OidHash)>, Error>> = to_hash
-        .par_iter()
-        .map_init(
-            || attrs.map(|attrs| attrs.new_outcome()),
-            |outcome, file| {
-                let attr_path =
-                    AnchoredSystemPathBuf::relative_path_between(policy.attrs_root, &file.absolute)
-                        .to_unix();
-                let text_attr = match (attrs, outcome.as_mut()) {
-                    (Some(attrs), Some(outcome)) => {
-                        attrs.resolve_text_attr_with(attr_path.as_str(), outcome)
-                    }
-                    _ => crate::crlf::TextAttr::Unspecified,
-                };
-
-                let _guard = policy.slowest_files.and_then(|slowest| {
-                    policy
-                        .attrs_root
-                        .anchor(&file.absolute)
-                        .ok()
-                        .map(|path| slowest.start(path.to_unix()))
-                });
-                let hash_result = crate::hash_object::with_emfile_retry(|| {
-                    crate::crlf::hash_file_as_git_blob(policy.file_root, &file.absolute, text_attr)
-                });
-                drop(_guard);
-
-                match hash_result {
-                    Ok(Some(hash)) => Ok(Some((file.package_relative.clone(), hash))),
-                    Ok(None) => {
-                        info!(path = %file.absolute, "skipping non-regular hash candidate");
-                        Ok(None)
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        info!(path = %file.absolute, "discovered hash candidate disappeared");
-                        Ok(None)
-                    }
-                    Err(error) => Err(Error::hash_file(file.absolute.clone(), error)),
+    let results = crate::parallel::flat_par_try_map_init(
+        &to_hash,
+        || attrs.map(|attrs| attrs.new_outcome()),
+        |outcome, &file| {
+            let attr_path =
+                AnchoredSystemPathBuf::relative_path_between(policy.attrs_root, &file.absolute)
+                    .to_unix();
+            let text_attr = match (attrs, outcome.as_mut()) {
+                (Some(attrs), Some(outcome)) => {
+                    attrs.resolve_text_attr_with(attr_path.as_str(), outcome)
                 }
-            },
-        )
-        .collect();
+                _ => crate::crlf::TextAttr::Unspecified,
+            };
 
-    for result in results {
-        if let Some((path, hash)) = result? {
-            hashes.insert(path, hash);
-        }
+            let _guard = policy.slowest_files.and_then(|slowest| {
+                policy
+                    .attrs_root
+                    .anchor(&file.absolute)
+                    .ok()
+                    .map(|path| slowest.start(path.to_unix()))
+            });
+            let hash_result = crate::hash_object::with_emfile_retry(|| {
+                crate::crlf::hash_file_as_git_blob(policy.file_root, &file.absolute, text_attr)
+            });
+            drop(_guard);
+
+            match hash_result {
+                Ok(Some(hash)) => Ok(Some((file.package_relative.clone(), hash))),
+                Ok(None) => {
+                    info!(path = %file.absolute, "skipping non-regular hash candidate");
+                    Ok(None)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    info!(path = %file.absolute, "discovered hash candidate disappeared");
+                    Ok(None)
+                }
+                Err(error) => Err(Error::hash_file(file.absolute.clone(), error)),
+            }
+        },
+    )?;
+
+    for (path, hash) in results.into_iter().flatten() {
+        hashes.insert(path, hash);
     }
 
     Ok(hashes)
@@ -679,7 +674,9 @@ pub fn hash(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{FileHashMode, GitHashes, SCM, source_view::DirectoryWalkView, test_utils};
+    use crate::{
+        FileHashMode, GitHashes, OidHash, SCM, source_view::DirectoryWalkView, test_utils,
+    };
 
     fn write(root: &AbsoluteSystemPath, path: &str, body: &str) {
         let path = root.join_unix_path(RelativeUnixPathBuf::new(path).unwrap());
