@@ -290,11 +290,31 @@ fn token_word<'a>(token: &Tok, bytes: &'a [u8]) -> Option<&'a str> {
 }
 
 fn fixture_builtin_macro_bang(body: &[Tok], bang: usize, bytes: &[u8]) -> bool {
-    bang.checked_sub(1)
+    let Some(word) = bang
+        .checked_sub(1)
         .and_then(|index| body.get(index))
         .filter(|token| matches!(token.kind, TokKind::Ident))
         .and_then(|token| token_word(token, bytes))
-        .is_some_and(builtin_macro)
+    else {
+        return false;
+    };
+    if !matches!(
+        word,
+        "assert"
+            | "assert_eq"
+            | "assert_ne"
+            | "matches"
+            | "debug_assert"
+            | "debug_assert_eq"
+            | "debug_assert_ne"
+            | "env"
+    ) {
+        return false;
+    }
+    !body.iter().any(|token| {
+        matches!(token.kind, TokKind::Str(_))
+            && (token.bytes(bytes).contains(&b'{') || token.bytes(bytes).contains(&b'}'))
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3380,7 +3400,7 @@ use child::path;
 }
 #[test] fn trait_observer() {
     let _ = std::fs::read_to_string("fixture.txt").unwrap();
-    assert!(std::path::Path::new("tests/reads.rs").contains("assert_eq!(1, 1)"));
+    assert!(std::path::Path::new("tests/reads.rs").contains("assert_eq!(1,1)"));
 }
 #[test] fn unrelated() {}
 "#;
@@ -3402,6 +3422,44 @@ use child::path;
             plan.selected["tests/reads.rs"]
                 .iter()
                 .any(|function| function == "trait_observer"),
+            "{plan:?}"
+        );
+        assert!(plan.skip.contains("fixture_reader"), "{plan:?}");
+        assert!(plan.skip.contains("unrelated"), "{plan:?}");
+    }
+
+    #[test]
+    fn formatting_macro_implicit_capture_is_not_fixture_exempt() {
+        let source = r#"use lib_b::CHECK;
+
+#[test] fn edited() { assert_eq!(1, 1); }
+#[test] fn fixture_reader() {
+    let _ = std::fs::read_to_string("fixture.txt").unwrap().contains("data");
+}
+#[test] fn format_observer() {
+    let _ = std::fs::read_to_string("fixture.txt").unwrap();
+    assert_eq!(format!("{CHECK}"), "ok");
+}
+#[test] fn unrelated() {}
+"#;
+        let fixture_reads = source
+            .match_indices("read_to_string")
+            .map(|(offset, _)| offset as u32)
+            .collect();
+        let after = source.replace("1, 1", "2, 2");
+        let mut index = Index::isolated_test(fixture_reads);
+        assert!(
+            index
+                .add("tests/reads.rs", "", &after, Some(source))
+                .is_some()
+        );
+        let plan = index
+            .finish(&BTreeSet::from(["tests/reads.rs"]))
+            .expect("expected exact selection");
+        assert!(
+            plan.selected["tests/reads.rs"]
+                .iter()
+                .any(|function| function == "format_observer"),
             "{plan:?}"
         );
         assert!(plan.skip.contains("fixture_reader"), "{plan:?}");
