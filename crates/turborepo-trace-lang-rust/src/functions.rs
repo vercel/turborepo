@@ -349,10 +349,7 @@ fn fixture_method_result(receiver: FixtureValue, method: &str) -> Option<Fixture
             | "as_os_str" => Some(FixtureValue::Other),
             _ => None,
         },
-        FixtureValue::PathBuf => match method {
-            "as_path" => Some(FixtureValue::Path),
-            _ => None,
-        },
+        FixtureValue::PathBuf => None,
         FixtureValue::OptionPath => match method {
             "unwrap" | "expect" => Some(FixtureValue::Path),
             _ => None,
