@@ -4331,6 +4331,47 @@ fn persist<T:Store>(db:T) -> u32 { db.check() }
     }
 
     #[test]
+    fn dispatch_bounds_dense_supertrait_graph_traversal() {
+        let part = format!("m{}", "a".repeat(200));
+        let module = format!("{part}::{part}::{part}");
+        let mut source = format!("mod {part} {{ mod {part} {{ mod {part} {{\n");
+        source.push_str("pub struct A;\n");
+        source.push_str("pub trait T0 { fn check(&self) -> u32; fn changed(&self) -> u32; }\n");
+        for i in 1..100 {
+            let parents = (0..i)
+                .map(|j| format!("T{j}"))
+                .collect::<Vec<_>>()
+                .join(" + ");
+            source.push_str(&format!("pub trait T{i}: {parents} {{}}\n"));
+        }
+        source.push_str("pub trait Unrelated { fn check(&self) -> u32; }\n");
+        source.push_str(
+            "impl T0 for A { fn check(&self) -> u32 { 2 } fn changed(&self) -> u32 { 1 } }\n",
+        );
+        for i in 1..100 {
+            source.push_str(&format!("impl T{i} for A {{}}\n"));
+        }
+        source.push_str("impl Unrelated for A { fn check(&self) -> u32 { 3 } }\n");
+        source.push_str("fn call<T: T99>(x: &T) -> u32 { x.check() }\n");
+        source.push_str("#[test] fn direct() { assert_eq!(T0::changed(&A), 1); }\n");
+        source.push_str("#[test] fn unrelated() { 4; }\n");
+        source.push_str("#[test] fn dense() { ");
+        for _ in 0..1000 {
+            source.push_str("call(&A); ");
+        }
+        source.push_str("}\n}\n}\n}\n");
+        let Some(plan) = edit(&source, &source.replace("{ 1 }", "{ 0 }")) else {
+            panic!("missing dispatch plan")
+        };
+        assert_eq!(
+            plan.selected["lib.rs"],
+            [format!("{module}::dense"), format!("{module}::direct")],
+            "dense supertrait walks must charge the shared evaluation budget"
+        );
+        assert_eq!(plan.skip, [format!("{module}::unrelated")].into());
+    }
+
+    #[test]
     fn dispatch_clears_default_trait_interfaces_from_concrete_returns() {
         let source = r#"
             trait OutOfScope {

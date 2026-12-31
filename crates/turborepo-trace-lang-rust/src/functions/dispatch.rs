@@ -3,7 +3,11 @@
 
 mod scopes;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::{
+    cell::{Cell, RefCell},
+    collections::{BTreeSet, HashMap, HashSet},
+    rc::Rc,
+};
 
 use scopes::{Module, Scopes};
 use syn::{
@@ -327,8 +331,9 @@ impl Sources {
             helpers,
             types,
             supers,
+            supers_cache: RefCell::new(HashMap::new()),
             changed,
-            remaining: 65_536,
+            remaining: Cell::new(65_536),
         };
         let mut keep = BTreeSet::new();
         let mut names = BTreeSet::new();
@@ -395,8 +400,9 @@ struct Dispatch<'a> {
     implementations: Implementations<'a>,
     helpers: HashMap<String, (usize, &'a ItemFn)>,
     supers: HashMap<String, Vec<String>>,
+    supers_cache: RefCell<HashMap<String, Rc<[String]>>>,
     changed: HashSet<(usize, usize)>,
-    remaining: usize,
+    remaining: Cell<usize>,
 }
 
 #[derive(Clone)]
@@ -634,6 +640,42 @@ fn is_prelude_method(name: &str) -> bool {
 }
 
 impl Dispatch<'_> {
+    fn charge(&self) -> Result<(), Stop> {
+        let remaining = self.remaining.get().checked_sub(1).ok_or(Stop::Unknown)?;
+        self.remaining.set(remaining);
+        Ok(())
+    }
+
+    fn super_closure(&self, root: &str) -> Result<Rc<[String]>, Stop> {
+        if let Some(closure) = self.supers_cache.borrow().get(root).cloned() {
+            return Ok(closure);
+        }
+        let mut seen = HashSet::new();
+        let mut order = Vec::new();
+        let mut stack = vec![root.to_string()];
+        while let Some(interface) = stack.pop() {
+            self.charge()?;
+            if seen.contains(&interface) {
+                continue;
+            }
+            if let Some(parents) = self.supers.get(&interface) {
+                for parent in parents {
+                    self.charge()?;
+                    if !seen.contains(parent) {
+                        stack.push(parent.clone());
+                    }
+                }
+            }
+            seen.insert(interface.clone());
+            order.push(interface);
+        }
+        let closure: Rc<[String]> = Rc::from(order);
+        self.supers_cache
+            .borrow_mut()
+            .insert(root.to_string(), Rc::clone(&closure));
+        Ok(closure)
+    }
+
     fn interface(&self, scope: usize, helper: &Signature, mut ty: &Type) -> Option<Interface> {
         while let Type::Reference(r) = ty {
             ty = &r.elem;
@@ -733,7 +775,7 @@ impl Dispatch<'_> {
         }
         let mut result = Value::Plain;
         for stmt in &block.stmts {
-            self.remaining = self.remaining.checked_sub(1).ok_or(Stop::Unknown)?;
+            self.charge()?;
             result = match stmt {
                 Stmt::Local(local) => {
                     let init = local.init.as_ref().ok_or(Stop::Unknown)?;
@@ -989,30 +1031,19 @@ impl Dispatch<'_> {
         receiver: &Receiver,
         methods: &HashMap<String, Method<'a>>,
     ) -> Result<(String, Method<'a>), Stop> {
-        let root = receiver
-            .interface
-            .as_ref()
-            .ok_or(Stop::Unknown)?
-            .name
-            .clone();
-        let mut seen = HashSet::new();
-        let mut stack = vec![root];
+        let root = &receiver.interface.as_ref().ok_or(Stop::Unknown)?.name;
+        let closure = self.super_closure(root)?;
         let mut selected = None;
-        while let Some(interface) = stack.pop() {
-            if !seen.insert(interface.clone()) {
-                continue;
-            }
-            if let Some(parents) = self.supers.get(&interface) {
-                stack.extend(parents.iter().cloned());
-            }
-            if let Some(method) = methods.get(&interface).copied() {
+        for interface in closure.iter() {
+            self.charge()?;
+            if let Some(method) = methods.get(interface).copied() {
                 if selected.is_some() {
                     // A same-named method in a trait and a supertrait (or
                     // multiple supertraits) can resolve differently by
                     // mutability and receiver lookup. Never choose one.
                     return Err(Stop::Unknown);
                 }
-                selected = Some((interface, method));
+                selected = Some((interface.clone(), method));
             }
         }
         let (interface, method) = selected.ok_or(Stop::Unknown)?;
@@ -1031,27 +1062,15 @@ impl Dispatch<'_> {
         let candidates = self
             .implementations
             .get(&(owner.to_string(), method.to_string()));
-        let mut order = Vec::new();
-        let mut seen = HashSet::new();
-        let mut stack = vec![root.to_string()];
-        while let Some(interface) = stack.pop() {
-            if !seen.insert(interface.clone()) {
-                continue;
-            }
-            order.push(interface.clone());
-            if let Some(parents) = self.supers.get(&interface) {
-                for parent in parents.iter().rev() {
-                    stack.push(parent.clone());
-                }
-            }
-        }
+        let closure = self.super_closure(root)?;
         let mut selected = None;
-        for interface in order {
-            if candidates.is_some_and(|methods| methods.contains_key(&interface)) {
+        for interface in closure.iter() {
+            self.charge()?;
+            if candidates.is_some_and(|methods| methods.contains_key(interface)) {
                 if selected.is_some() {
                     return Err(Stop::Unknown);
                 }
-                selected = Some(interface);
+                selected = Some(interface.clone());
             }
         }
         selected.ok_or(Stop::Unknown)
