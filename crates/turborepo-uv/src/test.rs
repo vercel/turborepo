@@ -1,7 +1,11 @@
 use std::ffi::OsString;
 
-use turborepo_repository::package_graph::{
-    PackageName, PackageTaskContext, PackageTaskContextKind,
+use turborepo_repository::{
+    package_graph::{PackageName, PackageTaskContext, PackageTaskContextKind},
+    test_support::{
+        assert_conformance_dependencies, assert_conformance_scopes, ecosystem_conformance_cases,
+        materialize_conformance_files,
+    },
 };
 
 use super::{contributor::*, discovery::*, manifest::*, prune::*, resolution::*, tasks::*, *};
@@ -1540,27 +1544,29 @@ fn test_manifest_fallback_allows_member_and_non_local_sources() {
 }
 
 #[test]
-fn test_package_scope_inventory_reports_members_and_aggregate() {
-    let tempdir = tempfile::tempdir().unwrap();
-    let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
-    write_workspace(&root);
-
-    let (members, aggregate) = package_scope_inventory(&root)
-        .expect("the inventory must not require uv or python")
-        .expect("a workspace with members has an aggregate scope");
-    let names = members
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .collect::<Vec<_>>();
-    assert_eq!(names, ["py-app", "py-lib"]);
-    assert_eq!(aggregate, "acme");
-    for (name, manifest_path) in &members {
-        assert_eq!(
-            manifest_path,
-            &root
-                .join_components(&["packages", name.as_str()])
-                .join_component(PYPROJECT_TOML)
-        );
+fn uv_matches_shared_ecosystem_conformance_cases() {
+    for case in ecosystem_conformance_cases("uv") {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
+        materialize_conformance_files(&root, &case.files).unwrap();
+        let contributor = UvContributor::new(root.clone());
+        let scopes = contributor
+            .discover_package_scopes()
+            .expect("the inventory must not require uv or python");
+        assert_conformance_scopes(&case, &root, &scopes);
+        if case.expected.dependencies.is_some() {
+            let dependencies = contributor
+                .discover_static_dependencies()
+                .unwrap()
+                .expect("uv provides static dependencies");
+            assert_conformance_dependencies(
+                &case,
+                dependencies
+                    .into_iter()
+                    .map(|dependency| (dependency.package, dependency.dependencies))
+                    .collect(),
+            );
+        }
     }
 }
 
@@ -2932,5 +2938,176 @@ lib = { workspace = true }
             .source_override("lib-root")
             .or_else(|| root.source_override("lib"))
             .unwrap_or(false)
+    );
+}
+
+#[test]
+fn test_prune_root_manifest_preserves_comments_and_formatting() {
+    let manifest = r#"# Root project
+[project]
+name = "root-project"
+version = "0.1.0"  # pinned
+dependencies = ["py-app"]
+
+[tool.turbo]
+name = "acme"  # workspace aggregate
+
+[tool.uv.workspace]
+# expanded members
+members = ["packages/*"]  # workspace globs
+exclude = ["packages/skipped"]
+
+[tool.uv.sources]
+py-app = { workspace = true }
+"#;
+    let kept_names: HashSet<String> = ["py-app".to_string(), "root-project".to_string()].into();
+    let pruned =
+        prune_root_manifest(manifest, &["packages/py-app".to_string()], &kept_names).unwrap();
+    assert_eq!(
+        pruned,
+        r#"# Root project
+[project]
+name = "root-project"
+version = "0.1.0"  # pinned
+dependencies = ["py-app"]
+
+[tool.turbo]
+name = "acme"  # workspace aggregate
+
+[tool.uv.workspace]
+# expanded members
+members = ["packages/py-app"]  # workspace globs
+
+[tool.uv.sources]
+py-app = { workspace = true }
+"#
+    );
+}
+
+#[test]
+fn test_prune_root_manifest_reports_invalid_toml_diagnostics() {
+    let error = prune_root_manifest("[tool.uv.workspace]\nmembers = [\n", &[], &HashSet::new())
+        .unwrap_err();
+    assert!(matches!(error, Error::ManifestEdit(_)));
+    let diagnostic = error.to_string();
+    assert!(
+        diagnostic.contains("failed to parse root pyproject.toml"),
+        "{diagnostic}"
+    );
+    assert!(
+        diagnostic.contains("TOML parse error at line"),
+        "{diagnostic}"
+    );
+}
+
+#[test]
+fn test_prune_root_manifest_updates_inline_workspace_and_child_sources() {
+    let manifest = r#"description = '''Say 'hello''''
+
+[project]
+name = "root-project"
+version = "0.1.0"
+
+[tool.uv]
+workspace = { members = ["packages/app", "packages/gone"], exclude = ["packages/skipped"] }
+
+[tool.uv.sources.gone]
+workspace = true
+
+[tool.uv.sources]
+py-app = { workspace = true }
+"#;
+    let kept_names: HashSet<String> = ["py-app".to_string(), "root-project".to_string()].into();
+    let pruned =
+        prune_root_manifest(manifest, &["packages/py-app".to_string()], &kept_names).unwrap();
+    assert!(pruned.contains("description = '''Say 'hello''''"));
+    let parsed: toml::Table = pruned.parse().unwrap();
+    assert_eq!(
+        parsed["tool"]["uv"]["workspace"]["members"][0].as_str(),
+        Some("packages/py-app")
+    );
+    assert!(parsed["tool"]["uv"]["workspace"].get("exclude").is_none());
+    let sources = parsed["tool"]["uv"]["sources"].as_table().unwrap();
+    assert_eq!(
+        sources.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["py-app"]
+    );
+}
+
+#[test]
+fn test_prune_root_manifest_inserts_into_implicit_workspace_table() {
+    let manifest = r#"[project]
+name = "root-project"
+version = "0.1.0"
+
+[tool.uv.workspace.metadata]
+kind = "workspace"
+"#;
+    let kept_names: HashSet<String> = ["py-app".to_string(), "root-project".to_string()].into();
+    let pruned =
+        prune_root_manifest(manifest, &["packages/py-app".to_string()], &kept_names).unwrap();
+    let parsed: toml::Table = pruned.parse().unwrap();
+    assert_eq!(
+        parsed["tool"]["uv"]["workspace"]["members"][0].as_str(),
+        Some("packages/py-app")
+    );
+    assert_eq!(
+        parsed["tool"]["uv"]["workspace"]["metadata"]["kind"].as_str(),
+        Some("workspace")
+    );
+}
+
+#[test]
+fn test_prune_root_manifest_nested_inline_tables() {
+    let manifest = r#"[project]
+name = "root-project"
+version = "0.1.0"
+
+[tool]
+uv = { workspace = { members = ["packages/app", "packages/gone"], exclude = ["packages/skipped"] }, sources = { gone = { workspace = true }, py-app = { workspace = true } } }
+"#;
+    let kept_names: HashSet<String> = ["py-app".to_string(), "root-project".to_string()].into();
+    let pruned =
+        prune_root_manifest(manifest, &["packages/py-app".to_string()], &kept_names).unwrap();
+    let parsed: toml::Table = pruned.parse().unwrap();
+    assert_eq!(
+        parsed["tool"]["uv"]["workspace"]["members"][0].as_str(),
+        Some("packages/py-app")
+    );
+    assert!(parsed["tool"]["uv"]["workspace"].get("exclude").is_none());
+    let sources = parsed["tool"]["uv"]["sources"].as_table().unwrap();
+    assert_eq!(
+        sources.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["py-app"]
+    );
+    assert_eq!(sources["py-app"]["workspace"].as_bool(), Some(true));
+}
+
+#[test]
+fn test_prune_root_manifest_multiline_inline_tables() {
+    let manifest = r#"[tool]
+uv = {
+  workspace = {
+    members = ["packages/app", "packages/gone"],
+    exclude = ["packages/skipped"],
+  },
+  sources = {
+    gone = { workspace = true },
+    py-app = { workspace = true },
+  },
+}
+"#;
+    let kept_names: HashSet<String> = ["py-app".to_string(), "root-project".to_string()].into();
+    let pruned = prune_root_manifest(manifest, &["packages/app".to_string()], &kept_names).unwrap();
+    let parsed: toml::Table = pruned.parse().unwrap();
+    assert_eq!(
+        parsed["tool"]["uv"]["workspace"]["members"][0].as_str(),
+        Some("packages/app")
+    );
+    assert!(parsed["tool"]["uv"]["workspace"].get("exclude").is_none());
+    let sources = parsed["tool"]["uv"]["sources"].as_table().unwrap();
+    assert_eq!(
+        sources.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["py-app"]
     );
 }

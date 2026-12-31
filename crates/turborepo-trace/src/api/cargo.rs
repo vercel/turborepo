@@ -43,6 +43,10 @@ impl CargoTests {
 /// workspace.
 #[derive(Debug, Default)]
 pub struct CargoSelection {
+    /// Exact libtest names safe to skip in every target of this invocation.
+    pub skip_exact: BTreeSet<String>,
+    /// All names in the shared harnesses when configured skips can be expanded.
+    pub harness_names: Option<BTreeSet<String>>,
     /// Every edit is source trivia with no selected byte reader.
     pub source_only: bool,
     /// Tests selected by package name.
@@ -74,7 +78,7 @@ pub fn affected_cargo_packages(
         return Ok(None);
     }
     let plan = TestPlan::load(repo.root.as_std_path(), members, excluded, probe_env)?;
-    let Ok(doc) = crate::commands::finish_anyhow(run_selection(
+    let Ok(mut doc) = crate::commands::finish_anyhow(run_selection(
         repo,
         ChangeInput::Source(source),
         vec![Framework::CargoTest.as_str().to_owned()],
@@ -106,6 +110,10 @@ pub fn affected_cargo_packages(
             && let Some(name) = super::package_name(repo.packages, &pkg.dir)
             && members.values().any(|member| member == &name)
         {
+            // Only an unmapped task that actually adds a Cargo package can
+            // introduce harnesses outside the analyzed set.
+            doc.skip_exact.clear();
+            doc.harness_names = None;
             selected.insert(name, CargoTests::Package);
         }
     }
@@ -121,6 +129,8 @@ pub fn affected_cargo_packages(
         })
         .collect();
     Ok(Some(CargoSelection {
+        skip_exact: doc.skip_exact,
+        harness_names: doc.harness_names,
         source_only: doc.source_only,
         packages: selected,
         features,
@@ -155,6 +165,9 @@ struct Target {
 #[derive(Deserialize)]
 struct Dependency {
     index: usize,
+    #[cfg(feature = "rust")]
+    #[serde(default)]
+    extern_crate_name: Option<String>,
 }
 
 struct TestRoot {
@@ -162,6 +175,8 @@ struct TestRoot {
     tests: CargoTests,
     requires_features: bool,
     tested: bool,
+    #[cfg(feature = "rust")]
+    doctest: bool,
     in_package: bool,
 }
 
@@ -235,10 +250,58 @@ pub(crate) struct TestPlan {
     roots: HashMap<String, Vec<TestRoot>>,
     features: BTreeMap<String, BTreeSet<String>>,
     deps: BTreeMap<String, BTreeSet<(String, bool)>>,
+    #[cfg(feature = "rust")]
+    pub(crate) externs: BTreeMap<String, BTreeSet<(String, String)>>,
     excluded: Vec<String>,
 }
 
 impl TestPlan {
+    #[cfg(feature = "rust")]
+    pub(crate) fn runs_doctests(&self, target: &str) -> bool {
+        self.roots[target].iter().any(|owner| owner.doctest)
+    }
+
+    /// All test binaries which can share a Cargo invocation with the selected
+    /// roots. Even a sibling harness can contain an identically named test.
+    #[cfg(feature = "rust")]
+    pub(crate) fn harnesses<'a>(&'a self, paths: &BTreeSet<&str>) -> Option<BTreeSet<&'a str>> {
+        let mut packages = HashSet::new();
+        let mut integrations = BTreeSet::<&String>::new();
+        let mut only_integrations = true;
+        for path in paths {
+            for owner in self.roots.get(*path)? {
+                packages.insert(&owner.package);
+                if let CargoTests::Integration(names) = &owner.tests {
+                    integrations.extend(names);
+                } else {
+                    only_integrations = false;
+                }
+            }
+        }
+        let mut targets = BTreeSet::new();
+        for (path, owners) in &self.roots {
+            // `--test` runs the union of target names in each selected
+            // package. Libraries and other binaries won't see these filters.
+            if owners.iter().any(|owner| {
+                if !owner.tested || !packages.contains(&owner.package) {
+                    return false;
+                }
+                if !only_integrations {
+                    return true;
+                }
+                match &owner.tests {
+                    CargoTests::Integration(names) => {
+                        names.iter().any(|n| integrations.contains(n))
+                    }
+                    _ => false,
+                }
+            }) {
+                targets.insert(path.as_str());
+            }
+        }
+        Some(targets)
+    }
+
     fn load(
         root: &Path,
         members: &HashMap<String, String>,
@@ -276,6 +339,8 @@ impl TestPlan {
             .collect();
         let mut roots = HashMap::<String, Vec<_>>::new();
         let mut deps = BTreeMap::<String, BTreeSet<_>>::new();
+        #[cfg(feature = "rust")]
+        let mut externs = BTreeMap::<String, BTreeSet<_>>::new();
         let path = |unit: &Unit| -> anyhow::Result<String> {
             let src = turborepo_trace_core::fs::normalize(Path::new(&unit.target.src_path));
             let path = cargo_relative(&src, root).with_context(|| {
@@ -334,6 +399,8 @@ impl TestPlan {
                 tests,
                 requires_features: !unit.target.required_features.is_empty(),
                 tested: matches!(unit.mode.as_str(), "test" | "doctest"),
+                #[cfg(feature = "rust")]
+                doctest: unit.mode == "doctest",
                 in_package: in_package(unit),
             });
         }
@@ -349,6 +416,15 @@ impl TestPlan {
                     .get(dep.index)
                     .context("invalid Cargo dependency")?;
                 if members.contains_key(&target.pkg_id) {
+                    #[cfg(feature = "rust")]
+                    if let Some(name) = &dep.extern_crate_name
+                        && target.target.kind == ["lib"]
+                    {
+                        externs
+                            .entry(path(unit)?)
+                            .or_default()
+                            .insert((name.clone(), path(target)?));
+                    }
                     edges.insert((path(target)?, test));
                 }
             }
@@ -362,6 +438,8 @@ impl TestPlan {
             probe_env: probe_env.clone(),
             roots,
             deps,
+            #[cfg(feature = "rust")]
+            externs,
             features,
             excluded: excluded.to_vec(),
         })

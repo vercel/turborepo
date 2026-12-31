@@ -707,6 +707,104 @@ mod tests {
         })
     }
 
+    async fn single_package_task_input_run(
+        root: &AbsoluteSystemPath,
+        affected_using_task_inputs: bool,
+        changed_files: &[&str],
+    ) -> Arc<MockQueryRun> {
+        let pkg_dep_graph = make_pkg_graph(root, &[]).await;
+        let engine = make_engine(&[(
+            TaskId::new("//", "build"),
+            TaskDefinition {
+                command: Some(TaskCommandOverride::Argv(vec!["echo".to_string()])),
+                inputs: TaskInputs {
+                    globs: vec!["src/**".to_string()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )]);
+        let affected_packages = changed_files
+            .first()
+            .map(|file| {
+                HashMap::from([(
+                    PackageName::Root,
+                    PackageInclusionReason::FileChanged {
+                        file: AnchoredSystemPathBuf::try_from(*file).unwrap(),
+                    },
+                )])
+            })
+            .unwrap_or_default();
+        let mut root_turbo_json = TurboJson::default();
+        root_turbo_json.future_flags.affected_using_task_inputs = affected_using_task_inputs;
+        Arc::new(MockQueryRun {
+            recorded_calls: Default::default(),
+            engine,
+            workspace: make_workspace(root, pkg_dep_graph, root_turbo_json),
+            affected_packages,
+            changed_files: changed_files
+                .iter()
+                .map(|file| AnchoredSystemPathBuf::try_from(*file).unwrap())
+                .collect(),
+        })
+    }
+
+    async fn affected_packages_task_input_run(
+        root: &AbsoluteSystemPath,
+        affected_using_task_inputs: bool,
+        changed_file: Option<&str>,
+    ) -> Arc<MockQueryRun> {
+        let pkg_dep_graph = make_pkg_graph(root, &["a", "b", "c"]).await;
+        let build = TaskDefinition {
+            command: Some(TaskCommandOverride::Argv(vec!["echo".to_string()])),
+            inputs: TaskInputs {
+                globs: vec!["src/**".to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let engine = make_engine_with_edges(
+            &[
+                (TaskId::new("a", "build"), build.clone()),
+                (TaskId::new("b", "build"), build),
+            ],
+            &[(TaskId::new("b", "build"), TaskId::new("a", "build"))],
+        );
+        let mut affected_packages = HashMap::new();
+        if let Some(file) = changed_file {
+            let package = file
+                .strip_prefix("packages/")
+                .and_then(|file| file.split('/').next())
+                .unwrap();
+            affected_packages.insert(
+                PackageName::from(package),
+                PackageInclusionReason::FileChanged {
+                    file: AnchoredSystemPathBuf::try_from(file).unwrap(),
+                },
+            );
+            if package == "a" {
+                affected_packages.insert(
+                    PackageName::from("b"),
+                    PackageInclusionReason::DependencyChanged {
+                        dependency: PackageName::from("a"),
+                    },
+                );
+            }
+        }
+        let mut root_turbo_json = TurboJson::default();
+        root_turbo_json.future_flags.affected_using_task_inputs = affected_using_task_inputs;
+        Arc::new(MockQueryRun {
+            recorded_calls: Default::default(),
+            engine,
+            workspace: make_workspace(root, pkg_dep_graph, root_turbo_json),
+            affected_packages,
+            changed_files: changed_file
+                .into_iter()
+                .map(|file| AnchoredSystemPathBuf::try_from(file).unwrap())
+                .collect(),
+        })
+    }
+
     /// Observed Go scopes, not Go discovery: the graph and query run are
     /// injected.
     struct MemoryGoContributor {
@@ -1704,6 +1802,56 @@ mod tests {
         assert_eq!(data["affectedTasks"]["length"], 0);
     }
 
+    #[tokio::test]
+    async fn affected_tasks_root_input_combinations_preserve_selection_reason_and_identity() {
+        for affected_using_task_inputs in [false, true] {
+            for changed_files in [
+                &[][..],
+                &["README.md"][..],
+                &["src/index.js"][..],
+                &["README.md", "src/index.js"][..],
+            ] {
+                let case = format!(
+                    "affectedUsingTaskInputs={affected_using_task_inputs}, \
+                     changed_files={changed_files:?}"
+                );
+                let tmp = tempfile::tempdir().unwrap();
+                let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+                let run =
+                    single_package_task_input_run(root, affected_using_task_inputs, changed_files)
+                        .await;
+                let changed = crate::RepositoryQuery::new(run)
+                    .affected_tasks(None, None, None, None, None)
+                    .await
+                    .unwrap();
+                let source_changed = changed_files.contains(&"src/index.js");
+                let selected =
+                    source_changed || (!affected_using_task_inputs && !changed_files.is_empty());
+                assert_eq!(changed.length, usize::from(selected), "{case}");
+                assert_eq!(changed.items.len(), changed.length, "{case}");
+                let Some(item) = changed.items.first() else {
+                    continue;
+                };
+                assert_eq!(item.task.full_name_string(), "//#build", "{case}");
+                assert_eq!(item.task.name, "build", "{case}");
+                assert_eq!(item.task.package.get_name().to_string(), "//", "{case}");
+                match &item.reason {
+                    crate::TaskChangeReason::TaskFileChanged(reason) => {
+                        assert!(source_changed, "{case}: selected for a non-input file");
+                        assert_eq!(reason.file_path, "src/index.js", "{case}");
+                    }
+                    crate::TaskChangeReason::TaskAllChanged(_) => {
+                        assert!(
+                            !affected_using_task_inputs && !source_changed,
+                            "{case}: unexpected package fallback reason"
+                        );
+                    }
+                    _ => panic!("unexpected reason for {case}"),
+                }
+            }
+        }
+    }
+
     /// One workspace with many configured tasks and one long script nothing
     /// asks for. Representing each affected task used to rebuild and clone the
     /// workspace's whole script table, so the cost grew with tasks × script
@@ -2409,6 +2557,69 @@ mod tests {
             "cargo clippy --package=lib-a --locked"
         );
         assert!(rust.get("doc").is_none());
+    }
+
+    #[tokio::test]
+    async fn affected_packages_preserves_flag_edits_and_name_filters() {
+        for enabled in [false, true] {
+            for (changed_file, package_names, task_package_names) in [
+                (None, vec![], vec![]),
+                (
+                    Some("packages/a/src/index.js"),
+                    vec!["a", "b"],
+                    vec!["a", "b"],
+                ),
+                (Some("packages/a/README.md"), vec!["a", "b"], vec![]),
+                (Some("packages/c/src/index.js"), vec!["c"], vec![]),
+            ] {
+                let flag_expected = if enabled {
+                    &task_package_names
+                } else {
+                    &package_names
+                };
+                let tmp = tempfile::tempdir().unwrap();
+                let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+                let run = affected_packages_task_input_run(root, enabled, changed_file).await;
+                for (predicate, keep) in [
+                    (None, (|_: &str| true) as fn(&str) -> bool),
+                    (
+                        Some(r#"{ equal: { field: NAME, value: "b" } }"#),
+                        (|name: &str| name == "b") as fn(&str) -> bool,
+                    ),
+                    (
+                        Some(r#"{ not: { equal: { field: NAME, value: "b" } } }"#),
+                        (|name: &str| name != "b") as fn(&str) -> bool,
+                    ),
+                ] {
+                    let query = match predicate {
+                        Some(predicate) => format!(
+                            r#"{{ affectedPackages(filter: {predicate}) {{ length items {{ name }} }} }}"#
+                        ),
+                        None => "{ affectedPackages { length items { name } } }".to_string(),
+                    };
+                    let data = query_data(run.clone(), &query).await;
+                    let items = data["affectedPackages"]["items"].as_array().unwrap();
+                    let names = items
+                        .iter()
+                        .map(|item| item["name"].as_str().unwrap())
+                        .collect::<Vec<_>>();
+                    let expected = flag_expected
+                        .iter()
+                        .copied()
+                        .filter(|name| keep(name))
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        data["affectedPackages"]["length"],
+                        expected.len(),
+                        "flag={enabled}, change={changed_file:?}, filter={predicate:?}"
+                    );
+                    assert_eq!(
+                        names, expected,
+                        "flag={enabled}, change={changed_file:?}, filter={predicate:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]

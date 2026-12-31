@@ -1,5 +1,4 @@
 mod data;
-mod de;
 mod dep_path;
 mod ser;
 
@@ -13,6 +12,8 @@ pub enum Error {
     MissingInjectedPackage(String),
     #[error("Unsupported lockfile version: {0}")]
     UnsupportedVersion(String),
+    #[error("Unable to parse pnpm lockfile: {0}")]
+    LegacySyntax(String),
     #[error(
         "Root `{section}.{name}` entry does not match the dependency format of lockfileVersion \
          {version}"

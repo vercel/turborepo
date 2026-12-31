@@ -1,0 +1,324 @@
+{
+  "cases": [
+    {
+      "name": "javascript workspace discovers members and internal package dependencies",
+      "ecosystem": "javascript",
+      "files": {
+        "package.json": {
+          "name": "root",
+          "private": true,
+          "packageManager": "npm@10.5.0",
+          "workspaces": [
+            "packages/app",
+            "packages/lib"
+          ]
+        },
+        "packages/app/package.json": {
+          "name": "app",
+          "version": "0.1.0",
+          "dependencies": {
+            "lib": "*",
+            "react": "^18.0.0"
+          }
+        },
+        "packages/lib/package.json": {
+          "name": "lib",
+          "version": "0.1.0"
+        },
+        "packages/unlisted/package.json": {
+          "name": "unlisted",
+          "version": "0.1.0"
+        }
+      },
+      "expected": {
+        "workspace_roots": [
+          {
+            "kind": "npm",
+            "path": ""
+          }
+        ],
+        "scopes": [
+          {
+            "name": "app",
+            "manifest": "packages/app/package.json",
+            "kind": "package",
+            "package_json_scope": true
+          },
+          {
+            "name": "lib",
+            "manifest": "packages/lib/package.json",
+            "kind": "package",
+            "package_json_scope": true
+          }
+        ],
+        "dependencies": {
+          "app": [
+            "lib"
+          ],
+          "lib": []
+        }
+      }
+    },
+    {
+      "name": "javascript workspace ignores directories outside declared workspaces",
+      "ecosystem": "javascript",
+      "files": {
+        "package.json": {
+          "name": "root",
+          "private": true,
+          "packageManager": "npm@10.5.0",
+          "workspaces": [
+            "packages/app"
+          ]
+        },
+        "packages/app/package.json": {
+          "name": "app",
+          "version": "0.1.0"
+        },
+        "packages/lib/package.json": {
+          "name": "lib",
+          "version": "0.1.0"
+        }
+      },
+      "expected": {
+        "workspace_roots": [
+          {
+            "kind": "npm",
+            "path": ""
+          }
+        ],
+        "scopes": [
+          {
+            "name": "app",
+            "manifest": "packages/app/package.json",
+            "kind": "package",
+            "package_json_scope": true
+          }
+        ],
+        "dependencies": {
+          "app": []
+        }
+      }
+    },
+    {
+      "name": "cargo workspace discovers members, aggregate and path dependencies",
+      "ecosystem": "cargo",
+      "files": {
+        "Cargo.toml": "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n\n[workspace.metadata]\nname = \"fixture-ws\"\n",
+        "crates/app/Cargo.toml": "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nlib-a = { path = \"../lib-a\" }\n",
+        "crates/lib-a/Cargo.toml": "[package]\nname = \"lib-a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dev-dependencies]\nlib-a-test-util = { path = \"../lib-a-test-util\" }\n",
+        "crates/lib-a-test-util/Cargo.toml": "[package]\nname = \"lib-a-test-util\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nlib-a = { path = \"../lib-a\" }\n"
+      },
+      "expected": {
+        "workspace_roots": [
+          {
+            "kind": "cargo",
+            "path": ""
+          }
+        ],
+        "scopes": [
+          {
+            "name": "app",
+            "manifest": "crates/app/Cargo.toml",
+            "kind": "package"
+          },
+          {
+            "name": "lib-a",
+            "manifest": "crates/lib-a/Cargo.toml",
+            "kind": "package"
+          },
+          {
+            "name": "lib-a-test-util",
+            "manifest": "crates/lib-a-test-util/Cargo.toml",
+            "kind": "package"
+          },
+          {
+            "name": "fixture-ws",
+            "manifest": "Cargo.toml",
+            "kind": "aggregate"
+          }
+        ],
+        "dependencies": {
+          "app": [
+            "lib-a"
+          ],
+          "lib-a": [
+            "lib-a-test-util"
+          ],
+          "lib-a-test-util": [
+            "lib-a"
+          ]
+        }
+      }
+    },
+    {
+      "name": "cargo workspace ignores crates outside its declared members",
+      "ecosystem": "cargo",
+      "files": {
+        "Cargo.toml": "[workspace]\nmembers = [\"crates/app\"]\nresolver = \"2\"\n\n[workspace.metadata]\nname = \"acme\"\n",
+        "crates/app/Cargo.toml": "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        "crates/lib/Cargo.toml": "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
+      },
+      "expected": {
+        "workspace_roots": [
+          {
+            "kind": "cargo",
+            "path": ""
+          }
+        ],
+        "scopes": [
+          {
+            "name": "app",
+            "manifest": "crates/app/Cargo.toml",
+            "kind": "package"
+          },
+          {
+            "name": "acme",
+            "manifest": "Cargo.toml",
+            "kind": "aggregate"
+          }
+        ],
+        "dependencies": {
+          "app": []
+        }
+      }
+    },
+    {
+      "name": "go workspace discovers listed modules and its aggregate",
+      "ecosystem": "go",
+      "files": {
+        "go.work": "go 1.22\n\nuse (\n\t./apps/api\n\t./packages/lib\n)\n",
+        "apps/api/go.mod": "module example.com/api\n\ngo 1.22\n",
+        "packages/lib/go.mod": "module example.com/lib\n\ngo 1.22\n",
+        "tools/unused/go.mod": "module example.com/unused\n\ngo 1.22\n"
+      },
+      "expected": {
+        "workspace_roots": [
+          {
+            "kind": "go",
+            "path": ""
+          }
+        ],
+        "scopes": [
+          {
+            "name": "api",
+            "manifest": "apps/api/go.mod",
+            "kind": "package"
+          },
+          {
+            "name": "lib",
+            "manifest": "packages/lib/go.mod",
+            "kind": "package"
+          },
+          {
+            "name": "go-workspace",
+            "manifest": "go.work",
+            "kind": "aggregate"
+          }
+        ]
+      }
+    },
+    {
+      "name": "go workspace ignores module directories not listed in go.work",
+      "ecosystem": "go",
+      "files": {
+        "go.work": "go 1.22\n\nuse ./apps/api\n",
+        "apps/api/go.mod": "module example.com/api\n\ngo 1.22\n",
+        "packages/lib/go.mod": "module example.com/lib\n\ngo 1.22\n"
+      },
+      "expected": {
+        "workspace_roots": [
+          {
+            "kind": "go",
+            "path": ""
+          }
+        ],
+        "scopes": [
+          {
+            "name": "api",
+            "manifest": "apps/api/go.mod",
+            "kind": "package"
+          },
+          {
+            "name": "go-workspace",
+            "manifest": "go.work",
+            "kind": "aggregate"
+          }
+        ]
+      }
+    },
+    {
+      "name": "uv workspace discovers members, aggregate and workspace dependencies",
+      "ecosystem": "uv",
+      "files": {
+        "pyproject.toml": "[project]\nname = \"root-project\"\nversion = \"0.1.0\"\ndependencies = [\"py-app\", \"mypy\"]\n\n[tool.turbo]\nname = \"acme\"\n\n[tool.uv.workspace]\nmembers = [\"packages/*\"]\nexclude = [\"packages/skipped\"]\n\n[tool.uv.sources]\npy-app = { workspace = true }\n",
+        "packages/py-app/pyproject.toml": "[project]\nname = \"py-app\"\nversion = \"0.1.0\"\ndependencies = [\"py-lib\", \"click>=8.1\", \"ruff\"]\n\n[dependency-groups]\ndev = [\"pytest>=8\", \"py-lib\"]\n\n[tool.uv.sources]\npy-lib = { workspace = true }\n",
+        "packages/py-lib/pyproject.toml": "[project]\nname = \"Py_Lib\"\nversion = \"0.1.0\"\ndependencies = [\"six>=1.16\"]\n",
+        "packages/skipped/pyproject.toml": "[project]\nname = \"skipped\"\nversion = \"0.1.0\"\n"
+      },
+      "expected": {
+        "workspace_roots": [
+          {
+            "kind": "uv",
+            "path": ""
+          }
+        ],
+        "scopes": [
+          {
+            "name": "py-app",
+            "manifest": "packages/py-app/pyproject.toml",
+            "kind": "package"
+          },
+          {
+            "name": "py-lib",
+            "manifest": "packages/py-lib/pyproject.toml",
+            "kind": "package"
+          },
+          {
+            "name": "acme",
+            "manifest": "pyproject.toml",
+            "kind": "aggregate"
+          }
+        ],
+        "dependencies": {
+          "py-app": [
+            "py-lib"
+          ],
+          "py-lib": []
+        }
+      }
+    },
+    {
+      "name": "uv workspace ignores directories outside its declared members",
+      "ecosystem": "uv",
+      "files": {
+        "pyproject.toml": "[tool.turbo]\nname = \"acme\"\n\n[tool.uv.workspace]\nmembers = [\"packages/app\"]\n",
+        "packages/app/pyproject.toml": "[project]\nname = \"py-app\"\nversion = \"0.1.0\"\n",
+        "packages/lib/pyproject.toml": "[project]\nname = \"py-lib\"\nversion = \"0.1.0\"\n"
+      },
+      "expected": {
+        "workspace_roots": [
+          {
+            "kind": "uv",
+            "path": ""
+          }
+        ],
+        "scopes": [
+          {
+            "name": "py-app",
+            "manifest": "packages/app/pyproject.toml",
+            "kind": "package"
+          },
+          {
+            "name": "acme",
+            "manifest": "pyproject.toml",
+            "kind": "aggregate"
+          }
+        ],
+        "dependencies": {
+          "py-app": []
+        }
+      }
+    }
+  ]
+}

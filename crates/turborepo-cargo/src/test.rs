@@ -6,9 +6,11 @@ use turborepo_repository::{
     package_json::DependencyKind,
     relationships::Relationship,
     task_contracts::TaskContract,
-    toolchain::{
-        self, DiscoveredPackage, ProbeEnv, RepositoryContributor, ToolchainId, WorkspaceRoot,
+    test_support::{
+        assert_conformance_dependencies, assert_conformance_scopes, ecosystem_conformance_cases,
+        materialize_conformance_files,
     },
+    toolchain::{self, DiscoveredPackage, ProbeEnv, RepositoryContributor, ToolchainId},
 };
 
 use super::{
@@ -3396,31 +3398,30 @@ edition = "2021"
     assert_eq!(inline_form.crates, table_form.crates);
 }
 
-/// The inventory reports scope identity only: member names, their
-/// manifests, and the aggregate. Manifest parsing only — no Cargo, rustc,
-/// or `which` subprocess.
 #[test]
-fn test_package_scope_inventory_reports_members_and_aggregate() {
-    let (_tmp, root) = tempdir_root();
-    write_fixture_workspace(&root);
-
-    let (members, aggregate) = package_scope_inventory(&root)
-        .expect("the inventory must not require cargo or rustc")
-        .expect("a workspace with crates has an aggregate scope");
-    let mut names = members
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .collect::<Vec<_>>();
-    names.sort();
-    assert_eq!(names, ["app", "lib-a", "lib-a-test-util"]);
-    assert_eq!(aggregate, "fixture-ws");
-    for (name, manifest_path) in &members {
-        assert_eq!(
-            manifest_path,
-            &root
-                .join_components(&["crates", name.as_str()])
-                .join_component(CARGO_TOML)
-        );
+fn cargo_matches_shared_ecosystem_conformance_cases() {
+    for case in ecosystem_conformance_cases("cargo") {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
+        materialize_conformance_files(&root, &case.files).unwrap();
+        let contributor = CargoContributor::new(root.clone());
+        let scopes = contributor
+            .discover_package_scopes()
+            .expect("the inventory must not require cargo or rustc");
+        assert_conformance_scopes(&case, &root, &scopes);
+        if case.expected.dependencies.is_some() {
+            let dependencies = contributor
+                .discover_static_dependencies()
+                .unwrap()
+                .expect("Cargo provides static dependencies");
+            assert_conformance_dependencies(
+                &case,
+                dependencies
+                    .into_iter()
+                    .map(|dependency| (dependency.package, dependency.dependencies))
+                    .collect(),
+            );
+        }
     }
 }
 
@@ -3448,32 +3449,6 @@ fn test_package_scope_inventory_requires_workspace_name() {
     assert!(matches!(
         package_scope_inventory(&root),
         Err(Error::MissingWorkspaceName)
-    ));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_discover_package_scopes_reports_roots_and_aggregate() {
-    let (_tmp, root) = tempdir_root();
-    write_fixture_workspace(&root);
-
-    let (scopes, workspace_roots) = CargoContributor::new(root.clone())
-        .discover_package_scopes()
-        .expect("the inventory must not require cargo or rustc")
-        .into_parts();
-    assert_eq!(
-        workspace_roots,
-        vec![WorkspaceRoot::new("cargo", root.clone())]
-    );
-    assert_eq!(scopes.len(), 4);
-    let aggregate = scopes.last().unwrap();
-    assert_eq!(aggregate.name(), Some("fixture-ws"));
-    assert_eq!(
-        aggregate.manifest_path().as_str(),
-        root.join_component(CARGO_TOML).as_str()
-    );
-    assert!(matches!(
-        aggregate.scope_kind(),
-        toolchain::DiscoveredScopeKind::Aggregate
     ));
 }
 
@@ -3542,4 +3517,181 @@ fn workspace_members_inherit_internal_dependencies_from_workspace() {
             }
         }
     }
+}
+
+#[test]
+fn prune_root_manifest_preserves_comments_and_formatting() {
+    let manifest = r#"# Root workspace
+
+[workspace]
+resolver = "2"  # locked resolver
+members = ["crates/*"]  # expanded by prune
+default-members = [
+    # retained crate
+    "crates/app",
+    # removed crate
+    "crates/gone",
+]
+
+# Shared lint configuration
+[workspace.lints.rust]
+unused = "deny"
+
+# Workspace dependencies
+[workspace.dependencies]
+serde = { version = "1.0.228" }  # untouched
+path-dep = { path = "crates/gone" }
+"#;
+    let pruned = prune_root_manifest(manifest, &["crates/app".to_string()]).unwrap();
+    assert_eq!(
+        pruned,
+        r#"# Root workspace
+
+[workspace]
+resolver = "2"  # locked resolver
+members = ["crates/app"]  # expanded by prune
+default-members = [
+    # retained crate
+    "crates/app",
+]
+
+# Shared lint configuration
+[workspace.lints.rust]
+unused = "deny"
+
+# Workspace dependencies
+[workspace.dependencies]
+serde = { version = "1.0.228" }  # untouched
+"#
+    );
+}
+
+#[test]
+fn prune_root_manifest_reports_invalid_toml_diagnostics() {
+    let error = prune_root_manifest("[workspace]\nmembers = [\n", &[]).unwrap_err();
+    assert!(matches!(error, Error::ManifestParse(_)));
+    let diagnostic = error.to_string();
+    assert!(
+        diagnostic.contains("failed to parse Cargo.toml"),
+        "{diagnostic}"
+    );
+    assert!(
+        diagnostic.contains("TOML parse error at line"),
+        "{diagnostic}"
+    );
+}
+
+#[test]
+fn prune_root_manifest_removes_child_section_and_dotted_dependencies() {
+    let manifest = r#"[workspace]
+members = ["crates/app", "crates/gone"]
+
+[workspace.dependencies]
+kept = { version = "1" }
+dotted-gone.path = "crates/gone"
+
+[workspace.dependencies.gone]
+path = "crates/gone"
+
+[workspace.dependencies.gone.sub]
+path = "crates/gone/sub"
+"#;
+    let pruned = prune_root_manifest(manifest, &["crates/app".to_string()]).unwrap();
+    assert!(!pruned.contains("dotted-gone"));
+    assert!(!pruned.contains("[workspace.dependencies.gone]"));
+    assert!(!pruned.contains("[workspace.dependencies.gone.sub]"));
+    let parsed: toml::Table = pruned.parse().unwrap();
+    let dependencies = parsed["workspace"]["dependencies"].as_table().unwrap();
+    assert_eq!(
+        dependencies.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["kept"]
+    );
+}
+
+#[test]
+fn prune_root_manifest_supports_inline_and_implicit_workspace_tables() {
+    let inline = r#"workspace = { members = ["crates/app", "crates/gone"], resolver = "2" }
+"#;
+    let pruned = prune_root_manifest(inline, &["crates/app".to_string()]).unwrap();
+    let parsed: toml::Table = pruned.parse().unwrap();
+    assert_eq!(
+        parsed["workspace"]["members"][0].as_str(),
+        Some("crates/app")
+    );
+    assert_eq!(parsed["workspace"]["resolver"].as_str(), Some("2"));
+
+    let implicit = r#"[workspace.package]
+version = "0.1.0"
+
+[workspace.dependencies]
+serde = "1"
+"#;
+    let pruned = prune_root_manifest(implicit, &["crates/app".to_string()]).unwrap();
+    let parsed: toml::Table = pruned.parse().unwrap();
+    assert_eq!(
+        parsed["workspace"]["members"][0].as_str(),
+        Some("crates/app")
+    );
+    assert_eq!(
+        parsed["workspace"]["package"]["version"].as_str(),
+        Some("0.1.0")
+    );
+    assert_eq!(
+        parsed["workspace"]["dependencies"]["serde"].as_str(),
+        Some("1")
+    );
+}
+
+#[test]
+fn prune_root_manifest_updates_inline_workspace_and_dependencies() {
+    let manifest = r#"workspace = { members = ["crates/app", "crates/gone"], dependencies = { kept = { path = "crates/app" }, gone = { path = "crates/gone" } } }
+"#;
+    let pruned = prune_root_manifest(manifest, &["crates/app".to_string()]).unwrap();
+    let parsed: toml::Table = pruned.parse().unwrap();
+    assert_eq!(
+        parsed["workspace"]["members"][0].as_str(),
+        Some("crates/app")
+    );
+    let dependencies = parsed["workspace"]["dependencies"].as_table().unwrap();
+    assert_eq!(
+        dependencies.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["kept"]
+    );
+}
+
+#[test]
+fn prune_root_manifest_handles_multiline_inline_workspace() {
+    let manifest = r#"workspace = {
+  members = ["crates/app", "crates/gone"],
+  dependencies = {
+    kept = { path = "crates/app" },
+    gone = { path = "crates/gone" },
+  },
+}
+"#;
+    let pruned = prune_root_manifest(manifest, &["crates/app".to_string()]).unwrap();
+    let parsed: toml::Table = pruned.parse().unwrap();
+    assert_eq!(
+        parsed["workspace"]["members"][0].as_str(),
+        Some("crates/app")
+    );
+    let dependencies = parsed["workspace"]["dependencies"].as_table().unwrap();
+    assert_eq!(
+        dependencies.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["kept"]
+    );
+}
+
+#[test]
+fn prune_root_manifest_handles_repository_fixture() {
+    let manifest = include_str!("../../../Cargo.toml");
+    let pruned = prune_root_manifest(manifest, &["crates/turbopath".to_string()]).unwrap();
+    let parsed: toml::Table = pruned.parse().unwrap();
+    let members = parsed["workspace"]["members"].as_array().unwrap();
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].as_str(), Some("crates/turbopath"));
+    assert!(pruned.contains(
+        "# usage-derive 6.5.0 reads this table line by line to resolve the usage-rs facade"
+    ));
+    assert!(pruned.contains("[profile.release-turborepo]\ninherits = \"release\"\nstrip = true\n"));
 }

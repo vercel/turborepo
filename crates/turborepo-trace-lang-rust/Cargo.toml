@@ -14,8 +14,10 @@ bench = false
 
 [dependencies]
 memchr = { workspace = true }
+proc-macro2 = { version = "1", features = ["span-locations"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 semver = { workspace = true }
+syn = { version = "2", features = ["full"] }
 toml = { workspace = true }
 turborepo-trace-core = { workspace = true }
 turborepo-trace-lockfile = { workspace = true }

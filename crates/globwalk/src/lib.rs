@@ -29,6 +29,8 @@ use wax::{
     walk::{FileIterator, FilterAny, LinkBehavior, WalkBehavior},
 };
 
+#[cfg(test)]
+mod glob_properties_test;
 mod package_input;
 
 pub use package_input::{PACKAGE_CONFIG_INPUTS, PackageInput, resolve_package_path};
