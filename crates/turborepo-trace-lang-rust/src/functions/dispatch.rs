@@ -84,6 +84,8 @@ impl Sources {
         }
         self.scopes.bind(&modules)?;
         let mut traits = HashMap::new();
+        let mut supers = HashMap::new();
+        let mut changed = HashSet::new();
         let mut types = HashMap::new();
         let mut helpers = HashMap::new();
         let mut tests = Vec::new();
@@ -92,23 +94,45 @@ impl Sources {
                 match item {
                     Item::Trait(t) => {
                         ordinary(&t.attrs)?;
-                        if !t.supertraits.is_empty() || !t.generics.params.is_empty() {
+                        if !t.generics.params.is_empty() || t.generics.where_clause.is_some() {
                             return None;
                         }
-                        let mut methods = HashSet::new();
+                        let interface = qualify(&m.scope, &t.ident.to_string());
+                        let mut parents = Vec::new();
+                        for bound in &t.supertraits {
+                            let syn::TypeParamBound::Trait(parent) = bound else {
+                                return None;
+                            };
+                            parents.push(self.scopes.resolve(m, &parent.path)?);
+                        }
+                        supers.insert(interface.clone(), parents);
+                        let mut methods = HashMap::new();
                         for member in &t.items {
                             let syn::TraitItem::Fn(method) = member else {
                                 return None;
                             };
                             ordinary(&method.attrs)?;
-                            if method.default.is_some()
-                                || method.sig.receiver().is_none()
-                                || !methods.insert(method.sig.ident.to_string())
+                            if method.sig.receiver().is_none() || conditional(&method.attrs) {
+                                return None;
+                            }
+                            let default = method.default.as_ref().map(|body| {
+                                if m.edits.contains(&start(body)) {
+                                    changed.insert((index, start(body)));
+                                }
+                                Method {
+                                    location: index,
+                                    signature: &method.sig,
+                                    body,
+                                }
+                            });
+                            if methods
+                                .insert(method.sig.ident.to_string(), default)
+                                .is_some()
                             {
                                 return None;
                             }
                         }
-                        traits.insert(qualify(&m.scope, &t.ident.to_string()), methods);
+                        traits.insert(interface, methods);
                     }
                     Item::Struct(s) if s.generics.params.is_empty() => {
                         // A field with an unmodeled destructor could invoke a
@@ -139,7 +163,10 @@ impl Sources {
         let mut implementations = Implementations::new();
         let mut implemented = HashSet::new();
         let mut inherent = HashMap::new();
-        let mut changed = HashSet::new();
+        // One default may serve many implementations. Bound the total
+        // number of effective methods, not just the source token count.
+        let mut remaining_methods = 16_384usize;
+        let mut pairs = HashSet::new();
         for (index, m) in modules.iter().enumerate() {
             for item in m.items {
                 let Item::Impl(i) = item else {
@@ -175,32 +202,54 @@ impl Sources {
                 };
                 let interface = self.scopes.resolve(m, path)?;
                 let methods = traits.get(&interface)?;
-                if negative.is_some() || methods.len() != i.items.len() {
+                if negative.is_some()
+                    || conditional(&i.attrs)
+                    || !pairs.insert((owner.clone(), interface.clone()))
+                {
                     return None;
                 }
+                remaining_methods = remaining_methods.checked_sub(methods.len())?;
                 implemented.insert(interface.clone());
+                let mut overrides = HashMap::new();
                 for member in &i.items {
                     let syn::ImplItem::Fn(f) = member else {
                         return None;
                     };
                     let name = f.sig.ident.to_string();
-                    if !methods.contains(&name) {
-                        return None;
-                    }
-                    // Offsets are file-local. Never compare an edit in one
-                    // module with a method at the same offset in another.
-                    let offset = start(&f.block);
-                    if m.edits.contains(&offset) {
-                        changed.insert((index, offset));
-                    }
-                    if implementations
-                        .entry((owner.clone(), name))
-                        .or_default()
-                        .insert(interface.clone(), (index, f))
-                        .is_some()
+                    if conditional(&f.attrs)
+                        || !methods.contains_key(&name)
+                        || overrides
+                            .insert(
+                                name,
+                                Method {
+                                    location: index,
+                                    signature: &f.sig,
+                                    body: &f.block,
+                                },
+                            )
+                            .is_some()
                     {
                         return None;
                     }
+                    if m.edits.contains(&start(&f.block)) {
+                        changed.insert((index, start(&f.block)));
+                    }
+                }
+                // Defaults keep their declaration scope, but `self` still
+                // denotes the concrete implementor when their bodies run.
+                for (name, default) in methods {
+                    let method = overrides.remove(name).or(*default)?;
+                    implementations
+                        .entry((owner.clone(), name.clone()))
+                        .or_default()
+                        .insert(interface.clone(), method);
+                }
+            }
+        }
+        for (owner, interface) in &pairs {
+            for parent in supers.get(interface)? {
+                if !pairs.contains(&(owner.clone(), parent.clone())) {
+                    return None;
                 }
             }
         }
@@ -258,7 +307,18 @@ impl Sources {
     }
 }
 
-type Implementations<'a> = HashMap<(String, String), HashMap<String, (usize, &'a syn::ImplItemFn)>>;
+#[derive(Clone, Copy)]
+struct Method<'a> {
+    location: usize,
+    signature: &'a Signature,
+    body: &'a Block,
+}
+
+type Implementations<'a> = HashMap<(String, String), HashMap<String, Method<'a>>>;
+
+fn conditional(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|a| a.path().is_ident("cfg"))
+}
 
 struct Dispatch<'a> {
     modules: Vec<Module<'a>>,
@@ -456,6 +516,41 @@ impl Dispatch<'_> {
         self.block(location, body, bound, depth + 1)
     }
 
+    fn method(
+        &mut self,
+        receiver: Receiver,
+        name: String,
+        explicit: Option<&str>,
+        args: Vec<Value>,
+        depth: usize,
+    ) -> Evaluation {
+        let key = (receiver.owner.clone(), name);
+        let candidates = self.implementations.get(&key);
+        let method = match (explicit, self.inherent.get(&key), candidates) {
+            (Some(interface), _, Some(ms)) => ms.get(interface).copied(),
+            (None, Some(&(location, f)), None) => Some(Method {
+                location,
+                signature: &f.sig,
+                body: &f.block,
+            }),
+            (None, None, Some(ms)) if ms.len() == 1 => ms.values().next().copied(),
+            (None, None, Some(ms)) => receiver.interface.as_ref().and_then(|t| ms.get(t)).copied(),
+            _ => None,
+        }
+        .ok_or(Stop::Unknown)?;
+        method.signature.receiver().ok_or(Stop::Unknown)?;
+        let this = Value::instance(receiver.owner);
+        let vars = [("self".into(), this.clone()), ("Self".into(), this)].into();
+        self.invoke(
+            method.location,
+            method.signature,
+            method.body,
+            vars,
+            args,
+            depth,
+        )
+    }
+
     fn expr(&mut self, scope: usize, e: &Expr, vars: &Bindings, depth: usize) -> Evaluation {
         if depth > 12 {
             return Err(Stop::Unknown);
@@ -501,29 +596,15 @@ impl Dispatch<'_> {
                     .iter()
                     .map(|arg| self.expr(scope, arg, vars, depth + 1))
                     .collect::<Result<Vec<_>, _>>()?;
-                let key = (receiver.owner.clone(), call.method.to_string());
-                let candidates = self.implementations.get(&key);
-                let method = match (self.inherent.get(&key), candidates) {
-                    (Some(m), None) => Some(m),
-                    (None, Some(ms)) if ms.len() == 1 => ms.values().next(),
-                    (None, Some(ms)) => receiver.interface.as_ref().and_then(|t| ms.get(t)),
-                    // Inherent and trait methods may compete after auto-borrow.
-                    _ => None,
-                };
-                let &(location, f) = method.ok_or(Stop::Unknown)?;
-                f.sig.receiver().ok_or(Stop::Unknown)?;
-                let this = Value::instance(receiver.owner);
-                let vars = [("self".into(), this.clone()), ("Self".into(), this)].into();
-                self.invoke(location, &f.sig, &f.block, vars, args, depth)
+                self.method(receiver, call.method.to_string(), None, args, depth)
             }
             Expr::Call(call) => {
                 let Expr::Path(p) = &*call.func else {
                     return Err(Stop::Unknown);
                 };
-                if p.qself.is_some()
-                    || p.path
-                        .get_ident()
-                        .is_some_and(|id| id != "Self" && vars.contains_key(&id.to_string()))
+                if p.path
+                    .get_ident()
+                    .is_some_and(|id| id != "Self" && vars.contains_key(&id.to_string()))
                 {
                     return Err(Stop::Unknown);
                 }
@@ -532,7 +613,9 @@ impl Dispatch<'_> {
                     .iter()
                     .map(|arg| self.expr(scope, arg, vars, depth + 1))
                     .collect::<Result<Vec<_>, _>>()?;
-                if let Ok(name) = self.name(scope, &p.path, vars) {
+                if p.qself.is_none()
+                    && let Ok(name) = self.name(scope, &p.path, vars)
+                {
                     if matches!(self.types.get(&name), Some(syn::Fields::Unnamed(_))) {
                         return Ok(Value::instance(name));
                     }
@@ -550,6 +633,31 @@ impl Dispatch<'_> {
                 let method = path.segments.pop().ok_or(Stop::Unknown)?.into_value();
                 path.segments.pop_punct().ok_or(Stop::Unknown)?;
                 let owner = self.name(scope, &path, vars)?;
+                if !self.types.contains_key(&owner) {
+                    let mut args = args.into_iter();
+                    let receiver = args.next().ok_or(Stop::Unknown)?.receiver()?;
+                    if let Some(q) = &p.qself {
+                        let Type::Path(ty) = &*q.ty else {
+                            return Err(Stop::Unknown);
+                        };
+                        if q.position != path.segments.len()
+                            || ty.qself.is_some()
+                            || self.name(scope, &ty.path, vars)? != receiver.owner
+                        {
+                            return Err(Stop::Unknown);
+                        }
+                    }
+                    return self.method(
+                        receiver,
+                        method.ident.to_string(),
+                        Some(&owner),
+                        args.collect(),
+                        depth,
+                    );
+                }
+                if p.qself.is_some() {
+                    return Err(Stop::Unknown);
+                }
                 let &(location, f) = self
                     .inherent
                     .get(&(owner.clone(), method.ident.to_string()))

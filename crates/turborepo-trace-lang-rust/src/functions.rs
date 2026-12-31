@@ -1211,7 +1211,16 @@ impl File {
         for item in items {
             match item {
                 // Local trait declarations require a closed dispatch analysis.
-                Item::Trait(_) => self.local_trait = true,
+                Item::Trait(t) => {
+                    self.local_trait = true;
+                    for member in &t.items {
+                        if let syn::TraitItem::Fn(f) = member
+                            && let Some(block) = &f.default
+                        {
+                            self.function(&f.sig, &f.attrs, block, module)?;
+                        }
+                    }
+                }
                 Item::Fn(f) => {
                     self.note_fixture_shadow(&f.sig.ident.to_string());
                     self.function(&f.sig, &f.attrs, &f.block, module)?;
@@ -4175,6 +4184,52 @@ fn helper() -> Source<{ include_str!("tests/prices.rs").len() }> { Source }
         );
         let opaque = source.replace("n: u32 }", "n: External }");
         assert!(edit(&opaque, &opaque.replace("self.n", "0")).is_none());
+    }
+
+    #[test]
+    fn dispatch_separates_defaults_overrides_and_supertrait_calls() {
+        let source = r#"trait Base { fn value(&self) -> u32; }
+trait Store: Base {
+ fn save(&self) -> u32 { 11 }
+ fn check(&self) -> u32 { self.save() }
+ fn load(&self) -> u32 { self.value() }
+}
+struct A; struct B;
+impl Base for A { fn value(&self) -> u32 { 21 } }
+impl Base for B { fn value(&self) -> u32 { 22 } }
+impl Store for A {}
+impl Store for B { fn save(&self) -> u32 { 12 } }
+fn persist<T:Store>(db:T) -> u32 { db.check() }
+#[test] fn inherited() { assert_eq!(A.save(),11); }
+#[test] fn overridden() { assert_eq!(B.save(),12); }
+#[test] fn through_a() { assert_eq!(persist(A),11); }
+#[test] fn through_b() { assert_eq!(persist(B),12); }
+#[test] fn parent_a() { assert_eq!(A.load(),21); }
+#[test] fn parent_b() { assert_eq!(B.load(),22); }
+#[test] fn explicit() { assert_eq!(Store::save(&A), 11); }
+#[test] fn qualified() { assert_eq!(<B as Store>::save(&B), 12); }
+"#;
+        for (value, expected) in [
+            (11, vec!["explicit", "inherited", "through_a"]),
+            (12, vec!["overridden", "qualified", "through_b"]),
+            (21, vec!["parent_a"]),
+            (22, vec!["parent_b"]),
+        ] {
+            let Some(plan) = edit(source, &source.replace(&format!("{{ {value} }}"), "{ 0 }"))
+            else {
+                panic!("missing dispatch for {value}")
+            };
+            assert_eq!(plan.selected["lib.rs"], expected);
+        }
+        for unsupported in [
+            source.replace("Store: Base", "Store: External"),
+            source.replace(
+                "fn save(&self) -> u32 { 12 }",
+                "#[cfg(test)] fn save(&self) -> u32 { 12 }",
+            ),
+        ] {
+            assert!(edit(&unsupported, &unsupported.replace("{ 11 }", "{ 0 }")).is_none());
+        }
     }
 
     #[test]
