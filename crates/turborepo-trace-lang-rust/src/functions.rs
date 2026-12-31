@@ -417,6 +417,24 @@ fn fixture_method_safe_at(
     .is_some()
 }
 
+fn fixture_std_name(word: &str) -> bool {
+    matches!(
+        word,
+        "std"
+            | "core"
+            | "alloc"
+            | "path"
+            | "ffi"
+            | "string"
+            | "str"
+            | "Path"
+            | "PathBuf"
+            | "String"
+            | "OsString"
+            | "env"
+    )
+}
+
 fn fixture_path_segment(
     word: &str,
     body: &[Tok],
@@ -1407,6 +1425,33 @@ impl Index {
             for (i, token) in body.iter().enumerate() {
                 if fixture && local_imports.contains(&(token.start as usize)) {
                     local_import = true;
+                    let mut root = None;
+                    let mut aliasing = false;
+                    for import in &body[i..] {
+                        if import.is_punct(b';') {
+                            break;
+                        }
+                        let Some(word) = token_word(import, bytes) else {
+                            continue;
+                        };
+                        if !matches!(import.kind, TokKind::Ident) {
+                            continue;
+                        }
+                        if word == "use" {
+                            continue;
+                        }
+                        if word == "as" {
+                            aliasing = true;
+                            continue;
+                        }
+                        if root.is_none() {
+                            root = Some(word);
+                        }
+                        let root_is_std = matches!(root, Some("std" | "core" | "alloc"));
+                        if (aliasing || !root_is_std) && fixture_std_name(word) {
+                            self.opaque.insert(name.clone());
+                        }
+                    }
                 }
                 if fixture && local_import {
                     if token.is_punct(b';') {
@@ -3443,6 +3488,11 @@ use child::path;
     let _ = std::fs::read_to_string("fixture.txt").unwrap();
     core::path::Path::new("tests/reads.rs");
 }
+#[test] fn local_shadow_observer() {
+    let _ = std::fs::read_to_string("fixture.txt").unwrap();
+    use lib_a as core;
+    core::path::Path::new("tests/reads.rs");
+}
 #[test] fn unrelated() {}
 "#;
         let fixture_reads = source
@@ -3459,12 +3509,14 @@ use child::path;
         let plan = index
             .finish(&BTreeSet::from(["tests/reads.rs"]))
             .expect("expected exact selection");
-        assert!(
-            plan.selected["tests/reads.rs"]
-                .iter()
-                .any(|function| function == "shadow_observer"),
-            "{plan:?}"
-        );
+        for observer in ["shadow_observer", "local_shadow_observer"] {
+            assert!(
+                plan.selected["tests/reads.rs"]
+                    .iter()
+                    .any(|function| function == observer),
+                "{observer}: {plan:?}"
+            );
+        }
         assert!(plan.skip.contains("fixture_reader"), "{plan:?}");
         assert!(plan.skip.contains("unrelated"), "{plan:?}");
     }
