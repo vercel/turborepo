@@ -92,7 +92,10 @@ impl Sources {
                 match item {
                     Item::Trait(t) => {
                         ordinary(&t.attrs)?;
-                        if !t.supertraits.is_empty() || !t.generics.params.is_empty() {
+                        if !t.supertraits.is_empty()
+                            || !t.generics.params.is_empty()
+                            || t.generics.where_clause.is_some()
+                        {
                             return None;
                         }
                         let mut methods = HashSet::new();
@@ -103,6 +106,8 @@ impl Sources {
                             ordinary(&method.attrs)?;
                             if method.default.is_some()
                                 || method.sig.receiver().is_none()
+                                || !method.sig.generics.params.is_empty()
+                                || method.sig.generics.where_clause.is_some()
                                 || !methods.insert(method.sig.ident.to_string())
                             {
                                 return None;
@@ -148,7 +153,15 @@ impl Sources {
                 let Type::Path(ty) = &*i.self_ty else {
                     return None;
                 };
-                if ty.qself.is_some() || !i.generics.params.is_empty() {
+                if ty.qself.is_some()
+                    || !i.generics.params.is_empty()
+                    || i.generics.where_clause.is_some()
+                    || ty
+                        .path
+                        .segments
+                        .iter()
+                        .any(|segment| !matches!(segment.arguments, syn::PathArguments::None))
+                {
                     return None;
                 }
                 let owner = self.scopes.resolve(m, &ty.path)?;
@@ -173,6 +186,13 @@ impl Sources {
                     }
                     continue;
                 };
+                if path
+                    .segments
+                    .iter()
+                    .any(|segment| !matches!(segment.arguments, syn::PathArguments::None))
+                {
+                    return None;
+                }
                 let interface = self.scopes.resolve(m, path)?;
                 let methods = traits.get(&interface)?;
                 if negative.is_some() || methods.len() != i.items.len() {
@@ -184,7 +204,10 @@ impl Sources {
                         return None;
                     };
                     let name = f.sig.ident.to_string();
-                    if !methods.contains(&name) {
+                    if !methods.contains(&name)
+                        || !f.sig.generics.params.is_empty()
+                        || f.sig.generics.where_clause.is_some()
+                    {
                         return None;
                     }
                     // Offsets are file-local. Never compare an edit in one
@@ -348,10 +371,10 @@ impl Dispatch<'_> {
             Type::ImplTrait(t) => (&t.bounds, false),
             Type::Path(p) if p.qself.is_none() && helper.generics.where_clause.is_none() => {
                 let ident = p.path.get_ident()?;
-                let bound = helper
-                    .generics
-                    .type_params()
-                    .find(|t| t.ident == *ident)?;
+                let bound = helper.generics.type_params().find(|t| t.ident == *ident)?;
+                if bound.default.is_some() {
+                    return None;
+                }
                 (&bound.bounds, true)
             }
             _ => return None,
@@ -595,6 +618,11 @@ impl Dispatch<'_> {
                         return Ok(Value::instance(name));
                     }
                     let &(location, helper) = self.helpers.get(&name).ok_or(Stop::Unknown)?;
+                    if helper.sig.generics.where_clause.is_some()
+                        || helper.sig.generics.const_params().next().is_some()
+                    {
+                        return Err(Stop::Unknown);
+                    }
                     return self.invoke(
                         location,
                         &helper.sig,
