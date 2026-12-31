@@ -3835,6 +3835,181 @@ mod tests {
 }
 
 #[test]
+fn rust_dispatch_across_modules_and_crates_matches_full_cargo() {
+    let tmp = cargo_tempdir();
+    let dir = tmp.path();
+    setup_cargo_pure_workspace(dir);
+    let manifest = dir.join("crates/app/Cargo.toml");
+    let cargo = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        manifest,
+        cargo.replace("lib-a = {", "backend = { package = 'lib-a',"),
+    )
+    .unwrap();
+    let lib = dir.join("crates/lib-a/src");
+    fs::write(
+        lib.join("lib.rs"),
+        r#"pub mod api;
+pub mod providers;
+use api::{Storage, Audit};
+use providers::{Postgres, Redis};
+pub fn persist<T: Storage>(db: T) -> u32 { db.save() }
+pub fn inspect<T: Audit>(db: T) -> u32 { db.audit() }
+#[test] fn shared() { assert_eq!(persist(Postgres), 1); }
+#[test] fn local_redis() { assert_eq!(persist(Redis), 2); }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        lib.join("api.rs"),
+        "pub trait Storage { fn save(&self) -> u32; }\npub trait Audit { fn audit(&self) -> u32; \
+         }\n",
+    )
+    .unwrap();
+    let providers = lib.join("providers.rs");
+    let original = r#"use crate::api::{Storage, Audit};
+pub struct Postgres;
+pub struct Redis;
+impl Storage for Postgres { fn save(&self) -> u32 { 1 } }
+impl Storage for Redis { fn save(&self) -> u32 { 2 } }
+impl Audit for Postgres { fn audit(&self) -> u32 { self.save() } }
+impl Audit for Redis { fn audit(&self) -> u32 { 3 } }
+"#;
+    fs::write(&providers, original).unwrap();
+    let app = dir.join("crates/app/src");
+    fs::write(
+        app.join("main.rs"),
+        "fn main() {}\n#[cfg(test)] mod checks;\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("checks.rs"),
+        r#"use backend::{inspect, persist};
+use backend::api::Storage;
+use backend::providers::{Postgres as Pg, Redis};
+#[test] fn via_storage() { assert_eq!(persist(Pg), 1); }
+#[test] fn via_audit() { assert_eq!(inspect(Pg), 1); }
+#[test] fn redis() { assert_eq!(inspect(Redis), 3); }
+#[test] fn unknown() {
+    let redis = std::env::var_os("REDIS_TEST").is_some();
+    let db: &dyn Storage = if redis { &Redis } else { &Pg };
+    assert_eq!(db.save(), if redis { 2 } else { 1 });
+}
+"#,
+    )
+    .unwrap();
+    commit_changes(dir);
+    for (value, redis, expected) in [
+        (
+            1,
+            false,
+            vec![
+                "shared",
+                "checks::via_storage",
+                "checks::via_audit",
+                "checks::unknown",
+            ],
+        ),
+        (2, false, vec!["local_redis"]),
+        (2, true, vec!["local_redis", "checks::unknown"]),
+        (3, false, vec!["checks::redis"]),
+    ] {
+        fs::write(
+            &providers,
+            original.replace(&format!("{{ {value} }}"), "{ 0 }"),
+        )
+        .unwrap();
+        let task = workspace_test_task(dir);
+        #[cfg(not(windows))]
+        if value == 1 {
+            let report = inferred_test_run_with_env(
+                dir,
+                &[
+                    "trace",
+                    "affected",
+                    "--base",
+                    "HEAD",
+                    "--tests",
+                    "cargo-test",
+                    "--json",
+                ],
+                &[("TURBO_EXPERIMENTAL_TRACE", "1")],
+            );
+            assert_command_success(&report, "cross-crate trace");
+            let json: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();
+            let items = json["affectedTests"]["items"].as_array().unwrap();
+            let app = items
+                .iter()
+                .find(|i| i["path"] == "crates/app/src/main.rs")
+                .unwrap();
+            assert_eq!(
+                app["functions"],
+                serde_json::json!([
+                    "checks::unknown",
+                    "checks::via_audit",
+                    "checks::via_storage"
+                ]),
+                "{items:?}"
+            );
+        }
+        // Apply the exact skips to both harnesses with --no-fail-fast so
+        // a failure in the first binary cannot hide a missed second failure.
+        let skips = task["resolvedTaskDefinition"]["cargoTestSkipExact"]
+            .as_array()
+            .expect("expected function selection");
+        let run = |narrow: bool| {
+            let mut cargo = std::process::Command::new("cargo");
+            cargo
+                .current_dir(dir)
+                .env_remove("REDIS_TEST")
+                .env("RUSTUP_TOOLCHAIN", active_rustup_toolchain().unwrap())
+                .args(["test", "--locked", "--workspace", "--no-fail-fast"]);
+            if redis {
+                cargo.env("REDIS_TEST", "1");
+            }
+            if narrow {
+                cargo.args(["--", "--exact"]).args(
+                    skips
+                        .iter()
+                        .map(|s| format!("--skip={}", s.as_str().unwrap())),
+                );
+            }
+            cargo.output().unwrap()
+        };
+        let selected = run(true);
+        let full = run(false);
+        let selected_log = String::from_utf8_lossy(&selected.stdout);
+        let full_log = String::from_utf8_lossy(&full.stdout);
+        for test in [
+            "shared",
+            "local_redis",
+            "checks::via_storage",
+            "checks::via_audit",
+            "checks::redis",
+            "checks::unknown",
+        ] {
+            let line = format!("test {test} ...");
+            assert!(full_log.contains(&line), "{full:?}");
+            assert_eq!(
+                full_log.contains(&format!("{line} FAILED")),
+                expected.contains(&test),
+                "{full:?}"
+            );
+            assert_eq!(
+                selected_log.contains(&format!("{line} FAILED")),
+                expected.contains(&test),
+                "{selected:?}"
+            );
+            assert_eq!(
+                selected_log.contains(&line),
+                expected.contains(&test) || test == "checks::unknown",
+                "{selected:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn rust_dispatch_follows_the_concrete_receiver_through_a_generic_helper() {
     let tmp = cargo_tempdir();
     let dir = tmp.path();
