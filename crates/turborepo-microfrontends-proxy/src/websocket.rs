@@ -269,7 +269,11 @@ impl FrameTracker {
                 let second = self.header[1];
                 let opcode = first & 0x0f;
                 let valid_opcode = matches!(opcode, 0x0 | 0x1 | 0x2 | 0x8 | 0x9 | 0xa);
-                if first & 0x70 != 0 || !valid_opcode {
+                // RSV bits do not change framing; negotiated extensions such
+                // as permessage-deflate use RSV1 on ordinary data frames and
+                // their payloads still have to be drained to a frame boundary.
+                // RSV2/RSV3 remain opaque so non-WebSocket bytes stay raw.
+                if first & 0x30 != 0 || !valid_opcode {
                     // Non-WebSocket bytes (or an opaque stream): preserve the
                     // previous byte relay behavior and treat every position as
                     // a safe place to append a shutdown close frame.
@@ -349,6 +353,7 @@ async fn relay_direction<R, W>(
     let mut chunk = [0u8; 8192];
     let mut shutting_down = false;
     let mut drain_deadline = None;
+    let mut write_failed = false;
 
     loop {
         if shutting_down && tracker.is_boundary() {
@@ -374,6 +379,7 @@ async fn relay_direction<R, W>(
             Ok(0) => break,
             Ok(read) => {
                 if writer.write_all(&chunk[..read]).await.is_err() {
+                    write_failed = true;
                     break;
                 }
                 tracker.advance(&chunk[..read]);
@@ -384,6 +390,7 @@ async fn relay_direction<R, W>(
     }
 
     if shutting_down
+        && !write_failed
         && tracker.is_boundary()
         && send_close_frame(&mut writer, masked_close).await.is_ok()
     {
@@ -647,8 +654,7 @@ mod tests {
         assert!(err.to_string().contains("Missing Host header"));
     }
 
-    #[tokio::test]
-    async fn shutdown_close_frame_waits_for_unfinished_frame() {
+    async fn assert_shutdown_waits_for_unfinished_frame(first_byte: u8) {
         let (mut source_writer, source_reader) = tokio::io::duplex(64);
         let (dest_writer, mut dest_reader) = tokio::io::duplex(64);
         let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
@@ -659,13 +665,14 @@ mod tests {
             false,
         ));
 
-        // An eight-byte text payload sent as two TCP-like writes.
-        source_writer.write_all(&[0x81, 0x08]).await.unwrap();
+        // An eight-byte payload sent as two TCP-like writes.
+        source_writer.write_all(&[first_byte, 0x08]).await.unwrap();
         source_writer.write_all(b"abcd").await.unwrap();
         source_writer.flush().await.unwrap();
         let mut forwarded = [0u8; 6];
         dest_reader.read_exact(&mut forwarded).await.unwrap();
-        assert_eq!(&forwarded, b"\x81\x08abcd");
+        assert_eq!(&forwarded[..2], &[first_byte, 0x08]);
+        assert_eq!(&forwarded[2..], b"abcd");
 
         let _ = shutdown_tx.send(());
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -685,6 +692,125 @@ mod tests {
             }
         }
         assert_eq!(rest, b"efgh\x88\x02\x03\xe8");
+        tokio::time::timeout(Duration::from_secs(2), relay)
+            .await
+            .expect("relay finishes")
+            .expect("relay task join");
+    }
+
+    #[tokio::test]
+    async fn shutdown_close_frame_waits_for_unfinished_frame() {
+        assert_shutdown_waits_for_unfinished_frame(0x81).await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_close_frame_waits_for_unfinished_compressed_frame() {
+        assert_shutdown_waits_for_unfinished_frame(0xC1).await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_close_frame_waits_for_unfinished_control_frame() {
+        assert_shutdown_waits_for_unfinished_frame(0x89).await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_close_frame_waits_for_unfinished_header() {
+        let (mut source_writer, source_reader) = tokio::io::duplex(64);
+        let (dest_writer, mut dest_reader) = tokio::io::duplex(64);
+        let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        let relay = tokio::spawn(relay_direction(
+            source_reader,
+            dest_writer,
+            shutdown_rx,
+            false,
+        ));
+
+        source_writer.write_all(&[0xC1]).await.unwrap();
+        source_writer.flush().await.unwrap();
+        let mut first = [0u8; 1];
+        dest_reader.read_exact(&mut first).await.unwrap();
+        assert_eq!(first, [0xC1]);
+
+        let _ = shutdown_tx.send(());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        source_writer.write_all(&[0x02, b'h', b'i']).await.unwrap();
+        source_writer.flush().await.unwrap();
+
+        let mut rest = Vec::new();
+        let mut buffer = [0u8; 64];
+        loop {
+            match tokio::time::timeout(Duration::from_secs(2), dest_reader.read(&mut buffer))
+                .await
+                .expect("timed out waiting for forwarded frame and close")
+            {
+                Ok(0) => break,
+                Ok(read) => rest.extend_from_slice(&buffer[..read]),
+                Err(error) => panic!("read forwarded bytes: {error}"),
+            }
+        }
+        assert_eq!(rest, b"\x02hi\x88\x02\x03\xe8");
+        tokio::time::timeout(Duration::from_secs(2), relay)
+            .await
+            .expect("relay finishes")
+            .expect("relay task join");
+    }
+
+    #[tokio::test]
+    async fn shutdown_close_frame_sent_when_idle() {
+        let (_source_writer, source_reader) = tokio::io::duplex(64);
+        let (dest_writer, mut dest_reader) = tokio::io::duplex(64);
+        let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        let relay = tokio::spawn(relay_direction(
+            source_reader,
+            dest_writer,
+            shutdown_rx,
+            false,
+        ));
+
+        let _ = shutdown_tx.send(());
+        let mut close = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(2), dest_reader.read_exact(&mut close))
+            .await
+            .expect("timed out waiting for close")
+            .unwrap();
+        assert_eq!(close, [0x88, 0x02, 0x03, 0xe8]);
+        tokio::time::timeout(Duration::from_secs(2), relay)
+            .await
+            .expect("relay finishes")
+            .expect("relay task join");
+    }
+
+    #[tokio::test]
+    async fn shutdown_does_not_append_close_inside_unfinished_frame() {
+        let (mut source_writer, source_reader) = tokio::io::duplex(64);
+        let (dest_writer, mut dest_reader) = tokio::io::duplex(64);
+        let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        let relay = tokio::spawn(relay_direction(
+            source_reader,
+            dest_writer,
+            shutdown_rx,
+            false,
+        ));
+
+        source_writer
+            .write_all(&[0xC1, 0x08, b'a', b'b'])
+            .await
+            .unwrap();
+        source_writer.flush().await.unwrap();
+        let mut forwarded = [0u8; 4];
+        dest_reader.read_exact(&mut forwarded).await.unwrap();
+        assert_eq!(forwarded, [0xC1, 0x08, b'a', b'b']);
+
+        let _ = shutdown_tx.send(());
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), dest_reader.read_to_end(&mut rest))
+            .await
+            .expect("bounded drain")
+            .unwrap();
+        assert!(
+            rest.is_empty(),
+            "close frame injected into unfinished frame: {rest:?}"
+        );
         tokio::time::timeout(Duration::from_secs(2), relay)
             .await
             .expect("relay finishes")
