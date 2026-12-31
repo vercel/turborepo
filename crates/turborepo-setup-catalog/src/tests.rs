@@ -1,5 +1,7 @@
 use super::*;
 
+mod differential;
+
 pub(super) fn request(id: &str, version: &str, from: Option<&str>) -> CatalogRequest {
     CatalogRequest {
         id: id.into(),
@@ -111,7 +113,10 @@ fn bundled_lookups_answer_as_the_recipe_reader_answers() {
         let ids = [recipe.name.clone(), Some(repository), recipe.path.clone()];
         for id in ids.into_iter().flatten().chain(row.aliases) {
             let expected = reader.package(&id).ok().as_ref().map(identity);
-            let found = recipes.recipe(&id).map(|(_, recipe)| identity(recipe));
+            let found = recipes.recipe(&id).map(|(_, recipe)| {
+                let repository = (recipe.repo_owner.clone(), recipe.repo_name.clone());
+                (recipe.name.clone(), repository, recipe.path.clone())
+            });
             assert_eq!(found, expected, "{id}");
             asked += 1;
         }
@@ -607,6 +612,117 @@ fn registry_bytes_are_refused_by_name_before_the_recipe_reader_sees_them() {
     .concat();
     let catalog = Catalog::new(vec![declared(&at_the_limit)]);
     assert!(catalog.plan(&request("acme-cli", "1.0.0", None)).is_ok());
+}
+
+#[test]
+fn binary_yaml_preserves_newlines_suffixes_and_node_boundaries() {
+    let binary = "aHR0cHM6Ly9lLnRlc3QvdG9vbA==";
+    for fields in [
+        format!("    url: !!binary {binary}\n    version_constraint: true\n"),
+        format!("    url: !!binary {binary} # comment\n    version_constraint: true\n"),
+        format!("    url: !!binary |\n      {binary}\n"),
+    ] {
+        let plan = planned(&tool(&fields));
+        assert_eq!(linux_url(&plan), "https://e.test/tool", "{fields}");
+    }
+
+    let flow = format!(
+        "packages:\n  - {{name: tool, type: http, url: !!binary \"{binary}\", format: raw}}\n"
+    );
+    assert_eq!(linux_url(&planned(&flow)), "https://e.test/tool");
+
+    for flow_plain in [
+        format!("packages:\n  - {{name: tool, type: http, url: !!binary {binary}, format: raw}}\n"),
+        format!("packages:\n  - {{name: tool, type: http, format: raw, url: !!binary {binary}}}\n"),
+    ] {
+        assert_eq!(
+            linux_url(&planned(&flow_plain)),
+            "https://e.test/tool",
+            "{flow_plain}"
+        );
+    }
+
+    for flow_two in [
+        format!(
+            "packages:\n  - {{name: !!binary dG9vbA==, type: http, url: !!binary {binary}, \
+             format: raw}}\n"
+        ),
+        format!(
+            "packages:\n  - {{name: !!binary \"dG9vbA==\", type: http, url: !!binary \
+             \"{binary}\", format: raw}}\n"
+        ),
+    ] {
+        assert_eq!(
+            linux_url(&planned(&flow_two)),
+            "https://e.test/tool",
+            "{flow_two}"
+        );
+    }
+
+    let (first, rest) = ("aHR0cHM6Ly9lLnRl", "c3QvdG9vbA==");
+    for fields in [
+        format!("    url: !!binary \"{first}\n      {rest}\"\n    version_constraint: true\n"),
+        format!("    url: !!binary '{first}\n      {rest}'\n    version_constraint: true\n"),
+        format!("    url: !!binary {first}\n      {rest}\n    version_constraint: true\n"),
+        format!(
+            "    url: !!binary {first}\n      {rest} # comment\n    version_constraint: true\n"
+        ),
+    ] {
+        let plan = planned(&tool(&fields));
+        assert_eq!(linux_url(&plan), "https://e.test/tool", "{fields}");
+    }
+    let flow_multiline = format!(
+        "packages:\n  - {{name: tool, type: http, url: !!binary \"{first}\n      {rest}\", \
+         format: raw}}\n"
+    );
+    assert_eq!(linux_url(&planned(&flow_multiline)), "https://e.test/tool");
+    let multiline_suffix = format!(
+        "packages:\n  - {{url: !!binary \"{first}\n      {rest}\", name: !!binary dG9vbA==, type: \
+         http, format: raw}}\n"
+    );
+    assert_eq!(
+        linux_url(&planned(&multiline_suffix)),
+        "https://e.test/tool"
+    );
+
+    let unsealed = "packages:\n  - name: !!binary 'dG9vbA==\n";
+    let found = problem(unsealed.as_bytes());
+    assert!(
+        matches!(
+            found,
+            Problem::Malformed {
+                at: Some(Position { line: 2, .. })
+            }
+        ),
+        "{found:?}"
+    );
+
+    let with_block_description = r#"packages:
+  - description: |
+      text
+    name: !!binary "dG9vbA=="
+    type: http
+    format: raw
+    url: https://e.test/tool
+"#;
+    assert_eq!(
+        linux_url(&planned(with_block_description)),
+        "https://e.test/tool"
+    );
+
+    for description in [
+        "    description: Convert !!binary blobs\n",
+        "    description: Convert, !!binary blobs\n",
+        "    description: Convert - !!binary blobs\n",
+        "    description: |\n      Convert !!binary blobs\n",
+        "    description: |\n      !!binary blobs\n",
+        "    description: >-\n      !!binary blobs\n",
+    ] {
+        let plan = planned(&tool(&format!(
+            "{description}    url: https://e.test/tool\n"
+        )));
+        assert_eq!(linux_url(&plan), "https://e.test/tool", "{description}");
+    }
 }
 
 #[test]

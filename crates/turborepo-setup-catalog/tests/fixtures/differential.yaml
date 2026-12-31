@@ -1,0 +1,291 @@
+# Recipes that exercise every field the catalog reads, used by the differential
+# tests in `src/tests/differential.rs`. Each recipe is parsed by both the
+# compact catalog parser and the reference `aqua-registry` reader.
+packages:
+  - name: example/prefixed
+    type: github_release
+    repo_owner: example
+    repo_name: prefixed
+    version_prefix: cli-
+    asset: prefixed-{{.SemVer}}-{{.OS}}-{{.Arch}}
+    format: tar.gz
+    replacements:
+      amd64: x86_64
+      darwin: macos
+    vars:
+      - name: flavor
+        default: standard
+    files:
+      - name: prefixed
+        src: "{{.AssetWithoutExt}}/bin/{{.FileName}}-{{.Vars.flavor}}"
+      - name: prefixed-helper
+        src: "{{.AssetWithoutExt}}/libexec/helper"
+    aliases:
+      - name: old/prefixed
+    version_constraint: semver(">= 1.0.0") or Version startsWith "cli-"
+    version_overrides:
+      - version_constraint: Version == "cli-0.5.0"
+        version_prefix: cli-v
+        asset: old-{{.Version}}-{{.OS}}
+        format: raw
+      - version_constraint: semver(">= 2.0.0")
+        asset: prefixed-{{.Version}}-{{.OS}}-{{.Arch}}
+  - name: example/archive
+    type: github_archive
+    repo_owner: example
+    repo_name: archive
+    asset: archive-{{.Version}}.{{.Format}}
+    format: zip
+  - name: example/content
+    type: github_content
+    repo_owner: example
+    repo_name: content
+    asset: content-{{.OS}}-{{.Arch}}
+    windows_ext: .bat
+    append_ext: false
+    format: zip
+  - name: example/auto-zip
+    type: github_release
+    repo_owner: example
+    repo_name: auto-zip
+    asset: auto-{{.Version}}-{{.OS}}-{{.Arch}}.zip
+  - name: example/auto-targz
+    type: github_release
+    repo_owner: example
+    repo_name: auto-targz
+    asset: auto-{{.Version}}-{{.OS}}-{{.Arch}}.tar.gz
+  - name: example/auto-tarxz
+    type: github_release
+    repo_owner: example
+    repo_name: auto-tarxz
+    asset: auto-{{.Version}}-{{.OS}}-{{.Arch}}.tar.xz
+  - name: example/auto-tarzst
+    type: github_release
+    repo_owner: example
+    repo_name: auto-tarzst
+    asset: auto-{{.Version}}-{{.OS}}-{{.Arch}}.tar.zst
+    files:
+      - name: auto
+        src: "{{.AssetWithoutExt}}/bin/auto"
+  - name: example/auto-raw
+    type: github_release
+    repo_owner: example
+    repo_name: auto-raw
+    asset: auto-{{.Version}}-{{.OS}}-{{.Arch}}
+  - name: example/appended
+    type: github_release
+    repo_owner: example
+    repo_name: appended
+    asset: appended-{{.Version}}-{{.OS}}
+    format: zip
+  - name: example/appended-disabled
+    type: github_release
+    repo_owner: example
+    repo_name: appended-disabled
+    asset: appended-{{.Version}}-{{.OS}}
+    format: zip
+    append_ext: false
+  - name: example/raw
+    type: github_release
+    repo_owner: example
+    repo_name: raw
+    asset: raw-{{.Version}}-{{.OS}}-{{.Arch}}
+    format: raw
+  - name: example/raw-no-complete
+    type: github_release
+    repo_owner: example
+    repo_name: raw-no-complete
+    asset: raw-{{.Version}}-{{.OS}}-{{.Arch}}
+    format: raw
+    complete_windows_ext: false
+  - name: example/raw-exe
+    type: github_release
+    repo_owner: example
+    repo_name: raw-exe
+    asset: raw-exe-{{.Version}}-{{.OS}}-{{.Arch}}.exe
+    format: raw
+  - name: example/raw-jar
+    type: github_release
+    repo_owner: example
+    repo_name: raw-jar
+    asset: raw-{{.Version}}.jar
+    format: raw
+  - name: example/http
+    type: http
+    repo_owner: example
+    repo_name: http
+    url: 'https://example.test/{{trimPrefix "v" (trimV .Version)}}/{{title .OS}}/{{replace "/" "_" .Arch}}/{{.Version | trimSuffix ".0"}}.tar.gz'
+    format: tar.gz
+  - name: example/properties
+    type: http
+    repo_owner: example
+    repo_name: properties
+    url: 'https://example.test/{{(semver .Version).Major}}.{{(semver .Version).Minor}}.{{(semver .Version).Patch}}/{{title .Arch}}/tool'
+    format: raw
+  - name: example/with-vars
+    type: http
+    repo_owner: example
+    repo_name: with-vars
+    url: 'https://example.test/{{.Vars.mode}}/{{title .Vars.mode}}/{{trimV .Version}}/tool'
+    format: raw
+    vars:
+      - name: mode
+        default: foo-bar_baz
+  - name: example/required-var
+    type: http
+    repo_owner: example
+    repo_name: required-var
+    url: 'https://example.test/{{.Vars.token}}/tool'
+    format: raw
+    vars:
+      - name: token
+        required: true
+  - name: example/empty-var-name
+    type: http
+    repo_owner: example
+    repo_name: empty-var-name
+    url: https://example.test/tool
+    format: raw
+    vars:
+      - name: ""
+        default: x
+  - name: example/missing-var
+    type: http
+    repo_owner: example
+    repo_name: missing-var
+    url: 'https://example.test/{{.Vars.missing}}/tool'
+    format: raw
+  - name: example/unknown-func
+    type: http
+    repo_owner: example
+    repo_name: unknown-func
+    url: 'https://example.test/{{unknownFunc .Version}}/tool'
+    format: raw
+  - name: example/unterminated-string
+    type: http
+    repo_owner: example
+    repo_name: unterminated-string
+    url: 'https://example.test/{{trimPrefix "v .Version}}/tool'
+    format: raw
+  - name: example/unexpected-char
+    type: http
+    repo_owner: example
+    repo_name: unexpected-char
+    url: 'https://example.test/{{ @ }}/tool'
+    format: raw
+  - name: example/bad-semver
+    type: http
+    repo_owner: example
+    repo_name: bad-semver
+    url: 'https://example.test/{{semver .Version}}/tool'
+    format: raw
+  - name: example/platforms
+    type: http
+    url: 'https://example.test/{{.OS}}/{{.Arch}}/tool-{{.Version}}'
+    format: raw
+    supported_envs:
+      - linux/amd64
+      - darwin
+      - windows/arm64
+    overrides:
+      - goos: linux
+        goarch: amd64
+        variants:
+          - key: libc
+            value: musl
+        url: 'https://example.test/musl/{{.Arch}}/tool'
+      - goos: darwin
+        goarch: arm64
+        url: 'https://example.test/rosetta/{{.Arch}}/tool'
+      - goos: windows
+        goarch: arm64
+        envs:
+          - windows
+          - arm64
+        url: 'https://example.test/winarm/{{.Arch}}/tool'
+      - goos: linux
+        envs:
+          - all
+        url: 'https://example.test/linux/{{.Arch}}/tool'
+      - goos: darwin
+        variants:
+          - key: unknown
+            value: x
+        url: 'https://example.test/never/tool'
+    format_overrides:
+      - goos: windows
+        format: zip
+  - name: example/rosetta
+    type: http
+    url: 'https://example.test/{{.OS}}/{{.Arch}}-{{.GOARCH}}-{{.GOOS}}/tool'
+    format: raw
+    rosetta2: true
+    windows_arm_emulation: true
+  - name: example/overrides
+    type: http
+    url: 'https://example.test/{{.Version}}/tool'
+    format: raw
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver("< 1.0.0")
+        error_message: too old
+      - version_constraint: semver(">= 2.0.0")
+        no_asset: true
+      - version_constraint: Version in ["1.5.0", "1.6.0"]
+        url: 'https://example.test/list/{{.Version}}/tool'
+      - version_constraint: Version startsWith "preview-"
+        version_prefix: preview-
+        url: 'https://example.test/preview/{{.SemVer}}/tool'
+      - version_constraint: "true"
+        version_prefix: v
+        url: 'https://example.test/prefixed/{{.Version}}/tool'
+  - name: example/private
+    type: github_release
+    repo_owner: example
+    repo_name: private
+    asset: private-{{.OS}}
+    format: raw
+    private: true
+  - name: example/from-source
+    type: go_install
+    repo_owner: example
+    repo_name: from-source
+  - name: example/built
+    type: go_build
+    repo_owner: example
+    repo_name: built
+  - name: example/cargo
+    type: cargo
+    repo_owner: example
+    repo_name: cargo
+  - type: http
+    path: example/path-only
+    url: https://example.test/path/tool
+    format: raw
+  - &base
+    name: example/merged
+    type: http
+    url: 'https://example.test/merged/{{.Version}}/tool'
+    format: raw
+    aliases:
+      - name: example/merged-alias
+  - <<: *base
+    name: example/merged-copy
+    url: 'https://example.test/merged-copy/{{.Version}}/tool'
+  - name: example/dup
+    type: http
+    url: https://example.test/dup1
+    format: raw
+    aliases:
+      - name: example/alias-vs-canonical
+      - name: example/dup-alias
+  - name: example/dup
+    type: http
+    url: https://example.test/dup2
+    format: raw
+    aliases:
+      - name: example/dup-alias2
+  - name: example/alias-vs-canonical
+    type: http
+    url: https://example.test/canonical
+    format: raw

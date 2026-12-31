@@ -1,0 +1,47 @@
+# One expression per line, read by the differential expression tests in
+# `src/tests/differential.rs` and evaluated by both the compact evaluator and
+# the reference `aqua-registry` evaluator.
+true
+false
+Version == "v1.2.3"
+Version != "v1.2.3"
+Version in ["v1.2.3", "1.2.3"]
+Version not in ["v0.9.0", "v1.0.0"]
+Version not	in ["v0.9.0", "v1.0.0"]
+["v1.2.3", "v1.0.0"] contains Version
+["v0.9.0", "v1.0.0"] contains Version
+Version contains "1.2"
+Version startsWith "v"
+Version endsWith "3"
+Version matches "^v\\d+\\.\\d+\\.\\d+$"
+not (Version startsWith "v") and semver(">= 1.0.0")
+Version startsWith "v" or semver("< 2.0.0")
+Version startsWith "cli-" and semverWithVersion(">= 0.6.0", trimPrefix(Version, "cli-"))
+trimPrefix(Version, "v") == "1.2.3"
+trimPrefix(Version) == Version
+semver(">= 1.0.0")
+semver(">= 1.0.0, < 2.0.0")
+semver("!= 1.2.3")
+semver("~1.2.0")
+semver("^1.2.0")
+semver("*")
+semver("= 1.2.3")
+semver("> 1.0.0, <= 1.2.3")
+semver("<= 1.2.3-beta.2")
+semver(">= 1.0.0-alpha")
+semver("invalid requirement")
+true and false or true
+false and unknown
+true or unknown
+true and 1
+1 or true
+unknownFunction(Version)
+trimPrefix(Version, "v", "x")
+semver()
+semver(Version)
+semver(">= 1.0.0") && Version != "v9.9.9"
+Version == "caf\u00e9"
+Version == "v1.2.3" && not (Version in ["v9.9.9"])
+(Version == "v1.2.3")
+Version in []
+Version not in []

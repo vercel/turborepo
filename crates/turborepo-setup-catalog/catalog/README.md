@@ -4,7 +4,7 @@
 
 | File                    | Contents                                                                                                                   |
 | ----------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `aqua-registry.yaml.gz` | The merged recipe file of the [aqua registry](https://github.com/aquaproj/aqua-registry) at a release tag, gzip-compressed |
+| `aqua-registry.yaml.zst` | The merged recipe file of the [aqua registry](https://github.com/aquaproj/aqua-registry) at a release tag, zstd-compressed |
 | `names.tsv`             | Short tool names mapped to aqua package IDs, taken from the [mise registry](https://github.com/jdx/mise/tree/main/registry) |
 | `update.mjs`            | Regenerates both files                                                                                                     |
 
