@@ -374,10 +374,7 @@ fn pattern_strategy() -> impl Strategy<Value = String> {
 
 fn case_strategy() -> impl Strategy<Value = Case> {
     (
-        prop::collection::vec(
-            (0..CANDIDATE_NAMES.len(), 0..GENERATED_VALUES.len()),
-            0..7,
-        ),
+        prop::collection::vec((0..CANDIDATE_NAMES.len(), 0..GENERATED_VALUES.len()), 0..7),
         prop::option::of((0u8..4, 0..GENERATED_VALUES.len())),
         prop::collection::vec(pattern_strategy(), 0..6),
     )
@@ -403,8 +400,7 @@ fn case_strategy() -> impl Strategy<Value = Case> {
 }
 
 fn check_generated_case(case: &Case) -> Result<(), TestCaseError> {
-    check_case(case)
-        .map_err(|failure| TestCaseError::fail(format!("{failure}\ncase: {case:#?}")))
+    check_case(case).map_err(|failure| TestCaseError::fail(format!("{failure}\ncase: {case:#?}")))
 }
 
 fn named_case(env: &[(&str, &str)], patterns: &[&str]) -> Case {
