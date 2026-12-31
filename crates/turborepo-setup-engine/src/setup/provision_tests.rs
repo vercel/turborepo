@@ -997,13 +997,9 @@ fn unsealed_installations_are_reported_and_repaired_without_traffic() {
     assert!(report.contains("repair (damaged installation)"), "{report}");
     assert_eq!(snapshot(f.owned.root().parent().unwrap()), before);
     let upstream = f.upstream(false, None);
-    let result = f.provision(&frozen_tools_only(), &upstream);
-    if result.is_err() {
-        let report = f.plan_report(true).unwrap();
-        assert!(report.contains("re-verify (--force)"), "{report}");
-        let upstream = f.upstream(false, None);
-        f.provision(&force_tools_only(), &upstream).unwrap();
-    }
+    f.provision(&frozen_tools_only(), &upstream).unwrap();
+    assert_eq!(upstream.hits(), 0, "repair must not download sealed trees");
+    assert!(seal.is_file());
     assert_eq!(f.check().unwrap(), 0);
     f.no_execution();
 }
