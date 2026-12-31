@@ -249,11 +249,25 @@ impl FrameTracker {
         self.raw || (self.header_len == 0 && self.payload_remaining == 0)
     }
 
-    fn advance(&mut self, mut bytes: &[u8]) {
+    fn advance(&mut self, bytes: &[u8]) {
+        self.advance_until(bytes, false);
+    }
+
+    /// Advances through `bytes` but stops at the first frame boundary.
+    /// Returns how many leading bytes belong to the current frame.
+    fn advance_to_boundary(&mut self, bytes: &[u8]) -> usize {
+        self.advance_until(bytes, true)
+    }
+
+    fn advance_until(&mut self, mut bytes: &[u8], stop_at_boundary: bool) -> usize {
+        let total = bytes.len();
         if self.raw {
-            return;
+            return total;
         }
         while !bytes.is_empty() {
+            if stop_at_boundary && self.is_boundary() {
+                break;
+            }
             if self.payload_remaining > 0 {
                 let take = usize::try_from(self.payload_remaining.min(bytes.len() as u64))
                     .unwrap_or(bytes.len());
@@ -280,7 +294,7 @@ impl FrameTracker {
                     self.raw = true;
                     self.header_len = 0;
                     self.header_needed = 0;
-                    return;
+                    return total;
                 }
                 let length_code = second & 0x7f;
                 let mut needed = 2;
@@ -310,6 +324,7 @@ impl FrameTracker {
                 self.payload_remaining = payload_len;
             }
         }
+        total - bytes.len()
     }
 }
 
@@ -378,11 +393,22 @@ async fn relay_direction<R, W>(
         match read {
             Ok(0) => break,
             Ok(read) => {
-                if writer.write_all(&chunk[..read]).await.is_err() {
+                let to_write = if shutting_down {
+                    tracker.advance_to_boundary(&chunk[..read])
+                } else {
+                    read
+                };
+                if to_write > 0 && writer.write_all(&chunk[..to_write]).await.is_err() {
                     write_failed = true;
                     break;
                 }
-                tracker.advance(&chunk[..read]);
+                if shutting_down {
+                    if tracker.is_boundary() {
+                        break;
+                    }
+                } else {
+                    tracker.advance(&chunk[..read]);
+                }
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => break,
@@ -811,6 +837,54 @@ mod tests {
             rest.is_empty(),
             "close frame injected into unfinished frame: {rest:?}"
         );
+        tokio::time::timeout(Duration::from_secs(2), relay)
+            .await
+            .expect("relay finishes")
+            .expect("relay task join");
+    }
+
+    #[tokio::test]
+    async fn shutdown_drain_stops_at_next_frame_boundary() {
+        let (mut source_writer, source_reader) = tokio::io::duplex(64);
+        let (dest_writer, mut dest_reader) = tokio::io::duplex(64);
+        let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        let relay = tokio::spawn(relay_direction(
+            source_reader,
+            dest_writer,
+            shutdown_rx,
+            false,
+        ));
+
+        source_writer
+            .write_all(&[0xC1, 0x08, b'a', b'b', b'c', b'd'])
+            .await
+            .unwrap();
+        source_writer.flush().await.unwrap();
+        let mut forwarded = [0u8; 6];
+        dest_reader.read_exact(&mut forwarded).await.unwrap();
+        assert_eq!(&forwarded[2..], b"abcd");
+
+        let _ = shutdown_tx.send(());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        source_writer
+            .write_all(b"efgh\x81\x02xy\x81\x02zz")
+            .await
+            .unwrap();
+        source_writer.flush().await.unwrap();
+
+        let mut rest = Vec::new();
+        let mut buffer = [0u8; 64];
+        loop {
+            match tokio::time::timeout(Duration::from_secs(2), dest_reader.read(&mut buffer))
+                .await
+                .expect("timed out waiting for forwarded frame and close")
+            {
+                Ok(0) => break,
+                Ok(read) => rest.extend_from_slice(&buffer[..read]),
+                Err(error) => panic!("read forwarded bytes: {error}"),
+            }
+        }
+        assert_eq!(rest, b"efgh\x88\x02\x03\xe8");
         tokio::time::timeout(Duration::from_secs(2), relay)
             .await
             .expect("relay finishes")
