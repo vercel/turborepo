@@ -564,7 +564,11 @@ impl<'a> Parser<'a> {
                 saw_marker = true;
                 let rest = line.content[3..].trim_start_matches([' ', '\t']);
                 if !rest.is_empty() && !rest.starts_with('#') {
-                    return Err(self.error_at("did not find expected node content", line.start + 3));
+                    let rest_start = line.content_start + (line.content.len() - rest.len());
+                    let root_line = self.line_at(rest_start)?;
+                    self.pos = rest_start;
+                    self.line_cache.set(Some(root_line));
+                    break;
                 }
                 self.pos = line.next;
                 self.skip_ignorable()?;
@@ -580,23 +584,7 @@ impl<'a> Parser<'a> {
             if line.indent == 0 && is_doc_end(line.content) {
                 return Err(self.error_at("did not find expected node content", line.start));
             }
-            if line.content.starts_with('{')
-                || line.content.starts_with('[')
-                || line.content.starts_with('*')
-            {
-                let node = self.parse_inline_node_line(&line, line.content_start, 0, 1)?;
-                decode_root_map(node)?
-            } else if line.content.starts_with('&') || line.content.starts_with('!') {
-                let node = self.parse_node_value(0, &line, line.content_start, 0)?;
-                decode_root_map(node)?
-            } else if find_mapping_colon(line.content, false).is_some() {
-                self.parse_root_block_entries(line.indent)?
-            } else if is_seq_item(line.content) {
-                return Err(self.error_at("invalid type: sequence, expected a map", line.start));
-            } else {
-                let node = self.parse_inline_node_line(&line, line.content_start, 0, 1)?;
-                decode_root_map(node)?
-            }
+            self.parse_root_content(line)?
         };
 
         self.skip_ignorable()?;
@@ -617,6 +605,53 @@ impl<'a> Parser<'a> {
             ));
         }
         Ok(entries)
+    }
+
+    fn parse_root_content(
+        &mut self,
+        line: LineInfo<'a>,
+    ) -> Result<BTreeMap<String, Entry>, ParseError> {
+        if line.content.starts_with('{')
+            || line.content.starts_with('[')
+            || line.content.starts_with('*')
+        {
+            let node = self.parse_inline_node_line(&line, line.content_start, 0, 1)?;
+            return decode_root_map(node);
+        }
+        if line.content.starts_with('&') || line.content.starts_with('!') {
+            let (_, _, after_props) = self.parse_properties_at(line.content_start, &line)?;
+            let mut cursor = after_props;
+            while cursor < line.end && matches!(self.input.as_bytes()[cursor], b' ' | b'\t') {
+                cursor += 1;
+            }
+            if cursor >= line.end || self.input.as_bytes()[cursor] == b'#' {
+                self.pos = line.next;
+                self.skip_ignorable()?;
+                if self.pos >= self.input.len() {
+                    return decode_root_map(Node::empty_scalar(None));
+                }
+                let next = self.current_line()?;
+                if next.indent == 0 && is_doc_end(next.content) {
+                    return Err(self.error_at("did not find expected node content", next.start));
+                }
+                return self.parse_root_content(next);
+            }
+            let rest_line = self.line_at(cursor)?;
+            self.pos = cursor;
+            self.line_cache.set(Some(rest_line));
+            return self.parse_root_content(rest_line);
+        }
+        if line.indent == 0 && is_doc_end(line.content) {
+            return Err(self.error_at("did not find expected node content", line.start));
+        }
+        if find_mapping_colon(line.content, false).is_some() || is_explicit_key_line(line.content) {
+            self.parse_root_block_entries(line.indent)
+        } else if is_seq_item(line.content) {
+            Err(self.error_at("invalid type: sequence, expected a map", line.start))
+        } else {
+            let node = self.parse_inline_node_line(&line, line.content_start, 0, 1)?;
+            decode_root_map(node)
+        }
     }
 
     fn parse_root_block_entries(
@@ -2127,26 +2162,40 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_block_sequence(&mut self, indent: usize, depth: usize) -> Result<Node, ParseError> {
+        self.parse_block_sequence_with_first(indent, depth, None)
+    }
+
+    fn parse_block_sequence_with_first(
+        &mut self,
+        indent: usize,
+        depth: usize,
+        first: Option<(LineInfo<'a>, usize)>,
+    ) -> Result<Node, ParseError> {
         if depth > MAX_DEPTH {
             return Err(self.error("recursion limit exceeded"));
         }
         let mut items = Vec::new();
+        let mut first = first;
         loop {
-            self.skip_ignorable()?;
-            if self.pos >= self.input.len() {
-                break;
-            }
-            let line = self.current_line()?;
-            if line.indent < indent {
-                break;
-            }
-            if line.indent > indent {
-                return Err(self.error_at("did not find expected key", line.start));
-            }
-            if !is_seq_item(line.content) {
-                break;
-            }
-            let dash = line.content_start;
+            let (line, dash) = if let Some(pair) = first.take() {
+                pair
+            } else {
+                self.skip_ignorable()?;
+                if self.pos >= self.input.len() {
+                    break;
+                }
+                let line = self.current_line()?;
+                if line.indent < indent {
+                    break;
+                }
+                if line.indent > indent {
+                    return Err(self.error_at("did not find expected key", line.start));
+                }
+                if !is_seq_item(line.content) {
+                    break;
+                }
+                (line, line.content_start)
+            };
             let mut item_start = dash + 1;
             while item_start < line.end && matches!(self.input.as_bytes()[item_start], b' ' | b'\t')
             {
@@ -2160,7 +2209,17 @@ impl<'a> Parser<'a> {
             }
             let rest = &self.input[item_start..line.end];
             let item_indent = item_start - line.start;
-            if looks_like_mapping_line(rest) && !rest.starts_with('{') && !rest.starts_with('[') {
+            if is_seq_item(rest) {
+                let nested = self.parse_block_sequence_with_first(
+                    item_indent,
+                    depth + 1,
+                    Some((line, item_start)),
+                )?;
+                items.push(nested);
+            } else if looks_like_mapping_line(rest)
+                && !rest.starts_with('{')
+                && !rest.starts_with('[')
+            {
                 let (key, value_line, value_start) =
                     self.parse_first_item_mapping_key(&line, item_start, item_indent, depth)?;
                 let value =
@@ -2612,7 +2671,7 @@ impl<'a> Parser<'a> {
             let raw = &self.input[p..end];
             let indent = raw.bytes().take_while(|&b| b == b' ').count();
             let terminated = next > end;
-            if raw[indent..].bytes().all(|b| b == b' ' || b == b'\t') {
+            if indent <= content_indent && raw[indent..].bytes().all(|b| b == b' ' || b == b'\t') {
                 if saw_content {
                     pending_content_breaks += 1;
                 } else {
@@ -4455,6 +4514,73 @@ mod tests {
                 .expect_err("invalid utf-8 fails")
                 .to_string()
                 .contains("invalid utf-8")
+        );
+    }
+
+    #[test]
+    fn parses_root_flow_mapping_after_document_marker() {
+        let source = "--- {__metadata: {version: 8}, \"a@npm:^1\": {version: 1.0.0, resolution: \
+                      \"a@npm:1.0.0\"}}\n";
+        let data = parse_data(source);
+        assert_eq!(data.metadata.version, "8");
+        let pkg = package(&data, "a@npm:^1");
+        assert_eq!(pkg.version, "1.0.0");
+        assert_eq!(pkg.resolution, "a@npm:1.0.0");
+    }
+
+    #[test]
+    fn parses_explicit_key_as_first_root_entry() {
+        let source =
+            "? __metadata\n:\n  version: 8\n\n\"a@npm:^1\":\n  version: 1.0.0\n  resolution: x\n";
+        let data = parse_data(source);
+        assert_eq!(data.metadata.version, "8");
+        assert_eq!(package(&data, "a@npm:^1").resolution, "x");
+    }
+
+    #[test]
+    fn parses_root_properties_before_unindented_block_mapping() {
+        for prefix in ["&root\n", "&root __metadata:\n", "!!map\n"] {
+            let source = if prefix.ends_with('\n') && !prefix.contains("__metadata") {
+                format!(
+                    "{prefix}__metadata:\n  version: 8\n\n\"a@npm:^1\":\n  version: 1.0.0\n  \
+                     resolution: x\n"
+                )
+            } else {
+                format!(
+                    "{prefix}  version: 8\n\n\"a@npm:^1\":\n  version: 1.0.0\n  resolution: x\n"
+                )
+            };
+            let data = parse_data(&source);
+            assert_eq!(data.metadata.version, "8", "{prefix:?}");
+            assert_eq!(package(&data, "a@npm:^1").resolution, "x", "{prefix:?}");
+        }
+    }
+
+    #[test]
+    fn parses_compact_nested_sequences_in_ignored_fields() {
+        let source =
+            lockfile(
+                "8",
+                None,
+                "\"a@npm:^1\":\n  version: 1.0.0\n  resolution: x\n  future:\n    - - a\n      - \
+                 b\n    - c\n",
+            );
+        let data = parse_data(&source);
+        assert_eq!(package(&data, "a@npm:^1").version, "1.0.0");
+    }
+
+    #[test]
+    fn preserves_whitespace_only_block_scalar_lines() {
+        let source = lockfile(
+            "8",
+            None,
+            "\"a@npm:^1\":\n  version: 1.0.0\n  resolution: x\n  checksum: |-\n    a\n      \n    \
+             b\n",
+        );
+        let data = parse_data(&source);
+        assert_eq!(
+            package(&data, "a@npm:^1").checksum.as_deref(),
+            Some("a\n  \nb")
         );
     }
 
