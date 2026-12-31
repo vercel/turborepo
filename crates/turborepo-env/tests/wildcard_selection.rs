@@ -1,9 +1,11 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
-#![allow(clippy::disallowed_methods)]
 
 use std::collections::BTreeMap;
 
-use proptest::prelude::*;
+use proptest::{
+    prelude::*,
+    test_runner::{FileFailurePersistence, contextualize_config},
+};
 use turborepo_env::{CompiledWildcards, EnvironmentVariableMap, WildcardMapCache, WildcardMaps};
 
 const DEFAULT_GENERATED_CASES: u32 = 64;
@@ -31,10 +33,14 @@ const CANDIDATE_NAMES: &[&str] = &[
     "ProgramFiles(x86)",
     "A.B+$^[]{}?",
     "é東京",
+    "É東京",
     "A\nB",
     "A\rB",
     "SHELL",
     "shell",
+    "ſHELL",
+    "DOCKER_HOST",
+    "DOCKER_HOST",
     "foo",
     "UNRELATED",
     "ZZZ_UNRELATED",
@@ -44,6 +50,7 @@ const PATTERN_BASES: &[&str] = &[
     "FOO",
     "FOOD",
     "FOO_BAR",
+    "FOO*",
     "BAR",
     "BA",
     "!BANG",
@@ -51,13 +58,16 @@ const PATTERN_BASES: &[&str] = &[
     "!!BANG",
     "A",
     "AB",
+    "A*B",
     "A\\B",
+    "F*",
     "A.B+$^[]{}?",
     "ProgramFiles(",
     "é",
     "é東京",
     "SHELL",
     "shell",
+    "DOCKER_HOST",
     "foo",
     "",
     "UNRELATED",
@@ -152,8 +162,25 @@ fn tokenize(body: &str) -> Vec<Token> {
     tokens
 }
 
+fn simple_case_fold_equal(left: char, right: char) -> bool {
+    if left == right {
+        return true;
+    }
+    // U+0131 (LATIN SMALL LETTER DOTLESS I) uppercases to 'I', but Unicode
+    // simple case folding does not fold it with 'I'/'i'.
+    if left == '\u{0131}' || right == '\u{0131}' {
+        return false;
+    }
+    left.to_lowercase().eq(right.to_lowercase())
+        || left.to_uppercase().eq(right.to_uppercase())
+        || left
+            .to_uppercase()
+            .flat_map(char::to_lowercase)
+            .eq(right.to_uppercase().flat_map(char::to_lowercase))
+}
+
 fn chars_equal(left: char, right: char) -> bool {
-    left == right || (cfg!(windows) && left.eq_ignore_ascii_case(&right))
+    left == right || (cfg!(windows) && simple_case_fold_equal(left, right))
 }
 
 fn tokens_match(tokens: &[Token], name: &str) -> bool {
@@ -488,6 +515,30 @@ fn named_cases_match_independent_matching() {
             patterns: &["", "!"],
             expected_resolved: &[],
         },
+        NamedCase {
+            label: "case sensitivity and windows unicode folding",
+            env: &[
+                ("é東京", "a"),
+                ("É東京", "b"),
+                ("SHELL", "c"),
+                ("ſHELL", "d"),
+                ("DOCKER_HOST", "e"),
+                ("DOCKER_HOST", "f"),
+            ],
+            patterns: &["é東京", "SHELL", "DOCKER_HOST"],
+            expected_resolved: if cfg!(windows) {
+                &[
+                    ("DOCKER_HOST", "e"),
+                    ("DOCKER_HOST", "f"),
+                    ("SHELL", "c"),
+                    ("É東京", "b"),
+                    ("é東京", "a"),
+                    ("ſHELL", "d"),
+                ]
+            } else {
+                &[("DOCKER_HOST", "e"), ("SHELL", "c"), ("é東京", "a")]
+            },
+        },
     ];
 
     for named in &cases {
@@ -509,11 +560,32 @@ fn named_cases_match_independent_matching() {
     }
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig {
-        cases: DEFAULT_GENERATED_CASES,
+#[test]
+fn simple_case_folding_matches_unicode_rules() {
+    assert!(simple_case_fold_equal('a', 'A'));
+    assert!(simple_case_fold_equal('é', 'É'));
+    assert!(simple_case_fold_equal('S', 'ſ'));
+    assert!(simple_case_fold_equal('s', 'ſ'));
+    assert!(simple_case_fold_equal('K', 'K'));
+    assert!(simple_case_fold_equal('k', 'K'));
+    assert!(simple_case_fold_equal('ϑ', 'ϴ'));
+    assert!(!simple_case_fold_equal('I', '\u{0131}'));
+    assert!(!simple_case_fold_equal('i', '\u{0131}'));
+    assert!(!simple_case_fold_equal('a', 'b'));
+}
+
+fn proptest_config(cases: u32) -> ProptestConfig {
+    contextualize_config(ProptestConfig {
+        cases,
+        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource(
+            "proptest-regressions",
+        ))),
         ..ProptestConfig::default()
-    })]
+    })
+}
+
+proptest! {
+    #![proptest_config(proptest_config(DEFAULT_GENERATED_CASES))]
 
     #[test]
     fn generated_cases_match_independent_matching(case in case_strategy()) {
@@ -522,10 +594,7 @@ proptest! {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig {
-        cases: EXTENDED_GENERATED_CASES,
-        ..ProptestConfig::default()
-    })]
+    #![proptest_config(proptest_config(EXTENDED_GENERATED_CASES))]
 
     #[test]
     #[ignore = "extended generated exploration; run with --ignored"]
