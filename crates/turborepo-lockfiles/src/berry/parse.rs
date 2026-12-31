@@ -615,6 +615,7 @@ impl<'a> Parser<'a> {
         if depth > MAX_DEPTH {
             return Err(self.error_at("recursion limit exceeded", line.start));
         }
+        // Flow roots, with or without a property prefix, use the flow decoder.
         if line.content.starts_with('{')
             || line.content.starts_with('[')
             || line.content.starts_with('*')
