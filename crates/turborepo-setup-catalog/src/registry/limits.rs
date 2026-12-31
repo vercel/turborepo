@@ -493,7 +493,6 @@ pub(super) fn decode_binary(yaml: &str) -> Result<Cow<'_, str>, Problem> {
             if at < cursor {
                 continue;
             }
-            let column = line[..at].chars().count() + 1;
             let after = &line[at + "!!binary".len()..];
             let trimmed = after.trim_start_matches([' ', '\t']);
             let trimmed_eol = trimmed.trim_end_matches(['\r', '\n']);
@@ -502,24 +501,14 @@ pub(super) fn decode_binary(yaml: &str) -> Result<Cow<'_, str>, Problem> {
             let (value_text, consumed, token_end) = if let Some(rest) = trimmed.strip_prefix('"') {
                 let Some((value, consumed, suffix)) = quoted_binary_value(&lines, index, rest, '"')
                 else {
-                    return Err(Problem::Malformed {
-                        at: Some(Position {
-                            line: line_no as u64,
-                            column: column as u64,
-                        }),
-                    });
+                    return Err(malformed(line_no, line, at));
                 };
                 (value, consumed, suffix)
             } else if let Some(rest) = trimmed.strip_prefix('\'') {
                 let Some((value, consumed, suffix)) =
                     quoted_binary_value(&lines, index, rest, '\'')
                 else {
-                    return Err(Problem::Malformed {
-                        at: Some(Position {
-                            line: line_no as u64,
-                            column: column as u64,
-                        }),
-                    });
+                    return Err(malformed(line_no, line, at));
                 };
                 (value, consumed, suffix)
             } else if trimmed_eol.starts_with('|')
@@ -548,18 +537,8 @@ pub(super) fn decode_binary(yaml: &str) -> Result<Cow<'_, str>, Problem> {
             } else {
                 plain_binary_value(&lines, index, line, trimmed_eol, value_start)
             };
-            let bytes = decode_base64(&value_text).map_err(|()| Problem::Malformed {
-                at: Some(Position {
-                    line: line_no as u64,
-                    column: column as u64,
-                }),
-            })?;
-            let decoded = String::from_utf8(bytes).map_err(|_| Problem::Malformed {
-                at: Some(Position {
-                    line: line_no as u64,
-                    column: column as u64,
-                }),
-            })?;
+            let bytes = decode_base64(&value_text).map_err(|()| malformed(line_no, line, at))?;
+            let decoded = String::from_utf8(bytes).map_err(|_| malformed(line_no, line, at))?;
             let out = out.get_or_insert_with(|| yaml[..offsets[index]].to_owned());
             out.push_str(&line[cursor..at]);
             out.push_str(&yaml_quote(&decoded));
@@ -609,6 +588,15 @@ pub(super) fn decode_binary(yaml: &str) -> Result<Cow<'_, str>, Problem> {
         Some(out) => Cow::Owned(out),
         None => Cow::Borrowed(yaml),
     })
+}
+
+fn malformed(line_no: usize, line: &str, at: usize) -> Problem {
+    Problem::Malformed {
+        at: Some(Position {
+            line: line_no as u64,
+            column: line[..at].chars().count() as u64 + 1,
+        }),
+    }
 }
 
 fn leading_spaces(line: &str) -> usize {
@@ -844,16 +832,19 @@ fn tag_positions(line: &str) -> Vec<usize> {
 }
 
 fn plain_binary_end(s: &str) -> usize {
-    let mut end = s.len();
-    if let Some(at) = s.find(" #") {
-        end = end.min(at);
-    }
-    for delimiter in [',', ']', '}'] {
-        if let Some(at) = s.find(delimiter) {
-            end = end.min(at);
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if matches!(b, b',' | b']' | b'}') {
+            return i;
         }
+        if b == b'#' && i > 0 && bytes[i - 1] == b' ' {
+            return i - 1;
+        }
+        i += 1;
     }
-    end
+    s.len()
 }
 
 fn find_quoted_end(s: &str, quote: char) -> Option<usize> {
@@ -923,7 +914,7 @@ fn plain_binary_value(
                 look += 1;
             }
             if look < lines.len() && leading_spaces(lines[index + look]) > active {
-                used += 1;
+                used = look;
                 continue;
             }
             break;
@@ -1031,6 +1022,47 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "binary boundary scan took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn many_blank_plain_continuations_are_linear() {
+        let mut yaml = String::from(
+            "packages:\n  - name: tool\n    type: http\n    format: raw\n    url: !!binary \
+             aHR0cHM6Ly9lLnRl\n",
+        );
+        yaml.push_str(&"\n".repeat(30_000));
+        yaml.push_str("      c3QvdG9vbA==\n");
+        let started = Instant::now();
+        let decoded = decode_binary(&yaml).unwrap();
+        assert!(decoded.contains("\"https://e.test/tool\""));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "blank continuation scan took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn many_binary_tags_on_one_flow_line_are_linear() {
+        let mut yaml = String::from(
+            "packages:\n  - {name: tool, type: http, format: raw, url: https://e.test/tool, \
+             aliases: [",
+        );
+        for i in 0..10_000 {
+            if i > 0 {
+                yaml.push_str(", ");
+            }
+            yaml.push_str("!!binary dA==");
+        }
+        yaml.push_str("]}\n");
+        let started = Instant::now();
+        let decoded = decode_binary(&yaml).unwrap();
+        assert_eq!(decoded.matches("\"t\"").count(), 10_000);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "same-line binary scan took {:?}",
             started.elapsed()
         );
     }
