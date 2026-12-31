@@ -1263,6 +1263,71 @@ fn function_filters_follow_modules_and_cross_crate_aliases() {
 }
 
 #[test]
+fn out_of_line_cfg_test_inherent_methods_do_not_skip_downstream_consumers() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    let library = r#"pub trait Make {
+    fn make(&self) -> Db;
+}
+pub struct Db;
+pub struct Other;
+impl Make for Db {
+    fn make(&self) -> Db { Db }
+}
+impl Db {
+    pub fn check(&self) -> u32 { 1 }
+}
+#[cfg(test)] mod tests;
+"#;
+    write(&root, "crates/lib-a/src/lib.rs", library);
+    write(
+        &root,
+        "crates/lib-a/src/tests.rs",
+        r#"use super::{Db, Other};
+impl Db {
+    pub fn make(_db: &Db) -> Other { Other }
+}
+impl Other {
+    pub fn check(&self) -> u32 { 0 }
+}
+"#,
+    );
+    let path = "crates/app/tests/usage.rs";
+    write(
+        &root,
+        path,
+        r#"use lib_a::{Db, Make};
+#[test] fn direct() { Db.check(); }
+#[test] fn affected() { Db::make(&Db).check(); }
+#[test] fn unrelated() { 4; }
+"#,
+    );
+    commit(&root, "base");
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        &library.replace("{ 1 }", "{ 2 }"),
+    );
+    let env = ProbeEnv::from_managed_overrides([(
+        "CARGO_HOME".to_owned(),
+        _tmp.path().to_str().unwrap().to_owned(),
+    )]);
+    let plan = selection(&root, &env).expect("expected exact selection");
+    assert!(
+        !plan.skip_exact.contains("affected"),
+        "downstream test must not follow a cfg(test) inherent method: {plan:?}"
+    );
+    assert!(
+        !plan.skip_exact.contains("direct"),
+        "direct test reaches the edited method: {plan:?}"
+    );
+    assert!(plan.skip_exact.contains("unrelated"), "{plan:?}");
+}
+
+#[test]
 fn isolated_test_body_edits_do_not_skip_module_imported_source_readers() {
     for (import, validator) in [
         (

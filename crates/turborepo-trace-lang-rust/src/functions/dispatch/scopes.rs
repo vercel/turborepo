@@ -22,6 +22,7 @@ pub(super) struct Module<'a> {
     pub scope: String,
     pub items: &'a [Item],
     pub edits: &'a HashSet<usize>,
+    pub cfg_test: bool,
 }
 
 impl Scopes {
