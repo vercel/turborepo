@@ -307,6 +307,7 @@ struct Interface {
 struct Receiver {
     owner: String,
     interface: Option<Interface>,
+    reference: bool,
 }
 
 #[derive(Clone)]
@@ -320,6 +321,7 @@ impl Value {
         Self::Instance(Receiver {
             owner,
             interface: None,
+            reference: false,
         })
     }
     fn receiver(self) -> Result<Receiver, Stop> {
@@ -359,6 +361,15 @@ fn shadows_generic(path: &syn::Path, generics: &HashSet<String>) -> bool {
     path.segments
         .first()
         .is_some_and(|segment| generics.contains(&segment.ident.to_string()))
+}
+
+fn is_reference(ty: &Type) -> bool {
+    match ty {
+        Type::Reference(_) => true,
+        Type::Group(group) => is_reference(&group.elem),
+        Type::Paren(paren) => is_reference(&paren.elem),
+        _ => false,
+    }
 }
 
 impl Dispatch<'_> {
@@ -500,6 +511,9 @@ impl Dispatch<'_> {
             };
             if let Value::Instance(r) = &mut value {
                 r.interface = self.interface(location, sig, &param.ty);
+                if is_reference(&param.ty) {
+                    r.reference = true;
+                }
             }
             bound.insert(binding(&param.pat).ok_or(Stop::Unknown)?, value);
         }
@@ -514,13 +528,19 @@ impl Dispatch<'_> {
             })
             .collect();
         let mut result = self.block(location, body, bound, depth + 1, &generics)?;
-        if let Value::Instance(receiver) = &mut result
-            && receiver
+        if let Value::Instance(receiver) = &mut result {
+            if let syn::ReturnType::Type(_, ty) = &sig.output
+                && is_reference(ty)
+            {
+                receiver.reference = true;
+            }
+            if receiver
                 .interface
                 .as_ref()
                 .is_some_and(|interface| interface.generic)
-        {
-            receiver.interface = None;
+            {
+                receiver.interface = None;
+            }
         }
         Ok(result)
     }
@@ -540,7 +560,13 @@ impl Dispatch<'_> {
             Expr::Lit(_) => Ok(Value::Plain),
             Expr::Macro(m) => self.assertion(scope, &m.mac, vars, depth, generics),
             Expr::Paren(p) => self.expr(scope, &p.expr, vars, depth + 1, generics),
-            Expr::Reference(r) => self.expr(scope, &r.expr, vars, depth + 1, generics),
+            Expr::Reference(r) => {
+                let mut value = self.expr(scope, &r.expr, vars, depth + 1, generics)?;
+                if let Value::Instance(receiver) = &mut value {
+                    receiver.reference = true;
+                }
+                Ok(value)
+            }
             Expr::Path(p) if p.qself.is_none() => {
                 if let Some(id) = p.path.get_ident()
                     && let Some(value) = vars.get(&id.to_string())
@@ -573,6 +599,12 @@ impl Dispatch<'_> {
                 let receiver = self
                     .expr(scope, &call.receiver, vars, depth + 1, generics)?
                     .receiver()?;
+                if receiver.reference && call.method == "clone" {
+                    // A reference's `.clone()` uses the standard blanket impl
+                    // and keeps the reference. Never model it as a local
+                    // by-value clone that returns a different concrete type.
+                    return Err(Stop::Unknown);
+                }
                 let args = call
                     .args
                     .iter()
@@ -591,8 +623,19 @@ impl Dispatch<'_> {
                     _ => None,
                 };
                 let &(location, f) = method.ok_or(Stop::Unknown)?;
-                f.sig.receiver().ok_or(Stop::Unknown)?;
-                let this = Value::instance(receiver.owner);
+                let method_receiver = f.sig.receiver().ok_or(Stop::Unknown)?;
+                if receiver.reference && method_receiver.reference.is_none() {
+                    // A reference cannot call a method that consumes its
+                    // referent by value; the standard blanket impl may apply
+                    // instead, so keep the test.
+                    return Err(Stop::Unknown);
+                }
+                let mut this = Value::instance(receiver.owner);
+                if method_receiver.reference.is_some()
+                    && let Value::Instance(receiver) = &mut this
+                {
+                    receiver.reference = true;
+                }
                 let vars = [("self".into(), this.clone()), ("Self".into(), this)].into();
                 self.invoke(location, &f.sig, &f.block, vars, args, depth)
             }

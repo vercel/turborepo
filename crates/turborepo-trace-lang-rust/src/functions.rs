@@ -4237,6 +4237,30 @@ fn helper() -> Source<{ include_str!("tests/prices.rs").len() }> { Source }
     }
 
     #[test]
+    fn dispatch_retains_calls_after_reference_clone_dispatch() {
+        let source = r#"
+            trait CloneInto { fn clone(self) -> Other; }
+            struct Db;
+            struct Other;
+            impl CloneInto for Db { fn clone(self) -> Other { Other } }
+            impl Other { fn check(&self) {} }
+            impl Db { fn check(&self) { 1; } }
+            #[test] fn direct() { Db.check(); }
+            #[test] fn affected() { let db = &Db; let cloned = db.clone(); cloned.check(); }
+            #[test] fn unrelated() { 4; }
+        "#;
+        let Some(plan) = edit(source, &source.replace("1;", "2;")) else {
+            panic!("missing dispatch plan")
+        };
+        assert_eq!(
+            plan.selected["lib.rs"],
+            ["affected", "direct"],
+            "reference Clone calls must keep the test selected"
+        );
+        assert_eq!(plan.skip, ["unrelated".into()].into());
+    }
+
+    #[test]
     fn dispatch_offsets_are_local_to_each_file() {
         let mut index = Index::default();
         let root = "trait Save {fn save(&self);} mod a; mod b; #[test] fn one() { a::Db.save(); } \
