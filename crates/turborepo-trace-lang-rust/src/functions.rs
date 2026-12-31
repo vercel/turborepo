@@ -983,6 +983,12 @@ impl File {
         file.resolve_source_types();
         file.resolve_imports();
         file.resolve_source_read_aliases();
+        if ["std", "core", "alloc"]
+            .iter()
+            .any(|root| file.fixture_shadows.contains(*root))
+        {
+            file.fixture_types.clear();
+        }
         let shadows: Vec<String> = file.fixture_shadows.iter().cloned().collect();
         for shadow in shadows {
             file.fixture_types.remove(&shadow);
@@ -3591,8 +3597,8 @@ use child::path;
 
     #[test]
     fn shadowed_import_root_does_not_trust_fixture_types() {
-        let source = r#"use lib_a as std;
-use std::path::Path;
+        let source = r#"use std::path::Path;
+use lib_a as std;
 
 #[test] fn edited() { assert_eq!(1, 1); }
 #[test] fn fixture_reader() {
