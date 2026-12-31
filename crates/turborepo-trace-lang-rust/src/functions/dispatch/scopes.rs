@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use syn::{Item, UseTree};
 
-use super::super::qualify;
+use super::{super::qualify, Pointer};
 
 #[derive(Default)]
 pub(super) struct Scopes {
@@ -39,6 +39,13 @@ impl Scopes {
     pub(super) fn bind(&mut self, modules: &[Module<'_>]) -> Option<()> {
         let mut scopes = HashSet::new();
         for m in modules {
+            if self
+                .externs
+                .get(m.target)
+                .is_some_and(|names| names.contains_key("std"))
+            {
+                return None;
+            }
             if !scopes.insert(m.scope.as_str()) {
                 return None;
             }
@@ -55,6 +62,9 @@ impl Scopes {
                     }
                     _ => return None,
                 };
+                if name == "std" {
+                    return None;
+                }
                 if self
                     .externs
                     .get(m.target)
@@ -112,6 +122,9 @@ impl Scopes {
         {
             return None;
         }
+        if alias == "std" {
+            return None;
+        }
         let mut parts = parts.clone();
         parts.push(name.to_string());
         let path = self.anchor(m, &parts)?;
@@ -124,6 +137,7 @@ impl Scopes {
     fn anchor(&self, m: &Module<'_>, parts: &[String]) -> Option<String> {
         let (first, rest) = parts.split_first()?;
         let base = match first.as_str() {
+            "std" => return Some(parts.join("::")),
             "crate" => m.target,
             "self" => &m.scope,
             "super" => m.scope.rsplit_once("::")?.0,
@@ -147,7 +161,7 @@ impl Scopes {
     fn canonical(&self, path: &str) -> Option<String> {
         let mut current = path;
         for _ in 0..16 {
-            if self.definitions.contains(current) {
+            if self.definitions.contains(current) || Pointer::standard(current).is_some() {
                 return Some(current.into());
             }
             current = self.imports.get(current)?;
@@ -173,7 +187,8 @@ impl Scopes {
                 return Some(name);
             }
             if !self.parent_globs.contains(scope) {
-                return None;
+                // A local definition or import always wins over the prelude.
+                return (parts[0] == "Box").then(|| "std::boxed::Box".into());
             }
             scope = scope.rsplit_once("::")?.0;
         }
