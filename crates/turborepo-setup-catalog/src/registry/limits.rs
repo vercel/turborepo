@@ -461,8 +461,8 @@ pub(super) fn decode_binary(yaml: &str) -> Result<Cow<'_, str>, Problem> {
     let mut index = 0;
     while index < lines.len() {
         let line = lines[index];
-        let indent = leading_spaces(line);
         if let Some(active) = block_indent {
+            let indent = leading_spaces(line);
             if line.trim().is_empty() || indent > active {
                 if let Some(out) = out.as_mut() {
                     out.push_str(line);
@@ -472,7 +472,7 @@ pub(super) fn decode_binary(yaml: &str) -> Result<Cow<'_, str>, Problem> {
             }
             block_indent = None;
         }
-        let positions = tag_positions(line);
+        let mut positions = tag_positions(line, 0);
         if positions.is_empty() {
             if let Some(out) = out.as_mut() {
                 out.push_str(line);
@@ -483,32 +483,36 @@ pub(super) fn decode_binary(yaml: &str) -> Result<Cow<'_, str>, Problem> {
             index += 1;
             continue;
         }
-        let line_no = index + 1;
+        let mut current_index = index;
+        let mut current_line = line;
+        let mut active_indent = node_parent_indent(current_line);
         let mut cursor = 0usize;
-        let mut consumed_lines = 1usize;
         let mut pos_index = 0usize;
+        let mut pending_newlines = String::new();
         while pos_index < positions.len() {
-            let at = positions[pos_index];
+            let (at, tag_flow_depth) = positions[pos_index];
             pos_index += 1;
             if at < cursor {
                 continue;
             }
-            let after = &line[at + "!!binary".len()..];
+            let line_no = current_index + 1;
+            let after = &current_line[at + "!!binary".len()..];
             let trimmed = after.trim_start_matches([' ', '\t']);
             let trimmed_eol = trimmed.trim_end_matches(['\r', '\n']);
             let value_start = at + "!!binary".len() + (after.len() - trimmed.len());
             let mut is_block = false;
             let (value_text, consumed, token_end) = if let Some(rest) = trimmed.strip_prefix('"') {
-                let Some((value, consumed, suffix)) = quoted_binary_value(&lines, index, rest, '"')
+                let Some((value, consumed, suffix)) =
+                    quoted_binary_value(&lines, current_index, rest, '"')
                 else {
-                    return Err(malformed(line_no, line, at));
+                    return Err(malformed(line_no, current_line, at));
                 };
                 (value, consumed, suffix)
             } else if let Some(rest) = trimmed.strip_prefix('\'') {
                 let Some((value, consumed, suffix)) =
-                    quoted_binary_value(&lines, index, rest, '\'')
+                    quoted_binary_value(&lines, current_index, rest, '\'')
                 else {
-                    return Err(malformed(line_no, line, at));
+                    return Err(malformed(line_no, current_line, at));
                 };
                 (value, consumed, suffix)
             } else if trimmed_eol.starts_with('|')
@@ -516,16 +520,15 @@ pub(super) fn decode_binary(yaml: &str) -> Result<Cow<'_, str>, Problem> {
                 || trimmed_eol.is_empty()
             {
                 is_block = true;
-                let active = node_parent_indent(line);
                 let mut block = String::new();
                 let mut used = 1;
-                while index + used < lines.len() {
-                    let next = lines[index + used];
+                while current_index + used < lines.len() {
+                    let next = lines[current_index + used];
                     let next_indent = leading_spaces(next);
                     if next.trim().is_empty() {
                         block.push('\n');
                         used += 1;
-                    } else if next_indent > active {
+                    } else if next_indent > active_indent {
                         block.push_str(next.trim());
                         block.push('\n');
                         used += 1;
@@ -533,61 +536,73 @@ pub(super) fn decode_binary(yaml: &str) -> Result<Cow<'_, str>, Problem> {
                         break;
                     }
                 }
-                (block, used, line.trim_end_matches(['\r', '\n']).len())
+                (
+                    block,
+                    used,
+                    current_line.trim_end_matches(['\r', '\n']).len(),
+                )
             } else {
-                plain_binary_value(&lines, index, line, trimmed_eol, value_start)
+                plain_binary_value(
+                    &lines,
+                    current_index,
+                    active_indent,
+                    trimmed_eol,
+                    value_start,
+                )
             };
-            let bytes = decode_base64(&value_text).map_err(|()| malformed(line_no, line, at))?;
-            let decoded = String::from_utf8(bytes).map_err(|_| malformed(line_no, line, at))?;
+            let bytes =
+                decode_base64(&value_text).map_err(|()| malformed(line_no, current_line, at))?;
+            let decoded =
+                String::from_utf8(bytes).map_err(|_| malformed(line_no, current_line, at))?;
             let out = out.get_or_insert_with(|| yaml[..offsets[index]].to_owned());
-            out.push_str(&line[cursor..at]);
+            out.push_str(&current_line[cursor..at]);
             out.push_str(&yaml_quote(&decoded));
-            consumed_lines = consumed;
             if !is_block {
                 if consumed == 1 {
                     cursor = token_end;
                     continue;
                 }
-                let last = lines[index + consumed - 1];
-                out.push_str(&last[token_end..]);
+                let last_index = current_index + consumed - 1;
                 for offset in 0..consumed - 1 {
-                    let consumed_line = lines[index + offset];
-                    if consumed_line.ends_with("\r\n") {
-                        out.push_str("\r\n");
-                    } else if consumed_line.ends_with('\n') {
-                        out.push('\n');
-                    }
+                    push_line_ending(&mut pending_newlines, lines[current_index + offset]);
                 }
-            } else {
-                if line.ends_with("\r\n") {
-                    out.push_str("\r\n");
-                } else if line.ends_with('\n') {
-                    out.push('\n');
-                }
-                for offset in 1..consumed {
-                    if let Some(consumed_line) = lines.get(index + offset)
-                        && consumed_line.ends_with('\n')
-                    {
-                        out.push_str(if consumed_line.ends_with("\r\n") {
-                            "\r\n"
-                        } else {
-                            "\n"
-                        });
-                    }
-                }
+                current_index = last_index;
+                current_line = lines[last_index];
+                active_indent = node_parent_indent(current_line);
+                cursor = token_end;
+                let suffix = &current_line[cursor..];
+                positions = tag_positions(suffix, tag_flow_depth)
+                    .into_iter()
+                    .map(|(at, flow_depth)| (cursor + at, flow_depth))
+                    .collect();
+                pos_index = 0;
+                continue;
             }
-            cursor = line.len();
+            for offset in 0..consumed {
+                push_line_ending(&mut pending_newlines, lines[current_index + offset]);
+            }
+            cursor = current_line.len();
+            current_index += consumed - 1;
             pos_index = positions.len();
         }
         if let Some(out) = out.as_mut() {
-            out.push_str(&line[cursor..]);
+            out.push_str(&current_line[cursor..]);
+            out.push_str(&pending_newlines);
         }
-        index += consumed_lines;
+        index = current_index + 1;
     }
     Ok(match out {
         Some(out) => Cow::Owned(out),
         None => Cow::Borrowed(yaml),
     })
+}
+
+fn push_line_ending(out: &mut String, line: &str) {
+    if line.ends_with("\r\n") {
+        out.push_str("\r\n");
+    } else if line.ends_with('\n') {
+        out.push('\n');
+    }
 }
 
 fn malformed(line_no: usize, line: &str, at: usize) -> Problem {
@@ -757,13 +772,13 @@ fn tag_node_boundary(
     }
 }
 
-fn tag_positions(line: &str) -> Vec<usize> {
+fn tag_positions(line: &str, initial_flow_depth: usize) -> Vec<(usize, usize)> {
     let bytes = line.as_bytes();
     let mut positions = Vec::new();
     let mut i = 0;
     let mut in_single = false;
     let mut in_double = false;
-    let mut flow_depth = 0usize;
+    let mut flow_depth = initial_flow_depth;
     let mut last_non_space = None;
     let mut non_space_count = 0usize;
     while i < bytes.len() {
@@ -820,7 +835,7 @@ fn tag_positions(line: &str) -> Vec<usize> {
                 let after = bytes.get(i + "!!binary".len()).copied();
                 let ends = after.is_none_or(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
                 if ends && tag_node_boundary(last_non_space, non_space_count, flow_depth) {
-                    positions.push(i);
+                    positions.push((i, flow_depth));
                 }
                 note_boundary_byte(b, &mut last_non_space, &mut non_space_count);
             }
@@ -895,11 +910,10 @@ fn quoted_binary_value(
 fn plain_binary_value(
     lines: &[&str],
     index: usize,
-    line: &str,
+    active: usize,
     first: &str,
     value_start: usize,
 ) -> (String, usize, usize) {
-    let active = node_parent_indent(line);
     let first_end = plain_binary_end(first);
     let mut value = first[..first_end].trim().to_owned();
     let mut used = 1usize;
@@ -910,10 +924,10 @@ fn plain_binary_value(
         let next_indent = leading_spaces(next);
         if next.trim().is_empty() {
             let mut look = used + 1;
-            while look < lines.len() && lines[index + look].trim().is_empty() {
+            while index + look < lines.len() && lines[index + look].trim().is_empty() {
                 look += 1;
             }
-            if look < lines.len() && leading_spaces(lines[index + look]) > active {
+            if index + look < lines.len() && leading_spaces(lines[index + look]) > active {
                 used = look;
                 continue;
             }
@@ -1022,6 +1036,48 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "binary boundary scan took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn binary_tags_after_multiline_scalars_are_decoded() {
+        let (first, rest) = ("aHR0cHM6Ly9lLnRl", "c3QvdG9vbA==");
+        let yaml = format!(
+            "packages:\n  - {{url: !!binary \"{first}\n      {rest}\", name: !!binary dG9vbA==, \
+             type: http, format: raw}}\n"
+        );
+        let decoded = decode_binary(&yaml).unwrap();
+        assert!(decoded.contains("\"https://e.test/tool\""));
+        assert!(decoded.contains("\"tool\""));
+        assert!(!decoded.contains("!!binary"));
+    }
+
+    #[test]
+    fn trailing_blank_after_plain_binary_is_safe() {
+        let yaml = "packages:\n  - name: tool\n    type: http\n    format: raw\n    url: !!binary \
+                    aHR0cHM6Ly9lLnRlc3QvdG9vbA==\n\n";
+        let decoded = decode_binary(yaml).unwrap();
+        assert!(decoded.contains("\"https://e.test/tool\""));
+    }
+
+    #[test]
+    fn large_indent_many_plain_binary_tags_are_linear() {
+        let mut yaml = " ".repeat(2_000_000);
+        yaml.push_str("- {aliases: [");
+        for i in 0..2_000 {
+            if i > 0 {
+                yaml.push_str(", ");
+            }
+            yaml.push_str("{name: !!binary dA==}");
+        }
+        yaml.push_str("]}\n");
+        let started = Instant::now();
+        let decoded = decode_binary(&yaml).unwrap();
+        assert_eq!(decoded.matches("\"t\"").count(), 2_000);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "large indentation scan took {:?}",
             started.elapsed()
         );
     }

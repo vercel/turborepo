@@ -676,6 +676,14 @@ fn binary_yaml_preserves_newlines_suffixes_and_node_boundaries() {
          format: raw}}\n"
     );
     assert_eq!(linux_url(&planned(&flow_multiline)), "https://e.test/tool");
+    let multiline_suffix = format!(
+        "packages:\n  - {{url: !!binary \"{first}\n      {rest}\", name: !!binary dG9vbA==, type: \
+         http, format: raw}}\n"
+    );
+    assert_eq!(
+        linux_url(&planned(&multiline_suffix)),
+        "https://e.test/tool"
+    );
 
     let unsealed = "packages:\n  - name: !!binary 'dG9vbA==\n";
     let found = problem(unsealed.as_bytes());
