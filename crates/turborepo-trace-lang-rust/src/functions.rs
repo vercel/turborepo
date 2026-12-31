@@ -482,10 +482,9 @@ fn fixture_constructor_value(
         .map(String::as_str)
         .unwrap_or(owner);
     match (word, canonical) {
-        ("new", "Path") | ("from", "Path") => Some(FixtureValue::Path),
-        ("new", "PathBuf") | ("from", "PathBuf") => Some(FixtureValue::PathBuf),
-        ("new", "String") | ("from", "String") => Some(FixtureValue::String),
-        ("from", "OsString") => Some(FixtureValue::Other),
+        ("new", "Path") => Some(FixtureValue::Path),
+        ("new", "PathBuf") => Some(FixtureValue::PathBuf),
+        ("new", "String") => Some(FixtureValue::String),
         ("from_utf8", "String") | ("from_utf8", "str") => Some(FixtureValue::ResultString),
         _ => None,
     }
@@ -493,7 +492,7 @@ fn fixture_constructor_value(
 
 fn fixture_constructor(word: &str, owner: &str) -> bool {
     match word {
-        "new" | "from" => matches!(owner, "Path" | "PathBuf" | "String" | "OsString"),
+        "new" => matches!(owner, "Path" | "PathBuf" | "String" | "OsString"),
         "from_utf8" => matches!(owner, "String" | "str"),
         _ => false,
     }
@@ -3253,7 +3252,7 @@ use child::{name};
     use std::string::String;
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
     let text = std::fs::read_to_string(&path).unwrap();
-    assert_eq!(text, String::from("data"));
+    assert_eq!(text, "data");
 }
 #[test] fn unrelated() {}
 "#;

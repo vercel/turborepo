@@ -3849,7 +3849,7 @@ fn rust_function_selection_matches_full_cargo_for_fixture_and_source_reads() {
     use std::string::String;
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
     let text = std::fs::read_to_string(&path).unwrap();
-    assert_eq!(text, String::from("data"));
+    assert_eq!(text, "data");
 }
 #[test] fn reads_source() {
     // Resolving one fixture must not clear the second read in this test.
