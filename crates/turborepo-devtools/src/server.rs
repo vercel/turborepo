@@ -3,7 +3,7 @@
 //! Provides a WebSocket endpoint that clients can connect to receive
 //! real-time graph updates as the repository changes.
 
-use std::{io::ErrorKind, sync::Arc};
+use std::{io::ErrorKind, sync::Arc, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rand::{
@@ -13,11 +13,8 @@ use rand::{
 use sha1::{Digest, Sha1};
 use thiserror::Error;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{
-        TcpListener, TcpStream,
-        tcp::{OwnedReadHalf, OwnedWriteHalf},
-    },
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
     sync::{RwLock, broadcast, mpsc},
 };
 use tracing::{debug, error, info, warn};
@@ -32,6 +29,7 @@ const AUTH_TOKEN_LENGTH: usize = 32;
 const WEBSOCKET_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HEAD_SIZE: usize = 64 * 1024;
 const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(50);
 const OPCODE_CLOSE: u8 = 0x8;
 const OPCODE_PING: u8 = 0x9;
 const OPCODE_PONG: u8 = 0xa;
@@ -169,14 +167,22 @@ impl<T: RepositoryGraphBuilder + 'static> DevtoolsServer<T> {
         info!("Devtools server listening on ws://{}", addr);
 
         loop {
-            let (stream, _) =
-                listener
-                    .accept()
-                    .await
-                    .map_err(|source| crate::server::ServerError::Server {
+            let (stream, _) = match listener.accept().await {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    if let Some(delay) = accept_retry_delay(&error) {
+                        warn!("Devtools server accept error, retrying: {}", error);
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        continue;
+                    }
+                    return Err(crate::server::ServerError::Server {
                         operation: "accept",
-                        source,
-                    })?;
+                        source: error,
+                    });
+                }
+            };
             let state = app_state.clone();
             tokio::spawn(async move {
                 if let Err(error) = handle_connection(stream, state).await {
@@ -184,6 +190,45 @@ impl<T: RepositoryGraphBuilder + 'static> DevtoolsServer<T> {
                 }
             });
         }
+    }
+}
+
+fn accept_retry_delay(error: &std::io::Error) -> Option<Duration> {
+    let exhaustion = error
+        .raw_os_error()
+        .is_some_and(is_file_descriptor_exhaustion);
+    if exhaustion
+        || matches!(
+            error.kind(),
+            ErrorKind::WouldBlock
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::ConnectionReset
+                | ErrorKind::TimedOut
+        )
+    {
+        Some(ACCEPT_RETRY_DELAY)
+    } else if error.kind() == ErrorKind::Interrupted {
+        Some(Duration::ZERO)
+    } else {
+        None
+    }
+}
+
+fn is_file_descriptor_exhaustion(code: i32) -> bool {
+    #[cfg(unix)]
+    {
+        // ENOMEM, ENFILE, EMFILE, ENOBUFS (macOS) and ENOBUFS (Linux).
+        matches!(code, 12 | 23 | 24 | 55 | 105)
+    }
+    #[cfg(windows)]
+    {
+        // WSAEMFILE, WSAENOBUFS.
+        matches!(code, 10024 | 10055)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = code;
+        false
     }
 }
 
@@ -517,8 +562,8 @@ fn parse_frame(buffer: &[u8]) -> Result<Option<(WsFrame, usize)>, String> {
     Ok(Some((WsFrame { opcode, payload }, frame_end)))
 }
 
-async fn read_ws_loop(
-    mut reader: OwnedReadHalf,
+async fn read_ws_loop<R: AsyncRead + Unpin>(
+    mut reader: R,
     mut pending: Vec<u8>,
     sender: mpsc::Sender<WsEvent>,
 ) {
@@ -557,8 +602,8 @@ async fn read_ws_loop(
     }
 }
 
-async fn write_frame(
-    writer: &mut OwnedWriteHalf,
+async fn write_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
     opcode: u8,
     payload: &[u8],
 ) -> std::io::Result<()> {
@@ -586,10 +631,29 @@ async fn write_frame(
 }
 
 async fn handle_socket(stream: TcpStream, pending: Vec<u8>, state: AppState) {
-    let (reader, mut writer) = stream.into_split();
-    let (sender, mut receiver) = mpsc::channel(16);
-    tokio::spawn(read_ws_loop(reader, pending, sender));
+    let (reader, writer) = stream.into_split();
+    handle_socket_parts(reader, writer, pending, state).await;
+}
 
+async fn handle_socket_parts<R, W>(reader: R, mut writer: W, pending: Vec<u8>, state: AppState)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin,
+{
+    let (sender, mut receiver) = mpsc::channel(16);
+    let reader_task = tokio::spawn(read_ws_loop(reader, pending, sender));
+    handle_socket_loop(&mut writer, &mut receiver, state).await;
+    reader_task.abort();
+    let _ = reader_task.await;
+}
+
+async fn handle_socket_loop<W>(
+    writer: &mut W,
+    receiver: &mut mpsc::Receiver<WsEvent>,
+    state: AppState,
+) where
+    W: AsyncWrite + Unpin,
+{
     let init_state = state.graph_state.read().await.clone();
     let init_msg = match serde_json::to_string(&ServerMessage::Init { data: init_state }) {
         Ok(message) => message,
@@ -598,7 +662,7 @@ async fn handle_socket(stream: TcpStream, pending: Vec<u8>, state: AppState) {
             return;
         }
     };
-    if let Err(e) = write_frame(&mut writer, OPCODE_TEXT, init_msg.as_bytes()).await {
+    if let Err(e) = write_frame(writer, OPCODE_TEXT, init_msg.as_bytes()).await {
         error!("Failed to send initial state: {}", e);
         return;
     }
@@ -613,7 +677,7 @@ async fn handle_socket(stream: TcpStream, pending: Vec<u8>, state: AppState) {
                         opcode: OPCODE_CLOSE,
                         payload,
                     }) => {
-                        let _ = write_frame(&mut writer, OPCODE_CLOSE, &payload).await;
+                        let _ = write_frame(writer, OPCODE_CLOSE, &payload).await;
                         debug!("Client disconnected");
                         break;
                     }
@@ -621,7 +685,7 @@ async fn handle_socket(stream: TcpStream, pending: Vec<u8>, state: AppState) {
                         opcode: OPCODE_PING,
                         payload,
                     }) => {
-                        if write_frame(&mut writer, OPCODE_PONG, &payload).await.is_err() {
+                        if write_frame(writer, OPCODE_PONG, &payload).await.is_err() {
                             break;
                         }
                     }
@@ -649,7 +713,7 @@ async fn handle_socket(stream: TcpStream, pending: Vec<u8>, state: AppState) {
                         break;
                     }
                 };
-                if let Err(e) = write_frame(&mut writer, OPCODE_TEXT, update_msg.as_bytes()).await {
+                if let Err(e) = write_frame(writer, OPCODE_TEXT, update_msg.as_bytes()).await {
                     warn!("Failed to send update: {}", e);
                     break;
                 }
@@ -790,6 +854,106 @@ mod tests {
         assert_eq!(
             accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
+
+    #[test]
+    fn retries_recoverable_accept_errors() {
+        assert_eq!(
+            accept_retry_delay(&std::io::Error::from(ErrorKind::Interrupted)),
+            Some(Duration::ZERO)
+        );
+        for kind in [
+            ErrorKind::WouldBlock,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::ConnectionReset,
+            ErrorKind::TimedOut,
+        ] {
+            assert!(
+                accept_retry_delay(&std::io::Error::from(kind)).is_some(),
+                "{kind:?}"
+            );
+        }
+        #[cfg(unix)]
+        for code in [12, 23, 24, 55, 105] {
+            assert!(
+                accept_retry_delay(&std::io::Error::from_raw_os_error(code)).is_some(),
+                "{code}"
+            );
+        }
+        #[cfg(windows)]
+        for code in [10024, 10055] {
+            assert!(
+                accept_retry_delay(&std::io::Error::from_raw_os_error(code)).is_some(),
+                "{code}"
+            );
+        }
+        assert_eq!(
+            accept_retry_delay(&std::io::Error::from(ErrorKind::PermissionDenied)),
+            None
+        );
+    }
+
+    struct DropFlagReader {
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl AsyncRead for DropFlagReader {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    impl Drop for DropFlagReader {
+        fn drop(&mut self) {
+            self.dropped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    struct FailingWriter;
+
+    impl AsyncWrite for FailingWriter {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(std::io::Error::new(ErrorKind::BrokenPipe, "closed")))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn cancels_detached_reader_when_connection_handler_exits() {
+        let (app_state, _) = test_app_state();
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = DropFlagReader {
+            dropped: dropped.clone(),
+        };
+
+        handle_socket_parts(reader, FailingWriter, Vec::new(), app_state).await;
+
+        assert!(
+            dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "reader task must be cancelled when the connection handler exits"
         );
     }
 

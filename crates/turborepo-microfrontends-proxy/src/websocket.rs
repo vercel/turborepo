@@ -10,7 +10,11 @@ use std::{
 use dashmap::DashMap;
 use hyper::{Request, Response, StatusCode, body::Incoming, header::HOST, upgrade::Upgraded};
 use hyper_util::rt::TokioIo;
-use tokio::{io::AsyncWriteExt, sync::broadcast};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    sync::broadcast,
+    time::{Instant, timeout_at},
+};
 use tracing::{debug, error, info, warn};
 
 use crate::{
@@ -23,6 +27,9 @@ use crate::{
 pub(crate) const MAX_WEBSOCKET_CONNECTIONS: usize = 1000;
 pub(crate) const WEBSOCKET_CLOSE_DELAY: Duration = Duration::from_millis(100);
 pub(crate) const WEBSOCKET_SHUTDOWN_CHANNEL_CAPACITY: usize = 1;
+const WEBSOCKET_FRAME_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+const WEBSOCKET_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_WEBSOCKET_HEADER_SIZE: usize = 14;
 
 #[derive(Clone)]
 pub(crate) struct WebSocketHandle {
@@ -228,6 +235,163 @@ async fn handle_websocket_upgrades(
     }
 }
 
+#[derive(Default)]
+struct FrameTracker {
+    header: [u8; MAX_WEBSOCKET_HEADER_SIZE],
+    header_len: usize,
+    header_needed: usize,
+    payload_remaining: u64,
+    raw: bool,
+}
+
+impl FrameTracker {
+    fn is_boundary(&self) -> bool {
+        self.raw || (self.header_len == 0 && self.payload_remaining == 0)
+    }
+
+    fn advance(&mut self, mut bytes: &[u8]) {
+        if self.raw {
+            return;
+        }
+        while !bytes.is_empty() {
+            if self.payload_remaining > 0 {
+                let take = usize::try_from(self.payload_remaining.min(bytes.len() as u64))
+                    .unwrap_or(bytes.len());
+                self.payload_remaining -= take as u64;
+                bytes = &bytes[take..];
+                continue;
+            }
+            self.header[self.header_len] = bytes[0];
+            self.header_len += 1;
+            bytes = &bytes[1..];
+            if self.header_len == 2 {
+                let first = self.header[0];
+                let second = self.header[1];
+                let opcode = first & 0x0f;
+                let valid_opcode = matches!(opcode, 0x0 | 0x1 | 0x2 | 0x8 | 0x9 | 0xa);
+                if first & 0x70 != 0 || !valid_opcode {
+                    // Non-WebSocket bytes (or an opaque stream): preserve the
+                    // previous byte relay behavior and treat every position as
+                    // a safe place to append a shutdown close frame.
+                    self.raw = true;
+                    self.header_len = 0;
+                    self.header_needed = 0;
+                    return;
+                }
+                let length_code = second & 0x7f;
+                let mut needed = 2;
+                if length_code == 126 {
+                    needed += 2;
+                } else if length_code == 127 {
+                    needed += 8;
+                }
+                if second & 0x80 != 0 {
+                    needed += 4;
+                }
+                self.header_needed = needed;
+            }
+            if self.header_needed > 0 && self.header_len == self.header_needed {
+                let length_code = self.header[1] & 0x7f;
+                let payload_len = match length_code {
+                    0..=125 => u64::from(length_code),
+                    126 => u64::from(u16::from_be_bytes([self.header[2], self.header[3]])),
+                    _ => {
+                        let mut length = [0u8; 8];
+                        length.copy_from_slice(&self.header[2..10]);
+                        u64::from_be_bytes(length)
+                    }
+                };
+                self.header_len = 0;
+                self.header_needed = 0;
+                self.payload_remaining = payload_len;
+            }
+        }
+    }
+}
+
+async fn send_close_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    masked: bool,
+) -> std::io::Result<()> {
+    let close_payload = [0x03u8, 0xe8];
+    if masked {
+        let mask: [u8; 4] = rand::random();
+        writer
+            .write_all(&[
+                0x88,
+                0x82,
+                mask[0],
+                mask[1],
+                mask[2],
+                mask[3],
+                close_payload[0] ^ mask[0],
+                close_payload[1] ^ mask[1],
+            ])
+            .await?;
+    } else {
+        writer
+            .write_all(&[0x88, 0x02, close_payload[0], close_payload[1]])
+            .await?;
+    }
+    writer.flush().await
+}
+
+async fn relay_direction<R, W>(
+    mut reader: R,
+    mut writer: W,
+    mut shutdown_rx: broadcast::Receiver<()>,
+    masked_close: bool,
+) where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut tracker = FrameTracker::default();
+    let mut chunk = [0u8; 8192];
+    let mut shutting_down = false;
+    let mut drain_deadline = None;
+
+    loop {
+        if shutting_down && tracker.is_boundary() {
+            break;
+        }
+        let read = if shutting_down {
+            let deadline = *drain_deadline
+                .get_or_insert_with(|| Instant::now() + WEBSOCKET_FRAME_DRAIN_TIMEOUT);
+            match timeout_at(deadline, reader.read(&mut chunk)).await {
+                Ok(result) => result,
+                Err(_) => break,
+            }
+        } else {
+            tokio::select! {
+                _ = shutdown_rx.recv() => {
+                    shutting_down = true;
+                    continue;
+                }
+                result = reader.read(&mut chunk) => result,
+            }
+        };
+        match read {
+            Ok(0) => break,
+            Ok(read) => {
+                if writer.write_all(&chunk[..read]).await.is_err() {
+                    break;
+                }
+                tracker.advance(&chunk[..read]);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+
+    if shutting_down
+        && tracker.is_boundary()
+        && send_close_frame(&mut writer, masked_close).await.is_ok()
+    {
+        tokio::time::sleep(WEBSOCKET_CLOSE_DELAY).await;
+    }
+    let _ = writer.shutdown().await;
+}
+
 async fn proxy_websocket_connection(
     client_upgraded: Upgraded,
     server_upgraded: Upgraded,
@@ -239,13 +403,28 @@ async fn proxy_websocket_connection(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     debug!("WebSocket bidirectional proxy established for {}", app_name);
 
-    let (mut client_read, mut client_write) = tokio::io::split(TokioIo::new(client_upgraded));
-    let (mut server_read, mut server_write) = tokio::io::split(TokioIo::new(server_upgraded));
+    let (client_read, client_write) = tokio::io::split(TokioIo::new(client_upgraded));
+    let (server_read, server_write) = tokio::io::split(TokioIo::new(server_upgraded));
     let mut shutdown_rx = ws_shutdown_tx.subscribe();
+    let client_shutdown_rx = ws_shutdown_tx.subscribe();
+    let server_shutdown_rx = ws_shutdown_tx.subscribe();
+
+    let mut client_task = tokio::spawn(relay_direction(
+        client_read,
+        server_write,
+        client_shutdown_rx,
+        true,
+    ));
+    let mut server_task = tokio::spawn(relay_direction(
+        server_read,
+        client_write,
+        server_shutdown_rx,
+        false,
+    ));
 
     let shutdown = tokio::select! {
         _ = shutdown_rx.recv() => true,
-        result = tokio::io::copy(&mut client_read, &mut server_write) => {
+        result = &mut client_task => {
             if let Err(error) = result {
                 error!("Error forwarding client -> server: {}", error);
             } else {
@@ -253,7 +432,7 @@ async fn proxy_websocket_connection(
             }
             false
         }
-        result = tokio::io::copy(&mut server_read, &mut client_write) => {
+        result = &mut server_task => {
             if let Err(error) = result {
                 error!("Error forwarding server -> client: {}", error);
             } else {
@@ -269,45 +448,15 @@ async fn proxy_websocket_connection(
             app_name
         );
         debug!("Sending close frames to client and server for {}", app_name);
-
-        let close_payload = [0x03u8, 0xe8];
-        if let Err(error) = client_write
-            .write_all(&[0x88, 0x02, close_payload[0], close_payload[1]])
-            .await
-        {
-            warn!(
-                "Failed to send close frame to client for {}: {}",
-                app_name, error
-            );
-        }
-        let mask: [u8; 4] = rand::random();
-        let masked_close = [
-            0x88,
-            0x82,
-            mask[0],
-            mask[1],
-            mask[2],
-            mask[3],
-            close_payload[0] ^ mask[0],
-            close_payload[1] ^ mask[1],
-        ];
-        if let Err(error) = server_write.write_all(&masked_close).await {
-            warn!(
-                "Failed to send close frame to server for {}: {}",
-                app_name, error
-            );
-        }
-        let _ = client_write.flush().await;
-        let _ = server_write.flush().await;
-        debug!("Close frames sent and flushed for {}", app_name);
-
-        tokio::time::sleep(WEBSOCKET_CLOSE_DELAY).await;
-
-        let _ = client_write.shutdown().await;
-        let _ = server_write.shutdown().await;
+        let _ = tokio::time::timeout(WEBSOCKET_SHUTDOWN_TIMEOUT, async {
+            let _ = tokio::join!(&mut client_task, &mut server_task);
+        })
+        .await;
         info!("Websocket connection to {} closed gracefully", app_name);
     }
 
+    client_task.abort();
+    server_task.abort();
     cleanup_websocket_connection(&ws_handles, ws_id, &app_name, connection_count);
 
     Ok(())
@@ -496,5 +645,49 @@ mod tests {
         let err = prepare_websocket_request(&mut req, 3000, remote_addr).unwrap_err();
 
         assert!(err.to_string().contains("Missing Host header"));
+    }
+
+    #[tokio::test]
+    async fn shutdown_close_frame_waits_for_unfinished_frame() {
+        let (mut source_writer, source_reader) = tokio::io::duplex(64);
+        let (dest_writer, mut dest_reader) = tokio::io::duplex(64);
+        let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        let relay = tokio::spawn(relay_direction(
+            source_reader,
+            dest_writer,
+            shutdown_rx,
+            false,
+        ));
+
+        // An eight-byte text payload sent as two TCP-like writes.
+        source_writer.write_all(&[0x81, 0x08]).await.unwrap();
+        source_writer.write_all(b"abcd").await.unwrap();
+        source_writer.flush().await.unwrap();
+        let mut forwarded = [0u8; 6];
+        dest_reader.read_exact(&mut forwarded).await.unwrap();
+        assert_eq!(&forwarded, b"\x81\x08abcd");
+
+        let _ = shutdown_tx.send(());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        source_writer.write_all(b"efgh").await.unwrap();
+        source_writer.flush().await.unwrap();
+
+        let mut rest = Vec::new();
+        let mut buffer = [0u8; 64];
+        loop {
+            match tokio::time::timeout(Duration::from_secs(2), dest_reader.read(&mut buffer))
+                .await
+                .expect("timed out waiting for forwarded frame and close")
+            {
+                Ok(0) => break,
+                Ok(read) => rest.extend_from_slice(&buffer[..read]),
+                Err(error) => panic!("read forwarded bytes: {error}"),
+            }
+        }
+        assert_eq!(rest, b"efgh\x88\x02\x03\xe8");
+        tokio::time::timeout(Duration::from_secs(2), relay)
+            .await
+            .expect("relay finishes")
+            .expect("relay task join");
     }
 }
