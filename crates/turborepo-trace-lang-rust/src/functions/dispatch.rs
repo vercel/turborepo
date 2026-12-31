@@ -24,6 +24,7 @@ struct Source {
     module: String,
     items: Vec<Item>,
     edits: HashSet<usize>,
+    cfg_test: bool,
 }
 
 impl Source {
@@ -83,6 +84,7 @@ impl Sources {
         items: Vec<Item>,
         edits: HashSet<usize>,
         has_traits: bool,
+        cfg_test: bool,
     ) {
         self.has_traits |= has_traits;
         self.files.push(Source {
@@ -90,6 +92,7 @@ impl Sources {
             module: module.into(),
             items,
             edits,
+            cfg_test,
         });
     }
 
@@ -101,7 +104,12 @@ impl Sources {
                 return None;
             }
             edits += file.edits.len();
-            file.modules(file.module.clone(), &file.items, false, &mut modules);
+            file.modules(
+                file.module.clone(),
+                &file.items,
+                file.cfg_test,
+                &mut modules,
+            );
         }
         self.scopes.bind(&modules)?;
         let mut traits = HashMap::new();

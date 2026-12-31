@@ -129,8 +129,8 @@ pub(super) fn refine(
             }
         }
         let folder = target.rsplit_once('/').map_or("", |(dir, _)| dir);
-        let mut pending = vec![(entry, String::new(), folder.to_owned())];
-        while let Some((id, module, dir)) = pending.pop() {
+        let mut pending = vec![(entry, String::new(), folder.to_owned(), false)];
+        while let Some((id, module, dir, cfg_test)) = pending.pop() {
             if seen.len() >= 256 || !seen.insert(id) || graph.is_external(id) {
                 return None;
             }
@@ -152,7 +152,8 @@ pub(super) fn refine(
             } else {
                 None
             };
-            let children = index.add(target, &module, &text, old.as_deref())?;
+            let children =
+                index.add_with_cfg_test(target, &module, &text, old.as_deref(), cfg_test)?;
             for child in children {
                 let rel = child.path.join("/");
                 let base = if dir.is_empty() {
@@ -173,7 +174,7 @@ pub(super) fn refine(
                 {
                     return None;
                 }
-                pending.push((child_id, child.name, base));
+                pending.push((child_id, child.name, base, child.cfg_test));
             }
         }
     }
