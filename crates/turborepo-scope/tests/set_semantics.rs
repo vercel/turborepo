@@ -3,10 +3,11 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    env,
-    sync::{Arc, Mutex},
+    future::Future,
+    sync::{Arc, Mutex, OnceLock},
 };
 
+use proptest::{prelude::*, test_runner::FileFailurePersistence};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_javascript::graph_builder;
 use turborepo_repository::{
@@ -22,10 +23,6 @@ use turborepo_scope::{
 };
 use turborepo_spanned::Spanned;
 use turborepo_types::{FilterMode, ScopeOpts};
-
-const DEFAULT_GENERATED_CASES: u64 = 64;
-const EXTENDED_GENERATED_CASES: u64 = 2_000;
-const BASE_SEED: u64 = 0x5EED_5C0FE;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct GraphSpec {
@@ -438,167 +435,79 @@ async fn check_case(root: &AbsoluteSystemPath, case: &Case) -> Result<(), String
     Ok(())
 }
 
-async fn shrink_failing_case(root: &AbsoluteSystemPath, case: &Case) -> (Case, String) {
-    let mut best = case.clone();
-    let mut failure = check_case(root, &best)
-        .await
-        .expect_err("caller passed failing case");
-    loop {
-        let mut improved = false;
-        for index in 0..best.selectors.len() {
-            let mut candidate = best.clone();
-            candidate.selectors.remove(index);
-            if let Err(candidate_failure) = check_case(root, &candidate).await {
-                best = candidate;
-                failure = candidate_failure;
-                improved = true;
-                break;
-            }
-        }
-        if improved {
-            continue;
-        }
-        for index in 0..best.graph.edges.len() {
-            let mut candidate = best.clone();
-            candidate.graph.edges.remove(index);
-            if let Err(candidate_failure) = check_case(root, &candidate).await {
-                best = candidate;
-                failure = candidate_failure;
-                improved = true;
-                break;
-            }
-        }
-        if improved {
-            continue;
-        }
-        if let Some(changed) = best.affected.clone() {
-            for index in 0..changed.len() {
-                let mut candidate = best.clone();
-                let mut candidate_changed = changed.clone();
-                candidate_changed.remove(index);
-                candidate.affected = Some(candidate_changed);
-                if let Err(candidate_failure) = check_case(root, &candidate).await {
-                    best = candidate;
-                    failure = candidate_failure;
-                    improved = true;
-                    break;
-                }
-            }
-        }
-        if !improved {
-            break;
-        }
-    }
-    (best, failure)
-}
-
-struct Rng(u64);
-
-impl Rng {
-    fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut value = self.0;
-        value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        value ^ (value >> 31)
-    }
-
-    fn below(&mut self, bound: usize) -> usize {
-        (self.next() % bound as u64) as usize
-    }
-
-    fn chance(&mut self, numerator: u64, denominator: u64) -> bool {
-        self.next() % denominator < numerator
-    }
-}
-
-fn generate_selector(rng: &mut Rng, packages: usize) -> SelectorSpec {
-    let target = match rng.below(7) {
-        0..=2 => Target::Exact(rng.below(packages)),
-        3 => Target::Root,
-        4 => Target::PrefixGlob,
-        5 => Target::AllGlob,
-        _ => Target::MissingGlob,
-    };
-    let dependencies = rng.chance(1, 2);
-    let dependents = rng.chance(1, 2);
-    let exclude_self = (dependencies || dependents) && rng.chance(1, 3);
-    let exclude = rng.chance(1, 3);
-    SelectorSpec {
-        target,
-        dependencies,
-        dependents,
-        exclude_self,
-        exclude,
-    }
-}
-
-fn generate_case(seed: u64) -> Case {
-    let mut rng = Rng::new(seed);
-    let n = 1 + rng.below(5);
-    let mut edges = Vec::new();
-    let edge_attempts = rng.below(2 * n + 1);
-    for _ in 0..edge_attempts {
-        let dependent = rng.below(n);
-        let dependency = rng.below(n);
-        if dependent != dependency && !edges.contains(&(dependent, dependency)) {
-            edges.push((dependent, dependency));
-        }
-    }
-    edges.sort_unstable();
-
-    let selector_count = rng.below(4);
-    let selectors = (0..selector_count)
-        .map(|_| generate_selector(&mut rng, n))
-        .collect::<Vec<_>>();
-
-    let affected = if rng.chance(1, 4) {
-        None
-    } else {
-        let changed_count = rng.below(3);
-        let mut changed = Vec::new();
-        for _ in 0..changed_count {
-            let node = if rng.chance(1, 8) { n } else { rng.below(n) };
-            if !changed.contains(&node) {
-                changed.push(node);
-            }
-        }
-        changed.sort_unstable();
-        Some(changed)
-    };
-
-    Case {
-        graph: GraphSpec { n, edges },
-        selectors,
-        affected,
-    }
-}
-
-fn selected_seeds() -> Vec<u64> {
-    if let Some(seed) = env::var_os("TURBOSCOPE_SCOPE_SEED") {
-        return vec![seed.to_string_lossy().parse().expect("numeric seed")];
-    }
-    let count = env::var_os("TURBOSCOPE_SCOPE_CASES")
-        .map(|value| {
-            value
-                .to_string_lossy()
-                .parse::<u64>()
-                .expect("numeric case count")
+fn block_on<F: Future>(future: F) -> F::Output {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
         })
-        .unwrap_or_else(|| {
-            if env::var_os("TURBOSCOPE_SCOPE_EXTENDED").is_some() {
-                EXTENDED_GENERATED_CASES
-            } else {
-                DEFAULT_GENERATED_CASES
-            }
-        });
-    (0..count)
-        .map(|index| BASE_SEED.wrapping_add(index.wrapping_mul(0x9E37_79B9_7F4A_7C15)))
-        .collect()
+        .block_on(future)
+}
+
+fn target_strategy(packages: usize) -> impl Strategy<Value = Target> {
+    prop_oneof![
+        3 => (0..packages).prop_map(Target::Exact),
+        1 => Just(Target::Root),
+        1 => Just(Target::PrefixGlob),
+        1 => Just(Target::AllGlob),
+        1 => Just(Target::MissingGlob),
+    ]
+}
+
+fn selector_strategy(packages: usize) -> impl Strategy<Value = SelectorSpec> {
+    (
+        target_strategy(packages),
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+        prop::bool::weighted(1.0 / 3.0),
+    )
+        .prop_map(
+            |(target, dependencies, dependents, exclude_self, exclude)| SelectorSpec {
+                target,
+                dependencies,
+                dependents,
+                exclude_self: exclude_self && (dependencies || dependents),
+                exclude,
+            },
+        )
+}
+
+fn graph_strategy() -> impl Strategy<Value = GraphSpec> {
+    (1usize..=5).prop_flat_map(|n| {
+        let candidates: Vec<(usize, usize)> = (0..n)
+            .flat_map(|dependent| {
+                (0..n)
+                    .filter(move |dependency| *dependency != dependent)
+                    .map(move |dependency| (dependent, dependency))
+            })
+            .collect();
+        let max_edges = (2 * n).min(candidates.len());
+        prop::sample::subsequence(candidates, 0..=max_edges).prop_map(move |mut edges| {
+            edges.sort_unstable();
+            GraphSpec { n, edges }
+        })
+    })
+}
+
+fn case_strategy() -> impl Strategy<Value = Case> {
+    graph_strategy().prop_flat_map(|graph| {
+        let packages = graph.n;
+        let nodes = (0..=packages).collect::<Vec<_>>();
+        (
+            Just(graph),
+            prop::collection::vec(selector_strategy(packages), 0..=3),
+            prop::option::weighted(0.75, prop::sample::subsequence(nodes, 0..=2)),
+        )
+            .prop_map(|(graph, selectors, affected)| Case {
+                graph,
+                selectors,
+                affected,
+            })
+    })
 }
 
 #[tokio::test]
@@ -818,21 +727,21 @@ async fn explicit_affected_intersection_and_directions() {
     assert_eq!(selected, BTreeSet::from([PackageName::Root]));
 }
 
-#[tokio::test]
-async fn generated_cases_match_independent_set_algebra() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
-    let seeds = selected_seeds();
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 64,
+        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource(
+            "proptest-regressions",
+        ))),
+        ..ProptestConfig::default()
+    })]
 
-    for seed in seeds {
-        let case = generate_case(seed);
-        if let Err(failure) = check_case(&root, &case).await {
-            let (minimized, minimized_failure) = shrink_failing_case(&root, &case).await;
-            panic!(
-                "scope set invariant failed for seed {seed}\n{failure}\nminimized failure: \
-                 {minimized_failure}\nminimized case: {minimized:#?}\nreplay with \
-                 TURBOSCOPE_SCOPE_SEED={seed}"
-            );
+    #[test]
+    fn generated_cases_match_independent_set_algebra(case in case_strategy()) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        if let Err(failure) = block_on(check_case(&root, &case)) {
+            prop_assert!(false, "scope set invariant failed\n{failure}\ncase: {case:#?}");
         }
     }
 }
