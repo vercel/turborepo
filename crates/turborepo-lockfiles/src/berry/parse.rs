@@ -654,6 +654,10 @@ impl<'a> Parser<'a> {
                     }
                     return self.parse_root_content(next, current_depth + 1);
                 }
+                let rest = &self.input[cursor..current_line.end];
+                if find_mapping_colon(rest, false).is_some() || is_explicit_key_line(rest) {
+                    return self.parse_root_block_entries(current_line.indent);
+                }
                 let rest_line = self.line_at(cursor)?;
                 self.pos = cursor;
                 self.line_cache.set(Some(rest_line));
@@ -4598,6 +4602,19 @@ mod tests {
             assert_eq!(data.metadata.version, "8", "{prefix:?}");
             assert_eq!(package(&data, "a@npm:^1").resolution, "x", "{prefix:?}");
         }
+    }
+
+    #[test]
+    fn preserves_anchor_on_first_root_mapping_key() {
+        let source = lockfile(
+            "8",
+            None,
+            "&meta __metadata:\n  version: 8\n\n\"a@npm:^1\":\n  version: 1.0.0\n  resolution: \
+             x\n  future: *meta\n",
+        );
+        let data = parse_data(&source);
+        assert_eq!(data.metadata.version, "8");
+        assert_eq!(package(&data, "a@npm:^1").resolution, "x");
     }
 
     #[test]
