@@ -1261,3 +1261,456 @@ fn function_filters_follow_modules_and_cross_crate_aliases() {
     write(&root, words, "pub fn greeting() -> u64 { 2 }\n");
     assert!(selection(&root, &env).unwrap().skip_exact.is_empty());
 }
+
+#[test]
+fn isolated_test_body_edits_do_not_skip_module_imported_source_readers() {
+    for (import, validator) in [
+        (
+            "use std::fs::read;",
+            r#"let source = read("tests/prices.rs").unwrap();
+    assert!(String::from_utf8(source).unwrap().contains("BASE"));"#,
+        ),
+        (
+            "use std::fs::read as read_source;",
+            r#"let source = read_source("tests/prices.rs").unwrap();
+    assert!(String::from_utf8(source).unwrap().contains("BASE"));"#,
+        ),
+        (
+            "use std::fs::OpenOptions; use std::io::Read;",
+            r#"let mut source = Vec::new();
+    OpenOptions::new()
+        .read(true)
+        .open("tests/prices.rs")
+        .unwrap()
+        .read_to_end(&mut source)
+        .unwrap();
+    assert!(String::from_utf8(source).unwrap().contains("BASE"));"#,
+        ),
+        (
+            "use std::{fs::File, io::Read};",
+            r#"let mut source = Vec::new();
+    File::open("tests/prices.rs")
+        .unwrap()
+        .read_to_end(&mut source)
+        .unwrap();
+    assert!(String::from_utf8(source).unwrap().contains("BASE"));"#,
+        ),
+        (
+            "type Source = std::fs::File; use std::io::Read;",
+            r#"let mut source = Vec::new();
+    Source::open("tests/prices.rs")
+        .unwrap()
+        .read_to_end(&mut source)
+        .unwrap();
+    assert!(String::from_utf8(source).unwrap().contains("BASE"));"#,
+        ),
+        (
+            "use std::fs::File as FileAlias; type Source = FileAlias; use std::io::Read;",
+            r#"let mut source = Vec::new();
+    Source::open("tests/prices.rs")
+        .unwrap()
+        .read_to_end(&mut source)
+        .unwrap();
+    assert!(String::from_utf8(source).unwrap().contains("BASE"));"#,
+        ),
+        (
+            "use std::fs::read_dir; const DIR: &str = \"tests\";",
+            r#"let entries = read_dir(DIR).unwrap();
+    assert!(entries.count() > 0);"#,
+        ),
+        (
+            "use std::fs as f; use f::OpenOptions as Options; use std::io::Read;",
+            r#"let mut source = Vec::new();
+    Options::new()
+        .read(true)
+        .open("tests/prices.rs")
+        .unwrap()
+        .read_to_end(&mut source)
+        .unwrap();
+    assert!(String::from_utf8(source).unwrap().contains("BASE"));"#,
+        ),
+    ] {
+        let (tmp, root) = temp_repo();
+        workspace(
+            &root,
+            "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+        );
+        write(&root, "crates/lib-a/src/lib.rs", "pub fn greeting() {}\n");
+        write(
+            &root,
+            "crates/app/src/lib.rs",
+            "//! Documentation.\n#[derive(Debug)] pub struct Item;\n",
+        );
+        let path = "crates/app/tests/prices.rs";
+        let source = format!(
+            r#"{import}
+const BASE: &str = "abc";
+#[test] fn changed() {{ assert_eq!(BASE.len(), 3); }}
+#[test] fn validates_source() {{
+    {validator}
+}}
+#[test] fn unrelated() {{ 4; }}
+#[test] fn also_affected() {{ changed(); }}
+"#
+        );
+        write(&root, path, &source);
+        commit(&root, "integration suite");
+        write(&root, path, &source.replace("len(), 3", "len(), 4"));
+        let env = ProbeEnv::from_managed_overrides([(
+            "CARGO_HOME".to_owned(),
+            tmp.path().to_str().unwrap().to_owned(),
+        )]);
+        let plan = selection(&root, &env).unwrap();
+        assert_eq!(
+            plan.packages,
+            BTreeMap::from([(
+                "app".into(),
+                CargoTests::Integration(["prices".to_owned()].into())
+            )]),
+            "{import}"
+        );
+        assert_eq!(
+            plan.skip_exact,
+            ["unrelated".to_owned()].into(),
+            "{import}: {plan:?}"
+        );
+        assert!(plan.harness_names.is_some(), "{import}");
+    }
+}
+
+#[test]
+fn isolated_test_body_edits_preserve_imported_source_validators() {
+    let (tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        r#"pub fn greeting() {}
+pub fn check_source() {
+    let _ = std::fs::read_to_string(std::env::var("SOURCE_FILE").unwrap());
+}
+"#,
+    );
+    write(
+        &root,
+        "crates/app/src/lib.rs",
+        "//! Documentation.\n#[derive(Debug)] pub struct Item;\n",
+    );
+    let path = "crates/app/tests/prices.rs";
+    let source = r#"use lib_a::check_source;
+const BASE: &str = "abc";
+#[test] fn changed() { assert_eq!(1, 1); }
+#[test] fn validates() { check_source(); }
+#[test] fn unrelated() { 4; }
+"#;
+    write(&root, path, source);
+    commit(&root, "imported source validator");
+    write(&root, path, &source.replace("1, 1", "1, 2"));
+    let env = ProbeEnv::from_managed_overrides([(
+        "CARGO_HOME".to_owned(),
+        tmp.path().to_str().unwrap().to_owned(),
+    )]);
+    let plan = selection(&root, &env).unwrap();
+    assert_eq!(
+        plan.packages,
+        BTreeMap::from([(
+            "app".into(),
+            CargoTests::Integration(["prices".to_owned()].into())
+        )]),
+        "{plan:?}"
+    );
+    assert_eq!(
+        plan.skip_exact,
+        ["unrelated".to_owned()].into(),
+        "imported validator must stay selected: {plan:?}"
+    );
+    assert!(plan.harness_names.is_some());
+}
+
+#[test]
+fn integration_test_edits_do_not_require_parsing_uninvoked_library_harnesses() {
+    let (tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    write(&root, "crates/lib-a/src/lib.rs", "pub fn greeting() {}\n");
+    write(
+        &root,
+        "crates/app/src/lib.rs",
+        "//! Documentation.\n#[derive(Debug)] pub struct Item;\n",
+    );
+    let path = "crates/app/tests/prices.rs";
+    let source = r#"const BASE: &str = "abc";
+#[test] fn changed() { assert_eq!(BASE.len(), 3); }
+#[test] fn unrelated() { 4; }
+#[test] fn also_affected() { changed(); }
+"#;
+    write(&root, path, source);
+    commit(&root, "integration suite");
+    write(&root, path, &source.replace("len(), 3", "len(), 4"));
+    let env = ProbeEnv::from_managed_overrides([(
+        "CARGO_HOME".to_owned(),
+        tmp.path().to_str().unwrap().to_owned(),
+    )]);
+    let plan = selection(&root, &env).unwrap();
+    assert_eq!(
+        plan.packages,
+        BTreeMap::from([(
+            "app".into(),
+            CargoTests::Integration(["prices".to_owned()].into())
+        )])
+    );
+    assert_eq!(plan.skip_exact, ["unrelated".to_owned()].into(), "{plan:?}");
+    assert!(plan.harness_names.is_some());
+}
+
+#[test]
+fn integration_test_body_edits_still_select_source_readers() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    write(&root, "crates/lib-a/src/lib.rs", "pub fn greeting() {}\n");
+    let path = "crates/lib-a/tests/prices.rs";
+    let source = "#[test] fn price() { assert_eq!(1, 1); }\n";
+    write(&root, path, source);
+    write(
+        &root,
+        "crates/app/tests/reader.rs",
+        r#"#[test] fn reads() { assert!(include_str!("../../lib-a/tests/prices.rs").contains("1, 1")); }"#,
+    );
+    commit(&root, "test source reader");
+    write(&root, path, &source.replace("1, 1", "2, 2"));
+    let selected = selected(&root).unwrap();
+    assert!(selected.contains_key("lib-a"), "{selected:?}");
+    assert!(selected.contains_key("app"), "{selected:?}");
+}
+
+#[test]
+fn module_imported_read_aliases_disable_fixture_exemptions() {
+    let (tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    write(&root, "crates/lib-a/src/lib.rs", "pub fn greeting() {}\n");
+    write(&root, "crates/lib-a/fixture.txt", "data\n");
+    let path = "crates/lib-a/tests/reads.rs";
+    let source = r#"use std::fs::read as read_file;
+
+#[test] fn edited() { assert_eq!(1, 1); }
+#[test] fn fixture_reader() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+}
+#[test] fn aliased_source_reader() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reads.rs");
+    let _ = read_file(&source).unwrap();
+}
+#[test] fn unrelated() {}
+"#;
+    write(&root, path, source);
+    commit(&root, "fixture alias suite");
+    write(&root, path, &source.replace("1, 1", "2, 1"));
+    let env = ProbeEnv::from_managed_overrides([(
+        "CARGO_HOME".to_owned(),
+        tmp.path().to_str().unwrap().to_owned(),
+    )]);
+    let plan = selection(&root, &env).expect("expected exact selection");
+    assert!(
+        !plan.skip_exact.contains("aliased_source_reader"),
+        "{plan:?}"
+    );
+    assert!(plan.skip_exact.contains("fixture_reader"), "{plan:?}");
+    assert!(plan.skip_exact.contains("unrelated"), "{plan:?}");
+}
+
+#[test]
+fn child_module_read_alias_disables_fixture_exemptions() {
+    let (tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    write(&root, "crates/lib-a/src/lib.rs", "pub fn greeting() {}\n");
+    write(&root, "crates/lib-a/fixture.txt", "data\n");
+    write(
+        &root,
+        "crates/lib-a/tests/child.rs",
+        "pub use std::fs::read_to_string as load;\n",
+    );
+    let path = "crates/lib-a/tests/reads.rs";
+    let source = r#"mod child;
+use child::load;
+
+#[test] fn edited() { assert_eq!(1, 1); }
+#[test] fn fixture_reader() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+}
+#[test] fn child_source_validator() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reads.rs");
+    let _ = load(&source).unwrap();
+}
+#[test] fn unrelated() {}
+"#;
+    write(&root, path, source);
+    commit(&root, "child fixture alias suite");
+    write(&root, path, &source.replace("1, 1", "2, 1"));
+    let env = ProbeEnv::from_managed_overrides([(
+        "CARGO_HOME".to_owned(),
+        tmp.path().to_str().unwrap().to_owned(),
+    )]);
+    let plan = selection(&root, &env).expect("expected exact selection");
+    assert!(
+        !plan.skip_exact.contains("child_source_validator"),
+        "{plan:?}"
+    );
+    assert!(plan.skip_exact.contains("fixture_reader"), "{plan:?}");
+    assert!(plan.skip_exact.contains("unrelated"), "{plan:?}");
+}
+
+#[test]
+fn child_module_allowlisted_join_reexport_disables_fixture_exemptions() {
+    let (tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        "pub fn check_source() {\n    let _ = \
+         std::fs::read_to_string(std::env::var(\"SOURCE_FILE\").unwrap());\n}\n",
+    );
+    write(&root, "crates/lib-a/fixture.txt", "data\n");
+    write(
+        &root,
+        "crates/lib-a/tests/child.rs",
+        "pub use lib_a::check_source as join;\n",
+    );
+    let path = "crates/lib-a/tests/reads.rs";
+    let source = r#"mod child;
+use child::join;
+
+#[test] fn edited() { assert_eq!(1, 1); }
+#[test] fn fixture_reader() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+}
+#[test] fn child_source_validator() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+    let _ = join();
+}
+#[test] fn unrelated() {}
+"#;
+    write(&root, path, source);
+    commit(&root, "child allowlisted reexport suite");
+    write(&root, path, &source.replace("1, 1", "2, 1"));
+    let env = ProbeEnv::from_managed_overrides([(
+        "CARGO_HOME".to_owned(),
+        tmp.path().to_str().unwrap().to_owned(),
+    )]);
+    let plan = selection(&root, &env).expect("expected exact selection");
+    assert!(
+        !plan.skip_exact.contains("child_source_validator"),
+        "{plan:?}"
+    );
+    assert!(plan.skip_exact.contains("fixture_reader"), "{plan:?}");
+    assert!(plan.skip_exact.contains("unrelated"), "{plan:?}");
+}
+
+#[test]
+fn child_module_constructor_reexport_disables_fixture_exemptions() {
+    let (tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        "pub fn check_source() {\n    let _ = \
+         std::fs::read_to_string(std::env::var(\"SOURCE_FILE\").unwrap());\n}\n",
+    );
+    write(&root, "crates/lib-a/fixture.txt", "data\n");
+    write(
+        &root,
+        "crates/lib-a/tests/child.rs",
+        "pub mod path { pub mod Path { pub use lib_a::check_source as from; } }\n",
+    );
+    let path = "crates/lib-a/tests/reads.rs";
+    let source = r#"mod child;
+use child::path;
+
+#[test] fn edited() { assert_eq!(1, 1); }
+#[test] fn fixture_reader() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+}
+#[test] fn child_source_validator() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reads.rs");
+    let _ = path::Path::from(&source);
+}
+#[test] fn unrelated() {}
+"#;
+    write(&root, path, source);
+    commit(&root, "constructor reexport suite");
+    write(&root, path, &source.replace("1, 1", "2, 1"));
+    let env = ProbeEnv::from_managed_overrides([(
+        "CARGO_HOME".to_owned(),
+        tmp.path().to_str().unwrap().to_owned(),
+    )]);
+    let plan = selection(&root, &env).expect("expected exact selection");
+    assert!(
+        !plan.skip_exact.contains("child_source_validator"),
+        "{plan:?}"
+    );
+    assert!(plan.skip_exact.contains("fixture_reader"), "{plan:?}");
+    assert!(plan.skip_exact.contains("unrelated"), "{plan:?}");
+}
+
+#[test]
+fn integration_test_body_edits_preserve_constant_directory_readers() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    write(&root, "crates/lib-a/src/lib.rs", "pub fn greeting() {}\n");
+    let path = "crates/lib-a/tests/prices.rs";
+    let source = "#[test] fn price() { assert_eq!(1, 1); }\n";
+    write(&root, path, source);
+    write(
+        &root,
+        "crates/app/tests/reader.rs",
+        r#"const DIR: &str = "../lib-a/tests";
+#[test] fn reads() {
+    for file in std::fs::read_dir(DIR).unwrap() {
+        let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+        assert!(!text.is_empty());
+    }
+}
+"#,
+    );
+    commit(&root, "test directory reader");
+    write(&root, path, &source.replace("1, 1", "2, 2"));
+    let selected = selected(&root).unwrap();
+    assert!(selected.contains_key("lib-a"), "{selected:?}");
+    assert!(
+        selected.contains_key("app"),
+        "directory reader with a constant path must not be skipped: {selected:?}"
+    );
+}

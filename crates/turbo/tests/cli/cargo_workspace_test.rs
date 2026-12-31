@@ -3835,6 +3835,116 @@ mod tests {
 }
 
 #[test]
+fn rust_dispatch_follows_the_concrete_receiver_through_a_generic_helper() {
+    let tmp = cargo_tempdir();
+    let dir = tmp.path();
+    setup_cargo_pure_workspace(dir);
+    let app = dir.join("crates/app/src");
+    fs::remove_file(app.join("main.rs")).unwrap();
+    let file = app.join("lib.rs");
+    let original = r#"trait Storage { fn save(&self) -> u32; }
+struct Postgres;
+struct Redis;
+impl Storage for Postgres { fn save(&self) -> u32 { 1 } }
+impl Storage for Redis { fn save(&self) -> u32 { 2 } }
+fn persist<S: Storage>(store: S) -> u32 { store.save() }
+fn dynamic(store: &dyn Storage) -> u32 { store.save() }
+#[cfg(test)] mod tests {
+    use super::*;
+    #[test] fn direct_pg() { assert_eq!(Postgres.save(), 1); }
+    #[test] fn direct_redis() { assert_eq!(Redis.save(), 2); }
+    #[test] fn generic_pg() { assert_eq!(persist(Postgres), 1); }
+    #[test] fn generic_redis() { assert_eq!(persist(Redis), 2); }
+    #[test] fn dyn_pg() { assert_eq!(dynamic(&Postgres), 1); }
+    #[test] fn dyn_redis() { assert_eq!(dynamic(&Redis), 2); }
+}
+"#;
+    fs::write(&file, original).unwrap();
+    commit_changes(dir);
+    for (value, changed, other) in [(1, "pg", "redis"), (2, "redis", "pg")] {
+        fs::write(&file, original.replace(&format!("{{ {value} }}"), "{ 0 }")).unwrap();
+        let selected = inferred_test_run(dir, &["run", "acme#test", "--force"]);
+        let full = std::process::Command::new("cargo")
+            .current_dir(dir)
+            .env("RUSTUP_TOOLCHAIN", active_rustup_toolchain().unwrap())
+            .args(["test", "--locked", "-p", "app", "--lib"])
+            .output()
+            .unwrap();
+        for run in [&selected, &full] {
+            assert!(!run.status.success());
+            let log = String::from_utf8_lossy(&run.stdout);
+            for mode in ["direct", "generic", "dyn"] {
+                assert!(
+                    log.contains(&format!("test tests::{mode}_{changed} ... FAILED")),
+                    "{run:?}"
+                );
+            }
+        }
+        let log = String::from_utf8_lossy(&selected.stdout);
+        assert!(log.contains("3 filtered out"), "{selected:?}");
+        assert!(!log.contains(&format!("test tests::generic_{other} ...")));
+        assert!(String::from_utf8_lossy(&full.stdout).contains("3 passed"));
+    }
+}
+
+#[test]
+fn rust_function_selection_matches_full_cargo_for_fixture_and_source_reads() {
+    let tmp = cargo_tempdir();
+    let dir = tmp.path();
+    setup_cargo_pure_workspace(dir);
+    let app = dir.join("crates/app");
+    fs::create_dir_all(app.join("tests")).unwrap();
+    fs::write(app.join("fixture.txt"), "data").unwrap();
+    let file = app.join("tests/reads.rs");
+    let original = r#"
+#[test] fn edited() { assert_eq!(1, 1); }
+#[test] fn reads_fixture() {
+    use std::string::String;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text, "data");
+}
+#[test] fn reads_source() {
+    // Resolving one fixture must not clear the second read in this test.
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    assert_eq!(std::fs::read_to_string(&fixture).unwrap(), "data");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reads.rs");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains(&["2,", " 1"].concat()));
+}
+#[test] fn dynamic() {
+    let name = ["tests", "reads.rs"].join("/");
+    let text = std::fs::read_to_string(name).unwrap();
+    assert!(!text.contains(&["2,", " 1"].concat()));
+}
+#[test] fn unrelated() {}
+"#;
+    fs::write(&file, original).unwrap();
+    commit_changes(dir);
+    fs::write(&file, original.replace("1, 1", "2, 1")).unwrap();
+    let selected = inferred_test_run(dir, &["run", "acme#test", "--force"]);
+    let full = std::process::Command::new("cargo")
+        .current_dir(dir)
+        .env("RUSTUP_TOOLCHAIN", active_rustup_toolchain().unwrap())
+        .args(["test", "--locked", "--test", "reads"])
+        .output()
+        .unwrap();
+    for run in [&selected, &full] {
+        assert!(!run.status.success());
+        let log = String::from_utf8_lossy(&run.stdout);
+        for name in ["edited", "reads_source", "dynamic"] {
+            assert!(log.contains(&format!("test {name} ... FAILED")), "{run:?}");
+        }
+    }
+    let log = String::from_utf8_lossy(&selected.stdout);
+    assert!(log.contains("2 filtered out"), "{selected:?}");
+    assert!(
+        String::from_utf8_lossy(&full.stdout).contains("2 passed"),
+        "{full:?}"
+    );
+}
+
+#[test]
 fn test_inferred_workspace_test_runs_only_selected_integration_binaries() {
     let tempdir = cargo_tempdir();
     let dir = tempdir.path();

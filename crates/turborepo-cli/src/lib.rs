@@ -17,6 +17,7 @@ mod devtools;
 mod env;
 #[cfg(feature = "heap-dhat")]
 mod heap_profile;
+mod host_info;
 mod invocation;
 
 mod panic_handler;

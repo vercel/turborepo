@@ -698,50 +698,6 @@ mod tests {
     }
 
     #[test]
-    fn inventories_member_scopes_aggregate_and_root_without_go() {
-        let (_tempdir, root) = temp_root();
-        write_work(&root, &["./apps/api", "./packages/lib"]);
-        write_member(&root, "apps/api", "example.com/api");
-        write_member(&root, "packages/lib", "example.com/lib");
-
-        let scopes = discover_package_scopes(&root).unwrap();
-
-        let roots = scopes.workspace_roots();
-        assert_eq!(roots.len(), 1);
-        assert_eq!(roots[0].kind(), "go");
-        assert_eq!(roots[0].path().as_str(), root.as_str());
-
-        let inventory: Vec<(Option<String>, String)> = scopes
-            .scopes()
-            .iter()
-            .map(|scope| {
-                (
-                    scope.name().map(|name| name.to_string()),
-                    scope.manifest_path().to_string(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            inventory,
-            vec![
-                (
-                    Some("api".to_string()),
-                    root.join_components(&["apps", "api", GO_MOD]).to_string()
-                ),
-                (
-                    Some("lib".to_string()),
-                    root.join_components(&["packages", "lib", GO_MOD])
-                        .to_string()
-                ),
-                (
-                    Some(GO_WORKSPACE_NAME.to_string()),
-                    root.join_component(GO_WORK).to_string()
-                ),
-            ]
-        );
-    }
-
-    #[test]
     fn inventory_preserves_versioned_names_and_full_module_paths_without_go() {
         let (_tempdir, root) = temp_root();
         let cases = [

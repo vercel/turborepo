@@ -139,6 +139,14 @@ pub(crate) fn scope_source_edits<V: GraphView>(
             } else {
                 SourceEdit::Text
             }
+        } else if targets.contains(&n)
+            && !production_target_root(g, n)
+            && !attrs
+                .iter()
+                .any(|a| matches!(a.kind(), RefKind::Mod | RefKind::Package))
+            && turborepo_trace_lang_rust::functions::only_test_bodies_changed(&old, &text)
+        {
+            SourceEdit::TestBody
         } else if only_test_module_changed(&old, &text) {
             SourceEdit::Tests
         } else {
@@ -147,10 +155,10 @@ pub(crate) fn scope_source_edits<V: GraphView>(
         changes.source_edits.insert(n, effect);
         changes.spared.push((path.to_owned(), vec![n]));
         for (&reader, attr) in readers.iter().zip(attrs) {
-            if effect == SourceEdit::Tests && attr.kind() == RefKind::Embed && attr.is_test() {
+            if effect != SourceEdit::Text && attr.kind() == RefKind::Embed && attr.is_test() {
                 continue;
             }
-            if effect == SourceEdit::Text && g.lang(NodeId(reader)) == Some("task-members") {
+            if effect != SourceEdit::Tests && g.lang(NodeId(reader)) == Some("task-members") {
                 continue;
             }
             if !matches!(attr.kind(), RefKind::Mod | RefKind::Package) {
