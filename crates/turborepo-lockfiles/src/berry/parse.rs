@@ -7,7 +7,7 @@ use std::{
 use super::{DependencyMeta, de::Entry};
 
 const PARALLEL_PARSE_MIN_BYTES: usize = 256 * 1024;
-const MAX_DEPTH: usize = 128;
+const MAX_DEPTH: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseError {
@@ -2700,12 +2700,20 @@ impl<'a> Parser<'a> {
     }
 
     fn line_containing(&self, pos: usize) -> Result<LineInfo<'a>, ParseError> {
+        if let Some(line) = self.line_cache.get()
+            && pos >= line.start
+            && pos <= line.end
+        {
+            return Ok(line);
+        }
         let bytes = self.input.as_bytes();
         let mut start = pos.min(bytes.len());
         while start > 0 && !matches!(bytes[start - 1], b'\n' | b'\r') {
             start -= 1;
         }
-        self.line_at(start)
+        let line = self.line_at(start)?;
+        self.line_cache.set(Some(line));
+        Ok(line)
     }
 
     fn lookup_alias(&mut self, name: &str, pos: usize) -> Result<String, ParseError> {
@@ -4417,6 +4425,35 @@ mod tests {
                 .expect_err("invalid utf-8 fails")
                 .to_string()
                 .contains("invalid utf-8")
+        );
+    }
+
+    #[test]
+    fn quoted_flow_scalars_on_one_line_are_linear() {
+        const SCALARS: usize = 40_000;
+        let mut flow = String::new();
+        for index in 0..SCALARS {
+            if index > 0 {
+                flow.push(',');
+            }
+            if index.is_multiple_of(2) {
+                flow.push_str("\"a\"");
+            } else {
+                flow.push_str("'b'");
+            }
+        }
+        let source = lockfile(
+            "8",
+            Some("10c0"),
+            &format!("\"a@npm:^1\":\n  version: 1.0.0\n  resolution: x\n  future: [{flow}]\n"),
+        );
+        let start = std::time::Instant::now();
+        let data = parse_data(&source);
+        let elapsed = start.elapsed();
+        assert_eq!(package(&data, "a@npm:^1").version, "1.0.0");
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "flow scalar parsing took {elapsed:?}"
         );
     }
 
