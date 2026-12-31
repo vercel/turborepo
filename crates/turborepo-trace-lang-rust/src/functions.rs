@@ -425,52 +425,6 @@ fn fixture_path_segment(
         && body.get(index + 2).is_some_and(|t| t.is_punct(b':'))
 }
 
-fn fixture_path_method(word: &str) -> bool {
-    matches!(
-        word,
-        "join"
-            | "with_file_name"
-            | "with_extension"
-            | "parent"
-            | "file_name"
-            | "file_stem"
-            | "extension"
-            | "as_path"
-            | "to_path_buf"
-            | "to_str"
-            | "to_string_lossy"
-            | "display"
-            | "components"
-            | "ancestors"
-            | "as_os_str"
-            | "unwrap"
-            | "expect"
-            | "ok"
-            | "contains"
-            | "starts_with"
-            | "ends_with"
-            | "find"
-            | "rfind"
-            | "as_bytes"
-            | "as_str"
-            | "trim"
-            | "trim_start"
-            | "trim_end"
-            | "lines"
-            | "split"
-            | "split_whitespace"
-            | "chars"
-            | "bytes"
-            | "len"
-            | "is_empty"
-            | "strip_prefix"
-            | "strip_suffix"
-            | "replace"
-            | "to_lowercase"
-            | "to_uppercase"
-    )
-}
-
 fn fixture_constructor_value(
     word: &str,
     body: &[Tok],
@@ -632,7 +586,7 @@ fn fixture_expression_value(
     if let Some(value) = fixture_constructor_value(word, body, bytes, before, fixture_types) {
         return Some(value);
     }
-    if before >= 2 && body[before - 1].is_punct(b'.') && fixture_path_method(word) {
+    if before >= 2 && body[before - 1].is_punct(b'.') {
         let receiver =
             fixture_expression_value(body, before - 2, bytes, fixture_reads, fixture_types)?;
         return fixture_method_result(receiver, word);
