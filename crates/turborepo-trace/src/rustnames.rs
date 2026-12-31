@@ -158,11 +158,6 @@ pub(crate) fn scope_source_edits<V: GraphView>(
             if effect != SourceEdit::Text && attr.kind() == RefKind::Embed && attr.is_test() {
                 continue;
             }
-            // Updating an existing test body doesn't change membership of
-            // any task glob. The actual harness remains a test seed.
-            if effect == SourceEdit::TestBody && attr.kind() == RefKind::FsReadDir {
-                continue;
-            }
             if effect != SourceEdit::Tests && g.lang(NodeId(reader)) == Some("task-members") {
                 continue;
             }

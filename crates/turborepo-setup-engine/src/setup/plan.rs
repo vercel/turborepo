@@ -542,3 +542,11 @@ fn recheck(
     sources.ensure_current()?;
     provision::storage(discovery.snapshot_root()?.as_std_path())
 }
+
+#[cfg(all(
+    test,
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))
+))]
+#[path = "plan_tests.rs"]
+mod tests;
