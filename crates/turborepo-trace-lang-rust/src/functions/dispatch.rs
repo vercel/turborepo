@@ -190,6 +190,7 @@ impl Sources {
                     .segments
                     .iter()
                     .any(|segment| !matches!(segment.arguments, syn::PathArguments::None))
+                    || is_foreign_trait_path(path)
                 {
                     return None;
                 }
@@ -307,7 +308,9 @@ struct Interface {
 struct Receiver {
     owner: String,
     interface: Option<Interface>,
-    reference: bool,
+    /// `Some(false)` is a known owned value, `Some(true)` is a reference, and
+    /// `None` means the provenance could not be established.
+    reference: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -321,7 +324,7 @@ impl Value {
         Self::Instance(Receiver {
             owner,
             interface: None,
-            reference: false,
+            reference: Some(false),
         })
     }
     fn receiver(self) -> Result<Receiver, Stop> {
@@ -353,7 +356,25 @@ fn binding(pat: &Pat) -> Option<String> {
     match pat {
         Pat::Ident(p) if p.subpat.is_none() => Some(p.ident.to_string()),
         Pat::Type(p) => binding(&p.pat),
+        Pat::Reference(p) => binding(&p.pat),
         _ => None,
+    }
+}
+
+fn pattern_reference(pat: &Pat) -> bool {
+    match pat {
+        Pat::Ident(p) => p.by_ref.is_some(),
+        Pat::Type(p) => is_reference(&p.ty) || pattern_reference(&p.pat),
+        Pat::Reference(p) => pattern_reference(&p.pat),
+        _ => false,
+    }
+}
+
+fn mark_pattern_reference(pat: &Pat, value: &mut Value) {
+    if pattern_reference(pat)
+        && let Value::Instance(receiver) = value
+    {
+        receiver.reference = Some(true);
     }
 }
 
@@ -370,6 +391,83 @@ fn is_reference(ty: &Type) -> bool {
         Type::Paren(paren) => is_reference(&paren.elem),
         _ => false,
     }
+}
+
+fn is_foreign_trait_path(path: &syn::Path) -> bool {
+    path.segments.first().is_some_and(|segment| {
+        matches!(
+            segment.ident.to_string().as_str(),
+            "std" | "core" | "alloc" | "prelude"
+        )
+    })
+}
+
+fn is_prelude_trait_name(interface: &str) -> bool {
+    matches!(
+        interface.rsplit("::").next().unwrap_or(interface),
+        "Clone"
+            | "Copy"
+            | "Default"
+            | "Drop"
+            | "Eq"
+            | "PartialEq"
+            | "Ord"
+            | "PartialOrd"
+            | "Hash"
+            | "Debug"
+            | "Display"
+            | "From"
+            | "Into"
+            | "TryFrom"
+            | "TryInto"
+            | "AsRef"
+            | "AsMut"
+            | "Borrow"
+            | "BorrowMut"
+            | "ToOwned"
+            | "ToString"
+            | "IntoIterator"
+            | "Iterator"
+            | "Extend"
+            | "FromIterator"
+    )
+}
+
+fn is_prelude_method(name: &str) -> bool {
+    matches!(
+        name,
+        "clone"
+            | "clone_from"
+            | "clone_into"
+            | "from"
+            | "into"
+            | "try_from"
+            | "try_into"
+            | "as_ref"
+            | "as_mut"
+            | "borrow"
+            | "borrow_mut"
+            | "to_owned"
+            | "to_string"
+            | "into_iter"
+            | "default"
+            | "drop"
+            | "eq"
+            | "ne"
+            | "partial_cmp"
+            | "lt"
+            | "le"
+            | "gt"
+            | "ge"
+            | "cmp"
+            | "hash"
+            | "fmt"
+            | "deref"
+            | "deref_mut"
+            | "next"
+            | "size_hint"
+            | "nth"
+    )
 }
 
 impl Dispatch<'_> {
@@ -423,7 +521,8 @@ impl Dispatch<'_> {
                     if init.diverge.is_some() {
                         return Err(Stop::Unknown);
                     }
-                    let value = self.expr(scope, &init.expr, &vars, depth, generics)?;
+                    let mut value = self.expr(scope, &init.expr, &vars, depth, generics)?;
+                    mark_pattern_reference(&local.pat, &mut value);
                     vars.insert(binding(&local.pat).ok_or(Stop::Unknown)?, value);
                     Value::Plain
                 }
@@ -511,8 +610,8 @@ impl Dispatch<'_> {
             };
             if let Value::Instance(r) = &mut value {
                 r.interface = self.interface(location, sig, &param.ty);
-                if is_reference(&param.ty) {
-                    r.reference = true;
+                if is_reference(&param.ty) || pattern_reference(&param.pat) {
+                    r.reference = Some(true);
                 }
             }
             bound.insert(binding(&param.pat).ok_or(Stop::Unknown)?, value);
@@ -532,7 +631,7 @@ impl Dispatch<'_> {
             if let syn::ReturnType::Type(_, ty) = &sig.output
                 && is_reference(ty)
             {
-                receiver.reference = true;
+                receiver.reference = Some(true);
             }
             if receiver
                 .interface
@@ -563,7 +662,7 @@ impl Dispatch<'_> {
             Expr::Reference(r) => {
                 let mut value = self.expr(scope, &r.expr, vars, depth + 1, generics)?;
                 if let Value::Instance(receiver) = &mut value {
-                    receiver.reference = true;
+                    receiver.reference = Some(true);
                 }
                 Ok(value)
             }
@@ -599,10 +698,11 @@ impl Dispatch<'_> {
                 let receiver = self
                     .expr(scope, &call.receiver, vars, depth + 1, generics)?
                     .receiver()?;
-                if receiver.reference && call.method == "clone" {
+                if call.method == "clone" && receiver.reference != Some(false) {
                     // A reference's `.clone()` uses the standard blanket impl
                     // and keeps the reference. Never model it as a local
-                    // by-value clone that returns a different concrete type.
+                    // by-value clone that returns a different concrete type,
+                    // and keep unknown provenance conservative.
                     return Err(Stop::Unknown);
                 }
                 let args = call
@@ -612,6 +712,18 @@ impl Dispatch<'_> {
                     .collect::<Result<Vec<_>, _>>()?;
                 let key = (receiver.owner.clone(), call.method.to_string());
                 let candidates = self.implementations.get(&key);
+                if !self.inherent.contains_key(&key)
+                    && let Some(methods) = candidates
+                    && (is_prelude_method(&call.method.to_string())
+                        || methods
+                            .keys()
+                            .any(|interface| is_prelude_trait_name(interface)))
+                {
+                    // Prelude traits and blanket impls are visible everywhere
+                    // but are not modeled in the local method table. Never
+                    // accept a local trait candidate for those method names.
+                    return Err(Stop::Unknown);
+                }
                 let method = match (self.inherent.get(&key), candidates) {
                     (Some(m), None) => Some(m),
                     (None, Some(ms)) if ms.len() == 1 => ms.values().next(),
@@ -624,17 +736,17 @@ impl Dispatch<'_> {
                 };
                 let &(location, f) = method.ok_or(Stop::Unknown)?;
                 let method_receiver = f.sig.receiver().ok_or(Stop::Unknown)?;
-                if receiver.reference && method_receiver.reference.is_none() {
+                let method_borrows =
+                    method_receiver.reference.is_some() || is_reference(&method_receiver.ty);
+                if receiver.reference != Some(false) && !method_borrows {
                     // A reference cannot call a method that consumes its
                     // referent by value; the standard blanket impl may apply
                     // instead, so keep the test.
                     return Err(Stop::Unknown);
                 }
                 let mut this = Value::instance(receiver.owner);
-                if method_receiver.reference.is_some()
-                    && let Value::Instance(receiver) = &mut this
-                {
-                    receiver.reference = true;
+                if let Value::Instance(receiver) = &mut this {
+                    receiver.reference = Some(method_borrows);
                 }
                 let vars = [("self".into(), this.clone()), ("Self".into(), this)].into();
                 self.invoke(location, &f.sig, &f.block, vars, args, depth)

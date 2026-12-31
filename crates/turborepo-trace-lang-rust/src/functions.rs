@@ -4261,6 +4261,85 @@ fn helper() -> Source<{ include_str!("tests/prices.rs").len() }> { Source }
     }
 
     #[test]
+    fn dispatch_retains_calls_after_ref_pattern_clone_dispatch() {
+        let source = r#"
+            trait CloneInto { fn clone(self) -> Other; }
+            struct Db;
+            struct Other;
+            impl CloneInto for Db { fn clone(self) -> Other { Other } }
+            impl Other { fn check(&self) {} }
+            impl Db { fn check(&self) { 1; } }
+            #[test] fn direct() { Db.check(); }
+            #[test] fn affected() { let ref db = Db; let cloned = db.clone(); cloned.check(); }
+            #[test] fn typed() { let db: &Db = &Db; let cloned = db.clone(); cloned.check(); }
+            #[test] fn unrelated() { 4; }
+        "#;
+        let Some(plan) = edit(source, &source.replace("1;", "2;")) else {
+            panic!("missing dispatch plan")
+        };
+        assert_eq!(
+            plan.selected["lib.rs"],
+            ["affected", "direct", "typed"],
+            "ref and typed reference bindings must keep clone tests selected"
+        );
+        assert_eq!(plan.skip, ["unrelated".into()].into());
+    }
+
+    #[test]
+    fn dispatch_retains_calls_after_typed_receiver_clone_dispatch() {
+        let source = r#"
+            trait CloneInto { fn clone(self) -> Other; }
+            struct Db;
+            struct Other;
+            impl CloneInto for Db { fn clone(self) -> Other { Other } }
+            impl Other { fn check(&self) {} }
+            impl Db {
+                fn check(&self) { 1; }
+                fn run(self: &Self) { let cloned = self.clone(); cloned.check(); }
+            }
+            #[test] fn direct() { Db.check(); }
+            #[test] fn affected() { Db.run(); }
+            #[test] fn unrelated() { 4; }
+        "#;
+        let Some(plan) = edit(source, &source.replace("1;", "2;")) else {
+            panic!("missing dispatch plan")
+        };
+        assert_eq!(
+            plan.selected["lib.rs"],
+            ["affected", "direct"],
+            "typed &Self receivers must keep clone tests selected"
+        );
+        assert_eq!(plan.skip, ["unrelated".into()].into());
+    }
+
+    #[test]
+    fn dispatch_retains_calls_after_prelude_conversion_trait_candidates() {
+        let source = r#"
+            trait Convert { fn into(self) -> Other; }
+            struct Db;
+            struct Other;
+            impl Convert for Db { fn into(self) -> Other { Other } }
+            impl Other { fn check(&self) {} }
+            impl Db { fn check(&self) { 1; } }
+            mod tests {
+                use super::Db;
+                #[test] fn affected() { let db: Db = Db.into(); db.check(); }
+            }
+            #[test] fn direct() { Db.check(); }
+            #[test] fn unrelated() { 4; }
+        "#;
+        let Some(plan) = edit(source, &source.replace("1;", "2;")) else {
+            panic!("missing dispatch plan")
+        };
+        assert_eq!(
+            plan.selected["lib.rs"],
+            ["direct", "tests::affected"],
+            "prelude conversion names must not use unrelated local trait candidates"
+        );
+        assert_eq!(plan.skip, ["unrelated".into()].into());
+    }
+
+    #[test]
     fn dispatch_offsets_are_local_to_each_file() {
         let mut index = Index::default();
         let root = "trait Save {fn save(&self);} mod a; mod b; #[test] fn one() { a::Db.save(); } \
