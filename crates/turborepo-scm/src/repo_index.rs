@@ -46,7 +46,7 @@ impl RepoGitIndex {
 
     #[tracing::instrument(skip(git))]
     fn new_from_gix_index(git: &GitRepo) -> Result<Self, Error> {
-        use rayon::prelude::*;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         let git_dir = crate::worktree::resolve_git_dir(git.root())?;
         let index_path = git_dir.join_component("index");
@@ -106,64 +106,178 @@ impl RepoGitIndex {
         #[cfg(windows)]
         let listed_stats = listed_stats(git.root(), &index);
 
-        let classified: Vec<Result<EntryClassification, Error>> = index
-            .entries()
-            .par_iter()
-            .enumerate()
-            .filter(|(_, e)| !e.mode.is_submodule())
-            .map_init(
-                || attrs.map(|a| a.new_outcome()),
-                |attr_outcome, (_entry_index, e)| {
-                    let path_bytes = e.path(&index);
-                    let rel_path = match parse_git_path(path_bytes, "git index path")? {
-                        Ok(path) => path,
-                        Err(path) => return Ok(EntryClassification::Unsupported(path)),
-                    };
+        let entries = index.entries();
+        let num_threads = rayon::current_num_threads().max(1);
 
-                    #[cfg(windows)]
-                    if let Some(fs_stat) = &listed_stats[_entry_index]
-                        && e.stat.matches(fs_stat, stat_opts)
-                        && !e.stat.is_racy(index_timestamp, stat_opts)
-                    {
-                        return clean_entry(e, rel_path);
-                    }
+        // Phase 1: chunked flat workers for fast stat checks without per-file
+        // atomic contention. Small stat-stale entries (<= 64 KiB) are verified
+        // inline while their inode/dentry is hot; larger stat-stale files are
+        // deferred to Phase 2 for per-file dynamic load balancing.
+        let mut ordered_chunks: Vec<StatChunkOutput> = if num_entries == 0 {
+            Vec::new()
+        } else {
+            const MIN_STAT_CHUNK_SIZE: usize = 64;
+            const MAX_STAT_CHUNK_SIZE: usize = 512;
+            const LARGE_STALE_FILE_BYTES: u64 = 64 * 1024;
 
-                    // Git index paths are normalized repo-relative paths, so avoid
-                    // per-entry path_clean normalization before stat calls.
-                    let abs_path = git.root().join_unix_path_unchecked(&rel_path);
+            let chunk_size =
+                (num_entries / (num_threads * 8)).clamp(MIN_STAT_CHUNK_SIZE, MAX_STAT_CHUNK_SIZE);
+            let num_chunks = num_entries.div_ceil(chunk_size);
+            let stat_workers = num_threads.min(num_chunks);
+            let next_chunk = AtomicUsize::new(0);
+            let stat_failed = AtomicBool::new(false);
 
-                    match gix_index::fs::Metadata::from_path_no_follow(abs_path.as_std_path()) {
-                        Ok(fs_meta) => {
-                            let fs_stat =
-                                gix_index::entry::Stat::from_fs(&fs_meta).map_err(|err| {
-                                    Error::git_error(format!(
-                                        "failed to convert stat for {}: {}",
-                                        rel_path, err
-                                    ))
-                                })?;
+            let worker_chunks: Vec<Vec<(usize, Result<StatChunkOutput, Error>)>> =
+                crate::parallel::run_flat_workers(stat_workers, Vec::new, |local_chunks| {
+                    let mut attr_outcome = attrs.map(|a| a.new_outcome());
+                    loop {
+                        if stat_failed.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let chunk_idx = next_chunk.fetch_add(1, Ordering::Relaxed);
+                        let start = chunk_idx * chunk_size;
+                        if start >= num_entries {
+                            break;
+                        }
+                        let end = (start + chunk_size).min(num_entries);
+                        let mut out = StatChunkOutput::default();
+                        let mut chunk_err = None;
 
-                            let stat_matches = e.stat.matches(&fs_stat, stat_opts);
-                            let is_racy = e.stat.is_racy(index_timestamp, stat_opts);
+                        for (offset, e) in entries[start..end].iter().enumerate() {
+                            let entry_index = start + offset;
+                            if e.mode.is_submodule() {
+                                continue;
+                            }
+                            let path_bytes = e.path(&index);
+                            let rel_path = match parse_git_path(path_bytes, "git index path") {
+                                Ok(Ok(path)) => path,
+                                Ok(Err(path)) => {
+                                    out.unsupported.push(path);
+                                    continue;
+                                }
+                                Err(err) => {
+                                    chunk_err = Some(err);
+                                    break;
+                                }
+                            };
 
-                            if !stat_matches || is_racy {
-                                let text_attr = match (attrs, attr_outcome.as_mut()) {
-                                    (Some(a), Some(o)) => {
-                                        a.resolve_text_attr_with(rel_path.as_str(), o)
+                            #[cfg(windows)]
+                            if let Some(fs_stat) = &listed_stats[entry_index]
+                                && e.stat.matches(fs_stat, stat_opts)
+                                && !e.stat.is_racy(index_timestamp, stat_opts)
+                            {
+                                match clean_entry_oid(e, &rel_path) {
+                                    Ok(oid) => {
+                                        out.clean.push((entry_index, rel_path, oid));
+                                        continue;
                                     }
-                                    _ => crate::crlf::TextAttr::Unspecified,
-                                };
-                                return Ok(verify_candidate(
-                                    e, rel_path, &abs_path, &fs_meta, text_attr,
-                                ));
+                                    Err(err) => {
+                                        chunk_err = Some(err);
+                                        break;
+                                    }
+                                }
                             }
 
-                            clean_entry(e, rel_path)
+                            // Git index paths are normalized repo-relative paths, so avoid
+                            // per-entry path_clean normalization before stat calls.
+                            let abs_path = git.root().join_unix_path_unchecked(&rel_path);
+
+                            match gix_index::fs::Metadata::from_path_no_follow(
+                                abs_path.as_std_path(),
+                            ) {
+                                Ok(fs_meta) => {
+                                    let fs_stat = match gix_index::entry::Stat::from_fs(&fs_meta) {
+                                        Ok(stat) => stat,
+                                        Err(err) => {
+                                            chunk_err = Some(Error::git_error(format!(
+                                                "failed to convert stat for {}: {}",
+                                                rel_path, err
+                                            )));
+                                            break;
+                                        }
+                                    };
+
+                                    let stat_matches = e.stat.matches(&fs_stat, stat_opts);
+                                    let is_racy = e.stat.is_racy(index_timestamp, stat_opts);
+
+                                    if !stat_matches || is_racy {
+                                        if fs_meta.is_file()
+                                            && !fs_meta.is_symlink()
+                                            && fs_meta.len() > LARGE_STALE_FILE_BYTES
+                                        {
+                                            out.stale.push(StaleCandidate {
+                                                entry_index,
+                                                rel_path,
+                                                abs_path,
+                                                fs_meta,
+                                            });
+                                        } else {
+                                            let text_attr = match (attrs, attr_outcome.as_mut()) {
+                                                (Some(a), Some(o)) => {
+                                                    a.resolve_text_attr_with(rel_path.as_str(), o)
+                                                }
+                                                _ => crate::crlf::TextAttr::Unspecified,
+                                            };
+                                            match verify_candidate(
+                                                e, &abs_path, &fs_meta, text_attr,
+                                            ) {
+                                                VerifiedOutcome::Clean { oid, diff_safe } => {
+                                                    match diff_safe {
+                                                        DiffSafety::Safe => {}
+                                                        DiffSafety::SafeIfEolInert => {
+                                                            out.eol_sensitive_count += 1;
+                                                        }
+                                                        DiffSafety::Unsafe => {
+                                                            out.diff_unsafe_count += 1;
+                                                            if out.diff_unsafe_paths.len() < 5 {
+                                                                out.diff_unsafe_paths
+                                                                    .push(rel_path.clone());
+                                                            }
+                                                        }
+                                                    }
+                                                    out.clean.push((entry_index, rel_path, oid));
+                                                }
+                                                VerifiedOutcome::Modified => {
+                                                    out.modified.push(rel_path);
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        match clean_entry_oid(e, &rel_path) {
+                                            Ok(oid) => out.clean.push((entry_index, rel_path, oid)),
+                                            Err(err) => {
+                                                chunk_err = Some(err);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(_) => out.deleted.push(rel_path),
+                            }
                         }
-                        Err(_) => Ok(EntryClassification::Deleted { path: rel_path }),
+
+                        if let Some(err) = chunk_err {
+                            stat_failed.store(true, Ordering::Relaxed);
+                            local_chunks.push((chunk_idx, Err(err)));
+                            break;
+                        }
+                        local_chunks.push((chunk_idx, Ok(out)));
                     }
-                },
-            )
-            .collect();
+                });
+
+            let mut all_chunks: Vec<(usize, Result<StatChunkOutput, Error>)> =
+                Vec::with_capacity(num_chunks);
+            for chunks in worker_chunks {
+                all_chunks.extend(chunks);
+            }
+            all_chunks.sort_unstable_by_key(|(chunk_idx, _)| *chunk_idx);
+
+            let mut ordered = Vec::with_capacity(all_chunks.len());
+            for (_, chunk) in all_chunks {
+                ordered.push(chunk?);
+            }
+            ordered
+        };
 
         let mut ls_tree_hashes = SortedGitHashes::with_capacity(num_entries);
         let mut status_entries = Vec::new();
@@ -172,42 +286,109 @@ impl RepoGitIndex {
         let mut diff_unsafe_count = 0usize;
         let mut eol_sensitive_count = 0usize;
 
-        for result in classified {
-            match result? {
-                EntryClassification::Clean {
-                    path,
-                    oid,
-                    diff_safe,
-                } => {
-                    match diff_safe {
-                        DiffSafety::Safe => {}
-                        DiffSafety::SafeIfEolInert => eol_sensitive_count += 1,
-                        DiffSafety::Unsafe => {
-                            diff_skip_blocked = true;
-                            diff_unsafe_count += 1;
-                            if diff_unsafe_count <= 5 {
-                                debug!("diff-unsafe verified entry: {path}");
-                            }
-                        }
-                    }
-                    ls_tree_hashes.push((path, oid));
-                }
-                EntryClassification::Modified { path } => {
-                    status_entries.push(RepoStatusEntry {
-                        path,
-                        is_delete: false,
-                        is_untracked: false,
-                    });
-                }
-                EntryClassification::Deleted { path } => {
-                    status_entries.push(RepoStatusEntry {
-                        path,
-                        is_delete: true,
-                        is_untracked: false,
-                    });
-                }
-                EntryClassification::Unsupported(path) => unsupported_paths.push(path),
+        // Phase 2: dynamically dispatch stat-stale entries one file at a time
+        // so large files load-balance across all workers.
+        let total_stale: usize = ordered_chunks.iter().map(|c| c.stale.len()).sum();
+        let mut stale_candidates = Vec::with_capacity(total_stale);
+        let mut stale_outcomes = Vec::new();
+        if total_stale > 0 {
+            for chunk in &mut ordered_chunks {
+                stale_candidates.append(&mut chunk.stale);
             }
+
+            let stale_workers = num_threads.min(stale_candidates.len());
+            let next_stale = AtomicUsize::new(0);
+            let stale_results: Vec<Vec<(usize, VerifiedOutcome)>> =
+                crate::parallel::run_flat_workers(stale_workers, Vec::new, |local_results| {
+                    let mut attr_outcome = attrs.map(|a| a.new_outcome());
+                    loop {
+                        let i = next_stale.fetch_add(1, Ordering::Relaxed);
+                        let Some(candidate) = stale_candidates.get(i) else {
+                            break;
+                        };
+                        let e = &entries[candidate.entry_index];
+                        let text_attr = match (attrs, attr_outcome.as_mut()) {
+                            (Some(a), Some(o)) => {
+                                a.resolve_text_attr_with(candidate.rel_path.as_str(), o)
+                            }
+                            _ => crate::crlf::TextAttr::Unspecified,
+                        };
+                        let outcome =
+                            verify_candidate(e, &candidate.abs_path, &candidate.fs_meta, text_attr);
+                        local_results.push((i, outcome));
+                    }
+                });
+
+            stale_outcomes.resize(stale_candidates.len(), VerifiedOutcome::Modified);
+            for batch in stale_results {
+                for (i, outcome) in batch {
+                    stale_outcomes[i] = outcome;
+                }
+            }
+        }
+
+        // Merge Phase 1 clean entries and Phase 2 verified entries in
+        // git-index order so `ls_tree_hashes` stays sorted without string
+        // comparisons or extra clones.
+        let mut stale_iter = stale_candidates.into_iter().zip(stale_outcomes).peekable();
+        for chunk in ordered_chunks {
+            eol_sensitive_count += chunk.eol_sensitive_count;
+            if chunk.diff_unsafe_count > 0 {
+                diff_skip_blocked = true;
+                let logged = chunk.diff_unsafe_paths.len();
+                for path in chunk.diff_unsafe_paths {
+                    if diff_unsafe_count < 5 {
+                        debug!("diff-unsafe verified entry: {path}");
+                    }
+                    diff_unsafe_count += 1;
+                }
+                diff_unsafe_count += chunk.diff_unsafe_count.saturating_sub(logged);
+            }
+            for (entry_index, path, oid) in chunk.clean {
+                while stale_iter
+                    .peek()
+                    .is_some_and(|(candidate, _)| candidate.entry_index < entry_index)
+                {
+                    if let Some((candidate, outcome)) = stale_iter.next() {
+                        record_verified_outcome(
+                            candidate.rel_path,
+                            outcome,
+                            &mut ls_tree_hashes,
+                            &mut status_entries,
+                            &mut diff_skip_blocked,
+                            &mut diff_unsafe_count,
+                            &mut eol_sensitive_count,
+                        );
+                    }
+                }
+                ls_tree_hashes.push((path, oid));
+            }
+            for path in chunk.modified {
+                status_entries.push(RepoStatusEntry {
+                    path,
+                    is_delete: false,
+                    is_untracked: false,
+                });
+            }
+            for path in chunk.deleted {
+                status_entries.push(RepoStatusEntry {
+                    path,
+                    is_delete: true,
+                    is_untracked: false,
+                });
+            }
+            unsupported_paths.extend(chunk.unsupported);
+        }
+        for (candidate, outcome) in stale_iter {
+            record_verified_outcome(
+                candidate.rel_path,
+                outcome,
+                &mut ls_tree_hashes,
+                &mut status_entries,
+                &mut diff_skip_blocked,
+                &mut diff_unsafe_count,
+                &mut eol_sensitive_count,
+            );
         }
 
         if !unsupported_paths.is_empty() {
@@ -908,34 +1089,74 @@ enum DiffSafety {
     Unsafe,
 }
 
-enum EntryClassification {
-    Clean {
-        path: RelativeUnixPathBuf,
-        oid: OidHash,
-        diff_safe: DiffSafety,
-    },
-    Modified {
-        path: RelativeUnixPathBuf,
-    },
-    Deleted {
-        path: RelativeUnixPathBuf,
-    },
-    Unsupported(UnsupportedGitPath),
+struct StaleCandidate {
+    entry_index: usize,
+    rel_path: RelativeUnixPathBuf,
+    abs_path: AbsoluteSystemPathBuf,
+    fs_meta: gix_index::fs::Metadata,
 }
 
-fn clean_entry(
+#[derive(Default)]
+struct StatChunkOutput {
+    clean: Vec<(usize, RelativeUnixPathBuf, OidHash)>,
+    modified: Vec<RelativeUnixPathBuf>,
+    deleted: Vec<RelativeUnixPathBuf>,
+    unsupported: Vec<UnsupportedGitPath>,
+    stale: Vec<StaleCandidate>,
+    eol_sensitive_count: usize,
+    diff_unsafe_count: usize,
+    diff_unsafe_paths: Vec<RelativeUnixPathBuf>,
+}
+
+#[derive(Clone, Copy)]
+enum VerifiedOutcome {
+    Clean { oid: OidHash, diff_safe: DiffSafety },
+    Modified,
+}
+
+fn record_verified_outcome(
+    path: RelativeUnixPathBuf,
+    outcome: VerifiedOutcome,
+    ls_tree_hashes: &mut SortedGitHashes,
+    status_entries: &mut Vec<RepoStatusEntry>,
+    diff_skip_blocked: &mut bool,
+    diff_unsafe_count: &mut usize,
+    eol_sensitive_count: &mut usize,
+) {
+    match outcome {
+        VerifiedOutcome::Clean { oid, diff_safe } => {
+            match diff_safe {
+                DiffSafety::Safe => {}
+                DiffSafety::SafeIfEolInert => *eol_sensitive_count += 1,
+                DiffSafety::Unsafe => {
+                    *diff_skip_blocked = true;
+                    *diff_unsafe_count += 1;
+                    if *diff_unsafe_count <= 5 {
+                        debug!("diff-unsafe verified entry: {path}");
+                    }
+                }
+            }
+            ls_tree_hashes.push((path, oid));
+        }
+        VerifiedOutcome::Modified => {
+            status_entries.push(RepoStatusEntry {
+                path,
+                is_delete: false,
+                is_untracked: false,
+            });
+        }
+    }
+}
+
+fn clean_entry_oid(
     entry: &gix_index::Entry,
-    rel_path: RelativeUnixPathBuf,
-) -> Result<EntryClassification, Error> {
+    rel_path: &RelativeUnixPathBuf,
+) -> Result<OidHash, Error> {
     let mut hex_buf = [0u8; 40];
     hex::encode_to_slice(entry.id.as_bytes(), &mut hex_buf).map_err(|err| {
         Error::git_error(format!("failed to encode object id for {rel_path}: {err}"))
     })?;
-    Ok(EntryClassification::Clean {
-        path: rel_path,
-        oid: OidHash::from_hex_buf(hex_buf),
-        diff_safe: DiffSafety::Safe,
-    })
+    Ok(OidHash::from_hex_buf(hex_buf))
 }
 
 #[cfg(windows)]
@@ -943,9 +1164,10 @@ fn listed_stats(
     root: &turbopath::AbsoluteSystemPath,
     index: &gix_index::File,
 ) -> Vec<Option<gix_index::entry::Stat>> {
-    use std::collections::HashMap;
-
-    use rayon::prelude::*;
+    use std::{
+        collections::HashMap,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     let entries = index.entries();
     let mut by_dir: HashMap<&[u8], Vec<usize>> = HashMap::new();
@@ -961,16 +1183,21 @@ fn listed_stats(
         by_dir.entry(dir).or_default().push(i);
     }
 
-    let listed: Vec<(usize, gix_index::entry::Stat)> = by_dir
-        .par_iter()
-        .flat_map_iter(|(dir, indices)| {
-            let mut found = Vec::new();
+    let dirs: Vec<(&[u8], Vec<usize>)> = by_dir.into_iter().collect();
+    let workers = rayon::current_num_threads().max(1).min(dirs.len());
+    let next_dir = AtomicUsize::new(0);
+    let worker_results = crate::parallel::run_flat_workers(workers, Vec::new, |found| {
+        loop {
+            let idx = next_dir.fetch_add(1, Ordering::Relaxed);
+            let Some((dir, indices)) = dirs.get(idx) else {
+                break;
+            };
             let Ok(dir) = std::str::from_utf8(dir) else {
-                return found;
+                continue;
             };
             let abs_dir = root.as_std_path().join(dir.replace('/', "\\"));
             let Ok(read_dir) = std::fs::read_dir(&abs_dir) else {
-                return found;
+                continue;
             };
             // `DirEntry::metadata` comes from the listing itself on Windows and,
             // like `symlink_metadata`, describes links rather than their targets.
@@ -990,13 +1217,14 @@ fn listed_stats(
                     found.push((i, *stat));
                 }
             }
-            found
-        })
-        .collect();
+        }
+    });
 
     let mut stats = vec![None; entries.len()];
-    for (i, stat) in listed {
-        stats[i] = Some(stat);
+    for batch in worker_results {
+        for (i, stat) in batch {
+            stats[i] = Some(stat);
+        }
     }
     stats
 }
@@ -1016,28 +1244,25 @@ fn listed_stat(metadata: &std::fs::Metadata) -> Option<gix_index::entry::Stat> {
 
 fn verify_candidate(
     entry: &gix_index::Entry,
-    rel_path: RelativeUnixPathBuf,
     abs_path: &turbopath::AbsoluteSystemPath,
     fs_meta: &gix_index::fs::Metadata,
     text_attr: crate::crlf::TextAttr,
-) -> EntryClassification {
+) -> VerifiedOutcome {
     use gix_index::entry::Mode;
-
-    let modified = |path| EntryClassification::Modified { path };
 
     let mut hex_buf = [0u8; 40];
     if hex::encode_to_slice(entry.id.as_bytes(), &mut hex_buf).is_err() {
-        return modified(rel_path);
+        return VerifiedOutcome::Modified;
     }
     let index_oid = OidHash::from_hex_buf(hex_buf);
 
     match entry.mode {
         Mode::SYMLINK => {
             if !fs_meta.is_symlink() {
-                return modified(rel_path);
+                return VerifiedOutcome::Modified;
             }
             let Ok(target) = std::fs::read_link(abs_path.as_std_path()) else {
-                return modified(rel_path);
+                return VerifiedOutcome::Modified;
             };
             #[cfg(unix)]
             let target_bytes = {
@@ -1047,22 +1272,21 @@ fn verify_candidate(
             #[cfg(not(unix))]
             let target_bytes = match target.to_str() {
                 Some(s) => s.as_bytes().to_vec(),
-                None => return modified(rel_path),
+                None => return VerifiedOutcome::Modified,
             };
             match crate::crlf::hash_bytes_as_blob(&target_bytes) {
-                Ok(oid) if oid == index_oid => EntryClassification::Clean {
-                    path: rel_path,
+                Ok(oid) if oid == index_oid => VerifiedOutcome::Clean {
                     oid,
                     // Symlink blobs are the target string; no filters or
                     // mode bits can diverge once type and target match.
                     diff_safe: DiffSafety::Safe,
                 },
-                _ => modified(rel_path),
+                _ => VerifiedOutcome::Modified,
             }
         }
         Mode::FILE | Mode::FILE_EXECUTABLE => {
             if !fs_meta.is_file() || fs_meta.is_symlink() {
-                return modified(rel_path);
+                return VerifiedOutcome::Modified;
             }
             let stat_present = entry.stat.mtime.secs != 0;
             if stat_present
@@ -1072,15 +1296,15 @@ fn verify_candidate(
                 )
                 && fs_meta.len() % (u32::MAX as u64 + 1) != u64::from(entry.stat.size)
             {
-                return modified(rel_path);
+                return VerifiedOutcome::Modified;
             }
             let Ok((oid, outcome)) = crate::hash_object::with_emfile_retry(|| {
                 crate::crlf::hash_file_for_verification(abs_path, text_attr)
             }) else {
-                return modified(rel_path);
+                return VerifiedOutcome::Modified;
             };
             if oid != index_oid {
-                return modified(rel_path);
+                return VerifiedOutcome::Modified;
             }
 
             #[cfg(unix)]
@@ -1098,13 +1322,9 @@ fn verify_candidate(
                 DiffSafety::SafeIfEolInert
             };
 
-            EntryClassification::Clean {
-                path: rel_path,
-                oid,
-                diff_safe,
-            }
+            VerifiedOutcome::Clean { oid, diff_safe }
         }
-        _ => modified(rel_path),
+        _ => VerifiedOutcome::Modified,
     }
 }
 
@@ -2113,6 +2333,89 @@ mod tests {
                 path("pkg/untracked.ts"),
             ]
         );
+    }
+
+    #[test]
+    fn test_two_phase_preserves_sorted_ls_tree_order_with_mixed_stale_and_clean() {
+        let tempdir = TempDir::new().unwrap();
+        let root = tempdir.path();
+        git(root, &["init"]);
+        git(root, &["config", "--local", "core.autocrlf", "false"]);
+
+        // Create enough files to span multiple stat chunks and interleave
+        // clean, small stat-stale-clean (Phase 1 inline), large (> 64 KiB)
+        // stat-stale-clean (Phase 2 dynamic), modified, and deleted entries.
+        let count = 300usize;
+        let large_body = "x".repeat(70 * 1024);
+        for i in 0..count {
+            let body = if i % 15 == 0 {
+                format!("{large_body}-{i}\n")
+            } else {
+                format!("body-{i}\n")
+            };
+            write_file(root, &format!("dir/file-{i:04}.txt"), &body);
+        }
+        git(root, &["add", "."]);
+
+        // Rewrite every 3rd file with identical content (forces stat-stale
+        // verification via Phase 2 while remaining clean), modify every 10th,
+        // and delete every 17th.
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        let times = std::fs::FileTimes::new().set_modified(future);
+        for i in 0..count {
+            let p = root.join(format!("dir/file-{i:04}.txt"));
+            if i % 17 == 0 {
+                std::fs::remove_file(&p).unwrap();
+            } else if i % 10 == 0 {
+                std::fs::write(&p, format!("modified-{i}\n")).unwrap();
+            } else if i % 3 == 0 {
+                let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+                f.set_times(times).unwrap();
+            }
+        }
+
+        let git_repo = test_git_repo(root);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(8)
+            .stack_size(128 * 1024)
+            .build()
+            .unwrap();
+        let index = pool
+            .install(|| RepoGitIndex::new_tracked(&git_repo))
+            .unwrap();
+
+        assert!(
+            index.ls_tree_hashes.windows(2).all(|w| w[0].0 < w[1].0),
+            "ls_tree_hashes must remain strictly sorted after Phase 1 + Phase 2 merge"
+        );
+
+        let expected_clean = (0..count).filter(|i| i % 17 != 0 && i % 10 != 0).count();
+        assert_eq!(index.ls_tree_hashes.len(), expected_clean);
+        for i in 0..count {
+            let rel = path(&format!("dir/file-{i:04}.txt"));
+            if i % 17 == 0 {
+                assert!(
+                    index
+                        .status_entries
+                        .iter()
+                        .any(|e| e.path == rel && e.is_delete)
+                );
+            } else if i % 10 == 0 {
+                assert!(
+                    index
+                        .status_entries
+                        .iter()
+                        .any(|e| e.path == rel && !e.is_delete)
+                );
+            } else {
+                assert!(
+                    index
+                        .ls_tree_hashes
+                        .binary_search_by(|(p, _)| p.cmp(&rel))
+                        .is_ok()
+                );
+            }
+        }
     }
 }
 
