@@ -179,6 +179,13 @@ impl File {
         if local == "_" || local == "test" || builtin_macro(local) {
             return;
         }
+        if path
+            .first()
+            .is_some_and(|root| self.fixture_shadows.contains(root))
+        {
+            self.fixture_shadows.insert(local.to_owned());
+            return;
+        }
         let parts: Vec<&str> = path.iter().map(String::as_str).collect();
         let canonical = match parts.as_slice() {
             ["std" | "core", "path"] => "path",
@@ -3579,6 +3586,44 @@ use child::path;
             );
         }
         assert!(plan.skip.contains("fixture_reader"), "{plan:?}");
+        assert!(plan.skip.contains("unrelated"), "{plan:?}");
+    }
+
+    #[test]
+    fn shadowed_import_root_does_not_trust_fixture_types() {
+        let source = r#"use lib_a as std;
+use std::path::Path;
+
+#[test] fn edited() { assert_eq!(1, 1); }
+#[test] fn fixture_reader() {
+    let _ = std::fs::read_to_string("fixture.txt").unwrap();
+}
+#[test] fn root_alias_observer() {
+    let _ = std::fs::read_to_string("fixture.txt").unwrap();
+    let _ = Path::new("tests/reads.rs");
+}
+#[test] fn unrelated() {}
+"#;
+        let fixture_reads = source
+            .match_indices("read_to_string")
+            .map(|(offset, _)| offset as u32)
+            .collect();
+        let after = source.replace("1, 1", "2, 2");
+        let mut index = Index::isolated_test(fixture_reads);
+        assert!(
+            index
+                .add("tests/reads.rs", "", &after, Some(source))
+                .is_some()
+        );
+        let plan = index
+            .finish(&BTreeSet::from(["tests/reads.rs"]))
+            .expect("expected exact selection");
+        assert!(
+            plan.selected["tests/reads.rs"]
+                .iter()
+                .any(|function| function == "root_alias_observer"),
+            "{plan:?}"
+        );
         assert!(plan.skip.contains("unrelated"), "{plan:?}");
     }
 
