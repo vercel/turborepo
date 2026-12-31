@@ -1,5 +1,7 @@
 mod edit;
 mod format;
+#[cfg(test)]
+mod preservation_tests;
 
 pub use edit::{Edit, EditError, PathSegment, apply_edits};
 use jsonc_parser::{errors::ParseError, parse_to_ast};
