@@ -350,14 +350,7 @@ fn fixture_method_result(receiver: FixtureValue, method: &str) -> Option<Fixture
             _ => None,
         },
         FixtureValue::PathBuf => match method {
-            "join" | "with_file_name" | "with_extension" => Some(FixtureValue::PathBuf),
-            "parent" => Some(FixtureValue::OptionPath),
             "as_path" => Some(FixtureValue::Path),
-            "to_path_buf" => Some(FixtureValue::PathBuf),
-            "to_str" => Some(FixtureValue::OptionString),
-            "to_string_lossy" => Some(FixtureValue::String),
-            "file_name" | "file_stem" | "extension" | "display" | "components" | "ancestors"
-            | "as_os_str" => Some(FixtureValue::Other),
             _ => None,
         },
         FixtureValue::OptionPath => match method {
@@ -2761,7 +2754,7 @@ use std::io::Read as Reader;
 #[test] fn metadata_source_reader() {
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
     let _ = std::fs::read_to_string(&fixture).unwrap();
-    let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/reads.rs");
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reads.rs");
     assert_eq!(source.symlink_metadata().unwrap().len(), 10);
 }
 #[test] fn fixture_reader() {
@@ -2806,7 +2799,7 @@ use std::io::Read as Reader;
 #[test] fn aliased_metadata_reader() {{
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
     let _ = std::fs::read_to_string(&fixture).unwrap();
-    let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/reads.rs");
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reads.rs");
     let _ = metadata_file(&source).unwrap().len();
 }}
 #[test] fn fixture_reader() {{
@@ -3261,7 +3254,7 @@ use child::{name};
 #[test] fn edited() { assert_eq!(1, 1); }
 #[test] fn reads_fixture() {
     use std::string::String;
-    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
     let text = std::fs::read_to_string(&path).unwrap();
     assert_eq!(text, String::from("data"));
 }
@@ -3298,13 +3291,13 @@ use child::path;
 
 #[test] fn edited() { assert_eq!(1, 1); }
 #[test] fn fixture_reader() {
-    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
     let _ = std::fs::read_to_string(&fixture).unwrap();
 }
 #[test] fn child_source_validator() {
-    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
     let _ = std::fs::read_to_string(&fixture).unwrap();
-    let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/reads.rs");
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reads.rs");
     let _ = path::Path::from(&source);
 }
 #[test] fn unrelated() {}
@@ -3357,11 +3350,11 @@ use child::path;
 
 #[test] fn edited() { assert_eq!(1, 1); }
 #[test] fn fixture_reader() {
-    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
     let _ = std::fs::read_to_string(&fixture).unwrap();
 }
 #[test] fn shadowed_validator() {
-    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
     let _ = std::fs::read_to_string(&fixture).unwrap();
     use lib_a::Path;
     let _ = Path::new("tests/reads.rs");
@@ -3398,16 +3391,16 @@ use child::path;
 
 #[test] fn edited() { assert_eq!(1, 1); }
 #[test] fn fixture_reader() {
-    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
     let _ = std::fs::read_to_string(&fixture).unwrap();
 }
 #[test] fn qualified_observer() {
-    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
     let _ = std::fs::read_to_string(&fixture).unwrap();
     let _ = lib_a::check_source("tests/reads.rs");
 }
 #[test] fn generic_observer() {
-    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
     let _ = std::fs::read_to_string(&fixture).unwrap();
     let _ = lib_a::check_source::<()>("tests/reads.rs");
 }

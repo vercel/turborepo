@@ -1655,13 +1655,13 @@ use child::path;
 
 #[test] fn edited() { assert_eq!(1, 1); }
 #[test] fn fixture_reader() {
-    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
     let _ = std::fs::read_to_string(&fixture).unwrap();
 }
 #[test] fn child_source_validator() {
-    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
     let _ = std::fs::read_to_string(&fixture).unwrap();
-    let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/reads.rs");
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reads.rs");
     let _ = path::Path::from(&source);
 }
 #[test] fn unrelated() {}
