@@ -1813,11 +1813,10 @@ fn parallel_fragments(text: &str) -> Option<Vec<&str>> {
 
 pub(super) fn parse(bytes: &[u8]) -> Result<PnpmLockfile, Error> {
     let text = std::str::from_utf8(bytes).map_err(|error| syntax(error.to_string()))?;
-    if text.as_bytes().starts_with(&[0xef, 0xbb, 0xbf]) {
-        return Err(syntax("byte order marks are not supported"));
-    }
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut leading_documents = Vec::new();
     let mut pos = 0usize;
+    let mut parallel_checked = false;
     loop {
         if pos >= text.len() {
             if leading_documents.is_empty() {
@@ -1825,8 +1824,11 @@ pub(super) fn parse(bytes: &[u8]) -> Result<PnpmLockfile, Error> {
             }
             return Err(syntax("missing field `lockfileVersion`"));
         }
-        if let Some(fragments) = parallel_fragments(&text[pos..]) {
-            return parse_parallel_document(fragments, leading_documents);
+        if !parallel_checked {
+            parallel_checked = true;
+            if let Some(fragments) = parallel_fragments(&text[pos..]) {
+                return parse_parallel_document(fragments, leading_documents);
+            }
         }
         let Some((doc, next_pos)) = scanner::parse_document_at(text, pos).map_err(syntax)? else {
             return Err(syntax("missing field `lockfileVersion`"));
@@ -2616,6 +2618,107 @@ snapshots:
         assert!(
             PnpmLockfile::from_bytes(b"lockfileVersion: '9.0'\nimporters:\n  .: {}\nx: a: b\n")
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn preserves_utf8_bom_in_legacy_lockfiles() {
+        let yaml = b"\xef\xbb\xbflockfileVersion: '9.0'\nimporters: {}\n";
+        let lockfile = PnpmLockfile::from_bytes(yaml).expect("BOM-prefixed lockfile parses");
+        assert!(lockfile.importers.is_empty());
+    }
+
+    #[test]
+    fn accepts_flow_collections_in_block_positions() {
+        let yaml = r#"lockfileVersion: '9.0'
+importers: {}
+packages:
+  a@1.0.0:
+    resolution: {integrity: sha512-a}
+    future:
+      - {enabled: true}
+    separate:
+      {enabled: true}
+"#;
+        let lockfile = parse(yaml);
+        let package = &lockfile.packages.as_ref().unwrap()["a@1.0.0"];
+        assert_eq!(package.other["future"][0]["enabled"], Value::Bool(true));
+        assert_eq!(package.other["separate"]["enabled"], Value::Bool(true));
+
+        let root_flow = parse("{lockfileVersion: '9.0', importers: {}}");
+        assert!(root_flow.importers.is_empty());
+    }
+
+    #[test]
+    fn preserves_blank_lines_beside_more_indented_folded_content() {
+        let yaml = r#"lockfileVersion: '9.0'
+importers: {}
+packages:
+  a@1.0.0:
+    resolution: {integrity: sha512-a}
+    deprecated: >
+      first
+       code
+
+      last
+    leading_blank: >
+      first
+
+       code
+"#;
+        let lockfile = parse(yaml);
+        let package = &lockfile.packages.as_ref().unwrap()["a@1.0.0"];
+        assert_eq!(
+            package.other["deprecated"],
+            Value::String("first\n code\n\nlast\n".into())
+        );
+        assert_eq!(
+            package.other["leading_blank"],
+            Value::String("first\n\n code\n".into())
+        );
+    }
+
+    #[test]
+    fn rejects_deep_property_only_continuations() {
+        let mut yaml = String::from(
+            "lockfileVersion: '9.0'\nimporters:\n  .: {}\nsettings:\n  futureSetting: &a0\n",
+        );
+        for index in 1..600 {
+            yaml.push_str(&" ".repeat(2 + index));
+            yaml.push_str(&format!("&a{index}\n"));
+        }
+        let result = std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(move || PnpmLockfile::from_bytes(yaml.as_bytes()))
+            .unwrap()
+            .join()
+            .unwrap();
+        let err = result.unwrap_err();
+        assert!(
+            err.to_string().contains("nesting exceeds"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn many_leading_documents_do_not_rescan_remaining_stream() {
+        let mut yaml = String::new();
+        for _ in 0..150_000 {
+            yaml.push_str("--- x\n");
+        }
+        for _ in 0..4096 {
+            yaml.push_str("# ");
+            yaml.push_str(&"c".repeat(60));
+            yaml.push('\n');
+        }
+        yaml.push_str("---\nlockfileVersion: '9.0'\nimporters:\n  .: {}\n");
+        let started = std::time::Instant::now();
+        let lockfile = parse(&yaml);
+        assert_eq!(lockfile.leading_documents.len(), 150_000);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "leading document parsing took {:?}",
+            started.elapsed()
         );
     }
 

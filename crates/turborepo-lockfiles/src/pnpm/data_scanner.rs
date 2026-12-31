@@ -61,19 +61,21 @@ struct Parser<'a> {
 }
 
 pub(super) fn parse_documents(text: &str) -> PResult<Vec<Document<'_>>> {
+    let pos = if text.as_bytes().starts_with(&[0xef, 0xbb, 0xbf]) {
+        3
+    } else {
+        0
+    };
     let mut parser = Parser {
         text,
         bytes: text.as_bytes(),
-        pos: 0,
+        pos,
         pending: None,
         events: Vec::with_capacity(text.len() / 8),
         tags: Vec::new(),
         anchors: HashMap::new(),
         depth: 0,
     };
-    if parser.bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
-        return Err(syntax("byte order marks are not supported"));
-    }
     parser.parse_stream()
 }
 
@@ -81,6 +83,11 @@ pub(super) fn parse_document_at(
     text: &str,
     start: usize,
 ) -> PResult<Option<(Document<'_>, usize)>> {
+    let start = if start == 0 && text.as_bytes().starts_with(&[0xef, 0xbb, 0xbf]) {
+        3
+    } else {
+        start
+    };
     let mut parser = Parser {
         text,
         bytes: text.as_bytes(),
@@ -466,7 +473,7 @@ impl<'a> Parser<'a> {
 
         if let Some((start, end)) = root_inline {
             let inline = &self.text[start..end];
-            let starts_flow = matches!(inline.as_bytes().first(), Some(b'{' | b'['));
+            let starts_flow = starts_flow_collection(inline);
             if is_seq_item(inline)
                 || is_explicit_key(inline)
                 || (!starts_flow && find_mapping_key(inline).is_some())
@@ -480,7 +487,9 @@ impl<'a> Parser<'a> {
             let text = self.line_text(line);
             if is_seq_item(text) {
                 self.parse_block_sequence(indent, None, NO_TAG)?;
-            } else if is_explicit_key(text) || find_mapping_key(text).is_some() {
+            } else if !starts_flow_collection(text)
+                && (is_explicit_key(text) || find_mapping_key(text).is_some())
+            {
                 self.parse_block_mapping(indent, None, NO_TAG)?;
             } else {
                 let line = self.take_line()?;
@@ -521,7 +530,9 @@ impl<'a> Parser<'a> {
         let indent = line.indent;
         if is_seq_item(text) {
             self.parse_block_sequence(indent, None, NO_TAG)
-        } else if is_explicit_key(text) || find_mapping_key(text).is_some() {
+        } else if !starts_flow_collection(text)
+            && (is_explicit_key(text) || find_mapping_key(text).is_some())
+        {
             self.parse_block_mapping(indent, None, NO_TAG)
         } else {
             let line = self.take_line()?;
@@ -594,7 +605,9 @@ impl<'a> Parser<'a> {
                     ..line
                 };
                 self.parse_block_sequence(content_col, Some(virtual_line), NO_TAG)?;
-            } else if is_explicit_key(rest) || find_mapping_key(rest).is_some() {
+            } else if !starts_flow_collection(rest)
+                && (is_explicit_key(rest) || find_mapping_key(rest).is_some())
+            {
                 let virtual_line = Line {
                     indent: content_col,
                     start: p,
@@ -738,7 +751,9 @@ impl<'a> Parser<'a> {
                         ..line
                     };
                     self.parse_block_sequence(content_col, Some(virtual_line), NO_TAG)?;
-                } else if is_explicit_key(rest) || find_mapping_key(rest).is_some() {
+                } else if !starts_flow_collection(rest)
+                    && (is_explicit_key(rest) || find_mapping_key(rest).is_some())
+                {
                     let content_col = p - line.line_start;
                     let virtual_line = Line {
                         indent: content_col,
@@ -807,6 +822,12 @@ impl<'a> Parser<'a> {
             line_end
         };
         Ok(())
+    }
+
+    fn parse_property_continuation(&mut self, indent: usize) -> PResult<()> {
+        let next = self.take_line()?;
+        let parsed = self.parse_node_at(next.start, indent, Ctx::BlockValue, next.end)?;
+        self.finish_block_node(parsed)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -881,13 +902,15 @@ impl<'a> Parser<'a> {
                     let next_indent = next.indent;
                     if is_seq_item(next_text) {
                         self.parse_block_sequence(next_indent, None, tag_idx)?;
-                    } else if is_explicit_key(next_text) || find_mapping_key(next_text).is_some() {
+                    } else if !starts_flow_collection(next_text)
+                        && (is_explicit_key(next_text) || find_mapping_key(next_text).is_some())
+                    {
                         self.parse_block_mapping(next_indent, None, tag_idx)?;
                     } else {
-                        let next = self.take_line()?;
-                        let parsed =
-                            self.parse_node_at(next.start, next_indent, Ctx::BlockValue, next.end)?;
-                        self.finish_block_node(parsed)?;
+                        self.enter()?;
+                        let result = self.parse_property_continuation(next_indent);
+                        self.leave();
+                        result?;
                     }
                     return Ok(ParsedEnd::LineStart(self.pos));
                 }
@@ -1483,7 +1506,10 @@ impl<'a> Parser<'a> {
                         result.push('\n');
                     }
                 } else if pending_breaks > 0 {
-                    for _ in 0..pending_breaks {
+                    let more_indented = content.starts_with([' ', '\t']);
+                    let breaks =
+                        pending_breaks + usize::from(previous_more_indented || more_indented);
+                    for _ in 0..breaks {
                         result.push('\n');
                     }
                 } else {
@@ -1863,6 +1889,39 @@ fn is_flow_sep(next: Option<u8>) -> bool {
 
 fn is_prop_end(b: u8) -> bool {
     b.is_ascii_whitespace() || matches!(b, b',' | b'[' | b']' | b'{' | b'}' | b'#')
+}
+
+fn starts_flow_collection(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut p = 0usize;
+    loop {
+        while p < bytes.len() && matches!(bytes[p], b' ' | b'\t') {
+            p += 1;
+        }
+        match bytes.get(p) {
+            Some(b'{' | b'[') => return true,
+            Some(b'&') => {
+                p += 1;
+                while p < bytes.len() && !is_prop_end(bytes[p]) {
+                    p += 1;
+                }
+            }
+            Some(b'!') => {
+                p += 1;
+                if bytes.get(p) == Some(&b'<') {
+                    let Some(rel) = memchr::memchr(b'>', &bytes[p + 1..]) else {
+                        return false;
+                    };
+                    p += rel + 2;
+                } else {
+                    while p < bytes.len() && !is_prop_end(bytes[p]) {
+                        p += 1;
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
 }
 
 fn is_flow_prop_end(b: u8) -> bool {
