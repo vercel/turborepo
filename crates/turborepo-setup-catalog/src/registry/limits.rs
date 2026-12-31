@@ -476,9 +476,8 @@ pub(super) fn decode_binary(yaml: &str) -> Result<Cow<'_, str>, Problem> {
             if let Some(out) = out.as_mut() {
                 out.push_str(line);
             }
-            let trimmed = line.trim_end();
-            if trimmed.ends_with('|') || trimmed.ends_with('>') {
-                block_indent = Some(indent);
+            if let Some(active) = block_scalar_parent_indent(line) {
+                block_indent = Some(active);
             }
             index += 1;
             continue;
@@ -487,6 +486,7 @@ pub(super) fn decode_binary(yaml: &str) -> Result<Cow<'_, str>, Problem> {
         let column = line[..at].chars().count() + 1;
         let after = &line[at + "!!binary".len()..];
         let trimmed = after.trim_start_matches([' ', '\t']);
+        let trimmed_eol = trimmed.trim_end_matches(['\r', '\n']);
         let value_start = at + "!!binary".len() + (after.len() - trimmed.len());
         let mut is_block = false;
         let (value_text, consumed_lines, token_end) = if let Some(rest) = trimmed.strip_prefix('"')
@@ -501,19 +501,30 @@ pub(super) fn decode_binary(yaml: &str) -> Result<Cow<'_, str>, Problem> {
             };
             (rest[..end].to_owned(), 1, value_start + 1 + end + 1)
         } else if let Some(rest) = trimmed.strip_prefix('\'') {
-            let end = rest.find('\'').unwrap_or(rest.len());
+            let Some(end) = find_single_quote_end(rest) else {
+                return Err(Problem::Malformed {
+                    at: Some(Position {
+                        line: line_no as u64,
+                        column: column as u64,
+                    }),
+                });
+            };
             (rest[..end].to_owned(), 1, value_start + 1 + end + 1)
-        } else if trimmed.starts_with('|') || trimmed.starts_with('>') || trimmed.is_empty() {
+        } else if trimmed_eol.starts_with('|')
+            || trimmed_eol.starts_with('>')
+            || trimmed_eol.is_empty()
+        {
             is_block = true;
+            let active = node_parent_indent(line);
             let mut block = String::new();
             let mut used = 1;
             while index + used < lines.len() {
                 let next = lines[index + used];
-                let next_indent = next.len() - next.trim_start_matches(' ').len();
+                let next_indent = leading_spaces(next);
                 if next.trim().is_empty() {
                     block.push('\n');
                     used += 1;
-                } else if next_indent > indent {
+                } else if next_indent > active {
                     block.push_str(next.trim());
                     block.push('\n');
                     used += 1;
@@ -523,8 +534,8 @@ pub(super) fn decode_binary(yaml: &str) -> Result<Cow<'_, str>, Problem> {
             }
             (block, used, line.trim_end_matches(['\r', '\n']).len())
         } else {
-            let end = trimmed.find(" #").unwrap_or(trimmed.len());
-            (trimmed[..end].trim().to_owned(), 1, value_start + end)
+            let end = trimmed_eol.find(" #").unwrap_or(trimmed_eol.len());
+            (trimmed_eol[..end].trim().to_owned(), 1, value_start + end)
         };
         let bytes = decode_base64(&value_text).map_err(|()| Problem::Malformed {
             at: Some(Position {
@@ -565,17 +576,31 @@ pub(super) fn decode_binary(yaml: &str) -> Result<Cow<'_, str>, Problem> {
     })
 }
 
-fn tag_position(line: &str) -> Option<usize> {
+fn leading_spaces(line: &str) -> usize {
+    line.as_bytes().iter().take_while(|&&b| b == b' ').count()
+}
+
+fn node_parent_indent(line: &str) -> usize {
+    let indent = leading_spaces(line);
+    let rest = &line[indent..];
+    if let Some(after_dash) = rest.strip_prefix("- ") {
+        let after = after_dash.trim_start_matches([' ', '\t']);
+        let extra = after_dash.len() - after.len();
+        if after.starts_with("!!binary") || after.starts_with('|') || after.starts_with('>') {
+            return indent;
+        }
+        return indent + 2 + extra;
+    }
+    indent
+}
+
+fn strip_yaml_comment(line: &str) -> &str {
     let bytes = line.as_bytes();
     let mut i = 0;
     let mut in_single = false;
     let mut in_double = false;
-    let mut in_comment = false;
     while i < bytes.len() {
         let b = bytes[i];
-        if in_comment {
-            return None;
-        }
         if in_single {
             if b == b'\'' {
                 if bytes.get(i + 1) == Some(&b'\'') {
@@ -601,23 +626,167 @@ fn tag_position(line: &str) -> Option<usize> {
         match b {
             b'"' => in_double = true,
             b'\'' => in_single = true,
-            b'#' => in_comment = true,
-            b'!' if line[i..].starts_with("!!binary") => {
-                let mut before = i;
-                while before > 0 && matches!(bytes[before - 1], b' ' | b'\t') {
-                    before -= 1;
+            b'#' if i == 0 || matches!(bytes[i - 1], b' ' | b'\t') => return &line[..i],
+            _ => {}
+        }
+        i += 1;
+    }
+    line
+}
+
+fn is_block_scalar_indicator(value: &str) -> bool {
+    let mut chars = value.chars();
+    if !matches!(chars.next(), Some('|' | '>')) {
+        return false;
+    }
+    let mut chomp = false;
+    let mut indentation = false;
+    for c in chars {
+        match c {
+            ' ' | '\t' | '\r' | '\n' => {}
+            '+' | '-' if !chomp => chomp = true,
+            '1'..='9' if !indentation => indentation = true,
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn block_scalar_parent_indent(line: &str) -> Option<usize> {
+    let content = strip_yaml_comment(line.trim_end_matches(['\r', '\n']));
+    let active = node_parent_indent(content);
+    let mut rest = content.trim_start_matches([' ', '\t']);
+    while let Some(after_dash) = rest.strip_prefix("- ") {
+        let after = after_dash.trim_start_matches([' ', '\t']);
+        if is_block_scalar_indicator(after) {
+            return Some(active);
+        }
+        rest = after;
+    }
+    let bytes = rest.as_bytes();
+    let mut colon = None;
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
                 }
-                let boundary = before == 0
-                    || matches!(bytes[before - 1], b':' | b'-' | b',' | b'[' | b'{' | b'?');
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_double = true,
+            b'\'' => in_single = true,
+            b':' if bytes
+                .get(i + 1)
+                .is_none_or(|&next| matches!(next, b' ' | b'\t' | b'\r' | b'\n')) =>
+            {
+                colon = Some(i);
+                break;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let value = match colon {
+        Some(colon) => rest[colon + 1..].trim_start_matches([' ', '\t']),
+        None => rest,
+    };
+    is_block_scalar_indicator(value).then_some(active)
+}
+
+fn tag_node_boundary(line: &str, tag: usize, flow_depth: usize) -> bool {
+    let prefix = line[..tag].trim_end_matches([' ', '\t']);
+    let trimmed = prefix.trim_start_matches([' ', '\t']);
+    if trimmed.is_empty() || trimmed.ends_with(':') {
+        return true;
+    }
+    if flow_depth > 0 && matches!(trimmed.as_bytes().last(), Some(b'[' | b'{' | b',' | b'?')) {
+        return true;
+    }
+    trimmed
+        .strip_suffix('-')
+        .is_some_and(|before| before.trim_end_matches([' ', '\t']).is_empty())
+}
+
+fn tag_position(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut flow_depth = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_double = true,
+            b'\'' => in_single = true,
+            b'#' => return None,
+            b'[' | b'{' => flow_depth += 1,
+            b']' | b'}' => flow_depth = flow_depth.saturating_sub(1),
+            b'!' if line[i..].starts_with("!!binary") => {
                 let after = bytes.get(i + "!!binary".len()).copied();
                 let ends = after.is_none_or(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
-                if boundary && ends {
+                if ends && tag_node_boundary(line, i, flow_depth) {
                     return Some(i);
                 }
             }
             _ => {}
         }
         i += 1;
+    }
+    None
+}
+
+fn find_single_quote_end(s: &str) -> Option<usize> {
+    let mut chars = s.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if c == '\'' {
+            if matches!(chars.peek(), Some((_, '\''))) {
+                chars.next();
+                continue;
+            }
+            return Some(i);
+        }
     }
     None
 }

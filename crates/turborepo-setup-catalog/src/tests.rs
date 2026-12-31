@@ -615,6 +615,63 @@ fn registry_bytes_are_refused_by_name_before_the_recipe_reader_sees_them() {
 }
 
 #[test]
+fn binary_yaml_preserves_newlines_suffixes_and_node_boundaries() {
+    let binary = "aHR0cHM6Ly9lLnRlc3QvdG9vbA==";
+    for fields in [
+        format!("    url: !!binary {binary}\n    version_constraint: true\n"),
+        format!("    url: !!binary {binary} # comment\n    version_constraint: true\n"),
+        format!("    url: !!binary |\n      {binary}\n"),
+    ] {
+        let plan = planned(&tool(&fields));
+        assert_eq!(linux_url(&plan), "https://e.test/tool", "{fields}");
+    }
+
+    let flow = format!(
+        "packages:\n  - {{name: tool, type: http, url: !!binary \"{binary}\", format: raw}}\n"
+    );
+    assert_eq!(linux_url(&planned(&flow)), "https://e.test/tool");
+
+    let unsealed = "packages:\n  - name: !!binary 'dG9vbA==\n";
+    let found = problem(unsealed.as_bytes());
+    assert!(
+        matches!(
+            found,
+            Problem::Malformed {
+                at: Some(Position { line: 2, .. })
+            }
+        ),
+        "{found:?}"
+    );
+
+    let with_block_description = r#"packages:
+  - description: |
+      text
+    name: !!binary "dG9vbA=="
+    type: http
+    format: raw
+    url: https://e.test/tool
+"#;
+    assert_eq!(
+        linux_url(&planned(with_block_description)),
+        "https://e.test/tool"
+    );
+
+    for description in [
+        "    description: Convert !!binary blobs\n",
+        "    description: Convert, !!binary blobs\n",
+        "    description: Convert - !!binary blobs\n",
+        "    description: |\n      Convert !!binary blobs\n",
+        "    description: |\n      !!binary blobs\n",
+        "    description: >-\n      !!binary blobs\n",
+    ] {
+        let plan = planned(&tool(&format!(
+            "{description}    url: https://e.test/tool\n"
+        )));
+        assert_eq!(linux_url(&plan), "https://e.test/tool", "{description}");
+    }
+}
+
+#[test]
 fn text_with_a_template_tag_is_checked_as_the_recipe_reader_decodes_it() {
     // Each of these reaches the reader's template lexer as `{{ aé b }}`, which
     // it cannot slice.
