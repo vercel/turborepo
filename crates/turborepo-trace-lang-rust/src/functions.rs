@@ -775,12 +775,26 @@ fn type_position_keyword(tokens: &[Tok], index: usize, word: &str, src: &[u8]) -
             matches!(
                 t.kind,
                 TokKind::Punct(b':' | b'<' | b',' | b'&' | b'(' | b'+' | b'=' | b'>' | b'|')
-            )
+            ) || (match t.kind {
+                TokKind::Lifetime => true,
+                TokKind::Ident => !["unsafe", "pub", "extern", "default", "trait"]
+                    .iter()
+                    .any(|word| t.is_ident(src, word)),
+                _ => false,
+            })
         }),
         // `fn()` pointer types, distinct from `fn name(...)` items.
         "fn" => next.is_some_and(|t| t.is_punct(b'(')),
-        // `const N: usize` generic parameters follow `<` or `,`.
-        "const" => prev.is_some_and(|t| matches!(t.kind, TokKind::Punct(b'<' | b','))),
+        // `const N: usize` generic parameters follow `<` or `,`; `*const T`
+        // and `const fn` are type/qualifier positions, not const items.
+        "const" => {
+            prev.is_some_and(|t| matches!(t.kind, TokKind::Punct(b'<' | b',' | b'*')))
+                || next.is_some_and(|t| {
+                    t.is_ident(src, "fn") || t.is_ident(src, "unsafe") || t.is_ident(src, "extern")
+                })
+        }
+        // `'static` is a lifetime, not a static item declaration.
+        "static" => prev.is_some_and(|t| t.is_punct(b'\'') || t.bytes(src).starts_with(b"'")),
         "unsafe" => next.is_some_and(|t| t.is_ident(src, "fn") || t.is_ident(src, "extern")),
         "extern" => {
             next.is_some_and(|t| t.is_ident(src, "fn"))
@@ -4171,6 +4185,8 @@ fn helper() -> Source<{ include_str!("tests/prices.rs").len() }> { Source }
             fn pointer(_: fn() -> ()) {}
             fn generic<const N: usize>() {}
             fn return_impl() -> impl Sized { () }
+            fn lifetime(_: &'static impl Sized) {}
+            fn raw(_: *const u8) {}
             fn price() -> u32 { 1 }
             #[test] fn hit() { price(); }
             #[test] fn other() {}
