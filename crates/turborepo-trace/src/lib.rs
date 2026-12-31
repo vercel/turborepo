@@ -49,6 +49,8 @@ mod loads;
 mod lockdiff;
 mod names;
 mod nextconfigdiff;
+#[cfg(feature = "rust")]
+mod rust_functions;
 mod rustnames;
 mod selection;
 mod services;

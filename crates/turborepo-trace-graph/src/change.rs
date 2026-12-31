@@ -153,6 +153,8 @@ pub enum SourceEdit {
     Text,
     /// The test build also observes the difference, but production does not.
     Tests,
+    /// Only bodies of tests in a known Cargo harness changed.
+    TestBody,
 }
 
 /// A package changed for some importers only (see [`ChangeSet::scoped`]).
@@ -171,6 +173,14 @@ impl ChangeSet {
             && !self.source_edits.is_empty()
             && g.node_by_path(&change.path)
                 .is_some_and(|id| self.source_edits.get(&id) == Some(&SourceEdit::Text))
+    }
+
+    /// A change that does not affect production, but still selects the harness.
+    pub fn test_body_edit(&self, g: &impl crate::GraphView, change: &Change) -> bool {
+        change.kind == ChangeKind::Modified
+            && !self.source_edits.is_empty()
+            && g.node_by_path(&change.path)
+                .is_some_and(|id| self.source_edits.get(&id) == Some(&SourceEdit::TestBody))
     }
 
     /// An empty change set.

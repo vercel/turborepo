@@ -35,6 +35,7 @@ pub(crate) mod error;
 pub(crate) mod flag_names;
 mod observability;
 pub(crate) mod picker;
+pub(crate) mod prompt;
 #[cfg(test)]
 mod test;
 

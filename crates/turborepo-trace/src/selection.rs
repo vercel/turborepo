@@ -131,6 +131,12 @@ pub(crate) struct Counts {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Document {
     #[serde(skip)]
+    pub(crate) skip_exact: BTreeSet<String>,
+    #[serde(skip)]
+    pub(crate) harness_names: Option<BTreeSet<String>>,
+    #[serde(skip)]
+    pub(crate) functions: BTreeMap<String, Vec<String>>,
+    #[serde(skip)]
     pub(crate) source_only: bool,
     pub(crate) schema: String,
     pub(crate) version: u32,
@@ -164,6 +170,9 @@ impl Document {
         frameworks: Vec<String>,
     ) -> Document {
         Document {
+            skip_exact: BTreeSet::new(),
+            harness_names: None,
+            functions: BTreeMap::new(),
             source_only: false,
             schema: SCHEMA.to_owned(),
             version: VERSION,
@@ -215,6 +224,7 @@ impl Document {
 }
 
 pub(crate) struct Input<'a> {
+    pub(crate) known_tests_only: bool,
     pub(crate) source_only: bool,
     pub(crate) g: &'a Graph,
     pub(crate) report: &'a AffectedReport,
@@ -439,7 +449,7 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
     };
     // An unconfigured test is a fallback for a possible executable change,
     // not an additional reader of every source file in the repository.
-    if !i.source_only {
+    if !i.source_only && !i.known_tests_only {
         for n in unknown_tests(g, i.entries, i.frameworks, i.not_tests) {
             acc.entry(dir_of_node(n))
                 .or_default()
@@ -586,7 +596,7 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
             },
         ));
     }
-    if !i.source_only && asked(turborepo_trace_frameworks::nodetest::ID) {
+    if !i.source_only && !i.known_tests_only && asked(turborepo_trace_frameworks::nodetest::ID) {
         let globs: Vec<crate::workflows::LaunchGlob> = tasks
             .iter()
             .flat_map(|(_, t)| &t.runs)
@@ -727,6 +737,9 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
         });
     }
     Document {
+        skip_exact: BTreeSet::new(),
+        harness_names: None,
+        functions: BTreeMap::new(),
         source_only: i.source_only,
         schema: SCHEMA.to_owned(),
         version: VERSION,

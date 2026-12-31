@@ -2579,12 +2579,16 @@ fn workspace_test_filters_apply_before_expansion_and_harness_arguments() {
     .unwrap();
     let app = dir.join("crates/app");
     fs::create_dir_all(app.join("tests")).unwrap();
+    // Keep the sibling binary harness analyzable so function selection can
+    // safely inspect every harness sharing this invocation.
+    fs::write(app.join("src/main.rs"), "fn main() {}\n").unwrap();
     let source = app.join("tests/smoke.rs");
-    fs::write(
-        &source,
-        "#[test] fn kept() {}\n#[test] fn paused() { panic!() }\n",
-    )
-    .unwrap();
+    let original = r#"fn value() -> usize { 1 }
+#[test] fn kept() { value(); }
+#[test] fn paused_case() { value(); }
+#[test] fn kep() {}
+"#;
+    fs::write(&source, original).unwrap();
     commit_changes(dir);
     let graph = cargo_test_graph(dir, &["run", "test", "--dry=json"]);
     assert_eq!(graph.len(), 3);
@@ -2604,9 +2608,21 @@ fn workspace_test_filters_apply_before_expansion_and_harness_arguments() {
             "--force",
             "--",
             "--nocapture",
+            "kept",
         ],
     );
     assert_command_success(&output, "share the test harness separator");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("kept ... ok"));
+    // `kep` is unrelated but overlaps `kept`. `paused_case` calls the
+    // changed function but the configured substring still excludes it.
+    fs::write(&source, original.replace("{ 1 }", "{ 2 }")).unwrap();
+    assert_eq!(
+        workspace_test_command(dir),
+        "cargo test --workspace --locked --exclude lib-a --test smoke -- --exact --skip=kep \
+         --skip=paused_case"
+    );
+    let output = inferred_test_run(dir, &["run", "acme#test", "--force"]);
+    assert_command_success(&output, "skip both unrelated and paused tests");
     assert!(String::from_utf8_lossy(&output.stdout).contains("kept ... ok"));
     fs::write(source, "#[test] fn edited() {}\n").unwrap();
     assert_eq!(
@@ -3720,6 +3736,158 @@ fn test_inferred_workspace_test_runs_only_the_library_without_doctests() {
             "acme#test:integration:other",
             "acme#test:lib"
         ])
+    );
+}
+
+#[test]
+fn test_inferred_workspace_test_runs_only_callers_of_a_changed_function() {
+    let tempdir = cargo_tempdir();
+    let dir = tempdir.path();
+    setup_cargo_pure_workspace(dir);
+    let app = dir.join("crates/app");
+    fs::remove_file(app.join("src/main.rs")).unwrap();
+    let manifest = app.join("Cargo.toml");
+    let mut text = fs::read_to_string(&manifest).unwrap();
+    text.push_str("\n[lib]\ndoctest = false\n");
+    fs::write(manifest, text).unwrap();
+    let lib = app.join("src/lib.rs");
+    let source = r#"pub fn tax() -> u32 { 2 }
+pub fn postage() -> u32 { 5 }
+
+#[cfg(test)]
+mod tests {
+    fn total() -> u32 { super::tax() }
+    #[test] fn shipping() { super::postage(); }
+    #[test] fn shipping_tax() { super::tax(); }
+    #[test] fn invoice() { total(); }
+}
+"#;
+    // Same working tree, different bases: only the selected tests change.
+    fs::write(&lib, source.replace("{ 5 }", "{ 4 }")).unwrap();
+    commit_changes(dir);
+    fs::write(&lib, source.replace("{ 2 }", "{ 1 }")).unwrap();
+    commit_changes(dir);
+    fs::write(&lib, source).unwrap();
+
+    let task = workspace_test_task(dir);
+    assert!(
+        task["command"]
+            .as_str()
+            .unwrap()
+            .ends_with(" -- --exact --skip=tests::shipping"),
+        "{task}"
+    );
+    assert_eq!(
+        task["resolvedTaskDefinition"]["cargoTestSkipExact"],
+        serde_json::json!(["tests::shipping"])
+    );
+    #[cfg(not(windows))]
+    {
+        let trace = inferred_test_run_with_env(
+            dir,
+            &[
+                "trace",
+                "affected",
+                "--base",
+                "HEAD",
+                "--tests",
+                "cargo-test",
+                "--json",
+            ],
+            &[("TURBO_EXPERIMENTAL_TRACE", "1")],
+        );
+        assert_command_success(&trace, "trace changed function");
+        let json: serde_json::Value = serde_json::from_slice(&trace.stdout).unwrap();
+        let items = json["affectedTests"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{json}");
+        assert_eq!(items[0]["path"], "crates/app/src/lib.rs");
+        assert_eq!(
+            items[0]["functions"],
+            serde_json::json!(["tests::invoice", "tests::shipping_tax"])
+        );
+    }
+
+    let other = &[("TURBO_SCM_BASE", "HEAD^")];
+    let dry = inferred_test_run_with_env(dir, &["run", "acme#test", "--dry=json"], other);
+    assert_command_success(&dry, "dry run for postage edit");
+    let json: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    let postage = &json["tasks"][0];
+    assert_eq!(postage["taskId"], "acme#test");
+    assert_eq!(
+        postage["resolvedTaskDefinition"]["cargoTestSkipExact"],
+        serde_json::json!(["tests::invoice", "tests::shipping_tax"])
+    );
+    assert_ne!(postage["hash"], task["hash"]);
+
+    let args = &["run", "acme#test"];
+    let pass = inferred_test_run_with_env(dir, args, other);
+    assert_command_success(&pass, "only shipping runs for the postage edit");
+    assert!(String::from_utf8_lossy(&pass.stdout).contains("test tests::shipping ... ok"));
+    let selected = inferred_test_run(dir, args);
+    assert_command_success(&selected, "only tax callers run for the tax edit");
+    let log = String::from_utf8_lossy(&selected.stdout);
+    assert!(
+        log.contains("test tests::shipping_tax ... ok"),
+        "{selected:?}"
+    );
+    assert!(log.contains("test tests::invoice ... ok"), "{selected:?}");
+    assert!(!log.contains("test tests::shipping ..."), "{selected:?}");
+}
+
+#[test]
+fn rust_function_selection_matches_full_cargo_for_fixture_and_source_reads() {
+    let tmp = cargo_tempdir();
+    let dir = tmp.path();
+    setup_cargo_pure_workspace(dir);
+    let app = dir.join("crates/app");
+    fs::create_dir_all(app.join("tests")).unwrap();
+    fs::write(app.join("fixture.txt"), "data").unwrap();
+    let file = app.join("tests/reads.rs");
+    let original = r#"
+#[test] fn edited() { assert_eq!(1, 1); }
+#[test] fn reads_fixture() {
+    use std::string::String;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text, "data");
+}
+#[test] fn reads_source() {
+    // Resolving one fixture must not clear the second read in this test.
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    assert_eq!(std::fs::read_to_string(&fixture).unwrap(), "data");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reads.rs");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains(&["2,", " 1"].concat()));
+}
+#[test] fn dynamic() {
+    let name = ["tests", "reads.rs"].join("/");
+    let text = std::fs::read_to_string(name).unwrap();
+    assert!(!text.contains(&["2,", " 1"].concat()));
+}
+#[test] fn unrelated() {}
+"#;
+    fs::write(&file, original).unwrap();
+    commit_changes(dir);
+    fs::write(&file, original.replace("1, 1", "2, 1")).unwrap();
+    let selected = inferred_test_run(dir, &["run", "acme#test", "--force"]);
+    let full = std::process::Command::new("cargo")
+        .current_dir(dir)
+        .env("RUSTUP_TOOLCHAIN", active_rustup_toolchain().unwrap())
+        .args(["test", "--locked", "--test", "reads"])
+        .output()
+        .unwrap();
+    for run in [&selected, &full] {
+        assert!(!run.status.success());
+        let log = String::from_utf8_lossy(&run.stdout);
+        for name in ["edited", "reads_source", "dynamic"] {
+            assert!(log.contains(&format!("test {name} ... FAILED")), "{run:?}");
+        }
+    }
+    let log = String::from_utf8_lossy(&selected.stdout);
+    assert!(log.contains("2 filtered out"), "{selected:?}");
+    assert!(
+        String::from_utf8_lossy(&full.stdout).contains("2 passed"),
+        "{full:?}"
     );
 }
 

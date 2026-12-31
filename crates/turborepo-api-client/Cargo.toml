@@ -23,11 +23,13 @@ turborepo-vercel-api-mock = { workspace = true }
 [lints]
 workspace = true
 
+[build-dependencies]
+rustc_version = "0.2.3"
+
 [dependencies]
 bytes.workspace = true
 chrono.workspace = true
 reqwest = { workspace = true, features = ["json", "stream"] }
-rustc_version_runtime = "0.2.1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

@@ -337,25 +337,32 @@ pub(super) fn manifest_alters_output_layout(manifest_path: &AbsoluteSystemPath) 
     let Ok(contents) = manifest_path.read_to_string() else {
         return true;
     };
-    let Ok(manifest) = contents.parse::<toml_edit::DocumentMut>() else {
+    let Ok(manifest) = contents.parse::<toml::Table>() else {
         return true;
     };
     let enables_per_package_target = manifest
         .get("cargo-features")
-        .and_then(toml_edit::Item::as_array)
+        .and_then(toml::Value::as_array)
         .is_some_and(|features| {
             features
                 .iter()
                 .any(|feature| feature.as_str() == Some("per-package-target"))
         });
-    let package_selects_target = manifest.get("package").is_some_and(|package| {
-        package.get("default-target").is_some() || package.get("forced-target").is_some()
-    });
+    let package_selects_target = manifest
+        .get("package")
+        .and_then(toml::Value::as_table)
+        .is_some_and(|package| {
+            package.contains_key("default-target") || package.contains_key("forced-target")
+        });
     let target_renames_output = ["bin", "example", "test", "bench"]
         .iter()
-        .filter_map(|kind| manifest.get(kind)?.as_array_of_tables())
+        .filter_map(|kind| manifest.get(*kind)?.as_array())
         .flatten()
-        .any(|target| target.contains_key("filename"));
+        .any(|target| {
+            target
+                .as_table()
+                .is_some_and(|target| target.contains_key("filename"))
+        });
     enables_per_package_target || package_selects_target || target_renames_output
 }
 

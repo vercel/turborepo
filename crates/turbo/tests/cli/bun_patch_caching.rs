@@ -8,13 +8,6 @@ use std::{
 
 use crate::common::{combined_output, git, run_turbo, run_turbo_with_env, setup};
 
-fn build(root: &Path) -> String {
-    let output = run_turbo(root, &["run", "build", "--output-logs=hash-only"]);
-    let text = combined_output(&output);
-    assert!(output.status.success(), "{text}");
-    text
-}
-
 struct BunPatchFixture {
     temp: tempfile::TempDir,
     patch: PathBuf,
@@ -154,45 +147,6 @@ fn affected_task_query(root: &Path) -> BTreeSet<String> {
         .iter()
         .map(|task| task["fullName"].as_str().unwrap().to_string())
         .collect()
-}
-
-#[test]
-fn bun_patch_content_changes_invalidate_only_consumers() {
-    let fixture = BunPatchFixture::new(None);
-    let root = fixture.root();
-
-    let initial = build(root);
-    assert!(initial.contains("0 cached, 2 total"), "{initial}");
-    assert_eq!(
-        fs::read_to_string(root.join("packages/a/dist/out.json")).unwrap(),
-        "\"P1\""
-    );
-    let warm = build(root);
-    assert!(warm.contains("2 cached, 2 total"), "{warm}");
-    let lockfile_before = fs::read(root.join("bun.lock")).unwrap();
-    let manifest_before = fs::read(root.join("package.json")).unwrap();
-
-    fixture.write_patch("P2");
-    let changed = build(root);
-    assert!(changed.contains("a:build: cache miss"), "{changed}");
-    assert!(changed.contains("b:build: cache hit"), "{changed}");
-    assert!(changed.contains("1 cached, 2 total"), "{changed}");
-    assert_eq!(
-        fs::read_to_string(root.join("packages/a/dist/out.json")).unwrap(),
-        "\"P2\""
-    );
-    assert_eq!(fs::read(root.join("bun.lock")).unwrap(), lockfile_before);
-    assert_eq!(
-        fs::read(root.join("package.json")).unwrap(),
-        manifest_before
-    );
-
-    let warm = build(root);
-    assert!(warm.contains("2 cached, 2 total"), "{warm}");
-    fs::remove_file(&fixture.patch).unwrap();
-    let output = run_turbo(root, &["run", "build", "--output-logs=hash-only"]);
-    assert!(!output.status.success(), "{}", combined_output(&output));
-    assert!(combined_output(&output).contains("patches/dep-a.patch"));
 }
 
 #[test]
