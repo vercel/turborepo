@@ -357,13 +357,7 @@ fn fixture_method_result(receiver: FixtureValue, method: &str) -> Option<Fixture
             "unwrap" | "expect" => Some(FixtureValue::Path),
             _ => None,
         },
-        FixtureValue::String => match method {
-            "contains" | "starts_with" | "ends_with" | "find" | "rfind" | "as_bytes" | "as_str"
-            | "trim" | "trim_start" | "trim_end" | "lines" | "split" | "split_whitespace"
-            | "chars" | "bytes" | "len" | "is_empty" | "strip_prefix" | "strip_suffix"
-            | "replace" | "to_lowercase" | "to_uppercase" => Some(FixtureValue::Other),
-            _ => None,
-        },
+        FixtureValue::String => None,
         FixtureValue::ResultString => match method {
             "unwrap" | "expect" => Some(FixtureValue::String),
             "ok" => Some(FixtureValue::OptionString),
@@ -3491,7 +3485,7 @@ use child::path;
 #[test] fn edited() { assert_eq!(1, 1); }
 #[test] fn fixture_reader() {
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
-    let _ = std::fs::read_to_string(&fixture).unwrap().contains("data");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
 }
 #[test] fn trait_observer() {
     let _ = std::fs::read_to_string("fixture.txt").unwrap();
@@ -3535,7 +3529,7 @@ use child::path;
 
 #[test] fn edited() { assert_eq!(1, 1); }
 #[test] fn fixture_reader() {
-    let _ = std::fs::read_to_string("fixture.txt").unwrap().contains("data");
+    let _ = std::fs::read_to_string("fixture.txt").unwrap();
 }
 #[test] fn shadow_observer() {
     let _ = std::fs::read_to_string("fixture.txt").unwrap();
@@ -3594,7 +3588,7 @@ use child::path;
 
 #[test] fn edited() { assert_eq!(1, 1); }
 #[test] fn fixture_reader() {
-    let _ = std::fs::read_to_string("fixture.txt").unwrap().contains("data");
+    let _ = std::fs::read_to_string("fixture.txt").unwrap();
 }
 #[test] fn format_observer() {
     let _ = std::fs::read_to_string("fixture.txt").unwrap();
