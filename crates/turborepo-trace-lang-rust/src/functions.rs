@@ -55,6 +55,7 @@ pub struct Index {
     process_aliases: HashSet<String>,
     opaque: HashSet<String>,
     trait_methods: HashSet<String>,
+    has_trait_impl: bool,
     types: HashMap<String, TypeInfo>,
     tests: BTreeMap<String, Vec<(String, String)>>,
 }
@@ -78,6 +79,7 @@ struct File {
     modules: Vec<Module>,
     local_imports: HashSet<usize>,
     trait_methods: HashSet<String>,
+    has_trait_impl: bool,
     aliases: Vec<(String, String)>,
     alias_imports: Vec<(String, String)>,
     read_aliases: HashSet<String>,
@@ -1030,14 +1032,14 @@ impl File {
             while functions.peek().is_some_and(|f| f.body.end <= offset) {
                 functions.next();
             }
-            if !functions.peek().is_some_and(|f| f.body.start <= offset) {
-                continue;
-            }
-            if token.is_punct(b'#')
-                || (token.is_ident(text.as_bytes(), "use") && !file.local_imports.contains(&offset))
-                || ["impl", "macro_rules", "unsafe"]
-                    .iter()
-                    .any(|word| token.is_ident(text.as_bytes(), word))
+            let in_body = functions.peek().is_some_and(|f| f.body.start <= offset);
+            if in_body
+                && (token.is_punct(b'#')
+                    || (token.is_ident(text.as_bytes(), "use")
+                        && !file.local_imports.contains(&offset))
+                    || ["impl", "macro_rules", "unsafe"]
+                        .iter()
+                        .any(|word| token.is_ident(text.as_bytes(), word)))
             {
                 return None;
             }
@@ -1052,10 +1054,19 @@ impl File {
                 // A macro invocation is an identifier followed by `!` and a
                 // delimited token tree. Keywords can precede unary negation
                 // (`if !(flag)`), which is not a macro call.
+                if keyword(word) {
+                    continue;
+                }
+                // Macros outside indexed function bodies (signatures, const
+                // generics, array type expressions, attributes) can read source
+                // bytes without entering the dependency graph.
+                if !in_body {
+                    return None;
+                }
                 // An opaque macro can expand to a non-local implementation or
                 // otherwise reference code outside this function. Without
                 // expanding it, no exact test exclusion is safe.
-                if !keyword(word) && (!builtin_macro(word) || qualified(&file.tokens, index)) {
+                if !builtin_macro(word) || qualified(&file.tokens, index) {
                     return None;
                 }
             }
@@ -1106,6 +1117,12 @@ impl File {
                 }
                 Item::Impl(i) if i.unsafety.is_none() => {
                     ordinary(&i.attrs)?;
+                    if i.trait_.is_some() {
+                        // Trait implementations can introduce implicit calls
+                        // (Drop, operators, default methods) that no lexical
+                        // call site names. Retain the whole plan.
+                        self.has_trait_impl = true;
+                    }
                     for member in &i.items {
                         let syn::ImplItem::Fn(f) = member else {
                             return None;
@@ -1402,6 +1419,7 @@ impl Index {
             }
         }
         self.trait_methods.extend(file.trait_methods);
+        self.has_trait_impl |= file.has_trait_impl;
         let fixture_types = file.fixture_types;
         let fixture_shadows = file.fixture_shadows;
         let local_imports = file.local_imports;
@@ -1454,7 +1472,6 @@ impl Index {
         }
         self.propagate_import_aliases(&alias_seeds, &new_edges);
         let source_reads = file.source_reads;
-        let trait_isolated = self.isolated_test && !self.trait_methods.is_empty();
         let bytes = text.as_bytes();
         let mut start = 0;
         for function in file.functions {
@@ -1561,7 +1578,7 @@ impl Index {
                     continue;
                 }
                 let next = body.get(i + 1);
-                if !trait_isolated && token.is_punct(b'!') {
+                if token.is_punct(b'!') {
                     // Unary `!` invokes `Not::not` implicitly. Accepted macro
                     // calls (assertions, formatting, collection macros) can
                     // also invoke traits in their expansion that the lexical
@@ -1576,26 +1593,24 @@ impl Index {
                     }
                     continue;
                 }
-                if !trait_isolated
-                    && matches!(
-                        token.kind,
-                        TokKind::Punct(
-                            b'=' | b'+'
-                                | b'-'
-                                | b'*'
-                                | b'/'
-                                | b'%'
-                                | b'&'
-                                | b'|'
-                                | b'^'
-                                | b'<'
-                                | b'>'
-                                | b'?'
-                                | b'.'
-                                | b'['
-                        )
+                if matches!(
+                    token.kind,
+                    TokKind::Punct(
+                        b'=' | b'+'
+                            | b'-'
+                            | b'*'
+                            | b'/'
+                            | b'%'
+                            | b'&'
+                            | b'|'
+                            | b'^'
+                            | b'<'
+                            | b'>'
+                            | b'?'
+                            | b'.'
+                            | b'['
                     )
-                {
+                ) {
                     // Operators, assignment, `?`, indexing and dot access can
                     // invoke implicit trait methods (`PartialEq`, `Add`,
                     // `Try`, `Index`, `Deref`, ...) that the lexical call graph
@@ -1635,54 +1650,30 @@ impl Index {
                     continue;
                 }
                 let word = std::str::from_utf8(token.bytes(bytes)).ok()?;
-                // Creating a directory cannot observe a change to a test's
-                // contents. Calls in its arguments still count.
-                let is_create_dir = |token: Option<&Tok>| {
-                    token.is_some_and(|t| {
-                        t.is_ident(bytes, "create_dir_all") || t.is_ident(bytes, "create_dir")
-                    })
-                };
-                let mkdir = self.isolated_test
-                    && ((word == "fs"
-                        && i >= 3
-                        && qualified(body, i)
-                        && body[i - 3].is_ident(bytes, "std")
-                        && !qualified(body, i - 3)
-                        && is_create_dir(body.get(i + 3))
-                        && body.get(i + 4).is_some_and(|t| t.is_punct(b'(')))
-                        || (is_create_dir(Some(token))
-                            && i >= 6
-                            && qualified(body, i)
-                            && body[i - 3].is_ident(bytes, "fs")
-                            && qualified(body, i - 3)
-                            && body[i - 6].is_ident(bytes, "std")
-                            && !qualified(body, i - 6)
-                            && next.is_some_and(|t| t.is_punct(b'('))));
                 // A block-local import can shadow an assertion macro. A
                 // subprocess can invoke another test by name, not by path.
                 // Check each read separately. A resolved fixture alongside
                 // a dynamic read or a read of the changed test isn't enough.
-                let base_opaque = !mkdir
-                    && (matches!(
-                        word,
-                        "use"
-                            | "env"
-                            | "current_exe"
-                            | "Command"
-                            | "OpenOptions"
-                            | "File"
-                            | "Read"
-                            | "open"
-                            | "open_buffered"
-                            | "read"
-                            | "read_to_string"
-                            | "read_dir"
-                            | "read_to_end"
-                            | "read_exact"
-                            | "read_line"
-                            | "read_until"
-                            | "fs"
-                    ) || source_reads.contains(word));
+                let base_opaque = matches!(
+                    word,
+                    "use"
+                        | "env"
+                        | "current_exe"
+                        | "Command"
+                        | "OpenOptions"
+                        | "File"
+                        | "Read"
+                        | "open"
+                        | "open_buffered"
+                        | "read"
+                        | "read_to_string"
+                        | "read_dir"
+                        | "read_to_end"
+                        | "read_exact"
+                        | "read_line"
+                        | "read_until"
+                        | "fs"
+                ) || source_reads.contains(word);
                 let process_alias = self.process_aliases.contains(word);
                 let read_qualifier = word == "fs" || self.qualifier_aliases.contains(word);
                 let read_direct = self.read_aliases.contains(word)
@@ -1772,7 +1763,6 @@ impl Index {
                         "env" => !fixture_env,
                         "process" | "spawn" | "status" | "output" | "exec" | "execv" | "execvp"
                         | "execve" | "CommandExt" => true,
-                        "fs" if mkdir => false,
                         _ if process_alias => !fixture_safe,
                         _ if read_qualifier => !fixture_safe,
                         _ if read_direct => !fixture_safe,
@@ -1806,10 +1796,10 @@ impl Index {
                     && ["crate", "self", "Self", "super"]
                         .iter()
                         .any(|keyword| body[root].is_ident(bytes, keyword));
-                if called && !fixture_safe && !mkdir {
+                if called && !fixture_safe {
                     self.calls.insert(word.into());
                 }
-                if qualified && !local && !fixture_safe && !mkdir {
+                if qualified && !local && !fixture_safe {
                     // Any non-local path may reference an external type whose
                     // construction or destruction has implicit side effects
                     // (for example a `Drop` implementation).
@@ -1817,7 +1807,7 @@ impl Index {
                 }
                 // A qualified or generic call can target an unindexed crate even
                 // when an unrelated indexed file defines the same bare name.
-                if ((called && qualified) || generic) && !local && !fixture_safe && !mkdir {
+                if ((called && qualified) || generic) && !local && !fixture_safe {
                     self.unresolved.insert(word.into());
                 }
             }
@@ -1912,6 +1902,12 @@ impl Index {
             return result.bounded();
         }
         if self.changed.is_empty() {
+            return None;
+        }
+        if self.has_trait_impl {
+            // Trait implementations (including external traits with inherited
+            // default methods) can run implicitly at arbitrary call sites.
+            // Without complete trait-method indexing, retain the original plan.
             return None;
         }
         for (caller, references) in &self.fixture_references {
@@ -3788,10 +3784,10 @@ use lib_a as std;
                 let _ = std::fs::create_dir_all("tmp");
             }
         "#;
-        let Some(plan) = isolate(source) else {
-            panic!("unrelated trait method blocked selection")
-        };
-        assert_eq!(plan.skip, ["other".to_string()].into());
+        assert!(
+            isolate(source).is_none(),
+            "trait implementations must retain the original test plan"
+        );
         assert!(
             isolate(&source.replace("fn cleanup() {}", "fn cleanup() { edited(); }")).is_none()
         );
@@ -3802,6 +3798,114 @@ use lib_a as std;
         assert!(isolate(&source.replace("create_dir_all", "read_dir")).is_none());
         assert!(isolate(&source.replace("items: vec!", "items: custom::vec!")).is_none());
         assert!(edit(source, &source.replace("1, 1", "2, 1")).is_none());
+    }
+    #[test]
+    fn extension_method_name_collision_keeps_source_validators_selected() {
+        let source = r#"use helper::VerifySource;
+fn verify_source() {}
+#[test] fn edited() { 1; }
+#[test] fn other() { "tests/example.rs".verify_source(); }
+#[test] fn unrelated() { 4; }
+"#;
+        let mut index = Index::isolated_test(BTreeSet::new());
+        assert!(
+            index
+                .add(
+                    "tests/example.rs",
+                    "",
+                    &source.replace("1;", "2;"),
+                    Some(source),
+                )
+                .is_some()
+        );
+        let plan = index
+            .finish(&BTreeSet::from(["tests/example.rs"]))
+            .expect("expected exact selection");
+        assert!(
+            plan.selected["tests/example.rs"]
+                .iter()
+                .any(|function| function == "other"),
+            "{plan:?}"
+        );
+        assert!(plan.skip.contains("unrelated"), "{plan:?}");
+        assert!(!plan.skip.contains("other"), "{plan:?}");
+    }
+
+    #[test]
+    fn formatting_capture_with_trait_impl_retains_tests() {
+        let source = r#"use helper::CHECK;
+struct Guard;
+impl Drop for Guard { fn drop(&mut self) {} }
+#[test] fn edited() { 1; }
+#[test] fn other() { format!("{CHECK}"); }
+"#;
+        let mut index = Index::isolated_test(BTreeSet::new());
+        assert!(
+            index
+                .add(
+                    "tests/prices.rs",
+                    "",
+                    &source.replace("1;", "2;"),
+                    Some(source),
+                )
+                .is_some()
+        );
+        assert!(
+            index.finish(&BTreeSet::from(["tests/prices.rs"])).is_none(),
+            "trait implementation must not allow formatting-based skips"
+        );
+    }
+
+    #[test]
+    fn formatting_macro_captures_stay_opaque_in_isolated_tests() {
+        let source = r#"use helper::CHECK;
+#[test] fn edited() { 1; }
+#[test] fn other() { format!("{CHECK}"); }
+#[test] fn unrelated() { 4; }
+"#;
+        let mut index = Index::isolated_test(BTreeSet::new());
+        assert!(
+            index
+                .add(
+                    "tests/prices.rs",
+                    "",
+                    &source.replace("1;", "2;"),
+                    Some(source),
+                )
+                .is_some()
+        );
+        let plan = index
+            .finish(&BTreeSet::from(["tests/prices.rs"]))
+            .expect("expected exact selection");
+        assert!(
+            plan.selected["tests/prices.rs"]
+                .iter()
+                .any(|function| function == "other"),
+            "{plan:?}"
+        );
+        assert!(plan.skip.contains("unrelated"), "{plan:?}");
+        assert!(!plan.skip.contains("other"), "{plan:?}");
+    }
+
+    #[test]
+    fn macro_in_const_generic_signature_rejects_isolated_refinement() {
+        let source = r#"struct Source<const N: usize>;
+fn helper() -> Source<{ include_str!("tests/prices.rs").len() }> { Source }
+#[test] fn edited() { 1; }
+#[test] fn other() { helper(); }
+"#;
+        let mut index = Index::isolated_test(BTreeSet::new());
+        assert!(
+            index
+                .add(
+                    "tests/prices.rs",
+                    "",
+                    &source.replace("1;", "2;"),
+                    Some(source),
+                )
+                .is_none(),
+            "signature macros are outside the dependency graph"
+        );
     }
     #[test]
     fn dispatch_distinguishes_methods_and_retains_unknown_receivers() {
