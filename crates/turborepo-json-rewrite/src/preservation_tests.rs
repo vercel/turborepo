@@ -10,8 +10,6 @@ use proptest::prelude::*;
 
 use crate::{Edit, PathSegment, apply_edits};
 
-const DEFAULT_CASES: u32 = 32;
-const EXTENDED_CASES: u32 = 512;
 const KEYS: [&str; 6] = ["tasks", "build", "cache", "globalEnv", "ui", "pipeline"];
 const STRINGS: [&str; 5] = ["build", "dist/**", "hello \"world\"", "line\nbreak", "日本"];
 
@@ -687,6 +685,9 @@ fn set_model(node: &mut Node, path: &[Step], value: Node) -> Result<(), String> 
                         trailing: None,
                     }]);
                 }
+                // `edit.rs` inserts `,"key": value` at `previous.range.end`, before
+                // any trailing comment on the previous last property's line, so that
+                // trailing comment ends up attached to the newly appended property.
                 let moved = fields.last_mut().and_then(|field| field.trailing.take());
                 fields.push(Field {
                     key: key.clone(),
@@ -917,23 +918,7 @@ fn line_format_offset(root: &Value<'_>, edit: &EditSpec) -> Option<usize> {
     let EditSpec::Set { path, .. } = edit else {
         return None;
     };
-    let last = path.last()?;
     if find_ast_value(root, path).is_some() {
-        if let Step::Index(index) = last
-            && *index == -1
-        {
-            let parent = find_ast_value(root, &path[..path.len() - 1])?;
-            let Value::Array(array) = parent else {
-                return None;
-            };
-            return Some(
-                array
-                    .elements
-                    .last()
-                    .map(|element| ast_range(element).end)
-                    .unwrap_or_else(|| ast_range(parent).start + 1),
-            );
-        }
         return None;
     }
     let mut prefix: &Value<'_> = root;
@@ -1186,7 +1171,7 @@ fn collect_text_comments(text: &str) -> Result<Vec<String>, String> {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DetectedIndent {
     Tabs,
     Spaces(usize),
@@ -1237,6 +1222,13 @@ fn check_style_invariants(previous: &str, text: &str) -> Result<(), String> {
     let Some(expected_indent) = detect_indent(previous, expected_eol) else {
         return Ok(());
     };
+    if let Some(actual_indent) = detect_indent(text, expected_eol)
+        && actual_indent != expected_indent
+    {
+        return Err(format!(
+            "document indentation unit changed from {expected_indent:?} to {actual_indent:?}"
+        ));
+    }
     for line in text.split(expected_eol) {
         let whitespace_len = line
             .bytes()
@@ -1297,7 +1289,8 @@ fn check_document(
     let actual_comments = collect_text_comments(text)?;
     if actual_comments != expected_comments {
         return Err(format!(
-            "comments changed\nexpected: {expected_comments:?}\nactual: {actual_comments:?}\nresult:\n{text}"
+            "comments changed\nexpected: {expected_comments:?}\nactual: \
+             {actual_comments:?}\nresult:\n{text}"
         ));
     }
     check_style_invariants(previous_text, text)?;
@@ -1351,18 +1344,26 @@ fn check_case(case: &Case) -> Result<(), String> {
         let edit = edit_spec.to_edit();
         rust_edits.push(edit.clone());
         let next = apply_edits(&current, std::slice::from_ref(&edit)).map_err(|error| {
-            format!("edit {index} failed: {error}\nsource:\n{source}\ncurrent:\n{current}\nedit: {edit:?}")
+            format!(
+                "edit {index} failed: {error}\nsource:\n{source}\ncurrent:\n{current}\nedit: \
+                 {edit:?}"
+            )
         })?;
         if let Err(error) = check_document(&model, &current, &next, &mut source_raw, &relaxed) {
             return Err(format!(
                 "edit {index} broke preservation: {error}\nedit: {edit:?}\nsource:\n{source}"
             ));
         }
-        if let Ok(cumulative) = apply_edits(&source, &rust_edits)
-            && cumulative != next
-        {
+        let cumulative = apply_edits(&source, &rust_edits).map_err(|error| {
+            format!(
+                "cumulative edit {index} failed: {error}\nsource:\n{source}\nedits: {rust_edits:?}"
+            )
+        })?;
+        if cumulative != next {
             return Err(format!(
-                "cumulative edit {index} differed from incremental result\nsource:\n{source}\nedits: {rust_edits:?}\nincremental:\n{next}\ncumulative:\n{cumulative}"
+                "cumulative edit {index} differed from incremental \
+                 result\nsource:\n{source}\nedits: \
+                 {rust_edits:?}\nincremental:\n{next}\ncumulative:\n{cumulative}"
             ));
         }
         if edit_spec.repeated_is_idempotent() {
@@ -1371,7 +1372,8 @@ fn check_case(case: &Case) -> Result<(), String> {
             })?;
             if repeated != next {
                 return Err(format!(
-                    "repeated edit {index} changed the document\nafter one:\n{next}\nafter two:\n{repeated}\nedit: {edit:?}"
+                    "repeated edit {index} changed the document\nafter one:\n{next}\nafter \
+                     two:\n{repeated}\nedit: {edit:?}"
                 ));
             }
             let mut doubled = rust_edits.clone();
@@ -1380,7 +1382,8 @@ fn check_case(case: &Case) -> Result<(), String> {
                 Ok(result) if result == next => {}
                 Ok(result) => {
                     return Err(format!(
-                        "repeated edit {index} in a batch differed\nexpected:\n{next}\ngot:\n{result}"
+                        "repeated edit {index} in a batch \
+                         differed\nexpected:\n{next}\ngot:\n{result}"
                     ));
                 }
                 Err(error) => {
@@ -1404,20 +1407,8 @@ fn assert_case(case: &Case) -> Result<(), TestCaseError> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(DEFAULT_CASES))]
-
     #[test]
     fn generated_jsonc_edits_preserve_values_comments_and_untouched_spans(case in case_strategy()) {
-        assert_case(&case)?;
-    }
-}
-
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(EXTENDED_CASES))]
-
-    #[test]
-    #[ignore = "extended generated exploration; run with --ignored"]
-    fn extended_generated_jsonc_rewrite_exploration(case in case_strategy()) {
         assert_case(&case)?;
     }
 }
