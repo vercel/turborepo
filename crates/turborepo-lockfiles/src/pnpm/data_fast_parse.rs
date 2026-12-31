@@ -1024,6 +1024,11 @@ impl TopLevelFields {
             "packages" => set_once(&mut self.packages, parse_packages(events)?)?,
             "snapshots" => set_once(&mut self.snapshots, parse_snapshots(events)?)?,
             "time" => set_once(&mut self.time, parse_string_map(events)?)?,
+            "specifiers"
+            | "dependencies"
+            | "optionalDependencies"
+            | "devDependencies"
+            | "dependenciesMeta" => return Err(Unsupported::here()),
             _ => events.skip_node()?,
         }
         Ok(())
@@ -1157,7 +1162,10 @@ fn parse_lockfile(events: &mut Events) -> FResult<PnpmLockfile> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
     use pretty_assertions::assert_eq;
+    use proptest::prelude::*;
 
     use super::*;
 
@@ -1915,5 +1923,779 @@ snapshots:
             fragment.push_str(&format!("  dep-{i}: '2024-01-0{}'\n", i % 9 + 1));
         }
         assert!(parse_fragment_chunked(&fragment, 3).is_none());
+    }
+
+    #[test]
+    fn test_root_project_fields_with_importers_fall_back() {
+        let yaml = "lockfileVersion: '9.0'\nimporters:\n  .: {}\nspecifiers:\n  foo: \
+                    ^1.0.0\ndependencies:\n  foo: 1.0.0\n";
+        assert!(parse(yaml.as_bytes()).is_none());
+        assert_eq!(
+            PnpmLockfile::from_bytes(yaml.as_bytes()).unwrap(),
+            PnpmLockfile::from_bytes_via_serde(yaml.as_bytes()).unwrap()
+        );
+    }
+
+    const V_SETTINGS: u16 = 1 << 0;
+    const V_CATALOGS: u16 = 1 << 1;
+    const V_OVERRIDES: u16 = 1 << 2;
+    const V_PATCHED: u16 = 1 << 3;
+    const V_TIME: u16 = 1 << 4;
+    const V_CHECKSUMS: u16 = 1 << 5;
+    const V_SEQUENCES: u16 = 1 << 6;
+    const V_COMMENTS: u16 = 1 << 7;
+    const V_CRLF: u16 = 1 << 8;
+    const V_LEADING_DOC: u16 = 1 << 9;
+    const V_REVERSE_ENTRIES: u16 = 1 << 10;
+    const V_REORDER_SECTIONS: u16 = 1 << 11;
+    const V_EXPLICIT_KEYS: u16 = 1 << 12;
+    const V_ROOT_UNKNOWN: u16 = 1 << 13;
+    const V_SCALAR_TYPES: u16 = 1 << 14;
+    const V_UNKNOWN_IMPORTER_FIELD: u16 = 1 << 15;
+
+    const IMP_DEPS: u8 = 1 << 0;
+    const IMP_OPTIONAL: u8 = 1 << 1;
+    const IMP_DEV: u8 = 1 << 2;
+    const IMP_META: u8 = 1 << 3;
+    const IMP_PUBLISH: u8 = 1 << 4;
+    const IMP_DEPS_MASK: u8 = IMP_DEPS | IMP_OPTIONAL | IMP_DEV;
+    const IMP_MASK: u8 = IMP_DEPS_MASK | IMP_META | IMP_PUBLISH;
+
+    const PKG_ID: u16 = 1 << 0;
+    const PKG_NAME: u16 = 1 << 1;
+    const PKG_VERSION: u16 = 1 << 2;
+    const PKG_PATCHED: u16 = 1 << 3;
+    const PKG_V7_OPTIONAL: u16 = 1 << 4;
+    const PKG_V7_DEPS: u16 = 1 << 5;
+    const PKG_TRANSITIVE: u16 = 1 << 6;
+    const PKG_UNKNOWN_TYPES: u16 = 1 << 7;
+    const PKG_BLOCK_SCALAR: u16 = 1 << 8;
+    const PKG_NESTED_UNKNOWN: u16 = 1 << 9;
+    const PKG_RESOLUTION_EXTRA: u16 = 1 << 10;
+    const PKG_PLATFORM_SEQ: u16 = 1 << 11;
+    const PKG_MASK: u16 = PKG_ID
+        | PKG_NAME
+        | PKG_VERSION
+        | PKG_PATCHED
+        | PKG_V7_OPTIONAL
+        | PKG_V7_DEPS
+        | PKG_TRANSITIVE
+        | PKG_UNKNOWN_TYPES
+        | PKG_BLOCK_SCALAR
+        | PKG_NESTED_UNKNOWN
+        | PKG_RESOLUTION_EXTRA
+        | PKG_PLATFORM_SEQ;
+
+    const SNAP_OPTIONAL: u8 = 1 << 0;
+    const SNAP_DEPS: u8 = 1 << 1;
+    const SNAP_OPT_DEPS: u8 = 1 << 2;
+    const SNAP_TRANSITIVE: u8 = 1 << 3;
+    const SNAP_UNKNOWN: u8 = 1 << 4;
+    const SNAP_MASK: u8 =
+        SNAP_OPTIONAL | SNAP_DEPS | SNAP_OPT_DEPS | SNAP_TRANSITIVE | SNAP_UNKNOWN;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum PnpmVersion {
+        V5,
+        V6,
+        V9,
+    }
+
+    impl PnpmVersion {
+        fn scalar(self) -> &'static str {
+            match self {
+                Self::V5 => "5.4",
+                Self::V6 => "'6.0'",
+                Self::V9 => "'9.0'",
+            }
+        }
+
+        fn is_v5(self) -> bool {
+            matches!(self, Self::V5)
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum PnpmDecline {
+        Anchors,
+        DuplicateKey,
+        HexInt,
+        NullInString,
+        MissingImporters,
+        RootProjectFields,
+        UnsupportedFraming,
+        ExplicitKeyWithoutValue,
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct PnpmImporter {
+        path: String,
+        sections: u8,
+        dep_count: usize,
+        variant: u8,
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct PnpmPackage {
+        key: String,
+        variant: u8,
+        flags: u16,
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct PnpmSnapshot {
+        key: String,
+        variant: u8,
+        flags: u8,
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct PnpmCase {
+        version: PnpmVersion,
+        flags: u16,
+        importers: Vec<PnpmImporter>,
+        packages: Vec<PnpmPackage>,
+        snapshots: Vec<PnpmSnapshot>,
+        decline: Option<PnpmDecline>,
+    }
+
+    fn quote_key(key: &str) -> String {
+        if key.starts_with('@')
+            || key.contains(|c: char| {
+                !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+            })
+        {
+            format!("'{key}'")
+        } else {
+            key.to_string()
+        }
+    }
+
+    fn dep_entries(importer: &PnpmImporter) -> Vec<(u8, String, String, String)> {
+        let mut entries = Vec::new();
+        for (bit, prefix) in [(IMP_DEPS, "dep"), (IMP_OPTIONAL, "opt"), (IMP_DEV, "dev")] {
+            if importer.sections & bit == 0 {
+                continue;
+            }
+            for index in 0..importer.dep_count {
+                entries.push((
+                    bit,
+                    format!("{prefix}-{}-{index}", importer.variant),
+                    format!("^{}.{}.0", importer.variant, index),
+                    format!("1.{}.{index}", importer.variant),
+                ));
+            }
+        }
+        entries
+    }
+
+    fn render_importer(importer: &PnpmImporter, version: PnpmVersion, flags: u16) -> String {
+        let entries = dep_entries(importer);
+        let has_sections = importer.sections & IMP_DEPS_MASK != 0;
+        let has_meta = importer.sections & IMP_META != 0;
+        let has_publish = importer.sections & IMP_PUBLISH != 0;
+        let has_unknown = flags & V_UNKNOWN_IMPORTER_FIELD != 0;
+        if !has_sections && !has_meta && !has_publish && !has_unknown {
+            return format!("  {}: {{}}\n", quote_key(&importer.path));
+        }
+        let mut out = format!("  {}:\n", quote_key(&importer.path));
+        if version.is_v5() {
+            if has_sections {
+                if entries.is_empty() {
+                    out.push_str("    specifiers: {}\n");
+                } else {
+                    out.push_str("    specifiers:\n");
+                    for (_, name, specifier, _) in &entries {
+                        out.push_str(&format!("      {name}: {specifier}\n"));
+                    }
+                }
+            }
+            for (bit, section) in [
+                (IMP_DEPS, "dependencies"),
+                (IMP_OPTIONAL, "optionalDependencies"),
+                (IMP_DEV, "devDependencies"),
+            ] {
+                if importer.sections & bit == 0 {
+                    continue;
+                }
+                let section_entries: Vec<_> =
+                    entries.iter().filter(|entry| entry.0 == bit).collect();
+                if section_entries.is_empty() {
+                    out.push_str(&format!("    {section}: {{}}\n"));
+                } else {
+                    out.push_str(&format!("    {section}:\n"));
+                    for (_, name, _, version) in section_entries {
+                        out.push_str(&format!("      {name}: {version}\n"));
+                    }
+                }
+            }
+        } else {
+            for (bit, section) in [
+                (IMP_DEPS, "dependencies"),
+                (IMP_OPTIONAL, "optionalDependencies"),
+                (IMP_DEV, "devDependencies"),
+            ] {
+                if importer.sections & bit == 0 {
+                    continue;
+                }
+                let section_entries: Vec<_> =
+                    entries.iter().filter(|entry| entry.0 == bit).collect();
+                if section_entries.is_empty() {
+                    out.push_str(&format!("    {section}: {{}}\n"));
+                } else {
+                    out.push_str(&format!("    {section}:\n"));
+                    for (_, name, specifier, version) in section_entries {
+                        out.push_str(&format!(
+                            "      {name}:\n        specifier: {specifier}\n        version: \
+                             {version}\n"
+                        ));
+                        if importer.variant % 2 == 1 {
+                            out.push_str("        futureDependencyField: ignored\n");
+                        }
+                    }
+                }
+            }
+        }
+        if has_meta {
+            let names: Vec<_> = entries.iter().map(|entry| entry.1.clone()).collect();
+            if names.is_empty() {
+                out.push_str("    dependenciesMeta: {}\n");
+            } else {
+                out.push_str("    dependenciesMeta:\n");
+                for (index, name) in names.iter().enumerate() {
+                    out.push_str(&format!("      {name}:\n        injected: true\n"));
+                    if (index as u8 + importer.variant).is_multiple_of(2) {
+                        out.push_str("        node: node16\n");
+                    }
+                    if (index as u8 + importer.variant).is_multiple_of(3) {
+                        out.push_str("        patch: patches/dep.patch\n");
+                    }
+                }
+            }
+        }
+        if has_publish {
+            out.push_str("    publishDirectory: dist\n");
+        }
+        if has_unknown {
+            out.push_str("    someFutureImporterField: hello\n");
+        }
+        out
+    }
+
+    fn render_package(package: &PnpmPackage, index: usize) -> String {
+        let mut out = format!("  {}:\n", quote_key(&package.key));
+        let resolution = match package.variant % 4 {
+            1 => format!(
+                "{{integrity: sha512-abc{}, tarball: 'https://example.com/pkg-{index}.tgz'}}",
+                package.variant
+            ),
+            2 => format!("{{type: directory, directory: ../pkg-{index}}}"),
+            _ => format!("{{integrity: sha512-abc{}}}", package.variant),
+        };
+        let resolution = if package.flags & PKG_RESOLUTION_EXTRA != 0 {
+            format!(
+                "{}, futureResolutionField: x}}",
+                resolution.trim_end_matches('}')
+            )
+        } else {
+            resolution
+        };
+        out.push_str(&format!("    resolution: {resolution}\n"));
+        if package.flags & PKG_ID != 0 {
+            out.push_str(&format!("    id: pkg-id-{}\n", package.variant));
+        }
+        if package.flags & PKG_NAME != 0 {
+            out.push_str(&format!("    name: pkg-{}\n", package.variant));
+        }
+        if package.flags & PKG_VERSION != 0 {
+            out.push_str(&format!("    version: 1.0.{}\n", package.variant));
+        }
+        if package.flags & PKG_PATCHED != 0 {
+            out.push_str("    patched: true\n");
+        }
+        if package.flags & PKG_V7_OPTIONAL != 0 {
+            let optional = if package.variant.is_multiple_of(2) {
+                "true"
+            } else {
+                "false"
+            };
+            out.push_str(&format!("    optional: {optional}\n"));
+        }
+        if package.flags & PKG_V7_DEPS != 0 {
+            if package.variant.is_multiple_of(2) {
+                out.push_str(&format!(
+                    "    dependencies:\n      child-{}: 1.0.0\n",
+                    package.variant
+                ));
+            } else {
+                out.push_str(&format!(
+                    "    optionalDependencies:\n      opt-child-{}: 1.0.0\n",
+                    package.variant
+                ));
+            }
+        }
+        if package.flags & PKG_TRANSITIVE != 0 {
+            out.push_str(&format!(
+                "    transitivePeerDependencies:\n      - peer-{}\n",
+                package.variant
+            ));
+        }
+        if package.flags & PKG_UNKNOWN_TYPES != 0 {
+            out.push_str(
+                "    someInt: 42\n    someNegative: -7\n    someFloat: 1.5\n    someBool: \
+                 true\n    someNull: ~\n    leadingZeros: 0123\n    quotedNumber: '42'\n    \
+                 someList: [1, 2.5, x]\n",
+            );
+        }
+        if package.flags & PKG_BLOCK_SCALAR != 0 {
+            if package.variant.is_multiple_of(2) {
+                out.push_str("    deprecated: >-\n      folded line one\n      folded line two\n");
+            } else {
+                out.push_str(
+                    "    deprecated: |-\n      literal line one\n      literal line two\n",
+                );
+            }
+        }
+        if package.flags & PKG_NESTED_UNKNOWN != 0 {
+            out.push_str("    futureCustomField:\n      deeply:\n        nested: true\n");
+        }
+        if package.flags & PKG_PLATFORM_SEQ != 0 {
+            out.push_str("    os: [darwin, linux]\n    cpu:\n      - x64\n");
+        }
+        out
+    }
+
+    fn render_snapshot(snapshot: &PnpmSnapshot) -> String {
+        let mut body = String::new();
+        if snapshot.flags & SNAP_OPTIONAL != 0 {
+            body.push_str("    optional: true\n");
+        }
+        if snapshot.flags & SNAP_DEPS != 0 {
+            body.push_str(&format!(
+                "    dependencies:\n      child-{}: 1.0.0\n",
+                snapshot.variant
+            ));
+        }
+        if snapshot.flags & SNAP_OPT_DEPS != 0 {
+            body.push_str(&format!(
+                "    optionalDependencies:\n      opt-child-{}: 1.0.0\n",
+                snapshot.variant
+            ));
+        }
+        if snapshot.flags & SNAP_TRANSITIVE != 0 {
+            body.push_str(&format!(
+                "    transitivePeerDependencies:\n      - peer-{}\n",
+                snapshot.variant
+            ));
+        }
+        if snapshot.flags & SNAP_UNKNOWN != 0 {
+            body.push_str("    futureSnapshotField: hello\n");
+        }
+        if body.is_empty() {
+            format!("  {}: {{}}\n", quote_key(&snapshot.key))
+        } else {
+            format!("  {}:\n{body}", quote_key(&snapshot.key))
+        }
+    }
+
+    impl PnpmCase {
+        fn render(&self) -> String {
+            let mut sections = Vec::new();
+            if self.flags & V_SETTINGS != 0 || self.decline == Some(PnpmDecline::HexInt) {
+                let mut section = String::from("settings:\n");
+                if self.flags & V_SETTINGS != 0 {
+                    section.push_str(
+                        "  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n  \
+                         injectWorkspacePackages: true\n  dedupePeers: false\n  \
+                         peersSuffixMaxLength: 64\n",
+                    );
+                }
+                if self.decline == Some(PnpmDecline::HexInt) {
+                    section.push_str("  futureSetting: 0x2A\n");
+                } else if self.flags & V_SCALAR_TYPES != 0 {
+                    section.push_str("  futureSetting:\n    nested: [1, two, false]\n");
+                } else {
+                    section.push_str("  futureSetting: value\n");
+                }
+                sections.push(section);
+            }
+            if self.flags & V_CATALOGS != 0 {
+                sections.push(String::from(
+                    "catalogs:\n  default:\n    react:\n      specifier: ^19.0.0\n      version: \
+                     19.0.0\n",
+                ));
+            }
+            if self.flags & V_OVERRIDES != 0
+                || matches!(
+                    self.decline,
+                    Some(PnpmDecline::NullInString | PnpmDecline::ExplicitKeyWithoutValue)
+                )
+            {
+                let mut section = String::from("overrides:\n");
+                match self.decline {
+                    Some(PnpmDecline::NullInString) => section.push_str("  foo: ~\n"),
+                    Some(PnpmDecline::ExplicitKeyWithoutValue) => section.push_str("  ? orphan\n"),
+                    _ => {
+                        if self.flags & V_EXPLICIT_KEYS != 0 {
+                            section.push_str("  ? 'some-really-long-override-name'\n  : 7.5.3\n");
+                        }
+                        section.push_str("  semver: 7.5.3\n");
+                    }
+                }
+                sections.push(section);
+            }
+            if self.flags & V_PATCHED != 0 {
+                sections.push(String::from(
+                    "patchedDependencies:\n  is-even@1.0.0:\n    hash: abcdef123456\n    path: \
+                     patches/is-even@1.0.0.patch\n  is-odd: legacyhashonly\n",
+                ));
+            }
+            if self.flags & V_CHECKSUMS != 0 {
+                sections.push(String::from(
+                    "pnpmfileChecksum: abc123\npackageExtensionsChecksum: def456\n",
+                ));
+            }
+            if self.flags & V_SEQUENCES != 0 {
+                sections.push(String::from(
+                    "neverBuiltDependencies:\n  - fsevents\nonlyBuiltDependencies: \
+                     [esbuild]\nignoredOptionalDependencies:\n  - foo\n",
+                ));
+            }
+            if self.flags & V_TIME != 0 {
+                sections.push(String::from(
+                    "time:\n  /lodash/4.17.21: '2021-02-20T15:42:16.891Z'\n",
+                ));
+            }
+            if self.decline != Some(PnpmDecline::MissingImporters) {
+                let mut section = String::from("importers:\n");
+                for importer in &self.importers {
+                    section.push_str(&render_importer(importer, self.version, self.flags));
+                }
+                sections.push(section);
+            }
+            if self.decline == Some(PnpmDecline::RootProjectFields) {
+                sections.push(String::from(
+                    "specifiers:\n  foo: ^1.0.0\ndependencies:\n  foo: 1.0.0\n",
+                ));
+            }
+            if !self.packages.is_empty() {
+                let mut section = String::from("packages:\n");
+                if self.flags & V_REVERSE_ENTRIES != 0 {
+                    for (index, package) in self.packages.iter().enumerate().rev() {
+                        section.push_str(&render_package(package, index));
+                    }
+                } else {
+                    for (index, package) in self.packages.iter().enumerate() {
+                        section.push_str(&render_package(package, index));
+                    }
+                }
+                sections.push(section);
+            }
+            if !self.snapshots.is_empty() {
+                let mut section = String::from("snapshots:\n");
+                if self.flags & V_REVERSE_ENTRIES != 0 {
+                    for snapshot in self.snapshots.iter().rev() {
+                        section.push_str(&render_snapshot(snapshot));
+                    }
+                } else {
+                    for snapshot in &self.snapshots {
+                        section.push_str(&render_snapshot(snapshot));
+                    }
+                }
+                sections.push(section);
+            }
+            if self.flags & V_ROOT_UNKNOWN != 0 {
+                sections.push(String::from(
+                    "someFutureRootField:\n  nested: [1, two, false]\n",
+                ));
+            }
+            if self.decline == Some(PnpmDecline::Anchors) {
+                sections.push(String::from("anchored: &a hello\ncopy: *a\n"));
+            }
+            if self.decline == Some(PnpmDecline::DuplicateKey) {
+                sections.push(String::from("lockfileVersion: '9.0'\n"));
+            }
+            if self.flags & V_REORDER_SECTIONS != 0 {
+                sections.reverse();
+            }
+
+            let mut out = String::new();
+            if self.decline == Some(PnpmDecline::UnsupportedFraming) {
+                out.push_str("leading: doc\n---\n");
+            } else if self.flags & V_LEADING_DOC != 0 {
+                out.push_str("---\nleading: doc\n---\n");
+            }
+            if self.flags & V_COMMENTS != 0 {
+                out.push_str("# generated pnpm lockfile\n");
+            }
+            out.push_str(&format!("lockfileVersion: {}\n", self.version.scalar()));
+            for (index, section) in sections.iter().enumerate() {
+                if index > 0 && self.flags & V_COMMENTS != 0 {
+                    out.push_str("# next section\n");
+                }
+                out.push_str(section);
+            }
+            if self.flags & V_CRLF != 0 {
+                out = out.replace('\n', "\r\n");
+            }
+            out
+        }
+    }
+
+    fn pnpm_version() -> impl Strategy<Value = PnpmVersion> {
+        prop_oneof![
+            Just(PnpmVersion::V5),
+            Just(PnpmVersion::V6),
+            Just(PnpmVersion::V9),
+        ]
+    }
+
+    fn pnpm_importers() -> impl Strategy<Value = Vec<PnpmImporter>> {
+        prop::collection::vec(
+            (proptest::bits::u8::masked(IMP_MASK), 0usize..3, 0u8..4),
+            1..3,
+        )
+        .prop_map(|specs| {
+            specs
+                .into_iter()
+                .enumerate()
+                .map(|(index, (sections, dep_count, variant))| PnpmImporter {
+                    path: if index == 0 {
+                        String::from(".")
+                    } else {
+                        format!("packages/pkg-{index}")
+                    },
+                    sections,
+                    dep_count,
+                    variant,
+                })
+                .collect()
+        })
+    }
+
+    fn pnpm_packages(version: PnpmVersion) -> impl Strategy<Value = Vec<PnpmPackage>> {
+        prop::collection::vec(
+            (proptest::bits::u16::masked(PKG_MASK), 0u8..4, any::<bool>()),
+            0..3,
+        )
+        .prop_map(move |specs| {
+            specs
+                .into_iter()
+                .enumerate()
+                .map(|(index, (flags, variant, scoped))| {
+                    let name = if scoped {
+                        format!("@scope/pkg-{index}")
+                    } else {
+                        format!("pkg-{index}")
+                    };
+                    let version_text = format!("1.0.{index}");
+                    let key = match version {
+                        PnpmVersion::V5 => format!("/{name}/{version_text}"),
+                        PnpmVersion::V6 => format!("/{name}@{version_text}"),
+                        PnpmVersion::V9 => format!("{name}@{version_text}"),
+                    };
+                    PnpmPackage {
+                        key,
+                        variant,
+                        flags,
+                    }
+                })
+                .collect()
+        })
+    }
+
+    fn pnpm_snapshots(version: PnpmVersion) -> impl Strategy<Value = Vec<PnpmSnapshot>> {
+        let range: std::ops::Range<usize> = if matches!(version, PnpmVersion::V9) {
+            0..3
+        } else {
+            0..1
+        };
+        prop::collection::vec((proptest::bits::u8::masked(SNAP_MASK), 0u8..4), range).prop_map(
+            |specs| {
+                specs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (flags, variant))| PnpmSnapshot {
+                        key: format!("pkg-snap-{index}@1.0.{index}"),
+                        variant,
+                        flags,
+                    })
+                    .collect()
+            },
+        )
+    }
+
+    fn pnpm_supported_case() -> impl Strategy<Value = PnpmCase> {
+        pnpm_version().prop_flat_map(|version| {
+            (
+                proptest::bits::u16::ANY,
+                pnpm_importers(),
+                pnpm_packages(version),
+                pnpm_snapshots(version),
+            )
+                .prop_map(move |(flags, importers, packages, snapshots)| PnpmCase {
+                    version,
+                    flags,
+                    importers,
+                    packages,
+                    snapshots,
+                    decline: None,
+                })
+        })
+    }
+
+    fn pnpm_decline_kind() -> impl Strategy<Value = PnpmDecline> {
+        prop_oneof![
+            Just(PnpmDecline::Anchors),
+            Just(PnpmDecline::DuplicateKey),
+            Just(PnpmDecline::HexInt),
+            Just(PnpmDecline::NullInString),
+            Just(PnpmDecline::MissingImporters),
+            Just(PnpmDecline::RootProjectFields),
+            Just(PnpmDecline::UnsupportedFraming),
+            Just(PnpmDecline::ExplicitKeyWithoutValue),
+        ]
+    }
+
+    fn pnpm_decline_case() -> impl Strategy<Value = PnpmCase> {
+        (pnpm_supported_case(), pnpm_decline_kind()).prop_map(|(mut case, decline)| {
+            case.decline = Some(decline);
+            case
+        })
+    }
+
+    fn expected_workspaces(case: &PnpmCase) -> BTreeMap<String, BTreeMap<String, String>> {
+        let mut expected = BTreeMap::new();
+        for importer in &case.importers {
+            let mut deps = BTreeMap::new();
+            for (_, name, specifier, _) in dep_entries(importer) {
+                deps.insert(name, specifier);
+            }
+            expected.insert(importer.path.clone(), deps);
+        }
+        expected
+    }
+
+    fn lockfile_map_keys<V>(map: &Option<BTreeMap<String, V>>) -> BTreeSet<String> {
+        map.iter().flatten().map(|(key, _)| key.clone()).collect()
+    }
+
+    fn check_pnpm_yaml(yaml: &str) -> Result<(), String> {
+        let bytes = yaml.as_bytes();
+        let fast = PnpmLockfile::from_bytes(bytes)
+            .map_err(|error| format!("fast parse error: {error}"))?;
+        let serde = PnpmLockfile::from_bytes_via_serde(bytes)
+            .map_err(|error| format!("serde parse error: {error}"))?;
+        if fast != serde {
+            return Err(String::from(
+                "fast parse diverged from independent serde parse",
+            ));
+        }
+        let fast_view = crate::view(&fast).map_err(|error| format!("fast view error: {error}"))?;
+        let serde_view =
+            crate::view(&serde).map_err(|error| format!("serde view error: {error}"))?;
+        if fast_view != serde_view {
+            return Err(String::from("fast view diverged from serde view"));
+        }
+        let encoded =
+            crate::Lockfile::encode(&fast).map_err(|error| format!("encode error: {error}"))?;
+        let reparsed = PnpmLockfile::from_bytes(&encoded)
+            .map_err(|error| format!("round-trip parse error: {error}"))?;
+        if reparsed != fast {
+            return Err(String::from("semantic round trip diverged"));
+        }
+        let reparsed_view =
+            crate::view(&reparsed).map_err(|error| format!("reparsed view error: {error}"))?;
+        if reparsed_view != fast_view {
+            return Err(String::from("round-trip view diverged"));
+        }
+        Ok(())
+    }
+
+    fn check_pnpm_fallback_yaml(yaml: &str) -> Result<(), String> {
+        if parse(yaml.as_bytes()).is_some() {
+            return Err(String::from("decline input stayed on the fast path"));
+        }
+        let bytes = yaml.as_bytes();
+        let fallback = PnpmLockfile::from_bytes(bytes);
+        let serde = PnpmLockfile::from_bytes_via_serde(bytes);
+        match (fallback, serde) {
+            (Ok(fallback), Ok(serde)) if fallback == serde => Ok(()),
+            (Ok(_), Ok(_)) => Err(String::from("fallback parse diverged from serde")),
+            (Err(fallback), Err(serde)) if fallback.to_string() == serde.to_string() => Ok(()),
+            (Err(fallback), Err(serde)) => Err(format!(
+                "fallback error diverged from serde: {fallback} vs {serde}"
+            )),
+            (fallback, serde) => Err(format!(
+                "fallback result kind diverged from serde: {:?} vs {:?}",
+                fallback.map(|_| ()),
+                serde.map(|_| ())
+            )),
+        }
+    }
+
+    fn check_pnpm_supported(case: &PnpmCase) -> Result<(), String> {
+        let yaml = case.render();
+        check_pnpm_supported_yaml(case, &yaml)
+            .map_err(|error| format!("{error}\n--- input ---\n{yaml}"))
+    }
+
+    fn check_pnpm_supported_yaml(case: &PnpmCase, yaml: &str) -> Result<(), String> {
+        if parse(yaml.as_bytes()).is_none() {
+            return Err(String::from("supported input left the fast path"));
+        }
+        check_pnpm_yaml(yaml)?;
+        let bytes = yaml.as_bytes();
+        let fast = PnpmLockfile::from_bytes(bytes)
+            .map_err(|error| format!("fast parse error: {error}"))?;
+        let expected_importers: BTreeSet<_> =
+            case.importers.iter().map(|i| i.path.clone()).collect();
+        let actual_importers: BTreeSet<_> = fast.importers.keys().cloned().collect();
+        if actual_importers != expected_importers {
+            return Err(format!(
+                "importers mismatch: {actual_importers:?} != {expected_importers:?}"
+            ));
+        }
+        let expected_packages: BTreeSet<_> = case.packages.iter().map(|p| p.key.clone()).collect();
+        if lockfile_map_keys(&fast.packages) != expected_packages {
+            return Err(format!(
+                "packages mismatch: {:?} != {expected_packages:?}",
+                lockfile_map_keys(&fast.packages)
+            ));
+        }
+        let expected_snapshots: BTreeSet<_> =
+            case.snapshots.iter().map(|s| s.key.clone()).collect();
+        if lockfile_map_keys(&fast.snapshots) != expected_snapshots {
+            return Err(format!(
+                "snapshots mismatch: {:?} != {expected_snapshots:?}",
+                lockfile_map_keys(&fast.snapshots)
+            ));
+        }
+        let actual_workspaces: BTreeMap<String, BTreeMap<String, String>> = fast
+            .test_workspaces()
+            .into_iter()
+            .map(|(path, deps)| (path, deps.into_iter().collect()))
+            .collect();
+        if actual_workspaces != expected_workspaces(case) {
+            return Err(String::from("workspace dependency expectation diverged"));
+        }
+        Ok(())
+    }
+
+    fn check_pnpm_decline(case: &PnpmCase) -> Result<(), String> {
+        let yaml = case.render();
+        check_pnpm_fallback_yaml(&yaml).map_err(|error| format!("{error}\n--- input ---\n{yaml}"))
+    }
+
+    proptest! {
+        #[test]
+        fn generated_pnpm_supported_lockfiles_match_full_parse(case in pnpm_supported_case()) {
+            check_pnpm_supported(&case).map_err(TestCaseError::fail)?;
+        }
+
+        #[test]
+        fn generated_pnpm_declines_reach_full_parse_fallback(case in pnpm_decline_case()) {
+            check_pnpm_decline(&case).map_err(TestCaseError::fail)?;
+        }
     }
 }

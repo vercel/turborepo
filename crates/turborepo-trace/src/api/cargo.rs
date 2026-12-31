@@ -78,7 +78,7 @@ pub fn affected_cargo_packages(
         return Ok(None);
     }
     let plan = TestPlan::load(repo.root.as_std_path(), members, excluded, probe_env)?;
-    let Ok(doc) = crate::commands::finish_anyhow(run_selection(
+    let Ok(mut doc) = crate::commands::finish_anyhow(run_selection(
         repo,
         ChangeInput::Source(source),
         vec![Framework::CargoTest.as_str().to_owned()],
@@ -110,6 +110,10 @@ pub fn affected_cargo_packages(
             && let Some(name) = super::package_name(repo.packages, &pkg.dir)
             && members.values().any(|member| member == &name)
         {
+            // Only an unmapped task that actually adds a Cargo package can
+            // introduce harnesses outside the analyzed set.
+            doc.skip_exact.clear();
+            doc.harness_names = None;
             selected.insert(name, CargoTests::Package);
         }
     }
@@ -257,17 +261,36 @@ impl TestPlan {
     #[cfg(feature = "rust")]
     pub(crate) fn harnesses<'a>(&'a self, paths: &BTreeSet<&str>) -> Option<BTreeSet<&'a str>> {
         let mut packages = HashSet::new();
+        let mut integrations = BTreeSet::<&String>::new();
+        let mut only_integrations = true;
         for path in paths {
             for owner in self.roots.get(*path)? {
                 packages.insert(&owner.package);
+                if let CargoTests::Integration(names) = &owner.tests {
+                    integrations.extend(names);
+                } else {
+                    only_integrations = false;
+                }
             }
         }
         let mut targets = BTreeSet::new();
         for (path, owners) in &self.roots {
-            if owners
-                .iter()
-                .any(|o| o.tested && packages.contains(&o.package))
-            {
+            // `--test` runs the union of target names in each selected
+            // package. Libraries and other binaries won't see these filters.
+            if owners.iter().any(|owner| {
+                if !owner.tested || !packages.contains(&owner.package) {
+                    return false;
+                }
+                if !only_integrations {
+                    return true;
+                }
+                match &owner.tests {
+                    CargoTests::Integration(names) => {
+                        names.iter().any(|n| integrations.contains(n))
+                    }
+                    _ => false,
+                }
+            }) {
                 targets.insert(path.as_str());
             }
         }
