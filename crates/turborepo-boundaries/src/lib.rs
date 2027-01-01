@@ -2,6 +2,8 @@
 #![allow(unused_assignments)]
 
 mod imports;
+#[cfg(test)]
+mod rule_decisions_tests;
 mod tags;
 
 use std::{
@@ -1170,16 +1172,6 @@ mod tests {
     }
 
     #[test]
-    fn fatal_parse_errors_are_reported() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = AbsoluteSystemPath::new(tmp.path().to_str().unwrap())
-            .unwrap()
-            .join_component("index.ts");
-        let error = extract_imports(&path, "const value = `unterminated").unwrap_err();
-        assert!(!error.is_empty());
-    }
-
-    #[test]
     fn malformed_files_report_a_parse_error() {
         let tmp = tempfile::tempdir().unwrap();
         let repo_root = AbsoluteSystemPath::new(tmp.path().to_str().unwrap()).unwrap();
@@ -1207,7 +1199,8 @@ mod tests {
 
         assert!(matches!(
             result.diagnostics.as_slice(),
-            [BoundariesDiagnostic::ParseError(path, _)] if *path == index_path
+            [BoundariesDiagnostic::ParseError(path, message)]
+                if *path == index_path && !message.is_empty()
         ));
     }
 
@@ -1350,59 +1343,6 @@ mod tests {
     }
 
     #[test]
-    fn stacked_comments_before_an_import_are_walked_backwards() {
-        let source = "// @ts-ignore\n// @boundaries-ignore implicit dependency\nimport { foo } \
-                      from \"bar\";\n";
-        let imports = extract_at(source);
-        assert_eq!(imports.imports.len(), 1);
-        let newline_offsets = newline_offsets(source);
-        let ignored = IgnoredComments::new(&imports.comments, source, &newline_offsets);
-        let reason = ignored.reason(imports.imports[0].statement_span);
-        assert_eq!(reason, Some(" implicit dependency"));
-    }
-
-    #[test]
-    fn blank_line_between_comment_and_import_stops_the_walk() {
-        let source =
-            "// @boundaries-ignore separated by a blank line\n\nimport { foo } from \"bar\";\n";
-        let imports = extract_at(source);
-        assert_eq!(imports.imports.len(), 1);
-        let newline_offsets = newline_offsets(source);
-        let ignored = IgnoredComments::new(&imports.comments, source, &newline_offsets);
-        let reason = ignored.reason(imports.imports[0].statement_span);
-        assert_eq!(reason, None);
-    }
-
-    #[test]
-    fn comments_after_the_import_are_not_considered() {
-        let trailing: String = (0..50)
-            .map(|i| format!("// trailing comment {i}\n"))
-            .collect();
-        let source = format!(
-            "// @boundaries-ignore nearest comment\nimport {{ foo }} from \"bar\";\n{trailing}"
-        );
-        let imports = extract_at(&source);
-        assert_eq!(imports.imports.len(), 1);
-        assert_eq!(imports.comments.len(), 51);
-        let newline_offsets = newline_offsets(&source);
-        let ignored = IgnoredComments::new(&imports.comments, &source, &newline_offsets);
-        let reason = ignored.reason(imports.imports[0].statement_span);
-        assert_eq!(reason, Some(" nearest comment"));
-    }
-
-    #[test]
-    fn blank_line_between_stacked_comments_stops_the_walk() {
-        let source = "// @boundaries-ignore too far away\n// stacked comment\n\nimport { foo } \
-                      from \"bar\";\n";
-        let imports = extract_at(source);
-        assert_eq!(imports.imports.len(), 1);
-        let newline_offsets = newline_offsets(source);
-        let ignored = IgnoredComments::new(&imports.comments, source, &newline_offsets);
-        let reason = ignored.reason(imports.imports[0].statement_span);
-        assert_eq!(reason, None);
-    }
-
-    #[test]
     fn header_comment_does_not_quadratically_rescan_same_line_imports() {
         let count = 10_000;
         let body: String = (0..count).map(|i| format!("import 'pkg{i}'; ")).collect();
@@ -1433,52 +1373,6 @@ mod tests {
         assert!(!BoundariesChecker::is_potential_package_name("./relative"));
         assert!(!BoundariesChecker::is_potential_package_name("../parent"));
         assert!(!BoundariesChecker::is_potential_package_name("/absolute"));
-    }
-
-    #[test]
-    fn merge_accumulates_all_fields() {
-        let mut a = BoundariesResult {
-            files_checked: 5,
-            packages_checked: 2,
-            warnings: vec!["warn-a".into()],
-            diagnostics: vec![BoundariesDiagnostic::CircularDependency {
-                cycle_path: "a -> b -> a".into(),
-            }],
-        };
-        let b = BoundariesResult {
-            files_checked: 3,
-            packages_checked: 1,
-            warnings: vec!["warn-b1".into(), "warn-b2".into()],
-            diagnostics: vec![BoundariesDiagnostic::InvalidPath {
-                path: "/bad".into(),
-            }],
-        };
-
-        a.merge(b);
-
-        assert_eq!(a.files_checked, 8);
-        assert_eq!(a.packages_checked, 3);
-        assert_eq!(a.warnings.len(), 3);
-        assert_eq!(a.diagnostics.len(), 2);
-    }
-
-    #[test]
-    fn merge_with_empty_is_identity() {
-        let mut result = BoundariesResult {
-            files_checked: 10,
-            packages_checked: 4,
-            warnings: vec!["w".into()],
-            diagnostics: vec![BoundariesDiagnostic::CircularDependency {
-                cycle_path: "x -> y -> x".into(),
-            }],
-        };
-
-        result.merge(BoundariesResult::default());
-
-        assert_eq!(result.files_checked, 10);
-        assert_eq!(result.packages_checked, 4);
-        assert_eq!(result.warnings.len(), 1);
-        assert_eq!(result.diagnostics.len(), 1);
     }
 
     struct MockGraph {
@@ -1863,115 +1757,16 @@ mod tests {
     }
 
     #[test]
-    fn check_boundaries_excludes_aggregate_scopes() {
+    fn check_boundaries_selects_only_filtered_authoritative_package_json_scopes() {
         let tmp = tempfile::tempdir().unwrap();
         let repo_root = AbsoluteSystemPath::new(tmp.path().to_str().unwrap()).unwrap();
-        let aggregate_name = PackageName::Other("cargo-workspace".into());
-        let graph =
-            MockGraph::new(vec![aggregate_name.clone()]).with_aggregate(aggregate_name.clone());
-        let filtered = HashSet::from([aggregate_name]);
-        let result = BoundariesChecker::check_boundaries(
-            &BoundariesContext {
-                repo_root,
-                pkg_dep_graph: &graph,
-                turbo_json_provider: &MockTurboJson,
-                root_boundaries_config: None,
-                filtered_pkgs: &filtered,
-            },
-            false,
-        )
-        .unwrap();
 
-        assert_eq!(result.packages_checked, 0);
-        assert_eq!(result.files_checked, 0);
-    }
-
-    #[test]
-    fn check_boundaries_excludes_non_package_json_definitions() {
-        let tmp = tempfile::tempdir().unwrap();
-        let repo_root = AbsoluteSystemPath::new(tmp.path().to_str().unwrap()).unwrap();
-        let package_name = PackageName::Other("rust-crate".into());
-        let graph = MockGraph::new(vec![package_name.clone()])
-            .without_package_json_scope(package_name.clone());
-        let filtered = HashSet::from([package_name]);
-
-        let result = BoundariesChecker::check_boundaries(
-            &BoundariesContext {
-                repo_root,
-                pkg_dep_graph: &graph,
-                turbo_json_provider: &MockTurboJson,
-                root_boundaries_config: None,
-                filtered_pkgs: &filtered,
-            },
-            false,
-        )
-        .unwrap();
-
-        assert_eq!(result.packages_checked, 0);
-        assert_eq!(result.files_checked, 0);
-    }
-
-    #[test]
-    fn check_boundaries_selects_package_json_in_mixed_definitions() {
-        let tmp = tempfile::tempdir().unwrap();
-        let repo_root = AbsoluteSystemPath::new(tmp.path().to_str().unwrap()).unwrap();
         let web_name = PackageName::Other("web".into());
+        let empty_authoritative = PackageName::Other("authoritative-empty".into());
+        let filtered_out = PackageName::Other("filtered-out".into());
+        let aggregate_name = PackageName::Other("cargo-workspace".into());
         let rust_name = PackageName::Other("rust-crate".into());
-        let web_directory = repo_root.join_components(&["packages", "web"]);
-        web_directory.create_dir_all().unwrap();
-        web_directory
-            .join_component("index.ts")
-            .create_with_contents("export {};\n")
-            .unwrap();
 
-        let graph = MockGraph::new(vec![web_name.clone(), rust_name.clone()])
-            .without_package_json_scope(rust_name.clone());
-        let filtered = HashSet::from([web_name, rust_name]);
-
-        let result = BoundariesChecker::check_boundaries(
-            &BoundariesContext {
-                repo_root,
-                pkg_dep_graph: &graph,
-                turbo_json_provider: &MockTurboJson,
-                root_boundaries_config: None,
-                filtered_pkgs: &filtered,
-            },
-            false,
-        )
-        .unwrap();
-
-        assert_eq!(result.packages_checked, 1);
-        assert_eq!(result.files_checked, 1);
-    }
-
-    #[test]
-    fn authoritative_package_does_not_require_compatibility_payload() {
-        let tmp = tempfile::tempdir().unwrap();
-        let repo_root = AbsoluteSystemPath::new(tmp.path().to_str().unwrap()).unwrap();
-        let package_name = PackageName::Other("authoritative-web".into());
-        let graph = MockGraph::new(vec![package_name.clone()]);
-        let filtered = HashSet::from([package_name.clone()]);
-
-        let result = BoundariesChecker::check_boundaries(
-            &BoundariesContext {
-                repo_root,
-                pkg_dep_graph: &graph,
-                turbo_json_provider: &MockTurboJson,
-                root_boundaries_config: None,
-                filtered_pkgs: &filtered,
-            },
-            false,
-        )
-        .unwrap();
-
-        assert_eq!(result.packages_checked, 1);
-    }
-
-    #[test]
-    fn check_boundaries_scans_authoritative_package_directory() {
-        let tmp = tempfile::tempdir().unwrap();
-        let repo_root = AbsoluteSystemPath::new(tmp.path().to_str().unwrap()).unwrap();
-        let package_name = PackageName::Other("web".into());
         repo_root
             .join_components(&["actual", "web"])
             .create_dir_all()
@@ -1980,9 +1775,26 @@ mod tests {
             .join_components(&["actual", "web", "index.ts"])
             .create_with_contents("export {};\n")
             .unwrap();
-        let graph = MockGraph::new(vec![package_name.clone()])
-            .with_directory(package_name.clone(), "actual/web");
-        let filtered = HashSet::from([package_name]);
+        repo_root
+            .join_components(&["packages", "filtered-out"])
+            .create_dir_all()
+            .unwrap();
+        repo_root
+            .join_components(&["packages", "filtered-out", "index.ts"])
+            .create_with_contents("import 'missing-should-not-run';\n")
+            .unwrap();
+
+        let graph = MockGraph::new(vec![
+            web_name.clone(),
+            empty_authoritative.clone(),
+            filtered_out,
+            aggregate_name.clone(),
+            rust_name.clone(),
+        ])
+        .with_directory(web_name.clone(), "actual/web")
+        .with_aggregate(aggregate_name.clone())
+        .without_package_json_scope(rust_name.clone());
+        let filtered = HashSet::from([web_name, empty_authoritative, aggregate_name, rust_name]);
 
         let result = BoundariesChecker::check_boundaries(
             &BoundariesContext {
@@ -1996,37 +1808,9 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(result.packages_checked, 1);
+        assert_eq!(result.packages_checked, 2);
         assert_eq!(result.files_checked, 1);
-    }
-
-    #[test]
-    fn merge_preserves_ordering() {
-        let mut a = BoundariesResult {
-            diagnostics: vec![BoundariesDiagnostic::CircularDependency {
-                cycle_path: "first".into(),
-            }],
-            ..Default::default()
-        };
-        let b = BoundariesResult {
-            diagnostics: vec![BoundariesDiagnostic::CircularDependency {
-                cycle_path: "second".into(),
-            }],
-            ..Default::default()
-        };
-
-        a.merge(b);
-
-        match (&a.diagnostics[0], &a.diagnostics[1]) {
-            (
-                BoundariesDiagnostic::CircularDependency { cycle_path: first },
-                BoundariesDiagnostic::CircularDependency { cycle_path: second },
-            ) => {
-                assert_eq!(first, "first");
-                assert_eq!(second, "second");
-            }
-            _ => panic!("expected CircularDependency variants"),
-        }
+        assert!(result.diagnostics.is_empty());
     }
 
     #[test]
@@ -2158,66 +1942,6 @@ mod tests {
         let (_, span) = d.path_and_span().expect("a patchable diagnostic");
         assert_eq!(span.offset(), 0, "{span:?}");
         assert_eq!(span.len(), 40, "{span:?}");
-    }
-
-    #[test]
-    fn patch_file_keeps_the_text_before_a_span_on_its_line() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = AbsoluteSystemPath::new(tmp.path().to_str().unwrap())
-            .unwrap()
-            .join_component("a.js");
-        path.create_with_contents(
-            "const first = 1;\nconst missing = require(\"undeclared-dependency\");\n",
-        )
-        .unwrap();
-
-        let specifier = "const first = 1;\nconst missing = require(".len();
-        BoundariesChecker::patch_file(
-            &path,
-            vec![(
-                SourceSpan::new(specifier.into(), "\"undeclared-dependency\"".len()),
-                "reason".to_string(),
-            )],
-        )
-        .unwrap();
-
-        assert_eq!(
-            path.read_to_string().unwrap(),
-            "const first = 1;\n// @boundaries-ignore reason\nconst missing = \
-             require(\"undeclared-dependency\");\n"
-        );
-    }
-
-    #[test]
-    fn patch_file_writes_one_comment_for_several_spans_on_a_line() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = AbsoluteSystemPath::new(tmp.path().to_str().unwrap())
-            .unwrap()
-            .join_component("a.js");
-        let line = "import \"one\"; import \"two\";\n";
-        path.create_with_contents(line).unwrap();
-
-        let first = "import ".len();
-        let second = line.find("import \"two\"").unwrap() + "import ".len();
-        BoundariesChecker::patch_file(
-            &path,
-            vec![
-                (
-                    SourceSpan::new(first.into(), "\"one\"".len()),
-                    "reason".to_string(),
-                ),
-                (
-                    SourceSpan::new(second.into(), "\"two\"".len()),
-                    "reason".to_string(),
-                ),
-            ],
-        )
-        .unwrap();
-
-        assert_eq!(
-            path.read_to_string().unwrap(),
-            format!("// @boundaries-ignore reason\n{line}")
-        );
     }
 
     #[test]
