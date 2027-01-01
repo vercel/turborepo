@@ -12,6 +12,7 @@ use turborepo_trace_rust_verifier::{
     contract::{ScoreState, run_contract_self_check},
     model::RequiredRepo,
     reconcile_workspace_package, run_verify,
+    single_binary::run_turborepo_spanned_single_binary_replay,
 };
 
 enum CommandMode {
@@ -22,6 +23,9 @@ enum CommandMode {
     Inventory {
         workspace_root: PathBuf,
         package: String,
+    },
+    SingleBinary {
+        workspace_root: PathBuf,
     },
     Contract,
 }
@@ -48,7 +52,7 @@ fn parse_args() -> Result<CommandMode> {
             }
             other => {
                 return Err(anyhow!(
-                    "unknown argument `{other}` (expected `verify`, `inventory`, or `contract`)"
+                    "unknown argument `{other}` (expected `verify`, `inventory`, `single-binary`, or `contract`)"
                 ));
             }
         }
@@ -68,9 +72,12 @@ fn parse_args() -> Result<CommandMode> {
             workspace_root: root,
             package,
         }),
+        "single-binary" => Ok(CommandMode::SingleBinary {
+            workspace_root: root,
+        }),
         "contract" => Ok(CommandMode::Contract),
         other => Err(anyhow!(
-            "unknown subcommand `{other}` (expected `verify`, `inventory`, or `contract`)"
+            "unknown subcommand `{other}` (expected `verify`, `inventory`, `single-binary`, or `contract`)"
         )),
     }
 }
@@ -116,6 +123,18 @@ fn run() -> Result<ExitCode> {
             )?;
             write_json(&report)?;
             if report.is_clean() {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::from(2))
+            }
+        }
+        CommandMode::SingleBinary { workspace_root } => {
+            let env = StableCargoEnv::default();
+            let report = run_turborepo_spanned_single_binary_replay(&workspace_root, &env)?;
+            write_json(&report)?;
+            if report.comparison.misses.is_empty()
+                && report.comparison.prediction_execution_mismatches.is_empty()
+            {
                 Ok(ExitCode::SUCCESS)
             } else {
                 Ok(ExitCode::from(2))

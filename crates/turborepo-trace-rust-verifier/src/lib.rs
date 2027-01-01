@@ -4,6 +4,7 @@ pub mod discovery;
 pub mod model;
 pub mod oracle;
 pub mod reconcile;
+pub mod single_binary;
 
 use std::path::Path;
 
@@ -17,6 +18,7 @@ use crate::{
     model::{CorpusManifest, RepoCoverage, RepoScope, RequiredRepo, ToolchainProvenance},
     oracle::run_independent_cargo_test_list,
     reconcile::{ReconciliationReport, reconcile},
+    single_binary::{SingleBinaryReplayReport, run_turborepo_spanned_single_binary_replay},
 };
 
 /// Default Turborepo crate pinned for Iteration #8 real inventory reconciliation.
@@ -30,6 +32,7 @@ pub struct VerificationReport {
     pub toolchain: ToolchainProvenance,
     pub manifest: CorpusManifest,
     pub reconciliations: Vec<ReconciliationReport>,
+    pub single_binary_replay: Option<SingleBinaryReplayReport>,
     pub score_state: ScoreState,
 }
 
@@ -108,6 +111,14 @@ pub fn run_verify(workspace_root: &Path, pinned_crate: &str) -> Result<Verificat
     };
 
     let reconciliations = vec![reconciliation];
+    let single_binary_replay = if pinned_crate == DEFAULT_PINNED_CRATE {
+        Some(run_turborepo_spanned_single_binary_replay(
+            workspace_root,
+            &env,
+        )?)
+    } else {
+        None
+    };
     let execution = ExecutionGates::default();
     let score_state = evaluate_contract(&manifest, &reconciliations, None, &execution);
 
@@ -115,6 +126,7 @@ pub fn run_verify(workspace_root: &Path, pinned_crate: &str) -> Result<Verificat
         toolchain,
         manifest,
         reconciliations,
+        single_binary_replay,
         score_state,
     })
 }
