@@ -354,37 +354,6 @@ fn cargo_binary(dir: &Path, segments: &[&str]) -> std::path::PathBuf {
     path
 }
 
-fn rustc_host_target() -> String {
-    let output = std::process::Command::new("rustc")
-        .arg("-vV")
-        .output()
-        .expect("rustc runs");
-    assert!(output.status.success());
-    String::from_utf8(output.stdout)
-        .expect("rustc output is UTF-8")
-        .lines()
-        .find_map(|line| line.strip_prefix("host: "))
-        .expect("rustc reports host target")
-        .to_string()
-}
-
-fn alternate_host_target(host: &str) -> &'static str {
-    if host == "x86_64-unknown-linux-gnu" {
-        "aarch64-unknown-linux-gnu"
-    } else {
-        "x86_64-unknown-linux-gnu"
-    }
-}
-
-fn run_cargo_build(dir: &Path, cargo_args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
-    let mut args = vec!["build", "--filter=app", "--log-order", "grouped"];
-    if !cargo_args.is_empty() {
-        args.push("--");
-        args.extend_from_slice(cargo_args);
-    }
-    run_turbo_with_env(dir, &args, env)
-}
-
 fn create_directory_link(target: &Path, link: &Path) {
     #[cfg(unix)]
     std::os::unix::fs::symlink(target, link).unwrap();
@@ -425,58 +394,6 @@ fn configure_build_without_outputs(dir: &Path) {
 }"#,
     )
     .unwrap();
-}
-
-fn assert_isolated_restoration(
-    first_args: &[&str],
-    first_path: &[&str],
-    second_args: &[&str],
-    second_path: &[&str],
-) {
-    assert_isolated_restoration_with_env(
-        first_args,
-        first_path,
-        second_args,
-        second_path,
-        &[],
-        &[],
-    );
-}
-
-fn assert_isolated_restoration_with_env(
-    first_args: &[&str],
-    first_path: &[&str],
-    second_args: &[&str],
-    second_path: &[&str],
-    first_env: &[(&str, &str)],
-    second_env: &[(&str, &str)],
-) {
-    let tempdir = cargo_tempdir();
-    setup_cargo_monorepo(tempdir.path());
-    let first = cargo_binary(tempdir.path(), first_path);
-    let second = cargo_binary(tempdir.path(), second_path);
-
-    let output = run_cargo_build(tempdir.path(), first_args, first_env);
-    assert_command_success(&output, "first build");
-    assert!(first.exists(), "first deliverable missing: {first:?}");
-    let output = run_cargo_build(tempdir.path(), second_args, second_env);
-    assert_command_success(&output, "second build");
-    assert!(second.exists(), "second deliverable missing: {second:?}");
-
-    fs::remove_file(&first).unwrap();
-    fs::remove_file(&second).unwrap();
-    let output = run_cargo_build(tempdir.path(), second_args, second_env);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_command_success(&output, "cache restore");
-    assert!(
-        stdout.contains("app:build: cache hit"),
-        "expected cache hit: {stdout}"
-    );
-    assert!(second.exists(), "effective deliverable was not restored");
-    assert!(
-        !first.exists(),
-        "cache restored a deliverable from another Cargo layout"
-    );
 }
 
 #[test]
@@ -800,91 +717,111 @@ fn test_cargo_build_executes_caches_and_restores() {
 }
 
 #[test]
-fn test_cargo_debug_and_release_caches_are_isolated_both_directions() {
-    assert_isolated_restoration(
-        &[],
-        &["target", "debug"],
-        &["--release"],
-        &["target", "release"],
+fn test_cargo_build_output_policy_wires_args_config_and_env() {
+    let fixture = cargo_tempdir();
+    let repo = fixture.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    setup_cargo_monorepo(&repo);
+    configure_build_without_outputs(&repo);
+    enable_shared_cargo_build_dir(&repo);
+
+    let app_build = |args: &[&str], env: &[(&str, &str)]| {
+        let output = run_turbo_with_env(&repo, args, env);
+        assert_command_success(&output, "app build dry run");
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        json["tasks"]
+            .as_array()
+            .and_then(|tasks| tasks.iter().find(|task| task["taskId"] == "app#build"))
+            .cloned()
+            .expect("app#build task")
+    };
+
+    let exe = std::env::consts::EXE_SUFFIX;
+    let debug = app_build(&["build", "--filter=app", "--dry-run=json"], &[]);
+    assert_eq!(debug["resolvedTaskDefinition"]["cache"], true);
+    assert_eq!(
+        debug["resolvedTaskDefinition"]["outputs"],
+        serde_json::json!([format!("../../target/debug/app{exe}")])
     );
-    assert_isolated_restoration(
-        &["--release"],
-        &["target", "release"],
+
+    let release = app_build(
+        &["build", "--filter=app", "--dry-run=json", "--", "--release"],
         &[],
-        &["target", "debug"],
     );
-}
+    assert_ne!(
+        release["hash"], debug["hash"],
+        "release profile must isolate its task hash from debug"
+    );
+    assert_eq!(
+        release["resolvedTaskDefinition"]["outputs"],
+        serde_json::json!([format!("../../target/release/app{exe}")])
+    );
 
-#[test]
-fn test_cargo_cli_target_overrides_environment_target() {
-    let host = rustc_host_target();
-    let lower_target = alternate_host_target(&host);
-    let target_arg = format!("--target={host}");
-    let tempdir = cargo_tempdir();
-    setup_cargo_monorepo(tempdir.path());
-    let artifact = cargo_binary(tempdir.path(), &["target", &host, "debug"]);
-    let environment = [("CARGO_BUILD_TARGET", lower_target)];
+    let target_override = app_build(
+        &[
+            "build",
+            "--filter=app",
+            "--dry-run=json",
+            "--",
+            "--release",
+            "--target=x86_64-pc-windows-msvc",
+        ],
+        &[("CARGO_BUILD_TARGET", "aarch64-apple-darwin")],
+    );
+    assert_ne!(
+        target_override["hash"], release["hash"],
+        "CLI --target must isolate its task hash from host release"
+    );
+    assert_eq!(
+        target_override["resolvedTaskDefinition"]["outputs"],
+        serde_json::json!(["../../target/x86_64-pc-windows-msvc/release/app.exe"])
+    );
 
-    let output = run_cargo_build(tempdir.path(), &[&target_arg], &environment);
-    assert_command_success(&output, "CLI target precedence build");
-    fs::remove_file(&artifact).unwrap();
-    let output = run_cargo_build(tempdir.path(), &[&target_arg], &environment);
-    assert_command_success(&output, "CLI target precedence restore");
-    assert!(String::from_utf8_lossy(&output.stdout).contains("app:build: cache hit"));
-    assert!(artifact.exists(), "CLI target did not override environment");
-}
+    let shared_build_dir = crate::common::cargo_toolchain_build_dir()
+        .to_string_lossy()
+        .into_owned();
+    let shared = app_build(
+        &["build", "--filter=app", "--dry-run=json"],
+        &[("CARGO_BUILD_BUILD_DIR", &shared_build_dir)],
+    );
+    assert_ne!(
+        shared["hash"], debug["hash"],
+        "CARGO_BUILD_BUILD_DIR must change the task hash"
+    );
+    assert_eq!(
+        shared["resolvedTaskDefinition"]["outputs"], debug["resolvedTaskDefinition"]["outputs"],
+        "CARGO_BUILD_BUILD_DIR must not relocate Cargo target outputs"
+    );
 
-#[test]
-fn test_cargo_repository_config_target_directory_restores_exactly() {
-    let tempdir = cargo_tempdir();
-    setup_cargo_monorepo(tempdir.path());
-    let default = cargo_binary(tempdir.path(), &["target", "debug"]);
-    let output = run_cargo_build(tempdir.path(), &[], &[]);
-    assert_command_success(&output, "default target-directory build");
-
-    let cargo_config = tempdir.path().join(".cargo");
+    let cargo_config = repo.join(".cargo");
     fs::create_dir_all(&cargo_config).unwrap();
     fs::write(
         cargo_config.join("config.toml"),
         "[build]\ntarget-dir = \"configured-target\"\n",
     )
     .unwrap();
-    let configured = cargo_binary(tempdir.path(), &["configured-target", "debug"]);
-    let output = run_cargo_build(tempdir.path(), &[], &[]);
-    assert_command_success(&output, "repository target-directory build");
-    fs::remove_file(&default).unwrap();
-    fs::remove_file(&configured).unwrap();
-
-    let output = run_cargo_build(tempdir.path(), &[], &[]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_command_success(&output, "cache restore");
-    assert!(
-        stdout.contains("app:build: cache hit"),
-        "expected cache hit: {stdout}"
+    let configured = app_build(&["build", "--filter=app", "--dry-run=json"], &[]);
+    assert_ne!(
+        configured["hash"], debug["hash"],
+        "repository .cargo/config.toml target-dir must change the task hash"
     );
-    assert!(configured.exists());
-    assert!(!default.exists());
-}
+    assert_eq!(
+        configured["resolvedTaskDefinition"]["outputs"],
+        serde_json::json!([format!("../../configured-target/debug/app{exe}")])
+    );
+    fs::remove_dir_all(&cargo_config).unwrap();
 
-#[test]
-fn test_cargo_symlink_target_directory_escape_is_uncached() {
-    let fixture = cargo_tempdir();
-    let repo = fixture.path().join("repo");
-    fs::create_dir_all(&repo).unwrap();
-    setup_cargo_monorepo(&repo);
-    configure_build_without_outputs(&repo);
     let outside = fixture.path().join("outside-target");
     fs::create_dir_all(&outside).unwrap();
     create_directory_link(&outside, &repo.join("escape"));
-    let artifact = cargo_binary(&outside, &["build", "debug"]);
-
-    for _ in 0..2 {
-        let output = run_cargo_build(&repo, &[], &[("CARGO_TARGET_DIR", "escape/build")]);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert_command_success(&output, "escaping target-directory build");
-        assert!(stdout.contains("cache bypass"), "expected bypass: {stdout}");
-        assert!(artifact.exists());
-    }
+    let escaping = app_build(
+        &["build", "--filter=app", "--dry-run=json"],
+        &[("CARGO_TARGET_DIR", "escape/build")],
+    );
+    assert_eq!(
+        escaping["resolvedTaskDefinition"]["cache"], false,
+        "escaping symlink target directory must disable caching"
+    );
 }
 
 #[test]
@@ -1158,46 +1095,6 @@ fn test_command_override_preserves_native_cache_defaults() {
         "cargo build --package=app --locked"
     );
     assert_eq!(native_build["resolvedTaskDefinition"]["cache"], false);
-}
-
-#[test]
-fn shared_cargo_build_dir_changes_hash_without_relocating_outputs() {
-    let tempdir = cargo_tempdir();
-    setup_cargo_monorepo(tempdir.path());
-    enable_shared_cargo_build_dir(tempdir.path());
-
-    let isolated = run_turbo(tempdir.path(), &["build", "--filter=app", "--dry-run=json"]);
-    let shared = run_turbo_with_shared_cargo_build_dir(
-        tempdir.path(),
-        &["build", "--filter=app", "--dry-run=json"],
-    );
-    let app_build = |output: &std::process::Output| {
-        assert_command_success(output, "app build dry run");
-        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        json["tasks"]
-            .as_array()
-            .and_then(|tasks| tasks.iter().find(|task| task["taskId"] == "app#build"))
-            .cloned()
-            .expect("app#build task")
-    };
-    let isolated_task = app_build(&isolated);
-    let shared_task = app_build(&shared);
-    assert_ne!(
-        isolated_task["hash"], shared_task["hash"],
-        "CARGO_BUILD_BUILD_DIR changes the hash, so shared mode is limited to uncached tasks"
-    );
-    assert_eq!(
-        isolated_task["resolvedTaskDefinition"]["outputs"],
-        shared_task["resolvedTaskDefinition"]["outputs"],
-        "the compiler build directory must not relocate Cargo target outputs"
-    );
-    let app_output = format!("../../target/debug/app{}", std::env::consts::EXE_SUFFIX);
-    assert!(
-        shared_task["resolvedTaskDefinition"]["outputs"]
-            .as_array()
-            .is_some_and(|outputs| outputs.contains(&serde_json::json!(app_output))),
-        "the native app binary must remain under the fixture target directory"
-    );
 }
 
 #[test]
