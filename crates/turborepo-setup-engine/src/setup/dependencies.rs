@@ -27,7 +27,7 @@ use turborepo_setup::{
 use turborepo_turbo_json::{DependencyPolicy, ToolPolicy};
 
 use super::{
-    SetupRequest, effective,
+    DependencyOffline, ValidatedRequest, effective,
     output::{Console, DependencyReport, InstallStep, StepOutcome, StepResult},
     root::Discovery,
 };
@@ -296,7 +296,7 @@ impl Dependencies {
         discovery: &Discovery,
         plan: &effective::Plan,
         snapshot: &Snapshot,
-        request: &SetupRequest,
+        request: ValidatedRequest,
     ) -> Result<Self, super::Error> {
         let root = discovery.snapshot_root()?.as_std_path();
         let order = discovery.policy().dependency_install_order();
@@ -331,16 +331,16 @@ impl Dependencies {
         if let Some(places) = &places {
             steps.sort_by_key(|(id, _)| places[id]);
         }
+        let offline_mode = request.dependency_offline();
         let dependencies = Self {
             steps,
-            offline: request.offline && request.mode != super::Mode::Check,
+            offline: offline_mode != DependencyOffline::Online,
             schedule: match places {
                 Some(_) => Schedule::InOrder,
                 None => Schedule::Parallel,
             },
         };
-        if dependencies.offline
-            && request.mode == super::Mode::Provision
+        if offline_mode == DependencyOffline::Enforce
             && let Some(lock) = snapshot.previous_lock()
         {
             let blocked = dependencies.blocked(root, lock);

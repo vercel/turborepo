@@ -9,7 +9,7 @@ use turborepo_setup::{
     source_policy::ToolDownloadPolicy,
 };
 
-use super::{Error, Unsupported, root::Discovery};
+use super::{CheckRequest, Error, Unsupported, root::Discovery};
 
 pub fn context() -> Result<ExecutionContext, Error> {
     let platform = super::provision::platform()?;
@@ -29,6 +29,7 @@ pub fn context() -> Result<ExecutionContext, Error> {
 pub fn run(
     discovery: &Discovery,
     sources: Snapshot,
+    _request: CheckRequest,
     host_config: &HostToolConfig,
     dependencies: &super::dependencies::Dependencies,
     tool_store: Option<&std::path::Path>,

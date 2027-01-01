@@ -135,7 +135,9 @@ fn proposed(f: &Fixture, upstream: &LoopbackServer, flags: &[&str]) -> Result<St
     let mut report = None;
     crate::cli::dispatch_setup(&f.args(flags), |args, setup_args| {
         let request = setup_request(setup_args, turborepo_ci::is_ci())?;
-        validate_request(&request)?;
+        let ValidatedRequest::Plan(plan_request) = validate_request(&request)? else {
+            panic!("expected plan request for {flags:?}");
+        };
         let discovery = discovery(args, f.git.clone())?;
         let eligible = discovery.source_eligibility();
         let snapshot = turborepo_setup::lock::Snapshot::capture_with(
@@ -150,7 +152,7 @@ fn proposed(f: &Fixture, upstream: &LoopbackServer, flags: &[&str]) -> Result<St
         report = Some(plan::report(
             &discovery,
             snapshot,
-            &request,
+            plan_request,
             &dependencies::Dependencies::tools_only(),
             Some(provision::Transports {
                 bun: turborepo_setup::bun_provision::BunTransport::loopback_http_for_tests(upstream.origin()).unwrap(),
