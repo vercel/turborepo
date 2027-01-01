@@ -3695,3 +3695,1174 @@ fn prune_root_manifest_handles_repository_fixture() {
     ));
     assert!(pruned.contains("[profile.release-turborepo]\ninherits = \"release\"\nstrip = true\n"));
 }
+
+#[test]
+fn static_manifest_discovery_handles_root_virtual_nested_fixture_and_invalid_manifests() {
+    assert_eq!(
+        manifest_package_name("[package]\nname = \"solo\"\nversion = \"0.1.0\"\n").as_deref(),
+        Some("solo")
+    );
+    assert_eq!(
+        manifest_package_name("[workspace]\nmembers = [\"crates/*\"]\n"),
+        None
+    );
+    assert_eq!(manifest_package_name("[package"), None);
+
+    // Manifest with neither [workspace] nor [package] is rejected without spawning
+    // cargo.
+    let (_tmp, root) = tempdir_root();
+    write(&root, &[CARGO_TOML], "[profile.release]\nlto = true\n");
+    assert!(matches!(
+        discover_crates_from_manifests(&root),
+        Err(Error::NotAWorkspace)
+    ));
+
+    // Single root [package] without [workspace] is discovered as a member at repo
+    // root.
+    let (_tmp, root) = tempdir_root();
+    write(
+        &root,
+        &[CARGO_TOML],
+        "[package]\nname = \"root-app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(&root, &["src", "main.rs"], "fn main() {}\n");
+    let workspace = discover_crates_from_manifests(&root).unwrap();
+    assert_eq!(workspace.name, None);
+    assert!(workspace.has_packages);
+    assert_eq!(
+        workspace
+            .crates
+            .iter()
+            .map(|c| (c.name.as_str(), c.manifest_path.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("root-app", root.join_component(CARGO_TOML).as_str())]
+    );
+
+    // Pure virtual workspace (no package.json) ignores nested fixture workspaces
+    // unless listed in members or pulled in via an internal path dependency.
+    let (_tmp, root) = tempdir_root();
+    write(
+        &root,
+        &[CARGO_TOML],
+        "[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.metadata]\nname = \"acme\"\n",
+    );
+    write(
+        &root,
+        &["crates", "app", CARGO_TOML],
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nlib-a = { path = \
+         \"../lib-a\" }\n",
+    );
+    write(
+        &root,
+        &["crates", "app", "src", "main.rs"],
+        "fn main() {}\n",
+    );
+    write(
+        &root,
+        &["crates", "lib-a", CARGO_TOML],
+        "[package]\nname = \"lib-a\"\nversion = \"0.1.0\"\n",
+    );
+    write(&root, &["crates", "lib-a", "src", "lib.rs"], "");
+    write(
+        &root,
+        &["crates", "app", "fixtures", "demo", CARGO_TOML],
+        "[workspace]\n[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &root,
+        &["crates", "app", "fixtures", "demo", "src", "main.rs"],
+        "fn main() {}\n",
+    );
+
+    let (members, aggregate) = package_scope_inventory(&root)
+        .unwrap()
+        .expect("virtual workspace inventory");
+    assert_eq!(aggregate, "acme");
+    let member_names: Vec<_> = members.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(member_names, vec!["app", "lib-a"]);
+    assert!(!root.join_component("package.json").exists());
+}
+
+#[test]
+fn static_package_dependencies_tracks_invalidation_and_unresolved_overrides() {
+    // Memberless virtual workspace produces no static package dependencies.
+    let (_tmp, empty_root) = tempdir_root();
+    write(&empty_root, &[CARGO_TOML], "[workspace]\nmembers = []\n");
+    assert!(static_package_dependencies(&empty_root).unwrap().is_empty());
+
+    let (_tmp, root) = tempdir_root();
+    write(
+        &root,
+        &[CARGO_TOML],
+        "[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.metadata]\nname = \"acme\"\n",
+    );
+    write(
+        &root,
+        &["crates", "app", CARGO_TOML],
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nlib-a = { path = \
+         \"../lib-a\" }\n",
+    );
+    write(
+        &root,
+        &["crates", "app", "src", "main.rs"],
+        "fn main() {}\n",
+    );
+    write(
+        &root,
+        &["crates", "lib-a", CARGO_TOML],
+        "[package]\nname = \"lib-a\"\nversion = \"0.1.0\"\n",
+    );
+    write(&root, &["crates", "lib-a", "src", "lib.rs"], "");
+    // Benign Cargo config does not mark static dependencies unresolved.
+    write(&root, &[".cargo", "config.toml"], "[build]\njobs = 4\n");
+
+    let deps = static_package_dependencies(&root).unwrap();
+    let app = deps.iter().find(|d| d.package == "app").unwrap();
+    assert_eq!(app.dependencies, vec!["lib-a"]);
+    assert!(!app.unresolved);
+    assert_eq!(app.invalidation_file_names, vec![CARGO_TOML]);
+    assert!(
+        app.invalidation_paths
+            .contains(&root.join_component(CARGO_TOML))
+    );
+    assert!(
+        app.invalidation_paths
+            .contains(&root.join_component(CARGO_LOCK))
+    );
+    assert!(app.invalidation_paths.contains(&root.join_components(&[
+        "crates",
+        "app",
+        ".cargo",
+        "config.toml"
+    ])));
+
+    // Cargo config keys that redirect dependency resolution mark packages
+    // unresolved.
+    for key in ["paths", "source", "patch", "replace"] {
+        let content = match key {
+            "paths" => "paths = [\"vendor/extra\"]\n",
+            "source" => "[source.crates-io]\nreplace-with = \"vendored\"\n",
+            "patch" => "[patch.crates-io]\nfoo = { path = \"vendor/foo\" }\n",
+            "replace" => "[replace]\n\"foo:0.1.0\" = { path = \"vendor/foo\" }\n",
+            _ => unreachable!(),
+        };
+        write(&root, &[".cargo", "config.toml"], content);
+        let deps = static_package_dependencies(&root).unwrap();
+        assert!(
+            deps.iter().all(|d| d.unresolved),
+            "config key `{key}` must mark static dependencies unresolved"
+        );
+    }
+    std::fs::remove_file(
+        root.join_components(&[".cargo", "config.toml"])
+            .as_std_path(),
+    )
+    .unwrap();
+
+    // Root manifest [patch] or [replace] marks static dependencies unresolved.
+    for section in [
+        "[patch.crates-io]\nfoo = { path = \"vendor/foo\" }\n",
+        "[replace]\n\"foo:0.1.0\" = { path = \"vendor/foo\" }\n",
+    ] {
+        write(
+            &root,
+            &[CARGO_TOML],
+            &format!(
+                "[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.metadata]\nname = \
+                 \"acme\"\n\n{section}"
+            ),
+        );
+        let deps = static_package_dependencies(&root).unwrap();
+        assert!(
+            deps.iter().all(|d| d.unresolved),
+            "root section `{section}` must mark static dependencies unresolved"
+        );
+    }
+
+    // Path dependency pointing outside the workspace marks only that crate
+    // unresolved.
+    write(
+        &root,
+        &[CARGO_TOML],
+        "[workspace]\nmembers = [\"crates/*\"]\nexclude = \
+         [\"vendor/ext\"]\n\n[workspace.metadata]\nname = \"acme\"\n",
+    );
+    write(
+        &root,
+        &["vendor", "ext", CARGO_TOML],
+        "[package]\nname = \"ext\"\nversion = \"0.1.0\"\n",
+    );
+    write(&root, &["vendor", "ext", "src", "lib.rs"], "");
+    write(
+        &root,
+        &["crates", "app", CARGO_TOML],
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nlib-a = { path = \
+         \"../lib-a\" }\next = { path = \"../../vendor/ext\" }\n",
+    );
+    let deps = static_package_dependencies(&root).unwrap();
+    assert!(deps.iter().find(|d| d.package == "app").unwrap().unresolved);
+    assert!(
+        !deps
+            .iter()
+            .find(|d| d.package == "lib-a")
+            .unwrap()
+            .unresolved
+    );
+
+    // Symlinked Cargo config marks static dependencies unresolved.
+    #[cfg(unix)]
+    {
+        write(
+            &root,
+            &["crates", "app", CARGO_TOML],
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nlib-a = { path = \
+             \"../lib-a\" }\n",
+        );
+        write(&root, &["shared-cargo.toml"], "[build]\njobs = 2\n");
+        std::fs::create_dir_all(root.join_component(".cargo").as_std_path()).unwrap();
+        std::os::unix::fs::symlink(
+            root.join_component("shared-cargo.toml").as_std_path(),
+            root.join_components(&[".cargo", "config.toml"])
+                .as_std_path(),
+        )
+        .unwrap();
+        let deps = static_package_dependencies(&root).unwrap();
+        assert!(deps.iter().all(|d| d.unresolved));
+    }
+}
+
+#[test]
+fn cargo_package_task_matrix_covers_kinds_commands_defaults_and_entrypoints() {
+    use turborepo_repository::task_contracts::TaskEntrypoint;
+
+    let deliverable = |name: &str, kind| Deliverable {
+        name: name.to_string(),
+        kind,
+    };
+    let single_bin = CargoPackageDetails {
+        kind: CargoPackageKind::Entrypoint,
+        deliverables: vec![deliverable("app", DeliverableKind::Bin)],
+        manifest_alters_output_layout: false,
+    };
+    let multi_bin = CargoPackageDetails {
+        kind: CargoPackageKind::Entrypoint,
+        deliverables: vec![
+            deliverable("one", DeliverableKind::Bin),
+            deliverable("two", DeliverableKind::Bin),
+        ],
+        manifest_alters_output_layout: false,
+    };
+    let cdylib = CargoPackageDetails {
+        kind: CargoPackageKind::Entrypoint,
+        deliverables: vec![deliverable("ffi", DeliverableKind::Cdylib)],
+        manifest_alters_output_layout: false,
+    };
+    let library = CargoPackageDetails {
+        kind: CargoPackageKind::Library,
+        deliverables: Vec::new(),
+        manifest_alters_output_layout: false,
+    };
+    let workspace = CargoPackageDetails {
+        kind: CargoPackageKind::Workspace,
+        deliverables: Vec::new(),
+        manifest_alters_output_layout: false,
+    };
+
+    // Unknown tasks never resolve to a Cargo subcommand or display string.
+    for kind in [
+        CargoPackageKind::Entrypoint,
+        CargoPackageKind::Library,
+        CargoPackageKind::Workspace,
+    ] {
+        assert_eq!(task_subcommand(kind, "biuld"), None);
+        assert_eq!(display_command(kind, "biuld", "app"), None);
+        assert_eq!(cargo_task_entrypoint(kind, "biuld"), None);
+    }
+
+    // Pass-through separator policy across all subcommands.
+    for (subcommand, uses_separator) in [
+        ("build", false),
+        ("check", false),
+        ("test", true),
+        ("run", true),
+        ("clippy", true),
+        ("fmt", true),
+    ] {
+        assert_eq!(
+            pass_through_uses_separator(subcommand),
+            uses_separator,
+            "{subcommand}"
+        );
+    }
+
+    type ExpectedTask<'a> = (
+        &'a str,
+        Option<&'a str>,
+        Option<bool>,
+        Option<TaskEntrypoint>,
+        Option<&'a str>,
+    );
+
+    // Exhaustive task listing, commands, cache defaults, entrypoints, and serial
+    // groups.
+    let expected_cases: &[(&str, &CargoPackageDetails, &[ExpectedTask<'_>])] = &[
+        (
+            "app",
+            &single_bin,
+            &[
+                (
+                    "build",
+                    Some("cargo build --package=app --locked"),
+                    None,
+                    Some(TaskEntrypoint::Preferred),
+                    Some("cargo"),
+                ),
+                (
+                    "run",
+                    Some("cargo run --package=app --locked"),
+                    Some(false),
+                    None,
+                    None,
+                ),
+                (
+                    "dev",
+                    Some("cargo run --package=app --locked"),
+                    Some(false),
+                    None,
+                    None,
+                ),
+                (
+                    "test",
+                    Some("cargo test --package=app --locked"),
+                    None,
+                    Some(TaskEntrypoint::Candidate),
+                    Some("cargo"),
+                ),
+                (
+                    "check",
+                    Some("cargo check --package=app --locked"),
+                    None,
+                    Some(TaskEntrypoint::Candidate),
+                    Some("cargo"),
+                ),
+                (
+                    "lint",
+                    Some("cargo clippy --package=app --locked"),
+                    None,
+                    Some(TaskEntrypoint::Candidate),
+                    Some("cargo"),
+                ),
+                (
+                    "format",
+                    Some("cargo fmt --package=app"),
+                    Some(false),
+                    Some(TaskEntrypoint::Candidate),
+                    None,
+                ),
+            ],
+        ),
+        (
+            "multi",
+            &multi_bin,
+            &[
+                (
+                    "build",
+                    Some("cargo build --package=multi --locked"),
+                    None,
+                    Some(TaskEntrypoint::Preferred),
+                    Some("cargo"),
+                ),
+                (
+                    "test",
+                    Some("cargo test --package=multi --locked"),
+                    None,
+                    Some(TaskEntrypoint::Candidate),
+                    Some("cargo"),
+                ),
+                (
+                    "check",
+                    Some("cargo check --package=multi --locked"),
+                    None,
+                    Some(TaskEntrypoint::Candidate),
+                    Some("cargo"),
+                ),
+                (
+                    "lint",
+                    Some("cargo clippy --package=multi --locked"),
+                    None,
+                    Some(TaskEntrypoint::Candidate),
+                    Some("cargo"),
+                ),
+                (
+                    "format",
+                    Some("cargo fmt --package=multi"),
+                    Some(false),
+                    Some(TaskEntrypoint::Candidate),
+                    None,
+                ),
+            ],
+        ),
+        (
+            "ffi",
+            &cdylib,
+            &[
+                (
+                    "build",
+                    Some("cargo build --package=ffi --locked"),
+                    None,
+                    Some(TaskEntrypoint::Preferred),
+                    Some("cargo"),
+                ),
+                (
+                    "test",
+                    Some("cargo test --package=ffi --locked"),
+                    None,
+                    Some(TaskEntrypoint::Candidate),
+                    Some("cargo"),
+                ),
+                (
+                    "check",
+                    Some("cargo check --package=ffi --locked"),
+                    None,
+                    Some(TaskEntrypoint::Candidate),
+                    Some("cargo"),
+                ),
+                (
+                    "lint",
+                    Some("cargo clippy --package=ffi --locked"),
+                    None,
+                    Some(TaskEntrypoint::Candidate),
+                    Some("cargo"),
+                ),
+                (
+                    "format",
+                    Some("cargo fmt --package=ffi"),
+                    Some(false),
+                    Some(TaskEntrypoint::Candidate),
+                    None,
+                ),
+            ],
+        ),
+        (
+            "lib-a",
+            &library,
+            &[
+                (
+                    "build",
+                    Some("cargo build --package=lib-a --locked"),
+                    Some(false),
+                    Some(TaskEntrypoint::Candidate),
+                    Some("cargo"),
+                ),
+                (
+                    "test",
+                    Some("cargo test --package=lib-a --locked"),
+                    None,
+                    Some(TaskEntrypoint::Candidate),
+                    Some("cargo"),
+                ),
+                (
+                    "check",
+                    Some("cargo check --package=lib-a --locked"),
+                    None,
+                    Some(TaskEntrypoint::Candidate),
+                    Some("cargo"),
+                ),
+                (
+                    "lint",
+                    Some("cargo clippy --package=lib-a --locked"),
+                    None,
+                    Some(TaskEntrypoint::Candidate),
+                    Some("cargo"),
+                ),
+                (
+                    "format",
+                    Some("cargo fmt --package=lib-a"),
+                    Some(false),
+                    Some(TaskEntrypoint::Candidate),
+                    None,
+                ),
+            ],
+        ),
+        (
+            "acme",
+            &workspace,
+            &[
+                (
+                    "test",
+                    Some("cargo test --workspace --locked"),
+                    None,
+                    Some(TaskEntrypoint::PreferredOnly),
+                    Some("cargo"),
+                ),
+                (
+                    "check",
+                    Some("cargo check --workspace --locked"),
+                    None,
+                    Some(TaskEntrypoint::PreferredOnly),
+                    Some("cargo"),
+                ),
+                (
+                    "lint",
+                    Some("cargo clippy --workspace --locked"),
+                    None,
+                    Some(TaskEntrypoint::PreferredOnly),
+                    Some("cargo"),
+                ),
+                (
+                    "format",
+                    Some("cargo fmt --all"),
+                    Some(false),
+                    Some(TaskEntrypoint::PreferredOnly),
+                    None,
+                ),
+                ("build", None, None, Some(TaskEntrypoint::Excluded), None),
+            ],
+        ),
+    ];
+
+    for (pkg, details, expected) in expected_cases {
+        let tasks = native_tasks_for_package(details, pkg);
+        let actual: Vec<_> = tasks
+            .iter()
+            .map(|task| {
+                (
+                    task.name(),
+                    task.display(),
+                    task.contract().defaults().cache,
+                    task.contract().entrypoint(),
+                    task.command().and_then(|cmd| cmd.serial_group.as_deref()),
+                )
+            })
+            .collect();
+        assert_eq!(actual, *expected, "task matrix mismatch for {pkg}");
+    }
+}
+
+fn synthetic_metadata(
+    root: &AbsoluteSystemPath,
+    workspace_metadata: serde_json::Value,
+    packages: serde_json::Value,
+    workspace_members: &[&str],
+) -> Metadata {
+    serde_json::from_value(serde_json::json!({
+        "packages": packages,
+        "workspace_members": workspace_members,
+        "target_directory": root.join_component("target").to_string(),
+        "metadata": workspace_metadata,
+        "resolve": null
+    }))
+    .unwrap()
+}
+
+#[test]
+fn test_targets_and_package_tasks_cover_expansion_batching_and_fallbacks() {
+    let (_tmp, root) = tempdir_root();
+    let app_manifest = root
+        .join_components(&["crates", "app", CARGO_TOML])
+        .to_string();
+    let lib_manifest = root
+        .join_components(&["crates", "lib-a", CARGO_TOML])
+        .to_string();
+
+    // Example targets on a package and `required-features` on any test target
+    // fall back to unexpanded package/workspace commands so selectors cannot drop
+    // work.
+    let metadata = synthetic_metadata(
+        &root,
+        serde_json::json!({ "name": "acme" }),
+        serde_json::json!([
+            {
+                "id": "lib-a",
+                "name": "lib-a",
+                "source": null,
+                "manifest_path": lib_manifest,
+                "targets": [
+                    { "name": "lib_a", "kind": ["lib"], "test": true, "doctest": true },
+                    { "name": "demo", "kind": ["example"], "test": false, "doctest": false }
+                ]
+            },
+            {
+                "id": "app",
+                "name": "app",
+                "source": null,
+                "manifest_path": app_manifest,
+                "targets": [
+                    { "name": "app", "kind": ["bin"], "test": true, "doctest": false },
+                    {
+                        "name": "gated",
+                        "kind": ["test"],
+                        "test": true,
+                        "doctest": false,
+                        "required-features": ["extra"]
+                    }
+                ]
+            }
+        ]),
+        &["lib-a", "app"],
+    );
+    let workspace = workspace_from_metadata(&root, &metadata).unwrap();
+    for pkg in &workspace.crates {
+        assert!(
+            pkg.test_targets.is_empty(),
+            "{} must fall back to unexpanded package test",
+            pkg.name
+        );
+        let details = CargoPackageDetails {
+            kind: if pkg.is_entrypoint() {
+                CargoPackageKind::Entrypoint
+            } else {
+                CargoPackageKind::Library
+            },
+            deliverables: pkg.deliverables.clone(),
+            manifest_alters_output_layout: false,
+        };
+        let tasks = package_tasks_with_tests(
+            &details,
+            &pkg.name,
+            pkg.test_targets.clone(),
+            &TestFilters::default(),
+        );
+        let test = tasks.iter().find(|t| t.name() == "test").unwrap();
+        assert_eq!(
+            test.display(),
+            Some(format!("cargo test --package={} --locked", pkg.name).as_str())
+        );
+        assert!(test.command().unwrap().expansion().is_none());
+    }
+    // Workspace-level also falls back because `app`'s `gated` test has
+    // required-features.
+    assert!(workspace.test_targets.is_empty());
+
+    // Shared target names deduplicate across members when every member keeps
+    // `test = true`, and fall back when any member disables `test = false`.
+    let shared_enabled = synthetic_metadata(
+        &root,
+        serde_json::json!({ "name": "acme" }),
+        serde_json::json!([
+            {
+                "id": "lib-a",
+                "name": "lib-a",
+                "source": null,
+                "manifest_path": lib_manifest,
+                "targets": [
+                    { "name": "lib_a", "kind": ["lib"], "test": true, "doctest": true },
+                    { "name": "smoke", "kind": ["test"], "test": true, "doctest": false }
+                ]
+            },
+            {
+                "id": "app",
+                "name": "app",
+                "source": null,
+                "manifest_path": app_manifest,
+                "targets": [
+                    { "name": "app", "kind": ["bin"], "test": true, "doctest": false },
+                    { "name": "smoke", "kind": ["test"], "test": true, "doctest": false }
+                ]
+            }
+        ]),
+        &["lib-a", "app"],
+    );
+    let ws_enabled = workspace_from_metadata(&root, &shared_enabled).unwrap();
+    assert_eq!(
+        ws_enabled.test_targets,
+        vec![
+            TestTarget::Lib,
+            TestTarget::Doc,
+            TestTarget::Bin("app".to_string()),
+            TestTarget::Integration("smoke".to_string()),
+        ]
+    );
+    let ws_details = CargoPackageDetails {
+        kind: CargoPackageKind::Workspace,
+        deliverables: Vec::new(),
+        manifest_alters_output_layout: false,
+    };
+    let tasks = package_tasks_with_tests(
+        &ws_details,
+        "acme",
+        ws_enabled.test_targets,
+        &TestFilters::default(),
+    );
+    let test = tasks.iter().find(|t| t.name() == "test").unwrap();
+    assert_eq!(
+        test.command().unwrap().expansion().unwrap(),
+        [
+            "test:lib",
+            "test:doc",
+            "test:bin:app",
+            "test:integration:smoke"
+        ]
+    );
+
+    // One member setting `test = false` on the shared name `smoke` forces fallback.
+    let shared_conflict = synthetic_metadata(
+        &root,
+        serde_json::json!({ "name": "acme" }),
+        serde_json::json!([
+            {
+                "id": "lib-a",
+                "name": "lib-a",
+                "source": null,
+                "manifest_path": lib_manifest,
+                "targets": [
+                    { "name": "lib_a", "kind": ["lib"], "test": true, "doctest": true },
+                    { "name": "smoke", "kind": ["test"], "test": true, "doctest": false }
+                ]
+            },
+            {
+                "id": "app",
+                "name": "app",
+                "source": null,
+                "manifest_path": app_manifest,
+                "targets": [
+                    { "name": "app", "kind": ["bin"], "test": true, "doctest": false },
+                    { "name": "smoke", "kind": ["test"], "test": false, "doctest": false }
+                ]
+            }
+        ]),
+        &["lib-a", "app"],
+    );
+    let ws_conflict = workspace_from_metadata(&root, &shared_conflict).unwrap();
+    assert!(ws_conflict.test_targets.is_empty());
+
+    // Multiple bins and integration tests batch at workspace scope, cdylib
+    // does not suppress doctests, and examples build under the test profile.
+    let batched = synthetic_metadata(
+        &root,
+        serde_json::json!({ "name": "acme" }),
+        serde_json::json!([
+            {
+                "id": "lib-a",
+                "name": "lib-a",
+                "source": null,
+                "manifest_path": lib_manifest,
+                "targets": [
+                    { "name": "lib_a", "kind": ["lib"], "test": true, "doctest": true },
+                    { "name": "ffi", "kind": ["cdylib"], "test": true, "doctest": false }
+                ]
+            },
+            {
+                "id": "app",
+                "name": "app",
+                "source": null,
+                "manifest_path": app_manifest,
+                "targets": [
+                    { "name": "app", "kind": ["bin"], "test": true, "doctest": false },
+                    { "name": "helper", "kind": ["bin"], "test": true, "doctest": false },
+                    { "name": "one", "kind": ["test"], "test": true, "doctest": false },
+                    { "name": "two", "kind": ["test"], "test": true, "doctest": false },
+                    { "name": "demo", "kind": ["example"], "test": false, "doctest": false }
+                ]
+            }
+        ]),
+        &["lib-a", "app"],
+    );
+    let ws_batched = workspace_from_metadata(&root, &batched).unwrap();
+    let tasks = package_tasks_with_tests(
+        &ws_details,
+        "acme",
+        ws_batched.test_targets,
+        &TestFilters::default(),
+    );
+    let by_name: HashMap<_, _> = tasks.iter().map(|t| (t.name(), t)).collect();
+    assert_eq!(
+        by_name["test"].command().unwrap().expansion().unwrap(),
+        ["test:doc", "test:unit", "test:integration", "test:examples"]
+    );
+    assert_eq!(
+        by_name["test:unit"].display(),
+        Some("cargo test --workspace --locked --lib --bin app --bin helper")
+    );
+    assert_eq!(
+        by_name["test:unit"].command().unwrap().batch_members(),
+        ["test:lib", "test:bin:app", "test:bin:helper"]
+    );
+    assert_eq!(
+        by_name["test:integration"].display(),
+        Some("cargo test --workspace --locked --test one --test two")
+    );
+    assert_eq!(
+        by_name["test:integration"]
+            .command()
+            .unwrap()
+            .batch_members(),
+        ["test:integration:one", "test:integration:two"]
+    );
+    assert_eq!(
+        by_name["test:examples"].display(),
+        Some("cargo build --workspace --locked --profile test --examples")
+    );
+    assert_eq!(
+        by_name["test:bin:app"].command().unwrap().batch_parent(),
+        Some("test:unit")
+    );
+    assert_eq!(
+        by_name["test:integration:one"]
+            .command()
+            .unwrap()
+            .batch_parent(),
+        Some("test:integration")
+    );
+}
+
+#[test]
+fn workspace_test_filters_apply_excludes_skips_and_reject_invalid_policies() {
+    let (_tmp, root) = tempdir_root();
+    let app_manifest = root
+        .join_components(&["crates", "app", CARGO_TOML])
+        .to_string();
+    let lib_manifest = root
+        .join_components(&["crates", "lib-a", CARGO_TOML])
+        .to_string();
+    let packages = serde_json::json!([
+        {
+            "id": "lib-a",
+            "name": "lib-a",
+            "source": null,
+            "manifest_path": lib_manifest,
+            "targets": [
+                { "name": "lib_a", "kind": ["lib"], "test": true, "doctest": true }
+            ]
+        },
+        {
+            "id": "app",
+            "name": "app",
+            "source": null,
+            "manifest_path": app_manifest,
+            "targets": [
+                { "name": "app", "kind": ["bin"], "test": true, "doctest": false },
+                { "name": "smoke", "kind": ["test"], "test": true, "doctest": false },
+                { "name": "demo", "kind": ["example"], "test": false, "doctest": false }
+            ]
+        }
+    ]);
+
+    let metadata = synthetic_metadata(
+        &root,
+        serde_json::json!({
+            "name": "acme",
+            "turborepo": {
+                "test": {
+                    "exclude": ["lib-*"],
+                    "skip": ["paused"]
+                }
+            }
+        }),
+        packages.clone(),
+        &["lib-a", "app"],
+    );
+    let workspace = workspace_from_metadata(&root, &metadata).unwrap();
+    assert_eq!(workspace.test_filters.exclude, vec!["lib-a"]);
+    assert_eq!(workspace.test_filters.skip, vec!["paused"]);
+    // Excluded member's lib/doc targets are omitted before expansion.
+    assert_eq!(
+        workspace.test_targets,
+        vec![
+            TestTarget::Bin("app".to_string()),
+            TestTarget::Integration("smoke".to_string()),
+            TestTarget::BuildExamples,
+        ]
+    );
+    let ws_details = CargoPackageDetails {
+        kind: CargoPackageKind::Workspace,
+        deliverables: Vec::new(),
+        manifest_alters_output_layout: false,
+    };
+    let tasks = package_tasks_with_tests(
+        &ws_details,
+        "acme",
+        workspace.test_targets,
+        &workspace.test_filters,
+    );
+    let by_name: HashMap<_, _> = tasks.iter().map(|t| (t.name(), t)).collect();
+    assert_eq!(
+        by_name["test"].display(),
+        Some("cargo test --workspace --locked --exclude lib-a -- --skip paused")
+    );
+    assert_eq!(
+        by_name["test:integration:smoke"].display(),
+        Some("cargo test --workspace --locked --exclude lib-a --test smoke -- --skip paused")
+    );
+    // Build-only examples receive `--exclude`, never harness `-- --skip`.
+    assert_eq!(
+        by_name["test:examples"].display(),
+        Some("cargo build --workspace --locked --profile test --examples --exclude lib-a")
+    );
+
+    // Invalid policies fail closed with `Error::TestFilters`.
+    for invalid in [
+        serde_json::json!({ "unknown": true }),
+        serde_json::json!({ "exclude": ["missing-*"] }),
+        serde_json::json!({ "exclude": ["*"] }),
+        serde_json::json!({ "skip": [""] }),
+        serde_json::json!({ "skip": ["--nocapture"] }),
+        serde_json::json!({ "exclude": ["[invalid"] }),
+    ] {
+        let bad = synthetic_metadata(
+            &root,
+            serde_json::json!({ "name": "acme", "turborepo": { "test": invalid } }),
+            packages.clone(),
+            &["lib-a", "app"],
+        );
+        assert!(
+            matches!(
+                workspace_from_metadata(&root, &bad),
+                Err(Error::TestFilters(_))
+            ),
+            "expected TestFilters error for {invalid}"
+        );
+    }
+}
+
+fn write_test_inputs_fixture(root: &AbsoluteSystemPathBuf) -> Vec<MetadataPackage> {
+    write(
+        root,
+        &["crates", "app", "src", "main.rs"],
+        "#[cfg(test)] mod checks;\nfn main() { let _ = include_str!(\"../tests/shared.rs\"); }\n",
+    );
+    write(
+        root,
+        &["crates", "app", "src", "checks.rs"],
+        "#[test] fn check() {}\n",
+    );
+    write(
+        root,
+        &["crates", "app", "src", "bin", "helper.rs"],
+        "fn main() {}\n",
+    );
+    write(
+        root,
+        &["crates", "app", "tests", "smoke", "main.rs"],
+        "mod cases;\n",
+    );
+    write(
+        root,
+        &["crates", "app", "tests", "smoke", "cases.rs"],
+        "#[test] fn ok() {}\n",
+    );
+    write(
+        root,
+        &["crates", "app", "tests", "shared.rs"],
+        "#[test] fn shared() {}\n",
+    );
+    write(
+        root,
+        &["crates", "app", "tests", "fixture.txt"],
+        "fixture\n",
+    );
+    write(
+        root,
+        &["crates", "app", "examples", "demo.rs"],
+        "fn main() {}\n",
+    );
+
+    let app_manifest = root
+        .join_components(&["crates", "app", CARGO_TOML])
+        .to_string();
+    let target = |name: &str, kind: &str, rel: &[&str]| {
+        serde_json::json!({
+            "name": name,
+            "kind": [kind],
+            "src_path": root.join_components(rel).to_string(),
+            "test": kind != "example",
+            "doctest": false
+        })
+    };
+    serde_json::from_value(serde_json::json!([{
+        "id": "app",
+        "name": "app",
+        "source": null,
+        "manifest_path": app_manifest,
+        "targets": [
+            target("app", "bin", &["crates", "app", "src", "main.rs"]),
+            target("helper", "bin", &["crates", "app", "src", "bin", "helper.rs"]),
+            target("smoke", "test", &["crates", "app", "tests", "smoke", "main.rs"]),
+            target("shared", "test", &["crates", "app", "tests", "shared.rs"]),
+            target("demo", "example", &["crates", "app", "examples", "demo.rs"])
+        ]
+    }]))
+    .unwrap()
+}
+
+fn workspace_test_scope_tasks() -> turborepo_repository::native_tasks::ScopeNativeTasks {
+    let details = CargoPackageDetails {
+        kind: CargoPackageKind::Workspace,
+        deliverables: Vec::new(),
+        manifest_alters_output_layout: false,
+    };
+    let tasks = package_tasks_with_tests(
+        &details,
+        "acme",
+        vec![
+            TestTarget::Lib,
+            TestTarget::Doc,
+            TestTarget::Bin("app".to_string()),
+            TestTarget::Bin("helper".to_string()),
+            TestTarget::Integration("smoke".to_string()),
+            TestTarget::Integration("shared".to_string()),
+            TestTarget::BuildExamples,
+        ],
+        &TestFilters::default(),
+    );
+    turborepo_repository::native_tasks::ScopeNativeTasks::Available(tasks.into_boxed_slice())
+}
+
+#[test]
+fn test_inputs_narrow_rust_harnesses_and_preserve_shared_and_non_rs_files() {
+    let (_tmp, root) = tempdir_root();
+    let packages = write_test_inputs_fixture(&root);
+    let sources = test_inputs::Sources::from_packages(&root, &packages);
+    let tasks = workspace_test_scope_tasks();
+    let env = toolchain::TaskIOEnvironment::default();
+
+    let exclusions = sources.exclusions(root.as_std_path(), &tasks, &env);
+    let excluded = |task: &str, file: &str| {
+        exclusions
+            .get(task)
+            .expect("expanded task present")
+            .iter()
+            .any(|glob| glob == &format!("!{file}"))
+    };
+
+    let cases = [
+        ("crates/app/tests/smoke/cases.rs", "integration"),
+        ("crates/app/tests/smoke/main.rs", "integration"),
+        ("crates/app/examples/demo.rs", "examples"),
+        ("crates/app/src/checks.rs", "unit"),
+        ("crates/app/tests/shared.rs", "all"),
+        ("crates/app/src/main.rs", "all"),
+        ("crates/app/tests/fixture.txt", "all"),
+    ];
+    for (file, owner) in cases {
+        for (group, task_names) in [
+            ("unit", &["test:unit", "test:lib", "test:bin:app"][..]),
+            (
+                "integration",
+                &["test:integration", "test:integration:smoke"][..],
+            ),
+            ("examples", &["test:examples"][..]),
+            ("doc", &["test:doc"][..]),
+        ] {
+            let should_exclude = owner != "all" && owner != group && group != "doc";
+            for &task_name in task_names {
+                assert_eq!(
+                    excluded(task_name, file),
+                    should_exclude,
+                    "task={task_name} file={file} owner={owner}"
+                );
+            }
+        }
+    }
+    assert!(exclusions["test:doc"].is_empty());
+}
+
+#[test]
+fn test_inputs_bail_out_for_rustflags_cargo_config_build_scripts_and_non_rs_includes() {
+    let (_tmp, root) = tempdir_root();
+    let packages = write_test_inputs_fixture(&root);
+    let sources = test_inputs::Sources::from_packages(&root, &packages);
+    let tasks = workspace_test_scope_tasks();
+
+    // Unrelated RUSTFLAGS still narrows.
+    let benign_env = toolchain::TaskIOEnvironment::new(HashMap::from([(
+        "RUSTFLAGS".to_string(),
+        "-C debuginfo=2".to_string(),
+    )]));
+    assert!(
+        !sources
+            .exclusions(root.as_std_path(), &tasks, &benign_env)
+            .is_empty()
+    );
+
+    // Every RUSTFLAGS env form enabling cfg(test) bails out to broad inputs.
+    for (key, flags) in [
+        ("RUSTFLAGS", "--cfg test"),
+        ("CARGO_ENCODED_RUSTFLAGS", "--cfg\x1ftest"),
+        ("CARGO_BUILD_RUSTFLAGS", "--cfg=test"),
+        (
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
+            "--cfg test",
+        ),
+    ] {
+        let env = toolchain::TaskIOEnvironment::new(HashMap::from([(
+            key.to_string(),
+            flags.to_string(),
+        )]));
+        assert!(
+            sources
+                .exclusions(root.as_std_path(), &tasks, &env)
+                .is_empty(),
+            "{key}={flags:?} must disable test input narrowing"
+        );
+    }
+
+    // Cargo config setting test cfg or malformed TOML bails out, and removing it
+    // restores narrowing.
+    let empty_env = toolchain::TaskIOEnvironment::default();
+    for config in [
+        "[build]\nrustflags = [\"--cfg\", \"test\"]\n",
+        "[build]\nrustdocflags = [\"--cfg=test\"]\n",
+        "[build\nnot valid toml",
+    ] {
+        write(&root, &[".cargo", "config.toml"], config);
+        assert!(
+            sources
+                .exclusions(root.as_std_path(), &tasks, &empty_env)
+                .is_empty(),
+            "config `{config}` must disable test input narrowing"
+        );
+    }
+    std::fs::remove_file(
+        root.join_components(&[".cargo", "config.toml"])
+            .as_std_path(),
+    )
+    .unwrap();
+    assert!(
+        !sources
+            .exclusions(root.as_std_path(), &tasks, &empty_env)
+            .is_empty()
+    );
+
+    // Build script (`custom-build` target) disables narrowing so build-script-read
+    // files stay included.
+    let mut with_build_script = packages.clone();
+    write(
+        &root,
+        &["crates", "app", "build.rs"],
+        "fn main() { println!(\"cargo:rerun-if-changed=tests/smoke/cases.rs\"); }\n",
+    );
+    with_build_script[0].targets.push(
+        serde_json::from_value(serde_json::json!({
+            "name": "build-script-build",
+            "kind": ["custom-build"],
+            "src_path": root.join_components(&["crates", "app", "build.rs"]).to_string(),
+            "test": false,
+            "doctest": false
+        }))
+        .unwrap(),
+    );
+    let build_script_sources = test_inputs::Sources::from_packages(&root, &with_build_script);
+    assert!(
+        build_script_sources
+            .exclusions(root.as_std_path(), &tasks, &empty_env)
+            .is_empty()
+    );
+
+    // Non-.rs `include!` splicing a module declaration bails out conservatively.
+    write(
+        &root,
+        &["crates", "app", "src", "generated.inc"],
+        "mod checks;\n",
+    );
+    write(
+        &root,
+        &["crates", "app", "src", "main.rs"],
+        "include!(\"generated.inc\");\nfn main() {}\n",
+    );
+    assert!(
+        sources
+            .exclusions(root.as_std_path(), &tasks, &empty_env)
+            .is_empty()
+    );
+}
