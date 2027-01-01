@@ -2131,7 +2131,9 @@ mod test {
             crate::backend::recursive::RecursivePolicy {
                 watch_ancestors: false,
                 ignore_startup_errors: false,
-                allow_control_parent: crate::backend::allow_all_control_parents,
+                control_watch: crate::backend::recursive::ControlWatchPolicy::ParentDirectories {
+                    allow_parent: crate::backend::allow_all_control_parents,
+                },
             },
         )
         .await;
@@ -2172,7 +2174,9 @@ mod test {
             crate::backend::recursive::RecursivePolicy {
                 watch_ancestors: true,
                 ignore_startup_errors: true,
-                allow_control_parent: crate::backend::allow_all_control_parents,
+                control_watch: crate::backend::recursive::ControlWatchPolicy::ParentDirectories {
+                    allow_parent: crate::backend::allow_all_control_parents,
+                },
             },
         )
         .await
@@ -2232,6 +2236,385 @@ mod test {
             .unwrap()
             .unwrap_err();
         assert!(invalidation.is_invalidation());
+
+        let _ = exit_tx.send(());
+        driver.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn exact_control_watch_omits_home_parent_and_detects_external_ignore_updates() {
+        use std::sync::{Mutex, RwLock};
+
+        use notify::{EventHandler, RecursiveMode};
+
+        struct RecordingWatcher {
+            watched: Arc<Mutex<Vec<(std::path::PathBuf, RecursiveMode)>>>,
+        }
+
+        impl crate::backend::WatchHandle for RecordingWatcher {
+            fn watch_path(
+                &mut self,
+                path: &Path,
+                recursive_mode: RecursiveMode,
+            ) -> notify::Result<()> {
+                self.watched
+                    .lock()
+                    .unwrap()
+                    .push((path.to_owned(), recursive_mode));
+                Ok(())
+            }
+
+            fn unwatch_path(&mut self, _path: &Path) -> notify::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct ExternalControlIgnore {
+            git_config: std::path::PathBuf,
+            next_global: std::path::PathBuf,
+            controls: RwLock<Vec<std::path::PathBuf>>,
+        }
+
+        impl crate::WatchIgnore for ExternalControlIgnore {
+            fn refresh_for_event<'a>(
+                &'a self,
+                paths: &'a [std::path::PathBuf],
+            ) -> crate::WatchIgnoreRefreshFuture<'a> {
+                let mut controls = self.controls.write().unwrap();
+                let previous = controls.clone();
+                let config_changed = paths.iter().any(|path| path == &self.git_config);
+                let control_changed = paths.iter().any(|path| controls.contains(path));
+                if config_changed {
+                    *controls = vec![self.git_config.clone(), self.next_global.clone()];
+                }
+                Box::pin(async move {
+                    Ok(crate::WatchIgnoreRefresh {
+                        invalidates_consumers: config_changed || control_changed,
+                        previous_controls: (config_changed || control_changed).then_some(previous),
+                    })
+                })
+            }
+
+            fn control_paths(&self) -> Vec<std::path::PathBuf> {
+                self.controls.read().unwrap().clone()
+            }
+
+            fn is_relevant(&self, _path: &Path, _is_dir: bool) -> bool {
+                true
+            }
+
+            fn should_refresh(&self, path: &Path) -> bool {
+                self.controls.read().unwrap().iter().any(|c| c == path)
+            }
+
+            fn into_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+                self
+            }
+        }
+
+        let (home, _tmp) = temp_dir();
+        let home = home.to_realpath().unwrap();
+        let repo_root = home.join_component("repo");
+        repo_root.create_dir_all().unwrap();
+        let git_config = repo_root.join_components(&[".git", "config"]);
+        git_config.ensure_dir().unwrap();
+        git_config.create_with_contents("[core]\n").unwrap();
+        let global_ignore = home.join_component(".gitignore_global");
+        global_ignore.create_with_contents("aaa/\n").unwrap();
+        let next_global_ignore = home.join_component(".gitignore_next");
+        let sibling_icons = home.join_components(&["sibling", "node_modules", "icons"]);
+        sibling_icons.create_dir_all().unwrap();
+
+        let cookie_dir = repo_root.join_components(&[".turbo", "cookies"]);
+        crate::backend::prepare_cookie_dir(&repo_root, &cookie_dir)
+            .await
+            .unwrap();
+        let cookie_path = cookie_dir.join_component(".turbo-cookie");
+
+        let repository_ignore: Arc<dyn super::WatchIgnore> = Arc::new(ExternalControlIgnore {
+            git_config: git_config.as_std_path().to_owned(),
+            next_global: next_global_ignore.as_std_path().to_owned(),
+            controls: RwLock::new(vec![
+                git_config.as_std_path().to_owned(),
+                global_ignore.as_std_path().to_owned(),
+            ]),
+        });
+        let registry = Arc::new(super::SubscriptionRegistry::new(None));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_clone = recorded.clone();
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let cookie_for_task = cookie_path.clone();
+
+        let started = crate::backend::recursive::start_recursive(
+            repo_root.clone(),
+            cookie_dir.clone(),
+            repository_ignore.clone(),
+            registry.clone(),
+            move |mut handler| {
+                handler.handle_event(Ok(Event::new(EventKind::Create(
+                    notify::event::CreateKind::File,
+                ))
+                .add_path(cookie_for_task.as_std_path().to_owned())));
+                tokio::spawn(async move {
+                    while let Some(event) = event_rx.recv().await {
+                        handler.handle_event(event);
+                    }
+                });
+                Ok(RecordingWatcher {
+                    watched: recorded_clone,
+                })
+            },
+            crate::backend::recursive::RecursivePolicy {
+                watch_ancestors: false,
+                ignore_startup_errors: false,
+                control_watch: crate::backend::recursive::ControlWatchPolicy::ExactPaths {
+                    poll_interval: Duration::from_millis(20),
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+        // The primary recursive watcher must watch only the repo root, never `$HOME`.
+        {
+            let recorded = recorded.lock().unwrap();
+            assert_eq!(
+                recorded.as_slice(),
+                &[(repo_root.as_std_path().to_owned(), RecursiveMode::Recursive)]
+            );
+        }
+
+        let (_ready_tx, ready) = tokio::sync::watch::channel(super::SourceState::Ready);
+        let source = super::WatchSource {
+            ready,
+            registry: registry.clone(),
+            repository_ignore: Some(repository_ignore),
+        };
+        let mut subscription = source.subscribe(super::WatchScope::all()).await.unwrap();
+
+        started.mark_ready();
+        let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
+        let driver = tokio::spawn(started.run(exit_rx));
+
+        // Burst of sibling file creates and removals under `$HOME` leaves watcher idle.
+        for i in 0..50 {
+            let file = sibling_icons.join_component(&format!("icon-{i}.svg"));
+            file.create_with_contents("<svg/>").unwrap();
+            file.remove_file().unwrap();
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), subscription.recv())
+                .await
+                .is_err(),
+            "changes in a sibling directory under $HOME must not emit events or invalidations"
+        );
+
+        // Same-length in-place overwrite of global ignore still invalidates.
+        global_ignore.create_with_contents("bbb/\n").unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(2), subscription.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(err.is_invalidation());
+
+        // Atomic rename replacement of global ignore invalidates.
+        let staging = home.join_component(".gitignore_global.tmp");
+        staging.create_with_contents("ccc/\n").unwrap();
+        std::fs::rename(staging.as_std_path(), global_ignore.as_std_path()).unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(2), subscription.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(err.is_invalidation());
+
+        // Removal of global ignore invalidates.
+        global_ignore.remove_file().unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(2), subscription.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(err.is_invalidation());
+
+        // Recreation of global ignore invalidates.
+        global_ignore.create_with_contents("ddd/\n").unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(2), subscription.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(err.is_invalidation());
+
+        // Reconcile control paths after `.git/config` switches `core.excludesFile`.
+        event_tx
+            .send(Ok(Event::new(EventKind::Modify(ModifyKind::Any))
+                .add_path(git_config.as_std_path().to_owned())))
+            .unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(2), subscription.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(err.is_invalidation());
+
+        // Editing the retired global ignore file no longer invalidates.
+        global_ignore.create_with_contents("eee/\n").unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), subscription.recv())
+                .await
+                .is_err(),
+            "retired control file must no longer emit invalidations after reconcile"
+        );
+
+        // Creating the newly configured global ignore file invalidates.
+        next_global_ignore.create_with_contents("fff/\n").unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(2), subscription.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(err.is_invalidation());
+
+        let _ = exit_tx.send(());
+        driver.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn exact_control_watch_detects_initially_missing_control_file_in_missing_dir() {
+        use std::sync::Mutex;
+
+        use notify::{EventHandler, RecursiveMode};
+
+        struct RecordingWatcher {
+            watched: Arc<Mutex<Vec<(std::path::PathBuf, RecursiveMode)>>>,
+        }
+
+        impl crate::backend::WatchHandle for RecordingWatcher {
+            fn watch_path(
+                &mut self,
+                path: &Path,
+                recursive_mode: RecursiveMode,
+            ) -> notify::Result<()> {
+                self.watched
+                    .lock()
+                    .unwrap()
+                    .push((path.to_owned(), recursive_mode));
+                Ok(())
+            }
+
+            fn unwatch_path(&mut self, _path: &Path) -> notify::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct SingleControlIgnore {
+            control: std::path::PathBuf,
+        }
+
+        impl crate::WatchIgnore for SingleControlIgnore {
+            fn refresh_for_event<'a>(
+                &'a self,
+                paths: &'a [std::path::PathBuf],
+            ) -> crate::WatchIgnoreRefreshFuture<'a> {
+                let matched = paths.iter().any(|path| path == &self.control);
+                let control = self.control.clone();
+                Box::pin(async move {
+                    Ok(crate::WatchIgnoreRefresh {
+                        invalidates_consumers: matched,
+                        previous_controls: matched.then(|| vec![control]),
+                    })
+                })
+            }
+
+            fn control_paths(&self) -> Vec<std::path::PathBuf> {
+                vec![self.control.clone()]
+            }
+
+            fn is_relevant(&self, _path: &Path, _is_dir: bool) -> bool {
+                true
+            }
+
+            fn should_refresh(&self, path: &Path) -> bool {
+                path == self.control
+            }
+
+            fn into_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+                self
+            }
+        }
+
+        let (home, _tmp) = temp_dir();
+        let home = home.to_realpath().unwrap();
+        let repo_root = home.join_component("repo");
+        repo_root.create_dir_all().unwrap();
+        let missing_control = home.join_components(&[".config", "git", "ignore"]);
+
+        let cookie_dir = repo_root.join_components(&[".turbo", "cookies"]);
+        crate::backend::prepare_cookie_dir(&repo_root, &cookie_dir)
+            .await
+            .unwrap();
+        let cookie_path = cookie_dir.join_component(".turbo-cookie");
+
+        let repository_ignore: Arc<dyn super::WatchIgnore> = Arc::new(SingleControlIgnore {
+            control: missing_control.as_std_path().to_owned(),
+        });
+        let registry = Arc::new(super::SubscriptionRegistry::new(None));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_clone = recorded.clone();
+        let cookie_for_task = cookie_path.clone();
+
+        let started = crate::backend::recursive::start_recursive(
+            repo_root.clone(),
+            cookie_dir.clone(),
+            repository_ignore.clone(),
+            registry.clone(),
+            move |mut handler| {
+                handler.handle_event(Ok(Event::new(EventKind::Create(
+                    notify::event::CreateKind::File,
+                ))
+                .add_path(cookie_for_task.as_std_path().to_owned())));
+                Ok(RecordingWatcher {
+                    watched: recorded_clone,
+                })
+            },
+            crate::backend::recursive::RecursivePolicy {
+                watch_ancestors: false,
+                ignore_startup_errors: false,
+                control_watch: crate::backend::recursive::ControlWatchPolicy::ExactPaths {
+                    poll_interval: Duration::from_millis(20),
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            recorded.lock().unwrap().as_slice(),
+            &[(repo_root.as_std_path().to_owned(), RecursiveMode::Recursive)]
+        );
+
+        let (_ready_tx, ready) = tokio::sync::watch::channel(super::SourceState::Ready);
+        let source = super::WatchSource {
+            ready,
+            registry: registry.clone(),
+            repository_ignore: Some(repository_ignore),
+        };
+        let mut subscription = source.subscribe(super::WatchScope::all()).await.unwrap();
+
+        started.mark_ready();
+        let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
+        let driver = tokio::spawn(started.run(exit_rx));
+
+        missing_control.ensure_dir().unwrap();
+        missing_control.create_with_contents("ignored/\n").unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(2), subscription.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(err.is_invalidation());
 
         let _ = exit_tx.send(());
         driver.await.unwrap();

@@ -6,6 +6,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use notify::{EventHandler, RecursiveMode};
@@ -17,19 +18,33 @@ use crate::{
     EventResult, NotifyError, SubscriptionRegistry, WatchError, WatchIgnore,
     backend::{
         READINESS_COOKIE_NAME, READINESS_COOKIE_TIMEOUT, WatchHandle, add_control_watches,
-        ancestors, is_cookie_event, reconcile_control_watches, remove_readiness_cookie,
+        ancestors,
+        control_files::{ControlFileWatcher, external_control_paths},
+        is_cookie_event, reconcile_control_watches, remove_readiness_cookie,
         write_readiness_cookie,
     },
     route_event, route_fatal_driver_error,
 };
 
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+pub(crate) enum ControlWatchPolicy {
+    ParentDirectories {
+        allow_parent: fn(&Path, &Path, &Path) -> bool,
+    },
+    ExactPaths {
+        poll_interval: Duration,
+    },
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct RecursivePolicy {
     pub(crate) watch_ancestors: bool,
     pub(crate) ignore_startup_errors: bool,
-    pub(crate) allow_control_parent: fn(&Path, &Path, &Path) -> bool,
+    pub(crate) control_watch: ControlWatchPolicy,
 }
 
+#[derive(Clone)]
 pub(crate) struct RecursiveEventHandler {
     backend_ready: Arc<AtomicBool>,
     ordered_driver_delivery: Arc<AtomicBool>,
@@ -57,12 +72,20 @@ impl EventHandler for RecursiveEventHandler {
     }
 }
 
+enum ControlWatches {
+    ParentDirectories {
+        watched: HashSet<PathBuf>,
+        allow_parent: fn(&Path, &Path, &Path) -> bool,
+    },
+    ExactPaths(ControlFileWatcher),
+}
+
 pub(crate) struct RecursiveStarted<W> {
     watcher: W,
     watch_root: AbsoluteSystemPathBuf,
     recv_file_events: mpsc::UnboundedReceiver<EventResult>,
     registry: Arc<SubscriptionRegistry>,
-    watched: HashSet<PathBuf>,
+    control_watches: ControlWatches,
     repository_ignore: Arc<dyn WatchIgnore>,
     backend_ready: Arc<AtomicBool>,
     policy: RecursivePolicy,
@@ -83,7 +106,7 @@ impl<W: WatchHandle> RecursiveStarted<W> {
                         &self.registry,
                         self.repository_ignore.as_ref(),
                         &mut self.watcher,
-                        &mut self.watched,
+                        &mut self.control_watches,
                         self.policy,
                         event,
                     )
@@ -131,28 +154,50 @@ where
 
     let task_root = watch_root.clone();
     let task_ignore = repository_ignore.clone();
+    let control_handler = handler.clone();
     let task = tokio::task::spawn_blocking(move || {
         let mut watcher = make_watcher(handler)?;
         watcher.watch_path(task_root.as_std_path(), RecursiveMode::Recursive)?;
 
-        let mut watched = HashSet::new();
-        add_control_watches(
-            task_root.as_std_path(),
-            &task_ignore.control_paths(),
-            &mut watcher,
-            &mut watched,
-            false,
-            policy.allow_control_parent,
-        )?;
+        let control_watches = match policy.control_watch {
+            ControlWatchPolicy::ParentDirectories { allow_parent } => {
+                let mut watched = HashSet::new();
+                add_control_watches(
+                    task_root.as_std_path(),
+                    &task_ignore.control_paths(),
+                    &mut watcher,
+                    &mut watched,
+                    false,
+                    allow_parent,
+                )?;
+                ControlWatches::ParentDirectories {
+                    watched,
+                    allow_parent,
+                }
+            }
+            ControlWatchPolicy::ExactPaths { poll_interval } => {
+                let paths =
+                    external_control_paths(task_root.as_std_path(), &task_ignore.control_paths());
+                let control_watcher = ControlFileWatcher::new(
+                    paths,
+                    poll_interval,
+                    control_handler,
+                )
+                .map_err(|error| {
+                    WatchError::Setup(format!("failed to start Git control watcher: {error}"))
+                })?;
+                ControlWatches::ExactPaths(control_watcher)
+            }
+        };
 
         if policy.watch_ancestors {
             ancestors::watch_parents(&task_root, &mut watcher)?;
         }
 
-        Ok::<_, WatchError>((watcher, watched))
+        Ok::<_, WatchError>((watcher, control_watches))
     });
 
-    let (watcher, watched) = task.await.map_err(|error| {
+    let (watcher, control_watches) = task.await.map_err(|error| {
         WatchError::Setup(format!("file-watcher startup task failed: {error}"))
     })??;
 
@@ -169,7 +214,7 @@ where
         watch_root,
         recv_file_events,
         registry,
-        watched,
+        control_watches,
         repository_ignore,
         backend_ready,
         policy,
@@ -263,12 +308,12 @@ fn route_direct_event(
     }
 }
 
-pub(crate) async fn route_driver_event<W: WatchHandle>(
+async fn route_driver_event<W: WatchHandle>(
     watch_root: &AbsoluteSystemPath,
     registry: &SubscriptionRegistry,
     repository_ignore: &dyn WatchIgnore,
     watcher: &mut W,
-    watched: &mut HashSet<PathBuf>,
+    control_watches: &mut ControlWatches,
     policy: RecursivePolicy,
     event: EventResult,
 ) -> Result<(), WatchError> {
@@ -281,18 +326,39 @@ pub(crate) async fn route_driver_event<W: WatchHandle>(
                     WatchError::Setup(format!("repository ignore refresh task failed: {error}"))
                 })?;
             if let Some(previous_controls) = refresh.previous_controls.as_deref() {
-                reconcile_control_watches(
-                    watch_root.as_std_path(),
-                    previous_controls,
-                    &repository_ignore.control_paths(),
-                    watcher,
-                    watched,
-                    false,
-                    policy.allow_control_parent,
-                    |path| {
-                        is_ordinary_owner(watch_root.as_std_path(), path, policy.watch_ancestors)
-                    },
-                )?;
+                let current_controls = repository_ignore.control_paths();
+                match control_watches {
+                    ControlWatches::ParentDirectories {
+                        watched,
+                        allow_parent,
+                    } => {
+                        reconcile_control_watches(
+                            watch_root.as_std_path(),
+                            previous_controls,
+                            &current_controls,
+                            watcher,
+                            watched,
+                            false,
+                            *allow_parent,
+                            |path| {
+                                is_ordinary_owner(
+                                    watch_root.as_std_path(),
+                                    path,
+                                    policy.watch_ancestors,
+                                )
+                            },
+                        )?;
+                    }
+                    ControlWatches::ExactPaths(control_watcher) => {
+                        let desired =
+                            external_control_paths(watch_root.as_std_path(), &current_controls);
+                        control_watcher.reconcile(desired).map_err(|error| {
+                            WatchError::Setup(format!(
+                                "failed to reconcile Git control watcher: {error}"
+                            ))
+                        })?;
+                    }
+                }
             }
 
             if policy.watch_ancestors {
