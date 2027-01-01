@@ -776,24 +776,55 @@ async fn scoped_errors_only_logs_remain_isolated_without_caching() {
         output_logs: OutputLogsMode::ErrorsOnly,
         ..Default::default()
     };
-    for name in NAMES {
-        let task = cache
-            .task_cache(TaskCacheContext {
-                task_definition: &definition,
-                package_context: &graph
-                    .package_task_context(&PackageName::from(name))
-                    .unwrap(),
-                task_id: TaskId::new(name, "build").into_owned(),
-                hash: "uncached",
-            })
-            .unwrap();
-        let mut writer = task.output_writer(std::io::sink()).unwrap();
-        writeln!(writer, "error from {name}").unwrap();
-        writer.flush().unwrap();
-        drop(writer);
+    let mut tasks: Vec<_> = NAMES
+        .iter()
+        .map(|name| {
+            cache
+                .task_cache(TaskCacheContext {
+                    task_definition: &definition,
+                    package_context: &graph
+                        .package_task_context(&PackageName::from(*name))
+                        .unwrap(),
+                    task_id: TaskId::new(name, "build").into_owned(),
+                    hash: "uncached",
+                })
+                .unwrap()
+        })
+        .collect();
+    let unique_paths: HashSet<_> = tasks
+        .iter()
+        .map(|task| task.log_file_path.clone())
+        .collect();
+    assert_eq!(unique_paths.len(), NAMES.len());
+
+    for (name, task) in NAMES.iter().zip(&tasks) {
+        let mut live = Vec::new();
+        {
+            let mut writer = task.output_writer(&mut live).unwrap();
+            writeln!(writer, "error from {name}").unwrap();
+            writer.flush().unwrap();
+        }
+        assert!(
+            live.is_empty(),
+            "errors-only should suppress live bytes for {name}"
+        );
+    }
+
+    for (index, (name, task)) in NAMES.iter().zip(&mut tasks).enumerate() {
         let (sink, mut handle) = recording_task_handle();
         task.on_error(&mut handle).unwrap();
-        assert!(sink.output_string().contains(&format!("error from {name}")));
+        let output = sink.output_string();
+        assert!(output.contains(&format!("error from {name}\n")));
+        for (other_index, other_name) in NAMES.iter().enumerate() {
+            if other_index != index {
+                assert!(
+                    !output.contains(&format!("error from {other_name}")),
+                    "task {name} replayed peer log from {other_name}: {output}"
+                );
+            }
+        }
+        task.save_outputs(Duration::from_millis(1)).await.unwrap();
+        assert!(task.expanded_outputs().is_empty());
         assert!(task.exists().await.unwrap().is_none());
     }
 }

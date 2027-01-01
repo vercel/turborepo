@@ -1047,16 +1047,14 @@ fn log_output_logs(mode: OutputLogsMode) -> OutputLogs {
 
 #[cfg(test)]
 mod test {
+    mod output_replay_policy;
     mod scoped_logs;
 
     use std::{
         collections::HashSet,
         io::Write,
         path::MAIN_SEPARATOR,
-        sync::{
-            Arc, Mutex,
-            atomic::{AtomicBool, AtomicUsize, Ordering},
-        },
+        sync::{Arc, Mutex},
         time::Duration,
     };
 
@@ -1558,59 +1556,19 @@ mod test {
 
     struct MockOutputWatcher {
         changed_outputs: Result<HashSet<String>, &'static str>,
-        notify_result: Result<(), &'static str>,
-        get_changed_call_count: AtomicUsize,
-        notify_call_count: AtomicUsize,
-        was_called: AtomicBool,
     }
 
     impl MockOutputWatcher {
         fn returning_no_changes() -> Self {
             Self {
                 changed_outputs: Ok(HashSet::new()),
-                notify_result: Ok(()),
-                get_changed_call_count: AtomicUsize::new(0),
-                notify_call_count: AtomicUsize::new(0),
-                was_called: AtomicBool::new(false),
-            }
-        }
-
-        fn returning_all_changed(globs: Vec<String>) -> Self {
-            Self {
-                changed_outputs: Ok(globs.into_iter().collect()),
-                notify_result: Ok(()),
-                get_changed_call_count: AtomicUsize::new(0),
-                notify_call_count: AtomicUsize::new(0),
-                was_called: AtomicBool::new(false),
             }
         }
 
         fn returning_get_error() -> Self {
             Self {
                 changed_outputs: Err("watcher unavailable"),
-                notify_result: Ok(()),
-                get_changed_call_count: AtomicUsize::new(0),
-                notify_call_count: AtomicUsize::new(0),
-                was_called: AtomicBool::new(false),
             }
-        }
-
-        fn returning_notify_error() -> Self {
-            Self {
-                changed_outputs: Ok(HashSet::new()),
-                notify_result: Err("notify failed"),
-                get_changed_call_count: AtomicUsize::new(0),
-                notify_call_count: AtomicUsize::new(0),
-                was_called: AtomicBool::new(false),
-            }
-        }
-
-        fn get_changed_calls(&self) -> usize {
-            self.get_changed_call_count.load(Ordering::SeqCst)
-        }
-
-        fn notify_calls(&self) -> usize {
-            self.notify_call_count.load(Ordering::SeqCst)
         }
     }
 
@@ -1625,8 +1583,6 @@ mod test {
                     + Send,
             >,
         > {
-            self.get_changed_call_count.fetch_add(1, Ordering::SeqCst);
-            self.was_called.store(true, Ordering::SeqCst);
             let result = match &self.changed_outputs {
                 Ok(set) => Ok(set.clone()),
                 Err(msg) => Err(OutputWatcherError(Box::new(std::io::Error::other(*msg)))),
@@ -1642,121 +1598,8 @@ mod test {
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<(), OutputWatcherError>> + Send>,
         > {
-            self.notify_call_count.fetch_add(1, Ordering::SeqCst);
-            self.was_called.store(true, Ordering::SeqCst);
-            let result = match &self.notify_result {
-                Ok(()) => Ok(()),
-                Err(msg) => Err(OutputWatcherError(Box::new(std::io::Error::other(*msg)))),
-            };
-            Box::pin(async move { result })
+            Box::pin(async { Ok(()) })
         }
-    }
-
-    fn patterns(include: &[&str], exclude: &[&str]) -> PatternSet {
-        PatternSet::new(include, exclude)
-    }
-
-    #[tokio::test]
-    async fn output_watcher_no_changes_returns_empty_set() {
-        let watcher = MockOutputWatcher::returning_no_changes();
-        let result = watcher
-            .get_changed_outputs("abc123".into(), patterns(&["dist/**"], &[]))
-            .await;
-        assert!(result.is_ok());
-        assert!(result.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn output_watcher_some_changes_returns_changed_globs() {
-        let watcher =
-            MockOutputWatcher::returning_all_changed(vec!["dist/**".into(), ".next/**".into()]);
-        let result = watcher
-            .get_changed_outputs(
-                "abc123".into(),
-                patterns(&["dist/**", ".next/**", "build/**"], &[]),
-            )
-            .await;
-        let changed = result.unwrap();
-        assert!(changed.contains("dist/**"));
-        assert!(changed.contains(".next/**"));
-        assert!(!changed.contains("build/**"));
-    }
-
-    #[tokio::test]
-    async fn output_watcher_get_error_is_recoverable() {
-        let watcher = MockOutputWatcher::returning_get_error();
-        let result = watcher
-            .get_changed_outputs("abc123".into(), patterns(&["dist/**"], &[]))
-            .await;
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        let msg = format!("{err}");
-        assert!(msg.contains("watcher unavailable"));
-    }
-
-    #[tokio::test]
-    async fn output_watcher_notify_success() {
-        let watcher = MockOutputWatcher::returning_no_changes();
-        let result = watcher
-            .notify_outputs_written(
-                "abc123".into(),
-                patterns(&["dist/**"], &["dist/cache/**"]),
-                1500,
-            )
-            .await;
-        assert!(result.is_ok());
-        assert_eq!(watcher.notify_calls(), 1);
-    }
-
-    #[tokio::test]
-    async fn output_watcher_notify_error_is_recoverable() {
-        let watcher = MockOutputWatcher::returning_notify_error();
-        let result = watcher
-            .notify_outputs_written("abc123".into(), patterns(&["dist/**"], &[]), 0)
-            .await;
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn output_watcher_unchanged_then_notify_then_check_again() {
-        let watcher = MockOutputWatcher::returning_no_changes();
-
-        let result = watcher
-            .get_changed_outputs("hash1".into(), patterns(&["dist/**"], &[]))
-            .await
-            .unwrap();
-        assert!(result.is_empty());
-        assert_eq!(watcher.get_changed_calls(), 1);
-
-        watcher
-            .notify_outputs_written("hash1".into(), patterns(&["dist/**"], &[]), 500)
-            .await
-            .unwrap();
-        assert_eq!(watcher.notify_calls(), 1);
-
-        let result = watcher
-            .get_changed_outputs("hash1".into(), patterns(&["dist/**"], &[]))
-            .await
-            .unwrap();
-        assert!(result.is_empty());
-        assert_eq!(watcher.get_changed_calls(), 2);
-    }
-
-    #[tokio::test]
-    async fn output_watcher_different_hashes_are_independent() {
-        let watcher = MockOutputWatcher::returning_all_changed(vec!["dist/**".into()]);
-
-        let result1 = watcher
-            .get_changed_outputs("hash-a".into(), patterns(&["dist/**"], &[]))
-            .await
-            .unwrap();
-        let result2 = watcher
-            .get_changed_outputs("hash-b".into(), patterns(&["dist/**"], &[]))
-            .await
-            .unwrap();
-
-        assert_eq!(result1, result2);
-        assert_eq!(watcher.get_changed_calls(), 2);
     }
 
     #[tokio::test]
@@ -1823,94 +1666,6 @@ mod test {
     }
 
     #[tokio::test]
-    async fn output_writer_respects_output_log_modes() {
-        let temp = tempdir().unwrap();
-        let repo_root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
-
-        for (mode, forwards_to_terminal, writes_log_file) in [
-            (OutputLogsMode::Full, true, true),
-            (OutputLogsMode::NewOnly, true, true),
-            (OutputLogsMode::HashOnly, false, true),
-            (OutputLogsMode::None, false, true),
-            (OutputLogsMode::ErrorsOnly, false, true),
-        ] {
-            let task_cache = task_cache_for_outputs_with_mode(&repo_root, Vec::new(), mode, false);
-            let _ = task_cache.log_file_path.remove_file();
-
-            let mut terminal = Vec::new();
-            {
-                let mut writer = task_cache.output_writer(&mut terminal).unwrap();
-                writer.write_all(b"task-output\n").unwrap();
-            }
-
-            assert_eq!(
-                String::from_utf8_lossy(&terminal).contains("task-output"),
-                forwards_to_terminal,
-                "{mode:?} terminal forwarding"
-            );
-            assert_eq!(
-                task_cache.log_file_path.exists(),
-                writes_log_file,
-                "{mode:?} log file creation"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn cache_miss_status_respects_output_log_modes() {
-        let temp = tempdir().unwrap();
-        let repo_root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
-
-        for (mode, errors_only_show_hash, expected, unexpected) in [
-            (
-                OutputLogsMode::Full,
-                false,
-                Some("cache miss, executing test-hash"),
-                None,
-            ),
-            (
-                OutputLogsMode::NewOnly,
-                false,
-                Some("cache miss, executing test-hash"),
-                None,
-            ),
-            (
-                OutputLogsMode::HashOnly,
-                false,
-                Some("cache miss, executing test-hash"),
-                None,
-            ),
-            (OutputLogsMode::None, false, None, Some("cache miss")),
-            (OutputLogsMode::ErrorsOnly, false, None, Some("cache miss")),
-            (
-                OutputLogsMode::ErrorsOnly,
-                true,
-                Some("cache miss, executing test-hash (only logging errors)"),
-                None,
-            ),
-        ] {
-            let mut task_cache = task_cache_for_outputs_with_mode(
-                &repo_root,
-                Vec::new(),
-                mode,
-                errors_only_show_hash,
-            );
-            let (sink, mut handle) = recording_task_handle();
-
-            let result = task_cache.restore_outputs(&mut handle).await.unwrap();
-            assert!(result.is_none());
-
-            let output = sink.output_string();
-            if let Some(expected) = expected {
-                assert!(output.contains(expected), "{mode:?}: {output}");
-            }
-            if let Some(unexpected) = unexpected {
-                assert!(!output.contains(unexpected), "{mode:?}: {output}");
-            }
-        }
-    }
-
-    #[tokio::test]
     async fn save_outputs_records_the_git_state_it_waits_for() {
         let temp = tempdir().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
@@ -1944,148 +1699,6 @@ mod test {
             serde_json::from_str(&meta_path.read_to_string().unwrap()).unwrap();
         assert_eq!(meta["sha"], "late-sha");
         assert_eq!(meta["dirty_hash"], "late-dirty");
-    }
-
-    #[tokio::test]
-    async fn cache_hit_status_respects_output_log_modes() {
-        let temp = tempdir().unwrap();
-        let repo_root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
-
-        let mut warmer =
-            task_cache_for_outputs_with_mode(&repo_root, Vec::new(), OutputLogsMode::Full, false);
-        warmer.log_file_path.ensure_dir().unwrap();
-        warmer
-            .log_file_path
-            .create_with_contents("cached-output\n")
-            .unwrap();
-        warmer
-            .save_outputs(Duration::from_millis(10))
-            .await
-            .unwrap();
-        warmer.run_cache.cache.wait().await.unwrap();
-        warmer.log_file_path.remove_file().unwrap();
-
-        for (mode, errors_only_show_hash, expected, replays_cached_output) in [
-            (
-                OutputLogsMode::Full,
-                false,
-                Some("cache hit, replaying logs test-hash"),
-                true,
-            ),
-            (
-                OutputLogsMode::NewOnly,
-                false,
-                Some("cache hit, suppressing logs test-hash"),
-                false,
-            ),
-            (
-                OutputLogsMode::HashOnly,
-                false,
-                Some("cache hit, suppressing logs test-hash"),
-                false,
-            ),
-            (OutputLogsMode::None, false, None, false),
-            (OutputLogsMode::ErrorsOnly, false, None, false),
-            (
-                OutputLogsMode::ErrorsOnly,
-                true,
-                Some("cache hit, replaying logs (no errors) test-hash"),
-                false,
-            ),
-        ] {
-            let mut task_cache = task_cache_for_outputs_with_mode(
-                &repo_root,
-                Vec::new(),
-                mode,
-                errors_only_show_hash,
-            );
-            let (sink, mut handle) = recording_task_handle();
-
-            let result = task_cache.restore_outputs(&mut handle).await.unwrap();
-            assert!(result.is_some());
-
-            let output = sink.output_string();
-            if let Some(expected) = expected {
-                assert!(output.contains(expected), "{mode:?}: {output}");
-            } else {
-                assert!(output.is_empty(), "{mode:?}: {output}");
-            }
-            assert_eq!(
-                output.contains("cached-output"),
-                replays_cached_output,
-                "{mode:?}: {output}"
-            );
-
-            let statuses = sink.cache_statuses();
-            assert_eq!(
-                statuses.len(),
-                1,
-                "{mode:?}: every cache hit reports one status: {statuses:?}"
-            );
-            let (task, status, result, reported_logs) = &statuses[0];
-            assert_eq!(task, &task_cache.task_id.to_string());
-            assert_eq!(*result, CacheOutcome::Hit);
-            assert_eq!(*reported_logs, log_output_logs(mode));
-            match expected {
-                Some(expected) => assert!(
-                    status.contains(expected),
-                    "{mode:?}: reported status {status:?} should contain {expected:?}"
-                ),
-                None => assert!(status.is_empty(), "{mode:?}: {status:?}"),
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn errors_only_replays_log_file_on_error() {
-        let temp = tempdir().unwrap();
-        let repo_root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
-
-        let task_cache = task_cache_for_outputs_with_mode(
-            &repo_root,
-            Vec::new(),
-            OutputLogsMode::ErrorsOnly,
-            false,
-        );
-        task_cache.log_file_path.ensure_dir().unwrap();
-        task_cache
-            .log_file_path
-            .create_with_contents("error-output\n")
-            .unwrap();
-        let (sink, mut handle) = recording_task_handle();
-
-        task_cache.on_error(&mut handle).unwrap();
-
-        let output = sink.output_string();
-        assert!(output.contains("cache miss, executing test-hash"));
-        assert!(output.contains("error-output"));
-    }
-
-    #[tokio::test]
-    async fn cache_status_is_reported_through_the_task_handle() {
-        let temp = tempdir().unwrap();
-        let repo_root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
-        let mut task_cache =
-            task_cache_for_outputs_with_mode(&repo_root, Vec::new(), OutputLogsMode::Full, false);
-        let (sink, mut handle) = recording_task_handle();
-
-        assert!(
-            task_cache
-                .restore_outputs(&mut handle)
-                .await
-                .unwrap()
-                .is_none(),
-            "the fixture has no cache entry"
-        );
-
-        let statuses = sink.cache_statuses();
-        assert_eq!(statuses.len(), 1, "one status, reported once: {statuses:?}");
-        let (task, status, result, output_logs) = &statuses[0];
-        assert_eq!(task, &task_cache.task_id.to_string());
-        assert_eq!(status, "cache miss, executing test-hash");
-        assert_eq!(*result, CacheOutcome::Miss);
-        assert_eq!(*output_logs, OutputLogs::Full);
-        assert_eq!(sink.output_string(), format!("{status}\n"));
     }
 
     #[tokio::test]
@@ -2141,11 +1754,37 @@ mod test {
                 "{ui:?} log file keeps raw output"
             );
 
+            task_cache
+                .save_outputs(Duration::from_millis(5))
+                .await
+                .unwrap();
+            task_cache.run_cache.cache.wait().await.unwrap();
+            task_cache.log_file_path.remove_file().unwrap();
+
+            let (hit_sink, mut hit_handle) = recording_task_handle();
+            assert!(
+                task_cache
+                    .restore_outputs(&mut hit_handle)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert_eq!(
+                hit_sink.output_string(),
+                format!("cache hit, replaying logs test-hash\n{expected}"),
+                "{ui:?} cache-hit replay"
+            );
+            assert_eq!(
+                task_cache.log_file_path.read().unwrap(),
+                COLORED,
+                "{ui:?} restored log file keeps raw output"
+            );
+
             task_cache.task_output_logs = OutputLogsMode::ErrorsOnly;
             task_cache.errors_only_show_hash = true;
             let (sink, mut handle) = recording_task_handle();
             task_cache.on_error(&mut handle).unwrap();
-            assert_eq!(sink.output_string(), expected, "{ui:?} replay");
+            assert_eq!(sink.output_string(), expected, "{ui:?} on_error replay");
         }
     }
 
