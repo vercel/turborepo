@@ -19,6 +19,8 @@ pub mod duration;
 mod format;
 mod fs;
 mod http;
+#[cfg(test)]
+mod lifecycle_tests;
 mod multiplexer;
 mod outage_breaker;
 mod path_remap;
