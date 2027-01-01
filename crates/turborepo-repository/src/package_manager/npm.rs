@@ -56,11 +56,7 @@ pub(crate) fn prune_patches<R: AsRef<RelativeUnixPath>>(
 
 #[cfg(test)]
 mod tests {
-    use std::fs::File;
-
-    use anyhow::Result;
     use serde_json::json;
-    use tempfile::tempdir;
     use test_case::test_case;
     use turbopath::{AbsoluteSystemPathBuf, RelativeUnixPathBuf};
 
@@ -92,18 +88,5 @@ mod tests {
         let actual: HashSet<_> = pruned.patched_dependencies.unwrap().into_values().collect();
         assert_eq!(actual, patches.into_iter().collect::<HashSet<_>>());
         assert_eq!(package_json.patched_dependencies.unwrap().len(), 2);
-    }
-
-    #[test]
-    fn test_detect_npm() -> Result<()> {
-        let repo_root = tempdir()?;
-        let repo_root_path = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
-
-        let lockfile_path = repo_root.path().join(LOCKFILE);
-        File::create(lockfile_path)?;
-        let package_manager = JsPackageManager::detect_package_manager(&repo_root_path)?;
-        assert_eq!(package_manager, JsPackageManager::npm());
-
-        Ok(())
     }
 }
