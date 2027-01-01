@@ -33,7 +33,7 @@ use turborepo_repository::{
     workspaces::WorkspaceGlobs,
 };
 
-use crate::debouncer::Debouncer;
+use crate::debouncer::{Debouncer, PendingRefresh, RefreshCompletion, RefreshVersion};
 
 #[derive(Debug, Error)]
 enum PackageWatcherProcessError {
@@ -53,11 +53,8 @@ pub enum PackageWatchError {
 
 pub(crate) type DiscoveryData = Result<DiscoveryResponse, String>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct Version(usize);
-
 struct DiscoveryResult {
-    version: Version,
+    version: RefreshVersion,
     state: PackageState,
 }
 
@@ -165,11 +162,7 @@ enum PackageState {
 
 #[derive(Debug)]
 enum State {
-    Pending {
-        debouncer: Arc<Debouncer>,
-        version: Version,
-        rerun_after_current: bool,
-    },
+    Pending(PendingRefresh),
     Ready(Box<PackageState>),
 }
 
@@ -297,9 +290,9 @@ impl Subscriber {
         &self,
         immediate: bool,
         package_state_tx: mpsc::Sender<DiscoveryResult>,
-    ) -> (Version, Arc<Debouncer>) {
+    ) -> PendingRefresh {
         self.reset_discovery_data();
-        let version = Version(self.next_version.fetch_add(1, Ordering::SeqCst));
+        let version = RefreshVersion(self.next_version.fetch_add(1, Ordering::SeqCst));
         let debouncer = if immediate {
             Debouncer::new(Duration::from_millis(0))
         } else {
@@ -324,7 +317,7 @@ impl Subscriber {
                 .send(DiscoveryResult { version, state })
                 .await;
         });
-        (version, debouncer)
+        PendingRefresh::new(version, debouncer)
     }
 
     async fn watch_process(mut self, source: WatchSource) -> PackageWatcherProcessError {
@@ -336,13 +329,7 @@ impl Subscriber {
 
         let (package_state_tx, mut package_state_rx) = mpsc::channel::<DiscoveryResult>(256);
 
-        let (version, debouncer) = self.queue_rediscovery(true, package_state_tx.clone());
-
-        let mut state = State::Pending {
-            debouncer,
-            version,
-            rerun_after_current: false,
-        };
+        let mut state = State::Pending(self.queue_rediscovery(true, package_state_tx.clone()));
 
         tracing::debug!("package watcher ready {:?}", state);
         loop {
@@ -374,26 +361,19 @@ impl Subscriber {
         state: &mut State,
         package_state_tx: &mpsc::Sender<DiscoveryResult>,
     ) {
-        if let State::Pending {
-            version,
-            rerun_after_current,
-            ..
-        } = state
-            && package_result.version == *version
-        {
-            if *rerun_after_current {
-                let (new_version, new_debouncer) =
-                    self.queue_rediscovery(false, package_state_tx.clone());
-                *state = State::Pending {
-                    version: new_version,
-                    debouncer: new_debouncer,
-                    rerun_after_current: false,
-                };
-                return;
+        let State::Pending(pending) = state else {
+            return;
+        };
+        match pending.complete(package_result.version) {
+            RefreshCompletion::IgnoreStale => {}
+            RefreshCompletion::Rerun => {
+                *state = State::Pending(self.queue_rediscovery(false, package_state_tx.clone()));
             }
-            self.update_workspace_globs(&package_result.state);
-            self.write_state(&package_result.state);
-            *state = State::Ready(Box::new(package_result.state));
+            RefreshCompletion::Publish => {
+                self.update_workspace_globs(&package_result.state);
+                self.write_state(&package_result.state);
+                *state = State::Ready(Box::new(package_result.state));
+            }
         }
     }
 
@@ -471,24 +451,11 @@ impl Subscriber {
         state: &mut State,
         package_state_tx: &mpsc::Sender<DiscoveryResult>,
     ) {
-        if let State::Pending {
-            debouncer,
-            rerun_after_current,
-            ..
-        } = state
-        {
-            if debouncer.bump() {
-                return;
-            }
-            *rerun_after_current = true;
+        if let State::Pending(pending) = state {
+            pending.invalidate();
             return;
         }
-        let (version, debouncer) = self.queue_rediscovery(false, package_state_tx.clone());
-        *state = State::Pending {
-            debouncer,
-            version,
-            rerun_after_current: false,
-        }
+        *state = State::Pending(self.queue_rediscovery(false, package_state_tx.clone()));
     }
 
     async fn handle_workspace_changes(
@@ -498,7 +465,7 @@ impl Subscriber {
         package_state_tx: &mpsc::Sender<DiscoveryResult>,
     ) {
         let package_state = match state {
-            State::Pending { .. } => {
+            State::Pending(_) => {
                 self.bump_or_queue_rediscovery(state, package_state_tx);
                 return;
             }
@@ -728,12 +695,9 @@ mod test {
         subscriber.discovery_hook = Some(hook);
         let published = subscriber.package_discovery_tx.subscribe();
         let (package_state_tx, mut package_state_rx) = mpsc::channel(256);
-        let (version, debouncer) = subscriber.queue_rediscovery(true, package_state_tx.clone());
-        let mut state = State::Pending {
-            version,
-            debouncer,
-            rerun_after_current: false,
-        };
+        let pending = subscriber.queue_rediscovery(true, package_state_tx.clone());
+        let version = pending.version();
+        let mut state = State::Pending(pending);
 
         tokio::time::timeout(Duration::from_secs(5), async {
             let (call, release_first) = started_rx.recv().await.unwrap();
@@ -752,11 +716,8 @@ mod test {
             }
             assert!(matches!(
                 &state,
-                State::Pending {
-                    version: pending_version,
-                    rerun_after_current: true,
-                    ..
-                } if *pending_version == version
+                State::Pending(pending)
+                    if pending.version() == version && pending.is_rerun_scheduled()
             ));
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             assert_eq!(in_flight.load(Ordering::SeqCst), 1);
