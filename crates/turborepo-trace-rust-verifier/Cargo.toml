@@ -1,0 +1,19 @@
+[package]
+name = "turborepo-trace-rust-verifier"
+version = "0.1.0"
+edition = { workspace = true }
+license = "MIT"
+publish = false
+description = "Independent verification harness for Turborepo Rust static test selection"
+
+[package.metadata]
+concept = "Verifies Rust static test selection inventory, reconciliation, and scoring contracts."
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

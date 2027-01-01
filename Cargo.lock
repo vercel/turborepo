@@ -9051,6 +9051,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "turborepo-trace-rust-verifier"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "turborepo-trace-store"
 version = "0.1.0"
 dependencies = [
