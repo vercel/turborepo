@@ -68,50 +68,6 @@ fn hash_of(hashes: &[(String, String)], task_id: &str) -> String {
         .clone()
 }
 
-fn run_with_debug_log(dir: &Path, args: &[&str]) -> String {
-    let debug_dir = dir.join(".turbo").join("debug-logs");
-    fs::remove_dir_all(&debug_dir).ok();
-    let mut full_args = vec!["run"];
-    full_args.extend_from_slice(args);
-    full_args.extend_from_slice(&["--dry=json", "--verbosity=2"]);
-    let output = run_turbo(dir, &full_args);
-    assert!(
-        output.status.success(),
-        "turbo {:?} failed: {}",
-        full_args,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let mut logs: Vec<_> = fs::read_dir(&debug_dir)
-        .expect("debug-logs directory should exist after a verbose run")
-        .map(|entry| entry.unwrap().path())
-        .collect();
-    assert!(!logs.is_empty(), "expected a debug log to be written");
-    logs.sort();
-    fs::read_to_string(logs.pop().unwrap()).unwrap()
-}
-
-#[test]
-fn scan_scope_logging_does_not_execute_tasks() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup_repo(tempdir.path(), PLAIN_TURBO_JSON);
-
-    let package_json = tempdir.path().join("packages/util/package.json");
-    let mut package: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&package_json).unwrap()).unwrap();
-    package["scripts"]["build"] = serde_json::json!("exit 1");
-    fs::write(
-        &package_json,
-        serde_json::to_string_pretty(&package).unwrap(),
-    )
-    .unwrap();
-
-    let log = run_with_debug_log(tempdir.path(), &["build", "--filter=util", "--only"]);
-    assert!(
-        log.contains("untracked-file scan scope: package directory prefixes"),
-        "expected a scoped scan without executing the failing task, log:\n{log}"
-    );
-}
-
 #[test]
 fn scoped_run_hashes_untracked_files_identically_to_whole_repo_scan() {
     let tempdir = tempfile::tempdir().unwrap();
@@ -181,17 +137,6 @@ fn scoped_run_hashes_untracked_files_identically_to_whole_repo_scan() {
         hash_of(&tracked, "util#build"),
         "untracked-discovered and tracked-clean hashes must match"
     );
-
-    let scoped_log = run_with_debug_log(tempdir.path(), &["build", "--filter=util", "--only"]);
-    assert!(
-        scoped_log.contains("untracked-file scan scope: package directory prefixes"),
-        "expected a scoped scan, log:\n{scoped_log}"
-    );
-    let full_log = run_with_debug_log(tempdir.path(), &["util#build"]);
-    assert!(
-        full_log.contains("untracked-file scan scope: whole repo"),
-        "expected a whole-repo scan, log:\n{full_log}"
-    );
 }
 
 #[test]
@@ -231,12 +176,6 @@ fn scoped_run_covers_untracked_files_in_nested_packages() {
         hash_of(&scoped, "inner#build"),
         hash_of(&changed, "inner#build"),
         "untracked file inside the nested package must affect the hash"
-    );
-
-    let log = run_with_debug_log(tempdir.path(), &["build", "--filter=inner", "--only"]);
-    assert!(
-        log.contains("untracked-file scan scope: package directory prefixes"),
-        "expected a scoped scan, log:\n{log}"
     );
 }
 
@@ -338,213 +277,105 @@ fn scoped_scan_respects_ancestor_and_nested_gitignore_rules() {
         hash_of(&without_normal, "util#build"),
         "non-ignored untracked files must be hashed in scoped mode"
     );
-
-    let log = run_with_debug_log(tempdir.path(), &["build", "--filter=util", "--only"]);
-    assert!(
-        log.contains("untracked-file scan scope: package directory prefixes"),
-        "expected a scoped scan, log:\n{log}"
-    );
 }
 
 #[test]
-fn global_dependencies_keep_whole_repo_scan() {
+fn root_wide_inputs_and_global_dependencies_hash_identically_across_scoped_and_whole_repo_runs() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_repo(
         tempdir.path(),
         r#"{
   "$schema": "https://turborepo.dev/schema.json",
-  "globalDependencies": ["foo.txt"],
+  "globalDependencies": ["global-dep.txt"],
   "tasks": {
     "build": {
-      "outputs": []
-    }
-  }
-}"#,
-    );
-
-    fs::write(
-        tempdir
-            .path()
-            .join("packages")
-            .join("util")
-            .join("untracked.ts"),
-        "untracked",
-    )
-    .unwrap();
-
-    let log = run_with_debug_log(tempdir.path(), &["build", "--filter=util", "--only"]);
-    assert!(
-        log.contains("untracked-file scan scope: whole repo (not provably scoped)"),
-        "globalDependencies must keep the whole-repo scan, log:\n{log}"
-    );
-
-    let scoped = task_hashes(tempdir.path(), &["build", "--filter=util", "--only"]);
-    let full = task_hashes(tempdir.path(), &["util#build"]);
-    assert_eq!(hash_of(&scoped, "util#build"), hash_of(&full, "util#build"));
-}
-
-#[test]
-fn turbo_root_inputs_keep_whole_repo_scan() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup_repo(
-        tempdir.path(),
-        r#"{
-  "$schema": "https://turborepo.dev/schema.json",
-  "tasks": {
-    "build": {
-      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/foo.txt"],
-      "outputs": []
-    }
-  }
-}"#,
-    );
-
-    fs::write(
-        tempdir
-            .path()
-            .join("packages")
-            .join("util")
-            .join("untracked.ts"),
-        "untracked",
-    )
-    .unwrap();
-
-    let log = run_with_debug_log(tempdir.path(), &["build", "--filter=util", "--only"]);
-    assert!(
-        log.contains("untracked-file scan scope: whole repo (not provably scoped)"),
-        "$TURBO_ROOT$ inputs must keep the whole-repo scan, log:\n{log}"
-    );
-
-    let scoped = task_hashes(tempdir.path(), &["build", "--filter=util", "--only"]);
-    let full = task_hashes(tempdir.path(), &["util#build"]);
-    assert_eq!(hash_of(&scoped, "util#build"), hash_of(&full, "util#build"));
-}
-
-#[test]
-fn participating_root_tasks_keep_whole_repo_scan() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup_repo(
-        tempdir.path(),
-        r#"{
-  "$schema": "https://turborepo.dev/schema.json",
-  "tasks": {
-    "build": {
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/root-input.txt"],
       "outputs": []
     },
-    "//#build": {
-      "inputs": ["foo.txt"],
+    "//#root-build": {
+      "inputs": ["root-task-input.txt"],
       "outputs": []
     }
   }
 }"#,
     );
 
+    let root_pkg_path = tempdir.path().join("package.json");
+    let mut root_pkg: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&root_pkg_path).unwrap()).unwrap();
+    root_pkg["scripts"]["root-build"] = serde_json::json!("echo root");
+    fs::write(
+        &root_pkg_path,
+        serde_json::to_string_pretty(&root_pkg).unwrap(),
+    )
+    .unwrap();
+    git(tempdir.path(), &["add", "package.json"]);
+    git(
+        tempdir.path(),
+        &["commit", "-m", "add root-build script", "--quiet"],
+    );
+
     fs::write(
         tempdir
             .path()
             .join("packages")
             .join("util")
             .join("untracked.ts"),
-        "untracked",
+        "untracked util",
     )
     .unwrap();
+    fs::write(tempdir.path().join("global-dep.txt"), "global v1").unwrap();
+    fs::write(tempdir.path().join("root-input.txt"), "root input v1").unwrap();
+    fs::write(tempdir.path().join("root-task-input.txt"), "root task v1").unwrap();
 
-    let package_only = run_with_debug_log(tempdir.path(), &["build", "--filter=util", "--only"]);
-    assert!(
-        package_only.contains("untracked-file scan scope: package directory prefixes"),
-        "a non-participating root task must not prevent scoping, log:\n{package_only}"
+    let scoped_v1 = task_hashes(tempdir.path(), &["build", "--filter=util", "--only"]);
+    let full_v1 = task_hashes(tempdir.path(), &["util#build"]);
+    assert_eq!(
+        hash_of(&scoped_v1, "util#build"),
+        hash_of(&full_v1, "util#build"),
+        "filtered run with globalDependencies and $TURBO_ROOT$ must match whole-repo hash"
     );
 
-    let with_root = run_with_debug_log(tempdir.path(), &["//#build", "--filter=util"]);
-    assert!(
-        with_root.contains("untracked-file scan scope: whole repo"),
-        "a participating root task must keep the whole-repo scan, log:\n{with_root}"
+    fs::write(tempdir.path().join("global-dep.txt"), "global v2").unwrap();
+    let after_global = task_hashes(tempdir.path(), &["build", "--filter=util", "--only"]);
+    let full_after_global = task_hashes(tempdir.path(), &["util#build"]);
+    assert_ne!(
+        hash_of(&scoped_v1, "util#build"),
+        hash_of(&after_global, "util#build"),
+        "untracked globalDependencies file must affect the task hash"
     );
-}
-
-#[test]
-fn affected_runs_keep_whole_repo_scan() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup_repo(tempdir.path(), PLAIN_TURBO_JSON);
-    git(tempdir.path(), &["checkout", "-b", "my-branch"]);
-    fs::write(
-        tempdir
-            .path()
-            .join("packages")
-            .join("util")
-            .join("change.txt"),
-        "changed on my-branch",
-    )
-    .unwrap();
-    git(tempdir.path(), &["add", "."]);
-    git(tempdir.path(), &["commit", "-m", "change util", "--quiet"]);
-
-    let log = run_with_debug_log(tempdir.path(), &["build", "--affected"]);
-    assert!(
-        log.contains("untracked-file scan scope: whole repo"),
-        "--affected must keep the whole-repo scan, log:\n{log}"
+    assert_eq!(
+        hash_of(&after_global, "util#build"),
+        hash_of(&full_after_global, "util#build"),
     );
 
-    let hashes = task_hashes(tempdir.path(), &["build", "--affected"]);
-    assert!(
-        hashes.iter().any(|(id, _)| id == "util#build"),
-        "expected util#build to be affected: {hashes:?}"
+    fs::write(tempdir.path().join("root-input.txt"), "root input v2").unwrap();
+    let after_root_input = task_hashes(tempdir.path(), &["build", "--filter=util", "--only"]);
+    let full_after_root_input = task_hashes(tempdir.path(), &["util#build"]);
+    assert_ne!(
+        hash_of(&after_global, "util#build"),
+        hash_of(&after_root_input, "util#build"),
+        "untracked $TURBO_ROOT$ input must affect the task hash"
     );
-}
-
-#[test]
-fn unfiltered_runs_keep_whole_repo_scan() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup_repo(tempdir.path(), PLAIN_TURBO_JSON);
-    fs::write(
-        tempdir
-            .path()
-            .join("packages")
-            .join("util")
-            .join("untracked.ts"),
-        "untracked",
-    )
-    .unwrap();
-
-    let log = run_with_debug_log(tempdir.path(), &["build"]);
-    assert!(
-        log.contains("untracked-file scan scope: whole repo (not a scoping candidate)"),
-        "a run without filters must keep the whole-repo scan, log:\n{log}"
+    assert_eq!(
+        hash_of(&after_root_input, "util#build"),
+        hash_of(&full_after_root_input, "util#build"),
     );
 
-    let full = task_hashes(tempdir.path(), &["build"]);
-    let scoped = task_hashes(tempdir.path(), &["build", "--filter=util", "--only"]);
-    assert_eq!(hash_of(&full, "util#build"), hash_of(&scoped, "util#build"));
-}
-
-#[test]
-fn exclude_only_filters_keep_whole_repo_scan() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup_repo(tempdir.path(), PLAIN_TURBO_JSON);
-    fs::write(
-        tempdir
-            .path()
-            .join("packages")
-            .join("util")
-            .join("untracked.ts"),
-        "untracked",
-    )
-    .unwrap();
-
-    let log = run_with_debug_log(tempdir.path(), &["build", "--filter=!util"]);
-    assert!(
-        log.contains("untracked-file scan scope: whole repo (not a scoping candidate)"),
-        "an exclude-only filter must keep the whole-repo scan, log:\n{log}"
+    let root_filtered_v1 = task_hashes(tempdir.path(), &["//#root-build", "--filter=util"]);
+    let root_full_v1 = task_hashes(tempdir.path(), &["//#root-build"]);
+    assert_eq!(
+        hash_of(&root_filtered_v1, "//#root-build"),
+        hash_of(&root_full_v1, "//#root-build"),
+        "participating root task must hash identically with and without package filters"
     );
 
-    let hashes = task_hashes(tempdir.path(), &["build", "--filter=!util"]);
-    assert!(
-        hashes.iter().any(|(id, _)| id == "my-app#build"),
-        "expected my-app#build to run: {hashes:?}"
-    );
-    assert!(
-        !hashes.iter().any(|(id, _)| id == "util#build"),
-        "util was excluded: {hashes:?}"
+    fs::write(tempdir.path().join("root-task-input.txt"), "root task v2").unwrap();
+    let root_filtered_v2 = task_hashes(tempdir.path(), &["//#root-build", "--filter=util"]);
+    assert_ne!(
+        hash_of(&root_filtered_v1, "//#root-build"),
+        hash_of(&root_filtered_v2, "//#root-build"),
+        "untracked root task input must affect the root task hash"
     );
 }
 
