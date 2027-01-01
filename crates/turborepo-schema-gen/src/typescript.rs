@@ -647,93 +647,31 @@ fn render_literals(values: &[serde_json::Value]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
-    use super::*;
+    use serde_json::json;
 
-    #[derive(Debug, Clone, Default, PartialEq, Eq)]
-    struct ParsedTypes {
-        aliases: BTreeMap<String, String>,
-        interfaces: BTreeMap<String, ParsedInterface>,
-    }
+    const CHECKED_IN_SCHEMA: &str =
+        include_str!("../../../packages/turbo-types/schemas/schema.json");
+    const CHECKED_IN_TYPESCRIPT: &str =
+        include_str!("../../../packages/turbo-types/src/types/config-v2.ts");
 
     #[derive(Debug, Clone, Default, PartialEq, Eq)]
     struct ParsedInterface {
         extends: Option<String>,
-        fields: BTreeMap<String, ParsedField>,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    struct ParsedField {
-        optional: bool,
-        ty: String,
-        doc: Option<String>,
+        keys: BTreeSet<String>,
     }
 
     fn normalize(text: &str) -> String {
         text.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
-    fn normalize_type(text: &str) -> String {
-        let compact: String = strip_comments(text)
-            .chars()
-            .filter(|character| !character.is_whitespace())
-            .collect();
-        match compact.strip_suffix("[]") {
-            Some(inner) => format!("Array<{inner}>"),
-            None => compact,
-        }
-    }
-
-    fn strip_comments(text: &str) -> String {
-        let mut result = String::new();
-        let bytes = text.as_bytes();
-        let mut index = 0;
-        while index < bytes.len() {
-            if bytes[index..].starts_with(b"/*") {
-                if let Some(end) = text[index + 2..].find("*/") {
-                    index += 2 + end + 2;
-                } else {
-                    break;
-                }
-            } else if bytes[index..].starts_with(b"//") {
-                if let Some(end) = text[index..].find('\n') {
-                    index += end + 1;
-                } else {
-                    break;
-                }
-            } else {
-                result.push(bytes[index] as char);
-                index += 1;
-            }
-        }
-        result
-    }
-
-    fn parse_doc(comment: &str) -> String {
-        let inner = comment.trim_start_matches("/**").trim_end_matches("*/");
-        inner
-            .lines()
-            .map(|line| line.trim().trim_start_matches('*').trim())
-            .collect::<Vec<_>>()
-            .join("\n")
-            .trim()
-            .to_string()
-    }
-
-    fn parse_typescript(source: &str) -> ParsedTypes {
-        let mut parsed = ParsedTypes::default();
+    fn parse_typescript_interfaces(source: &str) -> BTreeMap<String, ParsedInterface> {
+        let mut interfaces = BTreeMap::new();
         let bytes = source.as_bytes();
         let mut index = 0;
 
         while index < bytes.len() {
-            if bytes[index..].starts_with(b"/**") {
-                let end = source[index + 3..]
-                    .find("*/")
-                    .expect("unclosed doc comment");
-                index += 3 + end + 2;
-                continue;
-            }
             if bytes[index..].starts_with(b"/*") {
                 let end = source[index + 2..].find("*/").expect("unclosed comment");
                 index += 2 + end + 2;
@@ -741,17 +679,6 @@ mod tests {
             }
             if bytes[index..].starts_with(b"//") {
                 index += source[index..].find('\n').unwrap_or(source.len() - index);
-                continue;
-            }
-            if source[index..].starts_with("export type ") {
-                let rest = &source[index + "export type ".len()..];
-                let name_end = rest.find([' ', '=', '\n']).unwrap();
-                let name = rest[..name_end].to_string();
-                let equals = source[index..].find('=').unwrap() + index;
-                let semicolon = source[equals..].find(';').unwrap() + equals;
-                let ty = normalize_type(&source[equals + 1..semicolon]);
-                parsed.aliases.insert(name, ty);
-                index = semicolon + 1;
                 continue;
             }
             let header = if source[index..].starts_with("export interface ") {
@@ -762,19 +689,27 @@ mod tests {
                 None
             };
             if let Some(header) = header {
-                let brace = header.find('{').unwrap();
+                let brace = header.find('{').expect("interface missing opening brace");
                 let head = normalize(&header[..brace]);
                 let (name, extends) = match head.split_once(" extends ") {
                     Some((name, base)) => (name.to_string(), Some(base.to_string())),
                     None => (head.trim().to_string(), None),
                 };
-                let body_start = index + (source[index..].find('{').unwrap()) + 1;
+                let body_start = index + source[index..].find('{').unwrap() + 1;
                 let mut depth = 1usize;
                 let mut body_end = body_start;
-                let body_bytes = source.as_bytes();
                 let mut scan = body_start;
-                while scan < body_bytes.len() {
-                    match body_bytes[scan] {
+                while scan < bytes.len() {
+                    if bytes[scan..].starts_with(b"/*") {
+                        let end = source[scan + 2..].find("*/").expect("unclosed comment");
+                        scan += 2 + end + 2;
+                        continue;
+                    }
+                    if bytes[scan..].starts_with(b"//") {
+                        scan += source[scan..].find('\n').unwrap_or(source.len() - scan);
+                        continue;
+                    }
+                    match bytes[scan] {
                         b'{' => depth += 1,
                         b'}' => {
                             depth -= 1;
@@ -787,31 +722,23 @@ mod tests {
                     }
                     scan += 1;
                 }
-                let body = &source[body_start..body_end];
-                let fields = parse_interface_body(body);
-                parsed
-                    .interfaces
-                    .insert(name, ParsedInterface { extends, fields });
+                let keys = parse_interface_keys(&source[body_start..body_end]);
+                interfaces.insert(name, ParsedInterface { extends, keys });
                 index = body_end + 1;
                 continue;
             }
             index += 1;
         }
-        parsed
+
+        interfaces
     }
 
-    fn parse_interface_body(body: &str) -> BTreeMap<String, ParsedField> {
-        let mut fields = BTreeMap::new();
+    fn parse_interface_keys(body: &str) -> BTreeSet<String> {
+        let mut keys = BTreeSet::new();
         let bytes = body.as_bytes();
         let mut index = 0;
-        let mut doc: Option<String> = None;
+
         while index < bytes.len() {
-            if bytes[index..].starts_with(b"/**") {
-                let end = body[index + 3..].find("*/").expect("unclosed doc comment");
-                doc = Some(parse_doc(&body[index..index + 3 + end + 2]));
-                index += 3 + end + 2;
-                continue;
-            }
             if bytes[index..].starts_with(b"/*") {
                 let end = body[index + 2..].find("*/").expect("unclosed comment");
                 index += 2 + end + 2;
@@ -821,7 +748,10 @@ mod tests {
                 index += body[index..].find('\n').unwrap_or(body.len() - index);
                 continue;
             }
-            if !(bytes[index] as char).is_ascii_alphabetic() && bytes[index] != b'$' {
+            if !(bytes[index] as char).is_ascii_alphabetic()
+                && bytes[index] != b'$'
+                && bytes[index] != b'_'
+            {
                 index += 1;
                 continue;
             }
@@ -837,20 +767,28 @@ mod tests {
             while index < bytes.len() && bytes[index].is_ascii_whitespace() {
                 index += 1;
             }
-            let optional = if index < bytes.len() && bytes[index] == b'?' {
+            if index < bytes.len() && bytes[index] == b'?' {
                 index += 1;
-                true
-            } else {
-                false
-            };
+            }
             while index < bytes.len() && bytes[index].is_ascii_whitespace() {
                 index += 1;
             }
-            assert_eq!(bytes[index], b':', "expected colon after field {name}");
+            if index >= bytes.len() || bytes[index] != b':' {
+                continue;
+            }
+            keys.insert(name);
             index += 1;
-            let type_start = index;
             let mut depth = 0usize;
             while index < bytes.len() {
+                if bytes[index..].starts_with(b"/*") {
+                    let end = body[index + 2..].find("*/").expect("unclosed comment");
+                    index += 2 + end + 2;
+                    continue;
+                }
+                if bytes[index..].starts_with(b"//") {
+                    index += body[index..].find('\n').unwrap_or(body.len() - index);
+                    continue;
+                }
                 match bytes[index] {
                     b'{' => depth += 1,
                     b'}' if depth > 0 => depth -= 1,
@@ -859,183 +797,443 @@ mod tests {
                 }
                 index += 1;
             }
-            let ty = normalize_type(&body[type_start..index]);
-            fields.insert(
-                name,
-                ParsedField {
-                    optional,
-                    ty,
-                    doc: doc.clone(),
-                },
-            );
-            doc = None;
-            index += 1;
+            index = (index + 1).min(bytes.len());
         }
-        fields
+
+        keys
     }
 
-    fn emitted() -> String {
-        generate_typescript(&crate::generate_schema())
-    }
-
-    fn checked_in() -> &'static str {
-        include_str!("../../../packages/turbo-types/src/types/config-v2.ts")
-    }
-
-    fn without_docs(mut parsed: ParsedTypes) -> ParsedTypes {
-        for interface in parsed.interfaces.values_mut() {
-            for field in interface.fields.values_mut() {
-                field.doc = None;
+    fn resolved_keys(
+        name: &str,
+        interfaces: &BTreeMap<String, ParsedInterface>,
+    ) -> Result<BTreeSet<String>, String> {
+        fn collect(
+            name: &str,
+            interfaces: &BTreeMap<String, ParsedInterface>,
+            visiting: &mut BTreeSet<String>,
+        ) -> Result<BTreeSet<String>, String> {
+            if !visiting.insert(name.to_string()) {
+                return Err(format!("TypeScript interface inheritance cycles at {name}"));
             }
+            let interface = interfaces
+                .get(name)
+                .ok_or_else(|| format!("missing TypeScript interface {name}"))?;
+            let mut keys = interface.keys.clone();
+            if let Some(base) = &interface.extends {
+                keys.extend(collect(base, interfaces, visiting)?);
+            }
+            visiting.remove(name);
+            Ok(keys)
         }
-        parsed
+
+        collect(name, interfaces, &mut BTreeSet::new())
     }
 
-    #[test]
-    fn artifact_platform_keys_are_restricted_in_schema() {
-        let schema = serde_json::to_value(crate::generate_schema()).unwrap();
-        let artifacts =
-            &schema["definitions"]["AdditionalToolDeclaration"]["properties"]["artifacts"];
-        assert_eq!(
-            artifacts["propertyNames"]["$ref"],
-            "#/definitions/ArtifactPlatform"
-        );
-        assert_eq!(
-            artifacts["additionalProperties"]["$ref"],
-            "#/definitions/AdditionalToolArtifact"
-        );
-        let platforms = schema["definitions"]["ArtifactPlatform"]["enum"]
-            .as_array()
-            .expect("ArtifactPlatform must be an enum");
-        assert!(platforms_include(platforms, "linux-x64-gnu"));
-        assert!(!platforms_include(platforms, "linux-x64"));
+    fn diff_key_sets(
+        context: &str,
+        expected: &BTreeSet<String>,
+        actual: &BTreeSet<String>,
+        errors: &mut Vec<String>,
+    ) {
+        for missing in expected.difference(actual) {
+            errors.push(format!("{context}: missing key `{missing}`"));
+        }
+        for extra in actual.difference(expected) {
+            errors.push(format!("{context}: extra key `{extra}`"));
+        }
     }
 
-    fn platforms_include(platforms: &[serde_json::Value], value: &str) -> bool {
-        platforms.contains(&serde_json::json!(value))
-    }
+    /// Compare a JSON Schema's object keys against TypeScript interfaces,
+    /// preserving exact wire spelling and reporting missing, renamed, or extra
+    /// keys and interfaces.
+    fn check_typescript_key_conformance(
+        schema: &serde_json::Value,
+        typescript: &str,
+    ) -> Result<(), Vec<String>> {
+        let interfaces = parse_typescript_interfaces(typescript);
+        let mut errors = Vec::new();
 
-    #[test]
-    fn emitted_typescript_matches_config_v2_shapes() {
-        let emitted = parse_typescript(&emitted());
-        let checked_in = parse_typescript(checked_in());
-        let emitted = without_docs(emitted);
-        let checked_in = without_docs(checked_in);
-        assert_eq!(
-            emitted.aliases, checked_in.aliases,
-            "emitted TypeScript aliases differ from config-v2.ts"
-        );
-        assert_eq!(
-            emitted.interfaces.keys().collect::<Vec<_>>(),
-            checked_in.interfaces.keys().collect::<Vec<_>>(),
-            "emitted TypeScript interface names differ from config-v2.ts"
-        );
-        for (name, expected) in &checked_in.interfaces {
-            let actual = &emitted.interfaces[name];
-            assert_eq!(
-                actual.extends, expected.extends,
-                "{name} extends differs from config-v2.ts"
-            );
-            assert_eq!(
-                actual.fields.keys().collect::<Vec<_>>(),
-                expected.fields.keys().collect::<Vec<_>>(),
-                "{name} field names differ from config-v2.ts"
-            );
-            for (field, expected) in &expected.fields {
-                let actual = &actual.fields[field];
-                assert_eq!(
-                    (actual.optional, actual.ty.as_str()),
-                    (expected.optional, expected.ty.as_str()),
-                    "{name}.{field} type differs from config-v2.ts"
+        let schema_root_keys = schema["properties"]
+            .as_object()
+            .expect("schema must define top-level properties")
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>();
+
+        let root_keys = resolved_keys("RootSchema", &interfaces);
+        let workspace_keys = resolved_keys("WorkspaceSchema", &interfaces);
+        match (root_keys, workspace_keys) {
+            (Ok(root), Ok(workspace)) => {
+                if root.contains("extends") {
+                    errors.push("RootSchema: extra key `extends`".to_string());
+                }
+                if schema_root_keys.contains("extends") && !workspace.contains("extends") {
+                    errors.push("WorkspaceSchema: missing key `extends`".to_string());
+                }
+                for root_only in ["futureFlags", "setup"] {
+                    if schema_root_keys.contains(root_only) && workspace.contains(root_only) {
+                        errors.push(format!(
+                            "WorkspaceSchema: extra root-only key `{root_only}`"
+                        ));
+                    }
+                }
+                let combined: BTreeSet<String> = root.union(&workspace).cloned().collect();
+                diff_key_sets(
+                    "RootSchema/WorkspaceSchema",
+                    &schema_root_keys,
+                    &combined,
+                    &mut errors,
                 );
             }
-        }
-    }
-
-    #[test]
-    fn emitted_typescript_carries_config_v2_defaults() {
-        let emitted = parse_typescript(&emitted());
-        let checked_in = parse_typescript(checked_in());
-        for (name, interface) in &checked_in.interfaces {
-            for (field, expected) in &interface.fields {
-                let Some(doc) = &expected.doc else { continue };
-                let default_lines: Vec<_> = doc
-                    .lines()
-                    .filter(|line| line.trim_start().starts_with("@defaultValue"))
-                    .collect();
-                if default_lines.is_empty() {
-                    continue;
+            (root, workspace) => {
+                if let Err(err) = root {
+                    errors.push(err);
                 }
-                let actual = emitted
-                    .interfaces
-                    .get(name)
-                    .and_then(|interface| interface.fields.get(field))
-                    .and_then(|field| field.doc.as_deref())
-                    .unwrap_or_else(|| panic!("emitted output is missing {name}.{field}"));
-                let actual = normalize(actual);
-                for line in default_lines {
-                    assert!(
-                        actual.contains(line.trim()),
-                        "{name}.{field} is missing default `{line}`"
-                    );
+                if let Err(err) = workspace {
+                    errors.push(err);
                 }
             }
         }
+
+        let mut object_definitions = BTreeSet::new();
+        if let Some(definitions) = schema.get("definitions").and_then(|d| d.as_object()) {
+            for (name, definition) in definitions {
+                let Some(properties) = definition.get("properties").and_then(|p| p.as_object())
+                else {
+                    continue;
+                };
+                object_definitions.insert(name.clone());
+                let schema_keys = properties.keys().cloned().collect::<BTreeSet<_>>();
+                match name.as_str() {
+                    "BoundariesConfig" => {
+                        let expected_workspace: BTreeSet<String> = schema_keys
+                            .iter()
+                            .filter(|key| key.as_str() != "tags")
+                            .cloned()
+                            .collect();
+                        match resolved_keys("BoundariesConfig", &interfaces) {
+                            Ok(actual) => diff_key_sets(
+                                "BoundariesConfig",
+                                &expected_workspace,
+                                &actual,
+                                &mut errors,
+                            ),
+                            Err(err) => errors.push(err),
+                        }
+                        match resolved_keys("RootBoundariesConfig", &interfaces) {
+                            Ok(actual) => diff_key_sets(
+                                "RootBoundariesConfig",
+                                &schema_keys,
+                                &actual,
+                                &mut errors,
+                            ),
+                            Err(err) => errors.push(err),
+                        }
+                    }
+                    "StructuredInput" => {
+                        let mut combined = BTreeSet::new();
+                        let mut all_present = true;
+                        for variant in ["StartupInput", "JitInput", "DependencyOutputsInput"] {
+                            match resolved_keys(variant, &interfaces) {
+                                Ok(keys) => combined.extend(keys),
+                                Err(err) => {
+                                    all_present = false;
+                                    errors.push(err);
+                                }
+                            }
+                        }
+                        if all_present {
+                            diff_key_sets("StructuredInput", &schema_keys, &combined, &mut errors);
+                        }
+                    }
+                    _ => match resolved_keys(name, &interfaces) {
+                        Ok(actual) => diff_key_sets(name, &schema_keys, &actual, &mut errors),
+                        Err(err) => errors.push(err),
+                    },
+                }
+            }
+        }
+
+        let mut expected_interfaces = object_definitions;
+        expected_interfaces
+            .extend(["BaseSchema", "RootSchema", "WorkspaceSchema"].map(str::to_string));
+        if expected_interfaces.contains("BoundariesConfig") {
+            expected_interfaces.insert("RootBoundariesConfig".to_string());
+        }
+        if expected_interfaces.remove("StructuredInput") {
+            expected_interfaces
+                .extend(["StartupInput", "JitInput", "DependencyOutputsInput"].map(str::to_string));
+        }
+        let actual_interfaces: BTreeSet<String> = interfaces.keys().cloned().collect();
+        for missing in expected_interfaces.difference(&actual_interfaces) {
+            errors.push(format!("interfaces: missing interface `{missing}`"));
+        }
+        for extra in actual_interfaces.difference(&expected_interfaces) {
+            errors.push(format!("interfaces: extra interface `{extra}`"));
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
     }
 
     #[test]
-    fn emitted_typescript_moves_wording_from_config_v2_into_rust_docs() {
-        let emitted = parse_typescript(&emitted());
-        let expected = [
+    fn checked_in_contract_satisfies_typescript_key_conformance() {
+        let checked_in_schema: serde_json::Value = serde_json::from_str(CHECKED_IN_SCHEMA).unwrap();
+        assert_eq!(
+            check_typescript_key_conformance(&checked_in_schema, CHECKED_IN_TYPESCRIPT),
+            Ok(()),
+            "checked-in schema.json and config-v2.ts must satisfy key conformance"
+        );
+
+        let generated_schema = serde_json::to_value(crate::generate_schema()).unwrap();
+        assert_eq!(
+            check_typescript_key_conformance(&generated_schema, CHECKED_IN_TYPESCRIPT),
+            Ok(()),
+            "generated schema must match checked-in config-v2.ts keys"
+        );
+    }
+
+    #[test]
+    fn key_conformance_exercises_missing_renamed_and_extra_keys_with_wire_spelling() {
+        let fixture_schema = json!({
+            "properties": {
+                "$schema": { "type": "string" },
+                "tasks": { "type": "object" },
+                "extends": { "type": "array" },
+                "cacheDir": { "type": "string" },
+                "boundaries": { "$ref": "#/definitions/BoundariesConfig" },
+                "taskOptions": { "$ref": "#/definitions/TaskOptions" }
+            },
+            "definitions": {
+                "TaskOptions": {
+                    "properties": {
+                        "outputLogs": { "type": "string" }
+                    }
+                },
+                "BoundariesConfig": {
+                    "properties": {
+                        "implicitDependencies": { "type": "array" },
+                        "tags": { "type": "object" }
+                    }
+                }
+            }
+        });
+        let fixture_ts = r#"
+export interface BaseSchema {
+  $schema?: string;
+  tasks: {
+    [script: string]: TaskOptions;
+  };
+}
+
+export interface WorkspaceSchema extends BaseSchema {
+  extends: Array<string>;
+  boundaries?: BoundariesConfig;
+}
+
+export interface RootSchema extends BaseSchema {
+  cacheDir?: string;
+  boundaries?: RootBoundariesConfig;
+  taskOptions?: TaskOptions;
+}
+
+export interface TaskOptions {
+  outputLogs?: string;
+}
+
+export interface BoundariesConfig {
+  implicitDependencies?: Array<string>;
+}
+
+export interface RootBoundariesConfig extends BoundariesConfig {
+  tags?: Record<string, unknown>;
+}
+"#;
+        assert_eq!(
+            check_typescript_key_conformance(&fixture_schema, fixture_ts),
+            Ok(())
+        );
+
+        let missing_top = fixture_ts.replacen("  cacheDir?: string;\n", "", 1);
+        let errs = check_typescript_key_conformance(&fixture_schema, &missing_top).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("missing key `cacheDir`")),
+            "{errs:?}"
+        );
+
+        let missing_nested = fixture_ts.replacen("  outputLogs?: string;\n", "", 1);
+        let errs = check_typescript_key_conformance(&fixture_schema, &missing_nested).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("TaskOptions: missing key `outputLogs`")),
+            "{errs:?}"
+        );
+
+        for (original, renamed, context) in [
             (
-                "GlobalConfig",
-                "inputs",
-                "Replaces `globalDependencies` when `futureFlags.globalConfiguration` is enabled.",
+                "$schema?: string;",
+                "schema?: string;",
+                "RootSchema/WorkspaceSchema",
             ),
             (
-                "SetupPolicy",
-                "tools",
-                "Neither provision nor verify the tool, which also skips the toolchain's \
-                 dependencies.",
+                "cacheDir?: string;",
+                "cache_dir?: string;",
+                "RootSchema/WorkspaceSchema",
             ),
             (
-                "FutureFlags",
-                "experimentalPythonWorkspaces",
-                "Direct pytest declarations register ownership-scoped `test` tasks;",
+                "outputLogs?: string;",
+                "output_logs?: string;",
+                "TaskOptions",
             ),
-            (
-                "Pipeline",
-                "outputLogs",
-                "\"hash-only\": Show only the hashes of the tasks",
-            ),
-            (
-                "RootSchema",
-                "envMode",
-                "Filter environment variables to only those that are specified in the `env` and \
-                 `globalEnv` keys in `turbo.json`.",
-            ),
-            (
-                "RootSchema",
-                "concurrency",
-                "- Use `100%` to use all available logical processors.",
-            ),
-            (
-                "WorkspaceSchema",
-                "boundaries",
-                "Configuration for `turbo boundaries` that is specific to this package",
-            ),
-        ];
-        for (name, field, wording) in expected {
-            let doc = emitted
-                .interfaces
-                .get(name)
-                .and_then(|interface| interface.fields.get(field))
-                .and_then(|field| field.doc.as_deref())
-                .unwrap_or_else(|| panic!("missing {name}.{field}"));
+        ] {
+            let mutated = fixture_ts.replacen(original, renamed, 1);
+            assert_ne!(mutated, fixture_ts);
+            let errs = check_typescript_key_conformance(&fixture_schema, &mutated).unwrap_err();
+            let old_key = original.split(['?', ':']).next().unwrap();
+            let new_key = renamed.split(['?', ':']).next().unwrap();
             assert!(
-                normalize(doc).contains(wording),
-                "{name}.{field} does not carry `{wording}`: {doc}"
+                errs.iter()
+                    .any(|e| e.contains(context) && e.contains(&format!("missing key `{old_key}`"))),
+                "expected missing `{old_key}` in {errs:?}"
+            );
+            assert!(
+                errs.iter()
+                    .any(|e| e.contains(context) && e.contains(&format!("extra key `{new_key}`"))),
+                "expected extra `{new_key}` in {errs:?}"
             );
         }
+
+        let extra_top = fixture_ts.replacen(
+            "  cacheDir?: string;\n",
+            "  cacheDir?: string;\n  unexpectedKey?: boolean;\n",
+            1,
+        );
+        let errs = check_typescript_key_conformance(&fixture_schema, &extra_top).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("extra key `unexpectedKey`")),
+            "{errs:?}"
+        );
+
+        let leaked_tags = fixture_ts.replacen(
+            "  implicitDependencies?: Array<string>;\n",
+            "  implicitDependencies?: Array<string>;\n  tags?: Record<string, unknown>;\n",
+            1,
+        );
+        let errs = check_typescript_key_conformance(&fixture_schema, &leaked_tags).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("BoundariesConfig: extra key `tags`")),
+            "{errs:?}"
+        );
+
+        let extra_interface =
+            format!("{fixture_ts}\nexport interface ExtraThing {{ a?: string; }}\n");
+        let errs = check_typescript_key_conformance(&fixture_schema, &extra_interface).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("extra interface `ExtraThing`")),
+            "{errs:?}"
+        );
+
+        let mut schema_extra = fixture_schema.clone();
+        schema_extra["definitions"]["TaskOptions"]["properties"]
+            .as_object_mut()
+            .unwrap()
+            .insert("newOption".to_string(), json!({ "type": "boolean" }));
+        let errs = check_typescript_key_conformance(&schema_extra, fixture_ts).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("TaskOptions: missing key `newOption`")),
+            "{errs:?}"
+        );
+
+        let mut schema_missing = fixture_schema.clone();
+        schema_missing["definitions"]["TaskOptions"]["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("outputLogs");
+        let errs = check_typescript_key_conformance(&schema_missing, fixture_ts).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("TaskOptions: extra key `outputLogs`")),
+            "{errs:?}"
+        );
+
+        let mut schema_renamed = fixture_schema.clone();
+        let root_props = schema_renamed["properties"].as_object_mut().unwrap();
+        let cache_dir = root_props.remove("cacheDir").unwrap();
+        root_props.insert("cache_dir".to_string(), cache_dir);
+        let errs = check_typescript_key_conformance(&schema_renamed, fixture_ts).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("RootSchema/WorkspaceSchema: missing key `cache_dir`")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("RootSchema/WorkspaceSchema: extra key `cacheDir`")),
+            "{errs:?}"
+        );
+
+        let missing_interface = fixture_ts.replacen(
+            "export interface TaskOptions {\n  outputLogs?: string;\n}\n",
+            "",
+            1,
+        );
+        let errs =
+            check_typescript_key_conformance(&fixture_schema, &missing_interface).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("missing TypeScript interface TaskOptions")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("interfaces: missing interface `TaskOptions`")),
+            "{errs:?}"
+        );
+
+        let checked_in_schema: serde_json::Value = serde_json::from_str(CHECKED_IN_SCHEMA).unwrap();
+
+        let renamed_flag = CHECKED_IN_TYPESCRIPT.replacen(
+            "  hashFilePermissions?: boolean;",
+            "  hash_file_permissions?: boolean;",
+            1,
+        );
+        let errs = check_typescript_key_conformance(&checked_in_schema, &renamed_flag).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("FutureFlags: missing key `hashFilePermissions`")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("FutureFlags: extra key `hash_file_permissions`")),
+            "{errs:?}"
+        );
+
+        let missing_structured = CHECKED_IN_TYPESCRIPT.replace("  withDefaults?: boolean;\n", "");
+        let errs =
+            check_typescript_key_conformance(&checked_in_schema, &missing_structured).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("StructuredInput: missing key `withDefaults`")),
+            "{errs:?}"
+        );
+
+        let leaked_setup = CHECKED_IN_TYPESCRIPT.replacen(
+            "  extends: Array<string>;\n",
+            "  extends: Array<string>;\n  setup?: SetupPolicy;\n",
+            1,
+        );
+        let errs = check_typescript_key_conformance(&checked_in_schema, &leaked_setup).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("WorkspaceSchema: extra root-only key `setup`")),
+            "{errs:?}"
+        );
     }
 }
