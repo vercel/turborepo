@@ -2,13 +2,30 @@
 
 use std::path::Path;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::common::{run_turbo, setup};
+use crate::common::{git, run_turbo, run_turbo_with_env, setup};
 
 fn turbo_dry_json(test_dir: &Path, args: &[&str]) -> Result<Value, anyhow::Error> {
-    let output = run_turbo(test_dir, args);
+    turbo_dry_json_with_env(test_dir, args, &[])
+}
+
+fn turbo_dry_json_with_env(
+    test_dir: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> Result<Value, anyhow::Error> {
+    let output = run_turbo_with_env(test_dir, args, env);
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "expected dry-run JSON success for {args:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.is_empty(),
+        "expected clean stderr for --dry=json {args:?}, got:\n{stderr}"
+    );
     let json: Value = serde_json::from_str(&stdout)?;
     Ok(json)
 }
@@ -16,23 +33,19 @@ fn turbo_dry_json(test_dir: &Path, args: &[&str]) -> Result<Value, anyhow::Error
 fn turbo_dry_json_expect_failure(test_dir: &Path, args: &[&str]) -> String {
     let output = run_turbo(test_dir, args);
     assert!(!output.status.success());
+    assert!(
+        output.stdout.is_empty(),
+        "expected empty stdout on dry-run JSON failure, got:\n{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
     String::from_utf8_lossy(&output.stderr).to_string()
 }
 
 #[test]
-fn test_monorepo_global_cache_inputs() -> Result<(), anyhow::Error> {
+fn test_monorepo_dry_json_wire_contract() -> Result<(), anyhow::Error> {
     let tempdir = tempfile::tempdir()?;
     setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false)?;
-    let json = turbo_dry_json(tempdir.path(), &["run", "build", "--dry=json"])?;
 
-    insta::assert_json_snapshot!("monorepo_global_cache_inputs", json["globalCacheInputs"],);
-    Ok(())
-}
-
-#[test]
-fn test_monorepo_turbo_version() -> Result<(), anyhow::Error> {
-    let tempdir = tempfile::tempdir()?;
-    setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false)?;
     let json = turbo_dry_json(tempdir.path(), &["run", "build", "--dry=json"])?;
 
     let version = json["turboVersion"]
@@ -44,109 +57,54 @@ fn test_monorepo_turbo_version() -> Result<(), anyhow::Error> {
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-'),
         "turboVersion should match [a-z0-9.-]+, got: {version}"
     );
-    Ok(())
-}
-
-#[test]
-fn test_monorepo_top_level_keys() -> Result<(), anyhow::Error> {
-    let tempdir = tempfile::tempdir()?;
-    setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false)?;
-    let json = turbo_dry_json(tempdir.path(), &["run", "build", "--dry=json"])?;
 
     let mut keys: Vec<String> = json.as_object().unwrap().keys().cloned().collect();
     keys.sort();
     insta::assert_json_snapshot!("monorepo_top_level_keys", keys);
-    Ok(())
-}
+    assert!(json.get("execution").is_none());
 
-#[test]
-fn test_monorepo_my_app_build_task() -> Result<(), anyhow::Error> {
-    let tempdir = tempfile::tempdir()?;
-    setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false)?;
-    let json = turbo_dry_json(tempdir.path(), &["run", "build", "--dry=json"])?;
+    insta::assert_json_snapshot!("monorepo_global_cache_inputs", json["globalCacheInputs"]);
 
-    let task = json["tasks"]
-        .as_array()
-        .unwrap()
+    let tasks = json["tasks"].as_array().unwrap();
+    let my_app_task = tasks
         .iter()
         .find(|t| t["taskId"] == "my-app#build")
         .expect("my-app#build task not found")
         .clone();
-
-    insta::with_settings!({ filters => vec![(r"\\\\", "/"), (r#""hash": "[0-9a-f]{16}""#, r#""hash": "[HASH]""#)] }, {
-        insta::assert_json_snapshot!(
-            "monorepo_my_app_build_task",
-            task,
-        );
-    });
-    Ok(())
-}
-
-#[test]
-fn test_monorepo_util_build_task() -> Result<(), anyhow::Error> {
-    let tempdir = tempfile::tempdir()?;
-    setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false)?;
-    let json = turbo_dry_json(tempdir.path(), &["run", "build", "--dry=json"])?;
-
-    let task = json["tasks"]
-        .as_array()
-        .unwrap()
+    let util_task = tasks
         .iter()
         .find(|t| t["taskId"] == "util#build")
         .expect("util#build task not found")
         .clone();
 
     insta::with_settings!({ filters => vec![(r"\\\\", "/"), (r#""hash": "[0-9a-f]{16}""#, r#""hash": "[HASH]""#)] }, {
-        insta::assert_json_snapshot!(
-            "monorepo_util_build_task",
-            task,
-        );
+        insta::assert_json_snapshot!("monorepo_my_app_build_task", my_app_task);
+        insta::assert_json_snapshot!("monorepo_util_build_task", util_task);
     });
-    Ok(())
-}
 
-#[test]
-fn test_monorepo_env_var_in_summary() -> Result<(), anyhow::Error> {
-    let tempdir = tempfile::tempdir()?;
-    setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false)?;
-
-    let config_dir = tempfile::tempdir()?;
-    let mut cmd = assert_cmd::Command::cargo_bin("turbo")?;
-    for key in crate::common::ambient_turbo_env_keys() {
-        cmd.env_remove(&key);
-    }
-    cmd.env("TURBO_GLOBAL_WARNING_DISABLED", "1")
-        .env("TURBO_PRINT_VERSION_DISABLED", "1")
-        .env("TURBO_CONFIG_DIR_PATH", config_dir.path())
-        .env("DO_NOT_TRACK", "1")
-        .env("NODE_ENV", "banana")
-        .env_remove("CI")
-        .env_remove("GITHUB_ACTIONS")
-        .args(["run", "build", "--dry=json", "--filter=util"])
-        .current_dir(tempdir.path());
-
-    let output = cmd.output()?;
-    let json: Value = serde_json::from_str(&String::from_utf8_lossy(&output.stdout))?;
-
-    let env_vars = json["tasks"]
+    let env_json = turbo_dry_json_with_env(
+        tempdir.path(),
+        &["run", "build", "--dry=json", "--filter=util"],
+        &[("NODE_ENV", "banana")],
+    )?;
+    let env_vars = env_json["tasks"]
         .as_array()
         .unwrap()
         .iter()
         .find(|t| t["taskId"] == "util#build")
         .unwrap()["environmentVariables"]
         .clone();
-
     insta::assert_json_snapshot!("monorepo_util_build_env_vars_with_node_env", env_vars);
-    Ok(())
-}
 
-#[test]
-fn test_monorepo_missing_task_error() -> Result<(), anyhow::Error> {
-    let tempdir = tempfile::tempdir()?;
-    setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false)?;
+    let no_changes = turbo_dry_json(
+        tempdir.path(),
+        &["run", "build", "--dry=json", "--filter=[main]"],
+    )?;
+    assert_eq!(no_changes["packages"], json!([]));
+    assert_eq!(no_changes["tasks"], json!([]));
+
     let stderr =
         turbo_dry_json_expect_failure(tempdir.path(), &["run", "doesnotexist", "--dry=json"]);
-
     assert!(
         stderr.contains("Could not find task `doesnotexist` in project"),
         "Expected missing task error, got: {stderr}"
@@ -155,27 +113,17 @@ fn test_monorepo_missing_task_error() -> Result<(), anyhow::Error> {
 }
 
 #[test]
-fn test_monorepo_no_changes_packages() -> Result<(), anyhow::Error> {
-    let tempdir = tempfile::tempdir()?;
-    setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false)?;
-    let json = turbo_dry_json(
-        tempdir.path(),
-        &["run", "build", "--dry=json", "--filter=[main]"],
-    )?;
-
-    insta::assert_json_snapshot!("monorepo_no_changes_packages", json["packages"]);
-    Ok(())
-}
-
-#[test]
-fn test_single_package_dry_json() -> Result<(), anyhow::Error> {
+fn test_single_package_dry_json_wire_contract() -> Result<(), anyhow::Error> {
     let tempdir = tempfile::tempdir()?;
     setup::setup_integration_test(tempdir.path(), "single_package", "npm@10.5.0", false)?;
-    let json = turbo_dry_json(tempdir.path(), &["run", "build", "--dry=json"])?;
+
+    let json = turbo_dry_json(tempdir.path(), &["run", "test", "--dry=json"])?;
+    assert!(json.get("packages").is_none());
+    assert!(json.get("execution").is_none());
 
     insta::with_settings!({ filters => vec![(r"\\\\", "/"), (r#""hash": "[0-9a-f]{16}""#, r#""hash": "[HASH]""#)] }, {
         insta::assert_json_snapshot!(
-            "single_package_dry_json",
+            "single_package_with_deps",
             json,
             {
                 ".id" => "[id]",
@@ -186,19 +134,13 @@ fn test_single_package_dry_json() -> Result<(), anyhow::Error> {
             }
         );
     });
-    Ok(())
-}
 
-#[test]
-fn test_single_package_no_change() -> Result<(), anyhow::Error> {
-    let tempdir = tempfile::tempdir()?;
-    setup::setup_integration_test(tempdir.path(), "single_package", "npm@10.5.0", false)?;
-    let json = turbo_dry_json(
+    let no_changes = turbo_dry_json(
         tempdir.path(),
         &["run", "build", "--dry=json", "--filter=[main]"],
     )?;
-
-    insta::assert_json_snapshot!("single_package_no_change_packages", json["packages"]);
+    assert!(no_changes.get("packages").is_none());
+    assert_eq!(no_changes["tasks"], json!([]));
     Ok(())
 }
 
@@ -208,38 +150,16 @@ fn test_single_package_no_config() -> Result<(), anyhow::Error> {
     setup::setup_integration_test(tempdir.path(), "single_package", "npm@10.5.0", false)?;
 
     std::fs::remove_file(tempdir.path().join("turbo.json"))?;
-    std::process::Command::new("git")
-        .args(["commit", "-am", "Delete turbo config", "--quiet"])
-        .current_dir(tempdir.path())
-        .status()?;
+    git(
+        tempdir.path(),
+        &["commit", "-am", "Delete turbo config", "--quiet"],
+    );
 
     let json = turbo_dry_json(tempdir.path(), &["run", "build", "--dry=json"])?;
 
     insta::with_settings!({ filters => vec![(r"\\\\", "/"), (r#""hash": "[0-9a-f]{16}""#, r#""hash": "[HASH]""#)] }, {
         insta::assert_json_snapshot!(
             "single_package_no_config",
-            json,
-            {
-                ".id" => "[id]",
-                ".turboVersion" => "[turboVersion]",
-                ".user" => "[user]",
-                ".scm.sha" => "[sha]",
-                ".scm.branch" => "[branch]",
-            }
-        );
-    });
-    Ok(())
-}
-
-#[test]
-fn test_single_package_with_deps() -> Result<(), anyhow::Error> {
-    let tempdir = tempfile::tempdir()?;
-    setup::setup_integration_test(tempdir.path(), "single_package", "npm@10.5.0", false)?;
-    let json = turbo_dry_json(tempdir.path(), &["run", "test", "--dry=json"])?;
-
-    insta::with_settings!({ filters => vec![(r"\\\\", "/"), (r#""hash": "[0-9a-f]{16}""#, r#""hash": "[HASH]""#)] }, {
-        insta::assert_json_snapshot!(
-            "single_package_with_deps",
             json,
             {
                 ".id" => "[id]",

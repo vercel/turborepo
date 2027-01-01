@@ -1234,8 +1234,9 @@ mod tests {
             assert_eq!(plan["cache"]["status"], "MISS");
             assert_eq!(plan["resolvedTaskDefinition"]["cache"], *cache);
             assert_eq!(plan["cliArguments"], json!(["--verbose"]));
-            let expected_log = (*cache).then(|| context.task_log(task).disk_path().to_string());
-            assert_eq!(plan["logFile"], json!(expected_log), "{id}");
+            let expected_log =
+                (*cache).then(|| json!(context.task_log(task).disk_path().to_string()));
+            assert_eq!(plan.get("logFile"), expected_log.as_ref(), "{id}");
             if *pkg == "acme" {
                 assert_eq!(context.log_namespace(), Some("acme"));
             }
@@ -1487,7 +1488,7 @@ mod tests {
                 "{task}"
             );
             assert_eq!(summary["resolvedTaskDefinition"]["cache"], cache, "{task}");
-            assert_eq!(summary["logFile"].is_null(), !cache, "{task}");
+            assert_eq!(summary.get("logFile").is_none(), !cache, "{task}");
             assert_eq!(summary["cache"]["status"], "MISS", "{task}");
             assert_eq!(summary["hash"], "planned-hash", "{task}");
             assert_eq!(
@@ -1498,14 +1499,9 @@ mod tests {
                 let py_ctx = graph
                     .package_task_context(&PackageName::from("py-app"))
                     .unwrap();
-                assert_eq!(
-                    summary["logFile"],
-                    if cache {
-                        json!(py_ctx.task_log(task.task()).disk_path().to_string())
-                    } else {
-                        json!(null)
-                    }
-                );
+                let expected_log =
+                    cache.then(|| json!(py_ctx.task_log(task.task()).disk_path().to_string()));
+                assert_eq!(summary.get("logFile"), expected_log.as_ref());
             }
             if task.to_string() == "py-app#test" {
                 assert_eq!(summary["dependencies"], json!(["web#build"]));
@@ -1516,31 +1512,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn summary_uses_authoritative_path_and_toolchain_provenance() {
+    async fn summary_external_deps_hash_and_provenance_contract() {
         let (_tempdir, graph) = summary_graph().await;
         let app = PackageName::from("app");
         assert_eq!(
             graph.package_task_context(&app).unwrap().toolchain(),
             Some(&ToolchainId::JAVASCRIPT)
         );
+        let expected_resolution = graph
+            .package_resolution_states()
+            .get(app.as_str())
+            .and_then(|state| state.task_hash())
+            .expect("resolution knowledge must expose a task-hash fingerprint")
+            .to_string();
         let task_id = TaskId::new("app", "build").into_owned();
         let engine = TestEngine {
             definitions: HashMap::from([(task_id.clone(), TaskDefinition::default())]),
             edges: Vec::new(),
         };
         let environment = EnvironmentVariableMap::default();
-        let external_hashes = HashMap::from([("app".to_string(), "2ccf3983a6195c83".to_string())]);
-        let factory = TaskSummaryFactory::new(
-            &graph,
-            &engine,
-            &TestHashes,
-            &environment,
-            &NO_ARGS,
-            EnvMode::Strict,
-            Some(&external_hashes),
-        );
+        let summarize = |external: Option<&HashMap<String, String>>| {
+            TaskSummaryFactory::new(
+                &graph,
+                &engine,
+                &TestHashes,
+                &environment,
+                &NO_ARGS,
+                EnvMode::Strict,
+                external,
+            )
+            .task_summary(task_id.clone(), None)
+        };
 
-        let summary = factory.task_summary(task_id, None).unwrap();
+        let explicit_hashes = HashMap::from([("app".to_string(), "2ccf3983a6195c83".to_string())]);
+        let summary = summarize(Some(&explicit_hashes)).unwrap();
+        assert_eq!(summary.package, app.as_str());
         assert_eq!(summary.shared.command, "echo build");
         let app_directory = Path::new("packages").join("app");
         assert_eq!(
@@ -1561,112 +1567,23 @@ mod tests {
             summary.shared.hash_of_external_dependencies,
             "2ccf3983a6195c83"
         );
-    }
 
-    #[tokio::test]
-    async fn summary_uses_authoritative_package_context() {
-        let (_tempdir, graph) = summary_graph().await;
-        let app = PackageName::from("app");
-        let task_id = TaskId::new("app", "build").into_owned();
-        let engine = TestEngine {
-            definitions: HashMap::from([(task_id.clone(), TaskDefinition::default())]),
-            edges: Vec::new(),
-        };
-        let environment = EnvironmentVariableMap::default();
-        let factory = TaskSummaryFactory::new(
-            &graph,
-            &engine,
-            &TestHashes,
-            &environment,
-            &NO_ARGS,
-            EnvMode::Strict,
-            None,
+        let fallback = summarize(None).unwrap();
+        assert_eq!(fallback.package, app.as_str());
+        assert_eq!(
+            fallback.shared.hash_of_external_dependencies,
+            expected_resolution
         );
+        assert_eq!(fallback.shared.hash_of_external_dependencies, "");
 
-        let summary = factory.task_summary(task_id, None).unwrap();
-        assert_eq!(summary.package, app.as_str());
-        assert_eq!(summary.shared.hash_of_external_dependencies, "");
-    }
+        let empty_hashes = HashMap::new();
+        let single = summarize(Some(&empty_hashes)).unwrap();
+        assert_eq!(single.shared.hash_of_external_dependencies, "");
 
-    #[tokio::test]
-    async fn summary_uses_resolution_fingerprint_without_hash_cache() {
-        let (_tempdir, graph) = summary_graph().await;
-        let app = PackageName::from("app");
-        let expected = graph
-            .package_resolution_states()
-            .get(app.as_str())
-            .and_then(|state| state.task_hash())
-            .expect("resolution knowledge must expose a task-hash fingerprint")
-            .to_string();
-        let task_id = TaskId::new("app", "build").into_owned();
-        let engine = TestEngine {
-            definitions: HashMap::from([(task_id.clone(), TaskDefinition::default())]),
-            edges: Vec::new(),
-        };
-        let environment = EnvironmentVariableMap::default();
-        let factory = TaskSummaryFactory::new(
-            &graph,
-            &engine,
-            &TestHashes,
-            &environment,
-            &NO_ARGS,
-            EnvMode::Strict,
-            None,
-        );
-
-        let summary = factory.task_summary(task_id, None).unwrap();
-        assert_eq!(summary.shared.hash_of_external_dependencies, expected);
-        assert_eq!(summary.shared.hash_of_external_dependencies, "");
-    }
-
-    #[tokio::test]
-    async fn summary_fails_closed_when_hash_cache_misses_package() {
-        let (_tempdir, graph) = summary_graph().await;
-        let app = PackageName::from("app");
-        let task_id = TaskId::new("app", "build").into_owned();
-        let engine = TestEngine {
-            definitions: HashMap::from([(task_id.clone(), TaskDefinition::default())]),
-            edges: Vec::new(),
-        };
-        let environment = EnvironmentVariableMap::default();
-        let external_hashes = HashMap::from([("util".to_string(), "deadbeef".to_string())]);
-        let factory = TaskSummaryFactory::new(
-            &graph,
-            &engine,
-            &TestHashes,
-            &environment,
-            &NO_ARGS,
-            EnvMode::Strict,
-            Some(&external_hashes),
-        );
-
+        let missing_package_hashes = HashMap::from([("util".to_string(), "deadbeef".to_string())]);
         assert!(matches!(
-            factory.task_summary(task_id, None),
+            summarize(Some(&missing_package_hashes)),
             Err(Error::MissingExternalDependencyHash(name)) if name == app
         ));
-    }
-
-    #[tokio::test]
-    async fn summary_single_package_empty_cache_serializes_empty_fingerprint() {
-        let (_tempdir, graph) = summary_graph().await;
-        let task_id = TaskId::new("app", "build").into_owned();
-        let engine = TestEngine {
-            definitions: HashMap::from([(task_id.clone(), TaskDefinition::default())]),
-            edges: Vec::new(),
-        };
-        let environment = EnvironmentVariableMap::default();
-        let external_hashes = HashMap::new();
-        let factory = TaskSummaryFactory::new(
-            &graph,
-            &engine,
-            &TestHashes,
-            &environment,
-            &NO_ARGS,
-            EnvMode::Strict,
-            Some(&external_hashes),
-        );
-
-        let summary = factory.task_summary(task_id, None).unwrap();
-        assert_eq!(summary.shared.hash_of_external_dependencies, "");
     }
 }

@@ -492,56 +492,6 @@ mod test {
     #[test_case(CacheSource::Local, json!("LOCAL") ; "local")]
     #[test_case(CacheSource::Remote, json!("REMOTE") ; "remote")]
     #[test_case(
-        TaskCacheSummary::cache_miss(),
-        serde_json::json!({
-                "local": false,
-                "remote": false,
-                "status": "MISS",
-                "timeSaved": 0,
-            })
-        ; "cache miss"
-    )]
-    #[test_case(
-        TaskCacheSummary {
-            local: true,
-            remote: false,
-            status: CacheOutcome::Hit,
-            source: Some(CacheSource::Local),
-            time_saved: 6,
-            sha: None,
-            dirty_hash: None,
-        },
-        serde_json::json!({
-                "local": true,
-                "remote": false,
-                "status": "HIT",
-                "source": "LOCAL",
-                "timeSaved": 6,
-            })
-        ; "local cache hit"
-    )]
-    #[test_case(
-        TaskCacheSummary {
-            local: true,
-            remote: false,
-            status: CacheOutcome::Hit,
-            source: Some(CacheSource::Local),
-            time_saved: 6,
-            sha: Some("abc123".to_string()),
-            dirty_hash: Some("def456".to_string()),
-        },
-        serde_json::json!({
-                "local": true,
-                "remote": false,
-                "status": "HIT",
-                "source": "LOCAL",
-                "timeSaved": 6,
-                "sha": "abc123",
-                "dirtyHash": "def456",
-            })
-        ; "local cache hit with scm state"
-    )]
-    #[test_case(
         TaskSummaryTaskDefinition {
             outputs: vec!["foo".into()],
             cache: true,
@@ -784,52 +734,307 @@ mod test {
     }
 
     #[test]
-    fn task_summary_serialization_omits_missing_optional_fields() {
-        let summary = TaskSummary {
-            task_id: TaskId::new("pkg", "build"),
-            task: "build".to_string(),
-            package: "pkg".to_string(),
-            shared: SharedTaskSummary {
-                hash: Some(Arc::from("hash")),
-                hash_reason: None,
-                inputs: BTreeMap::new(),
-                hash_of_external_dependencies: String::new(),
-                cache: TaskCacheSummary::cache_miss(),
-                command: "echo build".to_string(),
-                cli_arguments: Vec::new(),
-                outputs: None,
-                excluded_outputs: None,
-                log_file: None,
-                directory: None,
-                dependencies: Vec::new(),
-                dependents: Vec::new(),
-                with: Vec::new(),
-                resolved_task_definition: TaskSummaryTaskDefinition::default(),
-                expanded_outputs: Vec::new(),
-                framework: String::new(),
-                env_mode: EnvMode::Strict,
-                environment_variables: TaskEnvVarSummary {
-                    specified: TaskEnvConfiguration {
-                        env: Vec::new(),
-                        pass_through_env: None,
-                    },
-                    configured: Vec::new(),
-                    inferred: Vec::new(),
-                    pass_through: None,
-                },
-                execution: None,
-            },
-        };
+    fn task_cache_summary_conversions_and_wire_shape() {
+        let cases = [
+            (
+                TaskCacheSummary::from(None::<CacheHitMetadata>),
+                TaskCacheSummary::from(None::<HashTrackerCacheHitMetadata>),
+                CacheOutcome::Miss,
+                None,
+                false,
+                false,
+                json!({
+                    "local": false,
+                    "remote": false,
+                    "status": "MISS",
+                    "timeSaved": 0,
+                }),
+            ),
+            (
+                TaskCacheSummary::from(Some(CacheHitMetadata {
+                    source: CacheSource::Local,
+                    time_saved: 42,
+                    sha: None,
+                    dirty_hash: None,
+                })),
+                TaskCacheSummary::from(Some(HashTrackerCacheHitMetadata {
+                    local: true,
+                    remote: false,
+                    time_saved: 42,
+                    sha: None,
+                    dirty_hash: None,
+                })),
+                CacheOutcome::Hit,
+                Some(CacheSource::Local),
+                true,
+                false,
+                json!({
+                    "local": true,
+                    "remote": false,
+                    "status": "HIT",
+                    "source": "LOCAL",
+                    "timeSaved": 42,
+                }),
+            ),
+            (
+                TaskCacheSummary::from(Some(CacheHitMetadata {
+                    source: CacheSource::Local,
+                    time_saved: 6,
+                    sha: Some("abc123".into()),
+                    dirty_hash: Some("def456".into()),
+                })),
+                TaskCacheSummary::from(Some(HashTrackerCacheHitMetadata {
+                    local: true,
+                    remote: false,
+                    time_saved: 6,
+                    sha: Some("abc123".into()),
+                    dirty_hash: Some("def456".into()),
+                })),
+                CacheOutcome::Hit,
+                Some(CacheSource::Local),
+                true,
+                false,
+                json!({
+                    "local": true,
+                    "remote": false,
+                    "status": "HIT",
+                    "source": "LOCAL",
+                    "timeSaved": 6,
+                    "sha": "abc123",
+                    "dirtyHash": "def456",
+                }),
+            ),
+            (
+                TaskCacheSummary::from(Some(CacheHitMetadata {
+                    source: CacheSource::Remote,
+                    time_saved: 99,
+                    sha: Some("abc123".into()),
+                    dirty_hash: Some("def456".into()),
+                })),
+                TaskCacheSummary::from(Some(HashTrackerCacheHitMetadata {
+                    local: false,
+                    remote: true,
+                    time_saved: 99,
+                    sha: Some("abc123".into()),
+                    dirty_hash: Some("def456".into()),
+                })),
+                CacheOutcome::Hit,
+                Some(CacheSource::Remote),
+                false,
+                true,
+                json!({
+                    "local": false,
+                    "remote": true,
+                    "status": "HIT",
+                    "source": "REMOTE",
+                    "timeSaved": 99,
+                    "sha": "abc123",
+                    "dirtyHash": "def456",
+                }),
+            ),
+        ];
 
-        let value = serde_json::to_value(&summary).unwrap();
-        for omitted in ["hashReason", "logFile", "directory", "execution"] {
-            assert!(
-                value.get(omitted).is_none(),
-                "`{omitted}` should be omitted"
-            );
+        for (from_cache, from_tracker, status, source, local, remote, expected) in cases {
+            for summary in [from_cache, from_tracker] {
+                assert_eq!(summary.status(), status);
+                assert_eq!(summary.source(), source);
+                assert_eq!(summary.local, local);
+                assert_eq!(summary.remote, remote);
+                let value = serde_json::to_value(&summary).unwrap();
+                assert_eq!(value, expected);
+                let obj = value.as_object().unwrap();
+                assert_eq!(obj.contains_key("source"), source.is_some());
+                assert_eq!(obj.contains_key("sha"), expected.get("sha").is_some());
+                assert_eq!(
+                    obj.contains_key("dirtyHash"),
+                    expected.get("dirtyHash").is_some()
+                );
+            }
         }
-        assert_eq!(value["hash"], json!("hash"));
-        assert!(value["outputs"].is_null());
-        assert!(value["excludedOutputs"].is_null());
+    }
+
+    #[test]
+    fn task_summary_distinguishes_absent_null_and_empty_fields() {
+        let base_summary =
+            |deferred: bool,
+             with_optional: bool,
+             pass_through: Option<Vec<String>>,
+             execution: Option<TaskExecutionSummary>| TaskSummary {
+                task_id: TaskId::new("pkg", "build"),
+                task: "build".to_string(),
+                package: "pkg".to_string(),
+                shared: SharedTaskSummary {
+                    hash: (!deferred).then(|| Arc::from("hash")),
+                    hash_reason: deferred
+                        .then(|| "Deferred because JIT hashing mode was used.".into()),
+                    inputs: BTreeMap::new(),
+                    hash_of_external_dependencies: String::new(),
+                    cache: TaskCacheSummary::cache_miss(),
+                    command: "echo build".to_string(),
+                    cli_arguments: Vec::new(),
+                    outputs: with_optional.then(|| vec!["dist/**".into()]),
+                    excluded_outputs: with_optional.then(|| vec!["dist/tmp/**".into()]),
+                    log_file: with_optional.then(|| ".turbo/task-logs/pkg-build.log".into()),
+                    directory: with_optional.then(|| "packages/pkg".into()),
+                    dependencies: vec![TaskId::new("lib", "build")],
+                    dependents: vec![TaskId::new("pkg", "test")],
+                    with: Vec::new(),
+                    resolved_task_definition: TaskSummaryTaskDefinition {
+                        pass_through_env: pass_through.clone(),
+                        ..TaskSummaryTaskDefinition::default()
+                    },
+                    expanded_outputs: Vec::new(),
+                    framework: String::new(),
+                    env_mode: EnvMode::Strict,
+                    environment_variables: TaskEnvVarSummary {
+                        specified: TaskEnvConfiguration {
+                            env: Vec::new(),
+                            pass_through_env: pass_through.clone(),
+                        },
+                        configured: Vec::new(),
+                        inferred: Vec::new(),
+                        pass_through: pass_through.map(|vars| {
+                            vars.into_iter()
+                                .map(|var| format!("{var}=hashed"))
+                                .collect()
+                        }),
+                    },
+                    execution,
+                },
+            };
+
+        let executions = [
+            None,
+            Some(TaskExecutionSummary {
+                start_time: 10,
+                end_time: 20,
+                error: None,
+                exit_code: Some(0),
+            }),
+            Some(TaskExecutionSummary {
+                start_time: 10,
+                end_time: 20,
+                error: Some("spawn failed".into()),
+                exit_code: None,
+            }),
+        ];
+        let pass_through_states = [None, Some(Vec::new()), Some(vec!["API_KEY".to_string()])];
+
+        for deferred in [false, true] {
+            for with_optional in [false, true] {
+                for pass_through in &pass_through_states {
+                    for execution in &executions {
+                        let summary = base_summary(
+                            deferred,
+                            with_optional,
+                            pass_through.clone(),
+                            execution.clone(),
+                        );
+                        let monorepo = serde_json::to_value(&summary).unwrap();
+                        let mono_obj = monorepo.as_object().unwrap();
+
+                        assert_eq!(mono_obj.get("taskId"), Some(&json!("pkg#build")));
+                        assert_eq!(mono_obj.get("package"), Some(&json!("pkg")));
+                        assert_eq!(mono_obj.contains_key("hashReason"), deferred);
+                        assert_eq!(
+                            mono_obj.get("hash"),
+                            Some(&if deferred { json!(null) } else { json!("hash") })
+                        );
+                        assert_eq!(mono_obj.contains_key("logFile"), with_optional);
+                        assert_eq!(mono_obj.contains_key("directory"), with_optional);
+                        assert_eq!(mono_obj.contains_key("execution"), execution.is_some());
+
+                        assert_eq!(
+                            mono_obj.get("outputs"),
+                            Some(&if with_optional {
+                                json!(["dist/**"])
+                            } else {
+                                json!(null)
+                            })
+                        );
+                        assert_eq!(
+                            mono_obj.get("excludedOutputs"),
+                            Some(&if with_optional {
+                                json!(["dist/tmp/**"])
+                            } else {
+                                json!(null)
+                            })
+                        );
+                        assert_eq!(mono_obj.get("inputs"), Some(&json!({})));
+                        assert_eq!(mono_obj.get("hashOfExternalDependencies"), Some(&json!("")));
+                        assert_eq!(mono_obj.get("cliArguments"), Some(&json!([])));
+                        assert_eq!(mono_obj.get("with"), Some(&json!([])));
+                        assert_eq!(mono_obj.get("expandedOutputs"), Some(&json!([])));
+                        assert_eq!(mono_obj.get("framework"), Some(&json!("")));
+
+                        let env_vars = mono_obj["environmentVariables"].as_object().unwrap();
+                        let specified = env_vars["specified"].as_object().unwrap();
+                        assert_eq!(specified.get("env"), Some(&json!([])));
+                        assert_eq!(env_vars.get("configured"), Some(&json!([])));
+                        assert_eq!(env_vars.get("inferred"), Some(&json!([])));
+                        match pass_through {
+                            None => {
+                                assert_eq!(specified.get("passThroughEnv"), Some(&json!(null)));
+                                assert_eq!(env_vars.get("passthrough"), Some(&json!(null)));
+                                assert_eq!(
+                                    mono_obj["resolvedTaskDefinition"].get("passThroughEnv"),
+                                    Some(&json!(null))
+                                );
+                            }
+                            Some(vars) if vars.is_empty() => {
+                                assert_eq!(specified.get("passThroughEnv"), Some(&json!([])));
+                                assert_eq!(env_vars.get("passthrough"), Some(&json!([])));
+                                assert_eq!(
+                                    mono_obj["resolvedTaskDefinition"].get("passThroughEnv"),
+                                    Some(&json!([]))
+                                );
+                            }
+                            Some(vars) => {
+                                assert_eq!(specified.get("passThroughEnv"), Some(&json!(vars)));
+                                assert_eq!(
+                                    env_vars.get("passthrough"),
+                                    Some(&json!(["API_KEY=hashed"]))
+                                );
+                            }
+                        }
+
+                        let resolved = mono_obj["resolvedTaskDefinition"].as_object().unwrap();
+                        for omitted in [
+                            "cargoTestBinaries",
+                            "cargoTestLibraries",
+                            "cargoTestSkipExact",
+                            "envMode",
+                        ] {
+                            assert!(
+                                !resolved.contains_key(omitted),
+                                "`resolvedTaskDefinition.{omitted}` should be absent"
+                            );
+                        }
+                        for empty_array in ["outputs", "dependsOn", "inputs", "env"] {
+                            assert_eq!(resolved.get(empty_array), Some(&json!([])));
+                        }
+
+                        if let Some(exec) = execution {
+                            let exec_obj = mono_obj["execution"].as_object().unwrap();
+                            assert_eq!(exec_obj.contains_key("error"), exec.error.is_some());
+                            assert_eq!(exec_obj.get("exitCode"), Some(&json!(exec.exit_code)));
+                        }
+
+                        let single =
+                            serde_json::to_value(SinglePackageTaskSummary::from(summary)).unwrap();
+                        let single_obj = single.as_object().unwrap();
+                        assert!(!single_obj.contains_key("package"));
+                        assert!(!single_obj.contains_key("directory"));
+                        assert_eq!(single_obj.get("taskId"), Some(&json!("build")));
+                        assert_eq!(single_obj.get("task"), Some(&json!("build")));
+                        assert_eq!(single_obj.get("dependencies"), Some(&json!(["build"])));
+                        assert_eq!(single_obj.get("dependents"), Some(&json!(["test"])));
+                        assert_eq!(single_obj.contains_key("hashReason"), deferred);
+                        assert_eq!(single_obj.contains_key("logFile"), with_optional);
+                        assert_eq!(single_obj.contains_key("execution"), execution.is_some());
+                    }
+                }
+            }
+        }
     }
 }
