@@ -104,7 +104,7 @@ impl TestConfig {
                 .map(|cfg| format!("--cfg {cfg}"))
                 .collect::<Vec<_>>()
                 .join(" ");
-            cmd.env("RUSTFLAGS", flags);
+            cmd.env("RUSTFLAGS", &flags).env("RUSTDOCFLAGS", &flags);
         }
     }
 
@@ -1309,7 +1309,8 @@ fn parse_terse_list(stdout: &str) -> BTreeSet<String> {
 struct ParsedRun {
     outcomes: BTreeMap<String, TestOutcome>,
     unmatched: Vec<String>,
-    saw_summary: bool,
+    summary_count: usize,
+    unterminated_block: bool,
     summary_passed: usize,
     summary_failed: usize,
     summary_ignored: usize,
@@ -1326,7 +1327,7 @@ fn parse_libtest_output(stdout: &str, known_names: &BTreeSet<String>) -> ParsedR
     let mut state = State::Outside;
     let mut outcomes = BTreeMap::new();
     let mut unmatched = Vec::new();
-    let mut saw_summary = false;
+    let mut summary_count = 0usize;
     let mut summary_passed = 0usize;
     let mut summary_failed = 0usize;
     let mut summary_ignored = 0usize;
@@ -1342,7 +1343,7 @@ fn parse_libtest_output(stdout: &str, known_names: &BTreeSet<String>) -> ParsedR
         }
 
         if let Some((passed, failed, ignored)) = parse_summary_line(trimmed) {
-            saw_summary = true;
+            summary_count += 1;
             summary_passed += passed;
             summary_failed += failed;
             summary_ignored += ignored;
@@ -1382,7 +1383,8 @@ fn parse_libtest_output(stdout: &str, known_names: &BTreeSet<String>) -> ParsedR
     ParsedRun {
         outcomes,
         unmatched,
-        saw_summary,
+        summary_count,
+        unterminated_block: state != State::Outside,
         summary_passed,
         summary_failed,
         summary_ignored,
@@ -1442,10 +1444,18 @@ fn record_target_results(
             detail: format!("unmatched test output lines: {:?}", parsed.unmatched),
         });
     }
-    if !parsed.saw_summary {
+    if parsed.summary_count == 0 {
         run.evidence_gaps.push(EvidenceGap::ExecutionIncomplete {
             target: target.clone(),
             detail: "test binary produced no summary line".to_owned(),
+        });
+    } else if parsed.summary_count != 1 || parsed.unterminated_block {
+        run.evidence_gaps.push(EvidenceGap::ExecutionIncomplete {
+            target: target.clone(),
+            detail: format!(
+                "expected 1 test summary line, observed {} (unterminated={})",
+                parsed.summary_count, parsed.unterminated_block
+            ),
         });
     } else if summary.passed != parsed.summary_passed
         || summary.failed != parsed.summary_failed
@@ -1571,14 +1581,21 @@ pub(super) fn record_doctest_results(
             detail: format!("unmatched doctest output lines: {:?}", parsed.unmatched),
         });
     }
-    if !parsed.saw_summary {
+    if parsed.summary_count != doctest_targets.len() || parsed.unterminated_block {
         run.evidence_gaps.push(EvidenceGap::ExecutionIncomplete {
             target: fallback_target.clone(),
-            detail: "cargo test --doc produced no summary line".to_owned(),
+            detail: format!(
+                "expected {} doctest target completion summaries, observed {} (unterminated={})",
+                doctest_targets.len(),
+                parsed.summary_count,
+                parsed.unterminated_block
+            ),
         });
-    } else if total_recorded_passed != parsed.summary_passed
-        || total_recorded_failed != parsed.summary_failed
-        || total_recorded_ignored != parsed.summary_ignored
+    }
+    if parsed.summary_count > 0
+        && (total_recorded_passed != parsed.summary_passed
+            || total_recorded_failed != parsed.summary_failed
+            || total_recorded_ignored != parsed.summary_ignored)
     {
         run.evidence_gaps.push(EvidenceGap::ExecutionIncomplete {
             target: fallback_target.clone(),
@@ -1637,14 +1654,33 @@ fn summarize_and_insert_target(
             continue;
         }
         if ignored_listed.contains(name) {
-            summary.ignored += 1;
-            if outcomes.get(name) != Some(&TestOutcome::Ignored) {
-                run.evidence_gaps.push(EvidenceGap::ExecutionIncomplete {
-                    target: target.clone(),
-                    detail: format!("ignored test `{name}` was not reported as ignored"),
-                });
+            match outcomes.get(name) {
+                Some(&TestOutcome::Ignored) => {
+                    summary.ignored += 1;
+                    run.tests.insert(key, TestOutcome::Ignored);
+                }
+                Some(&TestOutcome::Failed) => {
+                    run.evidence_gaps.push(EvidenceGap::ExecutionIncomplete {
+                        target: target.clone(),
+                        detail: format!(
+                            "ignored test `{name}` unexpectedly executed with outcome Failed"
+                        ),
+                    });
+                    summary.runnable += 1;
+                    summary.failed += 1;
+                    run.tests.insert(key, TestOutcome::Failed);
+                }
+                other => {
+                    run.evidence_gaps.push(EvidenceGap::ExecutionIncomplete {
+                        target: target.clone(),
+                        detail: format!(
+                            "ignored test `{name}` was not reported as ignored (got {other:?})"
+                        ),
+                    });
+                    summary.ignored += 1;
+                    run.tests.insert(key, TestOutcome::Ignored);
+                }
             }
-            run.tests.insert(key, TestOutcome::Ignored);
             continue;
         }
 

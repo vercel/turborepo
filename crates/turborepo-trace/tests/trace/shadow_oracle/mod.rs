@@ -88,6 +88,12 @@ pub fn ignored_doc_example() {}
 /// ```
 pub fn baseline_skip_doc_example() {}
 
+/// ```
+/// panic!("cfg-gated doctest fails when extra_gate is enabled");
+/// ```
+#[cfg(extra_gate)]
+pub fn cfg_gated_doc_example() {}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1059,11 +1065,30 @@ fn configuration_key_distinguishes_cargo_features_cfg_flags_and_unification() {
     let app_strict_doc = oracle_run
         .find_doctest("app", &strict_cfg, "forwarded")
         .unwrap();
+    assert!(
+        oracle_run
+            .find_doctest("lib-a", &default_cfg, "cfg_gated_doc_example")
+            .is_none(),
+        "cfg-gated doctest must not appear under default config"
+    );
+    let cfg_gated_doc = oracle_run
+        .find_doctest("lib-a", &cfg_flag, "cfg_gated_doc_example")
+        .unwrap();
+    let cfg_inventory = repo.selector_inventory(&cfg_flag);
+    assert!(
+        cfg_inventory.tests.contains(&cfg_gated_doc),
+        "RUSTDOCFLAGS must pass cfg flags during selector doctest inventory listing"
+    );
 
     assert_eq!(oracle_run.tests[&default_key], TestOutcome::Passed);
     assert_eq!(oracle_run.tests[&strict_key], TestOutcome::Failed);
     assert_eq!(oracle_run.tests[&strict_only_key], TestOutcome::Passed);
     assert_eq!(oracle_run.tests[&cfg_gated_key], TestOutcome::Failed);
+    assert_eq!(
+        oracle_run.tests[&cfg_gated_doc],
+        TestOutcome::Failed,
+        "cfg-gated doctest must run and fail when extra_gate is passed via RUSTDOCFLAGS"
+    );
     assert_eq!(
         oracle_run.tests[&app_strict_doc],
         TestOutcome::Failed,
@@ -1113,6 +1138,14 @@ fn configuration_key_distinguishes_cargo_features_cfg_flags_and_unification() {
             .missed_failures
             .iter()
             .any(|m| m.key == app_strict_doc),
+        "{:?}",
+        err.report.missed_failures
+    );
+    assert!(
+        err.report
+            .missed_failures
+            .iter()
+            .any(|m| m.key == cfg_gated_doc),
         "{:?}",
         err.report.missed_failures
     );
@@ -1393,6 +1426,117 @@ fn conflicting_doctest_normal_skip_listing_and_execution_fails_explicitly() {
             gap,
             EvidenceGap::ExecutionIncomplete { detail, .. }
                 if detail.contains("doctest summary mismatch")
+        )),
+        "{:?}",
+        err.report.evidence_gaps
+    );
+}
+
+#[test]
+fn missing_doctest_target_summary_fails_even_with_matching_failure_counts() {
+    let config = TestConfig::default();
+    let lib_doc_target = TargetId::new("lib-a", TargetKind::DocTest, "lib_a", config.clone());
+    let unrelated_doc_target = TargetId::new("unrelated", TargetKind::DocTest, "unrelated", config);
+    let doctest_targets = vec![
+        ("crates/lib-a".to_owned(), lib_doc_target),
+        ("crates/unrelated".to_owned(), unrelated_doc_target),
+    ];
+
+    let doc_a = "crates/lib-a/src/lib.rs - value (line 1)".to_owned();
+    let all_listed: BTreeSet<String> = [doc_a.clone()].into_iter().collect();
+    let ignored_listed = BTreeSet::new();
+    let after_normal_skip = all_listed.clone();
+
+    // `lib-a` reports its failing doctest and summary, while `unrelated`
+    // (0 runnable doctests) aborts without emitting a completion summary.
+    let stdout = format!(
+        "running 1 test\ntest {doc_a} ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed; 0 \
+         ignored; 0 measured; 0 filtered out\n"
+    );
+
+    let mut run = OracleRun::default();
+    record_doctest_results(
+        &doctest_targets,
+        &all_listed,
+        &ignored_listed,
+        &after_normal_skip,
+        &stdout,
+        false,
+        "exit status: 101",
+        &mut run,
+    );
+
+    let err = compare(&run, &SelectorProposal::run_all(&run))
+        .verify()
+        .expect_err("missing completion summary for zero-doctest target must fail verification");
+    assert!(
+        err.report.evidence_gaps.iter().any(|gap| matches!(
+            gap,
+            EvidenceGap::ExecutionIncomplete { detail, .. }
+                if detail.contains("expected 2 doctest target completion summaries, observed 1")
+        )),
+        "{:?}",
+        err.report.evidence_gaps
+    );
+}
+
+#[test]
+fn conflicting_ignored_test_failure_is_retained_and_reported_as_gap() {
+    let config = TestConfig::default();
+    let lib_doc_target = TargetId::new("lib-a", TargetKind::DocTest, "lib_a", config);
+    let doctest_targets = vec![("crates/lib-a".to_owned(), lib_doc_target.clone())];
+
+    let doc_ignored = "crates/lib-a/src/lib.rs - ignored_doc_example (line 1)".to_owned();
+    let all_listed: BTreeSet<String> = [doc_ignored.clone()].into_iter().collect();
+    let ignored_listed: BTreeSet<String> = [doc_ignored.clone()].into_iter().collect();
+    let after_normal_skip = all_listed.clone();
+
+    // Listing marked `doc_ignored` as ignored, but execution ran and failed it.
+    let stdout = format!(
+        "running 1 test\ntest {doc_ignored} ... FAILED\n\ntest result: FAILED. 0 passed; 1 \
+         failed; 0 ignored; 0 measured; 0 filtered out\n"
+    );
+
+    let mut run = OracleRun::default();
+    record_doctest_results(
+        &doctest_targets,
+        &all_listed,
+        &ignored_listed,
+        &after_normal_skip,
+        &stdout,
+        false,
+        "exit status: 101",
+        &mut run,
+    );
+
+    let ignored_key = TestKey::new(lib_doc_target.clone(), doc_ignored.clone());
+    let mut proposal = SelectorProposal::run_all(&run);
+    proposal.propose_skip(&ignored_key);
+
+    let err = compare(&run, &proposal)
+        .verify()
+        .expect_err("conflicting ignored listing and observed failure must fail verification");
+
+    assert!(
+        err.report.failed_ids.contains(&ignored_key),
+        "observed failure on listed ignored test must be retained in failed_ids: {:?}",
+        err.report.failed_ids
+    );
+    assert_eq!(
+        err.report.missed_failures,
+        vec![MissedFailure {
+            key: ignored_key,
+            reason: MissedFailureReason::ProposedSkip,
+        }]
+    );
+    assert!(
+        err.report.evidence_gaps.iter().any(|gap| matches!(
+            gap,
+            EvidenceGap::ExecutionIncomplete { target, detail }
+                if target == &lib_doc_target
+                    && detail.contains(&doc_ignored)
+                    && detail.contains("ignored")
+                    && detail.contains("Failed")
         )),
         "{:?}",
         err.report.evidence_gaps
