@@ -310,29 +310,12 @@ fn record_channel_event(
     }
 }
 
-fn drain_buffered_events(
-    state: &mut WatchState,
-    events: &mut broadcast::Receiver<PackageChangeEvent>,
-    now: Duration,
-) {
-    loop {
-        match events.try_recv() {
-            Ok(event) => record_channel_event(state, Ok(event), now),
-            Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
-                record_channel_event(
-                    state,
-                    Err(broadcast::error::RecvError::Lagged(skipped)),
-                    now,
-                );
-            }
-            Err(broadcast::error::TryRecvError::Closed) => {
-                record_channel_event(state, Err(broadcast::error::RecvError::Closed), now);
-                break;
-            }
-            Err(broadcast::error::TryRecvError::Empty) => break,
-        }
-    }
-}
+/// Upper bound on already-buffered channel events drained before re-evaluating
+/// `WatchState`. Exceeds `PackageChangesWatcher`'s 50-slot buffer (plus one
+/// `Lagged` notification) while staying below Tokio's 128-poll cooperative
+/// budget so a continuous producer on another worker cannot starve shutdown or
+/// run dispatch.
+const MAX_BUFFERED_DRAIN: usize = 64;
 
 async fn drive_watch_loop<R: WatchRunner>(
     runner: &mut R,
@@ -348,16 +331,21 @@ async fn drive_watch_loop<R: WatchRunner>(
     state.on_event(initial_event, clock_origin.elapsed());
 
     loop {
-        if !state.is_shutdown() {
+        for _ in 0..MAX_BUFFERED_DRAIN {
+            if state.is_shutdown() {
+                break;
+            }
             select! {
                 biased;
                 guard = &mut signal_fut => {
                     shutdown_guard = guard.ok();
                     state.on_shutdown(ShutdownTrigger::Signal);
+                    break;
                 }
-                () = std::future::ready(()) => {
-                    drain_buffered_events(&mut state, &mut events, clock_origin.elapsed());
+                event = events.recv() => {
+                    record_channel_event(&mut state, event, clock_origin.elapsed());
                 }
+                () = std::future::ready(()) => break,
             }
         }
         match state.next_action(clock_origin.elapsed()) {
@@ -1288,6 +1276,46 @@ mod test {
             started_rx.try_recv().is_err(),
             "pending signal must prevent starting a new run"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn watch_loop_cancels_promptly_under_sustained_event_flood() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (tx, rx) = broadcast::channel(16);
+        let handler = SignalHandler::new(get_signal().unwrap());
+        let subscriber = handler.subscribe().unwrap();
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let mut runner = ControlledRunner {
+            started: started_tx,
+        };
+
+        let keep_flooding = Arc::new(AtomicBool::new(true));
+        let producer_flag = keep_flooding.clone();
+        let producer = std::thread::spawn(move || {
+            let event = make_package_changed_with_files("web", &["apps/web/a.ts"]);
+            while producer_flag.load(Ordering::Relaxed) {
+                let _ = tx.send(event.clone());
+            }
+        });
+
+        let loop_task = tokio::spawn(async move {
+            drive_watch_loop(&mut runner, make_rediscover(), rx, subscriber).await
+        });
+
+        let (first_trigger, _finish_first) = started_rx.recv().await.unwrap();
+        assert_eq!(first_trigger, RunTrigger::Rediscover);
+
+        handler.notify_signal();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), loop_task).await;
+        keep_flooding.store(false, Ordering::Relaxed);
+        producer.join().unwrap();
+
+        let (guard, err) = outcome
+            .expect("signal must preempt sustained event flood")
+            .unwrap();
+        assert!(guard.is_some());
+        assert!(matches!(err, Error::SignalInterrupt));
     }
 
     #[tokio::test]
