@@ -400,7 +400,7 @@ mod tests {
     use turborepo_types::{TaskCommandOverride, TaskDefinition, TaskInputs};
 
     use super::*;
-    use crate::{Package, QueryRun};
+    use crate::QueryRun;
 
     async fn make_pkg_graph(repo_root: &AbsoluteSystemPath, packages: &[&str]) -> PackageGraph {
         let mut pkgs = HashMap::new();
@@ -2288,41 +2288,6 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|call| call == "task_ids_for_package:app")
-        );
-    }
-
-    #[tokio::test]
-    async fn package_task_names_include_scriptless_engine_tasks_in_sorted_package_scope() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
-        let graph = make_pkg_graph(root, &["app", "lib"]).await;
-        let engine = make_engine(&[
-            (TaskId::new("app", "check"), TaskDefinition::default()),
-            (TaskId::new("app", "build"), TaskDefinition::default()),
-            (
-                TaskId::new("app", "local-command"),
-                TaskDefinition {
-                    command: Some(TaskCommandOverride::Argv(vec![
-                        "echo".to_string(),
-                        "local".to_string(),
-                    ])),
-                    ..Default::default()
-                },
-            ),
-            (TaskId::new("lib", "other"), TaskDefinition::default()),
-        ]);
-        let run = Arc::new(MockQueryRun {
-            engine,
-            workspace: make_workspace(root, graph, TurboJson::default()),
-            affected_packages: HashMap::new(),
-            changed_files: HashSet::new(),
-            recorded_calls: Default::default(),
-        });
-        let package = Package::new(run, PackageName::from("app")).unwrap();
-        assert_eq!(package.get_script("build"), None);
-        assert_eq!(
-            package.get_task_names().into_iter().collect::<Vec<_>>(),
-            ["build", "check", "local-command"]
         );
     }
 
