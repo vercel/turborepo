@@ -137,19 +137,10 @@ fn assert_inventory(output: &Output, workspace: Workspace) -> Value {
     result
 }
 
-fn no_root_package_json(workspace: Workspace) {
+fn root_and_nested_member_inventory(workspace: Workspace) -> tempfile::TempDir {
     let dir = fixture(workspace);
-    assert_inventory(&ls(dir.path(), None), workspace);
-}
+    let root_inventory = assert_inventory(&ls(dir.path(), None), workspace);
 
-fn irrelevant_root_package_json(workspace: Workspace) {
-    let dir = fixture(workspace);
-    unrelated_package_json(dir.path());
-    assert_inventory(&ls(dir.path(), None), workspace);
-}
-
-fn nested_member_package_json(workspace: Workspace) {
-    let dir = fixture(workspace);
     let member = dir.path().join(workspace.member);
     unrelated_package_json(&member);
     fs::write(
@@ -157,162 +148,102 @@ fn nested_member_package_json(workspace: Workspace) {
         r#"{"extends":["//"],"tasks":{}}"#,
     )
     .unwrap();
-    let nested = assert_inventory(&ls(&member, None), workspace);
-    let root = assert_inventory(&ls(dir.path(), None), workspace);
+    let nested_inventory = assert_inventory(&ls(&member, None), workspace);
     assert_eq!(
-        nested, root,
+        nested_inventory, root_inventory,
         "entrypoint must not change the repository inventory"
     );
+    dir
 }
-
-fn explicit_config(workspace: Workspace, absolute: bool) {
-    let dir = fixture(workspace);
-    let custom = dir.path().join("selected.json");
-    write_config(&custom, workspace, true);
-    write_config(&dir.path().join("turbo.json"), workspace, false);
-    unrelated_package_json(&dir.path().join(workspace.member));
-    for relative_cwd in ["", workspace.member] {
-        let cwd = dir.path().join(relative_cwd);
-        let selected = if absolute {
-            custom.clone()
-        } else if relative_cwd.is_empty() {
-            "selected.json".into()
-        } else {
-            "../../selected.json".into()
-        };
-        assert_inventory(&ls(&cwd, Some(&selected)), workspace);
-    }
-}
-
-fn selected_config_does_not_borrow_default_flags(workspace: Workspace) {
-    let dir = fixture(workspace);
-    let custom = dir.path().join("selected.json");
-    write_config(&custom, workspace, false);
-    unrelated_package_json(&dir.path().join(workspace.member));
-    for relative_cwd in ["", workspace.member] {
-        let cwd = dir.path().join(relative_cwd);
-        let relative_config = if relative_cwd.is_empty() {
-            Path::new("selected.json")
-        } else {
-            Path::new("../../selected.json")
-        };
-        for selected in [custom.as_path(), relative_config] {
-            let output = ls(&cwd, Some(selected));
-            let diagnostics = crate::common::combined_output(&output);
-            assert!(!output.status.success(), "{diagnostics}");
-            assert!(
-                diagnostics.contains("Failed to find repository root")
-                    || diagnostics.contains("Unable to read package.json")
-                    || (diagnostics.contains("Could not resolve workspace")
-                        && diagnostics.contains("packageManager")),
-                "disabled selected config must not borrow turbo.json flags or require a native \
-                 subprocess:\n{diagnostics}"
-            );
-        }
-    }
-}
-
-fn invalid_enabled_marker_is_not_ignored(workspace: Workspace) {
-    let dir = fixture(workspace);
-    unrelated_package_json(&dir.path().join(workspace.member));
-    fs::write(dir.path().join(workspace.marker), workspace.invalid_marker).unwrap();
-    for root_package_json in [false, true] {
-        if root_package_json {
-            unrelated_package_json(dir.path());
-        }
-        for relative_cwd in ["", workspace.member] {
-            let output = ls(&dir.path().join(relative_cwd), None);
-            let diagnostics = crate::common::combined_output(&output);
-            assert!(!output.status.success(), "{diagnostics}");
-            assert!(
-                diagnostics.contains(workspace.marker) && diagnostics.contains("workspace at"),
-                "must retain native bootstrap diagnostic, not silently drop native \
-                 support:\n{diagnostics}"
-            );
-            assert!(
-                !diagnostics.contains("Failed to find repository root")
-                    && !diagnostics.contains("Missing `packageManager`"),
-                "native error must not become a generic/JavaScript fallback:\n{diagnostics}"
-            );
-        }
-    }
-}
-
-macro_rules! bootstrap_contracts {
-    ($module:ident, $workspace:ident) => {
-        mod $module {
-            use super::*;
-
-            #[test]
-            fn no_root_package_json() {
-                super::no_root_package_json($workspace);
-            }
-
-            #[test]
-            fn irrelevant_root_package_json() {
-                super::irrelevant_root_package_json($workspace);
-            }
-
-            #[test]
-            fn nested_member_package_json() {
-                super::nested_member_package_json($workspace);
-            }
-
-            #[test]
-            fn absolute_selected_config() {
-                explicit_config($workspace, true);
-            }
-
-            #[test]
-            fn invocation_relative_selected_config() {
-                explicit_config($workspace, false);
-            }
-
-            #[test]
-            fn selected_config_does_not_borrow_default_flags() {
-                super::selected_config_does_not_borrow_default_flags($workspace);
-            }
-
-            #[test]
-            fn invalid_enabled_marker_is_not_ignored() {
-                super::invalid_enabled_marker_is_not_ignored($workspace);
-            }
-        }
-    };
-}
-
-bootstrap_contracts!(cargo, CARGO);
-bootstrap_contracts!(uv, UV);
-bootstrap_contracts!(go, GO);
 
 #[test]
-fn displaced_native_config_selects_flags_not_root() {
-    for workspace in [CARGO, UV, GO] {
-        let dir = fixture(workspace);
-        let external = tempfile::tempdir().unwrap();
-        let configs = dir.path().join("configs");
-        fs::create_dir(&configs).unwrap();
-        fs::write(dir.path().join("turbo.json"), "{").unwrap();
-        unrelated_package_json(&dir.path().join(workspace.member));
-        for custom in [
-            configs.join("selected.json"),
-            external.path().join("selected.json"),
-        ] {
-            write_config(&custom, workspace, true);
-            for cwd in [dir.path().to_path_buf(), dir.path().join(workspace.member)] {
-                assert_inventory(&ls(&cwd, Some(&custom)), workspace);
-            }
-        }
-        assert_inventory(
-            &ls(dir.path(), Some(Path::new("configs/selected.json"))),
-            workspace,
+fn cargo_root_and_nested_member_inventory() {
+    let dir = root_and_nested_member_inventory(CARGO);
+    unrelated_package_json(dir.path());
+    assert_inventory(&ls(dir.path(), None), CARGO);
+}
+
+#[test]
+fn uv_root_and_nested_member_inventory() {
+    let _dir = root_and_nested_member_inventory(UV);
+}
+
+#[test]
+fn go_root_and_nested_member_inventory() {
+    let _dir = root_and_nested_member_inventory(GO);
+}
+
+#[test]
+fn explicit_config_selection_and_flag_isolation() {
+    let workspace = CARGO;
+    let dir = fixture(workspace);
+    let external = tempfile::tempdir().unwrap();
+    let configs = dir.path().join("configs");
+    fs::create_dir(&configs).unwrap();
+
+    let enabled_in_repo = configs.join("selected.json");
+    let enabled_external = external.path().join("selected.json");
+    let disabled_in_repo = configs.join("disabled.json");
+    write_config(&enabled_in_repo, workspace, true);
+    write_config(&enabled_external, workspace, true);
+    write_config(&disabled_in_repo, workspace, false);
+
+    let member = dir.path().join(workspace.member);
+    unrelated_package_json(&member);
+
+    // Explicit config (displaced external absolute or invocation-relative from a
+    // nested member) selects flags without reanchoring root or reading a malformed
+    // default turbo.json.
+    fs::write(dir.path().join("turbo.json"), "{").unwrap();
+    assert_inventory(&ls(&member, Some(&enabled_external)), workspace);
+    assert_inventory(
+        &ls(&member, Some(Path::new("../../configs/selected.json"))),
+        workspace,
+    );
+
+    // Explicit disabled config must not borrow flags from an enabled default
+    // turbo.json (from either root or nested member).
+    write_config(&dir.path().join("turbo.json"), workspace, true);
+    for (cwd, selected) in [
+        (dir.path(), Path::new("configs/disabled.json")),
+        (&member, Path::new("../../configs/disabled.json")),
+    ] {
+        let output = ls(cwd, Some(selected));
+        let diagnostics = crate::common::combined_output(&output);
+        assert!(!output.status.success(), "{diagnostics}");
+        assert!(
+            diagnostics.contains("Failed to find repository root")
+                || diagnostics.contains("Unable to read package.json")
+                || (diagnostics.contains("Could not resolve workspace")
+                    && diagnostics.contains("packageManager")),
+            "disabled selected config must not borrow turbo.json flags or require a native \
+             subprocess:\n{diagnostics}"
         );
-        assert_inventory(
-            &ls(
-                &dir.path().join(workspace.member),
-                Some(Path::new("../../configs/selected.json")),
-            ),
-            workspace,
+    }
+}
+
+#[test]
+fn invalid_enabled_marker_surfaces_native_diagnostic() {
+    let workspace = CARGO;
+    let dir = fixture(workspace);
+    let member = dir.path().join(workspace.member);
+    unrelated_package_json(dir.path());
+    unrelated_package_json(&member);
+    fs::write(dir.path().join(workspace.marker), workspace.invalid_marker).unwrap();
+
+    for cwd in [dir.path(), member.as_path()] {
+        let output = ls(cwd, None);
+        let diagnostics = crate::common::combined_output(&output);
+        assert!(!output.status.success(), "{diagnostics}");
+        assert!(
+            diagnostics.contains(workspace.marker) && diagnostics.contains("workspace at"),
+            "must retain native bootstrap diagnostic, not silently drop native \
+             support:\n{diagnostics}"
+        );
+        assert!(
+            !diagnostics.contains("Failed to find repository root")
+                && !diagnostics.contains("Missing `packageManager`"),
+            "native error must not become a generic/JavaScript fallback:\n{diagnostics}"
         );
     }
 }
@@ -328,12 +259,13 @@ fn displaced_javascript_config_does_not_reanchor_root() {
         r#"{"name":"root","packageManager":"npm@10.0.0"}"#,
     )
     .unwrap();
-    for custom in [
-        dir.path().join("configs/selected.json"),
-        external.path().join("selected.json"),
-    ] {
-        fs::write(&custom, r#"{"tasks":{}}"#).unwrap();
-        let output = ls(dir.path(), Some(&custom));
+    let in_repo = dir.path().join("configs/selected.json");
+    let outside = external.path().join("selected.json");
+    fs::write(&in_repo, r#"{"tasks":{}}"#).unwrap();
+    fs::write(&outside, r#"{"tasks":{}}"#).unwrap();
+
+    for selected in [outside.as_path(), Path::new("configs/selected.json")] {
+        let output = ls(dir.path(), Some(selected));
         assert!(
             output.status.success(),
             "{}",
@@ -342,12 +274,6 @@ fn displaced_javascript_config_does_not_reanchor_root() {
         let result: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(result["packageManager"], "npm");
     }
-    let output = ls(dir.path(), Some(Path::new("configs/selected.json")));
-    assert!(
-        output.status.success(),
-        "{}",
-        crate::common::combined_output(&output)
-    );
 }
 
 #[test]

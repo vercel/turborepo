@@ -734,24 +734,38 @@ mod test {
         ));
     }
 
-    #[test_case(&[
-        ("turbo.json", r#"{"futureFlags":{"experimentalCargoWorkspaces":true}}"#),
-        ("Cargo.toml", "[workspace\n"),
-    ], ToolchainId::RUST, "Cargo.toml"; "malformed cargo toml")]
-    #[test_case(&[
-        ("turbo.json", r#"{"futureFlags":{"experimentalPythonWorkspaces":true}}"#),
-        ("pyproject.toml", "[tool.uv.workspace\n"),
-    ], ToolchainId::PYTHON, "pyproject.toml"; "malformed pyproject toml")]
+    #[test_case(ToolchainId::RUST, "Cargo.toml", "[workspace\n"; "malformed cargo toml")]
+    #[test_case(ToolchainId::PYTHON, "pyproject.toml", "[tool.uv.workspace\n"; "malformed pyproject toml")]
+    #[test_case(ToolchainId::GO, "go.work", "go 1.22\nuse (\n"; "malformed go work")]
     fn malformed_enabled_native_manifest_is_an_error(
-        files: &[(&str, &str)],
         id: ToolchainId,
         manifest: &str,
+        contents: &str,
     ) {
-        let Error::Bootstrap(error) = infer_native_root(files).unwrap_err() else {
-            panic!("expected a native diagnostic");
-        };
-        assert_eq!(error.toolchain, id);
-        assert_eq!(error.path.file_name(), Some(manifest));
+        let (_tmp, root) = tmp_dir();
+        root.join_component(".git").create_dir_all().unwrap();
+        write_native_config(&root, "turbo.json", &id, true);
+        write(&root, manifest, contents);
+        let member = root.join_components(&["members", "owned"]);
+        write(&member, "package.json", r#"{"name":"member"}"#);
+
+        for root_package_json in [false, true] {
+            if root_package_json {
+                write(&root, "package.json", r#"{"name":"irrelevant"}"#);
+            }
+            for invocation in [&root, &member] {
+                let Error::Bootstrap(error) = RepoState::infer(invocation).unwrap_err() else {
+                    panic!("expected a native diagnostic");
+                };
+                assert_eq!(error.toolchain, id);
+                assert_eq!(error.path, root.join_component(manifest));
+                let message = error.to_string();
+                assert!(
+                    message.contains(manifest) && message.contains("workspace at"),
+                    "unexpected diagnostic: {message}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1024,6 +1038,36 @@ mod test {
             let inferred = RepoState::infer_with_config(&excluded, Some(&config)).unwrap();
             assert_eq!(inferred.root, excluded);
             assert_eq!(inferred.mode, RepoMode::SinglePackage);
+        }
+    }
+
+    #[test]
+    fn displaced_javascript_config_does_not_reanchor_root() {
+        let (_tmp, outer) = tmp_dir();
+        let root = outer.join_component("repository");
+        root.join_component(".git").create_dir_all().unwrap();
+        write(
+            &root,
+            "package.json",
+            r#"{"name":"root","packageManager":"npm@10.0.0","workspaces":["packages/*"]}"#,
+        );
+        let member = root.join_components(&["packages", "app"]);
+        write(&member, "package.json", r#"{"name":"app"}"#);
+
+        for config in [
+            root.join_components(&["configs", "selected.json"]),
+            outer.join_component("selected.json"),
+        ] {
+            write(&outer, config.as_str(), r#"{"tasks":{}}"#);
+            for invocation in [&root, &member] {
+                let inferred = RepoState::infer_with_config(invocation, Some(&config)).unwrap();
+                assert_eq!(inferred.root, root);
+                assert_eq!(inferred.mode, RepoMode::MultiPackage);
+                assert_eq!(
+                    inferred.javascript.unwrap().package_manager.unwrap(),
+                    JsPackageManager::npm()
+                );
+            }
         }
     }
 

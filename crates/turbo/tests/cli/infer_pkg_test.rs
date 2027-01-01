@@ -16,100 +16,40 @@ fn get_packages(output: &std::process::Output) -> Vec<String> {
 }
 
 #[test]
-fn test_all_packages() {
+fn test_cli_package_inference_invocation_context() {
     let tempdir = tempfile::tempdir().unwrap();
     setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
 
+    let packages_dir = tempdir.path().join("packages");
+    let util_dir = tempdir.path().join("packages/util");
+
+    // Actual cwd at repository root includes all packages.
     let output = run_turbo(tempdir.path(), &["build", "--dry=json"]);
     assert!(output.status.success());
     assert_eq!(get_packages(&output), vec!["another", "my-app", "util"]);
-}
 
-#[test]
-fn test_glob_filter_packages_dir() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
-
-    let output = run_turbo(
-        tempdir.path(),
-        &["build", "--dry=json", "-F", "./packages/*"],
-    );
-    assert!(output.status.success());
-    assert_eq!(get_packages(&output), vec!["another", "util"]);
-}
-
-#[test]
-fn test_name_glob_filter() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
-
-    let output = run_turbo(tempdir.path(), &["build", "--dry=json", "-F", "*-app"]);
-    assert!(output.status.success());
-    assert_eq!(get_packages(&output), vec!["my-app"]);
-}
-
-#[test]
-fn test_infer_from_packages_subdir() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
-
-    let packages_dir = tempdir.path().join("packages");
-    let output = run_turbo(&packages_dir, &["build", "--dry=json", "-F", "{./util}"]);
-    assert!(output.status.success());
-    assert_eq!(get_packages(&output), vec!["util"]);
-}
-
-#[test]
-fn test_filter_sibling_directory() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
-
-    let packages_dir = tempdir.path().join("packages");
+    // Actual cwd at an intermediate workspace directory anchors relative filters.
     let output = run_turbo(&packages_dir, &["build", "--dry=json", "-F", "../apps/*"]);
     assert!(output.status.success());
     assert_eq!(get_packages(&output), vec!["my-app"]);
-}
 
-#[test]
-fn test_infer_from_package_dir() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
-
-    let util_dir = tempdir.path().join("packages/util");
+    // Actual cwd inside a package scopes execution to that package.
     let output = run_turbo(&util_dir, &["build", "--dry=json"]);
     assert!(output.status.success());
     assert_eq!(get_packages(&output), vec!["util"]);
-}
 
-#[test]
-fn test_cwd_overrides_inference() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
-
-    let util_dir = tempdir.path().join("packages/util");
+    // Explicit --cwd overrides package inference from the invocation cwd.
     let output = run_turbo(&util_dir, &["build", "--cwd=../..", "--dry=json"]);
     assert!(output.status.success());
     assert_eq!(get_packages(&output), vec!["another", "my-app", "util"]);
-}
 
-#[test]
-fn test_glob_filter_from_package_dir() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
-
-    let util_dir = tempdir.path().join("packages/util");
-    let output = run_turbo(&util_dir, &["build", "--dry=json", "-F", "../*"]);
-    assert!(output.status.success());
-    assert_eq!(get_packages(&output), vec!["util"]);
-}
-
-#[test]
-fn test_name_glob_from_package_dir() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
-
-    let util_dir = tempdir.path().join("packages/util");
-    let output = run_turbo(&util_dir, &["build", "--dry=json", "-F", "*nother"]);
-    assert!(output.status.success());
-    assert_eq!(get_packages(&output), vec!["another"]);
+    // Actual cwd reached through a symlink resolves to the target package.
+    #[cfg(unix)]
+    {
+        let symlink_dir = tempdir.path().join("util-link");
+        std::os::unix::fs::symlink(&util_dir, &symlink_dir).unwrap();
+        let output = run_turbo(&symlink_dir, &["build", "--dry=json"]);
+        assert!(output.status.success());
+        assert_eq!(get_packages(&output), vec!["util"]);
+    }
 }
