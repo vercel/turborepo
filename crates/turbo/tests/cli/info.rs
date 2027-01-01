@@ -68,6 +68,78 @@ fn prints_environment_and_exits_zero() {
 }
 
 #[test]
+fn reports_declared_dev_engines_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("package.json"),
+        json!({
+            "name": "info-fixture",
+            "private": true,
+            "devEngines": {"packageManager": {"name": "pnpm", "version": "^12.0.0"}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(root.join("pnpm-workspace.yaml"), "packages: []\n").unwrap();
+    fs::write(
+        root.join("turbo.json"),
+        json!({"agentGuidance": false, "tasks": {}}).to_string(),
+    )
+    .unwrap();
+
+    let output = run_info(root, &["--skip-infer", "info"], &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("   Package manager: pnpm@^12.0.0\n"),
+        "{stdout}"
+    );
+    assert!(stderr.is_empty(), "{stderr}");
+}
+
+#[test]
+fn url_declaration_reports_canonical_family() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("package.json"),
+        json!({
+            "name": "info-fixture",
+            "private": true,
+            "packageManager": "pnpm@https://registry.npmjs.org/pnpm/-/pnpm-12.0.0.tgz"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(root.join("pnpm-workspace.yaml"), "packages: []\n").unwrap();
+    fs::write(root.join("pnpm-lock.yaml"), PNPM_LOCK).unwrap();
+    fs::write(
+        root.join("turbo.json"),
+        json!({"agentGuidance": false, "tasks": {}}).to_string(),
+    )
+    .unwrap();
+
+    let output = run_info(root, &["--skip-infer", "info"], &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stdout.contains("   Package manager: pnpm\n"), "{stdout}");
+    assert!(stderr.is_empty(), "{stderr}");
+}
+
+#[test]
 fn lockfile_without_declaration_reports_not_found() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

@@ -4,6 +4,36 @@ use std::fs;
 
 use crate::common::{combined_output, run_turbo_with_env};
 
+#[test]
+fn test_config_serializes_compatibility_package_manager_name() {
+    let tempdir = tempfile::tempdir().unwrap();
+    fs::write(
+        tempdir.path().join("package.json"),
+        r#"{"name":"root","private":true,"packageManager":"yarn@2.0.0"}"#,
+    )
+    .unwrap();
+    fs::write(
+        tempdir.path().join(".yarnrc.yml"),
+        "nodeLinker: node-modules\n",
+    )
+    .unwrap();
+    fs::write(tempdir.path().join("turbo.json"), r#"{"tasks":{}}"#).unwrap();
+
+    let output = run_turbo_with_env(
+        tempdir.path(),
+        &["--skip-infer", "config"],
+        &[("TURBO_LOG_VERBOSITY", "off")],
+    );
+
+    assert!(
+        output.status.success(),
+        "expected turbo config to succeed, got {}",
+        combined_output(&output)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["packageManager"], "berry");
+}
+
 // vlt links a workspace for a `catalog:` dependency whose catalog entry is a
 // range the workspace satisfies or the `workspace:` protocol, so tasks have
 // to follow those workspaces.
