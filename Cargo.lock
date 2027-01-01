@@ -8585,6 +8585,7 @@ dependencies = [
  "biome_diagnostics",
  "biome_json_parser",
  "miette",
+ "proptest",
  "schemars",
  "serde",
  "serde_json",
@@ -8836,6 +8837,7 @@ dependencies = [
 name = "turborepo-toml"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "toml",
 ]
 
@@ -9227,6 +9229,7 @@ name = "turborepo-unescape"
 version = "0.1.0"
 dependencies = [
  "biome_deserialize",
+ "proptest",
  "schemars",
  "serde",
  "serde_json",
