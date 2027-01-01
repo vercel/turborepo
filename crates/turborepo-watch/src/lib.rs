@@ -311,11 +311,12 @@ fn record_channel_event(
 }
 
 /// Upper bound on already-buffered channel events drained before re-evaluating
-/// `WatchState`. Exceeds `PackageChangesWatcher`'s 50-slot buffer (plus one
-/// `Lagged` notification) while staying below Tokio's 128-poll cooperative
-/// budget so a continuous producer on another worker cannot starve shutdown or
-/// run dispatch.
-const MAX_BUFFERED_DRAIN: usize = 64;
+/// `WatchState`. `PackageChangesWatcher` requests 50 slots, which Tokio rounds
+/// to 64; 66 iterations drain a `Lagged` notification, all 64 retained events,
+/// and an immediate `Closed` signal while staying below Tokio's 128-poll
+/// cooperative budget so a continuous producer on another worker cannot starve
+/// shutdown or run dispatch.
+const MAX_BUFFERED_DRAIN: usize = 66;
 
 async fn drive_watch_loop<R: WatchRunner>(
     runner: &mut R,
@@ -1276,6 +1277,48 @@ mod test {
             started_rx.try_recv().is_err(),
             "pending signal must prevent starting a new run"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watch_loop_coalesces_lagged_full_buffer_into_single_run() {
+        // Matches PackageChangesWatcher's requested capacity (50), which Tokio
+        // rounds up to 64 retained slots.
+        let (tx, rx) = broadcast::channel(50);
+        for i in 0..69 {
+            tx.send(make_package_changed_with_files(
+                "web",
+                &[&format!("apps/web/file-{i}.ts")],
+            ))
+            .unwrap();
+        }
+        tx.send(make_rediscover()).unwrap();
+
+        let handler = SignalHandler::new(get_signal().unwrap());
+        let subscriber = handler.subscribe().unwrap();
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let mut runner = ControlledRunner {
+            started: started_tx,
+        };
+
+        let loop_task = tokio::spawn(async move {
+            drive_watch_loop(&mut runner, make_rediscover(), rx, subscriber).await
+        });
+
+        let (first_trigger, finish_first) = started_rx.recv().await.unwrap();
+        assert_eq!(first_trigger, RunTrigger::Rediscover);
+        finish_first.send(Ok(())).unwrap();
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            started_rx.try_recv().is_err(),
+            "lagged notification and all 64 retained events must coalesce into the initial run"
+        );
+
+        drop(tx);
+        let (guard, err) = loop_task.await.unwrap();
+        assert!(guard.is_none());
+        assert!(matches!(err, Error::PackageChangeClosed));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
