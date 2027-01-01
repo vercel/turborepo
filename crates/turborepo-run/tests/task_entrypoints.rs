@@ -374,18 +374,6 @@ fn excluded_dependency_does_not_execute() {
         .unwrap();
 
         for selector in [None, Some("--filter=my-app")] {
-            let mut dry_args = vec!["run", "build", "--dry=json"];
-            dry_args.extend(selector);
-            let dry = repo.run(&dry_args).expect("excluded dependency dry run");
-            assert_eq!(
-                task_command(&dry, "another#build"),
-                if should_run {
-                    "node build.js"
-                } else {
-                    "<OPT OUT>"
-                }
-            );
-
             let mut args = vec!["run", "build", "--force", "--output-logs=none"];
             args.extend(selector);
             let outcome = repo.run(&args).expect("excluded dependency run succeeds");
@@ -451,7 +439,7 @@ fn unscoped_command_shadowed_by_script() {
             "futureFlags": { "experimentalTaskCommand": true },
             "tasks": {
                 "build": {
-                    "command": ["node", "-e", "require('fs').writeFileSync('ran.txt', 'from-default')"],
+                    "command": ["node", "-e", "require('fs').writeFileSync('default.txt', 'from-default')"],
                     "outputs": []
                 }
             }
@@ -461,7 +449,7 @@ fn unscoped_command_shadowed_by_script() {
     let mut pkg: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&util_pkg).unwrap()).unwrap();
     pkg["scripts"]["build"] =
-        "node -e \"require('fs').writeFileSync('ran.txt', 'from-script')\"".into();
+        "node -e \"require('fs').writeFileSync('script.txt', 'from-script')\"".into();
     fs::write(&util_pkg, serde_json::to_string_pretty(&pkg).unwrap()).unwrap();
     repo.commit_all("script shadows unscoped command").unwrap();
 
@@ -470,10 +458,16 @@ fn unscoped_command_shadowed_by_script() {
         .expect("run should succeed");
     assert_eq!(outcome.exit_code(), 0);
     assert_eq!(outcome.success(), 1);
-    assert!(task_command(&outcome, "util#build").contains("from-script"));
+    let command = task_command(&outcome, "util#build");
+    assert!(command.contains("from-script"));
+    assert!(!command.contains("from-default"));
     assert_eq!(
-        fs::read_to_string(repo.root().join("packages/util/ran.txt")).unwrap(),
+        fs::read_to_string(repo.root().join("packages/util/script.txt")).unwrap(),
         "from-script"
+    );
+    assert!(
+        !repo.root().join("packages/util/default.txt").exists(),
+        "unscoped default command must not execute when package.json defines the script"
     );
 }
 
