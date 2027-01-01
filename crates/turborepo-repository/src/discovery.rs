@@ -546,6 +546,139 @@ mod local_tests {
                 .contains("Found both turbo.json and turbo.jsonc")
         );
     }
+
+    #[tokio::test]
+    async fn discovers_expected_nested_member_paths_and_handles_no_manifest_and_single_package() {
+        // Isolated empty root (no package.json) fails cleanly at build time.
+        let empty_dir = TempDir::new().unwrap();
+        let empty_root = AbsoluteSystemPathBuf::try_from(empty_dir.path()).unwrap();
+        assert!(matches!(
+            LocalPackageDiscoveryBuilder::new(empty_root, None, None).build(),
+            Err(package_manager::Error::PackageJson(_))
+        ));
+
+        // Single-package root without workspaces discovers zero child workspaces.
+        let single_dir = TempDir::new().unwrap();
+        let single_root = AbsoluteSystemPathBuf::try_from(single_dir.path()).unwrap();
+        single_root
+            .join_component("package.json")
+            .create_with_contents(r#"{"name":"single","packageManager":"npm@10.0.0"}"#)
+            .unwrap();
+        let single = LocalPackageDiscovery::new(single_root, JsPackageManager::npm())
+            .discover_packages()
+            .await
+            .unwrap();
+        assert!(single.workspaces.is_empty());
+        assert_eq!(single.package_manager, JsPackageManager::npm());
+
+        // Multi-package root with nested members, exclusions, and an isolated sibling
+        // root.
+        let repo_dir = TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(repo_dir.path()).unwrap();
+        let sibling_dir = TempDir::new().unwrap();
+        let sibling_root = AbsoluteSystemPathBuf::try_from(sibling_dir.path()).unwrap();
+        sibling_root
+            .join_component("package.json")
+            .create_with_contents(r#"{"name":"sibling"}"#)
+            .unwrap();
+
+        repo_root
+            .join_component("package.json")
+            .create_with_contents(
+                r#"{"name":"root","packageManager":"npm@10.0.0","workspaces":["apps/*","packages/*","!packages/excluded"]}"#,
+            )
+            .unwrap();
+
+        let web_dir = repo_root.join_components(&["apps", "web"]);
+        let ui_dir = repo_root.join_components(&["packages", "ui"]);
+        let excluded_dir = repo_root.join_components(&["packages", "excluded"]);
+        for (dir, name) in [
+            (&web_dir, "web"),
+            (&ui_dir, "ui"),
+            (&excluded_dir, "excluded"),
+        ] {
+            dir.create_dir_all().unwrap();
+            dir.join_component("package.json")
+                .create_with_contents(format!(r#"{{"name":"{name}"}}"#))
+                .unwrap();
+        }
+        let web_turbo = web_dir.join_component("turbo.json");
+        let ui_turbo = ui_dir.join_component("turbo.jsonc");
+        web_turbo.create_with_contents("{}").unwrap();
+        ui_turbo.create_with_contents("{}").unwrap();
+
+        #[cfg(unix)]
+        let linked_pkg_dir = {
+            // In-repo symlinked workspace member is discovered with its turbo.json.
+            let target = repo_root.join_components(&["vendor", "linked"]);
+            target.create_dir_all().unwrap();
+            target
+                .join_component("package.json")
+                .create_with_contents(r#"{"name":"linked"}"#)
+                .unwrap();
+            target
+                .join_component("turbo.json")
+                .create_with_contents("{}")
+                .unwrap();
+            let linked = repo_root.join_components(&["packages", "linked"]);
+            std::os::unix::fs::symlink(target.as_std_path(), linked.as_std_path()).unwrap();
+            linked
+        };
+
+        let discovery = LocalPackageDiscovery::new(repo_root.clone(), JsPackageManager::npm())
+            .discover_packages()
+            .await
+            .unwrap();
+        let mut actual: Vec<_> = discovery
+            .workspaces
+            .into_iter()
+            .map(|ws| {
+                (
+                    ws.workspace_root().to_owned(),
+                    ws.package_json().to_owned(),
+                    ws.turbo_json().map(ToOwned::to_owned),
+                )
+            })
+            .collect();
+        actual.sort();
+
+        let mut expected = vec![
+            (
+                web_dir.clone(),
+                web_dir.join_component("package.json"),
+                Some(web_turbo),
+            ),
+            (
+                ui_dir.clone(),
+                ui_dir.join_component("package.json"),
+                Some(ui_turbo),
+            ),
+        ];
+        #[cfg(unix)]
+        expected.push((
+            linked_pkg_dir.clone(),
+            linked_pkg_dir.join_component("package.json"),
+            Some(linked_pkg_dir.join_component("turbo.json")),
+        ));
+        expected.sort();
+
+        assert_eq!(actual, expected);
+
+        // A symlink escaping outside the isolated repo root is explicitly rejected.
+        #[cfg(unix)]
+        {
+            let escaped = repo_root.join_components(&["packages", "escaped"]);
+            std::os::unix::fs::symlink(sibling_root.as_std_path(), escaped.as_std_path()).unwrap();
+            let err = LocalPackageDiscovery::new(repo_root, JsPackageManager::npm())
+                .discover_packages()
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Failed(_)) && err.to_string().contains("escaped"),
+                "expected WorkspacePackageOutsideRepo error for escaped symlink, got: {err:?}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
