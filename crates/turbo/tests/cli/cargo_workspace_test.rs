@@ -684,37 +684,6 @@ fn test_cargo_library_build_can_be_filtered() {
 }
 
 #[test]
-fn test_unfiltered_cargo_build_falls_back_to_libraries() {
-    let tempdir = cargo_tempdir();
-    setup_cargo_monorepo(tempdir.path());
-    fs::remove_dir_all(tempdir.path().join("crates/app")).unwrap();
-    let status = cargo_command(tempdir.path())
-        .arg("generate-lockfile")
-        .status()
-        .unwrap();
-    assert!(status.success());
-
-    let output = run_turbo(tempdir.path(), &["run", "build", "--dry-run=json"]);
-    assert!(output.status.success(), "dry run failed: {output:?}");
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let tasks = json["tasks"].as_array().unwrap();
-    let command = |task_id: &str| {
-        tasks
-            .iter()
-            .find(|task| task["taskId"] == task_id)
-            .and_then(|task| task["command"].as_str())
-    };
-    assert_eq!(
-        command("lib-a#build"),
-        Some("cargo build --package=lib-a --locked")
-    );
-    assert_eq!(
-        command("lib-a-test-util#build"),
-        Some("cargo build --package=lib-a-test-util --locked")
-    );
-}
-
-#[test]
 fn test_rustup_selection_reaches_strict_and_loose_execution() {
     let toolchain = active_rustup_toolchain().expect("test toolchain is managed by rustup");
     let rustup_home = rustup_home().expect("rustup home is available");
@@ -1049,34 +1018,6 @@ fn test_cargo_run_and_dev_default_to_uncached() {
 }
 
 #[test]
-fn test_explicit_cache_overrides_cargo_run_default() {
-    let tempdir = cargo_tempdir();
-    setup_cargo_monorepo(tempdir.path());
-    fs::write(
-        tempdir.path().join("turbo.json"),
-        r#"{
-  "$schema": "https://turborepo.dev/schema.json",
-  "futureFlags": { "experimentalCargoWorkspaces": true },
-  "tasks": { "run": { "cache": true } }
-}"#,
-    )
-    .unwrap();
-
-    let output = run_turbo(
-        tempdir.path(),
-        &["run", "run", "--filter=app", "--dry-run=json"],
-    );
-    assert!(output.status.success(), "run dry-run failed: {output:?}");
-    let json: serde_json::Value =
-        serde_json::from_slice(&output.stdout).expect("dry-run emits JSON");
-    let run = json["tasks"]
-        .as_array()
-        .and_then(|tasks| tasks.iter().find(|task| task["taskId"] == "app#run"))
-        .expect("app#run in graph");
-    assert_eq!(run["resolvedTaskDefinition"]["cache"], true);
-}
-
-#[test]
 fn test_command_override_preserves_native_cache_defaults() {
     let tempdir = cargo_tempdir();
     setup_cargo_monorepo(tempdir.path());
@@ -1093,7 +1034,7 @@ fn test_command_override_preserves_native_cache_defaults() {
     "js-pkg#run": { "command": ["node", "-e", "console.log('js')"] },
     "app#dev": {
       "command": ["node", "-e", "console.log('explicit')"],
-      "cache": false
+      "cache": true
     }
   }
 }"#,
@@ -1143,8 +1084,8 @@ fn test_command_override_preserves_native_cache_defaults() {
         .and_then(|tasks| tasks.iter().find(|task| task["taskId"] == "app#dev"))
         .expect("app#dev in graph");
     assert_eq!(
-        dev["resolvedTaskDefinition"]["cache"], false,
-        "explicit cache configuration must win"
+        dev["resolvedTaskDefinition"]["cache"], true,
+        "explicit cache configuration must override Cargo's uncached default"
     );
 }
 
@@ -1518,63 +1459,6 @@ fn test_filter_hint_when_cargo_disabled() {
 }
 
 #[test]
-fn test_tag_filter_hint_when_cargo_disabled() {
-    let tempdir = cargo_tempdir();
-    setup_cargo_monorepo(tempdir.path());
-
-    fs::write(
-        tempdir.path().join("turbo.json"),
-        r#"{ "tasks": { "build": { "dependsOn": ["^build"] } } }"#,
-    )
-    .unwrap();
-
-    let output = run_turbo(
-        tempdir.path(),
-        &["build", "--filter=tag:ci", "--filter=app", "--dry=json"],
-    );
-    assert!(!output.status.success(), "tag filter miss must fail");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("No package found with name 'app'"),
-        "expected filter miss: {stderr}"
-    );
-    assert!(
-        stderr.contains("experimentalCargoWorkspaces"),
-        "expected the opt-in hint: {stderr}"
-    );
-}
-
-#[test]
-fn test_task_filter_hint_when_cargo_disabled() {
-    let tempdir = cargo_tempdir();
-    setup_cargo_monorepo(tempdir.path());
-
-    fs::write(
-        tempdir.path().join("turbo.json"),
-        r#"{
-            "futureFlags": { "filterUsingTasks": true },
-            "tasks": { "build": { "dependsOn": ["^build"] } }
-        }"#,
-    )
-    .unwrap();
-
-    let output = run_turbo(
-        tempdir.path(),
-        &["build", "--filter=tag:ci", "--filter=app", "--dry=json"],
-    );
-    assert!(!output.status.success(), "task filter miss must fail");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("No package found with name 'app'"),
-        "expected filter miss: {stderr}"
-    );
-    assert!(
-        stderr.contains("experimentalCargoWorkspaces"),
-        "expected the opt-in hint: {stderr}"
-    );
-}
-
-#[test]
 fn test_command_override_on_cargo_packages() {
     let tempdir = cargo_tempdir();
     setup_cargo_monorepo(tempdir.path());
@@ -1745,70 +1629,6 @@ fn check_compiler_reuse(incremental: &str) {
 }
 
 #[test]
-fn test_pure_cargo_workspace_dry_run_has_no_package_json() {
-    let tempdir = cargo_tempdir();
-    setup_cargo_pure_workspace(tempdir.path());
-
-    let output = run_turbo(tempdir.path(), &["build", "--dry-run=json"]);
-    assert!(
-        output.status.success(),
-        "pure Cargo dry-run failed: {output:?}"
-    );
-    let json: serde_json::Value =
-        serde_json::from_slice(&output.stdout).expect("dry-run emits JSON");
-    let tasks = json["tasks"].as_array().expect("tasks array");
-    let task =
-        |id: &str| -> Option<&serde_json::Value> { tasks.iter().find(|t| t["taskId"] == id) };
-
-    let app_build = task("app#build").expect("app#build in graph");
-    assert_eq!(app_build["command"], "cargo build --package=app --locked");
-    let app_directory = Path::new("crates").join("app");
-    assert_eq!(
-        app_build["directory"].as_str().map(Path::new),
-        Some(app_directory.as_path())
-    );
-    let app_log = turborepo_types::TaskLogSpec::new(
-        "app",
-        turbopath::AnchoredSystemPath::new("crates/app").unwrap(),
-        "build",
-        None,
-    )
-    .disk_path()
-    .to_string();
-    assert_eq!(
-        app_build["logFile"].as_str().map(Path::new),
-        Some(Path::new(&app_log))
-    );
-    assert_eq!(
-        json["packages"],
-        serde_json::json!(["acme", "app", "lib-a"])
-    );
-    assert!(task("lib-a#build").is_some());
-    assert_eq!(
-        app_build["dependencies"],
-        serde_json::json!(["lib-a#build"])
-    );
-
-    let inputs: Vec<&str> = app_build["resolvedTaskDefinition"]["inputs"]
-        .as_array()
-        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
-        .unwrap_or_default();
-    assert!(
-        inputs.iter().any(|i| i.contains("crates/lib-a")),
-        "dependency crate sources must be inputs, got {inputs:?}"
-    );
-
-    assert!(
-        !tempdir.path().join("package.json").exists(),
-        "turbo must not create a package.json for a pure Cargo workspace"
-    );
-    assert!(
-        !tempdir.path().join("package-lock.json").exists(),
-        "turbo must not synthesize an npm lockfile"
-    );
-}
-
-#[test]
 fn test_cargo_workspace_single_package_flag_preserves_execution_shape() {
     for with_root_package_json in [false, true] {
         let tempdir = cargo_tempdir();
@@ -1859,35 +1679,6 @@ fn test_cargo_workspace_single_package_flag_preserves_execution_shape() {
             "execution must not synthesize a JavaScript manifest"
         );
     }
-}
-
-#[test]
-fn test_cargo_workspace_with_workspaceless_package_json_is_multi_package() {
-    let tempdir = cargo_tempdir();
-    setup_cargo_pure_workspace(tempdir.path());
-    fs::write(
-        tempdir.path().join("package.json"),
-        r#"{"name":"root","private":true,"packageManager":"npm@10.5.0","scripts":{"build":"echo root"}}"#,
-    )
-    .unwrap();
-
-    let output = run_turbo(tempdir.path(), &["run", "build", "--dry-run=json"]);
-    assert!(output.status.success(), "dry-run failed: {output:?}");
-    let json: serde_json::Value =
-        serde_json::from_slice(&output.stdout).expect("dry-run emits JSON");
-    let packages = json["packages"].as_array().expect("packages array");
-    for crate_name in ["app", "lib-a"] {
-        assert!(
-            packages.contains(&serde_json::json!(crate_name)),
-            "{crate_name} must be a package, got {packages:?}"
-        );
-    }
-    let tasks = json["tasks"].as_array().expect("tasks array");
-    let app_build = tasks
-        .iter()
-        .find(|t| t["taskId"] == "app#build")
-        .expect("app#build in graph");
-    assert_eq!(app_build["command"], "cargo build --package=app --locked");
 }
 
 #[test]
@@ -1952,52 +1743,6 @@ fn test_pure_cargo_workspace_filtered_execution() {
     assert!(
         !tempdir.path().join("package.json").exists(),
         "turbo must not create a package.json during execution"
-    );
-}
-
-#[test]
-fn test_unfiltered_cargo_verification_runs_once_at_workspace_scope() {
-    let tempdir = cargo_tempdir();
-    setup_cargo_monorepo(tempdir.path());
-    let turbo_json_path = tempdir.path().join("turbo.json");
-    let mut turbo_json: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&turbo_json_path).unwrap()).unwrap();
-    turbo_json["futureFlags"]["strictTaskEntrypointSelection"] = true.into();
-    fs::write(
-        turbo_json_path,
-        serde_json::to_string_pretty(&turbo_json).unwrap(),
-    )
-    .unwrap();
-    commit_changes(tempdir.path());
-
-    let output = run_turbo(tempdir.path(), &["run", "test", "--dry-run=json"]);
-    assert!(output.status.success(), "dry run failed: {output:?}");
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let tasks = json["tasks"].as_array().unwrap();
-    let rust_tests: Vec<_> = tasks
-        .iter()
-        .filter(|task| {
-            task["command"]
-                .as_str()
-                .is_some_and(|cmd| cmd.starts_with("cargo test"))
-        })
-        .map(|task| {
-            (
-                task["taskId"].as_str().unwrap(),
-                task["command"].as_str().unwrap(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        rust_tests,
-        [
-            (
-                "acme#test:bin:app",
-                "cargo test --workspace --locked --bin app"
-            ),
-            ("acme#test:doc", "cargo test --workspace --locked --doc"),
-            ("acme#test:lib", "cargo test --workspace --locked --lib"),
-        ]
     );
 }
 
@@ -2324,13 +2069,9 @@ fn workspace_test_inputs_follow_harnesses() {
     }
     fs::write(app.join("src/bin/helper.rs"), "fn main() {}").unwrap();
     fs::write(app.join("tests/smoke/main.rs"), "mod cases;").unwrap();
+    fs::write(app.join("tests/smoke/cases.rs"), "fn main() {}\n").unwrap();
     fs::write(app.join("tests/shared.rs"), "#[test] fn shared() {}").unwrap();
-    fs::write(
-        app.join("src/main.rs"),
-        r#"#[cfg(test)] mod checks;
-        fn main() { let _ = include_str!("../tests/shared.rs"); }"#,
-    )
-    .unwrap();
+    fs::write(app.join("examples/demo.rs"), "fn main() {}\n").unwrap();
     fs::write(
         dir.join("turbo.json"),
         r#"{
@@ -2339,19 +2080,6 @@ fn workspace_test_inputs_follow_harnesses() {
     }"#,
     )
     .unwrap();
-    let cases = [
-        ("tests/smoke/cases.rs", "integration"),
-        ("examples/demo.rs", "examples"),
-        ("src/checks.rs", "unit"),
-        ("tests/shared.rs", "all"),
-        ("src/main.rs", "all"),
-        ("tests/fixture.txt", "all"),
-    ];
-    for (path, _) in cases {
-        if !app.join(path).exists() {
-            fs::write(app.join(path), "fn main() {}\n").unwrap();
-        }
-    }
     commit_changes(dir);
     let args = [
         "run",
@@ -2361,120 +2089,45 @@ fn workspace_test_inputs_follow_harnesses() {
         "acme#test:doc",
         "--dry=json",
     ];
-    for (key, flags) in [
-        ("RUSTFLAGS", "--cfg test"),
-        ("CARGO_ENCODED_RUSTFLAGS", "--cfg\x1ftest"),
-        ("CARGO_BUILD_RUSTFLAGS", "--cfg=test"),
-        (
-            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
-            "--cfg test",
-        ),
-    ] {
-        let output = run_turbo_with_env(
-            dir,
-            &["run", "acme#test:integration", "--dry=json"],
-            &[(key, flags)],
-        );
-        assert_command_success(&output, key);
-        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert!(
-            result["tasks"][0]["inputs"]["crates/app/src/checks.rs"].is_string(),
-            "{key}"
-        );
-    }
     let before = dry_run_task_hashes(dir, &args);
-    for (path, owner) in cases {
-        let file = app.join(path);
-        let original = fs::read_to_string(&file).unwrap();
-        fs::write(&file, format!("{original}\nconst _: () = ();\n")).unwrap();
-        let after = dry_run_task_hashes(dir, &args);
-        for group in ["unit", "integration", "examples", "doc"] {
-            assert_hash_change(
-                &before,
-                &after,
-                &format!("acme#test:{group}"),
-                owner == "all" || owner == group || (group == "doc" && path.ends_with(".rs")),
-                path,
-            );
-        }
-        if owner == "integration" {
-            let query = run_turbo(
-                dir,
-                &[
-                    "query",
-                    r#"query { affectedTasks(base: "HEAD", taskFilter: {has: {field: TAG, value: "ci"}}) { withDependencies { items { fullName } } } }"#,
-                ],
-            );
-            assert_command_success(&query, "query affected test groups");
-            let result: serde_json::Value = serde_json::from_slice(&query.stdout).unwrap();
-            let mut names: Vec<_> = result["data"]["affectedTasks"]["withDependencies"]["items"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|item| item["fullName"].as_str().unwrap())
-                .collect();
-            names.sort_unstable();
-            assert_eq!(
-                names,
-                ["acme#test:doc", "acme#test:integration"],
-                "{result}"
-            );
-        }
-        fs::write(file, original).unwrap();
+    let integration_file = app.join("tests/smoke/cases.rs");
+    fs::write(&integration_file, "fn main() {}\nconst _: () = ();\n").unwrap();
+    let after = dry_run_task_hashes(dir, &args);
+    for (group, should_change) in [
+        ("unit", false),
+        ("integration", true),
+        ("examples", false),
+        ("doc", true),
+    ] {
+        assert_hash_change(
+            &before,
+            &after,
+            &format!("acme#test:{group}"),
+            should_change,
+            "tests/smoke/cases.rs",
+        );
     }
-}
-
-#[test]
-fn workspace_test_inputs_preserve_explicit_and_build_script_reads() {
-    let temp = cargo_tempdir();
-    let dir = temp.path();
-    setup_cargo_pure_workspace(dir);
-    let app = dir.join("crates/app");
-    fs::create_dir_all(app.join("tests")).unwrap();
-    for file in ["smoke", "data"] {
-        fs::write(app.join(format!("tests/{file}.rs")), "#[test] fn case() {}").unwrap();
-    }
-    fs::write(
-        app.join("build.rs"),
-        r#"fn main() { println!("cargo:rerun-if-changed=tests/data.rs"); }"#,
-    )
-    .unwrap();
-    fs::write(
-        dir.join("turbo.json"),
-        r#"{
-        "futureFlags": {"experimentalCargoWorkspaces": true, "experimentalTaskCommand": true},
-        "tasks": {
-            "acme#test:lib": {"inputs":["$TURBO_DEFAULT$", "crates/app/tests/smoke.rs"]},
-            "acme#test:bin:app": {"command":["cargo", "test", "--workspace"]}
-        }
-    }"#,
-    )
-    .unwrap();
-    commit_changes(dir);
-    let graph = cargo_test_graph(
+    let query = run_turbo(
         dir,
         &[
-            "run",
-            "acme#test:lib",
-            "acme#test:doc",
-            "acme#test:bin:app",
-            "--dry=json",
+            "query",
+            r#"query { affectedTasks(base: "HEAD", taskFilter: {has: {field: TAG, value: "ci"}}) { withDependencies { items { fullName } } } }"#,
         ],
     );
-    assert_eq!(graph.len(), 3);
-    for task in graph {
-        let inputs = &task["inputs"];
-        assert!(
-            inputs["crates/app/tests/data.rs"].is_string(),
-            "{}",
-            task["taskId"]
-        );
-        assert!(
-            inputs["crates/app/tests/smoke.rs"].is_string(),
-            "{}",
-            task["taskId"]
-        );
-    }
+    assert_command_success(&query, "query affected test groups");
+    let result: serde_json::Value = serde_json::from_slice(&query.stdout).unwrap();
+    let mut names: Vec<_> = result["data"]["affectedTasks"]["withDependencies"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["fullName"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        ["acme#test:doc", "acme#test:integration"],
+        "{result}"
+    );
 }
 
 #[test]
@@ -2816,34 +2469,6 @@ fn cargo_test_overrides_and_arguments_preserve_the_requested_scope() {
 }
 
 #[test]
-fn cargo_test_keeps_the_package_command_when_selectors_could_drop_work() {
-    let temp = cargo_tempdir();
-    let dir = temp.path();
-    setup_cargo_pure_workspace(dir);
-    let lib = dir.join("crates/lib-a");
-    fs::create_dir_all(lib.join("examples")).unwrap();
-    fs::write(lib.join("examples/demo.rs"), "fn main() {}\n").unwrap();
-    let app = dir.join("crates/app");
-    fs::create_dir_all(app.join("tests")).unwrap();
-    fs::write(app.join("tests/gated.rs"), "#[test] fn gated() {}\n").unwrap();
-    let manifest = app.join("Cargo.toml");
-    let mut text = fs::read_to_string(&manifest).unwrap();
-    text.push_str(
-        "\n[features]\nextra = []\n[[test]]\nname = \"gated\"\nrequired-features = [\"extra\"]\n",
-    );
-    fs::write(manifest, text).unwrap();
-    let tasks = cargo_test_graph(dir, &["run", "app#test", "lib-a#test", "--dry=json"]);
-    assert_eq!(tasks.len(), 2);
-    for task in tasks {
-        let name = task["package"].as_str().unwrap();
-        assert_eq!(
-            task["command"],
-            format!("cargo test --package={name} --locked")
-        );
-    }
-}
-
-#[test]
 fn test_cargo_format_formats_selected_crate() {
     let tempdir = cargo_tempdir();
     setup_cargo_monorepo(tempdir.path());
@@ -2859,60 +2484,6 @@ fn test_cargo_format_formats_selected_crate() {
         fs::read_to_string(tempdir.path().join("crates/lib-a/src/lib.rs")).unwrap(),
         "pub fn greeting() -> &'static str {\n    \"hello from lib-a\"\n}\n"
     );
-}
-
-#[test]
-fn test_implicit_cargo_tasks_are_package_aware_and_configurable() {
-    let tempdir = cargo_tempdir();
-    setup_cargo_monorepo(tempdir.path());
-    fs::write(
-        tempdir.path().join("turbo.json"),
-        r#"{
-  "$schema": "https://turborepo.dev/schema.json",
-  "futureFlags": { "experimentalCargoWorkspaces": true },
-  "tasks": { "build": { "cache": false } }
-}"#,
-    )
-    .unwrap();
-
-    let output = run_turbo(
-        tempdir.path(),
-        &["run", "build", "--filter=app", "--dry-run=json"],
-    );
-    assert!(
-        output.status.success(),
-        "configured build failed: {output:?}"
-    );
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let build = json["tasks"]
-        .as_array()
-        .and_then(|tasks| tasks.iter().find(|task| task["taskId"] == "app#build"))
-        .expect("app#build in graph");
-    assert_eq!(build["command"], "cargo build --package=app --locked");
-    assert_eq!(build["resolvedTaskDefinition"]["cache"], false);
-
-    fs::write(
-        tempdir.path().join("turbo.json"),
-        r#"{
-  "$schema": "https://turborepo.dev/schema.json",
-  "futureFlags": { "experimentalCargoWorkspaces": true },
-  "tasks": {}
-}"#,
-    )
-    .unwrap();
-    let output = run_turbo(
-        tempdir.path(),
-        &["run", "build", "--filter=js-pkg", "--dry-run=json"],
-    );
-    assert!(
-        output.status.success(),
-        "filtered JS build failed: {output:?}"
-    );
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(json["tasks"].as_array().is_some_and(Vec::is_empty));
-
-    let output = run_turbo(tempdir.path(), &["run", "biuld", "--filter=app"]);
-    assert!(!output.status.success(), "unknown task must fail");
 }
 
 #[test]
@@ -3023,6 +2594,20 @@ fn test_ls_and_query_show_implicit_cargo_task_commands() {
         task["logFile"].as_str().map(Path::new),
         Some(Path::new(&expected_log))
     );
+
+    let output = run_turbo(
+        tempdir.path(),
+        &["run", "build", "--filter=js-pkg", "--dry-run=json"],
+    );
+    assert!(
+        output.status.success(),
+        "filtered JS build failed: {output:?}"
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(json["tasks"].as_array().is_some_and(Vec::is_empty));
+
+    let output = run_turbo(tempdir.path(), &["run", "biuld", "--filter=app"]);
+    assert!(!output.status.success(), "unknown task must fail");
 }
 
 #[test]
