@@ -653,12 +653,23 @@ impl PublicationSim {
     fn run_reclaim_and_verify(&mut self, live: &BTreeSet<EnvKey>) -> Result<(), TestCaseError> {
         let target_before = self.store.target;
         let staging_before = self.store.staging.clone();
+        let live_envs_before: Vec<EnvKey> = live
+            .iter()
+            .filter(|env| self.store.envs.contains_key(*env))
+            .cloned()
+            .collect();
+        let target_kept_by_live = live_envs_before.iter().any(|env| {
+            self.store
+                .envs
+                .get(env)
+                .is_some_and(|record| record.trees.contains(&self.store.primary_tree_key))
+        });
 
         let reclaimed = reclaim_with(live, &mut self.store).unwrap();
 
         if let Some(target) = target_before {
             let tree_age = Duration::from_secs(self.store.now.saturating_sub(target.published_at));
-            if tree_age < MIN_AGE {
+            if tree_age < MIN_AGE || target_kept_by_live {
                 prop_assert_eq!(self.store.target, Some(target));
                 prop_assert_eq!(reclaimed.trees, 0);
             }
@@ -671,10 +682,8 @@ impl PublicationSim {
                 prop_assert!(!self.store.staging.contains_key(id));
             }
         }
-        for env in live {
-            if self.store.envs.contains_key(env) {
-                prop_assert!(self.store.envs.contains_key(env));
-            }
+        for env in &live_envs_before {
+            prop_assert!(self.store.envs.contains_key(env));
         }
 
         let repeat = reclaim_with(live, &mut self.store).unwrap();
