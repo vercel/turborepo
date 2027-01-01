@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = { workspace = true }
 license = "MIT"
 publish = false
+default-run = "turborepo-trace-rust-verifier"
 description = "Independent verification harness for Turborepo Rust static test selection"
 
 [package.metadata]
@@ -12,10 +13,29 @@ concept = "Verifies Rust static test selection inventory, reconciliation, and sc
 [lints]
 workspace = true
 
+[features]
+nightly-selector = [
+  "dep:turbopath",
+  "dep:turborepo-repository",
+  "dep:turborepo-scm",
+  "dep:turborepo-trace",
+]
+
+[[bin]]
+name = "nightly_selector_probe"
+path = "src/bin/nightly_selector_probe.rs"
+required-features = ["nightly-selector"]
+
 [dependencies]
 anyhow = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+syn = { version = "2", features = ["full"] }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
+toml = { workspace = true }
 turborepo-trace-lang-rust = { workspace = true }
+turbopath = { workspace = true, optional = true }
+turborepo-repository = { workspace = true, optional = true }
+turborepo-scm = { workspace = true, optional = true }
+turborepo-trace = { workspace = true, optional = true }

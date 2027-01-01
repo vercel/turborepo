@@ -202,7 +202,7 @@ struct ParsedExecutionOutput {
     filtered_out_count: usize,
 }
 
-struct TempWorktree {
+pub(crate) struct TempWorktree {
     repo_root: PathBuf,
     worktree_dir: PathBuf,
     _tempdir: TempDir,
@@ -211,7 +211,7 @@ struct TempWorktree {
 static WORKTREE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 impl TempWorktree {
-    fn create(repo_root: &Path) -> Result<Self> {
+    pub(crate) fn create(repo_root: &Path) -> Result<Self> {
         let tempdir = tempfile::tempdir().context("failed to create temporary directory")?;
         let seq = WORKTREE_COUNTER.fetch_add(1, Ordering::Relaxed);
         let worktree_dir = tempdir
@@ -232,7 +232,7 @@ impl TempWorktree {
         })
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.worktree_dir
     }
 }
@@ -585,7 +585,7 @@ pub fn run_turborepo_spanned_single_binary_replay(
     })
 }
 
-fn establish_ground_truth(
+pub(crate) fn establish_ground_truth(
     worktree_root: &Path,
     edited_path: &Path,
     original_source: &str,
@@ -888,7 +888,7 @@ fn probe_real_selector(
     })
 }
 
-fn run_cargo_lib_tests(
+pub(crate) fn run_cargo_lib_tests(
     worktree_root: &Path,
     spec: &SingleBinaryEditSpec,
     extra_args: &[String],
@@ -953,7 +953,7 @@ fn run_cargo_lib_tests(
     })
 }
 
-fn apply_unique_replacement(
+pub(crate) fn apply_unique_replacement(
     source: &str,
     needle: &str,
     replacement: &str,
@@ -1147,7 +1147,7 @@ fn find_enclosing_fn_name(source: &str, target_line_1based: usize) -> Option<Str
     None
 }
 
-fn extract_error_lines(stderr: &str, max_lines: usize) -> Vec<String> {
+pub(crate) fn extract_error_lines(stderr: &str, max_lines: usize) -> Vec<String> {
     let mut lines: Vec<String> = stderr
         .lines()
         .map(str::trim)

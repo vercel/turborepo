@@ -13,6 +13,7 @@ use turborepo_trace_rust_verifier::{
     model::RequiredRepo,
     reconcile_workspace_package, run_verify,
     single_binary::run_turborepo_spanned_single_binary_replay,
+    toolchain_compare::run_stable_vs_nightly_spanned_replay,
 };
 
 enum CommandMode {
@@ -25,6 +26,9 @@ enum CommandMode {
         package: String,
     },
     SingleBinary {
+        workspace_root: PathBuf,
+    },
+    ToolchainCompare {
         workspace_root: PathBuf,
     },
     Contract,
@@ -52,7 +56,7 @@ fn parse_args() -> Result<CommandMode> {
             }
             other => {
                 return Err(anyhow!(
-                    "unknown argument `{other}` (expected `verify`, `inventory`, `single-binary`, or `contract`)"
+                    "unknown argument `{other}` (expected `verify`, `inventory`, `single-binary`, `toolchain-compare`, or `contract`)"
                 ));
             }
         }
@@ -75,9 +79,12 @@ fn parse_args() -> Result<CommandMode> {
         "single-binary" => Ok(CommandMode::SingleBinary {
             workspace_root: root,
         }),
+        "toolchain-compare" => Ok(CommandMode::ToolchainCompare {
+            workspace_root: root,
+        }),
         "contract" => Ok(CommandMode::Contract),
         other => Err(anyhow!(
-            "unknown subcommand `{other}` (expected `verify`, `inventory`, `single-binary`, or `contract`)"
+            "unknown subcommand `{other}` (expected `verify`, `inventory`, `single-binary`, `toolchain-compare`, or `contract`)"
         )),
     }
 }
@@ -134,6 +141,27 @@ fn run() -> Result<ExitCode> {
             write_json(&report)?;
             if report.comparison.misses.is_empty()
                 && report.comparison.prediction_execution_mismatches.is_empty()
+            {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::from(2))
+            }
+        }
+        CommandMode::ToolchainCompare { workspace_root } => {
+            let env = StableCargoEnv::default();
+            let report = run_stable_vs_nightly_spanned_replay(&workspace_root, &env)?;
+            write_json(&report)?;
+            let nightly_ok = report.nightly_arm.as_ref().is_some_and(|arm| {
+                arm.comparison.misses.is_empty()
+                    && arm.comparison.prediction_execution_mismatches.is_empty()
+            });
+            if report.stable_arm.comparison.misses.is_empty()
+                && report
+                    .stable_arm
+                    .comparison
+                    .prediction_execution_mismatches
+                    .is_empty()
+                && nightly_ok
             {
                 Ok(ExitCode::SUCCESS)
             } else {

@@ -28,6 +28,14 @@ impl Default for StableCargoEnv {
 }
 
 impl StableCargoEnv {
+    pub fn with_toolchain(toolchain: impl Into<String>) -> Self {
+        Self {
+            toolchain: toolchain.into(),
+            rustflags: String::new(),
+            rustdocflags: String::new(),
+        }
+    }
+
     pub fn cargo_command(&self, workspace_root: &Path) -> Command {
         let mut cmd = Command::new("cargo");
         cmd.current_dir(workspace_root);
