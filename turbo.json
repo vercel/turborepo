@@ -58,7 +58,9 @@
         "$TURBO_DEFAULT$",
         "$TURBO_ROOT$/scripts/setup-ghostty.mjs",
         "$TURBO_ROOT$/version.txt",
+        "$TURBO_ROOT$/packages/turbo-types/schemas/schema.json",
         "$TURBO_ROOT$/packages/turbo-types/src/json/frameworks.json",
+        "$TURBO_ROOT$/packages/turbo-types/src/types/config-v2.ts",
         "$TURBO_ROOT$/turborepo-tests/integration/**"
       ],
       "tags": ["ci", "ci:cpus:16", "ci:os:ubuntu"]
@@ -70,6 +72,8 @@
         "$TURBO_DEFAULT$",
         "$TURBO_ROOT$/scripts/setup-ghostty.mjs",
         "$TURBO_ROOT$/version.txt",
+        "$TURBO_ROOT$/packages/turbo-types/schemas/schema.json",
+        "$TURBO_ROOT$/packages/turbo-types/src/types/config-v2.ts",
         "$TURBO_ROOT$/turborepo-tests/integration/**"
       ],
       "command": ["cargo", "test", "--locked", "--no-fail-fast"]

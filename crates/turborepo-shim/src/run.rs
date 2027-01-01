@@ -1258,4 +1258,464 @@ mod tests {
         assert!(update.force_update_check);
         assert!(update.root_turbo_json.is_none());
     }
+
+    fn install_hoisted_binary(
+        root: &AbsoluteSystemPath,
+        scoped: bool,
+        version: &str,
+        with_binary: bool,
+    ) -> AbsoluteSystemPathBuf {
+        let package = if scoped {
+            root.join_components(&[
+                "node_modules",
+                TurboState::scoped_platform_package_scope(),
+                TurboState::scoped_platform_package_dir(),
+            ])
+        } else {
+            root.join_components(&["node_modules", TurboState::platform_package_name()])
+        };
+        package.create_dir_all().unwrap();
+        package
+            .join_component("package.json")
+            .create_with_contents(format!(r#"{{"version":"{version}"}}"#))
+            .unwrap();
+        let binary = package.join_components(&["bin", TurboState::binary_name()]);
+        if with_binary {
+            binary.ensure_dir().unwrap();
+            binary.create_with_contents(b"").unwrap();
+        }
+        binary
+    }
+
+    #[test]
+    fn skip_infer_bypasses_local_handoff_and_managed_selection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        root.join_component("package.json")
+            .create_with_contents(br#"{"packageManager":"npm@10.0.0"}"#)
+            .unwrap();
+        install_hoisted_binary(&root, true, "2.5.0", true);
+
+        let managed_calls = std::cell::Cell::new(0usize);
+        let mut args = boundary_args(&root, None, None);
+        args.skip_infer = true;
+        args.force_update_check = true;
+
+        let planned = plan(
+            &turborepo_dirs::ConfigDirs::default(),
+            args,
+            ColorConfig::new(true),
+            false,
+            |_, _| -> Result<Option<Requirement>, &'static str> {
+                managed_calls.set(managed_calls.get() + 1);
+                Ok(Some(Requirement::new(0, ["node"])))
+            },
+        )
+        .expect("skip-infer must run in-process");
+
+        let Plan::RunHere {
+            handoff,
+            repo_state,
+            invocation_dir,
+            update_check,
+            ..
+        } = planned
+        else {
+            panic!("skip-infer must not hand off to local turbo");
+        };
+        assert!(repo_state.is_none());
+        assert!(invocation_dir.is_none());
+        assert!(handoff.global_warning().is_none());
+        assert!(update_check.is_none());
+        assert_eq!(managed_calls.get(), 0);
+    }
+
+    #[test]
+    fn plan_resolves_repo_root_and_invocation_env_across_cwd_forms() {
+        type Envs = Vec<(OsString, Option<OsString>)>;
+        let tmp = tempfile::tempdir().unwrap();
+        let outer = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        let repo_root = outer.join_component("subdir");
+        repo_root.create_dir_all().unwrap();
+        repo_root
+            .join_component("package.json")
+            .create_with_contents(br#"{"packageManager":"npm@10.0.0"}"#)
+            .unwrap();
+        let local_bin = install_hoisted_binary(&repo_root, true, "1.8.0", true);
+        let nm_dir = repo_root.join_component("node_modules");
+
+        for (label, invocation_dir, cwd_override) in [
+            ("repo root", &repo_root, None),
+            ("from node_modules subdir", &nm_dir, None),
+            ("via --cwd to repo root", &outer, Some(&repo_root)),
+            ("via --cwd to node_modules", &outer, Some(&nm_dir)),
+        ] {
+            let args = boundary_args(invocation_dir, cwd_override, None);
+            let planned = plan(
+                &turborepo_dirs::ConfigDirs::default(),
+                args,
+                ColorConfig::new(true),
+                false,
+                no_managed_run,
+            )
+            .unwrap_or_else(|err| panic!("{label}: unexpected error: {err:?}"));
+            let Plan::HandOff { command, kind, .. } = planned else {
+                panic!("{label}: expected local handoff");
+            };
+            assert_eq!(kind, HandOffKind::LocalTurbo, "{label}");
+            assert_eq!(
+                std::path::Path::new(command.get_program())
+                    .canonicalize()
+                    .unwrap(),
+                local_bin.as_std_path().canonicalize().unwrap(),
+                "{label}"
+            );
+            assert_eq!(
+                command.get_current_dir(),
+                Some(fs_canonicalize(&repo_root).unwrap().as_path()),
+                "{label}"
+            );
+            let envs: Envs = command
+                .get_envs()
+                .map(|(k, v)| (k.to_owned(), v.map(ToOwned::to_owned)))
+                .collect();
+            assert!(
+                envs.contains(&(
+                    INVOCATION_DIR_ENV_VAR.into(),
+                    Some(invocation_dir.as_std_path().as_os_str().to_owned()),
+                )),
+                "{label}: {envs:?}"
+            );
+            let expected_cwd = cwd_override.map(|p| p.as_std_path().as_os_str().to_owned());
+            assert!(
+                envs.contains(&(INVOCATION_CWD_ENV_VAR.into(), expected_cwd)),
+                "{label}: {envs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn modify_args_for_local_version_and_repo_mode_matrix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        let cases: &[(&str, RepoMode, bool, &[&str])] = &[
+            (
+                "1.0.0",
+                RepoMode::SinglePackage,
+                false,
+                &["build", "--filter", "foo", "--", "--extra"],
+            ),
+            (
+                "1.6.3",
+                RepoMode::MultiPackage,
+                false,
+                &["build", "--filter", "foo", "--", "--extra"],
+            ),
+            (
+                "1.6.2-canary.1",
+                RepoMode::SinglePackage,
+                false,
+                &["build", "--filter", "foo", "--", "--extra"],
+            ),
+            (
+                "1.7.0-canary.0",
+                RepoMode::SinglePackage,
+                false,
+                &[
+                    "--skip-infer",
+                    "build",
+                    "--filter",
+                    "foo",
+                    "--single-package",
+                    "--",
+                    "--extra",
+                ],
+            ),
+            (
+                "1.8.0",
+                RepoMode::SinglePackage,
+                false,
+                &[
+                    "--skip-infer",
+                    "build",
+                    "--filter",
+                    "foo",
+                    "--single-package",
+                    "--",
+                    "--extra",
+                ],
+            ),
+            (
+                "1.8.0",
+                RepoMode::SinglePackage,
+                true,
+                &[
+                    "--skip-infer",
+                    "build",
+                    "--filter",
+                    "foo",
+                    "--single-package",
+                    "--",
+                    "--extra",
+                ],
+            ),
+            (
+                "1.8.0",
+                RepoMode::MultiPackage,
+                false,
+                &["--skip-infer", "build", "--filter", "foo", "--", "--extra"],
+            ),
+        ];
+
+        for &(version, mode, has_single_package, expected) in cases {
+            let repo = RepoState {
+                root: root.clone(),
+                mode,
+                javascript: None,
+            };
+            let mut args = boundary_args(&root, None, None);
+            args.remaining_turbo_args = vec!["build".into(), "--filter".into(), "foo".into()];
+            if has_single_package {
+                args.remaining_turbo_args.push("--single-package".into());
+            }
+            args.forwarded_args = vec!["--extra".into()];
+
+            let actual = modify_args_for_local(&mut args, &repo, version);
+            let expected: Vec<OsString> = expected.iter().map(OsString::from).collect();
+            assert_eq!(
+                actual, expected,
+                "version={version} mode={mode:?} has_single_package={has_single_package}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_detects_self_invocation_for_unmanaged_and_managed_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        root.join_component("package.json")
+            .create_with_contents(br#"{"packageManager":"npm@10.0.0"}"#)
+            .unwrap();
+        let binary = install_hoisted_binary(&root, true, "2.5.0", false);
+        binary.ensure_dir().unwrap();
+        let current_exe = std::env::current_exe().unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&current_exe, binary.as_std_path()).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&current_exe, binary.as_std_path()).unwrap();
+
+        let planned = plan(
+            &turborepo_dirs::ConfigDirs::default(),
+            boundary_args(&root, None, None),
+            ColorConfig::new(true),
+            false,
+            no_managed_run,
+        )
+        .expect("unmanaged self-invocation must run in-process");
+        let Plan::RunHere {
+            handoff,
+            repo_state: Some(state),
+            invocation_dir: Some(inv_dir),
+            ..
+        } = planned
+        else {
+            panic!("unmanaged self-invocation must plan RunHere with repo state");
+        };
+        assert_eq!(state.root, root);
+        assert_eq!(inv_dir, root);
+        assert!(handoff.global_warning().is_none());
+
+        if cfg!(any(
+            target_os = "macos",
+            target_os = "linux",
+            all(windows, target_arch = "x86_64")
+        )) {
+            let compatible = plan(
+                &turborepo_dirs::ConfigDirs::default(),
+                boundary_args(&root, None, None),
+                ColorConfig::new(true),
+                false,
+                |_, _| -> Result<Option<Requirement>, std::convert::Infallible> {
+                    Ok(Some(Requirement::new(0, ["node"])))
+                },
+            )
+            .expect("managed compatible self-invocation must run in-process");
+            assert!(matches!(
+                compatible,
+                Plan::RunHere {
+                    repo_state: Some(_),
+                    ..
+                }
+            ));
+        }
+
+        let incompatible = plan(
+            &turborepo_dirs::ConfigDirs::default(),
+            boundary_args(&root, None, None),
+            ColorConfig::new(true),
+            false,
+            |_, _| -> Result<Option<Requirement>, std::convert::Infallible> {
+                Ok(Some(Requirement::new(99, ["node"])))
+            },
+        );
+        assert!(matches!(
+            incompatible,
+            Err(PlanError::Shim(Error::ManagedRun(_)))
+        ));
+    }
+
+    #[test]
+    fn plan_handles_missing_damaged_and_unresolvable_local_binaries_as_data() {
+        let managed_req =
+            |_: &AbsoluteSystemPath, _: ColorConfig| -> Result<Option<Requirement>, &'static str> {
+                Ok(Some(Requirement::new(0, ["node"])))
+            };
+
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+            root.join_component("package.json")
+                .create_with_contents(br#"{"packageManager":"npm@10.0.0"}"#)
+                .unwrap();
+            install_hoisted_binary(&root, true, "2.5.0", false);
+            let legacy_bin = install_hoisted_binary(&root, false, "2.4.0", true);
+
+            let unmanaged = plan(
+                &turborepo_dirs::ConfigDirs::default(),
+                boundary_args(&root, None, None),
+                ColorConfig::new(true),
+                false,
+                no_managed_run,
+            )
+            .expect("unmanaged must fall through damaged scoped slot to valid legacy slot");
+            let Plan::HandOff { command, kind, .. } = unmanaged else {
+                panic!("expected local handoff to legacy slot");
+            };
+            assert_eq!(kind, HandOffKind::LocalTurbo);
+            assert_eq!(
+                std::path::Path::new(command.get_program())
+                    .canonicalize()
+                    .unwrap(),
+                legacy_bin.as_std_path().canonicalize().unwrap()
+            );
+
+            let managed = plan(
+                &turborepo_dirs::ConfigDirs::default(),
+                boundary_args(&root, None, None),
+                ColorConfig::new(true),
+                false,
+                managed_req,
+            );
+            assert!(matches!(
+                managed,
+                Err(PlanError::Shim(Error::LocalTurboPath(ref msg)))
+                    if msg.contains("installed native CLI is damaged")
+            ));
+        }
+
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+            root.join_component("package.json")
+                .create_with_contents(
+                    br#"{"packageManager":"npm@10.0.0","devDependencies":{"turbo":"2.5.0"}}"#,
+                )
+                .unwrap();
+            install_hoisted_binary(&root, true, "2.5.0", false);
+
+            let unmanaged = plan(
+                &turborepo_dirs::ConfigDirs::default(),
+                boundary_args(&root, None, None),
+                ColorConfig::new(true),
+                false,
+                no_managed_run,
+            )
+            .expect("unmanaged must fall back to global when no valid binary exists");
+            assert!(matches!(
+                unmanaged,
+                Plan::RunHere {
+                    repo_state: Some(_),
+                    ..
+                }
+            ));
+
+            let managed = plan(
+                &turborepo_dirs::ConfigDirs::default(),
+                boundary_args(&root, None, None),
+                ColorConfig::new(true),
+                false,
+                managed_req,
+            );
+            assert!(matches!(
+                managed,
+                Err(PlanError::Shim(Error::LocalTurboPath(ref msg)))
+                    if msg.contains("installed native CLI is damaged")
+            ));
+        }
+
+        for marker in [
+            &["node_modules", "turbo"][..],
+            &["node_modules", ".bin", "turbo"],
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+            root.join_component("package.json")
+                .create_with_contents(br#"{"packageManager":"npm@10.0.0"}"#)
+                .unwrap();
+            let path = root.join_components(marker);
+            if marker.len() == 2 {
+                path.create_dir_all().unwrap();
+            } else {
+                path.ensure_dir().unwrap();
+                path.create_with_contents(b"").unwrap();
+            }
+
+            let unmanaged = plan(
+                &turborepo_dirs::ConfigDirs::default(),
+                boundary_args(&root, None, None),
+                ColorConfig::new(true),
+                false,
+                no_managed_run,
+            )
+            .expect("unmanaged must fall back to global for pin marker without native binary");
+            assert!(matches!(
+                unmanaged,
+                Plan::RunHere {
+                    repo_state: Some(_),
+                    ..
+                }
+            ));
+
+            let managed = plan(
+                &turborepo_dirs::ConfigDirs::default(),
+                boundary_args(&root, None, None),
+                ColorConfig::new(true),
+                false,
+                managed_req,
+            );
+            assert!(matches!(
+                managed,
+                Err(PlanError::Shim(Error::LocalTurboPath(ref msg)))
+                    if msg.contains("installed repository CLI cannot be resolved")
+            ));
+        }
+
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+            root.join_component("package.json")
+                .create_with_contents(br#"{"packageManager":"npm@10.0.0"}"#)
+                .unwrap();
+            install_hoisted_binary(&root, true, "2.5.0", true);
+
+            let err = plan(
+                &turborepo_dirs::ConfigDirs::default(),
+                boundary_args(&root, None, None),
+                ColorConfig::new(true),
+                false,
+                |_, _| -> Result<Option<Requirement>, &'static str> { Err("preflight refused") },
+            );
+            assert!(matches!(err, Err(PlanError::Cli("preflight refused"))));
+        }
+    }
 }

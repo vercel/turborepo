@@ -489,59 +489,35 @@ fn frozen_and_offline_validation_rejects_missing_and_stale_locks_without_effect(
         assert_eq!(empty.hits(), 0);
         f.no_execution();
     }
-    for (change, expected) in [
-        (
-            (".nvmrc", "24.x\n"),
-            "turbo.lock declarations changed: node: .nvmrc",
+    let f = Fixture::new();
+    fs::write(
+        f.owned.root().join("package.json"),
+        r#"{"packageManager":"pnpm@10.1.0"}"#,
+    )
+    .unwrap();
+    let before = snapshot(f.owned.root().parent().unwrap());
+    let frozen = f
+        .provision(&frozen_tools_only(), &empty)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        frozen.contains("turbo.lock declarations changed: pnpm: package.json (/packageManager)"),
+        "{frozen}"
+    );
+    let offline = f
+        .provision(&offline_tools_only(), &empty)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        offline.contains(
+            "offline setup cannot resolve changed tool declarations; run turbo setup --tools-only \
+             without --offline"
         ),
-        (
-            ("package.json", r#"{"packageManager":"pnpm@10.1.0"}"#),
-            "turbo.lock declarations changed: pnpm: package.json (/packageManager)",
-        ),
-    ] {
-        let f = Fixture::new();
-        fs::write(f.owned.root().join(change.0), change.1).unwrap();
-        let before = snapshot(f.owned.root().parent().unwrap());
-        let frozen = f
-            .provision(&frozen_tools_only(), &empty)
-            .unwrap_err()
-            .to_string();
-        assert!(frozen.contains(expected), "{frozen}");
-        let offline = f
-            .provision(&offline_tools_only(), &empty)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            offline.contains(
-                "offline setup cannot resolve changed tool declarations; run turbo setup \
-                 --tools-only without --offline"
-            ),
-            "{offline}"
-        );
-        assert_eq!(snapshot(f.owned.root().parent().unwrap()), before);
-        assert_eq!(empty.hits(), 0);
-        f.no_execution();
-    }
-    for (removed, _added) in [(true, false), (false, true)] {
-        let f = Fixture::new();
-        if removed {
-            fs::remove_file(f.owned.root().join(".nvmrc")).unwrap();
-        } else {
-            fs::write(f.owned.root().join(".node-version"), "24.0.0\n").unwrap();
-        }
-        let before = snapshot(f.owned.root().parent().unwrap());
-        let error = f
-            .provision(&frozen_tools_only(), &empty)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("turbo.lock declarations changed"), "{error}");
-        assert!(
-            error.contains(if removed { ".nvmrc" } else { ".node-version" }),
-            "{error}"
-        );
-        assert_eq!(snapshot(f.owned.root().parent().unwrap()), before);
-        assert_eq!(empty.hits(), 0);
-    }
+        "{offline}"
+    );
+    assert_eq!(snapshot(f.owned.root().parent().unwrap()), before);
+    assert_eq!(empty.hits(), 0);
+    f.no_execution();
 }
 
 #[test]

@@ -18,12 +18,6 @@ fn with(bytes: Vec<u8>, allowances: Allowances) -> Result<ExtractedArtifact, Err
         allowances,
     )
 }
-fn fails(result: Result<ExtractedArtifact, Error>, expected: Error) {
-    match result {
-        Ok(_) => panic!("expected {expected}"),
-        Err(actual) => assert_eq!(discriminant(&actual), discriminant(&expected), "{actual}"),
-    }
-}
 /// Like python-build-standalone, which renames `python/install/bin/idle3` to
 /// `python/bin/idle3` in place: the old name's tail follows the NUL.
 fn renamed(name: &str, tail: &str) -> Vec<u8> {
@@ -38,14 +32,14 @@ fn renamed(name: &str, tail: &str) -> Vec<u8> {
 #[test]
 fn tar_name_residue_is_ignored_only_when_allowed() {
     let bytes = renamed("pkg/lib/os.py", "l/os.py");
-    fails(with(bytes.clone(), Allowances::default()), UnsafePath);
+    assert_err(with(bytes.clone(), Allowances::default()), UnsafePath);
     let extracted = with(bytes, RESIDUE).unwrap();
     let names: Vec<_> = fs::read_dir(extracted.root_path().join("lib"))
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
     assert_eq!(names, ["os.py"]);
-    fails(with(renamed(r"pkg\os.py", "x"), RESIDUE), UnsafePath);
+    assert_err(with(renamed(r"pkg\os.py", "x"), RESIDUE), UnsafePath);
 }
 
 #[cfg(unix)]
@@ -59,7 +53,7 @@ fn link_name_residue_stays_rejected() {
     header.as_old_mut().linkname[5] = b'x';
     header.set_cksum();
     bytes[1024..1536].copy_from_slice(header.as_bytes());
-    fails(with(bytes, RESIDUE), UnsafePath);
+    assert_err(with(bytes, RESIDUE), UnsafePath);
 }
 
 #[test]
@@ -76,7 +70,7 @@ fn case_sensitive_dir_must_be_a_portable_relative_path() {
             case_sensitive_dir: Some(dir),
             ..Allowances::default()
         };
-        fails(with(valid_tar(), allowances), UnsafePath);
+        assert_err(with(valid_tar(), allowances), UnsafePath);
     }
 }
 
@@ -111,14 +105,14 @@ fn linux_keeps_case_distinct_names_below_the_allowed_dir() {
     ] {
         assert_eq!(fs::read(root.join(path)).unwrap(), bytes.as_bytes());
     }
-    fails(with(terminfo(&[]), Allowances::default()), PathConflict);
+    assert_err(with(terminfo(&[]), Allowances::default()), PathConflict);
     let alias = (
         "pkg/share/terminfo/E/alias",
         Kind::Symlink,
         b"".as_slice(),
         "eterm",
     );
-    fails(with(terminfo(&[alias]), TERMINFO), UnsafeLink);
+    assert_err(with(terminfo(&[alias]), TERMINFO), UnsafeLink);
     for names in [
         ["pkg/share/terminfo/e/x", "pkg/share/terminfo/e/x"],
         ["pkg/share/Terminfo/x", "pkg/share/terminfo/y"],
@@ -127,7 +121,7 @@ fn linux_keeps_case_distinct_names_below_the_allowed_dir() {
     ] {
         let mut entries: Vec<(&str, Kind, &[u8])> = vec![("pkg/bin/tool", Regular, b"tool")];
         entries.extend(names.map(|name| (name, Regular, b"x".as_slice())));
-        fails(with(tar(&entries), TERMINFO), PathConflict);
+        assert_err(with(tar(&entries), TERMINFO), PathConflict);
     }
 }
 
@@ -139,5 +133,5 @@ fn other_targets_still_reject_case_only_collisions() {
         ("pkg/share/terminfo/E/Eterm", Regular, b"Eterm"),
         ("pkg/share/terminfo/e/eterm", Regular, b"eterm"),
     ]);
-    fails(with(bytes, TERMINFO), PathConflict);
+    assert_err(with(bytes, TERMINFO), PathConflict);
 }

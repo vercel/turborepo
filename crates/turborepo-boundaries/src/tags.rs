@@ -307,23 +307,6 @@ where
     false
 }
 
-#[cfg(test)]
-fn needs_graph_traversal_for<G, T>(
-    ctx: &BoundariesContext<'_, G, T>,
-    pkg: &PackageNode,
-    current_package_tags: Option<&Spanned<Vec<Spanned<String>>>>,
-    tags_rules: Option<&ProcessedRulesMap>,
-) -> (bool, bool)
-where
-    G: PackageGraphProvider,
-    T: TurboJsonProvider,
-{
-    (
-        needs_dependencies(ctx, pkg, current_package_tags, tags_rules),
-        needs_ancestors(ctx, pkg, current_package_tags, tags_rules),
-    )
-}
-
 pub(crate) fn check_package_tags<G, T>(
     ctx: &BoundariesContext<'_, G, T>,
     pkg: PackageNode,
@@ -419,6 +402,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use turborepo_repository::{
         package_graph::{PackageGraphNodeKind, PackageName, PackageNode},
         task_contracts::ScopeTaskContract,
@@ -432,6 +417,8 @@ mod tests {
         contract: ScopeTaskContract,
         deps: HashMap<PackageNode, Vec<PackageNode>>,
         ancestors: HashMap<PackageNode, Vec<PackageNode>>,
+        dependencies_calls: AtomicUsize,
+        ancestors_calls: AtomicUsize,
     }
 
     impl MockGraph {
@@ -441,7 +428,21 @@ mod tests {
                 contract: ScopeTaskContract::javascript(),
                 deps: HashMap::new(),
                 ancestors: HashMap::new(),
+                dependencies_calls: AtomicUsize::new(0),
+                ancestors_calls: AtomicUsize::new(0),
             }
+        }
+
+        fn reset_call_counts(&self) {
+            self.dependencies_calls.store(0, Ordering::SeqCst);
+            self.ancestors_calls.store(0, Ordering::SeqCst);
+        }
+
+        fn call_counts(&self) -> (usize, usize) {
+            (
+                self.dependencies_calls.load(Ordering::SeqCst),
+                self.ancestors_calls.load(Ordering::SeqCst),
+            )
         }
 
         fn add_package(&mut self, name: &str) {
@@ -500,32 +501,28 @@ mod tests {
             &self,
             package: &PackageName,
         ) -> Box<dyn Iterator<Item = PackageName> + '_> {
+            self.dependencies_calls.fetch_add(1, Ordering::SeqCst);
             let node = PackageNode::Workspace(package.clone());
             Box::new(
                 self.deps
                     .get(&node)
                     .into_iter()
                     .flatten()
-                    .filter_map(|node| match node {
-                        PackageNode::Workspace(name) => Some(name.clone()),
-                        PackageNode::Root => None,
-                    })
+                    .map(|node| node.as_package_name().clone())
                     .collect::<Vec<_>>()
                     .into_iter(),
             )
         }
 
         fn ancestors(&self, package: &PackageName) -> Box<dyn Iterator<Item = PackageName> + '_> {
+            self.ancestors_calls.fetch_add(1, Ordering::SeqCst);
             let node = PackageNode::Workspace(package.clone());
             Box::new(
                 self.ancestors
                     .get(&node)
                     .into_iter()
                     .flatten()
-                    .filter_map(|node| match node {
-                        PackageNode::Workspace(name) => Some(name.clone()),
-                        PackageNode::Root => None,
-                    })
+                    .map(|node| node.as_package_name().clone())
                     .collect::<Vec<_>>()
                     .into_iter(),
             )
@@ -733,150 +730,27 @@ mod tests {
     }
 
     #[test]
-    fn needs_traversal_false_when_no_rules() {
-        let graph = MockGraph::new();
-        let turbo_json = MockTurboJson::new();
-        let repo_root = make_repo_root();
-        let filtered = HashSet::new();
-        let ctx = BoundariesContext {
-            repo_root: &repo_root,
-            pkg_dep_graph: &graph,
-            turbo_json_provider: &turbo_json,
-            root_boundaries_config: None,
-            filtered_pkgs: &filtered,
-        };
-        let pkg = PackageNode::Workspace(PackageName::Other("pkg-a".into()));
-
-        let (need_deps, need_anc) = needs_graph_traversal_for(&ctx, &pkg, None, None);
-        assert!(!need_deps);
-        assert!(!need_anc);
-    }
-
-    #[test]
-    fn needs_traversal_true_from_package_boundaries_config() {
-        let graph = MockGraph::new();
-        let mut turbo_json = MockTurboJson::new();
-        turbo_json.set_boundaries(
-            "pkg-a",
-            BoundariesConfig {
-                dependencies: Some(Spanned::new(make_permissions(Some(vec!["allowed"]), None))),
-                dependents: Some(Spanned::new(make_permissions(None, Some(vec!["denied"])))),
-                ..Default::default()
-            },
-        );
-        let repo_root = make_repo_root();
-        let filtered = HashSet::new();
-        let ctx = BoundariesContext {
-            repo_root: &repo_root,
-            pkg_dep_graph: &graph,
-            turbo_json_provider: &turbo_json,
-            root_boundaries_config: None,
-            filtered_pkgs: &filtered,
-        };
-        let pkg = PackageNode::Workspace(PackageName::Other("pkg-a".into()));
-
-        let (need_deps, need_anc) = needs_graph_traversal_for(&ctx, &pkg, None, None);
-        assert!(
-            need_deps,
-            "should need deps when boundaries config has dependencies"
-        );
-        assert!(
-            need_anc,
-            "should need ancestors when boundaries config has dependents"
-        );
-    }
-
-    #[test]
-    fn needs_traversal_true_from_tag_rules() {
-        let graph = MockGraph::new();
-        let turbo_json = MockTurboJson::new();
-        let repo_root = make_repo_root();
-        let filtered = HashSet::new();
-        let ctx = BoundariesContext {
-            repo_root: &repo_root,
-            pkg_dep_graph: &graph,
-            turbo_json_provider: &turbo_json,
-            root_boundaries_config: None,
-            filtered_pkgs: &filtered,
-        };
-        let pkg = PackageNode::Workspace(PackageName::Other("pkg-a".into()));
-
-        let tag_rules: ProcessedRulesMap = [(
-            "my-tag".into(),
-            ProcessedRule {
-                span: Spanned::new(()),
-                dependencies: Some(ProcessedPermissions {
-                    allow: None,
-                    deny: None,
-                }),
-                dependents: None,
-            },
-        )]
-        .into();
-
-        let tags = Spanned::new(vec![Spanned::new("my-tag".into())]);
-
-        let (need_deps, need_anc) =
-            needs_graph_traversal_for(&ctx, &pkg, Some(&tags), Some(&tag_rules));
-        assert!(need_deps, "should need deps when tag rule has dependencies");
-        assert!(
-            !need_anc,
-            "should not need ancestors when no dependents rule"
-        );
-    }
-
-    #[test]
-    fn needs_traversal_only_dependents_from_tag_rules() {
-        let graph = MockGraph::new();
-        let turbo_json = MockTurboJson::new();
-        let repo_root = make_repo_root();
-        let filtered = HashSet::new();
-        let ctx = BoundariesContext {
-            repo_root: &repo_root,
-            pkg_dep_graph: &graph,
-            turbo_json_provider: &turbo_json,
-            root_boundaries_config: None,
-            filtered_pkgs: &filtered,
-        };
-        let pkg = PackageNode::Workspace(PackageName::Other("pkg-a".into()));
-
-        let tag_rules: ProcessedRulesMap = [(
-            "my-tag".into(),
-            ProcessedRule {
-                span: Spanned::new(()),
-                dependencies: None,
-                dependents: Some(ProcessedPermissions {
-                    allow: None,
-                    deny: None,
-                }),
-            },
-        )]
-        .into();
-
-        let tags = Spanned::new(vec![Spanned::new("my-tag".into())]);
-
-        let (need_deps, need_anc) =
-            needs_graph_traversal_for(&ctx, &pkg, Some(&tags), Some(&tag_rules));
-        assert!(!need_deps);
-        assert!(need_anc);
-    }
-
-    #[test]
-    fn cached_deps_used_across_multiple_tag_rules() {
+    fn check_package_tags_traverses_each_needed_direction_at_most_once() {
         let mut graph = MockGraph::new();
         graph.add_package("pkg-a");
         graph.add_package("pkg-b");
         graph.add_package("pkg-c");
+        graph.add_package("pkg-d");
         graph.add_dep("pkg-a", "pkg-b");
         graph.add_dep("pkg-a", "pkg-c");
+        graph.add_dep("pkg-d", "pkg-a");
 
         let mut turbo_json = MockTurboJson::new();
         turbo_json.set_tags("pkg-a", vec!["tag1", "tag2"]);
         turbo_json.set_tags("pkg-b", vec!["lib"]);
         turbo_json.set_tags("pkg-c", vec!["util"]);
+        turbo_json.set_tags("pkg-d", vec!["consumer"]);
 
         let repo_root = make_repo_root();
         let filtered = HashSet::new();
+        let pkg = PackageNode::Workspace(PackageName::Other("pkg-a".into()));
+        let tags = turbo_json.package_tags(&PackageName::Other("pkg-a".into()));
+
         let ctx = BoundariesContext {
             repo_root: &repo_root,
             pkg_dep_graph: &graph,
@@ -884,8 +758,32 @@ mod tests {
             root_boundaries_config: None,
             filtered_pkgs: &filtered,
         };
+        let diags = check_package_tags(&ctx, pkg.clone(), None, None, None).unwrap();
+        assert!(diags.is_empty());
+        assert_eq!(
+            graph.call_counts(),
+            (0, 0),
+            "no rules should skip both traversals"
+        );
 
-        let tag_rules: ProcessedRulesMap = [
+        let inert_rules: ProcessedRulesMap = [(
+            "tag1".into(),
+            ProcessedRule {
+                span: Spanned::new(()),
+                dependencies: None,
+                dependents: None,
+            },
+        )]
+        .into();
+        let diags = check_package_tags(&ctx, pkg.clone(), None, tags, Some(&inert_rules)).unwrap();
+        assert!(diags.is_empty());
+        assert_eq!(
+            graph.call_counts(),
+            (0, 0),
+            "inert tag rules should skip both traversals"
+        );
+
+        let dep_rules: ProcessedRulesMap = [
             (
                 "tag1".into(),
                 ProcessedRule {
@@ -910,79 +808,92 @@ mod tests {
             ),
         ]
         .into();
-
-        let pkg = PackageNode::Workspace(PackageName::Other("pkg-a".into()));
-        let tags = turbo_json.package_tags(&PackageName::Other("pkg-a".into()));
-
-        let diagnostics = check_package_tags(&ctx, pkg, None, tags, Some(&tag_rules)).unwrap();
-
-        let allowlist_violations: Vec<_> = diagnostics
-            .iter()
-            .filter(|d| matches!(d, BoundariesDiagnostic::NoTagInAllowlist { .. }))
-            .collect();
+        let diags = check_package_tags(&ctx, pkg.clone(), None, tags, Some(&dep_rules)).unwrap();
         assert_eq!(
-            allowlist_violations.len(),
-            2,
-            "expected 2 allowlist violations from 2 tag rules seeing same cached deps, got: {}",
-            allowlist_violations.len()
+            graph.call_counts(),
+            (1, 0),
+            "multiple dependency tag rules should traverse dependencies once and skip ancestors"
         );
-    }
+        assert_eq!(
+            diags
+                .iter()
+                .filter(|d| matches!(d, BoundariesDiagnostic::NoTagInAllowlist { .. }))
+                .count(),
+            2
+        );
 
-    #[test]
-    fn no_dfs_when_no_rules_need_it() {
-        let mut graph = MockGraph::new();
-        graph.add_package("pkg-a");
-        graph.add_package("pkg-b");
-        graph.add_dep("pkg-a", "pkg-b");
-
-        let mut turbo_json = MockTurboJson::new();
-        turbo_json.set_tags("pkg-a", vec!["my-tag"]);
-
-        let repo_root = make_repo_root();
-        let filtered = HashSet::new();
-        let ctx = BoundariesContext {
-            repo_root: &repo_root,
-            pkg_dep_graph: &graph,
-            turbo_json_provider: &turbo_json,
-            root_boundaries_config: None,
-            filtered_pkgs: &filtered,
-        };
-
-        let tag_rules: ProcessedRulesMap = [(
-            "my-tag".into(),
+        graph.reset_call_counts();
+        let dependent_rules: ProcessedRulesMap = [(
+            "tag1".into(),
             ProcessedRule {
                 span: Spanned::new(()),
                 dependencies: None,
-                dependents: None,
+                dependents: Some(ProcessedPermissions {
+                    allow: Some(Spanned::new(["web".into()].into())),
+                    deny: None,
+                }),
             },
         )]
         .into();
-
-        let pkg = PackageNode::Workspace(PackageName::Other("pkg-a".into()));
-        let tags = turbo_json.package_tags(&PackageName::Other("pkg-a".into()));
-
-        let diagnostics = check_package_tags(&ctx, pkg, None, tags, Some(&tag_rules)).unwrap();
-
-        let tag_violations: Vec<_> = diagnostics
-            .iter()
-            .filter(|d| {
-                matches!(
-                    d,
-                    BoundariesDiagnostic::NoTagInAllowlist { .. }
-                        | BoundariesDiagnostic::DeniedTag { .. }
-                )
-            })
-            .collect();
-        assert!(
-            tag_violations.is_empty(),
-            "expected no tag violations when rules don't check deps/dependents"
+        let diags =
+            check_package_tags(&ctx, pkg.clone(), None, tags, Some(&dependent_rules)).unwrap();
+        assert_eq!(
+            graph.call_counts(),
+            (0, 1),
+            "dependents-only tag rule should traverse ancestors once and skip dependencies"
         );
+        assert!(matches!(
+            diags.as_slice(),
+            [BoundariesDiagnostic::NoTagInAllowlist { package_name, .. }]
+                if package_name.as_str() == "pkg-d"
+        ));
+
+        graph.reset_call_counts();
+        turbo_json.set_boundaries(
+            "pkg-a",
+            BoundariesConfig {
+                dependencies: Some(Spanned::new(make_permissions(Some(vec!["lib"]), None))),
+                dependents: Some(Spanned::new(make_permissions(None, Some(vec!["consumer"])))),
+                ..Default::default()
+            },
+        );
+        let ctx = BoundariesContext {
+            repo_root: &repo_root,
+            pkg_dep_graph: &graph,
+            turbo_json_provider: &turbo_json,
+            root_boundaries_config: None,
+            filtered_pkgs: &filtered,
+        };
+        let diags = check_package_tags(&ctx, pkg, None, None, None).unwrap();
+        assert_eq!(
+            graph.call_counts(),
+            (1, 1),
+            "package boundaries needing both directions should traverse each once"
+        );
+        assert_eq!(diags.len(), 2);
     }
 
     #[test]
-    fn check_tag_with_cache_validates_shared_root_namespace_dependency() {
-        let graph = MockGraph::new();
-        let turbo_json = MockTurboJson::new();
+    fn check_package_tags_validates_shared_root_namespace_dependency() {
+        let mut graph = MockGraph::new();
+        graph.add_package("pkg-a");
+        graph
+            .deps
+            .entry(PackageNode::Workspace(PackageName::Other("pkg-a".into())))
+            .or_default()
+            .push(PackageNode::Root);
+
+        let mut turbo_json = MockTurboJson::new();
+        turbo_json.set_boundaries(
+            "pkg-a",
+            BoundariesConfig {
+                dependencies: Some(Spanned::new(make_permissions(
+                    Some(vec!["allowed-tag"]),
+                    None,
+                ))),
+                ..Default::default()
+            },
+        );
         let repo_root = make_repo_root();
         let filtered = HashSet::new();
         let ctx = BoundariesContext {
@@ -994,27 +905,7 @@ mod tests {
         };
 
         let pkg = PackageNode::Workspace(PackageName::Other("pkg-a".into()));
-        let perms = ProcessedPermissions {
-            allow: Some(Spanned::new(["allowed-tag".into()].into())),
-            deny: None,
-        };
-
-        let cached_deps = vec![PackageName::Root];
-        let mut diagnostics = Vec::new();
-
-        check_tag_with_cache(
-            &ctx,
-            &mut diagnostics,
-            Some(&perms),
-            None,
-            &pkg,
-            None,
-            &CachedRelations {
-                dependencies: &cached_deps,
-                ancestors: &[],
-            },
-        )
-        .unwrap();
+        let diagnostics = check_package_tags(&ctx, pkg, None, None, None).unwrap();
 
         assert_eq!(diagnostics.len(), 1);
         assert!(matches!(
