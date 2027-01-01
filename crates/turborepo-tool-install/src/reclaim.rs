@@ -28,11 +28,108 @@ pub struct Reclaimed {
 
 /// A setup publishes a tree or an environment before the record that names
 /// it, so anything younger may belong to a run still in progress.
-const MIN_AGE: Duration = Duration::from_secs(60 * 60);
+pub(crate) const MIN_AGE: Duration = Duration::from_secs(60 * 60);
 /// Replaced generations kept, newest first, so a revert reuses them whole.
-const GENERATIONS_KEPT: usize = 1;
+pub(crate) const GENERATIONS_KEPT: usize = 1;
 /// Staging younger than this may belong to a setup still running.
-const STAGING_MIN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+pub(crate) const STAGING_MIN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReclaimEnvEntry<P = PathBuf> {
+    pub(crate) env: EnvKey,
+    pub(crate) age: Duration,
+    pub(crate) path: P,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReclaimTreeEntry<P = PathBuf> {
+    pub(crate) key: String,
+    pub(crate) age: Option<Duration>,
+    pub(crate) path: P,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReclaimStagingEntry<P = PathBuf> {
+    pub(crate) age: Option<Duration>,
+    pub(crate) path: P,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReclaimPlan<P = PathBuf> {
+    pub(crate) remove_envs: Vec<P>,
+    pub(crate) remove_trees: Vec<P>,
+    pub(crate) remove_staging: Vec<P>,
+}
+
+impl<P> Default for ReclaimPlan<P> {
+    fn default() -> Self {
+        Self {
+            remove_envs: Vec::new(),
+            remove_trees: Vec::new(),
+            remove_staging: Vec::new(),
+        }
+    }
+}
+
+/// Computes which environments, trees, and staging entries may be removed for a
+/// reclaim round without touching the filesystem. Fails closed before returning
+/// any removal plan if a live or surviving environment's seal cannot be read.
+pub(crate) fn plan_reclaim<P>(
+    live: &BTreeSet<EnvKey>,
+    envs: Vec<ReclaimEnvEntry<P>>,
+    trees: Vec<ReclaimTreeEntry<P>>,
+    staging: Vec<ReclaimStagingEntry<P>>,
+    mut sealed_trees: impl FnMut(&EnvKey) -> Result<Option<BTreeSet<String>>, Error>,
+) -> Result<ReclaimPlan<P>, Error> {
+    let mut unreferenced: Vec<_> = envs
+        .into_iter()
+        .filter(|entry| !live.contains(&entry.env))
+        .collect();
+    unreferenced.sort_by(|a, b| {
+        a.age
+            .cmp(&b.age)
+            .then_with(|| a.env.as_str().cmp(b.env.as_str()))
+    });
+    let doomed = |index: usize, age: Duration| index >= GENERATIONS_KEPT && age >= MIN_AGE;
+
+    let mut keep = BTreeSet::new();
+    for env in live {
+        if let Some(trees) = sealed_trees(env)? {
+            keep.extend(trees);
+        }
+    }
+    for (index, entry) in unreferenced.iter().enumerate() {
+        if doomed(index, entry.age) {
+            continue;
+        }
+        if let Some(trees) = sealed_trees(&entry.env)? {
+            keep.extend(trees);
+        }
+    }
+
+    let remove_envs = unreferenced
+        .into_iter()
+        .enumerate()
+        .filter(|(index, entry)| doomed(*index, entry.age))
+        .map(|(_, entry)| entry.path)
+        .collect();
+    let remove_trees = trees
+        .into_iter()
+        .filter(|entry| !keep.contains(&entry.key) && entry.age.is_some_and(|age| age >= MIN_AGE))
+        .map(|entry| entry.path)
+        .collect();
+    let remove_staging = staging
+        .into_iter()
+        .filter(|entry| entry.age.is_some_and(|age| age >= STAGING_MIN_AGE))
+        .map(|entry| entry.path)
+        .collect();
+
+    Ok(ReclaimPlan {
+        remove_envs,
+        remove_trees,
+        remove_staging,
+    })
+}
 
 impl UserStore {
     /// Removes environments no record names, keeping the newest replaced
@@ -40,59 +137,53 @@ impl UserStore {
     /// An environment that cannot be read stops the round before the first
     /// removal, so it never acts on a partial view.
     pub fn reclaim(&self, live: &Live, now: SystemTime) -> Result<Reclaimed, Error> {
-        let mut unreferenced = Vec::new();
-        for (name, path) in entries(&self.root.join("envs"))? {
-            let Ok(env) = EnvKey::try_from(name) else {
-                continue;
-            };
-            if live.0.contains(&env) {
-                continue;
-            }
-            unreferenced.push((age(&path, now).unwrap_or_default(), env, path));
-        }
-        unreferenced.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.as_str().cmp(b.1.as_str())));
-        let doomed = |index: usize, age: Duration| index >= GENERATIONS_KEPT && age >= MIN_AGE;
+        let envs = entries(&self.root.join("envs"))?
+            .into_iter()
+            .filter_map(|(name, path)| {
+                let env = EnvKey::try_from(name).ok()?;
+                Some(ReclaimEnvEntry {
+                    age: age(&path, now).unwrap_or_default(),
+                    env,
+                    path,
+                })
+            })
+            .collect();
+        let trees = entries(&self.root.join("trees"))?
+            .into_iter()
+            .map(|(key, path)| ReclaimTreeEntry {
+                age: age(&path, now),
+                key,
+                path,
+            })
+            .collect();
+        let staging = staging_entries(&self.tmp())?
+            .into_iter()
+            .map(|path| ReclaimStagingEntry {
+                age: age(&path, now),
+                path,
+            })
+            .collect();
 
-        let mut keep = BTreeSet::new();
-        for env in &live.0 {
-            if let Some(trees) = self.sealed_trees(env)? {
-                keep.extend(trees);
-            }
-        }
-        for (index, (age, env, _)) in unreferenced.iter().enumerate() {
-            if doomed(index, *age) {
-                continue;
-            }
-            if let Some(trees) = self.sealed_trees(env)? {
-                keep.extend(trees);
-            }
-        }
+        let plan = plan_reclaim(&live.0, envs, trees, staging, |env| self.sealed_trees(env))?;
 
         let mut reclaimed = Reclaimed::default();
-        for (index, (age, _, path)) in unreferenced.iter().enumerate() {
-            if doomed(index, *age) && remove(path) {
+        for path in plan.remove_envs {
+            if remove(&path) {
                 reclaimed.envs += 1;
             }
         }
-        for (name, path) in entries(&self.root.join("trees"))? {
-            if keep.contains(&name) || !old_enough(&path, now, MIN_AGE) {
-                continue;
-            }
+        for path in plan.remove_trees {
             if remove(&path) {
                 reclaimed.trees += 1;
             }
         }
-        for path in staging_entries(&self.tmp())? {
-            if old_enough(&path, now, STAGING_MIN_AGE) && remove(&path) {
+        for path in plan.remove_staging {
+            if remove(&path) {
                 reclaimed.staging += 1;
             }
         }
         Ok(reclaimed)
     }
-}
-
-fn old_enough(path: &Path, now: SystemTime, min_age: Duration) -> bool {
-    age(path, now).is_some_and(|age| age >= min_age)
 }
 
 /// The real, key-named directories in `dir`, sorted by name.

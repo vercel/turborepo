@@ -676,26 +676,32 @@ impl SetupSession<'_> {
     /// The installed tree setup reuses for `tool`, for adapters that read
     /// installed resources. `None` means setup must stage it.
     pub fn tree(&self, tool: &Tool) -> Result<Option<PathBuf>, Error> {
-        let (id, TreeState::Usable(sealed_hash)) = self.store.tree_state(tool)? else {
-            return Ok(None);
+        let (id, state) = self.store.tree_state(tool)?;
+        let cached = self.verified.borrow().get(&id.key).copied();
+        let (sealed_hash, decision) = match state {
+            TreeState::Usable(hash) => (
+                Some(hash),
+                ReuseDecision::for_tree(self.reuse, true, cached),
+            ),
+            TreeState::Missing | TreeState::Damaged => {
+                (None, ReuseDecision::for_tree(self.reuse, false, cached))
+            }
         };
         let root = self.store.tree_root(&id.key);
-        if self.reuse == Reuse::Verified {
-            let key = id.key;
-            let healthy = match self.verified.borrow().get(&key) {
-                Some(healthy) => *healthy,
-                None => match tree_hash(&root) {
+        match decision {
+            ReuseDecision::Reuse => Ok(Some(root)),
+            ReuseDecision::Stage => Ok(None),
+            ReuseDecision::VerifyTreeHash => {
+                let sealed_hash = sealed_hash.ok_or(Error::InvalidInventory)?;
+                let healthy = match tree_hash(&root) {
                     Ok(hash) => hash == sealed_hash,
                     Err(Error::UnsafePath) => false,
                     Err(e) => return Err(e),
-                },
-            };
-            self.verified.borrow_mut().insert(key, healthy);
-            if !healthy {
-                return Ok(None);
+                };
+                self.verified.borrow_mut().insert(id.key, healthy);
+                Ok(healthy.then_some(root))
             }
         }
-        Ok(Some(root))
     }
 
     /// [`SetupSession::tree`] for one member of the complete selection
@@ -888,60 +894,193 @@ pub(crate) fn replace_link(link: &Path, target: &Path, directory: &Path) -> Resu
     sync_directory(parent)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReuseDecision {
+    Reuse,
+    VerifyTreeHash,
+    Stage,
+}
+
+impl ReuseDecision {
+    pub(crate) fn for_tree(reuse: Reuse, usable: bool, cached_verified: Option<bool>) -> Self {
+        if !usable {
+            return Self::Stage;
+        }
+        match reuse {
+            Reuse::Sealed => Self::Reuse,
+            Reuse::Verified => match cached_verified {
+                Some(true) => Self::Reuse,
+                Some(false) => Self::Stage,
+                None => Self::VerifyTreeHash,
+            },
+        }
+    }
+}
+
+/// Stable identity of an existing store target entry on disk, used so a
+/// replacement owner retires only the entry it observed at start and never a
+/// newer tree published concurrently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct EntryId {
+    volume_or_dev: u64,
+    index_or_ino: u64,
+}
+
+impl EntryId {
+    #[cfg(test)]
+    pub(crate) const fn new(volume_or_dev: u64, index_or_ino: u64) -> Self {
+        Self {
+            volume_or_dev,
+            index_or_ino,
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn entry_identity(path: &Path) -> Option<EntryId> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::symlink_metadata(path).ok()?;
+    Some(EntryId {
+        volume_or_dev: metadata.dev(),
+        index_or_ino: metadata.ino(),
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn entry_identity(path: &Path) -> Option<EntryId> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS with zero
+    // access reads identity without following links or blocking renames.
+    let file = OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(0x0020_0000 | 0x0200_0000)
+        .open(path)
+        .ok()?;
+    let info = crate::dacl::information(&file).ok()?;
+    Some(EntryId {
+        volume_or_dev: u64::from(info.dwVolumeSerialNumber),
+        index_or_ino: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn entry_identity(path: &Path) -> Option<EntryId> {
+    let _ = fs::symlink_metadata(path).ok()?;
+    Some(EntryId {
+        volume_or_dev: 0,
+        index_or_ino: 0,
+    })
+}
+
 /// Still private and owned by setup until the rename into the store succeeds.
-struct SealedEntry(tempfile::TempDir);
+pub(crate) struct SealedEntry(tempfile::TempDir);
 
 impl SealedEntry {
-    fn prepare(staged: tempfile::TempDir, seal: &impl Serialize) -> Result<Self, Error> {
+    pub(crate) fn prepare(staged: tempfile::TempDir, seal: &impl Serialize) -> Result<Self, Error> {
         write_private(&staged.path().join("seal.json"), &serde_json::to_vec(seal)?)?;
         sync_tree(staged.path())?;
         Ok(Self(staged))
     }
 }
 
-enum PublishMode {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PublishMode {
     PreserveExisting,
-    ReplaceExisting,
+    ReplaceExisting(EntryId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetireDecision {
+    KeepTarget,
+    RetireObserved,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RenameOutcome {
+    Renamed,
+    TargetExists,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PublishDecision {
+    Published,
+    AcceptedConcurrent,
+    RetryRequired,
 }
 
 impl PublishMode {
-    /// Setup already ruled out reuse. Only move aside a target if it was
-    /// present before staging, so a concurrent first install can win.
-    fn at_start(target: &Path) -> Self {
-        if fs::symlink_metadata(target).is_ok() {
-            Self::ReplaceExisting
-        } else {
-            Self::PreserveExisting
+    /// Setup already ruled out reuse. Record the unusable target's identity at
+    /// start so a concurrent first install or newer repair can win.
+    pub(crate) fn at_start(target: &Path) -> Self {
+        Self::from_observed(entry_identity(target))
+    }
+
+    pub(crate) fn from_observed(observed: Option<EntryId>) -> Self {
+        match observed {
+            Some(id) => Self::ReplaceExisting(id),
+            None => Self::PreserveExisting,
         }
+    }
+
+    pub(crate) fn retire_decision(self, current: Option<EntryId>) -> RetireDecision {
+        match (self, current) {
+            (Self::ReplaceExisting(observed), Some(now)) if observed == now => {
+                RetireDecision::RetireObserved
+            }
+            _ => RetireDecision::KeepTarget,
+        }
+    }
+}
+
+pub(crate) fn decide_publish_outcome(rename: RenameOutcome, target_valid: bool) -> PublishDecision {
+    match rename {
+        RenameOutcome::Renamed => PublishDecision::Published,
+        RenameOutcome::TargetExists if target_valid => PublishDecision::AcceptedConcurrent,
+        RenameOutcome::TargetExists => PublishDecision::RetryRequired,
     }
 }
 
 /// Publishes a sealed entry. If another setup wins the rename, accept its
 /// entry only if `published` verifies it.
-fn publish(
+pub(crate) fn publish(
     SealedEntry(staged): SealedEntry,
     target: &Path,
     tmp: &Path,
     mode: PublishMode,
     published: impl Fn() -> Result<bool, Error>,
 ) -> Result<(), Error> {
-    if matches!(mode, PublishMode::ReplaceExisting) && fs::symlink_metadata(target).is_ok() {
-        let trash = staging(tmp, "trash-")?.keep();
-        fs::rename(target, trash.join("entry")).map_err(|source| crate::Error::Io {
-            operation: "publish",
-            source,
-        })?;
-        let _ = fs::remove_dir_all(&trash);
+    if mode.retire_decision(entry_identity(target)) == RetireDecision::RetireObserved {
+        let trash = staging(tmp, "trash-")?;
+        match fs::rename(target, trash.path().join("entry")) {
+            Ok(()) => {
+                let trash = trash.keep();
+                let _ = fs::remove_dir_all(&trash);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(crate::Error::Io {
+                    operation: "publish",
+                    source,
+                });
+            }
+        }
     }
-    match fs::rename(staged.path(), target) {
-        Ok(()) => {
+    let (outcome, rename_error) = match fs::rename(staged.path(), target) {
+        Ok(()) => (decide_publish_outcome(RenameOutcome::Renamed, true), None),
+        Err(e) => (
+            decide_publish_outcome(RenameOutcome::TargetExists, published()?),
+            Some(e),
+        ),
+    };
+    match outcome {
+        PublishDecision::Published => {
             let _ = staged.keep();
             sync_directory(target.parent().ok_or(Error::UnsafePath)?)
         }
-        Err(_) if published()? => Ok(()),
-        Err(e) => Err(crate::Error::Io {
+        PublishDecision::AcceptedConcurrent => Ok(()),
+        PublishDecision::RetryRequired => Err(crate::Error::Io {
             operation: "publish",
-            source: e,
+            source: rename_error.unwrap_or_else(|| io::Error::other("publish target unusable")),
         }),
     }
 }
