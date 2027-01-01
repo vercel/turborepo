@@ -353,7 +353,13 @@ fn path_covered_by_prefixes(path: &str, prefixes: &[RelativeUnixPathBuf]) -> boo
     })
 }
 
-fn assert_scenario_invariants(scenario: &GeneratedScenario) {
+struct ScenarioSelection {
+    scoped_paths: BTreeSet<String>,
+    full_paths: BTreeSet<String>,
+    fresh_paths: BTreeSet<String>,
+}
+
+fn assert_scenario_invariants(scenario: &GeneratedScenario) -> ScenarioSelection {
     let (_tmp, root) = test_utils::tmp_dir();
 
     // Ensure every package directory exists so package resolution is always valid.
@@ -630,6 +636,12 @@ fn assert_scenario_invariants(scenario: &GeneratedScenario) {
                 }
             }
         }
+    }
+
+    ScenarioSelection {
+        scoped_paths,
+        full_paths,
+        fresh_paths,
     }
 }
 
@@ -921,7 +933,39 @@ fn regression_tracked_ignored_file_is_exact_indexed_vs_fresh_boundary() {
                 },
             ],
         };
-        assert_scenario_invariants(&scenario);
+        let selection = assert_scenario_invariants(&scenario);
+
+        assert!(
+            !selection.scoped_paths.contains("packages/a/debug.log")
+                && !selection.full_paths.contains("packages/a/debug.log")
+                && !selection.fresh_paths.contains("packages/a/debug.log"),
+            "untracked ignored file must be excluded for mode {input_kind:?}"
+        );
+
+        match input_kind {
+            InputKind::DefaultFiles | InputKind::InputsAndDefaultsRootWide => {
+                assert!(
+                    selection.scoped_paths.contains("packages/a/src/keep.log")
+                        && selection.full_paths.contains("packages/a/src/keep.log"),
+                    "indexed default views must retain tracked ignored file for mode \
+                     {input_kind:?}"
+                );
+                assert!(
+                    !selection.fresh_paths.contains("packages/a/src/keep.log"),
+                    "fresh default walk must exclude tracked ignored file for mode {input_kind:?}"
+                );
+            }
+            InputKind::InputsOnlySrc | InputKind::ExactWithExclusions => {
+                assert!(
+                    selection.scoped_paths.contains("packages/a/src/keep.log")
+                        && selection.full_paths.contains("packages/a/src/keep.log")
+                        && selection.fresh_paths.contains("packages/a/src/keep.log"),
+                    "explicit src/** selection must include tracked ignored file in all views for \
+                     mode {input_kind:?}"
+                );
+            }
+            _ => unreachable!(),
+        }
     }
 }
 

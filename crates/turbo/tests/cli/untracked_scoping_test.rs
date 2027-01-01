@@ -280,7 +280,7 @@ fn scoped_scan_respects_ancestor_and_nested_gitignore_rules() {
 }
 
 #[test]
-fn root_wide_inputs_and_global_dependencies_hash_identically_across_scoped_and_whole_repo_runs() {
+fn global_dependencies_hash_identically_across_filtered_and_whole_repo_runs() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_repo(
         tempdir.path(),
@@ -289,7 +289,103 @@ fn root_wide_inputs_and_global_dependencies_hash_identically_across_scoped_and_w
   "globalDependencies": ["global-dep.txt"],
   "tasks": {
     "build": {
+      "outputs": []
+    }
+  }
+}"#,
+    );
+
+    fs::write(
+        tempdir
+            .path()
+            .join("packages")
+            .join("util")
+            .join("untracked.ts"),
+        "untracked util",
+    )
+    .unwrap();
+    fs::write(tempdir.path().join("global-dep.txt"), "global v1").unwrap();
+
+    let filtered_v1 = task_hashes(tempdir.path(), &["build", "--filter=util", "--only"]);
+    let full_v1 = task_hashes(tempdir.path(), &["util#build"]);
+    assert_eq!(
+        hash_of(&filtered_v1, "util#build"),
+        hash_of(&full_v1, "util#build"),
+        "filtered run with globalDependencies must match whole-repo hash"
+    );
+
+    fs::write(tempdir.path().join("global-dep.txt"), "global v2").unwrap();
+    let filtered_v2 = task_hashes(tempdir.path(), &["build", "--filter=util", "--only"]);
+    let full_v2 = task_hashes(tempdir.path(), &["util#build"]);
+    assert_ne!(
+        hash_of(&filtered_v1, "util#build"),
+        hash_of(&filtered_v2, "util#build"),
+        "mutating untracked globalDependencies file must change the filtered task hash"
+    );
+    assert_eq!(
+        hash_of(&filtered_v2, "util#build"),
+        hash_of(&full_v2, "util#build"),
+    );
+}
+
+#[test]
+fn turbo_root_inputs_hash_identically_across_filtered_and_whole_repo_runs() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup_repo(
+        tempdir.path(),
+        r#"{
+  "$schema": "https://turborepo.dev/schema.json",
+  "tasks": {
+    "build": {
       "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/root-input.txt"],
+      "outputs": []
+    }
+  }
+}"#,
+    );
+
+    fs::write(
+        tempdir
+            .path()
+            .join("packages")
+            .join("util")
+            .join("untracked.ts"),
+        "untracked util",
+    )
+    .unwrap();
+    fs::write(tempdir.path().join("root-input.txt"), "root input v1").unwrap();
+
+    let filtered_v1 = task_hashes(tempdir.path(), &["build", "--filter=util", "--only"]);
+    let full_v1 = task_hashes(tempdir.path(), &["util#build"]);
+    assert_eq!(
+        hash_of(&filtered_v1, "util#build"),
+        hash_of(&full_v1, "util#build"),
+        "filtered run with $TURBO_ROOT$ inputs must match whole-repo hash"
+    );
+
+    fs::write(tempdir.path().join("root-input.txt"), "root input v2").unwrap();
+    let filtered_v2 = task_hashes(tempdir.path(), &["build", "--filter=util", "--only"]);
+    let full_v2 = task_hashes(tempdir.path(), &["util#build"]);
+    assert_ne!(
+        hash_of(&filtered_v1, "util#build"),
+        hash_of(&filtered_v2, "util#build"),
+        "mutating untracked $TURBO_ROOT$ input must change the filtered task hash"
+    );
+    assert_eq!(
+        hash_of(&filtered_v2, "util#build"),
+        hash_of(&full_v2, "util#build"),
+    );
+}
+
+#[test]
+fn participating_root_tasks_hash_identically_across_filtered_and_whole_repo_runs() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup_repo(
+        tempdir.path(),
+        r#"{
+  "$schema": "https://turborepo.dev/schema.json",
+  "tasks": {
+    "build": {
       "outputs": []
     },
     "//#root-build": {
@@ -324,58 +420,125 @@ fn root_wide_inputs_and_global_dependencies_hash_identically_across_scoped_and_w
         "untracked util",
     )
     .unwrap();
-    fs::write(tempdir.path().join("global-dep.txt"), "global v1").unwrap();
-    fs::write(tempdir.path().join("root-input.txt"), "root input v1").unwrap();
     fs::write(tempdir.path().join("root-task-input.txt"), "root task v1").unwrap();
 
-    let scoped_v1 = task_hashes(tempdir.path(), &["build", "--filter=util", "--only"]);
-    let full_v1 = task_hashes(tempdir.path(), &["util#build"]);
+    let filtered_v1 = task_hashes(tempdir.path(), &["//#root-build", "--filter=util"]);
+    let full_v1 = task_hashes(tempdir.path(), &["//#root-build"]);
     assert_eq!(
-        hash_of(&scoped_v1, "util#build"),
-        hash_of(&full_v1, "util#build"),
-        "filtered run with globalDependencies and $TURBO_ROOT$ must match whole-repo hash"
-    );
-
-    fs::write(tempdir.path().join("global-dep.txt"), "global v2").unwrap();
-    let after_global = task_hashes(tempdir.path(), &["build", "--filter=util", "--only"]);
-    let full_after_global = task_hashes(tempdir.path(), &["util#build"]);
-    assert_ne!(
-        hash_of(&scoped_v1, "util#build"),
-        hash_of(&after_global, "util#build"),
-        "untracked globalDependencies file must affect the task hash"
-    );
-    assert_eq!(
-        hash_of(&after_global, "util#build"),
-        hash_of(&full_after_global, "util#build"),
-    );
-
-    fs::write(tempdir.path().join("root-input.txt"), "root input v2").unwrap();
-    let after_root_input = task_hashes(tempdir.path(), &["build", "--filter=util", "--only"]);
-    let full_after_root_input = task_hashes(tempdir.path(), &["util#build"]);
-    assert_ne!(
-        hash_of(&after_global, "util#build"),
-        hash_of(&after_root_input, "util#build"),
-        "untracked $TURBO_ROOT$ input must affect the task hash"
-    );
-    assert_eq!(
-        hash_of(&after_root_input, "util#build"),
-        hash_of(&full_after_root_input, "util#build"),
-    );
-
-    let root_filtered_v1 = task_hashes(tempdir.path(), &["//#root-build", "--filter=util"]);
-    let root_full_v1 = task_hashes(tempdir.path(), &["//#root-build"]);
-    assert_eq!(
-        hash_of(&root_filtered_v1, "//#root-build"),
-        hash_of(&root_full_v1, "//#root-build"),
+        hash_of(&filtered_v1, "//#root-build"),
+        hash_of(&full_v1, "//#root-build"),
         "participating root task must hash identically with and without package filters"
     );
 
     fs::write(tempdir.path().join("root-task-input.txt"), "root task v2").unwrap();
-    let root_filtered_v2 = task_hashes(tempdir.path(), &["//#root-build", "--filter=util"]);
+    let filtered_v2 = task_hashes(tempdir.path(), &["//#root-build", "--filter=util"]);
+    let full_v2 = task_hashes(tempdir.path(), &["//#root-build"]);
     assert_ne!(
-        hash_of(&root_filtered_v1, "//#root-build"),
-        hash_of(&root_filtered_v2, "//#root-build"),
-        "untracked root task input must affect the root task hash"
+        hash_of(&filtered_v1, "//#root-build"),
+        hash_of(&filtered_v2, "//#root-build"),
+        "mutating untracked root task input must change the filtered root task hash"
+    );
+    assert_eq!(
+        hash_of(&filtered_v2, "//#root-build"),
+        hash_of(&full_v2, "//#root-build"),
+    );
+}
+
+#[test]
+fn affected_runs_select_affected_tasks_and_hash_untracked_files() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup_repo(tempdir.path(), PLAIN_TURBO_JSON);
+    git(tempdir.path(), &["checkout", "-b", "my-branch"]);
+    fs::write(
+        tempdir
+            .path()
+            .join("packages")
+            .join("util")
+            .join("change.txt"),
+        "changed on my-branch",
+    )
+    .unwrap();
+    git(tempdir.path(), &["add", "."]);
+    git(tempdir.path(), &["commit", "-m", "change util", "--quiet"]);
+
+    fs::write(
+        tempdir
+            .path()
+            .join("packages")
+            .join("util")
+            .join("untracked.ts"),
+        "untracked v1",
+    )
+    .unwrap();
+
+    let affected_v1 = task_hashes(tempdir.path(), &["build", "--affected"]);
+    let full_v1 = task_hashes(tempdir.path(), &["util#build"]);
+    assert!(
+        affected_v1.iter().any(|(id, _)| id == "util#build"),
+        "expected util#build to be affected: {affected_v1:?}"
+    );
+    assert_eq!(
+        hash_of(&affected_v1, "util#build"),
+        hash_of(&full_v1, "util#build"),
+    );
+
+    fs::write(
+        tempdir
+            .path()
+            .join("packages")
+            .join("util")
+            .join("untracked.ts"),
+        "untracked v2",
+    )
+    .unwrap();
+    let affected_v2 = task_hashes(tempdir.path(), &["build", "--affected"]);
+    let full_v2 = task_hashes(tempdir.path(), &["util#build"]);
+    assert_ne!(
+        hash_of(&affected_v1, "util#build"),
+        hash_of(&affected_v2, "util#build"),
+    );
+    assert_eq!(
+        hash_of(&affected_v2, "util#build"),
+        hash_of(&full_v2, "util#build"),
+    );
+}
+
+#[test]
+fn exclude_only_filters_select_remaining_tasks_and_hash_untracked_files() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup_repo(tempdir.path(), PLAIN_TURBO_JSON);
+    fs::write(
+        tempdir
+            .path()
+            .join("apps")
+            .join("my-app")
+            .join("untracked.ts"),
+        "untracked app",
+    )
+    .unwrap();
+    fs::write(
+        tempdir
+            .path()
+            .join("packages")
+            .join("util")
+            .join("untracked.ts"),
+        "untracked util",
+    )
+    .unwrap();
+
+    let excluded = task_hashes(tempdir.path(), &["build", "--filter=!util"]);
+    let full = task_hashes(tempdir.path(), &["my-app#build"]);
+    assert!(
+        excluded.iter().any(|(id, _)| id == "my-app#build"),
+        "expected my-app#build to run: {excluded:?}"
+    );
+    assert!(
+        !excluded.iter().any(|(id, _)| id == "util#build"),
+        "util was excluded: {excluded:?}"
+    );
+    assert_eq!(
+        hash_of(&excluded, "my-app#build"),
+        hash_of(&full, "my-app#build"),
     );
 }
 
