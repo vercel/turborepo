@@ -38,6 +38,17 @@ fn test_cli_package_inference_invocation_context() {
     assert!(output.status.success());
     assert_eq!(get_packages(&output), vec!["util"]);
 
+    // Parent-relative glob from inside a package intersects with inferred package
+    // scope.
+    let output = run_turbo(&util_dir, &["build", "--dry=json", "-F", "../*"]);
+    assert!(output.status.success());
+    assert_eq!(get_packages(&output), vec!["util"]);
+
+    // Explicit name glob from inside a package bypasses inferred package scope.
+    let output = run_turbo(&util_dir, &["build", "--dry=json", "-F", "*nother"]);
+    assert!(output.status.success());
+    assert_eq!(get_packages(&output), vec!["another"]);
+
     // Explicit --cwd overrides package inference from the invocation cwd.
     let output = run_turbo(&util_dir, &["build", "--cwd=../..", "--dry=json"]);
     assert!(output.status.success());

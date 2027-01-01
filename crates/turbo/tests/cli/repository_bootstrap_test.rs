@@ -224,27 +224,32 @@ fn explicit_config_selection_and_flag_isolation() {
 
 #[test]
 fn invalid_enabled_marker_surfaces_native_diagnostic() {
-    let workspace = CARGO;
-    let dir = fixture(workspace);
-    let member = dir.path().join(workspace.member);
-    unrelated_package_json(dir.path());
-    unrelated_package_json(&member);
-    fs::write(dir.path().join(workspace.marker), workspace.invalid_marker).unwrap();
+    for workspace in [CARGO, GO] {
+        let dir = fixture(workspace);
+        let member = dir.path().join(workspace.member);
+        unrelated_package_json(&member);
+        fs::write(dir.path().join(workspace.marker), workspace.invalid_marker).unwrap();
 
-    for cwd in [dir.path(), member.as_path()] {
-        let output = ls(cwd, None);
-        let diagnostics = crate::common::combined_output(&output);
-        assert!(!output.status.success(), "{diagnostics}");
-        assert!(
-            diagnostics.contains(workspace.marker) && diagnostics.contains("workspace at"),
-            "must retain native bootstrap diagnostic, not silently drop native \
-             support:\n{diagnostics}"
-        );
-        assert!(
-            !diagnostics.contains("Failed to find repository root")
-                && !diagnostics.contains("Missing `packageManager`"),
-            "native error must not become a generic/JavaScript fallback:\n{diagnostics}"
-        );
+        for root_package_json in [false, true] {
+            if root_package_json {
+                unrelated_package_json(dir.path());
+            }
+            for cwd in [dir.path(), member.as_path()] {
+                let output = ls(cwd, None);
+                let diagnostics = crate::common::combined_output(&output);
+                assert!(!output.status.success(), "{diagnostics}");
+                assert!(
+                    diagnostics.contains(workspace.marker) && diagnostics.contains("workspace at"),
+                    "must retain native bootstrap diagnostic, not silently drop native \
+                     support:\n{diagnostics}"
+                );
+                assert!(
+                    !diagnostics.contains("Failed to find repository root")
+                        && !diagnostics.contains("Missing `packageManager`"),
+                    "native error must not become a generic/JavaScript fallback:\n{diagnostics}"
+                );
+            }
+        }
     }
 }
 
@@ -264,7 +269,11 @@ fn displaced_javascript_config_does_not_reanchor_root() {
     fs::write(&in_repo, r#"{"tasks":{}}"#).unwrap();
     fs::write(&outside, r#"{"tasks":{}}"#).unwrap();
 
-    for selected in [outside.as_path(), Path::new("configs/selected.json")] {
+    for selected in [
+        in_repo.as_path(),
+        outside.as_path(),
+        Path::new("configs/selected.json"),
+    ] {
         let output = ls(dir.path(), Some(selected));
         assert!(
             output.status.success(),

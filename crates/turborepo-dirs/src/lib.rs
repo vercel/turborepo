@@ -297,20 +297,43 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn test_config_dir_anchors_relative_override_against_symlink_cwd() {
-        struct Cleanup(PathBuf);
-        impl Drop for Cleanup {
+        use std::{
+            sync::atomic::{AtomicU64, Ordering},
+            time::{SystemTime, UNIX_EPOCH},
+        };
+
+        struct OwnedTempDir(PathBuf);
+        impl OwnedTempDir {
+            fn create(prefix: &str) -> Self {
+                static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+                let root = std::env::temp_dir();
+                let pid = std::process::id();
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                for _ in 0..64 {
+                    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                    let candidate = root.join(format!("{prefix}-{pid}-{nanos}-{seq}"));
+                    match std::fs::create_dir(&candidate) {
+                        Ok(()) => return Self(candidate),
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(err) => panic!("failed to create temp dir {candidate:?}: {err}"),
+                    }
+                }
+                panic!("failed to allocate unique temp dir under {root:?}");
+            }
+        }
+        impl Drop for OwnedTempDir {
             fn drop(&mut self) {
                 let _ = std::fs::remove_dir_all(&self.0);
             }
         }
 
-        let base =
-            std::env::temp_dir().join(format!("turborepo-dirs-symlink-{}", std::process::id()));
-        let _cleanup = Cleanup(base.clone());
-        let target = base.join("real");
-        std::fs::create_dir_all(&target).unwrap();
-        let link = base.join("link");
-        let _ = std::fs::remove_file(&link);
+        let base = OwnedTempDir::create("turborepo-dirs-symlink");
+        let target = base.0.join("real");
+        std::fs::create_dir(&target).unwrap();
+        let link = base.0.join("link");
         std::os::unix::fs::symlink(&target, &link).unwrap();
 
         let resolved = config_dir_from_parts(Some("sub/config"), None, || Ok(link.clone()))
