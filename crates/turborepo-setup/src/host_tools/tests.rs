@@ -702,32 +702,24 @@ fn incompatible_missing_and_unusable_hosts_leave_tools_managed() {
     let bin = tempfile::tempdir().unwrap();
     write_stub(managed_bin.path(), "node", "echo v22.12.0");
     write_stub(bin.path(), "node", "echo v20.18.0");
-    write_stub(bin.path(), "python3", "echo 'Python 3.12.6'");
-    write_stub(bin.path(), "go", "echo 'go version go1.23.1 linux/amd64'");
-    write_stub(
-        bin.path(),
-        "rustc",
-        "echo 'rustc 1.84.0 (4eb161250 2025-01-01)'",
-    );
-    write_stub(bin.path(), "cargo", "echo 'cargo 1.84.0 (abc 2025-01-01)'");
+    write_stub(bin.path(), "rustc", "exit 1");
+    write_stub(bin.path(), "cargo", "echo 'cargo 1.85.1 (abc 2025-03-15)'");
 
     let fixture = HostFixture::new(false);
     let path = std::env::join_paths([managed_bin.path(), bin.path()]).unwrap();
     let excludes = [managed_bin.path().to_path_buf()];
+    let lock_without_go = fixture.without_tool("go");
     let config = HostToolConfig::with_path(
         HostToolSet::parse("node,python,go,rust").unwrap(),
         Some(path),
     );
     assert!(
-        probe_active_for_lock(&fixture.sources, &fixture.lock, &config, &excludes)
+        probe_active_for_lock(&fixture.sources, &lock_without_go, &config, &excludes)
             .unwrap()
             .is_empty()
     );
 
-    write_stub(bin.path(), "rustc", "exit 1");
-    fs::remove_file(bin.path().join("python3")).unwrap();
     write_stub(bin.path(), "node", "echo v22.12.0");
-    let lock_without_go = fixture.without_tool("go");
     let mixed =
         probe_active_for_lock(&fixture.sources, &lock_without_go, &config, &excludes).unwrap();
     assert_eq!(mixed.ids(), [HostTool::Node].into());

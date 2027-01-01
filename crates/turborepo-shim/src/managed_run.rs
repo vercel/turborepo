@@ -406,7 +406,7 @@ fn drain(reader: &mut impl Read, bytes: &mut Vec<u8>, limit: usize) -> Result<bo
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
-    use std::cell::Cell;
+    use std::{borrow::Cow, cell::Cell};
 
     use super::*;
 
@@ -494,13 +494,11 @@ mod tests {
             format!("{}-{arch}", std::env::consts::OS)
         }
 
-        fn wrong_target() -> &'static str {
-            if cfg!(all(windows, target_arch = "aarch64")) {
-                "linux-x64"
-            } else {
-                "windows-arm64"
-            }
-        }
+        const WRONG_TARGET: &'static str = if cfg!(all(windows, target_arch = "aarch64")) {
+            "linux-x64"
+        } else {
+            "windows-arm64"
+        };
 
         fn prelaunch(schema: u32, target: Option<&str>, features: &str) -> Capabilities {
             let host = Self::host_target();
@@ -535,45 +533,59 @@ mod tests {
                 Self::MissingCloneLocal => Ok(Self::prelaunch(0, None, r#""node","pnpm""#)),
                 Self::WrongTarget => Ok(Self::prelaunch(
                     0,
-                    Some(Self::wrong_target()),
+                    Some(Self::WRONG_TARGET),
                     r#""node","pnpm""#,
                 )),
                 Self::ProbeTimedOut => Err("capability query timed out"),
             }
         }
 
-        fn expected_shortfall_fragment(self, req: RequirementFixture) -> Option<&'static str> {
+        fn expected_shortfall_fragment(self, req: RequirementFixture) -> Option<Cow<'static, str>> {
             match (self, req) {
                 (
                     Self::LegacySchema0,
                     RequirementFixture::NodeAndPnpm | RequirementFixture::CloneLocalNodeAndPnpm,
                 ) => None,
                 (Self::LegacySchema0, RequirementFixture::Schema1Node) => {
-                    Some("does not support managed runs")
+                    Some(Cow::Borrowed("does not support managed runs"))
                 }
                 (
                     Self::PrelaunchCompatible,
                     RequirementFixture::NodeAndPnpm | RequirementFixture::CloneLocalNodeAndPnpm,
                 ) => None,
-                (Self::PrelaunchCompatible, RequirementFixture::Schema1Node) => Some("not 1"),
-                (Self::EmptySchemas, _) => Some("does not support managed runs"),
-                (Self::WrongLegacySchema, RequirementFixture::Schema1Node) => None,
-                (Self::WrongLegacySchema, _) => Some("does not support managed runs"),
-                (Self::WrongPrelaunchSchema, RequirementFixture::Schema1Node) => None,
-                (Self::WrongPrelaunchSchema, _) => Some("not 0"),
-                (Self::MissingPnpm, RequirementFixture::NodeAndPnpm) => Some("support for pnpm"),
-                (Self::MissingPnpm, RequirementFixture::CloneLocalNodeAndPnpm) => {
-                    Some("support for clone-local")
+                (Self::PrelaunchCompatible, RequirementFixture::Schema1Node) => {
+                    Some(Cow::Borrowed("not 1"))
                 }
-                (Self::MissingPnpm, RequirementFixture::Schema1Node) => Some("not 1"),
+                (Self::EmptySchemas, _) => Some(Cow::Borrowed("does not support managed runs")),
+                (Self::WrongLegacySchema, RequirementFixture::Schema1Node) => None,
+                (Self::WrongLegacySchema, _) => {
+                    Some(Cow::Borrowed("does not support managed runs"))
+                }
+                (Self::WrongPrelaunchSchema, RequirementFixture::Schema1Node) => None,
+                (Self::WrongPrelaunchSchema, _) => Some(Cow::Borrowed("not 0")),
+                (Self::MissingPnpm, RequirementFixture::NodeAndPnpm) => {
+                    Some(Cow::Borrowed("support for pnpm"))
+                }
+                (Self::MissingPnpm, RequirementFixture::CloneLocalNodeAndPnpm) => {
+                    Some(Cow::Borrowed("support for clone-local"))
+                }
+                (Self::MissingPnpm, RequirementFixture::Schema1Node) => {
+                    Some(Cow::Borrowed("not 1"))
+                }
                 (Self::MissingCloneLocal, RequirementFixture::NodeAndPnpm) => None,
                 (Self::MissingCloneLocal, RequirementFixture::CloneLocalNodeAndPnpm) => {
-                    Some("support for clone-local")
+                    Some(Cow::Borrowed("support for clone-local"))
                 }
-                (Self::MissingCloneLocal, RequirementFixture::Schema1Node) => Some("not 1"),
-                (Self::WrongTarget, RequirementFixture::Schema1Node) => Some("not 1"),
-                (Self::WrongTarget, _) => Some("built for "),
-                (Self::ProbeTimedOut, _) => Some("capability query timed out"),
+                (Self::MissingCloneLocal, RequirementFixture::Schema1Node) => {
+                    Some(Cow::Borrowed("not 1"))
+                }
+                (Self::WrongTarget, RequirementFixture::Schema1Node) => {
+                    Some(Cow::Borrowed("not 1"))
+                }
+                (Self::WrongTarget, _) => {
+                    Some(Cow::Owned(format!("built for {}", Self::WRONG_TARGET)))
+                }
+                (Self::ProbeTimedOut, _) => Some(Cow::Borrowed("capability query timed out")),
             }
         }
     }
@@ -703,7 +715,7 @@ mod tests {
                                     assert!(
                                         plain.contains("repository-local turbo at")
                                             && plain.contains(req_fixture.schema_label())
-                                            && plain.contains(fragment),
+                                            && plain.contains(fragment.as_ref()),
                                         "{req_fixture:?} {global_fixture:?} {peer:?}: {plain}"
                                     );
                                     if !matches!(peer, PeerFixture::ProbeTimedOut) {
