@@ -719,53 +719,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn env_mode_display() {
-        assert_eq!(format!("{}", EnvMode::Loose), "loose");
-        assert_eq!(format!("{}", EnvMode::Strict), "strict");
-    }
-
-    #[test]
-    fn output_logs_mode_display() {
-        assert_eq!(format!("{}", OutputLogsMode::Full), "full");
-        assert_eq!(format!("{}", OutputLogsMode::None), "none");
-        assert_eq!(format!("{}", OutputLogsMode::HashOnly), "hash-only");
-        assert_eq!(format!("{}", OutputLogsMode::NewOnly), "new-only");
-        assert_eq!(format!("{}", OutputLogsMode::ErrorsOnly), "errors-only");
-    }
-
-    #[test]
-    fn output_logs_mode_default() {
-        assert_eq!(OutputLogsMode::default(), OutputLogsMode::Full);
-    }
-
-    #[test]
-    fn env_mode_default() {
+    fn enum_wire_formats_defaults_and_parsing() {
+        assert_eq!(ContinueMode::default(), ContinueMode::Never);
         assert_eq!(EnvMode::default(), EnvMode::Strict);
-    }
+        assert_eq!(LogOrder::default(), LogOrder::Auto);
+        assert_eq!(LogPrefix::default(), LogPrefix::Auto);
+        assert_eq!(OutputLogsMode::default(), OutputLogsMode::Full);
+        assert_eq!(UIMode::default(), UIMode::Tui);
 
-    #[test]
-    fn enums_parse_known_values_and_reject_unknown() {
-        assert_eq!("never".parse(), Ok(ContinueMode::Never));
-        assert_eq!(
-            "dependencies-successful".parse(),
-            Ok(ContinueMode::DependenciesSuccessful)
-        );
-        assert_eq!("always".parse(), Ok(ContinueMode::Always));
+        for (wire, expected) in [
+            ("never", ContinueMode::Never),
+            (
+                "dependencies-successful",
+                ContinueMode::DependenciesSuccessful,
+            ),
+            ("always", ContinueMode::Always),
+        ] {
+            assert_eq!(wire.parse(), Ok(expected));
+            assert_eq!(expected.to_string(), wire);
+        }
         assert_eq!(
             "sometimes".parse::<ContinueMode>(),
             Err("invalid continue mode: sometimes".into())
         );
 
-        assert_eq!("loose".parse(), Ok(EnvMode::Loose));
-        assert_eq!("strict".parse(), Ok(EnvMode::Strict));
+        for (wire, expected) in [("loose", EnvMode::Loose), ("strict", EnvMode::Strict)] {
+            assert_eq!(wire.parse(), Ok(expected));
+            assert_eq!(expected.to_string(), wire);
+            assert_eq!(serde_json::to_value(expected).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_value::<EnvMode>(serde_json::json!(wire)).unwrap(),
+                expected
+            );
+        }
         assert_eq!(
             "unknown".parse::<EnvMode>(),
             Err("expected one of: loose, strict".into())
         );
 
-        assert_eq!("auto".parse(), Ok(LogOrder::Auto));
-        assert_eq!("stream".parse(), Ok(LogOrder::Stream));
-        assert_eq!("grouped".parse(), Ok(LogOrder::Grouped));
+        for (wire, expected, tui_compatible) in [
+            ("auto", LogOrder::Auto, true),
+            ("stream", LogOrder::Stream, false),
+            ("grouped", LogOrder::Grouped, false),
+        ] {
+            assert_eq!(wire.parse(), Ok(expected));
+            assert_eq!(expected.to_string(), wire);
+            assert_eq!(expected.compatible_with_tui(), tui_compatible);
+            assert_eq!(serde_json::to_value(expected).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_value::<LogOrder>(serde_json::json!(wire)).unwrap(),
+                expected
+            );
+        }
         assert_eq!("StReAm".parse(), Ok(LogOrder::Stream));
         assert_eq!("GROUPED".parse(), Ok(LogOrder::Grouped));
         assert_eq!(
@@ -773,51 +778,69 @@ mod tests {
             Err("invalid log order: sideways".into())
         );
 
-        assert_eq!("auto".parse(), Ok(LogPrefix::Auto));
-        assert_eq!("none".parse(), Ok(LogPrefix::None));
-        assert_eq!("task".parse(), Ok(LogPrefix::Task));
+        for (wire, expected) in [
+            ("auto", LogPrefix::Auto),
+            ("none", LogPrefix::None),
+            ("task", LogPrefix::Task),
+        ] {
+            assert_eq!(wire.parse(), Ok(expected));
+            assert_eq!(expected.to_string(), wire);
+            assert_eq!(serde_json::to_value(expected).unwrap(), wire);
+        }
         assert_eq!(
             "blah".parse::<LogPrefix>(),
             Err("invalid log prefix: blah".into())
         );
 
-        assert_eq!("full".parse(), Ok(OutputLogsMode::Full));
-        assert_eq!("none".parse(), Ok(OutputLogsMode::None));
-        assert_eq!("hash-only".parse(), Ok(OutputLogsMode::HashOnly));
-        assert_eq!("new-only".parse(), Ok(OutputLogsMode::NewOnly));
-        assert_eq!("errors-only".parse(), Ok(OutputLogsMode::ErrorsOnly));
+        for (wire, expected) in [
+            ("full", OutputLogsMode::Full),
+            ("none", OutputLogsMode::None),
+            ("hash-only", OutputLogsMode::HashOnly),
+            ("new-only", OutputLogsMode::NewOnly),
+            ("errors-only", OutputLogsMode::ErrorsOnly),
+        ] {
+            assert_eq!(wire.parse(), Ok(expected));
+            assert_eq!(expected.to_string(), wire);
+            assert_eq!(serde_json::to_value(expected).unwrap(), wire);
+        }
         assert_eq!(
             "everything".parse::<OutputLogsMode>(),
             Err("invalid output logs mode: everything".into())
         );
 
-        assert_eq!("tui".parse(), Ok(UIMode::Tui));
-        assert_eq!("stream".parse(), Ok(UIMode::Stream));
-        assert_eq!(
-            "stream-with-experimental-timestamps".parse(),
-            Ok(UIMode::StreamWithTimestamps)
-        );
-        assert!(!UIMode::Tui.should_include_timestamps());
-        assert!(!UIMode::Stream.should_include_timestamps());
-        assert!(UIMode::StreamWithTimestamps.should_include_timestamps());
+        for (wire, expected, use_tui, timestamps) in [
+            ("tui", UIMode::Tui, true, false),
+            ("stream", UIMode::Stream, false, false),
+            (
+                "stream-with-experimental-timestamps",
+                UIMode::StreamWithTimestamps,
+                false,
+                true,
+            ),
+        ] {
+            assert_eq!(wire.parse(), Ok(expected));
+            assert_eq!(expected.to_string(), wire);
+            assert_eq!(expected.use_tui(), use_tui);
+            assert_eq!(expected.should_include_timestamps(), timestamps);
+            assert_eq!(serde_json::to_value(expected).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_value::<UIMode>(serde_json::json!(wire)).unwrap(),
+                expected
+            );
+        }
         assert_eq!(
             "fancy".parse::<UIMode>(),
             Err("invalid UI mode: fancy".into())
         );
 
-        assert_eq!("text".parse(), Ok(DryRunMode::Text));
-        assert_eq!("json".parse(), Ok(DryRunMode::Json));
+        for (wire, expected) in [("text", DryRunMode::Text), ("json", DryRunMode::Json)] {
+            assert_eq!(wire.parse(), Ok(expected));
+            assert_eq!(expected.to_string(), wire);
+        }
         assert_eq!(
             "yaml".parse::<DryRunMode>(),
             Err("invalid dry-run mode: yaml".into())
         );
-    }
-
-    #[test]
-    fn task_outputs_default() {
-        let outputs = TaskOutputs::default();
-        assert!(outputs.inclusions.is_empty());
-        assert!(outputs.exclusions.is_empty());
     }
 
     #[test]
@@ -838,28 +861,24 @@ mod tests {
     }
 
     #[test]
-    fn task_inputs_default() {
-        let inputs = TaskInputs::default();
-        assert!(inputs.globs.is_empty());
-        assert!(!inputs.default);
+    fn task_inputs_constructors_and_defaults() {
+        let default = TaskInputs::default();
+        assert!(default.globs.is_empty());
+        assert!(!default.default);
+        assert!(default.eager);
+
+        let explicit = TaskInputs::new(vec!["src/**".to_string()]);
+        assert_eq!(explicit.globs, vec!["src/**".to_string()]);
+        assert!(!explicit.default);
+        assert!(explicit.eager);
+
+        let with_default = explicit.with_default(true);
+        assert_eq!(with_default.globs, vec!["src/**".to_string()]);
+        assert!(with_default.default);
     }
 
     #[test]
-    fn task_inputs_new() {
-        let inputs = TaskInputs::new(vec!["src/**".to_string()]);
-        assert_eq!(inputs.globs, vec!["src/**".to_string()]);
-        assert!(!inputs.default);
-    }
-
-    #[test]
-    fn task_inputs_with_default() {
-        let inputs = TaskInputs::new(vec!["src/**".to_string()]).with_default(true);
-        assert_eq!(inputs.globs, vec!["src/**".to_string()]);
-        assert!(inputs.default);
-    }
-
-    #[test]
-    fn test_task_log_filename() {
+    fn legacy_task_log_paths_escape_colons() {
         assert_eq!(task_log_filename("build"), "turbo-build.log");
         assert_eq!(
             task_log_filename("build:prod"),
@@ -869,15 +888,14 @@ mod tests {
             task_log_filename("build:prod:extra"),
             "turbo-build$colon$prod$colon$extra.log"
         );
-    }
-
-    #[test]
-    fn test_sharable_workspace_relative_log_file() {
-        let path = sharable_workspace_relative_log_file("build", None);
-        assert_eq!(path.as_str(), ".turbo/turbo-build.log");
-
-        let path = sharable_workspace_relative_log_file("build:prod", None);
-        assert_eq!(path.as_str(), ".turbo/turbo-build$colon$prod.log");
+        assert_eq!(
+            sharable_workspace_relative_log_file("build", None).as_str(),
+            ".turbo/turbo-build.log"
+        );
+        assert_eq!(
+            sharable_workspace_relative_log_file("build:prod", None).as_str(),
+            ".turbo/turbo-build$colon$prod.log"
+        );
     }
 
     #[test]
@@ -987,28 +1005,7 @@ mod tests {
     }
 
     #[test]
-    fn test_hashable_outputs_includes_log_file() {
-        let task_def = TaskDefinition {
-            outputs: TaskOutputs {
-                inclusions: vec!["dist/**".to_string()],
-                exclusions: vec!["dist/temp".to_string()],
-            },
-            ..Default::default()
-        };
-
-        let result = task_def.hashable_outputs("build", None);
-
-        assert!(
-            result
-                .inclusions
-                .contains(&".turbo/turbo-build.log".to_string())
-        );
-        assert!(result.inclusions.contains(&"dist/**".to_string()));
-        assert_eq!(result.exclusions, vec!["dist/temp".to_string()]);
-    }
-
-    #[test]
-    fn test_hashable_outputs_sorts_outputs() {
+    fn hashable_outputs_includes_escaped_log_file_and_sorts_outputs() {
         let task_def = TaskDefinition {
             outputs: TaskOutputs {
                 inclusions: vec!["z-output".to_string(), "a-output".to_string()],
@@ -1018,7 +1015,6 @@ mod tests {
         };
 
         let result = task_def.hashable_outputs("build", None);
-
         assert_eq!(
             result.inclusions,
             vec![
@@ -1029,41 +1025,34 @@ mod tests {
         );
         assert_eq!(
             result.exclusions,
-            vec!["a-exclude".to_string(), "z-exclude".to_string(),]
+            vec!["a-exclude".to_string(), "z-exclude".to_string()]
+        );
+
+        let escaped = TaskDefinition::default().hashable_outputs("build:prod", None);
+        assert_eq!(
+            escaped.inclusions,
+            vec![".turbo/turbo-build$colon$prod.log".to_string()]
         );
     }
 
     #[test]
-    fn test_hashable_outputs_escapes_colons() {
-        let task_def = TaskDefinition::default();
-        let result = task_def.hashable_outputs("build:prod", None);
-
-        assert!(
-            result
-                .inclusions
-                .contains(&".turbo/turbo-build$colon$prod.log".to_string())
-        );
-    }
-
-    #[test]
-    fn test_task_outputs_ext_is_empty() {
-        let outputs = TaskOutputs {
-            inclusions: vec![],
-            exclusions: vec![],
-        };
+    fn task_outputs_default_and_is_empty() {
+        let outputs = TaskOutputs::default();
+        assert!(outputs.inclusions.is_empty());
+        assert!(outputs.exclusions.is_empty());
         assert!(outputs.is_empty());
 
-        let outputs = TaskOutputs {
+        let with_inclusions = TaskOutputs {
             inclusions: vec!["dist/**".to_string()],
             exclusions: vec![],
         };
-        assert!(!outputs.is_empty());
+        assert!(!with_inclusions.is_empty());
 
-        let outputs = TaskOutputs {
+        let with_exclusions = TaskOutputs {
             inclusions: vec![],
             exclusions: vec!["node_modules".to_string()],
         };
-        assert!(!outputs.is_empty());
+        assert!(!with_exclusions.is_empty());
     }
 
     #[test]
