@@ -307,7 +307,7 @@ impl GitRepo {
         let turbo_root = spec.turbo_root();
         let package_path = spec.package_path();
         let full_pkg_path = turbo_root.resolve(package_path);
-        self.root().anchor(&full_pkg_path)?;
+        let git_relative_pkg = self.root().anchor(&full_pkg_path)?;
 
         let policy = crate::input_selection::HashPolicy::with_attrs(
             turbo_root,
@@ -315,7 +315,12 @@ impl GitRepo {
             self.git_attrs(),
             self.slowest_files.as_ref(),
         );
-        match self.repo_index.as_deref() {
+        // RepoGitIndex enumerates paths without following symlinks, so a package
+        // reached through a symlink has no entries under its logical prefix.
+        let use_repo_index = self.repo_index.as_deref().filter(|_| {
+            !(spec.uses_default_files() && path_traverses_symlink(self.root(), &git_relative_pkg))
+        });
+        match use_repo_index {
             Some(index) => {
                 let files = crate::input_selection::select(spec, index)?;
                 crate::input_selection::hash(&files, index, &policy)
@@ -453,6 +458,17 @@ impl GitRepo {
 
         Ok(())
     }
+}
+
+fn path_traverses_symlink(root: &AbsoluteSystemPath, relative: &AnchoredSystemPath) -> bool {
+    let mut current = root.as_std_path().to_path_buf();
+    for component in relative.as_path().components() {
+        current.push(component);
+        if std::fs::symlink_metadata(&current).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

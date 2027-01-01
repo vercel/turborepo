@@ -119,11 +119,20 @@ impl GlobRoutingIndex {
         self.free_ids.push(id);
     }
 
+    #[cfg(test)]
     fn matches(&self, path: &RelativeUnixPath) -> bool {
         self.candidates(path).into_iter().any(|id| {
             self.glob_sets[id]
                 .as_ref()
                 .is_some_and(|set| set.matches(path))
+        })
+    }
+
+    fn matches_event(&self, path: &RelativeUnixPath, may_be_directory: bool) -> bool {
+        self.candidates(path).into_iter().any(|id| {
+            self.glob_sets[id]
+                .as_ref()
+                .is_some_and(|set| set.matches_or_affects_subtree(path, may_be_directory))
         })
     }
 
@@ -138,8 +147,10 @@ impl GlobRoutingIndex {
         }
 
         let mut node = &self.root;
+        let mut reached_end = true;
         for component in components {
             let Some(child) = node.children.get(component) else {
+                reached_end = false;
                 break;
             };
             node = child;
@@ -147,8 +158,20 @@ impl GlobRoutingIndex {
                 candidates.insert(id);
             }
         }
+        if reached_end {
+            collect_subtree_glob_sets(node, &mut candidates);
+        }
 
         candidates.into_iter().collect()
+    }
+}
+
+fn collect_subtree_glob_sets(node: &RouteNode, candidates: &mut HashSet<usize>) {
+    for child in node.children.values() {
+        for &id in &child.glob_sets {
+            candidates.insert(id);
+        }
+        collect_subtree_glob_sets(child, candidates);
     }
 }
 
@@ -170,20 +193,81 @@ fn remove_route<'a>(
     node.children.is_empty() && node.glob_sets.is_empty()
 }
 
+fn literal_prefix_components(raw: &str) -> impl Iterator<Item = String> + '_ {
+    raw.split('/')
+        .take_while(|component| {
+            !component
+                .chars()
+                .any(|character| matches!(character, '*' | '?' | '[' | ']' | '{' | '}'))
+        })
+        .filter(|component| !component.is_empty() && *component != ".")
+        .map(|component| component.replace("\\:", ":"))
+}
+
 fn literal_prefix(raw: &str) -> PathBuf {
-    let mut prefix = PathBuf::new();
-    for component in raw.split('/') {
-        if component
-            .chars()
-            .any(|character| matches!(character, '*' | '?' | '[' | ']' | '{' | '}'))
-        {
-            break;
-        }
-        if !component.is_empty() && component != "." {
-            prefix.push(component.replace("\\:", ":"));
+    literal_prefix_components(raw).collect()
+}
+
+fn path_is_ancestor_of_literal_prefix(path: &RelativeUnixPath, raw_glob: &str) -> bool {
+    let path_str = path.as_str();
+    if path_str.is_empty() {
+        return false;
+    }
+    let mut path_parts = path_str.split('/');
+    let mut prefix_parts = literal_prefix_components(raw_glob);
+    loop {
+        match (path_parts.next(), prefix_parts.next()) {
+            (Some(p), Some(pref)) if p == pref => continue,
+            (None, _) => return true,
+            _ => return false,
         }
     }
-    prefix
+}
+
+fn literal_prefix_is_ancestor_of_path(raw_glob: &str, path: &RelativeUnixPath) -> bool {
+    let path_str = path.as_str();
+    if path_str.is_empty() {
+        return false;
+    }
+    let mut prefix_parts = literal_prefix_components(raw_glob);
+    let mut path_parts = path_str.split('/');
+    loop {
+        match (prefix_parts.next(), path_parts.next()) {
+            (Some(pref), Some(p)) if pref == p => continue,
+            (None, _) => return true,
+            _ => return false,
+        }
+    }
+}
+
+pub(crate) fn path_may_be_directory(path: &std::path::Path) -> bool {
+    !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+}
+
+fn glob_affected_by_directory(
+    raw_glob: &str,
+    path: &RelativeUnixPath,
+    may_be_directory: bool,
+) -> bool {
+    if path_is_ancestor_of_literal_prefix(path, raw_glob) {
+        return true;
+    }
+    if !may_be_directory || !literal_prefix_is_ancestor_of_path(raw_glob, path) {
+        return false;
+    }
+    if raw_glob.contains("**") {
+        return true;
+    }
+    let glob_components = raw_glob
+        .split('/')
+        .filter(|component| !component.is_empty() && *component != ".")
+        .count();
+    let path_components = path
+        .as_str()
+        .split('/')
+        .filter(|component| !component.is_empty())
+        .count();
+    path_components < glob_components
 }
 
 #[derive(Clone)]
@@ -220,6 +304,19 @@ impl GlobSet {
 
     pub fn matches(&self, input: &RelativeUnixPath) -> bool {
         self.include.values().any(|glob| glob.is_match(input)) && !self.is_excluded(input)
+    }
+
+    pub(crate) fn matches_or_affects_subtree(
+        &self,
+        input: &RelativeUnixPath,
+        may_be_directory: bool,
+    ) -> bool {
+        if self.is_excluded(input) {
+            return false;
+        }
+        self.include.iter().any(|(raw, glob)| {
+            glob.is_match(input) || glob_affected_by_directory(raw, input, may_be_directory)
+        })
     }
 
     fn is_excluded(&self, input: &RelativeUnixPath) -> bool {
@@ -697,10 +794,13 @@ fn dynamic_watch_scope(
             return false;
         };
         let relative_path = relative_path.to_unix();
+        let may_be_directory = path_may_be_directory(path.as_std_path());
         let state = state
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.routing_index.matches(&relative_path)
+        state
+            .routing_index
+            .matches_event(&relative_path, may_be_directory)
     })
 }
 
@@ -967,6 +1067,7 @@ fn invalidate_path_candidates(
         .collect::<HashSet<_>>();
     let mut inspected = 0;
     let mut invalidations: HashMap<Hash, Vec<String>> = HashMap::new();
+    let may_be_directory = path_may_be_directory(root.join_unix_path(path).as_std_path());
 
     for glob_str in &candidate_globs {
         let remove_status = {
@@ -974,7 +1075,8 @@ fn invalidate_path_candidates(
                 continue;
             };
             inspected += 1;
-            if !glob.is_match(path) {
+            if !glob.is_match(path) && !glob_affected_by_directory(glob_str, path, may_be_directory)
+            {
                 continue;
             }
 

@@ -9,6 +9,8 @@
 #![allow(clippy::disallowed_macros)]
 
 mod debouncer;
+#[cfg(test)]
+mod fresh_equivalence_tests;
 pub mod globwatcher;
 pub mod hash_watcher;
 mod package_changes;
