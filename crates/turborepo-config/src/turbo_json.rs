@@ -216,28 +216,30 @@ mod test {
     use super::*;
     use crate::CONFIG_FILE;
 
+    fn parse_turbo_json(value: serde_json::Value) -> RawTurboJson {
+        RawRootTurboJson::parse(&serde_json::to_string_pretty(&value).unwrap(), "turbo.json")
+            .unwrap()
+            .try_into()
+            .unwrap()
+    }
+
     fn resolved(turbo_json: &RawTurboJson) -> ResolvedConfig {
         turbo_json_to_config_layer(turbo_json).unwrap().into()
     }
 
     #[test]
-    fn test_reads_from_default() {
+    fn test_reads_from_default_and_retains_source_path() {
         let tmpdir = tempdir().unwrap();
         let repo_root = AbsoluteSystemPath::new(tmpdir.path().to_str().unwrap()).unwrap();
+        let path = repo_root.join_component(CONFIG_FILE);
+        path.create_with_contents(r#"{"daemon": false}"#).unwrap();
 
-        let existing_config = ResolvedConfig::default();
-        repo_root
-            .join_component(CONFIG_FILE)
-            .create_with_contents(
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "daemon": false
-                }))
-                .unwrap(),
-            )
-            .unwrap();
+        let root = load_root_config(repo_root, &ResolvedConfig::default())
+            .unwrap()
+            .expect("expected a root config");
+        assert_eq!(root.path, path);
 
-        let root = load_root_config(repo_root, &existing_config).unwrap();
-        let config: ResolvedConfig = configuration_layer_from_root(root.as_ref()).unwrap().into();
+        let config: ResolvedConfig = configuration_layer_from_root(Some(&root)).unwrap().into();
         assert_eq!(config.configured_daemon(), Some(false));
         assert_eq!(config.daemon(), None);
     }
@@ -259,16 +261,14 @@ mod test {
         }
         .into();
         root_turbo_json_path
-            .create_with_contents(
-                serde_json::to_string_pretty(&json!({
-                    "daemon": false
-                }))
-                .unwrap(),
-            )
+            .create_with_contents(r#"{"daemon": false}"#)
             .unwrap();
 
-        let root = load_root_config(repo_root, &existing_config).unwrap();
-        let config: ResolvedConfig = configuration_layer_from_root(root.as_ref()).unwrap().into();
+        let root = load_root_config(repo_root, &existing_config)
+            .unwrap()
+            .expect("expected a custom root config");
+        assert_eq!(root.path, root_turbo_json_path);
+        let config: ResolvedConfig = configuration_layer_from_root(Some(&root)).unwrap().into();
         assert_eq!(config.configured_daemon(), Some(false));
         assert_eq!(config.daemon(), None);
     }
@@ -283,22 +283,6 @@ mod test {
 
         let config = configuration_layer_from_root(root.as_ref()).unwrap();
         assert_eq!(config.daemon, None);
-    }
-
-    #[test]
-    fn test_load_root_config_retains_source_path() {
-        let tmpdir = tempdir().unwrap();
-        let repo_root = AbsoluteSystemPath::new(tmpdir.path().to_str().unwrap()).unwrap();
-        let path = repo_root.join_component(CONFIG_FILE);
-        path.create_with_contents(r#"{"daemon": false}"#).unwrap();
-
-        let root = load_root_config(repo_root, &ResolvedConfig::default())
-            .unwrap()
-            .expect("expected a root config");
-        assert_eq!(root.path, path);
-
-        let config = configuration_layer_from_root(Some(&root)).unwrap();
-        assert_eq!(config.daemon, Some(false));
     }
 
     #[test]
@@ -371,26 +355,19 @@ mod test {
         let login_url = "localhost:3001";
         let team_slug = "acme-packers";
         let team_id = "id-123";
-        let turbo_json = RawRootTurboJson::parse(
-            &serde_json::to_string_pretty(&json!({
-                "remoteCache": {
-                    "enabled": true,
-                    "timeout": timeout,
-                    "uploadTimeout": upload_timeout,
-                    "apiUrl": api_url,
-                    "loginUrl": login_url,
-                    "teamSlug": team_slug,
-                    "teamId": team_id,
-                    "signature": true,
-                    "preflight": true
-                }
-            }))
-            .unwrap(),
-            "junk",
-        )
-        .unwrap()
-        .try_into()
-        .unwrap();
+        let turbo_json = parse_turbo_json(json!({
+            "remoteCache": {
+                "enabled": true,
+                "timeout": timeout,
+                "uploadTimeout": upload_timeout,
+                "apiUrl": api_url,
+                "loginUrl": login_url,
+                "teamSlug": team_slug,
+                "teamId": team_id,
+                "signature": true,
+                "preflight": true
+            }
+        }));
         let config = resolved(&turbo_json);
         assert!(config.enabled());
         assert_eq!(config.timeout(), timeout);
@@ -403,56 +380,28 @@ mod test {
         assert!(config.preflight());
     }
 
-    #[test_case(None, false)]
-    #[test_case(Some(false), false)]
-    #[test_case(Some(true), true)]
-    fn test_dangerously_disable_package_manager_check(value: Option<bool>, expected: bool) {
-        let turbo_json = RawRootTurboJson::parse(
-            &serde_json::to_string_pretty(
-                &(if let Some(value) = value {
-                    json!({
-                        "dangerouslyDisablePackageManagerCheck": value
-                    })
-                } else {
-                    json!({})
-                }),
-            )
-            .unwrap(),
-            "turbo.json",
-        )
-        .unwrap()
-        .try_into()
-        .unwrap();
-        let config = resolved(&turbo_json);
-        assert_eq!(config.allow_no_package_manager(), expected);
-    }
-
     #[test]
-    fn test_no_update_notifier() {
-        let turbo_json = RawRootTurboJson::parse(
-            &serde_json::to_string_pretty(&json!({
-                "noUpdateNotifier": true
-            }))
-            .unwrap(),
-            "turbo.json",
-        )
-        .unwrap()
-        .try_into()
-        .unwrap();
-        let config = resolved(&turbo_json);
+    fn test_root_boolean_settings() {
+        let empty = resolved(&parse_turbo_json(json!({})));
+        assert!(!empty.allow_no_package_manager());
+        assert!(!empty.no_update_notifier());
+        assert!(!empty.agent_guidance());
 
-        assert!(config.no_update_notifier());
-    }
+        let disabled = resolved(&parse_turbo_json(json!({
+            "dangerouslyDisablePackageManagerCheck": false,
+            "noUpdateNotifier": false,
+            "agentGuidance": false
+        })));
+        assert!(!disabled.allow_no_package_manager());
+        assert!(!disabled.no_update_notifier());
+        assert!(!disabled.agent_guidance());
 
-    #[test]
-    fn test_agent_guidance_defaults_to_disabled() {
-        let turbo_json = RawRootTurboJson::parse("{}", "turbo.json")
-            .unwrap()
-            .try_into()
-            .unwrap();
-        let config = resolved(&turbo_json);
-
-        assert!(!config.agent_guidance());
+        let enabled = resolved(&parse_turbo_json(json!({
+            "dangerouslyDisablePackageManagerCheck": true,
+            "noUpdateNotifier": true
+        })));
+        assert!(enabled.allow_no_package_manager());
+        assert!(enabled.no_update_notifier());
     }
 
     #[test_case("turbo.json", r#"{"agentGuidance": false}"#)]
@@ -476,9 +425,17 @@ mod test {
     }
 
     #[test]
-    fn test_experimental_observability_otel_with_future_flag_disabled() {
-        let turbo_json = RawRootTurboJson::parse(
-            &serde_json::to_string_pretty(&json!({
+    fn test_experimental_observability_requires_future_flag() {
+        for input in [
+            json!({
+                "experimentalObservability": {
+                    "otel": {
+                        "enabled": true,
+                        "endpoint": "https://example.com/otel"
+                    }
+                }
+            }),
+            json!({
                 "futureFlags": {
                     "experimentalObservability": false
                 },
@@ -488,54 +445,73 @@ mod test {
                         "endpoint": "https://example.com/otel"
                     }
                 }
-            }))
-            .unwrap(),
-            "turbo.json",
-        )
-        .unwrap()
-        .try_into()
-        .unwrap();
-        let config = resolved(&turbo_json);
-        assert_eq!(config.experimental_observability(), None);
+            }),
+        ] {
+            let config = resolved(&parse_turbo_json(input));
+            assert_eq!(config.experimental_observability(), None);
+        }
     }
 
     #[test]
-    fn test_experimental_observability_otel_with_future_flag_enabled() {
+    fn test_experimental_observability_otel_fields() {
         let endpoint = "https://example.com/otel";
-        let turbo_json = RawRootTurboJson::parse(
-            &serde_json::to_string_pretty(&json!({
-                "futureFlags": {
-                    "experimentalObservability": true
-                },
-                "experimentalObservability": {
-                    "otel": {
-                        "enabled": true,
-                        "endpoint": endpoint,
-                        "protocol": "grpc",
-                        "timeoutMs": 5000,
-                        "metrics": {
-                            "taskAttributes": {
-                                "id": true,
-                                "hashes": false
-                            }
+        let turbo_json = parse_turbo_json(json!({
+            "futureFlags": {
+                "experimentalObservability": true
+            },
+            "experimentalObservability": {
+                "otel": {
+                    "enabled": true,
+                    "endpoint": endpoint,
+                    "protocol": "grpc",
+                    "timeoutMs": 5000,
+                    "headers": {
+                        "Authorization": "Bearer token123",
+                        "X-Custom-Header": "custom-value"
+                    },
+                    "resource": {
+                        "service.name": "turborepo",
+                        "service.version": "1.0.0"
+                    },
+                    "metrics": {
+                        "taskAttributes": {
+                            "id": true,
+                            "hashes": false
                         }
                     }
                 }
-            }))
-            .unwrap(),
-            "turbo.json",
-        )
-        .unwrap()
-        .try_into()
-        .unwrap();
+            }
+        }));
         let config = resolved(&turbo_json);
-        let observability_config = config.experimental_observability();
-        assert!(observability_config.is_some());
-        let otel_config = observability_config.unwrap().otel.as_ref().unwrap();
+        let otel_config = config
+            .experimental_observability()
+            .and_then(|obs| obs.otel.as_ref())
+            .expect("expected otel config");
         assert_eq!(otel_config.enabled, Some(true));
-        assert_eq!(otel_config.endpoint.as_ref(), Some(&endpoint.to_string()));
+        assert_eq!(otel_config.endpoint.as_deref(), Some(endpoint));
         assert_eq!(otel_config.protocol, Some(ExperimentalOtelProtocol::Grpc));
         assert_eq!(otel_config.timeout_ms, Some(5000));
+
+        let headers = otel_config.headers.as_ref().unwrap();
+        assert_eq!(
+            headers.get("Authorization").map(String::as_str),
+            Some("Bearer token123")
+        );
+        assert_eq!(
+            headers.get("X-Custom-Header").map(String::as_str),
+            Some("custom-value")
+        );
+
+        let resource = otel_config.resource.as_ref().unwrap();
+        assert_eq!(
+            resource.get("service.name").map(String::as_str),
+            Some("turborepo")
+        );
+        assert_eq!(
+            resource.get("service.version").map(String::as_str),
+            Some("1.0.0")
+        );
+
         let task_attributes = otel_config
             .metrics
             .as_ref()
@@ -546,78 +522,8 @@ mod test {
     }
 
     #[test]
-    fn test_experimental_observability_without_future_flag() {
-        let turbo_json = RawRootTurboJson::parse(
-            &serde_json::to_string_pretty(&json!({
-                "experimentalObservability": {
-                    "otel": {
-                        "enabled": true,
-                        "endpoint": "https://example.com/otel"
-                    }
-                }
-            }))
-            .unwrap(),
-            "turbo.json",
-        )
-        .unwrap()
-        .try_into()
-        .unwrap();
-        let config = resolved(&turbo_json);
-        assert_eq!(config.experimental_observability(), None);
-    }
-
-    #[test]
-    fn test_experimental_observability_otel_with_headers_and_resource() {
-        let turbo_json = RawRootTurboJson::parse(
-            &serde_json::to_string_pretty(&json!({
-                "futureFlags": {
-                    "experimentalObservability": true
-                },
-                "experimentalObservability": {
-                    "otel": {
-                        "enabled": true,
-                        "endpoint": "https://example.com/otel",
-                        "headers": {
-                            "Authorization": "Bearer token123",
-                            "X-Custom-Header": "custom-value"
-                        },
-                        "resource": {
-                            "service.name": "turborepo",
-                            "service.version": "1.0.0"
-                        }
-                    }
-                }
-            }))
-            .unwrap(),
-            "turbo.json",
-        )
-        .unwrap()
-        .try_into()
-        .unwrap();
-        let config = resolved(&turbo_json);
-        let observability_config = config.experimental_observability();
-        assert!(observability_config.is_some());
-        let otel_config = observability_config.unwrap().otel.as_ref().unwrap();
-        assert_eq!(otel_config.enabled, Some(true));
-
-        let headers = otel_config.headers.as_ref().unwrap();
-        assert_eq!(
-            headers.get("Authorization"),
-            Some(&"Bearer token123".to_string())
-        );
-        assert_eq!(
-            headers.get("X-Custom-Header"),
-            Some(&"custom-value".to_string())
-        );
-
-        let resource = otel_config.resource.as_ref().unwrap();
-        assert_eq!(resource.get("service.name"), Some(&"turborepo".to_string()));
-        assert_eq!(resource.get("service.version"), Some(&"1.0.0".to_string()));
-    }
-
-    #[test]
     fn test_otel_prune_roundtrip_omits_none_fields() {
-        let input = json!({
+        let turbo_json = parse_turbo_json(json!({
             "futureFlags": {
                 "experimentalObservability": true
             },
@@ -642,13 +548,7 @@ mod test {
                     "useRemoteCacheToken": true
                 }
             }
-        });
-
-        let turbo_json: turborepo_turbo_json::RawTurboJson =
-            RawRootTurboJson::parse(&serde_json::to_string_pretty(&input).unwrap(), "turbo.json")
-                .unwrap()
-                .try_into()
-                .unwrap();
+        }));
 
         let serialized = serde_json::to_string_pretty(&turbo_json).unwrap();
 
@@ -657,11 +557,10 @@ mod test {
             "serialized output should not contain null for omitted fields, got:\n{serialized}"
         );
 
-        let reparsed: turborepo_turbo_json::RawTurboJson =
-            RawRootTurboJson::parse(&serialized, "turbo.json")
-                .unwrap()
-                .try_into()
-                .unwrap();
+        let reparsed: RawTurboJson = RawRootTurboJson::parse(&serialized, "turbo.json")
+            .unwrap()
+            .try_into()
+            .unwrap();
 
         let config = resolved(&reparsed);
         let otel = config
@@ -677,102 +576,41 @@ mod test {
     }
 
     #[test]
-    fn test_cache_max_age_from_turbo_json() {
-        let turbo_json = RawRootTurboJson::parse(
-            &serde_json::to_string_pretty(&json!({
-                "cacheMaxAge": "7d"
-            }))
-            .unwrap(),
-            "turbo.json",
-        )
-        .unwrap()
-        .try_into()
-        .unwrap();
-        let config = resolved(&turbo_json);
+    fn test_cache_limits_from_root_and_global_config() {
+        let empty = resolved(&parse_turbo_json(json!({})));
+        assert_eq!(empty.cache_max_age().unwrap(), None);
+        assert_eq!(empty.cache_max_size().unwrap(), None);
+
+        let root_level = resolved(&parse_turbo_json(json!({
+            "cacheMaxAge": "7d",
+            "cacheMaxSize": "10GB"
+        })));
         assert_eq!(
-            config.cache_max_age().unwrap(),
+            root_level.cache_max_age().unwrap(),
             Some(std::time::Duration::from_secs(7 * 86_400))
         );
-    }
-
-    #[test]
-    fn test_cache_max_age_from_global_config() {
-        let mut turbo_json: RawTurboJson = RawRootTurboJson::parse(
-            &serde_json::to_string_pretty(&json!({
-                "futureFlags": {
-                    "globalConfiguration": true
-                },
-                "global": {
-                    "cacheMaxAge": "24h"
-                }
-            }))
-            .unwrap(),
-            "turbo.json",
-        )
-        .unwrap()
-        .try_into()
-        .unwrap();
-        turbo_json.resolve_global_config();
-        let config = resolved(&turbo_json);
         assert_eq!(
-            config.cache_max_age().unwrap(),
-            Some(std::time::Duration::from_secs(24 * 3_600))
-        );
-    }
-
-    #[test]
-    fn test_cache_max_age_not_set() {
-        let turbo_json = RawRootTurboJson::parse(
-            &serde_json::to_string_pretty(&json!({})).unwrap(),
-            "turbo.json",
-        )
-        .unwrap()
-        .try_into()
-        .unwrap();
-        let config = resolved(&turbo_json);
-        assert_eq!(config.cache_max_age().unwrap(), None);
-    }
-
-    #[test]
-    fn test_cache_max_size_from_turbo_json() {
-        let turbo_json = RawRootTurboJson::parse(
-            &serde_json::to_string_pretty(&json!({
-                "cacheMaxSize": "10GB"
-            }))
-            .unwrap(),
-            "turbo.json",
-        )
-        .unwrap()
-        .try_into()
-        .unwrap();
-        let config = resolved(&turbo_json);
-        assert_eq!(
-            config.cache_max_size().unwrap(),
+            root_level.cache_max_size().unwrap(),
             Some(10 * 1024 * 1024 * 1024)
         );
-    }
 
-    #[test]
-    fn test_cache_max_size_from_global_config() {
-        let mut turbo_json: RawTurboJson = RawRootTurboJson::parse(
-            &serde_json::to_string_pretty(&json!({
-                "futureFlags": {
-                    "globalConfiguration": true
-                },
-                "global": {
-                    "cacheMaxSize": "5GB"
-                }
-            }))
-            .unwrap(),
-            "turbo.json",
-        )
-        .unwrap()
-        .try_into()
-        .unwrap();
-        turbo_json.resolve_global_config();
-        let config = resolved(&turbo_json);
+        let mut global_block = parse_turbo_json(json!({
+            "futureFlags": {
+                "globalConfiguration": true
+            },
+            "global": {
+                "cacheMaxAge": "24h",
+                "cacheMaxSize": "5GB"
+            }
+        }));
+        global_block.resolve_global_config();
+        let from_global = resolved(&global_block);
         assert_eq!(
-            config.cache_max_size().unwrap(),
+            from_global.cache_max_age().unwrap(),
+            Some(std::time::Duration::from_secs(24 * 3_600))
+        );
+        assert_eq!(
+            from_global.cache_max_size().unwrap(),
             Some(5 * 1024 * 1024 * 1024)
         );
     }
