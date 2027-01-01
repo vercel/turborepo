@@ -102,11 +102,7 @@ fn fixture_process() {
             assert!(message.contains("--no-frozen--update-lock"), "{message}");
             assert_eq!(u.hits(), 0);
             assert_eq!(state(f.owned.root()), before);
-
-            assert_eq!(f.run(&u, LOCAL).unwrap(), 0);
-            assert_eq!(selected(&f).tools()["node"].version, "24.0.0");
-            assert!(f.manifest().is_some());
-            untouched(&f);
+            assert!(!f.owned.root().join("turbo.lock").exists());
 
             assert_eq!(
                 f.run(&u, &["--tools-only", "--no-frozen", "--update-lock"])
@@ -114,6 +110,16 @@ fn fixture_process() {
                 0
             );
             assert!(f.owned.root().join("turbo.lock").exists());
+            assert_eq!(selected(&f).tools()["node"].version, "24.0.0");
+            assert!(f.manifest().is_some());
+            untouched(&f);
+
+            let f = fresh();
+            assert!(!f.owned.root().join("turbo.lock").exists());
+            assert_eq!(f.run(&u, LOCAL).unwrap(), 0);
+            assert!(f.owned.root().join("turbo.lock").exists());
+            assert_eq!(selected(&f).tools()["node"].version, "24.0.0");
+            assert!(f.manifest().is_some());
             untouched(&f);
 
             fs::write(

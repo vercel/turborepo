@@ -788,14 +788,56 @@ mod tests {
             Err(Error::FrozenUpdateLock)
         ));
 
+        let force_offline = request(&["--force", "--offline"], false).unwrap();
+        assert!(!force_offline.tools_only());
+        assert!(matches!(
+            force_offline.validate(force_offline.tools_only()).unwrap(),
+            ValidatedRequest::Provision(ProvisionRequest::Offline(req))
+                if req.force()
+                    && req.lock() == turborepo_setup_engine::setup::LockedMode::Write
+                    && req.catalog_policy() == CatalogPolicy::Skip
+        ));
+
+        let force_tools_offline =
+            request(&["--force", "--tools-only", "--offline"], false).unwrap();
+        assert!(force_tools_offline.tools_only());
+        assert!(matches!(
+            force_tools_offline
+                .validate(force_tools_offline.tools_only())
+                .unwrap(),
+            ValidatedRequest::Provision(ProvisionRequest::Offline(req))
+                if req.force()
+                    && req.lock() == turborepo_setup_engine::setup::LockedMode::Write
+                    && req.catalog_policy() == CatalogPolicy::Skip
+        ));
+
+        for unsupported in [
+            &["--force", "--tools-only", "--plan", "--no-lock"][..],
+            &["--force", "--tools-only", "--no-lock"][..],
+            &["--force", "--tools-only", "--no-frozen", "--update-lock"][..],
+        ] {
+            let parsed = request(unsupported, false).unwrap();
+            assert!(
+                matches!(
+                    parsed.validate(parsed.tools_only()),
+                    Err(Error::NotImplemented)
+                ),
+                "expected NotImplemented for {unsupported:?}"
+            );
+        }
+
         for conflicting in [
             vec!["--plan", "--check"],
             vec!["--check", "--force"],
+            vec!["--force", "--check"],
             vec!["--check", "--update-lock"],
             vec!["--check", "--no-lock"],
             vec!["--frozen", "--no-frozen"],
+            vec!["--force", "--frozen", "--no-frozen"],
             vec!["--frozen", "--no-lock"],
+            vec!["--force", "--frozen", "--no-lock"],
             vec!["--frozen", "--update-lock"],
+            vec!["--force", "--frozen", "--update-lock"],
             vec!["--no-lock", "--update-lock"],
         ] {
             let words = ["turbo", "setup"]

@@ -18,7 +18,7 @@ fn assert_locked_traffic(f: &Fixture, u: &Upstream, rounds: usize) {
 }
 
 #[test]
-fn force_unimplemented_combination_never_mutates_or_requests() {
+fn force_rejected_combinations_never_mutate_or_request() {
     let f = Fixture::new();
     let u = Upstream::new(&f, false, None);
     let result = f.run(
@@ -26,6 +26,10 @@ fn force_unimplemented_combination_never_mutates_or_requests() {
         &["--force", "--tools-only", "--no-frozen", "--update-lock"],
     );
     assert!(matches!(result, Err(Error::NotImplemented)));
+    let offline_deps = f.run(&u, &["--force", "--offline"]);
+    assert!(matches!(offline_deps, Err(Error::Dependencies(_))));
+    let offline_missing = f.run(&u, &["--force", "--tools-only", "--offline"]);
+    assert!(matches!(offline_missing, Err(Error::OfflineMissing(_))));
     assert_eq!(u.hits(), 0);
     assert!(!f.owned.root().join(".turbo").exists());
     f.no_execution();

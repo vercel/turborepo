@@ -189,14 +189,19 @@ fn missing_and_damaged_trees_are_named_and_other_damage_rebuilds_from_the_store(
 
     let damaged = installed();
     let current = Installed::open(&damaged.owned).current().unwrap().unwrap();
-    turborepo_setup::test_support::damage(&current.tree("node").join("resource"), "damaged");
-    missing(&damaged, &empty, &["node"]);
+    fs::remove_file(current.tree("pnpm").join("dist/resource")).unwrap();
+    missing(&damaged, &empty, &["pnpm"]);
     damaged.no_execution();
 
     let rebuild = installed();
     let current = Installed::open(&rebuild.owned).current().unwrap().unwrap();
+    fs::remove_file(current.bin.join("pnpx")).unwrap();
+    installs_offline(&rebuild, &empty);
+    assert!(current.bin.join("pnpx").exists());
     fs::remove_dir_all(current.bin.parent().unwrap()).unwrap();
     installs_offline(&rebuild, &empty);
+    turborepo_setup::test_support::damage(&current.tree("node").join("resource"), "damaged");
+    missing(&rebuild, &empty, &["node"]);
     rebuild.no_execution();
     assert_eq!(empty.hits(), 0);
 }
@@ -274,6 +279,7 @@ fn declaration_drift_missing_lock_and_unsupported_offline_controls_never_resolve
         attempt(&f, &empty, &["--plan", "--tools-only", "--offline"]).unwrap(),
         0
     );
+    let before = snapshot(f.owned.root().parent().unwrap());
     let update = attempt(
         &f,
         &empty,
@@ -284,6 +290,7 @@ fn declaration_drift_missing_lock_and_unsupported_offline_controls_never_resolve
         matches!(update, Error::Unsupported(Unsupported::OfflineUpdateLock)),
         "{update}"
     );
+    assert_eq!(snapshot(f.owned.root().parent().unwrap()), before);
 
     fs::write(f.owned.root().join(".nvmrc"), "26.0.0").unwrap();
     let drift = attempt(&f, &empty, OFFLINE).unwrap_err();

@@ -43,6 +43,7 @@ fn other_clones_install_additional_tools_from_the_shared_store_offline() {
             unreachable.as_str()
         };
         assert_eq!(f.run_with(origin, store, flags).unwrap(), 0, "{flags:?}");
+        assert_eq!(u.hits(), 2, "{flags:?}");
         for repeat in [OFFLINE, OFFLINE_FORCE] {
             assert_eq!(f.run_with(&unreachable, store, repeat).unwrap(), 0);
         }
