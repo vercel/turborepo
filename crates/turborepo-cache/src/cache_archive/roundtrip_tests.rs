@@ -926,7 +926,7 @@ fn check_round_trip(spec: &GeneratedTree) -> Result<(), TestCaseError> {
     prop_assert_eq!(overwritten_set, expected_path_set);
 
     // Restore does not chmod pre-existing directories, so parents created for
-    // stale files keep the default directory mode.
+    // stale files via `fs::create_dir_all` keep their `0o777 & !umask` mode.
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut expected_stale_tree = expected_restored_tree(
         &planned,
@@ -949,7 +949,7 @@ fn check_round_trip(spec: &GeneratedTree) -> Result<(), TestCaseError> {
             expected_stale_tree.insert(
                 prefix.clone(),
                 TreeEntry::Dir {
-                    mode: 0o755 & allowed_mask,
+                    mode: 0o777 & allowed_mask,
                 },
             );
         }
