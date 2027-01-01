@@ -110,12 +110,16 @@ impl<W> Tasks<W> {
         let scrollback_len = self.scrollback_len;
         names.sort_unstable();
         names.dedup();
+        let mut new_entries = Vec::new();
+        for name in &names {
+            if !self.entries.contains_key(name) {
+                new_entries.push((name.clone(), TaskEntry::new(rows, cols, scrollback_len)?));
+            }
+        }
         self.entries
             .retain(|name, _| names.binary_search(name).is_ok());
-        for name in names {
-            if let std::collections::btree_map::Entry::Vacant(e) = self.entries.entry(name) {
-                e.insert(TaskEntry::new(rows, cols, scrollback_len)?);
-            }
+        for (name, entry) in new_entries {
+            self.entries.insert(name, entry);
         }
         for entry in self.entries.values_mut() {
             entry.state = TaskState::Planned;

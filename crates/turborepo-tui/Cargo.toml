@@ -35,5 +35,6 @@ clipboard-win = { version = "5.3.1" }
 windows-sys = { workspace = true, features = ["Win32_System_Console"] }
 
 [dev-dependencies]
+proptest = { workspace = true }
 serial_test = { workspace = true }
 test-case = { workspace = true }

@@ -410,6 +410,7 @@ impl<W> App<W> {
         self.cancel_selection_drag();
         if !self.preferences.is_task_list_visible() {
             self.preferences.set_is_task_list_visible(Some(true));
+            self.resize_task_outputs();
         }
 
         self.section_focus = LayoutSections::Search {
@@ -810,6 +811,7 @@ impl<W> App<W> {
 
         let pane_left_padding = self.size.pane_left_padding_with_sidebar(has_sidebar);
         let pane_rows = self.size.pane_rows();
+        let pane_cols = self.size.pane_cols_with_sidebar(has_sidebar);
         debug!("original mouse event: {event:?}, table_width: {table_width}");
         if event.column >= table_width && (event.row > 0 || is_selection_drag) {
             let selection_scroll = if is_selection_drag && event.row == 0 {
@@ -819,14 +821,18 @@ impl<W> App<W> {
             } else {
                 None
             };
-            event.row = event.row.saturating_sub(1).min(pane_rows.saturating_sub(1));
-            event.column = event
-                .column
-                .saturating_sub(table_width.saturating_add(pane_left_padding));
-            debug!("translated mouse event: {event:?}");
-
             let task_name = self.active_task()?.to_owned();
             let task = self.get_full_task_mut()?;
+            let (task_rows, task_cols) = task.size();
+            let max_row = pane_rows.min(task_rows).saturating_sub(1);
+            let max_col = pane_cols.min(task_cols).saturating_sub(1);
+            event.row = event.row.saturating_sub(1).min(max_row);
+            event.column = event
+                .column
+                .saturating_sub(table_width.saturating_add(pane_left_padding))
+                .min(max_col);
+            debug!("translated mouse event: {event:?}");
+
             task.handle_mouse_with_scroll(event, selection_scroll)?;
             if is_selection_down && task.is_selecting() {
                 self.selection_drag_task = Some(task_name.clone());
