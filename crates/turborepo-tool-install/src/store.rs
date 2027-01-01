@@ -772,7 +772,7 @@ impl SetupSession<'_> {
     ) -> Result<(), Error> {
         let id = TreeId::of(tool)?;
         let target = self.store.tree_dir(&id.key);
-        let replace = fs::symlink_metadata(&target).is_ok();
+        let mode = PublishMode::at_start(&target);
         let staged = staging(&self.store.tmp(), "tree-")?;
         let root = staged.path().join("root");
         directory(&root)?;
@@ -783,11 +783,8 @@ impl SetupSession<'_> {
             spec: id.spec.clone(),
             tree_sha256: tree_hash(&root)?,
         };
-        write_private(
-            &staged.path().join("seal.json"),
-            &serde_json::to_vec(&seal)?,
-        )?;
-        publish(staged, &target, &self.store.tmp(), replace, || {
+        let sealed = SealedEntry::prepare(staged, &seal)?;
+        publish(sealed, &target, &self.store.tmp(), mode, || {
             Ok(self.store.tree_seal(&id)?.is_some())
         })?;
         self.verified.borrow_mut().insert(id.key, true);
@@ -795,7 +792,7 @@ impl SetupSession<'_> {
     }
 
     fn install_env(&self, selection: &Selection, target: &Path) -> Result<(), Error> {
-        let replace = fs::symlink_metadata(target).is_ok();
+        let mode = PublishMode::at_start(target);
         let staged = staging(&self.store.tmp(), "env-")?;
         let bin = staged.path().join("bin");
         directory(&bin)?;
@@ -817,11 +814,8 @@ impl SetupSession<'_> {
             tools: selection.tools().to_vec(),
             launcher_sha256,
         };
-        write_private(
-            &staged.path().join("seal.json"),
-            &serde_json::to_vec(&seal)?,
-        )?;
-        publish(staged, target, &self.store.tmp(), replace, || {
+        let sealed = SealedEntry::prepare(staged, &seal)?;
+        publish(sealed, target, &self.store.tmp(), mode, || {
             self.store.env_usable(selection, target)
         })
     }
@@ -894,19 +888,44 @@ pub(crate) fn replace_link(link: &Path, target: &Path, directory: &Path) -> Resu
     sync_directory(parent)
 }
 
-/// Moves complete `staged` contents to `target` with a rename that never
-/// replaces a published entry. `replace` moves aside an entry setup already
-/// judged unusable. A target that appears meanwhile is another setup winning
-/// a race; `published` accepts it when it is valid.
+/// Still private and owned by setup until the rename into the store succeeds.
+struct SealedEntry(tempfile::TempDir);
+
+impl SealedEntry {
+    fn prepare(staged: tempfile::TempDir, seal: &impl Serialize) -> Result<Self, Error> {
+        write_private(&staged.path().join("seal.json"), &serde_json::to_vec(seal)?)?;
+        sync_tree(staged.path())?;
+        Ok(Self(staged))
+    }
+}
+
+enum PublishMode {
+    PreserveExisting,
+    ReplaceExisting,
+}
+
+impl PublishMode {
+    /// Setup already ruled out reuse. Only move aside a target if it was
+    /// present before staging, so a concurrent first install can win.
+    fn at_start(target: &Path) -> Self {
+        if fs::symlink_metadata(target).is_ok() {
+            Self::ReplaceExisting
+        } else {
+            Self::PreserveExisting
+        }
+    }
+}
+
+/// Publishes a sealed entry. If another setup wins the rename, accept its
+/// entry only if `published` verifies it.
 fn publish(
-    staged: tempfile::TempDir,
+    SealedEntry(staged): SealedEntry,
     target: &Path,
     tmp: &Path,
-    replace: bool,
+    mode: PublishMode,
     published: impl Fn() -> Result<bool, Error>,
 ) -> Result<(), Error> {
-    sync_tree(staged.path())?;
-    if replace && fs::symlink_metadata(target).is_ok() {
+    if matches!(mode, PublishMode::ReplaceExisting) && fs::symlink_metadata(target).is_ok() {
         let trash = staging(tmp, "trash-")?.keep();
         fs::rename(target, trash.join("entry")).map_err(|source| crate::Error::Io {
             operation: "publish",
