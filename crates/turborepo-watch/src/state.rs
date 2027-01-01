@@ -137,6 +137,10 @@ impl WatchState {
         self.run_phase == RunPhase::Running
     }
 
+    pub(crate) fn is_shutdown(&self) -> bool {
+        self.shutdown.is_some()
+    }
+
     #[cfg(test)]
     fn pending(&self) -> &PendingChanges {
         &self.pending

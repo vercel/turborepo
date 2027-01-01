@@ -310,6 +310,30 @@ fn record_channel_event(
     }
 }
 
+fn drain_buffered_events(
+    state: &mut WatchState,
+    events: &mut broadcast::Receiver<PackageChangeEvent>,
+    now: Duration,
+) {
+    loop {
+        match events.try_recv() {
+            Ok(event) => record_channel_event(state, Ok(event), now),
+            Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                record_channel_event(
+                    state,
+                    Err(broadcast::error::RecvError::Lagged(skipped)),
+                    now,
+                );
+            }
+            Err(broadcast::error::TryRecvError::Closed) => {
+                record_channel_event(state, Err(broadcast::error::RecvError::Closed), now);
+                break;
+            }
+            Err(broadcast::error::TryRecvError::Empty) => break,
+        }
+    }
+}
+
 async fn drive_watch_loop<R: WatchRunner>(
     runner: &mut R,
     initial_event: PackageChangeEvent,
@@ -324,6 +348,18 @@ async fn drive_watch_loop<R: WatchRunner>(
     state.on_event(initial_event, clock_origin.elapsed());
 
     loop {
+        if !state.is_shutdown() {
+            select! {
+                biased;
+                guard = &mut signal_fut => {
+                    shutdown_guard = guard.ok();
+                    state.on_shutdown(ShutdownTrigger::Signal);
+                }
+                () = std::future::ready(()) => {
+                    drain_buffered_events(&mut state, &mut events, clock_origin.elapsed());
+                }
+            }
+        }
         match state.next_action(clock_origin.elapsed()) {
             WatchAction::Shutdown(ShutdownTrigger::Signal) => {
                 tracing::info!("shutting down");
@@ -370,10 +406,7 @@ async fn drive_watch_loop<R: WatchRunner>(
                         }
                         event = events.recv() => {
                             record_channel_event(&mut state, event, clock_origin.elapsed());
-                            if matches!(
-                                state.next_action(clock_origin.elapsed()),
-                                WatchAction::Shutdown(_)
-                            ) {
+                            if state.is_shutdown() {
                                 break;
                             }
                         }
@@ -1193,6 +1226,67 @@ mod test {
         assert!(
             finish_run.is_closed(),
             "in-flight run future must be dropped on signal cancellation"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watch_loop_coalesces_buffered_rediscover_into_initial_run() {
+        let (tx, rx) = broadcast::channel(4);
+        tx.send(make_rediscover()).unwrap();
+        tx.send(make_package_changed_with_files("web", &["apps/web/a.ts"]))
+            .unwrap();
+
+        let handler = SignalHandler::new(get_signal().unwrap());
+        let subscriber = handler.subscribe().unwrap();
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let mut runner = ControlledRunner {
+            started: started_tx,
+        };
+
+        let loop_task = tokio::spawn(async move {
+            drive_watch_loop(&mut runner, make_rediscover(), rx, subscriber).await
+        });
+
+        let (first_trigger, finish_first) = started_rx.recv().await.unwrap();
+        assert_eq!(first_trigger, RunTrigger::Rediscover);
+        finish_first.send(Ok(())).unwrap();
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            started_rx.try_recv().is_err(),
+            "buffered rediscover and package edits must coalesce into the initial run"
+        );
+
+        drop(tx);
+        let (guard, err) = loop_task.await.unwrap();
+        assert!(guard.is_none());
+        assert!(matches!(err, Error::PackageChangeClosed));
+    }
+
+    #[tokio::test]
+    async fn watch_loop_honors_pending_signal_before_initial_run() {
+        let (tx, rx) = broadcast::channel(4);
+        tx.send(make_rediscover()).unwrap();
+        drop(tx);
+
+        let handler = SignalHandler::new(get_signal().unwrap());
+        let subscriber = handler.subscribe().unwrap();
+        let signal_delivered = handler.subscribe().unwrap();
+        handler.notify_signal();
+        let _delivered_guard = signal_delivered.listen().await.unwrap();
+
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let mut runner = ControlledRunner {
+            started: started_tx,
+        };
+
+        let (guard, err) = drive_watch_loop(&mut runner, make_rediscover(), rx, subscriber).await;
+        assert!(guard.is_some());
+        assert!(matches!(err, Error::SignalInterrupt));
+        assert!(
+            started_rx.try_recv().is_err(),
+            "pending signal must prevent starting a new run"
         );
     }
 
