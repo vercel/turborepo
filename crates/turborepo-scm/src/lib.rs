@@ -49,6 +49,8 @@ mod status;
 pub mod worktree;
 
 #[cfg(test)]
+mod content_hash_parity_tests;
+#[cfg(test)]
 mod git_index_regression_tests;
 mod git_path;
 #[cfg(test)]
