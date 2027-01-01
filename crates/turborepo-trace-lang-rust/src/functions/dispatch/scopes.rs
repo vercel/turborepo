@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use syn::{Item, UseTree};
 
-use super::super::qualify;
+use super::super::{ident_name, qualify};
 
 #[derive(Default)]
 pub(super) struct Scopes {
@@ -57,17 +57,15 @@ impl Scopes {
                     }
                     _ => return None,
                 };
+                let name = ident_name(name);
                 if self
                     .externs
                     .get(m.target)
-                    .is_some_and(|deps| deps.contains_key(&name.to_string()))
+                    .is_some_and(|deps| deps.contains_key(&name))
                 {
                     return None;
                 }
-                if !self
-                    .definitions
-                    .insert(qualify(&m.scope, &name.to_string()))
-                {
+                if !self.definitions.insert(qualify(&m.scope, &name)) {
                     return None;
                 }
             }
@@ -91,7 +89,7 @@ impl Scopes {
         for m in modules {
             for item in m.items {
                 if let Item::Mod(child) = item
-                    && !scopes.contains(qualify(&m.scope, &child.ident.to_string()).as_str())
+                    && !scopes.contains(qualify(&m.scope, &ident_name(&child.ident)).as_str())
                 {
                     return None;
                 }
@@ -103,7 +101,7 @@ impl Scopes {
     fn import(&mut self, m: &Module<'_>, tree: &UseTree, parts: &mut Vec<String>) -> Option<()> {
         let (name, alias) = match tree {
             UseTree::Path(p) => {
-                parts.push(p.ident.to_string());
+                parts.push(ident_name(&p.ident));
                 self.import(m, &p.tree, parts)?;
                 parts.pop();
                 return Some(());
@@ -117,15 +115,17 @@ impl Scopes {
             UseTree::Name(n) => (&n.ident, &n.ident),
             UseTree::Rename(r) => (&r.ident, &r.rename),
         };
+        let name = ident_name(name);
+        let alias = ident_name(alias);
         if self
             .externs
             .get(m.target)
-            .is_some_and(|deps| deps.contains_key(&alias.to_string()))
+            .is_some_and(|deps| deps.contains_key(&alias))
         {
             return None;
         }
         let mut parts = parts.clone();
-        parts.push(name.to_string());
+        parts.push(name);
         let path = self.anchor(m, &parts)?;
         if !m.path.is_empty() {
             let first = &parts[0];
@@ -139,7 +139,7 @@ impl Scopes {
             }
         }
         self.imports
-            .insert(qualify(&m.scope, &alias.to_string()), path)
+            .insert(qualify(&m.scope, &alias), path)
             .is_none()
             .then_some(())
     }
@@ -185,7 +185,7 @@ impl Scopes {
         let parts = path
             .segments
             .iter()
-            .map(|s| s.ident.to_string())
+            .map(|s| ident_name(&s.ident))
             .collect::<Vec<_>>();
         if parts.len() != 1 {
             return self.canonical(&self.anchor(m, &parts)?);

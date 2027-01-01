@@ -14,7 +14,7 @@ use syn::{
     Block, Expr, FnArg, Item, ItemFn, Macro, Pat, Signature, Stmt, Type, punctuated::Punctuated,
 };
 
-use super::{Selection, ordinary, qualify};
+use super::{Selection, has_cfg_test, ident_name, ordinary, path_is_ident, qualify};
 
 #[derive(Default)]
 pub(super) struct Sources {
@@ -31,10 +31,22 @@ struct Source {
     cfg_test: bool,
 }
 
+fn unraw_module_path(module: &str) -> String {
+    if !module.contains("r#") {
+        return module.to_owned();
+    }
+    module
+        .split("::")
+        .map(|segment| segment.strip_prefix("r#").unwrap_or(segment))
+        .collect::<Vec<_>>()
+        .join("::")
+}
+
 impl Source {
     fn modules<'a>(
         &'a self,
         path: String,
+        scope_path: String,
         items: &'a [Item],
         cfg_test: bool,
         out: &mut Vec<Module<'a>>,
@@ -45,16 +57,17 @@ impl Source {
             {
                 self.modules(
                     qualify(&path, &m.ident.to_string()),
+                    qualify(&scope_path, &ident_name(&m.ident)),
                     content,
                     cfg_test || has_cfg_test(&m.attrs),
                     out,
                 );
             }
         }
-        let scope = if path.is_empty() {
+        let scope = if scope_path.is_empty() {
             self.target.clone()
         } else {
-            qualify(&self.target, &path)
+            qualify(&self.target, &scope_path)
         };
         out.push(Module {
             target: &self.target,
@@ -65,15 +78,6 @@ impl Source {
             cfg_test,
         });
     }
-}
-
-fn has_cfg_test(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().any(|attr| {
-        attr.path().is_ident("cfg")
-            && attr
-                .parse_args::<syn::Ident>()
-                .is_ok_and(|ident| ident == "test")
-    })
 }
 
 impl Sources {
@@ -110,6 +114,7 @@ impl Sources {
             edits += file.edits.len();
             file.modules(
                 file.module.clone(),
+                unraw_module_path(&file.module),
                 &file.items,
                 file.cfg_test,
                 &mut modules,
@@ -130,7 +135,7 @@ impl Sources {
                         if !t.generics.params.is_empty() || t.generics.where_clause.is_some() {
                             return None;
                         }
-                        let interface = qualify(&m.scope, &t.ident.to_string());
+                        let interface = qualify(&m.scope, &ident_name(&t.ident));
                         let mut parents = Vec::new();
                         for bound in &t.supertraits {
                             let syn::TypeParamBound::Trait(parent) = bound else {
@@ -164,7 +169,7 @@ impl Sources {
                                 }
                             });
                             if methods
-                                .insert(method.sig.ident.to_string(), default)
+                                .insert(ident_name(&method.sig.ident), default)
                                 .is_some()
                             {
                                 return None;
@@ -181,17 +186,17 @@ impl Sources {
                             };
                             if !f.attrs.is_empty()
                                 || ty.qself.is_some()
-                                || !super::primitive(&ty.path.get_ident()?.to_string())
+                                || !super::primitive(&ident_name(ty.path.get_ident()?))
                                 || self.scopes.resolve(m, &ty.path).is_some()
                             {
                                 return None;
                             }
                         }
-                        types.insert(qualify(&m.scope, &s.ident.to_string()), &s.fields);
+                        types.insert(qualify(&m.scope, &ident_name(&s.ident)), &s.fields);
                     }
                     Item::Fn(f) if is_test(f) => tests.push((index, f)),
                     Item::Fn(f) => {
-                        helpers.insert(qualify(&m.scope, &f.sig.ident.to_string()), (index, f));
+                        helpers.insert(qualify(&m.scope, &ident_name(&f.sig.ident)), (index, f));
                     }
                     Item::Use(_) | Item::Mod(_) | Item::Impl(_) => {}
                     _ => return None,
@@ -235,7 +240,7 @@ impl Sources {
                         let syn::ImplItem::Fn(f) = member else {
                             return None;
                         };
-                        let key = (owner.clone(), f.sig.ident.to_string());
+                        let key = (owner.clone(), ident_name(&f.sig.ident));
                         if impl_test_only || has_cfg_test(&f.attrs) {
                             // A cfg(test) inherent method can shadow a
                             // production trait method in unit-test builds
@@ -278,7 +283,7 @@ impl Sources {
                     let syn::ImplItem::Fn(f) = member else {
                         return None;
                     };
-                    let name = f.sig.ident.to_string();
+                    let name = ident_name(&f.sig.ident);
                     if conditional(&f.attrs)
                         || !methods.contains_key(&name)
                         || !f.sig.generics.params.is_empty()
@@ -343,6 +348,9 @@ impl Sources {
         for (index, test) in tests {
             let m = &model.modules[index];
             let name = qualify(&m.path, &test.sig.ident.to_string());
+            if !name.is_ascii() || name.contains('#') {
+                return None;
+            }
             let selected = targets.contains(m.target);
             let target = m.target;
             let hit = model.block(index, &test.block, Bindings::new(), 0, &generics, None);
@@ -388,7 +396,7 @@ struct Method<'a> {
 type Implementations<'a> = HashMap<(String, String), HashMap<String, Method<'a>>>;
 
 fn conditional(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().any(|a| a.path().is_ident("cfg"))
+    attrs.iter().any(|a| path_is_ident(a.path(), "cfg"))
 }
 
 struct Dispatch<'a> {
@@ -462,12 +470,12 @@ fn start(block: &Block) -> usize {
 }
 
 fn is_test(f: &ItemFn) -> bool {
-    f.attrs.iter().any(|a| a.path().is_ident("test"))
+    f.attrs.iter().any(|a| path_is_ident(a.path(), "test"))
 }
 
 fn binding(pat: &Pat) -> Option<String> {
     match pat {
-        Pat::Ident(p) if p.subpat.is_none() => Some(p.ident.to_string()),
+        Pat::Ident(p) if p.subpat.is_none() => Some(ident_name(&p.ident)),
         Pat::Type(p) => binding(&p.pat),
         Pat::Reference(p) => binding(&p.pat),
         _ => None,
@@ -506,7 +514,7 @@ fn mark_pattern_reference(pat: &Pat, value: &mut Value) {
 fn shadows_generic(path: &syn::Path, generics: &HashSet<String>) -> bool {
     path.segments
         .first()
-        .is_some_and(|segment| generics.contains(&segment.ident.to_string()))
+        .is_some_and(|segment| generics.contains(&ident_name(&segment.ident)))
 }
 
 fn is_reference(ty: &Type) -> bool {
@@ -565,7 +573,7 @@ fn method_applicability(signature: &Signature, receiver: &Receiver) -> Applicabi
 fn is_foreign_trait_path(path: &syn::Path) -> bool {
     path.segments.first().is_some_and(|segment| {
         matches!(
-            segment.ident.to_string().as_str(),
+            ident_name(&segment.ident).as_str(),
             "std" | "core" | "alloc" | "prelude"
         )
     })
@@ -684,8 +692,11 @@ impl Dispatch<'_> {
             Type::TraitObject(t) => (&t.bounds, false),
             Type::ImplTrait(t) => (&t.bounds, false),
             Type::Path(p) if p.qself.is_none() && helper.generics.where_clause.is_none() => {
-                let ident = p.path.get_ident()?;
-                let bound = helper.generics.type_params().find(|t| t.ident == *ident)?;
+                let ident = ident_name(p.path.get_ident()?);
+                let bound = helper
+                    .generics
+                    .type_params()
+                    .find(|t| ident_name(&t.ident) == ident)?;
                 if bound.default.is_some() {
                     return None;
                 }
@@ -815,13 +826,7 @@ impl Dispatch<'_> {
         generics: &HashSet<String>,
         default_trait: Option<&str>,
     ) -> Evaluation {
-        let arity = match mac
-            .path
-            .get_ident()
-            .ok_or(Stop::Unknown)?
-            .to_string()
-            .as_str()
-        {
+        let arity = match ident_name(mac.path.get_ident().ok_or(Stop::Unknown)?).as_str() {
             "assert_eq" | "assert_ne" => 2,
             "assert" => 1,
             _ => return Err(Stop::Unknown),
@@ -898,8 +903,8 @@ impl Dispatch<'_> {
             .params
             .iter()
             .filter_map(|param| match param {
-                syn::GenericParam::Type(param) => Some(param.ident.to_string()),
-                syn::GenericParam::Const(param) => Some(param.ident.to_string()),
+                syn::GenericParam::Type(param) => Some(ident_name(&param.ident)),
+                syn::GenericParam::Const(param) => Some(ident_name(&param.ident)),
                 syn::GenericParam::Lifetime(_) => None,
             })
             .collect();
@@ -1103,7 +1108,7 @@ impl Dispatch<'_> {
             }
             Expr::Path(p) if p.qself.is_none() => {
                 if let Some(id) = p.path.get_ident()
-                    && let Some(value) = vars.get(&id.to_string())
+                    && let Some(value) = vars.get(&ident_name(id))
                 {
                     return Ok(value.clone());
                 }
@@ -1140,7 +1145,8 @@ impl Dispatch<'_> {
                         default_trait,
                     )?
                     .receiver()?;
-                if call.method == "clone" && receiver.reference != Some(false) {
+                let method_name = ident_name(&call.method);
+                if method_name == "clone" && receiver.reference != Some(false) {
                     // A reference's `.clone()` uses the standard blanket impl
                     // and keeps the reference. Never model it as a local
                     // by-value clone that returns a different concrete type,
@@ -1152,7 +1158,7 @@ impl Dispatch<'_> {
                     .iter()
                     .map(|arg| self.expr(scope, arg, vars, depth + 1, generics, default_trait))
                     .collect::<Result<Vec<_>, _>>()?;
-                self.method(receiver, call.method.to_string(), None, args, depth)
+                self.method(receiver, method_name, None, args, depth)
             }
             Expr::Call(call) => {
                 let Expr::Path(p) = &*call.func else {
@@ -1160,7 +1166,7 @@ impl Dispatch<'_> {
                 };
                 if p.path
                     .get_ident()
-                    .is_some_and(|id| id != "Self" && vars.contains_key(&id.to_string()))
+                    .is_some_and(|id| id != "Self" && vars.contains_key(&ident_name(id)))
                     || shadows_generic(&p.path, generics)
                 {
                     return Err(Stop::Unknown);
@@ -1197,6 +1203,7 @@ impl Dispatch<'_> {
                 }
                 let mut path = p.path.clone();
                 let method = path.segments.pop().ok_or(Stop::Unknown)?.into_value();
+                let method_name = ident_name(&method.ident);
                 path.segments.pop_punct().ok_or(Stop::Unknown)?;
                 if let Some(default_trait) = default_trait
                     && p.qself.is_none()
@@ -1204,14 +1211,11 @@ impl Dispatch<'_> {
                 {
                     let mut args = args.into_iter();
                     let receiver = args.next().ok_or(Stop::Unknown)?.receiver()?;
-                    let interface = self.default_self_interface(
-                        default_trait,
-                        &receiver.owner,
-                        &method.ident.to_string(),
-                    )?;
+                    let interface =
+                        self.default_self_interface(default_trait, &receiver.owner, &method_name)?;
                     return self.method(
                         receiver,
-                        method.ident.to_string(),
+                        method_name,
                         Some(&interface),
                         args.collect(),
                         depth,
@@ -1234,7 +1238,7 @@ impl Dispatch<'_> {
                     }
                     return self.method(
                         receiver,
-                        method.ident.to_string(),
+                        method_name,
                         Some(&owner),
                         args.collect(),
                         depth,
@@ -1243,7 +1247,7 @@ impl Dispatch<'_> {
                 if p.qself.is_some() {
                     return Err(Stop::Unknown);
                 }
-                let key = (owner.clone(), method.ident.to_string());
+                let key = (owner.clone(), method_name);
                 if self.test_only_inherent.contains(&key) {
                     return Err(Stop::Unknown);
                 }

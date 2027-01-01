@@ -1,6 +1,9 @@
 //! Refine a Cargo harness without executing the compiler or expanding macros.
 //! The graph deliberately merges equal spellings: an ambiguous reference can
 //! keep extra tests, but must never pick just one of several possible callees.
+//! Raw identifiers (`r#ident`) normalize to their unrawed name for resolution
+//! and out-of-line module paths, while test paths containing `r#` fail open
+//! because `libtest`'s displayed test name depends on the crate edition.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -321,6 +324,22 @@ fn is_process_api(name: &str) -> bool {
     )
 }
 
+fn is_ident_token(token: &Tok) -> bool {
+    matches!(token.kind, TokKind::Ident | TokKind::RawIdent)
+}
+
+pub(super) fn ident_name(ident: &syn::Ident) -> String {
+    let raw = ident.to_string();
+    raw.strip_prefix("r#").map(str::to_owned).unwrap_or(raw)
+}
+
+pub(super) fn path_is_ident(path: &syn::Path, name: &str) -> bool {
+    path.get_ident().is_some_and(|ident| {
+        let raw = ident.to_string();
+        raw.strip_prefix("r#").unwrap_or(&raw) == name
+    })
+}
+
 fn token_word<'a>(token: &Tok, bytes: &'a [u8]) -> Option<&'a str> {
     std::str::from_utf8(token.bytes(bytes)).ok()
 }
@@ -329,7 +348,7 @@ fn fixture_builtin_macro_bang(body: &[Tok], bang: usize, bytes: &[u8]) -> bool {
     let Some(word) = bang
         .checked_sub(1)
         .and_then(|index| body.get(index))
-        .filter(|token| matches!(token.kind, TokKind::Ident))
+        .filter(|token| is_ident_token(token))
         .and_then(|token| token_word(token, bytes))
     else {
         return false;
@@ -413,7 +432,7 @@ fn fixture_method_value(
         return None;
     }
     let method = body.get(dot + 1)?;
-    if !matches!(method.kind, TokKind::Ident) {
+    if !is_ident_token(method) {
         return None;
     }
     let word = token_word(method, bytes)?;
@@ -538,7 +557,7 @@ fn fixture_path_constructor(
     if index < 3
         || !body[index - 1].is_punct(b':')
         || !body[index - 2].is_punct(b':')
-        || !matches!(body[index - 3].kind, TokKind::Ident)
+        || !is_ident_token(&body[index - 3])
     {
         return false;
     }
@@ -557,7 +576,7 @@ fn fixture_path_constructor(
     while cursor >= 3
         && body[cursor - 1].is_punct(b':')
         && body[cursor - 2].is_punct(b':')
-        && matches!(body[cursor - 3].kind, TokKind::Ident)
+        && is_ident_token(&body[cursor - 3])
     {
         let Some(segment) = token_word(&body[cursor - 3], bytes) else {
             return false;
@@ -649,10 +668,12 @@ fn fixture_expression_value(
     }
     let before = open - 1;
     if body[before].is_punct(b'!') {
-        return (before > 0 && body[before - 1].is_ident(bytes, "env"))
+        return (before > 0
+            && is_ident_token(&body[before - 1])
+            && token_word(&body[before - 1], bytes) == Some("env"))
             .then_some(FixtureValue::String);
     }
-    if !matches!(body[before].kind, TokKind::Ident) {
+    if !is_ident_token(&body[before]) {
         return None;
     }
     let word = token_word(&body[before], bytes)?;
@@ -881,8 +902,12 @@ fn is_macro_bang(tokens: &[Tok], bang: usize, src: &[u8]) -> bool {
     let Some(prev) = bang.checked_sub(1).and_then(|index| tokens.get(index)) else {
         return false;
     };
-    matches!(prev.kind, TokKind::Ident)
-        && std::str::from_utf8(prev.bytes(src)).is_ok_and(|word| !keyword(word))
+    let is_macro_name = match prev.kind {
+        TokKind::Ident => std::str::from_utf8(prev.bytes(src)).is_ok_and(|word| !keyword(word)),
+        TokKind::RawIdent => true,
+        _ => false,
+    };
+    is_macro_name
         && tokens
             .get(bang + 1)
             .is_some_and(|t| matches!(t.kind, TokKind::Punct(b'(' | b'[' | b'{')))
@@ -931,13 +956,13 @@ fn collect_generics(generics: &syn::Generics, info: &mut TypeInfo, names: &mut H
     for param in &generics.params {
         match param {
             syn::GenericParam::Type(param) => {
-                names.insert(param.ident.to_string());
+                names.insert(ident_name(&param.ident));
                 if let Some(default) = &param.default {
                     collect_type(default, info, names);
                 }
             }
             syn::GenericParam::Const(param) => {
-                names.insert(param.ident.to_string());
+                names.insert(ident_name(&param.ident));
                 if let Some(default) = &param.default
                     && !matches!(default, syn::Expr::Lit(_))
                 {
@@ -945,7 +970,7 @@ fn collect_generics(generics: &syn::Generics, info: &mut TypeInfo, names: &mut H
                 }
             }
             syn::GenericParam::Lifetime(param) => {
-                names.insert(param.lifetime.ident.to_string());
+                names.insert(ident_name(&param.lifetime.ident));
             }
         }
     }
@@ -978,8 +1003,9 @@ fn collect_path(path: &syn::Path, info: &mut TypeInfo, generics: &HashSet<String
         info.external = true;
     }
     for segment in &path.segments {
-        let ident = segment.ident.to_string();
-        if !matches!(ident.as_str(), "crate" | "self" | "Self" | "super")
+        let raw = segment.ident.to_string();
+        let ident = ident_name(&segment.ident);
+        if !matches!(raw.as_str(), "crate" | "self" | "Self" | "super")
             && !generics.contains(&ident)
         {
             info.references.insert(ident);
@@ -1053,12 +1079,12 @@ fn collect_type(ty: &syn::Type, info: &mut TypeInfo, generics: &HashSet<String>)
     }
 }
 
-fn has_cfg_test(attrs: &[Attribute]) -> bool {
+pub(super) fn has_cfg_test(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|attr| {
-        attr.path().is_ident("cfg")
+        path_is_ident(attr.path(), "cfg")
             && attr
                 .parse_args::<syn::Ident>()
-                .is_ok_and(|ident| ident == "test")
+                .is_ok_and(|ident| ident_name(&ident) == "test")
     })
 }
 
@@ -1066,23 +1092,23 @@ fn ordinary(attrs: &[Attribute]) -> Option<()> {
     attrs
         .iter()
         .all(|a| {
-            if a.path().is_ident("cfg_attr") {
+            if path_is_ident(a.path(), "cfg_attr") {
                 // Only lint allowances, never conditional code generation.
                 type Args = syn::punctuated::Punctuated<syn::Meta, syn::Token![,]>;
                 let Ok(args) = a.parse_args_with(Args::parse_terminated) else {
                     return false;
                 };
                 let mut args = args.iter();
-                return matches!(args.next(), Some(syn::Meta::Path(path)) if path.is_ident("test"))
+                return matches!(args.next(), Some(syn::Meta::Path(path)) if path_is_ident(path, "test"))
                     && args.len() > 0
                     && args.all(
-                        |arg| matches!(arg, syn::Meta::List(list) if list.path.is_ident("allow")),
+                        |arg| matches!(arg, syn::Meta::List(list) if path_is_ident(&list.path, "allow")),
                     );
             }
-            if a.path().is_ident("cfg") {
+            if path_is_ident(a.path(), "cfg") {
                 return a
                     .parse_args::<syn::Ident>()
-                    .is_ok_and(|ident| ident == "test");
+                    .is_ok_and(|ident| ident_name(&ident) == "test");
             }
             [
                 "test",
@@ -1098,7 +1124,7 @@ fn ordinary(attrs: &[Attribute]) -> Option<()> {
                 "cold",
             ]
             .iter()
-            .any(|key| a.path().is_ident(key))
+            .any(|key| path_is_ident(a.path(), key))
         })
         .then_some(())
 }
@@ -1123,12 +1149,11 @@ impl File {
         let mut depth = 0_usize;
         let mut run = 0;
         for token in &file.tokens {
-            // Reject ambiguous spellings rather than guess at rustc's raw
-            // identifier handling or Unicode normalization.
-            if matches!(token.kind, TokKind::RawIdent)
-                || (matches!(token.kind, TokKind::Ident)
-                    && (token.bytes(text.as_bytes()).len() > 256
-                        || !token.bytes(text.as_bytes()).is_ascii()))
+            // Bound identifier length and reject non-ASCII spellings rather than
+            // guess at rustc's Unicode normalization.
+            if is_ident_token(token)
+                && (token.bytes(text.as_bytes()).len() > 256
+                    || !token.bytes(text.as_bytes()).is_ascii())
             {
                 return None;
             }
@@ -1205,7 +1230,7 @@ impl File {
                     return None;
                 }
             }
-            if matches!(token.kind, TokKind::Ident)
+            if is_ident_token(token)
                 && file.tokens.get(index + 1).is_some_and(|t| t.is_punct(b'!'))
                 && file
                     .tokens
@@ -1215,8 +1240,9 @@ impl File {
                 let word = std::str::from_utf8(token.bytes(text.as_bytes())).ok()?;
                 // A macro invocation is an identifier followed by `!` and a
                 // delimited token tree. Keywords can precede unary negation
-                // (`if !(flag)`), which is not a macro call.
-                if keyword(word) {
+                // (`if !(flag)`), which is not a macro call, whereas a raw
+                // identifier is never a keyword (`r#match!()` is a macro).
+                if matches!(token.kind, TokKind::Ident) && keyword(word) {
                     continue;
                 }
                 // Macros outside indexed function bodies (signatures, const
@@ -1258,7 +1284,7 @@ impl File {
                     }
                 }
                 Item::Fn(f) => {
-                    self.note_fixture_shadow(&f.sig.ident.to_string());
+                    self.note_fixture_shadow(&ident_name(&f.sig.ident));
                     self.function(&f.sig, &f.attrs, &f.block, module)?;
                 }
                 Item::Use(u) => {
@@ -1272,9 +1298,12 @@ impl File {
                 }
                 Item::Mod(m) => {
                     ordinary(&m.attrs)?;
-                    let part = m.ident.to_string();
+                    let part = ident_name(&m.ident);
+                    let raw_part = m.ident.to_string();
                     self.note_fixture_shadow(&part);
-                    let name = qualify(module, &part);
+                    // Preserve raw `r#` on test module paths so libtest's
+                    // edition-dependent spelling fails open if tests live inside.
+                    let name = qualify(module, &raw_part);
                     let cfg_test = cfg_test || has_cfg_test(&m.attrs);
                     path.push(part);
                     if let Some((_, content)) = &m.content {
@@ -1301,7 +1330,7 @@ impl File {
                             return None;
                         };
                         if i.trait_.is_some() {
-                            self.trait_methods.insert(f.sig.ident.to_string());
+                            self.trait_methods.insert(ident_name(&f.sig.ident));
                         }
                         self.function(&f.sig, &f.attrs, &f.block, module)?;
                     }
@@ -1310,18 +1339,20 @@ impl File {
                 Item::Const(c) if matches!(*c.expr, syn::Expr::Lit(_)) => ordinary(&c.attrs)?,
                 Item::Struct(s) => {
                     ordinary(&s.attrs)?;
-                    self.note_fixture_shadow(&s.ident.to_string());
+                    let name = ident_name(&s.ident);
+                    self.note_fixture_shadow(&name);
                     let mut info = TypeInfo::default();
                     let mut generics = HashSet::new();
                     collect_generics(&s.generics, &mut info, &mut generics);
                     for field in s.fields.iter() {
                         collect_type(&field.ty, &mut info, &generics);
                     }
-                    self.types.push((s.ident.to_string(), info));
+                    self.types.push((name, info));
                 }
                 Item::Enum(e) => {
                     ordinary(&e.attrs)?;
-                    self.note_fixture_shadow(&e.ident.to_string());
+                    let name = ident_name(&e.ident);
+                    self.note_fixture_shadow(&name);
                     let mut info = TypeInfo::default();
                     let mut generics = HashSet::new();
                     collect_generics(&e.generics, &mut info, &mut generics);
@@ -1333,18 +1364,19 @@ impl File {
                             collect_type(&field.ty, &mut info, &generics);
                         }
                     }
-                    self.types.push((e.ident.to_string(), info));
+                    self.types.push((name, info));
                 }
                 Item::Type(t) => {
                     ordinary(&t.attrs)?;
-                    self.note_fixture_shadow(&t.ident.to_string());
+                    let name = ident_name(&t.ident);
+                    self.note_fixture_shadow(&name);
                     let mut info = TypeInfo::default();
                     let mut generics = HashSet::new();
                     collect_generics(&t.generics, &mut info, &mut generics);
                     collect_type(&t.ty, &mut info, &generics);
                     self.type_aliases
-                        .push((t.ident.to_string(), info.references.clone()));
-                    self.types.push((t.ident.to_string(), info));
+                        .push((name.clone(), info.references.clone()));
+                    self.types.push((name, info));
                     self.resolve_source_types();
                 }
                 // Generated items, statics and non-literal constants may
@@ -1362,10 +1394,10 @@ impl File {
     fn import_path(&mut self, mut path: Vec<String>, tree: &UseTree) -> Option<()> {
         let name = match tree {
             UseTree::Rename(r) => {
-                let imported = r.ident.to_string();
-                let local = r.rename.to_string();
+                let imported = ident_name(&r.ident);
+                let local = ident_name(&r.rename);
                 self.aliases.push((imported.clone(), local.clone()));
-                if imported == "self" {
+                if r.ident == "self" {
                     if let Some(terminal) = path.last() {
                         self.alias_imports.push((terminal.clone(), local.clone()));
                     }
@@ -1386,13 +1418,13 @@ impl File {
                     .try_for_each(|t| self.import_path(path.clone(), t));
             }
             UseTree::Path(p) => {
-                path.push(p.ident.to_string());
+                path.push(ident_name(&p.ident));
                 return self.import_path(path, &p.tree);
             }
             UseTree::Glob(_) => return None,
             UseTree::Name(n) => {
-                let imported = n.ident.to_string();
-                if imported == "self" {
+                let imported = ident_name(&n.ident);
+                if n.ident == "self" {
                     let local = path.last()?.clone();
                     self.alias_imports.push((local.clone(), local.clone()));
                     self.note_source_import(&path, &local);
@@ -1488,29 +1520,30 @@ impl File {
                         self.local_imports
                             .insert(u.use_token.span.byte_range().start);
                     }
-                    Item::Fn(f) => self.note_fixture_shadow(&f.sig.ident.to_string()),
-                    Item::Struct(s) => self.note_fixture_shadow(&s.ident.to_string()),
-                    Item::Enum(e) => self.note_fixture_shadow(&e.ident.to_string()),
-                    Item::Type(t) => self.note_fixture_shadow(&t.ident.to_string()),
-                    Item::Mod(m) => self.note_fixture_shadow(&m.ident.to_string()),
-                    Item::Const(c) => self.note_fixture_shadow(&c.ident.to_string()),
-                    Item::Static(s) => self.note_fixture_shadow(&s.ident.to_string()),
-                    Item::Trait(t) => self.note_fixture_shadow(&t.ident.to_string()),
+                    Item::Fn(f) => self.note_fixture_shadow(&ident_name(&f.sig.ident)),
+                    Item::Struct(s) => self.note_fixture_shadow(&ident_name(&s.ident)),
+                    Item::Enum(e) => self.note_fixture_shadow(&ident_name(&e.ident)),
+                    Item::Type(t) => self.note_fixture_shadow(&ident_name(&t.ident)),
+                    Item::Mod(m) => self.note_fixture_shadow(&ident_name(&m.ident)),
+                    Item::Const(c) => self.note_fixture_shadow(&ident_name(&c.ident)),
+                    Item::Static(s) => self.note_fixture_shadow(&ident_name(&s.ident)),
+                    Item::Trait(t) => self.note_fixture_shadow(&ident_name(&t.ident)),
                     Item::ExternCrate(e) => {
-                        self.note_fixture_shadow(&e.ident.to_string());
+                        self.note_fixture_shadow(&ident_name(&e.ident));
                         if let Some((_, rename)) = &e.rename {
-                            self.note_fixture_shadow(&rename.to_string());
+                            self.note_fixture_shadow(&ident_name(rename));
                         }
                     }
                     _ => return None,
                 }
             }
         }
-        let name = sig.ident.to_string();
+        let name = ident_name(&sig.ident);
+        let raw_name = sig.ident.to_string();
         let test = attrs
             .iter()
-            .any(|a| a.path().is_ident("test"))
-            .then(|| qualify(module, &name));
+            .any(|a| path_is_ident(a.path(), "test"))
+            .then(|| qualify(module, &raw_name));
         let span: proc_macro2::Span = block.brace_token.span.join();
         let body = span.byte_range();
         self.functions.push(Function { name, test, body });
@@ -1717,6 +1750,9 @@ impl Index {
             if fixture {
                 self.fixture_functions.insert(name.clone());
                 for (index, token) in body.iter().enumerate() {
+                    if !matches!(token.kind, TokKind::Ident) {
+                        continue;
+                    }
                     let Some(word) = token_word(token, bytes) else {
                         continue;
                     };
@@ -1739,7 +1775,9 @@ impl Index {
                         if inner.is_punct(b';') || inner.is_punct(b'{') {
                             break;
                         }
-                        if token_word(inner, bytes).is_some_and(fixture_std_name) {
+                        if is_ident_token(inner)
+                            && token_word(inner, bytes).is_some_and(fixture_std_name)
+                        {
                             self.opaque.insert(name.clone());
                         }
                     }
@@ -1758,13 +1796,13 @@ impl Index {
                         let Some(word) = token_word(import, bytes) else {
                             continue;
                         };
-                        if !matches!(import.kind, TokKind::Ident) {
+                        if !is_ident_token(import) {
                             continue;
                         }
-                        if word == "use" {
+                        if matches!(import.kind, TokKind::Ident) && word == "use" {
                             continue;
                         }
-                        if word == "as" {
+                        if matches!(import.kind, TokKind::Ident) && word == "as" {
                             aliasing = true;
                             continue;
                         }
@@ -1835,7 +1873,7 @@ impl Index {
                                     &fixture_shadows,
                                 ))
                             || (token.is_punct(b'&')
-                                && next.is_some_and(|t| matches!(t.kind, TokKind::Ident))
+                                && next.is_some_and(is_ident_token)
                                 && !body.get(i + 2).is_some_and(|t| t.is_punct(b':'))));
                     if !fixture_punct_safe {
                         self.opaque.insert(name.clone());
@@ -1847,7 +1885,7 @@ impl Index {
                     self.opaque.insert(name.clone());
                     continue;
                 }
-                if !matches!(token.kind, TokKind::Ident) {
+                if !is_ident_token(token) {
                     if matches!(token.kind, TokKind::Punct(b')' | b']' | b'?' | b'}'))
                         && next.is_some_and(|t| t.is_punct(b'('))
                     {
@@ -1856,30 +1894,32 @@ impl Index {
                     continue;
                 }
                 let word = std::str::from_utf8(token.bytes(bytes)).ok()?;
+                let is_use_keyword = token.is_ident(bytes, "use");
                 // A block-local import can shadow an assertion macro. A
                 // subprocess can invoke another test by name, not by path.
                 // Check each read separately. A resolved fixture alongside
                 // a dynamic read or a read of the changed test isn't enough.
-                let base_opaque = matches!(
-                    word,
-                    "use"
-                        | "env"
-                        | "current_exe"
-                        | "Command"
-                        | "OpenOptions"
-                        | "File"
-                        | "Read"
-                        | "open"
-                        | "open_buffered"
-                        | "read"
-                        | "read_to_string"
-                        | "read_dir"
-                        | "read_to_end"
-                        | "read_exact"
-                        | "read_line"
-                        | "read_until"
-                        | "fs"
-                ) || source_reads.contains(word);
+                let base_opaque = is_use_keyword
+                    || matches!(
+                        word,
+                        "env"
+                            | "current_exe"
+                            | "Command"
+                            | "OpenOptions"
+                            | "File"
+                            | "Read"
+                            | "open"
+                            | "open_buffered"
+                            | "read"
+                            | "read_to_string"
+                            | "read_dir"
+                            | "read_to_end"
+                            | "read_exact"
+                            | "read_line"
+                            | "read_until"
+                            | "fs"
+                    )
+                    || source_reads.contains(word);
                 let process_alias = self.process_aliases.contains(word);
                 let read_qualifier = word == "fs" || self.qualifier_aliases.contains(word);
                 let read_direct = self.read_aliases.contains(word)
@@ -1963,9 +2003,9 @@ impl Index {
                     }
                 }
                 let opaque = (base_opaque && !fixture_safe)
+                    || (is_use_keyword && !fixture)
                     || match word {
                         "current_exe" | "Command" => true,
-                        "use" => !fixture,
                         "env" => !fixture_env,
                         "process" | "spawn" | "status" | "output" | "exec" | "execv" | "execvp"
                         | "execve" | "CommandExt" => true,
@@ -1994,7 +2034,7 @@ impl Index {
                 while root >= 3
                     && body[root - 1].is_punct(b':')
                     && body[root - 2].is_punct(b':')
-                    && matches!(body[root - 3].kind, TokKind::Ident)
+                    && is_ident_token(&body[root - 3])
                 {
                     root -= 3;
                 }
@@ -5016,5 +5056,270 @@ fn persist<T:Store>(db:T) -> u32 { db.check() }
         };
         assert_eq!(plan.skip, ["other".to_string()].into());
         assert_eq!(plan.selected["lib.rs"], ["hit"]);
+    }
+
+    #[test]
+    fn raw_identifier_function_and_module_match_ordinary_selection() {
+        let ordinary = r#"
+            mod gen_mod {
+                pub fn match_fn() -> u32 { 1 }
+            }
+            fn price() -> u32 { 10 }
+            fn cost() -> u32 { 20 }
+            #[cfg(test)]
+            mod tests {
+                use super::*;
+                #[test] fn calls_match() { crate::gen_mod::match_fn(); }
+                #[test] fn calls_price() { price(); }
+                #[test] fn calls_cost() { cost(); }
+                #[test] fn sibling() {}
+            }
+        "#;
+        let raw = r#"
+            mod r#gen {
+                pub fn r#match() -> u32 { 1 }
+            }
+            fn r#price() -> u32 { 10 }
+            fn cost() -> u32 { 20 }
+            #[cfg(test)]
+            mod tests {
+                use super::*;
+                #[test] fn calls_match() { crate::r#gen::r#match(); }
+                #[test] fn calls_price() { price(); }
+                #[test] fn calls_cost() { r#cost(); }
+                #[test] fn sibling() {}
+            }
+        "#;
+
+        for (from, to, expected_kept) in [
+            ("{ 1 }", "{ 2 }", "tests::calls_match"),
+            ("{ 10 }", "{ 11 }", "tests::calls_price"),
+            ("{ 20 }", "{ 21 }", "tests::calls_cost"),
+        ] {
+            let Some(ord_plan) = edit(ordinary, &ordinary.replace(from, to)) else {
+                panic!("expected ordinary selection for {from} -> {to}");
+            };
+            let Some(raw_plan) = edit(raw, &raw.replace(from, to)) else {
+                panic!("expected raw-identifier selection for {from} -> {to}");
+            };
+            assert_eq!(raw_plan.selected, ord_plan.selected);
+            assert_eq!(raw_plan.skip, ord_plan.skip);
+            assert_eq!(raw_plan.selected["lib.rs"], [expected_kept]);
+            assert!(raw_plan.skip.contains("tests::sibling"));
+        }
+    }
+
+    #[test]
+    fn raw_identifier_imports_and_ambiguous_references_fail_open() {
+        let ordinary = r#"
+            use schemars::gen_mod::SchemaGenerator;
+            fn price() -> u32 { 1 }
+            #[test] fn caller() { price(); }
+            #[test] fn uses_import() { SchemaGenerator; }
+            #[test] fn qualified_external() { dep::gen_mod::check(); }
+            #[test] fn turbofish_external() { gen_mod::<u32>(); }
+            #[test] fn sibling() {}
+        "#;
+        let raw = r#"
+            use schemars::r#gen::SchemaGenerator;
+            fn price() -> u32 { 1 }
+            #[test] fn caller() { price(); }
+            #[test] fn uses_import() { SchemaGenerator; }
+            #[test] fn qualified_external() { dep::r#gen::check(); }
+            #[test] fn turbofish_external() { r#gen::<u32>(); }
+            #[test] fn sibling() {}
+        "#;
+        let Some(ord_plan) = edit(ordinary, &ordinary.replace("{ 1 }", "{ 2 }")) else {
+            panic!("expected ordinary selection with external import");
+        };
+        let Some(raw_plan) = edit(raw, &raw.replace("{ 1 }", "{ 2 }")) else {
+            panic!("expected raw-identifier selection with external import");
+        };
+        assert_eq!(raw_plan.selected, ord_plan.selected);
+        assert_eq!(raw_plan.skip, ord_plan.skip);
+        assert_eq!(raw_plan.skip, ["sibling".to_owned()].into());
+        assert_eq!(
+            raw_plan.selected["lib.rs"],
+            ["caller", "qualified_external", "turbofish_external", "uses_import"]
+        );
+
+        let read_alias = r#"
+            use std::fs::r#read as r#load;
+            fn price() -> u32 { 1 }
+            #[test] fn caller() { price(); }
+            #[test] fn reader() { r#load("a"); }
+            #[test] fn sibling() {}
+        "#;
+        let Some(read_plan) = edit(read_alias, &read_alias.replace("{ 1 }", "{ 2 }")) else {
+            panic!("expected selection with raw-ident fs alias");
+        };
+        assert_eq!(read_plan.skip, ["sibling".to_owned()].into());
+        assert_eq!(read_plan.selected["lib.rs"], ["caller", "reader"]);
+
+        for fail_open in [
+            "fn price() -> u32 { 1 } #[test] fn caller() { price(); r#match!(); } #[test] fn sibling() {}",
+            "fn price() -> u32 { 1 } #[test] fn caller() { price(); r#gen!(); } #[test] fn sibling() {}",
+            "use custom::r#assert; fn price() -> u32 { 1 } #[test] fn caller() { price(); } #[test] fn sibling() {}",
+            "use custom::foo as r#test; fn price() -> u32 { 1 } #[test] fn caller() { price(); } #[test] fn sibling() {}",
+            "fn price() -> u32 { 1 } #[test] fn r#gen() { price(); } #[test] fn sibling() {}",
+            "fn price() -> u32 { 1 } #[test] fn r#normal() { price(); } #[test] fn sibling() {}",
+            "fn price() -> u32 { 1 } mod r#gen { use super::*; #[test] fn inner() { price(); } } #[test] fn sibling() {}",
+            "fn r#λ() -> u32 { 1 } #[test] fn caller() { r#λ(); } #[test] fn sibling() {}",
+        ] {
+            assert!(
+                edit(fail_open, &fail_open.replace("{ 1 }", "{ 2 }")).is_none(),
+                "expected fail-open for: {fail_open}"
+            );
+        }
+    }
+
+    #[test]
+    fn raw_identifier_out_of_line_module_uses_unraw_path_and_guards_raw_test_names() {
+        let root = r#"
+            pub mod r#gen;
+            #[test] fn caller() { crate::r#gen::helper(); }
+            #[test] fn sibling() {}
+        "#;
+        let child = "pub fn helper() -> u32 { 1 }";
+        let mut index = Index::default();
+        let Some(children) = index.add("lib.rs", "", root, None) else {
+            panic!("expected root with `pub mod r#gen;` to parse");
+        };
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].path, ["gen"]);
+        assert_eq!(children[0].name, "r#gen");
+        assert!(
+            index
+                .add(
+                    "lib.rs",
+                    &children[0].name,
+                    &child.replace("{ 1 }", "{ 2 }"),
+                    Some(child)
+                )
+                .is_some()
+        );
+        let Some(plan) = index.finish(&BTreeSet::from(["lib.rs"])) else {
+            panic!("expected exact selection across out-of-line `mod r#gen;`");
+        };
+        assert_eq!(plan.skip, ["sibling".to_owned()].into());
+        assert_eq!(plan.selected["lib.rs"], ["caller"]);
+
+        let child_with_test = "pub fn helper() -> u32 { 1 } #[test] fn inner() { helper(); }";
+        let mut with_test = Index::default();
+        let Some(children) = with_test.add("lib.rs", "", root, None) else {
+            panic!("expected root to parse");
+        };
+        assert!(
+            with_test
+                .add(
+                    "lib.rs",
+                    &children[0].name,
+                    &child_with_test.replace("{ 1 }", "{ 2 }"),
+                    Some(child_with_test),
+                )
+                .is_none(),
+            "tests under a raw-identifier module must fail open due to edition-dependent libtest naming"
+        );
+    }
+
+    #[test]
+    fn raw_identifier_trait_dispatch_matches_ordinary_selection() {
+        let source = r#"
+            mod r#gen {
+                pub trait r#Rule {
+                    fn r#match(&self) -> u32;
+                }
+                pub struct r#Type;
+                pub struct Other;
+                impl r#Rule for r#Type {
+                    fn r#match(&self) -> u32 { 1 }
+                }
+                impl r#Rule for Other {
+                    fn r#match(&self) -> u32 { 2 }
+                }
+            }
+            use r#gen::{r#Rule, r#Type, Other};
+            fn run<r#T: r#Rule>(r#in: &r#T) -> u32 { r#in.r#match() }
+            #[test] fn hit() { let r#type = r#Type; r#assert_eq!(run(&r#type), 1); }
+            #[test] fn sibling() { let other = Other; assert_eq!(run(&other), 2); }
+        "#;
+        let Some(plan) = edit(source, &source.replace("{ 1 }", "{ 3 }")) else {
+            panic!("expected trait dispatch selection with raw identifiers");
+        };
+        assert_eq!(plan.skip, ["sibling".to_owned()].into());
+        assert_eq!(plan.selected["lib.rs"], ["hit"]);
+
+        let raw_test = source.replace("fn hit()", "fn r#gen()");
+        assert!(
+            edit(&raw_test, &raw_test.replace("{ 1 }", "{ 3 }")).is_none(),
+            "raw-identifier test name in trait dispatch must fail open"
+        );
+    }
+
+    #[test]
+    fn raw_identifier_attributes_and_builtin_macros_match_ordinary_behavior() {
+        let source = r#"
+            #![r#allow(unused)]
+            fn price() -> u32 { 1 }
+            #[r#cfg(r#test)]
+            mod tests {
+                use super::*;
+                #[r#cfg_attr(r#test, r#allow(dead_code))]
+                fn helper() -> u32 { price() }
+                #[r#test] fn caller() { r#assert_eq!(helper(), 1); }
+                #[r#test] fn sibling() {}
+            }
+        "#;
+        let Some(plan) = edit(source, &source.replace("{ 1 }", "{ 2 }")) else {
+            panic!("expected selection with raw-identifier ordinary attributes");
+        };
+        assert_eq!(plan.skip, ["tests::sibling".to_owned()].into());
+        assert_eq!(plan.selected["lib.rs"], ["tests::caller"]);
+
+        let unknown_attr = r#"
+            #[r#custom]
+            fn price() -> u32 { 1 }
+            #[test] fn caller() { price(); }
+            #[test] fn sibling() {}
+        "#;
+        assert!(edit(unknown_attr, &unknown_attr.replace("{ 1 }", "{ 2 }")).is_none());
+
+        let raw_keyword_fns = r#"
+            use schemars::{JsonSchema, r#gen::SchemaGenerator, schema::Schema};
+            fn r#use() -> u32 { 1 }
+            fn r#for() -> u32 { 2 }
+            #[test] fn calls_use() { r#use(); }
+            #[test] fn calls_for() { r#for(); }
+            #[test] fn sibling() {}
+        "#;
+        let Some(use_plan) = edit(raw_keyword_fns, &raw_keyword_fns.replace("{ 1 }", "{ 3 }"))
+        else {
+            panic!("expected selection with raw keyword function names");
+        };
+        assert_eq!(use_plan.selected["lib.rs"], ["calls_use"]);
+        assert_eq!(
+            use_plan.skip,
+            ["calls_for".to_owned(), "sibling".to_owned()].into()
+        );
+        assert!(only_test_bodies_changed(
+            raw_keyword_fns,
+            &raw_keyword_fns.replace("sibling() {}", "sibling() { let _ = 1; }")
+        ));
+
+        let colliding_unraw = r#"
+            mod a { pub fn r#price() -> u32 { 1 } }
+            mod b { pub fn price() -> u32 { 2 } }
+            #[test] fn calls_a() { crate::a::r#price(); }
+            #[test] fn calls_b() { crate::b::price(); }
+            #[test] fn sibling() {}
+        "#;
+        let Some(collision_plan) = edit(
+            colliding_unraw,
+            &colliding_unraw.replace("{ 1 }", "{ 3 }"),
+        ) else {
+            panic!("expected conservative selection for colliding raw/ordinary names");
+        };
+        assert_eq!(collision_plan.selected["lib.rs"], ["calls_a", "calls_b"]);
+        assert_eq!(collision_plan.skip, ["sibling".to_owned()].into());
     }
 }
