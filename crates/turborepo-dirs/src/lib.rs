@@ -250,11 +250,7 @@ mod tests {
         } else {
             PathBuf::from("/Users/test/config")
         };
-        let expected_relative = if cfg!(windows) {
-            "C:\\repo\\relative\\path"
-        } else {
-            "/repo/relative/path"
-        };
+        let expected_relative = current_dir().unwrap().join("relative").join("path");
 
         assert_eq!(
             config_dir_from_parts(Some(abs_override), Some(default_path.clone()), current_dir)
@@ -267,8 +263,8 @@ mod tests {
             config_dir_from_parts(Some("relative/path"), None, current_dir)
                 .unwrap()
                 .unwrap()
-                .as_str(),
-            expected_relative
+                .as_std_path(),
+            expected_relative.as_path()
         );
         assert_eq!(
             config_dir_from_parts(None, Some(default_path.clone()), current_dir)
