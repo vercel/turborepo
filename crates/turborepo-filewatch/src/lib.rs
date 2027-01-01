@@ -2264,6 +2264,7 @@ mod test {
             git_config: std::path::PathBuf,
             next_global: std::path::PathBuf,
             controls: RwLock<Vec<std::path::PathBuf>>,
+            loaded_next_rules: RwLock<Option<String>>,
         }
 
         impl crate::WatchIgnore for ExternalControlIgnore {
@@ -2277,6 +2278,15 @@ mod test {
                 let control_changed = paths.iter().any(|path| controls.contains(path));
                 if config_changed {
                     *controls = vec![self.git_config.clone(), self.next_global.clone()];
+                    *self.loaded_next_rules.write().unwrap() =
+                        std::fs::read_to_string(&self.next_global).ok();
+                    // Simulate an edit to the new excludes file between this
+                    // config refresh read and `ControlFileWatcher::reconcile`
+                    // snapshotting its baseline.
+                    std::fs::write(&self.next_global, "v2/\n").unwrap();
+                } else if paths.iter().any(|path| path == &self.next_global) {
+                    *self.loaded_next_rules.write().unwrap() =
+                        std::fs::read_to_string(&self.next_global).ok();
                 }
                 Box::pin(async move {
                     Ok(crate::WatchIgnoreRefresh {
@@ -2323,6 +2333,7 @@ mod test {
         global_ignore.create_with_contents("aaa/\n").unwrap();
         let missing_control = home.join_components(&[".config", "git", "ignore"]);
         let next_global_ignore = home.join_component(".gitignore_next");
+        next_global_ignore.create_with_contents("v1/\n").unwrap();
         let sibling_icons = home.join_components(&["sibling", "node_modules", "icons"]);
         sibling_icons.create_dir_all().unwrap();
 
@@ -2332,7 +2343,7 @@ mod test {
             .unwrap();
         let cookie_path = cookie_dir.join_component(".turbo-cookie");
 
-        let repository_ignore: Arc<dyn super::WatchIgnore> = Arc::new(ExternalControlIgnore {
+        let external_ignore = Arc::new(ExternalControlIgnore {
             git_config: git_config.as_std_path().to_owned(),
             next_global: next_global_ignore.as_std_path().to_owned(),
             controls: RwLock::new(vec![
@@ -2340,7 +2351,9 @@ mod test {
                 global_ignore.as_std_path().to_owned(),
                 missing_control.as_std_path().to_owned(),
             ]),
+            loaded_next_rules: RwLock::new(None),
         });
+        let repository_ignore: Arc<dyn super::WatchIgnore> = external_ignore.clone();
         let registry = Arc::new(super::SubscriptionRegistry::new(None));
         let recorded = Arc::new(Mutex::new(Vec::new()));
         let recorded_clone = recorded.clone();
@@ -2427,17 +2440,27 @@ mod test {
                 .add_path(git_config.as_std_path().to_owned())))
             .unwrap();
         expect_invalidation(&mut subscription).await;
+        expect_invalidation(&mut subscription).await;
+        assert_eq!(
+            external_ignore.loaded_next_rules.read().unwrap().as_deref(),
+            Some("v2/\n"),
+            "edit between config refresh and reconcile baseline must trigger one follow-up refresh"
+        );
 
         global_ignore.create_with_contents("eee/\n").unwrap();
         assert!(
             tokio::time::timeout(Duration::from_millis(120), subscription.recv())
                 .await
                 .is_err(),
-            "retired control file must no longer emit invalidations after reconcile"
+            "unchanged watch set and retired control file must not loop or emit invalidations"
         );
 
-        next_global_ignore.create_with_contents("fff/\n").unwrap();
+        next_global_ignore.create_with_contents("v3/\n").unwrap();
         expect_invalidation(&mut subscription).await;
+        assert_eq!(
+            external_ignore.loaded_next_rules.read().unwrap().as_deref(),
+            Some("v3/\n")
+        );
 
         let _ = exit_tx.send(());
         driver.await.unwrap();

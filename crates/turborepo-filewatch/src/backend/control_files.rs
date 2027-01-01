@@ -39,6 +39,7 @@ struct FileFingerprint {
 
 struct SharedState {
     watched: HashMap<PathBuf, FileState>,
+    pending_events: Vec<Event>,
     stopped: bool,
 }
 
@@ -63,6 +64,7 @@ impl ControlFileWatcher {
             shared: Arc::new((
                 Mutex::new(SharedState {
                     watched,
+                    pending_events: Vec::new(),
                     stopped: false,
                 }),
                 Condvar::new(),
@@ -82,6 +84,9 @@ impl ControlFileWatcher {
         let additions: Vec<PathBuf> = {
             let mut state = lock_state(lock);
             state.watched.retain(|path, _| desired.contains(path));
+            state
+                .pending_events
+                .retain(|event| event.paths.iter().any(|path| desired.contains(path)));
             desired
                 .into_iter()
                 .filter(|path| !state.watched.contains_key(path))
@@ -90,7 +95,15 @@ impl ControlFileWatcher {
         let new_snapshots = snapshot_paths(additions);
         let has_paths = {
             let mut state = lock_state(lock);
-            state.watched.extend(new_snapshots);
+            // Enqueue one refresh per newly tracked path after its baseline is
+            // installed so an edit between `refresh_for_event` and `reconcile`
+            // cannot be silently absorbed by the baseline snapshot.
+            for (path, snapshot) in new_snapshots {
+                state.watched.insert(path.clone(), snapshot);
+                state.pending_events.push(
+                    Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any))).add_path(path),
+                );
+            }
             condvar.notify_all();
             !state.watched.is_empty()
         };
@@ -167,9 +180,9 @@ fn poll_loop(
 ) {
     let (lock, condvar) = &*shared;
     loop {
-        let paths: Vec<PathBuf> = {
+        let (pending_events, paths): (Vec<Event>, Vec<PathBuf>) = {
             let mut state = lock_state(lock);
-            while !state.stopped && state.watched.is_empty() {
+            while !state.stopped && state.watched.is_empty() && state.pending_events.is_empty() {
                 state = condvar
                     .wait(state)
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -177,14 +190,27 @@ fn poll_loop(
             if state.stopped {
                 return;
             }
-            let (guard, _) = condvar
-                .wait_timeout(state, poll_interval)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if guard.stopped {
-                return;
+            if !state.pending_events.is_empty() {
+                (std::mem::take(&mut state.pending_events), Vec::new())
+            } else {
+                let (mut guard, _) = condvar
+                    .wait_timeout(state, poll_interval)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.stopped {
+                    return;
+                }
+                let pending = std::mem::take(&mut guard.pending_events);
+                let paths = guard.watched.keys().cloned().collect();
+                (pending, paths)
             }
-            guard.watched.keys().cloned().collect()
         };
+
+        for event in pending_events {
+            event_handler.handle_event(Ok(event));
+        }
+        if paths.is_empty() {
+            continue;
+        }
 
         let snapshots = snapshot_paths(paths);
         let events: Vec<Event> = {
