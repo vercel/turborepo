@@ -66,22 +66,37 @@ fn parse_depinfo(path: &Path, ws_root: &Path) -> Option<DepInfo> {
 }
 
 fn collect_depinfo(target: &Path, ws_root: &Path) -> Vec<DepInfo> {
-    let mut files = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(target.join("debug/deps")) {
-        files.extend(
-            rd.filter_map(Result::ok)
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|e| e == "d")),
-        );
+    let mut profile_dirs = vec![target.join("debug")];
+    if let Ok(rd) = std::fs::read_dir(target) {
+        for entry in rd.filter_map(Result::ok) {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                let candidate = entry.path().join("debug");
+                if candidate.is_dir() {
+                    profile_dirs.push(candidate);
+                }
+            }
+        }
     }
-    if let Ok(rd) = std::fs::read_dir(target.join("debug/build")) {
-        for e in rd.filter_map(Result::ok) {
-            if let Ok(inner) = std::fs::read_dir(e.path()) {
-                files.extend(inner.filter_map(Result::ok).map(|e| e.path()).filter(|p| {
-                    p.extension().is_some_and(|e| e == "d")
-                        && p.file_name()
-                            .is_some_and(|n| n.to_string_lossy().starts_with("build_script_build"))
-                }));
+
+    let mut files = Vec::new();
+    for profile in profile_dirs {
+        if let Ok(rd) = std::fs::read_dir(profile.join("deps")) {
+            files.extend(
+                rd.filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|e| e == "d")),
+            );
+        }
+        if let Ok(rd) = std::fs::read_dir(profile.join("build")) {
+            for e in rd.filter_map(Result::ok) {
+                if let Ok(inner) = std::fs::read_dir(e.path()) {
+                    files.extend(inner.filter_map(Result::ok).map(|e| e.path()).filter(|p| {
+                        p.extension().is_some_and(|e| e == "d")
+                            && p.file_name().is_some_and(|n| {
+                                n.to_string_lossy().starts_with("build_script_build")
+                            })
+                    }));
+                }
             }
         }
     }
@@ -686,6 +701,11 @@ fn stays_independent() {
                 .or_default()
                 .extend(info.deps);
         }
+        assert!(
+            !depinfo_by_root.is_empty(),
+            "no dep-info files collected under {}",
+            target_dir.display()
+        );
 
         let meta_out = self.cargo_cmd(
             &target_dir,
@@ -1065,20 +1085,26 @@ fn macro_include_depinfo_separates_invoking_consumers_and_records_today_oversele
         "crates/alpha/tests/test_config.trs",
         "const CONFIG_NAME: &str = \"mutated\";\n",
     );
-    let alpha_fail = ws.run_cargo(&["test", "-p", "alpha", "--no-fail-fast", "--offline"]);
-    assert!(
-        !alpha_fail.status.success(),
-        "mutating alpha's config must fail alpha's tests"
-    );
-    let alpha_stdout = String::from_utf8_lossy(&alpha_fail.stdout);
-    assert!(
-        alpha_stdout.contains("reads_alpha_config"),
-        "{alpha_stdout}"
-    );
-    assert!(
-        alpha_stdout.contains("reads_alpha_config_from_submodule"),
-        "{alpha_stdout}"
-    );
+    let alpha_target = ws.fresh_target_dir();
+    for (bin, test_name) in [
+        ("first", "reads_alpha_config"),
+        ("second", "reads_alpha_config_from_submodule"),
+    ] {
+        let out = ws.cargo_cmd(
+            &alpha_target,
+            &["test", "-p", "alpha", "--test", bin, "--offline"],
+        );
+        assert!(
+            !out.status.success(),
+            "mutating alpha's config must fail alpha test binary `{bin}`"
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let expected_line = format!("test {test_name} ... FAILED");
+        assert!(
+            stdout.contains(&expected_line),
+            "expected `{expected_line}` in `{bin}` output:\n{stdout}"
+        );
+    }
     let others_pass = ws.run_cargo(&[
         "test",
         "-p",
@@ -1102,6 +1128,24 @@ fn macro_include_depinfo_separates_invoking_consumers_and_records_today_oversele
 #[test]
 fn macro_include_missing_and_defining_crate_decoy_targets() {
     let mut ws = MacroWorkspace::new();
+
+    let oracle_before = ws.compile_oracle();
+    let trace_before = ws.trace_snapshot(&oracle_before);
+    assert_eq!(
+        trace_before.audit(&oracle_before, "crates/beta/tests/test_config.trs"),
+        SelectionAudit {
+            must_run: set(&["crates/beta/tests/suite.rs"]),
+            trace_direct: set(&[]),
+            conservative_extra: set(&[
+                "crates/alpha/tests/first.rs",
+                "crates/alpha/tests/second/main.rs",
+                "crates/indirect/tests/reexport.rs",
+                "crates/indirect/tests/suite.rs",
+                "crates/plain/tests/suite.rs",
+            ]),
+            missed: set(&[]),
+        }
+    );
 
     ws.remove("crates/beta/tests/test_config.trs");
     let beta_missing = ws.run_cargo(&["test", "-p", "beta", "--no-run", "--offline"]);
@@ -1178,6 +1222,15 @@ fn macro_include_missing_and_defining_crate_decoy_targets() {
                 "crates/alpha/tests/first.rs",
                 "crates/alpha/tests/second/main.rs",
             ]),
+        }
+    );
+    assert_eq!(
+        trace.audit(&oracle, "crates/beta/tests/test_config.trs"),
+        SelectionAudit {
+            must_run: set(&["crates/beta/tests/suite.rs"]),
+            trace_direct: set(&[]),
+            conservative_extra: set(&[]),
+            missed: set(&["crates/beta/tests/suite.rs"]),
         }
     );
     assert_eq!(
@@ -1288,6 +1341,56 @@ fn third_alpha_binary() {
             missed: set(&[]),
         }
     );
+    assert_eq!(
+        trace_added.audit(&oracle_added, "crates/beta/tests/test_config.trs"),
+        SelectionAudit {
+            must_run: set(&["crates/beta/tests/suite.rs"]),
+            trace_direct: set(&[]),
+            conservative_extra: set(&[
+                "crates/alpha/tests/first.rs",
+                "crates/alpha/tests/second/main.rs",
+                "crates/alpha/tests/third.rs",
+                "crates/indirect/tests/reexport.rs",
+                "crates/indirect/tests/suite.rs",
+                "crates/plain/tests/suite.rs",
+            ]),
+            missed: set(&[]),
+        }
+    );
+    assert_eq!(
+        trace_added.audit(&oracle_added, "crates/alpha/tests/first.rs"),
+        SelectionAudit {
+            must_run: set(&["crates/alpha/tests/first.rs"]),
+            trace_direct: set(&["crates/alpha/tests/first.rs"]),
+            conservative_extra: set(&[
+                "crates/alpha/tests/second/main.rs",
+                "crates/alpha/tests/third.rs",
+                "crates/beta/tests/suite.rs",
+                "crates/indirect/tests/reexport.rs",
+                "crates/indirect/tests/suite.rs",
+                "crates/plain/tests/suite.rs",
+            ]),
+            missed: set(&[]),
+        }
+    );
+    assert_eq!(
+        trace_added.audit(&oracle_added, "crates/indirect/tests/extra_config.trs"),
+        SelectionAudit {
+            must_run: set(&[
+                "crates/indirect/tests/reexport.rs",
+                "crates/indirect/tests/suite.rs",
+            ]),
+            trace_direct: set(&[]),
+            conservative_extra: set(&[
+                "crates/alpha/tests/first.rs",
+                "crates/alpha/tests/second/main.rs",
+                "crates/alpha/tests/third.rs",
+                "crates/beta/tests/suite.rs",
+                "crates/plain/tests/suite.rs",
+            ]),
+            missed: set(&[]),
+        }
+    );
 
     ws.move_path("crates/beta", "crates/beta_moved");
     ws.write(
@@ -1363,6 +1466,44 @@ members = [
             "crates/alpha/tests/nested_first/main.rs",
             "crates/alpha/tests/test_config.trs",
         ])
+    );
+    assert_eq!(
+        oracle_moved.must_run_for_change("crates/alpha/tests/first.rs"),
+        set(&[])
+    );
+    assert_eq!(
+        trace_moved.audit(&oracle_moved, "crates/alpha/tests/nested_first/main.rs"),
+        SelectionAudit {
+            must_run: set(&["crates/alpha/tests/nested_first/main.rs"]),
+            trace_direct: set(&["crates/alpha/tests/nested_first/main.rs"]),
+            conservative_extra: set(&[
+                "crates/alpha/tests/second/main.rs",
+                "crates/alpha/tests/third.rs",
+                "crates/beta_moved/tests/suite.rs",
+                "crates/indirect/tests/reexport.rs",
+                "crates/indirect/tests/suite.rs",
+                "crates/plain/tests/suite.rs",
+            ]),
+            missed: set(&[]),
+        }
+    );
+    assert_eq!(
+        trace_moved.audit(&oracle_moved, "crates/alpha/tests/test_config.trs"),
+        SelectionAudit {
+            must_run: set(&[
+                "crates/alpha/tests/nested_first/main.rs",
+                "crates/alpha/tests/second/main.rs",
+                "crates/alpha/tests/third.rs",
+            ]),
+            trace_direct: set(&[]),
+            conservative_extra: set(&[
+                "crates/beta_moved/tests/suite.rs",
+                "crates/indirect/tests/reexport.rs",
+                "crates/indirect/tests/suite.rs",
+                "crates/plain/tests/suite.rs",
+            ]),
+            missed: set(&[]),
+        }
     );
 
     assert_eq!(
