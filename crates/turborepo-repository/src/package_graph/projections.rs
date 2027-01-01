@@ -1146,4 +1146,290 @@ mod tests {
             Ok(Vec::new())
         );
     }
+
+    mod closure_proptest {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        use proptest::{
+            prelude::*,
+            test_runner::{Config as ProptestConfig, FileFailurePersistence, contextualize_config},
+        };
+
+        use super::*;
+
+        const DEFAULT_CASES: u32 = 64;
+        const EXTENDED_CASES: u32 = 512;
+
+        #[derive(Clone, Debug)]
+        struct ClosureWorld {
+            has_js_root: bool,
+            pkg_is_js: Vec<bool>,
+            edges: Vec<(usize, usize, bool)>,
+            seeds: Vec<usize>,
+        }
+
+        fn proptest_config(cases: u32) -> ProptestConfig {
+            contextualize_config(ProptestConfig {
+                cases,
+                source_file: Some(file!()),
+                failure_persistence: Some(Box::new(FileFailurePersistence::WithSource(
+                    "proptest-regressions",
+                ))),
+                ..ProptestConfig::default()
+            })
+        }
+
+        fn world_strategy() -> impl Strategy<Value = ClosureWorld> {
+            (any::<bool>(), prop::collection::vec(any::<bool>(), 3..=7)).prop_flat_map(
+                |(has_js_root, pkg_is_js)| {
+                    let count = pkg_is_js.len();
+                    let min_src = if has_js_root { 0 } else { 1 };
+                    let edge = (min_src..=count, 1..=count, any::<bool>());
+                    (
+                        Just(has_js_root),
+                        Just(pkg_is_js),
+                        prop::collection::vec(edge, 0..=18),
+                        prop::collection::vec(0..=count, 0..=count),
+                    )
+                        .prop_map(|(has_js_root, pkg_is_js, edges, seeds)| {
+                            ClosureWorld {
+                                has_js_root,
+                                pkg_is_js,
+                                edges,
+                                seeds,
+                            }
+                        })
+                },
+            )
+        }
+
+        fn node_name(index: usize) -> PackageName {
+            if index == 0 {
+                PackageName::Root
+            } else {
+                PackageName::Other(format!("pkg-{}", index - 1))
+            }
+        }
+
+        fn reach_from(
+            node_count: usize,
+            edges: &[(usize, usize)],
+            seeds: impl IntoIterator<Item = usize>,
+        ) -> BTreeSet<usize> {
+            let mut visited = BTreeSet::new();
+            let mut stack = Vec::new();
+            for seed in seeds {
+                if seed < node_count && visited.insert(seed) {
+                    stack.push(seed);
+                }
+            }
+            while let Some(current) = stack.pop() {
+                for &(src, dst) in edges {
+                    if src == current && visited.insert(dst) {
+                        stack.push(dst);
+                    }
+                }
+            }
+            visited
+        }
+
+        fn check_world(world: &ClosureWorld) -> Result<(), TestCaseError> {
+            let root = AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" })
+                .expect("test root is absolute");
+            let pkg_count = world.pkg_is_js.len();
+            let node_count = pkg_count + 1;
+
+            let observations: Vec<_> = world
+                .pkg_is_js
+                .iter()
+                .enumerate()
+                .map(|(idx, is_js)| {
+                    let id = format!("pkg-{idx}");
+                    let (toolchain, manifest, contract) = if *is_js {
+                        (
+                            ToolchainId::JAVASCRIPT,
+                            "package.json",
+                            crate::task_contracts::ScopeTaskContract::javascript(),
+                        )
+                    } else {
+                        (
+                            ToolchainId::RUST,
+                            "Cargo.toml",
+                            crate::task_contracts::ScopeTaskContract::empty(),
+                        )
+                    };
+                    PackageScopeObservation {
+                        identity: Some(id.clone()),
+                        name_source: None,
+                        definition_path: root.join_components(&[&id, manifest]),
+                        toolchain,
+                        scope_kind: ScopeKind::Package,
+                        task_contract: contract,
+                    }
+                })
+                .collect();
+
+            let mut workspace_roots = Vec::new();
+            if world.has_js_root || world.pkg_is_js.iter().any(|&v| v) {
+                workspace_roots.push(WorkspaceRootObservation::new(
+                    WorkspaceRoot::new("npm", root.clone()),
+                    ToolchainId::JAVASCRIPT,
+                ));
+            }
+            if world.pkg_is_js.iter().any(|&v| !v) {
+                workspace_roots.push(WorkspaceRootObservation::new(
+                    WorkspaceRoot::new("cargo", root.clone()),
+                    ToolchainId::RUST,
+                ));
+            }
+
+            let repository = RepositoryKnowledge::build(
+                &root,
+                world.has_js_root.then_some(Some("root".to_string())),
+                &observations,
+                &workspace_roots,
+            )
+            .expect("generated repository is valid");
+
+            let mut deduped: BTreeMap<(usize, usize), bool> = BTreeMap::new();
+            for &(src, dst, is_ordering) in &world.edges {
+                deduped
+                    .entry((src, dst))
+                    .and_modify(|existing| *existing |= is_ordering)
+                    .or_insert(is_ordering);
+            }
+
+            let mut by_source: BTreeMap<usize, Vec<Relationship>> = BTreeMap::new();
+            let mut ordering_fwd = Vec::new();
+            let mut ordering_rev = Vec::new();
+            let mut input_fwd = Vec::new();
+            let mut input_rev = Vec::new();
+            for (&(src, dst), &is_ordering) in &deduped {
+                let target_name = format!("pkg-{}", dst - 1);
+                let rel = if is_ordering {
+                    ordering_fwd.push((src, dst));
+                    ordering_rev.push((dst, src));
+                    Relationship::internal(target_name, DependencyKind::Production)
+                } else {
+                    Relationship::internal_input(target_name, DependencyKind::Development)
+                };
+                input_fwd.push((src, dst));
+                input_rev.push((dst, src));
+                by_source.entry(src).or_default().push(rel);
+            }
+
+            let groups = by_source
+                .into_iter()
+                .map(|(src, rels)| {
+                    let source_id = if src == 0 {
+                        "//".to_string()
+                    } else {
+                        format!("pkg-{}", src - 1)
+                    };
+                    RelationshipGroup::new(source_id, rels)
+                })
+                .collect();
+            let relationships = RelationshipKnowledge::build(&repository, groups)
+                .expect("generated relationships are valid");
+            let projections = RelationshipProjections::build(&repository, &relationships);
+
+            let inheriting: BTreeSet<usize> = std::iter::once(0)
+                .chain(
+                    world
+                        .pkg_is_js
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, &is_js)| is_js.then_some(idx + 1)),
+                )
+                .collect();
+
+            let mut root_ordering = reach_from(node_count, &ordering_fwd, [0]);
+            root_ordering.remove(&0);
+            let mut root_inputs = reach_from(node_count, &input_fwd, [0]);
+            root_inputs.remove(&0);
+
+            let to_sorted_names = |set: &BTreeSet<usize>| -> Vec<PackageName> {
+                let mut names: Vec<_> = set.iter().copied().map(node_name).collect();
+                names.sort();
+                names
+            };
+
+            let seed_names: Vec<_> = world.seeds.iter().copied().map(node_name).collect();
+            let mut affected_seeds: BTreeSet<usize> = world.seeds.iter().copied().collect();
+            if affected_seeds.iter().any(|s| root_inputs.contains(s)) {
+                affected_seeds.extend(inheriting.iter().copied());
+            }
+            let expected_affected = reach_from(node_count, &input_rev, affected_seeds);
+            let actual_affected = projections
+                .affected()
+                .affected_by(&seed_names)
+                .expect("all generated seeds exist");
+            prop_assert_eq!(&actual_affected, &to_sorted_names(&expected_affected));
+
+            let idempotent = projections
+                .affected()
+                .affected_by(&actual_affected)
+                .expect("closure members exist");
+            prop_assert_eq!(&idempotent, &actual_affected);
+
+            let mut expected_dep_closure =
+                reach_from(node_count, &ordering_fwd, world.seeds.iter().copied());
+            if expected_dep_closure.iter().any(|m| inheriting.contains(m)) {
+                expected_dep_closure.extend(root_ordering.iter().copied());
+            }
+            let actual_dep_closure = projections
+                .filtering()
+                .dependency_closure(&seed_names)
+                .expect("all generated seeds exist");
+            prop_assert_eq!(actual_dep_closure, to_sorted_names(&expected_dep_closure));
+
+            for node in 0..node_count {
+                let pkg = node_name(node);
+
+                let mut ord_seeds = vec![node];
+                if root_ordering.contains(&node) {
+                    ord_seeds.extend(inheriting.iter().copied());
+                }
+                let mut expected_rev_ord = reach_from(node_count, &ordering_rev, ord_seeds);
+                expected_rev_ord.remove(&node);
+                let actual_rev_ord = projections
+                    .filtering()
+                    .transitive_dependents(&pkg)
+                    .expect("node exists");
+                prop_assert_eq!(&actual_rev_ord, &to_sorted_names(&expected_rev_ord));
+
+                let mut inp_seeds = vec![node];
+                if root_inputs.contains(&node) {
+                    inp_seeds.extend(inheriting.iter().copied());
+                }
+                let expected_rev_inp = reach_from(node_count, &input_rev, inp_seeds);
+                let expected_additional: BTreeSet<usize> = expected_rev_inp
+                    .into_iter()
+                    .filter(|&member| member != node && !expected_rev_ord.contains(&member))
+                    .collect();
+                let actual_additional = projections
+                    .affected()
+                    .additional_affected_by(&pkg)
+                    .expect("node exists");
+                prop_assert_eq!(actual_additional, to_sorted_names(&expected_additional));
+            }
+
+            Ok(())
+        }
+
+        #[test]
+        fn proptest_affected_and_filtering_dependency_closures_match_oracle() {
+            proptest!(proptest_config(DEFAULT_CASES), |(world in world_strategy())| {
+                check_world(&world)?;
+            });
+        }
+
+        #[test]
+        #[ignore = "extended proptest exploration"]
+        fn proptest_affected_and_filtering_dependency_closures_match_oracle_extended() {
+            proptest!(proptest_config(EXTENDED_CASES), |(world in world_strategy())| {
+                check_world(&world)?;
+            });
+        }
+    }
 }
