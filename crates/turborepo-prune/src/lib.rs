@@ -161,6 +161,8 @@ mod javascript;
 mod managed_setup;
 #[cfg(test)]
 mod prune_closure_tests;
+#[cfg(test)]
+mod prune_layout_tests;
 mod tasks;
 
 use javascript::bin_paths;
@@ -2697,8 +2699,8 @@ mod tests {
                 ".yarnrc.yml",
                 "bunfig.toml"
             ],
-            "ADDITIONAL_FILES changed — update this snapshot and the prune integration tests \
-             (prune_test.rs) accordingly"
+            "ADDITIONAL_FILES changed — update this snapshot and the prune layout tests \
+             (prune_layout_tests.rs) accordingly"
         );
     }
 
