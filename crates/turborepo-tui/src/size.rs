@@ -43,7 +43,7 @@ impl SizeInfo {
     }
 
     pub(crate) fn pane_cols_with_sidebar(&self, has_sidebar: bool) -> u16 {
-        if has_sidebar {
+        let cols = if has_sidebar {
             let ratio_pane_width = (f32::from(self.cols) * PANE_SIZE_RATIO) as u16;
             let full_task_width = self.cols.saturating_sub(self.task_width_hint);
             full_task_width
@@ -51,7 +51,10 @@ impl SizeInfo {
                 .saturating_sub(1 + PANE_LEFT_PADDING_WITH_SIDEBAR)
         } else {
             self.cols.saturating_sub(1)
-        }
+        };
+        // Always allocate at least one column as the terminal backend requires
+        // a non-zero render area.
+        cols.max(1)
     }
 
     pub(crate) fn rendered_pane_cols(&self) -> u16 {
