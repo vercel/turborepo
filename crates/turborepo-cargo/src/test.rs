@@ -3708,7 +3708,8 @@ fn static_manifest_discovery_handles_root_virtual_nested_fixture_and_invalid_man
     );
     assert_eq!(manifest_package_name("[package"), None);
 
-    // Manifest with neither [workspace] nor [package] is rejected without spawning cargo.
+    // Manifest with neither [workspace] nor [package] is rejected without spawning
+    // cargo.
     let (_tmp, root) = tempdir_root();
     write(&root, &[CARGO_TOML], "[profile.release]\nlto = true\n");
     assert!(matches!(
@@ -3716,7 +3717,8 @@ fn static_manifest_discovery_handles_root_virtual_nested_fixture_and_invalid_man
         Err(Error::NotAWorkspace)
     ));
 
-    // Single root [package] without [workspace] is discovered as a member at repo root.
+    // Single root [package] without [workspace] is discovered as a member at repo
+    // root.
     let (_tmp, root) = tempdir_root();
     write(
         &root,
@@ -3750,7 +3752,11 @@ fn static_manifest_discovery_handles_root_virtual_nested_fixture_and_invalid_man
         "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nlib-a = { path = \
          \"../lib-a\" }\n",
     );
-    write(&root, &["crates", "app", "src", "main.rs"], "fn main() {}\n");
+    write(
+        &root,
+        &["crates", "app", "src", "main.rs"],
+        "fn main() {}\n",
+    );
     write(
         &root,
         &["crates", "lib-a", CARGO_TOML],
@@ -3796,7 +3802,11 @@ fn static_package_dependencies_tracks_invalidation_and_unresolved_overrides() {
         "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nlib-a = { path = \
          \"../lib-a\" }\n",
     );
-    write(&root, &["crates", "app", "src", "main.rs"], "fn main() {}\n");
+    write(
+        &root,
+        &["crates", "app", "src", "main.rs"],
+        "fn main() {}\n",
+    );
     write(
         &root,
         &["crates", "lib-a", CARGO_TOML],
@@ -3804,24 +3814,30 @@ fn static_package_dependencies_tracks_invalidation_and_unresolved_overrides() {
     );
     write(&root, &["crates", "lib-a", "src", "lib.rs"], "");
     // Benign Cargo config does not mark static dependencies unresolved.
-    write(
-        &root,
-        &[".cargo", "config.toml"],
-        "[build]\njobs = 4\n",
-    );
+    write(&root, &[".cargo", "config.toml"], "[build]\njobs = 4\n");
 
     let deps = static_package_dependencies(&root).unwrap();
     let app = deps.iter().find(|d| d.package == "app").unwrap();
     assert_eq!(app.dependencies, vec!["lib-a"]);
     assert!(!app.unresolved);
     assert_eq!(app.invalidation_file_names, vec![CARGO_TOML]);
-    assert!(app.invalidation_paths.contains(&root.join_component(CARGO_TOML)));
-    assert!(app.invalidation_paths.contains(&root.join_component(CARGO_LOCK)));
-    assert!(app
-        .invalidation_paths
-        .contains(&root.join_components(&["crates", "app", ".cargo", "config.toml"])));
+    assert!(
+        app.invalidation_paths
+            .contains(&root.join_component(CARGO_TOML))
+    );
+    assert!(
+        app.invalidation_paths
+            .contains(&root.join_component(CARGO_LOCK))
+    );
+    assert!(app.invalidation_paths.contains(&root.join_components(&[
+        "crates",
+        "app",
+        ".cargo",
+        "config.toml"
+    ])));
 
-    // Cargo config keys that redirect dependency resolution mark packages unresolved.
+    // Cargo config keys that redirect dependency resolution mark packages
+    // unresolved.
     for key in ["paths", "source", "patch", "replace"] {
         let content = match key {
             "paths" => "paths = [\"vendor/extra\"]\n",
@@ -3837,7 +3853,11 @@ fn static_package_dependencies_tracks_invalidation_and_unresolved_overrides() {
             "config key `{key}` must mark static dependencies unresolved"
         );
     }
-    std::fs::remove_file(root.join_components(&[".cargo", "config.toml"]).as_std_path()).unwrap();
+    std::fs::remove_file(
+        root.join_components(&[".cargo", "config.toml"])
+            .as_std_path(),
+    )
+    .unwrap();
 
     // Root manifest [patch] or [replace] marks static dependencies unresolved.
     for section in [
@@ -3859,12 +3879,13 @@ fn static_package_dependencies_tracks_invalidation_and_unresolved_overrides() {
         );
     }
 
-    // Path dependency pointing outside the workspace marks only that crate unresolved.
+    // Path dependency pointing outside the workspace marks only that crate
+    // unresolved.
     write(
         &root,
         &[CARGO_TOML],
-        "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"vendor/ext\"]\n\n\
-         [workspace.metadata]\nname = \"acme\"\n",
+        "[workspace]\nmembers = [\"crates/*\"]\nexclude = \
+         [\"vendor/ext\"]\n\n[workspace.metadata]\nname = \"acme\"\n",
     );
     write(
         &root,
@@ -3880,7 +3901,13 @@ fn static_package_dependencies_tracks_invalidation_and_unresolved_overrides() {
     );
     let deps = static_package_dependencies(&root).unwrap();
     assert!(deps.iter().find(|d| d.package == "app").unwrap().unresolved);
-    assert!(!deps.iter().find(|d| d.package == "lib-a").unwrap().unresolved);
+    assert!(
+        !deps
+            .iter()
+            .find(|d| d.package == "lib-a")
+            .unwrap()
+            .unresolved
+    );
 
     // Symlinked Cargo config marks static dependencies unresolved.
     #[cfg(unix)]
@@ -3895,7 +3922,8 @@ fn static_package_dependencies_tracks_invalidation_and_unresolved_overrides() {
         std::fs::create_dir_all(root.join_component(".cargo").as_std_path()).unwrap();
         std::os::unix::fs::symlink(
             root.join_component("shared-cargo.toml").as_std_path(),
-            root.join_components(&[".cargo", "config.toml"]).as_std_path(),
+            root.join_components(&[".cargo", "config.toml"])
+                .as_std_path(),
         )
         .unwrap();
         let deps = static_package_dependencies(&root).unwrap();
@@ -3960,7 +3988,11 @@ fn cargo_package_task_matrix_covers_kinds_commands_defaults_and_entrypoints() {
         ("clippy", true),
         ("fmt", true),
     ] {
-        assert_eq!(pass_through_uses_separator(subcommand), uses_separator, "{subcommand}");
+        assert_eq!(
+            pass_through_uses_separator(subcommand),
+            uses_separator,
+            "{subcommand}"
+        );
     }
 
     type ExpectedTask<'a> = (
@@ -3971,62 +4003,219 @@ fn cargo_package_task_matrix_covers_kinds_commands_defaults_and_entrypoints() {
         Option<&'a str>,
     );
 
-    // Exhaustive task listing, commands, cache defaults, entrypoints, and serial groups.
+    // Exhaustive task listing, commands, cache defaults, entrypoints, and serial
+    // groups.
     let expected_cases: &[(&str, &CargoPackageDetails, &[ExpectedTask<'_>])] = &[
         (
             "app",
             &single_bin,
             &[
-                ("build", Some("cargo build --package=app --locked"), None, Some(TaskEntrypoint::Preferred), Some("cargo")),
-                ("run", Some("cargo run --package=app --locked"), Some(false), None, None),
-                ("dev", Some("cargo run --package=app --locked"), Some(false), None, None),
-                ("test", Some("cargo test --package=app --locked"), None, Some(TaskEntrypoint::Candidate), Some("cargo")),
-                ("check", Some("cargo check --package=app --locked"), None, Some(TaskEntrypoint::Candidate), Some("cargo")),
-                ("lint", Some("cargo clippy --package=app --locked"), None, Some(TaskEntrypoint::Candidate), Some("cargo")),
-                ("format", Some("cargo fmt --package=app"), Some(false), Some(TaskEntrypoint::Candidate), None),
+                (
+                    "build",
+                    Some("cargo build --package=app --locked"),
+                    None,
+                    Some(TaskEntrypoint::Preferred),
+                    Some("cargo"),
+                ),
+                (
+                    "run",
+                    Some("cargo run --package=app --locked"),
+                    Some(false),
+                    None,
+                    None,
+                ),
+                (
+                    "dev",
+                    Some("cargo run --package=app --locked"),
+                    Some(false),
+                    None,
+                    None,
+                ),
+                (
+                    "test",
+                    Some("cargo test --package=app --locked"),
+                    None,
+                    Some(TaskEntrypoint::Candidate),
+                    Some("cargo"),
+                ),
+                (
+                    "check",
+                    Some("cargo check --package=app --locked"),
+                    None,
+                    Some(TaskEntrypoint::Candidate),
+                    Some("cargo"),
+                ),
+                (
+                    "lint",
+                    Some("cargo clippy --package=app --locked"),
+                    None,
+                    Some(TaskEntrypoint::Candidate),
+                    Some("cargo"),
+                ),
+                (
+                    "format",
+                    Some("cargo fmt --package=app"),
+                    Some(false),
+                    Some(TaskEntrypoint::Candidate),
+                    None,
+                ),
             ],
         ),
         (
             "multi",
             &multi_bin,
             &[
-                ("build", Some("cargo build --package=multi --locked"), None, Some(TaskEntrypoint::Preferred), Some("cargo")),
-                ("test", Some("cargo test --package=multi --locked"), None, Some(TaskEntrypoint::Candidate), Some("cargo")),
-                ("check", Some("cargo check --package=multi --locked"), None, Some(TaskEntrypoint::Candidate), Some("cargo")),
-                ("lint", Some("cargo clippy --package=multi --locked"), None, Some(TaskEntrypoint::Candidate), Some("cargo")),
-                ("format", Some("cargo fmt --package=multi"), Some(false), Some(TaskEntrypoint::Candidate), None),
+                (
+                    "build",
+                    Some("cargo build --package=multi --locked"),
+                    None,
+                    Some(TaskEntrypoint::Preferred),
+                    Some("cargo"),
+                ),
+                (
+                    "test",
+                    Some("cargo test --package=multi --locked"),
+                    None,
+                    Some(TaskEntrypoint::Candidate),
+                    Some("cargo"),
+                ),
+                (
+                    "check",
+                    Some("cargo check --package=multi --locked"),
+                    None,
+                    Some(TaskEntrypoint::Candidate),
+                    Some("cargo"),
+                ),
+                (
+                    "lint",
+                    Some("cargo clippy --package=multi --locked"),
+                    None,
+                    Some(TaskEntrypoint::Candidate),
+                    Some("cargo"),
+                ),
+                (
+                    "format",
+                    Some("cargo fmt --package=multi"),
+                    Some(false),
+                    Some(TaskEntrypoint::Candidate),
+                    None,
+                ),
             ],
         ),
         (
             "ffi",
             &cdylib,
             &[
-                ("build", Some("cargo build --package=ffi --locked"), None, Some(TaskEntrypoint::Preferred), Some("cargo")),
-                ("test", Some("cargo test --package=ffi --locked"), None, Some(TaskEntrypoint::Candidate), Some("cargo")),
-                ("check", Some("cargo check --package=ffi --locked"), None, Some(TaskEntrypoint::Candidate), Some("cargo")),
-                ("lint", Some("cargo clippy --package=ffi --locked"), None, Some(TaskEntrypoint::Candidate), Some("cargo")),
-                ("format", Some("cargo fmt --package=ffi"), Some(false), Some(TaskEntrypoint::Candidate), None),
+                (
+                    "build",
+                    Some("cargo build --package=ffi --locked"),
+                    None,
+                    Some(TaskEntrypoint::Preferred),
+                    Some("cargo"),
+                ),
+                (
+                    "test",
+                    Some("cargo test --package=ffi --locked"),
+                    None,
+                    Some(TaskEntrypoint::Candidate),
+                    Some("cargo"),
+                ),
+                (
+                    "check",
+                    Some("cargo check --package=ffi --locked"),
+                    None,
+                    Some(TaskEntrypoint::Candidate),
+                    Some("cargo"),
+                ),
+                (
+                    "lint",
+                    Some("cargo clippy --package=ffi --locked"),
+                    None,
+                    Some(TaskEntrypoint::Candidate),
+                    Some("cargo"),
+                ),
+                (
+                    "format",
+                    Some("cargo fmt --package=ffi"),
+                    Some(false),
+                    Some(TaskEntrypoint::Candidate),
+                    None,
+                ),
             ],
         ),
         (
             "lib-a",
             &library,
             &[
-                ("build", Some("cargo build --package=lib-a --locked"), Some(false), Some(TaskEntrypoint::Candidate), Some("cargo")),
-                ("test", Some("cargo test --package=lib-a --locked"), None, Some(TaskEntrypoint::Candidate), Some("cargo")),
-                ("check", Some("cargo check --package=lib-a --locked"), None, Some(TaskEntrypoint::Candidate), Some("cargo")),
-                ("lint", Some("cargo clippy --package=lib-a --locked"), None, Some(TaskEntrypoint::Candidate), Some("cargo")),
-                ("format", Some("cargo fmt --package=lib-a"), Some(false), Some(TaskEntrypoint::Candidate), None),
+                (
+                    "build",
+                    Some("cargo build --package=lib-a --locked"),
+                    Some(false),
+                    Some(TaskEntrypoint::Candidate),
+                    Some("cargo"),
+                ),
+                (
+                    "test",
+                    Some("cargo test --package=lib-a --locked"),
+                    None,
+                    Some(TaskEntrypoint::Candidate),
+                    Some("cargo"),
+                ),
+                (
+                    "check",
+                    Some("cargo check --package=lib-a --locked"),
+                    None,
+                    Some(TaskEntrypoint::Candidate),
+                    Some("cargo"),
+                ),
+                (
+                    "lint",
+                    Some("cargo clippy --package=lib-a --locked"),
+                    None,
+                    Some(TaskEntrypoint::Candidate),
+                    Some("cargo"),
+                ),
+                (
+                    "format",
+                    Some("cargo fmt --package=lib-a"),
+                    Some(false),
+                    Some(TaskEntrypoint::Candidate),
+                    None,
+                ),
             ],
         ),
         (
             "acme",
             &workspace,
             &[
-                ("test", Some("cargo test --workspace --locked"), None, Some(TaskEntrypoint::PreferredOnly), Some("cargo")),
-                ("check", Some("cargo check --workspace --locked"), None, Some(TaskEntrypoint::PreferredOnly), Some("cargo")),
-                ("lint", Some("cargo clippy --workspace --locked"), None, Some(TaskEntrypoint::PreferredOnly), Some("cargo")),
-                ("format", Some("cargo fmt --all"), Some(false), Some(TaskEntrypoint::PreferredOnly), None),
+                (
+                    "test",
+                    Some("cargo test --workspace --locked"),
+                    None,
+                    Some(TaskEntrypoint::PreferredOnly),
+                    Some("cargo"),
+                ),
+                (
+                    "check",
+                    Some("cargo check --workspace --locked"),
+                    None,
+                    Some(TaskEntrypoint::PreferredOnly),
+                    Some("cargo"),
+                ),
+                (
+                    "lint",
+                    Some("cargo clippy --workspace --locked"),
+                    None,
+                    Some(TaskEntrypoint::PreferredOnly),
+                    Some("cargo"),
+                ),
+                (
+                    "format",
+                    Some("cargo fmt --all"),
+                    Some(false),
+                    Some(TaskEntrypoint::PreferredOnly),
+                    None,
+                ),
                 ("build", None, None, Some(TaskEntrypoint::Excluded), None),
             ],
         ),
@@ -4069,11 +4258,16 @@ fn synthetic_metadata(
 #[test]
 fn test_targets_and_package_tasks_cover_expansion_batching_and_fallbacks() {
     let (_tmp, root) = tempdir_root();
-    let app_manifest = root.join_components(&["crates", "app", CARGO_TOML]).to_string();
-    let lib_manifest = root.join_components(&["crates", "lib-a", CARGO_TOML]).to_string();
+    let app_manifest = root
+        .join_components(&["crates", "app", CARGO_TOML])
+        .to_string();
+    let lib_manifest = root
+        .join_components(&["crates", "lib-a", CARGO_TOML])
+        .to_string();
 
     // Example targets on a package and `required-features` on any test target
-    // fall back to unexpanded package/workspace commands so selectors cannot drop work.
+    // fall back to unexpanded package/workspace commands so selectors cannot drop
+    // work.
     let metadata = synthetic_metadata(
         &root,
         serde_json::json!({ "name": "acme" }),
@@ -4136,7 +4330,8 @@ fn test_targets_and_package_tasks_cover_expansion_batching_and_fallbacks() {
         );
         assert!(test.command().unwrap().expansion().is_none());
     }
-    // Workspace-level also falls back because `app`'s `gated` test has required-features.
+    // Workspace-level also falls back because `app`'s `gated` test has
+    // required-features.
     assert!(workspace.test_targets.is_empty());
 
     // Shared target names deduplicate across members when every member keeps
@@ -4192,7 +4387,12 @@ fn test_targets_and_package_tasks_cover_expansion_batching_and_fallbacks() {
     let test = tasks.iter().find(|t| t.name() == "test").unwrap();
     assert_eq!(
         test.command().unwrap().expansion().unwrap(),
-        ["test:lib", "test:doc", "test:bin:app", "test:integration:smoke"]
+        [
+            "test:lib",
+            "test:doc",
+            "test:bin:app",
+            "test:integration:smoke"
+        ]
     );
 
     // One member setting `test = false` on the shared name `smoke` forces fallback.
@@ -4294,10 +4494,7 @@ fn test_targets_and_package_tasks_cover_expansion_batching_and_fallbacks() {
         Some("cargo build --workspace --locked --profile test --examples")
     );
     assert_eq!(
-        by_name["test:bin:app"]
-            .command()
-            .unwrap()
-            .batch_parent(),
+        by_name["test:bin:app"].command().unwrap().batch_parent(),
         Some("test:unit")
     );
     assert_eq!(
@@ -4312,8 +4509,12 @@ fn test_targets_and_package_tasks_cover_expansion_batching_and_fallbacks() {
 #[test]
 fn workspace_test_filters_apply_excludes_skips_and_reject_invalid_policies() {
     let (_tmp, root) = tempdir_root();
-    let app_manifest = root.join_components(&["crates", "app", CARGO_TOML]).to_string();
-    let lib_manifest = root.join_components(&["crates", "lib-a", CARGO_TOML]).to_string();
+    let app_manifest = root
+        .join_components(&["crates", "app", CARGO_TOML])
+        .to_string();
+    let lib_manifest = root
+        .join_components(&["crates", "lib-a", CARGO_TOML])
+        .to_string();
     let packages = serde_json::json!([
         {
             "id": "lib-a",
@@ -4405,7 +4606,10 @@ fn workspace_test_filters_apply_excludes_skips_and_reject_invalid_policies() {
             &["lib-a", "app"],
         );
         assert!(
-            matches!(workspace_from_metadata(&root, &bad), Err(Error::TestFilters(_))),
+            matches!(
+                workspace_from_metadata(&root, &bad),
+                Err(Error::TestFilters(_))
+            ),
             "expected TestFilters error for {invalid}"
         );
     }
@@ -4417,15 +4621,45 @@ fn write_test_inputs_fixture(root: &AbsoluteSystemPathBuf) -> Vec<MetadataPackag
         &["crates", "app", "src", "main.rs"],
         "#[cfg(test)] mod checks;\nfn main() { let _ = include_str!(\"../tests/shared.rs\"); }\n",
     );
-    write(root, &["crates", "app", "src", "checks.rs"], "#[test] fn check() {}\n");
-    write(root, &["crates", "app", "src", "bin", "helper.rs"], "fn main() {}\n");
-    write(root, &["crates", "app", "tests", "smoke", "main.rs"], "mod cases;\n");
-    write(root, &["crates", "app", "tests", "smoke", "cases.rs"], "#[test] fn ok() {}\n");
-    write(root, &["crates", "app", "tests", "shared.rs"], "#[test] fn shared() {}\n");
-    write(root, &["crates", "app", "tests", "fixture.txt"], "fixture\n");
-    write(root, &["crates", "app", "examples", "demo.rs"], "fn main() {}\n");
+    write(
+        root,
+        &["crates", "app", "src", "checks.rs"],
+        "#[test] fn check() {}\n",
+    );
+    write(
+        root,
+        &["crates", "app", "src", "bin", "helper.rs"],
+        "fn main() {}\n",
+    );
+    write(
+        root,
+        &["crates", "app", "tests", "smoke", "main.rs"],
+        "mod cases;\n",
+    );
+    write(
+        root,
+        &["crates", "app", "tests", "smoke", "cases.rs"],
+        "#[test] fn ok() {}\n",
+    );
+    write(
+        root,
+        &["crates", "app", "tests", "shared.rs"],
+        "#[test] fn shared() {}\n",
+    );
+    write(
+        root,
+        &["crates", "app", "tests", "fixture.txt"],
+        "fixture\n",
+    );
+    write(
+        root,
+        &["crates", "app", "examples", "demo.rs"],
+        "fn main() {}\n",
+    );
 
-    let app_manifest = root.join_components(&["crates", "app", CARGO_TOML]).to_string();
+    let app_manifest = root
+        .join_components(&["crates", "app", CARGO_TOML])
+        .to_string();
     let target = |name: &str, kind: &str, rel: &[&str]| {
         serde_json::json!({
             "name": name,
@@ -4503,7 +4737,10 @@ fn test_inputs_narrow_rust_harnesses_and_preserve_shared_and_non_rs_files() {
     for (file, owner) in cases {
         for (group, task_names) in [
             ("unit", &["test:unit", "test:lib", "test:bin:app"][..]),
-            ("integration", &["test:integration", "test:integration:smoke"][..]),
+            (
+                "integration",
+                &["test:integration", "test:integration:smoke"][..],
+            ),
             ("examples", &["test:examples"][..]),
             ("doc", &["test:doc"][..]),
         ] {
@@ -4553,12 +4790,15 @@ fn test_inputs_bail_out_for_rustflags_cargo_config_build_scripts_and_non_rs_incl
             flags.to_string(),
         )]));
         assert!(
-            sources.exclusions(root.as_std_path(), &tasks, &env).is_empty(),
+            sources
+                .exclusions(root.as_std_path(), &tasks, &env)
+                .is_empty(),
             "{key}={flags:?} must disable test input narrowing"
         );
     }
 
-    // Cargo config setting test cfg or malformed TOML bails out, and removing it restores narrowing.
+    // Cargo config setting test cfg or malformed TOML bails out, and removing it
+    // restores narrowing.
     let empty_env = toolchain::TaskIOEnvironment::default();
     for config in [
         "[build]\nrustflags = [\"--cfg\", \"test\"]\n",
@@ -4573,14 +4813,19 @@ fn test_inputs_bail_out_for_rustflags_cargo_config_build_scripts_and_non_rs_incl
             "config `{config}` must disable test input narrowing"
         );
     }
-    std::fs::remove_file(root.join_components(&[".cargo", "config.toml"]).as_std_path()).unwrap();
+    std::fs::remove_file(
+        root.join_components(&[".cargo", "config.toml"])
+            .as_std_path(),
+    )
+    .unwrap();
     assert!(
         !sources
             .exclusions(root.as_std_path(), &tasks, &empty_env)
             .is_empty()
     );
 
-    // Build script (`custom-build` target) disables narrowing so build-script-read files stay included.
+    // Build script (`custom-build` target) disables narrowing so build-script-read
+    // files stay included.
     let mut with_build_script = packages.clone();
     write(
         &root,
@@ -4605,7 +4850,11 @@ fn test_inputs_bail_out_for_rustflags_cargo_config_build_scripts_and_non_rs_incl
     );
 
     // Non-.rs `include!` splicing a module declaration bails out conservatively.
-    write(&root, &["crates", "app", "src", "generated.inc"], "mod checks;\n");
+    write(
+        &root,
+        &["crates", "app", "src", "generated.inc"],
+        "mod checks;\n",
+    );
     write(
         &root,
         &["crates", "app", "src", "main.rs"],

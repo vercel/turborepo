@@ -684,6 +684,37 @@ fn test_cargo_library_build_can_be_filtered() {
 }
 
 #[test]
+fn test_unfiltered_cargo_build_falls_back_to_libraries() {
+    let tempdir = cargo_tempdir();
+    setup_cargo_monorepo(tempdir.path());
+    fs::remove_dir_all(tempdir.path().join("crates/app")).unwrap();
+    let status = cargo_command(tempdir.path())
+        .arg("generate-lockfile")
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let output = run_turbo(tempdir.path(), &["run", "build", "--dry-run=json"]);
+    assert!(output.status.success(), "dry run failed: {output:?}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let tasks = json["tasks"].as_array().unwrap();
+    let command = |task_id: &str| {
+        tasks
+            .iter()
+            .find(|task| task["taskId"] == task_id)
+            .and_then(|task| task["command"].as_str())
+    };
+    assert_eq!(
+        command("lib-a#build"),
+        Some("cargo build --package=lib-a --locked")
+    );
+    assert_eq!(
+        command("lib-a-test-util#build"),
+        Some("cargo build --package=lib-a-test-util --locked")
+    );
+}
+
+#[test]
 fn test_rustup_selection_reaches_strict_and_loose_execution() {
     let toolchain = active_rustup_toolchain().expect("test toolchain is managed by rustup");
     let rustup_home = rustup_home().expect("rustup home is available");
@@ -1034,7 +1065,7 @@ fn test_command_override_preserves_native_cache_defaults() {
     "js-pkg#run": { "command": ["node", "-e", "console.log('js')"] },
     "app#dev": {
       "command": ["node", "-e", "console.log('explicit')"],
-      "cache": true
+      "cache": false
     }
   }
 }"#,
@@ -1084,9 +1115,49 @@ fn test_command_override_preserves_native_cache_defaults() {
         .and_then(|tasks| tasks.iter().find(|task| task["taskId"] == "app#dev"))
         .expect("app#dev in graph");
     assert_eq!(
-        dev["resolvedTaskDefinition"]["cache"], true,
-        "explicit cache configuration must override Cargo's uncached default"
+        dev["resolvedTaskDefinition"]["cache"], false,
+        "explicit cache configuration must win"
     );
+
+    fs::write(
+        tempdir.path().join("turbo.json"),
+        r#"{
+  "$schema": "https://turborepo.dev/schema.json",
+  "futureFlags": { "experimentalCargoWorkspaces": true },
+  "tasks": {
+    "run": { "cache": true },
+    "build": { "cache": false }
+  }
+}"#,
+    )
+    .unwrap();
+
+    let output = run_turbo(
+        tempdir.path(),
+        &["run", "run", "build", "--filter=app", "--dry-run=json"],
+    );
+    assert!(
+        output.status.success(),
+        "native cache override dry-run failed: {output:?}"
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("dry-run emits JSON");
+    let tasks = json["tasks"].as_array().expect("tasks array");
+    let native_run = tasks
+        .iter()
+        .find(|task| task["taskId"] == "app#run")
+        .expect("app#run in graph");
+    assert_eq!(native_run["command"], "cargo run --package=app --locked");
+    assert_eq!(native_run["resolvedTaskDefinition"]["cache"], true);
+    let native_build = tasks
+        .iter()
+        .find(|task| task["taskId"] == "app#build")
+        .expect("app#build in graph");
+    assert_eq!(
+        native_build["command"],
+        "cargo build --package=app --locked"
+    );
+    assert_eq!(native_build["resolvedTaskDefinition"]["cache"], false);
 }
 
 #[test]
@@ -1439,23 +1510,42 @@ fn test_filter_hint_when_cargo_disabled() {
     let tempdir = cargo_tempdir();
     setup_cargo_monorepo(tempdir.path());
 
-    fs::write(
-        tempdir.path().join("turbo.json"),
-        r#"{ "tasks": { "build": { "dependsOn": ["^build"] } } }"#,
-    )
-    .unwrap();
+    let cases: [(&str, &str, &[&str]); 3] = [
+        (
+            "plain filter",
+            r#"{ "tasks": { "build": { "dependsOn": ["^build"] } } }"#,
+            &["build", "--filter=app"],
+        ),
+        (
+            "tag filter",
+            r#"{ "tasks": { "build": { "dependsOn": ["^build"] } } }"#,
+            &["build", "--filter=tag:ci", "--filter=app", "--dry=json"],
+        ),
+        (
+            "task filter",
+            r#"{
+                "futureFlags": { "filterUsingTasks": true },
+                "tasks": { "build": { "dependsOn": ["^build"] } }
+            }"#,
+            &["build", "--filter=tag:ci", "--filter=app", "--dry=json"],
+        ),
+    ];
 
-    let output = run_turbo(tempdir.path(), &["build", "--filter=app"]);
-    assert!(!output.status.success(), "filter miss must fail");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("No package found with name 'app'"),
-        "expected filter miss: {stderr}"
-    );
-    assert!(
-        stderr.contains("experimentalCargoWorkspaces"),
-        "expected the opt-in hint: {stderr}"
-    );
+    for (label, turbo_json, args) in cases {
+        fs::write(tempdir.path().join("turbo.json"), turbo_json).unwrap();
+
+        let output = run_turbo(tempdir.path(), args);
+        assert!(!output.status.success(), "{label} miss must fail");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("No package found with name 'app'"),
+            "{label}: expected filter miss: {stderr}"
+        );
+        assert!(
+            stderr.contains("experimentalCargoWorkspaces"),
+            "{label}: expected the opt-in hint: {stderr}"
+        );
+    }
 }
 
 #[test]
@@ -1639,6 +1729,25 @@ fn test_cargo_workspace_single_package_flag_preserves_execution_shape() {
                 r#"{"name":"root","private":true,"packageManager":"npm@10.5.0","scripts":{"build":"echo root"}}"#,
             )
             .unwrap();
+
+            let output = run_turbo(tempdir.path(), &["run", "build", "--dry-run=json"]);
+            assert_command_success(&output, "workspaceless root package.json normal invocation");
+            let json: serde_json::Value =
+                serde_json::from_slice(&output.stdout).expect("dry-run emits JSON");
+            let packages = json["packages"].as_array().expect("packages array");
+            for crate_name in ["app", "lib-a"] {
+                assert!(
+                    packages.contains(&serde_json::json!(crate_name)),
+                    "{crate_name} must be a package, got {packages:?}"
+                );
+            }
+            let app_build = json["tasks"]
+                .as_array()
+                .expect("tasks array")
+                .iter()
+                .find(|t| t["taskId"] == "app#build")
+                .expect("app#build in graph");
+            assert_eq!(app_build["command"], "cargo build --package=app --locked");
         }
 
         for selection in ["--filter=app", "--filter=app..."] {
@@ -1743,6 +1852,52 @@ fn test_pure_cargo_workspace_filtered_execution() {
     assert!(
         !tempdir.path().join("package.json").exists(),
         "turbo must not create a package.json during execution"
+    );
+}
+
+#[test]
+fn test_unfiltered_cargo_verification_runs_once_at_workspace_scope() {
+    let tempdir = cargo_tempdir();
+    setup_cargo_monorepo(tempdir.path());
+    let turbo_json_path = tempdir.path().join("turbo.json");
+    let mut turbo_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&turbo_json_path).unwrap()).unwrap();
+    turbo_json["futureFlags"]["strictTaskEntrypointSelection"] = true.into();
+    fs::write(
+        turbo_json_path,
+        serde_json::to_string_pretty(&turbo_json).unwrap(),
+    )
+    .unwrap();
+    commit_changes(tempdir.path());
+
+    let output = run_turbo(tempdir.path(), &["run", "test", "--dry-run=json"]);
+    assert!(output.status.success(), "dry run failed: {output:?}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let tasks = json["tasks"].as_array().unwrap();
+    let rust_tests: Vec<_> = tasks
+        .iter()
+        .filter(|task| {
+            task["command"]
+                .as_str()
+                .is_some_and(|cmd| cmd.starts_with("cargo test"))
+        })
+        .map(|task| {
+            (
+                task["taskId"].as_str().unwrap(),
+                task["command"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rust_tests,
+        [
+            (
+                "acme#test:bin:app",
+                "cargo test --workspace --locked --bin app"
+            ),
+            ("acme#test:doc", "cargo test --workspace --locked --doc"),
+            ("acme#test:lib", "cargo test --workspace --locked --lib"),
+        ]
     );
 }
 
@@ -2128,6 +2283,59 @@ fn workspace_test_inputs_follow_harnesses() {
         ["acme#test:doc", "acme#test:integration"],
         "{result}"
     );
+}
+
+#[test]
+fn workspace_test_inputs_preserve_explicit_and_build_script_reads() {
+    let temp = cargo_tempdir();
+    let dir = temp.path();
+    setup_cargo_pure_workspace(dir);
+    let app = dir.join("crates/app");
+    fs::create_dir_all(app.join("tests")).unwrap();
+    for file in ["smoke", "data"] {
+        fs::write(app.join(format!("tests/{file}.rs")), "#[test] fn case() {}").unwrap();
+    }
+    fs::write(
+        app.join("build.rs"),
+        r#"fn main() { println!("cargo:rerun-if-changed=tests/data.rs"); }"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("turbo.json"),
+        r#"{
+        "futureFlags": {"experimentalCargoWorkspaces": true, "experimentalTaskCommand": true},
+        "tasks": {
+            "acme#test:lib": {"inputs":["$TURBO_DEFAULT$", "crates/app/tests/smoke.rs"]},
+            "acme#test:bin:app": {"command":["cargo", "test", "--workspace"]}
+        }
+    }"#,
+    )
+    .unwrap();
+    commit_changes(dir);
+    let graph = cargo_test_graph(
+        dir,
+        &[
+            "run",
+            "acme#test:lib",
+            "acme#test:doc",
+            "acme#test:bin:app",
+            "--dry=json",
+        ],
+    );
+    assert_eq!(graph.len(), 3);
+    for task in graph {
+        let inputs = &task["inputs"];
+        assert!(
+            inputs["crates/app/tests/data.rs"].is_string(),
+            "{}",
+            task["taskId"]
+        );
+        assert!(
+            inputs["crates/app/tests/smoke.rs"].is_string(),
+            "{}",
+            task["taskId"]
+        );
+    }
 }
 
 #[test]
