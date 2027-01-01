@@ -52,15 +52,77 @@ fn metadata_errors_are_not_treated_as_missing() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn executable_bit_permission_mask_and_symlink_target_modes() {
+    let (_tmp, root) = test_utils::tmp_dir();
+    root.join_component("script.sh")
+        .create_with_contents("echo hello\n")
+        .unwrap();
+    std::os::unix::fs::symlink("script.sh", root.join_component("link.sh")).unwrap();
+
+    let base_oid = crate::crlf::hash_bytes_as_blob(b"echo hello\n").unwrap();
+    let script_key = path("script.sh");
+    let link_key = path("link.sh");
+    let base_hashes =
+        GitHashes::from([(script_key.clone(), base_oid), (link_key.clone(), base_oid)]);
+
+    chmod(&root, "script.sh", 0o644);
+    let non_exec = FileHashMode::ExecutableBit
+        .apply(&root, base_hashes.clone(), false)
+        .unwrap();
+    assert_eq!(non_exec[&script_key], non_exec[&link_key]);
+    assert_ne!(non_exec[&script_key], base_oid);
+
+    chmod(&root, "script.sh", 0o755);
+    let exec = FileHashMode::ExecutableBit
+        .apply(&root, base_hashes.clone(), false)
+        .unwrap();
+    assert_eq!(exec[&script_key], exec[&link_key]);
+    assert_ne!(exec[&script_key], non_exec[&script_key]);
+
+    for (mode, expected_exec) in [
+        (0o600, false),
+        (0o644, false),
+        (0o666, false),
+        (0o744, true),
+        (0o654, true),
+        (0o645, true),
+        (0o755, true),
+        (0o777, true),
+    ] {
+        chmod(&root, "script.sh", mode);
+        let applied = FileHashMode::ExecutableBit
+            .apply(&root, base_hashes.clone(), false)
+            .unwrap();
+        let expected = if expected_exec {
+            exec[&script_key]
+        } else {
+            non_exec[&script_key]
+        };
+        assert_eq!(applied[&script_key], expected, "mode {mode:o}");
+        assert_eq!(applied[&link_key], expected, "symlink mode {mode:o}");
+    }
+}
+
 #[test]
 fn missing_files_remain_optional_only_for_discovery() {
     let (_tmp, root) = test_utils::tmp_dir();
     test_utils::init_repo(&root);
-    let missing = AnchoredSystemPathBuf::try_from("missing").unwrap();
+    let missing = AnchoredSystemPathBuf::try_from("missing-global-dependency.txt").unwrap();
+    let directory = AnchoredSystemPathBuf::try_from("directory").unwrap();
+    root.resolve(&directory).create_dir_all().unwrap();
+
     for scm in [SCM::new(&root), SCM::Manual(FileHashMode::ContentOnly)] {
         for mode in [FileHashMode::ContentOnly, FileHashMode::ExecutableBit] {
             let scm = scm.clone().with_file_hash_mode(mode);
-            assert!(scm.hash_files(&root, [&missing].into_iter()).is_err());
+            let hash_err = scm.hash_files(&root, [&missing].into_iter()).unwrap_err();
+            assert!(
+                hash_err
+                    .to_string()
+                    .contains("missing-global-dependency.txt"),
+                "missing file error must include path context: {hash_err}"
+            );
             assert!(
                 scm.hash_discovered_files(&root, [&missing].into_iter())
                     .unwrap()
@@ -71,57 +133,43 @@ fn missing_files_remain_optional_only_for_discovery() {
                     .unwrap()
                     .is_empty()
             );
-            assert!(scm.get_hashes_for_files(&root, &[&missing], false).is_err());
+            let explicit_err = scm
+                .get_hashes_for_files(&root, &[&missing], false)
+                .unwrap_err();
+            assert!(
+                explicit_err
+                    .to_string()
+                    .contains("missing-global-dependency.txt"),
+                "missing explicit dependency error must include path context: {explicit_err}"
+            );
         }
     }
+
+    assert!(
+        SCM::Manual(FileHashMode::ContentOnly)
+            .hash_discovered_files(&root, [missing, directory].iter())
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[cfg(unix)]
-#[derive(Clone, Copy, Debug)]
-enum Backend {
-    Git,
-    Index,
-    Manual,
-    Fallback,
-}
-
-#[cfg(unix)]
-fn package_hash(
-    root: &AbsoluteSystemPath,
-    backend: Backend,
-    mode: FileHashMode,
-    inputs: &[&str],
-    include_default: bool,
-) -> OidHash {
-    let mut scm = match backend {
-        Backend::Manual => SCM::Manual(mode),
-        _ => SCM::new(root).with_file_hash_mode(mode),
+fn build_backends(root: &AbsoluteSystemPath) -> [(&'static str, SCM); 4] {
+    let git = SCM::new(root);
+    let index = std::sync::Arc::new(git.build_repo_index(16).unwrap());
+    let indexed = git.clone().with_repo_index(index);
+    let manual = SCM::Manual(FileHashMode::ContentOnly);
+    let mut fallback = git.clone();
+    let SCM::Git(fallback_git) = &mut fallback else {
+        panic!("expected Git")
     };
-    let index = match backend {
-        Backend::Index => Some(scm.build_repo_index(16).unwrap()),
-        Backend::Fallback => {
-            let SCM::Git(git) = &mut scm else {
-                panic!("expected Git")
-            };
-            git.set_bin(root.join_component("missing-git"));
-            None
-        }
-        _ => None,
-    };
-    let scm = match index {
-        Some(index) => scm.with_repo_index(std::sync::Arc::new(index)),
-        None => scm,
-    };
-    let hashes = scm
-        .get_package_file_hashes(
-            root,
-            &AnchoredSystemPathBuf::try_from("packages/pkg").unwrap(),
-            inputs,
-            include_default,
-            None,
-        )
-        .unwrap();
-    hashes[&path("script.sh")]
+    fallback_git.set_bin(root.join_component("missing-git"));
+    [
+        ("git", git),
+        ("index", indexed),
+        ("manual", manual),
+        ("fallback", fallback),
+    ]
 }
 
 #[cfg(unix)]
@@ -139,6 +187,7 @@ fn chmod(root: &AbsoluteSystemPath, filename: &str, mode: u32) {
 fn executable_permissions_across_backends_and_inputs() {
     let (_tmp, root) = test_utils::tmp_dir();
     test_utils::init_repo(&root);
+    let package = AnchoredSystemPathBuf::try_from("packages/pkg").unwrap();
     let script = root.join_unix_path(path("packages/pkg/script.sh"));
     script.ensure_dir().unwrap();
     script.create_with_contents("echo hello\n").unwrap();
@@ -147,8 +196,17 @@ fn executable_permissions_across_backends_and_inputs() {
         .unwrap();
     chmod(&root, "packages/pkg/script.sh", 0o644);
     test_utils::commit_all(&root);
-    let legacy = package_hash(&root, Backend::Git, FileHashMode::ContentOnly, &[], false);
-    let plain = package_hash(&root, Backend::Git, FileHashMode::ExecutableBit, &[], false);
+
+    let script_key = path("script.sh");
+    let base_git = SCM::new(&root);
+    let legacy = base_git
+        .get_package_file_hashes::<&str>(&root, &package, &[], false, None)
+        .unwrap()[&script_key];
+    let plain = base_git
+        .clone()
+        .with_file_hash_mode(FileHashMode::ExecutableBit)
+        .get_package_file_hashes::<&str>(&root, &package, &[], false, None)
+        .unwrap()[&script_key];
     assert_ne!(legacy, plain);
 
     for filemode in ["true", "false"] {
@@ -173,110 +231,57 @@ fn executable_permissions_across_backends_and_inputs() {
                     &["commit", "--allow-empty", "-m", "permissions"],
                 );
             }
-            let expected =
-                package_hash(&root, Backend::Git, FileHashMode::ExecutableBit, &[], false);
+
+            let backends = build_backends(&root);
+            let expected = backends[0]
+                .1
+                .clone()
+                .with_file_hash_mode(FileHashMode::ExecutableBit)
+                .get_package_file_hashes::<&str>(&root, &package, &[], false, None)
+                .unwrap()[&script_key];
             assert_eq!(expected == plain, mode == 0o644);
-            for backend in [
-                Backend::Git,
-                Backend::Index,
-                Backend::Manual,
-                Backend::Fallback,
-            ] {
+
+            for (backend_name, base_scm) in &backends {
+                let exec_scm = base_scm
+                    .clone()
+                    .with_file_hash_mode(FileHashMode::ExecutableBit);
+                let content_scm = base_scm
+                    .clone()
+                    .with_file_hash_mode(FileHashMode::ContentOnly);
+
                 for (inputs, defaults) in [
                     (&[][..], false),
                     (&["script.sh"][..], false),
                     (&["script.sh"][..], true),
                 ] {
                     assert_eq!(
-                        package_hash(
-                            &root,
-                            backend,
-                            FileHashMode::ExecutableBit,
-                            inputs,
-                            defaults
-                        ),
+                        exec_scm
+                            .get_package_file_hashes(&root, &package, inputs, defaults, None)
+                            .unwrap()[&script_key],
                         expected,
-                        "{backend:?}, {inputs:?}, {defaults}, {filemode}, {mode:o}, {committed}"
+                        "{backend_name}, {inputs:?}, {defaults}, {filemode}, {mode:o}, {committed}"
                     );
                     assert_eq!(
-                        package_hash(&root, backend, FileHashMode::ContentOnly, inputs, defaults),
-                        legacy
+                        content_scm
+                            .get_package_file_hashes(&root, &package, inputs, defaults, None)
+                            .unwrap()[&script_key],
+                        legacy,
+                        "{backend_name}, {inputs:?}, {defaults}, {filemode}, {mode:o}, {committed}"
                     );
                 }
-            }
-        }
-    }
 
-    for (mode, executable) in [
-        (0o600, false),
-        (0o666, false),
-        (0o744, true),
-        (0o654, true),
-        (0o645, true),
-        (0o777, true),
-    ] {
-        chmod(&root, "packages/pkg/script.sh", mode);
-        let hash = package_hash(&root, Backend::Git, FileHashMode::ExecutableBit, &[], false);
-        assert_eq!(hash == plain, !executable);
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn exact_inputs_hash_executable_permissions_without_package_defaults() {
-    let (_tmp, root) = test_utils::tmp_dir();
-    test_utils::init_repo(&root);
-    let package = AnchoredSystemPathBuf::try_from("packages/pkg").unwrap();
-    let script = root.resolve(&package).join_component("script.sh");
-    script.ensure_dir().unwrap();
-    script.create_with_contents("echo hello\n").unwrap();
-    root.resolve(&package)
-        .join_component("package.json")
-        .create_with_contents("{}")
-        .unwrap();
-    test_utils::commit_all(&root);
-
-    for backend in [
-        Backend::Git,
-        Backend::Index,
-        Backend::Manual,
-        Backend::Fallback,
-    ] {
-        for mode in [FileHashMode::ContentOnly, FileHashMode::ExecutableBit] {
-            let mut scm = match backend {
-                Backend::Manual => SCM::Manual(mode),
-                _ => SCM::new(&root).with_file_hash_mode(mode),
-            };
-            let index = match backend {
-                Backend::Index => Some(scm.build_repo_index(16).unwrap()),
-                Backend::Fallback => {
-                    let SCM::Git(git) = &mut scm else {
-                        panic!("expected Git")
-                    };
-                    git.set_bin(root.join_component("missing-git"));
-                    None
-                }
-                _ => None,
-            };
-            let scm = match index {
-                Some(index) => scm.with_repo_index(std::sync::Arc::new(index)),
-                None => scm,
-            };
-            let mut hashes = Vec::new();
-            for permissions in [0o644, 0o755, 0o644] {
-                chmod(&root, "packages/pkg/script.sh", permissions);
-                let selected = scm
+                let explicit_exec = exec_scm
                     .get_explicit_input_file_hashes(&root, &package, &["script.sh"])
                     .unwrap();
-                assert_eq!(selected.len(), 1, "{backend:?}, {mode:?}");
-                hashes.push(selected[&path("script.sh")]);
+                assert_eq!(explicit_exec.len(), 1, "{backend_name}, ExecutableBit");
+                assert_eq!(explicit_exec[&script_key], expected);
+
+                let explicit_content = content_scm
+                    .get_explicit_input_file_hashes(&root, &package, &["script.sh"])
+                    .unwrap();
+                assert_eq!(explicit_content.len(), 1, "{backend_name}, ContentOnly");
+                assert_eq!(explicit_content[&script_key], legacy);
             }
-            assert_eq!(hashes[0], hashes[2], "{backend:?}, {mode:?}");
-            assert_eq!(
-                hashes[0] == hashes[1],
-                mode == FileHashMode::ContentOnly,
-                "{backend:?}, {mode:?}"
-            );
         }
     }
 }
@@ -292,13 +297,14 @@ fn symlink_hashes_follow_target_permissions() {
     std::os::unix::fs::symlink("target", root.join_component("link")).unwrap();
     test_utils::commit_all(&root);
     let link = AnchoredSystemPathBuf::try_from("link").unwrap();
+    let scms = [SCM::new(&root), SCM::Manual(FileHashMode::ContentOnly)];
     for mode in [FileHashMode::ContentOnly, FileHashMode::ExecutableBit] {
         let mut states = Vec::new();
         for permissions in [0o644, 0o755] {
             chmod(&root, "target", permissions);
             let mut backends = Vec::new();
-            for scm in [SCM::new(&root), SCM::Manual(FileHashMode::ContentOnly)] {
-                let scm = scm.with_file_hash_mode(mode);
+            for scm in &scms {
+                let scm = scm.clone().with_file_hash_mode(mode);
                 let hash = scm.hash_files(&root, [&link].into_iter()).unwrap();
                 assert_eq!(
                     hash,

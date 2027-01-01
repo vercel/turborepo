@@ -7171,6 +7171,7 @@ dependencies = [
  "http",
  "httpmock",
  "insta",
+ "proptest",
  "reqwest",
  "rustc_version 0.2.3",
  "serde",
@@ -7214,6 +7215,7 @@ dependencies = [
  "http",
  "httpmock",
  "insta",
+ "proptest",
  "rand 0.9.3",
  "reqwest",
  "serde",
@@ -7642,6 +7644,7 @@ dependencies = [
  "ignore",
  "libc",
  "notify",
+ "proptest",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
@@ -7978,6 +7981,7 @@ dependencies = [
  "itertools 0.14.0",
  "libc",
  "portable-pty",
+ "proptest",
  "shared_child",
  "tempfile",
  "test-case",
@@ -8118,6 +8122,7 @@ dependencies = [
  "node-semver",
  "petgraph 0.8.3",
  "pretty_assertions",
+ "proptest",
  "rayon",
  "regex",
  "rust-ini",
@@ -8359,6 +8364,7 @@ dependencies = [
  "hex",
  "ignore",
  "nom 7.1.3",
+ "proptest",
  "rayon",
  "serde",
  "serde_json",
@@ -8424,6 +8430,7 @@ dependencies = [
  "hex",
  "jsonc-parser",
  "libc",
+ "proptest",
  "reqwest",
  "rustix 1.1.6",
  "same-file",
@@ -8458,6 +8465,7 @@ dependencies = [
  "flate2",
  "futures",
  "lzma-rust2",
+ "proptest",
  "regex",
  "serde",
  "serde_json",
@@ -8591,6 +8599,7 @@ version = "0.1.0"
 dependencies = [
  "console 0.16.2",
  "indicatif",
+ "proptest",
  "turborepo-ci",
  "turborepo-stdio",
 ]
@@ -8671,6 +8680,7 @@ dependencies = [
 name = "turborepo-task-filter"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "tempfile",
  "tokio",
  "tracing",
@@ -9202,6 +9212,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "console 0.16.2",
+ "proptest",
  "turborepo-log",
  "turborepo-stdio",
  "turborepo-style",
@@ -9277,6 +9288,7 @@ version = "0.1.0"
 dependencies = [
  "globwalk",
  "miette",
+ "proptest",
  "serde_json",
  "tempfile",
  "thiserror 2.0.18",

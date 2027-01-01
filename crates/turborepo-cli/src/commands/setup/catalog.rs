@@ -8,7 +8,7 @@ use turborepo_setup_catalog::{Catalog, CatalogTransport, Registry};
 use turborepo_turbo_json::SetupRegistry;
 
 use super::{
-    CatalogError, CatalogResolver, Error, LockMode, Mode, SetupRequest,
+    CatalogError, CatalogPolicy, CatalogResolution, CatalogResolver, Error,
     output::{LeftOut, ResolvedTool},
     provision,
 };
@@ -23,16 +23,15 @@ pub(super) struct Fixture {
 #[cfg(not(any(test, feature = "test-support")))]
 pub(super) enum Fixture {}
 
-fn resolves(request: &SetupRequest) -> bool {
-    request.lock == LockMode::Write && request.mode != Mode::Check && !request.force
-}
-
-pub(super) fn refuse_offline(snapshot: &Snapshot, request: &SetupRequest) -> Result<(), Error> {
+pub(super) fn refuse_offline(snapshot: &Snapshot, policy: CatalogPolicy) -> Result<(), Error> {
+    if policy != CatalogPolicy::RefuseOffline {
+        return Ok(());
+    }
     let ids: BTreeSet<_> = snapshot
         .catalog_requests()
         .map(|request| request.id.clone())
         .collect();
-    if request.offline && resolves(request) && !ids.is_empty() {
+    if !ids.is_empty() {
         return Err(Error::CatalogOffline(ids));
     }
     Ok(())
@@ -54,16 +53,12 @@ fn catalog<'a>(snapshot: &'a Snapshot, mut aqua: Option<Registry<'a>>) -> Catalo
 
 pub(super) fn resolve(
     snapshot: Snapshot,
-    request: &SetupRequest,
+    resolution: CatalogResolution,
     fixture: Option<Fixture>,
     policy: &ToolDownloadPolicy,
     status: &dyn Fn(Option<&str>),
 ) -> Result<(Snapshot, Vec<ResolvedTool>), Error> {
-    if !resolves(request) || request.offline {
-        return Ok((snapshot, Vec::new()));
-    }
-    let incomplete = request
-        .update_lock
+    let incomplete = matches!(resolution, CatalogResolution::Refresh)
         .then(|| snapshot.incomplete_catalog_requests());
     let mut requests: Vec<_> = snapshot
         .catalog_requests()
@@ -136,11 +131,11 @@ impl CatalogResolver for Resolver {
     fn resolve(
         &self,
         snapshot: Snapshot,
-        request: &SetupRequest,
+        resolution: CatalogResolution,
         policy: &ToolDownloadPolicy,
         status: &dyn Fn(Option<&str>),
     ) -> Result<(Snapshot, Vec<ResolvedTool>), Error> {
-        resolve(snapshot, request, None, policy, status)
+        resolve(snapshot, resolution, None, policy, status)
     }
 }
 
@@ -166,13 +161,13 @@ impl CatalogResolver for FixtureCatalog {
     fn resolve(
         &self,
         snapshot: Snapshot,
-        request: &SetupRequest,
+        resolution: CatalogResolution,
         policy: &ToolDownloadPolicy,
         status: &dyn Fn(Option<&str>),
     ) -> Result<(Snapshot, Vec<ResolvedTool>), Error> {
         resolve(
             snapshot,
-            request,
+            resolution,
             self.0.borrow_mut().take(),
             policy,
             status,

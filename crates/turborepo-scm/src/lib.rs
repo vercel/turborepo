@@ -49,10 +49,14 @@ mod status;
 pub mod worktree;
 
 #[cfg(test)]
+mod content_hash_parity_tests;
+#[cfg(test)]
 mod git_index_regression_tests;
 mod git_path;
 #[cfg(test)]
 mod input_selection_differential_tests;
+#[cfg(test)]
+mod input_selection_proptest;
 #[cfg(test)]
 mod symlink_inputs_tests;
 #[cfg(test)]

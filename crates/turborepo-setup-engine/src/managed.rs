@@ -214,25 +214,22 @@ impl ManagedEnvironment for ManagedRun {
 }
 
 pub fn discovery_probes_tools(flags: &FutureFlags) -> bool {
-    flags.experimental_setup
-        && (flags.experimental_cargo_workspaces
-            || flags.experimental_python_workspaces
-            || flags.experimental_go_workspaces)
+    let eligible = crate::setup::root::SourceEligibility::from_flags(*flags);
+    eligible.cargo() || eligible.python() || eligible.go()
 }
 
 /// Effective ecosystem capture policy: the workspace flag is on and the root
 /// `setup.tools` policy manages the toolchain's tools.
 pub fn ecosystems(flags: &FutureFlags, policy: &SetupPolicy) -> Ecosystems {
     use turborepo_repository::toolchain::ToolchainId;
+    let eligible = crate::setup::root::SourceEligibility::from_flags(*flags);
     let managed = |enabled: bool, id: ToolchainId| {
-        flags.experimental_setup
-            && enabled
-            && policy.toolchain(&id).tools.unwrap_or(ToolPolicy::Managed) == ToolPolicy::Managed
+        enabled && policy.toolchain(&id).tools.unwrap_or(ToolPolicy::Managed) == ToolPolicy::Managed
     };
     Ecosystems {
-        rust: managed(flags.experimental_cargo_workspaces, ToolchainId::RUST),
-        python: managed(flags.experimental_python_workspaces, ToolchainId::PYTHON),
-        go: managed(flags.experimental_go_workspaces, ToolchainId::GO),
+        rust: managed(eligible.cargo(), ToolchainId::RUST),
+        python: managed(eligible.python(), ToolchainId::PYTHON),
+        go: managed(eligible.go(), ToolchainId::GO),
     }
 }
 

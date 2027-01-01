@@ -452,9 +452,14 @@ impl RepoGitIndex {
             return Ok(());
         }
 
-        let before_status_count = self.status_entries.len();
         let untracked =
             find_untracked_files(git, &self.ls_tree_hashes, &self.status_entries, prefixes)?;
+        self.apply_untracked_walk(untracked);
+        Ok(())
+    }
+
+    fn apply_untracked_walk(&mut self, untracked: WalkedPaths) {
+        let before_status_count = self.status_entries.len();
         self.unsupported_paths.extend(untracked.unsupported_paths);
         self.unsupported_paths.sort();
         self.unsupported_paths.dedup();
@@ -480,8 +485,41 @@ impl RepoGitIndex {
             self.untracked_symlinks.len(),
             self.status_entries.len(),
         );
+    }
 
-        Ok(())
+    #[cfg(test)]
+    pub(crate) fn from_in_memory_state(
+        root: AbsoluteSystemPathBuf,
+        mut ls_tree_hashes: SortedGitHashes,
+        mut status_entries: Vec<RepoStatusEntry>,
+        prefixes: Option<&[RelativeUnixPathBuf]>,
+    ) -> Result<Self, Error> {
+        ls_tree_hashes.sort_by(|(left, _), (right, _)| left.cmp(right));
+        status_entries.sort_by(|left, right| left.path.cmp(&right.path));
+
+        let gitignore_paths = tracked_gitignore_paths(&ls_tree_hashes, &status_entries);
+        let snapshot = IgnoreSnapshot::build_without_git(root.as_std_path(), &gitignore_paths);
+        let untracked = find_untracked_files_with_snapshot(
+            root.as_std_path(),
+            &ls_tree_hashes,
+            &status_entries,
+            prefixes,
+            snapshot,
+        )?;
+
+        let mut index = Self {
+            root,
+            ls_tree_hashes,
+            status_entries,
+            untracked_symlinks: Vec::new(),
+            unsupported_paths: Vec::new(),
+            untracked_entries_populated: false,
+            diff_skip_blocked: false,
+            eol_sensitive: false,
+            cache_tree_root: None,
+        };
+        index.apply_untracked_walk(untracked);
+        Ok(index)
     }
 
     pub(crate) fn tracked_diff_clean_root(
@@ -687,20 +725,10 @@ impl WalkedPaths {
     }
 }
 
-#[tracing::instrument(skip(git, ls_tree_hashes, status_entries, prefixes))]
-fn find_untracked_files(
-    git: &GitRepo,
-    ls_tree_hashes: &SortedGitHashes,
-    status_entries: &[RepoStatusEntry],
-    prefixes: Option<&[RelativeUnixPathBuf]>,
-) -> Result<WalkedPaths, Error> {
-    use std::sync::mpsc;
-
-    use ignore::WalkBuilder;
-
-    let root = std::sync::Arc::new(git.root().as_std_path().to_path_buf());
-    let scope = std::sync::Arc::new(UntrackedScope::new(prefixes));
-
+fn tracked_gitignore_paths<'a>(
+    ls_tree_hashes: &'a SortedGitHashes,
+    status_entries: &'a [RepoStatusEntry],
+) -> Vec<&'a str> {
     let mut gitignore_paths: Vec<&str> = ls_tree_hashes
         .iter()
         .map(|(p, _)| p.as_str())
@@ -714,12 +742,36 @@ fn find_untracked_files(
         .collect();
     gitignore_paths.sort_unstable();
     gitignore_paths.dedup();
+    gitignore_paths
+}
 
-    let mut snapshot = std::sync::Arc::new(IgnoreSnapshot::build(
-        git.cli(),
-        root.as_path(),
-        &gitignore_paths,
-    ));
+#[tracing::instrument(skip(git, ls_tree_hashes, status_entries, prefixes))]
+fn find_untracked_files(
+    git: &GitRepo,
+    ls_tree_hashes: &SortedGitHashes,
+    status_entries: &[RepoStatusEntry],
+    prefixes: Option<&[RelativeUnixPathBuf]>,
+) -> Result<WalkedPaths, Error> {
+    let root = git.root().as_std_path();
+    let gitignore_paths = tracked_gitignore_paths(ls_tree_hashes, status_entries);
+    let snapshot = IgnoreSnapshot::build(git.cli(), root, &gitignore_paths);
+    find_untracked_files_with_snapshot(root, ls_tree_hashes, status_entries, prefixes, snapshot)
+}
+
+fn find_untracked_files_with_snapshot(
+    root: &std::path::Path,
+    ls_tree_hashes: &SortedGitHashes,
+    status_entries: &[RepoStatusEntry],
+    prefixes: Option<&[RelativeUnixPathBuf]>,
+    snapshot: IgnoreSnapshot,
+) -> Result<WalkedPaths, Error> {
+    use std::sync::mpsc;
+
+    use ignore::WalkBuilder;
+
+    let root = std::sync::Arc::new(root.to_path_buf());
+    let scope = std::sync::Arc::new(UntrackedScope::new(prefixes));
+    let mut snapshot = std::sync::Arc::new(snapshot);
     let mut seen_untracked_gitignores: std::collections::HashSet<RelativeUnixPathBuf> =
         std::collections::HashSet::new();
 

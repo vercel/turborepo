@@ -266,25 +266,6 @@ fn test_mixed_state_comprehensive() {
 }
 
 #[test]
-fn test_index_and_no_index_agree_on_mixed_state() {
-    let repo = TestRepo::new();
-
-    repo.create_file("pkg/a.ts", "a");
-    repo.create_file("pkg/b.ts", "b");
-    repo.create_file("pkg/c.ts", "c");
-    repo.create_file("package.json", "{}");
-    repo.commit_all();
-
-    repo.delete_file("pkg/b.ts");
-    repo.create_file("pkg/a.ts", "modified a");
-    repo.create_file("pkg/d.ts", "new d");
-
-    let with_index = repo.get_hashes("pkg");
-    let without_index = repo.get_hashes_no_index("pkg");
-    assert_eq!(with_index, without_index);
-}
-
-#[test]
 fn test_symlink_file_skipped() {
     let repo = TestRepo::new();
 
@@ -727,35 +708,6 @@ fn test_index_equivalence_with_staged_new_file() {
 }
 
 #[test]
-fn test_index_equivalence_with_deleted_files() {
-    let repo = TestRepo::new();
-
-    repo.create_file("pkg-a/src/index.ts", "a");
-    repo.create_file("pkg-a/src/helper.ts", "helper");
-    repo.create_file("pkg-a/package.json", "{}");
-    repo.create_file("package.json", "{}");
-    repo.commit_all();
-
-    repo.delete_file("pkg-a/src/helper.ts");
-
-    let index_hashes = repo.get_hashes("pkg-a");
-    let no_index_hashes = repo.get_hashes_no_index("pkg-a");
-
-    assert_eq!(
-        index_hashes, no_index_hashes,
-        "deleted file: index must match no-index"
-    );
-    assert!(
-        !index_hashes.contains_key(&path("src/helper.ts")),
-        "deleted file must not appear in hashes"
-    );
-    assert!(
-        index_hashes.contains_key(&path("src/index.ts")),
-        "non-deleted file must still appear"
-    );
-}
-
-#[test]
 fn test_index_equivalence_with_staged_deletion() {
     let repo = TestRepo::new();
 
@@ -776,34 +728,6 @@ fn test_index_equivalence_with_staged_deletion() {
         "staged deletion: index must match no-index"
     );
     assert!(!index_hashes.contains_key(&path("src/helper.ts")));
-}
-
-#[test]
-fn test_index_equivalence_with_modified_unstaged_files() {
-    let repo = TestRepo::new();
-
-    repo.create_file("pkg-a/src/index.ts", "original");
-    repo.create_file("pkg-b/src/index.ts", "b original");
-    repo.create_file("pkg-a/package.json", "{}");
-    repo.create_file("pkg-b/package.json", "{}");
-    repo.create_file("package.json", "{}");
-    repo.commit_all();
-
-    repo.create_file("pkg-a/src/index.ts", "modified but not staged");
-
-    let index_a = repo.get_hashes("pkg-a");
-    let no_index_a = repo.get_hashes_no_index("pkg-a");
-    assert_eq!(
-        index_a, no_index_a,
-        "modified unstaged: pkg-a index must match no-index"
-    );
-
-    let index_b = repo.get_hashes("pkg-b");
-    let no_index_b = repo.get_hashes_no_index("pkg-b");
-    assert_eq!(
-        index_b, no_index_b,
-        "unmodified pkg-b: index must match no-index"
-    );
 }
 
 #[test]
@@ -876,17 +800,17 @@ fn test_index_equivalence_no_commits_graceful() {
     pkg_json.create_with_contents("{}").unwrap();
 
     let scm = SCM::new(&root);
+    let pkg = turbopath::AnchoredSystemPathBuf::try_from("pkg-a").unwrap();
 
-    let index = scm.build_repo_index(16);
-
-    if let Some(idx) = index {
-        let scm = scm.with_repo_index(Arc::new(idx));
-        let pkg = turbopath::AnchoredSystemPathBuf::try_from("pkg-a").unwrap();
-        let hashes = scm
-            .get_package_file_hashes::<&str>(&root, &pkg, &[], false, None)
-            .unwrap();
-        let _ = hashes;
-    }
+    // Unborn repo has no .git/index yet, so build_repo_index returns None and
+    // fallback package hashing still hashes the working-tree files.
+    assert!(scm.build_repo_index(16).is_none());
+    let hashes = scm
+        .get_package_file_hashes::<&str>(&root, &pkg, &[], false, None)
+        .unwrap();
+    assert!(hashes.contains_key(&path("src/index.ts")));
+    assert!(hashes.contains_key(&path("package.json")));
+    assert_eq!(hashes.len(), 2);
 
     drop(tmp);
 }

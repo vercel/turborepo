@@ -205,20 +205,10 @@ mod tests {
     use std::assert_matches;
 
     use test_case::test_case;
-    use turbopath::{
-        AbsoluteSystemPathBuf, AnchoredSystemPathBuf, RelativeUnixPath, RelativeUnixPathBuf,
-    };
+    use turbopath::{AnchoredSystemPathBuf, RelativeUnixPath, RelativeUnixPathBuf};
 
     use super::*;
-
-    fn tmp_dir() -> (tempfile::TempDir, AbsoluteSystemPathBuf) {
-        let tmp_dir = tempfile::tempdir().unwrap();
-        let dir = AbsoluteSystemPathBuf::try_from(tmp_dir.path().to_path_buf())
-            .unwrap()
-            .to_realpath()
-            .unwrap();
-        (tmp_dir, dir)
-    }
+    use crate::test_utils::tmp_dir;
 
     #[test_case(&["non-existent-file.txt"], true, false ; "allow_missing, all missing")]
     #[test_case(&["non-existent-file.txt", "existing-file.txt"], true, false ; "allow_missing, some missing, some not")]
@@ -946,60 +936,6 @@ mod tests {
             hashes.contains_key(&RelativeUnixPathBuf::new("package.json").unwrap()),
             "package.json should be present"
         );
-    }
-
-    #[test]
-    fn test_manual_hash_matches_git_hash_object() {
-        let (_tmp, turbo_root) = tmp_dir();
-
-        let multi_buf_content = vec![b'A'; 128 * 1024];
-        let exact_buf_content = vec![b'B'; 64 * 1024];
-
-        let cases: Vec<(&str, Vec<u8>)> = vec![
-            ("empty.txt", b"".to_vec()),
-            ("hello.txt", b"hello world\n".to_vec()),
-            ("binary.bin", vec![0u8, 1, 2, 255, 254, 253]),
-            ("small.txt", vec![b'x'; 10_000]),
-            ("multi_buf.bin", multi_buf_content),
-            ("exact_buf.bin", exact_buf_content),
-            ("lone-cr.txt", b"hello\rworld\n".to_vec()),
-            ("mixed-eol.txt", b"line1\nline2\r\nline3\n".to_vec()),
-            ("trailing-cr.bin", b"data\r".to_vec()),
-            ("crlf-in-binary.bin", vec![0x00, b'\r', b'\n', 0xFF, 0xFE]),
-            ("pure-crlf.txt", b"a\r\nb\r\nc\r\n".to_vec()),
-        ];
-
-        for (name, content) in &cases {
-            std::fs::write(turbo_root.as_path().join(name), content).unwrap();
-        }
-
-        std::process::Command::new("git")
-            .args(["init"])
-            .current_dir(turbo_root.as_path())
-            .output()
-            .unwrap();
-
-        for (name, _) in &cases {
-            let output = std::process::Command::new("git")
-                .args(["hash-object", name])
-                .current_dir(turbo_root.as_path())
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "git hash-object failed for {name}");
-            let expected_hash = String::from_utf8(output.stdout).unwrap();
-            let expected_hash = expected_hash.trim();
-
-            let path = turbo_root.join_component(name);
-            let actual = crate::crlf::manual_hash_file_maybe_normalized(
-                &path,
-                crate::crlf::TextAttr::Unspecified,
-            )
-            .unwrap();
-            assert_eq!(
-                &*actual, expected_hash,
-                "manual hash for {name} must match git hash-object"
-            );
-        }
     }
 
     #[test]

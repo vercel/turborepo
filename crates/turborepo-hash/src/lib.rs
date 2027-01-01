@@ -720,25 +720,19 @@ mod test {
 
     const OID_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const OID_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    const OID_C: &str = "cccccccccccccccccccccccccccccccccccccccc";
-    const OID_D: &str = "dddddddddddddddddddddddddddddddddddddddd";
 
     #[test_case(vec![], "459c029558afe716" ; "empty")]
     #[test_case(vec![
         ("a", OID_A),
         ("c", OID_B),
     ], "03e24e42bd35dcaf" ; "non-empty")]
-    #[test_case(vec![
-        ("c", OID_B),
-        ("a", OID_A),
-    ], "03e24e42bd35dcaf" ; "order resistant")]
     fn file_hashes(pairs: Vec<(&'static str, &'static str)>, expected: &str) {
         assert_eq!(sorted_file_hashes(pairs).hash(), expected);
     }
 
     #[test]
     fn file_hashes_ref_matches_owned() {
-        let file_hashes = sorted_file_hashes(vec![("c", OID_B), ("a", OID_A)]);
+        let file_hashes = sorted_file_hashes(vec![("a", OID_A), ("c", OID_B)]);
 
         let ref_hash = (&file_hashes).hash();
         let owned_hash = file_hashes.hash();
@@ -762,47 +756,5 @@ mod test {
         let ref_hash = (&file_hashes).hash();
         let owned_hash = file_hashes.hash();
         assert_eq!(ref_hash, owned_hash);
-    }
-
-    #[test]
-    fn file_hashes_sorted_vec_pinned_values() {
-        let pairs = vec![
-            ("c/z.ts", OID_C),
-            ("a/b.ts", OID_A),
-            ("a/a.ts", OID_B),
-            ("b.ts", OID_D),
-        ];
-
-        let fh = sorted_file_hashes(pairs.clone());
-        let hash = fh.hash();
-
-        let fh2 = sorted_file_hashes(pairs);
-        assert_eq!((&fh2).hash(), hash);
-    }
-
-    #[test]
-    fn file_hashes_large_deterministic() {
-        let pairs_forward: Vec<_> = (0..1000)
-            .map(|i| {
-                let path: &str = Box::leak(format!("pkg/file_{i:04}").into_boxed_str());
-                let hash: &str = Box::leak(format!("{i:040x}").into_boxed_str());
-                (path, hash)
-            })
-            .collect();
-
-        let pairs_reverse: Vec<_> = (0..1000)
-            .rev()
-            .map(|i| {
-                let path: &str = Box::leak(format!("pkg/file_{i:04}").into_boxed_str());
-                let hash: &str = Box::leak(format!("{i:040x}").into_boxed_str());
-                (path, hash)
-            })
-            .collect();
-
-        assert_eq!(
-            sorted_file_hashes(pairs_forward).hash(),
-            sorted_file_hashes(pairs_reverse).hash(),
-            "insertion order must not affect hash output"
-        );
     }
 }

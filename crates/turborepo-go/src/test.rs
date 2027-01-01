@@ -391,178 +391,326 @@ fn discovery_probes_members_concurrently() {
     );
 }
 
-#[test]
-fn rejects_duplicate_module_identity() {
-    if !turborepo_testkit::require_tool("go") {
-        return;
+fn probe_for_module(module_path: Option<&str>) -> MemberProbe {
+    MemberProbe {
+        manifest: Ok(GoModEditJson {
+            module: module_path.map(|path| GoModModule {
+                path: path.to_string(),
+            }),
+        }),
+        package_inputs: Some(Ok((None, Some(HashSet::new())))),
+        imports: ImportsProbe::Complete(ModuleImports {
+            production: HashSet::new(),
+            tests: HashSet::new(),
+            providers: HashMap::new(),
+            incomplete: false,
+        }),
     }
+}
 
+fn work_use(disk_path: &str, module_path: Option<&str>) -> GoWorkUse {
+    GoWorkUse {
+        disk_path: Some(disk_path.to_string()),
+        module_path: module_path.map(str::to_string),
+    }
+}
+
+fn discovery_membership_check(
+    root: &AbsoluteSystemPath,
+    uses: Vec<GoWorkUse>,
+    root_module_path: Option<&str>,
+    probes: Vec<MemberProbe>,
+) -> Result<CollectedWorkspaceModules, Error> {
+    let member_dirs = resolve_workspace_member_dirs(root, &uses)?;
+    collect_discovered_modules(root, uses, member_dirs, root_module_path, probes, None)
+}
+
+#[test]
+fn workspace_membership_matches_between_scope_inventory_and_discovery() {
     let tempdir = tempfile::tempdir().unwrap();
     let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
     write_workspace(
         &root,
         &[
-            ("apps/api", "example.com/shared", ""),
-            ("packages/lib", "example.com/shared", ""),
+            ("apps/api", "example.com/team/api/v10", ""),
+            ("packages/lib", "example.com/lib", ""),
         ],
     );
-
-    let error = discover_workspace(&root).expect_err("duplicate identities fail");
-    assert!(
-        error.to_string().contains("duplicate Go module identity"),
-        "unexpected error: {error}"
-    );
-}
-
-#[test]
-fn rejects_member_outside_repository() {
-    if !turborepo_testkit::require_tool("go") {
-        return;
-    }
-
-    let tempdir = tempfile::tempdir().unwrap();
-    let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
-    root.join_component(GO_WORK)
-        .create_with_contents("go 1.22\n\nuse ../outside\n")
-        .unwrap();
-
-    let error = discover_workspace(&root).expect_err("outside members fail");
-    assert!(
-        error.to_string().contains("outside the repository"),
-        "unexpected error: {error}"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn rejects_member_symlink_outside_repository() {
-    use std::os::unix::fs::symlink;
-
-    if !turborepo_testkit::require_tool("go") {
-        return;
-    }
-    let tempdir = tempfile::tempdir().unwrap();
-    let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
-    let outside = tempfile::tempdir().unwrap();
-    fs::write(
-        outside.path().join(GO_MOD),
-        "module example.com/outside\n\ngo 1.22\n",
-    )
-    .unwrap();
-    symlink(outside.path(), tempdir.path().join("linked")).unwrap();
-    root.join_component(GO_WORK)
-        .create_with_contents("go 1.22\n\nuse ./linked\n")
-        .unwrap();
-
-    let error = discover_workspace(&root).expect_err("symlinked outside members fail");
-    assert!(matches!(error, Error::MemberOutsideRepository { .. }));
-}
-
-#[test]
-fn rejects_unnamed_reserved_root_and_vendored_modules() {
-    if !turborepo_testkit::require_tool("go") {
-        return;
-    }
-
-    for (name, setup, expected) in [
-        ("unnamed", "go 1.22\n", "has no module path"),
-        (
-            "reserved",
-            "module go-workspace\n\ngo 1.22\n",
-            "reserved for the Go workspace aggregate",
-        ),
-        (
-            "derived-reserved",
-            "module example.com/go-workspace\n\ngo 1.22\n",
-            "reserved for the Go workspace aggregate",
-        ),
-    ] {
-        let tempdir = tempfile::tempdir().unwrap();
-        let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
-        write_workspace(&root, &[("module", name, setup)]);
-        let error = discover_workspace(&root).expect_err("unsupported module identity fails");
-        assert!(
-            error.to_string().contains(expected),
-            "unexpected {name} diagnostic: {error}"
-        );
-    }
-
-    let tempdir = tempfile::tempdir().unwrap();
-    let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
-    write_workspace(&root, &[("module", "example.com/module", "")]);
-    root.join_components(&["module", "vendor"])
-        .create_dir_all()
-        .unwrap();
-    let error = discover_workspace(&root).expect_err("vendored modules fail");
-    assert!(matches!(error, Error::VendoredModule { .. }));
-    assert!(error.to_string().contains("go.sum/go.work.sum"));
-
-    let tempdir = tempfile::tempdir().unwrap();
-    let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
-    root.join_component(GO_MOD)
-        .create_with_contents("module example.com/root\n\ngo 1.22\n")
-        .unwrap();
-    root.join_component(GO_WORK)
-        .create_with_contents("go 1.22\n\nuse .\n")
-        .unwrap();
-    let error = discover_workspace(&root).expect_err("root workspace modules fail");
-    assert!(matches!(error, Error::RootDefinitionCollision { .. }));
-}
-
-#[test]
-fn rejects_secondary_workspace() {
-    if !turborepo_testkit::require_tool("go") {
-        return;
-    }
-    let tempdir = tempfile::tempdir().unwrap();
-    let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
-    write_workspace(&root, &[("module", "example.com/module", "")]);
-    root.join_components(&["module", GO_WORK])
-        .create_with_contents("go 1.22\n")
-        .unwrap();
-
-    let error = discover_workspace(&root).expect_err("secondary workspace fails");
-    assert!(matches!(error, Error::SecondaryWorkspace { .. }));
-    assert!(error.to_string().contains("single go.work"));
-}
-
-#[test]
-fn rejects_secondary_workspace_above_member() {
-    if !turborepo_testkit::require_tool("go") {
-        return;
-    }
-    let tempdir = tempfile::tempdir().unwrap();
-    let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
-    write_workspace(&root, &[("apps/module", "example.com/module", "")]);
-    root.join_components(&["apps", GO_WORK])
-        .create_with_contents("go 1.22\n")
-        .unwrap();
-
-    let error = discover_workspace(&root).expect_err("secondary workspace fails");
-    assert!(matches!(error, Error::SecondaryWorkspace { .. }));
-}
-
-#[test]
-fn ignores_workspaces_go_never_reads_for_members() {
-    if !turborepo_testkit::require_tool("go") {
-        return;
-    }
-    let tempdir = tempfile::tempdir().unwrap();
-    let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
-    write_workspace(&root, &[("module", "example.com/module", "")]);
-
     let worktree = root.join_components(&[".claude", "worktrees", "copy"]);
     write_workspace(&worktree, &[("module", "example.com/module", "")]);
-
-    let nested = root.join_components(&["module", "nested"]);
+    let nested = root.join_components(&["packages", "lib", "nested"]);
     write_workspace(&nested, &[("inner", "example.com/inner", "")]);
     nested
         .join_component(GO_MOD)
         .create_with_contents("module example.com/nested\n\ngo 1.22\n")
         .unwrap();
 
-    let workspace = discover_workspace(&root).expect("secondary workspaces are unreachable");
-    assert_eq!(workspace.modules.len(), 1);
+    let inventory = scope_inventory::discover_package_scopes(&root).unwrap();
+    let discovered = discovery_membership_check(
+        &root,
+        vec![
+            work_use("./apps/api", None),
+            work_use("./packages/lib", None),
+        ],
+        None,
+        vec![
+            probe_for_module(Some("example.com/team/api/v10")),
+            probe_for_module(Some("example.com/lib")),
+        ],
+    )
+    .unwrap();
+    let mut inventory_scopes: Vec<(String, String)> = inventory
+        .scopes()
+        .iter()
+        .map(|scope| {
+            (
+                scope.name().unwrap().to_string(),
+                scope.manifest_path().to_string(),
+            )
+        })
+        .collect();
+    let mut discovered_scopes: Vec<(String, String)> = discovered
+        .modules
+        .iter()
+        .map(|module| {
+            (
+                module.package_name().to_string(),
+                module.manifest_path.to_string(),
+            )
+        })
+        .chain(std::iter::once((
+            GO_WORKSPACE_NAME.to_string(),
+            root.join_component(GO_WORK).to_string(),
+        )))
+        .collect();
+    inventory_scopes.sort();
+    discovered_scopes.sort();
+    assert_eq!(inventory_scopes, discovered_scopes);
+    assert!(discovered_scopes.iter().any(|(name, _)| name == "api/v10"));
+    assert!(
+        !discovered_scopes
+            .iter()
+            .any(|(name, _)| name == "example.com/team/api/v10")
+    );
+
+    // Duplicate module identity.
+    {
+        let tempdir = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+        write_workspace(
+            &root,
+            &[
+                ("apps/api", "example.com/shared", ""),
+                ("packages/lib", "example.com/shared", ""),
+            ],
+        );
+        let inv_err = scope_inventory::discover_package_scopes(&root).unwrap_err();
+        let disc_err = discovery_membership_check(
+            &root,
+            vec![
+                work_use("./apps/api", None),
+                work_use("./packages/lib", None),
+            ],
+            None,
+            vec![
+                probe_for_module(Some("example.com/shared")),
+                probe_for_module(Some("example.com/shared")),
+            ],
+        )
+        .err()
+        .expect("duplicate identities fail");
+        assert!(matches!(inv_err, Error::DuplicateModuleIdentity { .. }));
+        assert!(matches!(disc_err, Error::DuplicateModuleIdentity { .. }));
+        assert!(
+            disc_err
+                .to_string()
+                .contains("duplicate Go module identity")
+        );
+    }
+
+    // Member outside repository.
+    {
+        let tempdir = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+        root.join_component(GO_WORK)
+            .create_with_contents("go 1.22\n\nuse ../outside\n")
+            .unwrap();
+        let inv_err = scope_inventory::discover_package_scopes(&root).unwrap_err();
+        let disc_err = discovery_membership_check(
+            &root,
+            vec![work_use("../outside", None)],
+            None,
+            vec![probe_for_module(Some("example.com/outside"))],
+        )
+        .err()
+        .expect("outside members fail");
+        assert!(matches!(inv_err, Error::MemberOutsideRepository { .. }));
+        assert!(matches!(disc_err, Error::MemberOutsideRepository { .. }));
+        assert!(disc_err.to_string().contains("outside the repository"));
+    }
+
+    // Symlinked member outside repository (Unix).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let tempdir = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(
+            outside.path().join(GO_MOD),
+            "module example.com/outside\n\ngo 1.22\n",
+        )
+        .unwrap();
+        symlink(outside.path(), tempdir.path().join("linked")).unwrap();
+        root.join_component(GO_WORK)
+            .create_with_contents("go 1.22\n\nuse ./linked\n")
+            .unwrap();
+        assert!(matches!(
+            scope_inventory::discover_package_scopes(&root),
+            Err(Error::MemberOutsideRepository { .. })
+        ));
+        assert!(matches!(
+            discovery_membership_check(
+                &root,
+                vec![work_use("./linked", None)],
+                None,
+                vec![probe_for_module(Some("example.com/outside"))],
+            ),
+            Err(Error::MemberOutsideRepository { .. })
+        ));
+    }
+
+    // Unnamed and reserved aggregate names.
+    for (name, manifest, module_path, expected) in [
+        ("unnamed", "go 1.22\n", None, "has no module path"),
+        (
+            "reserved",
+            "module go-workspace\n\ngo 1.22\n",
+            Some("go-workspace"),
+            "reserved for the Go workspace aggregate",
+        ),
+        (
+            "derived-reserved",
+            "module example.com/go-workspace\n\ngo 1.22\n",
+            Some("example.com/go-workspace"),
+            "reserved for the Go workspace aggregate",
+        ),
+    ] {
+        let tempdir = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+        write_workspace(&root, &[("module", name, manifest)]);
+        let inv_err = scope_inventory::discover_package_scopes(&root).unwrap_err();
+        let disc_err = discovery_membership_check(
+            &root,
+            vec![work_use("./module", None)],
+            None,
+            vec![probe_for_module(module_path)],
+        )
+        .err()
+        .expect("unsupported module identity fails");
+        assert!(
+            inv_err.to_string().contains(expected) && disc_err.to_string().contains(expected),
+            "{name}: inventory={inv_err}, discovery={disc_err}"
+        );
+    }
+
+    // Vendored module.
+    {
+        let tempdir = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+        write_workspace(&root, &[("module", "example.com/module", "")]);
+        root.join_components(&["module", "vendor"])
+            .create_dir_all()
+            .unwrap();
+        let inv_err = scope_inventory::discover_package_scopes(&root).unwrap_err();
+        let disc_err = discovery_membership_check(
+            &root,
+            vec![work_use("./module", None)],
+            None,
+            vec![probe_for_module(Some("example.com/module"))],
+        )
+        .err()
+        .expect("vendored modules fail");
+        assert!(matches!(inv_err, Error::VendoredModule { .. }));
+        assert!(matches!(disc_err, Error::VendoredModule { .. }));
+        assert!(disc_err.to_string().contains("go.sum/go.work.sum"));
+    }
+
+    // Root definition collision.
+    {
+        let tempdir = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+        root.join_component(GO_MOD)
+            .create_with_contents("module example.com/root\n\ngo 1.22\n")
+            .unwrap();
+        root.join_component(GO_WORK)
+            .create_with_contents("go 1.22\n\nuse .\n")
+            .unwrap();
+        assert!(matches!(
+            scope_inventory::discover_package_scopes(&root),
+            Err(Error::RootDefinitionCollision { .. })
+        ));
+        assert!(matches!(
+            discovery_membership_check(
+                &root,
+                vec![work_use(".", None)],
+                Some("example.com/root"),
+                vec![probe_for_module(Some("example.com/root"))],
+            ),
+            Err(Error::RootDefinitionCollision { .. })
+        ));
+    }
+
+    // Secondary workspace inside and above a member.
+    for (member, secondary) in [("module", "module"), ("apps/module", "apps")] {
+        let tempdir = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+        write_workspace(&root, &[(member, "example.com/module", "")]);
+        join_relative_path(&root, secondary)
+            .unwrap()
+            .join_component(GO_WORK)
+            .create_with_contents("go 1.22\n")
+            .unwrap();
+        let inv_err = scope_inventory::discover_package_scopes(&root).unwrap_err();
+        let disc_err = discovery_membership_check(
+            &root,
+            vec![work_use(&format!("./{member}"), None)],
+            None,
+            vec![probe_for_module(Some("example.com/module"))],
+        )
+        .err()
+        .expect("secondary workspace fails");
+        assert!(matches!(inv_err, Error::SecondaryWorkspace { .. }));
+        assert!(matches!(disc_err, Error::SecondaryWorkspace { .. }));
+        assert!(disc_err.to_string().contains("single go.work"));
+    }
+
+    // Missing go.mod and empty workspace.
+    {
+        let tempdir = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+        root.join_component(GO_WORK)
+            .create_with_contents("go 1.22\n\nuse ./missing\n")
+            .unwrap();
+        assert!(matches!(
+            scope_inventory::discover_package_scopes(&root),
+            Err(Error::MissingGoMod { .. })
+        ));
+        assert!(matches!(
+            discovery_membership_check(
+                &root,
+                vec![work_use("./missing", None)],
+                None,
+                vec![probe_for_module(Some("example.com/missing"))],
+            ),
+            Err(Error::MissingGoMod { .. })
+        ));
+        assert!(matches!(
+            resolve_workspace_member_dirs(&root, &[]),
+            Err(Error::EmptyWorkspace)
+        ));
+    }
 }
 
 #[test]
@@ -583,66 +731,28 @@ fn models_internal_relationships() {
                  example.com/lib => ../../packages/lib\n",
             ),
             ("packages/lib", "example.com/lib", ""),
+            ("packages/helper", "example.com/helper", ""),
+            ("tools/independent", "example.com/independent", ""),
         ],
     );
-    join_relative_path(&root, "apps/api")
-        .unwrap()
+    let api_dir = join_relative_path(&root, "apps/api").unwrap();
+    api_dir
         .join_component("main.go")
         .create_with_contents("package main\nimport _ \"example.com/lib\"\nfunc main() {}\n")
         .unwrap();
-    join_relative_path(&root, "packages/lib")
-        .unwrap()
-        .join_component("lib.go")
-        .create_with_contents("package lib\n")
-        .unwrap();
-
-    let workspace = discover_workspace(&root).expect("workspace discovery succeeds");
-    let api = workspace
-        .modules
-        .iter()
-        .find(|module| module.module_path == "example.com/api")
-        .expect("api module");
-    assert_eq!(api.relationships.len(), 1);
-    assert_eq!(
-        api.relationships[0].target(),
-        &turborepo_repository::relationships::RelationshipTarget::Internal("lib".to_string())
-    );
-}
-
-#[test]
-fn models_internal_relationships_from_workspace_imports_without_require_edges() {
-    if !turborepo_testkit::require_tool("go") {
-        return;
-    }
-
-    let tempdir = tempfile::tempdir().unwrap();
-    let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
-    write_workspace(
-        &root,
-        &[
-            (
-                "apps/api",
-                "example.com/api",
-                "module example.com/api\n\ngo 1.22\n",
-            ),
-            ("packages/lib", "example.com/lib", ""),
-            ("tools/independent", "example.com/independent", ""),
-        ],
-    );
-    join_relative_path(&root, "apps/api")
-        .unwrap()
-        .join_component("main.go")
-        .create_with_contents("package main\n\nfunc main() {}\n")
-        .unwrap();
-    join_relative_path(&root, "apps/api")
-        .unwrap()
+    api_dir
         .join_component("main_test.go")
-        .create_with_contents("package main_test\n\nimport _ \"example.com/lib\"\n")
+        .create_with_contents("package main_test\nimport _ \"example.com/helper\"\n")
         .unwrap();
     join_relative_path(&root, "packages/lib")
         .unwrap()
         .join_component("lib.go")
         .create_with_contents("package lib\n")
+        .unwrap();
+    join_relative_path(&root, "packages/helper")
+        .unwrap()
+        .join_component("helper.go")
+        .create_with_contents("package helper\n")
         .unwrap();
 
     let workspace = discover_workspace(&root).expect("workspace discovery succeeds");
@@ -651,207 +761,341 @@ fn models_internal_relationships_from_workspace_imports_without_require_edges() 
         .iter()
         .find(|module| module.module_path == "example.com/api")
         .expect("api module");
-    assert_eq!(api.relationships.len(), 1);
-    assert_eq!(
-        api.relationships[0].target(),
-        &turborepo_repository::relationships::RelationshipTarget::Internal("lib".to_string())
-    );
-}
-
-#[test]
-fn workspace_test_imports_do_not_close_task_ordering_cycles() {
-    if !turborepo_testkit::require_tool("go") {
-        return;
-    }
-
-    let tempdir = tempfile::tempdir().unwrap();
-    let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
-    write_workspace(
-        &root,
-        &[
-            (
-                "apps/a",
-                "example.com/a",
-                "module example.com/a\n\ngo 1.22\n",
-            ),
-            ("packages/b", "example.com/b", ""),
-        ],
-    );
-    join_relative_path(&root, "apps/a")
-        .unwrap()
-        .join_component("a.go")
-        .create_with_contents("package a\n\nimport _ \"example.com/b\"\n")
-        .unwrap();
-    let b_dir = join_relative_path(&root, "packages/b").unwrap();
-    b_dir
-        .join_component("b.go")
-        .create_with_contents("package b\n")
-        .unwrap();
-    b_dir
-        .join_component("b_test.go")
-        .create_with_contents("package b_test\n\nimport _ \"example.com/a\"\n")
-        .unwrap();
-
-    let workspace = discover_workspace(&root).expect("workspace discovery succeeds");
-    let a = workspace
-        .modules
-        .iter()
-        .find(|module| module.module_path == "example.com/a")
-        .expect("a module");
-    let b = workspace
-        .modules
-        .iter()
-        .find(|module| module.module_path == "example.com/b")
-        .expect("b module");
-    assert_eq!(a.relationships.len(), 1);
-    assert_eq!(
-        a.relationships[0].target(),
-        &turborepo_repository::relationships::RelationshipTarget::Internal("b".to_string())
-    );
-    assert!(a.relationships[0].orders_tasks());
-    assert_eq!(b.relationships.len(), 1);
-    assert_eq!(
-        b.relationships[0].target(),
-        &turborepo_repository::relationships::RelationshipTarget::Internal("a".to_string())
-    );
-    assert!(!b.relationships[0].orders_tasks());
-    let a_ordering =
-        turborepo_repository::relationships::internal_task_dependencies(&a.relationships);
-    assert_eq!(a_ordering.len(), 1);
-    assert_eq!(a_ordering[0].0, "b");
-    assert!(
-        turborepo_repository::relationships::internal_task_dependencies(&b.relationships)
-            .is_empty()
-    );
-}
-
-#[test]
-fn workspace_production_import_cycles_do_not_add_ordering_cycles() {
-    if !turborepo_testkit::require_tool("go") {
-        return;
-    }
-
-    let tempdir = tempfile::tempdir().unwrap();
-    let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
-    write_workspace(
-        &root,
-        &[
-            (
-                "apps/a",
-                "example.com/a",
-                "module example.com/a\n\ngo 1.22\n",
-            ),
-            ("packages/b", "example.com/b", ""),
-        ],
-    );
-    let a_dir = join_relative_path(&root, "apps/a").unwrap();
-    a_dir
-        .join_component("a.go")
-        .create_with_contents("package a\n\nimport _ \"example.com/b\"\n")
-        .unwrap();
-    a_dir.join_component("sub").create_dir_all().unwrap();
-    a_dir
-        .join_components(&["sub", "sub.go"])
-        .create_with_contents("package sub\n")
-        .unwrap();
-    join_relative_path(&root, "packages/b")
-        .unwrap()
-        .join_component("b.go")
-        .create_with_contents("package b\n\nimport _ \"example.com/a/sub\"\n")
-        .unwrap();
-
-    let workspace = discover_workspace(&root).expect("workspace discovery succeeds");
-    let a = workspace
-        .modules
-        .iter()
-        .find(|module| module.module_path == "example.com/a")
-        .expect("a module");
-    let b = workspace
-        .modules
-        .iter()
-        .find(|module| module.module_path == "example.com/b")
-        .expect("b module");
-    assert_eq!(a.relationships.len(), 1);
-    assert_eq!(
-        a.relationships[0].target(),
-        &turborepo_repository::relationships::RelationshipTarget::Internal("b".to_string())
-    );
-    assert!(a.relationships[0].orders_tasks());
-    assert_eq!(b.relationships.len(), 1);
-    assert_eq!(
-        b.relationships[0].target(),
-        &turborepo_repository::relationships::RelationshipTarget::Internal("a".to_string())
-    );
-    assert!(!b.relationships[0].orders_tasks());
-    let a_ordering =
-        turborepo_repository::relationships::internal_task_dependencies(&a.relationships);
-    assert_eq!(a_ordering.len(), 1);
-    assert_eq!(a_ordering[0].0, "b");
-    assert!(
-        turborepo_repository::relationships::internal_task_dependencies(&b.relationships)
-            .is_empty()
-    );
-}
-
-#[test]
-fn incomplete_import_metadata_falls_back_to_all_workspace_members() {
-    if !turborepo_testkit::require_tool("go") {
-        return;
-    }
-
-    let tempdir = tempfile::tempdir().unwrap();
-    let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
-    write_workspace(
-        &root,
-        &[
-            (
-                "apps/api",
-                "example.com/api",
-                "module example.com/api\n\ngo 1.22\n",
-            ),
-            ("packages/lib", "example.com/lib", ""),
-            ("tools/independent", "example.com/independent", ""),
-        ],
-    );
-    join_relative_path(&root, "apps/api")
-        .unwrap()
-        .join_component("main.go")
-        .create_with_contents("package main\n\nimport _ \"bad path\"\nfunc main() {}\n")
-        .unwrap();
-    join_relative_path(&root, "packages/lib")
-        .unwrap()
-        .join_component("lib.go")
-        .create_with_contents("package lib\n")
-        .unwrap();
-    join_relative_path(&root, "tools/independent")
-        .unwrap()
-        .join_component("independent.go")
-        .create_with_contents("package independent\n")
-        .unwrap();
-
-    let workspace = discover_workspace(&root).expect("workspace discovery succeeds");
-    let api = workspace
-        .modules
-        .iter()
-        .find(|module| module.module_path == "example.com/api")
-        .expect("api module");
-    let mut targets = api
+    let summary: Vec<(&str, bool)> = api
         .relationships
         .iter()
-        .filter_map(|relationship| match relationship.target() {
-            turborepo_repository::relationships::RelationshipTarget::Internal(target) => {
-                Some(target.clone())
-            }
-            _ => None,
+        .map(|relationship| match relationship.target() {
+            RelationshipTarget::Internal(target) => (target.as_str(), relationship.orders_tasks()),
+            other => panic!("unexpected external target: {other:?}"),
         })
-        .collect::<Vec<_>>();
-    targets.sort();
-    assert_eq!(targets, ["independent", "lib"]);
-    assert!(
-        api.relationships
+        .collect();
+    assert_eq!(summary, [("helper", false), ("lib", true)]);
+}
+
+#[test]
+fn module_edges_cover_mod_graph_imports_cycles_replacements_and_fallbacks() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+    let make_module = |dir: &str, module_path: &str| GoModule {
+        module_path: module_path.to_string(),
+        manifest_path: join_relative_path(&root, dir)
+            .unwrap()
+            .join_component(GO_MOD),
+        relationships: Vec::new(),
+        runnable_target: None,
+        root_source_inputs: Some(HashSet::new()),
+    };
+    let internal_edges = |module: &GoModule| -> Vec<(String, DependencyKind, bool)> {
+        module
+            .relationships
             .iter()
-            .all(|relationship| !relationship.orders_tasks()),
-        "unknown import closures must not invent task ordering edges"
+            .map(|relationship| match relationship.target() {
+                RelationshipTarget::Internal(target) => (
+                    target.clone(),
+                    relationship.kind(),
+                    relationship.orders_tasks(),
+                ),
+                other => panic!("unexpected target: {other:?}"),
+            })
+            .collect()
+    };
+
+    // 1. parse_module_imports filters synthetic tests/binaries, records providers,
+    //    and marks error-bearing placeholders incomplete while keeping healthy
+    //    imports.
+    let go_list_json = r#"
+{"ImportPath":"example.com/api","Name":"main","Module":{"Path":"example.com/api"},"Imports":["example.com/alias/sub","example.net/ext"],"TestImports":["example.com/lib"],"XTestImports":["example.com/helper"]}
+{"ImportPath":"example.com/alias/sub","Name":"sub","Module":{"Path":"example.com/alias"},"DepOnly":true}
+{"ImportPath":"example.net/ext","Name":"ext","Module":{"Path":"example.net/ext"},"DepOnly":true}
+{"ImportPath":"example.com/api [example.com/api.test]","Name":"main","ForTest":"example.com/api","Imports":["example.com/ignored"]}
+{"ImportPath":"example.com/api.test","Name":"main","Imports":["example.com/api [example.com/api.test]","example.com/ignored2"]}
+{"ImportPath":"example.com/missing","Error":{"Err":"cannot find package"}}
+"#;
+    let parsed = parse_module_imports(go_list_json.as_bytes()).expect("valid JSON stream");
+    assert!(parsed.incomplete);
+    assert!(parsed.production.contains("example.com/alias/sub"));
+    assert!(parsed.production.contains("example.net/ext"));
+    assert!(!parsed.production.contains("example.com/ignored"));
+    assert!(!parsed.production.contains("example.com/ignored2"));
+    assert!(parsed.tests.contains("example.com/lib"));
+    assert!(parsed.tests.contains("example.com/helper"));
+    assert_eq!(
+        parsed
+            .providers
+            .get("example.com/alias/sub")
+            .map(String::as_str),
+        Some("example.com/alias")
+    );
+
+    // 2. Workspace imports without require edges + local replacement via provider
+    //    map leave independent modules unlinked.
+    {
+        let mut modules = vec![
+            make_module("apps/api", "example.com/api"),
+            make_module("packages/lib", "example.com/lib"),
+            make_module("packages/helper", "example.com/helper"),
+            make_module("tools/independent", "example.com/independent"),
+        ];
+        let member_paths: HashSet<String> = modules
+            .iter()
+            .map(|module| module.module_path.clone())
+            .collect();
+        let replacements = HashMap::from([(
+            "example.com/alias".to_string(),
+            "example.com/lib".to_string(),
+        )]);
+        let externals = HashSet::from(["example.net/ext".to_string()]);
+        let mut probes = vec![
+            ImportsProbe::Complete(ModuleImports {
+                production: HashSet::from([
+                    "example.com/alias/sub".to_string(),
+                    "example.net/ext".to_string(),
+                ]),
+                tests: HashSet::from(["example.com/helper".to_string()]),
+                providers: HashMap::from([
+                    (
+                        "example.com/alias/sub".to_string(),
+                        "example.com/alias".to_string(),
+                    ),
+                    ("example.net/ext".to_string(), "example.net/ext".to_string()),
+                ]),
+                incomplete: false,
+            }),
+            ImportsProbe::Complete(ModuleImports {
+                production: HashSet::new(),
+                tests: HashSet::new(),
+                providers: HashMap::new(),
+                incomplete: false,
+            }),
+            ImportsProbe::Complete(ModuleImports {
+                production: HashSet::new(),
+                tests: HashSet::new(),
+                providers: HashMap::new(),
+                incomplete: false,
+            }),
+            ImportsProbe::Complete(ModuleImports {
+                production: HashSet::new(),
+                tests: HashSet::new(),
+                providers: HashMap::new(),
+                incomplete: false,
+            }),
+        ];
+        assign_module_relationships(
+            &mut modules,
+            "",
+            &member_paths,
+            &replacements,
+            &externals,
+            &mut probes,
+        )
+        .unwrap();
+        assert_eq!(
+            internal_edges(&modules[0]),
+            vec![
+                ("helper".to_string(), DependencyKind::Development, false),
+                ("lib".to_string(), DependencyKind::Production, true),
+            ]
+        );
+        assert!(modules[3].relationships.is_empty());
+    }
+
+    // 3. Test import cycles: a -> b (production), b_test -> a (test) never close a
+    //    task-ordering cycle.
+    {
+        let mut modules = vec![
+            make_module("apps/a", "example.com/a"),
+            make_module("packages/b", "example.com/b"),
+        ];
+        let member_paths: HashSet<String> = modules
+            .iter()
+            .map(|module| module.module_path.clone())
+            .collect();
+        let mut probes = vec![
+            ImportsProbe::Complete(ModuleImports {
+                production: HashSet::from(["example.com/b".to_string()]),
+                tests: HashSet::new(),
+                providers: HashMap::new(),
+                incomplete: false,
+            }),
+            ImportsProbe::Complete(ModuleImports {
+                production: HashSet::new(),
+                tests: HashSet::from(["example.com/a".to_string()]),
+                providers: HashMap::new(),
+                incomplete: false,
+            }),
+        ];
+        assign_module_relationships(
+            &mut modules,
+            "",
+            &member_paths,
+            &HashMap::new(),
+            &HashSet::new(),
+            &mut probes,
+        )
+        .unwrap();
+        assert_eq!(
+            internal_edges(&modules[0]),
+            vec![("b".to_string(), DependencyKind::Production, true)]
+        );
+        assert_eq!(
+            internal_edges(&modules[1]),
+            vec![("a".to_string(), DependencyKind::Development, false)]
+        );
+        assert_eq!(
+            turborepo_repository::relationships::internal_task_dependencies(
+                &modules[0].relationships
+            ),
+            vec![("b", DependencyKind::Production)]
+        );
+        assert!(
+            turborepo_repository::relationships::internal_task_dependencies(
+                &modules[1].relationships
+            )
+            .is_empty()
+        );
+    }
+
+    // 4. Production import cycles break deterministically without adding an
+    //    ordering cycle.
+    {
+        let mut modules = vec![
+            make_module("packages/b", "example.com/b"),
+            make_module("apps/a", "example.com/a"),
+        ];
+        let member_paths: HashSet<String> = modules
+            .iter()
+            .map(|module| module.module_path.clone())
+            .collect();
+        let mut probes = vec![
+            ImportsProbe::Complete(ModuleImports {
+                production: HashSet::from(["example.com/a/sub".to_string()]),
+                tests: HashSet::new(),
+                providers: HashMap::new(),
+                incomplete: false,
+            }),
+            ImportsProbe::Complete(ModuleImports {
+                production: HashSet::from(["example.com/b".to_string()]),
+                tests: HashSet::new(),
+                providers: HashMap::new(),
+                incomplete: false,
+            }),
+        ];
+        assign_module_relationships(
+            &mut modules,
+            "",
+            &member_paths,
+            &HashMap::new(),
+            &HashSet::new(),
+            &mut probes,
+        )
+        .unwrap();
+        let a = modules.iter().find(|m| m.package_name() == "a").unwrap();
+        let b = modules.iter().find(|m| m.package_name() == "b").unwrap();
+        assert_eq!(
+            internal_edges(a),
+            vec![("b".to_string(), DependencyKind::Production, true)]
+        );
+        assert_eq!(
+            internal_edges(b),
+            vec![("a".to_string(), DependencyKind::Production, false)]
+        );
+        assert!(
+            turborepo_repository::relationships::internal_task_dependencies(&b.relationships)
+                .is_empty()
+        );
+    }
+
+    // 5. Incomplete import probes (both ImportsProbe::Incomplete and
+    //    ModuleImports::incomplete) fall back to non-ordering input edges to all
+    //    other members when <= 64, and to go-workspace when > 64.
+    for incomplete_probe in [
+        ImportsProbe::Incomplete,
+        ImportsProbe::Complete(ModuleImports {
+            production: HashSet::new(),
+            tests: HashSet::new(),
+            providers: HashMap::new(),
+            incomplete: true,
+        }),
+    ] {
+        let mut modules = vec![
+            make_module("apps/api", "example.com/api"),
+            make_module("packages/lib", "example.com/lib"),
+            make_module("tools/independent", "example.com/independent"),
+        ];
+        let member_paths: HashSet<String> = modules
+            .iter()
+            .map(|module| module.module_path.clone())
+            .collect();
+        let mut probes = vec![
+            incomplete_probe,
+            ImportsProbe::Complete(ModuleImports {
+                production: HashSet::new(),
+                tests: HashSet::new(),
+                providers: HashMap::new(),
+                incomplete: false,
+            }),
+            ImportsProbe::Complete(ModuleImports {
+                production: HashSet::new(),
+                tests: HashSet::new(),
+                providers: HashMap::new(),
+                incomplete: false,
+            }),
+        ];
+        assign_module_relationships(
+            &mut modules,
+            "",
+            &member_paths,
+            &HashMap::new(),
+            &HashSet::new(),
+            &mut probes,
+        )
+        .unwrap();
+        assert_eq!(
+            internal_edges(&modules[0]),
+            vec![
+                ("independent".to_string(), DependencyKind::Production, false),
+                ("lib".to_string(), DependencyKind::Production, false),
+            ]
+        );
+    }
+
+    let mut large_modules: Vec<GoModule> = (0..65)
+        .map(|i| make_module(&format!("m{i:02}"), &format!("example.com/m{i:02}")))
+        .collect();
+    let large_member_paths: HashSet<String> = large_modules
+        .iter()
+        .map(|module| module.module_path.clone())
+        .collect();
+    let mut large_probes: Vec<ImportsProbe> = (0..65)
+        .map(|i| {
+            if i == 0 {
+                ImportsProbe::Incomplete
+            } else {
+                ImportsProbe::Complete(ModuleImports {
+                    production: HashSet::new(),
+                    tests: HashSet::new(),
+                    providers: HashMap::new(),
+                    incomplete: false,
+                })
+            }
+        })
+        .collect();
+    assign_module_relationships(
+        &mut large_modules,
+        "",
+        &large_member_paths,
+        &HashMap::new(),
+        &HashSet::new(),
+        &mut large_probes,
+    )
+    .unwrap();
+    assert_eq!(
+        internal_edges(&large_modules[0]),
+        vec![(
+            GO_WORKSPACE_NAME.to_string(),
+            DependencyKind::Production,
+            false
+        )]
     );
 }
 
@@ -2249,58 +2493,229 @@ fn go_hash_inputs_follow_dependency_edges_manifests_and_checksums() {
 }
 
 #[test]
-fn embedded_binary_names_remain_own_and_dependency_source_inputs() {
+fn module_package_inputs_reads_real_go_list_embeds_and_nested_main() {
     if !turborepo_testkit::require_tool("go") {
         return;
     }
-    for (file, package, pattern, nested_main) in [
-        ("embed.go", "main", "api.exe", false),
-        ("embed_test.go", "main", "api.exe", false),
-        ("external_test.go", "main_test", "api.exe", false),
-        ("embed.go", "main", "all:api.exe", false),
-        ("embed_test.go", "main", "*.exe", false),
-        ("embed.go", "data", "api.exe", true),
-        ("tagged.go", "main", "api.exe", false),
-        ("tagged.go", "data", "api.exe", true),
-    ] {
+    let tempdir = tempfile::tempdir().unwrap();
+    let root = resolution_root(&tempdir);
+    write_workspace(&root, &[("app", "example.com/api/v2", "")]);
+    let module_dir = root.join_component("app");
+    module_dir
+        .join_component("embed.go")
+        .create_with_contents(
+            "package data\nimport _ \"embed\"\n//go:embed api.exe\nvar data string\n",
+        )
+        .unwrap();
+    module_dir
+        .join_component("api.exe")
+        .create_with_contents("embedded asset")
+        .unwrap();
+    module_dir
+        .join_components(&["cmd", "server", "v2"])
+        .create_dir_all()
+        .unwrap();
+    module_dir
+        .join_components(&["cmd", "server", "v2", "main.go"])
+        .create_with_contents("package main\nfunc main() {}\n")
+        .unwrap();
+
+    let (runnable_target, root_source_inputs) =
+        module_package_inputs(&module_dir, &ProbeEnv::default()).unwrap();
+    assert_eq!(runnable_target.as_deref(), Some("./cmd/server/v2"));
+    assert!(
+        root_source_inputs
+            .as_ref()
+            .is_some_and(|inputs| inputs.contains("api.exe")),
+        "real go list must preserve embedded binary names: {root_source_inputs:?}"
+    );
+}
+
+#[test]
+fn package_inputs_matrix_covers_embeds_build_tags_and_runnable_targets() {
+    type EmbedCase = (
+        &'static str,
+        fn(&str) -> String,
+        Option<(&'static str, &'static str)>,
+        Option<&'static str>,
+        bool,
+    );
+    // Embed patterns, build-tagged files, and wildcard embeds without spawning go.
+    let embed_cases: [EmbedCase; 9] = [
+        (
+            "root_embed",
+            |dir: &str| {
+                serde_json::json!({
+                    "Dir": dir,
+                    "Name": "main",
+                    "GoFiles": ["main.go", "embed.go"],
+                    "EmbedPatterns": ["api.exe"],
+                    "EmbedFiles": ["api.exe"],
+                })
+                .to_string()
+            },
+            None,
+            Some("."),
+            true,
+        ),
+        (
+            "test_embed",
+            |dir: &str| {
+                serde_json::json!({
+                    "Dir": dir,
+                    "Name": "main",
+                    "GoFiles": ["main.go"],
+                    "TestEmbedPatterns": ["api.exe"],
+                    "TestEmbedFiles": ["api.exe"],
+                })
+                .to_string()
+            },
+            None,
+            Some("."),
+            true,
+        ),
+        (
+            "xtest_embed",
+            |dir: &str| {
+                serde_json::json!({
+                    "Dir": dir,
+                    "Name": "main",
+                    "GoFiles": ["main.go"],
+                    "XTestEmbedPatterns": ["api.exe"],
+                    "XTestEmbedFiles": ["api.exe"],
+                })
+                .to_string()
+            },
+            None,
+            Some("."),
+            true,
+        ),
+        (
+            "all_prefix_embed",
+            |dir: &str| {
+                serde_json::json!({
+                    "Dir": dir,
+                    "Name": "main",
+                    "GoFiles": ["main.go"],
+                    "EmbedPatterns": ["all:api.exe"],
+                })
+                .to_string()
+            },
+            None,
+            Some("."),
+            true,
+        ),
+        (
+            "wildcard_embed_fails_closed",
+            |dir: &str| {
+                serde_json::json!({
+                    "Dir": dir,
+                    "Name": "main",
+                    "GoFiles": ["main.go"],
+                    "TestEmbedPatterns": ["*.exe"],
+                })
+                .to_string()
+            },
+            None,
+            Some("."),
+            false,
+        ),
+        (
+            "glob_prefix_embed_preserves_uncreated_binary",
+            |dir: &str| {
+                serde_json::json!({
+                    "Dir": dir,
+                    "Name": "main",
+                    "GoFiles": ["main.go"],
+                    "EmbedPatterns": ["api*"],
+                    "EmbedFiles": ["api.txt"],
+                })
+                .to_string()
+            },
+            None,
+            Some("."),
+            false,
+        ),
+        (
+            "nested_main_with_root_data_embed",
+            |dir: &str| {
+                format!(
+                    "{}\n{}",
+                    serde_json::json!({
+                        "Dir": dir,
+                        "Name": "data",
+                        "GoFiles": ["embed.go"],
+                        "EmbedPatterns": ["api.exe"],
+                    }),
+                    serde_json::json!({
+                        "Dir": format!("{dir}/cmd/api"),
+                        "Name": "main",
+                        "GoFiles": ["main.go"],
+                    }),
+                )
+            },
+            None,
+            Some("./cmd/api"),
+            true,
+        ),
+        (
+            "ignored_go_file_with_embed_fails_closed",
+            |dir: &str| {
+                serde_json::json!({
+                    "Dir": dir,
+                    "Name": "main",
+                    "GoFiles": ["main.go"],
+                    "IgnoredGoFiles": ["tagged.go"],
+                })
+                .to_string()
+            },
+            Some((
+                "tagged.go",
+                "//go:build alternate\n\npackage main\nimport _ \"embed\"\n//go:embed \
+                 api.exe\nvar data string\n",
+            )),
+            Some("."),
+            false,
+        ),
+        (
+            "omitted_root_package_with_go_file_fails_closed",
+            |dir: &str| {
+                serde_json::json!({
+                    "Dir": format!("{dir}/cmd/api"),
+                    "Name": "main",
+                    "GoFiles": ["main.go"],
+                })
+                .to_string()
+            },
+            Some((
+                "tagged.go",
+                "//go:build alternate\n\npackage data\nimport _ \"embed\"\n//go:embed \
+                 api.exe\nvar data string\n",
+            )),
+            Some("./cmd/api"),
+            false,
+        ),
+    ];
+    for (label, packages_json, extra_file, expected_target, expect_exact_inputs) in embed_cases {
         let tempdir = tempfile::tempdir().unwrap();
         let root = resolution_root(&tempdir);
         write_workspace(&root, &[("app", "example.com/api/v2", "")]);
         let module_dir = root.join_component("app");
-        let main_dir = if nested_main {
-            module_dir.join_components(&["cmd", "api"])
-        } else {
-            module_dir.clone()
-        };
-        main_dir.create_dir_all().unwrap();
-        main_dir
-            .join_component("main.go")
-            .create_with_contents("package main\nfunc main() {}\n")
-            .unwrap();
-        if file == "tagged.go" && nested_main {
-            assert_eq!(
-                module_package_inputs(&module_dir, &ProbeEnv::default())
-                    .unwrap()
-                    .1,
-                Some(HashSet::new())
-            );
+        if let Some((name, contents)) = extra_file {
+            module_dir
+                .join_component(name)
+                .create_with_contents(contents)
+                .unwrap();
         }
-        let build_constraint = if file == "tagged.go" {
-            "//go:build alternate\n\n"
-        } else {
-            ""
-        };
-        module_dir
-            .join_component(file)
-            .create_with_contents(format!(
-                "{build_constraint}package {package}\nimport _ \"embed\"\n//go:embed \
-                 {pattern}\nvar data string\n"
-            ))
-            .unwrap();
         let asset = module_dir.join_component("api.exe");
         asset.create_with_contents("embedded input before").unwrap();
+
+        let json = packages_json(module_dir.as_str());
         let (runnable_target, root_source_inputs) =
-            module_package_inputs(&module_dir, &ProbeEnv::default()).unwrap();
+            parse_module_package_inputs(&module_dir, json.as_bytes()).unwrap();
+        assert_eq!(runnable_target.as_deref(), expected_target, "{label}");
+        assert_eq!(root_source_inputs.is_some(), expect_exact_inputs, "{label}");
+
         let module = GoModule {
             module_path: "example.com/api/v2".to_string(),
             manifest_path: module_dir.join_component(GO_MOD),
@@ -2308,30 +2723,108 @@ fn embedded_binary_names_remain_own_and_dependency_source_inputs() {
             runnable_target,
             root_source_inputs,
         };
-        assert!(module.runnable_target.is_some());
-        if file == "tagged.go" && nested_main {
-            assert_eq!(module.runnable_target.as_deref(), Some("./cmd/api"));
-            assert!(module.root_source_inputs.is_none());
-        }
-        assert!(GoTaskContract::module(&module, "windows", &[]).output_overlaps_source);
+        assert!(
+            GoTaskContract::module(&module, "windows", &[]).output_overlaps_source,
+            "{label}"
+        );
         for task in ["build", "test"] {
             let ios = module_and_dependency_io(&root, &module, task);
-            if task == "build" && module.root_source_inputs.is_some() {
-                assert_eq!(
-                    ios[0].outputs,
-                    DerivedOutputs::Resolved(vec!["api".to_string()])
-                );
+            if task == "build" {
+                if expect_exact_inputs {
+                    assert_eq!(
+                        ios[0].outputs,
+                        DerivedOutputs::Resolved(vec!["api".to_string()]),
+                        "{label}"
+                    );
+                } else {
+                    assert_eq!(ios[0].outputs, DerivedOutputs::Unavailable, "{label}");
+                    assert_eq!(
+                        ios[0].input_safety,
+                        DerivedInputSafety::Untracked,
+                        "{label}"
+                    );
+                }
             }
             for (directory, io) in [(&*module_dir, &ios[0]), (&*root, &ios[1])] {
                 let before = source_input_snapshot(directory, io);
-                assert!(before.contains_key(&asset), "{file}: {pattern}");
+                assert!(before.contains_key(&asset), "{label}: {task}");
                 asset.create_with_contents("embedded input after").unwrap();
                 let after = source_input_snapshot(directory, io);
-                assert_ne!(before, after, "embedded input contents must affect hashing");
+                assert_ne!(before, after, "{label}: embedded input must affect hashing");
                 asset.create_with_contents("embedded input before").unwrap();
             }
         }
     }
+
+    // Ambiguous main packages vs sole main target alongside library packages.
+    let tempdir = tempfile::tempdir().unwrap();
+    let root = resolution_root(&tempdir);
+    write_workspace(&root, &[("apps/api", "example.com/api", "")]);
+    let module_dir = join_relative_path(&root, "apps/api").unwrap();
+
+    let ambiguous_json = format!(
+        "{}\n{}",
+        serde_json::json!({"Dir": format!("{}/cmd/first", module_dir.as_str()), "Name": "main"}),
+        serde_json::json!({"Dir": format!("{}/cmd/second", module_dir.as_str()), "Name": "main"}),
+    );
+    let (runnable_target, root_source_inputs) =
+        parse_module_package_inputs(&module_dir, ambiguous_json.as_bytes()).unwrap();
+    assert_eq!(runnable_target, None);
+    let ambiguous_module = GoModule {
+        module_path: "example.com/api".to_string(),
+        manifest_path: module_dir.join_component(GO_MOD),
+        relationships: Vec::new(),
+        runnable_target,
+        root_source_inputs,
+    };
+    let tasks = native_tasks_for_module(&ambiguous_module);
+    assert!(!tasks.iter().any(|task| task.name() == "dev"));
+    assert!(!tasks.iter().any(|task| task.name() == "run"));
+    assert_eq!(
+        tasks
+            .iter()
+            .find(|task| task.name() == "build")
+            .unwrap()
+            .contract()
+            .entrypoint(),
+        Some(turborepo_repository::native_tasks::TaskEntrypoint::Candidate)
+    );
+    let contract = GoTaskContract::module(&ambiguous_module, "linux", &[]);
+    let package = task_context(
+        &root,
+        ambiguous_module.package_name(),
+        "apps/api",
+        tasks,
+        turborepo_repository::package_graph::PackageTaskContextKind::Package,
+        contract.clone().into_scope_contract(),
+    );
+    assert_eq!(
+        resolve_go_cmd(&package, "build", None, None).args,
+        ["build", "./..."].map(std::ffi::OsString::from)
+    );
+    assert_eq!(task_cache(&package, "build"), Some(false));
+    assert!(contract.source_input_exclusions().is_empty());
+    let environment = toolchain::TaskIOEnvironment::default();
+    let context = toolchain::TaskIOContext {
+        task_args: None,
+        environment: &environment,
+    };
+    assert_eq!(
+        contract
+            .derived_task_io(&package, "build", "../..", &[], true, &context)
+            .unwrap()
+            .outputs,
+        DerivedOutputs::Unavailable
+    );
+
+    let sole_main_json = format!(
+        "{}\n{}",
+        serde_json::json!({"Dir": module_dir.as_str(), "Name": "lib", "GoFiles": ["lib.go"]}),
+        serde_json::json!({"Dir": format!("{}/cmd/server/v2", module_dir.as_str()), "Name": "main", "GoFiles": ["main.go"]}),
+    );
+    let (sole_target, _) =
+        parse_module_package_inputs(&module_dir, sole_main_json.as_bytes()).unwrap();
+    assert_eq!(sole_target.as_deref(), Some("./cmd/server/v2"));
 }
 
 #[test]
@@ -2462,141 +2955,6 @@ fn unavailable_index_knowledge_does_not_exclude_potential_sources() {
                 .contains_key(&module_dir.join_component("api.exe"))
         );
     }
-}
-
-#[test]
-fn embed_patterns_preserve_not_yet_created_binary_names() {
-    if !turborepo_testkit::require_tool("go") {
-        return;
-    }
-    let tempdir = tempfile::tempdir().unwrap();
-    let root = resolution_root(&tempdir);
-    write_workspace(&root, &[("app", "example.com/api/v2", "")]);
-    let module_dir = root.join_component("app");
-    module_dir
-        .join_component("main.go")
-        .create_with_contents(
-            "package main\nimport _ \"embed\"\n//go:embed api*\nvar data string\nfunc main() {}\n",
-        )
-        .unwrap();
-    module_dir
-        .join_component("api.txt")
-        .create_with_contents("source input")
-        .unwrap();
-    git_for_source_fixture(&root, &["init", "--quiet"]);
-    for warm in [false, true] {
-        if warm {
-            module_dir
-                .join_component("api.exe")
-                .create_with_contents("new matching input")
-                .unwrap();
-        }
-        let workspace = discover_workspace(&root).unwrap();
-        let module = &workspace.modules[0];
-        assert!(module.root_source_inputs.is_none());
-        assert!(
-            GoTaskContract::module(module, "linux", &[])
-                .source_input_exclusions()
-                .is_empty()
-        );
-        let ios = module_and_dependency_io(&root, module, "build");
-        assert_eq!(ios[0].outputs, DerivedOutputs::Unavailable);
-        assert_eq!(ios[0].input_safety, DerivedInputSafety::Untracked);
-    }
-}
-
-#[test]
-fn ambiguous_main_packages_do_not_register_dev_default() {
-    if !turborepo_testkit::require_tool("go") {
-        return;
-    }
-
-    let tempdir = tempfile::tempdir().unwrap();
-    let root = resolution_root(&tempdir);
-    write_workspace(&root, &[("apps/api", "example.com/api", "")]);
-    for command in ["first", "second"] {
-        join_relative_path(&root, &format!("apps/api/cmd/{command}"))
-            .unwrap()
-            .create_dir_all()
-            .unwrap();
-        join_relative_path(&root, &format!("apps/api/cmd/{command}/main.go"))
-            .unwrap()
-            .create_with_contents("package main\nfunc main() {}\n")
-            .unwrap();
-    }
-
-    let workspace = discover_workspace(&root).expect("workspace discovery succeeds");
-    let module = &workspace.modules[0];
-    assert_eq!(module.runnable_target, None);
-    let tasks = native_tasks_for_module(module);
-    assert!(!tasks.iter().any(|task| task.name() == "dev"));
-    assert!(!tasks.iter().any(|task| task.name() == "run"));
-    assert_eq!(
-        tasks
-            .iter()
-            .find(|task| task.name() == "build")
-            .unwrap()
-            .contract()
-            .entrypoint(),
-        Some(turborepo_repository::native_tasks::TaskEntrypoint::Candidate)
-    );
-    let contract = GoTaskContract::module(module, "linux", &[]);
-    let package = task_context(
-        &root,
-        module.package_name(),
-        "apps/api",
-        tasks,
-        turborepo_repository::package_graph::PackageTaskContextKind::Package,
-        contract.clone().into_scope_contract(),
-    );
-    assert_eq!(
-        resolve_go_cmd(&package, "build", None, None).args,
-        ["build", "./..."].map(std::ffi::OsString::from)
-    );
-    assert_eq!(task_cache(&package, "build"), Some(false));
-    assert!(contract.source_input_exclusions().is_empty());
-    let environment = toolchain::TaskIOEnvironment::default();
-    let context = toolchain::TaskIOContext {
-        task_args: None,
-        environment: &environment,
-    };
-    assert_eq!(
-        contract
-            .derived_task_io(&package, "build", "../..", &[], true, &context)
-            .unwrap()
-            .outputs,
-        DerivedOutputs::Unavailable
-    );
-}
-
-#[test]
-fn sole_main_target_is_selected_even_with_other_library_packages() {
-    if !turborepo_testkit::require_tool("go") {
-        return;
-    }
-    let tempdir = tempfile::tempdir().unwrap();
-    let root = resolution_root(&tempdir);
-    write_workspace(&root, &[("app", "example.com/app", "")]);
-    let module_dir = root.join_component("app");
-    module_dir
-        .join_component("lib.go")
-        .create_with_contents("package lib\n")
-        .unwrap();
-    module_dir
-        .join_components(&["cmd", "server", "v2"])
-        .create_dir_all()
-        .unwrap();
-    module_dir
-        .join_components(&["cmd", "server", "v2", "main.go"])
-        .create_with_contents("package main\nfunc main() {}\n")
-        .unwrap();
-    assert_eq!(
-        module_package_inputs(&module_dir, &ProbeEnv::default())
-            .unwrap()
-            .0
-            .as_deref(),
-        Some("./cmd/server/v2")
-    );
 }
 
 #[cfg(unix)]
@@ -3890,4 +4248,321 @@ fn contribution_assembles_observed_packages_resolution_and_prune_without_go() {
     )
     .unwrap_err();
     assert!(matches!(error, Error::MalformedModGraphLine { .. }));
+}
+
+#[tokio::test]
+async fn go_task_entrypoints_and_projections_match_across_filters_and_tasks() {
+    use turborepo_repository::package_graph::{PackageGraph, TaskEntrypointPreference};
+
+    let selected = |graph: &PackageGraph,
+                    task: &str,
+                    candidates: &[&str],
+                    preference: TaskEntrypointPreference|
+     -> Vec<String> {
+        let candidate_names: Vec<PackageName> = candidates
+            .iter()
+            .map(|name| PackageName::from(*name))
+            .collect();
+        let excluded: HashSet<PackageName> = graph
+            .task_entrypoint_exclusions(task, &candidate_names, &candidate_names, preference)
+            .into_iter()
+            .collect();
+        candidate_names
+            .into_iter()
+            .filter(|name| !excluded.contains(name))
+            .filter(|name| {
+                graph
+                    .package_task_context(name)
+                    .is_some_and(|ctx| ctx.native_tasks().get(task).is_some())
+            })
+            .map(|name| name.as_str().to_string())
+            .collect()
+    };
+
+    // 1. Runnable + library + independent workspace with go-workspace aggregate.
+    let tempdir = tempfile::tempdir().unwrap();
+    let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+    write_observation_file(
+        &root,
+        GO_WORK,
+        "go 1.22\n\nuse (\n\t./apps/api\n\t./packages/lib\n\t./tools/independent\n)\n",
+    );
+    write_observation_file(
+        &root,
+        "apps/api/go.mod",
+        "module example.com/team/api/v10\n\ngo 1.22\n",
+    );
+    write_observation_file(
+        &root,
+        "packages/lib/go.mod",
+        "module example.com/lib\n\ngo 1.22\n",
+    );
+    write_observation_file(
+        &root,
+        "tools/independent/go.mod",
+        "module example.com/independent\n\ngo 1.22\n",
+    );
+
+    let contributor = MemoryGoContributor {
+        root: root.clone(),
+        modules: vec![
+            memory_module(
+                &root,
+                "apps/api",
+                "example.com/team/api/v10",
+                vec![Relationship::internal("lib", DependencyKind::Production)],
+                Some("."),
+            ),
+            memory_module(&root, "packages/lib", "example.com/lib", Vec::new(), None),
+            memory_module(
+                &root,
+                "tools/independent",
+                "example.com/independent",
+                Vec::new(),
+                None,
+            ),
+        ],
+        graph: "example.com/team/api/v10 example.com/lib@v0.0.0\n".to_string(),
+        listed: Vec::new(),
+        prune: None,
+    };
+    let graph = turborepo_javascript::graph_builder_optional(&root, None)
+        .with_package_jsons(Some(HashMap::new()))
+        .with_contributor(std::sync::Arc::new(contributor))
+        .build()
+        .await
+        .unwrap();
+
+    // Versioned major name is registered directly without full-module-path aliases.
+    assert!(
+        graph
+            .package_task_context(&PackageName::from("api/v10"))
+            .is_some()
+    );
+    assert!(
+        graph
+            .package_task_context(&PackageName::from("example.com/team/api/v10"))
+            .is_none()
+    );
+    assert_eq!(
+        graph
+            .filtering_relationships()
+            .transitive_dependencies(&PackageName::from("api/v10"))
+            .unwrap(),
+        [PackageName::from("lib")]
+    );
+    assert_eq!(
+        graph
+            .filtering_relationships()
+            .transitive_dependencies(&PackageName::from(GO_WORKSPACE_NAME))
+            .unwrap(),
+        [
+            PackageName::from("api/v10"),
+            PackageName::from("independent"),
+            PackageName::from("lib"),
+        ]
+    );
+
+    let all = ["api/v10", "independent", "lib", GO_WORKSPACE_NAME];
+
+    // Unfiltered build prefers runnable modules and excludes the workspace
+    // aggregate and library candidates; filtered build selects the named
+    // library module directly and never selects the non-executing aggregate.
+    assert_eq!(
+        selected(&graph, "build", &all, TaskEntrypointPreference::Always),
+        ["api/v10"]
+    );
+    assert_eq!(
+        selected(
+            &graph,
+            "build",
+            &["api/v10"],
+            TaskEntrypointPreference::WhenSingleCandidate
+        ),
+        ["api/v10"]
+    );
+    assert_eq!(
+        selected(
+            &graph,
+            "build",
+            &["lib"],
+            TaskEntrypointPreference::WhenSingleCandidate
+        ),
+        ["lib"]
+    );
+    assert_eq!(
+        selected(
+            &graph,
+            "build",
+            &[GO_WORKSPACE_NAME],
+            TaskEntrypointPreference::WhenSingleCandidate
+        ),
+        Vec::<String>::new()
+    );
+
+    // Verification and formatting tasks run identically per module whether
+    // unfiltered or filtered, and are never registered on go-workspace.
+    for (task, expected_display, expected_cache) in [
+        ("test", "go test ./...", None),
+        ("lint", "go vet ./...", None),
+        ("format", "go fmt ./...", Some(false)),
+    ] {
+        assert_eq!(
+            selected(&graph, task, &all, TaskEntrypointPreference::Always),
+            ["api/v10", "independent", "lib"],
+            "unfiltered {task}"
+        );
+        for module in ["api/v10", "independent", "lib"] {
+            assert_eq!(
+                selected(
+                    &graph,
+                    task,
+                    &[module],
+                    TaskEntrypointPreference::WhenSingleCandidate
+                ),
+                [module],
+                "filtered {task} on {module}"
+            );
+            let ctx = graph
+                .package_task_context(&PackageName::from(module))
+                .unwrap();
+            let native = ctx.native_tasks().get(task).expect("native task");
+            assert_eq!(native.display(), Some(expected_display));
+            assert_eq!(native.contract().defaults().cache, expected_cache);
+        }
+        assert!(
+            graph
+                .package_task_context(&PackageName::from(GO_WORKSPACE_NAME))
+                .unwrap()
+                .native_tasks()
+                .get(task)
+                .is_none(),
+            "go-workspace must not register {task}"
+        );
+    }
+
+    // dev is registered only on runnable modules; removed aliases run/vet are
+    // absent.
+    assert_eq!(
+        selected(&graph, "dev", &all, TaskEntrypointPreference::Always),
+        ["api/v10"]
+    );
+    assert_eq!(
+        selected(
+            &graph,
+            "dev",
+            &["lib"],
+            TaskEntrypointPreference::WhenSingleCandidate
+        ),
+        Vec::<String>::new()
+    );
+    let api_ctx = graph
+        .package_task_context(&PackageName::from("api/v10"))
+        .unwrap();
+    let lib_ctx = graph
+        .package_task_context(&PackageName::from("lib"))
+        .unwrap();
+    assert_eq!(
+        api_ctx.native_tasks().get("build").unwrap().display(),
+        Some("go build .")
+    );
+    assert_eq!(
+        api_ctx
+            .native_tasks()
+            .get("build")
+            .unwrap()
+            .contract()
+            .defaults()
+            .cache,
+        None
+    );
+    assert_eq!(
+        lib_ctx.native_tasks().get("build").unwrap().display(),
+        Some("go build ./...")
+    );
+    assert_eq!(
+        lib_ctx
+            .native_tasks()
+            .get("build")
+            .unwrap()
+            .contract()
+            .defaults()
+            .cache,
+        Some(false)
+    );
+    assert_eq!(
+        api_ctx.native_tasks().get("dev").unwrap().display(),
+        Some("go run .")
+    );
+    assert_eq!(
+        api_ctx
+            .native_tasks()
+            .get("dev")
+            .unwrap()
+            .contract()
+            .defaults()
+            .cache,
+        Some(false)
+    );
+    for removed in ["run", "vet"] {
+        assert!(api_ctx.native_tasks().get(removed).is_none());
+        assert!(lib_ctx.native_tasks().get(removed).is_none());
+    }
+
+    // 2. Library-only Go workspace: unfiltered build selects all library candidates
+    //    while still excluding go-workspace.
+    let lib_only_dir = tempfile::tempdir().unwrap();
+    let lib_only_root = AbsoluteSystemPathBuf::try_from(lib_only_dir.path()).unwrap();
+    write_observation_file(
+        &lib_only_root,
+        GO_WORK,
+        "go 1.22\n\nuse (\n\t./packages/a\n\t./packages/b\n)\n",
+    );
+    write_observation_file(
+        &lib_only_root,
+        "packages/a/go.mod",
+        "module example.com/a\n\ngo 1.22\n",
+    );
+    write_observation_file(
+        &lib_only_root,
+        "packages/b/go.mod",
+        "module example.com/b\n\ngo 1.22\n",
+    );
+    let lib_only_contributor = MemoryGoContributor {
+        root: lib_only_root.clone(),
+        modules: vec![
+            memory_module(
+                &lib_only_root,
+                "packages/a",
+                "example.com/a",
+                Vec::new(),
+                None,
+            ),
+            memory_module(
+                &lib_only_root,
+                "packages/b",
+                "example.com/b",
+                Vec::new(),
+                None,
+            ),
+        ],
+        graph: String::new(),
+        listed: Vec::new(),
+        prune: None,
+    };
+    let lib_only_graph = turborepo_javascript::graph_builder_optional(&lib_only_root, None)
+        .with_package_jsons(Some(HashMap::new()))
+        .with_contributor(std::sync::Arc::new(lib_only_contributor))
+        .build()
+        .await
+        .unwrap();
+    assert_eq!(
+        selected(
+            &lib_only_graph,
+            "build",
+            &["a", "b", GO_WORKSPACE_NAME],
+            TaskEntrypointPreference::Always
+        ),
+        ["a", "b"]
+    );
 }

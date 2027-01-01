@@ -1,7 +1,15 @@
+use proptest::{
+    prelude::*,
+    test_runner::{TestCaseError, TestRunner},
+};
+use turborepo_setup::lock::additional::{TARGETS, lock_platform};
 use turborepo_turbo_json::ArtifactFormat::{Binary, TarGz, TarXz, Zip};
 
 use super::*;
-use crate::{Registry, tests::request};
+use crate::{
+    Registry,
+    tests::{proptest_config, request},
+};
 
 const NAMES: &str = concat!(
     "# Fixture names.\n",
@@ -58,20 +66,6 @@ packages:
   - type: go_install
     repo_owner: example
     repo_name: from-source
-  - repo_owner: example
-    repo_name: versions
-    asset: versions_{{.OS}}_{{.Arch}}.tar.gz
-    version_constraint: semver(">= 2.0.0")
-    version_overrides:
-      - version_constraint: semver(">= 1.0.0")
-        asset: versions-{{.Version}}.tgz
-        files:
-          - name: versions
-            src: bin/versions
-      - version_constraint: semver(">= 0.5.0")
-        error_message: versions before 1.0.0 are built from source
-      - version_constraint: "true"
-        no_asset: true
   - repo_owner: example
     repo_name: renamed
     version_constraint: "false"
@@ -195,6 +189,35 @@ fn release_names_try_the_recipe_prefix_then_v_then_the_bare_version() {
             ]
         );
     }
+
+    // A prefix ending in `/` still receives a `v`-prefixed release candidate,
+    // while one ending in `v` does not double the `v`.
+    let slash_prefix = r#"
+packages:
+  - type: github_release
+    repo_owner: example
+    repo_name: slashed
+    version_prefix: slashed/
+    asset: slashed_{{.Version}}_{{.OS}}_{{.Arch}}.tar.gz
+"#;
+    let slashed = Catalog::new(vec![Registry::aqua_for_tests(
+        "slashed\texample/slashed\n",
+        slash_prefix,
+    )])
+    .plan(&request("slashed", "5.8.3", None))
+    .unwrap();
+    assert_eq!(
+        names(&slashed),
+        ["slashed/5.8.3", "slashed/v5.8.3", "v5.8.3", "5.8.3"]
+    );
+    assert_eq!(
+        slashed.releases[1].platforms[&Platform::LinuxX64Gnu]
+            .as_ref()
+            .unwrap()
+            .url,
+        "https://github.com/example/slashed/releases/download/slashed/v5.8.3/\
+         slashed_slashed/v5.8.3_linux_amd64.tar.gz"
+    );
 }
 
 #[test]
@@ -343,81 +366,370 @@ fn platforms_a_recipe_cannot_install_are_left_out_with_a_reason() {
     }
 }
 
-#[test]
-fn version_overrides_select_the_recipe_for_the_requested_version() {
-    let from = Some("aqua:example/versions");
-    let current = plan("versions", "2.1.0", from);
-    assert_eq!(
-        first(&current, Platform::LinuxArm64Gnu).unwrap().url,
-        "https://github.com/example/versions/releases/download/v2.1.0/versions_linux_arm64.tar.gz"
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SemVer(u8, u8, u8);
+
+impl SemVer {
+    fn bare(self) -> String {
+        format!("{}.{}.{}", self.0, self.1, self.2)
+    }
+
+    fn v(self) -> String {
+        format!("v{}.{}.{}", self.0, self.1, self.2)
+    }
+}
+
+#[derive(Clone, Debug)]
+enum VersionRule {
+    Exact(SemVer),
+    ExactList(Vec<SemVer>),
+    Range { min: SemVer, max_excl: SemVer },
+    AtLeast(SemVer),
+    Below(SemVer),
+    CatchAll,
+}
+
+impl VersionRule {
+    fn yaml_constraint(&self) -> String {
+        match self {
+            Self::Exact(v) => format!("Version == \"{}\"", v.v()),
+            Self::ExactList(list) => {
+                let items: Vec<_> = list.iter().map(|v| format!("\"{}\"", v.v())).collect();
+                format!("Version in [{}]", items.join(", "))
+            }
+            Self::Range { min, max_excl } => {
+                format!("semver(\">= {}, < {}\")", min.bare(), max_excl.bare())
+            }
+            Self::AtLeast(min) => format!("semver(\">= {}\")", min.bare()),
+            Self::Below(max_excl) => format!("semver(\"< {}\")", max_excl.bare()),
+            Self::CatchAll => "\"true\"".to_owned(),
+        }
+    }
+
+    fn matches(&self, version: SemVer, with_v: bool) -> bool {
+        match self {
+            Self::Exact(target) => with_v && version == *target,
+            Self::ExactList(list) => with_v && list.contains(&version),
+            Self::Range { min, max_excl } => version >= *min && version < *max_excl,
+            Self::AtLeast(min) => version >= *min,
+            Self::Below(max_excl) => version < *max_excl,
+            Self::CatchAll => true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RuleOutcome {
+    Asset,
+    ErrorMessage,
+    NoAsset,
+}
+
+fn semver_strategy() -> impl Strategy<Value = SemVer> {
+    (0u8..=4, 0u8..=4, 0u8..=4).prop_map(|(maj, min, pat)| SemVer(maj, min, pat))
+}
+
+fn version_rule_strategy() -> impl Strategy<Value = VersionRule> {
+    prop_oneof![
+        3 => semver_strategy().prop_map(VersionRule::Exact),
+        2 => prop::collection::vec(semver_strategy(), 1..=3).prop_map(VersionRule::ExactList),
+        3 => (semver_strategy(), semver_strategy()).prop_map(|(a, b)| {
+            let (min, max_excl) = if a <= b { (a, b) } else { (b, a) };
+            VersionRule::Range { min, max_excl }
+        }),
+        2 => semver_strategy().prop_map(VersionRule::AtLeast),
+        2 => semver_strategy().prop_map(VersionRule::Below),
+        1 => Just(VersionRule::CatchAll),
+    ]
+}
+
+fn rule_outcome_strategy() -> impl Strategy<Value = RuleOutcome> {
+    prop_oneof![
+        4 => Just(RuleOutcome::Asset),
+        1 => Just(RuleOutcome::ErrorMessage),
+        1 => Just(RuleOutcome::NoAsset),
+    ]
+}
+
+fn check_version_override_contract(
+    base_constraint: Option<VersionRule>,
+    overrides: Vec<(VersionRule, RuleOutcome)>,
+    requested: SemVer,
+) -> Result<(), TestCaseError> {
+    let mut yaml = String::from(
+        "packages:\n  - type: http\n    repo_owner: example\n    repo_name: tool\n    \
+         url: https://downloads.example.test/base/{{.Version}}/tool-{{.OS}}-{{.Arch}}.tar.gz\n",
     );
-    assert_eq!(
-        first(&plan("versions", "1.4.0", from), Platform::LinuxArm64Gnu),
-        Ok(PlannedArtifact {
-            url: "https://github.com/example/versions/releases/download/v1.4.0/versions-v1.4.0.tgz"
-                .into(),
-            format: TarGz,
-            executables: executables(&[("versions", "bin/versions")]),
+    match &base_constraint {
+        Some(rule) => yaml.push_str(&format!(
+            "    version_constraint: {}\n",
+            rule.yaml_constraint()
+        )),
+        None => yaml.push_str("    version_constraint: \"false\"\n"),
+    }
+    yaml.push_str("    version_overrides:\n");
+    for (idx, (rule, outcome)) in overrides.iter().enumerate() {
+        yaml.push_str(&format!(
+            "      - version_constraint: {}\n",
+            rule.yaml_constraint()
+        ));
+        match outcome {
+            RuleOutcome::Asset => yaml.push_str(&format!(
+                "        url: https://downloads.example.test/rule-{idx}/{{{{.Version}}}}/tool-{{{{.OS}}}}-{{{{.Arch}}}}.tar.gz\n"
+            )),
+            RuleOutcome::ErrorMessage => yaml.push_str(&format!(
+                "        error_message: rule-{idx} is built from source\n"
+            )),
+            RuleOutcome::NoAsset => yaml.push_str("        no_asset: true\n"),
+        }
+    }
+
+    let catalog = Catalog::new(vec![Registry::aqua_for_tests(
+        "tool\texample/tool\n",
+        &yaml,
+    )]);
+    let planned = catalog
+        .plan(&request("tool", &requested.bare(), None))
+        .unwrap();
+    prop_assert_eq!(planned.releases.len(), 2);
+
+    for (release_idx, with_v) in [(0usize, true), (1usize, false)] {
+        let release = &planned.releases[release_idx];
+        let expected_tag = if with_v {
+            requested.v()
+        } else {
+            requested.bare()
+        };
+        prop_assert_eq!(&release.name, &expected_tag);
+
+        let expected = if base_constraint
+            .as_ref()
+            .is_some_and(|rule| rule.matches(requested, with_v))
+        {
+            Ok(format!(
+                "https://downloads.example.test/base/{expected_tag}/tool-linux-arm64.tar.gz"
+            ))
+        } else if let Some((idx, (_, outcome))) = overrides
+            .iter()
+            .enumerate()
+            .find(|(_, (rule, _))| rule.matches(requested, with_v))
+        {
+            match outcome {
+                RuleOutcome::Asset => Ok(format!(
+                    "https://downloads.example.test/rule-{idx}/{expected_tag}/tool-linux-arm64.tar.gz"
+                )),
+                RuleOutcome::ErrorMessage => {
+                    Err(Unavailable::Message(format!("rule-{idx} is built from source")))
+                }
+                RuleOutcome::NoAsset => Err(Unavailable::NoAsset),
+            }
+        } else {
+            Ok(format!(
+                "https://downloads.example.test/base/{expected_tag}/tool-linux-arm64.tar.gz"
+            ))
+        };
+
+        let actual = release.platforms[&Platform::LinuxArm64Gnu]
+            .as_ref()
+            .map(|artifact| artifact.url.clone())
+            .map_err(Clone::clone);
+        prop_assert_eq!(actual, expected);
+    }
+
+    Ok(())
+}
+
+fn run_version_override_contract(cases: u32) {
+    let mut runner = TestRunner::new(proptest_config(file!(), cases));
+    let strategy = (
+        prop::option::of(version_rule_strategy()),
+        prop::collection::vec((version_rule_strategy(), rule_outcome_strategy()), 1..=5),
+        semver_strategy(),
+    );
+    runner
+        .run(&strategy, |(base, overrides, requested)| {
+            check_version_override_contract(base, overrides, requested)
         })
-    );
-    assert_eq!(
-        first(&plan("versions", "0.9.0", from), Platform::LinuxArm64Gnu),
-        Err(Unavailable::Message(
-            "versions before 1.0.0 are built from source".into()
-        ))
-    );
-    assert_eq!(
-        first(&plan("versions", "0.1.0", from), Platform::LinuxArm64Gnu),
-        Err(Unavailable::NoAsset)
-    );
+        .unwrap();
 }
 
 #[test]
-fn an_unknown_name_lists_the_registry_entries_it_could_mean() {
-    let catalog = catalog();
-    let error = catalog.plan(&request("xz", "5.8.1", None)).unwrap_err();
-    assert!(
-        matches!(&error, Error::UnknownName { tool, candidates, .. }
-            if tool == "xz" && candidates == &["aqua:example/xz".to_owned()]),
-        "{error:?}"
-    );
-    let message = error.to_string();
-    assert!(message.contains("\"xz\" is not a tool name"), "{message}");
-    assert!(message.contains("\"aqua:example/xz\""), "{message}");
-    assert!(
-        message.contains("{ \"version\": \"5.8.1\", \"from\": \"aqua:<package ID>\" }"),
-        "{message}"
-    );
-    assert!(message.contains("\"artifacts\""), "{message}");
+fn exact_and_ranged_version_overrides_follow_first_match_order() {
+    run_version_override_contract(48);
+}
+
+#[test]
+#[ignore = "extended proptest exploration"]
+fn exact_and_ranged_version_overrides_follow_first_match_order_extended() {
+    run_version_override_contract(256);
+}
+
+#[test]
+fn exact_vs_ranged_override_order_is_intentional() {
+    let exact_first = r#"
+packages:
+  - type: http
+    repo_owner: example
+    repo_name: ordered
+    url: https://downloads.example.test/fallback/{{.Version}}.tar.gz
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: Version == "v1.5.0"
+        url: https://downloads.example.test/exact/{{.Version}}.tar.gz
+      - version_constraint: semver(">= 1.0.0, < 2.0.0")
+        url: https://downloads.example.test/range/{{.Version}}.tar.gz
+"#;
+    let range_first = r#"
+packages:
+  - type: http
+    repo_owner: example
+    repo_name: ordered
+    url: https://downloads.example.test/fallback/{{.Version}}.tar.gz
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: semver(">= 1.0.0, < 2.0.0")
+        url: https://downloads.example.test/range/{{.Version}}.tar.gz
+      - version_constraint: Version == "v1.5.0"
+        url: https://downloads.example.test/exact/{{.Version}}.tar.gz
+"#;
+    let url_of = |yaml: &str, version: &str| {
+        let catalog = Catalog::new(vec![Registry::aqua_for_tests(
+            "ordered\texample/ordered\n",
+            yaml,
+        )]);
+        first(
+            &catalog.plan(&request("ordered", version, None)).unwrap(),
+            Platform::LinuxX64Gnu,
+        )
+        .unwrap()
+        .url
+    };
 
     assert_eq!(
-        catalog.plan(&request("raw", "1.0.0", None)).unwrap().source,
-        "aqua:example/raw"
+        url_of(exact_first, "1.5.0"),
+        "https://downloads.example.test/exact/v1.5.0.tar.gz"
     );
-    let unnamed = Catalog::new(vec![Registry::aqua_for_tests("", REGISTRY)]);
-    let error = unnamed.plan(&request("raw", "1.0.0", None)).unwrap_err();
-    assert!(
-        matches!(&error, Error::UnknownName { candidates, .. }
-            if candidates == &["aqua:example/raw".to_owned(), "aqua:other/raw".to_owned()]),
-        "{error:?}"
+    assert_eq!(
+        url_of(exact_first, "1.4.0"),
+        "https://downloads.example.test/range/v1.4.0.tar.gz"
     );
-    let error = catalog
-        .plan(&request("nothing", "1.0.0", None))
-        .unwrap_err();
-    assert!(
-        matches!(&error, Error::UnknownName { candidates, .. } if candidates.is_empty()),
-        "{error:?}"
+    assert_eq!(
+        url_of(exact_first, "2.0.0"),
+        "https://downloads.example.test/fallback/v2.0.0.tar.gz"
     );
-    assert!(!error.to_string().contains("Entries with that name"));
+    assert_eq!(
+        url_of(range_first, "1.5.0"),
+        "https://downloads.example.test/range/v1.5.0.tar.gz"
+    );
+}
 
-    let error = catalog
-        .plan(&request("xz", "5.8.1", Some("aqua:example/missing")))
-        .unwrap_err();
-    assert!(
-        matches!(&error, Error::UnknownPackage { registry, package, .. }
-            if registry == "aqua" && package == "example/missing"),
-        "{error:?}"
+const ENV_TOKENS: &[&str] = &[
+    "all",
+    "darwin",
+    "linux",
+    "windows",
+    "amd64",
+    "arm64",
+    "darwin/amd64",
+    "darwin/arm64",
+    "linux/amd64",
+    "linux/arm64",
+    "windows/amd64",
+    "windows/arm64",
+    "freebsd",
+    "linux/386",
+];
+
+fn env_allows_target(envs: &[&str], target: &Target) -> bool {
+    envs.is_empty()
+        || envs.iter().any(|&env| {
+            env == "all"
+                || env == target.os
+                || env == target.arch
+                || env == format!("{}/{}", target.os, target.arch)
+        })
+}
+
+fn check_supported_envs(envs: &[&str]) -> Result<(), TestCaseError> {
+    let mut yaml = String::from(
+        "packages:\n  - type: http\n    repo_owner: example\n    repo_name: tool\n    \
+         url: https://downloads.example.test/tool-{{.OS}}-{{.Arch}}.zip\n",
     );
+    if !envs.is_empty() {
+        yaml.push_str("    supported_envs:\n");
+        for env in envs {
+            yaml.push_str(&format!("      - {env}\n"));
+        }
+    }
+    let catalog = Catalog::new(vec![Registry::aqua_for_tests(
+        "tool\texample/tool\n",
+        &yaml,
+    )]);
+    let planned = catalog.plan(&request("tool", "1.0.0", None)).unwrap();
+    for platform in TARGETS {
+        let target = Target::of(platform);
+        let cell = &planned.releases[0].platforms[&lock_platform(platform)];
+        if env_allows_target(envs, &target) {
+            prop_assert!(
+                cell.is_ok(),
+                "envs={envs:?} should allow {platform:?}: {cell:?}"
+            );
+        } else {
+            prop_assert_eq!(cell, &Err(Unavailable::Platform));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn supported_envs_filters_target_platforms_and_preserves_precedence() {
+    check_supported_envs(&[]).unwrap();
+    for &token in ENV_TOKENS {
+        check_supported_envs(&[token]).unwrap();
+    }
+
+    let mut runner = TestRunner::new(proptest_config(file!(), 48));
+    let strategy = prop::collection::vec(0..ENV_TOKENS.len(), 0..=5);
+    runner
+        .run(&strategy, |indices| {
+            let envs: Vec<_> = indices.into_iter().map(|i| ENV_TOKENS[i]).collect();
+            check_supported_envs(&envs)
+        })
+        .unwrap();
+
+    for (extra, expected) in [
+        (
+            "    supported_envs:\n      - freebsd\n    error_message: gone\n",
+            Unavailable::Message("gone".into()),
+        ),
+        (
+            "    supported_envs:\n      - freebsd\n    no_asset: true\n",
+            Unavailable::NoAsset,
+        ),
+        (
+            "    supported_envs:\n      - freebsd\n    private: true\n",
+            Unavailable::Platform,
+        ),
+        (
+            "    type: go_install\n    supported_envs:\n      - freebsd\n",
+            Unavailable::Platform,
+        ),
+    ] {
+        let yaml = format!(
+            "packages:\n  - repo_owner: example\n    repo_name: prec\n    \
+             url: https://downloads.example.test/prec.zip\n{extra}"
+        );
+        let catalog = Catalog::new(vec![Registry::aqua_for_tests(
+            "prec\texample/prec\n",
+            &yaml,
+        )]);
+        let planned = catalog.plan(&request("prec", "1.0.0", None)).unwrap();
+        assert_eq!(
+            first(&planned, Platform::LinuxX64Gnu),
+            Err(expected),
+            "{extra}"
+        );
+    }
 }
 
 #[test]

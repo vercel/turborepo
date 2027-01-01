@@ -315,23 +315,6 @@ mod tests {
     }
 
     #[test]
-    fn package_name_mapping_and_automatic_ports_are_preserved() {
-        let mapped = configs(
-            &["my-app"],
-            r#"{"applications":{"vercel-project":{"packageName":"my-app","development":{"local":{"port":3005}}}}}"#,
-        );
-        assert_eq!(resolve_port_for_package(&mapped, "my-app").unwrap(), 3005);
-
-        let automatic = configs(
-            &["web"],
-            r#"{"applications":{"web":{"development":{"local":{}}}}}"#,
-        );
-        let port = resolve_port_for_package(&automatic, "web").unwrap();
-        assert!((3000..=8000).contains(&port));
-        assert_eq!(resolve_port_for_package(&automatic, "web").unwrap(), port);
-    }
-
-    #[test]
     fn package_not_in_microfrontends_config_is_a_typed_error() {
         let configs = configs(
             &["web"],

@@ -24,21 +24,21 @@ pub(super) struct GoWorkJson {
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct GoWorkUse {
     #[serde(rename = "DiskPath")]
-    disk_path: Option<String>,
+    pub(super) disk_path: Option<String>,
     #[serde(rename = "ModulePath")]
-    module_path: Option<String>,
+    pub(super) module_path: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub(super) struct GoModEditJson {
     #[serde(rename = "Module")]
-    module: Option<GoModModule>,
+    pub(super) module: Option<GoModModule>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct GoModModule {
     #[serde(rename = "Path")]
-    path: String,
+    pub(super) path: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -433,8 +433,16 @@ pub(super) fn module_package_inputs(
         return Ok((None, None));
     }
 
-    let packages =
-        serde_json::Deserializer::from_slice(&output.stdout).into_iter::<GoListPackage>();
+    parse_module_package_inputs(module_dir, &output.stdout)
+}
+
+pub(super) fn parse_module_package_inputs(
+    module_dir: &AbsoluteSystemPath,
+    stdout: &[u8],
+) -> Result<PackageInputs, Error> {
+    const COMMAND: &str = "go list -find -json ./...";
+
+    let packages = serde_json::Deserializer::from_slice(stdout).into_iter::<GoListPackage>();
     let mut runnable = Vec::new();
     let mut root_source_inputs = Some(HashSet::new());
     let mut saw_root_package = false;
@@ -547,8 +555,11 @@ pub(super) fn module_imports(
     if !output.status.success() {
         return None;
     }
-    let packages =
-        serde_json::Deserializer::from_slice(&output.stdout).into_iter::<GoListImports>();
+    parse_module_imports(&output.stdout)
+}
+
+pub(super) fn parse_module_imports(stdout: &[u8]) -> Option<ModuleImports> {
+    let packages = serde_json::Deserializer::from_slice(stdout).into_iter::<GoListImports>();
     let mut production = HashSet::new();
     let mut tests = HashSet::new();
     let mut providers = HashMap::new();
@@ -913,11 +924,11 @@ pub(super) enum ImportsProbe {
 }
 
 pub(super) struct MemberProbe {
-    manifest: Result<GoModEditJson, Error>,
+    pub(super) manifest: Result<GoModEditJson, Error>,
     /// None when the member resolves elsewhere and its sources are never
     /// hashed.
-    package_inputs: Option<Result<PackageInputs, Error>>,
-    imports: ImportsProbe,
+    pub(super) package_inputs: Option<Result<PackageInputs, Error>>,
+    pub(super) imports: ImportsProbe,
 }
 
 impl MemberProbe {
@@ -940,22 +951,10 @@ impl MemberProbe {
     }
 }
 
-/// Discover all Go modules listed by the repository-root `go.work`.
-pub fn discover_workspace(repo_root: &AbsoluteSystemPath) -> Result<DiscoveredWorkspace, Error> {
-    discover_workspace_with_env(repo_root, &ProbeEnv::default())
-}
-
-pub(super) fn discover_workspace_with_env(
+pub(super) fn resolve_workspace_member_dirs(
     repo_root: &AbsoluteSystemPath,
-    probe_env: &ProbeEnv,
-) -> Result<DiscoveredWorkspace, Error> {
-    let work_path = repo_root.join_component(GO_WORK);
-    if !work_path.exists() {
-        return Ok(DiscoveredWorkspace::default());
-    }
-
-    let work = go_work_json(repo_root, probe_env)?;
-    let uses = work.use_.clone().ok_or(Error::EmptyWorkspace)?;
+    uses: &[GoWorkUse],
+) -> Result<Vec<AbsoluteSystemPathBuf>, Error> {
     if uses.is_empty() {
         return Err(Error::EmptyWorkspace);
     }
@@ -969,24 +968,24 @@ pub(super) fn discover_workspace_with_env(
         })
         .collect::<Result<Vec<_>, _>>()?;
     validate_single_workspace(repo_root, &member_dirs)?;
+    Ok(member_dirs)
+}
 
-    let root_module_path = if repo_root.join_component(GO_MOD).exists() {
-        let root_module = go_mod_edit_json(repo_root, repo_root, probe_env)?;
-        Some(required_module_path(&root_module, &repo_root.join_component(GO_MOD))?.to_string())
-    } else {
-        None
-    };
+pub(super) struct CollectedWorkspaceModules {
+    pub(super) modules: Vec<GoModule>,
+    pub(super) module_import_sets: Vec<ImportsProbe>,
+    pub(super) package_directories: HashMap<String, String>,
+    pub(super) member_paths: HashSet<String>,
+}
 
-    let probes = {
-        use rayon::prelude::*;
-
-        member_dirs
-            .par_iter()
-            .map(|member_dir| MemberProbe::new(repo_root, member_dir, probe_env))
-            .collect::<Vec<_>>()
-    };
-
-    let tracked_sources = tracked_source_files(repo_root);
+pub(super) fn collect_discovered_modules(
+    repo_root: &AbsoluteSystemPath,
+    uses: Vec<GoWorkUse>,
+    member_dirs: Vec<AbsoluteSystemPathBuf>,
+    root_module_path: Option<&str>,
+    probes: Vec<MemberProbe>,
+    tracked_sources: Option<&HashSet<AbsoluteSystemPathBuf>>,
+) -> Result<CollectedWorkspaceModules, Error> {
     let mut modules = Vec::new();
     let mut module_import_sets = Vec::new();
     let mut identities: HashMap<String, String> = HashMap::new();
@@ -1022,8 +1021,8 @@ pub(super) fn discover_workspace_with_env(
                 name: GO_WORKSPACE_NAME.to_string(),
             });
         }
-        if let Some(root_path) = &root_module_path
-            && root_path == &module_path
+        if let Some(root_path) = root_module_path
+            && root_path == module_path
         {
             return Err(Error::RootDefinitionCollision {
                 path: member_dir.to_string(),
@@ -1059,7 +1058,7 @@ pub(super) fn discover_workspace_with_env(
             runnable_target,
             root_source_inputs,
         };
-        if let Some(tracked) = &tracked_sources {
+        if let Some(tracked) = tracked_sources {
             if let Some(name) = runnable_output_name(&module)
                 && let Some(inputs) = &mut module.root_source_inputs
             {
@@ -1075,6 +1074,232 @@ pub(super) fn discover_workspace_with_env(
         modules.push(module);
         module_import_sets.push(imports);
     }
+
+    Ok(CollectedWorkspaceModules {
+        modules,
+        module_import_sets,
+        package_directories,
+        member_paths,
+    })
+}
+
+pub(super) fn assign_module_relationships(
+    modules: &mut [GoModule],
+    graph: &str,
+    member_paths: &HashSet<String>,
+    replacement_targets: &HashMap<String, String>,
+    external_paths: &HashSet<String>,
+    module_import_sets: &mut [ImportsProbe],
+) -> Result<(), Error> {
+    let mut relationship_map =
+        relationships_from_mod_graph(graph, member_paths, replacement_targets)?;
+    for module in modules.iter_mut() {
+        module.relationships = relationship_map
+            .remove(&module.module_path)
+            .unwrap_or_default();
+    }
+    let mut ordering_adjacency: HashMap<String, HashSet<String>> = HashMap::new();
+    for module in modules.iter() {
+        let source = module.package_name();
+        for relationship in &module.relationships {
+            if relationship.orders_tasks()
+                && let RelationshipTarget::Internal(target) = relationship.target()
+            {
+                ordering_adjacency
+                    .entry(source.to_string())
+                    .or_default()
+                    .insert(target.clone());
+            }
+        }
+    }
+    let mut module_order = (0..modules.len()).collect::<Vec<_>>();
+    module_order.sort_by(|&left, &right| {
+        modules[left]
+            .package_name()
+            .cmp(modules[right].package_name())
+    });
+    for index in module_order {
+        let module = &mut modules[index];
+        let imports = std::mem::replace(&mut module_import_sets[index], ImportsProbe::Incomplete);
+        let source = module.package_name().to_string();
+        let mut relationships = std::mem::take(&mut module.relationships);
+        let mut seen = relationships
+            .iter()
+            .filter_map(|relationship| match relationship.target() {
+                RelationshipTarget::Internal(target) => Some(target.clone()),
+                RelationshipTarget::UnresolvedExternal { .. } => None,
+            })
+            .collect::<HashSet<_>>();
+        match imports {
+            ImportsProbe::Complete(imports) => {
+                let ModuleImports {
+                    production,
+                    tests,
+                    providers,
+                    incomplete,
+                } = imports;
+                let resolve_import = |import: &str| -> Option<String> {
+                    if let Some(provider) = providers.get(import) {
+                        if let Some(target) = replacement_targets.get(provider) {
+                            return Some(target.clone());
+                        }
+                        if member_paths.contains(provider) {
+                            return Some(provider.clone());
+                        }
+                        return None;
+                    }
+                    internal_target_for_import(
+                        import,
+                        member_paths,
+                        replacement_targets,
+                        external_paths,
+                    )
+                    .map(str::to_owned)
+                };
+                for import in production {
+                    let Some(target) = resolve_import(&import) else {
+                        continue;
+                    };
+                    if target == module.module_path {
+                        continue;
+                    }
+                    let name = package_name(&target).to_string();
+                    if !seen.insert(name.clone()) {
+                        continue;
+                    }
+                    if ordering_reaches(&ordering_adjacency, &name, &source) {
+                        relationships.push(Relationship::internal_input(
+                            name,
+                            DependencyKind::Production,
+                        ));
+                    } else {
+                        ordering_adjacency
+                            .entry(source.clone())
+                            .or_default()
+                            .insert(name.clone());
+                        relationships
+                            .push(Relationship::internal(name, DependencyKind::Production));
+                    }
+                }
+                for import in tests {
+                    let Some(target) = resolve_import(&import) else {
+                        continue;
+                    };
+                    if target == module.module_path {
+                        continue;
+                    }
+                    let name = package_name(&target).to_string();
+                    if seen.insert(name.clone()) {
+                        relationships.push(Relationship::internal_input(
+                            name,
+                            DependencyKind::Development,
+                        ));
+                    }
+                }
+                if incomplete {
+                    if member_paths.len() > 64 {
+                        let name = GO_WORKSPACE_NAME.to_string();
+                        if seen.insert(name.clone()) {
+                            relationships.push(Relationship::internal_input(
+                                name,
+                                DependencyKind::Production,
+                            ));
+                        }
+                    } else {
+                        for other in member_paths {
+                            if other == &module.module_path {
+                                continue;
+                            }
+                            let name = package_name(other).to_string();
+                            if seen.insert(name.clone()) {
+                                relationships.push(Relationship::internal_input(
+                                    name,
+                                    DependencyKind::Production,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            ImportsProbe::Incomplete => {
+                if member_paths.len() > 64 {
+                    let name = GO_WORKSPACE_NAME.to_string();
+                    if seen.insert(name.clone()) {
+                        relationships.push(Relationship::internal_input(
+                            name,
+                            DependencyKind::Production,
+                        ));
+                    }
+                } else {
+                    for other in member_paths {
+                        if other == &module.module_path {
+                            continue;
+                        }
+                        let name = package_name(other).to_string();
+                        if seen.insert(name.clone()) {
+                            relationships.push(Relationship::internal_input(
+                                name,
+                                DependencyKind::Production,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        relationships.sort_by(|left, right| left.declaration_name().cmp(right.declaration_name()));
+        module.relationships = relationships;
+    }
+    Ok(())
+}
+
+/// Discover all Go modules listed by the repository-root `go.work`.
+pub fn discover_workspace(repo_root: &AbsoluteSystemPath) -> Result<DiscoveredWorkspace, Error> {
+    discover_workspace_with_env(repo_root, &ProbeEnv::default())
+}
+
+pub(super) fn discover_workspace_with_env(
+    repo_root: &AbsoluteSystemPath,
+    probe_env: &ProbeEnv,
+) -> Result<DiscoveredWorkspace, Error> {
+    let work_path = repo_root.join_component(GO_WORK);
+    if !work_path.exists() {
+        return Ok(DiscoveredWorkspace::default());
+    }
+
+    let work = go_work_json(repo_root, probe_env)?;
+    let uses = work.use_.clone().ok_or(Error::EmptyWorkspace)?;
+    let member_dirs = resolve_workspace_member_dirs(repo_root, &uses)?;
+
+    let root_module_path = if repo_root.join_component(GO_MOD).exists() {
+        let root_module = go_mod_edit_json(repo_root, repo_root, probe_env)?;
+        Some(required_module_path(&root_module, &repo_root.join_component(GO_MOD))?.to_string())
+    } else {
+        None
+    };
+
+    let probes = {
+        use rayon::prelude::*;
+
+        member_dirs
+            .par_iter()
+            .map(|member_dir| MemberProbe::new(repo_root, member_dir, probe_env))
+            .collect::<Vec<_>>()
+    };
+
+    let tracked_sources = tracked_source_files(repo_root);
+    let CollectedWorkspaceModules {
+        mut modules,
+        mut module_import_sets,
+        package_directories,
+        member_paths,
+    } = collect_discovered_modules(
+        repo_root,
+        uses,
+        member_dirs,
+        root_module_path.as_deref(),
+        probes,
+        tracked_sources.as_ref(),
+    )?;
 
     // Go owns workspace precedence, version-specific replacements, and MVS.
     // Inactive or overridden member directives must not affect this graph.
@@ -1160,164 +1385,14 @@ pub(super) fn discover_workspace_with_env(
     });
 
     let graph = go_mod_graph(repo_root, probe_env)?;
-    let mut relationship_map =
-        relationships_from_mod_graph(&graph, &member_paths, &replacement_targets)?;
-    for module in &mut modules {
-        module.relationships = relationship_map
-            .remove(&module.module_path)
-            .unwrap_or_default();
-    }
-    let mut ordering_adjacency: HashMap<String, HashSet<String>> = HashMap::new();
-    for module in &modules {
-        let source = module.package_name();
-        for relationship in &module.relationships {
-            if relationship.orders_tasks()
-                && let RelationshipTarget::Internal(target) = relationship.target()
-            {
-                ordering_adjacency
-                    .entry(source.to_string())
-                    .or_default()
-                    .insert(target.clone());
-            }
-        }
-    }
-    let mut module_order = (0..modules.len()).collect::<Vec<_>>();
-    module_order.sort_by(|&left, &right| {
-        modules[left]
-            .package_name()
-            .cmp(modules[right].package_name())
-    });
-    for index in module_order {
-        let module = &mut modules[index];
-        let imports = std::mem::replace(&mut module_import_sets[index], ImportsProbe::Incomplete);
-        let source = module.package_name().to_string();
-        let mut relationships = std::mem::take(&mut module.relationships);
-        let mut seen = relationships
-            .iter()
-            .filter_map(|relationship| match relationship.target() {
-                RelationshipTarget::Internal(target) => Some(target.clone()),
-                RelationshipTarget::UnresolvedExternal { .. } => None,
-            })
-            .collect::<HashSet<_>>();
-        match imports {
-            ImportsProbe::Complete(imports) => {
-                let ModuleImports {
-                    production,
-                    tests,
-                    providers,
-                    incomplete,
-                } = imports;
-                let resolve_import = |import: &str| -> Option<String> {
-                    if let Some(provider) = providers.get(import) {
-                        if let Some(target) = replacement_targets.get(provider) {
-                            return Some(target.clone());
-                        }
-                        if member_paths.contains(provider) {
-                            return Some(provider.clone());
-                        }
-                        return None;
-                    }
-                    internal_target_for_import(
-                        import,
-                        &member_paths,
-                        &replacement_targets,
-                        &external_paths,
-                    )
-                    .map(str::to_owned)
-                };
-                for import in production {
-                    let Some(target) = resolve_import(&import) else {
-                        continue;
-                    };
-                    if target == module.module_path {
-                        continue;
-                    }
-                    let name = package_name(&target).to_string();
-                    if !seen.insert(name.clone()) {
-                        continue;
-                    }
-                    if ordering_reaches(&ordering_adjacency, &name, &source) {
-                        relationships.push(Relationship::internal_input(
-                            name,
-                            DependencyKind::Production,
-                        ));
-                    } else {
-                        ordering_adjacency
-                            .entry(source.clone())
-                            .or_default()
-                            .insert(name.clone());
-                        relationships
-                            .push(Relationship::internal(name, DependencyKind::Production));
-                    }
-                }
-                for import in tests {
-                    let Some(target) = resolve_import(&import) else {
-                        continue;
-                    };
-                    if target == module.module_path {
-                        continue;
-                    }
-                    let name = package_name(&target).to_string();
-                    if seen.insert(name.clone()) {
-                        relationships.push(Relationship::internal_input(
-                            name,
-                            DependencyKind::Development,
-                        ));
-                    }
-                }
-                if incomplete {
-                    if member_paths.len() > 64 {
-                        let name = GO_WORKSPACE_NAME.to_string();
-                        if seen.insert(name.clone()) {
-                            relationships.push(Relationship::internal_input(
-                                name,
-                                DependencyKind::Production,
-                            ));
-                        }
-                    } else {
-                        for other in &member_paths {
-                            if other == &module.module_path {
-                                continue;
-                            }
-                            let name = package_name(other).to_string();
-                            if seen.insert(name.clone()) {
-                                relationships.push(Relationship::internal_input(
-                                    name,
-                                    DependencyKind::Production,
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-            ImportsProbe::Incomplete => {
-                if member_paths.len() > 64 {
-                    let name = GO_WORKSPACE_NAME.to_string();
-                    if seen.insert(name.clone()) {
-                        relationships.push(Relationship::internal_input(
-                            name,
-                            DependencyKind::Production,
-                        ));
-                    }
-                } else {
-                    for other in &member_paths {
-                        if other == &module.module_path {
-                            continue;
-                        }
-                        let name = package_name(other).to_string();
-                        if seen.insert(name.clone()) {
-                            relationships.push(Relationship::internal_input(
-                                name,
-                                DependencyKind::Production,
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        relationships.sort_by(|left, right| left.declaration_name().cmp(right.declaration_name()));
-        module.relationships = relationships;
-    }
+    assign_module_relationships(
+        &mut modules,
+        &graph,
+        &member_paths,
+        &replacement_targets,
+        &external_paths,
+        &mut module_import_sets,
+    )?;
 
     let relationships = modules
         .iter()

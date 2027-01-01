@@ -577,4 +577,6 @@ fn portable_path(value: &str) -> bool {
 }
 
 #[cfg(test)]
+mod test_state;
+#[cfg(test)]
 mod tests;

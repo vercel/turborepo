@@ -60,8 +60,8 @@ fn owned_policy_reaches_actual_parser_root_and_executor_without_success_or_write
         "https://registry.npmjs.org"
     );
     let request = setup_request(setup_args, true)?;
-    assert_eq!(request.lock, LockMode::Frozen);
-    assert!(request.tools_only);
+    assert_eq!(request.lock(), LockMode::Frozen);
+    assert!(request.tools_only());
     setup::validate_request(&request)?;
     assert!(matches!(
         setup::run(&args, setup_args, FakeGit::shared()),

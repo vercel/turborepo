@@ -13,7 +13,7 @@ use turborepo_setup::{
 use turborepo_tool_install::{Reuse, Selection};
 
 use super::{
-    Error, Unsupported, cleanup,
+    Error, NoLockRequest, Unsupported, cleanup,
     output::{Note, ToolOutcome, ToolReport, ToolRow},
     provision, root,
     trust::TrustStore,
@@ -22,6 +22,7 @@ use super::{
 pub(super) fn run(
     discovery: &root::Discovery,
     snapshot: Snapshot,
+    _request: NoLockRequest,
     host_config: &HostToolConfig,
     transports: Option<provision::Transports>,
     preflight: impl Fn() -> Result<ToolDownloadPolicy, Error>,

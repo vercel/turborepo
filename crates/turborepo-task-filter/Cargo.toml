@@ -22,6 +22,7 @@ turborepo-task-id = { workspace = true }
 turborepo-types = { workspace = true }
 
 [dev-dependencies]
+proptest = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros"] }
 turborepo-ecosystems = { workspace = true }
