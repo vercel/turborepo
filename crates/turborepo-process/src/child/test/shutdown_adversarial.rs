@@ -1,6 +1,6 @@
 //! Adversarial graceful-shutdown contracts for piped and PTY children.
 //!
-//! These tests drive `ShutdownStyle::process` and its `ProcessScope`
+//! These tests drive `run_child_lifecycle` and its `ProcessScope`
 //! interrupt and remaining-descendant follow-up through the deterministic
 //! `test/scripts/shutdown_fixture.js` fixture.
 //!
