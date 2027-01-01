@@ -282,17 +282,9 @@ fn run_reporting(
         Some(config) => config,
         None => HostToolConfig::from_env()?,
     };
-    let eligible = discovery.source_eligibility();
     let plan = effective::Plan::new(
         discovery.policy(),
-        [
-            (eligible.node(), ToolchainId::JAVASCRIPT),
-            (eligible.cargo(), ToolchainId::RUST),
-            (eligible.python(), ToolchainId::PYTHON),
-            (eligible.go(), ToolchainId::GO),
-        ]
-        .into_iter()
-        .filter_map(|(eligible, id)| eligible.then_some(id)),
+        discovery.source_eligibility().toolchains(),
         request.tools_only(),
     );
     let validated = request.validate(plan.tools_only())?;

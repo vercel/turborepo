@@ -14,7 +14,7 @@ use super::{Error, SetupRoot, infer};
 /// Policy eligibility only, not discovered declarations or shipping support.
 /// Node declarations are considered when setup is enabled. Non-JS markers and
 /// declarations are ignored unless their matching workspace flag is enabled.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SourceEligibility {
     node: bool,
     cargo: bool,
@@ -23,7 +23,7 @@ pub struct SourceEligibility {
 }
 
 impl SourceEligibility {
-    fn from_flags(flags: FutureFlags) -> Self {
+    pub fn from_flags(flags: FutureFlags) -> Self {
         Self {
             node: flags.experimental_setup,
             cargo: flags.experimental_setup && flags.experimental_cargo_workspaces,
@@ -43,6 +43,19 @@ impl SourceEligibility {
     }
     pub fn go(self) -> bool {
         self.go
+    }
+
+    /// Eligible toolchains in canonical JavaScript-first order.
+    pub fn toolchains(self) -> impl Iterator<Item = turborepo_repository::toolchain::ToolchainId> {
+        use turborepo_repository::toolchain::ToolchainId;
+        [
+            (self.node, ToolchainId::JAVASCRIPT),
+            (self.cargo, ToolchainId::RUST),
+            (self.python, ToolchainId::PYTHON),
+            (self.go, ToolchainId::GO),
+        ]
+        .into_iter()
+        .filter_map(|(eligible, id)| eligible.then_some(id))
     }
 }
 

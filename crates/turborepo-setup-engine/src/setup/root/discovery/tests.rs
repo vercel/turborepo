@@ -456,3 +456,88 @@ fn uncommitted_lock_reads_git_status_for_the_root_lock_and_tolerates_failure() {
     f.git.fail(Some(Failure::Spawn));
     assert_eq!(d.uncommitted_lock(), None);
 }
+
+#[test]
+fn source_eligibility_matrix_matches_effective_plan_and_ecosystems() {
+    use turborepo_repository::toolchain::ToolchainId;
+    use turborepo_setup::lock::Ecosystems;
+    use turborepo_turbo_json::{DependencyPolicy, SetupPolicy, ToolPolicy};
+
+    use crate::setup::effective::{self, Source};
+
+    let default_policy = SetupPolicy::default();
+
+    for bits in 0u8..16 {
+        let setup = bits & 1 != 0;
+        let cargo = bits & 2 != 0;
+        let python = bits & 4 != 0;
+        let go = bits & 8 != 0;
+
+        for unrelated in [false, true] {
+            let flags = FutureFlags {
+                experimental_setup: setup,
+                experimental_cargo_workspaces: cargo,
+                experimental_python_workspaces: python,
+                experimental_go_workspaces: go,
+                errors_only_show_hash: unrelated,
+                ..Default::default()
+            };
+
+            let eligible = SourceEligibility::from_flags(flags);
+            assert_eq!(eligible.node(), setup, "bits={bits:#06b}");
+            assert_eq!(eligible.cargo(), setup && cargo, "bits={bits:#06b}");
+            assert_eq!(eligible.python(), setup && python, "bits={bits:#06b}");
+            assert_eq!(eligible.go(), setup && go, "bits={bits:#06b}");
+
+            let mut expected_toolchains = Vec::new();
+            if setup {
+                expected_toolchains.push(ToolchainId::JAVASCRIPT);
+                if cargo {
+                    expected_toolchains.push(ToolchainId::RUST);
+                }
+                if python {
+                    expected_toolchains.push(ToolchainId::PYTHON);
+                }
+                if go {
+                    expected_toolchains.push(ToolchainId::GO);
+                }
+            }
+            let actual_toolchains: Vec<_> = eligible.toolchains().collect();
+            assert_eq!(actual_toolchains, expected_toolchains, "bits={bits:#06b}");
+
+            assert_eq!(
+                crate::managed::discovery_probes_tools(&flags),
+                eligible.cargo() || eligible.python() || eligible.go(),
+                "bits={bits:#06b}"
+            );
+            assert_eq!(
+                effective::ecosystems(&flags, &default_policy),
+                Ecosystems {
+                    rust: eligible.cargo(),
+                    python: eligible.python(),
+                    go: eligible.go(),
+                },
+                "bits={bits:#06b}"
+            );
+
+            for tools_only in [false, true] {
+                let plan = effective::Plan::new(&default_policy, eligible.toolchains(), tools_only);
+                assert_eq!(plan.toolchains().len(), expected_toolchains.len());
+                assert!(plan.report().is_empty());
+                assert_eq!(plan.tools_only(), tools_only || !setup);
+                assert_eq!(plan.all_tools_skipped(), !setup);
+                for toolchain in plan.toolchains() {
+                    assert_eq!(toolchain.tools, (ToolPolicy::Managed, Source::Inferred));
+                    assert_eq!(
+                        toolchain.dependencies,
+                        if tools_only {
+                            (DependencyPolicy::Skip, Source::Cli(effective::TOOLS_ONLY))
+                        } else {
+                            (DependencyPolicy::Locked, Source::Inferred)
+                        }
+                    );
+                }
+            }
+        }
+    }
+}
