@@ -1,7 +1,7 @@
 import path from "node:path";
 import fs from "node:fs";
 import type { Rule } from "eslint";
-import type { Node, MemberExpression } from "estree";
+import type { AssignmentProperty, Node, MemberExpression } from "estree";
 import type { PackageJson } from "@turbo/utils/types";
 import * as logger from "@turbo/utils/logger";
 import { searchUp } from "@turbo/utils/search-up";
@@ -397,6 +397,39 @@ function create(context: RuleContextWithOptions): Rule.RuleListener {
     );
   };
 
+  // The value of a string that is known without running the code: "KEY", `KEY`,
+  // and in TypeScript also "KEY" as const
+  const staticString = (node: Node): string | undefined => {
+    let current: { type: string; expression?: unknown } = node;
+    while (
+      current.type === "TSAsExpression" ||
+      current.type === "TSSatisfiesExpression"
+    ) {
+      current = current.expression as typeof current;
+    }
+
+    const value = current as Node;
+    if (value.type === "Literal" && typeof value.value === "string") {
+      return value.value;
+    }
+    if (value.type === "TemplateLiteral" && value.expressions.length === 0) {
+      return value.quasis[0].value.cooked ?? undefined;
+    }
+    return undefined;
+  };
+
+  // The key that a destructured property reads, or undefined for a key that is
+  // only known at runtime. In `{ [name]: value }`, `name` is a variable and not
+  // the key itself
+  const staticKeyName = ({
+    computed,
+    key
+  }: AssignmentProperty): string | undefined => {
+    return !computed && key.type === "Identifier"
+      ? key.name
+      : staticString(key);
+  };
+
   const isWrite = (node: Rule.Node): boolean => {
     const { parent } = node;
     return (
@@ -417,8 +450,8 @@ function create(context: RuleContextWithOptions): Rule.RuleListener {
           if ("id" in node.parent && node.parent.id?.type === "ObjectPattern") {
             const values = node.parent.id.properties.values();
             for (const item of Array.from(values)) {
-              if ("key" in item && "name" in item.key) {
-                checkKey(node.parent, item.key.name);
+              if (item.type === "Property") {
+                checkKey(node.parent, staticKeyName(item));
               }
             }
           } else if (
@@ -427,12 +460,8 @@ function create(context: RuleContextWithOptions): Rule.RuleListener {
           ) {
             checkKey(node.parent, node.parent.property.name);
           }
-        } else if (
-          "property" in node.parent &&
-          node.parent.property.type === "Literal" &&
-          typeof node.parent.property.value === "string"
-        ) {
-          checkKey(node.parent, node.parent.property.value);
+        } else if ("property" in node.parent) {
+          checkKey(node.parent, staticString(node.parent.property));
         }
       }
     }
