@@ -628,69 +628,6 @@ mod tests {
     }
 
     #[test]
-    fn test_chain_inheritance_and_precedence() {
-        let loader = TestLoader::new(vec![
-            ("//", json!({"tasks": {"build": {"cache": true}}})),
-            (
-                "base1",
-                json!({"extends": ["//"], "tasks": {"build": {"cache": true}}}),
-            ),
-            (
-                "base2",
-                json!({"extends": ["//"], "tasks": {"build": {"cache": false}}}),
-            ),
-            (
-                "app",
-                json!({"extends": ["//", "base1", "base2"], "tasks": {}}),
-            ),
-        ]);
-        let resolver = ConfigResolver::new(&loader, Validator::new());
-
-        let chain = resolver
-            .chain(&PackageName::from("app"))
-            .expect("valid extends chain");
-        assert_eq!(
-            chain_paths(&chain),
-            vec![
-                "turbo.json",
-                "packages/base1/turbo.json",
-                "packages/base2/turbo.json",
-                "packages/app/turbo.json",
-            ]
-        );
-    }
-
-    #[test]
-    fn test_chain_orders_nested_presets_after_explicit_extends() {
-        let loader = TestLoader::new(vec![
-            ("//", json!({"tasks": {}})),
-            (
-                "preset-a",
-                json!({"extends": ["//", "preset-b"], "tasks": {}}),
-            ),
-            ("preset-b", json!({"extends": ["//"], "tasks": {}})),
-            (
-                "app",
-                json!({"extends": ["//", "preset-a", "preset-b"], "tasks": {}}),
-            ),
-        ]);
-        let resolver = ConfigResolver::new(&loader, Validator::new());
-
-        let chain = resolver
-            .chain(&PackageName::from("app"))
-            .expect("valid extends chain");
-        assert_eq!(
-            chain_paths(&chain),
-            vec![
-                "turbo.json",
-                "packages/preset-a/turbo.json",
-                "packages/preset-b/turbo.json",
-                "packages/app/turbo.json",
-            ]
-        );
-    }
-
-    #[test]
     fn test_chain_caches_resolved_package() {
         let loader = TestLoader::new(vec![
             ("//", json!({"tasks": {}})),
@@ -708,17 +645,6 @@ mod tests {
 
         assert_eq!(chain_paths(&first), chain_paths(&second));
         assert_eq!(loader.loads.borrow().len(), loads_after_first);
-    }
-
-    #[test]
-    fn test_chain_falls_back_to_root_without_package_config() {
-        let loader = TestLoader::new(vec![("//", json!({"tasks": {"build": {}}}))]);
-        let resolver = ConfigResolver::new(&loader, Validator::new());
-
-        let chain = resolver
-            .chain(&PackageName::from("app"))
-            .expect("root fallback");
-        assert_eq!(chain_paths(&chain), vec!["turbo.json"]);
     }
 
     #[test]
@@ -743,64 +669,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_chain_reports_missing_extends_target() {
-        let loader = TestLoader::new(vec![
-            ("//", json!({"tasks": {}})),
-            (
-                "app",
-                json!({"extends": ["//", "missing-config"], "tasks": {}}),
-            ),
-        ]);
-        let resolver = ConfigResolver::new(&loader, Validator::new());
-
-        let err = resolver
-            .chain(&PackageName::from("app"))
-            .expect_err("missing extends target must fail");
-        match err {
-            ChainError::MissingTurboJsonExtends(err) => {
-                assert_eq!(err.package_name, "missing-config");
-                assert!(
-                    err.to_string().contains("missing-config"),
-                    "diagnostic should name the missing package: {err}"
-                );
-                assert!(err.span.is_some(), "diagnostic should point at extends");
-            }
-            other => panic!("expected missing extends error, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_chain_reports_cycle() {
-        let loader = TestLoader::new(vec![
-            ("//", json!({"tasks": {}})),
-            (
-                "pkg-a",
-                json!({"extends": ["//", "pkg-b"], "tasks": {"task-a": {}}}),
-            ),
-            (
-                "pkg-b",
-                json!({"extends": ["//", "pkg-a"], "tasks": {"task-b": {}}}),
-            ),
-        ]);
-        let resolver = ConfigResolver::new(&loader, Validator::new());
-
-        let err = resolver
-            .chain(&PackageName::from("pkg-a"))
-            .expect_err("cycle must fail");
-        match err {
-            ChainError::CyclicExtends(err) => {
-                assert_eq!(err.cycle, vec!["pkg-a", "pkg-b", "pkg-a"]);
-                assert!(
-                    err.to_string().contains("pkg-a -> pkg-b -> pkg-a"),
-                    "diagnostic should show the cycle: {err}"
-                );
-                assert!(err.span.is_some(), "diagnostic should point at extends");
-            }
-            other => panic!("expected cycle error, got {other:?}"),
-        }
-    }
-
     fn lookup_task<'a, 'g>(
         resolver: &ConfigResolver<'a, 'g, &'a TestLoader>,
         workspace: &str,
@@ -809,53 +677,6 @@ mod tests {
         let task_name = TaskName::from(task_id).into_owned();
         let task_id = TaskId::try_from(task_id).unwrap();
         resolver.lookup(&PackageName::from(workspace), &task_name, &task_id)
-    }
-
-    #[test]
-    fn test_lookup_reports_defined_excluded_or_not_found() {
-        let loader = TestLoader::new(vec![
-            (
-                "//",
-                json!({"tasks": {"build": {"cache": true}, "lint": {}}}),
-            ),
-            (
-                "app",
-                json!({"extends": ["//"], "tasks": {"lint": {"extends": false}}}),
-            ),
-        ]);
-        let resolver = ConfigResolver::new(&loader, Validator::new());
-
-        assert_eq!(
-            lookup_task(&resolver, "app", "app#build").unwrap(),
-            TaskLookup::Defined
-        );
-        assert_eq!(
-            lookup_task(&resolver, "app", "app#lint").unwrap(),
-            TaskLookup::Excluded
-        );
-        assert_eq!(
-            lookup_task(&resolver, "app", "app#missing").unwrap(),
-            TaskLookup::NotFound
-        );
-    }
-
-    #[test]
-    fn test_lookup_extends_false_with_config_is_defined() {
-        let loader = TestLoader::new(vec![
-            ("//", json!({"tasks": {"build": {"cache": true}}})),
-            (
-                "app",
-                json!({"extends": ["//"], "tasks": {
-                    "build": {"extends": false, "cache": false}
-                }}),
-            ),
-        ]);
-        let resolver = ConfigResolver::new(&loader, Validator::new());
-
-        assert_eq!(
-            lookup_task(&resolver, "app", "app#build").unwrap(),
-            TaskLookup::Defined
-        );
     }
 
     #[test]
@@ -868,35 +689,6 @@ mod tests {
 
         let err = lookup_task(&resolver, "app", "app#build").expect_err("invalid extends");
         assert!(matches!(err, ChainError::Validation { .. }), "got {err:?}");
-    }
-
-    #[test]
-    fn test_lookup_prefers_package_config_exclusion_over_root_scoped_key() {
-        let loader = TestLoader::new(vec![
-            (
-                "//",
-                json!({"tasks": {
-                    "build": {"cache": true},
-                    "web#build": {"cache": false}
-                }}),
-            ),
-            (
-                "web",
-                json!({"extends": ["//"], "tasks": {"build": {"extends": false}}}),
-            ),
-        ]);
-        let resolver = ConfigResolver::new(&loader, Validator::new());
-
-        assert_eq!(
-            lookup_task(&resolver, "web", "web#build").unwrap(),
-            TaskLookup::Excluded,
-            "the package configuration's exclusion wins over root's web#build key"
-        );
-        assert_eq!(
-            lookup_task(&resolver, "app", "app#build").unwrap(),
-            TaskLookup::Defined,
-            "another package's bare task name still defines the task"
-        );
     }
 
     #[test]
@@ -946,39 +738,6 @@ mod tests {
     }
 
     #[test]
-    fn test_task_names_and_lookup_use_extends_order_precedence() {
-        let loader = TestLoader::new(vec![
-            ("//", json!({"tasks": {"build": {"cache": true}}})),
-            (
-                "base-excludes",
-                json!({"extends": ["//"], "tasks": {"build": {"extends": false}}}),
-            ),
-            (
-                "base-defines",
-                json!({"extends": ["//"], "tasks": {"build": {"cache": false}}}),
-            ),
-            (
-                "app",
-                json!({"extends": ["//", "base-excludes", "base-defines"], "tasks": {}}),
-            ),
-        ]);
-        let resolver = ConfigResolver::new(&loader, Validator::new());
-
-        assert_eq!(
-            lookup_task(&resolver, "app", "app#build").unwrap(),
-            TaskLookup::Defined,
-            "a later extends entry re-defines the task"
-        );
-        let names = resolver
-            .task_names(&PackageName::from("app"), &HashSet::new())
-            .unwrap();
-        assert!(
-            names.contains(&TaskName::from("build")),
-            "a later extends entry re-adds the task for listing too"
-        );
-    }
-
-    #[test]
     fn test_task_names_requires_extends_false_target_in_chain() {
         let loader = TestLoader::new(vec![
             ("//", json!({"tasks": {"build": {}}})),
@@ -1005,32 +764,6 @@ mod tests {
             }
             other => panic!("expected TaskNotInExtendsChain, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn test_task_names_inherits_and_excludes_tasks() {
-        let loader = TestLoader::new(vec![
-            (
-                "//",
-                json!({"tasks": {"build": {}, "lint": {}, "test": {}}}),
-            ),
-            (
-                "app",
-                json!({"extends": ["//"], "tasks": {
-                    "lint": {"extends": false},
-                    "test": {"extends": false, "cache": false},
-                    "local": {}
-                }}),
-            ),
-        ]);
-        let resolver = ConfigResolver::new(&loader, Validator::new());
-        let names = resolver
-            .task_names(&PackageName::from("app"), &HashSet::new())
-            .unwrap();
-
-        let mut names: Vec<_> = names.iter().map(ToString::to_string).collect();
-        names.sort();
-        assert_eq!(names, vec!["build", "local", "test"]);
     }
 
     #[test]
@@ -1064,18 +797,5 @@ mod tests {
             matches!(err, ChainError::MissingRootTurboJson),
             "got {err:?}"
         );
-    }
-
-    #[test]
-    fn test_chain_reports_missing_root_when_extends_requests_it() {
-        let loader = TestLoader::new(vec![("app", json!({"extends": ["//"], "tasks": {}}))]);
-        let resolver = ConfigResolver::new(&loader, Validator::new());
-        let err = resolver
-            .chain(&PackageName::from("app"))
-            .expect_err("missing root requested by extends must fail");
-        match err {
-            ChainError::MissingTurboJsonExtends(err) => assert_eq!(err.package_name, "//"),
-            other => panic!("expected MissingTurboJsonExtends, got {other:?}"),
-        }
     }
 }

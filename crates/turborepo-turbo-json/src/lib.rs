@@ -24,6 +24,8 @@ use turborepo_unescape::UnescapedString;
 mod boundaries;
 pub mod error;
 mod extend;
+#[cfg(test)]
+mod extends_tests;
 mod fixed_map;
 pub mod future_flags;
 pub mod loader;
