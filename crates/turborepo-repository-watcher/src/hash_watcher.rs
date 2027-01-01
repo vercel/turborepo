@@ -2488,6 +2488,24 @@ mod tests {
                 }
             }
 
+            prop_assert!(
+                gated.is_empty(),
+                "gated hash jobs remained after quiescent drain: {}",
+                gated.len()
+            );
+            prop_assert!(
+                hash_update_rx.try_recv().is_err(),
+                "undelivered hash updates remained after quiescent drain"
+            );
+            for (pkg, spec) in specs.iter().enumerate() {
+                prop_assert!(
+                    matches!(hashes.get_mut(spec), Some(HashState::Hashes(_))),
+                    "spec for pkg {} failed to settle to Hashes after quiescent drain: {}",
+                    pkg,
+                    snapshot_state(&mut hashes, spec)
+                );
+            }
+
             for (pkg, min_epoch, mut rx) in pending_queries.drain(..) {
                 let resp = rx.try_recv();
                 prop_assert!(
@@ -2507,7 +2525,7 @@ mod tests {
             }
 
             for (pkg, spec) in specs.iter().enumerate() {
-                let (tx, rx) = oneshot::channel();
+                let (tx, mut rx) = oneshot::channel();
                 subscriber
                     .handle_query(
                         Query::GetHash(spec.clone(), tx),
@@ -2518,10 +2536,14 @@ mod tests {
                         &dynamic_scope,
                     )
                     .await;
-                let map = rx
-                    .await
-                    .expect("fresh query after drain must reply")
-                    .expect("fresh query after drain must succeed");
+                let reply = rx.try_recv();
+                prop_assert!(
+                    matches!(reply, Ok(Ok(_))),
+                    "final cached GetHash for pkg {} must reply immediately with Hashes, got {:?}",
+                    pkg,
+                    reply
+                );
+                let map = reply.unwrap().unwrap();
                 let tag = map
                     .get(&RelativeUnixPathBuf::new("src.rs").unwrap())
                     .map(|h| &**h)

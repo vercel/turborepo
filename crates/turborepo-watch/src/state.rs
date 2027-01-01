@@ -648,7 +648,43 @@ mod tests {
     #[derive(Debug, Clone)]
     struct RecordedRun {
         started_at: Duration,
+        batch_start: usize,
+        served_up_to: usize,
         trigger: RunTrigger,
+    }
+
+    fn expected_trigger_for_batch(unserved: &[RecordedInput]) -> Option<RunTrigger> {
+        if unserved.is_empty() {
+            return None;
+        }
+        let has_rediscover = unserved.iter().any(|input| {
+            matches!(
+                input,
+                RecordedInput::Rediscover { .. } | RecordedInput::Lagged { .. }
+            )
+        });
+        if has_rediscover {
+            Some(RunTrigger::Rediscover)
+        } else {
+            let packages = unserved
+                .iter()
+                .filter_map(|input| match input {
+                    RecordedInput::Package { pkg, .. } => Some(pkg.clone()),
+                    _ => None,
+                })
+                .collect();
+            let changed_files = unserved
+                .iter()
+                .filter_map(|input| match input {
+                    RecordedInput::Package { file, .. } => Some(file.clone()),
+                    _ => None,
+                })
+                .collect();
+            Some(RunTrigger::Partial {
+                packages,
+                changed_files,
+            })
+        }
     }
 
     fn verify_watch_state_sequence(steps: Vec<Step>) -> Result<(), TestCaseError> {
@@ -724,55 +760,42 @@ mod tests {
             if active {
                 prop_assert_eq!(action, WatchAction::WaitForRunOrEvent);
             } else {
-                let has_rediscover = unserved.iter().any(|input| {
-                    matches!(
-                        input,
-                        RecordedInput::Rediscover { .. } | RecordedInput::Lagged { .. }
-                    )
-                });
-                if has_rediscover {
-                    prop_assert_eq!(action, WatchAction::StartRun(RunTrigger::Rediscover));
-                    runs.push(RecordedRun {
-                        started_at: now,
-                        trigger: RunTrigger::Rediscover,
-                    });
-                    batch_start_idx = inputs.len();
-                    active = true;
-                } else if unserved.is_empty() {
-                    prop_assert_eq!(action, WatchAction::WaitForEvent);
-                } else {
-                    let first_at = unserved.iter().map(RecordedInput::at).min().unwrap();
-                    let last_at = unserved.iter().map(RecordedInput::at).max().unwrap();
-                    let deadline = (last_at + QUIET_WINDOW).min(first_at + MAX_COALESCE_WINDOW);
-                    if now >= deadline {
-                        let expected_packages: HashSet<PackageName> = unserved
-                            .iter()
-                            .filter_map(|input| match input {
-                                RecordedInput::Package { pkg, .. } => Some(pkg.clone()),
-                                _ => None,
-                            })
-                            .collect();
-                        let expected_files: HashSet<AnchoredSystemPathBuf> = unserved
-                            .iter()
-                            .filter_map(|input| match input {
-                                RecordedInput::Package { file, .. } => Some(file.clone()),
-                                _ => None,
-                            })
-                            .collect();
-                        let expected_trigger = RunTrigger::Partial {
-                            packages: expected_packages,
-                            changed_files: expected_files,
-                        };
-                        prop_assert_eq!(action, WatchAction::StartRun(expected_trigger.clone()));
+                match expected_trigger_for_batch(unserved) {
+                    None => {
+                        prop_assert_eq!(action, WatchAction::WaitForEvent);
+                    }
+                    Some(RunTrigger::Rediscover) => {
+                        prop_assert_eq!(action, WatchAction::StartRun(RunTrigger::Rediscover));
                         runs.push(RecordedRun {
                             started_at: now,
-                            trigger: expected_trigger,
+                            batch_start: batch_start_idx,
+                            served_up_to: inputs.len(),
+                            trigger: RunTrigger::Rediscover,
                         });
                         batch_start_idx = inputs.len();
                         active = true;
-                    } else {
-                        prop_assert_eq!(action, WatchAction::WaitUntil(deadline));
-                        prop_assert!(deadline > now);
+                    }
+                    Some(expected_trigger @ RunTrigger::Partial { .. }) => {
+                        let first_at = unserved.iter().map(RecordedInput::at).min().unwrap();
+                        let last_at = unserved.iter().map(RecordedInput::at).max().unwrap();
+                        let deadline = (last_at + QUIET_WINDOW).min(first_at + MAX_COALESCE_WINDOW);
+                        if now >= deadline {
+                            prop_assert_eq!(
+                                action,
+                                WatchAction::StartRun(expected_trigger.clone())
+                            );
+                            runs.push(RecordedRun {
+                                started_at: now,
+                                batch_start: batch_start_idx,
+                                served_up_to: inputs.len(),
+                                trigger: expected_trigger,
+                            });
+                            batch_start_idx = inputs.len();
+                            active = true;
+                        } else {
+                            prop_assert_eq!(action, WatchAction::WaitUntil(deadline));
+                            prop_assert!(deadline > now);
+                        }
                     }
                 }
             }
@@ -787,28 +810,43 @@ mod tests {
                 state.on_run_completed();
             }
             now += MAX_COALESCE_WINDOW;
+            let unserved = &inputs[batch_start_idx..];
             let final_action = state.next_action(now);
-            match final_action {
-                WatchAction::StartRun(trigger) => {
+            match expected_trigger_for_batch(unserved) {
+                None => {
+                    prop_assert_eq!(
+                        final_action,
+                        WatchAction::WaitForEvent,
+                        "spurious final action when no unserved inputs remain"
+                    );
+                }
+                Some(expected_trigger) => {
+                    prop_assert_eq!(
+                        final_action,
+                        WatchAction::StartRun(expected_trigger.clone()),
+                        "final drain trigger did not match unserved input batch"
+                    );
                     runs.push(RecordedRun {
                         started_at: now,
-                        trigger,
+                        batch_start: batch_start_idx,
+                        served_up_to: inputs.len(),
+                        trigger: expected_trigger,
                     });
+                    batch_start_idx = inputs.len();
                 }
-                WatchAction::WaitForEvent => {
-                    prop_assert_eq!(batch_start_idx, inputs.len());
-                }
-                other => prop_assert!(false, "unexpected final action after drain: {other:?}"),
             }
+            prop_assert_eq!(batch_start_idx, inputs.len());
             prop_assert!(state.pending().is_idle());
 
-            // Independent end-to-end coverage oracle over the raw input log:
-            // every pre-shutdown edit must be served by a run starting at or after it.
-            for input in &inputs {
+            // Independent end-to-end coverage oracle over the raw input log, using
+            // event order so an earlier run at the same timestamp cannot mask a later edit.
+            for (idx, input) in inputs.iter().enumerate() {
                 match input {
                     RecordedInput::Package { at, pkg, file } => {
                         let covered = runs.iter().any(|run| {
-                            run.started_at >= *at
+                            run.batch_start <= idx
+                                && idx < run.served_up_to
+                                && run.started_at >= *at
                                 && match &run.trigger {
                                     RunTrigger::Rediscover => true,
                                     RunTrigger::Partial {
@@ -819,14 +857,21 @@ mod tests {
                         });
                         prop_assert!(
                             covered,
-                            "package edit ({pkg}, {file}) at {at:?} was lost; runs={runs:?}"
+                            "package edit ({pkg}, {file}) at idx {idx} ({at:?}) was lost; \
+                             runs={runs:?}"
                         );
                     }
                     RecordedInput::Rediscover { at } | RecordedInput::Lagged { at } => {
                         let covered = runs.iter().any(|run| {
-                            run.started_at >= *at && matches!(run.trigger, RunTrigger::Rediscover)
+                            run.batch_start <= idx
+                                && idx < run.served_up_to
+                                && run.started_at >= *at
+                                && matches!(run.trigger, RunTrigger::Rediscover)
                         });
-                        prop_assert!(covered, "rediscovery/lag at {at:?} was lost; runs={runs:?}");
+                        prop_assert!(
+                            covered,
+                            "rediscovery/lag at idx {idx} ({at:?}) was lost; runs={runs:?}"
+                        );
                     }
                 }
             }

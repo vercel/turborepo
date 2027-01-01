@@ -175,7 +175,7 @@ impl PendingRefresh {
 #[cfg(test)]
 mod tests {
     use std::{
-        sync::Arc,
+        sync::{Arc, Mutex},
         time::{Duration, Instant},
     };
 
@@ -185,8 +185,11 @@ mod tests {
             Config as ProptestConfig, FileFailurePersistence, TestRunner, contextualize_config,
         },
     };
+    use tokio::time::Instant as TokioInstant;
 
-    use crate::debouncer::{Debouncer, PendingRefresh, RefreshCompletion, RefreshVersion};
+    use crate::debouncer::{
+        DEFAULT_DEBOUNCE_TIMEOUT, Debouncer, PendingRefresh, RefreshCompletion, RefreshVersion,
+    };
 
     const DEFAULT_REFRESH_CASES: u32 = 128;
     const EXTENDED_REFRESH_CASES: u32 = 2048;
@@ -302,6 +305,9 @@ mod tests {
         version: RefreshVersion,
         debounce_done: Arc<std::sync::atomic::AtomicBool>,
         started_epoch: Arc<std::sync::atomic::AtomicUsize>,
+        started_at: Arc<Mutex<Option<TokioInstant>>>,
+        starts: Arc<std::sync::atomic::AtomicUsize>,
+        expected_deadline: TokioInstant,
     }
 
     fn spawn_debounced_job(
@@ -316,9 +322,16 @@ mod tests {
         let debounce_done_copy = debounce_done.clone();
         let started_epoch = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let started_epoch_copy = started_epoch.clone();
+        let started_at = Arc::new(Mutex::new(None));
+        let started_at_copy = started_at.clone();
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let starts_copy = starts.clone();
         let epoch_ref = invalidation_epoch.clone();
+        let expected_deadline = TokioInstant::now() + DEFAULT_DEBOUNCE_TIMEOUT;
         tokio::spawn(async move {
             debouncer_copy.debounce().await;
+            *started_at_copy.lock().unwrap() = Some(TokioInstant::now());
+            starts_copy.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             started_epoch_copy.store(
                 epoch_ref.load(std::sync::atomic::Ordering::SeqCst),
                 std::sync::atomic::Ordering::SeqCst,
@@ -331,6 +344,9 @@ mod tests {
                 version,
                 debounce_done,
                 started_epoch,
+                started_at,
+                starts,
+                expected_deadline,
             },
         )
     }
@@ -369,9 +385,23 @@ mod tests {
                                         refresh.is_rerun_scheduled(),
                                         "invalidation after debounce elapsed must schedule rerun"
                                     );
+                                } else {
+                                    job.expected_deadline =
+                                        TokioInstant::now() + DEFAULT_DEBOUNCE_TIMEOUT;
+                                    prop_assert!(
+                                        !refresh.is_rerun_scheduled(),
+                                        "pre-start invalidation must extend debounce instead of \
+                                         scheduling rerun"
+                                    );
                                 }
                                 for _ in 0..4 {
                                     tokio::task::yield_now().await;
+                                }
+                                if !was_in_flight {
+                                    prop_assert!(
+                                        !job.debounce_done.load(Ordering::SeqCst),
+                                        "pre-start invalidation must keep job debouncing"
+                                    );
                                 }
                             }
                             None => {
@@ -388,6 +418,42 @@ mod tests {
                         tokio::time::advance(Duration::from_millis(ms)).await;
                         for _ in 0..4 {
                             tokio::task::yield_now().await;
+                        }
+                        if let Some((_, job)) = active.as_ref() {
+                            let now = TokioInstant::now();
+                            if now < job.expected_deadline {
+                                prop_assert!(
+                                    !job.debounce_done.load(Ordering::SeqCst),
+                                    "debounced job started early at {:?} before extended deadline \
+                                     {:?}",
+                                    *job.started_at.lock().unwrap(),
+                                    job.expected_deadline
+                                );
+                            } else {
+                                prop_assert!(
+                                    job.debounce_done.load(Ordering::SeqCst),
+                                    "debounced job did not start after extended deadline {:?} \
+                                     elapsed at {:?}",
+                                    job.expected_deadline,
+                                    now
+                                );
+                                let started_at = job
+                                    .started_at
+                                    .lock()
+                                    .unwrap()
+                                    .expect("started job must record start time");
+                                prop_assert!(
+                                    started_at >= job.expected_deadline,
+                                    "debounced job started at {:?} before extended deadline {:?}",
+                                    started_at,
+                                    job.expected_deadline
+                                );
+                                prop_assert_eq!(
+                                    job.starts.load(Ordering::SeqCst),
+                                    1,
+                                    "debounced job must start exactly once"
+                                );
+                            }
                         }
                     }
                     RefreshStep::CompleteCurrent => {
@@ -500,6 +566,79 @@ mod tests {
             );
             Ok(())
         })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_invalidations_extend_debounce_window_before_starting_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let origin = TokioInstant::now();
+        let invalidation_epoch = Arc::new(AtomicUsize::new(1));
+        let mut next_version = 0usize;
+        let (mut refresh, job) = spawn_debounced_job(&mut next_version, &invalidation_epoch);
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+
+        // First invalidation at 6ms extends the 10ms deadline to 16ms.
+        tokio::time::advance(Duration::from_millis(6)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(job.starts.load(Ordering::SeqCst), 0);
+        invalidation_epoch.fetch_add(1, Ordering::SeqCst);
+        refresh.invalidate();
+        assert!(!refresh.is_rerun_scheduled());
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(job.starts.load(Ordering::SeqCst), 0);
+
+        // Original 10ms deadline must not start the job.
+        tokio::time::advance(Duration::from_millis(4)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(job.starts.load(Ordering::SeqCst), 0);
+
+        // Second invalidation at 12ms extends the deadline to 22ms.
+        tokio::time::advance(Duration::from_millis(2)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(job.starts.load(Ordering::SeqCst), 0);
+        invalidation_epoch.fetch_add(1, Ordering::SeqCst);
+        refresh.invalidate();
+        assert!(!refresh.is_rerun_scheduled());
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(job.starts.load(Ordering::SeqCst), 0);
+
+        // Neither the first extended deadline (16ms) nor 21ms may start the job.
+        tokio::time::advance(Duration::from_millis(4)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(job.starts.load(Ordering::SeqCst), 0);
+        tokio::time::advance(Duration::from_millis(5)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(job.starts.load(Ordering::SeqCst), 0);
+
+        // At 22ms the quiet window expires and the job starts exactly once.
+        tokio::time::advance(Duration::from_millis(1)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(job.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *job.started_at.lock().unwrap(),
+            Some(origin + Duration::from_millis(22))
+        );
+        assert_eq!(job.started_epoch.load(Ordering::SeqCst), 3);
+        assert_eq!(refresh.complete(job.version), RefreshCompletion::Publish);
     }
 
     #[test]

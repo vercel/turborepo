@@ -3,7 +3,7 @@ use std::{
     fs,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -160,6 +160,19 @@ enum RunnerEvent {
         run_id: usize,
         finish_run: RunFinishHandle,
     },
+    Completed {
+        run_id: usize,
+    },
+}
+
+struct TriggerActiveGuard {
+    in_flight: Arc<AtomicUsize>,
+}
+
+impl Drop for TriggerActiveGuard {
+    fn drop(&mut self) {
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 struct LifecycleWatchRunner {
@@ -168,17 +181,25 @@ struct LifecycleWatchRunner {
     log: StopperLog,
     events: mpsc::UnboundedSender<RunnerEvent>,
     settled_failures: Arc<AtomicUsize>,
+    in_flight_triggers: Arc<AtomicUsize>,
+    overlap_detected: Arc<AtomicBool>,
     pushed_runs: Vec<(usize, bool)>,
 }
 
 impl LifecycleWatchRunner {
-    fn new(log: StopperLog, events: mpsc::UnboundedSender<RunnerEvent>) -> Self {
+    fn new(
+        log: StopperLog,
+        events: mpsc::UnboundedSender<RunnerEvent>,
+        overlap_detected: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             next_run_id: 0,
             lifecycle: WatchRunLifecycle::new(),
             log,
             events,
             settled_failures: Arc::new(AtomicUsize::new(0)),
+            in_flight_triggers: Arc::new(AtomicUsize::new(0)),
+            overlap_detected,
             pushed_runs: Vec::new(),
         }
     }
@@ -186,6 +207,13 @@ impl LifecycleWatchRunner {
 
 impl WatchRunner for LifecycleWatchRunner {
     async fn run_trigger(&mut self, trigger: RunTrigger) -> Result<(), Error> {
+        if self.in_flight_triggers.fetch_add(1, Ordering::SeqCst) != 0 {
+            self.overlap_detected.store(true, Ordering::SeqCst);
+        }
+        let _active_guard = TriggerActiveGuard {
+            in_flight: self.in_flight_triggers.clone(),
+        };
+
         let run_id = self.next_run_id;
         self.next_run_id += 1;
 
@@ -240,6 +268,7 @@ impl WatchRunner for LifecycleWatchRunner {
         let failures = self.lifecycle.settle_completed().await;
         self.settled_failures
             .fetch_add(failures.len(), Ordering::SeqCst);
+        let _ = self.events.send(RunnerEvent::Completed { run_id });
         Ok(())
     }
 }
@@ -272,18 +301,26 @@ impl InjectedInput {
 #[derive(Debug, Clone)]
 struct StartedRun {
     started_at: Duration,
+    batch_start: usize,
+    served_up_to: usize,
     trigger: RunTrigger,
 }
 
-enum DriverPhase {
-    Idle,
+enum ActiveTrigger {
     Cancelling {
         run_id: usize,
         release_cancel: oneshot::Sender<()>,
     },
-    Running {
-        finish_run: RunFinishHandle,
+    CancelReleased {
+        run_id: usize,
     },
+    Settling {
+        run_id: usize,
+    },
+}
+
+struct LiveChild {
+    finish_run: RunFinishHandle,
 }
 
 async fn yield_repeatedly() {
@@ -309,8 +346,10 @@ fn verify_watch_loop_sequence(
         let subscriber = handler.subscribe().unwrap();
 
         let log = StopperLog::new();
+        let overlap_detected = Arc::new(AtomicBool::new(false));
         let (runner_tx, mut runner_rx) = mpsc::unbounded_channel();
-        let mut runner = LifecycleWatchRunner::new(log.clone(), runner_tx);
+        let mut runner =
+            LifecycleWatchRunner::new(log.clone(), runner_tx, overlap_detected.clone());
 
         let initial_pkg = PackageName::from(LOOP_PKGS[0]);
         let initial_file = AnchoredSystemPathBuf::try_from(LOOP_FILES[0]).unwrap();
@@ -336,7 +375,8 @@ fn verify_watch_loop_sequence(
         }];
         let mut batch_start_idx: usize = 0;
         let mut started_runs: Vec<StartedRun> = Vec::new();
-        let mut phase = DriverPhase::Idle;
+        let mut active_trigger: Option<ActiveTrigger> = None;
+        let mut live_children: VecDeque<LiveChild> = VecDeque::with_capacity(0);
         let mut expected_failures: usize = 0;
 
         let loop_task = tokio::spawn(async move {
@@ -345,7 +385,8 @@ fn verify_watch_loop_sequence(
         });
 
         let drain_runner_events = |runner_rx: &mut mpsc::UnboundedReceiver<RunnerEvent>,
-                                   phase: &mut DriverPhase,
+                                   active_trigger: &mut Option<ActiveTrigger>,
+                                   live_children: &mut VecDeque<LiveChild>,
                                    started_runs: &mut Vec<StartedRun>,
                                    batch_start_idx: &mut usize,
                                    inputs: &[InjectedInput],
@@ -359,8 +400,9 @@ fn verify_watch_loop_sequence(
                         release_cancel,
                     } => {
                         prop_assert!(
-                            matches!(phase, DriverPhase::Idle),
-                            "overlapping run {run_id} started while previous run was still active"
+                            active_trigger.is_none(),
+                            "overlapping run_trigger {run_id} started while previous trigger was \
+                             still in flight"
                         );
                         let batch = &inputs[*batch_start_idx..];
                         prop_assert!(
@@ -407,26 +449,44 @@ fn verify_watch_loop_sequence(
                                 }
                             );
                         }
+                        let batch_start = *batch_start_idx;
                         *batch_start_idx = inputs.len();
                         started_runs.push(StartedRun {
                             started_at: now,
+                            batch_start,
+                            served_up_to: inputs.len(),
                             trigger,
                         });
-                        *phase = DriverPhase::Cancelling {
+                        *active_trigger = Some(ActiveTrigger::Cancelling {
                             run_id,
                             release_cancel,
-                        };
+                        });
                     }
                     RunnerEvent::Running { run_id, finish_run } => {
-                        let expected_id = match phase {
-                            DriverPhase::Cancelling { run_id: id, .. } => *id,
+                        let expected_id = match active_trigger {
+                            Some(
+                                ActiveTrigger::Cancelling { run_id: id, .. }
+                                | ActiveTrigger::CancelReleased { run_id: id },
+                            ) => *id,
                             _ => {
                                 prop_assert!(false, "unexpected Running event for run {run_id}");
                                 0
                             }
                         };
                         prop_assert_eq!(run_id, expected_id);
-                        *phase = DriverPhase::Running { finish_run };
+                        live_children.push_back(LiveChild { finish_run });
+                        *active_trigger = Some(ActiveTrigger::Settling { run_id });
+                    }
+                    RunnerEvent::Completed { run_id } => {
+                        let expected_id = match active_trigger {
+                            Some(ActiveTrigger::Settling { run_id: id }) => *id,
+                            _ => {
+                                prop_assert!(false, "unexpected Completed event for run {run_id}");
+                                0
+                            }
+                        };
+                        prop_assert_eq!(run_id, expected_id);
+                        *active_trigger = None;
                     }
                 }
             }
@@ -436,7 +496,8 @@ fn verify_watch_loop_sequence(
         yield_repeatedly().await;
         drain_runner_events(
             &mut runner_rx,
-            &mut phase,
+            &mut active_trigger,
+            &mut live_children,
             &mut started_runs,
             &mut batch_start_idx,
             &inputs,
@@ -483,43 +544,32 @@ fn verify_watch_loop_sequence(
                     yield_repeatedly().await;
                 }
                 LoopStep::AdvancePhase { fail_run } => {
-                    match std::mem::replace(&mut phase, DriverPhase::Idle) {
-                        DriverPhase::Idle => {}
-                        DriverPhase::Cancelling {
+                    if matches!(active_trigger, Some(ActiveTrigger::Cancelling { .. })) {
+                        if let Some(ActiveTrigger::Cancelling {
                             run_id,
                             release_cancel,
-                        } => {
+                        }) = active_trigger.take()
+                        {
+                            active_trigger = Some(ActiveTrigger::CancelReleased { run_id });
                             let _ = release_cancel.send(());
-                            match runner_rx.recv().await {
-                                Some(RunnerEvent::Running {
-                                    run_id: running_id,
-                                    finish_run,
-                                }) => {
-                                    prop_assert_eq!(running_id, run_id);
-                                    phase = DriverPhase::Running { finish_run };
-                                }
-                                _ => {
-                                    prop_assert!(
-                                        false,
-                                        "expected Running after releasing cancel for run {run_id}"
-                                    );
-                                }
-                            }
                             yield_repeatedly().await;
                         }
-                        DriverPhase::Running { finish_run, .. } => {
-                            let outcome = if fail_run {
-                                expected_failures += 1;
-                                Err(turborepo_run::Error::ManagedTools(
-                                    turborepo_run::ManagedError::SetupRequired,
-                                ))
-                            } else {
-                                Ok(0)
-                            };
-                            if let Some(done_tx) = finish_run.lock().unwrap().take() {
+                    } else {
+                        while let Some(child) = live_children.pop_front() {
+                            let done_tx = child.finish_run.lock().unwrap().take();
+                            if let Some(done_tx) = done_tx {
+                                let outcome = if fail_run {
+                                    expected_failures += 1;
+                                    Err(turborepo_run::Error::ManagedTools(
+                                        turborepo_run::ManagedError::SetupRequired,
+                                    ))
+                                } else {
+                                    Ok(0)
+                                };
                                 let _ = done_tx.send(outcome);
+                                yield_repeatedly().await;
+                                break;
                             }
-                            yield_repeatedly().await;
                         }
                     }
                 }
@@ -532,7 +582,8 @@ fn verify_watch_loop_sequence(
 
             drain_runner_events(
                 &mut runner_rx,
-                &mut phase,
+                &mut active_trigger,
+                &mut live_children,
                 &mut started_runs,
                 &mut batch_start_idx,
                 &inputs,
@@ -541,35 +592,31 @@ fn verify_watch_loop_sequence(
         }
 
         if !signalled {
-            for _ in 0..4 {
+            for _ in 0..8 {
                 loop {
-                    match std::mem::replace(&mut phase, DriverPhase::Idle) {
-                        DriverPhase::Idle => break,
-                        DriverPhase::Cancelling {
+                    if matches!(active_trigger, Some(ActiveTrigger::Cancelling { .. })) {
+                        if let Some(ActiveTrigger::Cancelling {
                             run_id,
                             release_cancel,
-                        } => {
+                        }) = active_trigger.take()
+                        {
+                            active_trigger = Some(ActiveTrigger::CancelReleased { run_id });
                             let _ = release_cancel.send(());
-                            if let Some(RunnerEvent::Running {
-                                run_id: running_id,
-                                finish_run,
-                            }) = runner_rx.recv().await
-                            {
-                                prop_assert_eq!(running_id, run_id);
-                                phase = DriverPhase::Running { finish_run };
-                            }
                             yield_repeatedly().await;
                         }
-                        DriverPhase::Running { finish_run, .. } => {
-                            if let Some(done_tx) = finish_run.lock().unwrap().take() {
-                                let _ = done_tx.send(Ok(0));
-                            }
+                    } else if let Some(child) = live_children.pop_front() {
+                        let done_tx = child.finish_run.lock().unwrap().take();
+                        if let Some(done_tx) = done_tx {
+                            let _ = done_tx.send(Ok(0));
                             yield_repeatedly().await;
                         }
+                    } else {
+                        break;
                     }
                     drain_runner_events(
                         &mut runner_rx,
-                        &mut phase,
+                        &mut active_trigger,
+                        &mut live_children,
                         &mut started_runs,
                         &mut batch_start_idx,
                         &inputs,
@@ -581,28 +628,39 @@ fn verify_watch_loop_sequence(
                 yield_repeatedly().await;
                 drain_runner_events(
                     &mut runner_rx,
-                    &mut phase,
+                    &mut active_trigger,
+                    &mut live_children,
                     &mut started_runs,
                     &mut batch_start_idx,
                     &inputs,
                     clock_origin.elapsed(),
                 )?;
-                if matches!(phase, DriverPhase::Idle) {
+                if active_trigger.is_none()
+                    && live_children.is_empty()
+                    && batch_start_idx == inputs.len()
+                {
                     break;
                 }
             }
             prop_assert!(
-                matches!(phase, DriverPhase::Idle),
-                "watch loop failed to reach quiescence after drain"
+                active_trigger.is_none(),
+                "watch loop left an in-flight trigger after drain"
+            );
+            prop_assert!(
+                live_children.is_empty(),
+                "watch loop left unfinished child handles after drain"
             );
             prop_assert_eq!(batch_start_idx, inputs.len());
 
-            // Independent coverage oracle over the raw injected input log.
-            for input in &inputs {
+            // Independent coverage oracle over the raw injected input log, using
+            // event order so an earlier run at the same timestamp cannot mask a later edit.
+            for (idx, input) in inputs.iter().enumerate() {
                 match input {
                     InjectedInput::Package { sent_at, pkg, file } => {
                         let covered = started_runs.iter().any(|run| {
-                            run.started_at >= *sent_at
+                            run.batch_start <= idx
+                                && idx < run.served_up_to
+                                && run.started_at >= *sent_at
                                 && match &run.trigger {
                                     RunTrigger::Rediscover => true,
                                     RunTrigger::Partial {
@@ -613,18 +671,21 @@ fn verify_watch_loop_sequence(
                         });
                         prop_assert!(
                             covered,
-                            "package edit ({pkg}, {file}) at {sent_at:?} was lost; \
+                            "package edit ({pkg}, {file}) at idx {idx} ({sent_at:?}) was lost; \
                              runs={started_runs:?}"
                         );
                     }
                     InjectedInput::Rediscover { sent_at } | InjectedInput::LagBurst { sent_at } => {
                         let covered = started_runs.iter().any(|run| {
-                            run.started_at >= *sent_at
+                            run.batch_start <= idx
+                                && idx < run.served_up_to
+                                && run.started_at >= *sent_at
                                 && matches!(run.trigger, RunTrigger::Rediscover)
                         });
                         prop_assert!(
                             covered,
-                            "rediscovery/lag at {sent_at:?} was lost; runs={started_runs:?}"
+                            "rediscovery/lag at idx {idx} ({sent_at:?}) was lost; \
+                             runs={started_runs:?}"
                         );
                     }
                 }
@@ -634,6 +695,10 @@ fn verify_watch_loop_sequence(
         }
 
         let (mut runner, guard, err) = loop_task.await.unwrap();
+        prop_assert!(
+            !overlap_detected.load(Ordering::SeqCst),
+            "watch loop invoked run_trigger concurrently"
+        );
         if signalled {
             prop_assert!(guard.is_some());
             prop_assert!(matches!(err, Error::SignalInterrupt));
