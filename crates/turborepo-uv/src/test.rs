@@ -2220,36 +2220,31 @@ fn virtual_environment_exclusions_cover_precedence_depths_tasks_and_watch() {
     );
     write("packages/py-app/src/app.py", "X = 1\n");
     write("packages/py-app/.venv/lib/site.py", "ignored\n");
-    write("envs/active/lib/site.py", "ignored\n");
-    write("envs/project/lib/site.py", "ignored\n");
+    write("packages/py-app/custom-venv/lib/site.py", "custom-venv\n");
 
-    let custom_env = toolchain::TaskIOEnvironment::new(HashMap::from([(
-        "VIRTUAL_ENV".to_string(),
-        root.join_components(&["envs", "active"]).to_string(),
-    )]));
-    let workspace_io = UvTaskContract::workspace("acme", vec!["packages/py-app".to_string()])
-        .derived_task_io(
-            &workspace_ctx,
-            "lint:ruff",
-            "",
-            &[],
-            true,
-            &toolchain::TaskIOContext {
-                task_args: None,
-                environment: &custom_env,
-            },
-        )
-        .unwrap();
-    let mut includes = Vec::<globwalk::ValidatedGlob>::new();
-    let mut excludes = Vec::new();
-    for glob in &workspace_io.input_globs {
-        if let Some(exclude) = glob.strip_prefix('!') {
-            excludes.push(exclude.parse().unwrap());
-        } else {
-            includes.push(glob.parse().unwrap());
+    let walk_for = |environment: &toolchain::TaskIOEnvironment| -> HashSet<String> {
+        let workspace_io = UvTaskContract::workspace("acme", vec!["packages/py-app".to_string()])
+            .derived_task_io(
+                &workspace_ctx,
+                "lint:ruff",
+                "",
+                &[],
+                true,
+                &toolchain::TaskIOContext {
+                    task_args: None,
+                    environment,
+                },
+            )
+            .unwrap();
+        let mut includes = Vec::<globwalk::ValidatedGlob>::new();
+        let mut excludes = Vec::new();
+        for glob in &workspace_io.input_globs {
+            if let Some(exclude) = glob.strip_prefix('!') {
+                excludes.push(exclude.parse().unwrap());
+            } else {
+                includes.push(glob.parse().unwrap());
+            }
         }
-    }
-    let walked: HashSet<String> =
         globwalk::globwalk(&root, &includes, &excludes, globwalk::WalkType::Files)
             .unwrap()
             .into_iter()
@@ -2259,10 +2254,29 @@ fn virtual_environment_exclusions_cover_precedence_depths_tasks_and_watch() {
                     .to_unix()
                     .to_string()
             })
-            .collect();
-    assert!(walked.contains("packages/py-app/src/app.py"));
-    assert!(!walked.iter().any(|path| path.contains(".venv")));
-    assert!(!walked.iter().any(|path| path.contains("envs/active")));
+            .collect()
+    };
+
+    let default_walked = walk_for(&toolchain::TaskIOEnvironment::default());
+    assert!(default_walked.contains("packages/py-app/src/app.py"));
+    assert!(
+        default_walked.contains("packages/py-app/custom-venv/lib/site.py"),
+        "custom-venv file must be included when not configured as VIRTUAL_ENV: {default_walked:?}"
+    );
+    assert!(!default_walked.iter().any(|path| path.contains(".venv")));
+
+    let custom_env = toolchain::TaskIOEnvironment::new(HashMap::from([(
+        "VIRTUAL_ENV".to_string(),
+        root.join_components(&["packages", "py-app", "custom-venv"])
+            .to_string(),
+    )]));
+    let custom_walked = walk_for(&custom_env);
+    assert!(custom_walked.contains("packages/py-app/src/app.py"));
+    assert!(!custom_walked.iter().any(|path| path.contains(".venv")));
+    assert!(
+        !custom_walked.contains("packages/py-app/custom-venv/lib/site.py"),
+        "custom VIRTUAL_ENV under an included member must be excluded: {custom_walked:?}"
+    );
 
     let watch_env = ProbeEnv::from_managed_overrides([
         ("VIRTUAL_ENV".to_string(), "envs/active".to_string()),

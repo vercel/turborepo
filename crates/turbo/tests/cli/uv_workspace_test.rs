@@ -20,6 +20,11 @@ fn setup_uv_pure_workspace(dir: &Path) {
     );
 }
 
+fn setup_uv_native_tools(dir: &Path) {
+    setup::copy_fixture("uv_native_tools", dir).unwrap();
+    setup::setup_git(dir).unwrap();
+}
+
 fn run_turbo(dir: &Path, args: &[&str]) -> std::process::Output {
     let config_dir = tempfile::tempdir().expect("failed to create config tempdir");
     let mut command = crate::common::turbo_command(dir);
@@ -166,6 +171,23 @@ fn test_uv_packages_in_task_graph() {
 }
 
 #[test]
+fn test_uv_quality_selection_wiring_smoke() {
+    let pure = tempfile::tempdir().unwrap();
+    setup_uv_pure_workspace(pure.path());
+    assert_eq!(
+        task_ids(&dry_run_tasks(pure.path(), &["format"])),
+        ["acme#format"]
+    );
+
+    let mixed = tempfile::tempdir().unwrap();
+    setup_uv_native_tools(mixed.path());
+    assert_eq!(
+        task_ids(&dry_run_tasks(mixed.path(), &["format"])),
+        ["py-app#format", "py-lib#format"]
+    );
+}
+
+#[test]
 fn test_uv_filter_by_package() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_uv_pure_workspace(tempdir.path());
@@ -237,6 +259,35 @@ fn assert_uv_build_dependencies_and_hash_do_not_depend_on_entrypoint(filter_usin
             "build hash must not depend on entrypoint: {args:?}"
         );
     }
+}
+
+#[test]
+fn test_uv_quality_hash_projection_smoke() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup_uv_native_tools(tempdir.path());
+    let source = tempdir
+        .path()
+        .join("packages/py-app/src/py_app/__init__.py");
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
+    fs::write(&source, "VALUE = 1\n").unwrap();
+    let hash = || {
+        let json = dry_run_tasks(tempdir.path(), &["lint:ruff", "--filter=acme"]);
+        find_task(&json, "acme#lint:ruff")["hash"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let baseline = hash();
+    fs::write(&source, "VALUE = 2\n").unwrap();
+    let changed = hash();
+    assert_ne!(baseline, changed, "member source must affect quality hash");
+    let cache = source
+        .parent()
+        .unwrap()
+        .join(".ruff_cache/nested/cache-file");
+    fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    fs::write(cache, "generated\n").unwrap();
+    assert_eq!(changed, hash(), "nested Ruff cache must not affect hash");
 }
 
 #[test]
@@ -571,6 +622,81 @@ fn test_uv_build_caches_bundled_backend() {
         "expected build cache hit: {stdout}"
     );
     assert!(wheel_exists(), "cache hit must restore the wheel");
+}
+
+#[test]
+fn test_uv_python_selector_is_projected_without_raw_value_hashing() {
+    if !crate::common::require_tool("uv") {
+        return;
+    }
+    let tempdir = tempfile::tempdir().unwrap();
+    setup_uv_pure_workspace(tempdir.path());
+
+    let home_a = tempdir.path().join("home-a");
+    let home_b = tempdir.path().join("home-b");
+    fs::create_dir_all(&home_a).unwrap();
+    fs::create_dir_all(&home_b).unwrap();
+
+    let python = std::process::Command::new("uv")
+        .args(["python", "find", "--resolve-links", "--no-python-downloads"])
+        .current_dir(tempdir.path())
+        .env("UV_NO_CONFIG", "1")
+        .env_remove("UV_PYTHON")
+        .env("HOME", &home_a)
+        .env("APPDATA", &home_a)
+        .env("XDG_CONFIG_HOME", &home_a)
+        .output()
+        .expect("uv python find runs");
+    assert_command_success(&python, "uv python find");
+    let python = String::from_utf8(python.stdout).unwrap();
+
+    let dry_run = |home: &Path, uv_python: Option<&str>| {
+        let config_dir = tempfile::tempdir().expect("failed to create config tempdir");
+        let mut command = crate::common::turbo_command(tempdir.path());
+        command
+            .env("TURBO_CONFIG_DIR_PATH", config_dir.path())
+            .env("UV_NO_CONFIG", "1")
+            .env("HOME", home)
+            .env("APPDATA", home)
+            .env("XDG_CONFIG_HOME", home)
+            .args(["build", "--filter=py-app", "--dry-run=json"]);
+        if let Some(value) = uv_python {
+            command.env("UV_PYTHON", value);
+        } else {
+            command.env_remove("UV_PYTHON");
+        }
+        let output = command.output().expect("failed to execute turbo");
+        assert_command_success(&output, "UV_PYTHON dry-run");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let first = dry_run(&home_a, None);
+    let second = dry_run(&home_b, Some(python.trim()));
+    let task = find_task(&second, "py-app#build");
+    assert_eq!(
+        find_task(&first, "py-app#build")["hash"],
+        task["hash"],
+        "config roots and raw UV_PYTHON selector must not fragment hashes under UV_NO_CONFIG"
+    );
+    let definition = &task["resolvedTaskDefinition"];
+    assert_eq!(
+        definition["cache"],
+        serde_json::json!(true),
+        "py-app#build must resolve toolchain identity and stay cacheable"
+    );
+    assert!(
+        !definition["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|name| name == "UV_PYTHON")
+    );
+    assert!(
+        definition["passThroughEnv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|name| name == "UV_PYTHON")
+    );
 }
 
 #[test]
