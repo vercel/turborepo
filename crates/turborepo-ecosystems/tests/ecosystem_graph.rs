@@ -1137,8 +1137,9 @@ fn trap_tools_probe_env(tools: &[&str]) -> (tempfile::TempDir, std::path::PathBu
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn shared_display_names_qualify_identities_while_unique_names_stay_bare() {
+async fn shared_display_names_qualify_identities_and_unselected_toolchains_stay_unloaded() {
     let (_tmp, root) = canonical_tempdir();
+    let (_empty_bin, empty_bin_root) = canonical_tempdir();
     write_relative(
         &root,
         &["package.json"],
@@ -1187,12 +1188,14 @@ async fn shared_display_names_qualify_identities_while_unique_names_stay_bare() 
     write_relative(
         &root,
         &["go.work"],
-        "go 1.22\n\nuse (\n\t./apps/go-shared\n\t./packages/go-lib\n)\n",
+        "go 1.22\n\nuse (\n\t./apps/go-shared\n\t./packages/go-lib\n\t./packages/go-extra\n)\n",
     );
     write_relative(
         &root,
         &["apps", "go-shared", "go.mod"],
-        "module example.com/shared-app\n\ngo 1.22\n",
+        "module example.com/shared-app\n\ngo 1.22\n\nrequire (\n\texample.com/alias \
+         v1.0.0\n\texample.com/remote v1.0.0\n)\n\nreplace (\n\texample.com/alias v1.0.0 => \
+         ../../packages/go-lib\n\texample.com/alias v1.2.0 => ../../packages/go-extra\n)\n",
     );
     write_relative(
         &root,
@@ -1205,6 +1208,16 @@ async fn shared_display_names_qualify_identities_while_unique_names_stay_bare() 
         "module example.com/go-lib\n\ngo 1.22\n",
     );
     write_relative(&root, &["packages", "go-lib", "lib.go"], "package golib\n");
+    write_relative(
+        &root,
+        &["packages", "go-extra", "go.mod"],
+        "module example.com/go-extra\n\ngo 1.22\n",
+    );
+    write_relative(
+        &root,
+        &["packages", "go-extra", "extra.go"],
+        "package goextra\n",
+    );
     write_relative(
         &root,
         &["pyproject.toml"],
@@ -1221,14 +1234,6 @@ async fn shared_display_names_qualify_identities_while_unique_names_stay_bare() 
         &["packages", "py-lib", "pyproject.toml"],
         "[project]\nname = \"py-lib\"\nversion = \"0.1.0\"\nrequires-python = \">=3.9\"\n",
     );
-
-    let loader = RepositoryLoader::new(&all_native_flags());
-    let observation = loader.observe_root(&root).unwrap();
-    let (lazy_graph, mut plan) = loader
-        .load_lazy(observation, LoadOptions::new())
-        .await
-        .unwrap()
-        .into_parts();
 
     let assert_identities = |graph: &PackageGraph| {
         assert_eq!(
@@ -1290,7 +1295,24 @@ async fn shared_display_names_qualify_identities_while_unique_names_stay_bare() 
         assert!(graph.resolve_package_selector("go:rust-lib").is_empty());
     };
 
+    let no_tools_loader = RepositoryLoader::new(&all_native_flags())
+        .with_probe_env(empty_path_probe_env(&empty_bin_root));
+    let observation = no_tools_loader.observe_root(&root).unwrap();
+    let (lazy_graph, mut no_tools_plan) = no_tools_loader
+        .load_lazy(observation, LoadOptions::new())
+        .await
+        .unwrap()
+        .into_parts();
+
     assert_identities(&lazy_graph);
+    assert_eq!(
+        no_tools_plan.loaded_owners(),
+        BTreeSet::from([ToolchainId::JAVASCRIPT])
+    );
+    assert_eq!(
+        lazy_graph.unloaded_owners(),
+        BTreeSet::from([ToolchainId::GO, ToolchainId::PYTHON, ToolchainId::RUST])
+    );
     assert_eq!(
         lazy_graph.unloaded_scope_owner(&PackageName::from("javascript:shared-app")),
         None
@@ -1314,12 +1336,50 @@ async fn shared_display_names_qualify_identities_while_unique_names_stay_bare() 
             .unwrap(),
         [PackageName::from("js-lib")]
     );
+    let after_empty_load = no_tools_plan.load(&HashSet::new()).await.unwrap();
+    assert_eq!(
+        after_empty_load.unloaded_owners(),
+        BTreeSet::from([ToolchainId::GO, ToolchainId::PYTHON, ToolchainId::RUST])
+    );
 
+    #[cfg(unix)]
+    let (_trap_dir, trap_log, selective_env) =
+        trap_tools_probe_env(&["go", "uv", "python", "python3"]);
+    #[cfg(not(unix))]
+    let selective_env = ProbeEnv::default();
+
+    let selective_loader = RepositoryLoader::new(&all_native_flags()).with_probe_env(selective_env);
+    let observation = selective_loader.observe_root(&root).unwrap();
+    let (_graph, mut plan) = selective_loader
+        .load_lazy(observation, LoadOptions::new())
+        .await
+        .unwrap()
+        .into_parts();
     let after_rust = plan
         .load(&HashSet::from([ToolchainId::RUST]))
         .await
         .unwrap();
     assert_identities(&after_rust);
+    assert_eq!(
+        plan.loaded_owners(),
+        BTreeSet::from([ToolchainId::JAVASCRIPT, ToolchainId::RUST])
+    );
+    assert_eq!(
+        after_rust.unloaded_owners(),
+        BTreeSet::from([ToolchainId::GO, ToolchainId::PYTHON])
+    );
+    assert_eq!(
+        after_rust.unloaded_scope_owner(&PackageName::from("rust:shared-app")),
+        None
+    );
+    assert_eq!(
+        after_rust.unloaded_scope_owner(&PackageName::from("go:shared-app")),
+        Some(&ToolchainId::GO)
+    );
+    assert_eq!(
+        after_rust.unloaded_scope_owner(&PackageName::from("python:shared-app")),
+        Some(&ToolchainId::PYTHON)
+    );
     assert_eq!(
         after_rust
             .filtering_relationships()
@@ -1334,9 +1394,11 @@ async fn shared_display_names_qualify_identities_while_unique_names_stay_bare() 
             .unwrap(),
         [PackageName::from("js-lib")]
     );
-    assert_eq!(
-        after_rust.unloaded_owners(),
-        BTreeSet::from([ToolchainId::GO, ToolchainId::PYTHON])
+    #[cfg(unix)]
+    assert!(
+        !trap_log.exists(),
+        "loading Rust must never invoke unselected Go or Python tools, got: {:?}",
+        fs::read_to_string(&trap_log)
     );
 }
 
@@ -1530,180 +1592,5 @@ async fn external_npm_dependency_matching_native_package_stays_external() {
             .collect::<Vec<_>>(),
         ["js-app"],
         "updating npm chalk must invalidate only js-app, not js-lib or native chalk scopes"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn unselected_toolchains_stay_unloaded_at_registration() {
-    let (_tmp, root) = canonical_tempdir();
-    let (_empty_bin, empty_bin_root) = canonical_tempdir();
-
-    write_relative(
-        &root,
-        &["package.json"],
-        r#"{
-          "name": "unselected-toolchains",
-          "private": true,
-          "packageManager": "npm@10.5.0",
-          "workspaces": ["packages/js-app", "packages/js-lib"]
-        }"#,
-    );
-    write_relative(
-        &root,
-        &["packages", "js-app", "package.json"],
-        r#"{"name":"js-app","version":"0.0.0","dependencies":{"js-lib":"0.0.0"}}"#,
-    );
-    write_relative(
-        &root,
-        &["packages", "js-lib", "package.json"],
-        r#"{"name":"js-lib","version":"0.0.0"}"#,
-    );
-    write_relative(
-        &root,
-        &["Cargo.toml"],
-        "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n\n[workspace.metadata]\nname = \
-         \"rust-ws\"\n",
-    );
-    write_relative(
-        &root,
-        &["crates", "rust-app", "Cargo.toml"],
-        "[package]\nname = \"rust-app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-    );
-    write_relative(&root, &["crates", "rust-app", "src", "lib.rs"], "");
-    write_relative(
-        &root,
-        &["Cargo.lock"],
-        "version = 4\n\n[[package]]\nname = \"rust-app\"\nversion = \"0.1.0\"\n",
-    );
-    // Include version-sensitive Go replace directives that require `go` if
-    // Go were ever loaded eagerly.
-    write_relative(
-        &root,
-        &["go.work"],
-        "go 1.22\n\nuse (\n\t./apps/go-api\n\t./packages/go-lib\n\t./packages/go-extra\n)\n",
-    );
-    write_relative(
-        &root,
-        &["apps", "go-api", "go.mod"],
-        "module example.com/api\n\ngo 1.22\n\nrequire (\n\texample.com/alias \
-         v1.0.0\n\texample.com/remote v1.0.0\n)\n\nreplace (\n\texample.com/alias v1.0.0 => \
-         ../../packages/go-lib\n\texample.com/alias v1.2.0 => ../../packages/go-extra\n)\n",
-    );
-    write_relative(
-        &root,
-        &["apps", "go-api", "main.go"],
-        "package main\n\nfunc main() {}\n",
-    );
-    write_relative(
-        &root,
-        &["packages", "go-lib", "go.mod"],
-        "module example.com/lib\n\ngo 1.22\n",
-    );
-    write_relative(&root, &["packages", "go-lib", "lib.go"], "package lib\n");
-    write_relative(
-        &root,
-        &["packages", "go-extra", "go.mod"],
-        "module example.com/extra\n\ngo 1.22\n",
-    );
-    write_relative(
-        &root,
-        &["packages", "go-extra", "extra.go"],
-        "package extra\n",
-    );
-    write_relative(
-        &root,
-        &["pyproject.toml"],
-        "[tool.turbo]\nname = \"py-ws\"\n\n[tool.uv.workspace]\nmembers = [\"packages/py-app\"]\n",
-    );
-    write_relative(
-        &root,
-        &["packages", "py-app", "pyproject.toml"],
-        "[project]\nname = \"py-app\"\nversion = \"0.1.0\"\nrequires-python = \">=3.9\"\n",
-    );
-
-    // Phase 1: Lazy registration succeeds without any native tool on PATH and
-    // keeps every native toolchain unloaded.
-    let no_tools_loader = RepositoryLoader::new(&all_native_flags())
-        .with_probe_env(empty_path_probe_env(&empty_bin_root));
-    let observation = no_tools_loader.observe_root(&root).unwrap();
-    let (lazy_graph, mut no_tools_plan) = no_tools_loader
-        .load_lazy(observation, LoadOptions::new())
-        .await
-        .unwrap()
-        .into_parts();
-    assert_eq!(
-        no_tools_plan.loaded_owners(),
-        BTreeSet::from([ToolchainId::JAVASCRIPT])
-    );
-    assert_eq!(
-        lazy_graph.unloaded_owners(),
-        BTreeSet::from([ToolchainId::GO, ToolchainId::PYTHON, ToolchainId::RUST])
-    );
-    assert_eq!(
-        lazy_graph.unloaded_scope_owner(&PackageName::from("js-app")),
-        None
-    );
-    assert_eq!(
-        lazy_graph.unloaded_scope_owner(&PackageName::from("rust-app")),
-        Some(&ToolchainId::RUST)
-    );
-    assert_eq!(
-        lazy_graph.unloaded_scope_owner(&PackageName::from("api")),
-        Some(&ToolchainId::GO)
-    );
-    assert_eq!(
-        lazy_graph.unloaded_scope_owner(&PackageName::from("py-app")),
-        Some(&ToolchainId::PYTHON)
-    );
-    let after_empty_load = no_tools_plan.load(&HashSet::new()).await.unwrap();
-    assert_eq!(
-        after_empty_load.unloaded_owners(),
-        BTreeSet::from([ToolchainId::GO, ToolchainId::PYTHON, ToolchainId::RUST])
-    );
-
-    // Phase 2: Selecting Rust loads only Rust; Go and Python remain unloaded
-    // and their executables are never invoked.
-    #[cfg(unix)]
-    let (_trap_dir, trap_log, selective_env) =
-        trap_tools_probe_env(&["go", "uv", "python", "python3"]);
-    #[cfg(not(unix))]
-    let selective_env = ProbeEnv::default();
-
-    let selective_loader = RepositoryLoader::new(&all_native_flags()).with_probe_env(selective_env);
-    let observation = selective_loader.observe_root(&root).unwrap();
-    let (_graph, mut plan) = selective_loader
-        .load_lazy(observation, LoadOptions::new())
-        .await
-        .unwrap()
-        .into_parts();
-    let after_rust = plan
-        .load(&HashSet::from([ToolchainId::RUST]))
-        .await
-        .unwrap();
-    assert_eq!(
-        plan.loaded_owners(),
-        BTreeSet::from([ToolchainId::JAVASCRIPT, ToolchainId::RUST])
-    );
-    assert_eq!(
-        after_rust.unloaded_owners(),
-        BTreeSet::from([ToolchainId::GO, ToolchainId::PYTHON])
-    );
-    assert_eq!(
-        after_rust.unloaded_scope_owner(&PackageName::from("rust-app")),
-        None
-    );
-    assert_eq!(
-        after_rust.unloaded_scope_owner(&PackageName::from("api")),
-        Some(&ToolchainId::GO)
-    );
-    assert_eq!(
-        after_rust.unloaded_scope_owner(&PackageName::from("py-app")),
-        Some(&ToolchainId::PYTHON)
-    );
-    #[cfg(unix)]
-    assert!(
-        !trap_log.exists(),
-        "loading Rust must never invoke unselected Go or Python tools, got: {:?}",
-        fs::read_to_string(&trap_log)
     );
 }
