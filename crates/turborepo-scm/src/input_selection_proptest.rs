@@ -123,6 +123,7 @@ enum InputKind {
     InputsOnlySrc,
     InputsOnlyWithExclusions,
     InputsOnlyRootWide,
+    InputsAndDefaultsExplicitSrc,
     InputsAndDefaultsExcludeLog,
     InputsAndDefaultsRootWide,
     InputsAndDefaultsSibling,
@@ -223,6 +224,16 @@ fn build_input_spec(
             let inputs = TaskInputs {
                 globs,
                 default: false,
+                ..Default::default()
+            };
+            (spec, Some(inputs))
+        }
+        InputKind::InputsAndDefaultsExplicitSrc => {
+            let globs = vec!["src/**".to_string(), "!dist/**".to_string()];
+            let spec = InputSpec::inputs_and_default_files(root, &pkg, &globs).unwrap();
+            let inputs = TaskInputs {
+                globs,
+                default: true,
                 ..Default::default()
             };
             (spec, Some(inputs))
@@ -517,10 +528,32 @@ fn assert_scenario_invariants(scenario: &GeneratedScenario) -> ScenarioSelection
     let uses_default = matches!(
         scenario.input_kind,
         InputKind::DefaultFiles
+            | InputKind::InputsAndDefaultsExplicitSrc
             | InputKind::InputsAndDefaultsExcludeLog
             | InputKind::InputsAndDefaultsRootWide
             | InputKind::InputsAndDefaultsSibling
     );
+    let explicit_only_paths: BTreeSet<String> = if uses_default {
+        if let Some(inputs) = &task_inputs {
+            if inputs.globs.iter().any(|glob| !glob.starts_with('!')) {
+                let pkg = AnchoredSystemPathBuf::try_from(scenario.target_package).unwrap();
+                let mut globs = inputs.globs.clone();
+                globs.extend(
+                    globwalk::PACKAGE_CONFIG_INPUTS
+                        .iter()
+                        .map(|name| (*name).to_string()),
+                );
+                let explicit_spec = InputSpec::exact(&root, &pkg, &globs).unwrap();
+                selected_repo_paths(&root, &explicit_spec, &full_index)
+            } else {
+                BTreeSet::new()
+            }
+        } else {
+            BTreeSet::new()
+        }
+    } else {
+        BTreeSet::new()
+    };
     if !uses_default {
         assert_eq!(
             full_paths, fresh_paths,
@@ -544,11 +577,19 @@ fn assert_scenario_invariants(scenario: &GeneratedScenario) -> ScenarioSelection
         }
 
         // The only documented difference between indexed and fresh default
-        // selection is a tracked file matched by `.gitignore`.
+        // selection is a tracked file matched by `.gitignore` and selected
+        // only through defaults (never through an explicit inclusion glob).
         let disk_ignores =
             IgnoreSnapshot::load_for_walk_without_git(root.as_std_path(), root.as_std_path());
         let mut expected_full_minus_tracked_ignored = full_hashes.clone();
         for only_in_full in full_paths.difference(&fresh_paths) {
+            assert!(
+                !explicit_only_paths.contains(only_in_full),
+                "explicitly included file {only_in_full} missing from fresh walk (pkg={} \
+                 mode={:?})",
+                scenario.target_package,
+                scenario.input_kind
+            );
             assert!(
                 tracked_existing.contains(only_in_full),
                 "untracked file {only_in_full} present in full index but missing from fresh walk \
@@ -621,12 +662,13 @@ fn assert_scenario_invariants(scenario: &GeneratedScenario) -> ScenarioSelection
                 );
             } else {
                 // Under default-file modes, compile_globs does not evaluate .gitignore,
-                // so it agrees with full_index on every non-ignored file and every
-                // tracked file (including tracked-but-ignored files).
+                // so it agrees with full_index on every non-ignored file, every tracked
+                // file, and every file matched by an explicit inclusion glob.
                 let abs = root.join_unix_path(unix(existing));
-                let ignored_untracked = !tracked_existing.contains(existing)
+                let ignored_untracked_default_only = !tracked_existing.contains(existing)
+                    && !explicit_only_paths.contains(existing)
                     && disk_ignores.is_ignored_path(abs.as_std_path(), false);
-                if !ignored_untracked {
+                if !ignored_untracked_default_only {
                     assert_eq!(
                         matched, selected,
                         "input_matching disagrees with default selection for {existing} (pkg={} \
@@ -719,6 +761,7 @@ fn scenario_strategy() -> impl Strategy<Value = GeneratedScenario> {
             Just(InputKind::InputsOnlySrc),
             Just(InputKind::InputsOnlyWithExclusions),
             Just(InputKind::InputsOnlyRootWide),
+            Just(InputKind::InputsAndDefaultsExplicitSrc),
             Just(InputKind::InputsAndDefaultsExcludeLog),
             Just(InputKind::InputsAndDefaultsRootWide),
             Just(InputKind::InputsAndDefaultsSibling),
@@ -903,6 +946,7 @@ fn regression_tracked_ignored_file_is_exact_indexed_vs_fresh_boundary() {
     for input_kind in [
         InputKind::DefaultFiles,
         InputKind::InputsAndDefaultsRootWide,
+        InputKind::InputsAndDefaultsExplicitSrc,
         InputKind::InputsOnlySrc,
         InputKind::ExactWithExclusions,
     ] {
@@ -955,7 +999,9 @@ fn regression_tracked_ignored_file_is_exact_indexed_vs_fresh_boundary() {
                     "fresh default walk must exclude tracked ignored file for mode {input_kind:?}"
                 );
             }
-            InputKind::InputsOnlySrc | InputKind::ExactWithExclusions => {
+            InputKind::InputsAndDefaultsExplicitSrc
+            | InputKind::InputsOnlySrc
+            | InputKind::ExactWithExclusions => {
                 assert!(
                     selection.scoped_paths.contains("packages/a/src/keep.log")
                         && selection.full_paths.contains("packages/a/src/keep.log")

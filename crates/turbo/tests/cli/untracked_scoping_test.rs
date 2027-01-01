@@ -73,6 +73,28 @@ fn scoped_run_hashes_untracked_files_identically_to_whole_repo_scan() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_repo(tempdir.path(), PLAIN_TURBO_JSON);
 
+    // Replace util's build script with a failing command so scoped dry runs
+    // prove they compute hashes without executing the task.
+    let package_json = tempdir.path().join("packages/util/package.json");
+    let mut package: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&package_json).unwrap()).unwrap();
+    package["scripts"]["build"] = serde_json::json!("exit 1");
+    fs::write(
+        &package_json,
+        serde_json::to_string_pretty(&package).unwrap(),
+    )
+    .unwrap();
+    git(tempdir.path(), &["add", "packages/util/package.json"]);
+    git(
+        tempdir.path(),
+        &[
+            "commit",
+            "-m",
+            "make util build fail if executed",
+            "--quiet",
+        ],
+    );
+
     fs::write(
         tempdir
             .path()
@@ -513,7 +535,7 @@ fn exclude_only_filters_select_remaining_tasks_and_hash_untracked_files() {
             .join("apps")
             .join("my-app")
             .join("untracked.ts"),
-        "untracked app",
+        "untracked app v1",
     )
     .unwrap();
     fs::write(
@@ -526,19 +548,40 @@ fn exclude_only_filters_select_remaining_tasks_and_hash_untracked_files() {
     )
     .unwrap();
 
-    let excluded = task_hashes(tempdir.path(), &["build", "--filter=!util"]);
-    let full = task_hashes(tempdir.path(), &["my-app#build"]);
+    let excluded_v1 = task_hashes(tempdir.path(), &["build", "--filter=!util"]);
+    let full_v1 = task_hashes(tempdir.path(), &["my-app#build"]);
     assert!(
-        excluded.iter().any(|(id, _)| id == "my-app#build"),
-        "expected my-app#build to run: {excluded:?}"
+        excluded_v1.iter().any(|(id, _)| id == "my-app#build"),
+        "expected my-app#build to run: {excluded_v1:?}"
     );
     assert!(
-        !excluded.iter().any(|(id, _)| id == "util#build"),
-        "util was excluded: {excluded:?}"
+        !excluded_v1.iter().any(|(id, _)| id == "util#build"),
+        "util was excluded: {excluded_v1:?}"
     );
     assert_eq!(
-        hash_of(&excluded, "my-app#build"),
-        hash_of(&full, "my-app#build"),
+        hash_of(&excluded_v1, "my-app#build"),
+        hash_of(&full_v1, "my-app#build"),
+    );
+
+    fs::write(
+        tempdir
+            .path()
+            .join("apps")
+            .join("my-app")
+            .join("untracked.ts"),
+        "untracked app v2",
+    )
+    .unwrap();
+    let excluded_v2 = task_hashes(tempdir.path(), &["build", "--filter=!util"]);
+    let full_v2 = task_hashes(tempdir.path(), &["my-app#build"]);
+    assert_ne!(
+        hash_of(&excluded_v1, "my-app#build"),
+        hash_of(&excluded_v2, "my-app#build"),
+        "mutating untracked file in my-app must change the exclude-only hash"
+    );
+    assert_eq!(
+        hash_of(&excluded_v2, "my-app#build"),
+        hash_of(&full_v2, "my-app#build"),
     );
 }
 
