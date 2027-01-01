@@ -9,7 +9,8 @@
 //! invocation.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
 };
 
@@ -29,6 +30,143 @@ struct TargetRecord<'a> {
     required_paths: BTreeSet<&'a str>,
 }
 
+/// Precomputed forward reachability over the trace graph and Cargo unit graph.
+/// Because `refine` caps modified files at 128, each node's reachable modified
+/// set fits in a single `u128` bitmask built in one O(V + E) reverse pass.
+struct Reachability<'a> {
+    modified: Vec<&'a str>,
+    index_by_path: HashMap<&'a str, u32>,
+    incomplete: HashSet<NodeId>,
+    masks: HashMap<NodeId, u128>,
+}
+
+impl<'a> Reachability<'a> {
+    fn build(
+        graph: &Graph,
+        plan: Option<&TestPlan>,
+        seeds: impl IntoIterator<Item = NodeId>,
+        modified: BTreeSet<&'a str>,
+    ) -> Option<Self> {
+        let modified: Vec<&'a str> = modified.into_iter().collect();
+        debug_assert!(modified.len() <= 128);
+        let mut index_by_path = HashMap::with_capacity(modified.len());
+        let mut modified_nodes = Vec::with_capacity(modified.len());
+        for (bit, &path) in modified.iter().enumerate() {
+            let id = graph.node_by_path(path)?;
+            index_by_path.insert(path, bit as u32);
+            modified_nodes.push((bit as u32, id));
+        }
+
+        let mut visited = HashSet::new();
+        let mut pending = Vec::new();
+        for seed in seeds {
+            if !graph.is_external(seed) && visited.insert(seed) {
+                pending.push(seed);
+            }
+        }
+
+        let mut rev: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+        let mut incomplete_seeds = Vec::new();
+        while let Some(id) = pending.pop() {
+            for edge in graph.out_edges(id) {
+                match edge.to {
+                    Some(to) => {
+                        if !graph.is_external(to) {
+                            rev.entry(to).or_default().push(id);
+                            if visited.insert(to) {
+                                pending.push(to);
+                            }
+                        }
+                    }
+                    None if matches!(edge.kind(), RefKind::Package | RefKind::Mod) => {
+                        incomplete_seeds.push(id);
+                    }
+                    None => {}
+                }
+            }
+            if let Some(plan) = plan
+                && let Some(deps) = plan.deps(graph.path(id))
+            {
+                for (dep_path, _) in deps {
+                    match graph.node_by_path(dep_path) {
+                        Some(to) => {
+                            if !graph.is_external(to) {
+                                rev.entry(to).or_default().push(id);
+                                if visited.insert(to) {
+                                    pending.push(to);
+                                }
+                            }
+                        }
+                        None => incomplete_seeds.push(id),
+                    }
+                }
+            }
+        }
+
+        let mut incomplete = HashSet::new();
+        let mut stack = Vec::new();
+        for seed in incomplete_seeds {
+            if incomplete.insert(seed) {
+                stack.push(seed);
+            }
+        }
+        while let Some(id) = stack.pop() {
+            for &pred in rev.get(&id).into_iter().flatten() {
+                if incomplete.insert(pred) {
+                    stack.push(pred);
+                }
+            }
+        }
+
+        let mut masks: HashMap<NodeId, u128> = HashMap::new();
+        for (bit, mod_id) in modified_nodes {
+            if !visited.contains(&mod_id) {
+                continue;
+            }
+            let flag = 1u128 << bit;
+            let mut work = vec![mod_id];
+            *masks.entry(mod_id).or_default() |= flag;
+            while let Some(id) = work.pop() {
+                for &pred in rev.get(&id).into_iter().flatten() {
+                    let entry = masks.entry(pred).or_default();
+                    if (*entry & flag) == 0 {
+                        *entry |= flag;
+                        work.push(pred);
+                    }
+                }
+            }
+        }
+
+        Some(Self {
+            modified,
+            index_by_path,
+            incomplete,
+            masks,
+        })
+    }
+
+    fn mask(&self, node: NodeId) -> Option<u128> {
+        if self.incomplete.contains(&node) {
+            return None;
+        }
+        Some(self.masks.get(&node).copied().unwrap_or(0))
+    }
+
+    fn bit(&self, path: &str) -> Option<u128> {
+        self.index_by_path.get(path).map(|&bit| 1u128 << bit)
+    }
+
+    fn paths_for_mask(&self, mut mask: u128) -> Vec<&'a str> {
+        let mut out = Vec::with_capacity(mask.count_ones() as usize);
+        while mask != 0 {
+            let bit = mask.trailing_zeros() as usize;
+            out.push(self.modified[bit]);
+            mask &= mask - 1;
+        }
+        out
+    }
+}
+
 struct ClosureContext<'a> {
     root: &'a Path,
     graph: &'a Graph,
@@ -36,10 +174,60 @@ struct ClosureContext<'a> {
     changes: &'a [Change],
     inputs: &'a ChangeSet,
     plan: Option<&'a TestPlan>,
-    modified: &'a BTreeSet<&'a str>,
+    reach: Reachability<'a>,
     seed_nodes: &'a HashSet<NodeId>,
     links: &'a [String],
     read_base: &'a dyn Fn(&str) -> Option<Vec<u8>>,
+    manifest_ok: RefCell<HashMap<String, bool>>,
+    worktree_files: RefCell<HashMap<&'a str, Option<String>>>,
+    base_files: RefCell<HashMap<&'a str, Option<String>>>,
+}
+
+impl<'a> ClosureContext<'a> {
+    fn crate_manifest_ok(&self, dir: &str) -> bool {
+        if let Some(&ok) = self.manifest_ok.borrow().get(dir) {
+            return ok;
+        }
+        let package = self.root.join(dir);
+        let ok = read_regular_file_bounded(package.join("Cargo.toml"), MAX_CONFIG_FILE_BYTES)
+            .ok()
+            .zip(package.join("build.rs").try_exists().ok())
+            .is_some_and(|(manifest, has_build_rs)| standard_harness(&manifest) && !has_build_rs);
+        self.manifest_ok.borrow_mut().insert(dir.to_owned(), ok);
+        ok
+    }
+
+    fn read_worktree_file(&self, path: &'a str, budget: &mut u64) -> Option<String> {
+        if let Some(cached) = self.worktree_files.borrow().get(path) {
+            let text = cached.as_ref()?;
+            let len = text.len() as u64;
+            if len > *budget {
+                return None;
+            }
+            *budget -= len;
+            return Some(text.clone());
+        }
+        let loaded = read_regular_file_bounded(self.root.join(path), MAX_CONFIG_FILE_BYTES).ok();
+        let result = loaded.as_ref().and_then(|text| {
+            let len = text.len() as u64;
+            if len > *budget {
+                return None;
+            }
+            *budget -= len;
+            Some(text.clone())
+        });
+        self.worktree_files.borrow_mut().insert(path, loaded);
+        result
+    }
+
+    fn read_base_file(&self, path: &'a str) -> Option<String> {
+        if let Some(cached) = self.base_files.borrow().get(path) {
+            return cached.clone();
+        }
+        let loaded = (self.read_base)(path).and_then(|bytes| String::from_utf8(bytes).ok());
+        self.base_files.borrow_mut().insert(path, loaded.clone());
+        loaded
+    }
 }
 
 pub(super) fn refine(
@@ -107,6 +295,17 @@ pub(super) fn refine(
     let selected_paths: BTreeSet<&str> = selected.keys().copied().collect();
     let invocation_harnesses = plan.and_then(|p| p.harnesses(&selected_paths));
 
+    let mut targets_to_analyze = selected_paths;
+    if let Some(harnesses) = &invocation_harnesses {
+        targets_to_analyze.extend(harnesses.iter().copied());
+    }
+
+    let seed_target_ids: Vec<NodeId> = targets_to_analyze
+        .iter()
+        .filter_map(|path| graph.node_by_path(path))
+        .collect();
+    let reach = Reachability::build(graph, plan, seed_target_ids, modified)?;
+
     let read_base = base.reader()?;
     let links = base.links_at_base();
     let cx = ClosureContext {
@@ -116,16 +315,14 @@ pub(super) fn refine(
         changes,
         inputs,
         plan,
-        modified: &modified,
+        reach,
         seed_nodes: &seed_nodes,
         links: &links,
         read_base: &read_base,
+        manifest_ok: RefCell::new(HashMap::new()),
+        worktree_files: RefCell::new(HashMap::new()),
+        base_files: RefCell::new(HashMap::new()),
     };
-
-    let mut targets_to_analyze = selected_paths;
-    if let Some(harnesses) = &invocation_harnesses {
-        targets_to_analyze.extend(harnesses.iter().copied());
-    }
 
     let mut selected_functions = BTreeMap::new();
     let mut all_harnesses_complete = plan.is_some() && invocation_harnesses.is_some();
@@ -207,40 +404,51 @@ fn analyze_target_closure(
         return None;
     }
 
-    let mut expected_modified = reachable_modified(cx.graph, cx.plan, entry, cx.modified)?;
+    let mut expected_mask = cx.reach.mask(entry)?;
     if let Some(rec) = record {
         for &required in &rec.required_paths {
-            if !cx.modified.contains(required) {
-                return None;
-            }
-            expected_modified.insert(required);
+            expected_mask |= cx.reach.bit(required)?;
         }
     }
-    if is_selected && expected_modified.is_empty() {
+    if is_selected && expected_mask == 0 {
         return None;
     }
-    if !expected_modified.is_empty()
-        && !cx.base.blobs_fit(
-            &expected_modified.iter().copied().collect::<Vec<_>>(),
-            MAX_CONFIG_FILE_BYTES,
-        )
-    {
-        return None;
+    if expected_mask != 0 {
+        let expected_paths = cx.reach.paths_for_mask(expected_mask);
+        if !cx.base.blobs_fit(&expected_paths, MAX_CONFIG_FILE_BYTES) {
+            return None;
+        }
     }
 
     let (closure_roots, extern_deps) =
-        affected_dependency_closure(cx.graph, cx.plan, target, cx.modified)?;
+        affected_dependency_closure(cx.graph, cx.plan, &cx.reach, target)?;
+
+    // Reject opaque crates (custom harness or build.rs) before reading or
+    // parsing any source files in this closure.
+    let mut ordered_roots = Vec::with_capacity(closure_roots.len());
+    for crate_root in closure_roots {
+        let crate_entry = cx.graph.node_by_path(crate_root)?;
+        let dir = crate::rustnames::crate_dir(cx.graph, crate_entry)?;
+        if !cx.crate_manifest_ok(&dir) {
+            return None;
+        }
+        let is_modified_root = cx.reach.bit(crate_root).is_some();
+        ordered_roots.push((crate_root, crate_entry, is_modified_root));
+    }
+    // Parse modified crate roots first so an unsupported syntax/construct in a
+    // shared modified dependency fails fast for every downstream target.
+    ordered_roots.sort_by_key(|(_, _, is_modified_root)| !*is_modified_root);
 
     let isolated_target = is_selected
-        && expected_modified.len() == 1
-        && expected_modified.contains(target)
+        && expected_mask.count_ones() == 1
+        && cx.reach.bit(target) == Some(expected_mask)
         && cx
             .changes
             .iter()
             .filter(|c| c.path == target)
             .all(|c| cx.inputs.test_body_edit(cx.graph, c));
 
-    let mut index = if isolated_target && closure_roots.len() == 1 {
+    let mut index = if isolated_target && ordered_roots.len() == 1 {
         Index::isolated_test_target(target, fixture_reads(cx.root, cx.graph, target))
     } else {
         Index::default()
@@ -251,23 +459,11 @@ fn analyze_target_closure(
 
     let mut budget = MAX_CONFIG_FILE_BYTES;
     let mut seen = HashSet::new();
-    let mut manifests = HashSet::new();
-    let mut covered = BTreeSet::new();
+    let mut covered_mask = 0u128;
     let mut has_docs = false;
 
-    for crate_root in closure_roots {
+    for (crate_root, crate_entry, _) in ordered_roots {
         let doctests = crate_root == target && cx.plan.is_some_and(|p| p.runs_doctests(crate_root));
-        let crate_entry = cx.graph.node_by_path(crate_root)?;
-        let dir = crate::rustnames::crate_dir(cx.graph, crate_entry)?;
-        if manifests.insert(dir.clone()) {
-            let package = cx.root.join(&dir);
-            let manifest =
-                read_regular_file_bounded(package.join("Cargo.toml"), MAX_CONFIG_FILE_BYTES)
-                    .ok()?;
-            if !standard_harness(&manifest) || package.join("build.rs").try_exists().ok()? {
-                return None;
-            }
-        }
         let folder = crate_root.rsplit_once('/').map_or("", |(dir, _)| dir);
         let mut pending = vec![(crate_entry, String::new(), folder.to_owned(), false)];
         while let Some((id, module, dir, cfg_test)) = pending.pop() {
@@ -290,17 +486,16 @@ fn analyze_target_closure(
             if cx.links.iter().any(|link| path == link) {
                 return None;
             }
-            let text = read_regular_file_bounded(cx.root.join(path), budget).ok()?;
-            budget -= text.len() as u64;
+            let text = cx.read_worktree_file(path, &mut budget)?;
             // Rustdoc supplies its own test names. Don't reinterpret a skip
             // substring if it might also have matched a documentation test.
             has_docs |= doctests
                 && ["///", "//!", "/**", "/*!", "doc"]
                     .iter()
                     .any(|marker| text.contains(marker));
-            let old = if cx.modified.contains(path) {
-                covered.insert(path);
-                Some(String::from_utf8((cx.read_base)(path)?).ok()?)
+            let old = if let Some(bit) = cx.reach.bit(path) {
+                covered_mask |= bit;
+                Some(cx.read_base_file(path)?)
             } else {
                 None
             };
@@ -332,55 +527,11 @@ fn analyze_target_closure(
         }
     }
 
-    if covered != expected_modified {
+    if covered_mask != expected_mask {
         return None;
     }
     let outcome = index.finish_target(target, is_selected)?;
     Some((outcome, has_docs))
-}
-
-/// All modified files reachable from `start` through any trace graph edge or
-/// Cargo unit-graph dependency. Returns `None` if an unresolved dependency or
-/// module edge makes reachability incomplete.
-fn reachable_modified<'a>(
-    graph: &'a Graph,
-    plan: Option<&TestPlan>,
-    start: NodeId,
-    modified: &BTreeSet<&'a str>,
-) -> Option<BTreeSet<&'a str>> {
-    let mut found = BTreeSet::new();
-    let mut visited = HashSet::from([start]);
-    let mut pending = vec![start];
-    while let Some(id) = pending.pop() {
-        let path = graph.path(id);
-        if modified.contains(path) {
-            found.insert(path);
-        }
-        for edge in graph.out_edges(id) {
-            match edge.to {
-                Some(to) => {
-                    if !graph.is_external(to) && visited.insert(to) {
-                        pending.push(to);
-                    }
-                }
-                None if matches!(edge.kind(), RefKind::Package | RefKind::Mod) => {
-                    return None;
-                }
-                None => {}
-            }
-        }
-        if let Some(plan) = plan
-            && let Some(deps) = plan.deps(path)
-        {
-            for (dep_path, _) in deps {
-                let to = graph.node_by_path(dep_path)?;
-                if !graph.is_external(to) && visited.insert(to) {
-                    pending.push(to);
-                }
-            }
-        }
-    }
-    Some(found)
 }
 
 /// Workspace crate/target roots reachable from `target` that lie on a path to
@@ -391,8 +542,8 @@ fn reachable_modified<'a>(
 fn affected_dependency_closure<'a>(
     graph: &'a Graph,
     plan: Option<&'a TestPlan>,
+    reach: &Reachability<'_>,
     target: &'a str,
-    modified: &BTreeSet<&'a str>,
 ) -> Option<(BTreeSet<&'a str>, Vec<(&'a str, String, &'a str)>)> {
     let mut roots = BTreeSet::from([target]);
     let mut externs = Vec::new();
@@ -406,9 +557,7 @@ fn affected_dependency_closure<'a>(
                     return None;
                 }
                 let dep_graph_path = graph.path(dep_id);
-                if !reachable_modified(graph, Some(plan), dep_id, modified)?.is_empty()
-                    && roots.insert(dep_graph_path)
-                {
+                if reach.mask(dep_id)? != 0 && roots.insert(dep_graph_path) {
                     pending.push(dep_graph_path);
                 }
             }
@@ -429,9 +578,7 @@ fn affected_dependency_closure<'a>(
                     continue;
                 }
                 let dep_path = graph.path(to);
-                if !reachable_modified(graph, None, to, modified)?.is_empty()
-                    && roots.insert(dep_path)
-                {
+                if reach.mask(to)? != 0 && roots.insert(dep_path) {
                     pending.push(dep_path);
                 }
                 if let Some(name) = edge.specifier.and_then(|label| {

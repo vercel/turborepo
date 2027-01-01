@@ -1917,8 +1917,8 @@ fn shared_opaque_dependency_preserves_fallback_for_clean_dependent() {
         (
             "opaque-ast",
             false,
-            "pub fn r#gen() -> u32 { 1 }\n",
-            "pub fn r#gen() -> u32 { 2 }\n",
+            "macro_rules! def_helper { () => { pub fn helper() -> u32 { 1 } }; }\ndef_helper!();\n",
+            "macro_rules! def_helper { () => { pub fn helper() -> u32 { 2 } }; }\ndef_helper!();\n",
         ),
     ] {
         let (tmp, root) = temp_repo();
@@ -1943,15 +1943,10 @@ fn shared_opaque_dependency_preserves_fallback_for_clean_dependent() {
             "[package]\nname = \"clean\"\nversion = \"0.1.0\"\nedition = \
              \"2021\"\n\n[dependencies]\nopaque-dep = { path = \"../opaque-dep\" }\n",
         );
-        let call = if with_build_rs {
-            "opaque_dep::helper()"
-        } else {
-            "opaque_dep::r#gen()"
-        };
         write(
             &root,
             "crates/clean/src/lib.rs",
-            &format!("#[test] fn caller() {{ {call}; }}\n#[test] fn unrelated() {{ 4; }}\n"),
+            "#[test] fn caller() { opaque_dep::helper(); }\n#[test] fn unrelated() { 4; }\n",
         );
         git(&root, &["init", "-q"]);
         commit(&root, "base");
