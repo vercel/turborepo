@@ -1512,16 +1512,15 @@ mod test {
         .expect("already-deleted file should resolve immediately")
         .unwrap();
 
-        let writer_target = target.clone();
-        let wait_exists = tokio::spawn({
-            let target = target.clone();
-            async move { wait_for_file(&target, WaitAction::Exists).await }
-        });
-        writer_target.create_with_contents("ready").unwrap();
+        let mut wait_exists = std::pin::pin!(wait_for_file(&target, WaitAction::Exists));
+        assert!(
+            futures::poll!(&mut wait_exists).is_pending(),
+            "wait_for_file(Exists) must wait for a watcher notification before creation"
+        );
+        target.create_with_contents("ready").unwrap();
         timeout(Duration::from_secs(2), wait_exists)
             .await
             .expect("wait_for_file(Exists) must observe creation")
-            .unwrap()
             .unwrap();
 
         timeout(
@@ -1532,15 +1531,15 @@ mod test {
         .expect("existing file should resolve immediately")
         .unwrap();
 
-        let wait_deleted = tokio::spawn({
-            let target = target.clone();
-            async move { wait_for_file(&target, WaitAction::Deleted).await }
-        });
+        let mut wait_deleted = std::pin::pin!(wait_for_file(&target, WaitAction::Deleted));
+        assert!(
+            futures::poll!(&mut wait_deleted).is_pending(),
+            "wait_for_file(Deleted) must wait for a watcher notification before removal"
+        );
         target.remove_file().unwrap();
         timeout(Duration::from_secs(2), wait_deleted)
             .await
             .expect("wait_for_file(Deleted) must observe removal")
-            .unwrap()
             .unwrap();
     }
 
