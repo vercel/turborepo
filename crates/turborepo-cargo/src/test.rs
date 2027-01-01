@@ -4866,3 +4866,821 @@ fn test_inputs_bail_out_for_rustflags_cargo_config_build_scripts_and_non_rs_incl
             .is_empty()
     );
 }
+
+#[test]
+fn build_state_shared_build_dir_and_config_isolation() {
+    let (_tmp, root) = tempdir_root();
+    write(&root, &["Cargo.toml"], "[workspace]\nmembers = []\n");
+    write(&root, &["Cargo.lock"], "version = 4\n");
+    let workspace = output_test_workspace(&root);
+    let package = output_test_package();
+    let contributor = CargoContributor::new(root.clone());
+    let package_ctx = task_context(&contributor, &root, "app", "crates/app");
+    let contract = CargoTaskContract::new(root.clone(), package.clone(), Some(workspace.clone()));
+
+    let baseline_io = derived_build_io(
+        &root,
+        workspace.clone(),
+        &toolchain::TaskIOEnvironment::default(),
+    );
+    assert!(HASHED_ENV_VARS.contains(&"CARGO_BUILD_BUILD_DIR"));
+    assert!(
+        baseline_io
+            .env
+            .contains(&"CARGO_BUILD_BUILD_DIR".to_string())
+    );
+    assert_eq!(
+        baseline_io.outputs,
+        toolchain::DerivedOutputs::Resolved(vec!["../../target/debug/app".to_string()])
+    );
+
+    let shared_env = toolchain::TaskIOEnvironment::new(HashMap::from([(
+        "CARGO_BUILD_BUILD_DIR".to_string(),
+        root.join_component("shared-build").to_string(),
+    )]));
+    let shared_io = derived_build_io(&root, workspace.clone(), &shared_env);
+    assert_eq!(
+        shared_io.outputs, baseline_io.outputs,
+        "CARGO_BUILD_BUILD_DIR must not relocate Cargo target outputs"
+    );
+    assert_eq!(
+        cargo_output_layout(
+            &root,
+            &workspace,
+            &package,
+            &toolchain::TaskIOContext {
+                task_args: None,
+                environment: &shared_env,
+            },
+        ),
+        Some(CargoOutputLayout {
+            profile: "debug".to_string(),
+            target: None,
+            target_directory: root.join_component(TARGET_DIR),
+        })
+    );
+
+    let mut command = std::process::Command::new("cargo");
+    command.args(["build", "--package=app", "--locked"]);
+    let baseline_plan = contract
+        .compiler_cache("build", &command, "v1")
+        .expect("clean default build is eligible for compiler cache");
+    assert_eq!(
+        build_state::plan(&root, &workspace, &package, "build", &command, "v1").as_ref(),
+        Some(&baseline_plan)
+    );
+
+    let mut env_shared = std::process::Command::new("cargo");
+    env_shared.args(["build", "--package=app", "--locked"]).env(
+        "CARGO_BUILD_BUILD_DIR",
+        root.join_component("shared-build").as_str(),
+    );
+    assert_eq!(
+        contract.compiler_cache("build", &env_shared, "v1"),
+        None,
+        "CARGO_BUILD_BUILD_DIR disables compiler cache"
+    );
+
+    for config_name in ["config.toml", "config"] {
+        let config_path = root.join_components(&[".cargo", config_name]);
+
+        write(
+            &root,
+            &[".cargo", config_name],
+            "[build]\nbuild-dir = \"shared-build\"\n",
+        );
+        let influence = cargo_config_influence(&root, &CargoHomeEnvironment::default());
+        assert!(!influence.repository_alters_output_layout, "{config_name}");
+        assert!(!influence.repository_config_untracked, "{config_name}");
+        let config_io = contract
+            .derived_task_io(
+                &package_ctx,
+                "build",
+                "../..",
+                &[],
+                true,
+                &toolchain::TaskIOContext {
+                    task_args: None,
+                    environment: &toolchain::TaskIOEnvironment::default(),
+                },
+            )
+            .unwrap();
+        assert_eq!(config_io.outputs, baseline_io.outputs, "{config_name}");
+        assert!(
+            config_io
+                .input_globs
+                .iter()
+                .any(|glob| glob.ends_with(".cargo/config.toml"))
+        );
+
+        for (key, value) in [
+            ("build-dir", "\"shared-build\""),
+            ("rustc-wrapper", "\"sccache\""),
+            ("rustc-workspace-wrapper", "\"clippy-driver\""),
+        ] {
+            write(
+                &root,
+                &[".cargo", config_name],
+                &format!("[build]\n{key} = {value}\n"),
+            );
+            assert_eq!(
+                build_state::plan(&root, &workspace, &package, "build", &command, "v1"),
+                None,
+                "{config_name} [build].{key} disables compiler cache"
+            );
+        }
+
+        std::fs::remove_file(config_path.as_std_path()).unwrap();
+        assert_eq!(
+            build_state::plan(&root, &workspace, &package, "build", &command, "v1").as_ref(),
+            Some(&baseline_plan),
+            "removing {config_name} restores compiler cache eligibility"
+        );
+    }
+}
+
+#[test]
+fn build_state_clean_profile_toggles_offline_and_bailouts() {
+    let (_tmp, root) = tempdir_root();
+    write(&root, &["Cargo.toml"], "[workspace]\nmembers = []\n");
+    write(&root, &["Cargo.lock"], "version = 4\n");
+    let workspace = output_test_workspace(&root);
+    let package = output_test_package();
+
+    let cargo_cmd = |args: &[&str]| {
+        let mut cmd = std::process::Command::new("cargo");
+        cmd.args(args);
+        cmd
+    };
+
+    let debug_test = cargo_cmd(&["test", "--package=app", "--locked"]);
+    let debug_build = cargo_cmd(&["build", "--package=app", "--locked"]);
+    let release_build = cargo_cmd(&["build", "--package=app", "--locked", "--release"]);
+    let ci_build = cargo_cmd(&["build", "--package=app", "--locked", "--profile=ci"]);
+
+    let debug_test_plan =
+        build_state::plan(&root, &workspace, &package, "test", &debug_test, "v1").unwrap();
+    let debug_build_plan =
+        build_state::plan(&root, &workspace, &package, "build", &debug_build, "v1").unwrap();
+    let release_build_plan =
+        build_state::plan(&root, &workspace, &package, "build", &release_build, "v1").unwrap();
+    let ci_build_plan =
+        build_state::plan(&root, &workspace, &package, "build", &ci_build, "v1").unwrap();
+    let distinct_keys: HashSet<_> = [
+        &debug_test_plan.key,
+        &debug_build_plan.key,
+        &release_build_plan.key,
+        &ci_build_plan.key,
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(distinct_keys.len(), 4);
+
+    std::fs::create_dir_all(root.join_components(&["target", "debug"]).as_std_path()).unwrap();
+    assert_eq!(
+        build_state::plan(&root, &workspace, &package, "test", &debug_test, "v1"),
+        None
+    );
+    assert_eq!(
+        build_state::plan(&root, &workspace, &package, "build", &debug_build, "v1"),
+        None
+    );
+    assert_eq!(
+        build_state::plan(&root, &workspace, &package, "build", &release_build, "v1").as_ref(),
+        Some(&release_build_plan)
+    );
+    assert_eq!(
+        build_state::plan(&root, &workspace, &package, "build", &ci_build, "v1").as_ref(),
+        Some(&ci_build_plan)
+    );
+    std::fs::remove_dir_all(root.join_components(&["target", "debug"]).as_std_path()).unwrap();
+
+    write(&root, &["target", "release"], "marker");
+    assert_eq!(
+        build_state::plan(&root, &workspace, &package, "build", &release_build, "v1"),
+        None
+    );
+    assert_eq!(
+        build_state::plan(&root, &workspace, &package, "build", &debug_build, "v1").as_ref(),
+        Some(&debug_build_plan)
+    );
+    std::fs::remove_file(root.join_components(&["target", "release"]).as_std_path()).unwrap();
+
+    #[cfg(unix)]
+    {
+        let dangling = root.join_components(&["target", "ci"]);
+        std::os::unix::fs::symlink(
+            root.join_component("missing").as_std_path(),
+            dangling.as_std_path(),
+        )
+        .unwrap();
+        assert_eq!(
+            build_state::plan(&root, &workspace, &package, "build", &ci_build, "v1"),
+            None,
+            "symlink at target/<profile> must fail closed via symlink_metadata"
+        );
+        assert_eq!(
+            build_state::plan(&root, &workspace, &package, "build", &debug_build, "v1").as_ref(),
+            Some(&debug_build_plan)
+        );
+        std::fs::remove_file(dangling.as_std_path()).unwrap();
+    }
+
+    let ambient_offline = ProbeEnv::default()
+        .var_os("CARGO_NET_OFFLINE")
+        .is_some_and(|v| v == "true");
+    assert_eq!(debug_build_plan.offline, ambient_offline);
+    for flag in ["--offline", "--frozen"] {
+        let cmd = cargo_cmd(&["build", "--package=app", "--locked", flag]);
+        let plan = build_state::plan(&root, &workspace, &package, "build", &cmd, "v1").unwrap();
+        assert!(plan.offline, "{flag} must mark compiler cache plan offline");
+    }
+    for config_name in ["config.toml", "config"] {
+        let path = root.join_components(&[".cargo", config_name]);
+        write(&root, &[".cargo", config_name], "[net]\noffline = false\n");
+        let online =
+            build_state::plan(&root, &workspace, &package, "build", &debug_build, "v1").unwrap();
+        assert_eq!(
+            online.offline, ambient_offline,
+            "{config_name} offline=false"
+        );
+        assert_ne!(
+            online.key, debug_build_plan.key,
+            "benign {config_name} must participate in the compatibility key"
+        );
+        write(&root, &[".cargo", config_name], "[net]\noffline = true\n");
+        let offline =
+            build_state::plan(&root, &workspace, &package, "build", &debug_build, "v1").unwrap();
+        assert!(offline.offline, "{config_name} [net].offline = true");
+        std::fs::remove_file(path.as_std_path()).unwrap();
+    }
+
+    let (_other_tmp, other_root) = tempdir_root();
+    write(&other_root, &["Cargo.toml"], "[workspace]\nmembers = []\n");
+    write(&other_root, &["Cargo.lock"], "version = 4\n");
+    let other_workspace = output_test_workspace(&other_root);
+    for target_dir_value in [
+        "target".to_string(),
+        root.join_component("target").to_string(),
+    ] {
+        let mut with_default = cargo_cmd(&["build", "--package=app", "--locked"]);
+        with_default.env("CARGO_TARGET_DIR", &target_dir_value);
+        let plan =
+            build_state::plan(&root, &workspace, &package, "build", &with_default, "v1").unwrap();
+        assert_eq!(
+            plan.key, debug_build_plan.key,
+            "default CARGO_TARGET_DIR={target_dir_value} must not split compiler cache key"
+        );
+
+        let mut other_with_default = cargo_cmd(&["build", "--package=app", "--locked"]);
+        other_with_default.env(
+            "CARGO_TARGET_DIR",
+            other_root.join_component("target").as_str(),
+        );
+        let other_plan = build_state::plan(
+            &other_root,
+            &other_workspace,
+            &package,
+            "build",
+            &other_with_default,
+            "v1",
+        )
+        .unwrap();
+        assert_eq!(plan.key, other_plan.key);
+    }
+
+    let mut custom_target_arg = cargo_cmd(&[
+        "build",
+        "--package=app",
+        "--locked",
+        "--target=aarch64-apple-darwin",
+    ]);
+    assert_eq!(
+        build_state::plan(
+            &root,
+            &workspace,
+            &package,
+            "build",
+            &custom_target_arg,
+            "v1"
+        ),
+        None
+    );
+    custom_target_arg = cargo_cmd(&["build", "--package=app", "--locked"]);
+    custom_target_arg.env("CARGO_BUILD_TARGET", "aarch64-apple-darwin");
+    assert_eq!(
+        build_state::plan(
+            &root,
+            &workspace,
+            &package,
+            "build",
+            &custom_target_arg,
+            "v1"
+        ),
+        None
+    );
+    let mut custom_target_dir_env = cargo_cmd(&["build", "--package=app", "--locked"]);
+    custom_target_dir_env.env("CARGO_TARGET_DIR", "custom-target");
+    assert_eq!(
+        build_state::plan(
+            &root,
+            &workspace,
+            &package,
+            "build",
+            &custom_target_dir_env,
+            "v1"
+        ),
+        None
+    );
+    let mut custom_workspace = workspace.clone();
+    custom_workspace.target_directory = root.join_component("configured-target");
+    assert_eq!(
+        build_state::plan(
+            &root,
+            &custom_workspace,
+            &package,
+            "build",
+            &debug_build,
+            "v1"
+        ),
+        None
+    );
+
+    for subcommand in ["check", "clippy", "fmt", "run"] {
+        let cmd = cargo_cmd(&[subcommand, "--package=app"]);
+        assert_eq!(
+            build_state::plan(&root, &workspace, &package, subcommand, &cmd, "v1"),
+            None,
+            "subcommand {subcommand} must not use compiler cache"
+        );
+    }
+    let no_workspace_contract = CargoTaskContract::new(root.clone(), package.clone(), None);
+    assert_eq!(
+        no_workspace_contract.compiler_cache("build", &debug_build, "v1"),
+        None
+    );
+    let mut no_compiler = workspace.clone();
+    no_compiler.compiler = None;
+    assert_eq!(
+        build_state::plan(&root, &no_compiler, &package, "build", &debug_build, "v1"),
+        None
+    );
+    let mut unresolved = workspace.clone();
+    unresolved.internal_relationships_resolved = false;
+    assert_eq!(
+        build_state::plan(&root, &unresolved, &package, "build", &debug_build, "v1"),
+        None
+    );
+    for var in [
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "CARGO_BUILD_RUSTC_WRAPPER",
+        "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+        "SCCACHE_DIR",
+        "SCCACHE_CACHE_SIZE",
+    ] {
+        let mut cmd = cargo_cmd(&["build", "--package=app", "--locked"]);
+        cmd.env(var, "custom");
+        assert_eq!(
+            build_state::plan(&root, &workspace, &package, "build", &cmd, "v1"),
+            None,
+            "{var} must disable compiler cache"
+        );
+    }
+    for var in [
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
+    ] {
+        let mut cmd = cargo_cmd(&["build", "--package=app", "--locked"]);
+        cmd.env(var, "-C target-cpu=native");
+        assert_eq!(
+            build_state::plan(&root, &workspace, &package, "build", &cmd, "v1"),
+            None,
+            "{var} with target-cpu=native must disable compiler cache"
+        );
+    }
+    for config_contents in [
+        "[build]\nrustflags = [\"-C\", \"target-cpu=native\"]\n",
+        "[build\ninvalid = toml",
+    ] {
+        write(&root, &[".cargo", "config.toml"], config_contents);
+        assert_eq!(
+            build_state::plan(&root, &workspace, &package, "build", &debug_build, "v1"),
+            None,
+            "{config_contents:?} must disable compiler cache"
+        );
+    }
+    std::fs::remove_file(
+        root.join_components(&[".cargo", "config.toml"])
+            .as_std_path(),
+    )
+    .unwrap();
+
+    write(
+        &root,
+        &["Cargo.toml"],
+        "[workspace]\nmembers = []\n# edited\n",
+    );
+    let edited_manifest =
+        build_state::plan(&root, &workspace, &package, "build", &debug_build, "v1").unwrap();
+    assert_ne!(edited_manifest.key, debug_build_plan.key);
+    std::fs::remove_file(root.join_component("Cargo.lock").as_std_path()).unwrap();
+    assert_eq!(
+        build_state::plan(&root, &workspace, &package, "build", &debug_build, "v1"),
+        None
+    );
+}
+
+#[test]
+fn cargo_output_layout_isolates_profiles_targets_directories_and_rejects_escapes() {
+    let (_tmp, root) = tempdir_root();
+    let contributor = CargoContributor::new(root.clone());
+    let app_ctx = task_context(&contributor, &root, "app", "crates/app");
+    let lib_ctx = task_context(&contributor, &root, "lib-a", "crates/lib-a");
+    let workspace_ctx = task_context(&contributor, &root, "fixture-ws", "");
+
+    let target_dir_cases = [
+        ("target", None, None, "target"),
+        ("configured-target", None, None, "configured-target"),
+        ("configured-target", Some("env-target"), None, "env-target"),
+        (
+            "configured-target",
+            Some("env-target"),
+            Some("cli-target"),
+            "cli-target",
+        ),
+    ];
+    let target_cases = [
+        (None, None, None, "app"),
+        (
+            Some("aarch64-apple-darwin"),
+            None,
+            Some("aarch64-apple-darwin"),
+            "app",
+        ),
+        (
+            Some("aarch64-apple-darwin"),
+            Some("x86_64-pc-windows-msvc"),
+            Some("x86_64-pc-windows-msvc"),
+            "app.exe",
+        ),
+    ];
+    let profile_cases: [(&[&str], &str); 3] = [
+        (&[], "debug"),
+        (&["--release"], "release"),
+        (&["--profile=ci"], "ci"),
+    ];
+
+    let mut seen_outputs = HashSet::new();
+    for (ws_dir, env_dir, cli_dir, expected_dir) in target_dir_cases {
+        let mut workspace = output_test_workspace(&root);
+        workspace.target_directory = root.join_component(ws_dir);
+        let contract = CargoTaskContract::new(root.clone(), output_test_package(), Some(workspace));
+
+        for (env_target, cli_target, expected_target, expected_bin) in target_cases {
+            for (profile_args, expected_profile) in profile_cases {
+                let mut args: Vec<String> =
+                    profile_args.iter().map(|arg| (*arg).to_string()).collect();
+                if let Some(target) = cli_target {
+                    args.push(format!("--target={target}"));
+                }
+                if let Some(dir) = cli_dir {
+                    args.push(format!("--target-dir={dir}"));
+                }
+                let mut env_map = HashMap::new();
+                if let Some(target) = env_target {
+                    env_map.insert("CARGO_BUILD_TARGET".to_string(), target.to_string());
+                }
+                if let Some(dir) = env_dir {
+                    env_map.insert("CARGO_TARGET_DIR".to_string(), dir.to_string());
+                }
+                let environment = toolchain::TaskIOEnvironment::new(env_map);
+                let io = contract
+                    .derived_task_io(
+                        &app_ctx,
+                        "build",
+                        "../..",
+                        &[],
+                        true,
+                        &toolchain::TaskIOContext {
+                            task_args: Some(&args),
+                            environment: &environment,
+                        },
+                    )
+                    .unwrap();
+                let expected = match expected_target {
+                    Some(triple) => {
+                        format!("../../{expected_dir}/{triple}/{expected_profile}/{expected_bin}")
+                    }
+                    None => format!("../../{expected_dir}/{expected_profile}/{expected_bin}"),
+                };
+                assert_eq!(
+                    io.outputs,
+                    toolchain::DerivedOutputs::Resolved(vec![expected.clone()]),
+                    "ws_dir={ws_dir}, env_dir={env_dir:?}, cli_dir={cli_dir:?}, \
+                     env_target={env_target:?}, cli_target={cli_target:?}, \
+                     profile_args={profile_args:?}"
+                );
+                assert!(!expected.contains('*'));
+                assert!(
+                    seen_outputs.insert(expected.clone()),
+                    "distinct layout resolved to overlapping output path {expected}"
+                );
+            }
+        }
+    }
+    assert_eq!(seen_outputs.len(), 4 * 3 * 3);
+
+    let multi_deliverables = [
+        Deliverable {
+            name: "tool".to_string(),
+            kind: DeliverableKind::Bin,
+        },
+        Deliverable {
+            name: "native".to_string(),
+            kind: DeliverableKind::Cdylib,
+        },
+        Deliverable {
+            name: "archive".to_string(),
+            kind: DeliverableKind::Staticlib,
+        },
+    ];
+    for (platform, expected) in [
+        (
+            CargoTargetPlatform::Unix,
+            vec![
+                "../../target/release/tool",
+                "../../target/release/libnative.so",
+                "../../target/release/libarchive.a",
+            ],
+        ),
+        (
+            CargoTargetPlatform::Apple,
+            vec![
+                "../../target/release/tool",
+                "../../target/release/libnative.dylib",
+                "../../target/release/libarchive.a",
+            ],
+        ),
+        (
+            CargoTargetPlatform::WindowsMsvc,
+            vec![
+                "../../target/release/tool.exe",
+                "../../target/release/native.dll",
+                "../../target/release/archive.lib",
+            ],
+        ),
+        (
+            CargoTargetPlatform::WindowsGnu,
+            vec![
+                "../../target/release/tool.exe",
+                "../../target/release/native.dll",
+                "../../target/release/libarchive.a",
+            ],
+        ),
+    ] {
+        assert_eq!(
+            deliverable_output_paths(
+                "../../target",
+                None,
+                "release",
+                platform,
+                &multi_deliverables
+            ),
+            expected
+        );
+    }
+
+    let workspace = output_test_workspace(&root);
+    let package = output_test_package();
+    let empty_env = toolchain::TaskIOEnvironment::default();
+    for bad_dir in [
+        "target/*",
+        "target/?",
+        "target/[a]",
+        "target/{a,b}",
+        "../outside",
+        "nested/../../outside",
+    ] {
+        let cli_args = [format!("--target-dir={bad_dir}")];
+        assert_eq!(
+            cargo_output_layout(
+                &root,
+                &workspace,
+                &package,
+                &toolchain::TaskIOContext {
+                    task_args: Some(&cli_args),
+                    environment: &empty_env,
+                },
+            ),
+            None,
+            "--target-dir={bad_dir} must fail closed"
+        );
+        let env = toolchain::TaskIOEnvironment::new(HashMap::from([(
+            "CARGO_TARGET_DIR".to_string(),
+            bad_dir.to_string(),
+        )]));
+        assert_eq!(
+            cargo_output_layout(
+                &root,
+                &workspace,
+                &package,
+                &toolchain::TaskIOContext {
+                    task_args: None,
+                    environment: &env,
+                },
+            ),
+            None,
+            "CARGO_TARGET_DIR={bad_dir} must fail closed"
+        );
+    }
+
+    #[cfg(any(unix, windows))]
+    {
+        let outside = tempfile::tempdir().unwrap();
+        let link = root.join_component("escape-link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), link.as_std_path()).unwrap();
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link.as_std_path())
+                .arg(outside.path())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let env = toolchain::TaskIOEnvironment::new(HashMap::from([(
+            "CARGO_TARGET_DIR".to_string(),
+            "escape-link/build".to_string(),
+        )]));
+        let io = derived_build_io(&root, workspace.clone(), &env);
+        assert_eq!(io.outputs, toolchain::DerivedOutputs::Unavailable);
+        assert_eq!(io.input_safety, toolchain::DerivedInputSafety::Tracked);
+    }
+
+    let lib_details = CargoPackageDetails {
+        kind: CargoPackageKind::Library,
+        deliverables: Vec::new(),
+        manifest_alters_output_layout: false,
+    };
+    assert_eq!(
+        cargo_task_defaults(&lib_details, "build").cache,
+        Some(false)
+    );
+    let lib_contract = CargoTaskContract::new(root.clone(), lib_details, Some(workspace.clone()));
+    let lib_build = lib_contract
+        .derived_task_io(
+            &lib_ctx,
+            "build",
+            "../..",
+            &[],
+            true,
+            &toolchain::TaskIOContext {
+                task_args: None,
+                environment: &empty_env,
+            },
+        )
+        .unwrap();
+    assert_eq!(lib_build.outputs, toolchain::DerivedOutputs::Unavailable);
+    assert_eq!(
+        lib_build.cache_reason.as_deref(),
+        Some("Cargo library artifacts have no stable outputs for Turborepo to restore")
+    );
+
+    let app_contract = CargoTaskContract::new(root.clone(), package, Some(workspace.clone()));
+    for task in ["test", "check", "lint", "format", "run", "dev"] {
+        let io = app_contract
+            .derived_task_io(
+                &app_ctx,
+                task,
+                "../..",
+                &[],
+                true,
+                &toolchain::TaskIOContext {
+                    task_args: None,
+                    environment: &empty_env,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            io.outputs,
+            toolchain::DerivedOutputs::Resolved(Vec::new()),
+            "entrypoint {task}"
+        );
+        let has_ci = io
+            .env
+            .iter()
+            .any(|var| matches!(var.as_str(), "CI" | "TF_BUILD"));
+        assert_eq!(has_ci, task != "format", "entrypoint {task} CI env gating");
+    }
+
+    let ws_contract = CargoTaskContract::new(
+        root.clone(),
+        CargoPackageDetails {
+            kind: CargoPackageKind::Workspace,
+            deliverables: Vec::new(),
+            manifest_alters_output_layout: false,
+        },
+        Some(workspace),
+    );
+    for task in ["test", "check", "lint", "format"] {
+        let io = ws_contract
+            .derived_task_io(
+                &workspace_ctx,
+                task,
+                "",
+                &[app_ctx.clone(), lib_ctx.clone()],
+                true,
+                &toolchain::TaskIOContext {
+                    task_args: None,
+                    environment: &empty_env,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            io.outputs,
+            toolchain::DerivedOutputs::Resolved(Vec::new()),
+            "workspace {task}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cargo_contributor_discovers_repository_config_target_directory_for_derived_outputs() {
+    let (_tmp, root) = tempdir_root();
+    let cargo_home = root.join_component(".isolated-cargo-home");
+    std::fs::create_dir_all(cargo_home.as_std_path()).unwrap();
+    write_fixture_workspace(&root);
+    write(
+        &root,
+        &[".cargo", "config.toml"],
+        "[build]\ntarget-dir = \"configured-target\"\n",
+    );
+
+    let probe_env =
+        ProbeEnv::from_managed_overrides([("CARGO_HOME".to_string(), cargo_home.to_string())]);
+    let contributor = CargoContributor::new_with_options(root.clone(), true, probe_env.clone());
+    let discovered = contributor.discover_packages().unwrap();
+    let app_contract = discovered
+        .packages()
+        .iter()
+        .cloned()
+        .find_map(|package| {
+            let parts = package.into_parts();
+            (parts.name.as_deref() == Some("app")).then(|| parts.task_contract.unwrap())
+        })
+        .expect("app package discovered");
+    let app_ctx = task_context(&contributor, &root, "app", "crates/app");
+    let lib_ctx = task_context(&contributor, &root, "lib-a", "crates/lib-a");
+    let environment = toolchain::TaskIOEnvironment::default();
+    let io = app_contract
+        .derived_task_io(
+            &app_ctx,
+            "build",
+            "../..",
+            &[lib_ctx],
+            true,
+            &toolchain::TaskIOContext {
+                task_args: None,
+                environment: &environment,
+            },
+        )
+        .unwrap();
+
+    let (_, host_target) = rustc_info(&root, &probe_env).unwrap();
+    let platform = target_platform(&host_target).unwrap();
+    let basename = deliverable_basename(
+        &Deliverable {
+            name: "app".to_string(),
+            kind: DeliverableKind::Bin,
+        },
+        platform,
+    );
+    assert_eq!(
+        io.outputs,
+        toolchain::DerivedOutputs::Resolved(vec![format!(
+            "../../configured-target/debug/{basename}"
+        )])
+    );
+    assert_eq!(io.input_safety, toolchain::DerivedInputSafety::Tracked);
+    assert!(
+        io.input_globs
+            .contains(&"../../.cargo/config.toml".to_string())
+    );
+
+    let mut build_cmd = std::process::Command::new("cargo");
+    build_cmd.args(["build", "--package=app", "--locked"]);
+    assert_eq!(
+        app_contract
+            .execution_contract()
+            .unwrap()
+            .compiler_cache("build", &build_cmd, "v1"),
+        None,
+        "non-default target-dir from .cargo/config.toml disables compiler cache"
+    );
+}
