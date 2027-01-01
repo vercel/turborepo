@@ -1264,6 +1264,24 @@ async fn test_non_pty_resize_is_noop_and_preserves_output_and_exit() {
     );
 }
 
+async fn wait_for_graceful_shutdown_start(reader: &OutputReader) {
+    // On Unix, graceful shutdown delivers SIGINT to the process group, so
+    // sleep_5_ignore.js prints an explicit acknowledgement. On Windows,
+    // Child::spawn configures piped children with wrapper_ctrl_c=false
+    // (WindowsInterrupt::External), which sends no signal to the child.
+    #[cfg(unix)]
+    {
+        reader
+            .wait_for("received SIGINT, ignoring", Duration::from_secs(5))
+            .await;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = reader;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[test_case(false)]
 #[test_case(TEST_PTY)]
 #[tokio::test]
@@ -1294,9 +1312,7 @@ async fn test_resize_during_graceful_shutdown_and_kill(use_pty: bool) {
     let shutdown =
         tokio::spawn(async move { shutdown_child.shutdown(ShutdownStyle::Graceful(None)).await });
 
-    reader
-        .wait_for("received SIGINT, ignoring", Duration::from_secs(5))
-        .await;
+    wait_for_graceful_shutdown_start(&reader).await;
     child.resize(30, 100);
     tokio::task::yield_now().await;
     assert!(
@@ -1319,9 +1335,14 @@ async fn test_resize_during_graceful_shutdown_keeps_timeout(use_pty: bool) {
     let script = find_script_dir().join_component("sleep_5_ignore.js");
     let mut cmd = Command::new("node");
     cmd.args([script.as_std_path()]);
+    let timeout = if cfg!(unix) {
+        Duration::from_millis(500)
+    } else {
+        Duration::from_millis(1000)
+    };
     let child = Child::spawn(
         cmd,
-        ShutdownStyle::Graceful(Some(Duration::from_millis(500))),
+        ShutdownStyle::Graceful(Some(timeout)),
         use_pty.then(PtySize::default),
     )
     .unwrap();
@@ -1340,13 +1361,11 @@ async fn test_resize_during_graceful_shutdown_keeps_timeout(use_pty: bool) {
     let mut shutdown_child = child.clone();
     let shutdown = tokio::spawn(async move {
         shutdown_child
-            .shutdown(ShutdownStyle::Graceful(Some(Duration::from_millis(500))))
+            .shutdown(ShutdownStyle::Graceful(Some(timeout)))
             .await
     });
 
-    reader
-        .wait_for("received SIGINT, ignoring", Duration::from_secs(5))
-        .await;
+    wait_for_graceful_shutdown_start(&reader).await;
     child.resize(30, 100);
     tokio::task::yield_now().await;
     assert!(
