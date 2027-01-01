@@ -8,7 +8,7 @@ use std::{
 };
 
 use dashmap::DashMap;
-use hyper::{Request, Response, StatusCode, body::Incoming, header::HOST, upgrade::Upgraded};
+use hyper::{Request, Response, StatusCode, body::Incoming, upgrade::Upgraded};
 use hyper_util::rt::TokioIo;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -19,7 +19,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     ProxyError,
-    headers::validated_host_header,
+    headers::prepare_forwarded_request,
     http::{BoxedBody, HttpClient, handle_forward_result},
     http_router::RouteMatch,
 };
@@ -82,7 +82,7 @@ async fn forward_websocket(
     ws_ctx: WebSocketContext,
     http_client: HttpClient,
 ) -> Result<Response<Incoming>, Box<dyn std::error::Error + Send + Sync>> {
-    prepare_websocket_request(&mut req, port, remote_addr)?;
+    prepare_forwarded_request(&mut req, port, remote_addr)?;
 
     let mut response = http_client.request(req).await?;
 
@@ -106,33 +106,6 @@ async fn forward_websocket(
     }
 
     Ok(response)
-}
-
-fn prepare_websocket_request<T>(
-    req: &mut Request<T>,
-    port: u16,
-    remote_addr: SocketAddr,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let target_uri = format!(
-        "http://localhost:{}{}",
-        port,
-        req.uri()
-            .path_and_query()
-            .map(|pq| pq.as_str())
-            .unwrap_or("/")
-    );
-
-    let original_host = validated_host_header(req)?.to_string();
-
-    let headers = req.headers_mut();
-    headers.insert(HOST, format!("localhost:{port}").parse()?);
-    headers.insert("X-Forwarded-For", remote_addr.ip().to_string().parse()?);
-    headers.insert("X-Forwarded-Proto", "http".parse()?);
-    headers.insert("X-Forwarded-Host", original_host.parse()?);
-
-    *req.uri_mut() = target_uri.parse()?;
-
-    Ok(())
 }
 
 fn spawn_websocket_proxy(
@@ -513,171 +486,257 @@ fn cleanup_websocket_connection(
 mod tests {
     use std::sync::atomic::AtomicUsize;
 
-    use hyper::header::HOST;
+    use proptest::prelude::*;
     use tokio::sync::broadcast;
 
     use super::*;
 
-    #[test]
-    fn test_websocket_handle_creation() {
-        let (tx, _rx) = broadcast::channel(1);
-        let _handle = WebSocketHandle { shutdown_tx: tx };
+    #[derive(Debug, Clone)]
+    struct SyntheticFrame {
+        first_byte: u8,
+        masked: bool,
+        length_encoding: u8,
+        payload_len: usize,
     }
 
-    #[test]
-    fn test_websocket_handle_clone() {
-        let (tx, _rx) = broadcast::channel(1);
-        let handle = WebSocketHandle { shutdown_tx: tx };
-
-        let _cloned = handle.clone();
+    impl SyntheticFrame {
+        fn encode(&self) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.push(self.first_byte);
+            let mask_bit = if self.masked { 0x80 } else { 0x00 };
+            match self.length_encoding {
+                126 => {
+                    out.push(mask_bit | 126);
+                    out.extend_from_slice(&(self.payload_len as u16).to_be_bytes());
+                }
+                127 => {
+                    out.push(mask_bit | 127);
+                    out.extend_from_slice(&(self.payload_len as u64).to_be_bytes());
+                }
+                _ => {
+                    out.push(mask_bit | (self.payload_len as u8));
+                }
+            }
+            if self.masked {
+                out.extend_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+            }
+            out.extend(std::iter::repeat_n(0x5a, self.payload_len));
+            out
+        }
     }
 
-    #[tokio::test]
-    async fn test_websocket_counter_increment() {
-        let counter = Arc::new(AtomicUsize::new(0));
+    fn arb_synthetic_frame() -> impl Strategy<Value = SyntheticFrame> {
+        let valid_opcodes = [0x0u8, 0x1, 0x2, 0x8, 0x9, 0xa];
+        let first_byte = (
+            any::<bool>(),
+            any::<bool>(),
+            proptest::sample::select(valid_opcodes.to_vec()),
+        )
+            .prop_map(|(fin, rsv1, opcode)| {
+                (if fin { 0x80 } else { 0x00 }) | (if rsv1 { 0x40 } else { 0x00 }) | opcode
+            });
 
-        let id1 = counter.fetch_add(1, Ordering::SeqCst);
-        let id2 = counter.fetch_add(1, Ordering::SeqCst);
-        let id3 = counter.fetch_add(1, Ordering::SeqCst);
+        let length_spec = prop_oneof![
+            5 => (0usize..=125).prop_map(|len| (0u8, len)),
+            2 => (0usize..=260).prop_map(|len| (126u8, len)),
+            1 => (0usize..=260).prop_map(|len| (127u8, len)),
+        ];
 
-        assert_eq!(id1, 0);
-        assert_eq!(id2, 1);
-        assert_eq!(id3, 2);
-    }
-
-    #[tokio::test]
-    async fn test_websocket_handles_management() {
-        let ws_handles: Arc<DashMap<usize, WebSocketHandle>> = Arc::new(DashMap::new());
-        let (tx, _rx) = broadcast::channel(1);
-
-        ws_handles.insert(
-            1,
-            WebSocketHandle {
-                shutdown_tx: tx.clone(),
+        (first_byte, any::<bool>(), length_spec).prop_map(
+            |(first_byte, masked, (length_encoding, payload_len))| SyntheticFrame {
+                first_byte,
+                masked,
+                length_encoding,
+                payload_len,
             },
-        );
-        ws_handles.insert(
-            2,
-            WebSocketHandle {
-                shutdown_tx: tx.clone(),
-            },
-        );
-
-        assert_eq!(ws_handles.len(), 2);
-
-        ws_handles.remove(&1);
-
-        assert_eq!(ws_handles.len(), 1);
-        assert!(ws_handles.contains_key(&2));
+        )
     }
 
     #[tokio::test]
-    async fn test_max_websocket_connections() {
-        assert_eq!(MAX_WEBSOCKET_CONNECTIONS, 1000);
-
+    async fn test_websocket_connection_limit_and_upgrade_failure_cleanup() {
         let ws_handles: Arc<DashMap<usize, WebSocketHandle>> = Arc::new(DashMap::new());
-        let (tx, _rx) = broadcast::channel(1);
+        let ws_id_counter = Arc::new(AtomicUsize::new(0));
+        let connection_count = Arc::new(AtomicUsize::new(MAX_WEBSOCKET_CONNECTIONS));
+        let remote_addr: SocketAddr = "127.0.0.1:12345".parse().unwrap();
 
-        for i in 0..MAX_WEBSOCKET_CONNECTIONS {
-            ws_handles.insert(
-                i,
-                WebSocketHandle {
-                    shutdown_tx: tx.clone(),
-                },
-            );
-        }
-
-        assert_eq!(ws_handles.len(), MAX_WEBSOCKET_CONNECTIONS);
-    }
-
-    #[tokio::test]
-    async fn test_websocket_handle_shutdown_signal() {
-        let (tx, mut rx) = broadcast::channel(1);
-        let _handle = WebSocketHandle {
-            shutdown_tx: tx.clone(),
-        };
-
-        tokio::spawn(async move {
-            tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-            let _ = tx.send(());
-        });
-
-        let result = tokio::time::timeout(WEBSOCKET_CLOSE_DELAY, rx.recv()).await;
-
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_ws_id_counter_concurrent_access() {
-        let counter = Arc::new(AtomicUsize::new(0));
-        let mut handles = vec![];
-
-        for _ in 0..10 {
-            let counter_clone = counter.clone();
-            let handle = tokio::spawn(async move { counter_clone.fetch_add(1, Ordering::SeqCst) });
-            handles.push(handle);
-        }
-
-        let mut ids = vec![];
-        for handle in handles {
-            ids.push(handle.await.unwrap());
-        }
-
-        ids.sort();
-        assert_eq!(ids.len(), 10);
-        assert_eq!(*ids.first().unwrap(), 0);
-        assert_eq!(*ids.last().unwrap(), 9);
-    }
-
-    #[test]
-    fn test_prepare_websocket_request_uses_validated_host_header() {
-        let remote_addr = "127.0.0.1:12345".parse().unwrap();
-        let mut req = Request::builder()
-            .uri("/ws?token=1")
-            .header(HOST, "localhost:3024")
-            .body(())
-            .unwrap();
-
-        prepare_websocket_request(&mut req, 3000, remote_addr).unwrap();
-
-        assert_eq!(req.uri().to_string(), "http://localhost:3000/ws?token=1");
-        assert_eq!(
-            req.headers().get(HOST).and_then(|host| host.to_str().ok()),
-            Some("localhost:3000")
+        let mut req_a = Request::new(());
+        let mut req_b = Request::new(());
+        let err = spawn_websocket_proxy(
+            Arc::from("web"),
+            remote_addr,
+            hyper::upgrade::on(&mut req_a),
+            hyper::upgrade::on(&mut req_b),
+            ws_handles.clone(),
+            ws_id_counter.clone(),
+            connection_count.clone(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("WebSocket connection limit reached")
         );
         assert_eq!(
-            req.headers()
-                .get("X-Forwarded-Host")
-                .and_then(|host| host.to_str().ok()),
-            Some("localhost:3024")
+            connection_count.load(Ordering::SeqCst),
+            MAX_WEBSOCKET_CONNECTIONS
         );
+        assert!(ws_handles.is_empty());
+
+        // One slot free: spawn reserves the slot, then upgrade failure cleans up both
+        // handle and count.
+        connection_count.store(MAX_WEBSOCKET_CONNECTIONS - 1, Ordering::SeqCst);
+        let mut req_c = Request::new(());
+        let mut req_d = Request::new(());
+        spawn_websocket_proxy(
+            Arc::from("web"),
+            remote_addr,
+            hyper::upgrade::on(&mut req_c),
+            hyper::upgrade::on(&mut req_d),
+            ws_handles.clone(),
+            ws_id_counter.clone(),
+            connection_count.clone(),
+        )
+        .expect("slot below limit should be accepted");
+
+        // Wait briefly for the spawned upgrade-failure cleanup task to run.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while connection_count.load(Ordering::SeqCst) != MAX_WEBSOCKET_CONNECTIONS - 1
+                || !ws_handles.is_empty()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("failed upgrade should release connection slot and handle");
+
+        // Direct cleanup helper decrements count and removes the registered id.
+        let (tx, _rx) = broadcast::channel(1);
+        ws_handles.insert(7, WebSocketHandle { shutdown_tx: tx });
+        connection_count.store(3, Ordering::SeqCst);
+        cleanup_websocket_connection(&ws_handles, 7, "web", connection_count.clone());
+        assert!(!ws_handles.contains_key(&7));
+        assert_eq!(connection_count.load(Ordering::SeqCst), 2);
     }
 
     #[test]
-    fn test_prepare_websocket_request_rejects_invalid_host_header() {
-        let remote_addr = "127.0.0.1:12345".parse().unwrap();
-        let mut req = Request::builder()
-            .uri("http://localhost:3024/ws")
-            .header(HOST, "example.com:3024")
-            .body(())
-            .unwrap();
+    fn test_frame_tracker_header_encodings_and_raw_fallback() {
+        // 0-byte unmasked & masked control frames return to boundary immediately after
+        // header.
+        for frame in [vec![0x89, 0x00], vec![0x88, 0x80, 0x01, 0x02, 0x03, 0x04]] {
+            let mut tracker = FrameTracker::default();
+            for (idx, &byte) in frame.iter().enumerate() {
+                tracker.advance(&[byte]);
+                let is_end = idx + 1 == frame.len();
+                assert_eq!(
+                    tracker.is_boundary(),
+                    is_end,
+                    "frame={frame:?} offset={idx}"
+                );
+            }
+        }
 
-        let err = prepare_websocket_request(&mut req, 3000, remote_addr).unwrap_err();
+        // 14-byte masked 64-bit length header split one byte at a time.
+        let frame14 = SyntheticFrame {
+            first_byte: 0xC2, // FIN + RSV1 + Binary
+            masked: true,
+            length_encoding: 127,
+            payload_len: 5,
+        }
+        .encode();
+        assert_eq!(frame14.len(), 14 + 5);
+        let mut tracker = FrameTracker::default();
+        for (idx, &byte) in frame14.iter().enumerate() {
+            tracker.advance(&[byte]);
+            assert_eq!(tracker.is_boundary(), idx + 1 == frame14.len());
+        }
 
-        assert!(err.to_string().contains("Invalid host header"));
+        // Invalid opcodes and RSV2/RSV3 transition permanently to raw mode.
+        let mut raw_triggers = Vec::new();
+        for opcode in [0x3u8, 0x4, 0x5, 0x6, 0x7, 0xb, 0xc, 0xd, 0xe, 0xf] {
+            raw_triggers.push(0x80 | opcode);
+        }
+        raw_triggers.push(0x81 | 0x20); // RSV2
+        raw_triggers.push(0x81 | 0x10); // RSV3
+        raw_triggers.push(0x81 | 0x30); // RSV2 + RSV3
+
+        for first in raw_triggers {
+            let mut tracker = FrameTracker::default();
+            tracker.advance(&[first]);
+            assert!(!tracker.is_boundary(), "1 byte cannot determine raw mode");
+            let consumed = tracker.advance_to_boundary(&[0x05, b'h', b'e', b'l', b'l', b'o']);
+            assert_eq!(consumed, 6, "first={first:#04x}");
+            assert!(tracker.is_boundary(), "first={first:#04x}");
+            assert_eq!(tracker.advance_to_boundary(b"more-raw"), 8);
+        }
     }
 
-    #[test]
-    fn test_prepare_websocket_request_requires_host_header() {
-        let remote_addr = "127.0.0.1:12345".parse().unwrap();
-        let mut req = Request::builder()
-            .uri("http://localhost:3024/ws")
-            .body(())
-            .unwrap();
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
 
-        let err = prepare_websocket_request(&mut req, 3000, remote_addr).unwrap_err();
+        #[test]
+        fn proptest_frame_tracker_boundary_and_drain_transitions(
+            frames in prop::collection::vec(arb_synthetic_frame(), 1..=5),
+            chunk_sizes in prop::collection::vec(1usize..=19, 1..=32),
+            cut_seed in any::<usize>(),
+        ) {
+            let mut stream = Vec::new();
+            let mut boundaries = Vec::with_capacity(frames.len());
+            for frame in &frames {
+                stream.extend_from_slice(&frame.encode());
+                boundaries.push(stream.len());
+            }
 
-        assert!(err.to_string().contains("Missing Host header"));
+            // 1. Streaming via advance() across arbitrary chunk splits tracks exact boundaries.
+            let mut tracker = FrameTracker::default();
+            prop_assert!(tracker.is_boundary());
+            let mut pos = 0;
+            let mut chunk_iter = chunk_sizes.iter().copied().cycle();
+            while pos < stream.len() {
+                let step = chunk_iter.next().unwrap().min(stream.len() - pos);
+                tracker.advance(&stream[pos..pos + step]);
+                pos += step;
+                let expected_boundary = boundaries.contains(&pos);
+                prop_assert_eq!(tracker.is_boundary(), expected_boundary);
+            }
+
+            // 2. Cutting at any interior byte of frame k and draining via advance_to_boundary()
+            // writes exactly through boundaries[k] and never leaks frame k+1.
+            let cut = cut_seed % stream.len();
+            let mut drain_tracker = FrameTracker::default();
+            drain_tracker.advance(&stream[..cut]);
+            if boundaries.contains(&cut) || cut == 0 {
+                prop_assert!(drain_tracker.is_boundary());
+                prop_assert_eq!(drain_tracker.advance_to_boundary(&stream[cut..]), 0);
+            } else {
+                prop_assert!(!drain_tracker.is_boundary());
+                let frame_end = *boundaries.iter().find(|&&b| b > cut).unwrap();
+                let mut written = 0usize;
+                let mut cursor = cut;
+                let mut drain_chunks = chunk_sizes.iter().copied().cycle();
+                while !drain_tracker.is_boundary() {
+                    let step = drain_chunks.next().unwrap().min(stream.len() - cursor);
+                    let take = drain_tracker.advance_to_boundary(&stream[cursor..cursor + step]);
+                    written += take;
+                    cursor += step;
+                }
+                prop_assert_eq!(cut + written, frame_end);
+                prop_assert!(drain_tracker.is_boundary());
+            }
+        }
+    }
+
+    async fn read_to_eof_with_timeout(reader: &mut tokio::io::DuplexStream) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut buffer = [0u8; 64];
+        loop {
+            match tokio::time::timeout(Duration::from_secs(2), reader.read(&mut buffer))
+                .await
+                .expect("timed out reading relayed bytes")
+            {
+                Ok(0) => return out,
+                Ok(read) => out.extend_from_slice(&buffer[..read]),
+                Err(error) => panic!("read forwarded bytes: {error}"),
+            }
+        }
     }
 
     async fn assert_shutdown_waits_for_unfinished_frame(first_byte: u8) {
@@ -691,7 +750,6 @@ mod tests {
             false,
         ));
 
-        // An eight-byte payload sent as two TCP-like writes.
         source_writer.write_all(&[first_byte, 0x08]).await.unwrap();
         source_writer.write_all(b"abcd").await.unwrap();
         source_writer.flush().await.unwrap();
@@ -705,18 +763,7 @@ mod tests {
         source_writer.write_all(b"efgh").await.unwrap();
         source_writer.flush().await.unwrap();
 
-        let mut rest = Vec::new();
-        let mut buffer = [0u8; 64];
-        loop {
-            match tokio::time::timeout(Duration::from_secs(2), dest_reader.read(&mut buffer))
-                .await
-                .expect("timed out waiting for forwarded frame and close")
-            {
-                Ok(0) => break,
-                Ok(read) => rest.extend_from_slice(&buffer[..read]),
-                Err(error) => panic!("read forwarded bytes: {error}"),
-            }
-        }
+        let rest = read_to_eof_with_timeout(&mut dest_reader).await;
         assert_eq!(rest, b"efgh\x88\x02\x03\xe8");
         tokio::time::timeout(Duration::from_secs(2), relay)
             .await
@@ -725,85 +772,161 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shutdown_close_frame_waits_for_unfinished_frame() {
-        assert_shutdown_waits_for_unfinished_frame(0x81).await;
-    }
+    async fn test_relay_direction_shutdown_close_transitions() {
+        let idle_unmasked = async {
+            let (_source_writer, source_reader) = tokio::io::duplex(64);
+            let (dest_writer, mut dest_reader) = tokio::io::duplex(64);
+            let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+            let relay = tokio::spawn(relay_direction(
+                source_reader,
+                dest_writer,
+                shutdown_rx,
+                false,
+            ));
 
-    #[tokio::test]
-    async fn shutdown_close_frame_waits_for_unfinished_compressed_frame() {
-        assert_shutdown_waits_for_unfinished_frame(0xC1).await;
-    }
+            let _ = shutdown_tx.send(());
+            let close = read_to_eof_with_timeout(&mut dest_reader).await;
+            assert_eq!(close, [0x88, 0x02, 0x03, 0xe8]);
+            relay.await.expect("relay task join");
+        };
 
-    #[tokio::test]
-    async fn shutdown_close_frame_waits_for_unfinished_control_frame() {
-        assert_shutdown_waits_for_unfinished_frame(0x89).await;
-    }
+        let idle_masked = async {
+            let (_source_writer, source_reader) = tokio::io::duplex(64);
+            let (dest_writer, mut dest_reader) = tokio::io::duplex(64);
+            let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+            let relay = tokio::spawn(relay_direction(
+                source_reader,
+                dest_writer,
+                shutdown_rx,
+                true,
+            ));
 
-    #[tokio::test]
-    async fn shutdown_close_frame_waits_for_unfinished_header() {
-        let (mut source_writer, source_reader) = tokio::io::duplex(64);
-        let (dest_writer, mut dest_reader) = tokio::io::duplex(64);
-        let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
-        let relay = tokio::spawn(relay_direction(
-            source_reader,
-            dest_writer,
-            shutdown_rx,
-            false,
-        ));
+            let _ = shutdown_tx.send(());
+            let close = read_to_eof_with_timeout(&mut dest_reader).await;
+            assert_eq!(close.len(), 8);
+            assert_eq!(&close[..2], &[0x88, 0x82]);
+            assert_eq!(close[6], 0x03 ^ close[2]);
+            assert_eq!(close[7], 0xe8 ^ close[3]);
+            relay.await.expect("relay task join");
+        };
 
-        source_writer.write_all(&[0xC1]).await.unwrap();
-        source_writer.flush().await.unwrap();
-        let mut first = [0u8; 1];
-        dest_reader.read_exact(&mut first).await.unwrap();
-        assert_eq!(first, [0xC1]);
+        let unfinished_header = async {
+            let (mut source_writer, source_reader) = tokio::io::duplex(64);
+            let (dest_writer, mut dest_reader) = tokio::io::duplex(64);
+            let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+            let relay = tokio::spawn(relay_direction(
+                source_reader,
+                dest_writer,
+                shutdown_rx,
+                false,
+            ));
 
-        let _ = shutdown_tx.send(());
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        source_writer.write_all(&[0x02, b'h', b'i']).await.unwrap();
-        source_writer.flush().await.unwrap();
+            source_writer.write_all(&[0xC1]).await.unwrap();
+            source_writer.flush().await.unwrap();
+            let mut first = [0u8; 1];
+            dest_reader.read_exact(&mut first).await.unwrap();
+            assert_eq!(first, [0xC1]);
 
-        let mut rest = Vec::new();
-        let mut buffer = [0u8; 64];
-        loop {
-            match tokio::time::timeout(Duration::from_secs(2), dest_reader.read(&mut buffer))
+            let _ = shutdown_tx.send(());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            source_writer.write_all(&[0x02, b'h', b'i']).await.unwrap();
+            source_writer.flush().await.unwrap();
+
+            let rest = read_to_eof_with_timeout(&mut dest_reader).await;
+            assert_eq!(rest, b"\x02hi\x88\x02\x03\xe8");
+            relay.await.expect("relay task join");
+        };
+
+        let drain_stops_at_boundary = async {
+            let (mut source_writer, source_reader) = tokio::io::duplex(64);
+            let (dest_writer, mut dest_reader) = tokio::io::duplex(64);
+            let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+            let relay = tokio::spawn(relay_direction(
+                source_reader,
+                dest_writer,
+                shutdown_rx,
+                false,
+            ));
+
+            source_writer
+                .write_all(&[0xC1, 0x08, b'a', b'b', b'c', b'd'])
                 .await
-                .expect("timed out waiting for forwarded frame and close")
-            {
-                Ok(0) => break,
-                Ok(read) => rest.extend_from_slice(&buffer[..read]),
-                Err(error) => panic!("read forwarded bytes: {error}"),
-            }
-        }
-        assert_eq!(rest, b"\x02hi\x88\x02\x03\xe8");
-        tokio::time::timeout(Duration::from_secs(2), relay)
-            .await
-            .expect("relay finishes")
-            .expect("relay task join");
-    }
+                .unwrap();
+            source_writer.flush().await.unwrap();
+            let mut forwarded = [0u8; 6];
+            dest_reader.read_exact(&mut forwarded).await.unwrap();
+            assert_eq!(&forwarded[2..], b"abcd");
 
-    #[tokio::test]
-    async fn shutdown_close_frame_sent_when_idle() {
-        let (_source_writer, source_reader) = tokio::io::duplex(64);
-        let (dest_writer, mut dest_reader) = tokio::io::duplex(64);
-        let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
-        let relay = tokio::spawn(relay_direction(
-            source_reader,
-            dest_writer,
-            shutdown_rx,
-            false,
-        ));
+            let _ = shutdown_tx.send(());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            source_writer
+                .write_all(b"efgh\x81\x02xy\x81\x02zz")
+                .await
+                .unwrap();
+            source_writer.flush().await.unwrap();
 
-        let _ = shutdown_tx.send(());
-        let mut close = [0u8; 4];
-        tokio::time::timeout(Duration::from_secs(2), dest_reader.read_exact(&mut close))
-            .await
-            .expect("timed out waiting for close")
-            .unwrap();
-        assert_eq!(close, [0x88, 0x02, 0x03, 0xe8]);
-        tokio::time::timeout(Duration::from_secs(2), relay)
-            .await
-            .expect("relay finishes")
-            .expect("relay task join");
+            let rest = read_to_eof_with_timeout(&mut dest_reader).await;
+            assert_eq!(rest, b"efgh\x88\x02\x03\xe8");
+            relay.await.expect("relay task join");
+        };
+
+        let raw_fallback = async {
+            let (mut source_writer, source_reader) = tokio::io::duplex(64);
+            let (dest_writer, mut dest_reader) = tokio::io::duplex(64);
+            let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+            let relay = tokio::spawn(relay_direction(
+                source_reader,
+                dest_writer,
+                shutdown_rx,
+                false,
+            ));
+
+            source_writer.write_all(b"opaque").await.unwrap();
+            source_writer.flush().await.unwrap();
+            let mut forwarded = [0u8; 6];
+            dest_reader.read_exact(&mut forwarded).await.unwrap();
+            assert_eq!(&forwarded, b"opaque");
+
+            let _ = shutdown_tx.send(());
+            let rest = read_to_eof_with_timeout(&mut dest_reader).await;
+            assert_eq!(rest, b"\x88\x02\x03\xe8");
+            relay.await.expect("relay task join");
+        };
+
+        let peer_eof_without_shutdown = async {
+            let (mut source_writer, source_reader) = tokio::io::duplex(64);
+            let (dest_writer, mut dest_reader) = tokio::io::duplex(64);
+            let (_shutdown_tx, shutdown_rx) = broadcast::channel(1);
+            let relay = tokio::spawn(relay_direction(
+                source_reader,
+                dest_writer,
+                shutdown_rx,
+                false,
+            ));
+
+            source_writer
+                .write_all(&[0x81, 0x02, b'o', b'k'])
+                .await
+                .unwrap();
+            source_writer.shutdown().await.unwrap();
+            drop(source_writer);
+
+            let out = read_to_eof_with_timeout(&mut dest_reader).await;
+            assert_eq!(out, [0x81, 0x02, b'o', b'k']);
+            relay.await.expect("relay task join");
+        };
+
+        tokio::join!(
+            idle_unmasked,
+            idle_masked,
+            assert_shutdown_waits_for_unfinished_frame(0x81),
+            assert_shutdown_waits_for_unfinished_frame(0xC1),
+            assert_shutdown_waits_for_unfinished_frame(0x89),
+            unfinished_header,
+            drain_stops_at_boundary,
+            raw_fallback,
+            peer_eof_without_shutdown,
+        );
     }
 
     #[tokio::test]
@@ -837,54 +960,6 @@ mod tests {
             rest.is_empty(),
             "close frame injected into unfinished frame: {rest:?}"
         );
-        tokio::time::timeout(Duration::from_secs(2), relay)
-            .await
-            .expect("relay finishes")
-            .expect("relay task join");
-    }
-
-    #[tokio::test]
-    async fn shutdown_drain_stops_at_next_frame_boundary() {
-        let (mut source_writer, source_reader) = tokio::io::duplex(64);
-        let (dest_writer, mut dest_reader) = tokio::io::duplex(64);
-        let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
-        let relay = tokio::spawn(relay_direction(
-            source_reader,
-            dest_writer,
-            shutdown_rx,
-            false,
-        ));
-
-        source_writer
-            .write_all(&[0xC1, 0x08, b'a', b'b', b'c', b'd'])
-            .await
-            .unwrap();
-        source_writer.flush().await.unwrap();
-        let mut forwarded = [0u8; 6];
-        dest_reader.read_exact(&mut forwarded).await.unwrap();
-        assert_eq!(&forwarded[2..], b"abcd");
-
-        let _ = shutdown_tx.send(());
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        source_writer
-            .write_all(b"efgh\x81\x02xy\x81\x02zz")
-            .await
-            .unwrap();
-        source_writer.flush().await.unwrap();
-
-        let mut rest = Vec::new();
-        let mut buffer = [0u8; 64];
-        loop {
-            match tokio::time::timeout(Duration::from_secs(2), dest_reader.read(&mut buffer))
-                .await
-                .expect("timed out waiting for forwarded frame and close")
-            {
-                Ok(0) => break,
-                Ok(read) => rest.extend_from_slice(&buffer[..read]),
-                Err(error) => panic!("read forwarded bytes: {error}"),
-            }
-        }
-        assert_eq!(rest, b"efgh\x88\x02\x03\xe8");
         tokio::time::timeout(Duration::from_secs(2), relay)
             .await
             .expect("relay finishes")
