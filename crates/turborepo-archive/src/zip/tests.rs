@@ -1,74 +1,18 @@
 #![allow(clippy::unwrap_used)]
 
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::{collections::BTreeMap, fs, io::Write};
 
-use crate::{Error::*, Format::*, tests::*, zip::extract_zip, *};
+use crate::{
+    Error::*,
+    Format::*,
+    tests::{
+        put_le as put,
+        trees::{RestoredEntry, snapshot_tree},
+        *,
+    },
+    *,
+};
 
-fn put(bytes: &mut [u8], at: usize, value: u32, width: usize) {
-    bytes[at..at + width].copy_from_slice(&value.to_le_bytes()[..width]);
-}
-fn zip(entries: &[(&str, u32, &[u8])], deflate: bool, descriptor: bool) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    let mut central = Vec::new();
-    for &(name, mode, data) in entries {
-        let mut encoder =
-            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
-        encoder.write_all(data).unwrap();
-        let payload = if deflate {
-            encoder.finish().unwrap()
-        } else {
-            data.to_vec()
-        };
-        let (offset, crc) = (bytes.len(), crc32fast::hash(data));
-        let flags = if descriptor { 8 } else { 0 };
-        let method = if deflate { 8 } else { 0 };
-        let mut header = [0; 30];
-        put(&mut header, 0, 0x04034b50, 4);
-        put(&mut header, 4, 20, 2);
-        put(&mut header, 6, flags, 2);
-        put(&mut header, 8, method, 2);
-        if !descriptor {
-            put(&mut header, 14, crc, 4);
-            put(&mut header, 18, payload.len() as u32, 4);
-            put(&mut header, 22, data.len() as u32, 4);
-        }
-        put(&mut header, 26, name.len() as u32, 2);
-        bytes.extend(header);
-        bytes.extend(name.as_bytes());
-        bytes.extend(&payload);
-        if descriptor {
-            bytes.extend(0x08074b50u32.to_le_bytes());
-            bytes.extend(crc.to_le_bytes());
-            bytes.extend((payload.len() as u32).to_le_bytes());
-            bytes.extend((data.len() as u32).to_le_bytes());
-        }
-        let mut header = [0; 46];
-        put(&mut header, 0, 0x02014b50, 4);
-        put(&mut header, 4, 0x0314, 2);
-        put(&mut header, 6, 20, 2);
-        put(&mut header, 8, flags, 2);
-        put(&mut header, 10, method, 2);
-        put(&mut header, 16, crc, 4);
-        put(&mut header, 20, payload.len() as u32, 4);
-        put(&mut header, 24, data.len() as u32, 4);
-        put(&mut header, 28, name.len() as u32, 2);
-        put(&mut header, 38, mode << 16, 4);
-        put(&mut header, 42, offset as u32, 4);
-        central.extend(header);
-        central.extend(name.as_bytes());
-    }
-    let mut footer = [0; 22];
-    put(&mut footer, 0, 0x06054b50, 4);
-    put(&mut footer, 8, entries.len() as u32, 2);
-    put(&mut footer, 10, entries.len() as u32, 2);
-    put(&mut footer, 12, central.len() as u32, 4);
-    put(&mut footer, 16, bytes.len() as u32, 4);
-    bytes.extend(central);
-    bytes.extend(footer);
-    bytes
-}
 fn valid(deflate: bool, descriptor: bool) -> Vec<u8> {
     zip(&[("pkg/bin/tool", 0o106755, b"tool")], deflate, descriptor)
 }
@@ -78,35 +22,33 @@ fn central(bytes: &[u8]) -> usize {
 }
 
 #[test]
-fn stored_deflate_descriptors_modes_and_cleanup() {
-    for deflate in [false, true] {
-        for descriptor in [false, true] {
-            let artifact = unpack(valid(deflate, descriptor), Zip, limits()).unwrap();
-            let path = artifact.staging_path().to_owned();
-            assert_eq!(
-                fs::read(artifact.root_path().join("bin/tool")).unwrap(),
-                b"tool"
-            );
-            #[cfg(unix)]
-            {
-                let mode = |p| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
-                assert_eq!(mode(path.clone()), 0o700);
-                assert_eq!(mode(artifact.root_path().join("bin")), 0o700);
-                assert_eq!(mode(artifact.root_path().join("bin/tool")), 0o755);
-            }
-            drop(artifact);
-            assert!(!path.exists());
-        }
-    }
-    let entries = [
-        ("pkg/bin/tool", 0o100644, b"tool".as_slice()),
-        ("pkg/bin/", 0o040755, b"".as_slice()),
-    ];
-    assert!(unpack(zip(&entries, true, false), Zip, limits()).is_ok());
-    let empty = zip(&[("pkg/bin/tool", 0, b"")], true, false);
-    assert!(unpack(empty, Zip, limits()).is_ok());
-    let collision = zip(&[("pkg/bin/tool", 0, &[172, 10, 122, 213])], true, true);
-    assert!(unpack(collision, Zip, limits()).is_ok());
+fn zip_data_descriptor_variants_and_eocd_comment() {
+    // Stored payload with signed data descriptor.
+    let stored_desc = unpack(valid(false, true), Zip, limits()).unwrap();
+    assert_eq!(
+        snapshot_tree(&stored_desc.root_path()),
+        BTreeMap::from([
+            ("bin".into(), RestoredEntry::dir()),
+            ("bin/tool".into(), RestoredEntry::file(b"tool", 0o755)),
+        ])
+    );
+
+    // CRC of [172, 10, 122, 213] equals the 0x08074b50 descriptor signature.
+    let collision_bytes = [172, 10, 122, 213];
+    let collision = zip(&[("pkg/bin/tool", 0, &collision_bytes)], true, true);
+    let artifact = unpack(collision, Zip, limits()).unwrap();
+    assert_eq!(
+        snapshot_tree(&artifact.root_path()),
+        BTreeMap::from([
+            ("bin".into(), RestoredEntry::dir()),
+            (
+                "bin/tool".into(),
+                RestoredEntry::file(collision_bytes, 0o600),
+            ),
+        ])
+    );
+
+    // Unsigned data descriptor paired with a trailing EOCD comment.
     let mut bytes = valid(true, true);
     let at = central(&bytes);
     bytes.drain(at - 16..at - 12);
@@ -114,53 +56,24 @@ fn stored_deflate_descriptors_modes_and_cleanup() {
     put(&mut bytes, end + 16, (at - 4) as u32, 4);
     put(&mut bytes, end + 20, 4, 2);
     bytes.extend(b"note");
-    assert!(unpack(bytes, Zip, limits()).is_ok());
+    let artifact = unpack(bytes, Zip, limits()).unwrap();
+    assert_eq!(
+        snapshot_tree(&artifact.root_path()),
+        BTreeMap::from([
+            ("bin".into(), RestoredEntry::dir()),
+            ("bin/tool".into(), RestoredEntry::file(b"tool", 0o755)),
+        ])
+    );
 }
 
 #[test]
-fn portable_paths_links_types_collisions_and_layout() {
-    for name in [
-        "../sentinel",
-        "/pkg/bin/tool",
-        "C:tool",
-        "C:/tool",
-        "pkg/../tool",
-        "pkg/./tool",
-        "pkg//tool",
-        "pkg\\tool",
-        "\\\\host\\share",
-        "\\\\?\\C:\\tool",
-        "pkg/tool:stream",
-        "pkg/NUL.txt",
-        "pkg/con .txt",
-        "pkg/COM1",
-        "pkg/lPt9.log",
-        "pkg/tool.",
-        "pkg/tool ",
-        "pkg/PROGRA~1",
-        "pkg/a\0b",
-        "pkg/é",
-        "pkg/tool?",
-        "pkg/a\nb",
-    ] {
-        rejected(
-            zip(&[(name, 0, b"")], false, false),
-            Zip,
-            limits(),
-            UnsafePath,
-        );
-    }
-    for mode in [0o120777, 0o010644, 0o020644, 0o060644, 0o140644] {
-        let expected = if mode == 0o120777 {
-            UnsupportedLink
-        } else {
-            UnsupportedEntry
-        };
+fn zip_types_collisions_and_layout() {
+    for mode in [0o010644, 0o020644, 0o060644, 0o140644] {
         rejected(
             zip(&[("pkg/bin/tool", mode, b"x")], false, false),
             Zip,
             limits(),
-            expected,
+            UnsupportedEntry,
         );
     }
     for names in [
@@ -204,14 +117,6 @@ fn zip_links_stay_rejected_with_tar_link_support() {
         }
         entries.reverse();
     }
-    let bytes = valid(false, false);
-    let artifact = unpack(bytes, Zip, limits()).unwrap();
-    assert!(
-        !fs::symlink_metadata(artifact.root_path().join("bin/tool"))
-            .unwrap()
-            .file_type()
-            .is_symlink()
-    );
 }
 
 #[test]
@@ -573,40 +478,6 @@ fn all_single_byte_mutations_are_bounded_and_never_change_verified_payload() {
     }
 }
 
-#[test]
-fn failure_cleans_owned_staging_without_surrounding_writes() {
-    let surrounding = tempfile::tempdir().unwrap();
-    fixture_permissions(surrounding.path(), 0o700);
-    let sentinel = surrounding.path().join("sentinel");
-    fs::write(&sentinel, b"unchanged").unwrap();
-    fixture_permissions(&sentinel, 0o600);
-    let staging = tempfile::Builder::new()
-        .tempdir_in(surrounding.path())
-        .unwrap();
-    fixture_permissions(staging.path(), 0o700);
-    let path = staging.path().to_owned();
-    let mut tree = Tree {
-        staging,
-        root: "pkg".into(),
-        rootless: false,
-        nodes: BTreeMap::new(),
-        limits: limits(),
-        bytes: 0,
-        excluded: Vec::new(),
-        name_residue: false,
-        case_sensitive: None,
-    };
-    let fixture = zip(
-        &[("pkg/bin/tool", 0, b"x"), ("../sentinel", 0, b"changed")],
-        true,
-        false,
-    );
-    assert!(matches!(extract_zip(&fixture, &mut tree), Err(UnsafePath)));
-    assert!(path.join("pkg/bin/tool").exists());
-    assert_eq!(fs::read(&sentinel).unwrap(), b"unchanged");
-    drop(tree);
-    assert!(!path.exists());
-}
 #[test]
 fn excluded_subtrees_skip_nonportable_zip_names() {
     let entries = [

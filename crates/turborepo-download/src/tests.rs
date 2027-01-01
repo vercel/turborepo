@@ -115,6 +115,47 @@ fn http_fixture_builder() -> ClientBuilder {
         .tls_built_in_native_certs(false)
 }
 
+pub(super) fn redirect_response(status: u16, location: &str) -> String {
+    format!(
+        "HTTP/1.1 {status} Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: \
+         close\r\n\r\n"
+    )
+}
+
+pub(super) fn loopback_client(
+    builder: ClientBuilder,
+    origins: &[&str],
+) -> Result<DownloadClient, Error> {
+    let approved: Vec<_> = origins
+        .iter()
+        .map(|origin| ApprovedOrigin::loopback_http_for_tests(origin))
+        .collect::<Result<_, _>>()?;
+    DownloadClient::with_http_builder(builder, approved)
+}
+
+pub(super) fn assert_redacted(error: &Error) {
+    let diagnostic = format!("{error} {error:?}");
+    for secret in [
+        "http://",
+        "https://",
+        "localhost",
+        "127.0.0.1",
+        "private-query",
+        "private-body",
+        "private-proxy-user",
+        "private-proxy-password",
+        "private-ca-path",
+        "private-certificate-host",
+        "Turborepo download test CA",
+    ] {
+        assert!(
+            !diagnostic.contains(secret),
+            "diagnostic leaked private data: {secret}"
+        );
+    }
+    assert!(StdError::source(error).is_none());
+}
+
 fn limits(bytes: usize) -> Result<Limits, Error> {
     Limits::new(bytes, Duration::from_secs(2))
 }
@@ -194,9 +235,8 @@ async fn reads_metadata_and_verifies_pinned_artifact() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-async fn missing_and_malformed_digest_cannot_start_download() -> TestResult {
-    let fixture = Fixture::new(OK, "", Duration::ZERO).await?;
+#[test]
+fn missing_and_malformed_digest_cannot_start_download() {
     assert!(matches!(
         ExpectedSha256::from_hex(""),
         Err(Error::MissingDigest)
@@ -207,8 +247,6 @@ async fn missing_and_malformed_digest_cannot_start_download() -> TestResult {
             Err(Error::InvalidDigest)
         ));
     }
-    assert_eq!(fixture.hits(), 0);
-    Ok(())
 }
 
 #[tokio::test]
@@ -335,17 +373,15 @@ async fn oversized_content_length_is_rejected_without_waiting_for_body() -> Test
 async fn redirect_policy_is_forced_off_even_for_approved_targets() -> TestResult {
     let target = Fixture::new(OK, "", Duration::ZERO).await?;
     for status in [301, 302, 303, 307, 308] {
-        let response = format!(
-            "HTTP/1.1 {status} Redirect\r\nLocation: {}\r\nContent-Length: 0\r\n\r\n",
-            target.url()
-        );
-        let source = Fixture::new(&response, "", Duration::ZERO).await?;
-        let client = DownloadClient::with_http_builder(
+        let source = Fixture::new(
+            &redirect_response(status, &target.url()),
+            "",
+            Duration::ZERO,
+        )
+        .await?;
+        let client = loopback_client(
             http_fixture_builder().redirect(Policy::limited(10)),
-            [
-                ApprovedOrigin::loopback_http_for_tests(&source.origin)?,
-                ApprovedOrigin::loopback_http_for_tests(&target.origin)?,
-            ],
+            &[&source.origin, &target.origin],
         )?;
         assert_eq!(
             client.read_metadata(&source.url(), limits(3)?).await,
@@ -482,11 +518,7 @@ async fn diagnostics_never_include_http_urls_bodies_or_sources() -> TestResult {
             Ok(_) => return Err("expected an HTTP failure".into()),
         };
         assert_eq!(error, expected);
-        let diagnostic = format!("{error} {error:?}");
-        for secret in ["private-query", "private-body", "127.0.0.1", "http://"] {
-            assert!(!diagnostic.contains(secret));
-        }
-        assert!(StdError::source(&error).is_none());
+        assert_redacted(&error);
     }
     Ok(())
 }

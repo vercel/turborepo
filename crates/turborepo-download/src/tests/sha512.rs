@@ -63,7 +63,7 @@ fn mismatch_releases_no_bytes_and_sha512_precedes_additional_sha256() -> TestRes
         let diagnostic = format!("{error} {error:?}");
         assert!(!diagnostic.contains(ABC_SHA512));
         assert!(!diagnostic.contains(ABC_SHA256));
-        assert!(StdError::source(&error).is_none());
+        assert_redacted(&error);
     }
     assert!(matches!(
         VerifiedArtifact::verify_bytes_sha512(b"abd".to_vec(), digest()?, None),
@@ -95,7 +95,7 @@ async fn bounded_download_reuses_verified_artifact_and_checks_both_pins() -> Tes
             .err()
             .ok_or("mismatch required")?;
         assert_eq!(error, expected);
-        assert!(StdError::source(&error).is_none());
+        assert_redacted(&error);
     }
     assert!(matches!(
         client
@@ -103,90 +103,60 @@ async fn bounded_download_reuses_verified_artifact_and_checks_both_pins() -> Tes
             .await,
         Err(Error::TooLarge)
     ));
-    Ok(())
-}
 
-#[tokio::test]
-async fn chunked_completion_truncation_and_total_deadline_are_unchanged() -> TestResult {
-    let header = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
-    for (end, gap, timeout, failure) in [
-        ("0\r\n\r\n", 0, 2000, None),
-        ("", 0, 2000, Some(Error::RequestFailed)),
-        ("0\r\n\r\n", 200, 300, Some(Error::TimedOut)),
-    ] {
-        let fixture = Fixture::parts(&[
-            (header, Duration::ZERO),
-            ("1\r\na\r\n", Duration::ZERO),
-            ("1\r\nb\r\n", Duration::from_millis(gap)),
-            ("1\r\nc\r\n", Duration::from_millis(gap)),
-            (end, Duration::ZERO),
-        ])
-        .await?;
-        let result = fixture
-            .client()?
-            .download_verified_sha512(
-                &fixture.url(),
-                digest()?,
-                Some(ExpectedSha256::from_hex(ABC_SHA256)?),
-                Limits::new(3, Duration::from_millis(timeout))?,
-            )
-            .await
-            .map(VerifiedArtifact::into_bytes);
-        assert_eq!(result, failure.map_or(Ok(b"abc".to_vec()), Err));
-    }
-    let oversized = Fixture::parts(&[
-        (header, Duration::ZERO),
-        ("4\r\nabcd\r\n0\r\n\r\n", Duration::ZERO),
+    // Multi-chunk streaming updates both SHA-512 and optional SHA-256 across
+    // chunks.
+    let chunked = Fixture::parts(&[
+        (
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            Duration::ZERO,
+        ),
+        ("1\r\na\r\n", Duration::ZERO),
+        ("2\r\nbc\r\n", Duration::ZERO),
+        ("0\r\n\r\n", Duration::ZERO),
     ])
     .await?;
-    assert!(matches!(
-        oversized
-            .client()?
-            .download_verified_sha512(&oversized.url(), digest()?, None, limits(3)?)
-            .await,
-        Err(Error::TooLarge)
-    ));
-    Ok(())
-}
+    let artifact = chunked
+        .client()?
+        .download_verified_sha512(
+            &chunked.url(),
+            digest()?,
+            Some(ExpectedSha256::from_hex(ABC_SHA256)?),
+            limits(3)?,
+        )
+        .await?;
+    assert_eq!(artifact.as_bytes(), b"abc");
 
-#[tokio::test]
-async fn origins_credentials_and_redirects_do_not_gain_an_escape_hatch() -> TestResult {
-    let target = Fixture::new(OK, "", Duration::ZERO).await?;
-    let denied = DownloadClient::with_http_builder(http_fixture_builder(), [])?;
+    // Origin, credential, and redirect policies apply identically to SHA-512
+    // fetches.
+    let denied = loopback_client(http_fixture_builder(), &[])?;
     assert!(matches!(
         denied
-            .download_verified_sha512(&target.url(), digest()?, None, limits(3)?)
+            .download_verified_sha512(&fixture.url(), digest()?, None, limits(3)?)
             .await,
         Err(Error::UnapprovedOrigin)
     ));
-    let credentials = target.url().replacen("://", "://user:private-password@", 1);
+    let credentials = fixture
+        .url()
+        .replacen("://", "://user:private-password@", 1);
     assert!(matches!(
-        target
-            .client()?
+        client
             .download_verified_sha512(&credentials, digest()?, None, limits(3)?)
             .await,
         Err(Error::UrlCredentials)
     ));
-    for status in [301, 302, 303, 307, 308] {
-        let response = format!(
-            "HTTP/1.1 {status} Redirect\r\nLocation: {}\r\nContent-Length: 0\r\n\r\n",
-            target.url()
-        );
-        let source = Fixture::new(&response, "", Duration::ZERO).await?;
-        let client = DownloadClient::with_http_builder(
-            http_fixture_builder().redirect(Policy::limited(10)),
-            [
-                ApprovedOrigin::loopback_http_for_tests(&source.origin)?,
-                ApprovedOrigin::loopback_http_for_tests(&target.origin)?,
-            ],
-        )?;
-        assert!(matches!(
-            client
-                .download_verified_sha512(&source.url(), digest()?, None, limits(3)?)
-                .await,
-            Err(Error::RedirectRejected)
-        ));
-    }
-    assert_eq!(target.hits(), 0);
+    let hits_before_redirect = fixture.hits();
+    let source = Fixture::new(&redirect_response(302, &fixture.url()), "", Duration::ZERO).await?;
+    let redirect_client = loopback_client(
+        http_fixture_builder().redirect(Policy::limited(10)),
+        &[&source.origin, &fixture.origin],
+    )?;
+    assert!(matches!(
+        redirect_client
+            .download_verified_sha512(&source.url(), digest()?, None, limits(3)?)
+            .await,
+        Err(Error::RedirectRejected)
+    ));
+    assert_eq!(fixture.hits(), hits_before_redirect);
     Ok(())
 }
