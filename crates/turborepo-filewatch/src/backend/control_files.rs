@@ -3,7 +3,7 @@ use std::{
     fs::File,
     io::Read,
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
     thread::{self, JoinHandle},
     time::{Duration, SystemTime},
 };
@@ -42,9 +42,8 @@ struct SharedState {
     stopped: bool,
 }
 
-/// Watches exact Git control file paths outside the repository root without
-/// subscribing their parent directories (such as `$HOME`) to a recursive OS
-/// watcher.
+/// Polls exact external Git control file paths without subscribing their parent
+/// directories (such as `$HOME`) to a recursive OS watcher.
 pub(crate) struct ControlFileWatcher {
     shared: Arc<(Mutex<SharedState>, Condvar)>,
     poll_interval: Duration,
@@ -58,13 +57,7 @@ impl ControlFileWatcher {
         poll_interval: Duration,
         event_handler: F,
     ) -> std::io::Result<Self> {
-        let watched: HashMap<PathBuf, FileState> = paths
-            .into_iter()
-            .map(|path| {
-                let state = snapshot_file(&path);
-                (path, state)
-            })
-            .collect();
+        let watched: HashMap<_, _> = snapshot_paths(paths).into_iter().collect();
         let has_paths = !watched.is_empty();
         let mut watcher = Self {
             shared: Arc::new((
@@ -87,32 +80,20 @@ impl ControlFileWatcher {
     pub(crate) fn reconcile(&mut self, desired: HashSet<PathBuf>) -> std::io::Result<()> {
         let (lock, condvar) = &*self.shared;
         let additions: Vec<PathBuf> = {
-            let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = lock_state(lock);
             state.watched.retain(|path, _| desired.contains(path));
             desired
-                .iter()
-                .filter(|path| !state.watched.contains_key(*path))
-                .cloned()
+                .into_iter()
+                .filter(|path| !state.watched.contains_key(path))
                 .collect()
         };
-
-        let new_snapshots: Vec<(PathBuf, FileState)> = additions
-            .into_iter()
-            .map(|path| {
-                let state = snapshot_file(&path);
-                (path, state)
-            })
-            .collect();
-
+        let new_snapshots = snapshot_paths(additions);
         let has_paths = {
-            let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            for (path, snapshot) in new_snapshots {
-                state.watched.insert(path, snapshot);
-            }
+            let mut state = lock_state(lock);
+            state.watched.extend(new_snapshots);
             condvar.notify_all();
             !state.watched.is_empty()
         };
-
         if has_paths {
             self.ensure_thread_started()?;
         }
@@ -128,10 +109,11 @@ impl ControlFileWatcher {
         let event_handler = self.event_handler.take().ok_or_else(|| {
             std::io::Error::other("control-file watcher event handler already consumed")
         })?;
-        let handle = thread::Builder::new()
-            .name("turbo control-file watcher".to_string())
-            .spawn(move || poll_loop(shared, poll_interval, event_handler))?;
-        self.thread = Some(handle);
+        self.thread = Some(
+            thread::Builder::new()
+                .name("turbo control-file watcher".to_string())
+                .spawn(move || poll_loop(shared, poll_interval, event_handler))?,
+        );
         Ok(())
     }
 }
@@ -140,7 +122,7 @@ impl Drop for ControlFileWatcher {
     fn drop(&mut self) {
         let (lock, condvar) = &*self.shared;
         {
-            let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = lock_state(lock);
             state.stopped = true;
             condvar.notify_all();
         }
@@ -164,6 +146,20 @@ pub(crate) fn external_control_paths(repo_root: &Path, controls: &[PathBuf]) -> 
         .collect()
 }
 
+fn lock_state(lock: &Mutex<SharedState>) -> MutexGuard<'_, SharedState> {
+    lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn snapshot_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<(PathBuf, FileState)> {
+    paths
+        .into_iter()
+        .map(|path| {
+            let state = snapshot_file(&path);
+            (path, state)
+        })
+        .collect()
+}
+
 fn poll_loop(
     shared: Arc<(Mutex<SharedState>, Condvar)>,
     poll_interval: Duration,
@@ -172,7 +168,7 @@ fn poll_loop(
     let (lock, condvar) = &*shared;
     loop {
         let paths: Vec<PathBuf> = {
-            let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = lock_state(lock);
             while !state.stopped && state.watched.is_empty() {
                 state = condvar
                     .wait(state)
@@ -190,16 +186,9 @@ fn poll_loop(
             guard.watched.keys().cloned().collect()
         };
 
-        let snapshots: Vec<(PathBuf, FileState)> = paths
-            .into_iter()
-            .map(|path| {
-                let state = snapshot_file(&path);
-                (path, state)
-            })
-            .collect();
-
+        let snapshots = snapshot_paths(paths);
         let events: Vec<Event> = {
-            let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = lock_state(lock);
             if state.stopped {
                 return;
             }
@@ -274,11 +263,7 @@ fn read_bounded_content(path: &Path) -> Option<Box<[u8]>> {
     file.take(MAX_CONTENT_COMPARE_BYTES + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    if bytes.len() as u64 <= MAX_CONTENT_COMPARE_BYTES {
-        Some(bytes.into_boxed_slice())
-    } else {
-        None
-    }
+    (bytes.len() as u64 <= MAX_CONTENT_COMPARE_BYTES).then(|| bytes.into_boxed_slice())
 }
 
 fn transition_event(path: &Path, previous: &FileState, current: &FileState) -> Option<Event> {
