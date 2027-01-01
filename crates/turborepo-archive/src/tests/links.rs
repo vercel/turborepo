@@ -1,11 +1,7 @@
-use super::*;
-
-#[cfg(unix)]
-fn private_tempdir() -> TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    dir
-}
+use super::{
+    trees::{RestoredEntry, snapshot_tree},
+    *,
+};
 
 fn fixture(target: &str) -> Vec<u8> {
     tar_with_links(&[
@@ -72,6 +68,25 @@ fn realistic_node_tree_preserves_links_resources_modes_and_cleanup() {
         ("share/man/man1/node.1", Regular, b"manual page", ""),
         ("LICENSE", Regular, b"license resource", ""),
     ];
+    let mut expected = BTreeMap::new();
+    for (path, kind, data, target) in entries {
+        let mut parent = String::new();
+        let parts: Vec<_> = path.split('/').collect();
+        for component in &parts[..parts.len().saturating_sub(1)] {
+            if !parent.is_empty() {
+                parent.push('/');
+            }
+            parent.push_str(component);
+            expected
+                .entry(parent.clone())
+                .or_insert_with(RestoredEntry::dir);
+        }
+        if kind.is_symlink() {
+            expected.insert(path.to_owned(), RestoredEntry::symlink(target));
+        } else {
+            expected.insert(path.to_owned(), RestoredEntry::file(data, 0o6755));
+        }
+    }
     let names: Vec<_> = entries
         .iter()
         .map(|(p, _, _, _)| format!("{root}/{p}"))
@@ -82,7 +97,11 @@ fn realistic_node_tree_preserves_links_resources_modes_and_cleanup() {
         .map(|((_, kind, data, target), name)| (name.as_str(), *kind, *data, *target))
         .collect();
     let bytes = tar_with_links(&owned);
-    for (bytes, format) in [(bytes.clone(), Tar), (gzip(&bytes), TarGz)] {
+    for (bytes, format) in [
+        (bytes.clone(), Tar),
+        (gzip(&bytes), TarGz),
+        (xz(&bytes), TarXz),
+    ] {
         let extracted = extract(
             &verified(bytes),
             format,
@@ -93,25 +112,7 @@ fn realistic_node_tree_preserves_links_resources_modes_and_cleanup() {
             },
         )
         .unwrap();
-        for (path, kind, data, target) in entries {
-            let path = extracted.root_path().join(path);
-            if kind.is_symlink() {
-                assert!(
-                    fs::symlink_metadata(&path)
-                        .unwrap()
-                        .file_type()
-                        .is_symlink()
-                );
-                assert_eq!(fs::read_link(&path).unwrap(), Path::new(target));
-                assert!(fs::metadata(&path).unwrap().is_file());
-            } else {
-                assert_eq!(fs::read(&path).unwrap(), data);
-                assert_eq!(
-                    fs::metadata(path).unwrap().permissions().mode() & 0o7777,
-                    0o755
-                );
-            }
-        }
+        assert_eq!(snapshot_tree(&extracted.root_path()), expected);
         assert_eq!(
             fs::read(extracted.root_path().join("bin/npm")).unwrap(),
             entries[4].2
@@ -135,8 +136,16 @@ fn safe_link_chains_and_directory_links_in_both_archive_orders() {
         ("pkg/bin/npx", Kind::Symlink, b"", "npm"),
         ("pkg/commands", Kind::Symlink, b"", "bin"),
     ];
+    let expected = BTreeMap::from([
+        ("bin".into(), RestoredEntry::dir()),
+        ("bin/tool".into(), RestoredEntry::file(b"tool", 0o6755)),
+        ("bin/npm".into(), RestoredEntry::symlink("./tool")),
+        ("bin/npx".into(), RestoredEntry::symlink("npm")),
+        ("commands".into(), RestoredEntry::symlink("bin")),
+    ]);
     for _ in 0..2 {
         let extracted = unpack(tar_with_links(&entries), Tar, limits()).unwrap();
+        assert_eq!(snapshot_tree(&extracted.root_path()), expected);
         for path in ["bin/npm", "bin/npx", "commands/tool", "commands/npx"] {
             assert_eq!(fs::read(extracted.root_path().join(path)).unwrap(), b"tool");
         }
@@ -290,82 +299,53 @@ fn link_metadata_limits_and_required_files_are_checked() {
 #[cfg(unix)]
 #[test]
 fn validation_failure_creates_no_links_and_cleans_owned_staging() {
-    let surrounding = private_tempdir();
-    let sentinel = surrounding.path().join("sentinel");
-    fs::write(&sentinel, b"unchanged").unwrap();
-    fs::set_permissions(&sentinel, fs::Permissions::from_mode(0o600)).unwrap();
     for target in ["missing", "npm", "../../sentinel"] {
-        let staging = tempfile::Builder::new()
-            .tempdir_in(surrounding.path())
-            .unwrap();
-        fs::set_permissions(staging.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let path = staging.path().to_owned();
-        let mut tree = Tree {
-            staging,
-            root: "pkg".into(),
-            rootless: false,
-            nodes: BTreeMap::new(),
-            limits: limits(),
-            bytes: 0,
-            excluded: Vec::new(),
-            name_residue: false,
-            case_sensitive: None,
-        };
+        let mut staged = StagedFixture::new(true);
         let bytes = tar_with_links(&[
             ("pkg/bin/tool", Regular, b"tool", ""),
             ("pkg/bin/npx", Kind::Symlink, b"", "tool"),
             ("pkg/bin/npm", Kind::Symlink, b"", target),
         ]);
-        let result = extract_tar(&bytes, &mut tree).and_then(|()| tree.finish_links());
+        let result =
+            extract_tar(&bytes, &mut staged.tree).and_then(|()| staged.tree.finish_links());
         assert!(result.is_err());
-        assert!(fs::symlink_metadata(path.join("pkg/bin/npx")).is_err());
-        assert!(fs::symlink_metadata(path.join("pkg/bin/npm")).is_err());
-        assert_eq!(fs::read(&sentinel).unwrap(), b"unchanged");
-        drop(tree);
-        assert!(!path.exists());
+        assert!(fs::symlink_metadata(staged.path.join("pkg/bin/npx")).is_err());
+        assert!(fs::symlink_metadata(staged.path.join("pkg/bin/npm")).is_err());
+        staged.assert_sentinel_unchanged();
+        staged.drop_and_assert_cleaned();
     }
 }
 
 #[cfg(unix)]
 #[test]
 fn materialization_is_deferred_and_io_failure_cleans_partial_links() {
-    let staging = private_tempdir();
-    let path = staging.path().to_owned();
-    let mut tree = Tree {
-        staging,
-        root: "pkg".into(),
-        rootless: false,
-        nodes: BTreeMap::new(),
-        limits: limits(),
-        bytes: 0,
-        excluded: Vec::new(),
-        name_residue: false,
-        case_sensitive: None,
-    };
+    let mut staged = StagedFixture::new(false);
     extract_tar(
         &tar_with_links(&[
             ("pkg/bin/tool", Regular, b"tool", ""),
             ("pkg/bin/a", Kind::Symlink, b"", "tool"),
             ("pkg/bin/b", Kind::Symlink, b"", "tool"),
         ]),
-        &mut tree,
+        &mut staged.tree,
     )
     .unwrap();
-    assert!(fs::symlink_metadata(path.join("pkg/bin/a")).is_err());
-    fs::write(path.join("pkg/bin/b"), b"occupied").unwrap();
-    fs::set_permissions(path.join("pkg/bin/b"), fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(fs::symlink_metadata(staged.path.join("pkg/bin/a")).is_err());
+    fs::write(staged.path.join("pkg/bin/b"), b"occupied").unwrap();
+    fixture_permissions(&staged.path.join("pkg/bin/b"), 0o600);
     assert!(
-        matches!(tree.finish_links(), Err(Io { source: e, .. }) if e.kind() == io::ErrorKind::AlreadyExists)
+        matches!(staged.tree.finish_links(), Err(Io { source: e, .. }) if e.kind() == io::ErrorKind::AlreadyExists)
     );
     assert!(
-        fs::symlink_metadata(path.join("pkg/bin/a"))
+        fs::symlink_metadata(staged.path.join("pkg/bin/a"))
             .unwrap()
             .file_type()
             .is_symlink()
     );
-    assert_eq!(fs::read(path.join("pkg/bin/b")).unwrap(), b"occupied");
-    drop(tree);
-    assert!(!path.exists());
+    assert_eq!(
+        fs::read(staged.path.join("pkg/bin/b")).unwrap(),
+        b"occupied"
+    );
+    staged.drop_and_assert_cleaned();
 }
 
 #[cfg(unix)]

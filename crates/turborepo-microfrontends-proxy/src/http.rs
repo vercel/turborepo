@@ -9,7 +9,7 @@ use hyper_util::client::legacy::Client;
 use tracing::{debug, error, warn};
 
 use crate::{
-    ProxyError, error::ErrorPage, headers::validated_host_header, http_router::RouteMatch,
+    ProxyError, error::ErrorPage, headers::prepare_forwarded_request, http_router::RouteMatch,
     ports::validate_port,
 };
 
@@ -53,24 +53,7 @@ pub(crate) async fn forward_request(
         )) as Box<dyn std::error::Error + Send + Sync>
     })?;
 
-    let target_uri = format!(
-        "http://localhost:{}{}",
-        port,
-        req.uri()
-            .path_and_query()
-            .map(|pq| pq.as_str())
-            .unwrap_or("/")
-    );
-
-    let original_host = validated_host_header(&req)?.to_string();
-
-    let headers = req.headers_mut();
-    headers.insert("Host", format!("localhost:{port}").parse()?);
-    headers.insert("X-Forwarded-For", remote_addr.ip().to_string().parse()?);
-    headers.insert("X-Forwarded-Proto", "http".parse()?);
-    headers.insert("X-Forwarded-Host", original_host.parse()?);
-
-    *req.uri_mut() = target_uri.parse()?;
+    prepare_forwarded_request(&mut req, port, remote_addr)?;
 
     let response = http_client.request(req).await?;
 
@@ -245,178 +228,112 @@ fn normalize_fallback_url(
 
 #[cfg(test)]
 mod tests {
-    use http_body_util::Full;
-    use hyper::body::Bytes;
-
     use super::*;
 
     #[test]
-    fn test_boxed_body_type() {
-        let body = Full::new(Bytes::from("test"))
-            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
-            .boxed();
-
-        assert_eq!(
-            std::mem::size_of_val(&body),
-            std::mem::size_of::<BoxedBody>()
-        );
-    }
-
-    #[test]
-    fn test_uri_construction() {
-        let target_uri = format!("http://localhost:{}{}", 3000, "/api/test");
-        assert_eq!(target_uri, "http://localhost:3000/api/test");
-
-        let parsed = target_uri.parse::<hyper::Uri>();
-        assert!(parsed.is_ok());
-    }
-
-    #[test]
-    fn test_uri_with_query_params() {
-        let target_uri = format!("http://localhost:{}{}", 3000, "/api/test?foo=bar&baz=qux");
-        assert_eq!(target_uri, "http://localhost:3000/api/test?foo=bar&baz=qux");
-
-        let parsed = target_uri.parse::<hyper::Uri>();
-        assert!(parsed.is_ok());
-
-        let uri = parsed.unwrap();
-        assert_eq!(uri.path(), "/api/test");
-        assert_eq!(uri.query(), Some("foo=bar&baz=qux"));
-    }
-
-    #[test]
-    fn test_normalize_fallback_url() {
-        assert_eq!(
-            normalize_fallback_url("example.com", "/docs").unwrap(),
-            "https://example.com/docs"
-        );
-
-        assert_eq!(
-            normalize_fallback_url("https://example.com", "/api/test").unwrap(),
-            "https://example.com/api/test"
-        );
-
-        assert_eq!(
-            normalize_fallback_url("http://localhost:8080", "/").unwrap(),
-            "http://localhost:8080/"
-        );
-
-        assert_eq!(
-            normalize_fallback_url("example.com/", "/path").unwrap(),
-            "https://example.com/path"
-        );
-
-        assert_eq!(
-            normalize_fallback_url("example.com", "").unwrap(),
-            "https://example.com/"
-        );
-    }
-
-    #[test]
-    fn test_normalize_fallback_url_path_traversal_prevention() {
-        let result = normalize_fallback_url("example.com", "/docs/../etc/passwd");
-        assert!(result.is_ok());
-        // The url crate normalizes this to /etc/passwd (which is still on example.com)
-        assert_eq!(result.unwrap(), "https://example.com/etc/passwd");
-
-        let result = normalize_fallback_url("example.com/app/api", "/../../../etc/passwd");
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), "https://example.com/etc/passwd");
-
-        let result = normalize_fallback_url("https://example.com/base", "/../../test");
-        assert!(result.is_ok());
-        let url = result.unwrap();
-        assert!(url.starts_with("https://example.com/"));
-        assert!(!url.contains(".."));
-    }
-
-    #[test]
-    fn test_normalize_fallback_url_absolute_url_rejection() {
-        let result = normalize_fallback_url("example.com", "https://evil.com/attack");
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("Path must not change the fallback host")
-        );
-
-        let result = normalize_fallback_url("example.com", "//evil.com/attack");
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("Path must not change the fallback host")
-        );
-    }
-
-    #[test]
-    fn test_normalize_fallback_url_rejects_authority_change() {
-        let result = normalize_fallback_url("http://localhost:8080", "//localhost:3001/secret");
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("Path must not change the fallback port")
-        );
-
-        let result = normalize_fallback_url("https://example.com", "//example.com:8443/attack");
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("Path must not change the fallback port")
-        );
-
-        let result = normalize_fallback_url("https://example.com", "http://example.com/attack");
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("Path must not change the fallback scheme")
-        );
-
-        assert_eq!(
-            normalize_fallback_url("http://localhost", "//localhost:80/docs").unwrap(),
-            "http://localhost/docs"
-        );
-        assert_eq!(
-            normalize_fallback_url("https://example.com", "//example.com:443/docs").unwrap(),
-            "https://example.com/docs"
-        );
-    }
-
-    #[test]
-    fn test_normalize_fallback_url_encoded_traversal() {
-        let result = normalize_fallback_url("example.com", "/docs/%2e%2e/etc/passwd");
-        assert!(result.is_ok());
-        // The url crate will decode and normalize this
-        let url = result.unwrap();
-        assert!(url.starts_with("https://example.com/"));
-        assert!(!url.contains("%2e"));
-    }
-
-    #[test]
-    fn test_normalize_fallback_url_stays_on_host() {
-        let test_cases = vec![
-            ("example.com", "/normal/path"),
-            ("example.com", "/path/./with/./dots"),
-            ("example.com", "/path/../other"),
-            ("https://example.com/base", "/new/path"),
-            ("https://example.com/base/", "/new/path"),
+    fn test_normalize_fallback_url_valid_and_normalized_paths() {
+        let cases = [
+            ("example.com", "/docs", "https://example.com/docs"),
+            (
+                "https://example.com",
+                "/api/test",
+                "https://example.com/api/test",
+            ),
+            ("http://localhost:8080", "/", "http://localhost:8080/"),
+            ("example.com/", "/path", "https://example.com/path"),
+            ("example.com", "", "https://example.com/"),
+            (
+                "example.com",
+                "/docs/../etc/passwd",
+                "https://example.com/etc/passwd",
+            ),
+            (
+                "example.com/app/api",
+                "/../../../etc/passwd",
+                "https://example.com/etc/passwd",
+            ),
+            (
+                "https://example.com/base",
+                "/../../test",
+                "https://example.com/test",
+            ),
+            (
+                "example.com",
+                "/docs/%2e%2e/etc/passwd",
+                "https://example.com/etc/passwd",
+            ),
+            (
+                "example.com",
+                "/path/./with/./dots",
+                "https://example.com/path/with/dots",
+            ),
+            (
+                "https://example.com/base",
+                "/new/path",
+                "https://example.com/new/path",
+            ),
+            (
+                "https://example.com/base/",
+                "/new/path",
+                "https://example.com/new/path",
+            ),
+            (
+                "http://localhost",
+                "//localhost:80/docs",
+                "http://localhost/docs",
+            ),
+            (
+                "https://example.com",
+                "//example.com:443/docs",
+                "https://example.com/docs",
+            ),
         ];
 
-        for (base, path) in test_cases {
-            let result = normalize_fallback_url(base, path);
-            assert!(result.is_ok(), "Failed for base={base}, path={path}");
-            let url = result.unwrap();
+        for (base, path, expected) in cases {
+            let actual = normalize_fallback_url(base, path)
+                .unwrap_or_else(|e| panic!("failed for base={base:?} path={path:?}: {e}"));
+            assert_eq!(actual, expected, "base={base:?} path={path:?}");
+        }
+    }
+
+    #[test]
+    fn test_normalize_fallback_url_rejects_host_scheme_and_port_changes() {
+        let cases = [
+            (
+                "example.com",
+                "https://evil.com/attack",
+                "Path must not change the fallback host",
+            ),
+            (
+                "example.com",
+                "//evil.com/attack",
+                "Path must not change the fallback host",
+            ),
+            (
+                "http://localhost:8080",
+                "//localhost:3001/secret",
+                "Path must not change the fallback port",
+            ),
+            (
+                "https://example.com",
+                "//example.com:8443/attack",
+                "Path must not change the fallback port",
+            ),
+            (
+                "https://example.com",
+                "http://example.com/attack",
+                "Path must not change the fallback scheme",
+            ),
+        ];
+
+        for (base, path, expected_err) in cases {
+            let err = normalize_fallback_url(base, path)
+                .expect_err(&format!("expected error for base={base:?} path={path:?}"));
             assert!(
-                url.contains("example.com"),
-                "URL {url} doesn't contain example.com"
+                err.to_string().contains(expected_err),
+                "expected error containing {expected_err:?} for base={base:?} path={path:?}, got \
+                 {err}"
             );
-            assert!(!url.contains(".."), "URL {url} still contains ..");
         }
     }
 }
