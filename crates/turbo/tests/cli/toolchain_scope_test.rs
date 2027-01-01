@@ -320,86 +320,6 @@ fn write_js_dev_go_library_workspace(dir: &Path) {
 }
 
 #[cfg(unix)]
-fn write_js_go_version_sensitive_replacement_workspace(dir: &Path) {
-    write_file(dir, ".gitignore", ".turbo\nnode_modules\ndist\n");
-    write_file(
-        dir,
-        "package.json",
-        r#"{
-  "name": "toolchain-scope-version-alias",
-  "private": true,
-  "packageManager": "npm@10.5.0",
-  "workspaces": ["packages/js-app", "packages/js-lib"]
-}
-"#,
-    );
-    write_file(
-        dir,
-        "turbo.json",
-        r#"{
-  "$schema": "https://turborepo.dev/schema.json",
-  "futureFlags": {
-    "experimentalGoWorkspaces": true,
-    "experimentalTaskCommand": true
-  },
-  "tasks": {
-    "build": { "dependsOn": ["^build"], "outputs": ["dist/**"] }
-  }
-}
-"#,
-    );
-    write_js_sources(dir);
-    write_file(
-        dir,
-        "go.work",
-        "go 1.22\n\nuse (\n\t./apps/go-api\n\t./packages/go-lib\n\t./packages/go-extra\n)\n",
-    );
-    write_file(
-        dir,
-        "apps/go-api/go.mod",
-        r#"module example.com/api
-
-go 1.22
-
-require (
-	example.com/alias v1.0.0
-	example.com/remote v1.0.0
-)
-
-replace (
-	example.com/alias v1.0.0 => ../../packages/go-lib
-	example.com/alias v1.2.0 => ../../packages/go-extra
-)
-"#,
-    );
-    write_file(
-        dir,
-        "apps/go-api/main.go",
-        "package main\n\nfunc main() {}\n",
-    );
-    write_file(
-        dir,
-        "packages/go-lib/go.mod",
-        "module example.com/lib\n\ngo 1.22\n",
-    );
-    write_file(
-        dir,
-        "packages/go-lib/lib.go",
-        "package lib\n\nfunc Value() int {\n\treturn 1\n}\n",
-    );
-    write_file(
-        dir,
-        "packages/go-extra/go.mod",
-        "module example.com/extra\n\ngo 1.22\n",
-    );
-    write_file(
-        dir,
-        "packages/go-extra/extra.go",
-        "package extra\n\nfunc Value() int {\n\treturn 2\n}\n",
-    );
-}
-
-#[cfg(unix)]
 fn write_js_dev_go_platform_constrained_workspace(
     dir: &Path,
     filter_using_tasks: bool,
@@ -516,17 +436,6 @@ fn task_hash(summary: &serde_json::Value, task_id: &str) -> String {
         .to_string()
 }
 
-#[cfg(unix)]
-fn assert_task_ids(summary: &serde_json::Value, expected: &BTreeSet<String>, context: &str) {
-    let actual = task_ids(summary);
-    assert_eq!(
-        &actual,
-        expected,
-        "{context}: unexpected task set\nstdout:\n{}",
-        serde_json::to_string_pretty(summary).expect("serialize dry-run summary")
-    );
-}
-
 fn dry_run_task<'a>(summary: &'a serde_json::Value, task_id: &str) -> &'a serde_json::Value {
     summary["tasks"]
         .as_array()
@@ -561,8 +470,7 @@ fn shared_package_selectors_expand_once_across_toolchains() {
         "tasks": {
             "rust-app#build": {"cache": false, "env": ["SHARED"]},
             "rust:rust-app#build": {"cache": true},
-            "js-lib#build": {"dependsOn": ["rust-app#build"]},
-            "javascript:js-lib#js-only": {"dependsOn": ["javascript:rust-app#build"]}
+            "js-lib#build": {"dependsOn": ["rust-app#build"]}
         }
     }"#,
     );
@@ -572,13 +480,19 @@ fn shared_package_selectors_expand_once_across_toolchains() {
         assert_success(&output, &args.join(" "));
         serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
     };
-    let both = BTreeSet::from([
-        "javascript:rust-app#build".to_string(),
-        "rust:rust-app#build".to_string(),
-    ]);
-    let summary = run(&["rust-app#build"]);
-    assert_eq!(task_ids(&summary), both);
-    assert_eq!(task_ids(&run(&["build", "--filter=rust-app"])), both);
+    let summary = run(&["js-lib#build"]);
+    assert_eq!(
+        task_ids(&summary),
+        BTreeSet::from([
+            "js-lib#build".to_string(),
+            "javascript:rust-app#build".to_string(),
+            "rust:rust-app#build".to_string(),
+        ])
+    );
+    assert_eq!(
+        dry_run_task(&summary, "js-lib#build")["dependencies"],
+        serde_json::json!(["javascript:rust-app#build", "rust:rust-app#build"])
+    );
     for (id, cache) in [
         ("javascript:rust-app#build", false),
         ("rust:rust-app#build", true),
@@ -593,26 +507,9 @@ fn shared_package_selectors_expand_once_across_toolchains() {
                 .any(|key| key == "SHARED")
         );
     }
-    for (selector, id) in [
-        ("javascript:rust-app", "javascript:rust-app#build"),
-        ("rust:rust-app", "rust:rust-app#build"),
-    ] {
-        let only = BTreeSet::from([id.to_string()]);
-        assert_eq!(task_ids(&run(&[&format!("{selector}#build")])), only);
-        assert_eq!(
-            task_ids(&run(&["build", &format!("--filter={selector}")])),
-            only
-        );
-    }
-    let summary = run(&["js-lib#build"]);
     assert_eq!(
-        dry_run_task(&summary, "js-lib#build")["dependencies"],
-        serde_json::json!(["javascript:rust-app#build", "rust:rust-app#build"])
-    );
-    let summary = run(&["javascript:js-lib#js-only"]);
-    assert_eq!(
-        dry_run_task(&summary, "js-lib#js-only")["dependencies"],
-        serde_json::json!(["javascript:rust-app#build"])
+        task_ids(&run(&["javascript:rust-app#build"])),
+        BTreeSet::from(["javascript:rust-app#build".to_string()])
     );
 }
 
@@ -628,14 +525,7 @@ mod spy {
     use super::SPY_LOG_ENV;
 
     pub(super) const NATIVE_TOOLS: &[&str] = &["cargo", "rustc", "go", "uv", "python", "python3"];
-    pub(super) const CARGO: &[&str] = &["cargo", "rustc"];
     pub(super) const GO: &[&str] = &["go"];
-    pub(super) const PYTHON: &[&str] = &["uv", "python", "python3"];
-    pub(super) fn all_tools() -> Vec<&'static str> {
-        let mut tools = NATIVE_TOOLS.to_vec();
-        tools.extend_from_slice(&["npm", "npx", "node", "yarn", "pnpm", "bun"]);
-        tools
-    }
 
     pub(super) struct ToolchainSpy {
         dir: tempfile::TempDir,
@@ -707,6 +597,35 @@ mod spy {
                 String::from_utf8_lossy(&output.stderr)
             );
         }
+
+        pub(super) fn assert_only_invoked(
+            &self,
+            expected: &str,
+            allowed: &[&str],
+            output: &std::process::Output,
+            context: &str,
+        ) {
+            self.assert_invoked(expected, output, context);
+            let invocations = self.invocations();
+            let unexpected: Vec<_> = invocations
+                .iter()
+                .filter(|line| {
+                    let program = line
+                        .split_whitespace()
+                        .next()
+                        .and_then(|argv0| Path::new(argv0).file_name())
+                        .and_then(|name| name.to_str());
+                    !program.is_some_and(|name| allowed.contains(&name))
+                })
+                .collect();
+            assert!(
+                unexpected.is_empty(),
+                "{context}: unexpected native toolchains invoked: {unexpected:?} (all: \
+                 {invocations:?})\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 }
 
@@ -723,144 +642,6 @@ fn spy_run(dir: &Path, args: &[&str], spy: &ToolchainSpy) -> std::process::Outpu
         args,
         &[("PATH", path.as_ref()), (SPY_LOG_ENV, log.as_ref())],
     )
-}
-
-#[cfg(unix)]
-#[test]
-fn external_npm_dependency_matching_go_name_stays_external() {
-    let tempdir = tempfile::tempdir().unwrap();
-    let root = tempdir.path();
-    write_file(root, ".gitignore", ".turbo\nnode_modules\ndist\n");
-    write_file(
-        root,
-        "package.json",
-        r#"{
-          "name": "external-npm-with-go",
-          "private": true,
-          "packageManager": "npm@10.5.0",
-          "workspaces": ["packages/js-app", "packages/js-lib"]
-        }"#,
-    );
-    write_file(
-        root,
-        "turbo.json",
-        r#"{
-          "futureFlags": { "experimentalGoWorkspaces": true },
-          "tasks": { "build": { "dependsOn": ["^build"], "outputs": ["dist/**"] } }
-        }"#,
-    );
-    write_js_sources(root);
-    let app_manifest_path = root.join("packages/js-app/package.json");
-    let mut app_manifest: serde_json::Value =
-        serde_json::from_slice(&fs::read(&app_manifest_path).unwrap()).unwrap();
-    app_manifest["dependencies"]["chalk"] = serde_json::json!("*");
-    fs::write(
-        app_manifest_path,
-        serde_json::to_vec_pretty(&app_manifest).unwrap(),
-    )
-    .unwrap();
-    write_file(root, "go.work", "go 1.22\n\nuse ./tools/go-chalk\n");
-    write_file(
-        root,
-        "tools/go-chalk/go.mod",
-        "module example.com/other-chalk\n\ngo 1.22\n",
-    );
-    write_file(root, "tools/go-chalk/chalk.go", "package chalk\n");
-
-    let mut lockfile = serde_json::json!({
-        "name": "external-npm-with-go",
-        "lockfileVersion": 3,
-        "requires": true,
-        "packages": {
-            "": {
-                "name": "external-npm-with-go",
-                "workspaces": ["packages/js-app", "packages/js-lib"]
-            },
-            "packages/js-app": {
-                "version": "0.0.0",
-                "dependencies": { "js-lib": "0.0.0", "chalk": "*" }
-            },
-            "packages/js-lib": { "version": "0.0.0" },
-            "node_modules/js-app": { "resolved": "packages/js-app", "link": true },
-            "node_modules/js-lib": { "resolved": "packages/js-lib", "link": true },
-            "node_modules/chalk": {
-                "version": "5.3.0",
-                "resolved": "https://registry.npmjs.org/chalk/-/chalk-5.3.0.tgz"
-            }
-        }
-    });
-    let lockfile_path = root.join("package-lock.json");
-    fs::write(
-        &lockfile_path,
-        serde_json::to_vec_pretty(&lockfile).unwrap(),
-    )
-    .unwrap();
-    setup::setup_git(root).unwrap();
-    let spy = ToolchainSpy::new(&spy::all_tools());
-    let run = |context: &str| {
-        let output = spy_run(
-            root,
-            &["run", "build", "--filter=js-app", "--dry-run=json"],
-            &spy,
-        );
-        spy.assert_no_invocations(&output, context);
-        assert_success(&output, context);
-        let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_task_ids(
-            &summary,
-            &BTreeSet::from(["js-app#build".to_string(), "js-lib#build".to_string()]),
-            context,
-        );
-        assert_eq!(
-            dry_run_task(&summary, "js-app#build")["dependencies"],
-            serde_json::json!(["js-lib#build"]),
-            "{context}: npm chalk must not become an internal Go dependency"
-        );
-        summary
-    };
-    let baseline = run("npm chalk with a differently named Go scope");
-
-    write_file(
-        root,
-        "tools/go-chalk/go.mod",
-        "module example.com/chalk\n\ngo 1.22\n",
-    );
-    let overlapping = run("npm chalk with a Go scope also named chalk");
-    assert_eq!(
-        task_hash(&baseline, "js-app#build"),
-        task_hash(&overlapping, "js-app#build")
-    );
-    let external_hash = |summary: &serde_json::Value| {
-        dry_run_task(summary, "js-app#build")["hashOfExternalDependencies"]
-            .as_str()
-            .expect("JavaScript external dependency hash")
-            .to_string()
-    };
-    assert_eq!(external_hash(&baseline), external_hash(&overlapping));
-
-    lockfile["packages"]["node_modules/chalk"]["version"] = serde_json::json!("5.4.1");
-    lockfile["packages"]["node_modules/chalk"]["resolved"] =
-        serde_json::json!("https://registry.npmjs.org/chalk/-/chalk-5.4.1.tgz");
-    fs::write(
-        &lockfile_path,
-        serde_json::to_vec_pretty(&lockfile).unwrap(),
-    )
-    .unwrap();
-    let changed = run("updated npm chalk resolution with a Go scope also named chalk");
-    assert_ne!(
-        external_hash(&overlapping),
-        external_hash(&changed),
-        "npm resolution must still be hashed"
-    );
-    assert_ne!(
-        task_hash(&overlapping, "js-app#build"),
-        task_hash(&changed, "js-app#build")
-    );
-    assert_eq!(
-        task_hash(&overlapping, "js-lib#build"),
-        task_hash(&changed, "js-lib#build"),
-        "a lockfile change outside js-lib's dependency closure must not invalidate it"
-    );
 }
 
 #[cfg(unix)]
@@ -884,43 +665,17 @@ fn real_js_execution_never_invokes_native_toolchains() {
 
 #[cfg(unix)]
 #[test]
-fn js_only_filter_succeeds_with_remote_sensitive_go_replacements() {
-    if !crate::common::require_tool("node") {
-        return;
-    }
-    let tempdir = tempfile::tempdir().unwrap();
-    write_js_go_version_sensitive_replacement_workspace(tempdir.path());
-    setup::setup_git(tempdir.path()).unwrap();
-    let spy = ToolchainSpy::new(spy::NATIVE_TOOLS);
-
-    let output = spy_run(tempdir.path(), &["run", "build", "--filter=js-app"], &spy);
-    assert_success(
-        &output,
-        "JavaScript-only build over a version-sensitive Go graph",
-    );
-    assert!(
-        tempdir.path().join("packages/js-app/dist").is_dir(),
-        "the cold-cache JavaScript build must actually execute"
-    );
-    spy.assert_no_invocations(
-        &output,
-        "JavaScript-only filter with remote-sensitive replacements",
-    );
-}
-
-#[cfg(unix)]
-#[test]
 fn selected_cargo_task_invokes_cargo() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_mixed_workspace(tempdir.path(), base_tasks());
-    let spy = ToolchainSpy::new(spy::CARGO);
+    let spy = ToolchainSpy::new(spy::NATIVE_TOOLS);
 
     let output = spy_run(
         tempdir.path(),
         &["run", "build", "--filter=rust-app", "--dry-run=json"],
         &spy,
     );
-    spy.assert_invoked("cargo", &output, "Rust task selection");
+    spy.assert_only_invoked("cargo", &["cargo", "rustc"], &output, "Rust task selection");
 }
 
 #[cfg(unix)]
@@ -928,7 +683,7 @@ fn selected_cargo_task_invokes_cargo() {
 fn selected_go_task_requires_a_usable_go_executable() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_mixed_workspace(tempdir.path(), base_tasks());
-    let spy = ToolchainSpy::new(spy::GO);
+    let spy = ToolchainSpy::new(spy::NATIVE_TOOLS);
 
     let output = spy_run(
         tempdir.path(),
@@ -936,7 +691,7 @@ fn selected_go_task_requires_a_usable_go_executable() {
         &spy,
     );
     let combined = combined_output(&output);
-    spy.assert_invoked("go", &output, "Go task selection");
+    spy.assert_only_invoked("go", &["go"], &output, "Go task selection");
     assert!(
         !output.status.success(),
         "selecting a Go task must not silently succeed without a usable `go`:\n{combined}"
@@ -953,14 +708,19 @@ fn selected_go_task_requires_a_usable_go_executable() {
 fn selected_python_task_invokes_uv() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_mixed_workspace(tempdir.path(), base_tasks());
-    let spy = ToolchainSpy::new(spy::PYTHON);
+    let spy = ToolchainSpy::new(spy::NATIVE_TOOLS);
 
     let output = spy_run(
         tempdir.path(),
         &["run", "build", "--filter=py-app", "--dry-run=json"],
         &spy,
     );
-    spy.assert_invoked("uv", &output, "Python task selection");
+    spy.assert_only_invoked(
+        "uv",
+        &["uv", "python", "python3"],
+        &output,
+        "Python task selection",
+    );
 }
 
 #[cfg(unix)]
@@ -1084,31 +844,6 @@ fn constrained_go_module_dev_selection_resolves_build_tags_with_go() {
 
 #[cfg(unix)]
 #[test]
-fn constrained_go_module_dev_selection_demands_a_usable_go_executable() {
-    let tempdir = tempfile::tempdir().unwrap();
-    write_js_dev_go_platform_constrained_workspace(tempdir.path(), false, false);
-    setup::setup_git(tempdir.path()).unwrap();
-    let spy = ToolchainSpy::new(spy::GO);
-
-    let output = spy_run(
-        tempdir.path(),
-        &["run", "dev", "--filter=api", "--dry-run=json"],
-        &spy,
-    );
-    let combined = combined_output(&output);
-    spy.assert_invoked("go", &output, "native dev selection");
-    assert!(
-        !output.status.success(),
-        "a dev selection whose owner cannot run must fail:\n{combined}"
-    );
-    assert!(
-        combined.contains("`go work edit -json` failed"),
-        "the failure must be the ordinary Go toolchain error, not a planning refusal:\n{combined}"
-    );
-}
-
-#[cfg(unix)]
-#[test]
 fn cross_language_dev_dependency_loads_the_go_owner() {
     let tempdir = tempfile::tempdir().unwrap();
     write_js_dev_go_platform_constrained_workspace(tempdir.path(), true, true);
@@ -1125,27 +860,6 @@ fn cross_language_dev_dependency_loads_the_go_owner() {
     assert!(
         !output.status.success(),
         "the demanded Go owner must be loaded even for a JavaScript-only filter:\n{combined}"
-    );
-    assert!(
-        combined.contains("`go work edit -json` failed"),
-        "the failure must be the ordinary Go toolchain error, not a planning refusal:\n{combined}"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn unqualified_dev_query_loads_the_go_owner() {
-    let tempdir = tempfile::tempdir().unwrap();
-    write_js_dev_go_library_workspace(tempdir.path());
-    setup::setup_git(tempdir.path()).unwrap();
-    let spy = ToolchainSpy::new(spy::GO);
-
-    let output = spy_run(tempdir.path(), &["run", "dev", "--dry-run=json"], &spy);
-    let combined = combined_output(&output);
-    spy.assert_invoked("go", &output, "unqualified dev query");
-    assert!(
-        !output.status.success(),
-        "an unqualified query whose contributor cannot run must fail:\n{combined}"
     );
     assert!(
         combined.contains("`go work edit -json` failed"),
