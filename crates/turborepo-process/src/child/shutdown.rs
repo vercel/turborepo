@@ -1,11 +1,6 @@
 use std::time::Duration;
 
-use tokio::sync::mpsc;
-use tracing::debug;
-
-use super::{ChildCommand, ChildHandle, handle::StopTarget};
-
-#[derive(Debug, Copy, Clone, PartialEq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum ChildExit {
     Finished(Option<i32>),
     /// The child process exited during graceful shutdown.
@@ -20,7 +15,7 @@ pub enum ChildExit {
     Failed,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShutdownStyle {
     /// On Unix this sends SIGINT to the process group for non-PTY children and
     /// to the direct child for PTY children. On Windows, a Ctrl-C keystroke is
@@ -34,64 +29,4 @@ pub enum ShutdownStyle {
     Graceful(Option<Duration>),
 
     Kill,
-}
-
-/// Child process stopped.
-#[allow(dead_code)]
-#[derive(Debug)]
-pub(crate) struct ShutdownFailed;
-
-impl From<std::io::Error> for ShutdownFailed {
-    fn from(_: std::io::Error) -> Self {
-        ShutdownFailed
-    }
-}
-
-impl ShutdownStyle {
-    /// Process the shutdown style for the given child process.
-    ///
-    /// If an exit channel is provided, the exit code will be sent to the
-    /// channel when the child process exits.
-    pub(super) async fn process(
-        &self,
-        child: &mut ChildHandle,
-        command_rx: &mut mpsc::UnboundedReceiver<ChildCommand>,
-    ) -> ChildExit {
-        match self {
-            ShutdownStyle::Graceful(timeout) => {
-                child.interrupt_process_scope();
-                debug!("waiting for child {:?}", child.pid());
-
-                let deadline = timeout.map(|timeout| tokio::time::Instant::now() + timeout);
-                let mut command_rx_open = true;
-
-                let exit = loop {
-                    if let Some(exit) = child
-                        .next_stop(
-                            StopTarget::Child,
-                            command_rx,
-                            &mut command_rx_open,
-                            deadline,
-                        )
-                        .await
-                    {
-                        break exit;
-                    }
-                };
-
-                if exit == ChildExit::Interrupted {
-                    child.interrupt_scope_survivors();
-                    child
-                        .wait_for_process_scope_exit(deadline, command_rx, &mut command_rx_open)
-                        .await
-                } else {
-                    exit
-                }
-            }
-            ShutdownStyle::Kill => match child.kill().await {
-                Ok(_) => ChildExit::Killed,
-                Err(_) => ChildExit::Failed,
-            },
-        }
-    }
 }

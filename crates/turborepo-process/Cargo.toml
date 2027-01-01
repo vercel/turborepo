@@ -8,6 +8,7 @@ license = "MIT"
 concept = "Starting, tracking, and stopping child processes, with pseudoterminals and process-tree cleanup."
 
 [dev-dependencies]
+proptest = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
