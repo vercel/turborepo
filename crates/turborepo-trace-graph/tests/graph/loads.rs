@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
 use turborepo_trace_graph::{
     AffectedOptions, ChangeKind, ChangeSet, Disposition, Effect, Engine, GraphView, LoadReach,
     MemGraph, NodeId, NodeSet, Origin, PackageId, Patch, Patched, Policy, RefFlags, RefKind,
