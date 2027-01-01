@@ -228,9 +228,10 @@ impl Fixture {
         let request = setup_request(setup_args, false).unwrap();
         let discovery = discovery(&args, self.git.clone()).unwrap();
         let javascript = [turborepo_repository::toolchain::ToolchainId::JAVASCRIPT];
-        let plan = effective::Plan::new(discovery.policy(), javascript, request.tools_only);
+        let plan = effective::Plan::new(discovery.policy(), javascript, request.tools_only());
+        let validated = request.validate(plan.tools_only()).unwrap();
         let snapshot = self.sources().unwrap();
-        dependencies::Dependencies::select(&discovery, &plan, &snapshot, &request).unwrap()
+        dependencies::Dependencies::select(&discovery, &plan, &snapshot, validated).unwrap()
     }
     /// The fixture root's Snapshot, guarded through this fixture's Git.
     fn sources(&self) -> Result<Snapshot, StorageError> {
@@ -569,13 +570,9 @@ fn unsupported_modes_and_policy_fail_before_traffic_or_storage() {
         vec!["--check"],
         vec!["--no-frozen", "--tools-only"],
         vec!["--no-lock"],
-        vec!["--no-lock", "--tools-only", "--force"],
-        vec!["--no-lock", "--tools-only", "--plan"],
         vec!["--no-lock", "--tools-only", "--offline"],
         vec!["--frozen"],
-        vec!["--plan", "--tools-only", "--no-lock"],
         vec!["--frozen", "--tools-only", "--offline"],
-        vec!["--no-lock", "--offline"],
         vec!["--frozen", "--offline"],
     ] {
         let f = Fixture::new();

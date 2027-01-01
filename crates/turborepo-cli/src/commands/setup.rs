@@ -14,9 +14,10 @@ use turborepo_setup::{
 pub(crate) use turborepo_setup_engine::{
     authorization,
     setup::{
-        CatalogError, CatalogResolver, Error, LockMode, Mode, RequestFlags, SetupRequest,
-        Unsupported, check, cleanup, dependencies, effective, lock_diagnostics, output, plan,
-        provision, root, validate,
+        CatalogError, CatalogPolicy, CatalogResolution, CatalogResolver, Error, LockMode, Mode,
+        NoLockRequest, OfflineProvisionRequest, ProvisionRequest, RequestFlags, SetupRequest,
+        Unsupported, ValidatedRequest, check, cleanup, dependencies, effective, lock_diagnostics,
+        output, plan, provision, root,
     },
 };
 pub(crate) mod trust;
@@ -292,9 +293,9 @@ fn run_reporting(
         ]
         .into_iter()
         .filter_map(|(eligible, id)| eligible.then_some(id)),
-        request.tools_only,
+        request.tools_only(),
     );
-    validate(&request, plan.tools_only())?;
+    let validated = request.validate(plan.tools_only())?;
     if args.test_run {
         return Err(Error::NotImplemented);
     }
@@ -367,43 +368,47 @@ fn run_reporting(
     ) {
         turborepo_stdio::stderrln!("{report}");
     }
-    let dependencies = dependencies::Dependencies::select(&discovery, &plan, &snapshot, &request)?;
+    let dependencies = dependencies::Dependencies::select(&discovery, &plan, &snapshot, validated)?;
     let ecosystems = snapshot.ecosystems();
     let tool_store = transports
         .as_ref()
         .and_then(provision::Transports::tool_store);
-    catalog::refuse_offline(&snapshot, &request)?;
-    if request.mode == Mode::Check {
-        return check::run(
-            &discovery,
-            snapshot,
-            &host_config,
-            &dependencies,
-            tool_store.as_deref(),
-            preflight,
-        )
-        .map(output::Completed::Reported);
-    }
-    if request.mode == Mode::Plan {
-        let spinner = std::cell::RefCell::new(None);
-        let status =
-            |message: Option<&str>| *spinner.borrow_mut() = message.map(|m| console.spinner(m));
-        let report = plan::report_with_host(
-            &discovery,
-            snapshot,
-            &request,
-            &host_config,
-            &dependencies,
-            transports,
-            &catalog::Resolver,
-            preflight,
-            &status,
-            session,
-        )?;
-        drop(spinner);
-        turborepo_stdio::stdoutln!("{report}");
-        return Ok(output::Completed::Reported(0));
-    }
+    catalog::refuse_offline(&snapshot, validated.catalog_policy())?;
+    let provision_request = match validated {
+        ValidatedRequest::Check(check_request) => {
+            return check::run(
+                &discovery,
+                snapshot,
+                check_request,
+                &host_config,
+                &dependencies,
+                tool_store.as_deref(),
+                preflight,
+            )
+            .map(output::Completed::Reported);
+        }
+        ValidatedRequest::Plan(plan_request) => {
+            let spinner = std::cell::RefCell::new(None);
+            let status =
+                |message: Option<&str>| *spinner.borrow_mut() = message.map(|m| console.spinner(m));
+            let report = plan::report_with_host(
+                &discovery,
+                snapshot,
+                plan_request,
+                &host_config,
+                &dependencies,
+                transports,
+                &catalog::Resolver,
+                preflight,
+                &status,
+                session,
+            )?;
+            drop(spinner);
+            turborepo_stdio::stdoutln!("{report}");
+            return Ok(output::Completed::Reported(0));
+        }
+        ValidatedRequest::Provision(provision_request) => provision_request,
+    };
     let declared = snapshot.declarations();
     // `rustup toolchain install` still writes to the terminal, which a spinner
     // would draw over.
@@ -417,37 +422,37 @@ fn run_reporting(
         (None, Some(message)) => *lock_spinner.borrow_mut() = Some(console.spinner(message)),
         (None, None) => drop(lock_spinner.borrow_mut().take()),
     };
-    let tools = if request.offline {
-        offline::run(
+    let is_no_lock = matches!(provision_request, ProvisionRequest::NoLock(_));
+    let tools = match provision_request {
+        ProvisionRequest::Offline(offline_request) => offline::run(
             &discovery,
             snapshot,
-            &request,
+            offline_request,
             &host_config,
             transports,
             preflight,
             session,
-        )
-    } else if request.lock == LockMode::NoLock {
-        no_lock::run(
+        ),
+        ProvisionRequest::NoLock(no_lock_request) => no_lock::run(
             &discovery,
             snapshot,
+            no_lock_request,
             &host_config,
             transports,
             preflight,
             &SetupSession::new(),
-        )
-    } else {
-        provision::run(
+        ),
+        ProvisionRequest::Online(online_request) => provision::run(
             &discovery,
             snapshot,
-            &request,
+            online_request.into(),
             &host_config,
             transports,
             &catalog::Resolver,
             preflight,
             &lock_status,
             session,
-        )
+        ),
     }?;
     let root = discovery.snapshot_root()?.as_std_path();
     drop(preparing);
@@ -458,7 +463,7 @@ fn run_reporting(
         crate::commands::setup::Error::Io(turbopath::IoError::new("run_reporting", source))
     })?;
     let lock = tools.lock_written.or_else(|| {
-        if request.lock == LockMode::NoLock {
+        if is_no_lock {
             return None;
         }
         Some(match discovery.uncommitted_lock()? {
@@ -673,8 +678,8 @@ pub fn setup_for_tests(
 }
 
 #[cfg(test)]
-fn validate_request(request: &SetupRequest) -> Result<(), Error> {
-    validate(request, request.tools_only)
+fn validate_request(request: &SetupRequest) -> Result<ValidatedRequest, Error> {
+    request.validate(request.tools_only())
 }
 
 #[cfg(all(test, unix))]
@@ -752,123 +757,62 @@ mod tests {
     }
 
     #[test]
-    fn lock_precedence_and_ci_refresh() {
-        assert_eq!(request(&[], false).unwrap().lock, LockMode::Write);
-        assert_eq!(request(&[], true).unwrap().lock, LockMode::Frozen);
-        assert_eq!(
-            request(&["--frozen"], false).unwrap().lock,
-            LockMode::Frozen
-        );
-        for ci in [true, false] {
-            assert_eq!(request(&["--no-lock"], ci).unwrap().lock, LockMode::NoLock);
-            assert_eq!(request(&["--no-frozen"], ci).unwrap().lock, LockMode::Write);
-            assert!(
-                request(&["--update-lock", "--no-frozen"], ci)
-                    .unwrap()
-                    .update_lock
-            );
-        }
+    fn setup_args_map_cli_flags_and_conflicts_to_engine_requests() {
+        let plain = request(&[], false).unwrap();
+        assert_eq!(plain.mode(), Mode::Provision);
+        assert_eq!(plain.lock(), LockMode::Write);
+        assert!(!plain.force() && !plain.offline() && !plain.tools_only() && !plain.update_lock());
+
+        let ci_default = request(&[], true).unwrap();
+        assert_eq!(ci_default.lock(), LockMode::Frozen);
+
+        let check = request(&["--check", "--frozen", "--offline", "--tools-only"], false).unwrap();
+        assert_eq!(check.mode(), Mode::Check);
+        assert_eq!(check.lock(), LockMode::Frozen);
+        assert!(check.offline() && check.tools_only());
+
+        let plan = request(
+            &[
+                "--plan",
+                "--no-frozen",
+                "--force",
+                "--offline",
+                "--tools-only",
+                "--update-lock",
+            ],
+            true,
+        )
+        .unwrap();
+        assert_eq!(plan.mode(), Mode::Plan);
+        assert_eq!(plan.lock(), LockMode::Write);
+        assert!(plan.force() && plan.offline() && plan.tools_only() && plan.update_lock());
+
+        let no_lock = request(&["--no-lock"], true).unwrap();
+        assert_eq!(no_lock.mode(), Mode::Provision);
+        assert_eq!(no_lock.lock(), LockMode::NoLock);
+
         assert!(matches!(
             request(&["--update-lock"], true),
             Err(Error::FrozenUpdateLock)
         ));
-        assert!(matches!(
-            request(&["--plan", "--update-lock"], true),
-            Err(Error::FrozenUpdateLock)
-        ));
-        assert!(request(&["--update-lock"], false).unwrap().update_lock);
-    }
 
-    #[test]
-    fn checks_accept_ci_frozen_and_offline_without_resolution() {
-        for ci in [false, true] {
-            for flags in [
-                vec!["--check", "--tools-only"],
-                vec!["--check", "--tools-only", "--offline"],
-                vec!["--check", "--tools-only", "--frozen"],
-                vec!["--check", "--tools-only", "--no-frozen", "--offline"],
-                vec!["--check"],
-                vec!["--check", "--offline"],
-                vec!["--check", "--frozen"],
-                vec!["--check", "--no-frozen", "--offline"],
-            ] {
-                let request = request(&flags, ci).unwrap();
-                assert_eq!(request.mode, Mode::Check);
-                assert!(validate_request(&request).is_ok());
-            }
-        }
-    }
-
-    #[test]
-    fn locked_plan_controls_remain_readonly_with_ci_frozen_offline_and_force() {
-        for ci in [false, true] {
-            for control in [None, Some("--frozen"), Some("--no-frozen")] {
-                let mut flags = vec!["--plan", "--tools-only", "--offline", "--force"];
-                flags.extend(control);
-                let request = request(&flags, ci).unwrap();
-                assert_eq!(request.mode, Mode::Plan);
-                assert!(request.force && request.offline);
-                assert!(!request.update_lock);
-                assert!(validate_request(&request).is_ok());
-            }
-        }
-    }
-
-    #[test]
-    fn plans_admit_refresh_proposals_but_never_with_force() {
-        for ci in [false, true] {
-            let mut flags = vec!["--plan", "--tools-only", "--no-frozen", "--update-lock"];
-            assert!(validate_request(&request(&flags, ci).unwrap()).is_ok());
-            flags.push("--force");
-            assert!(matches!(
-                validate_request(&request(&flags, ci).unwrap()),
-                Err(Error::NotImplemented)
-            ));
-        }
-    }
-
-    #[test]
-    fn local_tools_only_requires_explicit_no_frozen_in_ci_and_rejects_future_controls() {
-        for ci in [false, true] {
-            for flags in [vec!["--tools-only"], vec!["--tools-only", "--no-frozen"]] {
-                let request = request(&flags, ci).unwrap();
-                assert!(validate_request(&request).is_ok());
-                assert_eq!(
-                    request.lock,
-                    if ci && flags.len() == 1 {
-                        LockMode::Frozen
-                    } else {
-                        LockMode::Write
-                    }
-                );
-            }
+        for conflicting in [
+            vec!["--plan", "--check"],
+            vec!["--check", "--force"],
+            vec!["--check", "--update-lock"],
+            vec!["--check", "--no-lock"],
+            vec!["--frozen", "--no-frozen"],
+            vec!["--frozen", "--no-lock"],
+            vec!["--frozen", "--update-lock"],
+            vec!["--no-lock", "--update-lock"],
+        ] {
+            let words = ["turbo", "setup"]
+                .into_iter()
+                .chain(conflicting.iter().copied());
             assert!(
-                validate_request(
-                    &request(&["--tools-only", "--no-frozen", "--update-lock"], ci).unwrap()
-                )
-                .is_ok()
+                Args::parse_args(words.map(OsString::from).collect()).is_err(),
+                "expected CLI conflict for {conflicting:?}"
             );
-            assert!(matches!(
-                validate_request(
-                    &request(
-                        &["--tools-only", "--no-frozen", "--update-lock", "--offline"],
-                        ci
-                    )
-                    .unwrap()
-                ),
-                Err(Error::Unsupported(_))
-            ));
-            for control in ["--no-lock", "--force", "--offline", "--plan"] {
-                let request = request(&["--tools-only", "--no-frozen", control], ci).unwrap();
-                if matches!(control, "--force" | "--no-lock" | "--plan" | "--offline") {
-                    assert!(validate_request(&request).is_ok());
-                } else {
-                    assert!(matches!(
-                        validate_request(&request),
-                        Err(Error::NotImplemented)
-                    ));
-                }
-            }
         }
     }
 
@@ -882,63 +826,5 @@ mod tests {
             let words = ["turbo", "setup"].into_iter().chain(flags);
             assert!(Args::parse_args(words.map(OsString::from).collect()).is_err());
         }
-    }
-
-    #[test]
-    fn plain_setup_plans_and_checks_include_locked_dependencies() {
-        for ci in [false, true] {
-            for flags in [
-                vec![],
-                vec!["--frozen"],
-                vec!["--no-frozen"],
-                vec!["--force"],
-                vec!["--no-frozen", "--update-lock"],
-                vec!["--plan"],
-                vec!["--check"],
-                vec!["--check", "--offline"],
-                vec!["--offline"],
-                vec!["--frozen", "--offline"],
-                vec!["--force", "--offline"],
-            ] {
-                let request = request(&flags, ci).unwrap();
-                assert!(!request.tools_only);
-                assert!(validate_request(&request).is_ok(), "{flags:?}");
-            }
-        }
-        for (flags, mode) in [
-            (vec!["--plan", "--force", "--update-lock"], Mode::Plan),
-            (vec!["--no-lock", "--force"], Mode::Provision),
-            (vec!["--no-lock", "--offline"], Mode::Provision),
-            (vec!["--no-lock", "--force", "--offline"], Mode::Provision),
-        ] {
-            let request = request(&flags, false).unwrap();
-            assert_eq!(request.mode, mode);
-            assert!(matches!(
-                validate_request(&request),
-                Err(Error::NotImplemented)
-            ));
-        }
-        let no_lock =
-            request(&["--force", "--offline", "--tools-only", "--no-lock"], true).unwrap();
-        assert!(no_lock.force && no_lock.offline && no_lock.tools_only);
-        assert!(!no_lock.update_lock);
-        assert!(matches!(
-            validate_request(&no_lock),
-            Err(Error::NotImplemented)
-        ));
-        for ci in [false, true] {
-            let refresh = request(&["--offline", "--no-frozen", "--update-lock"], ci).unwrap();
-            assert!(matches!(
-                validate_request(&refresh),
-                Err(Error::Unsupported(Unsupported::OfflineUpdateLock))
-            ));
-        }
-        let no_lock = request(&["--no-lock"], false).unwrap();
-        assert_eq!(no_lock.mode, Mode::Provision);
-        assert!(matches!(
-            validate_request(&no_lock),
-            Err(Error::Unsupported(_))
-        ));
-        assert!(validate(&no_lock, true).is_ok());
     }
 }

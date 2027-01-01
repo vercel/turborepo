@@ -185,7 +185,9 @@ impl NpmFixture {
         let mut report = None;
         crate::cli::dispatch_setup(&self.f.args(flags), |args, setup_args| {
             let request = setup_request(setup_args, turborepo_ci::is_ci())?;
-            validate_request(&request)?;
+            let ValidatedRequest::Plan(plan_request) = validate_request(&request)? else {
+                panic!("expected plan request for {flags:?}");
+            };
             let discovery = discovery(args, self.f.git.clone())?;
             let sources = self.f.sources()?;
             let transports = provision::Transports {
@@ -220,7 +222,7 @@ impl NpmFixture {
             report = Some(plan::report(
                 &discovery,
                 sources,
-                &request,
+                plan_request,
                 &dependencies::Dependencies::tools_only(),
                 Some(transports),
                 &catalog::Resolver,

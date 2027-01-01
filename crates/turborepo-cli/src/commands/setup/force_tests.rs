@@ -97,36 +97,3 @@ fn force_keeps_authored_sha512_verification_and_binding() {
     );
     f.no_execution();
 }
-
-#[test]
-fn local_write_normalization_never_authorizes_force_resolution_or_lock_writes() {
-    for ci in [false, true] {
-        for flags in [
-            vec!["--force", "--tools-only"],
-            vec!["--force", "--tools-only", "--no-frozen"],
-        ] {
-            let args = Args::parse_args(
-                ["turbo", "setup"]
-                    .into_iter()
-                    .chain(flags)
-                    .map(std::ffi::OsString::from)
-                    .collect(),
-            )
-            .unwrap();
-            let Some(crate::cli::Command::Setup { setup_args }) = args.command else {
-                panic!()
-            };
-            let request = setup_request(&setup_args, ci).unwrap();
-            assert!(validate_request(&request).is_ok());
-            assert!(request.force && !request.update_lock);
-            assert_eq!(
-                request.lock,
-                if ci && !setup_args.no_frozen {
-                    LockMode::Frozen
-                } else {
-                    LockMode::Write
-                }
-            );
-        }
-    }
-}

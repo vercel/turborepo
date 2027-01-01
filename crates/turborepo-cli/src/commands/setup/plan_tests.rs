@@ -84,7 +84,9 @@ impl Fixture {
         let mut report = None;
         crate::cli::dispatch_setup(&self.args(flags), |args, setup_args| {
             let request = setup_request(setup_args, turborepo_ci::is_ci())?;
-            validate_request(&request)?;
+            let ValidatedRequest::Plan(plan_request) = validate_request(&request)? else {
+                panic!("expected plan request for {flags:?}");
+            };
             let discovery = discovery(args, self.git.clone())?;
             let sources =
                 turborepo_setup::lock::Snapshot::capture_with(self.owned.root(), ecosystems)?;
@@ -93,7 +95,7 @@ impl Fixture {
             report = Some(plan::report(
                 &discovery,
                 sources,
-                &request,
+                plan_request,
                 &dependencies::Dependencies::tools_only(),
                 transports,
                 &catalog::Resolver,
