@@ -38,6 +38,7 @@ turborepo-turbo-json = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
+proptest = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }

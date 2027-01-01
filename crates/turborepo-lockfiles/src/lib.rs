@@ -20,6 +20,8 @@ mod error;
 pub mod js;
 mod npm;
 mod pnpm;
+#[cfg(test)]
+mod prune_closure_tests;
 mod uv;
 mod vlt;
 mod yarn1;
