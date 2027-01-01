@@ -819,11 +819,8 @@ fn check_round_trip(spec: &GeneratedTree) -> Result<(), TestCaseError> {
     );
     prop_assert_eq!(snapshot_tree(&dst)?, expected_tree.clone());
 
-    // Archive symlink targets are restored verbatim with Unix separators; read
-    // resolution through `/` relative links is guaranteed on Unix.
-    #[cfg(unix)]
     if let Some(first_file) = spec.files.first() {
-        for link_path in ["link-to-file", "links/up-to-file", "chain/a"] {
+        for link_path in ["link-to-file", "links/up-to-file", "chain/a", "chain/b"] {
             if expected_tree.contains_key(link_path) {
                 let resolved = dst.resolve(&AnchoredSystemPathBuf::try_from(link_path).unwrap());
                 let resolved_bytes = fs::read(resolved.as_std_path())
