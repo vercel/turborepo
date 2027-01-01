@@ -83,7 +83,8 @@ impl<'a> CacheReader<'a> {
     ) -> Result<(Vec<AnchoredSystemPathBuf>, RestoreManifest), Error> {
         let _span = tracing::info_span!("cache_reader_restore").entered();
         let mut restored = Vec::new();
-        let mut new_manifest = RestoreManifest::new();
+        let mut new_manifest = RestoreManifest::for_anchor(anchor);
+        let previous_manifest = previous_manifest.filter(|m| m.matches_anchor(anchor));
         anchor
             .create_dir_all()
             .map_err(|source| crate::cache_archive::Error::IO {

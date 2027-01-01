@@ -449,7 +449,7 @@ impl<'a> CacheWriter<'a> {
             }
         }
 
-        let mut manifest = RestoreManifest::new();
+        let mut manifest = RestoreManifest::for_anchor(anchor);
         for (disk_path, archive_path, archive_unix) in pairs {
             let is_remapped = disk_path != archive_path;
             let entry = self.add_file_remapped(anchor, disk_path, archive_path, is_remapped)?;
