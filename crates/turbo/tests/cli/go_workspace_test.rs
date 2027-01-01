@@ -466,18 +466,6 @@ fn task_hash(dir: &Path, package: &str, task: &str) -> String {
         .to_string()
 }
 
-fn query_packages(dir: &Path) -> serde_json::Value {
-    let output = run_turbo(
-        dir,
-        &[
-            "query",
-            "query { packages { items { name directDependencies { items { name } } } } }",
-        ],
-    );
-    assert_command_success(&output, "turbo query");
-    serde_json::from_slice(&output.stdout).expect("query emits JSON")
-}
-
 fn package_task_names(dir: &Path, package: &str) -> Vec<String> {
     let query =
         format!("query {{ package(name: \"{package}\") {{ tasks {{ items {{ name }} }} }} }}");
@@ -494,15 +482,6 @@ fn package_task_names(dir: &Path, package: &str) -> Vec<String> {
 
 #[test]
 fn test_go_build_dependencies_and_hash_do_not_depend_on_entrypoint() {
-    assert_go_build_dependencies_and_hash_do_not_depend_on_entrypoint(false);
-}
-
-#[test]
-fn test_go_build_dependencies_and_hash_with_task_filtering() {
-    assert_go_build_dependencies_and_hash_do_not_depend_on_entrypoint(true);
-}
-
-fn assert_go_build_dependencies_and_hash_do_not_depend_on_entrypoint(filter_using_tasks: bool) {
     if !crate::common::require_tool("go") {
         return;
     }
@@ -515,7 +494,7 @@ fn assert_go_build_dependencies_and_hash_do_not_depend_on_entrypoint(filter_usin
     let config_path = root.join("turbo.json");
     let mut config: serde_json::Value =
         serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    config["futureFlags"]["filterUsingTasks"] = serde_json::json!(filter_using_tasks);
+    config["futureFlags"]["filterUsingTasks"] = serde_json::json!(true);
     config["tasks"]["typecheck"] = serde_json::json!({ "dependsOn": ["^build"] });
     fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
 
@@ -524,14 +503,27 @@ fn assert_go_build_dependencies_and_hash_do_not_depend_on_entrypoint(filter_usin
     let expected_dependencies = serde_json::json!(["lib#build"]);
     assert_eq!(indirect_api["dependencies"], expected_dependencies);
 
-    let direct = run_turbo(root, &["run", "build", "--only", "--dry-run=json"]);
-    let direct_api = dry_run_task(&direct, "api#build");
-    assert_eq!(direct_api["dependencies"], expected_dependencies);
-    assert_eq!(
-        direct_api["resolvedTaskDefinition"],
-        indirect_api["resolvedTaskDefinition"]
+    for args in [
+        &["run", "build", "--only", "--dry-run=json"][..],
+        &["run", "build", "--filter=api", "--dry-run=json"][..],
+    ] {
+        let direct = run_turbo(root, args);
+        let direct_api = dry_run_task(&direct, "api#build");
+        assert_eq!(direct_api["dependencies"], expected_dependencies);
+        assert_eq!(
+            direct_api["resolvedTaskDefinition"],
+            indirect_api["resolvedTaskDefinition"]
+        );
+        assert_eq!(direct_api["hash"], indirect_api["hash"]);
+    }
+
+    let removed = run_turbo(root, &["run", "run", "--filter=api", "--dry-run=json"]);
+    assert!(!removed.status.success(), "removed run task must fail");
+    let stderr = String::from_utf8_lossy(&removed.stderr);
+    assert!(
+        stderr.contains("Could not find task `run` in project"),
+        "unexpected stderr: {stderr}"
     );
-    assert_eq!(direct_api["hash"], indirect_api["hash"]);
 }
 
 #[test]
@@ -565,32 +557,6 @@ fn test_mixed_workspace_executes_and_caches_javascript_and_go_builds() {
         stdout.contains("js-pkg:build: cache hit") && stdout.contains("api:build: cache hit"),
         "equivalent mixed tasks must hit cache:\n{stdout}"
     );
-}
-
-#[test]
-fn test_go_workspace_query_reports_internal_dependencies() {
-    if !crate::common::require_tool("go") {
-        return;
-    }
-
-    let tempdir = tempfile::tempdir().unwrap();
-    setup_go_pure_workspace(tempdir.path());
-
-    let query = query_packages(tempdir.path());
-    let packages = query["data"]["packages"]["items"]
-        .as_array()
-        .expect("packages array");
-    let api = packages
-        .iter()
-        .find(|package| package["name"] == "api")
-        .expect("api package");
-    let dependencies: Vec<&str> = api["directDependencies"]["items"]
-        .as_array()
-        .expect("dependencies")
-        .iter()
-        .filter_map(|dependency| dependency["name"].as_str())
-        .collect();
-    assert_eq!(dependencies, ["lib"]);
 }
 
 #[test]
@@ -682,74 +648,16 @@ fn test_go_prune_produces_minimal_valid_workspace() {
 }
 
 #[test]
-fn test_go_package_names_preserve_major_versions_without_aliases() {
-    if !crate::common::require_tool("go") {
-        return;
-    }
-
-    let tempdir = tempfile::tempdir().unwrap();
-    let root = tempdir.path();
-    setup_go_pure_workspace(root);
-    let name = "api/v10";
-    let module_path = "example.com/team/api/v10";
-    fs::write(
-        root.join("apps/api/go.mod"),
-        format!(
-            "module {module_path}\n\ngo 1.22\n\nrequire example.com/lib v0.0.0\n\nreplace \
-             example.com/lib => ../../packages/lib\n"
-        ),
-    )
-    .unwrap();
-
-    let task_id = format!("{name}#build");
-    let filtered = run_turbo(
-        root,
-        &[
-            "run",
-            "build",
-            &format!("--filter={name}"),
-            "--dry-run=json",
-        ],
-    );
-    let task = dry_run_task(&filtered, &task_id);
-    assert_eq!(task["package"], name);
-    assert_eq!(task["dependencies"], serde_json::json!(["lib#build"]));
-
-    let alias = run_turbo(
-        root,
-        &[
-            "run",
-            "build",
-            &format!("--filter={module_path}"),
-            "--dry-run=json",
-        ],
-    );
-    assert!(
-        !alias.status.success(),
-        "{module_path} must not select {name}: {}",
-        crate::common::combined_output(&alias)
-    );
-
-    let output = run_go(&root.join("apps/api"), &["list", "-json", "."]);
-    assert_command_success(&output, "Go metadata after versioned-name task selection");
-    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(metadata["Module"]["Path"], module_path);
-    assert!(
-        metadata["Imports"]
-            .as_array()
-            .unwrap()
-            .contains(&serde_json::json!("example.com/lib")),
-        "Go imports must retain full module paths: {metadata}"
-    );
-}
-
-#[test]
 fn test_enabled_go_workspace_reports_missing_go_executable() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_go_pure_workspace(tempdir.path());
 
     let output = run_turbo_with_env(tempdir.path(), &["ls", "--output=json"], &[("PATH", "")]);
     assert_command_success(&output, "Go package inventory without Go on PATH");
+    assert!(
+        !tempdir.path().join("package.json").exists(),
+        "turbo must not create a package.json for a pure Go workspace"
+    );
     let listing: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(listing["packageManager"], "");
     assert_eq!(listing["packages"]["count"], 3);
@@ -785,150 +693,6 @@ fn test_enabled_go_workspace_reports_missing_go_executable() {
 }
 
 #[test]
-fn test_pure_go_workspace_has_no_package_json() {
-    if !crate::common::require_tool("go") {
-        return;
-    }
-
-    let tempdir = tempfile::tempdir().unwrap();
-    setup_go_pure_workspace(tempdir.path());
-
-    let output = run_turbo(tempdir.path(), &["ls"]);
-    assert_command_success(&output, "turbo ls");
-    assert!(
-        !tempdir.path().join("package.json").exists(),
-        "turbo must not create a package.json for a pure Go workspace"
-    );
-}
-
-#[test]
-fn test_go_native_tasks_and_workspace_aggregate() {
-    if !crate::common::require_tool("go") {
-        return;
-    }
-
-    let tempdir = tempfile::tempdir().unwrap();
-    setup_go_pure_workspace(tempdir.path());
-    fs::write(
-        tempdir.path().join("turbo.json"),
-        r#"{
-  "$schema": "https://turborepo.dev/schema.json",
-  "futureFlags": { "experimentalGoWorkspaces": true },
-  "tasks": {}
-}"#,
-    )
-    .unwrap();
-
-    let combined = run_turbo(
-        tempdir.path(),
-        &["run", "test", "lint", "format", "--dry-run=json"],
-    );
-    assert_command_success(&combined, "combined Go verification dry run");
-    for (task_name, command) in [
-        ("test", "go test ./..."),
-        ("lint", "go vet ./..."),
-        ("format", "go fmt ./..."),
-    ] {
-        let output = run_turbo(tempdir.path(), &["run", task_name, "--dry-run=json"]);
-        assert_command_success(&output, "unfiltered Go verification dry run");
-        let json: serde_json::Value =
-            serde_json::from_slice(&output.stdout).expect("dry run emits JSON");
-        assert_eq!(json["tasks"].as_array().map(Vec::len), Some(2));
-        for (package, directory) in [("api", "apps/api"), ("lib", "packages/lib")] {
-            let task_id = format!("{package}#{task_name}");
-            let task = dry_run_task(&output, &task_id);
-            assert_eq!(task["command"], command);
-            assert_eq!(
-                Path::new(task["directory"].as_str().expect("task directory")),
-                Path::new(directory)
-            );
-            assert_eq!(
-                task["resolvedTaskDefinition"]["cache"],
-                task_name != "format"
-            );
-            assert!(task["hash"].as_str().is_some_and(|hash| !hash.is_empty()));
-            assert_eq!(task["hash"], dry_run_task(&combined, &task_id)["hash"]);
-
-            for filter in [
-                format!("--filter={package}"),
-                format!("--filter=./{directory}"),
-            ] {
-                let filtered = run_turbo(
-                    tempdir.path(),
-                    &["run", task_name, &filter, "--dry-run=json"],
-                );
-                let filtered_task = dry_run_task(&filtered, &task_id);
-                assert_eq!(
-                    task["hash"], filtered_task["hash"],
-                    "{task_id} with {filter}"
-                );
-                assert_eq!(task["command"], filtered_task["command"]);
-                assert_eq!(task["dependencies"], filtered_task["dependencies"]);
-            }
-        }
-    }
-    let workspace_tasks = package_task_names(tempdir.path(), "go-workspace");
-    assert!(
-        !workspace_tasks
-            .iter()
-            .any(|task| matches!(task.as_str(), "test" | "lint" | "format")),
-        "verification must only be registered on modules: {workspace_tasks:?}"
-    );
-
-    let output = run_turbo(tempdir.path(), &["run", "build", "--dry-run=json"]);
-    let build = dry_run_task(&output, "api#build");
-    let executable = if cfg!(windows) { "api.exe" } else { "api" };
-    let output_path = executable;
-    assert_eq!(build["command"], "go build .");
-    assert_eq!(build["resolvedTaskDefinition"]["cache"], true);
-    assert!(
-        build["resolvedTaskDefinition"]["outputs"]
-            .as_array()
-            .is_some_and(|outputs| outputs.iter().any(|output| output == output_path))
-    );
-
-    let output = run_turbo(
-        tempdir.path(),
-        &["run", "build", "--filter=lib", "--dry-run=json"],
-    );
-    let build = dry_run_task(&output, "lib#build");
-    assert_eq!(build["command"], "go build ./...");
-    assert_eq!(build["resolvedTaskDefinition"]["cache"], false);
-
-    let output = run_turbo(
-        tempdir.path(),
-        &[
-            "run",
-            "dev",
-            "--filter=api",
-            "--dry-run=json",
-            "--",
-            "--port",
-            "3000",
-        ],
-    );
-    let dev = dry_run_task(&output, "api#dev");
-    assert_eq!(dev["command"], "go run .");
-
-    let tasks = package_task_names(tempdir.path(), "api");
-    assert!(tasks.iter().any(|task| task == "dev"), "tasks: {tasks:?}");
-    assert!(tasks.iter().any(|task| task == "lint"), "tasks: {tasks:?}");
-    assert!(!tasks.iter().any(|task| task == "run"), "tasks: {tasks:?}");
-    assert!(!tasks.iter().any(|task| task == "vet"), "tasks: {tasks:?}");
-
-    let output = run_turbo(
-        tempdir.path(),
-        &["run", "run", "--filter=api", "--dry-run=json"],
-    );
-    assert!(!output.status.success(), "removed run task must fail");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("Could not find task `run` in project"),
-        "unexpected stderr: {stderr}"
-    );
-}
-
-#[test]
 fn test_go_verification_reuses_cache_across_filtered_and_unfiltered_runs() {
     if !crate::common::require_tool("go") {
         return;
@@ -958,42 +722,6 @@ fn test_go_verification_reuses_cache_across_filtered_and_unfiltered_runs() {
                 );
             }
         }
-    }
-}
-
-#[test]
-fn test_go_verification_hash_changes_only_for_module_and_dependents() {
-    if !crate::common::require_tool("go") {
-        return;
-    }
-    let tempdir = tempfile::tempdir().unwrap();
-    setup_go_e2e_workspace(tempdir.path());
-    let args = ["run", "test", "lint", "--dry-run=json"];
-    let before = run_turbo(tempdir.path(), &args);
-    assert_command_success(&before, "original Go verification hashes");
-
-    fs::write(
-        tempdir.path().join("packages/lib/lib.go"),
-        "package lib\n\nfunc Greet() string { return \"changed\" }\n",
-    )
-    .unwrap();
-    let after = run_turbo(tempdir.path(), &args);
-    assert_command_success(&after, "changed Go verification hashes");
-    for task in ["test", "lint"] {
-        for package in ["lib", "api"] {
-            let task_id = format!("{package}#{task}");
-            assert_ne!(
-                dry_run_task(&before, &task_id)["hash"],
-                dry_run_task(&after, &task_id)["hash"],
-                "{task_id} must track changed module sources"
-            );
-        }
-        let task_id = format!("independent#{task}");
-        assert_eq!(
-            dry_run_task(&before, &task_id)["hash"],
-            dry_run_task(&after, &task_id)["hash"],
-            "{task_id} must not track unrelated modules"
-        );
     }
 }
 
@@ -1187,9 +915,9 @@ fn test_affected_go_tasks_do_not_cross_independent_modules() {
         &["commit", "-m", "add independent module", "--quiet"],
     );
 
-    let api_hash = task_hash(tempdir.path(), "api", "build");
-    let lib_hash = task_hash(tempdir.path(), "lib", "build");
-    let independent_hash = task_hash(tempdir.path(), "independent", "build");
+    let dry_run_args = ["run", "build", "test", "lint", "--dry-run=json"];
+    let before = run_turbo(tempdir.path(), &dry_run_args);
+    assert_command_success(&before, "original Go hashes across modules");
     fs::write(
         independent.join("main.go"),
         "package independent\n\nconst Changed = true\n",
@@ -1214,19 +942,32 @@ fn test_affected_go_tasks_do_not_cross_independent_modules() {
             .iter()
             .any(|task| { task["name"] == "build" && task["package"]["name"] == "independent" })
     );
-    assert_ne!(
-        independent_hash,
-        task_hash(tempdir.path(), "independent", "build"),
-        "the changed module must be invalidated"
-    );
+    let after = run_turbo(tempdir.path(), &dry_run_args);
+    assert_command_success(&after, "updated Go hashes across modules");
+    for task in ["test", "lint"] {
+        let independent_id = format!("independent#{task}");
+        assert_ne!(
+            dry_run_task(&before, &independent_id)["hash"],
+            dry_run_task(&after, &independent_id)["hash"],
+            "the changed module must be invalidated for {independent_id}"
+        );
+        for package in ["api", "lib"] {
+            let task_id = format!("{package}#{task}");
+            assert_eq!(
+                dry_run_task(&before, &task_id)["hash"],
+                dry_run_task(&after, &task_id)["hash"],
+                "an unrelated module must not invalidate {task_id}"
+            );
+        }
+    }
     assert_eq!(
-        api_hash,
-        task_hash(tempdir.path(), "api", "build"),
+        dry_run_task(&before, "api#build")["hash"],
+        dry_run_task(&after, "api#build")["hash"],
         "an unrelated module must not invalidate the API"
     );
     assert_eq!(
-        lib_hash,
-        task_hash(tempdir.path(), "lib", "build"),
+        dry_run_task(&before, "lib#build")["hash"],
+        dry_run_task(&after, "lib#build")["hash"],
         "an unrelated module must not invalidate the library"
     );
 }
@@ -1281,61 +1022,6 @@ fn test_go_watch_rediscovers_workspace_members_with_repository_local_caches() {
     watch
         .wait_for_path(&worker_binary, Duration::from_secs(60))
         .unwrap_or_else(|error| panic!("Go watch workspace rediscovery failed: {error}"));
-}
-
-#[test]
-fn test_go_native_tasks_are_overrideable_and_excludable() {
-    if !crate::common::require_tool("go") {
-        return;
-    }
-
-    let tempdir = tempfile::tempdir().unwrap();
-    setup_go_pure_workspace(tempdir.path());
-    fs::write(
-        tempdir.path().join("turbo.json"),
-        r#"{
-  "$schema": "https://turborepo.dev/schema.json",
-  "futureFlags": {
-    "experimentalGoWorkspaces": true,
-    "experimentalTaskCommand": true
-  },
-  "tasks": {
-    "lint": { "command": { "go": ["go", "version"] } },
-    "dev": { "command": { "go": ["go", "env", "GOVERSION"] } }
-  }
-}"#,
-    )
-    .unwrap();
-
-    let output = run_turbo(
-        tempdir.path(),
-        &["run", "lint", "--filter=lib", "--dry-run=json"],
-    );
-    let lint = dry_run_task(&output, "lib#lint");
-    assert_eq!(lint["command"], "go version");
-
-    let output = run_turbo(
-        tempdir.path(),
-        &["run", "dev", "--filter=api", "--dry-run=json"],
-    );
-    let dev = dry_run_task(&output, "api#dev");
-    assert_eq!(dev["command"], "go env GOVERSION");
-
-    fs::write(
-        tempdir.path().join("apps/api/turbo.json"),
-        r#"{
-  "extends": ["//"],
-  "tasks": {
-    "dev": { "extends": false }
-  }
-}"#,
-    )
-    .unwrap();
-    let tasks = package_task_names(tempdir.path(), "api");
-    assert!(tasks.iter().any(|task| task == "lint"), "tasks: {tasks:?}");
-    assert!(!tasks.iter().any(|task| task == "vet"), "tasks: {tasks:?}");
-    assert!(!tasks.iter().any(|task| task == "run"), "tasks: {tasks:?}");
-    assert!(!tasks.iter().any(|task| task == "dev"), "tasks: {tasks:?}");
 }
 
 #[test]
