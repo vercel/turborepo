@@ -28,7 +28,7 @@ use turborepo_scm::{Error as SCMError, GitHashes, SCM};
 use crate::{
     RepositoryIgnore,
     debouncer::{Debouncer, PendingRefresh, RefreshCompletion, RefreshVersion},
-    globwatcher::{GlobSet, path_may_be_directory},
+    globwatcher::{GlobSet, event_may_be_directory},
     package_changes_watcher::path_is_under_prefix,
     package_watcher::DiscoveryData,
     scm_resource::SCMResource,
@@ -415,67 +415,70 @@ impl DynamicWatchScope {
                 .extend([root.as_std_path().to_path_buf()]);
         }
         let physical_interest = dynamic.physical_interest.clone();
-        let scope = WatchScope::predicate(move |path| {
-            let Ok(absolute_path) = AbsoluteSystemPathBuf::try_from(path) else {
-                return true;
-            };
-            #[cfg(test)]
-            if let Some(cookie_root) = predicate_cookie_root.as_ref()
-                && cookie_root.relation_to_path(&absolute_path) == PathRelation::Parent
-            {
-                return true;
-            }
-            let Ok(path) = repo_root.anchor(&absolute_path) else {
-                return false;
-            };
-            if ignore_prefixes
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .iter()
-                .any(|prefix| path_is_under_prefix(&path, prefix))
-            {
-                return false;
-            }
-            let state = state
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !state.initialized {
-                return repository_ignore.is_relevant(absolute_path.as_std_path(), false);
-            }
-            if RepositoryIgnore::is_gitignore(absolute_path.as_std_path()) {
-                return true;
-            }
-            let Some(package_trie) = state.packages.get_ancestor(path.as_str()) else {
-                return false;
-            };
-            let Some(package) = package_trie.value() else {
-                return false;
-            };
-            let Some(package_path) = package_trie
-                .key()
-                .and_then(|path| AnchoredSystemPath::new(path).ok())
-            else {
-                return false;
-            };
-            let Some(path_in_package) = path.strip_prefix(package_path) else {
-                return false;
-            };
-            let path_in_package = path_in_package.to_unix();
-            let may_be_directory = path_may_be_directory(absolute_path.as_std_path());
-            let default_relevant =
-                repository_ignore.is_relevant(absolute_path.as_std_path(), false);
+        let scope = WatchScope::event_filter(move |event| {
+            let kind = event.kind;
+            event.paths.retain(|path| {
+                let Ok(absolute_path) = AbsoluteSystemPathBuf::try_from(path.as_path()) else {
+                    return true;
+                };
+                #[cfg(test)]
+                if let Some(cookie_root) = predicate_cookie_root.as_ref()
+                    && cookie_root.relation_to_path(&absolute_path) == PathRelation::Parent
+                {
+                    return true;
+                }
+                let Ok(path) = repo_root.anchor(&absolute_path) else {
+                    return false;
+                };
+                if ignore_prefixes
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .iter()
+                    .any(|prefix| path_is_under_prefix(&path, prefix))
+                {
+                    return false;
+                }
+                let state = state
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if !state.initialized {
+                    return repository_ignore.is_relevant(absolute_path.as_std_path(), false);
+                }
+                if RepositoryIgnore::is_gitignore(absolute_path.as_std_path()) {
+                    return true;
+                }
+                let Some(package_trie) = state.packages.get_ancestor(path.as_str()) else {
+                    return false;
+                };
+                let Some(package) = package_trie.value() else {
+                    return false;
+                };
+                let Some(package_path) = package_trie
+                    .key()
+                    .and_then(|path| AnchoredSystemPath::new(path).ok())
+                else {
+                    return false;
+                };
+                let Some(path_in_package) = path.strip_prefix(package_path) else {
+                    return false;
+                };
+                let path_in_package = path_in_package.to_unix();
+                let may_be_directory = event_may_be_directory(kind, absolute_path.as_std_path());
+                let default_relevant =
+                    repository_ignore.is_relevant(absolute_path.as_std_path(), false);
 
-            package.inputs.iter().any(|inputs| match inputs {
-                InputGlobs::Default => default_relevant,
-                InputGlobs::DefaultWithExtras(globs) => {
-                    globs.matches_or_affects_subtree(&path_in_package, may_be_directory)
-                        || default_relevant
-                }
-                InputGlobs::Specific(globs) => {
-                    globwalk::PACKAGE_CONFIG_INPUTS.contains(&path_in_package.as_str())
-                        || globs.matches_or_affects_subtree(&path_in_package, may_be_directory)
-                }
-            })
+                package.inputs.iter().any(|inputs| match inputs {
+                    InputGlobs::Default => default_relevant,
+                    InputGlobs::DefaultWithExtras(globs) => {
+                        globs.matches_or_affects_subtree(&path_in_package, may_be_directory)
+                            || default_relevant
+                    }
+                    InputGlobs::Specific(globs) => {
+                        globwalk::PACKAGE_CONFIG_INPUTS.contains(&path_in_package.as_str())
+                            || globs.matches_or_affects_subtree(&path_in_package, may_be_directory)
+                    }
+                })
+            });
         })
         .with_physical_interest(physical_interest);
         (dynamic, scope)
@@ -606,7 +609,7 @@ impl FileHashes {
 
     #[cfg(test)]
     fn get_changed_specs(&self, file_path: &AnchoredSystemPath) -> HashSet<HashSpec> {
-        self.get_changed_specs_for_event(file_path, true)
+        self.get_changed_specs_for_event(file_path, false)
     }
 
     fn get_changed_specs_for_event(
@@ -997,6 +1000,15 @@ impl Subscriber {
                     trace!("unsupported glob in query {:?}", spec);
                     return;
                 }
+                let known_package = hashes.contains_key(&spec)
+                    || hashes.contains_key(&HashSpec {
+                        package_path: spec.package_path.clone(),
+                        inputs: InputGlobs::Default,
+                    });
+                if known_package && path_traverses_symlink(&self.repo_root, &spec.package_path) {
+                    self.spawn_uncached_package_hash(spec, tx);
+                    return;
+                }
                 if let Some(state) = hashes.get_mut(&spec) {
                     match state {
                         HashState::Hashes(hashes) => {
@@ -1087,6 +1099,36 @@ impl Subscriber {
                 }
             },
         }
+    }
+
+    fn spawn_uncached_package_hash(
+        &self,
+        spec: HashSpec,
+        tx: oneshot::Sender<Result<Arc<GitHashes>, Error>>,
+    ) {
+        let repo_root = self.repo_root.clone();
+        let scm = self.scm.clone();
+        tokio::task::spawn(async move {
+            let scm_permit = scm.acquire_scm().await;
+            let scm_instance = scm_permit.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let inputs = spec.inputs.as_inputs();
+                scm_instance.get_package_file_hashes(
+                    &repo_root,
+                    &spec.package_path,
+                    &inputs,
+                    spec.inputs.include_default_files(),
+                    None,
+                )
+            })
+            .await;
+            let response = match result {
+                Ok(Ok(hashes)) => Ok(Arc::new(hashes)),
+                Ok(Err(e)) => Err(Error::HashingError(e.to_string())),
+                Err(e) => Err(Error::HashingError(e.to_string())),
+            };
+            let _ = tx.send(response);
+        });
     }
 
     fn queue_package_hash(
@@ -1189,7 +1231,7 @@ impl Subscriber {
                 continue;
             }
             trace!("file change at {:?}", repo_relative_change_path);
-            let may_be_directory = path_may_be_directory(path.as_std_path());
+            let may_be_directory = event_may_be_directory(event.kind, path.as_std_path());
             let changed_specs_for_path =
                 hashes.get_changed_specs_for_event(&repo_relative_change_path, may_be_directory);
             if !changed_specs_for_path.is_empty() {
@@ -1291,6 +1333,20 @@ impl Subscriber {
             "updated hash watcher package paths"
         );
     }
+}
+
+fn path_traverses_symlink(
+    repo_root: &AbsoluteSystemPathBuf,
+    package_path: &AnchoredSystemPath,
+) -> bool {
+    let mut current = repo_root.as_std_path().to_path_buf();
+    for component in package_path.as_path().components() {
+        current.push(component);
+        if std::fs::symlink_metadata(&current).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

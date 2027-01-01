@@ -10,7 +10,10 @@ use std::{
 };
 
 use globwalk::{Matcher, PatternSet, WalkError};
-use notify::Event;
+use notify::{
+    Event, EventKind,
+    event::{CreateKind, ModifyKind, RemoveKind},
+};
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{debug, warn};
@@ -240,8 +243,14 @@ fn literal_prefix_is_ancestor_of_path(raw_glob: &str, path: &RelativeUnixPath) -
     }
 }
 
-pub(crate) fn path_may_be_directory(path: &std::path::Path) -> bool {
-    !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+pub(crate) fn event_may_be_directory(kind: EventKind, path: &std::path::Path) -> bool {
+    match kind {
+        EventKind::Create(CreateKind::File)
+        | EventKind::Remove(RemoveKind::File)
+        | EventKind::Modify(ModifyKind::Data(_)) => false,
+        EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder) => true,
+        _ => !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file()),
+    }
 }
 
 fn glob_affected_by_directory(
@@ -781,26 +790,29 @@ fn dynamic_watch_scope(
     cookie_root: AbsoluteSystemPathBuf,
     state: SharedGlobState,
 ) -> WatchScope {
-    WatchScope::predicate(move |path| {
-        let Ok(path) = AbsoluteSystemPathBuf::try_from(path.to_owned()) else {
-            return false;
-        };
+    WatchScope::event_filter(move |event| {
+        let kind = event.kind;
+        event.paths.retain(|path| {
+            let Ok(path) = AbsoluteSystemPathBuf::try_from(path.to_owned()) else {
+                return false;
+            };
 
-        if cookie_root.relation_to_path(&path) == PathRelation::Parent {
-            return true;
-        }
+            if cookie_root.relation_to_path(&path) == PathRelation::Parent {
+                return true;
+            }
 
-        let Ok(relative_path) = root.anchor(&path) else {
-            return false;
-        };
-        let relative_path = relative_path.to_unix();
-        let may_be_directory = path_may_be_directory(path.as_std_path());
-        let state = state
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state
-            .routing_index
-            .matches_event(&relative_path, may_be_directory)
+            let Ok(relative_path) = root.anchor(&path) else {
+                return false;
+            };
+            let relative_path = relative_path.to_unix();
+            let may_be_directory = event_may_be_directory(kind, path.as_std_path());
+            let state = state
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state
+                .routing_index
+                .matches_event(&relative_path, may_be_directory)
+        });
     })
 }
 
@@ -956,23 +968,22 @@ impl GlobTracker {
             Err(e @ broadcast::error::RecvError::Lagged(_)) => self.on_error(e.into()),
             Ok(Err(error)) => self.on_error(error.into()),
             Ok(Ok(file_event)) => {
+                let kind = file_event.kind;
                 for path in file_event.paths {
                     let Ok(path) = AbsoluteSystemPathBuf::try_from(path) else {
                         continue;
                     };
-                    if let Some(queries) = self
-                        .cookie_watcher
-                        .pop_ready_requests(file_event.kind, &path)
-                    {
+                    if let Some(queries) = self.cookie_watcher.pop_ready_requests(kind, &path) {
                         for query in queries {
                             self.handle_query(query);
                         }
                         return;
                     }
+                    let may_be_directory = event_may_be_directory(kind, path.as_std_path());
                     let Ok(to_match) = self.root.anchor(path) else {
                         return;
                     };
-                    self.handle_path_change(&to_match.to_unix());
+                    self.handle_path_change(&to_match.to_unix(), may_be_directory);
                 }
             }
         }
@@ -1016,13 +1027,19 @@ impl GlobTracker {
         );
     }
 
-    fn handle_path_change(&mut self, path: &RelativeUnixPath) {
+    fn handle_path_change(&mut self, path: &RelativeUnixPath, may_be_directory: bool) {
         let summary = {
             let mut state = self
                 .state
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            invalidate_path_candidates(&mut state, &mut self.glob_statuses, path, &self.root)
+            invalidate_path_candidates_with_dir_hint(
+                &mut state,
+                &mut self.glob_statuses,
+                path,
+                &self.root,
+                may_be_directory,
+            )
         };
         debug!(
             "file change at {} inspected {} candidate globs across {} registration transitions",
@@ -1049,11 +1066,22 @@ struct InvalidationSummary {
     added_paths: Vec<PathBuf>,
 }
 
+#[cfg(test)]
 fn invalidate_path_candidates(
     state: &mut GlobState,
     glob_statuses: &mut HashMap<String, (Matcher, HashSet<Hash>)>,
     path: &RelativeUnixPath,
     root: &AbsoluteSystemPathBuf,
+) -> InvalidationSummary {
+    invalidate_path_candidates_with_dir_hint(state, glob_statuses, path, root, false)
+}
+
+fn invalidate_path_candidates_with_dir_hint(
+    state: &mut GlobState,
+    glob_statuses: &mut HashMap<String, (Matcher, HashSet<Hash>)>,
+    path: &RelativeUnixPath,
+    root: &AbsoluteSystemPathBuf,
+    may_be_directory: bool,
 ) -> InvalidationSummary {
     let candidate_globs = state
         .routing_index
@@ -1067,7 +1095,6 @@ fn invalidate_path_candidates(
         .collect::<HashSet<_>>();
     let mut inspected = 0;
     let mut invalidations: HashMap<Hash, Vec<String>> = HashMap::new();
-    let may_be_directory = path_may_be_directory(root.join_unix_path(path).as_std_path());
 
     for glob_str in &candidate_globs {
         let remove_status = {
@@ -2328,6 +2355,55 @@ mod test {
         assert_eq!(
             changed, expected,
             "a file under the literal directory should invalidate its include"
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_nonmatching_file_under_globstar_prefix_does_not_invalidate_glob() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(tempdir.path())
+            .unwrap()
+            .to_realpath()
+            .unwrap();
+        let artifact = repo_root.join_components(&["dist", "nested", "artifact.js"]);
+        artifact.ensure_dir().unwrap();
+        artifact.create_with_contents("artifact").unwrap();
+        let readme = repo_root.join_components(&["dist", "README.md"]);
+        readme.create_with_contents("notes").unwrap();
+
+        let watcher = fs_watcher(&repo_root);
+        let timeout = Duration::from_secs(5);
+        let cookie_writer = CookieWriter::new(watcher.cookie_dir(), timeout, watcher.source());
+        let glob_watcher = GlobWatcher::new(repo_root.clone(), cookie_writer, watcher.source());
+
+        let hash = "artifact-hash".to_string();
+        let include_globs = strings(&["dist/**/artifact.js"]);
+        let glob_set = make_glob_set(include_globs.clone(), vec![]).unwrap();
+        glob_watcher
+            .watch_globs(hash.clone(), glob_set, timeout)
+            .await
+            .unwrap();
+        let candidates: HashSet<String> = include_globs.into_iter().collect();
+
+        readme.remove_file().unwrap();
+        let changed = glob_watcher
+            .get_changed_globs(hash.clone(), candidates.clone(), timeout)
+            .await
+            .unwrap();
+        assert!(
+            changed.is_empty(),
+            "deleting a nonmatching file under a globstar prefix must not invalidate the glob: \
+             {changed:?}"
+        );
+
+        let nested_dir = repo_root.join_components(&["dist", "nested"]);
+        nested_dir.remove_dir_all().unwrap();
+        let expected = HashSet::from(["dist/**/artifact.js".to_string()]);
+        let changed =
+            changed_globs_until(&glob_watcher, &hash, &candidates, timeout, &expected).await;
+        assert_eq!(
+            changed, expected,
+            "deleting a directory under a globstar prefix must still invalidate the glob"
         );
     }
 }

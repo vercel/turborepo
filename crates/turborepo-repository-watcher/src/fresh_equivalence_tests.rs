@@ -49,10 +49,11 @@ enum FileSlot {
     BetaSrcB,
     BetaDistOut,
     GammaSrcC,
+    ExternalLinkedSrc,
 }
 
 impl FileSlot {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::AlphaSrcA,
         Self::AlphaSrcB,
         Self::AlphaSrcSkip,
@@ -66,6 +67,7 @@ impl FileSlot {
         Self::BetaSrcB,
         Self::BetaDistOut,
         Self::GammaSrcC,
+        Self::ExternalLinkedSrc,
     ];
 
     fn rel_path(self) -> &'static str {
@@ -83,6 +85,7 @@ impl FileSlot {
             Self::BetaSrcB => "packages/beta/src/b.txt",
             Self::BetaDistOut => "packages/beta/dist/out.js",
             Self::GammaSrcC => "packages/gamma/src/c.txt",
+            Self::ExternalLinkedSrc => "external/linked-pkg/src/ext.txt",
         }
     }
 }
@@ -514,6 +517,7 @@ struct EquivalenceHarness {
     hash_watcher: HashWatcher,
     glob_watcher: GlobWatcher,
     tracked_specs: Vec<HashSpec>,
+    warmed_dynamic_packages: BTreeSet<String>,
     watched_globs: Vec<WatchedGlobSet>,
 }
 
@@ -654,6 +658,7 @@ impl EquivalenceHarness {
             hash_watcher,
             glob_watcher,
             tracked_specs,
+            warmed_dynamic_packages: BTreeSet::new(),
             watched_globs,
         };
 
@@ -971,6 +976,23 @@ impl EquivalenceHarness {
                 "[{step_label}] dynamic package {pkg_unix} incremental hash diverged from fresh \
                  SCM"
             );
+            self.warmed_dynamic_packages.insert(pkg_unix.clone());
+        }
+
+        for pkg_unix in &self.warmed_dynamic_packages {
+            if active_packages.contains(pkg_unix) {
+                continue;
+            }
+            let spec = HashSpec {
+                package_path: AnchoredSystemPathBuf::from_system_path(Path::new(pkg_unix)).unwrap(),
+                inputs: InputGlobs::Default,
+            };
+            let inc_res = self.hash_watcher.get_file_hashes(spec.clone()).await;
+            assert!(
+                matches!(inc_res, Err(HashWatcherError::UnknownPackage(_))),
+                "[{step_label}] expected UnknownPackage for removed dynamic package {spec:?}, got \
+                 {inc_res:?}"
+            );
         }
 
         for set in &mut self.watched_globs {
@@ -1069,6 +1091,12 @@ async fn regression_root_and_intermediate_gitignore_invalidate_package_hashes() 
     let mut harness = EquivalenceHarness::new(RepoMode::Git).await;
     harness.assert_equivalent_to_fresh("initial").await;
 
+    let alpha_default = HashSpec {
+        package_path: AnchoredSystemPathBuf::from_system_path(Path::new("packages/alpha")).unwrap(),
+        inputs: InputGlobs::Default,
+    };
+    let extra_f = RelativeUnixPathBuf::new("extra/f.txt").unwrap();
+
     let steps = [
         FsOp::EditRootGitignore {
             variant: GitignoreVariant::IgnoreGenExceptKeep,
@@ -1084,11 +1112,9 @@ async fn regression_root_and_intermediate_gitignore_invalidate_package_hashes() 
             slot: FileSlot::AlphaGenG,
             payload: 2,
         },
-        FsOp::EditPackagesGitignore {
-            variant: GitignoreVariant::IgnoreExtra,
-        },
-        FsOp::EditPackagesGitignore {
-            variant: GitignoreVariant::Removed,
+        FsOp::WriteFile {
+            slot: FileSlot::AlphaExtraF,
+            payload: 3,
         },
     ];
     for (idx, op) in steps.iter().enumerate() {
@@ -1097,6 +1123,52 @@ async fn regression_root_and_intermediate_gitignore_invalidate_package_hashes() 
             .assert_equivalent_to_fresh(&format!("gitignore step {idx}: {op:?}"))
             .await;
     }
+
+    let before_ignore = harness
+        .hash_watcher
+        .get_file_hashes(alpha_default.clone())
+        .await
+        .unwrap();
+    assert!(
+        before_ignore.contains_key(&extra_f),
+        "untracked extra/f.txt must be present before packages/.gitignore ignores extra/"
+    );
+
+    harness
+        .apply_op(&FsOp::EditPackagesGitignore {
+            variant: GitignoreVariant::IgnoreExtra,
+        })
+        .await;
+    harness
+        .assert_equivalent_to_fresh("packages/.gitignore ignores extra/")
+        .await;
+    let while_ignored = harness
+        .hash_watcher
+        .get_file_hashes(alpha_default.clone())
+        .await
+        .unwrap();
+    assert!(
+        !while_ignored.contains_key(&extra_f),
+        "untracked extra/f.txt must disappear when packages/.gitignore ignores extra/"
+    );
+
+    harness
+        .apply_op(&FsOp::EditPackagesGitignore {
+            variant: GitignoreVariant::Removed,
+        })
+        .await;
+    harness
+        .assert_equivalent_to_fresh("packages/.gitignore removed")
+        .await;
+    let after_unignore = harness
+        .hash_watcher
+        .get_file_hashes(alpha_default)
+        .await
+        .unwrap();
+    assert!(
+        after_unignore.contains_key(&extra_f),
+        "untracked extra/f.txt must return after packages/.gitignore is removed"
+    );
 }
 
 #[tokio::test]
@@ -1129,19 +1201,62 @@ async fn regression_directory_rename_and_delete_equivalence() {
     let mut harness = EquivalenceHarness::new(RepoMode::Git).await;
     harness.assert_equivalent_to_fresh("initial").await;
 
-    let steps = [
-        FsOp::RenameAlphaExtraDir { moved: true },
-        FsOp::RenameAlphaExtraDir { moved: false },
-        FsOp::RenameAlphaDistSubDir { moved: true },
-        FsOp::RenameAlphaDistSubDir { moved: false },
-        FsOp::RemoveAlphaDistSubDir,
-    ];
-    for (idx, op) in steps.iter().enumerate() {
-        harness.apply_op(op).await;
-        harness
-            .assert_equivalent_to_fresh(&format!("dir step {idx}: {op:?}"))
-            .await;
-    }
+    harness
+        .apply_op(&FsOp::RenameAlphaExtraDir { moved: true })
+        .await;
+    harness
+        .assert_equivalent_to_fresh("extra dir rename away")
+        .await;
+    harness
+        .apply_op(&FsOp::RenameAlphaExtraDir { moved: false })
+        .await;
+    harness
+        .assert_equivalent_to_fresh("extra dir rename back")
+        .await;
+
+    harness
+        .apply_op(&FsOp::RenameAlphaDistSubDir { moved: true })
+        .await;
+    harness
+        .assert_equivalent_to_fresh("sub dir rename away")
+        .await;
+    harness.apply_op(&FsOp::RewatchGlobs).await;
+    let sub_clean = harness
+        .glob_watcher
+        .get_changed_globs(
+            "alpha-sub".to_string(),
+            HashSet::from(["packages/alpha/dist/sub/**".to_string()]),
+            SYNC_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    assert!(
+        sub_clean.is_empty(),
+        "alpha-sub must start clean after rewatch while moved away: {sub_clean:?}"
+    );
+    harness
+        .apply_op(&FsOp::RenameAlphaDistSubDir { moved: false })
+        .await;
+    harness
+        .assert_equivalent_to_fresh("sub dir rename back")
+        .await;
+    let sub_after_return = harness
+        .glob_watcher
+        .get_changed_globs(
+            "alpha-sub".to_string(),
+            HashSet::from(["packages/alpha/dist/sub/**".to_string()]),
+            SYNC_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        sub_after_return,
+        HashSet::from(["packages/alpha/dist/sub/**".to_string()]),
+        "renaming sub directory back must trigger a fresh invalidation"
+    );
+
+    harness.apply_op(&FsOp::RemoveAlphaDistSubDir).await;
+    harness.assert_equivalent_to_fresh("sub dir remove").await;
 
     write_rel(
         &harness.repo_root,
@@ -1163,10 +1278,66 @@ async fn regression_directory_rename_and_delete_equivalence() {
         .assert_equivalent_to_fresh("ancestor dir rename away")
         .await;
 
+    harness.apply_op(&FsOp::RewatchGlobs).await;
+    let dist_clean = harness
+        .glob_watcher
+        .get_changed_globs(
+            "alpha-dist".to_string(),
+            HashSet::from(["packages/alpha/dist/**".to_string()]),
+            SYNC_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    assert!(
+        dist_clean.is_empty(),
+        "alpha-dist must start clean after rewatch while ancestor dir is away: {dist_clean:?}"
+    );
+    let sub_clean = harness
+        .glob_watcher
+        .get_changed_globs(
+            "alpha-sub".to_string(),
+            HashSet::from(["packages/alpha/dist/sub/**".to_string()]),
+            SYNC_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    assert!(
+        sub_clean.is_empty(),
+        "alpha-sub must start clean after rewatch while ancestor dir is away: {sub_clean:?}"
+    );
+
     fs::rename(&dist_moved, &dist).unwrap();
     harness
         .assert_equivalent_to_fresh("ancestor dir rename back")
         .await;
+    let dist_after_return = harness
+        .glob_watcher
+        .get_changed_globs(
+            "alpha-dist".to_string(),
+            HashSet::from(["packages/alpha/dist/**".to_string()]),
+            SYNC_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        dist_after_return,
+        HashSet::from(["packages/alpha/dist/**".to_string()]),
+        "renaming ancestor dist directory back must invalidate alpha-dist"
+    );
+    let sub_after_return = harness
+        .glob_watcher
+        .get_changed_globs(
+            "alpha-sub".to_string(),
+            HashSet::from(["packages/alpha/dist/sub/**".to_string()]),
+            SYNC_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        sub_after_return,
+        HashSet::from(["packages/alpha/dist/sub/**".to_string()]),
+        "renaming ancestor dist directory back must invalidate alpha-sub"
+    );
 }
 
 #[tokio::test]
@@ -1234,7 +1405,7 @@ async fn regression_unix_symlinks_equivalence() {
     let mut harness = EquivalenceHarness::new(RepoMode::Git).await;
     harness.assert_equivalent_to_fresh("initial").await;
 
-    let steps = [
+    let setup_steps = [
         FsOp::SetSymlink {
             slot: SymlinkSlot::AlphaSrcLink,
             target: SymlinkTarget::Primary,
@@ -1255,6 +1426,52 @@ async fn regression_unix_symlinks_equivalence() {
             slot: SymlinkSlot::WorkspaceLinkedPkg,
             target: SymlinkTarget::Primary,
         },
+    ];
+    for (idx, op) in setup_steps.iter().enumerate() {
+        harness.apply_op(op).await;
+        harness
+            .assert_equivalent_to_fresh(&format!("symlink setup step {idx}: {op:?}"))
+            .await;
+    }
+
+    let linked_spec = HashSpec {
+        package_path: AnchoredSystemPathBuf::from_system_path(Path::new("packages/linked"))
+            .unwrap(),
+        inputs: InputGlobs::Default,
+    };
+    let ext_rel = RelativeUnixPathBuf::new("src/ext.txt").unwrap();
+    let linked_before = harness
+        .hash_watcher
+        .get_file_hashes(linked_spec.clone())
+        .await
+        .unwrap();
+    let ext_hash_before = *linked_before
+        .get(&ext_rel)
+        .expect("packages/linked must include src/ext.txt before target edit");
+
+    harness
+        .apply_op(&FsOp::WriteFile {
+            slot: FileSlot::ExternalLinkedSrc,
+            payload: 99,
+        })
+        .await;
+    harness
+        .assert_equivalent_to_fresh("edit symlinked workspace target after warm hash")
+        .await;
+    let linked_after = harness
+        .hash_watcher
+        .get_file_hashes(linked_spec)
+        .await
+        .unwrap();
+    let ext_hash_after = *linked_after
+        .get(&ext_rel)
+        .expect("packages/linked must include src/ext.txt after target edit");
+    assert_ne!(
+        ext_hash_before, ext_hash_after,
+        "editing external/linked-pkg/src/ext.txt must update packages/linked hash"
+    );
+
+    let cleanup_steps = [
         FsOp::WriteFile {
             slot: FileSlot::AlphaExtraE,
             payload: 42,
@@ -1272,11 +1489,50 @@ async fn regression_unix_symlinks_equivalence() {
             slot: SymlinkSlot::WorkspaceLinkedPkg,
         },
     ];
+    for (idx, op) in cleanup_steps.iter().enumerate() {
+        harness.apply_op(op).await;
+        harness
+            .assert_equivalent_to_fresh(&format!("symlink cleanup step {idx}: {op:?}"))
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn regression_removed_and_excluded_workspaces_return_unknown_package() {
+    let mut harness = EquivalenceHarness::new(RepoMode::Git).await;
+    harness.assert_equivalent_to_fresh("initial").await;
+
+    let steps = [
+        FsOp::ToggleGammaWorkspace { present: true },
+        FsOp::ToggleAppsWebWorkspace { present: true },
+        FsOp::EditRootWorkspaces {
+            variant: RootWorkspacesVariant::ExcludeGamma,
+        },
+        FsOp::EditRootWorkspaces {
+            variant: RootWorkspacesVariant::PackagesAndApps,
+        },
+        FsOp::ToggleGammaWorkspace { present: false },
+        FsOp::EditRootWorkspaces {
+            variant: RootWorkspacesVariant::PackagesOnly,
+        },
+    ];
     for (idx, op) in steps.iter().enumerate() {
         harness.apply_op(op).await;
         harness
-            .assert_equivalent_to_fresh(&format!("symlink step {idx}: {op:?}"))
+            .assert_equivalent_to_fresh(&format!("workspace removal step {idx}: {op:?}"))
             .await;
+    }
+
+    for removed_pkg in ["packages/gamma", "apps/web"] {
+        let spec = HashSpec {
+            package_path: AnchoredSystemPathBuf::from_system_path(Path::new(removed_pkg)).unwrap(),
+            inputs: InputGlobs::Default,
+        };
+        let res = harness.hash_watcher.get_file_hashes(spec.clone()).await;
+        assert!(
+            matches!(res, Err(HashWatcherError::UnknownPackage(_))),
+            "expected UnknownPackage for removed/excluded {spec:?}, got {res:?}"
+        );
     }
 }
 
@@ -1383,6 +1639,15 @@ async fn regression_pnpm_workspace_manifest_changes() {
         "packages:\n  - 'packages/*'\n  - '!packages/a'\n  - 'apps/*'\n",
     );
     check("exclude packages/a").await;
+    let excluded_spec = HashSpec {
+        package_path: AnchoredSystemPathBuf::from_system_path(Path::new("packages/a")).unwrap(),
+        inputs: InputGlobs::Default,
+    };
+    let excluded_res = hash_watcher.get_file_hashes(excluded_spec.clone()).await;
+    assert!(
+        matches!(excluded_res, Err(HashWatcherError::UnknownPackage(_))),
+        "expected UnknownPackage for excluded {excluded_spec:?}, got {excluded_res:?}"
+    );
 }
 
 #[tokio::test]
