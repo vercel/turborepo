@@ -1627,16 +1627,42 @@ fn test_discover_workspace() {
     let tempdir = tempfile::tempdir().unwrap();
     let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
     write_workspace(&root);
-    let locked = Command::new("uv")
-        .args(["lock", "--offline"])
-        .current_dir(root.as_std_path())
-        .status()
-        .is_ok_and(|status| status.success());
-    if !locked {
-        return;
-    }
+    let metadata: UvWorkspaceMetadata = serde_json::from_value(serde_json::json!({
+        "members": [
+            { "name": "root-project", "path": root.as_str(), "id": "root-project" },
+            {
+                "name": "py-app",
+                "path": root.join_components(&["packages", "py-app"]).as_str(),
+                "id": "py-app"
+            },
+            {
+                "name": "Py_Lib",
+                "path": root.join_components(&["packages", "py-lib"]).as_str(),
+                "id": "py-lib"
+            }
+        ],
+        "resolution": {
+            "root-project": {
+                "name": "root-project",
+                "version": "0.1.0",
+                "dependencies": [{ "id": "py-app" }]
+            },
+            "py-app": {
+                "name": "py-app",
+                "version": "0.1.0",
+                "dependencies": [{ "id": "py-lib" }],
+                "dependency_groups": [{ "id": "py-lib" }]
+            },
+            "py-lib": {
+                "name": "py-lib",
+                "version": "0.1.0",
+                "dependencies": []
+            }
+        }
+    }))
+    .unwrap();
 
-    let workspace = discover_workspace(&root).unwrap();
+    let workspace = discover_workspace_from_metadata(&root, &metadata).unwrap();
     assert_eq!(workspace.name.as_deref(), Some("acme"));
     assert_eq!(workspace.root_project_name.as_deref(), Some("root-project"));
     let names: Vec<&str> = workspace
@@ -1676,6 +1702,44 @@ fn test_discover_workspace() {
                 && relationship.orders_tasks())
     );
     assert!(workspace.packages[1].relationships.is_empty());
+
+    let outside = tempfile::tempdir().unwrap();
+    let outside_metadata: UvWorkspaceMetadata = serde_json::from_value(serde_json::json!({
+        "members": [{ "name": "escaped", "path": outside.path().to_string_lossy(), "id": "escaped" }],
+        "resolution": {}
+    }))
+    .unwrap();
+    assert!(matches!(
+        discover_workspace_from_metadata(&root, &outside_metadata),
+        Err(Error::MetadataMemberOutsideRepository(_))
+    ));
+
+    let colliding_root = tempdir.path().join("colliding");
+    std::fs::create_dir_all(colliding_root.join("packages/acme")).unwrap();
+    let colliding = AbsoluteSystemPathBuf::try_from(colliding_root).unwrap();
+    colliding
+        .join_component(PYPROJECT_TOML)
+        .create_with_contents(
+            "[tool.turbo]\nname = \"acme\"\n[tool.uv.workspace]\nmembers = [\"packages/*\"]\n",
+        )
+        .unwrap();
+    colliding
+        .join_components(&["packages", "acme", PYPROJECT_TOML])
+        .create_with_contents("[project]\nname = \"acme\"\nversion = \"0.1.0\"\n")
+        .unwrap();
+    let colliding_metadata: UvWorkspaceMetadata = serde_json::from_value(serde_json::json!({
+        "members": [{
+            "name": "acme",
+            "path": colliding.join_components(&["packages", "acme"]).as_str(),
+            "id": "acme"
+        }],
+        "resolution": {}
+    }))
+    .unwrap();
+    assert!(matches!(
+        discover_workspace_from_metadata(&colliding, &colliding_metadata),
+        Err(Error::WorkspaceNameCollision { .. })
+    ));
 }
 
 #[test]
@@ -1749,9 +1813,21 @@ fn test_bundled_uv_build_version_compatibility() {
 
 #[test]
 fn test_location_and_python_selection_environment_is_projected_not_hashed() {
-    for variable in PROJECTED_ONLY_ENV_VARS {
-        assert!(!HASHED_ENV_VARS.contains(variable));
-    }
+    let scope_contract =
+        UvTaskContract::new(UvPackageKind::Package, "py-app").into_scope_contract();
+    assert_eq!(scope_contract.command_map_key(), Some("python"));
+    assert_eq!(
+        scope_contract.task_entrypoint_domain(),
+        Some(&TaskEntrypointDomain::new("uv"))
+    );
+    let declared_vars: HashSet<&str> = scope_contract.env_vars().iter().copied().collect();
+    let hashed_vars: HashSet<&str> = HASHED_ENV_VARS.iter().copied().collect();
+    let projected_vars: HashSet<&str> = PROJECTED_ONLY_ENV_VARS.iter().copied().collect();
+    assert!(hashed_vars.is_disjoint(&projected_vars));
+    assert_eq!(
+        declared_vars,
+        hashed_vars.union(&projected_vars).copied().collect()
+    );
     for variable in [
         "APPDATA",
         "HOME",
@@ -1762,11 +1838,11 @@ fn test_location_and_python_selection_environment_is_projected_not_hashed() {
         "UV_PYTHON_DOWNLOADS",
         "UV_PYTHON_PREFERENCE",
     ] {
-        assert!(PROJECTED_ONLY_ENV_VARS.contains(&variable));
+        assert!(projected_vars.contains(variable));
     }
     for variable in UV_DOWNLOAD_POLICY_ENV_VARS {
-        assert!(!HASHED_ENV_VARS.contains(variable));
-        assert!(PROJECTED_ONLY_ENV_VARS.contains(variable));
+        assert!(!hashed_vars.contains(variable));
+        assert!(projected_vars.contains(variable));
     }
 }
 
@@ -1774,54 +1850,470 @@ fn test_location_and_python_selection_environment_is_projected_not_hashed() {
 fn python_selector_and_virtual_environment_have_distinct_hash_contracts() {
     let tmp = tempfile::tempdir().unwrap();
     let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
-    let package = PackageTaskContext::new_for_test(
+    let member_package = PackageTaskContext::new_for_test(
         PackageName::from("py-app"),
         &root,
         turbopath::AnchoredSystemPath::new("packages/py-app").unwrap(),
         PackageTaskContextKind::Package,
         None,
     );
-    let contract = UvTaskContract::new(UvPackageKind::Package, "py-app");
-    assert!(PROJECTED_ONLY_ENV_VARS.contains(&"UV_PYTHON"));
-    assert!(!HASHED_ENV_VARS.contains(&"UV_PYTHON"));
-    for (key, relative) in [
-        ("VIRTUAL_ENV", "envs/first"),
-        ("VIRTUAL_ENV", "envs/second"),
-        ("UV_PROJECT_ENVIRONMENT", "envs/project"),
-    ] {
-        let path = root.join_components(&relative.split('/').collect::<Vec<_>>());
-        path.create_dir_all().unwrap();
-        let environment = toolchain::TaskIOEnvironment::new(HashMap::from([
-            (key.to_string(), path.to_string()),
-            ("UV_PYTHON".to_string(), "python3.13".to_string()),
-            ("UV_NO_CONFIG".to_string(), "true".to_string()),
-        ]));
-        let io = contract
-            .derived_task_io(
-                &package,
+    let workspace_package = PackageTaskContext::new_for_test(
+        PackageName::from("acme"),
+        &root,
+        turbopath::AnchoredSystemPath::new("").unwrap(),
+        PackageTaskContextKind::Aggregate,
+        None,
+    );
+    let scopes: [(UvTaskContract, &PackageTaskContext<'_>, &str, &[&str]); 3] = [
+        (
+            UvTaskContract::new(UvPackageKind::Package, "py-app"),
+            &member_package,
+            "../..",
+            &[
                 "build",
-                "../..",
+                "lint:ruff",
+                "format",
+                "format:ruff",
+                "format:black",
+                "check",
+                "check:mypy",
+                "check:ty",
+                "check:pyright",
+                "test",
+            ],
+        ),
+        (
+            UvTaskContract::new(UvPackageKind::VirtualPackage, "py-app"),
+            &member_package,
+            "../..",
+            &["lint:ruff", "format", "check", "check:mypy", "test"],
+        ),
+        (
+            UvTaskContract::workspace(
+                "acme",
+                vec!["packages/py-app".to_string(), "packages/py-lib".to_string()],
+            ),
+            &workspace_package,
+            "",
+            &["lint:ruff", "format", "check", "check:mypy", "test"],
+        ),
+    ];
+
+    let env_a = toolchain::TaskIOEnvironment::new(HashMap::from([
+        ("UV_NO_CONFIG".to_string(), "1".to_string()),
+        (
+            "UV_PYTHON".to_string(),
+            "/opt/python/3.12/bin/python".to_string(),
+        ),
+        (
+            "HOME".to_string(),
+            tmp.path().join("home-a").to_string_lossy().to_string(),
+        ),
+        (
+            "APPDATA".to_string(),
+            tmp.path().join("home-a").to_string_lossy().to_string(),
+        ),
+        (
+            "XDG_CONFIG_HOME".to_string(),
+            tmp.path().join("home-a").to_string_lossy().to_string(),
+        ),
+    ]));
+    let env_b = toolchain::TaskIOEnvironment::new(HashMap::from([
+        ("UV_NO_CONFIG".to_string(), "1".to_string()),
+        (
+            "UV_PYTHON".to_string(),
+            "/usr/local/bin/python3.13".to_string(),
+        ),
+        (
+            "HOME".to_string(),
+            tmp.path().join("home-b").to_string_lossy().to_string(),
+        ),
+        (
+            "APPDATA".to_string(),
+            tmp.path().join("home-b").to_string_lossy().to_string(),
+        ),
+        (
+            "XDG_CONFIG_HOME".to_string(),
+            tmp.path().join("home-b").to_string_lossy().to_string(),
+        ),
+    ]));
+    let index_env = toolchain::TaskIOEnvironment::new(HashMap::from([
+        ("UV_NO_CONFIG".to_string(), "1".to_string()),
+        (
+            "UV_INDEX_URL".to_string(),
+            "https://user:secret@example.com/simple".to_string(),
+        ),
+    ]));
+
+    for (contract, package, path_to_root, tasks) in &scopes {
+        for task in *tasks {
+            let io_a = contract
+                .derived_task_io(
+                    package,
+                    task,
+                    path_to_root,
+                    &[],
+                    true,
+                    &toolchain::TaskIOContext {
+                        task_args: None,
+                        environment: &env_a,
+                    },
+                )
+                .unwrap();
+            let io_b = contract
+                .derived_task_io(
+                    package,
+                    task,
+                    path_to_root,
+                    &[],
+                    true,
+                    &toolchain::TaskIOContext {
+                        task_args: None,
+                        environment: &env_b,
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                io_a, io_b,
+                "selector and config-home paths must not alter derived task IO for {task}"
+            );
+            assert_eq!(io_a.input_safety, toolchain::DerivedInputSafety::Tracked);
+            for projected in PROJECTED_ONLY_ENV_VARS {
+                assert!(
+                    !io_a.env.iter().any(|name| name == projected),
+                    "{projected} must not enter hashed env for {task}"
+                );
+            }
+            assert!(io_a.env.contains(&"VIRTUAL_ENV".to_string()));
+            assert!(io_a.env.contains(&"UV_PROJECT_ENVIRONMENT".to_string()));
+
+            let io_index = contract
+                .derived_task_io(
+                    package,
+                    task,
+                    path_to_root,
+                    &[],
+                    true,
+                    &toolchain::TaskIOContext {
+                        task_args: None,
+                        environment: &index_env,
+                    },
+                )
+                .unwrap();
+            assert!(!io_index.env.contains(&"UV_INDEX_URL".to_string()));
+            let expected_safety = if *task == "build" {
+                toolchain::DerivedInputSafety::Untracked
+            } else {
+                toolchain::DerivedInputSafety::Tracked
+            };
+            assert_eq!(io_index.input_safety, expected_safety, "task {task}");
+        }
+    }
+}
+
+#[test]
+fn virtual_environment_exclusions_cover_precedence_depths_tasks_and_watch() {
+    let precedence_cases: [(&[(&str, &str)], &str); 6] = [
+        (&[], ".venv"),
+        (
+            &[("VIRTUAL_ENV", ""), ("UV_PROJECT_ENVIRONMENT", "")],
+            ".venv",
+        ),
+        (
+            &[("UV_PROJECT_ENVIRONMENT", "envs/project")],
+            "envs/project",
+        ),
+        (
+            &[
+                ("VIRTUAL_ENV", ""),
+                ("UV_PROJECT_ENVIRONMENT", "envs/project"),
+            ],
+            "envs/project",
+        ),
+        (&[("VIRTUAL_ENV", "envs/active")], "envs/active"),
+        (
+            &[
+                ("VIRTUAL_ENV", "envs/active"),
+                ("UV_PROJECT_ENVIRONMENT", "envs/project"),
+            ],
+            "envs/active",
+        ),
+    ];
+    for (vars, expected) in precedence_cases {
+        let environment = toolchain::TaskIOEnvironment::new(
+            vars.iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        );
+        assert_eq!(
+            effective_virtual_environment(&environment),
+            expected,
+            "vars: {vars:?}"
+        );
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    for dir in [
+        "envs/active",
+        "envs/project",
+        ".venv",
+        "packages/py-app",
+        "packages/group/app",
+    ] {
+        root.join_components(&dir.split('/').collect::<Vec<_>>())
+            .create_dir_all()
+            .unwrap();
+    }
+
+    let workspace_ctx = PackageTaskContext::new_for_test(
+        PackageName::from("acme"),
+        &root,
+        turbopath::AnchoredSystemPath::new("").unwrap(),
+        PackageTaskContextKind::Aggregate,
+        None,
+    );
+    let member_ctx = PackageTaskContext::new_for_test(
+        PackageName::from("py-app"),
+        &root,
+        turbopath::AnchoredSystemPath::new("packages/py-app").unwrap(),
+        PackageTaskContextKind::Package,
+        None,
+    );
+    let nested_ctx = PackageTaskContext::new_for_test(
+        PackageName::from("nested-app"),
+        &root,
+        turbopath::AnchoredSystemPath::new("packages/group/app").unwrap(),
+        PackageTaskContextKind::Package,
+        None,
+    );
+
+    for (ctx, kind, pkg_name, path_to_root, expected_prefix) in [
+        (&workspace_ctx, UvPackageKind::Workspace, "acme", "", ""),
+        (
+            &member_ctx,
+            UvPackageKind::Package,
+            "py-app",
+            "../..",
+            "../../",
+        ),
+        (
+            &nested_ctx,
+            UvPackageKind::VirtualPackage,
+            "nested-app",
+            "../../..",
+            "../../../",
+        ),
+    ] {
+        let contract = match kind {
+            UvPackageKind::Workspace => {
+                UvTaskContract::workspace("acme", vec!["packages/py-app".to_string()])
+            }
+            _ => UvTaskContract::new(kind, pkg_name),
+        };
+        let tasks: &[&str] = match kind {
+            UvPackageKind::Package => &[
+                "build",
+                "lint:ruff",
+                "format",
+                "format:ruff",
+                "format:black",
+                "check",
+                "check:mypy",
+                "check:ty",
+                "check:pyright",
+                "test",
+            ],
+            UvPackageKind::VirtualPackage | UvPackageKind::Workspace => &[
+                "lint:ruff",
+                "format",
+                "format:ruff",
+                "format:black",
+                "check",
+                "check:mypy",
+                "check:ty",
+                "check:pyright",
+                "test",
+            ],
+        };
+
+        let in_repo_cases = [
+            (HashMap::new(), ".venv"),
+            (
+                HashMap::from([("VIRTUAL_ENV".to_string(), "envs/active".to_string())]),
+                "envs/active",
+            ),
+            (
+                HashMap::from([(
+                    "UV_PROJECT_ENVIRONMENT".to_string(),
+                    root.join_components(&["envs", "project"]).to_string(),
+                )]),
+                "envs/project",
+            ),
+        ];
+        for (env_vars, expected_venv) in &in_repo_cases {
+            let environment = toolchain::TaskIOEnvironment::new(env_vars.clone());
+            let expected_relative = format!("{expected_prefix}{expected_venv}");
+            for task in tasks {
+                let io = contract
+                    .derived_task_io(
+                        ctx,
+                        task,
+                        path_to_root,
+                        &[],
+                        true,
+                        &toolchain::TaskIOContext {
+                            task_args: None,
+                            environment: &environment,
+                        },
+                    )
+                    .unwrap();
+                assert!(
+                    io.input_globs.contains(&"!**/.venv/**".to_string()),
+                    "{task} must always exclude nested .venv"
+                );
+                assert!(
+                    io.input_globs.contains(&format!("!{expected_relative}/**")),
+                    "{task} missing !{expected_relative}/** in {:?}",
+                    io.input_globs
+                );
+                assert_eq!(
+                    io.forbidden_output_prefixes,
+                    vec![expected_relative.clone()],
+                    "{task} forbidden_output_prefixes"
+                );
+            }
+        }
+
+        let outside_env = toolchain::TaskIOEnvironment::new(HashMap::from([(
+            "VIRTUAL_ENV".to_string(),
+            outside.path().to_string_lossy().to_string(),
+        )]));
+        let outside_io = contract
+            .derived_task_io(
+                ctx,
+                "check",
+                path_to_root,
                 &[],
                 true,
                 &toolchain::TaskIOContext {
                     task_args: None,
-                    environment: &environment,
+                    environment: &outside_env,
                 },
             )
             .unwrap();
-        assert!(
-            io.env.contains(&key.to_string()),
-            "{key} must affect the hash"
-        );
-        assert!(!io.env.contains(&"UV_PYTHON".to_string()));
-        let relative = format!("../../{relative}");
-        assert!(
-            io.input_globs.contains(&format!("!{relative}/**")),
-            "derived globs: {:?}",
-            io.input_globs
-        );
-        assert!(io.forbidden_output_prefixes.contains(&relative));
+        assert!(outside_io.env.contains(&"VIRTUAL_ENV".to_string()));
+        assert!(outside_io.forbidden_output_prefixes.is_empty());
+        assert!(outside_io.input_globs.contains(&"!**/.venv/**".to_string()));
     }
+
+    let write = |rel: &str, contents: &str| {
+        let file = root.join_components(&rel.split('/').collect::<Vec<_>>());
+        file.parent().unwrap().create_dir_all().unwrap();
+        file.create_with_contents(contents).unwrap();
+    };
+    write("pyproject.toml", "[project]\nname = \"root\"\n");
+    write(
+        "packages/py-app/pyproject.toml",
+        "[project]\nname = \"py-app\"\n",
+    );
+    write("packages/py-app/src/app.py", "X = 1\n");
+    write("packages/py-app/.venv/lib/site.py", "ignored\n");
+    write("envs/active/lib/site.py", "ignored\n");
+    write("envs/project/lib/site.py", "ignored\n");
+
+    let custom_env = toolchain::TaskIOEnvironment::new(HashMap::from([(
+        "VIRTUAL_ENV".to_string(),
+        root.join_components(&["envs", "active"]).to_string(),
+    )]));
+    let workspace_io = UvTaskContract::workspace("acme", vec!["packages/py-app".to_string()])
+        .derived_task_io(
+            &workspace_ctx,
+            "lint:ruff",
+            "",
+            &[],
+            true,
+            &toolchain::TaskIOContext {
+                task_args: None,
+                environment: &custom_env,
+            },
+        )
+        .unwrap();
+    let mut includes = Vec::<globwalk::ValidatedGlob>::new();
+    let mut excludes = Vec::new();
+    for glob in &workspace_io.input_globs {
+        if let Some(exclude) = glob.strip_prefix('!') {
+            excludes.push(exclude.parse().unwrap());
+        } else {
+            includes.push(glob.parse().unwrap());
+        }
+    }
+    let walked: HashSet<String> =
+        globwalk::globwalk(&root, &includes, &excludes, globwalk::WalkType::Files)
+            .unwrap()
+            .into_iter()
+            .map(|path| {
+                turbopath::AnchoredSystemPathBuf::new(&root, &path)
+                    .unwrap()
+                    .to_unix()
+                    .to_string()
+            })
+            .collect();
+    assert!(walked.contains("packages/py-app/src/app.py"));
+    assert!(!walked.iter().any(|path| path.contains(".venv")));
+    assert!(!walked.iter().any(|path| path.contains("envs/active")));
+
+    let watch_env = ProbeEnv::from_managed_overrides([
+        ("VIRTUAL_ENV".to_string(), "envs/active".to_string()),
+        (
+            "UV_PROJECT_ENVIRONMENT".to_string(),
+            root.join_components(&["envs", "project"]).to_string(),
+        ),
+    ]);
+    let observation = uv_change_observation(&root, &["packages/py-app".to_string()], &watch_env);
+    let expected = ChangeObservation::new()
+        .with_rediscovery_file_name(PYPROJECT_TOML)
+        .with_resolution_file(UV_LOCK, RESOLUTION_DOMAIN.clone())
+        .with_resolution_file(".python-version", RESOLUTION_DOMAIN.clone())
+        .with_resolution_file("uv.toml", RESOLUTION_DOMAIN.clone())
+        .with_ignore_prefix(".venv")
+        .with_ignore_prefix("dist")
+        .with_ignore_prefix("envs/active")
+        .with_ignore_prefix("envs/project");
+    let expected = ["", "packages/py-app"]
+        .into_iter()
+        .fold(expected, |observation, dir| {
+            [
+                ".ruff_cache",
+                ".pytest_cache",
+                ".mypy_cache",
+                ".pyright",
+                ".ty",
+                "__pycache__",
+            ]
+            .into_iter()
+            .fold(observation, |observation, cache| {
+                observation.with_ignore_prefix(join_prefix(dir, cache))
+            })
+        });
+    assert_eq!(observation, expected);
+
+    let outside_watch_env = ProbeEnv::from_managed_overrides([
+        (
+            "VIRTUAL_ENV".to_string(),
+            outside.path().to_string_lossy().to_string(),
+        ),
+        ("UV_PROJECT_ENVIRONMENT".to_string(), root.to_string()),
+    ]);
+    assert_eq!(
+        uv_change_observation(&root, &["packages/py-app".to_string()], &outside_watch_env),
+        uv_change_observation(
+            &root,
+            &["packages/py-app".to_string()],
+            &ProbeEnv::default()
+        )
+    );
 }
 
 #[test]
@@ -2315,6 +2807,749 @@ fn test_uv_check_is_cacheable_with_toolchain_identity() {
     let check = tasks.iter().find(|task| task.name() == "check").unwrap();
     assert_eq!(check.display(), Some("uv check --frozen --package=py-app"));
     assert_eq!(check.contract().defaults().cache, Some(true));
+}
+
+#[test]
+fn quality_task_fanout_precedence_and_cache_matrix() {
+    use std::sync::Mutex;
+
+    use turborepo_repository::native_tasks::{
+        NativeTaskExecution, PassThroughPlacement, TaskEntrypoint,
+    };
+
+    #[derive(Default)]
+    struct WarningCapture {
+        messages: Arc<Mutex<Vec<String>>>,
+    }
+
+    struct MessageVisitor(Option<String>);
+
+    impl tracing::field::Visit for MessageVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = Some(format!("{value:?}"));
+            }
+        }
+    }
+
+    impl tracing::Subscriber for WarningCapture {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::WARN
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                let mut visitor = MessageVisitor(None);
+                event.record(&mut visitor);
+                if let Some(message) = visitor.0 {
+                    self.messages.lock().unwrap().push(message);
+                }
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    let collect_formatter_warnings = |root_deps: &str, app_deps: &str| -> Vec<String> {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        let root_group = if root_deps.is_empty() {
+            String::new()
+        } else {
+            format!("\n[dependency-groups]\ndev = [{root_deps}]\n")
+        };
+        root.join_component(PYPROJECT_TOML)
+            .create_with_contents(format!(
+                "[tool.turbo]\nname = \"acme\"\n\n[tool.uv.workspace]\nmembers = \
+                 [\"packages/*\"]\n{root_group}"
+            ))
+            .unwrap();
+        for (name, extra) in [("py-app", app_deps), ("py-lib", "")] {
+            let dir = root.join_components(&["packages", name]);
+            dir.create_dir_all().unwrap();
+            let group = if extra.is_empty() {
+                String::new()
+            } else {
+                format!("\n[dependency-groups]\ndev = [{extra}]\n")
+            };
+            dir.join_component(PYPROJECT_TOML)
+                .create_with_contents(format!(
+                    "[project]\nname = \"{name}\"\nversion = \"0.1.0\"\n{group}"
+                ))
+                .unwrap();
+        }
+        let workspace = discover_workspace_from_manifests(&root, false).unwrap();
+        let capture = WarningCapture::default();
+        let messages = Arc::clone(&capture.messages);
+        tracing::subscriber::with_default(capture, || {
+            assemble_uv_contribution(
+                &root,
+                workspace,
+                None,
+                Err("no lockfile".to_string()),
+                None,
+                vec![WorkspaceRoot::new("uv", root.clone())],
+                &ProbeEnv::default(),
+                || Err("no uv".to_string()),
+            )
+            .unwrap();
+        });
+        let locked = messages.lock().unwrap();
+        locked
+            .iter()
+            .filter(|message| message.contains("declares multiple formatters"))
+            .cloned()
+            .collect()
+    };
+
+    assert!(collect_formatter_warnings("\"ruff\"", "").is_empty());
+
+    let homogeneous_warnings = collect_formatter_warnings("\"Ruff\", \"black\"", "");
+    assert_eq!(homogeneous_warnings.len(), 1, "{homogeneous_warnings:?}");
+    for expected in [
+        "declares multiple formatters",
+        "scope \"acme\"",
+        "ruff, black",
+        "selected ruff",
+        "Ruff before Black",
+        "format:ruff, format:black",
+    ] {
+        assert!(
+            homogeneous_warnings[0].contains(expected),
+            "missing {expected:?}: {}",
+            homogeneous_warnings[0]
+        );
+    }
+
+    let heterogeneous_warnings = collect_formatter_warnings("\"ruff\"", "\"Ruff\", \"black\"");
+    assert_eq!(
+        heterogeneous_warnings.len(),
+        1,
+        "{heterogeneous_warnings:?}"
+    );
+    assert!(
+        heterogeneous_warnings[0].contains("scope \"py-app\""),
+        "{heterogeneous_warnings:?}"
+    );
+
+    let workspace_dirs = vec!["packages/py-app".to_string(), "packages/py-lib".to_string()];
+    let check_tools = [PythonTool::Mypy, PythonTool::Ty, PythonTool::Pyright];
+
+    for kind in [
+        UvPackageKind::Package,
+        UvPackageKind::VirtualPackage,
+        UvPackageKind::Workspace,
+    ] {
+        let (package, package_dir, dirs) = match kind {
+            UvPackageKind::Workspace => ("acme", ".", workspace_dirs.as_slice()),
+            UvPackageKind::Package | UvPackageKind::VirtualPackage => {
+                ("py-app", "packages/py-app", &[][..])
+            }
+        };
+        let expected_entrypoint = |task: &str| match (kind, task) {
+            (UvPackageKind::Workspace, "test") => TaskEntrypoint::Candidate,
+            (UvPackageKind::Workspace, _) => TaskEntrypoint::PreferredOnly,
+            (UvPackageKind::Package | UvPackageKind::VirtualPackage, _) => {
+                TaskEntrypoint::Candidate
+            }
+        };
+        assert_eq!(
+            uv_task_entrypoint(kind, "build"),
+            expected_entrypoint("build")
+        );
+        assert_eq!(
+            uv_task_entrypoint(kind, "test"),
+            expected_entrypoint("test")
+        );
+        assert_eq!(
+            uv_task_entrypoint(kind, "check"),
+            expected_entrypoint("check")
+        );
+        assert_eq!(
+            uv_task_entrypoint(kind, "format"),
+            expected_entrypoint("format")
+        );
+        assert_eq!(
+            uv_task_entrypoint(kind, "lint"),
+            expected_entrypoint("lint")
+        );
+
+        for check_mask in 0u8..8 {
+            let mut declared = Vec::new();
+            let mut expected_check_children = Vec::new();
+            for (bit, tool) in check_tools.iter().enumerate() {
+                if (check_mask & (1 << bit)) != 0 {
+                    declared.push(tool.name());
+                    expected_check_children.push(format!("check:{}", tool.name()));
+                }
+            }
+            for format_mask in 0u8..4 {
+                let mut format_declared = declared.clone();
+                let has_ruff = (format_mask & 1) != 0;
+                let has_black = (format_mask & 2) != 0;
+                if has_ruff {
+                    format_declared.push("Ruff");
+                }
+                if has_black {
+                    format_declared.push("black");
+                }
+                let deps = format_declared
+                    .iter()
+                    .map(|name| format!("\"{name}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let manifest: PyProjectManifest =
+                    toml::from_str(&format!("[dependency-groups]\ndev = [{deps}]\n")).unwrap();
+                let owner = if kind == UvPackageKind::Workspace {
+                    DeclarationOwner::Root
+                } else {
+                    DeclarationOwner::Member
+                };
+                let plan = match owner {
+                    DeclarationOwner::Root => QualityPlan::effective(
+                        &manifest.tool_declarations(DeclarationOwner::Root),
+                        &ToolDeclarations::default(),
+                    ),
+                    DeclarationOwner::Member => QualityPlan::effective(
+                        &ToolDeclarations::default(),
+                        &manifest.tool_declarations(DeclarationOwner::Member),
+                    ),
+                };
+
+                for (toolchain_identified, build_cacheable) in
+                    [(false, false), (true, false), (true, true)]
+                {
+                    let tasks = python_tasks_for_package(
+                        PythonTaskContext {
+                            kind,
+                            package,
+                            package_directory: package_dir,
+                            workspace_directories: dirs,
+                            toolchain_identified,
+                        },
+                        &plan,
+                        None,
+                        PythonTaskOptions {
+                            emit_formatter_warning: false,
+                            build_cacheable,
+                        },
+                    );
+                    let by_name = |name: &str| tasks.iter().find(|task| task.name() == name);
+
+                    // Undeclared pytest omits `test` rather than excluding it so an
+                    // explicit turbo.json `command.python` can still supply it.
+                    assert!(by_name("test").is_none());
+
+                    let build = by_name("build").unwrap();
+                    if kind == UvPackageKind::Package {
+                        assert_eq!(build.display(), Some("uv build --package=py-app"));
+                        assert_eq!(build.contract().defaults().cache, Some(build_cacheable));
+                        assert_eq!(
+                            build.contract().entrypoint(),
+                            Some(TaskEntrypoint::Candidate)
+                        );
+                    } else {
+                        assert!(!build.participates());
+                        assert_eq!(
+                            build.contract().entrypoint(),
+                            Some(TaskEntrypoint::Excluded)
+                        );
+                    }
+
+                    let lint = by_name("lint").unwrap();
+                    let lint_ruff = by_name("lint:ruff").unwrap();
+                    if has_ruff {
+                        assert!(matches!(
+                            lint.execution(),
+                            NativeTaskExecution::Aggregate(children)
+                                if children.as_ref() == ["lint:ruff"]
+                        ));
+                        assert_eq!(
+                            lint.contract().entrypoint(),
+                            Some(expected_entrypoint("lint"))
+                        );
+                        assert_eq!(
+                            lint_ruff.contract().defaults().cache,
+                            Some(toolchain_identified)
+                        );
+                        assert_eq!(
+                            lint_ruff
+                                .command()
+                                .unwrap()
+                                .arguments
+                                .pass_through_placement,
+                            PassThroughPlacement::BeforeSuffix
+                        );
+                    } else {
+                        assert!(!lint.participates());
+                        assert_eq!(lint.contract().entrypoint(), Some(TaskEntrypoint::Excluded));
+                        assert!(!lint_ruff.participates());
+                    }
+
+                    let format = by_name("format").unwrap();
+                    assert_eq!(format.contract().defaults().cache, Some(false));
+                    assert_eq!(
+                        format.contract().entrypoint(),
+                        Some(expected_entrypoint("format"))
+                    );
+                    if has_ruff {
+                        assert_eq!(format.display(), by_name("format:ruff").unwrap().display());
+                        assert_eq!(
+                            by_name("format:ruff").unwrap().contract().defaults().cache,
+                            Some(false)
+                        );
+                    } else if has_black {
+                        assert_eq!(format.display(), by_name("format:black").unwrap().display());
+                    } else {
+                        assert!(
+                            format.display().unwrap().starts_with("uv format -- "),
+                            "expected fallback format command: {:?}",
+                            format.display()
+                        );
+                    }
+                    assert_eq!(by_name("format:ruff").unwrap().participates(), has_ruff);
+                    assert_eq!(by_name("format:black").unwrap().participates(), has_black);
+
+                    let check = by_name("check").unwrap();
+                    assert_eq!(
+                        check.contract().entrypoint(),
+                        Some(expected_entrypoint("check"))
+                    );
+                    if expected_check_children.is_empty() {
+                        assert!(check.display().unwrap().starts_with("uv check --frozen "));
+                        assert_eq!(
+                            check.contract().defaults().cache,
+                            Some(toolchain_identified)
+                        );
+                    } else {
+                        assert!(matches!(
+                            check.execution(),
+                            NativeTaskExecution::Aggregate(children)
+                                if children.as_ref() == expected_check_children.as_slice()
+                        ));
+                        assert_eq!(check.contract().defaults().cache, None);
+                        for child_name in &expected_check_children {
+                            let child = by_name(child_name).unwrap();
+                            assert_eq!(
+                                child.contract().defaults().cache,
+                                Some(toolchain_identified)
+                            );
+                            assert_eq!(
+                                child.contract().entrypoint(),
+                                Some(expected_entrypoint(child_name))
+                            );
+                            assert_eq!(
+                                child.command().unwrap().arguments.pass_through_placement,
+                                PassThroughPlacement::BeforeSuffix
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let heterogeneous = python_tasks_for_package(
+        PythonTaskContext {
+            kind: UvPackageKind::Workspace,
+            package: "acme",
+            package_directory: ".",
+            workspace_directories: &workspace_dirs,
+            toolchain_identified: true,
+        },
+        &QualityPlan::default(),
+        None,
+        PythonTaskOptions {
+            emit_formatter_warning: false,
+            build_cacheable: false,
+        },
+    );
+    for task_name in [
+        "build",
+        "lint",
+        "lint:ruff",
+        "format",
+        "format:ruff",
+        "check",
+    ] {
+        let task = heterogeneous
+            .iter()
+            .find(|task| task.name() == task_name)
+            .unwrap();
+        assert!(!task.participates(), "{task_name} must be excluded");
+        assert_eq!(task.contract().entrypoint(), Some(TaskEntrypoint::Excluded));
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+    write_workspace(&root);
+    let root_manifest = root.join_component(PYPROJECT_TOML);
+    let root_contents = root_manifest.read_to_string().unwrap();
+    root_manifest
+        .create_with_contents(format!(
+            "{root_contents}\n[dependency-groups]\ndev = ['ruff']\n"
+        ))
+        .unwrap();
+    let app_manifest = root.join_components(&["packages", "py-app", PYPROJECT_TOML]);
+    let app_contents = app_manifest.read_to_string().unwrap();
+    app_manifest
+        .create_with_contents(format!(
+            "{app_contents}\n[build-system]\nrequires = ['uv_build>=0.12,<2']\nbuild-backend = \
+             'uv_build'\n"
+        ))
+        .unwrap();
+    let build_contribution = |with_identity: bool| {
+        let workspace = discover_workspace_from_manifests(&root, false).unwrap();
+        let packages = assemble_uv_contribution(
+            &root,
+            workspace,
+            None,
+            Err("no lockfile".to_string()),
+            None,
+            vec![WorkspaceRoot::new("uv", root.clone())],
+            &ProbeEnv::default(),
+            || {
+                if with_identity {
+                    Ok(UvToolchainIdentity {
+                        packages: [
+                            turborepo_lockfiles::Package {
+                                key: "uv".to_string(),
+                                version: "uv 0.14.0".to_string(),
+                            },
+                            turborepo_lockfiles::Package {
+                                key: "python".to_string(),
+                                version: "Python 3.13.0\nhost:linux-x86_64".to_string(),
+                            },
+                        ],
+                        uv_version: node_semver::Version::parse("0.14.0").unwrap(),
+                    })
+                } else {
+                    Err("no uv".to_string())
+                }
+            },
+        )
+        .unwrap();
+        struct StaticContributor(DiscoveredPackages);
+        impl RepositoryContributor for StaticContributor {
+            fn id(&self) -> ToolchainId {
+                ToolchainId::PYTHON
+            }
+            fn discover_packages(
+                &self,
+            ) -> Result<DiscoveredPackages, turborepo_repository::toolchain::Error> {
+                Ok(self.0.clone())
+            }
+            fn discover_package_scopes(
+                &self,
+            ) -> Result<DiscoveredPackageScopes, turborepo_repository::toolchain::Error>
+            {
+                Ok(DiscoveredPackageScopes::from_full_observation(
+                    self.0.packages(),
+                    self.0.workspace_roots(),
+                ))
+            }
+        }
+        Arc::new(StaticContributor(packages))
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let identified = rt
+        .block_on(
+            turborepo_javascript::graph_builder_optional(&root, None)
+                .with_package_jsons(Some(HashMap::new()))
+                .with_contributor(build_contribution(true))
+                .build(),
+        )
+        .unwrap();
+    let task_cache =
+        |graph: &turborepo_repository::package_graph::PackageGraph, pkg: &str, task: &str| {
+            graph
+                .package_task_context(&PackageName::from(pkg))
+                .unwrap()
+                .native_tasks()
+                .get(task)
+                .unwrap()
+                .contract()
+                .defaults()
+                .cache
+        };
+    assert_eq!(task_cache(&identified, "py-lib", "lint:ruff"), Some(true));
+    assert_eq!(
+        task_cache(&identified, "py-lib", "format:ruff"),
+        Some(false)
+    );
+    assert_eq!(task_cache(&identified, "py-app", "build"), Some(true));
+
+    let unidentified = rt
+        .block_on(
+            turborepo_javascript::graph_builder_optional(&root, None)
+                .with_package_jsons(Some(HashMap::new()))
+                .with_contributor(build_contribution(false))
+                .build(),
+        )
+        .unwrap();
+    assert_eq!(
+        task_cache(&unidentified, "py-lib", "lint:ruff"),
+        Some(false)
+    );
+    assert_eq!(task_cache(&unidentified, "py-app", "build"), Some(false));
+}
+
+#[tokio::test]
+async fn uv_task_entrypoints_follow_homogeneity_scope_and_filter() {
+    use turborepo_repository::package_graph::TaskEntrypointPreference;
+
+    async fn build_graph(
+        root_extra: &str,
+        app_extra: &str,
+        lib_extra: &str,
+    ) -> turborepo_repository::package_graph::PackageGraph {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        root.join_component(PYPROJECT_TOML)
+            .create_with_contents(format!(
+                "[tool.turbo]\nname = \"acme\"\n\n[tool.uv.workspace]\nmembers = \
+                 [\"packages/*\"]\n{root_extra}"
+            ))
+            .unwrap();
+        for (dir, name, extra) in [
+            ("py-app", "py-app", app_extra),
+            ("py-lib", "py-lib", lib_extra),
+        ] {
+            let package_dir = root.join_components(&["packages", dir]);
+            package_dir.create_dir_all().unwrap();
+            package_dir
+                .join_component(PYPROJECT_TOML)
+                .create_with_contents(format!(
+                    "[project]\nname = \"{name}\"\nversion = \"0.1.0\"\n{extra}"
+                ))
+                .unwrap();
+        }
+        let contributor = Arc::new(ObservedUvContributor { root: root.clone() });
+        turborepo_javascript::graph_builder_optional(&root, None)
+            .with_package_jsons(Some(HashMap::new()))
+            .with_contributor(contributor)
+            .build()
+            .await
+            .unwrap()
+    }
+
+    let selected = |graph: &turborepo_repository::package_graph::PackageGraph,
+                    task: &str,
+                    candidates: &[&str],
+                    preference: TaskEntrypointPreference|
+     -> Vec<String> {
+        let candidate_names: Vec<PackageName> = candidates
+            .iter()
+            .map(|name| PackageName::from(*name))
+            .collect();
+        let excluded: HashSet<PackageName> = graph
+            .task_entrypoint_exclusions(task, &candidate_names, &candidate_names, preference)
+            .into_iter()
+            .collect();
+        candidate_names
+            .into_iter()
+            .filter(|name| !excluded.contains(name))
+            .filter(|name| {
+                graph
+                    .package_task_context(name)
+                    .is_some_and(|ctx| ctx.native_tasks().get(task).is_some())
+            })
+            .map(|name| name.as_str().to_string())
+            .collect()
+    };
+
+    let all = ["acme", "py-app", "py-lib"];
+    let build_system =
+        "\n[build-system]\nrequires = ['uv_build>=0.12']\nbuild-backend = 'uv_build'\n";
+
+    let pure = build_graph("", build_system, build_system).await;
+    assert_eq!(
+        selected(&pure, "format", &all, TaskEntrypointPreference::Always),
+        ["acme"]
+    );
+    assert_eq!(
+        selected(&pure, "check", &all, TaskEntrypointPreference::Always),
+        ["acme"]
+    );
+    assert_eq!(
+        selected(&pure, "build", &all, TaskEntrypointPreference::Always),
+        ["py-app", "py-lib"]
+    );
+    assert_eq!(
+        selected(
+            &pure,
+            "format",
+            &["py-app"],
+            TaskEntrypointPreference::WhenSingleCandidate
+        ),
+        ["py-app"]
+    );
+    assert_eq!(
+        selected(
+            &pure,
+            "check",
+            &["py-app"],
+            TaskEntrypointPreference::WhenSingleCandidate
+        ),
+        ["py-app"]
+    );
+    assert_eq!(
+        selected(
+            &pure,
+            "build",
+            &["acme"],
+            TaskEntrypointPreference::WhenSingleCandidate
+        ),
+        Vec::<String>::new()
+    );
+
+    let root_tools = build_graph(
+        "\n[dependency-groups]\ndev = ['Ruff', 'black', 'mypy', 'ty', 'pyright', 'pytest']\n",
+        "\n[dependency-groups]\ndev = ['pytest']\n",
+        "",
+    )
+    .await;
+    for task in [
+        "check",
+        "check:mypy",
+        "check:ty",
+        "check:pyright",
+        "format",
+        "format:ruff",
+        "format:black",
+        "lint",
+        "lint:ruff",
+    ] {
+        assert_eq!(
+            selected(&root_tools, task, &all, TaskEntrypointPreference::Always),
+            ["acme"],
+            "unfiltered {task} must prefer workspace aggregate"
+        );
+        assert_eq!(
+            selected(
+                &root_tools,
+                task,
+                &["py-app"],
+                TaskEntrypointPreference::WhenSingleCandidate
+            ),
+            ["py-app"],
+            "member-filtered {task} must select py-app"
+        );
+    }
+    assert_eq!(
+        selected(&root_tools, "test", &all, TaskEntrypointPreference::Always),
+        ["acme", "py-app"]
+    );
+    assert_eq!(
+        root_tools
+            .package_task_context(&PackageName::from("py-app"))
+            .unwrap()
+            .native_tasks()
+            .get("format:ruff")
+            .unwrap()
+            .display(),
+        Some("uv run --active --frozen ruff format packages/py-app")
+    );
+
+    let compatible = build_graph(
+        "",
+        "\n[dependency-groups]\ndev = ['ruff']\n",
+        "\n[dependency-groups]\ndev = ['ruff']\n",
+    )
+    .await;
+    assert_eq!(
+        selected(&compatible, "lint", &all, TaskEntrypointPreference::Always),
+        ["acme"]
+    );
+    assert_eq!(
+        selected(
+            &compatible,
+            "lint:ruff",
+            &all,
+            TaskEntrypointPreference::Always
+        ),
+        ["acme"]
+    );
+    assert_eq!(
+        compatible
+            .package_task_context(&PackageName::from("acme"))
+            .unwrap()
+            .native_tasks()
+            .get("lint:ruff")
+            .unwrap()
+            .display(),
+        Some("uv run --active --frozen --all-packages ruff check packages/py-app packages/py-lib")
+    );
+    assert_eq!(
+        selected(
+            &compatible,
+            "lint:ruff",
+            &["py-app"],
+            TaskEntrypointPreference::WhenSingleCandidate
+        ),
+        ["py-app"]
+    );
+    assert_eq!(
+        compatible
+            .package_task_context(&PackageName::from("py-app"))
+            .unwrap()
+            .native_tasks()
+            .get("lint:ruff")
+            .unwrap()
+            .display(),
+        Some("uv run --active --frozen --package py-app ruff check packages/py-app")
+    );
+
+    let heterogeneous = build_graph(
+        "\n[dependency-groups]\ndev = ['ruff', 'mypy']\n",
+        "\n[dependency-groups]\ndev = ['black', 'pyright']\n",
+        "",
+    )
+    .await;
+    assert_eq!(
+        selected(
+            &heterogeneous,
+            "lint",
+            &all,
+            TaskEntrypointPreference::Always
+        ),
+        ["acme"]
+    );
+    assert_eq!(
+        selected(
+            &heterogeneous,
+            "format",
+            &all,
+            TaskEntrypointPreference::Always
+        ),
+        ["py-app", "py-lib"]
+    );
+    assert_eq!(
+        selected(
+            &heterogeneous,
+            "check",
+            &all,
+            TaskEntrypointPreference::Always
+        ),
+        ["py-app", "py-lib"]
+    );
+    assert_eq!(
+        selected(
+            &heterogeneous,
+            "format",
+            &["acme"],
+            TaskEntrypointPreference::WhenSingleCandidate
+        ),
+        Vec::<String>::new()
+    );
 }
 
 #[test]
