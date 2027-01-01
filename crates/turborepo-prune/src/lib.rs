@@ -159,6 +159,8 @@ static ADDITIONAL_DIRECTORIES: LazyLock<Vec<(&'static RelativeUnixPath, Option<C
 mod copy;
 mod javascript;
 mod managed_setup;
+#[cfg(test)]
+mod prune_closure_tests;
 mod tasks;
 
 use javascript::bin_paths;
