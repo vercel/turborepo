@@ -629,9 +629,9 @@ fn stop_execution_for_task_error(continue_on_error: ContinueMode) -> Result<(), 
 
 /// What a finished execution means for the run, decided before any effect
 /// runs.
-struct CompletionPlan<'a> {
+pub(crate) struct CompletionPlan<'a> {
     task_result: turborepo_log::TaskResult,
-    stop: Result<(), StopExecution>,
+    pub(crate) stop: Result<(), StopExecution>,
     save_outputs: bool,
     effect: CompletionEffect<'a>,
 }
@@ -650,7 +650,7 @@ enum CompletionEffect<'a> {
 }
 
 impl<'a> CompletionPlan<'a> {
-    fn new(
+    pub(crate) fn new(
         result: &'a Result<ExecOutcome, InternalError>,
         continue_on_error: ContinueMode,
     ) -> Self {
@@ -700,6 +700,19 @@ impl<'a> CompletionPlan<'a> {
                 },
             },
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stops_processes(&self) -> bool {
+        matches!(
+            self.effect,
+            CompletionEffect::Failed {
+                stop_processes: true,
+                ..
+            } | CompletionEffect::Canceled {
+                stop_processes: true,
+            }
+        )
     }
 }
 
