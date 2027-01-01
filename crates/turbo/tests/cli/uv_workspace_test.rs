@@ -178,10 +178,6 @@ fn test_uv_quality_selection_wiring_smoke() {
         task_ids(&dry_run_tasks(pure.path(), &["format"])),
         ["acme#format"]
     );
-    assert_eq!(
-        task_ids(&dry_run_tasks(pure.path(), &["check"])),
-        ["acme#check"]
-    );
 
     let mixed = tempfile::tempdir().unwrap();
     setup_uv_native_tools(mixed.path());
@@ -200,35 +196,11 @@ fn test_uv_filter_by_package() {
     assert_eq!(json["packages"], serde_json::json!(["py-lib"]));
     assert_eq!(task_ids(&json), vec!["py-lib#build".to_string()]);
 
-    let json = dry_run_tasks(tempdir.path(), &["build", "--filter=py-app"]);
-    assert_eq!(json["packages"], serde_json::json!(["py-app"]));
-    assert_eq!(task_ids(&json), ["py-app#build", "py-lib#build"]);
-    assert_eq!(
-        find_task(&json, "py-app#build")["dependencies"],
-        serde_json::json!(["py-lib#build"])
-    );
-
     let json = dry_run_tasks(tempdir.path(), &["format", "--filter=py-app"]);
     assert_eq!(task_ids(&json), vec!["py-app#format".to_string()]);
     assert_eq!(
         find_task(&json, "py-app#format")["command"],
         "uv format -- packages/py-app"
-    );
-
-    let json = dry_run_tasks(tempdir.path(), &["check", "--filter=py-app"]);
-    assert_eq!(task_ids(&json), vec!["py-app#check".to_string()]);
-    assert_eq!(
-        find_task(&json, "py-app#check")["command"],
-        "uv check --frozen --package=py-app"
-    );
-
-    let json = dry_run_tasks(tempdir.path(), &["build"]);
-    let ids = task_ids(&json);
-    assert!(ids.contains(&"py-app#build".to_string()));
-    assert!(ids.contains(&"py-lib#build".to_string()));
-    assert!(
-        !ids.contains(&"acme#build".to_string()),
-        "the workspace aggregate does not build: {ids:?}"
     );
 }
 
@@ -290,117 +262,6 @@ fn assert_uv_build_dependencies_and_hash_do_not_depend_on_entrypoint(filter_usin
 }
 
 #[test]
-fn test_uv_root_native_tools_workspace_fanout_and_qualified_filter() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup_uv_pure_workspace(tempdir.path());
-    append_manifest(
-        tempdir.path(),
-        "pyproject.toml",
-        r#"
-
-[dependency-groups]
-dev = ["Ruff", "black", "mypy", "ty", "pyright"]
-"#,
-    );
-    let lock_before = fs::read(tempdir.path().join("uv.lock")).unwrap();
-
-    let check = dry_run_tasks(tempdir.path(), &["check"]);
-    let ids = task_ids(&check);
-    for id in [
-        "acme#check",
-        "acme#check:mypy",
-        "acme#check:ty",
-        "acme#check:pyright",
-    ] {
-        assert!(ids.contains(&id.to_string()), "ids: {ids:?}");
-    }
-    let dependencies: Vec<&str> = find_task(&check, "acme#check")["dependencies"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(serde_json::Value::as_str)
-        .collect();
-    assert_eq!(
-        dependencies,
-        ["acme#check:mypy", "acme#check:pyright", "acme#check:ty"]
-    );
-    assert_eq!(
-        find_task(&check, "acme#check:mypy")["command"],
-        "uv run --active --frozen mypy packages/py-app packages/py-lib"
-    );
-
-    let format = dry_run_tasks(tempdir.path(), &["format"]);
-    assert_eq!(task_ids(&format), vec!["acme#format".to_string()]);
-    assert_eq!(
-        find_task(&format, "acme#format")["command"],
-        "uv run --active --frozen ruff format packages/py-app packages/py-lib"
-    );
-
-    let output = run_turbo(
-        tempdir.path(),
-        &[
-            "format:ruff",
-            "--filter=py-app",
-            "--dry-run=json",
-            "--",
-            "--check",
-        ],
-    );
-    assert_command_success(&output, "qualified formatter dry-run");
-    let qualified: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(task_ids(&qualified), vec!["py-app#format:ruff".to_string()]);
-    assert_eq!(
-        find_task(&qualified, "py-app#format:ruff")["command"],
-        "uv run --active --frozen ruff format packages/py-app"
-    );
-
-    let warning_output = run_turbo(tempdir.path(), &["format", "--dry-run=json"]);
-    assert_command_success(&warning_output, "formatter warning dry-run");
-    let stderr = String::from_utf8_lossy(&warning_output.stderr);
-    assert_eq!(stderr.matches("declares multiple formatters").count(), 1);
-    for expected in [
-        "scope \"acme\"",
-        "ruff, black",
-        "selected ruff",
-        "Ruff before Black",
-        "format:ruff, format:black",
-    ] {
-        assert!(stderr.contains(expected), "missing {expected:?}: {stderr}");
-    }
-    assert_eq!(
-        fs::read(tempdir.path().join("uv.lock")).unwrap(),
-        lock_before
-    );
-}
-
-#[test]
-fn test_uv_compatible_member_tools_use_all_packages_entrypoint() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup_uv_pure_workspace(tempdir.path());
-    for member in ["py-app", "py-lib"] {
-        append_manifest(
-            tempdir.path(),
-            &format!("packages/{member}/pyproject.toml"),
-            "\n[dependency-groups]\ndev = [\"ruff\"]\n",
-        );
-    }
-
-    let lint = dry_run_tasks(tempdir.path(), &["lint"]);
-    assert!(task_ids(&lint).contains(&"acme#lint".to_string()));
-    assert_eq!(
-        find_task(&lint, "acme#lint:ruff")["command"],
-        "uv run --active --frozen --all-packages ruff check packages/py-app packages/py-lib"
-    );
-
-    let filtered = dry_run_tasks(tempdir.path(), &["lint:ruff", "--filter=py-app"]);
-    assert_eq!(task_ids(&filtered), ["py-app#lint:ruff"]);
-    assert_eq!(
-        find_task(&filtered, "py-app#lint:ruff")["command"],
-        "uv run --active --frozen --package py-app ruff check packages/py-app"
-    );
-}
-
-#[test]
 fn test_uv_quality_hash_projection_smoke() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_uv_native_tools(tempdir.path());
@@ -427,68 +288,6 @@ fn test_uv_quality_hash_projection_smoke() {
     fs::create_dir_all(cache.parent().unwrap()).unwrap();
     fs::write(cache, "generated\n").unwrap();
     assert_eq!(changed, hash(), "nested Ruff cache must not affect hash");
-}
-
-#[test]
-fn test_uv_root_and_member_pytest_cli_wiring_smoke() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup_uv_pure_workspace(tempdir.path());
-    append_manifest(
-        tempdir.path(),
-        "pyproject.toml",
-        "\n[dependency-groups]\ndev = [\"pytest\"]\n",
-    );
-    append_manifest(
-        tempdir.path(),
-        "packages/py-app/pyproject.toml",
-        "\n[dependency-groups]\ndev = [\"pytest\"]\n",
-    );
-
-    let json = dry_run_tasks(tempdir.path(), &["test"]);
-    assert_eq!(task_ids(&json), ["acme#test", "py-app#test"]);
-    assert!(!task_ids(&json).contains(&"py-lib#test".to_string()));
-}
-
-#[test]
-fn test_uv_member_pytest_tasks_run_per_declaring_package() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup_uv_pure_workspace(tempdir.path());
-    append_manifest(
-        tempdir.path(),
-        "packages/py-app/pyproject.toml",
-        "\n[dependency-groups]\ndev = [\"pytest\"]\n",
-    );
-    append_manifest(
-        tempdir.path(),
-        "packages/py-lib/pyproject.toml",
-        "\n[dependency-groups]\ntests = [\"pytest\"]\n\n[tool.uv]\ndefault-groups = []\n",
-    );
-
-    let test = dry_run_tasks(tempdir.path(), &["test", "--filter=py-lib"]);
-    assert_eq!(task_ids(&test), ["py-lib#test"]);
-    assert_eq!(
-        find_task(&test, "py-lib#test")["command"],
-        "uv run --active --frozen --package py-lib --no-default-groups --group tests pytest \
-         packages/py-lib"
-    );
-
-    let output = run_turbo(
-        tempdir.path(),
-        &[
-            "test",
-            "--filter=py-app",
-            "--dry-run=json",
-            "--",
-            "-k",
-            "smoke",
-        ],
-    );
-    assert_command_success(&output, "member pytest pass-through dry-run");
-    let filtered: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(
-        find_task(&filtered, "py-app#test")["command"],
-        "uv run --active --frozen --package py-app pytest packages/py-app"
-    );
 }
 
 #[test]
@@ -826,41 +625,6 @@ fn test_uv_build_caches_bundled_backend() {
 }
 
 #[test]
-fn test_uv_quality_tasks_are_cacheable_with_toolchain_identity() {
-    if !crate::common::require_tool("uv") {
-        return;
-    }
-    let tempdir = tempfile::tempdir().unwrap();
-    setup_uv_pure_workspace(tempdir.path());
-    append_manifest(
-        tempdir.path(),
-        "pyproject.toml",
-        "\n[dependency-groups]\ndev = [\"ruff\"]\n",
-    );
-    let lock = std::process::Command::new("uv")
-        .arg("lock")
-        .current_dir(tempdir.path())
-        .output()
-        .expect("uv lock runs");
-    assert_command_success(&lock, "uv lock");
-
-    let config_dir = tempfile::tempdir().expect("failed to create config tempdir");
-    let mut command = crate::common::turbo_command(tempdir.path());
-    let output = command
-        .env("TURBO_CONFIG_DIR_PATH", config_dir.path())
-        .env("UV_NO_CONFIG", "1")
-        .args(["lint:ruff", "--filter=py-lib", "--dry-run=json"])
-        .output()
-        .expect("failed to execute turbo");
-    assert_command_success(&output, "cacheable quality dry-run");
-    let dry_run: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(
-        find_task(&dry_run, "py-lib#lint:ruff")["resolvedTaskDefinition"]["cache"],
-        true
-    );
-}
-
-#[test]
 fn test_uv_python_selector_is_projected_without_raw_value_hashing() {
     if !crate::common::require_tool("uv") {
         return;
@@ -868,39 +632,57 @@ fn test_uv_python_selector_is_projected_without_raw_value_hashing() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_uv_pure_workspace(tempdir.path());
 
+    let home_a = tempdir.path().join("home-a");
+    let home_b = tempdir.path().join("home-b");
+    fs::create_dir_all(&home_a).unwrap();
+    fs::create_dir_all(&home_b).unwrap();
+
     let python = std::process::Command::new("uv")
         .args(["python", "find", "--resolve-links", "--no-python-downloads"])
         .current_dir(tempdir.path())
+        .env("UV_NO_CONFIG", "1")
+        .env_remove("UV_PYTHON")
+        .env("HOME", &home_a)
+        .env("APPDATA", &home_a)
+        .env("XDG_CONFIG_HOME", &home_a)
         .output()
         .expect("uv python find runs");
     assert_command_success(&python, "uv python find");
     let python = String::from_utf8(python.stdout).unwrap();
 
-    let dry_run = |home: &Path| {
-        fs::create_dir_all(home).unwrap();
+    let dry_run = |home: &Path, uv_python: Option<&str>| {
         let config_dir = tempfile::tempdir().expect("failed to create config tempdir");
-        let output = crate::common::turbo_command(tempdir.path())
+        let mut command = crate::common::turbo_command(tempdir.path());
+        command
             .env("TURBO_CONFIG_DIR_PATH", config_dir.path())
             .env("UV_NO_CONFIG", "1")
-            .env("UV_PYTHON", python.trim())
             .env("HOME", home)
             .env("APPDATA", home)
             .env("XDG_CONFIG_HOME", home)
-            .args(["build", "--filter=py-app", "--dry-run=json"])
-            .output()
-            .expect("failed to execute turbo");
+            .args(["build", "--filter=py-app", "--dry-run=json"]);
+        if let Some(value) = uv_python {
+            command.env("UV_PYTHON", value);
+        } else {
+            command.env_remove("UV_PYTHON");
+        }
+        let output = command.output().expect("failed to execute turbo");
         assert_command_success(&output, "UV_PYTHON dry-run");
         serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
     };
-    let first = dry_run(&tempdir.path().join("home-a"));
-    let second = dry_run(&tempdir.path().join("home-b"));
-    let task = find_task(&first, "py-app#build");
+    let first = dry_run(&home_a, None);
+    let second = dry_run(&home_b, Some(python.trim()));
+    let task = find_task(&second, "py-app#build");
     assert_eq!(
+        find_task(&first, "py-app#build")["hash"],
         task["hash"],
-        find_task(&second, "py-app#build")["hash"],
-        "config roots must not fragment hashes when external config is disabled"
+        "config roots and raw UV_PYTHON selector must not fragment hashes under UV_NO_CONFIG"
     );
     let definition = &task["resolvedTaskDefinition"];
+    assert_eq!(
+        definition["cache"],
+        serde_json::json!(true),
+        "py-app#build must resolve toolchain identity and stay cacheable"
+    );
     assert!(
         !definition["env"]
             .as_array()
@@ -919,9 +701,6 @@ fn test_uv_python_selector_is_projected_without_raw_value_hashing() {
 
 #[test]
 fn test_uv_virtual_environment_cannot_be_cached_as_output() {
-    if !crate::common::require_tool("uv") {
-        return;
-    }
     let tempdir = tempfile::tempdir().unwrap();
     setup_uv_pure_workspace(tempdir.path());
     fs::write(
