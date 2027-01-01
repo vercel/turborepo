@@ -1943,6 +1943,7 @@ mod test {
         actor_idx: usize,
         key: KeySlot,
         sent_at_ms: u64,
+        completed_at_ms: u64,
         status: u16,
     }
 
@@ -2023,6 +2024,7 @@ mod test {
                                         actor_idx,
                                         key,
                                         sent_at_ms,
+                                        completed_at_ms,
                                         status,
                                     });
                                     if key != KeySlot::Unshared && status == 429 {
@@ -2142,13 +2144,32 @@ mod test {
 
             let deadline_ms = actor.arrive_at_ms + budget_ms;
             if actor.key != KeySlot::Unshared {
-                for send in &actor_sends {
-                    prop_assert!(
-                        send.sent_at_ms < deadline_ms,
-                        "actor {idx} sent at {}ms >= deadline {}ms",
-                        send.sent_at_ms,
-                        deadline_ms
-                    );
+                for (attempt_pos, send) in actor_sends.iter().enumerate() {
+                    if attempt_pos == 0 {
+                        prop_assert!(
+                            send.sent_at_ms < deadline_ms,
+                            "actor {idx} first send at {}ms >= deadline {}ms",
+                            send.sent_at_ms,
+                            deadline_ms
+                        );
+                    } else if send.sent_at_ms >= deadline_ms {
+                        // In-flight HTTP sends are not bounded by MAX_RETRY_ELAPSED. If one
+                        // completes with 429 and an already-expired cooldown (e.g. Retry-After: 0)
+                        // at or past the deadline, Cooldown::wait returns immediately without
+                        // sleeping. Any wait itself must still stay strictly before the deadline.
+                        let prev = actor_sends[attempt_pos - 1];
+                        prop_assert!(
+                            prev.status == 429
+                                && prev.completed_at_ms >= deadline_ms
+                                && send.sent_at_ms == prev.completed_at_ms,
+                            "actor {idx} attempt {attempt_pos} waited until {}ms >= deadline {}ms \
+                             (prev status={}, completed_at={}ms)",
+                            send.sent_at_ms,
+                            deadline_ms,
+                            prev.status,
+                            prev.completed_at_ms
+                        );
+                    }
                 }
             }
 
@@ -2186,6 +2207,70 @@ mod test {
         }
 
         Ok(())
+    }
+
+    #[test]
+    fn shared_zero_retry_after_after_in_flight_deadline_obeys_concurrent_invariants() {
+        let actors = vec![
+            ConcurrentActor {
+                key: KeySlot::SharedA,
+                arrive_at_ms: 0,
+                replayable: true,
+                attempts: vec![
+                    ScriptedAttempt {
+                        in_flight_ms: 0,
+                        outcome: ScriptedOutcome::Response {
+                            status: 429,
+                            retry_after: ScriptedRetryAfter::Seconds(10),
+                        },
+                    },
+                    ScriptedAttempt {
+                        in_flight_ms: 0,
+                        outcome: ScriptedOutcome::Response {
+                            status: 429,
+                            retry_after: ScriptedRetryAfter::Seconds(10),
+                        },
+                    },
+                    ScriptedAttempt {
+                        in_flight_ms: 0,
+                        outcome: ScriptedOutcome::Response {
+                            status: 200,
+                            retry_after: ScriptedRetryAfter::None,
+                        },
+                    },
+                ],
+            },
+            ConcurrentActor {
+                key: KeySlot::SharedA,
+                arrive_at_ms: 1,
+                replayable: true,
+                attempts: vec![
+                    ScriptedAttempt {
+                        in_flight_ms: 1_000,
+                        outcome: ScriptedOutcome::Response {
+                            status: 429,
+                            retry_after: ScriptedRetryAfter::Seconds(0),
+                        },
+                    },
+                    ScriptedAttempt {
+                        in_flight_ms: 0,
+                        outcome: ScriptedOutcome::Response {
+                            status: 200,
+                            retry_after: ScriptedRetryAfter::None,
+                        },
+                    },
+                    ScriptedAttempt {
+                        in_flight_ms: 0,
+                        outcome: ScriptedOutcome::Response {
+                            status: 200,
+                            retry_after: ScriptedRetryAfter::None,
+                        },
+                    },
+                ],
+            },
+        ];
+
+        check_concurrent_history(&actors).unwrap();
     }
 
     proptest! {
