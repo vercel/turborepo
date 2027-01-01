@@ -56,9 +56,7 @@ mod test {
     use futures::FutureExt;
     use proptest::{
         prelude::*,
-        test_runner::{
-            Config as ProptestConfig, FileFailurePersistence, TestRunner, contextualize_config,
-        },
+        test_runner::{Config as ProptestConfig, FileFailurePersistence},
     };
     use tokio::sync::watch::error::RecvError;
 
@@ -67,16 +65,24 @@ mod test {
     const DEFAULT_CASES: u32 = 128;
     const EXTENDED_CASES: u32 = 2048;
 
-    fn proptest_config(cases: u32, test_name: &'static str) -> ProptestConfig {
-        contextualize_config(ProptestConfig {
+    fn proptest_config(cases: u32) -> ProptestConfig {
+        ProptestConfig {
             cases,
-            source_file: Some(file!()),
-            test_name: Some(test_name),
             failure_persistence: Some(Box::new(FileFailurePersistence::WithSource(
                 "proptest-regressions",
             ))),
             ..ProptestConfig::default()
-        })
+        }
+    }
+
+    fn block_on_current_thread<F: std::future::Future<Output = ()>>(future: F) {
+        thread_local! {
+            static RUNTIME: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("current-thread tokio runtime");
+        }
+        RUNTIME.with(|rt| rt.block_on(tokio::task::unconstrained(future)));
     }
 
     type WaiterFuture = Pin<Box<dyn std::future::Future<Output = Result<u16, RecvError>>>>;
@@ -233,7 +239,13 @@ mod test {
                     if !receivers.is_empty() {
                         let pos = idx % receivers.len();
                         if let Some(expected) = model.expected_immediate() {
-                            let actual = receivers[pos].get().await.map(|value| *value);
+                            let actual = receivers[pos]
+                                .get()
+                                .now_or_never()
+                                .expect(
+                                    "OptionalWatch::get remained pending despite observable state",
+                                )
+                                .map(|value| *value);
                             assert_result_matches(Some(actual), Some(expected));
                         } else {
                             assert!(receivers[pos].get().now_or_never().is_none());
@@ -385,38 +397,26 @@ mod test {
         .await;
     }
 
-    fn run_optional_watch_property(cases: u32, max_len: usize, test_name: &'static str) {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let mut runner = TestRunner::new(proptest_config(cases, test_name));
-        let strategy = prop::collection::vec(watch_op_strategy(), 1..=max_len);
-        runner
-            .run(&strategy, |ops| {
-                rt.block_on(tokio::task::unconstrained(run_optional_watch_sequence(
-                    &ops,
-                )));
-                Ok(())
-            })
-            .unwrap();
+    proptest! {
+        #![proptest_config(proptest_config(DEFAULT_CASES))]
+
+        #[test]
+        fn optional_watch_sequences_match_model(
+            ops in prop::collection::vec(watch_op_strategy(), 1..=32)
+        ) {
+            block_on_current_thread(run_optional_watch_sequence(&ops));
+        }
     }
 
-    #[test]
-    fn optional_watch_sequences_match_model() {
-        run_optional_watch_property(
-            DEFAULT_CASES,
-            32,
-            "optional_watch::test::optional_watch_sequences_match_model",
-        );
-    }
+    proptest! {
+        #![proptest_config(proptest_config(EXTENDED_CASES))]
 
-    #[test]
-    #[ignore = "extended optional_watch state-machine exploration; run with --ignored"]
-    fn optional_watch_sequences_match_model_extended() {
-        run_optional_watch_property(
-            EXTENDED_CASES,
-            64,
-            "optional_watch::test::optional_watch_sequences_match_model_extended",
-        );
+        #[test]
+        #[ignore = "extended optional_watch state-machine exploration; run with --ignored"]
+        fn optional_watch_sequences_match_model_extended(
+            ops in prop::collection::vec(watch_op_strategy(), 1..=64)
+        ) {
+            block_on_current_thread(run_optional_watch_sequence(&ops));
+        }
     }
 }

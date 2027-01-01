@@ -1,8 +1,10 @@
 use std::{
     collections::{BTreeSet, VecDeque},
+    future::Future,
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
+    time::Duration,
 };
 
 use futures::FutureExt;
@@ -12,9 +14,7 @@ use notify::{
 };
 use proptest::{
     prelude::*,
-    test_runner::{
-        Config as ProptestConfig, FileFailurePersistence, TestRunner, contextualize_config,
-    },
+    test_runner::{Config as ProptestConfig, FileFailurePersistence},
 };
 use tokio::sync::{broadcast, mpsc, watch};
 
@@ -27,23 +27,41 @@ use crate::{
 
 const PATH_COUNT: usize = 6;
 const FULL_PATH_MASK: u8 = (1u8 << PATH_COUNT) - 1;
+const BOUNDED_WAIT: Duration = Duration::from_secs(1);
+
 const DEFAULT_SOURCE_CASES: u32 = 64;
 const EXTENDED_SOURCE_CASES: u32 = 1024;
+const DEFAULT_REPLACEMENT_CASES: u32 = 64;
+const EXTENDED_REPLACEMENT_CASES: u32 = 512;
 const DEFAULT_LAG_CASES: u32 = 32;
 const EXTENDED_LAG_CASES: u32 = 256;
 const DEFAULT_IGNORE_CASES: u32 = 48;
 const EXTENDED_IGNORE_CASES: u32 = 512;
 
-fn proptest_config(cases: u32, test_name: &'static str) -> ProptestConfig {
-    contextualize_config(ProptestConfig {
+fn proptest_config(cases: u32) -> ProptestConfig {
+    ProptestConfig {
         cases,
-        source_file: Some(file!()),
-        test_name: Some(test_name),
         failure_persistence: Some(Box::new(FileFailurePersistence::WithSource(
             "proptest-regressions",
         ))),
         ..ProptestConfig::default()
-    })
+    }
+}
+
+fn block_on_current_thread<F: Future<Output = ()>>(future: F) {
+    thread_local! {
+        static RUNTIME: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("current-thread tokio runtime");
+    }
+    RUNTIME.with(|rt| rt.block_on(tokio::task::unconstrained(future)));
+}
+
+async fn bounded<F: Future>(future: F, context: &str) -> F::Output {
+    tokio::time::timeout(BOUNDED_WAIT, future)
+        .await
+        .unwrap_or_else(|_| panic!("{context} timed out after {BOUNDED_WAIT:?}"))
 }
 
 fn root_path(index: usize) -> PathBuf {
@@ -143,7 +161,7 @@ enum LifecycleModel {
 struct InterestSlot {
     handle: WatchInterest,
     paths: BTreeSet<PathBuf>,
-    bound: bool,
+    bind_count: usize,
 }
 
 struct ActiveSub {
@@ -152,6 +170,8 @@ struct ActiveSub {
     interest_slot: Option<usize>,
     buffer: VecDeque<ExpectedDelivery>,
     lagged: u64,
+    observed_lag_total: u64,
+    observed_items_total: usize,
 }
 
 impl ActiveSub {
@@ -166,6 +186,8 @@ impl ActiveSub {
             interest_slot,
             buffer: VecDeque::with_capacity(EVENT_CHANNEL_CAPACITY),
             lagged: 0,
+            observed_lag_total: 0,
+            observed_items_total: 0,
         }
     }
 
@@ -192,7 +214,7 @@ impl ActiveSub {
         }
     }
 
-    async fn assert_next(&mut self, source_closed: bool) -> bool {
+    fn assert_next(&mut self, source_closed: bool) -> bool {
         let expected = self.pop_expected(source_closed);
         match expected {
             ExpectedRecv::Pending => {
@@ -203,7 +225,11 @@ impl ActiveSub {
                 false
             }
             ExpectedRecv::Closed => {
-                let actual = self.subscription.recv().await;
+                let actual = self
+                    .subscription
+                    .recv()
+                    .now_or_never()
+                    .expect("expected Closed immediately, but subscription remained pending");
                 assert!(
                     matches!(actual, Err(broadcast::error::RecvError::Closed)),
                     "expected Closed, got {actual:?}"
@@ -211,7 +237,11 @@ impl ActiveSub {
                 false
             }
             ExpectedRecv::Lagged(expected_skipped) => {
-                let actual = self.subscription.recv().await;
+                let actual = self
+                    .subscription
+                    .recv()
+                    .now_or_never()
+                    .expect("expected Lagged immediately, but subscription remained pending");
                 assert!(
                     matches!(
                         actual,
@@ -219,13 +249,20 @@ impl ActiveSub {
                     ),
                     "expected Lagged({expected_skipped}), got {actual:?}"
                 );
+                self.observed_lag_total += expected_skipped;
                 true
             }
             ExpectedRecv::Item(expected_item) => {
                 let actual = self
                     .subscription
                     .recv()
-                    .await
+                    .now_or_never()
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "expected buffered delivery {expected_item:?} immediately, but \
+                             subscription remained pending"
+                        )
+                    })
                     .expect("expected buffered delivery, got broadcast error");
                 match (actual, expected_item) {
                     (Ok(event), ExpectedDelivery::Event(expected_paths)) => {
@@ -251,14 +288,18 @@ impl ActiveSub {
                         panic!("delivery mismatch: expected {expected:?}, got {actual:?}");
                     }
                 }
+                self.observed_items_total += 1;
                 true
             }
         }
     }
+
+    fn drain_all(&mut self, source_closed: bool) {
+        while self.assert_next(source_closed) {}
+    }
 }
 
-type SubscribeFuture =
-    Pin<Box<dyn std::future::Future<Output = Result<WatchSubscription, SubscribeError>>>>;
+type SubscribeFuture = Pin<Box<dyn Future<Output = Result<WatchSubscription, SubscribeError>>>>;
 
 struct PendingSub {
     future: SubscribeFuture,
@@ -405,7 +446,7 @@ impl SourceHarness {
                 self.interests.push(InterestSlot {
                     handle: handle.clone(),
                     paths,
-                    bound: false,
+                    bind_count: 0,
                 });
                 (Some(slot), Some(handle))
             }
@@ -437,7 +478,7 @@ impl SourceHarness {
                     "subscribe must stay pending while SourceState::Starting"
                 );
                 if let Some(slot) = interest_slot {
-                    self.interests[slot].bound = true;
+                    self.interests[slot].bind_count += 1;
                 }
                 self.pending_subs.push(PendingSub {
                     future,
@@ -448,22 +489,24 @@ impl SourceHarness {
                 });
             }
             LifecycleModel::Ready => {
-                let subscription = self
-                    .source
-                    .subscribe(watch_scope)
-                    .await
-                    .expect("subscribe must succeed while Ready");
+                let subscription =
+                    bounded(self.source.subscribe(watch_scope), "subscribe while Ready")
+                        .await
+                        .expect("subscribe must succeed while Ready");
                 if let Some(slot) = interest_slot {
-                    self.interests[slot].bound = true;
+                    self.interests[slot].bind_count += 1;
                 }
                 self.active_subs
                     .push(ActiveSub::new(subscription, scope, interest_slot));
             }
             LifecycleModel::Failed => {
-                let error = match self.source.subscribe(watch_scope).await {
-                    Ok(_) => panic!("subscribe must fail after SourceState::Failed"),
-                    Err(error) => error,
-                };
+                let error =
+                    match bounded(self.source.subscribe(watch_scope), "subscribe while Failed")
+                        .await
+                    {
+                        Ok(_) => panic!("subscribe must fail after SourceState::Failed"),
+                        Err(error) => error,
+                    };
                 let SubscribeError::Startup(received) = error else {
                     panic!("expected SubscribeError::Startup, got {error}");
                 };
@@ -471,10 +514,13 @@ impl SourceHarness {
                 assert!(Arc::ptr_eq(expected, &received));
             }
             LifecycleModel::Closed => {
-                let error = match self.source.subscribe(watch_scope).await {
-                    Ok(_) => panic!("subscribe must fail after SourceState::Closed"),
-                    Err(error) => error,
-                };
+                let error =
+                    match bounded(self.source.subscribe(watch_scope), "subscribe while Closed")
+                        .await
+                    {
+                        Ok(_) => panic!("subscribe must fail after SourceState::Closed"),
+                        Err(error) => error,
+                    };
                 assert!(
                     matches!(error, SubscribeError::Closed),
                     "expected SubscribeError::Closed, got {error}"
@@ -539,27 +585,34 @@ impl SourceHarness {
             return;
         }
         let slot = idx % self.interests.len();
-        let bound = self.interests[slot].bound;
+        let bind_count = self.interests[slot].bind_count;
         let driver_open = self.driver.is_open();
         let handle = self.interests[slot].handle.clone();
         let mut fut = Box::pin(handle.flush());
 
-        let mut completed = false;
-        for _ in 0..32 {
-            if fut.as_mut().now_or_never().is_some() {
-                completed = true;
-                break;
+        if driver_open && bind_count > 0 {
+            for round in 0..bind_count {
+                assert!(
+                    fut.as_mut().now_or_never().is_none(),
+                    "bound WatchInterest::flush must stay pending until driver acknowledges \
+                     Refresh (round {round}/{bind_count})"
+                );
+                let processed = self.driver.process_pending(&self.registry);
+                assert!(
+                    processed > 0,
+                    "driver must observe at least one Refresh control message for pending flush"
+                );
             }
-            let processed = self.driver.process_pending(&self.registry);
             assert!(
-                processed > 0,
-                "flush stayed pending with no control refresh queued"
+                fut.as_mut().now_or_never().is_some(),
+                "WatchInterest::flush must resolve immediately after driver acknowledgement"
             );
-        }
-        assert!(completed, "flush did not complete within bounded polls");
-
-        if driver_open && bound {
             assert_eq!(self.driver.applied, self.expected_physical_interest());
+        } else {
+            assert!(
+                fut.as_mut().now_or_never().is_some(),
+                "unbound or closed-driver WatchInterest::flush must complete immediately"
+            );
         }
     }
 
@@ -569,7 +622,7 @@ impl SourceHarness {
         }
     }
 
-    fn route_event_op(&mut self, path_mask: u8, rescan: bool) {
+    fn route_event_op(&mut self, path_mask: u8, rescan: bool) -> Vec<PathBuf> {
         let mask = if path_mask == 0 { 1 } else { path_mask };
         let seq = self.next_seq;
         self.next_seq += 1;
@@ -588,7 +641,7 @@ impl SourceHarness {
         route_event(&self.registry, Ok(&event));
 
         if self.is_closed() {
-            return;
+            return paths;
         }
         for sub in &mut self.active_subs {
             if rescan {
@@ -610,6 +663,7 @@ impl SourceHarness {
                 }
             }
         }
+        paths
     }
 
     fn route_error_op(&mut self, fatal: bool) {
@@ -648,14 +702,14 @@ impl SourceHarness {
         }
     }
 
-    async fn drain_sub(&mut self, idx: usize, max_items: usize) {
+    fn drain_sub(&mut self, idx: usize, max_items: usize) {
         if self.active_subs.is_empty() {
             return;
         }
         let pos = idx % self.active_subs.len();
         let closed = self.is_closed();
         for _ in 0..max_items {
-            if !self.active_subs[pos].assert_next(closed).await {
+            if !self.active_subs[pos].assert_next(closed) {
                 break;
             }
         }
@@ -684,9 +738,15 @@ impl SourceHarness {
                 interest_slot: pending.interest_slot,
                 buffer: pending.buffer,
                 lagged: pending.lagged,
+                observed_lag_total: 0,
+                observed_items_total: 0,
             });
         }
-        assert!(self.source.ready().await.is_ok());
+        assert!(
+            bounded(self.source.ready(), "ready() after Ready")
+                .await
+                .is_ok()
+        );
     }
 
     async fn fail_startup(&mut self) {
@@ -717,7 +777,9 @@ impl SourceHarness {
             assert!(Arc::ptr_eq(&cause, &received));
         }
 
-        let ready_err = self.source.ready().await.unwrap_err();
+        let ready_err = bounded(self.source.ready(), "ready() after Failed")
+            .await
+            .unwrap_err();
         let SubscribeError::Startup(received) = ready_err else {
             panic!("expected SubscribeError::Startup from ready(), got {ready_err}");
         };
@@ -747,7 +809,7 @@ impl SourceHarness {
             assert!(matches!(error, SubscribeError::Closed));
         }
         assert!(matches!(
-            self.source.ready().await,
+            bounded(self.source.ready(), "ready() after Closed").await,
             Err(SubscribeError::Closed)
         ));
     }
@@ -758,11 +820,7 @@ impl SourceHarness {
         }
         let closed = self.is_closed();
         for sub in &mut self.active_subs {
-            loop {
-                if !sub.assert_next(closed).await {
-                    break;
-                }
-            }
+            sub.drain_all(closed);
         }
         for slot in 0..self.interests.len() {
             self.flush_interest(slot);
@@ -871,9 +929,11 @@ async fn run_source_sequence(start_ready: bool, ops: &[SourceOp]) {
             SourceOp::InterestExtend { idx, mask } => harness.mutate_interest(idx, mask, false),
             SourceOp::FlushInterest(idx) => harness.flush_interest(idx),
             SourceOp::AckDriver => harness.ack_driver(),
-            SourceOp::RouteEvent { mask, rescan } => harness.route_event_op(mask, rescan),
+            SourceOp::RouteEvent { mask, rescan } => {
+                harness.route_event_op(mask, rescan);
+            }
             SourceOp::RouteError { fatal } => harness.route_error_op(fatal),
-            SourceOp::DrainSub { idx, max_items } => harness.drain_sub(idx, max_items).await,
+            SourceOp::DrainSub { idx, max_items } => harness.drain_sub(idx, max_items),
             SourceOp::BecomeReady => harness.become_ready().await,
             SourceOp::FailStartup => harness.fail_startup().await,
             SourceOp::CloseSource => harness.close_source().await,
@@ -883,17 +943,204 @@ async fn run_source_sequence(start_ready: bool, ops: &[SourceOp]) {
     harness.verify_all_drain_to_terminal().await;
 }
 
+#[derive(Debug, Clone)]
+struct ReplacementCase {
+    old_mask: u8,
+    new_mask: u8,
+    bystander_mask: u8,
+    drop_first: bool,
+    old_event_filter: bool,
+    new_event_filter: bool,
+    reuse_interest: bool,
+    pre_events: Vec<u8>,
+    post_events: Vec<u8>,
+}
+
+fn disjoint_masks_strategy() -> impl Strategy<Value = (u8, u8, u8)> {
+    // Partition the PATH_COUNT bits into old, new, and optional bystander buckets
+    // so old_mask and new_mask are always non-empty and strictly disjoint.
+    (
+        0usize..PATH_COUNT,
+        1usize..PATH_COUNT,
+        prop::collection::vec(0u8..4, PATH_COUNT),
+    )
+        .prop_map(|(old_seed, step, assignments)| {
+            let new_seed = (old_seed + step) % PATH_COUNT;
+            let mut old_mask = 1u8 << old_seed;
+            let mut new_mask = 1u8 << new_seed;
+            let mut bystander_mask = 0u8;
+            for (bit, &bucket) in assignments.iter().enumerate() {
+                if bit == old_seed || bit == new_seed {
+                    continue;
+                }
+                match bucket {
+                    0 => old_mask |= 1u8 << bit,
+                    1 => new_mask |= 1u8 << bit,
+                    2 => bystander_mask |= 1u8 << bit,
+                    _ => {}
+                }
+            }
+            (old_mask, new_mask, bystander_mask)
+        })
+}
+
+fn replacement_case_strategy() -> impl Strategy<Value = ReplacementCase> {
+    (
+        disjoint_masks_strategy(),
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+        prop::collection::vec(1u8..=FULL_PATH_MASK, 1..=6),
+        prop::collection::vec(1u8..=FULL_PATH_MASK, 1..=6),
+    )
+        .prop_map(
+            |(
+                (old_mask, new_mask, bystander_mask),
+                drop_first,
+                old_event_filter,
+                new_event_filter,
+                reuse_interest,
+                pre_events,
+                post_events,
+            )| ReplacementCase {
+                old_mask,
+                new_mask,
+                bystander_mask,
+                drop_first,
+                old_event_filter,
+                new_event_filter,
+                reuse_interest,
+                pre_events,
+                post_events,
+            },
+        )
+}
+
+async fn run_acknowledged_replacement_case(case: &ReplacementCase) {
+    assert_ne!(case.old_mask, 0);
+    assert_ne!(case.new_mask, 0);
+    assert_eq!(case.old_mask & case.new_mask, 0);
+    assert_eq!(case.bystander_mask & (case.old_mask | case.new_mask), 0);
+
+    let mut harness = SourceHarness::new(true);
+    let has_bystander = case.bystander_mask != 0;
+    if has_bystander {
+        harness
+            .subscribe(
+                ScopeSpec::Predicate(case.bystander_mask),
+                InterestSpec::Fresh(case.bystander_mask),
+            )
+            .await;
+    }
+
+    let old_scope = if case.old_event_filter {
+        ScopeSpec::EventFilter(case.old_mask)
+    } else {
+        ScopeSpec::Predicate(case.old_mask)
+    };
+    let old_interest_slot = harness.interests.len();
+    harness
+        .subscribe(old_scope, InterestSpec::Fresh(case.old_mask))
+        .await;
+    harness.flush_interest(old_interest_slot);
+    assert_eq!(
+        harness.driver.applied,
+        paths_from_mask(case.old_mask | case.bystander_mask)
+    );
+
+    let target_sub_idx = usize::from(has_bystander);
+    for &mask in &case.pre_events {
+        harness.route_event_op(mask, false);
+    }
+    harness.active_subs[target_sub_idx].drain_all(false);
+    if has_bystander {
+        harness.active_subs[0].drain_all(false);
+    }
+
+    let new_scope = if case.new_event_filter {
+        ScopeSpec::EventFilter(case.new_mask)
+    } else {
+        ScopeSpec::Predicate(case.new_mask)
+    };
+    let new_interest_slot = if case.reuse_interest {
+        harness.mutate_interest(old_interest_slot, case.new_mask, true);
+        harness
+            .replace_sub(
+                target_sub_idx,
+                new_scope,
+                InterestSpec::Shared(old_interest_slot),
+                case.drop_first,
+            )
+            .await;
+        old_interest_slot
+    } else {
+        let slot = harness.interests.len();
+        harness
+            .replace_sub(
+                target_sub_idx,
+                new_scope,
+                InterestSpec::Fresh(case.new_mask),
+                case.drop_first,
+            )
+            .await;
+        slot
+    };
+
+    assert_eq!(
+        harness.driver.applied,
+        paths_from_mask(case.old_mask | case.bystander_mask),
+        "applied interest must not advance before driver acknowledges replacement flush"
+    );
+    harness.flush_interest(new_interest_slot);
+
+    let expected_applied = paths_from_mask(case.new_mask | case.bystander_mask);
+    assert_eq!(harness.driver.applied, expected_applied);
+    for old_root in paths_from_mask(case.old_mask) {
+        assert!(
+            !harness.driver.applied.contains(&old_root),
+            "old root {old_root:?} remained in applied interest after acknowledged replacement"
+        );
+    }
+    for new_root in paths_from_mask(case.new_mask) {
+        assert!(
+            harness.driver.applied.contains(&new_root),
+            "new root {new_root:?} missing from applied interest after acknowledged replacement"
+        );
+    }
+
+    harness.route_event_op(case.old_mask, false);
+    assert!(!harness.active_subs[target_sub_idx].assert_next(false));
+
+    let new_only_paths = harness.route_event_op(case.new_mask, false);
+    assert!(harness.active_subs[target_sub_idx].assert_next(false));
+    assert!(!new_only_paths.is_empty());
+
+    harness.route_event_op(case.old_mask | case.new_mask, false);
+    assert!(harness.active_subs[target_sub_idx].assert_next(false));
+
+    for &mask in &case.post_events {
+        harness.route_event_op(mask, false);
+    }
+    harness.active_subs[target_sub_idx].drain_all(false);
+    if has_bystander {
+        harness.active_subs[0].drain_all(false);
+    }
+
+    harness.verify_all_drain_to_terminal().await;
+}
+
 #[derive(Debug, Clone, Copy)]
 enum LagOp {
-    Subscribe(ScopeSpec, InterestSpec),
-    ReplaceSub {
+    SubscribeExtra(ScopeSpec, InterestSpec),
+    ReplaceExtra {
         idx: usize,
         scope: ScopeSpec,
         interest: InterestSpec,
         drop_first: bool,
     },
-    Burst {
-        bucket: usize,
+    DropExtra(usize),
+    BurstMatching {
         overflow: usize,
     },
     RouteEvent {
@@ -903,82 +1150,152 @@ enum LagOp {
     RouteError {
         fatal: bool,
     },
-    DrainOne(usize),
-    DrainAll(usize),
+    DrainLiveLag(usize),
+    DrainDisjoint(usize),
+    DrainExtra {
+        idx: usize,
+        max_items: usize,
+    },
     Flush(usize),
-    CloseSource,
 }
 
 fn lag_op_strategy() -> impl Strategy<Value = LagOp> {
     prop_oneof![
-        3 => (scope_strategy(), interest_strategy()).prop_map(|(s, i)| LagOp::Subscribe(s, i)),
+        2 => (scope_strategy(), interest_strategy()).prop_map(|(s, i)| LagOp::SubscribeExtra(s, i)),
         2 => (0usize..4, scope_strategy(), interest_strategy(), any::<bool>()).prop_map(
-            |(idx, scope, interest, drop_first)| LagOp::ReplaceSub {
+            |(idx, scope, interest, drop_first)| LagOp::ReplaceExtra {
                 idx,
                 scope,
                 interest,
                 drop_first,
             },
         ),
-        3 => (0usize..PATH_COUNT, 1usize..=48).prop_map(|(bucket, overflow)| LagOp::Burst { bucket, overflow }),
-        4 => (1u8..=FULL_PATH_MASK, prop::bool::weighted(0.2)).prop_map(|(mask, rescan)| LagOp::RouteEvent { mask, rescan }),
+        1 => (0usize..4).prop_map(LagOp::DropExtra),
+        2 => (1usize..=32).prop_map(|overflow| LagOp::BurstMatching { overflow }),
+        4 => (1u8..=FULL_PATH_MASK, prop::bool::weighted(0.15)).prop_map(|(mask, rescan)| LagOp::RouteEvent { mask, rescan }),
         2 => any::<bool>().prop_map(|fatal| LagOp::RouteError { fatal }),
-        3 => (0usize..4).prop_map(LagOp::DrainOne),
-        2 => (0usize..4).prop_map(LagOp::DrainAll),
+        3 => (1usize..=8).prop_map(LagOp::DrainLiveLag),
+        2 => (1usize..=8).prop_map(LagOp::DrainDisjoint),
+        2 => (0usize..4, 1usize..=8).prop_map(|(idx, max_items)| LagOp::DrainExtra { idx, max_items }),
         1 => (0usize..4).prop_map(LagOp::Flush),
-        1 => Just(LagOp::CloseSource),
     ]
 }
 
-async fn run_lag_sequence(ops: &[LagOp]) {
+async fn run_lag_sequence(matching_bucket: usize, initial_overflow: usize, ops: &[LagOp]) {
+    let disjoint_bucket = (matching_bucket + 1) % PATH_COUNT;
+    let matching_mask = 1u8 << matching_bucket;
+    let disjoint_mask = 1u8 << disjoint_bucket;
+
     let mut harness = SourceHarness::new(true);
-    // Seed one matching and one disjoint subscriber so every burst immediately
-    // exercises both overflow recovery and irrelevant-burst isolation.
+    // Keep three pinned subscribers at indices 0..3 so every case exercises live
+    // lag recovery (0), disjoint burst isolation (1), and closing while lagged
+    // (2).
     harness
         .subscribe(
-            ScopeSpec::Predicate(0b00_0001),
-            InterestSpec::Fresh(0b00_0001),
+            ScopeSpec::Predicate(matching_mask),
+            InterestSpec::Fresh(matching_mask),
         )
         .await;
     harness
         .subscribe(
-            ScopeSpec::Predicate(0b00_0010),
-            InterestSpec::Fresh(0b00_0010),
+            ScopeSpec::Predicate(disjoint_mask),
+            InterestSpec::Fresh(disjoint_mask),
         )
+        .await;
+    harness
+        .subscribe(ScopeSpec::Predicate(matching_mask), InterestSpec::None)
         .await;
     harness.flush_interest(0);
 
-    let mut bursts_run = 0usize;
+    harness.burst_events(matching_bucket, initial_overflow);
+
+    let mut bursts_run = 1usize;
     for &op in ops {
         match op {
-            LagOp::Subscribe(scope, interest) => {
-                if harness.active_subs.len() < 4 {
+            LagOp::SubscribeExtra(scope, interest) => {
+                if harness.active_subs.len() < 5 {
                     harness.subscribe(scope, interest).await;
                 }
             }
-            LagOp::ReplaceSub {
+            LagOp::ReplaceExtra {
                 idx,
                 scope,
                 interest,
                 drop_first,
             } => {
-                harness.replace_sub(idx, scope, interest, drop_first).await;
-            }
-            LagOp::Burst { bucket, overflow } => {
-                if bursts_run < 3 {
-                    bursts_run += 1;
-                    harness.burst_events(bucket, overflow);
+                let extra_count = harness.active_subs.len().saturating_sub(3);
+                if extra_count > 0 {
+                    let pos = 3 + (idx % extra_count);
+                    harness.replace_sub(pos, scope, interest, drop_first).await;
                 }
             }
-            LagOp::RouteEvent { mask, rescan } => harness.route_event_op(mask, rescan),
+            LagOp::DropExtra(idx) => {
+                let extra_count = harness.active_subs.len().saturating_sub(3);
+                if extra_count > 0 {
+                    let pos = 3 + (idx % extra_count);
+                    harness.drop_sub(pos);
+                }
+            }
+            LagOp::BurstMatching { overflow } => {
+                if bursts_run < 3 {
+                    bursts_run += 1;
+                    harness.burst_events(matching_bucket, overflow);
+                }
+            }
+            LagOp::RouteEvent { mask, rescan } => {
+                harness.route_event_op(mask, rescan);
+            }
             LagOp::RouteError { fatal } => harness.route_error_op(fatal),
-            LagOp::DrainOne(idx) => harness.drain_sub(idx, 1).await,
-            LagOp::DrainAll(idx) => harness.drain_sub(idx, EVENT_CHANNEL_CAPACITY + 8).await,
+            LagOp::DrainLiveLag(max_items) => harness.drain_sub(0, max_items),
+            LagOp::DrainDisjoint(max_items) => harness.drain_sub(1, max_items),
+            LagOp::DrainExtra { idx, max_items } => {
+                let extra_count = harness.active_subs.len().saturating_sub(3);
+                if extra_count > 0 {
+                    harness.drain_sub(3 + (idx % extra_count), max_items);
+                }
+            }
             LagOp::Flush(idx) => harness.flush_interest(idx),
-            LagOp::CloseSource => harness.close_source().await,
         }
     }
+
+    assert!(!harness.is_closed());
+    harness.active_subs[0].drain_all(false);
+    assert!(
+        harness.active_subs[0].observed_lag_total >= initial_overflow as u64,
+        "live matching subscriber must observe at least {initial_overflow} lagged events before \
+         close"
+    );
+    assert!(
+        harness.active_subs[0].observed_items_total >= EVENT_CHANNEL_CAPACITY,
+        "live matching subscriber must receive retained events after reporting Lagged"
+    );
+
+    harness.active_subs[1].drain_all(false);
+    assert_eq!(
+        harness.active_subs[1].observed_lag_total, 0,
+        "disjoint subscriber must not lag from matching bursts"
+    );
+
+    harness.route_event_op(matching_mask, false);
+    assert!(harness.active_subs[0].assert_next(false));
+    assert!(!harness.active_subs[0].assert_next(false));
+    assert!(!harness.active_subs[1].assert_next(false));
+
+    harness.route_event_op(disjoint_mask, false);
+    assert!(harness.active_subs[1].assert_next(false));
+    assert!(!harness.active_subs[1].assert_next(false));
+    assert!(!harness.active_subs[0].assert_next(false));
+    assert_eq!(harness.active_subs[1].observed_lag_total, 0);
+
     harness.verify_all_drain_to_terminal().await;
+    assert!(
+        harness.active_subs[2].observed_lag_total >= initial_overflow as u64,
+        "subscriber closed while lagged must report Lagged before retained events and Closed"
+    );
+    assert!(
+        harness.active_subs[2].observed_items_total >= EVENT_CHANNEL_CAPACITY,
+        "subscriber closed while lagged must drain retained events before Closed"
+    );
 }
 
 struct MockIgnore {
@@ -1115,7 +1432,12 @@ async fn run_ignore_channel_sequence(ops: &[IgnoreChannelOp]) {
         match op {
             IgnoreChannelOp::Subscribe(scope) => {
                 if subs.len() < 5 {
-                    match source.subscribe(scope.to_watch_scope(None)).await {
+                    match bounded(
+                        source.subscribe(scope.to_watch_scope(None)),
+                        "ignore channel subscribe",
+                    )
+                    .await
+                    {
                         Ok(sub) => {
                             assert!(sender.is_some());
                             subs.push(ActiveSub::new(sub, scope, None));
@@ -1137,7 +1459,12 @@ async fn run_ignore_channel_sequence(ops: &[IgnoreChannelOp]) {
                     if drop_first {
                         subs.remove(pos);
                     }
-                    match source.subscribe(scope.to_watch_scope(None)).await {
+                    match bounded(
+                        source.subscribe(scope.to_watch_scope(None)),
+                        "ignore channel replace subscribe",
+                    )
+                    .await
+                    {
                         Ok(sub) => {
                             assert!(sender.is_some());
                             subs.push(ActiveSub::new(sub, scope, None));
@@ -1171,7 +1498,9 @@ async fn run_ignore_channel_sequence(ops: &[IgnoreChannelOp]) {
                     for path in &paths {
                         event = event.add_path(path.clone());
                     }
-                    tx.send(Ok(event)).await.unwrap();
+                    bounded(tx.send(Ok(event)), "send normal event")
+                        .await
+                        .unwrap();
                     for sub in &mut subs {
                         let filtered = sub.scope.filter_paths(&paths);
                         if !filtered.is_empty() {
@@ -1193,7 +1522,9 @@ async fn run_ignore_channel_sequence(ops: &[IgnoreChannelOp]) {
                     if event.paths.is_empty() {
                         event = event.add_path(PathBuf::from("outside-scope"));
                     }
-                    tx.send(Ok(event)).await.unwrap();
+                    bounded(tx.send(Ok(event)), "send rescan event")
+                        .await
+                        .unwrap();
                     for sub in &mut subs {
                         sub.push(ExpectedDelivery::Invalidation);
                     }
@@ -1210,7 +1541,9 @@ async fn run_ignore_channel_sequence(ops: &[IgnoreChannelOp]) {
                             event = event.add_path(event_path(bit, current));
                         }
                     }
-                    tx.send(Ok(event)).await.unwrap();
+                    bounded(tx.send(Ok(event)), "send invalidating event")
+                        .await
+                        .unwrap();
                     for sub in &mut subs {
                         sub.push(ExpectedDelivery::Invalidation);
                     }
@@ -1230,7 +1563,9 @@ async fn run_ignore_channel_sequence(ops: &[IgnoreChannelOp]) {
                     for path in &paths {
                         event = event.add_path(path.clone());
                     }
-                    tx.send(Ok(event)).await.unwrap();
+                    bounded(tx.send(Ok(event)), "send refresh-failure event")
+                        .await
+                        .unwrap();
                     for sub in &mut subs {
                         let filtered = sub.scope.filter_paths(&paths);
                         if !filtered.is_empty() {
@@ -1244,9 +1579,12 @@ async fn run_ignore_channel_sequence(ops: &[IgnoreChannelOp]) {
                     let current = seq;
                     seq += 1;
                     let tag = format!("channel-err-{current}");
-                    tx.send(Err(NotifyError::from(notify::Error::generic(&tag))))
-                        .await
-                        .unwrap();
+                    bounded(
+                        tx.send(Err(NotifyError::from(notify::Error::generic(&tag)))),
+                        "send notify error",
+                    )
+                    .await
+                    .unwrap();
                     for sub in &mut subs {
                         sub.push(ExpectedDelivery::NonInvalidation(tag.clone()));
                     }
@@ -1257,7 +1595,7 @@ async fn run_ignore_channel_sequence(ops: &[IgnoreChannelOp]) {
                     let pos = idx % subs.len();
                     let closed = sender.is_none();
                     for _ in 0..max_items {
-                        if !subs[pos].assert_next(closed).await {
+                        if !subs[pos].assert_next(closed) {
                             break;
                         }
                     }
@@ -1274,14 +1612,14 @@ async fn run_ignore_channel_sequence(ops: &[IgnoreChannelOp]) {
 
     drop(sender);
     for sub in &mut subs {
-        loop {
-            if !sub.assert_next(true).await {
-                break;
-            }
-        }
+        sub.drain_all(true);
     }
     assert!(matches!(
-        source.subscribe(WatchScope::all()).await,
+        bounded(
+            source.subscribe(WatchScope::all()),
+            "subscribe after sender drop"
+        )
+        .await,
         Err(SubscribeError::Closed)
     ));
 }
@@ -1318,7 +1656,7 @@ async fn source_state_lifecycle_table() {
                     harness.become_ready().await;
                     assert_eq!(harness.active_subs.len(), 1);
                     harness.route_event_op(0b00_0001, false);
-                    harness.drain_sub(0, 4).await;
+                    harness.drain_sub(0, 4);
                     harness
                         .subscribe(
                             ScopeSpec::Predicate(0b00_0010),
@@ -1328,8 +1666,8 @@ async fn source_state_lifecycle_table() {
                     harness.flush_interest(1);
                     assert_eq!(harness.driver.applied, paths_from_mask(0b00_0011));
                     harness.route_event_op(0b00_0011, false);
-                    harness.drain_sub(0, 4).await;
-                    harness.drain_sub(1, 4).await;
+                    harness.drain_sub(0, 4);
+                    harness.drain_sub(1, 4);
                     harness.route_error_op(true);
                     harness.close_source().await;
                     harness.verify_all_drain_to_terminal().await;
@@ -1364,7 +1702,7 @@ async fn source_state_lifecycle_table() {
                         assert!(matches!(error, SubscribeError::Closed));
                     }
                     assert!(matches!(
-                        harness.source.ready().await,
+                        bounded(harness.source.ready(), "ready() after sender drop").await,
                         Err(SubscribeError::Closed)
                     ));
                     harness.subscribe(ScopeSpec::All, InterestSpec::None).await;
@@ -1375,23 +1713,38 @@ async fn source_state_lifecycle_table() {
         let (sender, source) = WatchSource::channel();
         assert!(source.repository_ignore::<MockIgnore>().is_none());
         assert_eq!(sender.receiver_count(), 0);
-        let mut sub = source.subscribe(WatchScope::all()).await.unwrap();
-        assert_eq!(sender.receiver_count(), 1);
-        sender
-            .send(Ok(
-                Event::new(EventKind::Create(CreateKind::File)).add_path(event_path(0, 1))
-            ))
+        let mut sub = bounded(source.subscribe(WatchScope::all()), "channel subscribe")
             .await
             .unwrap();
+        assert_eq!(sender.receiver_count(), 1);
+        bounded(
+            sender.send(Ok(
+                Event::new(EventKind::Create(CreateKind::File)).add_path(event_path(0, 1))
+            )),
+            "channel send",
+        )
+        .await
+        .unwrap();
         drop(sender);
-        let event = sub.recv().await.unwrap().unwrap();
+        let event = sub
+            .recv()
+            .now_or_never()
+            .expect("buffered channel event must be immediately ready")
+            .unwrap()
+            .unwrap();
         assert_eq!(event.paths, vec![event_path(0, 1)]);
         assert!(matches!(
-            sub.recv().await,
+            sub.recv()
+                .now_or_never()
+                .expect("Closed must be immediately ready after sender drop"),
             Err(broadcast::error::RecvError::Closed)
         ));
         assert!(matches!(
-            source.subscribe(WatchScope::all()).await,
+            bounded(
+                source.subscribe(WatchScope::all()),
+                "late channel subscribe"
+            )
+            .await,
             Err(SubscribeError::Closed)
         ));
     })
@@ -1417,10 +1770,12 @@ async fn watch_interest_flush_and_noop_refresh_contracts() {
 
         let shared = WatchInterest::new();
         shared.replace([root_path(0), root_path(1)]);
-        let sub_a = source
-            .subscribe(WatchScope::all().with_physical_interest(shared.clone()))
-            .await
-            .unwrap();
+        let sub_a = bounded(
+            source.subscribe(WatchScope::all().with_physical_interest(shared.clone())),
+            "subscribe sub_a",
+        )
+        .await
+        .unwrap();
         assert!(control_rx.try_recv().is_ok());
         assert!(control_rx.try_recv().is_err());
 
@@ -1438,10 +1793,12 @@ async fn watch_interest_flush_and_noop_refresh_contracts() {
             paths_from_mask(0b00_0111)
         );
 
-        let sub_b = source
-            .subscribe(WatchScope::all().with_physical_interest(shared.clone()))
-            .await
-            .unwrap();
+        let sub_b = bounded(
+            source.subscribe(WatchScope::all().with_physical_interest(shared.clone())),
+            "subscribe sub_b",
+        )
+        .await
+        .unwrap();
         assert!(control_rx.try_recv().is_ok());
         drop(sub_a);
         assert!(control_rx.try_recv().is_ok());
@@ -1468,109 +1825,100 @@ async fn watch_interest_flush_and_noop_refresh_contracts() {
     .await;
 }
 
-fn run_source_property(cases: u32, max_ops: usize, test_name: &'static str) {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    let mut runner = TestRunner::new(proptest_config(cases, test_name));
-    let strategy = (
-        any::<bool>(),
-        prop::collection::vec(source_op_strategy(), 1..=max_ops),
-    );
-    runner
-        .run(&strategy, |(start_ready, ops)| {
-            rt.block_on(tokio::task::unconstrained(run_source_sequence(
-                start_ready,
-                &ops,
-            )));
-            Ok(())
-        })
-        .unwrap();
+proptest! {
+    #![proptest_config(proptest_config(DEFAULT_SOURCE_CASES))]
+
+    #[test]
+    fn watch_source_sequences_match_model(
+        start_ready in any::<bool>(),
+        ops in prop::collection::vec(source_op_strategy(), 1..=32)
+    ) {
+        block_on_current_thread(run_source_sequence(start_ready, &ops));
+    }
 }
 
-fn run_lag_property(cases: u32, max_ops: usize, test_name: &'static str) {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    let mut runner = TestRunner::new(proptest_config(cases, test_name));
-    let strategy = prop::collection::vec(lag_op_strategy(), 1..=max_ops);
-    runner
-        .run(&strategy, |ops| {
-            rt.block_on(tokio::task::unconstrained(run_lag_sequence(&ops)));
-            Ok(())
-        })
-        .unwrap();
+proptest! {
+    #![proptest_config(proptest_config(DEFAULT_REPLACEMENT_CASES))]
+
+    #[test]
+    fn watch_source_acknowledged_replacement_updates_interest_and_delivery(
+        case in replacement_case_strategy()
+    ) {
+        block_on_current_thread(run_acknowledged_replacement_case(&case));
+    }
 }
 
-fn run_ignore_channel_property(cases: u32, max_ops: usize, test_name: &'static str) {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    let mut runner = TestRunner::new(proptest_config(cases, test_name));
-    let strategy = prop::collection::vec(ignore_channel_op_strategy(), 1..=max_ops);
-    runner
-        .run(&strategy, |ops| {
-            rt.block_on(tokio::task::unconstrained(run_ignore_channel_sequence(
-                &ops,
-            )));
-            Ok(())
-        })
-        .unwrap();
+proptest! {
+    #![proptest_config(proptest_config(DEFAULT_LAG_CASES))]
+
+    #[test]
+    fn watch_source_lag_and_recovery_sequences(
+        matching_bucket in 0usize..PATH_COUNT,
+        initial_overflow in 1usize..=48,
+        ops in prop::collection::vec(lag_op_strategy(), 1..=20)
+    ) {
+        block_on_current_thread(run_lag_sequence(matching_bucket, initial_overflow, &ops));
+    }
 }
 
-#[test]
-fn watch_source_sequences_match_model() {
-    run_source_property(
-        DEFAULT_SOURCE_CASES,
-        32,
-        "source_state_tests::watch_source_sequences_match_model",
-    );
+proptest! {
+    #![proptest_config(proptest_config(DEFAULT_IGNORE_CASES))]
+
+    #[test]
+    fn watch_source_ignore_channel_sequences(
+        ops in prop::collection::vec(ignore_channel_op_strategy(), 1..=32)
+    ) {
+        block_on_current_thread(run_ignore_channel_sequence(&ops));
+    }
 }
 
-#[test]
-fn watch_source_lag_and_recovery_sequences() {
-    run_lag_property(
-        DEFAULT_LAG_CASES,
-        24,
-        "source_state_tests::watch_source_lag_and_recovery_sequences",
-    );
+proptest! {
+    #![proptest_config(proptest_config(EXTENDED_SOURCE_CASES))]
+
+    #[test]
+    #[ignore = "extended WatchSource state-machine exploration; run with --ignored"]
+    fn watch_source_sequences_match_model_extended(
+        start_ready in any::<bool>(),
+        ops in prop::collection::vec(source_op_strategy(), 1..=64)
+    ) {
+        block_on_current_thread(run_source_sequence(start_ready, &ops));
+    }
 }
 
-#[test]
-fn watch_source_ignore_channel_sequences() {
-    run_ignore_channel_property(
-        DEFAULT_IGNORE_CASES,
-        32,
-        "source_state_tests::watch_source_ignore_channel_sequences",
-    );
+proptest! {
+    #![proptest_config(proptest_config(EXTENDED_REPLACEMENT_CASES))]
+
+    #[test]
+    #[ignore = "extended WatchSource replacement exploration; run with --ignored"]
+    fn watch_source_acknowledged_replacement_updates_interest_and_delivery_extended(
+        case in replacement_case_strategy()
+    ) {
+        block_on_current_thread(run_acknowledged_replacement_case(&case));
+    }
 }
 
-#[test]
-#[ignore = "extended WatchSource state-machine exploration; run with --ignored"]
-fn watch_source_sequences_match_model_extended() {
-    run_source_property(
-        EXTENDED_SOURCE_CASES,
-        64,
-        "source_state_tests::watch_source_sequences_match_model_extended",
-    );
+proptest! {
+    #![proptest_config(proptest_config(EXTENDED_LAG_CASES))]
+
+    #[test]
+    #[ignore = "extended WatchSource lag and recovery exploration; run with --ignored"]
+    fn watch_source_lag_and_recovery_sequences_extended(
+        matching_bucket in 0usize..PATH_COUNT,
+        initial_overflow in 1usize..=48,
+        ops in prop::collection::vec(lag_op_strategy(), 1..=40)
+    ) {
+        block_on_current_thread(run_lag_sequence(matching_bucket, initial_overflow, &ops));
+    }
 }
 
-#[test]
-#[ignore = "extended WatchSource lag and recovery exploration; run with --ignored"]
-fn watch_source_lag_and_recovery_sequences_extended() {
-    run_lag_property(
-        EXTENDED_LAG_CASES,
-        40,
-        "source_state_tests::watch_source_lag_and_recovery_sequences_extended",
-    );
-}
+proptest! {
+    #![proptest_config(proptest_config(EXTENDED_IGNORE_CASES))]
 
-#[test]
-#[ignore = "extended WatchSource ignore channel exploration; run with --ignored"]
-fn watch_source_ignore_channel_sequences_extended() {
-    run_ignore_channel_property(
-        EXTENDED_IGNORE_CASES,
-        64,
-        "source_state_tests::watch_source_ignore_channel_sequences_extended",
-    );
+    #[test]
+    #[ignore = "extended WatchSource ignore channel exploration; run with --ignored"]
+    fn watch_source_ignore_channel_sequences_extended(
+        ops in prop::collection::vec(ignore_channel_op_strategy(), 1..=64)
+    ) {
+        block_on_current_thread(run_ignore_channel_sequence(&ops));
+    }
 }

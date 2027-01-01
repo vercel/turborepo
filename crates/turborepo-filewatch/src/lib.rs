@@ -1659,16 +1659,32 @@ mod test {
 
         let watcher = fs_watcher(&repo_root);
         let source = watcher.source();
-        let mut subscription = source.subscribe(super::WatchScope::all()).await.unwrap();
+        let mut unscoped = watcher.subscribe().await.unwrap();
+        let mut scoped = source
+            .subscribe(super::WatchScope::predicate(|path| {
+                path.ends_with("target")
+            }))
+            .await
+            .unwrap();
         drop(watcher);
 
         tokio::time::timeout(Duration::from_millis(100), async {
             loop {
-                if matches!(
-                    subscription.recv().await,
-                    Err(broadcast::error::RecvError::Closed)
-                ) {
-                    break;
+                match unscoped.recv().await {
+                    Ok(_) => continue,
+                    Err(err) => {
+                        assert!(matches!(err, broadcast::error::RecvError::Closed));
+                        break;
+                    }
+                }
+            }
+            loop {
+                match scoped.recv().await {
+                    Ok(_) => continue,
+                    Err(err) => {
+                        assert!(matches!(err, broadcast::error::RecvError::Closed));
+                        break;
+                    }
                 }
             }
         })
