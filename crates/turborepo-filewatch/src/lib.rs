@@ -27,6 +27,8 @@ pub mod cookies;
 #[cfg(target_os = "macos")]
 mod fsevent;
 mod optional_watch;
+#[cfg(test)]
+mod source_state_tests;
 pub mod watch_ignore;
 
 pub use optional_watch::OptionalWatch;
@@ -111,7 +113,7 @@ impl WatchInterest {
         let _ = control.send(WatcherControl::Refresh(None));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     fn paths(&self) -> Vec<PathBuf> {
         self.0
             .lock()
@@ -126,7 +128,7 @@ impl WatchInterest {
 #[derive(Debug)]
 enum WatcherControl {
     Refresh(
-        #[cfg_attr(not(target_os = "linux"), expect(dead_code))]
+        #[cfg_attr(not(any(target_os = "linux", test)), expect(dead_code))]
         Option<tokio::sync::oneshot::Sender<()>>,
     ),
 }
@@ -223,7 +225,7 @@ impl SubscriptionRegistry {
         state.entries.clear();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     fn physical_paths(&self) -> Vec<PathBuf> {
         self.state
             .lock()
@@ -643,7 +645,6 @@ fn route_event(registry: &SubscriptionRegistry, event: Result<&Event, NotifyErro
 #[cfg(test)]
 mod test {
     use std::{
-        assert_matches,
         path::Path,
         sync::{Arc, atomic::AtomicUsize},
         time::Duration,
@@ -892,103 +893,6 @@ mod test {
     }
 
     #[tokio::test]
-    async fn scoped_subscription_drops_irrelevant_burst_before_channel() {
-        let registry = Arc::new(super::SubscriptionRegistry::new(None));
-        let (_ready_tx, ready) = tokio::sync::watch::channel(super::SourceState::Ready);
-        let source = super::WatchSource {
-            ready,
-            registry: registry.clone(),
-            repository_ignore: None,
-        };
-        let mut subscription = source
-            .subscribe(super::WatchScope::predicate(|path| {
-                !path
-                    .components()
-                    .any(|component| component.as_os_str() == ".cache")
-            }))
-            .await
-            .unwrap();
-
-        for index in 0..30_000 {
-            let event = Event {
-                paths: vec![Path::new("repo/.cache").join(format!("output-{index}"))],
-                kind: EventKind::Create(notify::event::CreateKind::File),
-                attrs: Default::default(),
-            };
-            super::route_event(&registry, Ok(&event));
-        }
-
-        let source_path = Path::new("repo/src/index.ts").to_path_buf();
-        let event = Event {
-            paths: vec![source_path.clone()],
-            kind: EventKind::Create(notify::event::CreateKind::File),
-            attrs: Default::default(),
-        };
-        super::route_event(&registry, Ok(&event));
-
-        let received = subscription.recv().await.unwrap().unwrap();
-        assert_eq!(received.paths, vec![source_path]);
-    }
-
-    #[tokio::test]
-    async fn startup_failure_reaches_waiting_subscriber() {
-        let registry = Arc::new(super::SubscriptionRegistry::new(None));
-        let (ready_tx, ready) = tokio::sync::watch::channel(super::SourceState::Starting);
-        let source = super::WatchSource {
-            ready,
-            registry: registry.clone(),
-            repository_ignore: None,
-        };
-        let subscription = tokio::spawn({
-            let source = source.clone();
-            async move { source.subscribe(super::WatchScope::all()).await }
-        });
-        tokio::task::yield_now().await;
-
-        let cause = Arc::new(super::WatchError::Setup(
-            "injected startup failure".to_string(),
-        ));
-        ready_tx
-            .send(super::SourceState::Failed(cause.clone()))
-            .unwrap();
-        registry.close();
-
-        let error = match subscription.await.unwrap() {
-            Ok(_) => panic!("expected startup failure"),
-            Err(error) => error,
-        };
-        let super::SubscribeError::Startup(received) = error else {
-            panic!("expected startup failure, got {error}");
-        };
-        assert!(Arc::ptr_eq(&cause, &received));
-    }
-
-    #[tokio::test]
-    async fn startup_failure_reaches_late_subscriber() {
-        let registry = Arc::new(super::SubscriptionRegistry::new(None));
-        let cause = Arc::new(super::WatchError::Setup(
-            "retained startup failure".to_string(),
-        ));
-        let (_ready_tx, ready) =
-            tokio::sync::watch::channel(super::SourceState::Failed(cause.clone()));
-        registry.close();
-        let source = super::WatchSource {
-            ready,
-            registry,
-            repository_ignore: None,
-        };
-
-        let error = match source.subscribe(super::WatchScope::all()).await {
-            Ok(_) => panic!("expected startup failure"),
-            Err(error) => error,
-        };
-        let super::SubscribeError::Startup(received) = error else {
-            panic!("expected startup failure, got {error}");
-        };
-        assert!(Arc::ptr_eq(&cause, &received));
-    }
-
-    #[tokio::test]
     async fn setup_task_failure_preserves_concrete_cause() {
         let (repo_root, _tmp) = temp_dir();
         let repo_root = repo_root.to_realpath().unwrap();
@@ -1177,85 +1081,6 @@ mod test {
         );
         let queued = startup_receiver.try_recv().unwrap().unwrap();
         assert_eq!(queued.paths, vec![source.as_std_path().to_owned()]);
-    }
-
-    #[tokio::test]
-    async fn fatal_driver_failure_reaches_subscriber_before_close() {
-        let registry = Arc::new(super::SubscriptionRegistry::new(None));
-        let (_ready_tx, ready) = tokio::sync::watch::channel(super::SourceState::Ready);
-        let source = super::WatchSource {
-            ready,
-            registry: registry.clone(),
-            repository_ignore: None,
-        };
-        let mut subscription = source.subscribe(super::WatchScope::all()).await.unwrap();
-
-        super::route_fatal_driver_error(
-            &registry,
-            "failed to reconcile filesystem watches",
-            &super::WatchError::Setup("injected failure".to_string()),
-        );
-        registry.close();
-
-        let error = subscription.recv().await.unwrap().unwrap_err();
-        assert!(!error.is_invalidation());
-        assert!(error.to_string().contains("injected failure"));
-    }
-
-    #[tokio::test]
-    async fn rescan_events_bypass_subscription_scopes() {
-        let (sender, source) = super::WatchSource::channel();
-        let mut first = source
-            .subscribe(super::WatchScope::predicate(|path| path.ends_with("first")))
-            .await
-            .unwrap();
-        let mut second = source
-            .subscribe(super::WatchScope::predicate(|path| {
-                path.ends_with("second")
-            }))
-            .await
-            .unwrap();
-        sender
-            .send(Ok(Event::new(EventKind::Other)
-                .set_flag(notify::event::Flag::Rescan)
-                .add_path(Path::new("outside-both-scopes").to_path_buf())))
-            .await
-            .unwrap();
-
-        assert!(first.recv().await.unwrap().is_err());
-        assert!(second.recv().await.unwrap().is_err());
-    }
-
-    #[tokio::test]
-    async fn dropping_scoped_subscription_unregisters_it() {
-        let registry = Arc::new(super::SubscriptionRegistry::new(None));
-        let (_ready_tx, ready) = tokio::sync::watch::channel(super::SourceState::Ready);
-        let source = super::WatchSource {
-            ready,
-            registry: registry.clone(),
-            repository_ignore: None,
-        };
-        let subscription = source.subscribe(super::WatchScope::all()).await.unwrap();
-        assert_eq!(
-            registry
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .entries
-                .len(),
-            1
-        );
-
-        drop(subscription);
-
-        assert!(
-            registry
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .entries
-                .is_empty()
-        );
     }
 
     macro_rules! expect_filesystem_event {
@@ -1825,28 +1650,6 @@ mod test {
         let sentinel = repo_root.join_component("sentinel-after-reignore");
         sentinel.create_with_contents("seen").unwrap();
         assert_unseen_before_sentinel(&mut recv, &newly_hidden, &sentinel).await;
-    }
-
-    #[tokio::test]
-    async fn test_close() {
-        let (repo_root, _tmp_repo_root) = temp_dir();
-        let repo_root = repo_root.to_realpath().unwrap();
-
-        let mut recv = {
-            let watcher = fs_watcher(&repo_root);
-            watcher.subscribe().await.unwrap()
-        };
-
-        tokio::time::timeout(Duration::from_millis(100), async move {
-            loop {
-                if let Err(e) = recv.recv().await {
-                    assert_matches!(e, broadcast::error::RecvError::Closed);
-                    return;
-                }
-            }
-        })
-        .await
-        .unwrap();
     }
 
     #[tokio::test]
