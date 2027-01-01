@@ -40,7 +40,37 @@ struct FileFingerprint {
 struct SharedState {
     watched: HashMap<PathBuf, FileState>,
     pending_events: Vec<Event>,
+    sync_requested: u64,
+    sync_completed: u64,
+    delivering: bool,
     stopped: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct ControlFileSync {
+    shared: Arc<(Mutex<SharedState>, Condvar)>,
+}
+
+impl ControlFileSync {
+    /// Forces a poll-and-delivery cycle to complete before returning so a
+    /// repository cookie cannot overtake an earlier external control-file edit.
+    pub(crate) fn sync(&self) {
+        let (lock, condvar) = &*self.shared;
+        let mut state = lock_state(lock);
+        if state.stopped
+            || (state.watched.is_empty() && state.pending_events.is_empty() && !state.delivering)
+        {
+            return;
+        }
+        state.sync_requested += 1;
+        let target = state.sync_requested;
+        condvar.notify_all();
+        while !state.stopped && state.sync_completed < target {
+            state = condvar
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
 }
 
 /// Polls exact external Git control file paths without subscribing their parent
@@ -65,6 +95,9 @@ impl ControlFileWatcher {
                 Mutex::new(SharedState {
                     watched,
                     pending_events: Vec::new(),
+                    sync_requested: 0,
+                    sync_completed: 0,
+                    delivering: false,
                     stopped: false,
                 }),
                 Condvar::new(),
@@ -79,9 +112,15 @@ impl ControlFileWatcher {
         Ok(watcher)
     }
 
+    pub(crate) fn sync_handle(&self) -> ControlFileSync {
+        ControlFileSync {
+            shared: self.shared.clone(),
+        }
+    }
+
     pub(crate) fn reconcile(&mut self, desired: HashSet<PathBuf>) -> std::io::Result<()> {
-        let (lock, condvar) = &*self.shared;
         let additions: Vec<PathBuf> = {
+            let (lock, _) = &*self.shared;
             let mut state = lock_state(lock);
             state.watched.retain(|path, _| desired.contains(path));
             state
@@ -93,7 +132,13 @@ impl ControlFileWatcher {
                 .collect()
         };
         let new_snapshots = snapshot_paths(additions);
-        let has_paths = {
+        if !new_snapshots.is_empty() {
+            // Start the polling thread before publishing watched paths so a
+            // concurrent `ControlFileSync::sync` can never wait on an unspawned thread.
+            self.ensure_thread_started()?;
+        }
+        {
+            let (lock, condvar) = &*self.shared;
             let mut state = lock_state(lock);
             // Enqueue one refresh per newly tracked path after its baseline is
             // installed so an edit between `refresh_for_event` and `reconcile`
@@ -105,10 +150,6 @@ impl ControlFileWatcher {
                 );
             }
             condvar.notify_all();
-            !state.watched.is_empty()
-        };
-        if has_paths {
-            self.ensure_thread_started()?;
         }
         Ok(())
     }
@@ -180,9 +221,13 @@ fn poll_loop(
 ) {
     let (lock, condvar) = &*shared;
     loop {
-        let (pending_events, paths): (Vec<Event>, Vec<PathBuf>) = {
+        let (target_sync, pending_events, paths): (u64, Vec<Event>, Vec<PathBuf>) = {
             let mut state = lock_state(lock);
-            while !state.stopped && state.watched.is_empty() && state.pending_events.is_empty() {
+            while !state.stopped
+                && state.watched.is_empty()
+                && state.pending_events.is_empty()
+                && state.sync_completed >= state.sync_requested
+            {
                 state = condvar
                     .wait(state)
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -190,8 +235,17 @@ fn poll_loop(
             if state.stopped {
                 return;
             }
-            if !state.pending_events.is_empty() {
-                (std::mem::take(&mut state.pending_events), Vec::new())
+            let sync_pending = state.sync_completed < state.sync_requested;
+            if !state.pending_events.is_empty() || sync_pending {
+                let target_sync = state.sync_requested;
+                let pending = std::mem::take(&mut state.pending_events);
+                let paths = if sync_pending {
+                    state.watched.keys().cloned().collect()
+                } else {
+                    Vec::new()
+                };
+                state.delivering = true;
+                (target_sync, pending, paths)
             } else {
                 let (mut guard, _) = condvar
                     .wait_timeout(state, poll_interval)
@@ -199,39 +253,49 @@ fn poll_loop(
                 if guard.stopped {
                     return;
                 }
+                let target_sync = guard.sync_requested;
                 let pending = std::mem::take(&mut guard.pending_events);
                 let paths = guard.watched.keys().cloned().collect();
-                (pending, paths)
+                guard.delivering = true;
+                (target_sync, pending, paths)
             }
         };
 
         for event in pending_events {
             event_handler.handle_event(Ok(event));
         }
-        if paths.is_empty() {
-            continue;
+
+        if !paths.is_empty() {
+            let snapshots = snapshot_paths(paths);
+            let events: Vec<Event> = {
+                let mut state = lock_state(lock);
+                if state.stopped {
+                    return;
+                }
+                let mut events = Vec::new();
+                for (path, current) in snapshots {
+                    if let Some(previous) = state.watched.get_mut(&path)
+                        && let Some(event) = transition_event(&path, previous, &current)
+                    {
+                        *previous = current;
+                        events.push(event);
+                    }
+                }
+                events
+            };
+
+            for event in events {
+                event_handler.handle_event(Ok(event));
+            }
         }
 
-        let snapshots = snapshot_paths(paths);
-        let events: Vec<Event> = {
+        {
             let mut state = lock_state(lock);
-            if state.stopped {
-                return;
+            state.delivering = false;
+            if target_sync > state.sync_completed {
+                state.sync_completed = target_sync;
+                condvar.notify_all();
             }
-            let mut events = Vec::new();
-            for (path, current) in snapshots {
-                if let Some(previous) = state.watched.get_mut(&path)
-                    && let Some(event) = transition_event(&path, previous, &current)
-                {
-                    *previous = current;
-                    events.push(event);
-                }
-            }
-            events
-        };
-
-        for event in events {
-            event_handler.handle_event(Ok(event));
         }
     }
 }

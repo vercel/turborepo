@@ -19,7 +19,7 @@ use crate::{
     backend::{
         READINESS_COOKIE_NAME, READINESS_COOKIE_TIMEOUT, WatchHandle, add_control_watches,
         ancestors,
-        control_files::{ControlFileWatcher, external_control_paths},
+        control_files::{ControlFileSync, ControlFileWatcher, external_control_paths},
         is_cookie_event, reconcile_control_watches, remove_readiness_cookie,
         write_readiness_cookie,
     },
@@ -49,15 +49,25 @@ pub(crate) struct RecursiveEventHandler {
     backend_ready: Arc<AtomicBool>,
     ordered_driver_delivery: Arc<AtomicBool>,
     startup_sender: mpsc::UnboundedSender<EventResult>,
+    cookie_dir: AbsoluteSystemPathBuf,
     readiness_cookie: AbsoluteSystemPathBuf,
     watch_root: AbsoluteSystemPathBuf,
     registry: Arc<SubscriptionRegistry>,
     repository_ignore: Arc<dyn WatchIgnore>,
     watch_ancestors: bool,
+    control_sync: Option<ControlFileSync>,
 }
 
 impl EventHandler for RecursiveEventHandler {
     fn handle_event(&mut self, event: EventResult) {
+        if let Some(control_sync) = &self.control_sync
+            && self.backend_ready.load(Ordering::Acquire)
+            && event
+                .as_ref()
+                .is_ok_and(|event| is_service_cookie_event(event, &self.cookie_dir))
+        {
+            control_sync.sync();
+        }
         dispatch_event(
             &self.backend_ready,
             &self.ordered_driver_delivery,
@@ -70,6 +80,14 @@ impl EventHandler for RecursiveEventHandler {
             event,
         );
     }
+}
+
+fn is_service_cookie_event(event: &notify::Event, cookie_dir: &AbsoluteSystemPath) -> bool {
+    matches!(event.kind, notify::EventKind::Create(_))
+        && event.paths.iter().any(|path| {
+            path.parent() == Some(cookie_dir.as_std_path())
+                && path.extension().is_some_and(|ext| ext == "cookie")
+        })
 }
 
 enum ControlWatches {
@@ -141,26 +159,27 @@ where
     let backend_ready = Arc::new(AtomicBool::new(false));
     let ordered_driver_delivery = Arc::new(AtomicBool::new(false));
 
-    let handler = RecursiveEventHandler {
+    let mut handler = RecursiveEventHandler {
         backend_ready: backend_ready.clone(),
         ordered_driver_delivery,
         startup_sender: send_file_events,
+        cookie_dir: cookie_dir.clone(),
         readiness_cookie: cookie_dir.join_component(READINESS_COOKIE_NAME),
         watch_root: watch_root.clone(),
         registry: registry.clone(),
         repository_ignore: repository_ignore.clone(),
         watch_ancestors: policy.watch_ancestors,
+        control_sync: None,
     };
 
     let task_root = watch_root.clone();
     let task_ignore = repository_ignore.clone();
     let control_handler = handler.clone();
     let task = tokio::task::spawn_blocking(move || {
-        let mut watcher = make_watcher(handler)?;
-        watcher.watch_path(task_root.as_std_path(), RecursiveMode::Recursive)?;
-
-        let control_watches = match policy.control_watch {
+        let (mut watcher, control_watches) = match policy.control_watch {
             ControlWatchPolicy::ParentDirectories { allow_parent } => {
+                let mut watcher = make_watcher(handler)?;
+                watcher.watch_path(task_root.as_std_path(), RecursiveMode::Recursive)?;
                 let mut watched = HashSet::new();
                 add_control_watches(
                     task_root.as_std_path(),
@@ -170,10 +189,13 @@ where
                     false,
                     allow_parent,
                 )?;
-                ControlWatches::ParentDirectories {
-                    watched,
-                    allow_parent,
-                }
+                (
+                    watcher,
+                    ControlWatches::ParentDirectories {
+                        watched,
+                        allow_parent,
+                    },
+                )
             }
             ControlWatchPolicy::ExactPaths { poll_interval } => {
                 let paths =
@@ -186,7 +208,10 @@ where
                 .map_err(|error| {
                     WatchError::Setup(format!("failed to start Git control watcher: {error}"))
                 })?;
-                ControlWatches::ExactPaths(control_watcher)
+                handler.control_sync = Some(control_watcher.sync_handle());
+                let mut watcher = make_watcher(handler)?;
+                watcher.watch_path(task_root.as_std_path(), RecursiveMode::Recursive)?;
+                (watcher, ControlWatches::ExactPaths(control_watcher))
             }
         };
 

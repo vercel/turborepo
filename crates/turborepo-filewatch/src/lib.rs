@@ -2466,6 +2466,178 @@ mod test {
         driver.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn service_cookie_synchronizes_external_control_watcher_before_delivery() {
+        use std::sync::RwLock;
+
+        use notify::EventHandler;
+
+        struct NoopWatch;
+
+        impl crate::backend::WatchHandle for NoopWatch {
+            fn watch_path(
+                &mut self,
+                _path: &Path,
+                _mode: notify::RecursiveMode,
+            ) -> notify::Result<()> {
+                Ok(())
+            }
+
+            fn unwatch_path(&mut self, _path: &Path) -> notify::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct GlobalIgnore {
+            global: std::path::PathBuf,
+            loaded_rules: RwLock<Option<String>>,
+        }
+
+        impl crate::WatchIgnore for GlobalIgnore {
+            fn refresh_for_event<'a>(
+                &'a self,
+                paths: &'a [std::path::PathBuf],
+            ) -> crate::WatchIgnoreRefreshFuture<'a> {
+                let matched = paths.iter().any(|path| path == &self.global);
+                if matched {
+                    *self.loaded_rules.write().unwrap() =
+                        std::fs::read_to_string(&self.global).ok();
+                }
+                Box::pin(async move {
+                    Ok(crate::WatchIgnoreRefresh {
+                        invalidates_consumers: matched,
+                        previous_controls: None,
+                    })
+                })
+            }
+
+            fn control_paths(&self) -> Vec<std::path::PathBuf> {
+                vec![self.global.clone()]
+            }
+
+            fn is_relevant(&self, _path: &Path, _is_dir: bool) -> bool {
+                true
+            }
+
+            fn should_refresh(&self, path: &Path) -> bool {
+                path == self.global
+            }
+
+            fn into_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+                self
+            }
+        }
+
+        let (home, _tmp) = temp_dir();
+        let home = home.to_realpath().unwrap();
+        let repo_root = home.join_component("repo");
+        repo_root.create_dir_all().unwrap();
+        let global_ignore = home.join_component(".gitignore_global");
+        global_ignore.create_with_contents("v1/\n").unwrap();
+
+        let cookie_dir = repo_root.join_components(&[".turbo", "cookies"]);
+        crate::backend::prepare_cookie_dir(&repo_root, &cookie_dir)
+            .await
+            .unwrap();
+        let readiness_cookie = cookie_dir.join_component(".turbo-cookie");
+
+        let ignore = Arc::new(GlobalIgnore {
+            global: global_ignore.as_std_path().to_owned(),
+            loaded_rules: RwLock::new(Some("v1/\n".to_string())),
+        });
+        let repository_ignore: Arc<dyn super::WatchIgnore> = ignore.clone();
+        let registry = Arc::new(super::SubscriptionRegistry::new(None));
+        let (event_tx, event_rx) = std::sync::mpsc::channel::<crate::EventResult>();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let mut started_tx = Some(started_tx);
+
+        let start = tokio::spawn({
+            let repo_root = repo_root.clone();
+            let cookie_dir = cookie_dir.clone();
+            let registry = registry.clone();
+            async move {
+                crate::backend::recursive::start_recursive(
+                    repo_root,
+                    cookie_dir,
+                    repository_ignore,
+                    registry,
+                    move |mut handler| {
+                        if let Some(tx) = started_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        std::thread::spawn(move || {
+                            while let Ok(event) = event_rx.recv() {
+                                handler.handle_event(event);
+                            }
+                        });
+                        Ok(NoopWatch)
+                    },
+                    crate::backend::recursive::RecursivePolicy {
+                        watch_ancestors: false,
+                        ignore_startup_errors: false,
+                        control_watch: crate::backend::recursive::ControlWatchPolicy::ExactPaths {
+                            poll_interval: Duration::from_secs(60),
+                        },
+                    },
+                )
+                .await
+            }
+        });
+
+        started_rx.await.unwrap();
+        event_tx
+            .send(Ok(Event::new(EventKind::Create(
+                notify::event::CreateKind::File,
+            ))
+            .add_path(readiness_cookie.as_std_path().to_owned())))
+            .unwrap();
+
+        let started = start.await.unwrap().unwrap();
+        started.mark_ready();
+        let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
+        let driver = tokio::spawn(started.run(exit_rx));
+
+        let (_ready_tx, ready) = tokio::sync::watch::channel(super::SourceState::Ready);
+        let source = super::WatchSource {
+            ready,
+            registry,
+            repository_ignore: None,
+        };
+        let mut subscription = source.subscribe(super::WatchScope::all()).await.unwrap();
+
+        for (serial, rules) in [(1usize, "v2/\n"), (2usize, "v3/\n")] {
+            global_ignore.create_with_contents(rules).unwrap();
+            let cookie_path = cookie_dir.join_component(&format!("{serial}.cookie"));
+            event_tx
+                .send(Ok(Event::new(EventKind::Create(
+                    notify::event::CreateKind::File,
+                ))
+                .add_path(cookie_path.as_std_path().to_owned())))
+                .unwrap();
+
+            let first = tokio::time::timeout(Duration::from_secs(1), subscription.recv())
+                .await
+                .expect("timed out waiting for invalidation before cookie")
+                .expect("subscription closed");
+            assert!(
+                first.as_ref().is_err_and(|err| err.is_invalidation()),
+                "expected invalidation before service cookie {serial}, got {first:?}"
+            );
+            assert_eq!(ignore.loaded_rules.read().unwrap().as_deref(), Some(rules));
+
+            let second = tokio::time::timeout(Duration::from_secs(1), subscription.recv())
+                .await
+                .expect("timed out waiting for service cookie")
+                .expect("subscription closed")
+                .expect("expected cookie event after invalidation");
+            assert_eq!(second.paths, vec![cookie_path.as_std_path().to_owned()]);
+        }
+
+        drop(event_tx);
+        let _ = exit_tx.send(());
+        driver.await.unwrap();
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn pre_ready_explicit_ignored_interest_is_watched_without_flush() {
