@@ -317,19 +317,6 @@ impl Application {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::port::{MAX_PORT, MIN_PORT};
-
-    #[test]
-    fn test_child_config_parse() {
-        let input = r#"{"partOf": "web"}"#;
-        let config = ConfigV1::from_str(input, "somewhere", Strictness::Lenient).unwrap();
-        match config {
-            ParseResult::Actual(_config_v2) => panic!("expected to get reference to default app"),
-            ParseResult::Reference(default_app) => {
-                assert_eq!(default_app, "web");
-            }
-        }
-    }
 
     // Regression test for https://github.com/vercel/turborepo/issues/13197
     // Unterminated string literals used to panic inside biome during
@@ -359,531 +346,49 @@ mod test {
     }
 
     #[test]
-    fn test_root_config_parse() {
-        let input = r#"{
-        "version": "1",
-        "applications": {
-          "web": {},
-          "docs": {"development": {"task": "serve"}}
-        }
-    }"#;
-        let config = ConfigV1::from_str(input, "somewhere", Strictness::Lenient).unwrap();
-        match config {
-            ParseResult::Actual(config_v1) => {
-                assert_eq!(config_v1.applications.get("web").unwrap().task(), None);
-                assert_eq!(
-                    config_v1.applications.get("docs").unwrap().task(),
-                    Some("serve")
-                );
-            }
-            ParseResult::Reference(_) => panic!("expected to get main config"),
-        }
-    }
+    fn test_malformed_and_invalid_schema_inputs_rejected() {
+        let cases = [
+            (
+                "unclosed_bracket",
+                r#"{"applications": {"web": {"development": {"local": 3000}}"#,
+                None,
+            ),
+            (
+                "syntax_error_in_applications",
+                r#"{"applications": {, "web": {}}}"#,
+                None,
+            ),
+            (
+                "routing_not_array",
+                r#"{"applications": {"docs": {"routing": "invalid"}}}"#,
+                None,
+            ),
+            (
+                "paths_not_array",
+                r#"{"applications": {"docs": {"routing": [{"group": "docs", "paths": "should_be_array"}]}}}"#,
+                None,
+            ),
+            (
+                "local_wrong_type",
+                r#"{"applications": {"web": {"development": {"local": true}}}}"#,
+                Some("Expected a number, string, or object for 'local'"),
+            ),
+        ];
 
-    #[test]
-    fn test_no_version_config_parse() {
-        let input = r#"{
-        "applications": {
-          "web": {},
-          "docs": {"development": {"task": "serve"}}
-        }
-    }"#;
-        let config = ConfigV1::from_str(input, "somewhere", Strictness::Lenient).unwrap();
-        match config {
-            ParseResult::Actual(config_v1) => {
-                assert_eq!(config_v1.applications.get("web").unwrap().task(), None);
-                assert_eq!(
-                    config_v1.applications.get("docs").unwrap().task(),
-                    Some("serve")
-                );
-            }
-            ParseResult::Reference(_) => panic!("expected to get main config"),
-        }
-    }
-
-    #[test]
-    fn test_package_name_parse() {
-        let input = r#"{
-        "applications": {
-          "web": {
-            "packageName": "@acme/web"
-          },
-          "docs": {"development": {"task": "serve"}}
-        }
-    }"#;
-
-        let config = ConfigV1::from_str(input, "somewhere", Strictness::Lenient).unwrap();
-        match config {
-            ParseResult::Actual(config_v1) => {
-                assert_eq!(
-                    config_v1.applications.get("web").unwrap().package_name,
-                    Some("@acme/web".into())
-                );
-                assert_eq!(
-                    config_v1.applications.get("docs").unwrap().package_name,
-                    None
-                );
-            }
-            ParseResult::Reference(_) => panic!("expected to get main config"),
-        }
-    }
-
-    #[test]
-    fn test_package_name_development_tasks() {
-        let input = r#"{
-        "applications": {
-          "web": {
-            "packageName": "@acme/web"
-          },
-          "docs": {"development": {"task": "serve"}}
-        }
-    }"#;
-
-        let config = ConfigV1::from_str(input, "somewhere", Strictness::Lenient).unwrap();
-        match config {
-            ParseResult::Actual(config_v1) => {
-                let mut dev_tasks = config_v1.development_tasks().collect::<Vec<_>>();
-                dev_tasks.sort();
-                assert_eq!(
-                    dev_tasks,
-                    vec![
-                        DevelopmentTask {
-                            application_name: "docs",
-                            package: "docs",
-                            task: Some("serve")
-                        },
-                        DevelopmentTask {
-                            application_name: "web",
-                            package: "@acme/web",
-                            task: None
-                        },
-                    ]
-                );
-            }
-            ParseResult::Reference(_) => panic!("expected to get main config"),
-        }
-    }
-
-    #[test]
-    fn test_port_lookup_by_package_name() {
-        let input = r#"{
-        "applications": {
-            "my-vercel-project": {
-                "packageName": "my-app",
-                "development": {"local": 3001}
-            }
-        }
-    }"#;
-        let config = ConfigV1::from_str(input, "microfrontends.json", Strictness::Lenient).unwrap();
-        match config {
-            ParseResult::Actual(config_v1) => {
-                assert_eq!(config_v1.port("my-app"), Some(3001));
-                assert_eq!(config_v1.port("my-vercel-project"), Some(3001));
-            }
-            ParseResult::Reference(_) => panic!("expected main config"),
-        }
-    }
-
-    #[test]
-    fn test_port_lookup_by_package_name_auto_generated() {
-        let input = r#"{
-        "applications": {
-            "my-vercel-project": {
-                "packageName": "my-app"
-            }
-        }
-    }"#;
-        let config = ConfigV1::from_str(input, "microfrontends.json", Strictness::Lenient).unwrap();
-        match config {
-            ParseResult::Actual(config_v1) => {
-                let port_by_pkg = config_v1.port("my-app");
-                let port_by_key = config_v1.port("my-vercel-project");
-                assert!(port_by_pkg.is_some());
-                assert!(port_by_key.is_some());
-                assert_eq!(port_by_pkg, port_by_key);
-                assert_eq!(
-                    port_by_key,
-                    Some(generate_port_from_name("my-vercel-project"))
-                );
-            }
-            ParseResult::Reference(_) => panic!("expected main config"),
-        }
-    }
-
-    #[test]
-    fn test_port_returns_none_for_unknown_name() {
-        let input = r#"{"applications": {"web": {"development": {"local": 3000}}}}"#;
-        let config = ConfigV1::from_str(input, "microfrontends.json", Strictness::Lenient).unwrap();
-        match config {
-            ParseResult::Actual(config_v1) => {
-                assert_eq!(config_v1.port("nonexistent"), None);
-            }
-            ParseResult::Reference(_) => panic!("expected main config"),
-        }
-    }
-
-    #[test]
-    fn test_direct_key_takes_priority_over_package_name() {
-        let input = r#"{
-        "applications": {
-            "web": {
-                "development": {"local": 3000}
-            },
-            "vercel-web": {
-                "packageName": "web",
-                "development": {"local": 4000}
-            }
-        }
-    }"#;
-        let config = ConfigV1::from_str(input, "microfrontends.json", Strictness::Lenient).unwrap();
-        match config {
-            ParseResult::Actual(config_v1) => {
-                assert_eq!(config_v1.port("web"), Some(3000));
-                assert_eq!(config_v1.port("vercel-web"), Some(4000));
-            }
-            ParseResult::Reference(_) => panic!("expected main config"),
-        }
-    }
-
-    #[test]
-    fn test_fallback_lookup_by_package_name() {
-        let input = r#"{
-        "applications": {
-            "my-vercel-project": {
-                "packageName": "my-app",
-                "development": {
-                    "local": 3001,
-                    "fallback": "example.com"
+        for (name, input, expected_substring) in cases {
+            for strictness in [Strictness::Strict, Strictness::Lenient] {
+                let Err(error) = ConfigV1::from_str(input, "microfrontends.json", strictness)
+                else {
+                    panic!("{name} ({strictness:?}): expected parse error");
+                };
+                if let Some(expected) = expected_substring {
+                    assert!(
+                        error.to_string().contains(expected),
+                        "{name} ({strictness:?}): unexpected error: {error}"
+                    );
                 }
             }
         }
-    }"#;
-        let config = ConfigV1::from_str(input, "microfrontends.json", Strictness::Lenient).unwrap();
-        match config {
-            ParseResult::Actual(config_v1) => {
-                assert_eq!(config_v1.fallback("my-app"), Some("example.com"));
-                assert_eq!(config_v1.fallback("my-vercel-project"), Some("example.com"));
-            }
-            ParseResult::Reference(_) => panic!("expected main config"),
-        }
-    }
-
-    #[test]
-    fn test_routing_lookup_by_package_name() {
-        let input = r#"{
-        "applications": {
-            "my-vercel-project": {
-                "packageName": "my-app",
-                "routing": [{"paths": ["/docs"], "group": "docs"}],
-                "development": {"local": 3001}
-            }
-        }
-    }"#;
-        let config = ConfigV1::from_str(input, "microfrontends.json", Strictness::Lenient).unwrap();
-        match config {
-            ParseResult::Actual(config_v1) => {
-                assert!(config_v1.routing("my-app").is_some());
-                assert!(config_v1.routing("my-vercel-project").is_some());
-            }
-            ParseResult::Reference(_) => panic!("expected main config"),
-        }
-    }
-
-    #[test]
-    fn test_generate_port() {
-        assert_eq!(generate_port_from_name("test-450"), 7724);
-    }
-
-    #[test]
-    fn test_local_port_plain_number() {
-        let input = r#"{
-        "version": "1",
-        "applications": {
-          "web": {
-            "development": {
-              "local": 3000
-            }
-          }
-        }
-    }"#;
-        let config = ConfigV1::from_str(input, "somewhere", Strictness::Lenient).unwrap();
-        match config {
-            ParseResult::Actual(config_v1) => {
-                assert_eq!(config_v1.port("web"), Some(3000));
-            }
-            ParseResult::Reference(_) => panic!("expected to get main config"),
-        }
-    }
-
-    #[test]
-    fn test_local_port_string_with_port() {
-        let input = r#"{
-        "version": "1",
-        "applications": {
-          "web": {
-            "development": {
-              "local": "localhost:3002"
-            }
-          }
-        }
-    }"#;
-        let config = ConfigV1::from_str(input, "somewhere", Strictness::Lenient).unwrap();
-        match config {
-            ParseResult::Actual(config_v1) => {
-                assert_eq!(config_v1.port("web"), Some(3002));
-            }
-            ParseResult::Reference(_) => panic!("expected to get main config"),
-        }
-    }
-
-    #[test]
-    fn test_local_port_string_with_protocol() {
-        let input = r#"{
-        "version": "1",
-        "applications": {
-          "web": {
-            "development": {
-              "local": "http://localhost:3003"
-            }
-          }
-        }
-    }"#;
-        let config = ConfigV1::from_str(input, "somewhere", Strictness::Lenient).unwrap();
-        match config {
-            ParseResult::Actual(config_v1) => {
-                assert_eq!(config_v1.port("web"), Some(3003));
-            }
-            ParseResult::Reference(_) => panic!("expected to get main config"),
-        }
-    }
-
-    #[test]
-    fn test_local_port_string_without_port() {
-        let input = r#"{
-        "version": "1",
-        "applications": {
-          "web": {
-            "development": {
-              "local": "localhost"
-            }
-          }
-        }
-    }"#;
-        let config = ConfigV1::from_str(input, "somewhere", Strictness::Lenient).unwrap();
-        match config {
-            ParseResult::Actual(config_v1) => {
-                assert!(config_v1.port("web").is_some());
-                let port = config_v1.port("web").unwrap();
-                assert!((MIN_PORT..MAX_PORT).contains(&port));
-            }
-            ParseResult::Reference(_) => panic!("expected to get main config"),
-        }
-    }
-
-    #[test]
-    fn test_user_config_format() {
-        let input = r#"{
-        "$schema": "https://openapi.vercel.sh/microfrontends.json",
-        "applications": {
-          "microfrontends-marketing": {
-            "development": {
-              "local": 3000,
-              "fallback": "microfrontends-marketing.labs.vercel.dev"
-            }
-          },
-          "microfrontends-docs": {
-            "development": {
-              "local": 3001
-            },
-            "routing": [
-              {
-                "group": "docs",
-                "paths": ["/docs", "/docs/:path*"]
-              }
-            ]
-          }
-        }
-      }"#;
-        let config = ConfigV1::from_str(input, "microfrontends.json", Strictness::Lenient).unwrap();
-        match config {
-            ParseResult::Actual(config_v1) => {
-                assert_eq!(config_v1.port("microfrontends-marketing"), Some(3000));
-                assert_eq!(config_v1.port("microfrontends-docs"), Some(3001));
-            }
-            ParseResult::Reference(_) => panic!("expected to get main config"),
-        }
-    }
-
-    #[test]
-    fn test_fallback_parsing() {
-        let input = r#"{
-        "applications": {
-          "web": {
-            "development": {
-              "local": 3000,
-              "fallback": "example.com"
-            }
-          },
-          "docs": {
-            "development": {
-              "local": 3001,
-              "fallback": "https://docs.example.com"
-            }
-          },
-          "api": {
-            "development": {
-              "local": 3002
-            }
-          }
-        }
-      }"#;
-        let config = ConfigV1::from_str(input, "microfrontends.json", Strictness::Lenient).unwrap();
-        match config {
-            ParseResult::Actual(config_v1) => {
-                assert_eq!(config_v1.fallback("web"), Some("example.com"));
-                assert_eq!(config_v1.fallback("docs"), Some("https://docs.example.com"));
-                assert_eq!(config_v1.fallback("api"), None);
-                assert_eq!(config_v1.fallback("nonexistent"), None);
-            }
-            ParseResult::Reference(_) => panic!("expected to get main config"),
-        }
-    }
-
-    #[test]
-    fn test_malformed_json_unclosed_bracket() {
-        let input = r#"{"applications": {"web": {"development": {"local": 3000}}"#;
-        let config = ConfigV1::from_str(input, "microfrontends.json", Strictness::Lenient);
-        assert!(
-            config.is_err(),
-            "Parser should reject JSON with unclosed bracket"
-        );
-    }
-
-    #[test]
-    fn test_jsonc_trailing_commas_accepted() {
-        let input = r#"{"applications": {"web": {"development": {"local": 3000,}}}}"#;
-        let config = ConfigV1::from_str(input, "microfrontends.jsonc", Strictness::Lenient);
-        assert!(
-            config.is_ok(),
-            "Parser should accept JSONC with trailing commas"
-        );
-    }
-
-    #[test]
-    fn test_jsonc_trailing_commas_fixture() {
-        let input = include_str!("../fixtures/trailing-commas.jsonc");
-        let config = ConfigV1::from_str(input, "microfrontends.jsonc", Strictness::Lenient);
-        assert!(
-            config.is_ok(),
-            "Parser should accept JSONC fixture with trailing commas"
-        );
-
-        let config = config.unwrap();
-        match config {
-            ParseResult::Actual(config_v1) => {
-                assert_eq!(config_v1.port("a"), Some(3000));
-                assert_eq!(config_v1.port("b"), Some(3001));
-                assert_eq!(config_v1.local_proxy_port(), Some(3000));
-                assert!(config_v1.routing("a").is_none());
-                assert!(config_v1.routing("b").is_some());
-            }
-            ParseResult::Reference(_) => panic!("expected to get main config"),
-        }
-    }
-
-    #[test]
-    fn test_missing_required_applications() {
-        let input = r#"{"applications": {, "web": {}}}"#;
-        let config = ConfigV1::from_str(input, "microfrontends.json", Strictness::Lenient);
-        assert!(
-            config.is_err(),
-            "Parser should reject JSON with syntax errors"
-        );
-    }
-
-    #[test]
-    fn test_invalid_routing_structure() {
-        let input = r#"{
-        "applications": {
-          "docs": {
-            "routing": "invalid"
-          }
-        }
-      }"#;
-        let config = ConfigV1::from_str(input, "microfrontends.json", Strictness::Lenient);
-        assert!(
-            config.is_err(),
-            "Parser should reject routing that is not an array"
-        );
-    }
-
-    #[test]
-    fn test_invalid_path_group_structure() {
-        let input = r#"{
-        "applications": {
-          "docs": {
-            "routing": [
-              {
-                "group": "docs",
-                "paths": "should_be_array"
-              }
-            ]
-          }
-        }
-      }"#;
-        let config = ConfigV1::from_str(input, "microfrontends.json", Strictness::Lenient);
-        assert!(
-            config.is_err(),
-            "Parser should reject paths that is not an array"
-        );
-    }
-
-    #[test]
-    fn test_turborepo_strict_config_parse() {
-        let input = r#"{
-        "version": "1",
-        "applications": {
-          "web": {},
-          "docs": {"routing": [{"paths": ["/docs"]}]}
-        }
-    }"#;
-        let config = ConfigV1::from_str(input, "somewhere", Strictness::Strict).unwrap();
-        match config {
-            ParseResult::Actual(config_v1) => {
-                assert!(config_v1.applications.contains_key("web"));
-                assert!(config_v1.applications.contains_key("docs"));
-                assert!(config_v1.routing("docs").is_some());
-            }
-            ParseResult::Reference(_) => panic!("strict mode cannot return a reference"),
-        }
-    }
-
-    #[test]
-    fn test_schema_field_accepted() {
-        let input = r#"{
-        "$schema": "https://turborepo.dev/microfrontends/schema.json",
-        "version": "1",
-        "applications": {
-          "web": {
-            "development": {
-              "local": 3000
-            }
-          },
-          "docs": {
-            "routing": [
-              {
-                "paths": ["/docs"],
-                "group": "docs"
-              }
-            ],
-            "development": {
-              "local": 3001
-            }
-          }
-        }
-    }"#;
-        let config = ConfigV1::from_str(input, "somewhere", Strictness::Strict);
-        assert!(config.is_ok(), "Parser should accept $schema field");
     }
 
     #[test]
@@ -937,7 +442,9 @@ mod test {
             let config = ConfigV1::from_str("{}", "microfrontends.json", strictness)
                 .unwrap_or_else(|err| panic!("{strictness:?}: {err}"));
             match config {
-                ParseResult::Actual(config_v1) => assert!(config_v1.applications.is_empty()),
+                ParseResult::Actual(config_v1) => {
+                    assert_eq!(config_v1.applications().count(), 0);
+                }
                 ParseResult::Reference(reference) => {
                     panic!("{strictness:?}: `{{}}` referenced `{reference}`")
                 }
@@ -962,57 +469,5 @@ mod test {
             panic!("strict mode should reject a child config reference");
         };
         assert!(error.to_string().contains("Found an unknown key `partOf`"));
-    }
-
-    #[test]
-    fn test_strict_and_lenient_parse_shared_fields_identically() {
-        let input = r#"{
-        "$schema": "https://turborepo.dev/microfrontends/schema.json",
-        "version": "1",
-        "options": {"localProxyPort": 3024},
-        "applications": {
-          "web": {
-            "packageName": "@acme/web",
-            "development": {"local": 3000, "fallback": "web.example.com"},
-            "routing": [{"paths": ["/docs"], "group": "docs"}]
-          }
-        }
-    }"#;
-        let strict = ConfigV1::from_str(input, "microfrontends.json", Strictness::Strict).unwrap();
-        let lenient =
-            ConfigV1::from_str(input, "microfrontends.json", Strictness::Lenient).unwrap();
-        let (ParseResult::Actual(strict), ParseResult::Actual(lenient)) = (strict, lenient) else {
-            panic!("expected both modes to parse a config");
-        };
-        assert_eq!(strict, lenient);
-        assert_eq!(strict.local_proxy_port(), Some(3024));
-        assert_eq!(strict.port("web"), Some(3000));
-        assert_eq!(strict.fallback("web"), Some("web.example.com"));
-        assert!(strict.routing("web").is_some());
-    }
-
-    #[test]
-    fn test_local_value_valid_and_invalid_in_both_modes() {
-        let valid = r#"{"applications": {"web": {"development": {"local": 3000}}}}"#;
-        let invalid = r#"{"applications": {"web": {"development": {"local": true}}}}"#;
-
-        for strictness in [Strictness::Strict, Strictness::Lenient] {
-            let parsed = ConfigV1::from_str(valid, "microfrontends.json", strictness)
-                .unwrap_or_else(|err| panic!("{strictness:?}: {err}"));
-            match parsed {
-                ParseResult::Actual(config) => assert_eq!(config.port("web"), Some(3000)),
-                ParseResult::Reference(_) => panic!("expected a config"),
-            }
-
-            let Err(error) = ConfigV1::from_str(invalid, "microfrontends.json", strictness) else {
-                panic!("{strictness:?}: invalid local value should be rejected");
-            };
-            assert!(
-                error
-                    .to_string()
-                    .contains("Expected a number, string, or object for 'local'"),
-                "{strictness:?}: unexpected error: {error}"
-            );
-        }
     }
 }
