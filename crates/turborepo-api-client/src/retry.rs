@@ -290,9 +290,14 @@ mod test {
         Error,
         retry::{
             MAX_RETRY_ELAPSED, MAX_SLEEP_TIME_SECS, MIN_SLEEP_TIME_SECS, RETRY_MAX, RateLimit,
-            RetryFailure, RetryStrategy, backoff, execute_with_retry, make_request, retry_after,
+            RetryFailure, RetryStrategy, execute_with_retry, make_request, retry_after,
         },
     };
+
+    /// Independent test-side backoff schedule (ms) for attempts `0..RETRY_MAX`:
+    /// `2^0` and `2^1` seconds clamped to `[MIN_SLEEP_TIME_SECS,
+    /// MAX_SLEEP_TIME_SECS]`.
+    const EXPECTED_BACKOFF_MS: [u64; RETRY_MAX as usize] = [2_000, 2_000];
 
     const DEFAULT_RETRY_AFTER_CASES: u32 = 256;
     const DEFAULT_RETRY_LOOP_CASES: u32 = 256;
@@ -583,7 +588,8 @@ mod test {
                                 result,
                                 Err(RetryFailure::TooManyFailures(actual)) if actual == err
                             );
-                            let expected_elapsed: Duration = (0..RETRY_MAX).map(backoff).sum();
+                            let expected_elapsed =
+                                Duration::from_millis(EXPECTED_BACKOFF_MS.iter().copied().sum());
                             assert_eq!(start.elapsed(), expected_elapsed);
                         } else {
                             assert_eq!(calls, 1);
@@ -1299,15 +1305,9 @@ mod test {
 
     #[tokio::test(start_paused = true)]
     async fn bounded_wait_does_not_send_a_request() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let accepted_task = accepted.clone();
-        let server = tokio::spawn(async move {
-            while listener.accept().await.is_ok() {
-                accepted_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            }
-        });
 
         let rate_limit = RateLimit::default();
         *rate_limit.0.lock().await = Some(Instant::now() + MAX_RETRY_ELAPSED);
@@ -1319,31 +1319,115 @@ mod test {
         .await;
 
         assert_matches!(result, Err(Error::RateLimitWaitExceeded));
-        tokio::task::yield_now().await;
-        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 0);
-        server.abort();
+        match listener.accept() {
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+            Ok((_, peer)) => {
+                panic!("expected zero queued connections, got connection from {peer}")
+            }
+            Err(err) => panic!("unexpected accept error: {err}"),
+        }
     }
 
     #[tokio::test(start_paused = true)]
     async fn handles_too_many_failures() {
+        // Keep the runtime runnable so paused time advances only when driven,
+        // preventing timers from firing while loopback TCP I/O is pending.
+        let keep_running = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let keep_running_task = keep_running.clone();
+        let keepalive = tokio::spawn(async move {
+            while keep_running_task.load(std::sync::atomic::Ordering::Relaxed) {
+                tokio::task::yield_now().await;
+            }
+        });
+
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        drop(listener);
+        let (accepted_tx, mut accepted_rx) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            let mut held_streams = Vec::new();
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buffer = [0; 1024];
+                let bytes_read = stream.read(&mut buffer).await.unwrap();
+                assert!(bytes_read > 0, "expected HTTP request bytes");
+                accepted_tx.send(()).unwrap();
+                // Keep the socket open without replying so reqwest hits its timeout.
+                held_streams.push(stream);
+            }
+        });
 
+        let request_timeout = Duration::from_secs(1);
+        let client = reqwest::Client::builder()
+            .timeout(request_timeout)
+            .build()
+            .unwrap();
         let start = Instant::now();
-        let result = make_request(
-            reqwest::Client::new().get(url),
-            RetryStrategy::Connection,
-            None,
-        )
-        .await;
+        let req = tokio::spawn(make_request(client.get(&url), RetryStrategy::Timeout, None));
 
-        match result {
-            Err(Error::TooManyFailures(err)) => assert!(err.is_connect()),
-            other => panic!("expected TooManyFailures(connect), got {other:?}"),
+        let step = Duration::from_millis(200);
+        for attempt in 0..RETRY_MAX {
+            // Wait until the loopback server receives this attempt's HTTP request.
+            if attempt == 0 {
+                accepted_rx.recv().await.unwrap();
+            } else {
+                let mut received = false;
+                for _ in 0..50 {
+                    if accepted_rx.try_recv().is_ok() {
+                        received = true;
+                        break;
+                    }
+                    tokio::time::advance(step).await;
+                    for _ in 0..16 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                assert!(
+                    received,
+                    "loopback server did not receive attempt {}",
+                    attempt + 1
+                );
+            }
+            // Drive virtual time past the request timeout so reqwest fails the attempt.
+            for _ in 0..6 {
+                tokio::time::advance(step).await;
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            }
         }
-        let expected_elapsed: Duration = (0..RETRY_MAX).map(backoff).sum();
-        assert!(start.elapsed() >= expected_elapsed);
+
+        // Advance past the final backoff sleep until make_request completes.
+        for _ in 0..30 {
+            if req.is_finished() {
+                break;
+            }
+            tokio::time::advance(step).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+        }
+        assert!(
+            req.is_finished(),
+            "make_request did not finish within budget"
+        );
+
+        match req.await.unwrap() {
+            Err(Error::TooManyFailures(err)) => {
+                assert!(err.is_timeout(), "expected timeout error, got {err}");
+            }
+            other => panic!("expected TooManyFailures(timeout), got {other:?}"),
+        }
+        assert!(
+            accepted_rx.try_recv().is_err(),
+            "expected exactly RETRY_MAX attempts"
+        );
+        let min_expected = request_timeout * RETRY_MAX
+            + Duration::from_millis(EXPECTED_BACKOFF_MS.iter().copied().sum());
+        assert!(start.elapsed() >= min_expected);
+
+        server.abort();
+        keep_running.store(false, std::sync::atomic::Ordering::Relaxed);
+        keepalive.await.unwrap();
     }
 
     #[tokio::test]
@@ -1649,7 +1733,7 @@ mod test {
                     if case.shared && status == 429 {
                         let delay_ms = retry_after
                             .oracle_delay_ms(now_ms)
-                            .unwrap_or_else(|| backoff(attempt_idx).as_millis() as u64);
+                            .unwrap_or(EXPECTED_BACKOFF_MS[attempt_idx as usize]);
                         let until = now_ms + delay_ms;
                         cooldown_until = Some(cooldown_until.map_or(until, |prev| prev.max(until)));
                     }
@@ -1684,7 +1768,7 @@ mod test {
                 }
             }
 
-            let sleep_ms = backoff(attempt_idx).as_millis() as u64;
+            let sleep_ms = EXPECTED_BACKOFF_MS[attempt_idx as usize];
             if case.shared && now_ms + sleep_ms >= deadline_ms {
                 break;
             }
@@ -1942,11 +2026,10 @@ mod test {
                                         status,
                                     });
                                     if key != KeySlot::Unshared && status == 429 {
-                                        let delay_ms = retry_after
-                                            .oracle_delay_ms(completed_at_ms)
-                                            .unwrap_or_else(|| {
-                                                backoff(current_attempt).as_millis() as u64
-                                            });
+                                        let delay_ms =
+                                            retry_after.oracle_delay_ms(completed_at_ms).unwrap_or(
+                                                EXPECTED_BACKOFF_MS[current_attempt as usize],
+                                            );
                                         publishes.lock().unwrap().push(RecordedPublish {
                                             key,
                                             published_at_ms: completed_at_ms,
