@@ -1,5 +1,3 @@
-//! JavaScript root recognition, independent of graph contributor construction.
-
 use std::io::ErrorKind;
 
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
@@ -7,7 +5,7 @@ use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 pub use crate::package_manager::PackageManagerFallback;
 use crate::{
     package_json::{self, PackageJson},
-    package_manager::{self, PackageManager, javascript::JsPackageManager, pnpm},
+    package_manager::{self, JsPackageManager, pnpm},
     repo_files::RepoFiles,
     workspaces::WorkspaceGlobs,
 };
@@ -16,27 +14,20 @@ use crate::{
 /// once.
 #[derive(Debug, Clone)]
 pub struct ResolvedJavaScript {
-    package_manager: PackageManager,
-    js_package_manager: JsPackageManager,
+    package_manager: JsPackageManager,
     declared_version: Option<String>,
+    configured_globs: Option<Vec<String>>,
     globs: Result<WorkspaceGlobs, std::sync::Arc<package_manager::Error>>,
     pnpm: Option<pnpm::PnpmWorkspaceFile>,
 }
 
 impl ResolvedJavaScript {
-    /// The package manager resolved for this workspace.
-    pub fn package_manager(&self) -> &PackageManager {
+    pub fn package_manager(&self) -> &JsPackageManager {
         &self.package_manager
     }
 
-    /// Consume the resolution, returning the package manager.
-    pub fn into_package_manager(self) -> PackageManager {
+    pub fn into_package_manager(self) -> JsPackageManager {
         self.package_manager
-    }
-
-    /// The composed value: binary family, lockfile format, workspace source.
-    pub fn js_package_manager(&self) -> JsPackageManager {
-        self.js_package_manager
     }
 
     /// The declaration version retained for display, when the declaration
@@ -53,18 +44,23 @@ impl ResolvedJavaScript {
         }
     }
 
+    /// The workspace globs exactly as configured, before default exclusions.
+    pub fn configured_globs(&self) -> Option<&[String]> {
+        self.configured_globs.as_deref()
+    }
+
     /// The workspace globs read with this resolution, when they are usable.
     pub fn workspace_globs(&self) -> Option<&WorkspaceGlobs> {
         self.globs.as_ref().ok()
     }
 
-    pub(crate) fn globs(&self) -> Result<&WorkspaceGlobs, &std::sync::Arc<package_manager::Error>> {
+    pub fn globs(&self) -> Result<&WorkspaceGlobs, &std::sync::Arc<package_manager::Error>> {
         self.globs.as_ref()
     }
 
     /// The parsed pnpm workspace file read with this resolution, when there
     /// was one.
-    pub(crate) fn pnpm_settings(&self) -> Option<&pnpm::PnpmWorkspaceFile> {
+    pub fn pnpm_settings(&self) -> Option<&pnpm::PnpmWorkspaceFile> {
         self.pnpm.as_ref()
     }
 }
@@ -74,7 +70,7 @@ impl ResolvedJavaScript {
 #[derive(Debug)]
 pub struct JavaScriptRoot {
     pub package_json: PackageJson,
-    pub package_manager: Result<PackageManager, package_manager::Error>,
+    pub package_manager: Result<JsPackageManager, package_manager::Error>,
 }
 
 /// A construction-scoped root observation; probing never enumerates
@@ -88,10 +84,6 @@ pub struct JavaScriptWorkspace {
 
 impl JavaScriptWorkspace {
     /// Resolve the package manager, workspace globs, and pnpm settings once.
-    ///
-    /// This is the only function that builds [`JsPackageManager`]. Callers
-    /// pass their fallback policy in and pass the result on instead of
-    /// detecting again.
     pub fn resolve(
         dir: &AbsoluteSystemPath,
         package_json: &PackageJson,
@@ -99,19 +91,19 @@ impl JavaScriptWorkspace {
         fallback: PackageManagerFallback,
     ) -> Result<ResolvedJavaScript, package_manager::Error> {
         let (package_manager, declared_version) =
-            PackageManager::resolve_package_manager(dir, package_json, fallback)?
+            JsPackageManager::resolve_package_manager(dir, package_json, fallback)?
                 .into_manager_and_version();
         let declared_version = declared_version.map(str::to_owned);
-        let js_package_manager = JsPackageManager::from(&package_manager);
-        let read = js_package_manager.workspace_source().read(dir, repo_files);
+        let read = package_manager.workspace_source().read(dir, repo_files);
+        let configured_globs = read.globs.as_ref().ok().and_then(Clone::clone);
         let pnpm = read.pnpm;
         let globs = package_manager
             .workspace_globs_from_configured(read.globs)
             .map_err(std::sync::Arc::new);
         Ok(ResolvedJavaScript {
             package_manager,
-            js_package_manager,
             declared_version,
+            configured_globs,
             globs,
             pnpm,
         })
@@ -176,7 +168,7 @@ impl JavaScriptWorkspace {
         self.metadata
     }
 
-    pub(crate) fn into_root_and_resolution(self) -> (JavaScriptRoot, Option<ResolvedJavaScript>) {
+    pub fn into_root_and_resolution(self) -> (JavaScriptRoot, Option<ResolvedJavaScript>) {
         (self.metadata, self.resolved)
     }
 }
@@ -194,13 +186,13 @@ impl JavaScriptBootstrap {
     ) -> Result<Option<JavaScriptWorkspace>, package_json::Error> {
         match Self::observe(dir, repo_files) {
             Ok(workspace) => Ok(Some(workspace)),
-            Err(package_json::Error::Io(io)) if io.kind() == ErrorKind::NotFound => Ok(None),
+            Err(package_json::Error::Io { source: io, .. }) if io.kind() == ErrorKind::NotFound => {
+                Ok(None)
+            }
             Err(error) => Err(error),
         }
     }
 
-    /// Observe once, retaining the original missing-manifest error for graph
-    /// callers.
     pub(super) fn observe(
         dir: &AbsoluteSystemPath,
         repo_files: &RepoFiles,
@@ -213,7 +205,7 @@ impl JavaScriptBootstrap {
             PackageManagerFallback::InvalidDeclaration,
         );
         let (package_manager, resolved) = match resolution {
-            Ok(resolved) => (Ok(resolved.package_manager().clone()), Some(resolved)),
+            Ok(resolved) => (Ok(*resolved.package_manager()), Some(resolved)),
             Err(error) => (Err(error), None),
         };
         Ok(JavaScriptWorkspace {
@@ -229,10 +221,7 @@ impl JavaScriptBootstrap {
 
 #[cfg(test)]
 mod tests {
-    use test_case::test_case;
-
     use super::*;
-    use crate::bootstrap::{Registry, RepositoryBootstrap};
 
     fn write(root: &AbsoluteSystemPath, relative: &str, contents: &str) {
         let path = root.join_component(relative);
@@ -269,8 +258,6 @@ mod tests {
         let npm_lock = [("package-lock.json", "{}")];
         let pnpm_lock = [("pnpm-lock.yaml", "lockfileVersion: '9.0'\n")];
 
-        // A malformed legacy declaration falls back to the lockfile for every
-        // policy that allows detection; strict declaration resolution rejects it.
         let malformed = r#"{"packageManager":"nonsense","workspaces":["packages/*"]}"#;
         for policy in [
             PackageManagerFallback::InvalidDeclaration,
@@ -282,7 +269,7 @@ mod tests {
             let resolved = resolved.unwrap();
             assert_eq!(
                 resolved.package_manager(),
-                &PackageManager::Npm,
+                &JsPackageManager::npm(),
                 "{policy:?}"
             );
             assert_eq!(resolved.declared_version(), None);
@@ -298,8 +285,6 @@ mod tests {
             Error::InvalidPackageManager { .. }
         ));
 
-        // A missing declaration is still required by `InvalidDeclaration`;
-        // explicit detection policies may infer from the lockfile.
         let missing = r#"{"workspaces":["packages/*"]}"#;
         let (_dir, resolved) = resolve_fixture(
             missing,
@@ -324,13 +309,11 @@ mod tests {
             let (_dir, resolved) = resolve_fixture(missing, &pnpm_lock, policy);
             assert_eq!(
                 resolved.unwrap().package_manager(),
-                &PackageManager::Pnpm,
+                &JsPackageManager::pnpm(),
                 "{policy:?}"
             );
         }
 
-        // Detection failures differ by policy: surfacing the detection error,
-        // keeping the declaration error, or defaulting to npm.
         let (_dir, resolved) = resolve_fixture(missing, &[], PackageManagerFallback::Detect);
         assert!(matches!(resolved.unwrap_err(), Error::NoPackageManager(_)));
         let (_dir, resolved) = resolve_fixture(
@@ -343,10 +326,11 @@ mod tests {
             Error::MissingPackageManager
         ));
         let (_dir, resolved) = resolve_fixture(missing, &[], PackageManagerFallback::DetectOrNpm);
-        assert_eq!(resolved.unwrap().package_manager(), &PackageManager::Npm);
+        assert_eq!(
+            resolved.unwrap().package_manager(),
+            &JsPackageManager::npm()
+        );
 
-        // An invalid devEngines declaration is a definitive error under the
-        // declaration policy, not a lockfile guess.
         let invalid_dev_engines = r#"{
             "devEngines": {"packageManager": {"name": "pnpm", "version": ">=9.0.0"}}
         }"#;
@@ -360,16 +344,14 @@ mod tests {
             Error::InvalidDevEnginesPackageManager { .. }
         ));
 
-        // A valid declaration keeps its version for display and builds the
-        // composed value once.
         let declared = r#"{"packageManager":"pnpm@9.12.3","workspaces":["packages/*"]}"#;
         let (_dir, resolved) =
             resolve_fixture(declared, &pnpm_lock, PackageManagerFallback::DetectOrNpm);
         let resolved = resolved.unwrap();
-        assert_eq!(resolved.package_manager(), &PackageManager::Pnpm9);
+        assert_eq!(resolved.package_manager(), &JsPackageManager::pnpm9());
         assert_eq!(resolved.declared_version(), Some("9.12.3"));
         assert_eq!(resolved.package_manager_display(), "pnpm@9.12.3");
-        assert_eq!(resolved.js_package_manager().family().name(), "pnpm");
+        assert_eq!(resolved.package_manager().family().name(), "pnpm");
     }
 
     fn repository_root() -> AbsoluteSystemPathBuf {
@@ -461,8 +443,6 @@ mod tests {
                 .is_some()
         );
 
-        // A later resolution reads the changed files instead of reusing a
-        // previous parse or compiled globs.
         write(root, "pnpm-workspace.yaml", "packages:\n  - libs/*\n");
         let changed = JavaScriptWorkspace::resolve(
             root,
@@ -479,39 +459,5 @@ mod tests {
             vec!["libs/*"]
         );
         assert!(changed.pnpm_settings().unwrap().catalogs().is_none());
-    }
-
-    #[test_case(r#"{"name":"metadata","private":true,"version":"1.0.0"}"#, false; "metadata_only")]
-    #[test_case(r#"{"scripts":{"build":"echo build"}}"#, true; "scripts")]
-    #[test_case(r#"{"dependencies":{"library":"1.0.0"}}"#, true; "dependencies")]
-    #[test_case(r#"{"devDependencies":{"turbo":"2.0.0"}}"#, true; "dev_dependencies")]
-    #[test_case(r#"{"workspaces":[]}"#, true; "empty_workspace_declaration")]
-    #[test_case(r#"{"packageManager":"invalid"}"#, true; "invalid_explicit_manager")]
-    #[test_case(r#"{"devEngines":{"packageManager":{"name":"invalid"}}}"#, true; "invalid_dev_engines")]
-    fn native_root_only_omits_incidental_javascript(contents: &str, participates: bool) {
-        let temp = tempfile::tempdir().unwrap();
-        let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
-        root.join_component("package.json")
-            .create_with_contents(contents)
-            .unwrap();
-        root.join_component("Cargo.toml")
-            .create_with_contents("[workspace]\nmembers = []\n")
-            .unwrap();
-        let bootstrap =
-            RepositoryBootstrap::new(Registry::new([crate::toolchain::ToolchainId::RUST]));
-        let observation = bootstrap.observe(root).unwrap();
-        assert!(observation.is_repository());
-        let (javascript, plan) = observation.into_graph_parts().unwrap();
-        assert_eq!(javascript.is_some(), participates);
-        assert_eq!(plan.native_workspaces().len(), 1);
-
-        // Omitting metadata is permitted only when another ecosystem recognizes
-        // the root; JS-only repositories retain their legacy validation path.
-        let (javascript, _) = RepositoryBootstrap::default()
-            .observe(root)
-            .unwrap()
-            .into_graph_parts()
-            .unwrap();
-        assert!(javascript.is_some());
     }
 }

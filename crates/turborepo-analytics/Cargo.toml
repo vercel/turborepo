@@ -4,7 +4,6 @@ version = "0.1.0"
 edition = { workspace = true }
 license = "MIT"
 
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [package.metadata]
 concept = "Uploads cache hit and miss events to the Remote Cache server."
@@ -17,8 +16,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full", "time"] }
 tracing = { workspace = true }
 turborepo-api-client = { workspace = true }
+turborepo-log = { workspace = true }
+turborepo-secret = { workspace = true }
 turborepo-vercel-api = { workspace = true }
 uuid = { workspace = true }
-
-[dev-dependencies]
-turborepo-secret = { workspace = true }

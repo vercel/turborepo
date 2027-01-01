@@ -122,8 +122,6 @@ impl State {
         let bin = Some(fields.next()?)
             .filter(|bin| !bin.is_empty())
             .map(str::to_owned);
-        // Only variables the hook can set are restored, so a tampered state
-        // cannot unset or overwrite any other variable.
         if !saved
             .keys()
             .all(|name| ManagedVar::from_name(name).is_some())
@@ -300,6 +298,21 @@ fn name(shell: HookShell) -> &'static str {
     }
 }
 
+/// `turbo hook` before runtime and telemetry start.
+pub(crate) struct Hook {
+    pub shell: HookShell,
+    pub export: bool,
+}
+
+impl crate::cli::PreRuntimeCommand for Hook {
+    type Context = ();
+    type Error = crate::cli::Error;
+
+    fn run(self, (): ()) -> Result<i32, crate::cli::Error> {
+        Ok(crate::commands::hook::run(self.shell, self.export))
+    }
+}
+
 pub(crate) fn run(shell: HookShell, export: bool) -> i32 {
     // These shells keep a POSIX PATH that this native binary would rewrite in
     // Windows form, so on native Windows only PowerShell is supported.
@@ -316,7 +329,6 @@ pub(crate) fn run(shell: HookShell, export: bool) -> i32 {
         return 1;
     }
     let output = if export {
-        // Never rebuild a PATH this hook cannot represent exactly.
         let path = match std::env::var_os("PATH").map(|path| path.into_string()) {
             None => String::new(),
             Some(Ok(path)) => path,
@@ -338,7 +350,6 @@ pub(crate) fn run(shell: HookShell, export: bool) -> i32 {
         }
         render(shell, &changes)
     } else {
-        // Embed this binary so prompts never resolve another `turbo` on PATH.
         let Some(exe) = std::env::current_exe()
             .ok()
             .and_then(|exe| exe.into_os_string().into_string().ok())
@@ -374,7 +385,6 @@ fn changes(
     vars: impl Fn(&str) -> Option<String>,
 ) -> Changes {
     let Some(root) = cwd.and_then(|cwd| find_root(cwd, store)) else {
-        // Outside every repository: remove only what the hook added.
         return previous.map_or_else(Changes::default, |previous| Changes {
             path: previous.bin.as_deref().map(|bin| remove(path, bin)),
             env: env_changes(&previous.saved, &BTreeMap::new(), false, &vars).0,
@@ -386,7 +396,6 @@ fn changes(
     let trust = crate::commands::setup::trust::user_store(store, &root)
         .map_err(|e| e.to_string())
         .and_then(|store| TrustStore::new(&store, &root).map_err(|e| e.to_string()));
-    // Fast path: unchanged root and inputs need no verification.
     let mut stamp = b"managed-only-v1".to_vec();
     for file in ["turbo.lock", "turbo.json", "turbo.jsonc"] {
         metadata(&mut stamp, &root.join(file));
@@ -402,10 +411,6 @@ fn changes(
         return Changes::default();
     }
 
-    // Where setup refuses to provision (Windows arm64), `turbo setup` cannot
-    // help: stay off rather than print a notice. Without turbo.lock only this
-    // user's `turbo setup --no-lock` record opts a clone in, so an unrecorded
-    // lockless clone stays off quietly too.
     let locked = fs::symlink_metadata(root.join("turbo.lock")).is_ok();
     let none = BTreeMap::new;
     let (status, bin, wanted, reason) = if !cfg!(any(unix, windows))
@@ -424,7 +429,6 @@ fn changes(
             Some(Reason::RemovedLock(error.to_string())),
         )
     } else if musl() {
-        // Like `turbo run`, musl hosts never activate managed artifacts.
         let status = if locked {
             Status::Unsupported
         } else {
@@ -457,7 +461,6 @@ fn changes(
                     .and_then(|pathext| unresolvable(recorded.activation.targets(), pathext))
                 {
                     Some(types) => (Status::Missing, None, none(), Some(Reason::Pathext(types))),
-                    // Stale tools stay active, with their variables.
                     None if recorded.stale => (Status::Stale, Some(bin), env, None),
                     None => (Status::Active, Some(bin), env, None),
                 },
@@ -514,8 +517,6 @@ pub(crate) fn powershell_for_tests(
     vars: impl Fn(&str) -> Option<String>,
 ) -> (String, Option<String>) {
     let previous = state.and_then(State::parse);
-    // A Windows x64 host whose PATHEXT lists every export type. Native Windows
-    // hosts are never musl.
     let host = Host {
         qualified: true,
         pathext: Some(".COM;.EXE;.BAT;.CMD".to_owned()),
@@ -906,7 +907,6 @@ mod tests {
             render(HookShell::PowerShell, &state),
             "$env:__TURBO_HOOK_STATE = 'a;x'\n"
         );
-        // Runtime variables sit between PATH and the state; `None` unsets.
         let env = Changes {
             env: vec![
                 ("GOROOT".into(), Some(r"C:\it's".into())),
@@ -952,7 +952,6 @@ mod tests {
                     previous: None,
                 },
             ),
-            // Set but empty before entering, and released by the user.
             (
                 "UV_PYTHON".to_owned(),
                 Saved {
@@ -962,7 +961,6 @@ mod tests {
             ),
         ]);
         assert_eq!(State::parse(&state.encode()), Some(state));
-        // Only variables the hook sets, with valid values, are restored.
         for saved in [
             "PATH=-/-",
             "GOROOT=-",
@@ -985,7 +983,6 @@ mod tests {
         let inner = outer.join("inner");
         fs::create_dir_all(inner.join(".git")).unwrap();
         fs::write(outer.join("turbo.lock"), "{}").unwrap();
-        // A nested clone never borrows the enclosing repository.
         assert_eq!(find_root(&inner, Some(&home)), None);
         assert_eq!(find_root(&outer, Some(&home)).unwrap(), outer);
 
@@ -994,7 +991,6 @@ mod tests {
         let off = changes(None, "/usr/bin", Some(&outer), Some(&home), || false);
         assert!(off.path.is_none() && off.notice.is_none());
         let off_state = State::parse(off.state.clone().unwrap().as_deref().unwrap());
-        // Unchanged inputs take the fast path: no output at all.
         assert_eq!(
             changes(off_state, "/usr/bin", Some(&outer), Some(&home), || false),
             Changes::default()
@@ -1056,7 +1052,6 @@ mod tests {
             );
             assert_eq!(status(&off), Status::Missing);
         }
-        // A lock that needs managed tools says why musl hosts activate none.
         fs::write(root.join("turbo.lock"), node("managed")).unwrap();
         let musl = changes(None, "/usr/bin", Some(&root), Some(&home), || true);
         assert!(musl.path.is_none(), "{musl:?}");
@@ -1098,22 +1093,44 @@ mod tests {
         let trust = TrustStore::new(&store, &root).unwrap();
         let session = store.begin_setup(&root, Reuse::Sealed).unwrap();
         let stage = |_: &Tool, tree: &Path| {
-            fs::create_dir_all(tree.join("bin"))?;
+            fs::create_dir_all(tree.join("bin")).map_err(|source| {
+                turborepo_tool_install::Error::Io {
+                    operation: "lockless_clones_activate_only_a_recorded_no_lock_installation",
+                    source,
+                }
+            })?;
             {
                 let node = tree.join("bin/node");
                 let stub = tempfile::Builder::new()
                     .prefix("node")
-                    .tempfile_in(tree.join("bin"))?
+                    .tempfile_in(tree.join("bin"))
+                    .map_err(|source| turborepo_tool_install::Error::Io {
+                        operation: "lockless_clones_activate_only_a_recorded_no_lock_installation",
+                        source,
+                    })?
                     .into_temp_path();
-                fs::write(&stub, b"#!/bin/sh\n")?;
-                fs::set_permissions(&stub, fs::Permissions::from_mode(0o755))?;
-                stub.persist(&node).map_err(|error| error.error)?;
+                fs::write(&stub, b"#!/bin/sh\n").map_err(|source| {
+                    turborepo_tool_install::Error::Io {
+                        operation: "lockless_clones_activate_only_a_recorded_no_lock_installation",
+                        source,
+                    }
+                })?;
+                fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).map_err(
+                    |source| turborepo_tool_install::Error::Io {
+                        operation: "lockless_clones_activate_only_a_recorded_no_lock_installation",
+                        source,
+                    },
+                )?;
+                stub.persist(&node)
+                    .map_err(|error| error.error)
+                    .map_err(|source| turborepo_tool_install::Error::Io {
+                        operation: "lockless_clones_activate_only_a_recorded_no_lock_installation",
+                        source,
+                    })?;
             }
             Ok(())
         };
-        // Installed but never recorded, for example by an interrupted setup.
         session.ensure(&selection, stage, |_| Ok(())).unwrap();
-        // Unlike a turbo.lock root, an unrecorded installation is not an opt-in.
         assert_eq!(find_root(&web, Some(&home)), None);
         let off = changes(None, "/usr/bin", Some(&web), Some(&home), || false);
         assert!(off.path.is_none() && off.notice.is_none());
@@ -1121,7 +1138,12 @@ mod tests {
         let selected = br#"{"schemaVersion":0,"tools":{}}"#;
         session
             .ensure(&selection, stage, |env| {
-                Ok(trust.publish(env, Some(selected))?)
+                trust.publish(env, Some(selected)).map_err(|source| {
+                    turborepo_tool_install::Error::Io {
+                        operation: "lockless_clones_activate_only_a_recorded_no_lock_installation",
+                        source,
+                    }
+                })
             })
             .unwrap();
         drop(session);
@@ -1132,8 +1154,6 @@ mod tests {
         let active = changes(None, "/usr/bin", Some(&web), Some(&home), || false);
         assert_eq!(active.path, Some(prepend("/usr/bin", bin)));
         assert!(active.notice.is_none());
-        // A host setup refuses, like Windows arm64, activates nothing, even with
-        // a record an older turbo left there.
         let refused = Host {
             qualified: false,
             pathext: None,
@@ -1149,7 +1169,6 @@ mod tests {
         );
         assert!(off.path.is_none() && off.notice.is_none());
         assert!(off.state.unwrap().unwrap().contains(";off;"));
-        // A lock added later is another resolution: tools stay, with a notice.
         fs::write(root.join("turbo.lock"), "{}").unwrap();
         let stale = changes(None, "/usr/bin", Some(&web), Some(&home), || false);
         assert_eq!(stale.path, Some(prepend("/usr/bin", bin)));
@@ -1274,7 +1293,6 @@ mod tests {
                 .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
                 .collect()
         };
-        // Set, set but empty, and unset before entering.
         let before: HashMap<_, _> = vars(&[("CARGO_HOME", "/me/.cargo"), ("GOROOT", "")])
             .into_iter()
             .collect();
@@ -1287,7 +1305,6 @@ mod tests {
         ]);
         let b = vars(&[("GOROOT", "/b/go"), ("RUSTUP_HOME", "/b/rust")]);
         let none = BTreeMap::new();
-        // Apply one prompt's changes to the shell, as `eval` would.
         let step = |recorded: &BTreeMap<String, String>, stayed: bool| {
             let current = |name: &str| shell.borrow().get(name).cloned();
             let (env, next) = env_changes(&saved.borrow(), recorded, stayed, &current);
@@ -1304,14 +1321,10 @@ mod tests {
         let get = |name: &str| shell.borrow().get(name).cloned();
         assert_eq!(step(&a, false).len(), 3);
         assert_eq!(get("GOROOT").as_deref(), Some("/a/go"));
-        // Unchanged values need no output.
         assert!(step(&a, true).is_empty());
-        // Leaving restores each previous value and removes what was unset.
         step(&none, false);
         assert_eq!(*shell.borrow(), before);
         assert!(saved.borrow().is_empty());
-        // A variable the user changes inside stays theirs: no later prompt in
-        // the same repository sets it again.
         step(&a, false);
         shell
             .borrow_mut()
@@ -1320,17 +1333,14 @@ mod tests {
             assert!(step(&a, true).is_empty());
         }
         assert_eq!(get("RUSTUP_HOME").as_deref(), Some("/mine"));
-        // Moving straight to another repository is leaving, then entering.
         step(&b, false);
         assert_eq!(get("CARGO_HOME").as_deref(), Some("/me/.cargo"));
         assert_eq!(get("GOROOT").as_deref(), Some("/b/go"));
         assert_eq!(get("RUSTUP_HOME").as_deref(), Some("/b/rust"));
-        // Leaving that one restores the user's own value too.
         step(&none, false);
         assert!(saved.borrow().is_empty());
         assert_eq!(shell.borrow_mut().remove("RUSTUP_HOME").unwrap(), "/mine");
         assert_eq!(*shell.borrow(), before);
-        // Without recorded or saved variables there is nothing to do.
         let none = |_: &str| None;
         assert_eq!(
             env_changes(&BTreeMap::new(), &BTreeMap::new(), true, &none),
@@ -1357,7 +1367,6 @@ mod tests {
         .unwrap();
         assert!(!enabled(dir.path()));
 
-        // Both turbo.json and turbo.jsonc is ambiguous and fails closed.
         fs::write(
             dir.path().join("turbo.jsonc"),
             r#"{"futureFlags":{"experimentalSetup":true}}"#,

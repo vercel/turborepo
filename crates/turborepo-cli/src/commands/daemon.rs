@@ -2,20 +2,50 @@ use std::time::Duration;
 
 use futures::FutureExt;
 use serde_json::json;
-use tokio::signal::ctrl_c;
 use turborepo_daemon::{
     CloseReason, DaemonError, DaemonLifecycleCommand, DaemonLifecycleOutput, Paths, clean_daemon,
     follow_daemon_logs, serve,
 };
 use turborepo_repository_watcher::package_changes_watcher::PackageChangesWatcher;
+use turborepo_signals::Interrupts;
 use turborepo_style::{BOLD_GREEN, BOLD_RED, GREY, color};
+use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_tracing::TurboSubscriber;
 
-use super::RunCtx;
-use crate::cli::DaemonCommand;
+use super::ConfigCtx;
+use crate::cli::{CliCommand, DaemonCommand, Error as CliError};
 
 const DAEMON_NOT_RUNNING_MESSAGE: &str =
     "daemon is not running, run `turbo daemon start` to start it";
+
+/// Runs `turbo daemon`, either the server or one lifecycle client command.
+pub(crate) struct Daemon<'a> {
+    pub command: Option<DaemonCommand>,
+    pub idle_time: &'a str,
+    pub turbo_json_path: Option<&'a camino::Utf8Path>,
+    pub logger: &'a TurboSubscriber,
+}
+
+impl CliCommand for Daemon<'_> {
+    type Context = ConfigCtx;
+    const NAME: &'static str = "daemon";
+
+    async fn run(self, base: ConfigCtx, event: CommandEventBuilder) -> Result<i32, CliError> {
+        event.track_ui_mode(base.ui_mode());
+        let Daemon {
+            command,
+            idle_time,
+            turbo_json_path,
+            logger,
+        } = self;
+        let turbo_json_path = turbo_json_path.map(camino::Utf8Path::to_owned);
+        match command {
+            Some(command) => daemon_client(&command, &base, turbo_json_path).await?,
+            None => daemon_server(&base, idle_time, turbo_json_path, logger).await?,
+        }
+        Ok(0)
+    }
+}
 
 /// Converts an optional turbo.json path to an absolute system path.
 fn convert_turbo_json_path(
@@ -37,9 +67,9 @@ fn convert_turbo_json_path(
 }
 
 /// Runs the daemon command.
-pub async fn daemon_client(
+pub(crate) async fn daemon_client(
     command: &DaemonCommand,
-    base: &RunCtx,
+    base: &ConfigCtx,
     custom_turbo_json_path: Option<camino::Utf8PathBuf>,
 ) -> Result<(), DaemonError> {
     let custom_turbo_json_path = convert_turbo_json_path(custom_turbo_json_path.as_deref())?;
@@ -128,7 +158,7 @@ pub async fn daemon_client(
                         base.color_config,
                         GREY,
                         "{}s",
-                        humantime::format_duration(Duration::from_millis(status.uptime_ms))
+                        turborepo_daemon::format_duration(Duration::from_millis(status.uptime_ms))
                     )
                 );
                 turborepo_stdio::stdoutln!(
@@ -161,9 +191,9 @@ pub async fn daemon_client(
 }
 
 #[tracing::instrument(skip(base, logging), fields(repo_root = %base.repo_root))]
-pub async fn daemon_server(
-    base: &RunCtx,
-    idle_time: &String,
+pub(crate) async fn daemon_server(
+    base: &ConfigCtx,
+    idle_time: &str,
     turbo_json_path: Option<camino::Utf8PathBuf>,
     logging: &TurboSubscriber,
 ) -> Result<(), DaemonError> {
@@ -174,22 +204,20 @@ pub async fn daemon_server(
         &paths.log_folder,
         &paths.log_file,
     )) {
-        // error here is not fatal, just log it
         tracing::error!("failed to set file logger: {}", e);
     }
 
-    let timeout = go_parse_duration::parse_duration(idle_time)
-        .map_err(|_| DaemonError::InvalidTimeout(idle_time.to_owned()))
-        .map(|d| Duration::from_nanos(d as u64))?;
+    let timeout = turborepo_daemon::parse_duration(idle_time)
+        .ok_or_else(|| DaemonError::InvalidTimeout(idle_time.to_owned()))?;
 
-    let exit_signal = ctrl_c().map(|result| {
+    let exit_signal = Interrupts::ctrl_c().map(|result| {
         if let Err(e) = result {
             tracing::error!("Error with signal handling: {}", e);
         }
         CloseReason::Interrupt
     });
     let custom_turbo_json_path = convert_turbo_json_path(turbo_json_path.as_deref())?;
-    let allow_no_package_manager = base.opts().repo_opts.allow_no_package_manager;
+    let allow_no_package_manager = base.repo_opts().allow_no_package_manager;
     serve(
         base.repo_root.clone(),
         timeout,
@@ -197,8 +225,8 @@ pub async fn daemon_server(
         custom_turbo_json_path,
         allow_no_package_manager,
         {
-            let graph_features = turborepo_repository::repository_loader::RepositoryLoader::new(
-                &base.opts().future_flags,
+            let graph_features = turborepo_ecosystems::repository_loader::RepositoryLoader::new(
+                &base.future_flags(),
             );
             move |args| {
                 PackageChangesWatcher::new(

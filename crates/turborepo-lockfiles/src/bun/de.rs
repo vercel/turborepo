@@ -1,40 +1,59 @@
 use std::collections::VecDeque;
 
-use serde::Deserialize;
+use serde::{
+    Deserialize,
+    de::{self, MapAccess, Visitor},
+};
 
 use super::{PackageEntry, PackageInfo, is_git_or_github_package};
 use crate::bun::RootInfo;
-// Comment explaining entry schemas taken from bun.lock.zig
-// first index is resolution for each type of package
-// npm         -> [
-//                "name@version",
-//                registry (TODO: remove if default),
-//                INFO,
-//                integrity
-//                ]
-// symlink     -> [ "name@link:path", INFO ]
-// folder      -> [ "name@file:path", INFO ]
-// workspace   -> [ "name@workspace:path", INFO ]
-// local tarball -> [ "name@./path.tgz", INFO, integrity? ]
-// remote tarball -> [ "name@https://host/path.tgz", INFO, integrity? ]
-// root        -> [ "name@root:", { bin, binDir } ]
-// git         -> [ "name@git+repo", INFO, .bun-tag string, integrity? ]
-// github      -> [ "name@github:user/repo", INFO, .bun-tag string, integrity? ]
 impl<'de> Deserialize<'de> for PackageEntry {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        use serde::de;
-        #[derive(Deserialize)]
-        #[serde(untagged)]
         enum Vals {
             Str(String),
             Info(Box<PackageInfo>),
         }
+
+        impl<'de> Deserialize<'de> for Vals {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct ValsVisitor;
+
+                impl<'de> Visitor<'de> for ValsVisitor {
+                    type Value = Vals;
+
+                    fn expecting(
+                        &self,
+                        formatter: &mut std::fmt::Formatter<'_>,
+                    ) -> std::fmt::Result {
+                        formatter.write_str("a string or package info map")
+                    }
+
+                    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                        Ok(Vals::Str(value.to_owned()))
+                    }
+
+                    fn visit_string<E: serde::de::Error>(
+                        self,
+                        value: String,
+                    ) -> Result<Self::Value, E> {
+                        Ok(Vals::Str(value))
+                    }
+
+                    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                        PackageInfo::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                            .map(|info| Vals::Info(Box::new(info)))
+                    }
+                }
+
+                deserializer.deserialize_any(ValsVisitor)
+            }
+        }
+
         let mut vals = VecDeque::<Vals>::deserialize(deserializer)?;
 
-        // First value is always the package key
         let key = vals
             .pop_front()
             .ok_or_else(|| de::Error::custom("expected package entry to not be empty"))?;
@@ -51,14 +70,21 @@ impl<'de> Deserialize<'de> for PackageEntry {
         let mut registry = None;
         let mut info = None;
 
-        // Special case: root packages have a unique second value, so we handle it here
         if key.ends_with("@root:") {
             let root = vals.pop_front().and_then(|val| {
-                serde_json::from_value::<RootInfo>(match val {
-                    Vals::Info(info) => serde_json::to_value(info.other).ok()?,
-                    _ => return None,
-                })
-                .ok()
+                let Vals::Info(info) = val else {
+                    return None;
+                };
+                let bin = match info.other.get("bin") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(value) => Some(value.clone()),
+                };
+                let bin_dir = match info.other.get("binDir") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(value)) => Some(value.clone()),
+                    Some(_) => return None,
+                };
+                Some(RootInfo { bin, bin_dir })
             });
             return Ok(Self {
                 ident: key,
@@ -75,7 +101,6 @@ impl<'de> Deserialize<'de> for PackageEntry {
         if let Some(val) = vals.pop_front() {
             match val {
                 Vals::Str(reg) => {
-                    // Only set registry for npm packages, not git/github packages
                     if !is_git_or_github_package(&key) {
                         registry = Some(reg);
                     }
@@ -84,7 +109,6 @@ impl<'de> Deserialize<'de> for PackageEntry {
             }
         };
 
-        // Info will be next if we haven't already found it
         if info.is_none() {
             info = vals.pop_front().and_then(val_to_info);
         }
@@ -219,13 +243,12 @@ mod test {
         }
     );
 
-    // GitHub package fixture - should never have a registry field
     fixture!(
         github_pkg,
         PackageEntry,
         PackageEntry {
             ident: "@tanstack/react-store@github:TanStack/store#24a971c".into(),
-            registry: None, // GitHub packages must NOT have registry
+            registry: None,
             info: Some(PackageInfo {
                 dependencies: Some(("@tanstack/store".into(), "0.7.0".into()))
                     .into_iter()
@@ -238,16 +261,12 @@ mod test {
         }
     );
 
-    // GitHub package with CORRUPTED input (has empty string at position 1)
-    // This tests that the deserializer fix correctly ignores registry for github
-    // packages
     fixture!(
         github_pkg_corrupted_input,
         PackageEntry,
         PackageEntry {
             ident: "@tanstack/react-store@github:TanStack/store#24a971c".into(),
-            registry: None, /* Even with corrupted 4-element input, github packages must NOT have
-                             * registry */
+            registry: None,
             info: Some(PackageInfo {
                 dependencies: Some(("@tanstack/store".into(), "0.7.0".into()))
                     .into_iter()
@@ -260,13 +279,12 @@ mod test {
         }
     );
 
-    // Git package fixture - should never have a registry field
     fixture!(
         git_pkg,
         PackageEntry,
         PackageEntry {
             ident: "my-package@git+https://github.com/user/repo#abc123".into(),
-            registry: None, // Git packages must NOT have registry
+            registry: None,
             info: Some(PackageInfo {
                 dependencies: Some(("lodash".into(), "4.17.21".into()))
                     .into_iter()
@@ -279,7 +297,6 @@ mod test {
         }
     );
 
-    // File package fixture - 2-element array: [ident, info]
     fixture!(
         file_pkg,
         PackageEntry,
@@ -298,7 +315,6 @@ mod test {
         }
     );
 
-    // Link package fixture - 2-element array: [ident, info]
     fixture!(
         link_pkg,
         PackageEntry,

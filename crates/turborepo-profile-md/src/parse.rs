@@ -15,7 +15,7 @@ use serde_json::Value;
 /// - `args`: recorded span fields (when include_args is true)
 #[derive(Debug, Deserialize)]
 #[allow(dead_code)]
-pub struct TraceEvent {
+pub(crate) struct TraceEvent {
     pub ph: String,
     #[serde(default)]
     pub pid: Option<u64>,
@@ -39,7 +39,7 @@ pub struct TraceEvent {
     pub s: Option<String>,
 }
 
-pub fn parse_trace(contents: &str) -> Result<Vec<TraceEvent>, serde_json::Error> {
+pub(crate) fn parse_trace(contents: &str) -> Result<Vec<TraceEvent>, serde_json::Error> {
     serde_json::from_str(contents)
 }
 

@@ -8,7 +8,7 @@ use crate::{
     SubscriptionRegistry, WatchError, WatchIgnore, WatcherControl,
     backend::{
         allow_all_control_parents, prepare_cookie_dir,
-        recursive::{RecursivePolicy, RecursiveStarted, start_recursive},
+        recursive::{ControlWatchPolicy, RecursivePolicy, RecursiveStarted, start_recursive},
     },
 };
 
@@ -40,7 +40,7 @@ pub(crate) async fn start(
     registry: Arc<SubscriptionRegistry>,
     _watch_control_rx: ControlReceiver,
 ) -> Result<StartedWatcher, WatchError> {
-    prepare_cookie_dir(&cookie_dir).await?;
+    prepare_cookie_dir(&watch_root, &cookie_dir).await?;
     start_recursive(
         watch_root,
         cookie_dir,
@@ -50,7 +50,9 @@ pub(crate) async fn start(
         RecursivePolicy {
             watch_ancestors: true,
             ignore_startup_errors: false,
-            allow_control_parent: allow_all_control_parents,
+            control_watch: ControlWatchPolicy::ParentDirectories {
+                allow_parent: allow_all_control_parents,
+            },
         },
     )
     .await

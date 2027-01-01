@@ -27,7 +27,6 @@ export function getWorkspaceList({
     }
   }
 
-  // build final list with separators between groups
   let lastGroup: string | undefined;
   for (const workspace of workspacesForDisplay) {
     const group = getGroupFromWorkspace({ project, workspace });

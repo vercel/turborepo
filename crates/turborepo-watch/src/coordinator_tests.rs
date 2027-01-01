@@ -25,7 +25,6 @@ use turborepo_tracing::TurboSubscriber;
 
 use super::{Error, WatchClient};
 
-/// Records the task lifecycle events sinks receive, in the order they arrive.
 #[derive(Default)]
 struct TaskEventRecorder(Mutex<Vec<TaskEvent>>);
 
@@ -172,9 +171,6 @@ fn coordinator_coalesces_classified_events_before_starting_real_tasks() {
     .unwrap();
     opts.run_opts.output.presenter = turborepo_types::UIMode::Stream;
     let dispatches = Arc::new(AtomicUsize::new(0));
-    // Installed before the client so the client's own sinks cannot take the
-    // global slot: the run announces its task lists to every sink, and this is
-    // the one that checks the order they arrive in.
     let task_events = Arc::new(TaskEventRecorder::default());
     turborepo_log::init(Logger::new(vec![Box::new(task_events.clone())]))
         .expect("the watch tests install the global logger first");
@@ -186,11 +182,11 @@ fn coordinator_coalesces_classified_events_before_starting_real_tasks() {
             version: "test",
             managed_environment: None,
             root_config: None,
+            credential_provider: None,
         },
         Box::new(counted_none(dispatches.clone())),
         false,
-        CommandEventBuilder::new("watch"),
-        None,
+        CommandEventBuilder::new("watch", turborepo_telemetry::Telemetry::default()),
         &TurboSubscriber::new_with_verbosity(0, &color),
         0,
         None,
@@ -225,12 +221,10 @@ fn coordinator_coalesces_classified_events_before_starting_real_tasks() {
                 .send(PackageChangeEvent::Package {
                     name: PackageName::from("a"),
                     changed_files: Arc::new(HashSet::from([
-                        AnchoredSystemPathBuf::from_raw("packages/a/source.txt").unwrap(),
+                        AnchoredSystemPathBuf::try_from("packages/a/source.txt").unwrap(),
                     ])),
                 })
                 .unwrap();
-            // Poll the real collector and coordinator without letting idle time
-            // advance the clock or waiting for filesystem classification.
             let polled = poll_fn(|cx| Poll::Ready(start.as_mut().poll(cx))).await;
             if polled.is_ready() || !events.is_empty() {
                 tokio::time::resume();

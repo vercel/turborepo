@@ -1,38 +1,3 @@
-//! The rules `unconstrained-load` and `unconstrained-read`: references whose
-//! target the trace cannot bound.
-//!
-//! Both report the open uncertainty records of first-party files, as the floor
-//! report lists them ([`turborepo_trace_graph::FloorReport::sites`]): records
-//! that no scope, probe, name bound or hint covers, so that every test that
-//! reaches the file is selected on every change. `unconstrained-load` takes the
-//! records whose reference loads its target as code ([`Effect::Load`]:
-//! `import()`, `require`, workers, child processes); `unconstrained-read` those
-//! whose reference reads a file's contents ([`Effect::Read`]: file reads,
-//! directory listings, asset paths). Records that no reference raised
-//! ([`Effect::None`]: parse errors, task commands) belong to neither.
-//!
-//! `unconstrained-read` is off by default: in JavaScript and TypeScript a read
-//! with a computed path is bounded by other layers (the path-like strings of
-//! the code loaded with it, the package it runs for) and is not open; where it
-//! is open (other languages, `TURBO_TRACE_DEBUG_NAMES=0`) such reads are far
-//! more numerous than loads.
-//!
-//! The key of a finding is `<kind>/<origin>: <detail>`: the record without its
-//! line.
-//!
-//! "Cannot bound" is about the site. A layer that bounds an open load from the
-//! outside does not make the site constrained: in a workspace whose packages
-//! resolve only what they declare, a module load with an unknown target is held
-//! to the package of its file and of each test and to what those packages
-//! declare (`turborepo_trace_graph::loads`, [`Disposition::Declared`]; with
-//! `TURBO_TRACE_DEBUG_LOADS_STEP=0` to everything the test's package depends
-//! on) and is not on the floor. `unconstrained-load` keeps reporting
-//! these loads ([`bounded_loads`]): they are the loads an edit at the site
-//! would tighten. The finding has the same key as the open record it would be
-//! without that bound (a baseline written with the bound off, or in a hoisted
-//! workspace, stays valid), its message says what bounds it, and its cost is
-//! the tests that reach the site.
-
 use std::collections::HashMap;
 
 use anyhow::Result;
@@ -49,9 +14,6 @@ fn is_load(r: &FloorRecord) -> bool {
     r.class.effect == Effect::Load && !unresolved(r)
 }
 
-/// A record of what the test runner is configured with (plugins that are not
-/// modelled, a custom resolver: the detail starts with the configuration
-/// field), not of a specifier in the code.
 fn runner_level(r: &FloorRecord) -> bool {
     r.class.effect == Effect::Load
         && r.class.kind == UncertaintyKind::ConditionalResolution
@@ -59,8 +21,7 @@ fn runner_level(r: &FloorRecord) -> bool {
         && !r.detail.starts_with('\'')
 }
 
-/// `unconstrained-load`.
-pub fn loads(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
+pub(crate) fn loads(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
     let mut out = open_records(ctx, ctx.floor(), LOAD, is_load);
     if ctx.options.loads_declared {
         out.extend(bounded_loads(ctx));
@@ -68,14 +29,6 @@ pub fn loads(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
     Ok(at_configs(out))
 }
 
-/// A record of the framework pass about what a test runner may load (plugins
-/// that are not modelled, a custom resolver) sits on every test of the project,
-/// with line 0 and a detail that starts with the place in the runner's
-/// configuration that causes it (`<config>:<line> <field>: …`). Reported per
-/// test it is one finding per test file for one line of configuration; this
-/// makes it one finding at that line, whose key is the detail without the place
-/// (a key carries no line number) and whose cost adds up the tests that only it
-/// holds.
 fn at_configs(findings: Vec<Finding>) -> Vec<Finding> {
     let mut out: Vec<Finding> = Vec::new();
     for mut f in findings {
@@ -86,7 +39,6 @@ fn at_configs(findings: Vec<Finding>) -> Vec<Finding> {
                 let (at, rest) = detail.split_once(' ')?;
                 let (file, line) = at.rsplit_once(':')?;
                 let line: u32 = line.parse().ok()?;
-                // `<field>: <text>` follows the place.
                 rest.split_once(": ")?;
                 (line > 0 && file.contains('.')).then(|| {
                     (
@@ -106,8 +58,6 @@ fn at_configs(findings: Vec<Finding>) -> Vec<Finding> {
             .find(|o| o.rule == f.rule && o.file == file && o.line == line && o.key == key)
         {
             Some(o) => {
-                // The tests only this record holds add up (each is its own); the tests
-                // that reach any of them are at least the most one of them has.
                 if let (Some(a), Some(b)) = (&mut o.cost, f.cost) {
                     a.exclusive += b.exclusive;
                     a.reached = a.reached.max(b.reached).max(a.exclusive);
@@ -125,18 +75,13 @@ fn at_configs(findings: Vec<Finding>) -> Vec<Finding> {
     out
 }
 
-/// `unconstrained-read`.
-pub fn reads(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
+pub(crate) fn reads(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
     Ok(open_records(ctx, ctx.floor(), "unconstrained-read", |r| {
         r.class.effect == Effect::Read && !unresolved(r)
     }))
 }
 
-/// `unresolved-reference`: a literal path or module name that resolves to
-/// nothing and that nothing stands for. It is not a computed target (the code
-/// says what it means), so it is a rule of its own; in JavaScript such a
-/// reference is covered by the paths its resolution probed and never open.
-pub fn unresolved_references(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
+pub(crate) fn unresolved_references(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
     Ok(open_records(
         ctx,
         ctx.floor(),
@@ -149,13 +94,10 @@ fn unresolved(r: &FloorRecord) -> bool {
     r.class.kind == UncertaintyKind::UnresolvedSpecifier
 }
 
-/// The key of a record's finding: the record without its line.
 fn key(rec: &FloorRecord) -> String {
     format!("{}/{}: {}", rec.class.kind, rec.class.origin, rec.detail)
 }
 
-/// One finding per open record of `floor` that `keep` accepts, in files (a
-/// record on a task or on a directory listing has no line of code to point at).
 fn open_records(
     ctx: &Ctx<'_, '_>,
     floor: &FloorReport,
@@ -165,8 +107,6 @@ fn open_records(
     let g = ctx.derived;
     let mut out = Vec::new();
     for site in &floor.sites {
-        // The JavaScript extractor writes details as `<source text>; <label>
-        // <payload>`.
         let lang = g.lang(site.node);
         if lang.is_none() {
             continue;
@@ -192,17 +132,9 @@ fn open_records(
     out
 }
 
-/// The module loads with an unknown target that are not on the floor because
-/// the declared packages bound them ([`Disposition::Declared`]): one finding
-/// per record, as [`open_records`] reports it where that bound does not apply,
-/// with the bound in the message. The cost is taken from the floor without the
-/// bound ([`Ctx::floor_without_bounds`]): the tests that reach the site, and of
-/// those the ones that reach no other such site and no open one.
 fn bounded_loads(ctx: &Ctx<'_, '_>) -> Vec<Finding> {
     let g = ctx.derived;
     let mut out = Vec::new();
-    // The packages of the tests that reach each site (walked only if there is a
-    // finding).
     let mut by_node: Option<HashMap<NodeId, &BoundedSite>> = None;
     for site in &ctx.floor_without_bounds().sites {
         let lang = g.lang(site.node);
@@ -230,7 +162,6 @@ fn bounded_loads(ctx: &Ctx<'_, '_>) -> Vec<Finding> {
                 b.sites.iter().map(|s| (s.node, s)).collect()
             });
             let bound = if ctx.options.loads_step {
-                // One resolution step from where the load happens.
                 let mut loaders: Vec<PackageId> = Vec::new();
                 for f in ctx.engine.loading_files(site.node, ctx.options) {
                     if !loaders.contains(&g.package(f)) {
@@ -273,7 +204,6 @@ fn bounded_loads(ctx: &Ctx<'_, '_>) -> Vec<Finding> {
     out
 }
 
-/// `packages/a/`, or `the root package`.
 fn package_label<G: GraphView>(g: &G, p: PackageId) -> String {
     let root = g.package_info(p).root.trim_matches('/');
     if root.is_empty() || root == "." {
@@ -283,11 +213,6 @@ fn package_label<G: GraphView>(g: &G, p: PackageId) -> String {
     }
 }
 
-/// What bounds a load from outside its site, for the message: what one
-/// resolution step reaches from the packages of the files where the load
-/// happens (`loaders`, as labels; `reached` packages of `packages` in the
-/// repository), and from the package of each test. `tested`: a test reaches the
-/// site.
 fn step_text(loaders: &[String], reached: usize, packages: usize, tested: bool) -> String {
     let (who, declares) = match loaders {
         [one] => (one.clone(), "it declares"),
@@ -304,10 +229,6 @@ fn step_text(loaders: &[String], reached: usize, packages: usize, tested: bool) 
     )
 }
 
-/// [`step_text`] for the declared closure (`TURBO_TRACE_DEBUG_LOADS_STEP=0`):
-/// the packages that the package of each test that reaches the site depends on.
-/// `site`: the tests that reach it (`None`: no test does); `packages`: the
-/// first-party packages of the repository.
 fn bound_text(
     site: Option<&BoundedSite>,
     packages: usize,
@@ -340,7 +261,6 @@ fn bound_text(
     }
 }
 
-/// The payload a detail carries after `label` (`…; parameter exports.load#0`).
 fn payload<'a>(detail: &'a str, label: &str) -> Option<&'a str> {
     detail
         .split("; ")
@@ -349,7 +269,6 @@ fn payload<'a>(detail: &'a str, label: &str) -> Option<&'a str> {
         .filter(|p| !p.is_empty())
 }
 
-/// The first `max` characters of `s`, with `…` if something was cut.
 fn short(s: &str, max: usize) -> String {
     let mut out: String = s.chars().take(max).collect();
     if out.len() < s.len() {
@@ -365,8 +284,6 @@ fn is_identifier(s: &str) -> bool {
         && !s.starts_with(|c: char| c.is_ascii_digit())
 }
 
-/// What makes the record unbounded, in one line. `js`: the detail starts with
-/// the source text of the specifier.
 fn message(rec: &FloorRecord, js: bool) -> String {
     let load = rec.class.effect == Effect::Load;
     let (what, anything, bound) = if load {
@@ -395,16 +312,12 @@ fn message(rec: &FloorRecord, js: bool) -> String {
                 short(detail, 120)
             );
         }
-        // What the test runner is configured with: plugins that are not modelled, a custom
-        // resolver (the detail starts with the configuration field).
         UncertaintyKind::ConditionalResolution if runner_level(rec) => {
             return format!(
                 "{}: the test runner may load another module than the one turbo trace sees",
                 short(detail, 160)
             );
         }
-        // A prefix or a check was recognized, but what it names is not expanded: it matches
-        // too many files, or a module mapper may apply to it.
         UncertaintyKind::PatternTooBroad | UncertaintyKind::ConditionalResolution if load => {
             return format!(
                 "the load is held to a pattern that is not expanded ({}): the prefix names too \
@@ -427,7 +340,6 @@ fn message(rec: &FloorRecord, js: bool) -> String {
     } else {
         "the path".to_owned()
     };
-    // Details of other languages are prose: quoted after the phrase.
     let quoted = if js {
         String::new()
     } else {
@@ -504,8 +416,6 @@ const RUNNER_REPLACE: &str = "or configure it where turbo trace reads it (an ali
                               mapper with literal targets), or add an inline suppression with a \
                               reason";
 
-/// The fix of a record: for what the test runner is configured with there is no
-/// specifier in the code to change ([`runner_level`]); otherwise [`fix`].
 fn fix_of(rec: &FloorRecord, lang: Option<&str>) -> String {
     if runner_level(rec) {
         return format!("{RUNNER_DECLARE}\n{RUNNER_REPLACE}");
@@ -513,18 +423,12 @@ fn fix_of(rec: &FloorRecord, lang: Option<&str>) -> String {
     fix(rec.class.effect, rec.class.kind, rec.class.origin, lang)
 }
 
-/// The fix patterns that fit the origin best, most preferred first: two lines.
-/// The four patterns for loads, in their general order of preference: a literal
-/// prefix, a check before the load, a literal table, and as the last resort a
-/// hint or a suppression. The check and the table are what the JavaScript
-/// analysis recognizes; other languages get the prefix in their own syntax.
 fn fix(effect: Effect, kind: UncertaintyKind, origin: Origin, lang: Option<&str>) -> String {
     let load = effect == Effect::Load;
     if kind == UncertaintyKind::UnresolvedSpecifier {
         return format!("{UNRESOLVED}\n{LAST_RESORT}");
     }
     match (lang, load) {
-        // The site already has a prefix: it is the prefix that has to change.
         (Some("js"), true)
             if matches!(
                 kind,
@@ -541,11 +445,9 @@ fn fix(effect: Effect, kind: UncertaintyKind, origin: Origin, lang: Option<&str>
         (_, false) => return format!("{ANY_READ_PREFIX}\n{LAST_RESORT}"),
     }
     match origin {
-        // A value of the code itself: keep it, and say where it points.
         Origin::Param | Origin::Imported | Origin::Call => {
             format!("{LOAD_PREFIX}\nor {LOAD_CHECK}")
         }
-        // A value from outside the code selects one of the modules the code knows.
         Origin::Env | Origin::Argv | Origin::Data => format!("{LOAD_TABLE}\nor {LOAD_PREFIX}"),
         Origin::Cwd | Origin::Unknown => format!("{LOAD_PREFIX}\n{LAST_RESORT}"),
     }
@@ -639,7 +541,6 @@ mod tests {
             "the specifier `process.cwd() + '/src/routes'` is relative to the working directory: \
              what it loads depends on where the process is started"
         );
-        // A read; another language (the detail is prose); another kind.
         assert_eq!(
             message(
                 &rec(
@@ -739,8 +640,6 @@ mod tests {
             first(Effect::Load, Some("shell")).starts_with("give the loaded path a literal prefix")
         );
         assert!(first(Effect::Read, None).starts_with("give the path a literal prefix"));
-        // What the runner is configured with has no specifier to change; a pattern in
-        // the code that a mapper may apply to has.
         let conditional = UncertaintyKind::ConditionalResolution;
         let of = |detail: &str| {
             let f = fix_of(

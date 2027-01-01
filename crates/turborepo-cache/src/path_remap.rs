@@ -186,15 +186,21 @@ mod tests {
                 .map(|()| {
                     *self.bytes.lock().unwrap() = Some(out);
                 })
-                .map_err(|e| CacheError::from(cache_archive::Error::from(e)));
+                .map_err(|source| {
+                    CacheError::from(cache_archive::Error::IO {
+                        operation: "put_from_reader",
+                        source,
+                        backtrace: std::backtrace::Backtrace::capture(),
+                    })
+                });
             Box::pin(std::future::ready(res))
         }
     }
 
     #[test]
     fn single_validation_rejects_empty_and_git_paths() -> Result<()> {
-        let valid = AnchoredSystemPathBuf::from_raw("apps/web/.turbo/turbo-build.log")?;
-        let empty = AnchoredSystemPathBuf::from_raw("")?;
+        let valid = AnchoredSystemPathBuf::try_from("apps/web/.turbo/turbo-build.log")?;
+        let empty = AnchoredSystemPathBuf::try_from("")?;
         assert!(matches!(
             ArchivePathRemap::single(empty.clone(), valid.clone()),
             Err(CacheError::Archive(cache_archive::Error::InvalidRemapPath(
@@ -208,7 +214,7 @@ mod tests {
             )))
         ));
 
-        let git_path = AnchoredSystemPathBuf::from_raw(".git/hooks/pre-commit")?;
+        let git_path = AnchoredSystemPathBuf::try_from(".git/hooks/pre-commit")?;
         assert!(matches!(
             ArchivePathRemap::single(git_path.clone(), valid.clone()),
             Err(CacheError::Archive(cache_archive::Error::GitMetadataWrite(
@@ -230,11 +236,11 @@ mod tests {
     #[tokio::test]
     async fn round_trip_local_only_and_multi_store_preserve_wire_format_and_avoid_package_turbo_dir()
     -> Result<()> {
-        let log_disk = AnchoredSystemPathBuf::from_raw(
+        let log_disk = AnchoredSystemPathBuf::try_from(
             ".turbo/task-logs/turbo-web-build-deadbeef01234567.log",
         )?;
-        let log_archive = AnchoredSystemPathBuf::from_raw("apps/web/.turbo/turbo-build.log")?;
-        let dist_file = AnchoredSystemPathBuf::from_raw("apps/web/dist/index.js")?;
+        let log_archive = AnchoredSystemPathBuf::try_from("apps/web/.turbo/turbo-build.log")?;
+        let dist_file = AnchoredSystemPathBuf::try_from("apps/web/dist/index.js")?;
         let remap = ArchivePathRemap::single(log_disk.clone(), log_archive.clone())?;
 
         for multi_store in [false, true] {
@@ -313,11 +319,11 @@ mod tests {
         let cache_dir = tempdir()?;
         let cache_root = AbsoluteSystemPathBuf::try_from(cache_dir.path())?;
 
-        let log_disk = AnchoredSystemPathBuf::from_raw(
+        let log_disk = AnchoredSystemPathBuf::try_from(
             ".turbo/task-logs/turbo-web-build-deadbeef01234567.log",
         )?;
-        let log_archive = AnchoredSystemPathBuf::from_raw("apps/web/.turbo/turbo-build.log")?;
-        let dist_file = AnchoredSystemPathBuf::from_raw("apps/web/dist/index.js")?;
+        let log_archive = AnchoredSystemPathBuf::try_from("apps/web/.turbo/turbo-build.log")?;
+        let dist_file = AnchoredSystemPathBuf::try_from("apps/web/dist/index.js")?;
         let remap = ArchivePathRemap::single(log_disk.clone(), log_archive.clone())?;
 
         repo_root.resolve(&log_archive).ensure_dir()?;
@@ -391,7 +397,7 @@ mod tests {
                 .is_none()
         );
         let other_remap = ArchivePathRemap::single(
-            AnchoredSystemPathBuf::from_raw(
+            AnchoredSystemPathBuf::try_from(
                 ".turbo/task-logs/turbo-other-build-0000000000000000.log",
             )?,
             log_archive.clone(),
@@ -408,11 +414,11 @@ mod tests {
         let cache_dir = tempdir()?;
         let cache_root = AbsoluteSystemPathBuf::try_from(cache_dir.path())?;
 
-        let log_disk = AnchoredSystemPathBuf::from_raw(
+        let log_disk = AnchoredSystemPathBuf::try_from(
             ".turbo/task-logs/turbo-web-build-deadbeef01234567.log",
         )?;
-        let log_archive = AnchoredSystemPathBuf::from_raw("apps/web/.turbo/turbo-build.log")?;
-        let dist_file = AnchoredSystemPathBuf::from_raw("apps/web/dist/index.js")?;
+        let log_archive = AnchoredSystemPathBuf::try_from("apps/web/.turbo/turbo-build.log")?;
+        let dist_file = AnchoredSystemPathBuf::try_from("apps/web/dist/index.js")?;
         let remap = ArchivePathRemap::single(log_disk.clone(), log_archive.clone())?;
 
         repo_root.resolve(&log_disk).ensure_dir()?;
@@ -475,10 +481,10 @@ mod tests {
         let cache_dir = tempdir()?;
         let cache_root = AbsoluteSystemPathBuf::try_from(cache_dir.path())?;
 
-        let log_disk = AnchoredSystemPathBuf::from_raw(
+        let log_disk = AnchoredSystemPathBuf::try_from(
             ".turbo/task-logs/turbo-web-build-deadbeef01234567.log",
         )?;
-        let log_archive = AnchoredSystemPathBuf::from_raw("apps/web/.turbo/turbo-build.log")?;
+        let log_archive = AnchoredSystemPathBuf::try_from("apps/web/.turbo/turbo-build.log")?;
         let remap = ArchivePathRemap::single(log_disk.clone(), log_archive.clone())?;
 
         repo_root.resolve(&log_disk).ensure_dir()?;
@@ -530,10 +536,10 @@ mod tests {
         let repo = tempdir()?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo.path())?;
 
-        let log_disk = AnchoredSystemPathBuf::from_raw(
+        let log_disk = AnchoredSystemPathBuf::try_from(
             ".turbo/task-logs/turbo-web-build-deadbeef01234567.log",
         )?;
-        let log_archive = AnchoredSystemPathBuf::from_raw("apps/web/.turbo/turbo-build.log")?;
+        let log_archive = AnchoredSystemPathBuf::try_from("apps/web/.turbo/turbo-build.log")?;
         let remap = ArchivePathRemap::single(log_disk.clone(), log_archive.clone())?;
 
         repo_root.resolve(&log_disk).ensure_dir()?;
@@ -579,10 +585,10 @@ mod tests {
 
     #[test]
     fn conflicting_restore_destination_rejects_duplicate_and_symlink_collisions() -> Result<()> {
-        let log_disk = AnchoredSystemPathBuf::from_raw(
+        let log_disk = AnchoredSystemPathBuf::try_from(
             ".turbo/task-logs/turbo-web-build-deadbeef01234567.log",
         )?;
-        let log_archive = AnchoredSystemPathBuf::from_raw("apps/web/.turbo/turbo-build.log")?;
+        let log_archive = AnchoredSystemPathBuf::try_from("apps/web/.turbo/turbo-build.log")?;
         let remap = ArchivePathRemap::single(log_disk.clone(), log_archive.clone())?;
 
         let build_tar = |entries: Vec<(&str, tar::EntryType, Option<&str>, &[u8])>| -> Vec<u8> {

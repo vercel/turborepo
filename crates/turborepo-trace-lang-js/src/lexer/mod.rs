@@ -173,37 +173,22 @@ impl Dialect {
     }
 }
 
-/// Token kinds. Punctuators the recognizer or the regex rule care about have
-/// their own kind; all other operators are [`TokKind::Op`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
 #[allow(missing_docs)]
 pub enum TokKind {
-    /// End of input (also the "previous token" at the start of input).
     #[default]
     Eof,
-    /// Identifier or keyword (see [`Token::kw`]).
     Ident,
-    /// `#name`.
     PrivateName,
-    /// `'...'` or `"..."`.
     Str,
-    /// A template literal without substitutions.
     Template,
-    /// `` `...${ ``.
     TemplateHead,
-    /// `}...${`.
     TemplateMiddle,
-    /// `` }...` ``.
     TemplateTail,
-    /// `/.../flags`.
     Regex,
-    /// Numeric literal, including separators, bigint suffix, hex/octal/binary.
     Number,
-    /// End of a complete JSX element (span: its closing tag); a value.
     Jsx,
-    /// A `///` comment before any code (a TypeScript triple-slash directive
-    /// candidate). Never the "previous token".
     TripleSlash,
     LParen,
     RParen,
@@ -212,29 +197,47 @@ pub enum TokKind {
     LBracket,
     RBracket,
     Dot,
-    /// `?.`
     OptChain,
-    /// `...`
     Ellipsis,
     Semi,
     Comma,
     Colon,
     Question,
-    /// `=`
     Assign,
-    /// `=>`
     Arrow,
     Lt,
     Gt,
     Bang,
     Star,
-    /// `++` or `--`
     IncDec,
     At,
     Hash,
-    /// Any other operator.
     Op,
 }
+
+/// JavaScript's bracket token pairs for a depth walk: any closer closes the
+/// innermost opener, whatever its kind.
+pub const DEPTH_BRACKETS: turborepo_trace_core::lexkit::brackets::Brackets<TokKind> =
+    turborepo_trace_core::lexkit::brackets::Brackets::new(&[
+        (TokKind::LParen, TokKind::RParen),
+        (TokKind::LBracket, TokKind::RBracket),
+        (TokKind::LBrace, TokKind::RBrace),
+        (TokKind::TemplateHead, TokKind::TemplateTail),
+    ])
+    .recovery(turborepo_trace_core::lexkit::brackets::Recovery::Depth);
+
+/// JavaScript's bracket token pairs for a balanced scan: a mismatched closer or
+/// an unclosed opener rejects the walk, and a template middle continues its
+/// head.
+pub const PAIRED_BRACKETS: turborepo_trace_core::lexkit::brackets::Brackets<TokKind> =
+    turborepo_trace_core::lexkit::brackets::Brackets::new(&[
+        (TokKind::LParen, TokKind::RParen),
+        (TokKind::LBracket, TokKind::RBracket),
+        (TokKind::LBrace, TokKind::RBrace),
+        (TokKind::TemplateHead, TokKind::TemplateTail),
+    ])
+    .recovery(turborepo_trace_core::lexkit::brackets::Recovery::Fail)
+    .continues(&[(TokKind::TemplateMiddle, TokKind::TemplateHead)]);
 
 /// Token flag: inside a `try { ... }` block (at any depth).
 pub const IN_TRY: u8 = 1 << 0;
@@ -305,8 +308,6 @@ impl Token {
     }
 }
 
-/// Index of the next JavaScript line terminator at or after `from`
-/// (`\n`, `\r`, U+2028, U+2029), or `src.len()`.
 pub(crate) fn line_terminator_at(src: &[u8], from: usize) -> usize {
     let mut i = from;
     while i < src.len() {
@@ -324,7 +325,6 @@ pub(crate) fn line_terminator_at(src: &[u8], from: usize) -> usize {
     src.len()
 }
 
-/// How many JavaScript line terminators `src` contains.
 pub(crate) fn count_line_terminators(src: &[u8]) -> u32 {
     let mut n = 0u32;
     let mut i = 0usize;
@@ -339,9 +339,6 @@ pub(crate) fn count_line_terminators(src: &[u8]) -> u32 {
     n
 }
 
-/// The offset just past the `*/` that closes a block comment whose body starts
-/// at `from`. A `memchr` loop: cheaper than building a `memmem` searcher for
-/// the short comments (`/*#__PURE__*/`) that fill bundles.
 #[inline]
 fn block_comment_end(src: &[u8], from: usize) -> Option<usize> {
     let mut i = from;
@@ -355,11 +352,6 @@ fn block_comment_end(src: &[u8], from: usize) -> Option<usize> {
     None
 }
 
-/// The offset just past the `>` that closes the TypeScript type argument list
-/// whose `<` is at `lt` (`<A, B<C>, (x: D) => E, { f: 'g>' }>`), or `None` if
-/// the brackets do not balance before the end of input. One forward pass: angle
-/// brackets count only outside `( [ {` (inside, they are balanced or part of
-/// `=>`), and strings, template literal types and comments are skipped.
 fn jsx_type_args_end(
     src: &[u8],
     lt: usize,
@@ -380,7 +372,6 @@ fn jsx_type_args_end(
                     return Some((i, comments));
                 }
             }
-            // `=>` of a function type.
             b'=' if src.get(i) == Some(&b'>') => i += 1,
             b'(' | b'[' | b'{' => nest += 1,
             b')' | b']' | b'}' => nest = nest.checked_sub(1)?,
@@ -423,22 +414,14 @@ fn jsx_type_args_end(
                 }
                 _ => {}
             },
-            // A statement end: these were not type arguments.
             b';' if nest == 0 => return None,
             _ => {}
         }
     }
 }
 
-/// How far [`generic_function_type`] looks for the `)` of a parameter list. A
-/// bound keeps the lookahead linear in total: every `<` in expression position
-/// pays at most this much.
 const PARAMS_LOOKAHEAD: usize = 2048;
 
-/// Whether the bytes at `i` (just past `<T>`) are a parenthesized list followed
-/// by `=>`: `(x: T, f: (y: U) => V) => R`. Only parentheses are counted, so
-/// apostrophes and braces in JSX text (`<b>(don't {x})</b>`) cannot mislead it,
-/// and a closing tag ends the search.
 fn generic_function_type(src: &[u8], mut i: usize) -> bool {
     while src.get(i).is_some_and(|c| c.is_ascii_whitespace()) {
         i += 1;
@@ -461,7 +444,6 @@ fn generic_function_type(src: &[u8], mut i: usize) -> bool {
                     return src[i..].starts_with(b"=>");
                 }
             }
-            // A closing tag: text of an element (`x = <b>(</b>) => 1` is not a type).
             b'<' if src.get(i + 1) == Some(&b'/') => return false,
             _ => {}
         }
@@ -470,56 +452,35 @@ fn generic_function_type(src: &[u8], mut i: usize) -> bool {
     false
 }
 
-/// What an entry on the context stack is.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum CtxKind {
-    /// `(`.
     Paren,
-    /// `(` after `if`, `while`, `for`, `for await`, `with`: a statement follows
-    /// its `)`.
     ParenCond,
-    /// `[`.
     Bracket,
-    /// `{` opening a block.
     Block,
-    /// `{` opening a `try` block.
     TryBlock,
-    /// `{` opening an object literal (or other expression-level braces).
     Object,
-    /// `${` in a template literal.
     Template,
-    /// `{` in a JSX tag (attribute value or spread).
     JsxAttr,
-    /// `{` in JSX children.
     JsxChild,
-    /// Inside a JSX opening tag (name and attributes).
     JsxTag,
-    /// Inside a JSX element's children.
     JsxChildren,
 }
 
 #[derive(Copy, Clone, Debug)]
 struct Ctx {
     kind: CtxKind,
-    /// Open `?` count of the enclosing context, restored on pop.
     saved_ternary: u32,
-    /// This `{` is a `function` body. The saved flags are the enclosing body's.
     fn_body: bool,
     saved_async: bool,
     saved_gen: bool,
-    /// `for (` / `for await (` head: 0 none, 1 before the LHS, 2 LHS seen, 3
-    /// past `of` / `in` or a C-style `;`.
     for_phase: u8,
-    /// This frame opened the current for-head. `saved_for` is the outer one.
     opens_for: bool,
     saved_for: Option<u32>,
 }
 
-/// `for (` head: no binding yet.
 const FOR_START: u8 = 1;
-/// `for (` head: a binding or left-hand side has been seen.
 const FOR_LHS: u8 = 2;
-/// `for (` head: past the `of` / `in`, or a C-style `for (;;)`.
 const FOR_RHS: u8 = 3;
 
 /// The lexer. See the module documentation.
@@ -529,10 +490,7 @@ pub struct Lexer<'s> {
     pos: usize,
     dialect: Dialect,
     stack: Vec<Ctx>,
-    /// Whether the top of `stack` is a JSX tag or children context (cached
-    /// mode).
     jsx_top: bool,
-    /// Open `?` (ternary or optional marker) count in the current context.
     ternary: u32,
     try_depth: u32,
     last: TokKind,
@@ -542,54 +500,28 @@ pub struct Lexer<'s> {
     last_brace_block: bool,
     last_bang_postfix: bool,
     last_colon_ternary: bool,
-    /// A `case` / `default` label is open (its `:` is not a type annotation).
     case_pending: bool,
-    /// The last `:` closed a `case` / `default` label.
     last_colon_case: bool,
     newline: bool,
     done: bool,
     jsx_failed: bool,
-    /// A `<` after a tag name was not a type argument list (see
-    /// [`Lexer::open_jsx_tag`]).
     jsx_type_args_failed: bool,
     error: Option<Uncertainty>,
-    /// Whether comments are collected while lexing.
     collect_comments: bool,
-    /// Comments seen so far, in source order (empty unless collected).
     comments: Vec<Comment>,
-    /// The lowest context depth reached since [`Lexer::reset_low_water`].
     low_water: usize,
-    /// Dynamic trigger words: bit `min(len, 15)` of entry `first byte` (see
-    /// [`Lexer::add_trigger_word`]).
     dyn_filter: Option<Box<[u16; 256]>>,
-    /// Use the block skim (`skim.rs`) in [`Lexer::next_matching_top`]; off
-    /// selects the per-token reference path.
     fast_skim: bool,
-    /// The `(mask, top_mask)` that `skim_filter` was built for.
     skim_key: Option<(u64, u64)>,
-    /// Words the block skim must look at: bit `min(len, 15)` of entry `first
-    /// byte`.
     skim_filter: [u16; 256],
-    /// The first bytes with a non-empty `skim_filter` entry.
     skim_first: turborepo_trace_core::lexkit::blocks::ByteSet,
-    /// The second bytes of the words in `skim_filter`.
     skim_second: turborepo_trace_core::lexkit::blocks::ByteSet,
-    /// The first bytes of one-byte dynamic trigger words (they have no second
-    /// byte).
     skim_short_first: turborepo_trace_core::lexkit::blocks::ByteSet,
-    /// Second bytes of dynamic trigger words (a 256-bit set).
     dyn_second: [u64; 4],
-    /// `function` seen, waiting for its body. `(async, generator)`.
     pending_fn: Option<(bool, bool)>,
-    /// The previous identifier may be followed by an expression (a regex).
     last_expr_follows: bool,
-    /// The previous identifier is `await` outside a function: a following `/`
-    /// is division, and the file is uncertain rather than a hidden regex.
     last_slash_ambiguous: bool,
-    /// Stack index of the innermost `for (` head. `None` outside one.
     for_index: Option<u32>,
-    /// Innermost function body, if any: how many, and whether it is async or a
-    /// generator. Updated on push and pop, never by scanning the stack.
     fn_depth: u32,
     in_async: bool,
     in_gen: bool,
@@ -597,7 +529,6 @@ pub struct Lexer<'s> {
 
 #[cfg(test)]
 thread_local! {
-    /// Test hook: new lexers use the per-token reference skim.
     pub(crate) static REFERENCE_SKIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -657,9 +588,6 @@ impl<'s> Lexer<'s> {
         }
     }
 
-    /// Selects the per-token reference implementation of
-    /// [`Lexer::next_matching_top`] instead of the block skim. Both return
-    /// identical tokens; this exists for differential tests and fuzzing.
     #[doc(hidden)]
     pub fn set_reference_skim(&mut self, on: bool) {
         self.fast_skim = !on;
@@ -723,17 +651,14 @@ impl<'s> Lexer<'s> {
         self.error.take()
     }
 
-    /// Collect comments as lexing proceeds ([`Lexer::take_comments`]).
     pub(crate) fn collect_comments(&mut self) {
         self.collect_comments = true;
     }
 
-    /// Takes the collected comments, in source order.
     pub(crate) fn take_comments(&mut self) -> Vec<Comment> {
         std::mem::take(&mut self.comments)
     }
 
-    /// Records a line comment `start..end` (the delimiter is `//`).
     #[inline]
     fn record_line_comment(&mut self, start: usize, end: usize) {
         if self.collect_comments {
@@ -745,8 +670,6 @@ impl<'s> Lexer<'s> {
         }
     }
 
-    /// Records a block comment `start..end`; `closed` says whether the
-    /// closing `*/` is inside the span.
     #[inline]
     fn record_block_comment(&mut self, start: usize, end: usize, closed: bool) {
         if self.collect_comments {
@@ -791,7 +714,6 @@ impl<'s> Lexer<'s> {
         }
     }
 
-    /// Whether a `{` here opens a block (rather than an object literal).
     #[inline(always)]
     fn brace_is_block(&self) -> bool {
         let top = self.stack.last().map(|c| c.kind);
@@ -802,14 +724,9 @@ impl<'s> Lexer<'s> {
             TokKind::LBrace => matches!(top, None | Some(CtxKind::Block | CtxKind::TryBlock)),
             TokKind::Colon => !(self.last_colon_ternary || top == Some(CtxKind::Object)),
             TokKind::Ident => {
-                // `(): void {` is a TypeScript return type, not `void {}`.
-                // `of` / `await` / `yield` open an object only in the role that
-                // starts an expression (`for (x of {})`, `await {}`).
                 let object = self.last_expr_follows && !matches!(self.last_kw, Kw::Do | Kw::Else);
                 !object || (self.dialect.ts && self.last_kw == Kw::Void)
             }
-            // Values followed by `{`: a new statement after ASI, or a TypeScript type
-            // (`(): Promise<T> {`, `(): string[] {`, `(): 'a' {`).
             TokKind::Gt => self.dialect.ts,
             TokKind::PrivateName
             | TokKind::Number
@@ -859,8 +776,6 @@ impl<'s> Lexer<'s> {
             self.in_async = c.saved_async;
             self.in_gen = c.saved_gen;
         }
-        // Code contexts (brackets, braces, `${`) are only pushed in code mode, so
-        // popping one returns to code mode.
         self.jsx_top = matches!(
             c.kind,
             CtxKind::JsxAttr | CtxKind::JsxChild | CtxKind::JsxTag | CtxKind::JsxChildren
@@ -874,8 +789,6 @@ impl<'s> Lexer<'s> {
         self.stack.last().map(|c| c.kind)
     }
 
-    /// Builds a token ending at `self.pos` and makes it the previous
-    /// significant token.
     #[inline(always)]
     fn tok(&mut self, kind: TokKind, start: usize, depth: usize, kw: Kw, flags: u8) -> Token {
         let flags = flags
@@ -893,8 +806,6 @@ impl<'s> Lexer<'s> {
         }
     }
 
-    /// Makes a token of `kind` the previous significant token without building
-    /// it (the state part of [`Lexer::tok`]).
     #[inline(always)]
     fn commit(&mut self, kind: TokKind, kw: Kw) {
         if kind == TokKind::Ident {
@@ -914,8 +825,6 @@ impl<'s> Lexer<'s> {
         self.last_kw = kw;
     }
 
-    /// Whether `of` here is the keyword of a `for`-`of` head (a regex may
-    /// follow it). `of` after `var` / `let` / `const` is the binding name.
     fn of_is_keyword(&self) -> bool {
         let Some(i) = self.for_index else {
             return false;
@@ -926,7 +835,6 @@ impl<'s> Lexer<'s> {
             && !matches!(self.last_kw, Kw::Const | Kw::Let | Kw::Var)
     }
 
-    /// `(expr may follow, slash is ambiguous)`.
     fn ident_role(&self, kw: Kw) -> (bool, bool) {
         match kw {
             Kw::Of => (self.of_is_keyword(), false),
@@ -978,7 +886,6 @@ impl<'s> Lexer<'s> {
         self.stack[i].for_phase = next;
     }
 
-    /// `async` immediately before the `function` at `start`, ignoring spaces.
     fn async_before(&self, start: usize) -> bool {
         let src = self.src;
         let mut i = start;
@@ -989,7 +896,6 @@ impl<'s> Lexer<'s> {
         i >= n && &src[i - n..i] == b"async" && (i == n || !IDENT[src[i - n - 1] as usize])
     }
 
-    /// `*` immediately after the `function` keyword (a generator).
     fn star_after(&self, end: usize) -> bool {
         let src = self.src;
         let mut i = end;
@@ -1003,7 +909,6 @@ impl<'s> Lexer<'s> {
         self.pending_fn = Some((self.async_before(start), self.star_after(end)));
     }
 
-    /// Context bookkeeping for a `(` (already consumed).
     #[inline(always)]
     fn open_paren(&mut self) {
         let kind = self.paren_kind();
@@ -1015,8 +920,6 @@ impl<'s> Lexer<'s> {
         }
     }
 
-    /// The paren just pushed is a `for` / `for await` head. O(1): the index is
-    /// stored, not searched.
     pub(super) fn arm_for_head(&mut self) {
         let idx = self.stack.len() as u32 - 1;
         if let Some(top) = self.stack.last_mut() {
@@ -1027,7 +930,6 @@ impl<'s> Lexer<'s> {
         self.for_index = Some(idx);
     }
 
-    /// The context a `(` here opens.
     #[inline(always)]
     fn paren_kind(&self) -> CtxKind {
         let cond = matches!(self.last_kw, Kw::If | Kw::While | Kw::For | Kw::With)
@@ -1040,7 +942,6 @@ impl<'s> Lexer<'s> {
         }
     }
 
-    /// Context bookkeeping for a `{` (already consumed).
     #[inline(always)]
     fn open_brace(&mut self) {
         let kind = if self.last == TokKind::Ident && self.last_kw == Kw::Try {
@@ -1067,7 +968,6 @@ impl<'s> Lexer<'s> {
         }
     }
 
-    /// Ternary / `case` bookkeeping for a `:`.
     #[inline(always)]
     fn colon(&mut self) {
         self.last_colon_ternary = self.ternary > 0;
@@ -1080,7 +980,6 @@ impl<'s> Lexer<'s> {
         }
     }
 
-    /// Context bookkeeping for the `)` at `start` (already consumed).
     #[inline(always)]
     fn close_paren(&mut self, start: usize) {
         let cond = self.close(
@@ -1125,9 +1024,6 @@ impl<'s> Lexer<'s> {
         self.next_token_inline()
     }
 
-    /// [`Lexer::next_token`], inlined into the hot loop of
-    /// [`Lexer::next_matching`] so the per-token work runs without a call
-    /// boundary.
     #[inline(always)]
     fn next_token_inline(&mut self) -> Token {
         loop {
@@ -1147,17 +1043,13 @@ impl<'s> Lexer<'s> {
         }
     }
 
-    /// Lexes one token in code mode. Returns `None` when the mode changed
-    /// without a token (entering JSX).
     #[inline(always)]
     fn normal(&mut self) -> Option<Token> {
         let src = self.src;
-        // Whitespace and comments.
         loop {
             let Some(&b) = src.get(self.pos) else {
                 return Some(self.eof());
             };
-            // Fast path: identifiers are the most common token.
             if IDENT_START_ASCII[b as usize] {
                 return Some(self.ident(self.pos));
             }
@@ -1173,7 +1065,6 @@ impl<'s> Lexer<'s> {
                         let end = line_terminator_at(src, start);
                         self.pos = end;
                         self.record_line_comment(start, end);
-                        // Only before any code: `last` is still the start-of-input marker.
                         if self.last == TokKind::Eof && src.get(start + 2) == Some(&b'/') {
                             return Some(Token {
                                 start: start as u32,
@@ -1292,7 +1183,6 @@ impl<'s> Lexer<'s> {
                 (Some(b'='), Some(b'=')) => self.punct(start, 3, TokKind::Op),
                 (Some(b'='), _) => self.punct(start, 2, TokKind::Op),
                 _ => {
-                    // Glued to the previous token: no whitespace or comment in between.
                     let glued = start > 0
                         && !matches!(
                             src[start - 1],
@@ -1372,7 +1262,6 @@ impl<'s> Lexer<'s> {
                     self.punct(start, 1, TokKind::Hash)
                 }
             }
-            // `~`, control bytes, stray bytes: an operator-like token.
             _ => self.punct(start, 1, TokKind::Op),
         };
         Some(t)
@@ -1395,7 +1284,6 @@ impl<'s> Lexer<'s> {
             {
                 i += 1;
             }
-            // A non-ASCII byte continues the identifier unless it starts whitespace.
             match src.get(i) {
                 Some(&c) if c >= 0x80 && unicode_ws_len(&src[i..]) == 0 => i += 1,
                 _ => break,
@@ -1441,8 +1329,6 @@ impl<'s> Lexer<'s> {
     /// the same tokens as filtering the full token stream.
     #[inline(never)]
     pub fn next_matching_top(&mut self, mask: u64, top_mask: u64) -> Token {
-        // Bit 0 (`Kw::None`) means "may be a dynamic trigger word"; it is never a
-        // keyword.
         let mask = if self.dyn_filter.is_some() {
             mask | 1
         } else {
@@ -1456,14 +1342,8 @@ impl<'s> Lexer<'s> {
         }
     }
 
-    /// The per-token implementation of [`Lexer::next_matching_top`] (masks
-    /// normalized).
     fn next_matching_reference(&mut self, mask: u64, top_mask: u64) -> Token {
         let src = self.src;
-        // `done` implies JSX mode or the end of input (see `jsx_fail`), so it needs no
-        // separate check. JSX mode can only be entered or re-entered by the full lexer
-        // (`<` in expression position, a `}` closing a JSX expression container), so
-        // `jsx_top` is checked on entry and after delegating.
         'outer: loop {
             while self.jsx_top {
                 let t = self.next_token_inline();
@@ -1547,7 +1427,6 @@ impl<'s> Lexer<'s> {
                         Some(CtxKind::Block | CtxKind::TryBlock | CtxKind::Object)
                     ) =>
                     {
-                        // Same as the fast path of `close_brace`.
                         let k = self.top();
                         self.pos += 1;
                         self.pop();
@@ -1583,7 +1462,6 @@ impl<'s> Lexer<'s> {
         }
     }
 
-    /// Whether a token from the full lexer stops [`Lexer::next_matching_top`].
     #[inline(always)]
     fn is_match(&self, t: &Token, mask: u64, top_mask: u64) -> bool {
         match t.kind {
@@ -1597,9 +1475,6 @@ impl<'s> Lexer<'s> {
         }
     }
 
-    /// The dynamic-trigger filter for the identifier at `start..end`
-    /// (non-empty, in range): first byte and length, plus the second byte
-    /// for longer words.
     #[inline(always)]
     fn dyn_hit(&self, start: usize, end: usize) -> bool {
         let raw = &self.src[start..end];
@@ -1631,9 +1506,6 @@ impl<'s> Lexer<'s> {
     }
 
     #[inline(always)]
-    /// Keyword of the identifier at `start..end`, after decoding escapes. An
-    /// escape that cannot be decoded records an uncertainty and is not a
-    /// keyword.
     fn ident_kw(&mut self, start: usize, end: usize) -> Kw {
         let decoded = match keyword_escaped(&self.src[start..end]) {
             Ok(kw) => kw,
@@ -1664,8 +1536,6 @@ impl<'s> Lexer<'s> {
         self.tok(TokKind::Ident, start, depth, kw, flags)
     }
 
-    /// Bookkeeping for keywords: `case` labels, and [`TYPE_POS`] on TypeScript
-    /// `import`.
     #[inline]
     fn keyword_flags(&mut self, kw: Kw) -> u8 {
         match kw {
@@ -1724,7 +1594,6 @@ impl<'s> Lexer<'s> {
         let mut i = start + 1;
         let mut flags = 0;
         loop {
-            // Most strings are short: `find_any3` has no setup cost, unlike `memchr3`.
             match find_any3(&src[i..], q, b'\\', b'\n') {
                 None => {
                     self.err(start, src.len(), "unterminated string literal");
@@ -1764,9 +1633,6 @@ impl<'s> Lexer<'s> {
         self.tok(TokKind::Str, start, depth, Kw::None, flags)
     }
 
-    /// Scans template characters from `self.pos` (just past `` ` `` or `}`) and
-    /// returns `end_kind` at the closing backtick or `subst_kind` at `${`
-    /// (pushing a template context).
     fn template(
         &mut self,
         start: usize,
@@ -1852,10 +1718,6 @@ impl<'s> Lexer<'s> {
         self.tok(TokKind::Regex, start, depth, Kw::None, flags)
     }
 
-    /// Pops the context closed by a `)` or `]`. `want` are the matching kinds;
-    /// when the top is `other` (the other bracket type) and the entry below
-    /// matches, both are popped. Otherwise a stray closer is ignored.
-    /// Returns the popped matching kind.
     #[inline(always)]
     fn close(&mut self, start: usize, want: &[CtxKind], other: CtxKind) -> Option<CtxKind> {
         match self.top() {
@@ -1900,7 +1762,6 @@ impl<'s> Lexer<'s> {
 
     #[inline(never)]
     fn close_brace_slow(&mut self, start: usize) -> Option<Token> {
-        // Recover from unclosed `(` / `[` inside the braces.
         while matches!(
             self.top(),
             Some(CtxKind::Paren | CtxKind::ParenCond | CtxKind::Bracket)
@@ -1929,10 +1790,6 @@ impl<'s> Lexer<'s> {
         }
     }
 
-    // ---- JSX ----
-
-    /// Decides whether the `<` at `start` (in expression position) starts a JSX
-    /// element.
     fn jsx_start(&self, start: usize) -> bool {
         let src = self.src;
         let mut i = start + 1;
@@ -1947,7 +1804,6 @@ impl<'s> Lexer<'s> {
             return false;
         }
         if self.dialect.ts {
-            // `<T,>`, `<T extends U>`, `<const T>`: type parameters of a generic arrow.
             let name_start = i;
             while src.get(i).is_some_and(|&c| IDENT[c as usize]) {
                 i += 1;
@@ -1960,12 +1816,7 @@ impl<'s> Lexer<'s> {
                 i += 1;
             }
             match src.get(i) {
-                // `<T,>` and `<T = D>`: TypeScript reads both as type parameters (a tag
-                // name is never followed by `,` or `=`).
                 Some(b',' | b'=') => return false,
-                // `<T>(x: T) => R`: a generic function type (`f: <T>(x: T) => T` in an
-                // interface, a type literal or an annotation). JSX text cannot contain a
-                // raw `>`, so `<T>(...) =>` is never an element.
                 Some(b'>') => return !generic_function_type(src, i + 1),
                 Some(b'e') if src[i..].starts_with(b"extends") => {
                     let mut j = i + 7;
@@ -1975,7 +1826,6 @@ impl<'s> Lexer<'s> {
                     while src.get(j).is_some_and(|c| c.is_ascii_whitespace()) {
                         j += 1;
                     }
-                    // `<T extends>` / `<T extends={..}>` / `<T extends/>`: an attribute.
                     return matches!(src.get(j), Some(b'=' | b'>' | b'/') | None);
                 }
                 _ => {}
@@ -1984,10 +1834,6 @@ impl<'s> Lexer<'s> {
         true
     }
 
-    /// Enters the opening tag whose `<` is at `lt`. In TypeScript, the type
-    /// arguments of the element (`<Select<Option, true> ...>`, directly
-    /// after the tag name) are skipped here: they produce no tokens, like
-    /// the rest of the tag outside its `{...}` containers.
     fn open_jsx_tag(&mut self, lt: usize) {
         self.pos = lt + 1;
         self.push(CtxKind::JsxTag);
@@ -2022,8 +1868,6 @@ impl<'s> Lexer<'s> {
                     self.comments.extend(comments);
                 }
             }
-            // Not type arguments. The scan may have read to the end of input, so it is not
-            // tried again: the total work stays linear.
             None => self.jsx_type_args_failed = true,
         }
     }
@@ -2032,15 +1876,12 @@ impl<'s> Lexer<'s> {
         if self.dialect.jsx == Jsx::Heuristic {
             self.jsx_failed = true;
             self.done = true;
-            // The pass is discarded; ending here keeps `done` cheap to check in the skim.
             self.pos = self.src.len();
         } else {
             self.err(at, at, what);
         }
     }
 
-    /// After an element closed: continue in the enclosing JSX mode, or return
-    /// to code with a value token.
     fn after_jsx_element(&mut self, start: usize) -> Option<Token> {
         match self.top() {
             Some(CtxKind::JsxChildren | CtxKind::JsxTag) => None,
@@ -2051,7 +1892,6 @@ impl<'s> Lexer<'s> {
         }
     }
 
-    /// Scans an opening tag (name and attributes).
     fn jsx_tag(&mut self) -> Option<Token> {
         let src = self.src;
         loop {
@@ -2115,7 +1955,6 @@ impl<'s> Lexer<'s> {
                         self.jsx_fail(start, "unterminated JSX attribute string");
                     }
                 },
-                // An element as attribute value.
                 b'<' => self.open_jsx_tag(start),
                 b'=' | b'.' | b':' | b'-' => self.pos += 1,
                 _ if IDENT[b as usize] => {
@@ -2135,8 +1974,6 @@ impl<'s> Lexer<'s> {
         }
     }
 
-    /// Scans JSX children text up to a `{` container, a nested element or the
-    /// closing tag.
     fn jsx_children(&mut self) -> Option<Token> {
         let src = self.src;
         let Some(off) = memchr::memchr2(b'<', b'{', &src[self.pos..]) else {

@@ -4,33 +4,32 @@
 //! A crate for registering listeners for a given signal
 
 pub mod foreground;
+pub mod interrupts;
 pub mod listeners;
 pub mod signals;
 
 use std::{
     fmt::Debug,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU8, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 
 pub use foreground::{ForegroundChild, foreground_child};
 use futures::{Stream, StreamExt, stream::FuturesUnordered};
+pub use interrupts::{ConsoleInterruptGuard, Interrupts};
 use signals::Signal;
 use tokio::{
     pin,
-    sync::{Notify, mpsc, oneshot, watch},
+    sync::{mpsc, oneshot, watch},
 };
 
 /// Why the signal handler started shutdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShutdownReason {
     /// A real OS signal, such as Ctrl+C or SIGTERM, started shutdown.
-    Signal = 1,
+    Signal,
     /// Shutdown started because `close()` was called or because the signal
     /// source ended without yielding a signal.
-    Close = 2,
+    Close,
 }
 
 /// SignalHandler notifies subscribers when shutdown starts because of a real
@@ -42,8 +41,7 @@ pub struct SignalHandler {
     close: mpsc::Sender<()>,
     in_process_signal: mpsc::UnboundedSender<Signal>,
     signals: watch::Receiver<u64>,
-    shutdown_reason: Arc<AtomicU8>,
-    started: Arc<Notify>,
+    shutdown_reason: watch::Sender<Option<ShutdownReason>>,
 }
 
 #[derive(Debug, Default)]
@@ -88,10 +86,8 @@ impl SignalHandler {
     pub fn new(signal_source: impl Stream<Item = Option<Signal>> + Send + 'static) -> Self {
         let state = Arc::new(Mutex::new(HandlerState::default()));
         let worker_state = state.clone();
-        let shutdown_reason = Arc::new(AtomicU8::new(0));
+        let (shutdown_reason, _) = watch::channel(None);
         let worker_shutdown_reason = shutdown_reason.clone();
-        let started = Arc::new(Notify::new());
-        let worker_started = started.clone();
         let (close, mut rx) = mpsc::channel::<()>(1);
         let (in_process_signal, mut in_process_signal_rx) = mpsc::unbounded_channel::<Signal>();
         let (signal_tx, signals) = watch::channel(0u64);
@@ -112,26 +108,20 @@ impl SignalHandler {
                     }
                     None => (ShutdownReason::Close, None),
                 },
-                // We don't care if a close message was sent or if all handlers are dropped.
-                // Either way start the shutdown process.
                 _ = rx.recv() => (ShutdownReason::Close, None),
             };
-            worker_shutdown_reason.store(shutdown_reason as u8, Ordering::Release);
-            worker_started.notify_waiters();
+            worker_shutdown_reason.send_replace(Some(shutdown_reason));
 
             let mut callbacks = {
                 let mut state = worker_state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                // Mark ourselves as closing to prevent any additional subscribers from being
-                // added
                 state.is_closing = true;
                 state
                     .subscribers
                     .drain(..)
                     .filter_map(|callback| {
                         let (guard, rx) = oneshot::channel();
-                        // If the subscriber is no longer around we don't wait for the callback
                         callback.send(Notification { signal, guard }).ok()?;
                         Some(rx)
                     })
@@ -165,7 +155,6 @@ impl SignalHandler {
             in_process_signal,
             signals,
             shutdown_reason,
-            started,
         }
     }
 
@@ -184,7 +173,6 @@ impl SignalHandler {
     /// subscribers
     pub async fn close(&self) {
         if self.close.send(()).await.is_err() {
-            // watcher has already closed
             return;
         }
         self.done().await;
@@ -204,33 +192,31 @@ impl SignalHandler {
     /// Wait until handler is finished and all subscribers finish their cleanup
     /// work
     pub async fn done(&self) {
-        // Receiver is dropped once the worker task completes
         self.close.closed().await;
     }
 
     /// Wait until shutdown starts because of a real OS signal.
     pub async fn signal_started(&self) {
+        let mut shutdown_reason = self.shutdown_reason.subscribe();
         loop {
-            let started = self.started.notified();
-            match self.shutdown_reason() {
+            let reason = *shutdown_reason.borrow_and_update();
+            match reason {
                 Some(ShutdownReason::Signal) => return,
                 Some(ShutdownReason::Close) => std::future::pending::<()>().await,
-                None => started.await,
+                None => {
+                    if shutdown_reason.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
             }
         }
     }
 
     /// Return the reason shutdown started, if shutdown has started.
     pub fn shutdown_reason(&self) -> Option<ShutdownReason> {
-        match self.shutdown_reason.load(Ordering::Acquire) {
-            1 => Some(ShutdownReason::Signal),
-            2 => Some(ShutdownReason::Close),
-            _ => None,
-        }
+        *self.shutdown_reason.borrow()
     }
 
-    // Check if the worker thread is done, only meant to be used for assertions in
-    // testing
     #[cfg(test)]
     fn is_done(&self) -> bool {
         self.close.is_closed()
@@ -263,6 +249,7 @@ mod test {
     use std::{assert_matches, time::Duration};
 
     use futures::stream;
+    use tokio::sync::Notify;
 
     use super::*;
 
@@ -276,7 +263,6 @@ mod test {
             Some(DEFAULT_SIGNAL)
         }));
         let subscriber = handler.subscribe().unwrap();
-        // Send mocked SIGINT
         tx.send(DEFAULT_SIGNAL).unwrap();
 
         let (done, mut is_done) = oneshot::channel();
@@ -295,7 +281,6 @@ mod test {
             "done shouldn't be finished"
         );
         drop(guard);
-        tokio::time::sleep(Duration::from_millis(5)).await;
         handler.done().await;
     }
 
@@ -332,8 +317,6 @@ mod test {
     /// two signals is the desired OS signal policy.
     #[tokio::test]
     async fn test_followup_ordered_interrupt_then_terminate_is_retained() {
-        // Gate the second signal on the test observing the first so delivery
-        // order is explicit rather than scheduler-dependent.
         let gate = Arc::new(Notify::new());
         let stream_gate = gate.clone();
         let handler = SignalHandler::new(stream::unfold(0u8, move |state| {
@@ -354,7 +337,6 @@ mod test {
         assert_eq!(guard.signal(), Some(Signal::Interrupt));
         let mut signals = handler.subscribe_signals();
 
-        // Retain the first signal before allowing the second to be delivered.
         tokio::time::timeout(Duration::from_secs(1), async {
             loop {
                 if *signals.borrow_and_update() >= 1 {
@@ -480,20 +462,12 @@ mod test {
             Some(DEFAULT_SIGNAL)
         }));
 
-        let signal_started = {
-            let handler = handler.clone();
-            tokio::spawn(async move {
-                handler.signal_started().await;
-            })
-        };
-
         handler.close().await;
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        let mut signal_started = Box::pin(handler.signal_started());
         assert!(
-            !signal_started.is_finished(),
+            futures::poll!(signal_started.as_mut()).is_pending(),
             "signal_started should stay pending for close-driven shutdown"
         );
-        signal_started.abort();
     }
 
     #[tokio::test]
@@ -521,6 +495,21 @@ mod test {
     }
 
     #[tokio::test]
+    async fn test_signal_started_resolves_after_signal_already_started() {
+        let handler = SignalHandler::new(stream::iter([Some(DEFAULT_SIGNAL)]));
+        let subscriber = handler.subscribe().unwrap();
+        let guard = subscriber.listen().await.unwrap();
+        assert_eq!(guard.signal(), Some(DEFAULT_SIGNAL));
+
+        tokio::time::timeout(Duration::from_secs(1), handler.signal_started())
+            .await
+            .expect("signal_started should resolve once a signal has started shutdown");
+        assert_eq!(handler.shutdown_reason(), Some(ShutdownReason::Signal));
+        drop(guard);
+        handler.done().await;
+    }
+
+    #[tokio::test]
     async fn test_subscribe_after_close() {
         let (tx, rx) = oneshot::channel();
         let handler = SignalHandler::new(stream::once(async move {
@@ -529,9 +518,7 @@ mod test {
         }));
         let subscriber = handler.subscribe().unwrap();
 
-        // Send SIGINT
         tx.send(DEFAULT_SIGNAL).unwrap();
-        // Do a quick yield to give the worker a chance to read the sigint
         tokio::task::yield_now().await;
         assert!(
             !handler.is_done(),

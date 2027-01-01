@@ -12,8 +12,6 @@ use dashmap::{DashMap, mapref::entry::Entry};
 
 use crate::{FileId, os::OsStrExt};
 
-/// Map key that hashes and compares an interned path by its raw bytes, so
-/// lookups can use a plain `&[u8]` without allocating.
 #[derive(Clone, Debug)]
 struct PathKey(Arc<Path>);
 
@@ -31,7 +29,6 @@ impl Borrow<[u8]> for PathKey {
 
 impl Hash for PathKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        // Must match `<[u8] as Hash>::hash` for `Borrow<[u8]>` lookups to work.
         self.bytes().hash(state);
     }
 }
@@ -81,7 +78,6 @@ impl PathInterner {
     /// # Panics
     ///
     /// Panics if more than `u32::MAX` distinct paths are interned.
-    // Invariant: FileId is u32 by design; a repository has far fewer than 2^32 distinct paths.
     #[allow(clippy::expect_used)]
     pub fn intern(&self, path: &Path) -> FileId {
         let bytes = path.as_os_str().as_bytes();
@@ -111,7 +107,6 @@ impl PathInterner {
     /// # Panics
     ///
     /// Panics if `id` was not produced by this interner.
-    // Invariant: ids come only from this interner (the documented panic of `path`).
     #[allow(clippy::expect_used)]
     pub fn path(&self, id: FileId) -> Arc<Path> {
         self.try_path(id)

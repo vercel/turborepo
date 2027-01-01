@@ -104,131 +104,183 @@ mod test {
     use super::*;
     use crate::GraphOpts;
 
-    fn request() -> OutputRequest<'static> {
-        OutputRequest {
+    const PRESENTERS: [UIMode; 3] = [UIMode::Tui, UIMode::Stream, UIMode::StreamWithTimestamps];
+    const LOG_ORDERS: [ResolvedLogOrder; 2] = [ResolvedLogOrder::Stream, ResolvedLogOrder::Grouped];
+
+    fn sample_log_file() -> AbsoluteSystemPathBuf {
+        AbsoluteSystemPathBuf::new(if cfg!(windows) {
+            r"C:\repo\.turbo\logs\run.json"
+        } else {
+            "/repo/.turbo/logs/run.json"
+        })
+        .expect("sample log path is absolute")
+    }
+
+    #[test]
+    fn structured_output_default_is_disabled() {
+        let structured = StructuredOutput::default();
+        assert!(!structured.terminal);
+        assert!(structured.file.is_none());
+        assert!(!structured.is_enabled());
+
+        let plan = OutputPlan::resolve(OutputRequest {
             json: false,
             dry_run: None,
             graph: None,
-            presenter: UIMode::Tui,
-            log_order: ResolvedLogOrder::Grouped,
+            presenter: UIMode::default(),
+            log_order: ResolvedLogOrder::Stream,
             log_file: None,
-        }
-    }
-
-    #[test]
-    fn configured_output_is_kept_when_nothing_asks_for_machine_output() {
-        let plan = OutputPlan::resolve(request());
-
-        assert!(!plan.stdout_reserved, "stdout belongs to the user");
+        });
+        assert!(!plan.stdout_reserved);
         assert_eq!(plan.presenter, UIMode::Tui);
-        assert_eq!(plan.log_order, ResolvedLogOrder::Grouped);
-        assert!(!plan.structured.is_enabled());
+        assert_eq!(plan.log_order, ResolvedLogOrder::Stream);
+        assert_eq!(plan.structured, StructuredOutput::default());
     }
 
     #[test]
-    fn json_takes_stdout_and_the_terminal() {
-        let plan = OutputPlan::resolve(OutputRequest {
-            json: true,
-            ..request()
-        });
+    fn human_and_file_outputs_preserve_configured_defaults_across_all_combinations() {
+        let file_graph = GraphOpts::File("graph.svg".to_string());
+        let log_file = sample_log_file();
+        let graphs = [None, Some(&file_graph)];
+        let dry_runs = [None, Some(DryRunMode::Text)];
+        let log_files: [Option<&AbsoluteSystemPath>; 2] = [None, Some(&log_file)];
 
-        assert!(plan.stdout_reserved, "--json keeps stdout machine-readable");
-        assert_eq!(
-            plan.presenter,
-            UIMode::Stream,
-            "--json never opens the terminal UI"
-        );
-        assert_eq!(
-            plan.log_order,
-            ResolvedLogOrder::Stream,
-            "--json never groups, which would hold output back"
-        );
-        assert!(
-            plan.structured.is_enabled() && plan.structured.terminal,
-            "--json writes NDJSON to the terminal's stdout"
-        );
+        let mut cases = 0;
+        for dry_run in dry_runs {
+            for graph in graphs {
+                for presenter in PRESENTERS {
+                    for log_order in LOG_ORDERS {
+                        for file in log_files {
+                            cases += 1;
+                            let plan = OutputPlan::resolve(OutputRequest {
+                                json: false,
+                                dry_run,
+                                graph,
+                                presenter,
+                                log_order,
+                                log_file: file,
+                            });
+
+                            assert!(
+                                !plan.stdout_reserved,
+                                "human/file output must leave stdout to the user ({dry_run:?}, \
+                                 {graph:?})"
+                            );
+                            assert_eq!(plan.presenter, presenter);
+                            assert_eq!(plan.log_order, log_order);
+                            assert!(!plan.structured.terminal);
+                            assert_eq!(plan.structured.file.as_deref(), file);
+                            assert_eq!(plan.structured.is_enabled(), file.is_some());
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 48);
     }
 
     #[test]
-    fn json_keeps_a_configured_log_file_alongside_the_terminal_stream() {
-        let repo_root = AbsoluteSystemPathBuf::try_from(std::env::current_dir().unwrap())
-            .expect("current directory is absolute");
-        let path = repo_root.join_components(&[".turbo", "logs", "run.json"]);
-        let plan = OutputPlan::resolve(OutputRequest {
-            json: true,
-            log_file: Some(&path),
-            ..request()
-        });
+    fn machine_stdout_flags_reserve_stdout_without_altering_terminal_presentation() {
+        let stdout_graph = GraphOpts::Stdout;
+        let file_graph = GraphOpts::File("graph.svg".to_string());
+        let log_file = sample_log_file();
+        let machine_stdout_pairs = [
+            (None, Some(&stdout_graph)),
+            (Some(DryRunMode::Text), Some(&stdout_graph)),
+            (Some(DryRunMode::Json), None),
+            (Some(DryRunMode::Json), Some(&file_graph)),
+            (Some(DryRunMode::Json), Some(&stdout_graph)),
+        ];
+        let log_files: [Option<&AbsoluteSystemPath>; 2] = [None, Some(&log_file)];
 
-        assert_eq!(
-            plan.structured.file.as_ref(),
-            Some(&path),
-            "the log file survives the JSON override"
-        );
-        assert!(plan.structured.terminal);
+        let mut cases = 0;
+        for (dry_run, graph) in machine_stdout_pairs {
+            for presenter in PRESENTERS {
+                for log_order in LOG_ORDERS {
+                    for file in log_files {
+                        cases += 1;
+                        let plan = OutputPlan::resolve(OutputRequest {
+                            json: false,
+                            dry_run,
+                            graph,
+                            presenter,
+                            log_order,
+                            log_file: file,
+                        });
+
+                        assert!(
+                            plan.stdout_reserved,
+                            "machine stdout flag must reserve stdout ({dry_run:?}, {graph:?})"
+                        );
+                        assert_eq!(
+                            plan.presenter, presenter,
+                            "the terminal UI stays configured"
+                        );
+                        assert_eq!(plan.log_order, log_order, "the log order stays configured");
+                        assert!(
+                            !plan.structured.terminal,
+                            "only --json gives the structured sink the terminal"
+                        );
+                        assert_eq!(plan.structured.file.as_deref(), file);
+                        assert_eq!(plan.structured.is_enabled(), file.is_some());
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 60);
     }
 
     #[test]
-    fn every_machine_stdout_flag_reserves_stdout_and_leaves_the_terminal_alone() {
-        let graph = GraphOpts::Stdout;
-        let plan = OutputPlan::resolve(OutputRequest {
-            graph: Some(&graph),
-            ..request()
-        });
-        assert!(plan.stdout_reserved, "--graph writes its graph to stdout");
-        assert_terminal_stays_configured(&plan, UIMode::Tui, ResolvedLogOrder::Grouped);
+    fn json_always_claims_stdout_and_terminal_stream_while_keeping_log_file() {
+        let stdout_graph = GraphOpts::Stdout;
+        let file_graph = GraphOpts::File("graph.svg".to_string());
+        let log_file = sample_log_file();
+        let dry_runs = [None, Some(DryRunMode::Text), Some(DryRunMode::Json)];
+        let graphs = [None, Some(&stdout_graph), Some(&file_graph)];
+        let log_files: [Option<&AbsoluteSystemPath>; 2] = [None, Some(&log_file)];
 
-        let plan = OutputPlan::resolve(OutputRequest {
-            dry_run: Some(DryRunMode::Json),
-            ..request()
-        });
-        assert!(
-            plan.stdout_reserved,
-            "--dry=json writes its report to stdout"
-        );
-        assert_terminal_stays_configured(&plan, UIMode::Tui, ResolvedLogOrder::Grouped);
-    }
+        let mut cases = 0;
+        for dry_run in dry_runs {
+            for graph in graphs {
+                for presenter in PRESENTERS {
+                    for log_order in LOG_ORDERS {
+                        for file in log_files {
+                            cases += 1;
+                            let plan = OutputPlan::resolve(OutputRequest {
+                                json: true,
+                                dry_run,
+                                graph,
+                                presenter,
+                                log_order,
+                                log_file: file,
+                            });
 
-    #[test]
-    fn a_text_dry_run_leaves_stdout_to_the_user() {
-        let plan = OutputPlan::resolve(OutputRequest {
-            dry_run: Some(DryRunMode::Text),
-            ..request()
-        });
-
-        assert!(
-            !plan.stdout_reserved,
-            "--dry prints for a person, so stdout is still the user's"
-        );
-    }
-
-    #[test]
-    fn a_graph_written_to_a_file_leaves_stdout_to_the_user() {
-        let graph = GraphOpts::File("graph.svg".to_string());
-        let plan = OutputPlan::resolve(OutputRequest {
-            graph: Some(&graph),
-            ..request()
-        });
-
-        assert!(
-            !plan.stdout_reserved,
-            "only a graph on stdout makes stdout machine output"
-        );
-    }
-
-    fn assert_terminal_stays_configured(
-        plan: &OutputPlan,
-        presenter: UIMode,
-        log_order: ResolvedLogOrder,
-    ) {
-        assert_eq!(
-            plan.presenter, presenter,
-            "the terminal UI stays configured"
-        );
-        assert_eq!(plan.log_order, log_order, "the log order stays configured");
-        assert!(
-            !plan.structured.terminal,
-            "only --json gives the structured sink the terminal"
-        );
+                            assert!(plan.stdout_reserved, "--json keeps stdout machine-readable");
+                            assert_eq!(
+                                plan.presenter,
+                                UIMode::Stream,
+                                "--json overrides any presenter to Stream"
+                            );
+                            assert_eq!(
+                                plan.log_order,
+                                ResolvedLogOrder::Stream,
+                                "--json never groups output"
+                            );
+                            assert!(
+                                plan.structured.terminal,
+                                "--json writes NDJSON to the terminal's stdout"
+                            );
+                            assert_eq!(
+                                plan.structured.file.as_deref(),
+                                file,
+                                "the log file survives the JSON override"
+                            );
+                            assert!(plan.structured.is_enabled());
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 108);
     }
 }

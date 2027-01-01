@@ -8,15 +8,16 @@ use turborepo_turbo_json::{FutureFlags, RootConfig};
 use turborepo_types::{APIClientOpts, RepoOpts, UIMode};
 
 use crate::{
-    Args,
-    cli::{self, resolve_configuration_from_args_and_root},
+    cli::{self, Args, resolve_configuration_from_args_and_root},
     config::{Error as ConfigError, ResolvedConfig, resolve_turbo_config_path},
     env::Env,
 };
 
+pub(crate) mod affected_query;
 pub(crate) mod affected_tests;
 pub(crate) mod bin;
 pub(crate) mod boundaries;
+pub(crate) mod completion;
 pub(crate) mod config;
 pub(crate) mod daemon;
 pub(crate) mod devtools;
@@ -34,15 +35,30 @@ pub(crate) mod managed;
 pub(crate) mod prune;
 pub(crate) mod query;
 pub(crate) mod run;
+pub(crate) mod scan;
 pub(crate) mod setup;
 pub(crate) mod telemetry;
 pub(crate) mod trace;
 pub(crate) mod unlink;
+pub(crate) mod watch;
+
+/// The repository root shared by commands that do not resolve configuration.
+#[derive(Debug, Clone)]
+pub(crate) struct RepoCtx {
+    pub repo_root: AbsoluteSystemPathBuf,
+}
+
+/// The repository and resolved configuration read by `turbo config`.
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedConfigCtx {
+    pub repo_root: AbsoluteSystemPathBuf,
+    pub config: ResolvedConfig,
+}
 
 /// The repository and resolved configuration shared by commands that do not
 /// resolve the options of `turbo run`.
 #[derive(Debug, Clone)]
-pub struct ConfigCtx {
+pub(crate) struct ConfigCtx {
     pub repo_root: AbsoluteSystemPathBuf,
     pub color_config: ColorConfig,
     pub env: Env,
@@ -56,11 +72,13 @@ pub struct ConfigCtx {
     /// The root configuration loaded while resolving settings. `None` when the
     /// command is constructed from options without reading configuration.
     root_config: Option<RootConfig>,
+    /// The root `turbo.json` path when configuration explicitly selected it.
+    configured_root_turbo_json_path: Option<AbsoluteSystemPathBuf>,
 }
 
 impl ConfigCtx {
     #[tracing::instrument(skip_all)]
-    pub fn new(
+    pub(crate) fn new(
         args: &Args,
         repo_root: AbsoluteSystemPathBuf,
         version: &'static str,
@@ -80,7 +98,7 @@ impl ConfigCtx {
     }
 
     /// Builds the context from configuration the caller already resolved.
-    pub fn from_config(
+    pub(crate) fn from_config(
         repo_root: AbsoluteSystemPathBuf,
         version: &'static str,
         color_config: ColorConfig,
@@ -98,30 +116,35 @@ impl ConfigCtx {
             env: env.clone(),
             version,
             root_config: root_config.cloned(),
+            configured_root_turbo_json_path: config.configured_root_turbo_json_path().cloned(),
         }
     }
 
-    pub fn api_client_opts(&self) -> &APIClientOpts {
+    pub(crate) fn api_client_opts(&self) -> &APIClientOpts {
         &self.api_client_opts
     }
 
-    pub fn repo_opts(&self) -> &RepoOpts {
+    pub(crate) fn repo_opts(&self) -> &RepoOpts {
         &self.repo_opts
     }
 
-    pub fn future_flags(&self) -> FutureFlags {
+    pub(crate) fn future_flags(&self) -> FutureFlags {
         self.future_flags
     }
 
-    pub fn ui_mode(&self) -> UIMode {
+    pub(crate) fn ui_mode(&self) -> UIMode {
         self.ui_mode
     }
 
-    pub fn root_config(&self) -> Option<&RootConfig> {
+    pub(crate) fn root_config(&self) -> Option<&RootConfig> {
         self.root_config.as_ref()
     }
 
-    pub fn with_root_config(mut self, root_config: Option<RootConfig>) -> Self {
+    pub(crate) fn configured_root_turbo_json_path(&self) -> Option<&AbsoluteSystemPathBuf> {
+        self.configured_root_turbo_json_path.as_ref()
+    }
+
+    pub(crate) fn with_root_config(mut self, root_config: Option<RootConfig>) -> Self {
         self.root_config = root_config;
         self
     }
@@ -134,7 +157,7 @@ impl ConfigCtx {
         resolve_turbo_config_path(&self.repo_root)
     }
 
-    pub fn api_client(&self) -> Result<APIClient, ConfigError> {
+    pub(crate) fn api_client(&self) -> Result<APIClient, ConfigError> {
         let timeout = self.api_client_opts.timeout;
         let upload_timeout = self.api_client_opts.upload_timeout;
 
@@ -156,22 +179,22 @@ impl ConfigCtx {
         .map_err(ConfigError::ApiClient)
     }
 
-    pub fn version(&self) -> &'static str {
+    pub(crate) fn version(&self) -> &'static str {
         self.version
     }
 }
 
 /// The resolved options of one run, with the configuration they came from.
 #[derive(Debug, Clone)]
-pub struct RunCtx {
+pub(crate) struct RunCtx {
     ctx: ConfigCtx,
     pub opts: Opts,
 }
 
 impl RunCtx {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[tracing::instrument(skip_all)]
-    pub fn new(
+    pub(crate) fn new(
         args: &Args,
         repo_root: AbsoluteSystemPathBuf,
         version: &'static str,
@@ -192,7 +215,7 @@ impl RunCtx {
     }
 
     /// Builds the run context from configuration the caller already resolved.
-    pub fn from_config(
+    pub(crate) fn from_config(
         args: &Args,
         repo_root: AbsoluteSystemPathBuf,
         version: &'static str,
@@ -209,22 +232,22 @@ impl RunCtx {
         })
     }
 
-    pub fn opts(&self) -> &Opts {
+    pub(crate) fn opts(&self) -> &Opts {
         &self.opts
     }
 
     /// The UI mode this run resolves to. `--json` forces streaming over the
     /// mode the configuration selects.
-    pub fn ui_mode(&self) -> UIMode {
+    pub(crate) fn ui_mode(&self) -> UIMode {
         self.opts.run_opts.output.presenter
     }
 
-    pub fn with_root_config(mut self, root_config: Option<RootConfig>) -> Self {
+    pub(crate) fn with_root_config(mut self, root_config: Option<RootConfig>) -> Self {
         self.ctx = self.ctx.with_root_config(root_config);
         self
     }
 
-    pub fn run_builder_input(&self) -> turborepo_run::RunBuilderInput {
+    pub(crate) fn run_builder_input(&self) -> turborepo_run::RunBuilderInput {
         turborepo_run::RunBuilderInput {
             repo_root: self.repo_root.clone(),
             color_config: self.color_config,
@@ -232,17 +255,22 @@ impl RunCtx {
             version: self.version(),
             managed_environment: None,
             root_config: self.root_config().cloned(),
+            credential_provider: Some(std::sync::Arc::new(turborepo_auth::AuthCredentialProvider)),
         }
     }
 
-    pub fn managed_builder_input(&self) -> Result<turborepo_run::RunBuilderInput, cli::Error> {
+    pub(crate) fn managed_builder_input(
+        &self,
+    ) -> Result<turborepo_run::RunBuilderInput, cli::Error> {
         let managed = managed::select(self)?;
         let mut input = self.run_builder_input();
         input.managed_environment = managed;
         Ok(input)
     }
 
-    pub fn discovery_builder_input(&self) -> Result<turborepo_run::RunBuilderInput, cli::Error> {
+    pub(crate) fn discovery_builder_input(
+        &self,
+    ) -> Result<turborepo_run::RunBuilderInput, cli::Error> {
         let managed = managed::select_for_discovery(self)?;
         let mut input = self.run_builder_input();
         input.managed_environment = managed;
@@ -269,7 +297,7 @@ mod tests {
     use turborepo_types::{ResolvedLogOrder, ResolvedLogPrefix};
 
     use super::{ConfigCtx, RunCtx};
-    use crate::{Args, Env};
+    use crate::{Env, cli::Args};
 
     fn run_args() -> Args {
         Args::parse_args(
@@ -336,6 +364,54 @@ mod tests {
         assert_eq!(
             clean.opts.run_opts.output.log_order,
             ResolvedLogOrder::Stream
+        );
+        assert!(clean.run_builder_input().credential_provider.is_some());
+    }
+
+    #[test]
+    fn config_ctx_exposes_only_an_explicit_root_turbo_json_path() {
+        let tmp = TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        let default_config = repo_root.join_component("turbo.json");
+        default_config.create_with_contents("{}").unwrap();
+        let custom_config = repo_root.join_component("custom.json");
+        custom_config.create_with_contents("{}").unwrap();
+        let env = Env::default();
+
+        let default_args = Args::parse_args(
+            ["turbo", "devtools"]
+                .into_iter()
+                .map(OsString::from)
+                .collect(),
+        )
+        .expect("parse devtools args");
+        let default_ctx = ConfigCtx::new(
+            &default_args,
+            repo_root.clone(),
+            "test",
+            ColorConfig::new(false),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(default_ctx.configured_root_turbo_json_path(), None);
+
+        let custom_args = Args::parse_args(vec![
+            OsString::from("turbo"),
+            OsString::from(format!("--root-turbo-json={}", custom_config.as_str())),
+            OsString::from("devtools"),
+        ])
+        .expect("parse devtools args with root turbo json");
+        let custom_ctx = ConfigCtx::new(
+            &custom_args,
+            repo_root,
+            "test",
+            ColorConfig::new(false),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            custom_ctx.configured_root_turbo_json_path(),
+            Some(&custom_config)
         );
     }
 

@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use crate::{
-    NodeRequirements,
+    AdapterId, NodeRequirements,
     lock::{Installation, Lock, Snapshot},
     node_provision::NodePlan,
     package_manager::{self, Declaration, Manager},
@@ -40,11 +40,15 @@ impl NativeRecord {
     /// initialization. Uses captured declarations, never rereads raw manifests.
     pub fn preflight(snapshot: &Snapshot) -> Result<(), Error> {
         snapshot.ensure_current()?;
-        if !snapshot.declarations().contains_key("node")
-            || snapshot
-                .declarations()
-                .keys()
-                .any(|id| !matches!(id.as_str(), "node" | "npm" | "pnpm"))
+        if !snapshot
+            .declarations()
+            .contains_key(AdapterId::Node.as_str())
+            || snapshot.declarations().keys().any(|id| {
+                !matches!(
+                    AdapterId::parse(id),
+                    Some(AdapterId::Node | AdapterId::Npm | AdapterId::Pnpm)
+                )
+            })
         {
             return Err(Error::Invalid);
         }
@@ -96,9 +100,13 @@ impl NativeRecord {
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let selection = validated(Lock::parse(bytes))?;
         if validated(selection.canonical_bytes())? != bytes
-            || !selection.tools().contains_key("node")
+            || !selection.tools().contains_key(AdapterId::Node.as_str())
             || selection.tools().iter().any(|(id, tool)| {
-                id != &tool.adapter || !matches!(id.as_str(), "node" | "npm" | "pnpm")
+                id != &tool.adapter
+                    || !matches!(
+                        AdapterId::parse(id),
+                        Some(AdapterId::Node | AdapterId::Npm | AdapterId::Pnpm)
+                    )
             })
         {
             return Err(Error::Invalid);
@@ -109,7 +117,7 @@ impl NativeRecord {
             .map(|(id, tool)| (id.clone(), tool.declarations.clone()))
             .collect();
         let (node, manager) = provenance(&declarations)?;
-        let tool = &selection.tools()["node"];
+        let tool = &selection.tools()[AdapterId::Node.as_str()];
         let version = validated(semver::Version::parse(&tool.version))?;
         if !node.matches_locked_version(&version) {
             return Err(Error::Invalid);
@@ -122,8 +130,8 @@ impl NativeRecord {
         }
         if let Some(manager) = &manager {
             let id = match manager.manager {
-                Manager::Pnpm => "pnpm",
-                Manager::Npm => "npm",
+                Manager::Pnpm => AdapterId::Pnpm.as_str(),
+                Manager::Npm => AdapterId::Npm.as_str(),
                 _ => return Err(Error::Invalid),
             };
             let tool = selection.tools().get(id).ok_or(Error::Invalid)?;
@@ -133,16 +141,13 @@ impl NativeRecord {
                 return Err(Error::Invalid);
             }
             match &tool.installation {
-                // Node-bundled npm is bound to Node's own bytes; NpmPlan checks
-                // that binding wherever a platform is selected.
-                Installation::Bundled { owner } if id == "npm" && owner == "node" => {}
+                Installation::Bundled { owner }
+                    if id == AdapterId::Npm.as_str() && owner == AdapterId::Node.as_str() => {}
                 Installation::Managed { .. } => {
                     validated(crate::js_resolution::validate_registry(tool, manager))?;
                 }
                 _ => return Err(Error::Invalid),
             }
-            // SHA-512 cannot be proven from archive SHA-256 bookkeeping. Never
-            // invent byte-verification evidence for an unsupported record.
             if manager
                 .package_manager
                 .iter()
@@ -165,9 +170,6 @@ impl NativeRecord {
     }
 }
 
-// Reconstruct only native declaration fields, never raw manifests, secrets or
-// disk inputs. Existing discovery revalidates grammar, OR/onFail and integrity;
-// exact provenance round-trip rejects invented fields, normalization and holes.
 fn provenance(
     declarations: &crate::lock::DeclarationMap,
 ) -> Result<(NodeRequirements, Option<Declaration>), Error> {
@@ -175,7 +177,7 @@ fn provenance(
     let mut files = BTreeMap::new();
     for (id, sources) in declarations {
         for source in sources {
-            if id == "node"
+            if id == AdapterId::Node.as_str()
                 && matches!(source.file.as_str(), ".nvmrc" | ".node-version")
                 && source.field.is_none()
             {
@@ -189,7 +191,7 @@ fn provenance(
                 return Err(Error::Invalid);
             }
             let field = source.field.as_deref().ok_or(Error::Invalid)?;
-            if id == "node" {
+            if id == AdapterId::Node.as_str() {
                 if field == "engines.node" {
                     put(&mut manifest, &["engines", "node"], json!(source.request))?;
                 } else {
@@ -222,7 +224,6 @@ fn provenance(
                     .ok_or(Error::Invalid)?
                     .split('/')
                     .collect();
-                // Round-trip below also rejects unrelated/unknown pointers.
                 put(&mut manifest, &path, json!(source.request))?;
             }
         }
@@ -259,8 +260,6 @@ fn provenance(
     Ok((node, manager))
 }
 
-// Keep untrusted schema/adapter diagnostics opaque; retain CAS errors
-// separately.
 fn validated<T, E>(result: Result<T, E>) -> Result<T, Error> {
     result.map_err(|_| Error::Invalid)
 }

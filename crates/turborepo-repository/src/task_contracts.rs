@@ -1,17 +1,10 @@
-//! Foundational task-contract knowledge.
-//!
-//! Ecosystems contribute immutable observations about derived I/O defaults,
-//! environment patterns, and whether a scope participates in contract-derived
-//! hash wiring. Core composes these with turbo.json into effective contracts.
-//!
-//! JavaScript packages contribute empty contract observations: turbo.json is
-//! the whole story. Native ecosystems contribute immutable [`TaskContract`]
-//! implementations.
-
 use std::{any::Any, borrow::Cow, collections::BTreeMap, fmt::Debug, sync::Arc};
 
 pub use crate::native_tasks::TaskEntrypoint;
 use crate::toolchain::{TaskDefaults, ToolchainId};
+
+/// Variants in the same batch share one list of excluded file globs.
+pub type VariantInputExclusions = BTreeMap<String, Arc<[String]>>;
 
 /// Groups scopes whose preferred entrypoints compete with one another.
 /// Deliberately independent from ecosystem provenance.
@@ -84,12 +77,30 @@ impl<T: PartialEq + Eq + 'static> TaskContractEq for T {
     }
 }
 
+/// Compatibility of a compiler cache is independent of the exact task hash.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CompilerCachePlan {
+    pub key: String,
+    pub offline: bool,
+}
+
 /// Ecosystem-owned dynamic task-contract logic attached to a scope.
 ///
 /// Implementations hold immutable observations captured at repository
 /// construction and derive per-task hash wiring without core naming any
 /// ecosystem.
 pub trait TaskContract: TaskContractEq + Debug + Send + Sync + 'static {
+    /// An optional key for a compatible compiler cache, separate from the
+    /// task result. Only inferred commands that must run are eligible.
+    fn compiler_cache(
+        &self,
+        _task: &str,
+        _command: &std::process::Command,
+        _version: &str,
+    ) -> Option<CompilerCachePlan> {
+        None
+    }
+
     /// Classifies whether this scope's source directory participates in
     /// dependent automatic input derivation. Defaults to fail-closed
     /// [`DependencySourceInputs::Unknown`].
@@ -107,6 +118,16 @@ pub trait TaskContract: TaskContractEq + Debug + Send + Sync + 'static {
     /// per-task [`crate::native_tasks::NativeTaskContract`].
     fn derives_task_io(&self, _task: &str) -> bool {
         false
+    }
+
+    /// Source exclusions specific to inferred variants. Computed once per
+    /// scope and plan, not stored in repository knowledge across watch runs.
+    fn variant_input_exclusions(
+        &self,
+        _package: &crate::package_graph::PackageTaskContext<'_>,
+        _environment: &crate::toolchain::TaskIOEnvironment,
+    ) -> VariantInputExclusions {
+        BTreeMap::new()
     }
 
     /// Derives task-specific hash wiring for `task`.
@@ -132,24 +153,11 @@ impl Eq for dyn TaskContract {}
 /// Per-scope task-contract observation produced at repository construction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopeTaskContract {
-    /// Whether this scope participates in derived task I/O composition.
-    ///
-    /// JavaScript is always `false`; native ecosystems contribute immutable
-    /// derivation contracts.
     derives_io: bool,
     defaults: TaskDefaults,
-    /// Startup environment patterns this scope needs for derived I/O.
     environment: Option<TaskEnvironmentRequirement>,
-    /// Ecosystem provenance when the observation came from a known producer.
     toolchain: Option<ToolchainId>,
-    /// Whether this scope is a JavaScript package defined by an authoritative
-    /// `package.json` manifest.
     package_json: bool,
-    /// The `command` map key this scope's tasks resolve, if any.
-    ///
-    /// A key is a canonical toolchain id, stored as a string so a new
-    /// ecosystem adds no core variant. Scope provenance and this key stay
-    /// independent, so setting it is an explicit part of a scope's contract.
     command_map_key: Option<Cow<'static, str>>,
     entrypoint_domain: Option<TaskEntrypointDomain>,
     prune_package_mode: Option<PrunePackageMode>,
@@ -226,6 +234,12 @@ impl ScopeTaskContract {
             static_io: BTreeMap::new(),
             static_entrypoints: BTreeMap::new(),
         }
+    }
+
+    /// Retain the toolchain contract until the executor knows whether the
+    /// exact task cache missed, without retaining the package graph.
+    pub fn execution_contract(&self) -> Option<Arc<dyn TaskContract>> {
+        self.dynamic.clone()
     }
 
     /// Returns the underlying dynamic contract when it has concrete type `T`.
@@ -326,8 +340,6 @@ impl ScopeTaskContract {
         self
     }
 
-    /// Clears the package.json-scope declaration when the scope is an
-    /// execution-only aggregate rather than a real package.
     pub(crate) fn without_package_json_scope(mut self) -> Self {
         self.package_json = false;
         self
@@ -376,6 +388,17 @@ impl ScopeTaskContract {
                 .is_some_and(|contract| contract.derives_task_io(task))
     }
 
+    pub fn variant_input_exclusions(
+        &self,
+        package: &crate::package_graph::PackageTaskContext<'_>,
+        environment: &crate::toolchain::TaskIOEnvironment,
+    ) -> VariantInputExclusions {
+        self.dynamic
+            .as_deref()
+            .map(|contract| contract.variant_input_exclusions(package, environment))
+            .unwrap_or_default()
+    }
+
     pub fn derived_task_io(
         &self,
         package: &crate::package_graph::PackageTaskContext<'_>,
@@ -411,8 +434,6 @@ impl ScopeTaskContract {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskContractKnowledge {
     by_scope: BTreeMap<String, ScopeTaskContract>,
-    /// Root `package.json` `engines` captured at observation time for global
-    /// hashing. Empty when there is no root JavaScript package.json.
     root_engines: BTreeMap<String, String>,
 }
 
@@ -479,6 +500,11 @@ impl TaskContractKnowledge {
 pub enum TaskContractError {
     #[error("duplicate task-contract observation for scope {scope}")]
     DuplicateScope { scope: String },
+    #[error("scope task contract belongs to {contract}, not {toolchain}")]
+    ToolchainMismatch {
+        contract: ToolchainId,
+        toolchain: ToolchainId,
+    },
 }
 
 #[cfg(test)]
@@ -558,16 +584,12 @@ mod tests {
             ("rust".to_string(), vec!["cargo".to_string()]),
         ];
 
-        // Provenance does not imply a key: a scope that names no key resolves
-        // no per-toolchain command, whichever toolchain it came from.
         assert_eq!(
             ScopeTaskContract::derived(ToolchainId::RUST, None, BTreeMap::new(), BTreeMap::new(),)
                 .command_map_argv(&entries),
             None
         );
 
-        // turbo.json canonicalizes `command` map keys before a contract sees
-        // them, so an alias the contract stores itself matches nothing.
         assert_eq!(
             ScopeTaskContract::empty()
                 .with_command_map_key("cargo")
@@ -783,9 +805,8 @@ mod tests {
             package_json::DependencyKind,
             relationships::Relationship,
             toolchain::{
-                DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
-                DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, TaskIOContext,
-                TaskIOEnvironment, WorkspaceRoot,
+                DiscoveredPackage, DiscoveredPackageScopes, DiscoveredPackages,
+                RepositoryContributor, TaskIOContext, TaskIOEnvironment, WorkspaceRoot,
             },
         };
 
@@ -798,65 +819,66 @@ mod tests {
                 ToolchainId::new("gleam")
             }
 
-            fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-                Box::pin(async move {
-                    let env = TaskEnvironmentRequirement::new(
-                        TaskEnvironmentDomain::new("gleam-task-io"),
-                        vec!["GLEAM_ENV"],
-                    );
-                    let app_contract = ScopeTaskContract::dynamic(
-                        ToolchainId::new("gleam"),
-                        Some(env.clone()),
-                        Arc::new(StubTaskContract {
-                            tag: "app",
-                            participation: DependencySourceInputs::Include,
-                            exclusions: Vec::new(),
-                        }),
-                    )
-                    .with_entrypoint_domain(TaskEntrypointDomain::new("gleam"));
-                    let lib_contract = ScopeTaskContract::dynamic(
-                        ToolchainId::new("gleam"),
-                        Some(env),
-                        Arc::new(StubTaskContract {
-                            tag: "lib",
-                            participation: DependencySourceInputs::Include,
-                            exclusions: vec!["build".to_string()],
-                        }),
-                    )
-                    .with_entrypoint_domain(TaskEntrypointDomain::new("gleam"));
+            fn discover_packages(
+                &self,
+            ) -> Result<crate::toolchain::DiscoveredPackages, crate::toolchain::Error> {
+                let env = TaskEnvironmentRequirement::new(
+                    TaskEnvironmentDomain::new("gleam-task-io"),
+                    vec!["GLEAM_ENV"],
+                );
+                let app_contract = ScopeTaskContract::dynamic(
+                    ToolchainId::new("gleam"),
+                    Some(env.clone()),
+                    Arc::new(StubTaskContract {
+                        tag: "app",
+                        participation: DependencySourceInputs::Include,
+                        exclusions: Vec::new(),
+                    }),
+                )
+                .with_entrypoint_domain(TaskEntrypointDomain::new("gleam"));
+                let lib_contract = ScopeTaskContract::dynamic(
+                    ToolchainId::new("gleam"),
+                    Some(env),
+                    Arc::new(StubTaskContract {
+                        tag: "lib",
+                        participation: DependencySourceInputs::Include,
+                        exclusions: vec!["build".to_string()],
+                    }),
+                )
+                .with_entrypoint_domain(TaskEntrypointDomain::new("gleam"));
 
-                    let app = DiscoveredPackage::package(
-                        Some("gleam-app".to_string()),
-                        self.root.join_components(&["apps", "app", "gleam.toml"]),
-                    )
-                    .with_native_relationships(vec![Relationship::internal(
-                        "gleam-lib",
-                        DependencyKind::Production,
-                    )])
-                    .with_task_contract(app_contract);
-                    let lib = DiscoveredPackage::package(
-                        Some("gleam-lib".to_string()),
-                        self.root
-                            .join_components(&["packages", "lib", "gleam.toml"]),
-                    )
-                    .with_native_relationships(Vec::new())
-                    .with_task_contract(lib_contract);
+                let app = DiscoveredPackage::package(
+                    Some("gleam-app".to_string()),
+                    self.root.join_components(&["apps", "app", "gleam.toml"]),
+                )
+                .with_native_relationships(vec![Relationship::internal(
+                    "gleam-lib",
+                    DependencyKind::Production,
+                )])
+                .with_task_contract(app_contract);
+                let lib = DiscoveredPackage::package(
+                    Some("gleam-lib".to_string()),
+                    self.root
+                        .join_components(&["packages", "lib", "gleam.toml"]),
+                )
+                .with_native_relationships(Vec::new())
+                .with_task_contract(lib_contract);
 
-                    Ok(DiscoveredPackages::new(
-                        vec![app, lib],
-                        vec![WorkspaceRoot::new("gleam", self.root.clone())],
-                    ))
-                })
+                Ok(DiscoveredPackages::new(
+                    vec![app, lib],
+                    vec![WorkspaceRoot::new("gleam", self.root.clone())],
+                ))
             }
 
-            fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-                Box::pin(async move {
-                    let discovered = self.discover_packages().await?;
-                    Ok(DiscoveredPackageScopes::from_full_observation(
-                        discovered.packages(),
-                        discovered.workspace_roots(),
-                    ))
-                })
+            fn discover_package_scopes(
+                &self,
+            ) -> Result<crate::toolchain::DiscoveredPackageScopes, crate::toolchain::Error>
+            {
+                let discovered = self.discover_packages()?;
+                Ok(DiscoveredPackageScopes::from_full_observation(
+                    discovered.packages(),
+                    discovered.workspace_roots(),
+                ))
             }
         }
 
@@ -934,7 +956,7 @@ mod tests {
 
         let changed = mapper
             .changed_packages(
-                HashSet::from([AnchoredSystemPathBuf::from_raw(
+                HashSet::from([AnchoredSystemPathBuf::try_from(
                     ["packages", "lib", "src", "lib.gleam"].join(std::path::MAIN_SEPARATOR_STR),
                 )
                 .unwrap()]),
@@ -954,7 +976,7 @@ mod tests {
 
         let app_only = mapper
             .changed_packages(
-                HashSet::from([AnchoredSystemPathBuf::from_raw(
+                HashSet::from([AnchoredSystemPathBuf::try_from(
                     ["apps", "app", "src", "app.gleam"].join(std::path::MAIN_SEPARATOR_STR),
                 )
                 .unwrap()]),

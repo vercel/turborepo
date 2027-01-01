@@ -72,7 +72,6 @@ pub struct UncertaintyClass {
 }
 
 impl fmt::Display for UncertaintyClass {
-    /// `kind/effect/origin`, for example `computed_specifier/read/param`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}/{}/{}", self.kind, self.effect, self.origin)
     }
@@ -208,8 +207,6 @@ pub struct FloorReport {
     pub runtime_entries: usize,
 }
 
-/// One evaluation: order, picks, memory per pass, assumptions and per-entry
-/// edge modes.
 struct Run<'a> {
     by: FloorOrder,
     picks: usize,
@@ -551,8 +548,6 @@ impl FloorReport {
     }
 }
 
-/// The first `max` characters of the first line of `s`, with `…` if something
-/// was cut.
 fn truncate(s: &str, max: usize) -> String {
     let line = s.lines().next().unwrap_or("");
     let mut out: String = line.chars().take(max).collect();
@@ -562,7 +557,6 @@ fn truncate(s: &str, max: usize) -> String {
     out
 }
 
-/// Calls `f` with the index of every set bit of `words`, in increasing order.
 #[inline]
 fn for_each_bit(words: &[u64], mut f: impl FnMut(usize)) {
     for (wi, &w) in words.iter().enumerate() {
@@ -574,7 +568,6 @@ fn for_each_bit(words: &[u64], mut f: impl FnMut(usize)) {
     }
 }
 
-/// The first bit set in both `a` and `b`.
 fn first_common(a: &[u64], b: &[u64]) -> Option<usize> {
     a.iter().zip(b).enumerate().find_map(|(wi, (x, y))| {
         let w = x & y;
@@ -582,8 +575,6 @@ fn first_common(a: &[u64], b: &[u64]) -> Option<usize> {
     })
 }
 
-/// The nodes reachable from `entries` along accepted edges, without entering a
-/// node of `cut` (the entries themselves are always included).
 fn closure_without(
     adj: &Adjacency,
     filter: EdgeFilter,
@@ -604,14 +595,6 @@ fn closure_without(
     out
 }
 
-/// Strongly connected components of the subgraph induced by `closure` (which
-/// must be closed under accepted edges that don't enter `cut`), by an iterative
-/// Tarjan. Returns the component of every node (`NONE` outside `closure`) and
-/// the number of components. Components are numbered in reverse topological
-/// order: an accepted edge between two components goes from the larger number
-/// to the smaller.
-// Invariant: the DFS call stack is non-empty while descending; Tarjan: the root of a component is
-// on the stack.
 #[allow(clippy::expect_used)]
 fn condense(
     adj: &Adjacency,
@@ -625,7 +608,6 @@ fn condense(
     let mut low = vec![0u32; n];
     let mut comp = vec![NONE; n];
     let mut stack: Vec<u32> = Vec::new();
-    // (node, position of its next edge)
     let mut call: Vec<(u32, u32)> = Vec::new();
     let mut next = 0u32;
     let mut ncomp = 0u32;
@@ -653,7 +635,6 @@ fn condense(
                     break;
                 }
                 if comp[w as usize] == NONE {
-                    // Visited and not yet in a component: on the stack.
                     low[v as usize] = low[v as usize].min(index[w as usize]);
                 }
             }
@@ -685,11 +666,6 @@ fn condense(
     (comp, ncomp as usize)
 }
 
-/// The `entries × ncols` bit matrix of the sites each entry reaches along
-/// accepted edges: row `i` occupies `ncols.div_ceil(64)` words and has bit
-/// `col_of[n]` set for every node `n` in the closure of `entries[i]` with a
-/// column. `closure` is the closure of all entries; edges into `cut` are not
-/// followed. `pass_bytes` bounds the working memory ([`PASS_BYTES`]).
 #[allow(clippy::too_many_arguments)]
 fn reach_rows(
     adj: &Adjacency,
@@ -707,7 +683,6 @@ fn reach_rows(
         return rows;
     }
     let (comp, ncomp) = condense(adj, filter, closure, cut);
-    // Nodes grouped by component.
     let mut off = vec![0usize; ncomp + 1];
     for n in closure.iter() {
         off[comp[n.index()] as usize + 1] += 1;
@@ -725,7 +700,6 @@ fn reach_rows(
     drop(cursor);
 
     let all = filter.is_all();
-    // Words per component in one pass.
     let w = (pass_bytes / 8 / ncomp).clamp(1, tw);
     let mut bits = vec![0u64; ncomp * w];
     let mut nonzero = vec![false; ncomp];
@@ -854,8 +828,6 @@ impl<G: GraphView> Engine<'_, G> {
         self.floor_impl(entries, opts, &run)
     }
 
-    // Invariant: a row counted once has exactly one common site; `perm` is a
-    // permutation of the slots, so each slot is taken once.
     #[allow(clippy::expect_used)]
     fn floor_impl(&self, entries: &NodeSet, opts: &AffectedOptions, run: &Run<'_>) -> FloorReport {
         let &Run {
@@ -867,7 +839,6 @@ impl<G: GraphView> Engine<'_, G> {
         } = run;
         let g = self.graph();
 
-        // Assumed sites by node: (index of the assumption, line).
         let mut assumed_at: HashMap<u32, Vec<(usize, Option<u32>)>> = HashMap::new();
         for (k, a) in assume.sites.iter().enumerate() {
             if let Some(n) = g.node_by_path(&a.path) {
@@ -879,9 +850,6 @@ impl<G: GraphView> Engine<'_, G> {
         let mut cut = NodeSet::new(g.node_count());
         let mut cut_missing = Vec::new();
         for path in &assume.cut {
-            // An exact path first: paths may contain glob characters (`[slug]`). Not for
-            // `PREFIX**`, which is always the prefix form: the hub of a whole repository is
-            // a node named `members:**`, and `members:**` means every hub.
             let before = cut.len();
             let prefix_form = path
                 .strip_suffix("**")
@@ -892,8 +860,6 @@ impl<G: GraphView> Engine<'_, G> {
                 let pattern = crate::mem::normalize(path);
                 let mut hit = NodeSet::new(g.node_count());
                 match pattern.strip_suffix("**") {
-                    // `prefix**`: every node whose path starts with the prefix, across `/`
-                    // (task ids such as `task:apps/web#build`).
                     Some(prefix) if !is_glob(prefix) => {
                         for i in 0..g.node_count() {
                             if g.path(NodeId(i)).starts_with(prefix) {
@@ -918,14 +884,9 @@ impl<G: GraphView> Engine<'_, G> {
         }
         let (mut assumed_records, mut assumed_files) = (0, 0);
 
-        // Records resolved per entry (`GraphView::is_entry_resolved`) are not open when
-        // every entry of the report is one they are resolved for (the usual
-        // case: jest and vitest tests); otherwise they are reported as open,
-        // for every entry.
         let per_entry = g
             .resolved_entries()
             .is_some_and(|r| entries.iter().all(|e| r.contains(e)));
-        // 1. Sites and record counts.
         let mut records = DispositionCounts::default();
         let mut sites: Vec<FloorSite> = Vec::new();
         for i in 0..g.node_count() {
@@ -938,7 +899,6 @@ impl<G: GraphView> Engine<'_, G> {
             let mut open = Vec::new();
             for u in g.uncertainties(node) {
                 match self.disposition_of(node, &u, opts) {
-                    // Covered by the edges and probes the view holds on each entry.
                     Disposition::Open if per_entry && g.is_entry_resolved(node, &u) => {
                         records.probed += 1;
                     }
@@ -992,10 +952,8 @@ impl<G: GraphView> Engine<'_, G> {
                 });
             }
         }
-        // Path order: columns, and with them every tie, are ordered by path.
         sites.sort_by(|a, b| g.path(a.node).cmp(g.path(b.node)));
 
-        // Classes, and the classes of each site as a bitset.
         let mut class_ids: BTreeMap<UncertaintyClass, usize> = BTreeMap::new();
         for s in &sites {
             for r in &s.records {
@@ -1030,10 +988,6 @@ impl<G: GraphView> Engine<'_, G> {
             }
         }
 
-        // 2-4. The sites each entry reaches. Only sites in the entries' closure get a
-        // column. Entries are grouped by the edges they follow, as in
-        // `affected_with`: the runtime entries without type-only edges, the
-        // others with the engine's filter.
         let all = self.options().traversal.for_uncertainty();
         let runtime = all.without_flags(RefFlags::TYPE_ONLY);
         let mut groups: Vec<(EdgeFilter, NodeSet)> = Vec::new();
@@ -1057,7 +1011,6 @@ impl<G: GraphView> Engine<'_, G> {
         let entry_list: Vec<NodeId> = groups.iter().flat_map(|(_, set)| set.iter()).collect();
         let ne = entry_list.len();
         let mut col_of = vec![NONE; g.node_count() as usize];
-        // Column → index into `sites`.
         let mut active: Vec<usize> = Vec::new();
         for (si, s) in sites.iter().enumerate() {
             if closures.iter().any(|c| c.contains(s.node)) {
@@ -1084,8 +1037,6 @@ impl<G: GraphView> Engine<'_, G> {
         drop(col_of);
         drop(closures);
 
-        // Per entry: its number of sites and its classes. Per site: its entries (the
-        // transposed matrix).
         let ew = ne.div_ceil(64);
         let mut cols = vec![0u64; ncols * ew];
         let mut reached = vec![0usize; ncols];
@@ -1125,7 +1076,6 @@ impl<G: GraphView> Engine<'_, G> {
             }
         }
 
-        // 5. Greedy hitting set. `sole[c]`: entries whose only unresolved site is `c`.
         let mut unresolved = vec![u64::MAX; tw];
         if !ncols.is_multiple_of(64)
             && let Some(last) = unresolved.last_mut()
@@ -1141,11 +1091,6 @@ impl<G: GraphView> Engine<'_, G> {
             sites[si].reached = reached[c];
             sites[si].exclusive = sole[c];
         }
-        // `score[c]`: what a pick maximizes. Freed: the entries that `c` alone keeps on
-        // the floor (`sole`). Weighted: every floored entry splits one point,
-        // `ONE`, evenly between the unresolved sites it reaches; the shares are
-        // exact fixed-point numbers, so the scores don't depend on the order of
-        // the updates.
         const ONE: u64 = 1 << 32;
         let mut score: Vec<u64> = match by {
             FloorOrder::Freed => sole.iter().map(|&n| n as u64).collect(),
@@ -1159,12 +1104,8 @@ impl<G: GraphView> Engine<'_, G> {
             }
         };
         let mut left = floor;
-        // (column, freed, remaining floor)
         let mut order: Vec<(usize, usize, usize)> = Vec::new();
         while order.len() < picks && left > 0 {
-            // Every entry that reaches an unresolved site is still on the floor, so the
-            // site that the most floored entries reach is the one with the largest
-            // `reached`. Columns are in path order: the first of equal keys wins.
             let mut best: Option<((u64, usize), usize)> = None;
             for_each_bit(&unresolved, |c| {
                 let key = (score[c], reached[c]);
@@ -1190,7 +1131,6 @@ impl<G: GraphView> Engine<'_, G> {
                         }
                     }
                     FloorOrder::Weighted => {
-                        // The entry's share grows from 1/(r + 1) to 1/r.
                         let gain = ONE / u64::from(r) - ONE / u64::from(r + 1);
                         for (k, (x, y)) in row.iter().zip(&unresolved).enumerate() {
                             let mut w = x & y;
@@ -1207,7 +1147,6 @@ impl<G: GraphView> Engine<'_, G> {
             order.push((c, freed, left));
         }
 
-        // Final order of the sites: most entries first, then path (the sort is stable).
         let mut perm: Vec<usize> = (0..sites.len()).collect();
         perm.sort_by_key(|&i| std::cmp::Reverse(sites[i].reached));
         let mut pos = vec![0usize; sites.len()];
@@ -1277,8 +1216,6 @@ mod tests {
     use super::*;
     use crate::{MemGraph, RefKind};
 
-    /// A pseudo-random graph with cycles: `n` nodes, about `3n` edges, every
-    /// third node a site, every fifth an entry.
     fn random(n: u32, seed: u64) -> (MemGraph, NodeSet) {
         let mut x = seed;
         let mut rnd = move |m: u32| {
@@ -1291,7 +1228,6 @@ mod tests {
         let nodes: Vec<NodeId> = (0..n).map(|i| b.file(&format!("f{i:04}.ts"))).collect();
         for _ in 0..3 * n {
             let (from, to) = (rnd(n), rnd(n));
-            // Mostly forward edges, so closures stay small enough to differ.
             if to > from || rnd(10) == 0 {
                 b.edge(nodes[from as usize], nodes[to as usize], RefKind::Import);
             }
@@ -1322,7 +1258,6 @@ mod tests {
         let one = e.floor_impl(&entries, &opts, &run);
         assert!(one.sites_reached() > 128, "more than two words of sites");
         assert!(one.floor > 0 && one.floor < one.entries);
-        // One word per component and pass.
         let run = Run {
             pass_bytes: 0,
             ..run
@@ -1371,7 +1306,6 @@ mod tests {
                     g.path(s.node)
                 );
             }
-            // Both greedy orders empty the floor, and their counts add up.
             let weighted = e.floor_with(&entries, &opts, FloorOrder::Weighted, usize::MAX);
             assert_eq!((&weighted.sites, &weighted.classes), (&r.sites, &r.classes));
             for r in [&r, &weighted] {

@@ -3,7 +3,7 @@
 //! Negated globs exclude files from the union of positive globs, as they do
 //! when the global hash collects files.
 
-use globwalk::{Matcher, PatternSet, WalkError};
+use globwalk::{MatchPath, Matcher, PatternSet, WalkError};
 
 pub struct GlobalDepsMatcher {
     matcher: Matcher,
@@ -53,7 +53,7 @@ impl GlobalDepsMatcher {
         })
     }
 
-    pub fn is_match(&self, path: &str) -> bool {
+    pub fn is_match(&self, path: &(impl MatchPath + ?Sized)) -> bool {
         self.matcher.is_match(path)
     }
 }

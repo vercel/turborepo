@@ -7,7 +7,7 @@
 //!   "turbotrace": "0.1.0",
 //!   "format": 1,
 //!   "root": "/srv/repo",
-//!   "options": {"externals": "opaque", "conditions": [], "all_conditions": false,
+//!   "options": {"externals": "stop", "conditions": [], "all_conditions": false,
 //!               "include_types": true, "max_glob": 1000, "target": null},
 //!   "options_digest": "…",
 //!   "lockfiles": [{"path": "pnpm-lock.yaml", "hash": "…"}],
@@ -77,8 +77,6 @@ pub fn is_files_name(s: &str) -> bool {
     s.strip_prefix("files-").is_some_and(is_shard_key)
 }
 
-/// Writes the walked files (repo-relative, sorted) to `<store>/files-<digest>`
-/// unless that file exists; returns its name.
 pub(crate) fn write_files(store: &Path, files: &[String]) -> Option<String> {
     let mut b = Vec::with_capacity(16 + files.iter().map(|f| f.len() + 1).sum::<usize>());
     b.extend_from_slice(FILES_MAGIC);
@@ -95,7 +93,6 @@ pub(crate) fn write_files(store: &Path, files: &[String]) -> Option<String> {
     Some(name)
 }
 
-/// Reads a walked-file list written by [`write_files`].
 pub(crate) fn read_files(store: &Path, name: &str) -> Option<Vec<String>> {
     if !is_files_name(name) {
         return None;
@@ -118,9 +115,6 @@ pub(crate) fn read_files(store: &Path, name: &str) -> Option<Vec<String>> {
     (out.len() == n).then_some(out)
 }
 
-/// The bytes of a walked-file list written by [`write_files`], checked like
-/// [`read_files`] does but not split into strings: iterate the paths with
-/// [`files_in`].
 pub(crate) fn read_files_raw(store: &Path, name: &str) -> Option<Vec<u8>> {
     if !is_files_name(name) {
         return None;
@@ -136,8 +130,6 @@ pub(crate) fn read_files_raw(store: &Path, name: &str) -> Option<Vec<u8>> {
     Some(b)
 }
 
-/// The paths of a list returned by [`read_files_raw`], in stored (sorted)
-/// order.
 pub(crate) fn files_in(raw: &[u8]) -> impl Iterator<Item = &str> + '_ {
     let n = u64::from_le_bytes(raw[8..16].try_into().unwrap_or([0; 8])) as usize;
     raw[16..]
@@ -149,7 +141,7 @@ pub(crate) fn files_in(raw: &[u8]) -> impl Iterator<Item = &str> + '_ {
 /// Recorded options.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestOptions {
-    /// `opaque` or `follow`.
+    /// `stop`, `list`, or `follow`.
     pub externals: String,
     /// Resolution conditions.
     pub conditions: Vec<String>,
@@ -249,7 +241,6 @@ impl Manifest {
     }
 
     /// Writes `<out>/graph.json` atomically.
-    // Invariant: our own structs (string keys, derived impls) serialize to a Vec.
     #[allow(clippy::expect_used)]
     pub fn write(&self, out: &Path) -> Result<bool, Error> {
         let path = out.join("graph.json");

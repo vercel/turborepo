@@ -230,7 +230,6 @@ const fn row(
 /// row that matches decides what a key does, so a row for one view or one
 /// overlay comes before the keys the task list shares.
 const KEYMAP: &[Binding] = &[
-    // Ctrl+C stops the run wherever the user is, even with logs selected.
     row(&[Key::Ctrl('c')], When::Anywhere, Action::Interrupt, None),
     row(
         &[Key::Char('c')],
@@ -244,9 +243,7 @@ const KEYMAP: &[Binding] = &[
         Action::ExitInteractive,
         Some("Stop interacting with task"),
     ),
-    // The pane forwards every key the rows above do not claim to the task.
     row(&[Key::Any], When::Pane, Action::ForwardToTask, None),
-    // Esc closes the topmost thing that is open before it leaves the search.
     row(
         &[Key::Esc],
         When::HelpPopupOpen,
@@ -275,8 +272,6 @@ const KEYMAP: &[Binding] = &[
         },
         None,
     ),
-    // The search box takes characters and the list navigation instead of
-    // running the bindings they have in the task list.
     row(&[Key::Enter], When::Search, Action::SearchLock, None),
     row(
         &[Key::Up],
@@ -418,13 +413,13 @@ fn binding_for(options: InputOptions<'_>, key_event: KeyEvent) -> Option<&'stati
 
 /// The event a key produces in the given context, or `None` when no row
 /// claims the key.
-pub fn resolve(options: InputOptions<'_>, key_event: KeyEvent) -> Option<Event> {
+pub(crate) fn resolve(options: InputOptions<'_>, key_event: KeyEvent) -> Option<Event> {
     binding_for(options, key_event).and_then(|binding| binding.event(key_event))
 }
 
 /// The keybinds popup's lines: every row that has help text, in keymap order,
 /// with single-key labels padded into one column.
-pub fn help_lines() -> Vec<String> {
+pub(crate) fn help_lines() -> Vec<String> {
     let rows = KEYMAP
         .iter()
         .filter_map(|binding| {
@@ -433,9 +428,6 @@ pub fn help_lines() -> Vec<String> {
                 .map(|help| (binding.keys, binding.label(), help))
         })
         .collect::<Vec<_>>();
-    // Pad to the widest single-key label so a long multi-key alias (such as
-    // `Shift+d or PageDown`) does not push every other row's description right
-    // and clip the popup in narrow terminals.
     let width = rows
         .iter()
         .filter(|(keys, _, _)| keys.len() == 1)
@@ -448,7 +440,7 @@ pub fn help_lines() -> Vec<String> {
 }
 
 /// A footer hint: the keys it advertises and the words after them.
-pub struct Hint {
+pub(crate) struct Hint {
     keys: &'static [Key],
     text: &'static str,
 }
@@ -459,7 +451,7 @@ impl Hint {
     }
 
     /// The hint as a footer shows it, such as `u/d - Scroll logs`.
-    pub fn line(&self) -> String {
+    pub(crate) fn line(&self) -> String {
         let keys = self
             .keys
             .iter()
@@ -471,20 +463,22 @@ impl Hint {
 }
 
 /// The hints the footers show, written with the same key names as the popup.
-pub mod hints {
+pub(crate) mod hints {
     use super::{Hint, Key};
 
-    pub const EXIT_INTERACTIVE: Hint = Hint::new(&[Key::Ctrl('z')], "Stop interacting");
-    pub const ENTER_INTERACTIVE: Hint = Hint::new(&[Key::Char('i')], "Interact");
-    pub const COPY_SELECTION: Hint =
+    pub(crate) const EXIT_INTERACTIVE: Hint = Hint::new(&[Key::Ctrl('z')], "Stop interacting");
+    pub(crate) const ENTER_INTERACTIVE: Hint = Hint::new(&[Key::Char('i')], "Interact");
+    pub(crate) const COPY_SELECTION: Hint =
         Hint::new(&[Key::Char('c')], "Copy to clipboard | Click to unselect");
-    pub const SCROLL_LOGS: Hint = Hint::new(&[Key::Char('u'), Key::Char('d')], "Scroll logs");
-    pub const PAGE_LOGS: Hint = Hint::new(&[Key::Shift('u'), Key::Shift('d')], "Page logs");
-    pub const JUMP_LOGS: Hint = Hint::new(&[Key::Char('t'), Key::Char('b')], "Jump to top/bottom");
-    pub const TASK_LIST: Hint = Hint::new(&[Key::Shift('h')], "Show task list");
-    pub const SELECT_TASK: Hint = Hint::new(&[Key::Up, Key::Down], "Select");
-    pub const HELP_POPUP: Hint = Hint::new(&[Key::Char('m')], "More binds");
-    pub const SEARCH: Hint = Hint::new(&[Key::Char('/')], "Search");
+    pub(crate) const SCROLL_LOGS: Hint =
+        Hint::new(&[Key::Char('u'), Key::Char('d')], "Scroll logs");
+    pub(crate) const PAGE_LOGS: Hint = Hint::new(&[Key::Shift('u'), Key::Shift('d')], "Page logs");
+    pub(crate) const JUMP_LOGS: Hint =
+        Hint::new(&[Key::Char('t'), Key::Char('b')], "Jump to top/bottom");
+    pub(crate) const TASK_LIST: Hint = Hint::new(&[Key::Shift('h')], "Show task list");
+    pub(crate) const SELECT_TASK: Hint = Hint::new(&[Key::Up, Key::Down], "Select");
+    pub(crate) const HELP_POPUP: Hint = Hint::new(&[Key::Char('m')], "More binds");
+    pub(crate) const SEARCH: Hint = Hint::new(&[Key::Char('/')], "Search");
 }
 
 /// Checks that every key a rendered hint names is bound to a TUI action, and

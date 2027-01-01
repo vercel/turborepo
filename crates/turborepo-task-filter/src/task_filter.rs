@@ -1,20 +1,3 @@
-//! Task-level filter resolution for tag selectors and `filterUsingTasks`.
-//!
-//! Tags match package metadata or individual task definitions without a future
-//! flag. With `filterUsingTasks`, other `--filter` patterns also resolve
-//! against the task graph rather than the package graph:
-//!
-//! - Git-range selectors (`[main]`) match changed files against each task's
-//!   `inputs` globs, catching out-of-package inputs like `$TURBO_ROOT$`.
-//! - The `...` dependency/dependent syntax traverses the task graph, picking up
-//!   cross-package task dependencies (e.g. `web#build -> schema#gen` where
-//!   `web` has no package-level dependency on `schema`).
-//!
-//! The core matching logic reuses
-//! `turborepo_task_graph::match_tasks_against_changed_files`
-//! and `crate::task_change_detector::affected_task_ids`, sharing code with
-//! `--affected` + `affectedUsingTaskInputs`.
-
 use std::collections::{HashMap, HashSet};
 
 use turbopath::AbsoluteSystemPath;
@@ -170,7 +153,6 @@ pub fn filter_engine_to_tasks_with_context(
         included_tasks.extend(matched);
     }
 
-    // If there were no include selectors (only excludes), start with all tasks.
     if include.is_empty() {
         included_tasks = constraints
             .entrypoints
@@ -211,22 +193,11 @@ pub fn filter_engine_to_tasks_with_context(
         return Ok(engine.retain_filtered_tasks(&included_tasks));
     }
 
-    // `with` relationships have no graph edges. Close both relationships
-    // before pruning: dependencies may have siblings, and those siblings may
-    // introduce further dependencies with their own siblings.
     let included_tasks = expand_dependencies_and_with(&engine, included_tasks);
 
-    // retain_filtered_tasks includes transitive dependencies for
-    // execution and prunes the rest. Dependent expansion was already
-    // handled during selector resolution via `include_dependents`.
     Ok(engine.retain_filtered_tasks(&included_tasks))
 }
 
-/// Resolves a single selector to the set of matching task IDs.
-///
-/// Steps:
-/// 1. Find the "base" task set from name/directory/git-range
-/// 2. Expand via `...` (dependencies/dependents) in the task graph
 fn resolve_selector_to_tasks(
     engine: &TaskGraph,
     selector: &TargetSelector,
@@ -258,10 +229,6 @@ fn resolve_selector_to_tasks(
 
     let base_tasks = resolve_base_tasks(engine, selector, pkg_dep_graph, scm, repo_root, context)?;
 
-    // Requested entrypoints restrict which matched tasks are selected as
-    // themselves. Dependent expansion is the exception: it starts from every
-    // matched task, because a changed task the run did not request is what
-    // reaches the requested tasks that depend on it.
     let selected_base: HashSet<TaskId<'static>> = match entrypoints {
         Some(entrypoints) => base_tasks
             .iter()
@@ -280,11 +247,6 @@ fn resolve_selector_to_tasks(
 
     if selector.include_dependents {
         let mut dependents = engine.collect_task_dependents(&base_tasks);
-        // The traversal includes its seeds and intermediate tasks. Matched
-        // tasks outside the requested entrypoints may seed the search, but
-        // neither they nor unrequested tasks on the path to a requested task
-        // are selected as command entrypoints; only the requested tasks that
-        // depend on them are.
         if let Some(entrypoints) = entrypoints {
             dependents.retain(|task| entrypoints.contains(task));
         } else {
@@ -297,8 +259,6 @@ fn resolve_selector_to_tasks(
 
     if selector.include_dependencies || selector.include_dependents {
         if selector.exclude_self {
-            // Remove the originally matched requested tasks, keeping only the
-            // traversed deps/dependents.
             for t in &selected_base {
                 result.remove(t);
             }
@@ -312,13 +272,6 @@ fn resolve_selector_to_tasks(
     Ok(result)
 }
 
-/// The base task set before `...` expansion.
-///
-/// Combines name/directory matching (package-level) with git-range matching
-/// (task-level via inputs). When both are present, the result is their
-/// intersection (same semantics as the package-level filter). Requested
-/// entrypoints restrict this set in `resolve_selector_to_tasks`, after the
-/// traversal that starts from it.
 fn resolve_base_tasks(
     engine: &TaskGraph,
     selector: &TargetSelector,
@@ -340,17 +293,12 @@ fn resolve_base_tasks(
     )?;
 
     Ok(match (tasks_from_packages, tasks_from_git_range) {
-        (Some(pkg_tasks), Some(git_tasks)) => {
-            // Intersection: task must match both name/dir AND git range.
-            pkg_tasks.intersection(&git_tasks).cloned().collect()
-        }
+        (Some(pkg_tasks), Some(git_tasks)) => pkg_tasks.intersection(&git_tasks).cloned().collect(),
         (Some(tasks), None) | (None, Some(tasks)) => tasks,
         (None, None) => HashSet::new(),
     })
 }
 
-/// Matches tasks by package name pattern and/or directory.
-/// Returns None if the selector has no name/directory constraints.
 fn resolve_name_and_dir(
     engine: &TaskGraph,
     selector: &TargetSelector,
@@ -379,8 +327,6 @@ fn resolve_name_and_dir(
     Ok(Some(tasks))
 }
 
-/// Matches tasks by git range using task-level input matching.
-/// Returns None if the selector has no git range.
 fn resolve_git_range(
     engine: &TaskGraph,
     selector: &TargetSelector,
@@ -414,16 +360,11 @@ fn resolve_git_range(
                 error = ?e,
                 "SCM returned invalid change set for filter git range; including all tasks"
             );
-            // If we can't determine changes, include all tasks (safe fallback).
             Ok(Some(engine.task_ids().cloned().collect()))
         }
     }
 }
 
-/// Resolves `match_dependencies` selectors (e.g. `web...[main]`).
-///
-/// Finds tasks in the named packages (or their task-graph dependencies)
-/// whose inputs match the changed files.
 fn resolve_match_dependencies(
     engine: &TaskGraph,
     selector: &TargetSelector,
@@ -438,7 +379,6 @@ fn resolve_match_dependencies(
         None => return Ok(HashSet::new()),
     };
 
-    // Find all tasks in the named packages
     let mut package_tasks =
         resolve_name_and_dir(engine, selector, pkg_dep_graph, repo_root, context)?
             .unwrap_or_default();
@@ -446,13 +386,11 @@ fn resolve_match_dependencies(
         package_tasks.retain(|task| entrypoints.contains(task));
     }
 
-    // Expand to include all task-graph dependencies
     let mut candidate_tasks = engine.collect_task_dependencies(&package_tasks);
     if !selector.exclude_self {
         candidate_tasks.extend(package_tasks);
     }
 
-    // Now check which of these candidates are affected by the git range
     let changed_files = get_changed_files(scm, repo_root, git_range)?;
 
     match changed_files {
@@ -465,13 +403,9 @@ fn resolve_match_dependencies(
                 context.managed_setup,
                 || lockfile_contents(scm, repo_root, pkg_dep_graph, git_range, &files),
             );
-            // Intersection: task must be in the candidate set AND affected
             Ok(candidate_tasks.intersection(&affected).cloned().collect())
         }
-        Err(_) => {
-            // Can't determine changes → return all candidates
-            Ok(candidate_tasks)
-        }
+        Err(_) => Ok(candidate_tasks),
     }
 }
 
@@ -543,8 +477,6 @@ pub fn expand_with_siblings(
     result
 }
 
-/// Compute the execution closure, alternating graph dependencies and edge-less
-/// `with` relationships until neither can introduce more tasks.
 fn expand_dependencies_and_with(
     engine: &TaskGraph,
     mut tasks: HashSet<TaskId<'static>>,
@@ -686,10 +618,9 @@ mod tests {
 
     use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
     use turborepo_repository::{
-        bootstrap::Registry,
         package_graph::{PackageGraph, PackageName},
         package_json::PackageJson,
-        package_manager::PackageManager,
+        package_manager::JsPackageManager,
         test_support::StaticPackageDiscovery,
         toolchain::ToolchainId,
     };
@@ -705,13 +636,13 @@ mod tests {
             let path = repo_root.join_components(&["packages", name, "package.json"]);
             path.ensure_dir().unwrap();
             let pkg = PackageJson {
-                name: Some(turborepo_errors::Spanned::new(name.to_string())),
+                name: Some(turborepo_spanned::Spanned::new(name.to_string())),
                 ..Default::default()
             };
             pkgs.insert(path, pkg);
         }
-        PackageGraph::builder(repo_root, PackageJson::default())
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+        turborepo_javascript::graph_builder(repo_root, PackageJson::default())
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(pkgs))
             .build()
             .await
@@ -786,8 +717,6 @@ mod tests {
         }
     }
 
-    // The package graph only supplies names; these task IDs model the tasks a
-    // Cargo workspace contributes, without Cargo discovery or process execution.
     async fn make_cargo_task_pkg_graph(root: &AbsoluteSystemPath) -> PackageGraph {
         make_pkg_graph(root, &["acme", "app", "lib-a"]).await
     }
@@ -796,7 +725,7 @@ mod tests {
         FixedChangedFiles {
             files: files
                 .iter()
-                .map(|file| AnchoredSystemPathBuf::from_raw(file).unwrap())
+                .map(|file| AnchoredSystemPathBuf::try_from(*file).unwrap())
                 .collect(),
             calls: Mutex::new(Vec::new()),
         }
@@ -883,7 +812,6 @@ mod tests {
             (vec!["tag:ci^..."], vec![lib.clone()]),
             (vec!["...^tag:ci"], vec![api_test.clone(), api.clone()]),
             (vec!["tag:ci", "!tag:ci"], vec![]),
-            // Exclusions remove entrypoints, not a selected task's execution dependencies.
             (
                 vec!["!tag:ci"],
                 vec![api_test.clone(), api.clone(), lib.clone()],
@@ -986,7 +914,7 @@ mod tests {
         let engine = make_engine(&[(build.clone(), def_with_inputs(&["src/**"], true))], &[]);
         let detector = FixedChangedFiles {
             files: HashSet::from([
-                AnchoredSystemPathBuf::from_raw("packages/lib-a/src/index.ts").unwrap(),
+                AnchoredSystemPathBuf::try_from("packages/lib-a/src/index.ts").unwrap(),
             ]),
             calls: Mutex::new(Vec::new()),
         };
@@ -1034,16 +962,16 @@ version = "0.1.0""#
                 .unwrap();
         }
         root.join_component("js").create_dir_all().unwrap();
-        let graph = PackageGraph::builder(root, PackageJson::default())
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+        let graph = turborepo_javascript::graph_builder(root, PackageJson::default())
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(HashMap::from([(
                 root.join_components(&["js", "package.json"]),
                 PackageJson {
-                    name: Some(turborepo_errors::Spanned::new("app".to_string())),
+                    name: Some(turborepo_spanned::Spanned::new("app".to_string())),
                     ..Default::default()
                 },
             )])))
-            .with_bootstrap_registry(&Registry::new([ToolchainId::RUST]))
+            .with_bootstrap_registry(&turborepo_ecosystems::registry([ToolchainId::RUST]))
             .build_lazy()
             .await
             .unwrap();
@@ -1089,7 +1017,7 @@ version = "0.1.0""#
 
         let packages = turborepo_scope::PackageMatcher::new(
             &turborepo_scope::TargetSelector {
-                parent_dir: Some(AnchoredSystemPathBuf::from_raw("packages/*").unwrap()),
+                parent_dir: Some(AnchoredSystemPathBuf::try_from("packages/*").unwrap()),
                 ..Default::default()
             },
             &pkg_graph,
@@ -1104,7 +1032,7 @@ version = "0.1.0""#
 
         let root_directory = turborepo_scope::PackageMatcher::new(
             &turborepo_scope::TargetSelector {
-                parent_dir: Some(AnchoredSystemPathBuf::from_raw(".").unwrap()),
+                parent_dir: Some(AnchoredSystemPathBuf::try_from(".").unwrap()),
                 ..Default::default()
             },
             &pkg_graph,
@@ -1146,7 +1074,7 @@ version = "0.1.0""#
         };
 
         let error = run(TargetSelector {
-            parent_dir: Some(AnchoredSystemPathBuf::from_raw("packages/[").unwrap()),
+            parent_dir: Some(AnchoredSystemPathBuf::try_from("packages/[").unwrap()),
             ..Default::default()
         })
         .unwrap_err();
@@ -1163,7 +1091,7 @@ version = "0.1.0""#
         );
 
         let error = run(TargetSelector {
-            parent_dir: Some(AnchoredSystemPathBuf::from_raw("missing/*").unwrap()),
+            parent_dir: Some(AnchoredSystemPathBuf::try_from("missing/*").unwrap()),
             ..Default::default()
         })
         .unwrap_err();
@@ -1201,8 +1129,8 @@ version = "0.1.0""#
     async fn native_only_matching_keeps_root_namespace_without_root_package() {
         let tmp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
-        let pkg_graph = PackageGraph::builder_optional(root, None)
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+        let pkg_graph = turborepo_javascript::graph_builder_optional(root, None)
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(HashMap::new()))
             .build()
             .await
@@ -1212,7 +1140,7 @@ version = "0.1.0""#
 
         let root_directory = turborepo_scope::PackageMatcher::new(
             &turborepo_scope::TargetSelector {
-                parent_dir: Some(AnchoredSystemPathBuf::from_raw(".").unwrap()),
+                parent_dir: Some(AnchoredSystemPathBuf::try_from(".").unwrap()),
                 ..Default::default()
             },
             &pkg_graph,
@@ -1395,10 +1323,6 @@ version = "0.1.0""#
         assert!(reaches_command.len() <= tasks.len());
     }
 
-    /// `--filter=web...` should pick up cross-package task deps.
-    ///
-    /// web#build -> schema#gen is a task dependency but web has no
-    /// package-level dep on schema. The filter should include schema#gen.
     #[tokio::test]
     async fn include_dependencies_traverses_task_graph() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1413,7 +1337,6 @@ version = "0.1.0""#
                 (web_build.clone(), TaskDefinition::default()),
                 (schema_gen.clone(), TaskDefinition::default()),
             ],
-            // web#build depends on schema#gen (task dep, not package dep)
             &[(web_build.clone(), schema_gen.clone())],
         );
 
@@ -1422,14 +1345,12 @@ version = "0.1.0""#
         assert!(web_tasks.contains(&web_build));
         assert!(!web_tasks.contains(&schema_gen));
 
-        // include_dependencies should traverse the task graph
         let mut all_tasks = engine.collect_task_dependencies(&web_tasks);
         all_tasks.extend(web_tasks);
         assert!(all_tasks.contains(&web_build));
         assert!(all_tasks.contains(&schema_gen));
     }
 
-    /// `--filter=...schema` should pick up task-graph dependents.
     #[tokio::test]
     async fn include_dependents_traverses_task_graph() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1457,8 +1378,6 @@ version = "0.1.0""#
         assert!(all_tasks.contains(&schema_gen));
     }
 
-    /// Task input matching: a task with $TURBO_ROOT$ inputs should be
-    /// detectable through engine-level matching.
     #[tokio::test]
     async fn task_inputs_matching_via_engine() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1466,7 +1385,6 @@ version = "0.1.0""#
         let pkg_graph = make_pkg_graph(root, &["lib-a"]).await;
 
         let a_build = TaskId::new("lib-a", "build");
-        // ../../config.txt is the $TURBO_ROOT$ expansion for packages/lib-a
         let engine = make_engine(
             &[(
                 a_build.clone(),
@@ -1477,7 +1395,7 @@ version = "0.1.0""#
 
         let changed: HashSet<AnchoredSystemPathBuf> = ["config.txt"]
             .iter()
-            .map(|f| AnchoredSystemPathBuf::from_raw(f).unwrap())
+            .map(|f| AnchoredSystemPathBuf::try_from(*f).unwrap())
             .collect();
 
         let affected = turborepo_task_graph::match_tasks_against_changed_files(
@@ -1492,8 +1410,6 @@ version = "0.1.0""#
         );
     }
 
-    /// resolve_selector_to_tasks with a name-only selector returns
-    /// only the matching package's tasks.
     #[tokio::test]
     async fn selector_name_only() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1537,13 +1453,10 @@ version = "0.1.0""#
         assert!(!tasks.contains(&api_build));
     }
 
-    /// resolve_selector_to_tasks with include_dependencies traverses
-    /// the task graph, not the package graph.
     #[tokio::test]
     async fn selector_include_dependencies_uses_task_graph() {
         let tmp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
-        // web has no package dep on schema
         let pkg_graph = make_pkg_graph(root, &["web", "schema"]).await;
         let scm = turborepo_scm::SCM::new(root);
 
@@ -1555,7 +1468,6 @@ version = "0.1.0""#
                 (web_build.clone(), TaskDefinition::default()),
                 (schema_gen.clone(), TaskDefinition::default()),
             ],
-            // Task dep: web#build -> schema#gen
             &[(web_build.clone(), schema_gen.clone())],
         );
 
@@ -1681,8 +1593,6 @@ version = "0.1.0""#
         assert_eq!(remaining, HashSet::from([web_build]));
     }
 
-    /// resolve_selector_to_tasks with include_dependents traverses
-    /// the task graph backwards.
     #[tokio::test]
     async fn selector_include_dependents_uses_task_graph() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1733,10 +1643,6 @@ version = "0.1.0""#
         );
     }
 
-    /// Regression: filtering to a specific package must NOT pull in
-    /// dependent tasks after selector resolution. The engine pruning
-    /// should only expand to transitive dependencies (upstream), not
-    /// dependents (downstream).
     #[tokio::test]
     async fn filter_does_not_include_dependents() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1747,7 +1653,6 @@ version = "0.1.0""#
         let ui_build = TaskId::new("ui", "build");
         let app_build = TaskId::new("app", "build");
 
-        // app#build depends on ui#build
         let engine = make_engine(
             &[
                 (ui_build.clone(), TaskDefinition::default()),
@@ -1776,12 +1681,6 @@ version = "0.1.0""#
         );
     }
 
-    /// Include selector + affected constraint → only tasks matching both.
-    ///
-    /// TaskGraph: ui#build, app#build (app depends on ui).
-    /// Selector: name=ui (selects ui#build, engine retains ui#build).
-    /// Affected: {app#build} (only app is affected).
-    /// Result: empty — ui#build is selected by filter but not affected.
     #[tokio::test]
     async fn affected_constraint_intersects_with_include() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1825,12 +1724,6 @@ version = "0.1.0""#
         );
     }
 
-    /// Exclude selector + affected constraint → affected minus excluded.
-    ///
-    /// TaskGraph: ui#build, app#build, lib#build (no edges between them).
-    /// Selector: exclude ui.
-    /// Affected: {ui#build, app#build}.
-    /// Result: {app#build} — ui is excluded, lib is not affected.
     #[tokio::test]
     async fn affected_constraint_with_exclude_selector() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1842,7 +1735,6 @@ version = "0.1.0""#
         let app_build = TaskId::new("app", "build");
         let lib_build = TaskId::new("lib", "build");
 
-        // No dependency edges — tasks are independent
         let engine = make_engine(
             &[
                 (ui_build.clone(), TaskDefinition::default()),
@@ -1887,12 +1779,6 @@ version = "0.1.0""#
         );
     }
 
-    /// Empty selectors + affected constraint → only affected tasks survive.
-    ///
-    /// TaskGraph: ui#build, app#build, lib#build.
-    /// Selectors: none.
-    /// Affected: {app#build}.
-    /// Result: {app#build} (plus ui#build as a transitive dep for execution).
     #[tokio::test]
     async fn affected_constraint_with_empty_selectors() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1904,7 +1790,6 @@ version = "0.1.0""#
         let app_build = TaskId::new("app", "build");
         let lib_build = TaskId::new("lib", "build");
 
-        // app depends on ui
         let engine = make_engine(
             &[
                 (ui_build.clone(), TaskDefinition::default()),
@@ -1942,13 +1827,6 @@ version = "0.1.0""#
         );
     }
 
-    /// A task with $TURBO_ROOT$ inputs should survive filtering when
-    /// the affected constraint includes it (simulating a root-level file
-    /// change detected by git-range resolution).
-    ///
-    /// This tests the integration path: affected_constraint intersection
-    /// with name selector → retain_filtered_tasks preserves the task +
-    /// its transitive dependencies.
     #[tokio::test]
     async fn turbo_root_task_survives_filter_with_affected_constraint() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1959,8 +1837,6 @@ version = "0.1.0""#
         let a_build = TaskId::new("lib-a", "build");
         let b_build = TaskId::new("lib-b", "build");
 
-        // lib-a has $TURBO_ROOT$ inputs (expanded to ../../config.txt).
-        // lib-b has default inputs.
         let engine = make_engine(
             &[
                 (
@@ -1972,11 +1848,8 @@ version = "0.1.0""#
             &[],
         );
 
-        // Simulate git-range resolution finding that only lib-a#build
-        // is affected (its $TURBO_ROOT$ input matched a changed root file).
         let affected: HashSet<TaskId<'static>> = [a_build.clone()].into_iter().collect();
 
-        // Filter to lib-a + affected constraint.
         let selector = turborepo_scope::TargetSelector {
             name_pattern: "lib-a".to_string(),
             ..Default::default()
@@ -2005,9 +1878,6 @@ version = "0.1.0""#
         );
     }
 
-    /// When affected_constraint excludes a task whose $TURBO_ROOT$ input
-    /// didn't match, the filter should respect that even if the name
-    /// selector would include it.
     #[tokio::test]
     async fn turbo_root_task_excluded_when_not_affected() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2029,11 +1899,8 @@ version = "0.1.0""#
             &[],
         );
 
-        // Simulate: only lib-b is affected (a source file in lib-b changed).
-        // lib-a's $TURBO_ROOT$ input did NOT match.
         let affected: HashSet<TaskId<'static>> = [b_build.clone()].into_iter().collect();
 
-        // Filter to lib-a, but affected says lib-a isn't affected.
         let selector = turborepo_scope::TargetSelector {
             name_pattern: "lib-a".to_string(),
             ..Default::default()
@@ -2057,8 +1924,6 @@ version = "0.1.0""#
         );
     }
 
-    /// exclude_self with include_dependencies should include deps but
-    /// not the matched package's own tasks.
     #[tokio::test]
     async fn selector_exclude_self_with_dependencies() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2077,7 +1942,6 @@ version = "0.1.0""#
             &[(web_build.clone(), schema_gen.clone())],
         );
 
-        // ^web... — web's deps but not web itself
         let selector = turborepo_scope::TargetSelector {
             name_pattern: "web".to_string(),
             include_dependencies: true,
@@ -2111,7 +1975,6 @@ version = "0.1.0""#
         );
     }
 
-    /// Glob name pattern should match multiple packages.
     #[tokio::test]
     async fn selector_glob_name_pattern() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2215,10 +2078,6 @@ version = "0.1.0""#
         );
     }
 
-    /// Regression: dependent expansion must start from the tasks the git range
-    /// matched, not from the requested entrypoints that survive restricting
-    /// them. Requesting `test` with `--filter=...[main]` while only `build`'s
-    /// inputs changed has to select the unchanged `test` task.
     #[tokio::test]
     async fn git_range_dependents_reach_requested_task_through_changed_dependency() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2233,7 +2092,6 @@ version = "0.1.0""#
             ],
             &[(app_test.clone(), app_build.clone())],
         );
-        // A source-only change touches `build`'s inputs and nothing of `test`'s.
         let changed_files = fixed_changed_files(&["packages/app/src/index.ts"]);
         let selector: TargetSelector = "...[main]".parse().unwrap();
         let entrypoints = HashSet::from([app_test.clone()]);
@@ -2257,8 +2115,6 @@ version = "0.1.0""#
         );
     }
 
-    /// Regression: a changed task outside the requested entrypoints may seed
-    /// dependent expansion, but it must not itself become a command entrypoint.
     #[tokio::test]
     async fn git_range_dependents_do_not_select_unrequested_changed_tasks() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2273,7 +2129,6 @@ version = "0.1.0""#
             ],
             &[],
         );
-        // Only `build`'s inputs changed, and no requested task depends on it.
         let changed_files = fixed_changed_files(&["packages/app/src/index.ts"]);
         let selector: TargetSelector = "...[main]".parse().unwrap();
         let entrypoints = HashSet::from([app_test]);
@@ -2297,8 +2152,6 @@ version = "0.1.0""#
         );
     }
 
-    /// Regression: dependent traversal can reach a requested task through an
-    /// unrequested changed task without selecting the changed task itself.
     #[tokio::test]
     async fn git_range_dependents_select_only_requested_entrypoints_from_matched_seeds() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2337,8 +2190,6 @@ version = "0.1.0""#
         assert_eq!(selected, HashSet::from([app_test]));
     }
 
-    /// Regression: unrequested dependent tasks on the path from a changed seed
-    /// to a requested entrypoint must not be selected as command entrypoints.
     #[tokio::test]
     async fn git_range_dependents_keep_unrequested_intermediate_tasks_out() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2386,8 +2237,6 @@ version = "0.1.0""#
         );
     }
 
-    /// Regression: an unrequested intermediate dependent is not selected when
-    /// no requested entrypoint depends on the changed seed.
     #[tokio::test]
     async fn git_range_dependents_select_no_unrequested_build_for_absent_test() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2450,7 +2299,6 @@ version = "0.1.0""#
                 (app_build.clone(), lib_build),
             ],
         );
-        // A source-only change touches `build`'s inputs and nothing of `test`'s.
         let changed_files = fixed_changed_files(&["packages/app/src/index.ts"]);
         let selector: TargetSelector = "[main]...".parse().unwrap();
         let entrypoints = HashSet::from([app_test]);
@@ -2550,8 +2398,6 @@ version = "0.1.0""#
                 ..Default::default()
             },
         ];
-        // The requested entrypoints include test tasks, but the build sibling
-        // must come from the `with` relationship rather than package selection.
         let entrypoints = HashSet::from([app_test.clone(), acme_test.clone()]);
         let empty = HashSet::new();
         let changed_files = fixed_changed_files(&[]);
@@ -2670,7 +2516,7 @@ version = "0.1.0""#
     }
 
     fn def_with_siblings(siblings: &[&str]) -> TaskDefinition {
-        use turborepo_errors::Spanned;
+        use turborepo_spanned::Spanned;
         use turborepo_task_id::TaskName;
 
         TaskDefinition {
@@ -2698,7 +2544,6 @@ version = "0.1.0""#
                 (build.clone(), def_with_siblings(&["sidecar"])),
                 (sidecar.clone(), TaskDefinition::default()),
                 (prepare.clone(), def_with_siblings(&["watcher"])),
-                // A mixed dependency/with cycle must terminate without dropping tasks.
                 (watcher.clone(), def_with_siblings(&["app#build"])),
                 (unrelated.clone(), TaskDefinition::default()),
             ],
@@ -2718,10 +2563,6 @@ version = "0.1.0""#
         assert!(super::expand_dependencies_and_with(&engine, HashSet::new()).is_empty());
     }
 
-    /// expand_with_siblings should include cross-package `with` siblings.
-    ///
-    /// This is the core microfrontends scenario: docs#dev has
-    /// `with: ["web#proxy"]` but no graph edge to web#proxy.
     #[test]
     fn expand_with_siblings_cross_package() {
         let docs_dev = TaskId::new("docs", "dev");
@@ -2748,8 +2589,6 @@ version = "0.1.0""#
         );
     }
 
-    /// expand_with_siblings should handle same-package siblings
-    /// (no package prefix in the `with` value).
     #[test]
     fn expand_with_siblings_same_package() {
         let web_dev = TaskId::new("web", "dev");
@@ -2773,8 +2612,6 @@ version = "0.1.0""#
         );
     }
 
-    /// expand_with_siblings should follow chains transitively.
-    /// a has with:[b], b has with:[c] → filtering to a includes b and c.
     #[test]
     fn expand_with_siblings_transitive() {
         let a = TaskId::new("a", "dev");
@@ -2803,14 +2640,6 @@ version = "0.1.0""#
         assert!(expanded.contains(&c));
     }
 
-    /// Full microfrontends scenario: filtering to a child MFE package
-    /// should retain the proxy task from the parent package.
-    ///
-    /// Setup:
-    /// - web owns microfrontends.json, has web#dev (with: web#proxy)
-    /// - docs is a child MFE app, has docs#dev (with: web#proxy)
-    /// - web#proxy has a dependency on mfe-pkg#build
-    /// - --filter=docs should produce: docs#dev, web#proxy, mfe-pkg#build
     #[tokio::test]
     async fn filter_retains_mfe_proxy_for_child_package() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2830,7 +2659,6 @@ version = "0.1.0""#
                 (web_proxy.clone(), TaskDefinition::default()),
                 (mfe_build.clone(), TaskDefinition::default()),
             ],
-            // web#proxy depends on mfe-pkg#build (like @vercel/microfrontends#build)
             &[(web_proxy.clone(), mfe_build.clone())],
         );
 
@@ -2862,7 +2690,6 @@ version = "0.1.0""#
         );
     }
 
-    /// Filtering to the parent MFE package should also retain the proxy.
     #[tokio::test]
     async fn filter_retains_mfe_proxy_for_parent_package() {
         let tmp = tempfile::tempdir().unwrap();

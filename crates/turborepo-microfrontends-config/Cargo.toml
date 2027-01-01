@@ -17,8 +17,8 @@ rayon = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 turbopath = { workspace = true }
+turborepo-blocking = { workspace = true }
 turborepo-microfrontends = { workspace = true }
-turborepo-rayon-compat = { workspace = true }
 turborepo-repository = { workspace = true }
 turborepo-task-id = { workspace = true }
 turborepo-turbo-json = { workspace = true }
@@ -27,3 +27,5 @@ turborepo-turbo-json = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }
+turborepo-ecosystems = { workspace = true }
+turborepo-javascript = { workspace = true }

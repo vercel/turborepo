@@ -14,6 +14,7 @@ use radix_trie::{Trie, TrieCommon};
 use tokio::sync::{Mutex, Notify, broadcast, oneshot, watch};
 use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf};
 use turborepo_config::{CONFIG_FILE, CONFIG_FILE_JSONC, resolve_turbo_config_path};
+use turborepo_ecosystems::repository_loader::{LoadOptions, RepositoryLoader};
 use turborepo_filewatch::{WatchScope, WatchSource};
 use turborepo_repository::{
     change_mapper::{
@@ -22,7 +23,6 @@ use turborepo_repository::{
     discovery::DiscoveryResponse,
     global_deps::GlobalDepsMatcher,
     package_graph::{PackageGraph, PackageName, RepositoryDiscoverySnapshot, WorkspacePackage},
-    repository_loader::{LoadOptions, RepositoryLoader},
     toolchain::WatchSpec,
 };
 use turborepo_scm::GitHashes;
@@ -42,13 +42,8 @@ pub struct PackageChangesWatcher {
     repository_discovery_rx: watch::Receiver<Option<Arc<RepositoryDiscoverySnapshot>>>,
 }
 
-/// The number of events that can be buffered in the channel.
-/// A little arbitrary, so feel free to tune accordingly.
 const CHANGE_EVENT_CHANNEL_CAPACITY: usize = 50;
 
-/// Default ceiling (seconds) for waiting on the file watcher / initial hash to
-/// become ready during `turbo watch` startup. A large file dominating the
-/// initial hash can legitimately take a while, so this is generous.
 const DEFAULT_STARTUP_TIMEOUT_SECS: u64 = 120;
 
 /// Resolve the startup readiness timeout, honoring
@@ -150,16 +145,9 @@ impl Default for ChangedFiles {
     }
 }
 
-/// A batch of file changes closes once changes have been quiet for this long,
-/// so the events of one save (write, close, rename) are classified together.
 const CHANGE_SETTLE: std::time::Duration = std::time::Duration::from_millis(20);
-/// A batch never stays open longer than this, and consecutive batches start at
-/// least this far apart, so a long stream of changes is classified at the same
-/// cadence as a fixed 100ms poll.
 const CHANGE_BATCH_WINDOW: std::time::Duration = std::time::Duration::from_millis(100);
 
-/// Accumulate file events between classification batches. The trie coalesces
-/// repeated paths; a non-UTF-8 path conservatively requests full rediscovery.
 fn accumulate_changed_files(changed_files: &mut ChangedFiles, paths: Vec<std::path::PathBuf>) {
     if let ChangedFiles::Some(trie) = changed_files {
         for path in paths {
@@ -241,7 +229,6 @@ fn workspace_membership_changed(
     directories != installed
 }
 
-/// Build repository scopes independently of file-watcher startup and hashing.
 #[allow(
     clippy::result_large_err,
     reason = "the bootstrap result uses the repository's typed package graph diagnostics"
@@ -262,8 +249,6 @@ async fn initialize_package_graph(
             return None;
         }
     };
-    // Change classification requires every toolchain's authoritative scopes.
-    // Runs may narrow their discovery, but watch bootstraps the whole graph.
     match graph_features
         .load(
             observation,
@@ -288,13 +273,9 @@ fn publish_watch_spec(graph: &PackageGraph, watch_spec: &RwLock<WatchSpec>, read
     ready.store(true, Ordering::Release);
 }
 
-/// Files changed since the hash baselines, rebuilt after the watcher lost
-/// events.
 enum RescanDiff {
     Files(Box<Trie<String, ()>>),
-    /// A later rescan invalidated the hashes before they finished.
     Superseded,
-    /// The hashes cannot be compared, so the change set stays unknown.
     Unknown,
 }
 
@@ -309,6 +290,7 @@ impl PackageHashBaseline {
         hashes: &'a GitHashes,
         package_paths: &'a HashSet<AnchoredSystemPathBuf>,
         watch_spec: &'a WatchSpec,
+        protected_config: Option<&'a AnchoredSystemPathBuf>,
     ) -> impl Iterator<Item = AnchoredSystemPathBuf> + 'a {
         let added_or_modified = hashes
             .iter()
@@ -321,18 +303,16 @@ impl PackageHashBaseline {
             .chain(removed)
             .filter_map(move |(file, _)| {
                 let path = self.path.join(&file.to_anchored_system_path_buf());
-                // Nested packages maintain their own, more recent baselines.
                 let nested = path
                     .ancestors()
                     .take_while(|ancestor| *ancestor != self.path.as_ref())
                     .any(|ancestor| package_paths.contains(ancestor));
-                // Direct events under build byproducts are dropped before they
-                // reach this point; recovered paths must follow the same rule.
+                let protected = protected_config.is_some_and(|config| config == &path);
                 let byproduct = watch_spec
                     .ignore_prefixes
                     .iter()
                     .any(|prefix| path_is_under_prefix(&path, prefix));
-                (!nested && !byproduct).then_some(path)
+                (!nested && (!byproduct || protected)).then_some(path)
             })
     }
 }
@@ -356,41 +336,15 @@ fn hash_scopes(pkg_dep_graph: &PackageGraph) -> impl Iterator<Item = WorkspacePa
         })
 }
 
-/// The result of classifying a batch of changed files.
-/// Separates the "what happened" decision from the async side effects.
-///
-/// Note: `.gitignore` changes are handled by the caller *before* calling
-/// `classify_changed_files`, so they don't appear as a variant here.
-/// This matches the original behavior where gitignore reloads were a
-/// side-effect that didn't short-circuit processing of other files in
-/// the same batch.
 #[derive(Debug)]
 enum FileChangeAction {
-    /// A turbo config file changed, triggering full rediscovery
     ConfigChanged,
-    /// The change mapper failed to classify files. The caller should
-    /// trigger rediscovery as a safe fallback. Kept separate from
-    /// `ConfigChanged` so callers can log at the appropriate severity.
     MapperFailed,
-    /// A global input that became a task input was deleted. The caller should
-    /// trigger rediscovery, which reruns the tasks that include the file.
     GlobalInputDeleted,
-    /// Files changed that map to specific packages (after gitignore
-    /// and .git filtering, before watched-package filtering).
-    /// The second field carries the filtered file set for task-level
-    /// input matching in watch mode.
     PackagesChanged(PackageChanges, HashSet<AnchoredSystemPathBuf>),
-    /// All changed files were filtered out (gitignored, .git, etc.)
     NoRelevantChanges,
 }
 
-/// Classify a batch of changed files into an action. This is the synchronous,
-/// side-effect-free core of the Subscriber's polling loop. It does not perform
-/// any I/O or send any events -- callers act on the returned action.
-///
-/// `.gitignore` changes are NOT handled here. The caller must check for
-/// and reload the gitignore *before* calling this function, so that
-/// co-occurring file changes in the same batch are still processed.
 fn classify_changed_files(
     trie: &Trie<String, ()>,
     repo_root: &AbsoluteSystemPathBuf,
@@ -414,7 +368,6 @@ fn classify_changed_files(
         return FileChangeAction::ConfigChanged;
     }
 
-    // Whether an anchored path is under an ecosystem build-byproduct directory.
     let in_ignored_prefix = |path: &AnchoredSystemPathBuf| {
         watch_spec
             .ignore_prefixes
@@ -422,11 +375,6 @@ fn classify_changed_files(
             .any(|prefix| path_is_under_prefix(path, prefix))
     };
 
-    // Ecosystem workspace-definition files (e.g. Cargo manifests and
-    // the Cargo lockfile) define the package set and its edges; the watcher's
-    // package graph is stale after any of them change, so trigger full
-    // rediscovery. Definition-named files inside a byproduct directory
-    // (e.g. a Cargo.toml cargo itself writes under target/) are exempt.
     if !watch_spec.definition_file_names.is_empty() || !watch_spec.definition_paths.is_empty() {
         let definition_changed = trie.keys().any(|p| {
             let Some(anchored) = AbsoluteSystemPathBuf::new(p)
@@ -471,10 +419,6 @@ fn classify_changed_files(
                 .is_relevant(repo_root.as_std_path().join(p.as_path()).as_path(), false)
                 && !is_in_git_folder(p)
         })
-        // Ecosystem build byproducts (e.g. Cargo's target/) are written
-        // continuously by the very tasks a change would re-trigger; letting
-        // them through would create a feedback loop. Usually gitignored and
-        // dropped above, but the loop must not depend on that.
         .filter(|p| !in_ignored_prefix(p))
         .collect();
 
@@ -482,10 +426,6 @@ fn classify_changed_files(
         return FileChangeAction::NoRelevantChanges;
     }
 
-    // A global input that is also a task input is not a global dependency to
-    // the mapper above, so its change stays a partial event. The watch task
-    // filter drops paths that no longer exist before matching them against
-    // inputs, so a deletion would select no task at all.
     if !global_inputs.is_empty() {
         let matcher = GlobalDepsMatcher::new_ignoring_invalid(
             global_inputs.iter().map(String::as_str),
@@ -494,10 +434,9 @@ fn classify_changed_files(
             },
         );
         let deleted_global_input = matcher.is_ok_and(|matcher| {
-            changed_files.iter().any(|path| {
-                matcher.is_match(path.clean().to_unix().as_str())
-                    && !repo_root.resolve(path).exists()
-            })
+            changed_files
+                .iter()
+                .any(|path| matcher.is_match(&path.clean()) && !repo_root.resolve(path).exists())
         });
         if deleted_global_input {
             return FileChangeAction::GlobalInputDeleted;
@@ -516,7 +455,7 @@ fn classify_changed_files(
     }
 }
 
-fn path_is_under_prefix(path: &AnchoredSystemPath, prefix: &str) -> bool {
+pub(crate) fn path_is_under_prefix(path: &AnchoredSystemPath, prefix: &str) -> bool {
     let path = path.to_unix();
     path.as_str() == prefix
         || path
@@ -527,9 +466,6 @@ fn path_is_under_prefix(path: &AnchoredSystemPath, prefix: &str) -> bool {
 
 impl RepoState {
     fn get_change_mapper(&self) -> Option<ChangeMapper<'_, GlobalDepsPackageChangeMapper>> {
-        // With `watchUsingTaskInputs`, global inputs are each task's inputs, so
-        // a global input change must reach the task filter with its changed
-        // files rather than rediscovering every package.
         let global_deps = self.root_turbo_json.iter().flat_map(|turbo| {
             if turbo.future_flags.watch_using_task_inputs {
                 turbo.global_deps_for_hash()
@@ -545,8 +481,6 @@ impl RepoState {
             tracing::debug!("package change mapper not available, package watcher not available");
             return None;
         };
-        // Global dependencies are passed to the detector above; repository and
-        // watch-spec ignore rules are applied before files reach this mapper.
         Some(ChangeMapper::new(
             &self.pkg_dep_graph,
             vec![],
@@ -569,9 +503,7 @@ impl Subscriber {
         allow_no_package_manager: bool,
         graph_features: RepositoryLoader,
     ) -> Self {
-        // Try to canonicalize the custom path to match what the file watcher reports
         let normalized_custom_path = custom_turbo_json_path.map(|path| {
-            // Check if the custom turbo.json path is outside the repository
             if repo_root.anchor(&path).is_err() {
                 tracing::warn!(
                     "turbo.json is located outside of repository at {}. Changes to this file will \
@@ -610,9 +542,6 @@ impl Subscriber {
             changed_files: Default::default(),
             repository_ignore,
             watch_spec: Arc::new(RwLock::new(WatchSpec::default())),
-            // Before the first graph generation is published, retain every
-            // in-repository event. This closes the discovery/subscription race
-            // without consulting live toolchains for bootstrap facts.
             watch_spec_ready: Arc::new(AtomicBool::new(false)),
             package_change_events_tx,
             repository_discovery_tx,
@@ -630,9 +559,6 @@ impl Subscriber {
         reason = "config conversion preserves the turbo.json parser's typed diagnostics"
     )]
     async fn initialize_repo_state(&self) -> Option<RepoState> {
-        // Select configuration before observing roots so every generation's
-        // registry and config reader use the same effective future flags.
-        // Use custom turbo.json path if provided, otherwise use standard paths
         let config_path = if let Some(custom_path) = &self.custom_turbo_json_path {
             custom_path.clone()
         } else {
@@ -649,9 +575,6 @@ impl Subscriber {
             }
         };
 
-        // Read and validate the selected root config once per generation so
-        // graph discovery and the task loader reuse the same parsed value and
-        // reject invalid config rather than reusing an old plan.
         let selected_root = match RootConfig::read(&self.repo_root, &config_path).and_then(|root| {
             if let Some(root) = &root {
                 TurboJson::try_from(root)?;
@@ -671,8 +594,6 @@ impl Subscriber {
             Some(config) => self
                 .graph_features
                 .with_future_flags(&config.future_flags()),
-            // API callers and no-turbo fixtures can inject a registry without
-            // authoring a config. Preserve that only while config is absent.
             None => self.graph_features.clone(),
         };
         let pkg_dep_graph = initialize_package_graph(
@@ -714,9 +635,6 @@ impl Subscriber {
                 .unwrap_or_default();
             TurboJsonLoader::single_package(reader, config_path, root_scripts)
         } else {
-            // A native-only graph still has Turbo's root task namespace, but
-            // it does not have a root JavaScript scope to synthesize config
-            // from. Workspace loading preserves that distinction.
             TurboJsonLoader::workspace(
                 reader,
                 config_path,
@@ -724,9 +642,14 @@ impl Subscriber {
             )
         }
         .load(&PackageName::Root)
-        .cloned();
+        .map(|config| config.cloned());
         let root_turbo_json = match root_turbo_json {
-            Ok(config) => Some(config),
+            Ok(Some(config)) => Some(config),
+            Ok(None) if has_selected_config => {
+                tracing::debug!("selected turbo config unavailable to package watcher");
+                return None;
+            }
+            Ok(None) => None,
             Err(error) if has_selected_config => {
                 tracing::debug!(
                     ?error,
@@ -738,6 +661,8 @@ impl Subscriber {
         };
 
         publish_watch_spec(&pkg_dep_graph, &self.watch_spec, &self.watch_spec_ready);
+        self.hash_watcher
+            .set_ignore_prefixes(pkg_dep_graph.active_watch_spec().ignore_prefixes);
 
         self.repository_discovery_tx.send_replace(Some(Arc::new(
             pkg_dep_graph.repository_discovery_snapshot(),
@@ -766,8 +691,6 @@ impl Subscriber {
             .hash_watcher
             .get_file_hashes(HashSpec {
                 package_path: package_path.clone(),
-                // Keep package-level hashing broad; task-input filtering is
-                // applied downstream using the changed-file set.
                 inputs: InputGlobs::Default,
             })
             .await
@@ -780,19 +703,21 @@ impl Subscriber {
             tracing::debug!("hashes are the same, no need to rerun");
             return false;
         }
-        // Hashing can finish after another edit. Report all inputs whose
-        // hashes we are about to acknowledge, or the next batch will see
-        // the same hash and suppress the edit's own notification.
         if repo_state
             .root_turbo_json
             .as_ref()
             .is_some_and(|t| t.future_flags.watch_using_task_inputs)
             && let Some(previous) = previous.filter(|b| b.path == package_path)
         {
+            let protected_config = self
+                .custom_turbo_json_path
+                .as_ref()
+                .and_then(|path| self.repo_root.anchor(path).ok());
             changed_files.extend(previous.changed_paths(
                 &hash,
                 &repo_state.package_paths,
                 watch_spec,
+                protected_config.as_ref(),
             ));
         }
         package_file_hashes.insert(
@@ -836,9 +761,10 @@ impl Subscriber {
         repo_state: &RepoState,
         package_file_hashes: &mut HashMap<PackageName, PackageHashBaseline>,
     ) -> RescanDiff {
-        // Config events bypass ignore rules, but default hashes do not include
-        // untracked, ignored configs. Preserve the conservative fallback when
-        // their changes cannot be recovered from the package baselines.
+        let protected_config = self
+            .custom_turbo_json_path
+            .as_ref()
+            .and_then(|path| self.repo_root.anchor(path).ok());
         let config_paths = [
             self.repo_root.join_component(CONFIG_FILE),
             self.repo_root.join_component(CONFIG_FILE_JSONC),
@@ -882,7 +808,6 @@ impl Subscriber {
                 .get(&package.name)
                 .filter(|baseline| baseline.path == package.path)
             else {
-                // Record it now, or every later rescan reruns all tasks.
                 tracing::debug!("rescan baseline for {} missing", package.name);
                 baseline_missing = true;
                 fresh.push((
@@ -894,7 +819,12 @@ impl Subscriber {
                 ));
                 continue;
             };
-            for path in baseline.changed_paths(&hashes, &repo_state.package_paths, &watch_spec) {
+            for path in baseline.changed_paths(
+                &hashes,
+                &repo_state.package_paths,
+                &watch_spec,
+                protected_config.as_ref(),
+            ) {
                 trie.insert(self.repo_root.resolve(&path).to_string(), ());
             }
             fresh.push((
@@ -912,10 +842,6 @@ impl Subscriber {
         RescanDiff::Files(Box::new(trie))
     }
 
-    /// Reinitialize repo state, refresh hash baselines, then announce
-    /// rediscovery. Baselines are refreshed before the full rerun starts so
-    /// later ordinary events do not recover changes rediscovery already
-    /// acknowledged.
     async fn rediscover_and_reinit(
         &self,
     ) -> Option<(RepoState, HashMap<PackageName, PackageHashBaseline>)> {
@@ -1009,12 +935,8 @@ impl Subscriber {
             return;
         };
 
-        // Wakes the classification loop when changed files are pending, so an
-        // idle watcher waits for changes instead of polling for them.
         let changes_pending = Notify::new();
 
-        // This just processes the events and puts the changed files into a `Trie`.
-        // Must be fast to avoid lagging the file events channel.
         let event_fut = async {
             loop {
                 match file_events.recv().await {
@@ -1030,9 +952,6 @@ impl Subscriber {
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         tracing::warn!("file event lagged");
-                        // Lagged essentially means we're not keeping up with
-                        // the file events, so
-                        // we can catch up by declaring all files changed
                         *self.changed_files.lock().await.borrow_mut() = ChangedFiles::All;
                         changes_pending.notify_one();
                     }
@@ -1050,10 +969,6 @@ impl Subscriber {
             let Some(mut repo_state) = self.initialize_repo_state().await else {
                 return;
             };
-            // Pre-populate hash baselines for all known packages. Without
-            // this, the first file change for each package would always be
-            // treated as "new" (no old hash to compare against), causing
-            // spurious rebuilds from build output writes on the initial run.
             let mut package_file_hashes = self.hash_baseline(&repo_state.pkg_dep_graph).await;
 
             let mut change_mapper = match repo_state.get_change_mapper() {
@@ -1063,9 +978,6 @@ impl Subscriber {
                 }
             };
 
-            // Macro to avoid repeating the rediscover+reinit+rebuild-mapper
-            // pattern. The borrow checker prevents extracting this into a method
-            // because `change_mapper` borrows from `repo_state`.
             macro_rules! rediscover {
                 ($self:expr, $repo_state:ident, $change_mapper:ident, $package_file_hashes:ident) => {{
                     let Some((new_state, baselines)) = $self.rediscover_and_reinit().await else {
@@ -1133,7 +1045,6 @@ impl Subscriber {
                         break;
                     }
                 }
-                // Consecutive batches start at least CHANGE_BATCH_WINDOW apart.
                 if let Some(last_batch_at) = last_batch_at {
                     tokio::time::sleep_until(last_batch_at + CHANGE_BATCH_WINDOW).await;
                 }
@@ -1147,8 +1058,6 @@ impl Subscriber {
                 };
                 last_batch_at = Some(tokio::time::Instant::now());
 
-                // Dropped events leave the change set unknown. Diffing against the
-                // hash baselines recovers it, and gitignored files never appear in it.
                 let (trie, hashes_verified) = match changed_files {
                     ChangedFiles::Some(trie) => (*trie, false),
                     ChangedFiles::All => match self
@@ -1156,8 +1065,6 @@ impl Subscriber {
                         .await
                     {
                         RescanDiff::Files(trie) => (*trie, true),
-                        // The hash watcher drained these queries for a later
-                        // watcher error, which also reaches this subscriber.
                         RescanDiff::Superseded => {
                             *self.changed_files.lock().await.borrow_mut() = ChangedFiles::All;
                             changes_pending.notify_one();
@@ -1170,12 +1077,7 @@ impl Subscriber {
                     },
                 };
 
-                // Classify using foundational change knowledge + active
-                // toolchain WatchSpecs (same source as rediscovery reinit).
                 let watch_spec = repo_state.pkg_dep_graph.active_watch_spec();
-                // `globalConfiguration` moves global inputs into each task's
-                // inputs, so these globs are the ones the task filter matches
-                // and the ones a deletion has to be rescued for.
                 let global_inputs = repo_state
                     .root_turbo_json
                     .as_ref()
@@ -1226,10 +1128,6 @@ impl Subscriber {
                     ) => {
                         let mut filtered_pkgs: HashSet<WorkspacePackage> =
                             filtered_pkgs.into_keys().collect();
-                        // Only propagate root package changes when the config defines
-                        // root tasks; otherwise the event just creates output noise.
-                        // In single-package mode the root IS the only package, so
-                        // all changes must propagate regardless.
                         if !self.single_package && filtered_pkgs.contains(&root_pkg) {
                             let keep_root =
                                 repo_state.root_turbo_json.as_ref().is_some_and(|turbo| {
@@ -1303,13 +1201,13 @@ mod test {
     use radix_trie::{Trie, TrieCommon};
     use tokio::sync::{broadcast, watch};
     use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
+    use turborepo_ecosystems::repository_loader::RepositoryLoader;
     use turborepo_filewatch::{NotifyError, OptionalWatch, WatchEventSender, WatchSource};
     use turborepo_repository::{
         change_mapper::{ChangeMapper, GlobalDepsPackageChangeMapper, PackageChanges},
-        package_graph::{PackageGraph, PackageGraphBuilder, PackageName, PackageTaskContextKind},
+        package_graph::{PackageGraph, PackageName, PackageTaskContextKind},
         package_json::PackageJson,
-        repository_loader::RepositoryLoader,
-        toolchain::WatchSpec,
+        toolchain::{ProbeEnv, WatchSpec},
     };
     use turborepo_scm::{GitHashes, SCM};
     use turborepo_turbo_json::FutureFlags;
@@ -1338,10 +1236,7 @@ mod test {
         builder.build().unwrap()
     }
 
-    /// Build a minimal PackageGraph for testing classify_changed_files.
-    /// The graph has a root package and one workspace package at `packages/a`.
     async fn build_test_graph(repo_root: &AbsoluteSystemPathBuf) -> PackageGraph {
-        // Write root package.json with npm as package manager
         let root_pkg_json = repo_root.join_component("package.json");
         root_pkg_json
             .create_with_contents(
@@ -1350,13 +1245,11 @@ mod test {
             )
             .unwrap();
 
-        // Write a package-lock.json so npm is detected
         let lockfile = repo_root.join_component("package-lock.json");
         lockfile
             .create_with_contents(r#"{"lockfileVersion":3}"#.as_bytes())
             .unwrap();
 
-        // Write package a
         let pkg_a_dir = repo_root.join_components(&["packages", "a"]);
         pkg_a_dir.create_dir_all().unwrap();
         let pkg_a_json = pkg_a_dir.join_component("package.json");
@@ -1365,7 +1258,7 @@ mod test {
             .unwrap();
 
         let root_package_json = PackageJson::load(&root_pkg_json).unwrap();
-        PackageGraphBuilder::new(repo_root, root_package_json)
+        turborepo_javascript::graph_builder(repo_root, root_package_json)
             .build()
             .await
             .unwrap()
@@ -1551,8 +1444,6 @@ mod test {
                 .create_with_contents(br#"{"lockfileVersion":3}"#)
                 .unwrap();
 
-            // Start with no native injection: the selected config must enable
-            // Cargo even on the first generation. Keep the same subscriber.
             let mut subscriber = test_subscriber(&repo_root, true, false);
             let config_path = repo_root.join_component(config_name);
             if config_name == "custom.json" {
@@ -1560,7 +1451,6 @@ mod test {
             }
             for enabled in [true, false, true] {
                 if config_name == "custom.json" {
-                    // The default deliberately disagrees with the custom path.
                     repo_root
                         .join_component("turbo.json")
                         .create_with_contents(
@@ -1575,7 +1465,6 @@ mod test {
                 let contents = if enabled {
                     r#"{"futureFlags":{"experimentalCargoWorkspaces":true,"watchUsingTaskInputs":true},"tasks":{"build":{}}}"#
                 } else {
-                    // Removing flags must reset them, not retain old enablement.
                     r#"{"tasks":{"build":{}}}"#
                 };
                 config_path
@@ -1609,9 +1498,6 @@ mod test {
                 assert_eq!(flags.watch_using_task_inputs, enabled);
                 let snapshot = subscriber.repository_discovery_tx.borrow().clone().unwrap();
 
-                // Bad selected config must not yield a new state or publish a
-                // generation based on the previous registry, even with a valid
-                // default config available in the custom-path case.
                 for invalid in [
                     "{",
                     r#"{"futureFlags":{"experimentalCargoWorkspaces":"yes"}}"#,
@@ -1682,8 +1568,6 @@ mod test {
         assert!(!graph.has_root_javascript_scope());
         assert_eq!(graph.active_watch_spec(), cargo_watch_spec());
 
-        // Publish the active native markers even when a caller requested
-        // single-package mode. No watcher services are needed for this check.
         let watch_spec = RwLock::new(WatchSpec::default());
         let ready = AtomicBool::new(false);
         publish_watch_spec(&graph, &watch_spec, &ready);
@@ -1712,7 +1596,7 @@ mod test {
                 experimental_cargo_workspaces: true,
                 ..FutureFlags::default()
             })
-            .load_root_package_json(&repo_root)
+            .observe_root(&repo_root)
             .is_err()
         );
         assert!(initialize_test_state(&repo_root, true).await.is_none());
@@ -1806,9 +1690,6 @@ mod test {
         );
     }
 
-    /// Reusable fixture for `classify_changed_files` tests. Holds a tempdir,
-    /// repo root, and package graph so each test only needs to build a trie
-    /// and call `classify`.
     struct ClassifyFixture {
         _tmp: tempfile::TempDir,
         repo_root: AbsoluteSystemPathBuf,
@@ -2047,8 +1928,6 @@ mod test {
         ));
     }
 
-    // Tests for classify_changed_files
-
     #[tokio::test]
     async fn classify_turbo_json_change_triggers_config_changed() {
         let f = ClassifyFixture::new().await;
@@ -2118,13 +1997,9 @@ mod test {
         let mut trie = Trie::new();
         trie.insert(manifest.to_string(), ());
 
-        // Manifests define the crate set and its edges; the watcher's graph
-        // is stale after any manifest change.
         let action = f.classify_with_spec(&trie, &[], None, cargo_watch_spec());
         assert!(matches!(action, FileChangeAction::ConfigChanged));
 
-        // Without the Cargo toolchain registered, the same file is ordinary
-        // content.
         let action = f.classify_with_spec(&trie, &[], None, WatchSpec::default());
         assert!(matches!(action, FileChangeAction::PackagesChanged(..)));
     }
@@ -2144,8 +2019,6 @@ mod test {
     async fn classify_target_dir_writes_ignored() {
         let f = ClassifyFixture::new().await;
         let mut trie = Trie::new();
-        // Build byproducts, including a manifest cargo itself writes under
-        // target/ — neither may re-trigger the tasks that produced them.
         trie.insert(
             f.repo_root
                 .join_components(&["target", "debug", "foo"])
@@ -2165,8 +2038,6 @@ mod test {
             "target/ writes must be dropped, got {action:?}"
         );
 
-        // Without the Cargo toolchain, a directory named target/ is
-        // ordinary.
         let action = f.classify_with_spec(&trie, &[], None, WatchSpec::default());
         assert!(matches!(action, FileChangeAction::PackagesChanged(..)));
     }
@@ -2202,9 +2073,6 @@ mod test {
 
     #[tokio::test]
     async fn classify_gitignore_only_change_maps_to_root_package() {
-        // .gitignore changes are handled by the caller before classify_changed_files.
-        // If the trie still contains the .gitignore path, classify treats it as a
-        // normal root-package file change (since .gitignore lives in the repo root).
         let f = ClassifyFixture::new().await;
         let gitignore_path = f.repo_root.join_component(".gitignore");
         let mut trie = Trie::new();
@@ -2222,9 +2090,6 @@ mod test {
 
     #[tokio::test]
     async fn classify_gitignore_plus_package_file_detects_package_change() {
-        // When .gitignore and a package source file change in the same batch,
-        // the caller reloads the gitignore first, then classify_changed_files
-        // processes the remaining files including the package source.
         let f = ClassifyFixture::new().await;
         let gitignore_path = f.repo_root.join_component(".gitignore");
         let src_path = f
@@ -2251,8 +2116,6 @@ mod test {
 
     #[tokio::test]
     async fn classify_gitignore_plus_config_change_detects_config() {
-        // When .gitignore and turbo.json both change in the same batch,
-        // classify_changed_files should detect the config change.
         let f = ClassifyFixture::new().await;
         let gitignore_path = f.repo_root.join_component(".gitignore");
         let config_path = f.repo_root.join_component(CONFIG_FILE);
@@ -2326,7 +2189,6 @@ mod test {
     #[tokio::test]
     async fn classify_mixed_git_and_real_changes_filters_git() {
         let f = ClassifyFixture::new().await;
-        // Mix of .git paths and real package files
         let git_path = f.repo_root.join_components(&[".git", "HEAD"]);
         let src_path = f
             .repo_root
@@ -2344,8 +2206,6 @@ mod test {
 
     #[tokio::test]
     async fn classify_lockfile_change_returns_packages_changed() {
-        // When the lockfile changes, the change mapper conservatively marks
-        // affected packages. Verify classify propagates the result.
         let f = ClassifyFixture::new().await;
 
         let lockfile_path = f.repo_root.join_component("package-lock.json");
@@ -2363,12 +2223,6 @@ mod test {
         );
     }
 
-    // Integration tests for the full PackageChangesWatcher pipeline.
-    // These feed synthetic notify::Events through a broadcast channel and
-    // assert the correct PackageChangeEvents emerge.
-
-    /// Create a notify::Event from AbsoluteSystemPathBufs. Using turbopath
-    /// ensures paths are consistently resolved (e.g. /private/var on macOS).
     fn make_notify_event_from(paths: &[&AbsoluteSystemPathBuf]) -> notify::Event {
         notify::Event {
             kind: EventKind::Create(CreateKind::File),
@@ -2380,15 +2234,12 @@ mod test {
         }
     }
 
-    /// Set up a git-initialized temp dir with an npm monorepo and return
-    /// everything needed to create a PackageChangesWatcher.
     fn setup_git_repo() -> (tempfile::TempDir, AbsoluteSystemPathBuf) {
         let tmp = tempfile::tempdir().unwrap();
         let repo_root =
             AbsoluteSystemPathBuf::new(tmp.path().to_str().unwrap().to_string()).unwrap();
         let repo_root = repo_root.to_realpath().unwrap();
 
-        // git init
         std::process::Command::new("git")
             .args(["init", "--quiet"])
             .current_dir(repo_root.as_std_path())
@@ -2405,7 +2256,6 @@ mod test {
             .status()
             .unwrap();
 
-        // Write root package.json
         let root_pkg = repo_root.join_component("package.json");
         root_pkg
             .create_with_contents(
@@ -2419,19 +2269,16 @@ mod test {
             .create_with_contents(r#"{"lockfileVersion":3}"#.as_bytes())
             .unwrap();
 
-        // turbo.json
         let turbo_json = repo_root.join_component("turbo.json");
         turbo_json
             .create_with_contents(r#"{"tasks":{"build":{}}}"#.as_bytes())
             .unwrap();
 
-        // .gitignore
         let gitignore = repo_root.join_component(".gitignore");
         gitignore
             .create_with_contents("node_modules/\n.turbo/\n.cache/\n".as_bytes())
             .unwrap();
 
-        // Package a
         let pkg_a_dir = repo_root.join_components(&["packages", "a"]);
         pkg_a_dir.create_dir_all().unwrap();
         pkg_a_dir
@@ -2443,7 +2290,6 @@ mod test {
             .create_with_contents(b"export const a = 1;")
             .unwrap();
 
-        // Package b
         let pkg_b_dir = repo_root.join_components(&["packages", "b"]);
         pkg_b_dir.create_dir_all().unwrap();
         pkg_b_dir
@@ -2458,7 +2304,6 @@ mod test {
             .create_with_contents(b"export const b = 2;")
             .unwrap();
 
-        // Initial commit
         std::process::Command::new("git")
             .args(["add", "."])
             .current_dir(repo_root.as_std_path())
@@ -2475,7 +2320,6 @@ mod test {
 
     use turborepo_repository::discovery::DiscoveryResponse;
 
-    /// Holds onto channels that must stay alive for the test watcher to work.
     struct TestWatcherHandle {
         watcher: PackageChangesWatcher,
         file_events_tx: WatchEventSender,
@@ -2484,7 +2328,6 @@ mod test {
         hash_events_tx: WatchEventSender,
     }
 
-    /// Create a PackageChangesWatcher backed by a synthetic file event channel.
     fn create_test_watcher(repo_root: &AbsoluteSystemPathBuf) -> TestWatcherHandle {
         create_test_watcher_with_opts(repo_root, false, false)
     }
@@ -2530,7 +2373,6 @@ mod test {
 
         let scm = SCM::new(repo_root);
 
-        // Keep hash events sender alive too
         let (hash_events_tx, hash_events) = channel_for_root(repo_root.as_std_path());
 
         let hash_watcher = Arc::new(HashWatcher::new(
@@ -2560,7 +2402,6 @@ mod test {
         }
     }
 
-    /// Helper to receive a PackageChangeEvent with timeout.
     async fn recv_event(
         rx: &mut broadcast::Receiver<PackageChangeEvent>,
         timeout: Duration,
@@ -2585,8 +2426,6 @@ mod test {
         );
     }
 
-    /// Send the event a backend emits when it dropped events, as FSEvents does
-    /// under a burst of writes.
     async fn send_rescan(hash_events_tx: &WatchEventSender, file_events_tx: &WatchEventSender) {
         let rescan = notify::Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
         hash_events_tx.send(Ok(rescan.clone())).await.unwrap();
@@ -2658,7 +2497,6 @@ mod test {
         let mut handle = create_test_watcher(&repo_root);
         let rx = &mut handle.watcher.package_change_events_rx;
 
-        // Constant rescans stop hashes from finishing, so no baseline is recorded.
         let started = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 tokio::select! {
@@ -2710,7 +2548,7 @@ mod test {
     }
 
     fn discovery_for(repo_root: &AbsoluteSystemPathBuf, packages: &[&str]) -> DiscoveryResponse {
-        use turborepo_repository::{discovery::WorkspaceData, package_manager::PackageManager};
+        use turborepo_repository::{discovery::WorkspaceData, package_manager::JsPackageManager};
 
         DiscoveryResponse {
             workspaces: packages
@@ -2724,7 +2562,7 @@ mod test {
                     WorkspaceData::new(manifest, None).unwrap()
                 })
                 .collect(),
-            package_manager: PackageManager::Npm,
+            package_manager: JsPackageManager::npm(),
         }
     }
 
@@ -3008,11 +2846,10 @@ mod test {
 
     #[tokio::test]
     async fn subscriber_can_initialize_repo_state() {
-        // Verify that our test repo setup is valid for building a PackageGraph
         let (_tmp, repo_root) = setup_git_repo();
 
         let root_pkg_json = PackageJson::load(&repo_root.join_component("package.json")).unwrap();
-        let pkg_graph = PackageGraphBuilder::new(&repo_root, root_pkg_json)
+        let pkg_graph = turborepo_javascript::graph_builder(&repo_root, root_pkg_json)
             .build()
             .await
             .unwrap();
@@ -3030,16 +2867,12 @@ mod test {
 
     #[tokio::test]
     async fn broadcast_resubscribe_through_optional_watch_works() {
-        // Verify our test setup pattern: events sent through broadcast::Sender
-        // are received by subscribers created via OptionalWatch
         let (file_tx, file_rx) = broadcast::channel::<Result<notify::Event, NotifyError>>(128);
         let (opt_tx, mut opt_watch) = OptionalWatch::new();
         opt_tx.send(Some(file_rx)).unwrap();
 
-        // Simulate what Subscriber does: get the value and resubscribe
         let mut events = opt_watch.get().await.unwrap().resubscribe();
 
-        // Send an event
         let path = PathBuf::from("/tmp/test/file.ts");
         file_tx
             .send(Ok(notify::Event {
@@ -3049,14 +2882,12 @@ mod test {
             }))
             .unwrap();
 
-        // Should receive it
         let received = events.recv().await.unwrap().unwrap();
         assert_eq!(received.paths, vec![path]);
     }
 
     #[tokio::test]
     async fn classify_works_with_git_repo_fixture() {
-        // Direct test: classify_changed_files works with our git repo fixture
         let (_tmp, repo_root) = setup_git_repo();
         let pkg_graph = build_test_graph(&repo_root).await;
 
@@ -3186,10 +3017,7 @@ mod test {
                 ..FutureFlags::default()
             }),
         );
-        // Use the original receiver so a fast startup cannot discard Rediscover.
         let rx = &mut handle.watcher.package_change_events_rx;
-        // Startup rediscovery is emitted after the initial graph and per-package
-        // hash baselines are ready, so source edits below do not race initialization.
         assert!(matches!(
             recv_event(rx, Duration::from_secs(10)).await,
             Some(PackageChangeEvent::Rediscover)
@@ -3220,7 +3048,6 @@ mod test {
             );
         }
 
-        // Both identities must also retain their own unchanged-content baseline.
         let event = make_notify_event_from(&[&source]);
         handle.hash_events_tx.send(Ok(event.clone())).await.unwrap();
         handle.file_events_tx.send(Ok(event)).await.unwrap();
@@ -3245,8 +3072,6 @@ mod test {
             Some(PackageChangeEvent::Rediscover)
         ));
 
-        // The hash watcher has already seen the write, but the package watcher
-        // is still handling an earlier notification for the directory itself.
         config.create_with_contents(b"v2").unwrap();
         handle
             .hash_events_tx
@@ -3350,8 +3175,6 @@ mod test {
             Some(PackageChangeEvent::Rediscover)
         ));
 
-        // Direct target notifications are dropped by the Cargo WatchSpec; the
-        // hash watcher still sees the build output change.
         target.create_with_contents(b"v2").unwrap();
         handle
             .hash_events_tx
@@ -3380,6 +3203,85 @@ mod test {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rediscovery_is_not_blocked_by_ignored_byproduct_writes() {
+        let (_tmp, repo_root) = setup_git_repo();
+        write_cargo_workspace(&repo_root);
+        let turbo_json = repo_root.join_component("turbo.json");
+        turbo_json
+            .create_with_contents(
+                br#"{"futureFlags":{"experimentalCargoWorkspaces":true,"watchUsingTaskInputs":true},"tasks":{"build":{}}}"#,
+            )
+            .unwrap();
+        let progress = repo_root.join_components(&["target", "progress.log"]);
+        progress.ensure_dir().unwrap();
+        progress.create_with_contents(b"v1").unwrap();
+
+        let mut handle = create_test_watcher_with_graph_features(
+            &repo_root,
+            false,
+            false,
+            RepositoryLoader::new(&FutureFlags {
+                experimental_cargo_workspaces: true,
+                ..FutureFlags::default()
+            })
+            .with_probe_env(ProbeEnv::from_managed_overrides([(
+                "CARGO_TARGET_DIR".to_string(),
+                repo_root.join_component("target").to_string(),
+            )])),
+        );
+        let TestWatcherHandle {
+            watcher,
+            hash_events_tx,
+            file_events_tx,
+            ..
+        } = &mut handle;
+        let rx = &mut watcher.package_change_events_rx;
+        assert!(matches!(
+            recv_event(rx, Duration::from_secs(10)).await,
+            Some(PackageChangeEvent::Rediscover)
+        ));
+
+        for _ in 0..6 {
+            hash_events_tx
+                .send(Ok(make_notify_event_from(&[&progress])))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        turbo_json
+            .create_with_contents(
+                br#"{"futureFlags":{"experimentalCargoWorkspaces":true,"watchUsingTaskInputs":true},"tasks":{"build":{},"lint":{}}}"#,
+            )
+            .unwrap();
+        file_events_tx
+            .send(Ok(make_notify_event_from(&[&turbo_json])))
+            .await
+            .unwrap();
+
+        let mut tries = 0;
+        let event = loop {
+            tokio::select! {
+                event = rx.recv() => break event.ok(),
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {
+                    tries += 1;
+                    if tries > 400
+                        || hash_events_tx
+                            .send(Ok(make_notify_event_from(&[&progress])))
+                            .await
+                            .is_err()
+                    {
+                        break None;
+                    }
+                }
+            }
+        };
+        assert!(
+            matches!(event, Some(PackageChangeEvent::Rediscover)),
+            "rediscovery must not wait for ignored byproduct writes: {event:?}"
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn watcher_suppresses_file_event_when_content_hash_is_unchanged() {
         let (_tmp, repo_root) = setup_git_repo();
@@ -3388,8 +3290,6 @@ mod test {
 
         let initial = recv_event(&mut rx, Duration::from_secs(2)).await;
         assert!(matches!(initial, Some(PackageChangeEvent::Rediscover)));
-        // The initial Rediscover is published after the hash baseline is ready.
-        // The paused clock makes the negative assertion independent of wall time.
 
         let unchanged_file = repo_root.join_components(&["packages", "a", "index.ts"]);
         unchanged_file
@@ -3414,10 +3314,8 @@ mod test {
         let file_tx = &handle.file_events_tx;
         let mut rx = handle.watcher.package_change_events_rx.resubscribe();
 
-        // Consume the initial Rediscover
         let _ = recv_event(&mut rx, Duration::from_secs(2)).await;
 
-        // Send a turbo.json change
         let turbo_path = repo_root.join_component("turbo.json");
         file_tx
             .send(Ok(make_notify_event_from(&[&turbo_path])))
@@ -3439,18 +3337,14 @@ mod test {
         let file_tx = &handle.file_events_tx;
         let mut rx = handle.watcher.package_change_events_rx.resubscribe();
 
-        // Consume the initial Rediscover
         let _ = recv_event(&mut rx, Duration::from_secs(2)).await;
 
-        // Send a .git directory change (should be ignored)
         let git_path = repo_root.join_components(&[".git", "objects", "abc123"]);
         file_tx
             .send(Ok(make_notify_event_from(&[&git_path])))
             .await
             .unwrap();
 
-        // The config sentinel may share a poll tick with the .git event;
-        // config must still trigger exactly one rediscovery.
         let turbo_path = repo_root.join_component("turbo.json");
         file_tx
             .send(Ok(make_notify_event_from(&[&turbo_path])))
@@ -3465,15 +3359,12 @@ mod test {
         );
     }
 
-    /// Set up a git-initialized temp dir with a single-package (non-monorepo)
-    /// layout and return everything needed to create a PackageChangesWatcher.
     fn setup_single_package_git_repo() -> (tempfile::TempDir, AbsoluteSystemPathBuf) {
         let tmp = tempfile::tempdir().unwrap();
         let repo_root =
             AbsoluteSystemPathBuf::new(tmp.path().to_str().unwrap().to_string()).unwrap();
         let repo_root = repo_root.to_realpath().unwrap();
 
-        // git init
         std::process::Command::new("git")
             .args(["init", "--quiet"])
             .current_dir(repo_root.as_std_path())
@@ -3490,7 +3381,6 @@ mod test {
             .status()
             .unwrap();
 
-        // Root package.json — no "workspaces" field
         let root_pkg = repo_root.join_component("package.json");
         root_pkg
             .create_with_contents(
@@ -3504,19 +3394,16 @@ mod test {
             .create_with_contents(r#"{"lockfileVersion":3}"#.as_bytes())
             .unwrap();
 
-        // turbo.json with root tasks (no "//" prefix needed in single-package)
         let turbo_json = repo_root.join_component("turbo.json");
         turbo_json
             .create_with_contents(r#"{"tasks":{"build":{},"lint":{}}}"#.as_bytes())
             .unwrap();
 
-        // .gitignore
         let gitignore = repo_root.join_component(".gitignore");
         gitignore
             .create_with_contents("node_modules/\n.turbo/\n".as_bytes())
             .unwrap();
 
-        // Source file
         let src_dir = repo_root.join_component("src");
         src_dir.create_dir_all().unwrap();
         src_dir
@@ -3524,7 +3411,6 @@ mod test {
             .create_with_contents(b"console.log('hello');")
             .unwrap();
 
-        // Initial commit
         std::process::Command::new("git")
             .args(["add", "."])
             .current_dir(repo_root.as_std_path())
@@ -3558,7 +3444,7 @@ mod test {
         let (_tmp, repo_root) = setup_single_package_git_repo();
 
         let root_pkg_json = PackageJson::load(&repo_root.join_component("package.json")).unwrap();
-        let pkg_graph = PackageGraphBuilder::new(&repo_root, root_pkg_json)
+        let pkg_graph = turborepo_javascript::graph_builder(&repo_root, root_pkg_json)
             .with_single_package_mode(true)
             .build()
             .await
@@ -3575,9 +3461,6 @@ mod test {
         );
     }
 
-    /// Set up a git-initialized pnpm monorepo whose package manager must be
-    /// inferred from the lockfile, and return everything needed to create a
-    /// PackageChangesWatcher.
     fn setup_pnpm_repo_without_package_manager() -> (tempfile::TempDir, AbsoluteSystemPathBuf) {
         let tmp = tempfile::tempdir().unwrap();
         let repo_root =
@@ -3600,7 +3483,6 @@ mod test {
             .status()
             .unwrap();
 
-        // Root package.json — no `packageManager` field
         repo_root
             .join_component("package.json")
             .create_with_contents(r#"{"name":"root"}"#.as_bytes())
@@ -3649,9 +3531,6 @@ mod test {
 
     #[tokio::test]
     async fn watcher_initializes_without_package_manager_when_allowed() {
-        // The watcher only emits the initial Rediscover after the package graph
-        // builds, so receiving it proves discovery succeeded without a root
-        // `packageManager` field.
         let (_tmp, repo_root) = setup_pnpm_repo_without_package_manager();
         let handle = create_test_watcher_with_opts(&repo_root, false, true);
         let mut rx = handle.watcher.package_change_events_rx.resubscribe();
@@ -3671,10 +3550,8 @@ mod test {
         let file_tx = &handle.file_events_tx;
         let mut rx = handle.watcher.package_change_events_rx.resubscribe();
 
-        // Consume the initial Rediscover
         let _ = recv_event(&mut rx, Duration::from_secs(2)).await;
 
-        // Send a node_modules change (gitignored, should be dropped)
         let ignored_path =
             repo_root.join_components(&["packages", "a", "node_modules", "foo", "index.js"]);
         file_tx
@@ -3682,8 +3559,6 @@ mod test {
             .await
             .unwrap();
 
-        // The config sentinel may share a poll tick with the ignored event;
-        // the only observable event must still be Rediscover.
         let turbo_path = repo_root.join_component("turbo.json");
         file_tx
             .send(Ok(make_notify_event_from(&[&turbo_path])))

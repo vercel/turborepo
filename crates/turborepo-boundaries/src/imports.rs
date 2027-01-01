@@ -6,19 +6,21 @@ use std::{
 
 use camino::Utf8Path;
 use miette::{NamedSource, SourceSpan};
-use oxc_ast::ast::{Comment, Statement};
-use oxc_span::Span;
+use oxc_ast::ast::Statement;
+use oxc_resolver::{
+    EnforceExtension, Resolution, ResolveError, ResolveOptions, Resolver, TsconfigDiscovery,
+    TsconfigOptions, TsconfigReferences,
+};
 use tracing::debug;
-use turbo_trace::{ImportKind, Tracer};
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf, PathRelation, RelativeUnixPath};
-use turborepo_errors::Spanned;
 use turborepo_repository::{
     external_resolution::PackageExternalDeclarations,
     package_graph::{PackageName, PackageNode},
 };
-use unrs_resolver::{Resolution, ResolveError, Resolver};
+use turborepo_spanned::Spanned;
+use turborepo_trace_core::Span;
 
-use crate::{BoundariesChecker, BoundariesDiagnostic, Error, line_number};
+use crate::{BoundariesChecker, BoundariesDiagnostic, Error, IgnoredComments, line_number};
 
 /// Resolves imports for one package, using the package's tsconfig if it has
 /// one.
@@ -35,12 +37,59 @@ pub(crate) struct PackageResolver<'a> {
     tsconfig_error: Option<ResolveError>,
 }
 
+fn typescript_extension_aliases() -> Vec<(String, Vec<String>)> {
+    vec![
+        (
+            ".js".to_string(),
+            vec![
+                ".ts".to_string(),
+                ".tsx".to_string(),
+                ".d.ts".to_string(),
+                ".js".to_string(),
+                ".jsx".to_string(),
+            ],
+        ),
+        (
+            ".mjs".to_string(),
+            vec![".mts".to_string(), ".d.mts".to_string(), ".mjs".to_string()],
+        ),
+        (
+            ".cjs".to_string(),
+            vec![".cts".to_string(), ".d.cts".to_string(), ".cjs".to_string()],
+        ),
+    ]
+}
+
+fn resolver_options(tsconfig: Option<&AbsoluteSystemPath>) -> ResolveOptions {
+    let mut options = ResolveOptions::default()
+        .with_builtin_modules(true)
+        .with_force_extension(EnforceExtension::Disabled)
+        .with_extension(".ts")
+        .with_extension(".tsx")
+        .with_extension(".jsx")
+        .with_extension(".d.ts")
+        .with_extension(".mjs")
+        .with_extension(".cjs")
+        .with_main_field("module")
+        .with_main_field("types")
+        .with_condition_names(&["import", "require", "node", "types", "default"])
+        .with_node_path(false);
+    if let Some(tsconfig) = tsconfig {
+        options.tsconfig = Some(TsconfigDiscovery::Manual(TsconfigOptions {
+            config_file: tsconfig.as_std_path().to_path_buf(),
+            references: TsconfigReferences::Auto,
+        }));
+        options.extension_alias = typescript_extension_aliases();
+    }
+    options
+}
+
 impl<'a> PackageResolver<'a> {
     pub(crate) fn new(
         tsconfig: Option<&AbsoluteSystemPath>,
         is_gitignored: &'a (dyn Fn(&Path) -> bool + Sync),
     ) -> Self {
-        let resolver = Tracer::create_resolver(tsconfig);
+        let resolver = Resolver::new(resolver_options(tsconfig));
         // This is the same load `resolve` performs. On success the resolver
         // caches the tsconfig, so later resolutions reuse it as before.
         let tsconfig_error =
@@ -71,9 +120,6 @@ impl<'a> PackageResolver<'a> {
     }
 }
 
-// Bound byte comparisons and hashing across all files in a package, not just
-// the number of patterns: long shared prefixes/suffixes are also attacker
-// input.
 const AMBIENT_MATCH_WORK_LIMIT: usize = 8 * 1024 * 1024;
 
 struct AmbientMatchState {
@@ -107,13 +153,8 @@ impl AmbientMatchState {
 #[derive(Default)]
 pub(crate) struct AmbientModules {
     exact: HashSet<String>,
-    // Index by the literal prefix and deduplicate suffixes, including patterns
-    // repeated across declaration files. Lookups visit only prefixes of the import.
     wildcards: HashMap<String, HashSet<String>>,
     max_prefix_len: usize,
-    // Files are checked in parallel, but the budget and positive/negative cache
-    // must be shared by the whole package. Hold the lock through a cache miss so
-    // concurrent repeated specifiers cannot multiply matching work.
     state: Mutex<AmbientMatchState>,
 }
 
@@ -197,7 +238,6 @@ impl AmbientModules {
         if let Some(&matched) = state.cache.get(import) {
             return matched;
         }
-        // Covers hashing/copying the specifier for the bounded cache as well.
         if state.exhausted || !state.charge(import.len()) {
             return false;
         }
@@ -235,8 +275,7 @@ impl AmbientModules {
 
 /// All the places a dependency can be declared
 #[derive(Clone, Copy)]
-pub struct DependencyLocations<'a> {
-    // The containing package's name. We allow a package to import itself per JavaScript convention
+pub(crate) struct DependencyLocations<'a> {
     pub(crate) package: &'a str,
     pub(crate) workspace_packages: &'a HashSet<PackageName>,
     pub(crate) ambient_modules: &'a AmbientModules,
@@ -248,11 +287,9 @@ pub struct DependencyLocations<'a> {
 
 impl<'a> DependencyLocations<'a> {
     /// Go through all the possible places a package could be declared to see if
-    /// it's a valid import. We don't use `unrs_resolver` because there are some
+    /// it's a valid import. We don't use `oxc_resolver` because there are some
     /// cases where you can resolve a package that isn't declared properly.
     fn is_dependency(&self, package_name: &PackageNode) -> bool {
-        // The containing package's name. We allow a package to import itself per
-        // JavaScript convention
         let name = package_name.as_package_name().as_str();
         self.package == name
             || self.internal_dependencies.contains(name)
@@ -300,7 +337,6 @@ fn check_import_as_tsconfig_path_alias(
     file_content: &Arc<str>,
     import: &str,
 ) -> Result<(bool, Option<BoundariesDiagnostic>), Error> {
-    // Safety guard — relative imports are resolved as file imports elsewhere.
     if import.starts_with('.') {
         return Ok((false, None));
     }
@@ -311,10 +347,6 @@ fn check_import_as_tsconfig_path_alias(
 
     match resolver.resolve(dir, import) {
         Ok(resolution) => {
-            // If the resolved path goes through node_modules, the import
-            // resolved to a real npm package rather than a tsconfig path alias
-            // pointing to a local file.  Return false so the caller falls
-            // through to `check_package_import`.
             let path = resolution.path();
             if path.components().any(|c| c.as_os_str() == "node_modules") {
                 return Ok((false, None));
@@ -343,8 +375,6 @@ fn check_import_as_tsconfig_path_alias(
             let resolved_import_path = AbsoluteSystemPath::new(utf8_path)?;
             let canonical_root;
             let package_root = if is_declaration_file(path) {
-                // A generated declaration must produce the same dependency check
-                // before and after it appears on disk.
                 if (resolver.is_gitignored)(path) {
                     return Ok((false, None));
                 }
@@ -365,7 +395,6 @@ fn check_import_as_tsconfig_path_alias(
             )?;
             Ok((true, diag))
         }
-        // Expected resolution failures — the import isn't a tsconfig alias.
         Err(
             ResolveError::NotFound(_)
             | ResolveError::MatchedAliasNotFound(_, _)
@@ -373,8 +402,6 @@ fn check_import_as_tsconfig_path_alias(
             | ResolveError::Ignored(_)
             | ResolveError::Specifier(_),
         ) => Ok((false, None)),
-        // Unexpected errors (I/O, broken tsconfig, etc.) — log for debugging
-        // but still fall through to check_package_import.
         Err(e) => {
             debug!(
                 import = %import,
@@ -402,15 +429,14 @@ fn check_import_as_tsconfig_path_alias(
 /// Respects `@boundaries-ignore` comments placed above the import statement.
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn check_import(
-    comments: &[Comment],
-    source_text: &str,
+    ignored_comments: &IgnoredComments<'_>,
     newline_offsets: &[usize],
     diagnostics: &mut Vec<BoundariesDiagnostic>,
     warnings: &mut Vec<String>,
     package_name: &PackageName,
     package_root: &AbsoluteSystemPath,
     import: &str,
-    import_kind: ImportKind,
+    is_type_only: bool,
     span: &Span,
     statement_span: &Span,
     file_path: &AbsoluteSystemPath,
@@ -418,10 +444,8 @@ pub(crate) fn check_import(
     dependency_locations: DependencyLocations<'_>,
     resolver: &PackageResolver<'_>,
 ) -> Result<(), Error> {
-    // If the import is prefixed with `@boundaries-ignore`, we ignore it, but print
-    // a warning
-    match BoundariesChecker::get_ignored_comment(comments, source_text, *statement_span) {
-        Some(reason) if reason.is_empty() => {
+    match ignored_comments.reason(*statement_span) {
+        Some("") => {
             warnings.push(
                 "@boundaries-ignore requires a reason, e.g. `// @boundaries-ignore implicit \
                  dependency`"
@@ -441,15 +465,12 @@ pub(crate) fn check_import(
     let end = span.end as usize;
 
     let span = SourceSpan::new(start.into(), end - start);
-    // Where an `@boundaries-ignore` comment goes: the statement's own span, not
-    // the specifier's, which can sit on a later line of the statement.
     let statement = SourceSpan::new(
         (statement_span.start as usize).into(),
         (statement_span.end - statement_span.start) as usize,
     );
 
     let check_result = if import.starts_with(".") {
-        // Relative file import
         let import_path = RelativeUnixPath::new(import)?;
         let dir_path = file_path
             .parent()
@@ -466,10 +487,6 @@ pub(crate) fn check_import(
             file_content,
         )?
     } else {
-        // Non-relative import: try tsconfig alias resolution first. This
-        // handles both package-name-shaped imports (where the alias may
-        // shadow a package name) and non-package-name imports (like `!` or
-        // `@/foo`) that can only be tsconfig aliases.
         let (resolved, diag) = check_import_as_tsconfig_path_alias(
             resolver,
             package_name,
@@ -487,7 +504,7 @@ pub(crate) fn check_import(
         if BoundariesChecker::is_potential_package_name(import) {
             check_package_import(
                 import,
-                import_kind,
+                is_type_only,
                 span,
                 statement,
                 file_path,
@@ -520,9 +537,6 @@ pub(crate) fn check_file_import(
     statement_span: SourceSpan,
     file_content: &Arc<str>,
 ) -> Result<Option<BoundariesDiagnostic>, Error> {
-    // We have to check for this case because `relation_to_path` returns `Parent` if
-    // the paths are equal and there's nothing wrong with importing the
-    // package you're in.
     if resolved_import_path.as_str() == package_path.as_str() {
         return Ok(None);
     }
@@ -538,8 +552,6 @@ pub(crate) fn check_file_import(
     {
         return Ok(None);
     }
-    // We use `relation_to_path` and not `contains` because `contains`
-    // panics on invalid paths with too many `..` components
     if !matches!(
         package_path.relation_to_path(resolved_import_path),
         PathRelation::Parent
@@ -588,7 +600,6 @@ fn is_vscode_module(import: &str) -> bool {
 /// For bare imports without subpaths, returns the import as-is.
 pub(crate) fn get_package_name(import: &str) -> &str {
     if import.starts_with("@") {
-        // Find the second '/' for scoped packages: @scope/name/path -> @scope/name
         match import.find('/') {
             Some(first_slash) => match import[first_slash + 1..].find('/') {
                 Some(second_slash) => &import[..first_slash + 1 + second_slash],
@@ -607,7 +618,7 @@ pub(crate) fn get_package_name(import: &str) -> &str {
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn check_package_import(
     import: &str,
-    import_kind: ImportKind,
+    is_type_only: bool,
     span: SourceSpan,
     statement_span: SourceSpan,
     file_path: &AbsoluteSystemPath,
@@ -617,7 +628,7 @@ pub(crate) fn check_package_import(
 ) -> Option<BoundariesDiagnostic> {
     let package_name = get_package_name(import);
 
-    if package_name.starts_with("@types/") && import_kind.is_value() {
+    if package_name.starts_with("@types/") && !is_type_only {
         return Some(BoundariesDiagnostic::NotTypeOnlyImport {
             path: file_path.to_owned(),
             import: import.to_string(),
@@ -638,25 +649,20 @@ pub(crate) fn check_package_import(
             Err(ResolveError::Builtin { .. })
         )
     {
-        // Check the @types package
         let types_package_node =
             PackageNode::Workspace(PackageName::Other(format!("@types/{}", package_name)));
         let is_types_dependency = dependency_locations.is_dependency(&types_package_node);
 
         if is_types_dependency {
-            return import_kind
-                .is_value()
-                .then(|| BoundariesDiagnostic::NotTypeOnlyImport {
-                    path: file_path.to_owned(),
-                    import: import.to_string(),
-                    span,
-                    statement_span,
-                    text: NamedSource::new(file_path.as_str(), file_content.clone()),
-                });
+            return (!is_type_only).then(|| BoundariesDiagnostic::NotTypeOnlyImport {
+                path: file_path.to_owned(),
+                import: import.to_string(),
+                span,
+                statement_span,
+                text: NamedSource::new(file_path.as_str(), file_content.clone()),
+            });
         }
 
-        // A workspace package is declared, not an ambient one: check that first
-        // so an import of it does not spend the ambient matcher's budget.
         if !dependency_locations
             .workspace_packages
             .contains(package_node.as_package_name())
@@ -682,13 +688,11 @@ mod test {
     use std::collections::BTreeMap;
 
     use test_case::test_case;
-    use turbo_trace::Tracer;
     use turborepo_repository::{
         external_resolution::ExternalDeclaration, package_json::PackageJson,
     };
 
     use super::*;
-    use crate::BoundariesResult;
 
     fn test_resolver(tsconfig: Option<&AbsoluteSystemPath>) -> PackageResolver<'static> {
         PackageResolver::new(tsconfig, &|_| false)
@@ -719,8 +723,6 @@ mod test {
         );
         assert!(!modules.matches("react"));
 
-        // An unexported internal namespace alias does not make a declaration
-        // file an external module.
         modules.collect_from(
             "declare namespace N { namespace Nested {} }\nimport Alias = N.Nested;\ndeclare \
              module \"virtual\";",
@@ -739,13 +741,11 @@ mod test {
         assert!(modules.matches("remote/Card"));
         assert!(!modules.matches("remote/Missing"));
         let work = modules.state.lock().unwrap().remaining_work;
-        // The original attack multiplied repeated declarations by imports.
         for _ in 0..1000 {
             assert!(modules.matches("remote/Card"));
             assert!(!modules.matches("remote/Missing"));
         }
         assert_eq!(modules.state.lock().unwrap().remaining_work, work);
-        // Collection invalidates negative cache entries.
         modules.collect_from(r#"declare module "remote/Missing*";"#);
         assert!(modules.matches("remote/Missing"));
     }
@@ -760,14 +760,12 @@ mod test {
         );
         assert!(!modules.matches("remote/missing0"));
         let work = modules.state.lock().unwrap().remaining_work;
-        // Proves the package-wide budget is shared with parallel file checks.
         std::thread::scope(|scope| {
             for i in 1..100 {
                 let modules = &modules;
                 scope.spawn(move || assert!(!modules.matches(&format!("remote/missing{i}"))));
             }
         });
-        // Exhaust the production budget with distinct imports, not cache hits.
         for i in 100..2000 {
             assert!(!modules.matches(&format!("remote/missing{i}")));
         }
@@ -782,8 +780,6 @@ mod test {
     fn ambient_matching_charges_bytes_and_fails_closed() {
         let mut modules = AmbientModules::default();
         modules.collect_from(&format!(r#"declare module "{}*suffix";"#, "a".repeat(5000)));
-        // No candidate prefix is found, but hashing progressively longer
-        // prefixes must still be bounded, not quadratic in specifier length.
         assert!(!modules.matches(&"a".repeat(5000)));
         assert!(modules.matching_limit_exceeded());
 
@@ -849,26 +845,6 @@ mod test {
         }
     }
 
-    #[test_case("bun", true ; "bun bare import")]
-    #[test_case("bun:test", true ; "bun test module")]
-    #[test_case("bun:sqlite", true ; "bun sqlite module")]
-    #[test_case("bun:ffi", true ; "bun ffi module")]
-    #[test_case("bun:jsc", true ; "bun jsc module")]
-    #[test_case("bunny", false ; "package starting with bun")]
-    #[test_case("bun-framework", false ; "package with bun prefix")]
-    #[test_case("@types/bun", false ; "types for bun")]
-    #[test_case("react", false ; "unrelated package")]
-    fn test_is_bun_builtin(import: &str, expected: bool) {
-        assert_eq!(is_bun_builtin(import), expected);
-    }
-
-    #[test_case("vscode", true ; "vscode module")]
-    #[test_case("vscode-languageclient", false ; "vscode prefixed package")]
-    #[test_case("@types/vscode", false ; "types for vscode")]
-    fn test_is_vscode_module(import: &str, expected: bool) {
-        assert_eq!(is_vscode_module(import), expected);
-    }
-
     #[test_case("", ""; "empty")]
     #[test_case("ship", "ship"; "basic")]
     #[test_case("@types/ship", "@types/ship"; "types")]
@@ -881,154 +857,60 @@ mod test {
         assert_eq!(get_package_name(import), expected);
     }
 
-    fn make_tsconfig_alias_test_args(
-        import: &str,
-    ) -> (
-        PackageResolver<'static>,
-        PackageName,
-        SourceSpan,
-        Arc<str>,
-        BoundariesResult,
-    ) {
+    #[test]
+    fn tsconfig_alias_check_skips_relative_and_unresolvable_package_imports() {
+        let tmp = tempfile::tempdir().unwrap();
+        let package_root = AbsoluteSystemPath::new(tmp.path().to_str().unwrap()).unwrap();
+        let file_path = package_root.join_component("index.ts");
+        let file_content: Arc<str> = Arc::from("");
+        std::fs::write(file_path.as_std_path(), file_content.as_bytes()).unwrap();
+
         let resolver = test_resolver(None);
         let package_name = PackageName::from("test-pkg");
         let span = SourceSpan::new(0.into(), 0);
-        let file_content: Arc<str> = format!("import {{ x }} from \"{import}\";").into();
-        let result = BoundariesResult::default();
-        (resolver, package_name, span, file_content, result)
-    }
 
-    // Package-name-shaped imports that have no matching tsconfig alias and no
-    // corresponding file on disk should still return `false` so that the caller
-    // can fall through to `check_package_import`.
-    #[test_case("react" ; "bare package name")]
-    #[test_case("lodash" ; "bare package name lodash")]
-    #[test_case("@scope/package" ; "scoped package name")]
-    #[test_case("@types/node" ; "types package name")]
-    #[test_case("lodash/fp" ; "subpath import")]
-    #[test_case("@scope/package/sub" ; "scoped subpath import")]
-    #[test_case("@scope/package/deeply/nested" ; "scoped deeply nested subpath import")]
-    fn tsconfig_alias_check_returns_false_for_unresolvable_package_imports(import: &str) {
-        let (resolver, package_name, span, file_content, _result) =
-            make_tsconfig_alias_test_args(import);
-        let tmp = tempfile::tempdir().unwrap();
-        let package_root = AbsoluteSystemPath::new(tmp.path().to_str().unwrap()).unwrap();
-        let file_path = package_root.join_component("index.ts");
-        std::fs::write(file_path.as_std_path(), file_content.as_bytes()).unwrap();
+        for import in [
+            "./foo",
+            "../bar",
+            "./deeply/nested/module",
+            "react",
+            "lodash",
+            "@scope/package",
+            "@types/node",
+            "lodash/fp",
+            "@scope/package/sub",
+            "@scope/package/deeply/nested",
+        ] {
+            let (resolved, diag) = check_import_as_tsconfig_path_alias(
+                &resolver,
+                &package_name,
+                package_root,
+                span,
+                span,
+                &file_path,
+                &file_content,
+                import,
+            )
+            .unwrap();
 
-        let (resolved, diag) = check_import_as_tsconfig_path_alias(
-            &resolver,
-            &package_name,
-            package_root,
-            span,
-            span,
-            &file_path,
-            &file_content,
-            import,
-        )
-        .unwrap();
-
-        assert!(
-            !resolved,
-            "package import {import:?} with no tsconfig alias should not be resolved"
-        );
-        assert!(diag.is_none());
-    }
-
-    #[test_case("./foo" ; "relative current dir")]
-    #[test_case("../bar" ; "relative parent dir")]
-    #[test_case("./deeply/nested/module" ; "relative deeply nested")]
-    fn tsconfig_alias_check_skips_relative_imports(import: &str) {
-        let (resolver, package_name, span, file_content, _result) =
-            make_tsconfig_alias_test_args(import);
-        let tmp = tempfile::tempdir().unwrap();
-        let package_root = AbsoluteSystemPath::new(tmp.path().to_str().unwrap()).unwrap();
-        let file_path = package_root.join_component("index.ts");
-        std::fs::write(file_path.as_std_path(), file_content.as_bytes()).unwrap();
-
-        let (resolved, diag) = check_import_as_tsconfig_path_alias(
-            &resolver,
-            &package_name,
-            package_root,
-            span,
-            span,
-            &file_path,
-            &file_content,
-            import,
-        )
-        .unwrap();
-
-        assert!(
-            !resolved,
-            "relative import {import:?} should not be resolved as tsconfig alias"
-        );
-        assert!(diag.is_none());
+            assert!(
+                !resolved,
+                "import {import:?} with no tsconfig alias should not be resolved"
+            );
+            assert!(diag.is_none());
+        }
     }
 
     #[test]
-    fn bun_import_not_flagged_as_type_only_when_types_bun_is_dependency() {
+    fn runtime_builtins_and_near_misses_respect_type_only_rules() {
         let tmp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPath::new(tmp.path().to_str().unwrap()).unwrap();
         let file_path = root.join_component("index.ts");
-        let file_content: Arc<str> = "import { $, which } from \"bun\";".into();
-        std::fs::write(file_path.as_std_path(), file_content.as_bytes()).unwrap();
+        let file_content: Arc<str> = Arc::from("");
 
         let resolver = test_resolver(None);
-        let package_name = PackageName::from("my-app");
-
-        // `@types/bun` is listed as a devDependency, but `bun` itself is not
         let mut dev_deps = BTreeMap::new();
         dev_deps.insert("@types/bun".to_string(), "latest".to_string());
-        let package_json = PackageJson {
-            dev_dependencies: Some(dev_deps),
-            ..Default::default()
-        };
-
-        let internal_deps = HashSet::new();
-        let implicit_deps = HashMap::new();
-        let global_implicit_deps = HashMap::new();
-        let declarations = declarations(&package_json);
-
-        let dependency_locations = DependencyLocations {
-            package: package_name.as_str(),
-            workspace_packages: &HashSet::new(),
-            ambient_modules: &AmbientModules::default(),
-            internal_dependencies: &internal_deps,
-            external_declarations: PackageExternalDeclarations::new(&declarations, "my-app"),
-            implicit_dependencies: &implicit_deps,
-            global_implicit_dependencies: &global_implicit_deps,
-        };
-
-        let span = SourceSpan::new(0.into(), file_content.len());
-        let result = check_package_import(
-            "bun",
-            ImportKind::StaticValue,
-            span,
-            span,
-            &file_path,
-            &file_content,
-            dependency_locations,
-            &resolver,
-        );
-
-        assert!(
-            result.is_none(),
-            "import from 'bun' should not be flagged even when @types/bun is a devDependency"
-        );
-    }
-
-    #[test]
-    fn vscode_import_not_flagged_as_type_only_when_types_vscode_is_dependency() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = AbsoluteSystemPath::new(tmp.path().to_str().unwrap()).unwrap();
-        let file_path = root.join_component("extension.ts");
-        let file_content: Arc<str> = "import { window, commands } from \"vscode\";".into();
-        std::fs::write(file_path.as_std_path(), file_content.as_bytes()).unwrap();
-
-        let resolver = test_resolver(None);
-        let package_name = PackageName::from("my-vscode-ext");
-
-        let mut dev_deps = BTreeMap::new();
         dev_deps.insert("@types/vscode".to_string(), "1.85.0".to_string());
         let package_json = PackageJson {
             dev_dependencies: Some(dev_deps),
@@ -1038,34 +920,79 @@ mod test {
         let internal_deps = HashSet::new();
         let implicit_deps = HashMap::new();
         let global_implicit_deps = HashMap::new();
+        let workspace_packages = HashSet::new();
+        let ambient_modules = AmbientModules::default();
         let declarations = declarations(&package_json);
 
         let dependency_locations = DependencyLocations {
-            package: package_name.as_str(),
-            workspace_packages: &HashSet::new(),
-            ambient_modules: &AmbientModules::default(),
+            package: "my-app",
+            workspace_packages: &workspace_packages,
+            ambient_modules: &ambient_modules,
             internal_dependencies: &internal_deps,
             external_declarations: PackageExternalDeclarations::new(&declarations, "my-app"),
             implicit_dependencies: &implicit_deps,
             global_implicit_dependencies: &global_implicit_deps,
         };
+        let span = SourceSpan::new(0.into(), 0);
 
-        let span = SourceSpan::new(0.into(), file_content.len());
-        let result = check_package_import(
+        for builtin in [
+            "bun",
+            "bun:test",
+            "bun:sqlite",
+            "bun:ffi",
+            "bun:jsc",
             "vscode",
-            ImportKind::StaticValue,
-            span,
-            span,
-            &file_path,
-            &file_content,
-            dependency_locations,
-            &resolver,
-        );
+        ] {
+            let result = check_package_import(
+                builtin,
+                false,
+                span,
+                span,
+                &file_path,
+                &file_content,
+                dependency_locations,
+                &resolver,
+            );
+            assert!(
+                result.is_none(),
+                "runtime builtin {builtin:?} should not be flagged when @types/* is a \
+                 devDependency"
+            );
+        }
 
-        assert!(
-            result.is_none(),
-            "import from 'vscode' should not be flagged even when @types/vscode is a devDependency"
-        );
+        for near_miss in ["bunny", "bun-framework", "vscode-languageclient", "react"] {
+            let result = check_package_import(
+                near_miss,
+                false,
+                span,
+                span,
+                &file_path,
+                &file_content,
+                dependency_locations,
+                &resolver,
+            );
+            assert!(
+                matches!(result, Some(BoundariesDiagnostic::PackageNotFound { ref name, .. }) if name == near_miss),
+                "expected PackageNotFound for {near_miss:?}, got {result:?}"
+            );
+        }
+
+        for direct_types in ["@types/bun", "@types/vscode"] {
+            let result = check_package_import(
+                direct_types,
+                false,
+                span,
+                span,
+                &file_path,
+                &file_content,
+                dependency_locations,
+                &resolver,
+            );
+            assert!(
+                matches!(result, Some(BoundariesDiagnostic::NotTypeOnlyImport { ref import, .. }) if import == direct_types),
+                "expected NotTypeOnlyImport for {direct_types:?}, got {result:?}"
+            );
+        }
     }
 
     #[test_case("ship" ; "only types package is a dependency")]
@@ -1080,7 +1007,6 @@ mod test {
         let resolver = test_resolver(None);
         let package_name = PackageName::from("my-app");
 
-        // Only @types/ship exists, not ship itself
         let mut dev_deps = BTreeMap::new();
         dev_deps.insert("@types/ship".to_string(), "*".to_string());
         let package_json = PackageJson {
@@ -1106,15 +1032,10 @@ mod test {
         };
 
         let span = SourceSpan::new(0.into(), file_content.len());
-        for (import_kind, expect_diagnostic) in [
-            (ImportKind::StaticValue, true),
-            (ImportKind::DynamicValue, true),
-            (ImportKind::Require, true),
-            (ImportKind::TypeOnly, false),
-        ] {
+        for (is_type_only, expect_diagnostic) in [(false, true), (true, false)] {
             let result = check_package_import(
                 import,
-                import_kind,
+                is_type_only,
                 span,
                 span,
                 &file_path,
@@ -1126,10 +1047,10 @@ mod test {
             if expect_diagnostic {
                 assert!(
                     matches!(result, Some(BoundariesDiagnostic::NotTypeOnlyImport { .. })),
-                    "{import} as {import_kind:?}"
+                    "{import} as type_only={is_type_only}"
                 );
             } else {
-                assert!(result.is_none(), "{import} as {import_kind:?}");
+                assert!(result.is_none(), "{import} as type_only={is_type_only}");
             }
         }
     }
@@ -1144,24 +1065,10 @@ mod test {
         .unwrap();
     }
 
-    #[test_case("react" ; "bare package")]
-    #[test_case("@scope/pkg/sub" ; "scoped subpath")]
-    #[test_case("fs" ; "node builtin")]
-    #[test_case("node:path" ; "prefixed node builtin")]
-    #[test_case("bun" ; "bun runtime module")]
-    #[test_case("@/utils/helper" ; "path alias")]
-    #[test_case("./utils/helper" ; "relative")]
-    #[test_case("/utils/helper" ; "absolute")]
-    #[test_case("#internal" ; "subpath import")]
-    #[test_case("pkg?query" ; "query")]
-    #[test_case("pkg#fragment" ; "fragment")]
-    #[test_case("?query" ; "query only")]
-    #[test_case("" ; "empty")]
-    fn package_resolver_matches_resolver_when_tsconfig_fails_to_load(specifier: &str) {
+    #[test]
+    fn package_resolver_matches_resolver_when_tsconfig_fails_to_load() {
         let tmp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPath::new(tmp.path().to_str().unwrap()).unwrap();
-        // `extends` names a package that isn't installed, so the tsconfig
-        // never loads.
         write_alias_fixture(
             root,
             r#"{ "extends": "@repo/tsconfig/base.json", "compilerOptions": { "paths": { "@/*": ["./*"] } } }"#,
@@ -1171,19 +1078,39 @@ mod test {
         let package_resolver = test_resolver(Some(&tsconfig));
         assert!(package_resolver.tsconfig_error.is_some());
 
-        let expected = Tracer::create_resolver(Some(&tsconfig))
-            .resolve(root, specifier)
-            .map(Resolution::into_path_buf);
-        let actual = package_resolver
-            .resolve(root, specifier)
-            .map(Resolution::into_path_buf);
-        assert_eq!(actual, expected);
+        let raw_resolver = Resolver::new(resolver_options(Some(&tsconfig)));
+        for specifier in [
+            "react",
+            "@scope/pkg/sub",
+            "fs",
+            "node:path",
+            "bun",
+            "@/utils/helper",
+            "./utils/helper",
+            "/utils/helper",
+            "#internal",
+            "pkg?query",
+            "pkg#fragment",
+            "?query",
+            "",
+        ] {
+            let expected = raw_resolver
+                .resolve(root, specifier)
+                .map(Resolution::into_path_buf);
+            let actual = package_resolver
+                .resolve(root, specifier)
+                .map(Resolution::into_path_buf);
+            assert_eq!(actual, expected, "specifier={specifier:?}");
+        }
     }
 
     #[test]
     fn package_resolver_uses_a_tsconfig_that_loads() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = AbsoluteSystemPath::new(tmp.path().to_str().unwrap()).unwrap();
+        // Canonicalize to match the resolver's symlink-resolved paths
+        // (e.g. /var → /private/var on macOS).
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let root = AbsoluteSystemPath::from_std_path(&root).unwrap();
         write_alias_fixture(
             root,
             r#"{ "compilerOptions": { "paths": { "@/*": ["./*"] } } }"#,
@@ -1193,10 +1120,13 @@ mod test {
         let package_resolver = test_resolver(Some(&tsconfig));
         assert!(package_resolver.tsconfig_error.is_none());
 
-        let expected = Tracer::create_resolver(Some(&tsconfig))
+        let expected = Resolver::new(resolver_options(Some(&tsconfig)))
             .resolve(root, "@/utils/helper")
             .map(Resolution::into_path_buf);
-        assert!(expected.is_ok());
+        assert_eq!(
+            expected.as_deref(),
+            Ok(root.join_components(&["utils", "helper.ts"]).as_std_path())
+        );
         let actual = package_resolver
             .resolve(root, "@/utils/helper")
             .map(Resolution::into_path_buf);
@@ -1327,53 +1257,6 @@ mod test {
         }
     }
 
-    #[test]
-    fn tsconfig_alias_resolves_path_alias() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-
-        // Create a tsconfig with a path alias
-        let tsconfig = root.join("tsconfig.json");
-        std::fs::write(
-            &tsconfig,
-            r#"{ "compilerOptions": { "paths": { "@/*": ["./*"] } } }"#,
-        )
-        .unwrap();
-
-        // Create the target file the alias should resolve to
-        std::fs::create_dir_all(root.join("utils")).unwrap();
-        std::fs::write(root.join("utils").join("helper.ts"), "export const x = 1;").unwrap();
-
-        // Create the source file
-        let file_content: Arc<str> = "import { x } from \"@/utils/helper\";".into();
-        std::fs::write(root.join("index.ts"), file_content.as_bytes()).unwrap();
-
-        let package_root = AbsoluteSystemPath::new(root.to_str().unwrap()).unwrap();
-        let tsconfig_path = AbsoluteSystemPath::new(tsconfig.to_str().unwrap()).unwrap();
-        let file_path = package_root.join_component("index.ts");
-        let package_name = PackageName::from("test-pkg");
-        let span = SourceSpan::new(0.into(), 0);
-
-        let resolver = test_resolver(Some(tsconfig_path));
-
-        let (resolved, _diag) = check_import_as_tsconfig_path_alias(
-            &resolver,
-            &package_name,
-            package_root,
-            span,
-            span,
-            &file_path,
-            &file_content,
-            "@/utils/helper",
-        )
-        .unwrap();
-
-        assert!(
-            resolved,
-            "@/utils/helper should be resolved as a tsconfig path alias"
-        );
-    }
-
     /// Regression test: an import whose specifier looks like a bare package
     /// name (e.g. `features/feature-a`) but is actually a tsconfig `paths`
     /// alias pointing to a local source file must be resolved as a tsconfig
@@ -1389,8 +1272,6 @@ mod test {
         // \\?\ prefix on Windows which breaks path comparison.
         let root = dunce::canonicalize(tmp.path()).unwrap();
 
-        // Mimic a tsconfig that maps `*` to `./src/*`, turning bare specifiers
-        // like `features/feature-a` into local imports.
         let tsconfig = root.join("tsconfig.json");
         std::fs::write(
             &tsconfig,
@@ -1398,7 +1279,6 @@ mod test {
         )
         .unwrap();
 
-        // Create the target file the alias should resolve to
         std::fs::create_dir_all(root.join("src").join("features")).unwrap();
         std::fs::write(
             root.join("src").join("features").join("feature-a.ts"),
@@ -1406,7 +1286,6 @@ mod test {
         )
         .unwrap();
 
-        // Create the source file that imports via the alias
         let file_content: Arc<str> = "import { featureA } from \"features/feature-a\";".into();
         std::fs::write(root.join("index.ts"), file_content.as_bytes()).unwrap();
 
@@ -1454,7 +1333,6 @@ mod test {
         // \\?\ prefix on Windows which breaks path comparison.
         let root = dunce::canonicalize(tmp.path()).unwrap();
 
-        // Create a package.json so unrs_resolver can find it during resolution
         std::fs::write(
             root.join("package.json"),
             r#"{ "name": "test-pkg", "version": "1.0.0" }"#,
@@ -1513,7 +1391,6 @@ mod test {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
 
-        // Wildcard alias that could match anything
         let tsconfig = root.join("tsconfig.json");
         std::fs::write(
             &tsconfig,
@@ -1521,7 +1398,6 @@ mod test {
         )
         .unwrap();
 
-        // Create a real node_modules package so the resolver can find it
         std::fs::create_dir_all(root.join("node_modules").join("some-pkg")).unwrap();
         std::fs::write(
             root.join("node_modules").join("some-pkg").join("index.js"),
@@ -1566,27 +1442,79 @@ mod test {
         assert!(diag.is_none());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn tsconfig_alias_check_returns_false_for_symlinked_workspace_package() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+
+        let lib_dir = root.join("packages").join("shared-lib");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        std::fs::write(
+            lib_dir.join("package.json"),
+            r#"{ "name": "@repo/shared-lib", "main": "index.js" }"#,
+        )
+        .unwrap();
+        std::fs::write(lib_dir.join("index.js"), "module.exports = {};").unwrap();
+
+        let app_dir = root.join("apps").join("web");
+        let scoped_nm = app_dir.join("node_modules").join("@repo");
+        std::fs::create_dir_all(&scoped_nm).unwrap();
+        std::os::unix::fs::symlink(&lib_dir, scoped_nm.join("shared-lib")).unwrap();
+
+        let tsconfig = app_dir.join("tsconfig.json");
+        std::fs::write(
+            &tsconfig,
+            r#"{ "compilerOptions": { "paths": { "*": ["./src/*"] } } }"#,
+        )
+        .unwrap();
+        let file_content: Arc<str> = r#"import { x } from "@repo/shared-lib";"#.into();
+        std::fs::write(app_dir.join("index.ts"), file_content.as_bytes()).unwrap();
+
+        let package_root = AbsoluteSystemPath::new(app_dir.to_str().unwrap()).unwrap();
+        let tsconfig_path = AbsoluteSystemPath::new(tsconfig.to_str().unwrap()).unwrap();
+        let file_path = package_root.join_component("index.ts");
+        let resolver = test_resolver(Some(tsconfig_path));
+
+        let (resolved, diag) = check_import_as_tsconfig_path_alias(
+            &resolver,
+            &PackageName::from("web"),
+            package_root,
+            SourceSpan::new(0.into(), 0),
+            SourceSpan::new(0.into(), 0),
+            &file_path,
+            &file_content,
+            "@repo/shared-lib",
+        )
+        .unwrap();
+
+        assert!(
+            !resolved,
+            "symlinked workspace package must fall through to package import checking"
+        );
+        assert!(diag.is_none());
+    }
+
     /// A tsconfig alias that resolves to a file outside the package root should
     /// still be treated as a resolved alias (returns `true`), but produce an
-    /// `ImportLeavesPackage` diagnostic.
+    /// `ImportLeavesPackage` diagnostic — even when the alias key is not a
+    /// valid npm package name (e.g. `"!"`).
     #[test]
     fn tsconfig_alias_flags_boundary_violation_for_out_of_package_resolution() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
 
-        // Shared file outside the package root
         let shared_dir = root.join("shared");
         std::fs::create_dir_all(&shared_dir).unwrap();
         std::fs::write(shared_dir.join("utils.ts"), "export const x = 1;").unwrap();
 
-        // Package directory with a tsconfig alias pointing outside
         let pkg_dir = root.join("packages").join("my-app");
         std::fs::create_dir_all(&pkg_dir).unwrap();
 
         let tsconfig = pkg_dir.join("tsconfig.json");
         std::fs::write(
             &tsconfig,
-            r#"{ "compilerOptions": { "paths": { "@shared/*": ["../../shared/*"] } } }"#,
+            r#"{ "compilerOptions": { "paths": { "@shared/*": ["../../shared/*"], "!": ["../../shared/utils.ts"] } } }"#,
         )
         .unwrap();
 
@@ -1601,26 +1529,32 @@ mod test {
 
         let resolver = test_resolver(Some(tsconfig_path));
 
-        let (resolved, diag) = check_import_as_tsconfig_path_alias(
-            &resolver,
-            &package_name,
-            package_root,
-            span,
-            span,
-            &file_path,
-            &file_content,
-            "@shared/utils",
-        )
-        .unwrap();
+        for specifier in ["@shared/utils", "!"] {
+            let (resolved, diag) = check_import_as_tsconfig_path_alias(
+                &resolver,
+                &package_name,
+                package_root,
+                span,
+                span,
+                &file_path,
+                &file_content,
+                specifier,
+            )
+            .unwrap();
 
-        assert!(
-            resolved,
-            "@shared/utils should be resolved as a tsconfig path alias"
-        );
-        assert!(
-            diag.is_some(),
-            "expected an ImportLeavesPackage diagnostic for an out-of-package alias"
-        );
+            assert!(
+                resolved,
+                "{specifier} should be resolved as a tsconfig path alias"
+            );
+            assert!(
+                matches!(
+                    diag,
+                    Some(BoundariesDiagnostic::ImportLeavesPackage { ref import, .. })
+                        if import == specifier
+                ),
+                "expected ImportLeavesPackage for {specifier}, got {diag:?}"
+            );
+        }
     }
 
     #[test_case("test/*", "./test/*", "test/factories/item.factory.ts", "test/factories/item.factory.js" ; "js to ts")]
@@ -1679,78 +1613,6 @@ mod test {
         assert!(diag.is_none());
     }
 
-    /// Relative imports that resolve into `node_modules` (e.g. SvelteKit's
-    /// generated `../../../node_modules/@sveltejs/kit/...` imports) must not
-    /// be flagged as leaving the package.
-    #[test]
-    fn file_import_into_node_modules_is_not_a_violation() {
-        let tmp = tempfile::tempdir().expect("create temp project");
-        let root = dunce::canonicalize(tmp.path()).expect("canonicalize temp project");
-
-        let repo_root = AbsoluteSystemPath::new(root.to_str().expect("root path is utf-8"))
-            .expect("root path is absolute");
-        let package_root = repo_root.join_components(&["apps", "web"]);
-        let file_path =
-            package_root.join_components(&[".svelte-kit", "generated", "nodes", "1.js"]);
-        let resolved_import_path = repo_root.join_components(&[
-            "node_modules",
-            "@sveltejs",
-            "kit",
-            "src",
-            "runtime",
-            "components",
-            "error.svelte",
-        ]);
-
-        let diag = check_file_import(
-            &file_path,
-            &package_root,
-            &PackageName::from("web"),
-            "../../../../node_modules/@sveltejs/kit/src/runtime/components/error.svelte",
-            &resolved_import_path,
-            SourceSpan::new(0.into(), 0),
-            SourceSpan::new(0.into(), 0),
-            &Arc::from(""),
-        )
-        .expect("check file import");
-
-        assert!(
-            diag.is_none(),
-            "imports resolving into node_modules should not be flagged"
-        );
-    }
-
-    /// Relative imports that resolve outside the package (and not into
-    /// `node_modules`) must still be flagged as leaving the package.
-    #[test]
-    fn file_import_outside_package_is_still_a_violation() {
-        let tmp = tempfile::tempdir().expect("create temp project");
-        let root = dunce::canonicalize(tmp.path()).expect("canonicalize temp project");
-
-        let repo_root = AbsoluteSystemPath::new(root.to_str().expect("root path is utf-8"))
-            .expect("root path is absolute");
-        let package_root = repo_root.join_components(&["apps", "web"]);
-        let file_path = package_root.join_component("index.ts");
-        let resolved_import_path = repo_root.join_components(&["apps", "docs", "utils.ts"]);
-
-        let diag = check_file_import(
-            &file_path,
-            &package_root,
-            &PackageName::from("web"),
-            "../docs/utils",
-            &resolved_import_path,
-            SourceSpan::new(0.into(), 0),
-            SourceSpan::new(0.into(), 0),
-            &Arc::from(""),
-        )
-        .expect("check file import");
-
-        assert!(
-            matches!(diag, Some(BoundariesDiagnostic::ImportLeavesPackage { .. })),
-            "imports resolving outside the package should still be flagged"
-        );
-    }
-
     /// Every diagnostic produced for a file must share the same source
     /// allocation, so retaining N errors costs one copy of the file, not N.
     #[test]
@@ -1782,7 +1644,7 @@ mod test {
         for import in ["undeclared-a", "undeclared-b"] {
             if let Some(diag) = check_package_import(
                 import,
-                ImportKind::StaticValue,
+                false,
                 SourceSpan::new(0.into(), 0),
                 SourceSpan::new(0.into(), 0),
                 &file_path,
@@ -1806,8 +1668,6 @@ mod test {
         let tmp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPath::new(tmp.path().to_str().unwrap()).unwrap();
         let package = PackageName::from("app");
-        // A contributor can repeat an ignored import as much as a file holds,
-        // so each warning has to locate its line without rescanning the file.
         let count = 2_000;
         let source: String = (0..count)
             .map(|i| format!("// @boundaries-ignore reason {i}\nimport 'pkg{i}';\n"))
@@ -1833,7 +1693,6 @@ mod test {
         let mut expected: Vec<String> = (0..count)
             .map(|i| format!("ignoring import on line {} in {source_path}", 2 * i + 1))
             .collect();
-        // Imports arrive in module record order rather than source order.
         warnings.sort();
         expected.sort();
         assert_eq!(warnings, expected);

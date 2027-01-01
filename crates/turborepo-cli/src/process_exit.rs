@@ -82,8 +82,6 @@ mod tests {
         bytes
     }
 
-    // Only the parent below may invoke this subprocess fixture. No production
-    // flags, extra release binaries, or grandchildren are needed.
     #[test]
     #[ignore = "subprocess fixture for windows_exit_preserves_status_and_output"]
     fn exit_fixture() {
@@ -117,8 +115,6 @@ mod tests {
             stdout.write_all(tail).unwrap();
         }
         std::io::stderr().lock().write_all(STDERR).unwrap();
-        // Intentionally no explicit flush here: test the same public helper
-        // used by the CLI, including its final buffered stdout tail.
         super::exit(code as i32);
     }
 
@@ -139,8 +135,6 @@ mod tests {
 
     impl Drop for OwnedChild {
         fn drop(&mut self) {
-            // Also reap on assertion/IO failure; never leave an owned fixture
-            // spinning or hung in DLL teardown after the test has failed.
             let _ = self.0.kill();
             let _ = self.0.wait();
         }

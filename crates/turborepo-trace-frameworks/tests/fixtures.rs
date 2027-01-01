@@ -1,9 +1,3 @@
-//! Fixture tests: each fixture under `fixtures/frameworks/` is loaded, its
-//! tests are enumerated, and the resulting `FrameworkInputs` plus per-test
-//! inputs are snapshotted (paths relative to the fixture). Explicit assertions
-//! pin the important behaviors.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
@@ -13,6 +7,10 @@ use turborepo_trace_frameworks::{
     EdgeKind, Framework, FrameworkInputs, Fsx, InputRole, SimpleResolver, Target, TestInputs,
     framework, jest::Jest, vitest::Vitest,
 };
+
+fn new_fs() -> Fsx {
+    Fsx::new(std::sync::Arc::new(turborepo_trace_core::DirCache::new()))
+}
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -30,14 +28,14 @@ struct Run {
 
 fn run(fw: &dyn Framework, name: &str, config: &str) -> Run {
     let root = fixture(name);
-    let inputs = fw.load(&root.join(config), &Fsx);
+    let inputs = fw.load(&root.join(config), &new_fs());
     let mut tests = Vec::new();
     for p in &inputs.projects {
-        for t in p.discovery.enumerate() {
+        for t in p.discovery.enumerate(&new_fs()) {
             let src = std::fs::read(&t).unwrap();
             tests.push((
                 p.name.clone(),
-                fw.test_inputs(p, &t, &src, &SimpleResolver::default(), &Fsx),
+                fw.test_inputs(p, &t, &src, &SimpleResolver::default(), &new_fs()),
             ));
         }
     }
@@ -87,12 +85,10 @@ fn jest_basic() {
     insta::assert_snapshot!("jest_basic", r.json());
     let p = &r.inputs.projects[0];
     assert_eq!(p.name, "basic");
-    // Discovery: legacy is ignored, non-tests are not listed.
     assert_eq!(
         r.test_names(),
         ["src/__tests__/db.test.ts", "src/components/button.spec.tsx"]
     );
-    // Mapper with regex groups and <rootDir>, then the helper's mappers, in order.
     let hit = p.resolution.apply("@app/lib/x").unwrap();
     assert_eq!(
         hit.requests,
@@ -102,10 +98,8 @@ fn jest_basic() {
     assert_eq!(hit.requests, ["./a/b"]);
     let css = p.resolution.apply("./x.css").unwrap();
     assert_eq!(css.requests.len(), 2);
-    // Config files: the config and its helper, both traced as JS.
     let cfgs: Vec<String> = p.global.config_files.iter().map(|f| r.rel(f)).collect();
     assert_eq!(cfgs, ["jest.config.js", "jest.base.js"]);
-    // Entries.
     let roles: Vec<InputRole> = p.global.entries.iter().map(|e| e.role).collect();
     for want in [
         InputRole::SetupFile,
@@ -116,15 +110,12 @@ fn jest_basic() {
     ] {
         assert!(roles.contains(&want), "{want:?} in {roles:?}");
     }
-    // The env-dependent setup file is kept (over-approximation) and reported.
     assert!(
         p.global
             .entries
             .iter()
             .any(|e| matches!(&e.target, Target::Path(t) if t.ends_with("ci-setup.ts")))
     );
-    // Per test: manual mocks (local adjacent, root package, haste), automock,
-    // snapshot.
     let t = r.test("src/__tests__/db.test.ts");
     let edges: Vec<(EdgeKind, String)> = t.edges.iter().map(|e| (e.kind, r.rel(&e.to))).collect();
     assert!(
@@ -152,14 +143,11 @@ fn jest_basic() {
     assert!(t.entries.iter().any(|e| e.role == InputRole::Automocked
         && matches!(&e.target, Target::Module { request, .. } if request == "../lib/cache")));
     assert!(t.entries.iter().any(|e| e.role == InputRole::RequireActual));
-    // Mapped mock: `@app/lib/x` resolves through the mapper; its adjacent mock is
-    // probed.
     assert!(
         t.probes
             .iter()
             .any(|p| p.ends_with("src/lib/__mocks__/x.ts"))
     );
-    // Docblock environment.
     let b = r.test("src/components/button.spec.tsx");
     assert!(b.entries.iter().any(|e| e.role == InputRole::TestEnvironment
         && matches!(&e.target, Target::Module { request, .. } if request == "jest-environment-node")));
@@ -168,13 +156,12 @@ fn jest_basic() {
             .iter()
             .any(|m| m.pattern == "button.spec.tsx.snap")
     );
-    // config_for / discover.
     assert_eq!(
-        Jest.config_for(&r.root.join("src/lib/db.ts"), &Fsx),
+        Jest.config_for(&r.root.join("src/lib/db.ts"), &new_fs()),
         Some(r.root.join("jest.config.js"))
     );
     assert_eq!(
-        Jest.discover(&r.root, &Fsx),
+        Jest.discover(&r.root, &new_fs()),
         [r.root.join("jest.config.js")]
     );
 }
@@ -196,7 +183,6 @@ fn jest_projects() {
         ]
     );
     let a = r.inputs.projects.iter().find(|p| p.name == "a").unwrap();
-    // The root config is an input of every project.
     assert_eq!(r.rel(&a.global.config_files[0]), "jest.config.js");
     assert_eq!(
         a.resolution.apply("~/a").unwrap().requests,
@@ -248,10 +234,7 @@ fn jest_rootdir_preset_resolver() {
             r.root.to_string_lossy().into_owned()
         ]
     );
-    // testRegex, testPathIgnorePatterns and modulePathIgnorePatterns with
-    // <rootDir>.
     assert_eq!(r.test_names(), ["src/feature/f.unit.ts"]);
-    // Local preset merged: its setup file and mapper.
     assert!(
         p.global
             .entries
@@ -265,7 +248,6 @@ fn jest_rootdir_preset_resolver() {
             .iter()
             .any(|f| f.ends_with("config/preset.json"))
     );
-    // Custom snapshot resolver: an entry, a broad membership and an uncertainty.
     let t = r.test("src/feature/f.unit.ts");
     assert!(t.memberships.iter().any(|m| m.pattern == "**/*.snap"));
     assert!(!t.uncertainties.is_empty());
@@ -283,8 +265,6 @@ fn vitest_alias_merge_mocks() {
     insta::assert_snapshot!("vitest_alias", r.json());
     let p = &r.inputs.projects[0];
     assert_eq!(r.test_names(), ["src/app.test.ts"]);
-    // test.alias first, then resolve.alias from the merged vite config (regex and
-    // prefix).
     let sources: Vec<&str> = p.resolution.aliases.iter().map(|a| a.source).collect();
     assert_eq!(sources, ["test.alias", "resolve.alias", "resolve.alias"]);
     assert_eq!(
@@ -348,7 +328,6 @@ fn vitest_workspace() {
         .iter()
         .find(|p| p.name == "scripts")
         .unwrap();
-    // `extends` merged the shared config: setup file and alias.
     assert!(
         scripts
             .global
@@ -384,14 +363,11 @@ fn registry() {
     assert!(framework("vitest").is_some());
     assert_eq!(framework("pytest").is_some(), cfg!(feature = "python"));
     let root = fixture("vitest-workspace");
-    let found = Vitest.discover(&root, &Fsx);
+    let found = Vitest.discover(&root, &new_fs());
     assert_eq!(found[0], root.join("vitest.workspace.ts"));
-    assert!(Vitest.is_config_file(&root.join("packages/web/vitest.config.mts"), &Fsx));
+    assert!(Vitest.is_config_file(&root.join("packages/web/vitest.config.mts"), &new_fs()));
 }
 
-/// M1: `export default async () => ({ ...(await nextJest({ dir })(custom)())
-/// })`, an async config that awaits the `next/jest` wrapper, used to yield
-/// zero tests.
 #[test]
 fn jest_next_async_wrapper() {
     let r = run(&Jest, "jest-next-async", "jest.config.ts");
@@ -412,12 +388,6 @@ fn jest_next_async_wrapper() {
         "discovery is fully known: {:?}",
         p.uncertainties
     );
-    // The config rewrites next's `transform` entry
-    // (`Object.fromEntries(Object.entries(config.transform ?? {}).map(...))`) to
-    // swap the SWC transformer for a file of its own. The field used to be
-    // unknown, which made every test of the project uncertain. It is known now,
-    // and the project's transformer is an input of every test (as is next's:
-    // both branches of the callback count).
     let all: Vec<_> = p
         .uncertainties
         .iter()
@@ -443,8 +413,6 @@ fn jest_next_async_wrapper() {
     );
 }
 
-/// Never silently zero tests: an unreadable `testMatch` falls back to jest's
-/// default discovery under `rootDir`, with an uncertainty.
 #[test]
 fn jest_unknown_test_match_falls_back_to_defaults() {
     let r = run(&Jest, "jest-unknown-testmatch", "jest.config.js");
@@ -459,9 +427,6 @@ fn jest_unknown_test_match_falls_back_to_defaults() {
     );
 }
 
-/// A discovery that matches no file falls back too (with an uncertainty) when
-/// the config was not read exactly: here an unknown spread may replace
-/// `testMatch`.
 #[test]
 fn jest_empty_discovery_falls_back_to_defaults() {
     let r = run(&Jest, "jest-matches-nothing-open", "jest.config.js");
@@ -476,10 +441,6 @@ fn jest_empty_discovery_falls_back_to_defaults() {
     );
 }
 
-/// A discovery that was read exactly and matches no file is a fact: the project
-/// has no test, and nothing is uncertain. The fallback used to turn the files
-/// of another runner in the same directory (Playwright `*.spec.ts` next to a
-/// jest config for `*.test.ts`) into jest tests, each with an uncertainty.
 #[test]
 fn jest_exact_discovery_that_matches_nothing_has_no_tests() {
     for (fixture, config) in [
@@ -498,10 +459,6 @@ fn jest_exact_discovery_that_matches_nothing_has_no_tests() {
     }
 }
 
-/// `testMatch` with plain groups: `*.(test|spec).[jt]s?(x)` is `test` or `spec`
-/// in picomatch. The translator used to take the parentheses literally, the
-/// pattern matched nothing, and discovery fell back to the default patterns
-/// with an uncertainty (which also lost the negated pattern).
 #[test]
 fn jest_test_match_with_plain_groups() {
     let r = run(&Jest, "jest-testmatch-groups", "jest.config.js");
@@ -510,11 +467,6 @@ fn jest_test_match_with_plain_groups() {
     assert!(p.uncertainties.is_empty(), "{:?}", p.uncertainties);
 }
 
-/// `testMatch: ['**/*.test.ts|**/*.spec.ts']`: a `|` outside a group goes into
-/// picomatch's regex as is, and jest runs `src/a.test.ts`. The translator reads
-/// the `|` literally, so the pattern matches no file here. It is not an exact
-/// reading: discovery falls back to the default patterns, with an uncertainty,
-/// instead of concluding that the project has no tests.
 #[test]
 fn jest_test_match_with_a_top_level_pipe_is_not_exact() {
     let r = run(&Jest, "jest-testmatch-pipe", "jest.config.js");
@@ -529,10 +481,6 @@ fn jest_test_match_with_a_top_level_pipe_is_not_exact() {
     );
 }
 
-/// The fallback that stays: a `testMatch` with one entry the evaluator cannot
-/// read, whose readable entry matches no file, and a preset that is not
-/// installed while `roots` holds no test. Neither discovery was read exactly,
-/// so neither project is believed to be empty.
 #[test]
 fn jest_inexact_discovery_that_matches_nothing_falls_back() {
     for fixture in ["jest-testmatch-partly-unknown", "jest-preset-missing"] {
@@ -549,8 +497,6 @@ fn jest_inexact_discovery_that_matches_nothing_falls_back() {
     }
 }
 
-/// P11: where `process.cwd()` points for a project's tests: the config's
-/// directory, then `rootDir` when it differs.
 #[test]
 fn jest_test_cwds() {
     let r = run(&Jest, "jest-rootdir", "config/jest.config.mjs");
@@ -567,11 +513,6 @@ fn jest_test_cwds() {
     );
 }
 
-/// `plugins: [react()]` (`@vitejs/plugin-react`: a JSX transform that redirects
-/// no import) is not uncertain. Every vitest config with plugins used to carry
-/// a `conditional_resolution` uncertainty, which selects all tests of the
-/// project on every change. A plugin whose effect is not known still does, and
-/// is named.
 #[test]
 fn vitest_known_plugins_are_not_uncertain() {
     let r = run(&Vitest, "vitest-plugins", "vitest.config.ts");
@@ -599,13 +540,6 @@ fn vitest_known_plugins_are_not_uncertain() {
     );
 }
 
-/// A vite alias whose `find` is `new RegExp(...)` over a template string, built
-/// from a list with `.map(x => x.replace(/\./g, '\\.')).join('|')` inside a
-/// negative lookahead, with the replacement `${base}$1` (`base`:
-/// `fileURLToPath(new URL('.', import.meta.url))`, which ends with `/`). The
-/// whole `resolve.alias` field used to be unknown (`computed_specifier` on
-/// every test of the project). It is evaluated exactly: the lookahead excludes
-/// the generated files, every other `#/…` request maps into the project.
 #[test]
 fn vitest_regex_alias_from_new_regexp() {
     let r = run(&Vitest, "vitest-alias-regex", "vitest.config.ts");
@@ -629,7 +563,6 @@ fn vitest_regex_alias_from_new_regexp() {
     ] {
         assert!(p.resolution.apply(generated).is_none(), "{generated}");
     }
-    // Only the exact names are excluded.
     assert_eq!(
         p.resolution
             .apply("#/src/manifest.mjs.map")
@@ -648,11 +581,6 @@ fn vitest_regex_alias_from_new_regexp() {
     assert!(p.resolution.apply("next/font/other").is_none());
 }
 
-/// Alias targets written as `path.resolve(__dirname, './src')` are values the
-/// config hands to the runner. The adapter reports them
-/// ([`turborepo_trace_frameworks::ConfigValues`]) so that the graph does not
-/// also treat them as directories the config module reads, and it models
-/// an alias `customResolver` that is `require.resolve` of its argument.
 #[test]
 fn vitest_config_values_are_reported() {
     let r = run(&Vitest, "vitest-config-values", "vitest.config.ts");
@@ -678,8 +606,6 @@ fn vitest_config_values_are_reported() {
             "vendor",
         ]
     );
-    // The `customResolver` function is modelled: one byte range, the arrow
-    // function.
     let src = std::fs::read_to_string(r.root.join("vitest.config.ts")).unwrap();
     let modelled: Vec<&str> = v
         .modelled
@@ -692,7 +618,6 @@ fn vitest_config_values_are_reported() {
             && modelled[0].contains("require.resolve(request)"),
         "{modelled:?}"
     );
-    // The aliases themselves.
     let abs = |rel: &str| r.root.join(rel).to_string_lossy().into_owned();
     assert_eq!(
         p.resolution.apply("@/lib/a").unwrap().requests,
@@ -711,10 +636,6 @@ fn vitest_config_values_are_reported() {
     );
 }
 
-/// `plugins: [react({ jsxRuntime: 'automatic' }), wgsl()]`: the second plugin
-/// is a loader for `.wgsl` modules. The project is not uncertain as a whole;
-/// the adapter reports the loader with its suffixes, and the graph makes the
-/// importers of such modules uncertain.
 #[test]
 fn vitest_loader_plugin_is_scoped() {
     let r = run(&Vitest, "vitest-plugins-loader", "vitest.config.ts");
@@ -738,16 +659,8 @@ fn vitest_loader_plugin_is_scoped() {
     );
 }
 
-/// A `moduleNameMapper` target built with `require('fs').realpathSync(...)`:
-/// `path.resolve(realpathSync(<the link of a dependency>),
-/// '../shared/dist/index.js')` names a sibling of the dependency in the package
-/// manager's store. The whole mapper used to be unknown (`computed_specifier`
-/// on every test). The real path of a known path is known: symlinks are
-/// resolved through the file system; a path that does not exist (no
-/// install) stays as written.
 #[test]
 fn jest_mapper_target_through_realpath() {
-    // Without an install.
     let r = run(&Jest, "jest-realpath-mapper", "jest.config.js");
     assert_eq!(r.test_names(), ["src/chat.test.js"]);
     let p = &r.inputs.projects[0];
@@ -764,10 +677,8 @@ fn jest_mapper_target_through_realpath() {
             .to_string_lossy()
             .into_owned()]
     );
-    // The shared config's mapper is still there, after the package's own entry.
     assert!(p.resolution.apply("@test/x").is_some());
 
-    // With a pnpm-style install: the link's real path is in the store.
     #[cfg(unix)]
     {
         let t = std::env::temp_dir().join(format!("tt-realpath-{}", std::process::id()));
@@ -783,7 +694,7 @@ fn jest_mapper_target_through_realpath() {
         std::fs::write(store.join("shared/dist/index.js"), "exports.chat = 1;\n").unwrap();
         turborepo_trace_core::os::symlink(store.join("x"), pkg.join("node_modules/@scope/x"))
             .unwrap();
-        let inputs = Jest.load(&pkg.join("jest.config.js"), &Fsx);
+        let inputs = Jest.load(&pkg.join("jest.config.js"), &new_fs());
         let want = store
             .join("shared/dist/index.js")
             .canonicalize()
@@ -800,13 +711,6 @@ fn jest_mapper_target_through_realpath() {
     }
 }
 
-/// A custom jest `resolver` module that is the default resolver with one more
-/// export condition for one request. `resolver` used to make every test of the
-/// project uncertain ("resolution may differ"). The adapter reads the resolver
-/// module: the only thing that differs is which file of that request's package
-/// is picked, so it reports the request
-/// instead (`ResolutionOverrides::condition_requests`). The resolver stays an
-/// input.
 #[test]
 fn jest_resolver_that_only_changes_conditions() {
     let r = run(&Jest, "jest-resolver-conditions", "jest.config.ts");

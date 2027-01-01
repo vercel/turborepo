@@ -31,13 +31,9 @@ pub struct JsRegex {
     compiled: OnceLock<Option<Engine>>,
 }
 
-/// The engine a [`JsRegex`] runs on.
 #[derive(Clone, Debug)]
 enum Engine {
-    /// The `regex` crate (linear time): everything without lookaround or
-    /// backreferences.
     Plain(Regex),
-    /// `fancy-regex` (backtracking): lookaround and backreferences.
     Fancy(Box<fancy_regex::Regex>),
 }
 
@@ -173,7 +169,6 @@ impl JsRegex {
             expand_replacement(replacement, s, &m, &mut out);
             pos = m.end;
             if m.end == m.start {
-                // An empty match: copy one character and go on after it.
                 match s[m.end..].chars().next() {
                     Some(c) => {
                         out.push(c);
@@ -196,8 +191,6 @@ impl JsRegex {
     }
 }
 
-/// Appends `replacement` for the match `m` in `s`, expanding JS replacement
-/// patterns.
 fn expand_replacement(replacement: &str, s: &str, m: &RegexMatch, out: &mut String) {
     let b = replacement.as_bytes();
     let groups = m.groups.len().saturating_sub(1);
@@ -227,7 +220,6 @@ fn expand_replacement(replacement: &str, s: &str, m: &RegexMatch, out: &mut Stri
                 i += 2;
             }
             d if d.is_ascii_digit() => {
-                // Two digits when that group exists, else one digit, else literal text.
                 let one = usize::from(d - b'0');
                 let two = b
                     .get(i + 2)
@@ -255,7 +247,6 @@ fn expand_replacement(replacement: &str, s: &str, m: &RegexMatch, out: &mut Stri
     }
 }
 
-/// JS regex syntax to `regex` syntax.
 fn translate(src: &str, flags: &str) -> String {
     let mut out = String::with_capacity(src.len() + 8);
     let mut fl = String::new();
@@ -293,7 +284,6 @@ fn translate(src: &str, flags: &str) -> String {
             '[' if !in_class => {
                 in_class = true;
                 out.push('[');
-                // `[^]` / `[]` edge cases are rare; `[` inside a class must be escaped.
                 if chars.peek() == Some(&'^') {
                     out.push('^');
                     chars.next();
@@ -356,9 +346,6 @@ impl CompiledPattern {
     }
 }
 
-/// The pattern as an expression in the `regex` crate's syntax, uncompiled: what
-/// [`crate::location::tells_apart`] builds an automaton of (an expression with
-/// lookaround or backreferences has none).
 pub(crate) fn automaton_text(p: &TestPattern) -> String {
     match p {
         TestPattern::Glob(g) => glob_to_regex(g).0,
@@ -366,7 +353,6 @@ pub(crate) fn automaton_text(p: &TestPattern) -> String {
     }
 }
 
-/// A JS regex as an expression in the `regex` crate's syntax.
 pub(crate) fn regex_automaton_text(r: &JsRegex) -> String {
     translate(r.source(), r.flags())
 }
@@ -401,14 +387,9 @@ enum GlobRead {
     Fallback,
 }
 
-/// A glob's full-match automaton over path bytes, used by recovery filters to
-/// rank and distinguish routes with exactly the semantics of
-/// [`glob_matches`] / [`CompiledPattern`].
 pub(crate) struct GlobMatcher {
     dfa: Option<regex_automata::dfa::dense::DFA<Vec<u32>>>,
     invalid: bool,
-    /// Per brace alternative, the compiled segment matchers used only as a
-    /// progress hint when ranking compatible routes.
     segments: Vec<Vec<Segment>>,
 }
 
@@ -571,8 +552,6 @@ pub(crate) fn expand_braces(pattern: &str) -> Vec<String> {
     expand_braces_capped(pattern).0
 }
 
-/// Expands `{a,b}` alternatives up to 256 results and reports whether any
-/// alternatives were dropped.
 pub(crate) fn expand_braces_capped(pattern: &str) -> (Vec<String>, bool) {
     let b = pattern.as_bytes();
     let Some(open) = b.iter().position(|&c| c == b'{') else {
@@ -674,8 +653,6 @@ mod tests {
         assert!(approx);
     }
 
-    /// Plain parentheses are a group in picomatch (`*.(test|spec).[jt]s?(x)`),
-    /// not literal characters.
     #[test]
     fn plain_groups_and_exactness() {
         let g = "**/*.(test|spec).[jt]s?(x)";
@@ -723,15 +700,12 @@ mod tests {
         assert!(JsRegex::new(r"[\-a]", "").is_match("-"));
     }
 
-    /// Lookaround and backreferences run on the backtracking engine, with JS
-    /// semantics.
     #[test]
     fn js_regexes_with_lookaround() {
         let la = JsRegex::new(r"^(?!.*node_modules/(jose/)).*node_modules/", "");
         assert!(la.is_supported());
         assert!(la.is_match("a/node_modules/x"));
         assert!(!la.is_match("a/node_modules/jose/x"));
-        // A negative lookahead built from a list of files (a vite alias `find`).
         let alias = JsRegex::new(r"^#/(?!(?:app/routes\.mjs|lib/valid\.mjs)$)(.*)$", "");
         assert!(alias.is_supported());
         assert_eq!(
@@ -749,7 +723,6 @@ mod tests {
                 .as_deref(),
             Some("a")
         );
-        // Neither engine compiles it: not supported, never matches.
         let bad = JsRegex::new(r"(unclosed", "");
         assert!(!bad.is_supported());
         assert!(!bad.is_match("(unclosed"));
@@ -759,7 +732,6 @@ mod tests {
     fn js_replace() {
         let r =
             |re: &str, flags: &str, s: &str, with: &str| JsRegex::new(re, flags).replace(s, with);
-        // Only the matched part is replaced.
         assert_eq!(r("^~", "", "~/x/y", "/src").as_deref(), Some("/src/x/y"));
         assert_eq!(
             r(

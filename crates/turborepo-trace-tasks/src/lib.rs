@@ -22,7 +22,7 @@
 //! ```no_run
 //! use turborepo_trace_tasks::{discover, Options, sources::Workspace};
 //!
-//! let ws = Workspace::discover(std::path::Path::new("/repo"));
+//! let ws = Workspace::from_roots(std::path::Path::new("/repo"), ["packages/app"]);
 //! let set = discover(&ws, &Options::default());
 //! for t in &set.tasks {
 //!     println!("{} inputs={} outputs={}", t.id, t.spec.inputs.len(), t.spec.outputs.len());
@@ -37,7 +37,6 @@
 //! [`recognizers::codegen::recognizers`] and each source module's `sources()` /
 //! `recognizers()`, so no central file needs editing.
 
-// Every public item is documented.
 #![warn(missing_docs)]
 
 use turborepo_trace_core::glob;
@@ -56,7 +55,7 @@ pub mod specs;
 use std::{collections::BTreeMap, path::PathBuf, str::FromStr};
 
 use serde::Serialize;
-use turborepo_trace_core::Fsx;
+use turborepo_trace_core::{DirCache, Fsx};
 
 pub use crate::spec::{Command, TaskRef};
 use crate::{
@@ -113,8 +112,8 @@ pub struct Task {
     pub deps: Vec<TaskId>,
     /// Filesystem observations made while recognizing this task's commands
     /// (config discovery probes, config reads), recorded through the shared
-    /// `DirCache` when the caller runs inside
-    /// [`turborepo_trace_core::fsx::with_fs`] with a recording cache.
+    /// `DirCache` carried by the [`turborepo_trace_core::Fsx`] handle passed to
+    /// discovery when it is a recording cache.
     /// Observations of task *discovery* (reading `package.json`, `turbo.json`)
     /// go to the caller's recording frame instead, since they are shared by
     /// every task of the package.
@@ -218,9 +217,15 @@ pub fn support_key() -> String {
 
 /// Discovers and analyzes every task of `ws`, with dependencies resolved.
 pub fn discover(ws: &Workspace, opts: &Options) -> TaskSet {
+    let fs = Fsx::new(std::sync::Arc::new(DirCache::new()));
+    discover_with_fs(&fs, ws, opts)
+}
+
+/// [`discover`] with a caller-provided file-access handle.
+pub fn discover_with_fs(fs: &Fsx, ws: &Workspace, opts: &Options) -> TaskSet {
     let mut tasks = Vec::new();
     for p in &ws.packages {
-        tasks.extend(analyze_package(ws, p, opts));
+        tasks.extend(analyze_package_with_fs(fs, ws, p, opts));
     }
     tasks.sort_by(|a, b| a.id.cmp(&b.id));
     let mut set = TaskSet {
@@ -234,26 +239,26 @@ pub fn discover(ws: &Workspace, opts: &Options) -> TaskSet {
 /// Discovers and analyzes the tasks of one package (dependencies unresolved).
 /// This is the unit the graph store caches per package shard.
 pub fn analyze_package(ws: &Workspace, pkg: &Package, opts: &Options) -> Vec<Task> {
+    let fs = Fsx::new(std::sync::Arc::new(DirCache::new()));
+    analyze_package_with_fs(&fs, ws, pkg, opts)
+}
+
+/// [`analyze_package`] with a caller-provided file-access handle.
+pub fn analyze_package_with_fs(
+    fs: &Fsx,
+    ws: &Workspace,
+    pkg: &Package,
+    opts: &Options,
+) -> Vec<Task> {
     let cx = SourceCx {
         workspace: ws,
         package: pkg,
-        fs: &Fsx,
+        fs,
     };
-    // Merge contributions by id: definitions first, then augmentations.
     let mut defs: BTreeMap<TaskId, (Vec<&'static str>, Vec<sources::DiscoveredTask>)> =
         BTreeMap::new();
     let mut augments: Vec<(&'static str, sources::DiscoveredTask)> = Vec::new();
     for src in sources::sources() {
-        // Discovery runs in the package's shared frame: everything it records becomes
-        // an observation of every task of the package, and the store links a
-        // task to the producer of any output inside a directory it listed.
-        // Directory walks that look for config files would therefore make every
-        // task depend on every generator in the package. A source that names
-        // its config files gets its listings replaced by one narrow listing (`*
-        // */{names}`), so adding such a file still changes the package's tasks.
-        // Reads and probes stay shared (config files are inputs of every task);
-        // listings a task's own spec needs are expressed as memberships.
-        // Sources without names (`gha`) record their own narrow listings.
         let names = src.config_file_names();
         let found = if names.is_empty() {
             src.discover(&cx)
@@ -307,7 +312,6 @@ pub fn analyze_package(ws: &Workspace, pkg: &Package, opts: &Options) -> Vec<Tas
             let mut commands = Vec::new();
             let mut line_recognition = Vec::new();
             let mut name = String::new();
-            // Whether a command may write files the spec doesn't name (see below).
             let mut opaque = false;
             let mut decided_by = turborepo_trace_core::Observations::default();
             let frame = turborepo_trace_core::record::start();
@@ -322,17 +326,16 @@ pub fn analyze_package(ws: &Workspace, pkg: &Package, opts: &Options) -> Vec<Tas
                 env.extend(d.env);
                 for line in &d.lines {
                     lines.push(line.clone());
-                    let parsed = shell::parse(line, &d.cwd, &env);
+                    let mut parsed = shell::parse(line, &d.cwd, &env);
+                    for cmd in &mut parsed.commands {
+                        cmd.repo_root = Some(ws.root.clone());
+                    }
                     if parsed.expansion_budget_exhausted {
-                        // Expansions past the budget stay dynamic, so a later path
-                        // can disappear even outside this package. Cover the
-                        // repository rather than only the package.
                         spec.membership(ws.root.clone(), "**", "shell expansion budget exhausted");
                     }
                     if !parsed.uncertainties.is_empty() {
-                        // Skipped constructs (`case`, `eval`, functions) may run anything.
                         spec.membership(pkg.dir.clone(), "**", "unsupported shell syntax");
-                        runs::scan_unsupported_shell(line, &ws.root, &mut spec);
+                        runs::scan_unsupported_shell(fs, line, &ws.root, &ws.model, &mut spec);
                     }
                     let shell_issue = !parsed.uncertainties.is_empty();
                     opaque |= shell_issue;
@@ -340,6 +343,7 @@ pub fn analyze_package(ws: &Workspace, pkg: &Package, opts: &Options) -> Vec<Tas
                     spec.uncertainties.extend(parsed.uncertainties);
                     for cmd in &parsed.commands {
                         let rcx = RecognizeCx {
+                            workspace: ws,
                             repo_root: &ws.root,
                             package_root: &pkg.dir,
                             env: &env,
@@ -347,16 +351,10 @@ pub fn analyze_package(ws: &Workspace, pkg: &Package, opts: &Options) -> Vec<Tas
                             scripts: &scripts,
                             depth: 0,
                             budget: &Budget::default(),
-                            fs: &Fsx,
+                            fs,
                         };
                         let before = (spec.parts.len(), footprint(&spec));
                         let rep = reg.recognize(cmd, &rcx, &mut spec);
-                        // A command is transparent when it has no file effect, when it only
-                        // runs other tasks (`pnpm typegen`: their writes are theirs), or when
-                        // it is fully recognized and made of parts (`tsc -b`). Adding parts
-                        // is not proof that a partial command has no other effects: an
-                        // inferred compiler wrapper (`acme-build` runs `tsc` and then patches
-                        // the emit) may rewrite what the parts wrote.
                         let added_parts = spec.parts.len() > before.0;
                         opaque |= rep.recognition != Recognition::Ignored
                             && (rep.recognition != Recognition::Full
@@ -368,36 +366,14 @@ pub fn analyze_package(ws: &Workspace, pkg: &Package, opts: &Options) -> Vec<Tas
                 }
             }
             let observations = frame.finish();
-            // Whether a task this one depends on or runs can write into this package: a
-            // task of the same package. Tasks of other packages (turbo `^build`) write
-            // their own packages, as declared outputs link only inside their package.
             let local_writer = spec
                 .task_deps
                 .iter()
                 .any(|d| may_write_into(&d.target, pkg, ws, &scripts));
             if !spec.parts.is_empty() {
                 if opaque && pkg.rel == "." {
-                    // A root script may write anywhere in the repository: another command of
-                    // the task may rewrite what a part wrote (`tsc -b && node patch-dists.js`)
-                    // or generate what it reads. Importers of the outputs depend on the whole
-                    // task, as without parts.
                     spec.drop_parts();
                 } else if opaque || local_writer {
-                    // Another command of the task (`bunchee && tsc -b`,
-                    // `tsc -b && node patch-dist.js`) or a task of the same package that it
-                    // depends on or runs (`dependsOn: ["typegen"]`, a `pre` hook,
-                    // `pnpm typegen && tsc -b`) may rewrite what the package's own projects
-                    // emit, or generate their sources without declaring them: the outputs of
-                    // those projects also stay outputs of the task. A project of another
-                    // workspace package is fed and written by that package's tasks (as for
-                    // declared outputs, which link only inside their package), not by this
-                    // task's other commands or dependencies. For the same reason a
-                    // dependency on other packages' tasks alone (turbo `^build`) does not
-                    // make the task a producer of its own projects' outputs: what a project
-                    // emits depends on those packages only through what its sources import,
-                    // and the sources' own edges carry that. (Linked to the task, an importer
-                    // of `dist/index.js` inherited the whole dependency chain of the task:
-                    // every upstream build script and its uncertainty.)
                     let nested: Vec<&std::path::Path> = ws
                         .packages
                         .iter()
@@ -420,19 +396,12 @@ pub fn analyze_package(ws: &Workspace, pkg: &Package, opts: &Options) -> Vec<Tas
                 }
             }
             if !spec.uncertainties.is_empty() {
-                // Every uncertain task falls back to its whole package (also for uncertainties
-                // declared by task sources).
                 spec.membership(pkg.dir.clone(), "**", "uncertain task");
             }
             if !line_recognition.is_empty()
                 && line_recognition.iter().all(|r| *r == Recognition::Ignored)
                 && spec.uncertainties.is_empty()
             {
-                // Every command has no file effect (`echo "cache target only"`): the
-                // task writes nothing, so its declared outputs are only what
-                // turbo restores from the cache. A root task that only caches
-                // build info can declare every package's `dist/.tsbuildinfo`
-                // that way.
                 for o in &mut spec.outputs {
                     if o.kind == spec::OutputKind::Declared {
                         o.kind = spec::OutputKind::CacheOnly;
@@ -440,12 +409,6 @@ pub fn analyze_package(ws: &Workspace, pkg: &Package, opts: &Options) -> Vec<Tas
                 }
             }
             if !spec.parts.is_empty() && !opaque && !local_writer && spec.uncertainties.is_empty() {
-                // Every command of the task is made of parts, has no file effect or only
-                // runs tasks of other packages: the task writes exactly what its parts
-                // write, and nothing it depends on writes into this package. What its
-                // declared outputs name beyond that (turbo `outputs: ["dist"]` on a
-                // `tsc -b` type-check, there to restore the `.d.ts` files from the cache)
-                // is produced by the tasks that write it, which link on their own.
                 for o in &mut spec.outputs {
                     if o.kind == spec::OutputKind::Declared && o.part.is_none() {
                         o.kind = spec::OutputKind::CacheOnly;
@@ -453,8 +416,6 @@ pub fn analyze_package(ws: &Workspace, pkg: &Package, opts: &Options) -> Vec<Tas
                 }
             }
             if spec.persistent {
-                // A persistent task (`tsc -b -w`, a dev server): no task can depend on it and
-                // builds don't run it, so nothing built or tested reads what it writes.
                 for o in &mut spec.outputs {
                     if o.links_producer() {
                         o.kind = spec::OutputKind::Persistent;
@@ -462,22 +423,15 @@ pub fn analyze_package(ws: &Workspace, pkg: &Package, opts: &Options) -> Vec<Tas
                 }
             }
             if ci {
-                // CI and container tasks are never producers: whatever their steps write
-                // (`mv tmp package.json` in a bump job) is recorded but does not link.
                 spec.classify_all_outputs(spec::OutputKind::CiSideEffect);
             }
-            // A write to a path that is not a known place in the repository produces no
-            // file anyone can name: recorded, not linked ([`spec::unplaced`]).
             for o in &mut spec.outputs {
                 if o.links_producer() && spec::unplaced(&o.path, &ws.root) {
                     o.kind = spec::OutputKind::Unplaced;
                 }
             }
-            // A task that produces outputs does not depend on a formatting script it calls.
             format::drop_in_place_deps(&mut spec);
-            // The whole-package fallback of a root task: the root package's own files,
-            // unless the task works on the workspace.
-            fallback::settle(ws, pkg, &lines, &mut spec);
+            fallback::settle(fs, ws, pkg, &lines, &mut spec);
             spec.configs.extend(files.iter().cloned());
             files.sort();
             files.dedup();
@@ -498,75 +452,13 @@ pub fn analyze_package(ws: &Workspace, pkg: &Package, opts: &Options) -> Vec<Tas
                 decided_by,
             }
         };
-    /// One task to analyze: its id, the sources that define it and their parts.
     type TaskDef = (TaskId, (Vec<&'static str>, Vec<sources::DiscoveredTask>));
     let defs: Vec<TaskDef> = defs.into_iter().collect();
-    // Tasks are independent (each records in its own frame): a package with many
-    // (a workspace root can hold hundreds of workflow jobs and scripts) is
-    // analyzed on several threads, each with this thread's shared dir cache and
-    // pause state, in task order.
-    const PARALLEL_MIN: usize = 16;
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(16);
-    if defs.len() < PARALLEL_MIN || threads < 2 {
-        return defs
-            .into_iter()
-            .map(|(id, (srcs, parts))| analyze_task(id, srcs, parts))
-            .collect();
-    }
-    let shared = {
-        let (a, b) = (
-            turborepo_trace_core::fsx::cache(),
-            turborepo_trace_core::fsx::cache(),
-        );
-        std::sync::Arc::ptr_eq(&a, &b).then_some(a)
-    };
-    let pauses = turborepo_trace_core::record::pauses();
-    let n = defs.len();
-    let work: Vec<std::sync::Mutex<Option<TaskDef>>> = defs
-        .into_iter()
-        .map(|d| std::sync::Mutex::new(Some(d)))
-        .collect();
-    let results: Vec<std::sync::Mutex<Option<Task>>> =
-        (0..n).map(|_| std::sync::Mutex::new(None)).collect();
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        for _ in 0..threads.min(n) {
-            scope.spawn(|| {
-                let run = || loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if i >= n {
-                        break;
-                    }
-                    let Some((id, (srcs, parts))) =
-                        work[i].lock().unwrap_or_else(|e| e.into_inner()).take()
-                    else {
-                        continue;
-                    };
-                    let t = turborepo_trace_core::record::with_pauses(pauses, || {
-                        analyze_task(id, srcs, parts)
-                    });
-                    *results[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
-                };
-                match &shared {
-                    Some(fs) => turborepo_trace_core::fsx::with_fs(fs, run),
-                    None => run(),
-                }
-            });
-        }
-    });
-    results
-        .into_iter()
-        .filter_map(|r| r.into_inner().unwrap_or_else(|e| e.into_inner()))
+    defs.into_iter()
+        .map(|(id, (srcs, parts))| analyze_task(id, srcs, parts))
         .collect()
 }
 
-/// Whether the task(s) `target` names, as a dependency of a task of `pkg`, can
-/// write into `pkg`'s directory: a task of the same package that exists
-/// (`scripts`: the package's task names). Tasks of other packages write their
-/// own packages. A reference that cannot be placed (a glob over packages, an id
-/// without a directory) counts.
 fn may_write_into(
     target: &TaskRef,
     pkg: &sources::Package,
@@ -591,9 +483,6 @@ fn may_write_into(
     }
 }
 
-/// The sizes of the parts of a spec that describe file effects (everything but
-/// task dependencies, configs, toolchain and env names): unchanged by a command
-/// that only runs other tasks.
 fn footprint(spec: &TaskSpec) -> [usize; 7] {
     [
         spec.inputs.len(),
@@ -624,4 +513,9 @@ pub fn line_recognition_of(recs: &[Recognition], shell_issue: bool) -> Recogniti
         return Ignored;
     }
     Full
+}
+
+#[cfg(test)]
+pub(crate) fn test_fs() -> &'static Fsx {
+    Box::leak(Box::new(Fsx::default()))
 }

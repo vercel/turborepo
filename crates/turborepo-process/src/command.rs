@@ -7,6 +7,8 @@ use std::{
 use itertools::Itertools;
 use turbopath::AbsoluteSystemPathBuf;
 
+use crate::child::{StdioSetup, stdio_setup};
+
 /// A command builder that can be used to build both regular
 /// child processes and ones spawned hooked up to a PTY
 #[derive(Debug, Clone)]
@@ -143,14 +145,11 @@ impl From<Command> for std::process::Command {
         }
         cmd.args(args)
             .envs(env)
-            // We always pipe stdout/stderr to allow us to capture task output
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            // Only open stdin if configured to do so
-            .stdin(if open_stdin {
-                Stdio::piped()
-            } else {
-                Stdio::null()
+            .stdin(match stdio_setup(open_stdin) {
+                StdioSetup::Piped => Stdio::piped(),
+                StdioSetup::Null => Stdio::null(),
             });
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd.as_std_path());
@@ -185,7 +184,6 @@ impl From<Command> for portable_pty::CommandBuilder {
         } else if let Ok(cwd) = std::env::current_dir() {
             // portably_pty defaults to a users home directory instead of cwd if one isn't
             // configured on the command builder.
-            // We explicitly set the cwd if one exists to avoid this behavior
             cmd.cwd(&cwd);
         }
         for (key, value) in env {

@@ -48,42 +48,31 @@ pub const BUILTIN_PASS_THROUGH_ENV: &[&str] = &[
     "TMP",
     "TEMP",
     "TMPDIR",
-    // Windows
     "WINDIR",
     "ProgramFiles",
     "ProgramFiles(x86)",
-    // VSCode IDE
     "VSCODE_*",
     "ELECTRON_RUN_AS_NODE",
-    // Docker
     "DOCKER_*",
     "BUILDKIT_*",
-    // Docker compose
     "COMPOSE_*",
-    // Jetbrains IDE
     "JB_IDE_*",
     "JB_INTERPRETER",
     "_JETBRAINS_TEST_RUNNER_RUN_SCOPE_TYPE",
-    // Turborepo config (needed for nested turbo invocations)
     "TURBO_*",
-    // Vercel specific
     "VERCEL",
     "VERCEL_*",
     "NEXT_*",
     "USE_OUTPUT_FOR_EDGE_FUNCTIONS",
     "NOW_BUILDER",
     "VC_MICROFRONTENDS_CONFIG_FILE_NAME",
-    // GitHub Actions
     "GITHUB_*",
     "RUNNER_*",
-    // Azure workload identity
     "AZURE_CLIENT_ID",
     "AZURE_TENANT_ID",
     "AZURE_FEDERATED_TOKEN_FILE",
-    // NixOS
     "__NIXOS_*",
     "NIX_*",
-    // Command Prompt casing of env variables
     "APPDATA",
     "LOCALAPPDATA",
     "PATH",
@@ -109,16 +98,11 @@ pub enum Error {
     Regex(#[from] regex::Error),
 }
 
-// TODO: Consider using immutable data structures here
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
 #[serde(transparent)]
 pub struct EnvironmentVariableMap(HashMap<String, String>);
 
 impl EnvironmentVariableMap {
-    // Returns a deterministically sorted set of EnvironmentVariablePairs
-    // from an EnvironmentVariableMap.
-    // This is the value that is used upstream as a task hash input,
-    // so we need it to be deterministic
     pub fn to_hashable(&self) -> EnvironmentVariablePairs {
         let mut list: Vec<_> = self.iter().map(|(k, v)| format!("{k}={v}")).collect();
         list.sort();
@@ -133,10 +117,6 @@ impl EnvironmentVariableMap {
         names
     }
 
-    // Returns a deterministically sorted set of EnvironmentVariablePairs
-    // from an EnvironmentVariableMap
-    // This is the value used to print out the task hash input,
-    // so the values are cryptographically hashed
     pub fn to_secret_hashable(&self) -> EnvironmentVariablePairs {
         let mut pairs: Vec<String> = self
             .iter()
@@ -152,22 +132,17 @@ impl EnvironmentVariableMap {
                 }
             })
             .collect();
-        // Make it deterministic to facilitate comparisons
         pairs.sort();
         pairs
     }
 }
 
-// BySource contains a map of environment variables broken down by the source
 #[derive(Debug, Default, Serialize, Clone)]
 pub struct BySource {
     pub explicit: EnvironmentVariableMap,
     pub matching: EnvironmentVariableMap,
 }
 
-// DetailedMap contains the composite and the detailed maps of environment
-// variables All is used as a taskhash input (taskhash.CalculateTaskHash)
-// BySource is used by dry runs and run summaries
 #[derive(Debug, Default, Serialize, Clone)]
 pub struct DetailedMap {
     pub all: EnvironmentVariableMap,
@@ -198,10 +173,8 @@ impl DetailedMap {
     }
 }
 
-// A list of "k=v" strings for env variables and their values
 pub type EnvironmentVariablePairs = Vec<String>;
 
-// WildcardMaps is a pair of EnvironmentVariableMaps.
 #[derive(Debug)]
 pub struct WildcardMaps {
     pub inclusions: EnvironmentVariableMap,
@@ -209,7 +182,6 @@ pub struct WildcardMaps {
 }
 
 impl WildcardMaps {
-    // Resolve collapses a WildcardSet into a single EnvironmentVariableMap.
     fn resolve(self) -> EnvironmentVariableMap {
         let mut output = self.inclusions;
         output.difference(&self.exclusions);
@@ -339,16 +311,12 @@ impl EnvironmentVariableMap {
         self.0
     }
 
-    // Takes another EnvironmentVariableMap and adds it into `self`
-    // Overwrites values if they already exist.
     pub fn union(&mut self, another: &EnvironmentVariableMap) {
         for (key, value) in &another.0 {
             self.0.insert(key.clone(), value.clone());
         }
     }
 
-    // Takes another EnvironmentVariableMap and removes matching keys
-    // from `self`
     pub fn difference(&mut self, another: &EnvironmentVariableMap) {
         for key in another.0.keys() {
             self.0.remove(key);
@@ -368,8 +336,6 @@ impl EnvironmentVariableMap {
         #[cfg(not(windows))]
         {
             let mut output = EnvironmentVariableMap::default();
-            // The builtin list contains only literals and literal prefixes followed
-            // by one star. A test below guards this invariant.
             for pattern in BUILTIN_PASS_THROUGH_ENV {
                 if let Some(prefix) = pattern.strip_suffix('*') {
                     for (name, value) in &self.0 {
@@ -389,15 +355,12 @@ impl EnvironmentVariableMap {
         }
     }
 
-    // returns a WildcardMaps after processing wildcards against it.
     fn wildcard_map_from_wildcards(
         &self,
         wildcard_patterns: &[impl AsRef<str>],
     ) -> Result<WildcardMaps, Error> {
         #[cfg(not(windows))]
         {
-            // Normalize only the leading include/exclude marker. Leave all other
-            // escaping and wildcard syntax to the existing regex implementation.
             let simple_patterns = || {
                 wildcard_patterns.iter().map(|pattern| {
                     let pattern = pattern.as_ref();
@@ -410,8 +373,6 @@ impl EnvironmentVariableMap {
                     }
                 })
             };
-            // A single trailing star covers common framework prefixes such as
-            // NEXT_PUBLIC_*. More complex patterns still use the regex matcher.
             if simple_patterns().all(|(_, pattern)| {
                 !pattern
                     .strip_suffix('*')
@@ -496,8 +457,6 @@ impl EnvironmentVariableMap {
         Ok(output)
     }
 
-    // Returns an EnvironmentVariableMap containing the variables
-    // in the environment which match an array of wildcard patterns.
     pub fn from_wildcards(
         &self,
         wildcard_patterns: &[impl AsRef<str>],
@@ -510,9 +469,6 @@ impl EnvironmentVariableMap {
         Ok(resolved_set.resolve())
     }
 
-    // FromWildcardsUnresolved returns a wildcardSet specifying the inclusions and
-    // exclusions discovered from a set of wildcard patterns. This is used to ensure
-    // that user exclusions have primacy over inferred inclusions.
     pub fn wildcard_map_from_wildcards_unresolved(
         &self,
         wildcard_patterns: &[impl AsRef<str>],
@@ -591,18 +547,13 @@ fn wildcard_to_regex_pattern(pattern: &str) -> String {
     for (i, char) in pattern.char_indices() {
         if char == WILDCARD {
             if previous_char == Some(WILDCARD_ESCAPE) {
-                // Found a literal *
-                // Replace the trailing "\*" with just "*" before adding the segment.
                 regex_string.push(regex::escape(&format!(
                     "{}*",
                     &pattern[previous_index..(i - 1)]
                 )));
             } else {
-                // Found a wildcard
-                // Add in the static segment since the last wildcard. Can be zero length.
                 regex_string.push(regex::escape(&pattern[previous_index..i]));
 
-                // Add a dynamic segment if it isn't adjacent to another dynamic segment.
                 if let Some(last_segment) = regex_string.last()
                     && last_segment != REGEX_WILDCARD_SEGMENT
                 {
@@ -610,13 +561,11 @@ fn wildcard_to_regex_pattern(pattern: &str) -> String {
                 }
             }
 
-            // Advance the pointer.
             previous_index = i + 1;
         }
         previous_char = Some(char);
     }
 
-    // Add the last static segment. Can be zero length.
     regex_string.push(regex::escape(&pattern[previous_index..]));
 
     regex_string.join("")
@@ -806,7 +755,6 @@ mod tests {
         let patterns: Vec<String> = vec!["FOO*".to_string(), "!FOOD".to_string()];
         let cache = WildcardMapCache::default();
 
-        // Hit the cache twice to exercise both the miss and hit paths.
         for _ in 0..2 {
             let cached = cache.get_or_compute(&env, &patterns).unwrap();
             let uncached = env.from_wildcards(&patterns).unwrap();
@@ -1063,8 +1011,6 @@ mod tests {
         let actual = env
             .wildcard_map_from_wildcards_unresolved(patterns)
             .unwrap();
-        // Keep the old implementation as an independent oracle, including its
-        // unresolved exclusions (which can remove framework-inferred values).
         let expected = env.wildcard_map_from_wildcards_regex(patterns).unwrap();
         assert_eq!(actual.inclusions, expected.inclusions);
         assert_eq!(actual.exclusions, expected.exclusions);

@@ -80,7 +80,6 @@ impl<W: Write + Send + 'static> FileSink<W> {
 
 impl<W: Write + Send + 'static> LogSink for FileSink<W> {
     fn emit(&self, event: &LogEvent) {
-        // Strip ANSI from the message for machine-readable output.
         let clean_event;
         let event = if event.message().bytes().any(|b| b == 0x1B) {
             let mut cloned = event.clone();
@@ -92,9 +91,6 @@ impl<W: Write + Send + 'static> LogSink for FileSink<W> {
             event
         };
 
-        // Serialize outside the lock to reduce contention when many tasks
-        // emit concurrently. The tradeoff is one extra String allocation
-        // per event, but lock hold time drops to just the write + size check.
         let json = match serde_json::to_string(event) {
             Ok(j) => j,
             Err(_) => {
@@ -103,10 +99,8 @@ impl<W: Write + Send + 'static> LogSink for FileSink<W> {
             }
         };
 
-        let event_bytes = json.len() as u64 + 1; // +1 for newline
+        let event_bytes = json.len() as u64 + 1;
 
-        // Size check is inside the lock so concurrent writers cannot
-        // overshoot max_bytes by more than one event.
         let mut writer = self.lock();
 
         if let Some(max) = self.max_bytes
@@ -237,7 +231,6 @@ mod tests {
 
     #[test]
     fn max_bytes_limits_output() {
-        // 200 bytes is enough for ~1 event but not 3
         let sink = FileSink::with_max_bytes(Vec::new(), 400);
         for _ in 0..10 {
             sink.emit(&LogEvent::new(
@@ -248,7 +241,7 @@ mod tests {
         }
         sink.flush();
 
-        assert!(sink.bytes_written() <= 400 + 200); // allow one event overshoot
+        assert!(sink.bytes_written() <= 400 + 200);
         assert!(sink.dropped_count() > 0);
     }
 
@@ -321,7 +314,6 @@ mod tests {
 
     #[test]
     fn concurrent_writes_with_max_bytes_bounded_overshoot() {
-        // Measure one event's serialized size.
         let probe = FileSink::new(Vec::new());
         probe.emit(&LogEvent::new(
             Level::Info,
@@ -350,7 +342,6 @@ mod tests {
         }
         sink.flush();
 
-        // Size check is under the lock — overshoot is at most one event.
         assert!(
             sink.bytes_written() <= max + one_event + 50,
             "bytes_written {} exceeded bound (max={}, one_event={})",

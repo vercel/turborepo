@@ -11,9 +11,6 @@ concept = "Virtual terminal that turns task output bytes into a screen the termi
 [lints]
 workspace = true
 
-[lib]
-doctest = false
-
 [dependencies]
 libghostty-vt = { workspace = true }
 ratatui = { workspace = true }

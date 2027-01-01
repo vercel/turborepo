@@ -1,6 +1,3 @@
-//! `cargo test` adapter tests on `fixtures/rust/{basic,registry}`.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 #![cfg(feature = "rust")]
 
@@ -14,6 +11,10 @@ use turborepo_trace_frameworks::{
     Framework, InputRole, SimpleResolver, Target, cargotest::CargoTest, framework,
 };
 use turborepo_trace_lang_rust::{CargoProject, manifest::TargetKind};
+
+fn new_fs() -> Fsx {
+    Fsx::new(std::sync::Arc::new(turborepo_trace_core::DirCache::new()))
+}
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -34,7 +35,7 @@ fn registered_and_discovers_packages() {
     assert!(framework("cargo-test").is_some());
     let root = fixture("basic");
     let found: Vec<_> = CargoTest
-        .discover(&root, &Fsx)
+        .discover(&root, &new_fs())
         .iter()
         .map(|p| rel(&root, p))
         .collect();
@@ -43,12 +44,12 @@ fn registered_and_discovers_packages() {
         ["app/Cargo.toml", "excluded/Cargo.toml", "util/Cargo.toml"]
     );
     assert!(
-        !CargoTest.is_config_file(&root.join("Cargo.toml"), &Fsx),
+        !CargoTest.is_config_file(&root.join("Cargo.toml"), &new_fs()),
         "virtual manifest"
     );
-    assert!(CargoTest.is_config_file(&root.join("app/Cargo.toml"), &Fsx));
+    assert!(CargoTest.is_config_file(&root.join("app/Cargo.toml"), &new_fs()));
     assert_eq!(
-        CargoTest.config_for(&root.join("app/tests/integration.rs"), &Fsx),
+        CargoTest.config_for(&root.join("app/tests/integration.rs"), &new_fs()),
         Some(root.join("app/Cargo.toml"))
     );
 }
@@ -56,7 +57,7 @@ fn registered_and_discovers_packages() {
 #[test]
 fn package_inputs_and_discovery() {
     let root = fixture("basic");
-    let fi = CargoTest.load(&root.join("app/Cargo.toml"), &Fsx);
+    let fi = CargoTest.load(&root.join("app/Cargo.toml"), &new_fs());
     assert_eq!(fi.projects.len(), 1);
     let p = &fi.projects[0];
     assert_eq!(p.name, "app");
@@ -87,18 +88,16 @@ fn package_inputs_and_discovery() {
             Target::Path(root.join("app/build.rs"))
         )]
     );
-    // No library yet: adding `src/lib.rs` would link one into every integration
-    // test.
     assert!(p.global.probes.contains(&root.join("app/src/lib.rs")));
     let tests: Vec<_> = p
         .discovery
-        .enumerate()
+        .enumerate(&new_fs())
         .iter()
         .map(|t| rel(&root, t))
         .collect();
     assert_eq!(tests, ["app/src/main.rs", "app/tests/integration.rs"]);
     let integration = root.join("app/tests/integration.rs");
-    let ti = CargoTest.test_inputs(p, &integration, b"", &SimpleResolver::default(), &Fsx);
+    let ti = CargoTest.test_inputs(p, &integration, b"", &SimpleResolver::default(), &new_fs());
     assert!(
         ti.entries.is_empty(),
         "app has no library: {:?}",
@@ -120,19 +119,18 @@ fn build_script_without_rerun_if_changed_watches_the_package() {
     std::fs::create_dir_all(d.join("src")).unwrap();
     std::fs::write(d.join("src/lib.rs"), "").unwrap();
     std::fs::write(d.join("build.rs"), "fn main() {}\n").unwrap();
-    let ci = CargoTest.crate_inputs(&d).unwrap();
+    let ci = CargoTest.crate_inputs(&new_fs(), &d).unwrap();
     assert_eq!(ci.build_memberships.len(), 1);
     assert_eq!(ci.build_memberships[0].dir, d);
     assert_eq!(ci.build_memberships[0].pattern, "**");
     assert_eq!(ci.tests, [(TargetKind::Lib, d.join("src/lib.rs"))]);
 
-    // A computed path is uncertain and also falls back to the whole package.
     std::fs::write(
         d.join("build.rs"),
         "fn main() { println!(\"cargo:rerun-if-changed={}\", p); }\n",
     )
     .unwrap();
-    let ci = CargoTest.crate_inputs(&d).unwrap();
+    let ci = CargoTest.crate_inputs(&new_fs(), &d).unwrap();
     assert_eq!(ci.uncertainties.len(), 1);
     assert_eq!(ci.build_memberships[0].pattern, "**");
     let _ = std::fs::remove_dir_all(&d);
@@ -146,7 +144,9 @@ fn dev_dependency_identities_from_cargo_lock() {
         Platform::parse("x86_64-unknown-linux-gnu").unwrap(),
         root.join("cargo-home"),
     );
-    let ci = CargoTest.crate_inputs_with(&model, &root).unwrap();
+    let ci = CargoTest
+        .crate_inputs_with(&new_fs(), &model, &root)
+        .unwrap();
     assert_eq!(ci.name, "regapp");
     let ids: Vec<_> = ci
         .dev_dependencies
@@ -172,7 +172,6 @@ fn dev_dependency_identities_from_cargo_lock() {
             (TargetKind::Bin, "src/cli.rs".to_owned()),
         ]
     );
-    // Identity of a file inside an opaque registry crate.
     let file = root
         .join("cargo-home/registry/src/index.crates.io-1949cf8c6b5b557f/dep-a-0.2.0/src/lib.rs");
     let id = model.identity(&file).unwrap();

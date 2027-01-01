@@ -1,6 +1,3 @@
-//! File-following traversal entry point ([`Tracer::trace`]) and result
-//! ([`Trace`]), behind the `trace-mode` feature.
-
 use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
@@ -89,12 +86,9 @@ struct Node {
     path: Arc<Path>,
     parsed: bool,
     lang: Option<LangId>,
-    /// Index into [`Trace::env_roots`] for a file outside the base below an
-    /// environment root.
     env_root: Option<u32>,
 }
 
-/// Adjacency entry: target node and the edge index (`None` for symlink links).
 type Adj = (u32, Option<u32>);
 
 /// The result of [`Tracer::trace`]: a shared graph over all entries with
@@ -107,19 +101,14 @@ pub struct Trace {
     base: PathBuf,
     nodes: Vec<Node>,
     index: HashMap<FileId, u32>,
-    /// Paths for every FileId mentioned anywhere (nodes plus ignored targets).
     paths: HashMap<FileId, Arc<Path>>,
     edges: Vec<Edge>,
     diagnostics: Vec<FileDiagnostic>,
     adj: Vec<Vec<Adj>>,
     reasons: Vec<(ReasonKinds, Vec<u32>)>,
-    /// `(link node, resolved target)`, sorted by link. The target may be a
-    /// directory.
     symlinks: Vec<(u32, Arc<Path>)>,
     entries: Vec<u32>,
     closures: Vec<FixedBitSet>,
-    /// Environment roots with at least one file, sorted by name then path, with
-    /// their file counts.
     env_roots: Vec<(EnvRoot, usize)>,
 }
 
@@ -152,7 +141,6 @@ impl Trace {
         let mut paths: HashMap<FileId, Arc<Path>> =
             nodes.iter().map(|n| (n.id, Arc::clone(&n.path))).collect();
 
-        // Gather edges with their successors and a deterministic sort key.
         let mut gathered: Vec<(Edge, Vec<FileId>, Vec<FileId>)> = Vec::new();
         let mut diagnostics = Vec::new();
         for n in nodes.iter_mut().filter(|n| n.parsed) {
@@ -163,7 +151,6 @@ impl Trace {
                 .lang
                 .and_then(|li| shared.langs.get(li))
                 .map(|l| l.id());
-            // Reached by a following kind but handled by no language (`.c`, `.s`): a leaf.
             if fnode.lang.is_none() {
                 n.parsed = false;
             }
@@ -194,10 +181,9 @@ impl Trace {
                 e.span,
                 e.kind,
                 target_key(&e.to, &key_path),
-                e.spec.clone(),
+                e.display_spec().into_owned(),
             )
         });
-        // Normalize glob match order by path as well.
         for (e, succ, _) in &mut gathered {
             if let Target::Glob { matches, .. } = &mut e.to {
                 matches.sort_by_cached_key(&key_path);
@@ -212,13 +198,11 @@ impl Trace {
             ))
         });
 
-        // Adjacency and reasons.
         let mut adj: Vec<Vec<Adj>> = vec![Vec::new(); nodes.len()];
         let mut reasons: Vec<(ReasonKinds, Vec<u32>)> =
             vec![(ReasonKinds::empty(), Vec::new()); nodes.len()];
         let link_target = |id: &FileId| shared.symlinks.get(id).map(|t| *t);
         let mut edges = Vec::with_capacity(gathered.len());
-        // First edge (in sorted order) reaching each node, for outside-base reports.
         let mut first_ref: Vec<Option<(u32, crate::Span, Box<str>)>> = vec![None; nodes.len()];
         for (ei, (e, succ, links)) in gathered.into_iter().enumerate() {
             if let Some(&from) = index.get(&e.from) {
@@ -230,7 +214,6 @@ impl Trace {
                         first_ref[ti as usize] = Some((from, e.span, e.spec.clone()));
                     }
                 }
-                // Symlinks crossed: included with reason `resolve`, as nft does.
                 let mut via_link = Vec::new();
                 for l in &links {
                     if let Some(&li) = index.get(l) {
@@ -242,8 +225,6 @@ impl Trace {
                 }
                 for to in succ {
                     if let Some(&ti) = index.get(&to) {
-                        // A file reached through a file symlink hangs off the link, so
-                        // `why` shows the link; otherwise it hangs off the referencing file.
                         if !via_link.contains(&to) {
                             adj[from as usize].push((ti, Some(ei as u32)));
                         }
@@ -266,7 +247,6 @@ impl Trace {
                 }
             }
         }
-        // Links crossed to reach an entry.
         let entry_link_nodes: Vec<Vec<u32>> = entry_links
             .iter()
             .map(|ls| ls.iter().filter_map(|l| index.get(l).copied()).collect())
@@ -290,14 +270,9 @@ impl Trace {
             r.1.dedup();
         }
 
-        // Files outside the base are dropped from `nft`/`list` output: report each
-        // once, on the file that first references it (or on itself for entries
-        // and symlink targets reached without an edge).
         let base = &shared.options.base;
         let mut outside = false;
         let mut root_hits: Vec<usize> = vec![0; shared.env_roots.len()];
-        // Below a language's environment root (site-packages, module cache, cargo
-        // registry): expected, reported once per root instead of per file.
         for n in nodes.iter_mut().filter(|n| !n.path.starts_with(base)) {
             if let Some(ri) = shared
                 .env_roots
@@ -351,7 +326,6 @@ impl Trace {
             });
         }
 
-        // Compact the roots to those with files, in a stable display order.
         let mut used: Vec<(usize, &EnvRoot)> = shared
             .env_roots
             .iter()
@@ -539,8 +513,6 @@ impl Trace {
                 b.1.kind,
             ))
         });
-        // A reference with several targets (alternatives) yields one edge per target,
-        // all carrying the same record: report it once.
         let mut seen = std::collections::HashSet::new();
         out.retain(|(f, u, _)| seen.insert((*f, *u)));
         out
@@ -647,7 +619,6 @@ impl Trace {
     }
 }
 
-/// Sort key for a target: variant rank, then path bytes or name.
 fn target_key(t: &Target, key_path: &impl Fn(&FileId) -> Vec<u8>) -> (u8, Vec<u8>) {
     match t {
         Target::File(id) => (0, key_path(id)),

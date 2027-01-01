@@ -7,11 +7,8 @@ import type { PackageManager, PackageJson } from "@turbo/utils/types";
 type InstallType = "dependencies" | "devDependencies";
 
 export interface CatalogInfo {
-  /** Which catalog the reference points to (null = default) */
   catalogName: string | null;
-  /** Absolute path to the catalog file */
   catalogFile: string;
-  /** Which dependency group turbo is in */
   installType: InstallType;
 }
 
@@ -20,10 +17,6 @@ const CATALOG_FILES: Partial<Record<PackageManager, string>> = {
   yarn: ".yarnrc.yml"
 };
 
-/**
- * Detect if turbo is installed via a `catalog:` protocol reference.
- * Returns catalog metadata if so, undefined otherwise.
- */
 export function detectCatalog({
   root,
   packageManager
@@ -74,12 +67,6 @@ export function detectCatalog({
   return { catalogName, catalogFile, installType };
 }
 
-/**
- * Update the turbo version in a catalog file (pnpm-workspace.yaml or .yarnrc.yml).
- * Preserves the existing version range prefix (^, ~, etc.) and YAML formatting.
- *
- * Returns true if the catalog was updated.
- */
 export function updateCatalogVersion({
   catalogInfo,
   version

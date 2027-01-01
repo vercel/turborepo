@@ -37,10 +37,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use turborepo_trace_core::{
-    Fsx, UncertaintyKind,
-    fsx::{self, PathFsx},
-};
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 use turborepo_trace_lang_js::{
     Dialect,
     extract::config::{ConfigObj, ConfigVal, FunctionShape},
@@ -77,10 +74,6 @@ pub const CONFIG_NAMES: &[&str] = &[
 /// The package a project runs its tests with ([`InputRole::Runner`]).
 pub const RUNNER_PACKAGE: &str = "jest";
 
-/// What `next/jest` reads in the project directory besides the jest config: the
-/// Next.js config (first existing name wins in Next.js; all are watched) and
-/// the env files that `loadEnvConfig` loads when `NODE_ENV` is `test`
-/// (`.env.local` is skipped in test mode).
 const NEXT_JEST_READS: &[&str] = &[
     "next.config.js",
     "next.config.mjs",
@@ -92,8 +85,6 @@ const NEXT_JEST_READS: &[&str] = &[
     ".env",
 ];
 
-/// Whether the config file gets its config from `next/jest` (`import nextJest
-/// from 'next/jest'`, `require('next/jest')`).
 fn uses_next_jest(loaded: &Loaded) -> bool {
     let named = |s: &str| matches!(s, "next/jest" | "next/jest.js");
     loaded.imports.iter().any(|i| named(&i.spec))
@@ -113,10 +104,6 @@ pub const DEFAULT_TEST_MATCH: &[&str] = &[
     "**/?(*.)+(spec|test).?([mc])[jt]s?(x)",
 ];
 
-/// The fields whose path values this adapter turns into inputs itself
-/// ([`crate::inputs::ConfigValues`]). `modulePaths` and `moduleDirectories` are
-/// not here: they are read, but the graph does not resolve imports through them
-/// yet, so a directory named there stays a dependency of the config as a whole.
 const MODELLED_FIELDS: &[&str] = &[
     "rootDir",
     "roots",
@@ -137,8 +124,6 @@ const MODELLED_FIELDS: &[&str] = &[
     "modulePathIgnorePatterns",
 ];
 
-/// The fields that decide which files are tests: when all of them were read
-/// exactly, a discovery that matches no file is a fact.
 const DISCOVERY_FIELDS: &[&str] = &[
     "rootDir",
     "roots",
@@ -151,8 +136,6 @@ const DISCOVERY_FIELDS: &[&str] = &[
     "projects",
 ];
 
-/// Properties whose values name modules that only report results or serve the
-/// watch mode ([`crate::inputs::ConfigValues::runner`]).
 const REPORTER_FIELDS: &[&str] = &["reporters", "testResultsProcessor", "watchPlugins"];
 
 /// jest 30 default `moduleFileExtensions`.
@@ -173,30 +156,30 @@ impl Framework for Jest {
         CONFIG_NAMES
     }
 
-    fn is_config_file(&self, path: &Path, _fs: &Fsx) -> bool {
+    fn is_config_file(&self, path: &Path, fs: &Fsx) -> bool {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        CONFIG_NAMES.contains(&name) || (name == "package.json" && package_json_has_jest(path))
+        CONFIG_NAMES.contains(&name) || (name == "package.json" && package_json_has_jest(fs, path))
     }
 
-    fn discover(&self, root: &Path, _fs: &Fsx) -> Vec<PathBuf> {
+    fn discover(&self, root: &Path, fs: &Fsx) -> Vec<PathBuf> {
         let mut out = Vec::new();
         let mut visit = |d: &Path| {
-            if let Some(c) = config_in_dir(d) {
+            if let Some(c) = config_in_dir(fs, d) {
                 out.push(c);
             }
         };
-        if !fsx::walk_dirs(root, &mut visit) {
-            fsx::walk_real_dirs(root, &mut visit);
+        if !fs.walk_dirs(root, &mut visit) {
+            fs.walk_real_dirs(root, &mut visit);
             out.sort();
             out.dedup();
         }
         out
     }
 
-    fn config_for(&self, test: &Path, _fs: &Fsx) -> Option<PathBuf> {
+    fn config_for(&self, test: &Path, fs: &Fsx) -> Option<PathBuf> {
         let mut d = test.parent();
         while let Some(dir) = d {
-            if let Some(c) = config_in_dir(dir) {
+            if let Some(c) = config_in_dir(fs, dir) {
                 return Some(c);
             }
             d = dir.parent();
@@ -204,8 +187,8 @@ impl Framework for Jest {
         None
     }
 
-    fn load(&self, config: &Path, _fs: &Fsx) -> FrameworkInputs {
-        load_config(config)
+    fn load(&self, config: &Path, fs: &Fsx) -> FrameworkInputs {
+        load_config(fs, config)
     }
 
     fn test_inputs(
@@ -226,12 +209,18 @@ impl Framework for Jest {
         src: &[u8],
         resolver: &dyn ModuleResolver,
         mocks: Option<&crate::mocks::MockScan>,
-        _fs: &Fsx,
+        fs: &Fsx,
     ) -> TestInputs {
         let dialect = Dialect::from_path(test);
         let scanned = scan::scan(src, dialect, &["jest"], "jest-environment");
-        let mut out =
-            common_test_inputs(project, test, &scanned, resolver, &|e| Some(env_request(e)));
+        let mut out = common_test_inputs(
+            project,
+            test,
+            &scanned,
+            resolver,
+            &|e| Some(env_request(e)),
+            fs,
+        );
         let own;
         let mocks = match mocks {
             Some(m) => m,
@@ -247,17 +236,15 @@ impl Framework for Jest {
             mocks,
             true,
             resolver,
+            fs,
             &mut out,
         );
         out
     }
 }
 
-/// Whether the manifest at `path` has a `jest` key: a question for its
-/// resolution view (the key is a part of it), so a dependency entry or a script
-/// that changes in the manifest is no change for whoever asked.
-fn package_json_has_jest(path: &Path) -> bool {
-    fsx::read_manifest(path)
+fn package_json_has_jest(fs: &Fsx, path: &Path) -> bool {
+    fs.read_manifest(path)
         .ok()
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
         .is_some_and(|v| v.get("jest").is_some())
@@ -265,10 +252,10 @@ fn package_json_has_jest(path: &Path) -> bool {
 
 /// The jest config in `dir`: a config file, else a `package.json` with a
 /// `"jest"` key.
-pub fn config_in_dir(dir: &Path) -> Option<PathBuf> {
-    fsx::first_existing(dir, CONFIG_NAMES).or_else(|| {
+pub fn config_in_dir(fs: &Fsx, dir: &Path) -> Option<PathBuf> {
+    fs.first_existing(dir, CONFIG_NAMES).or_else(|| {
         let p = dir.join("package.json");
-        (p.fx_is_file() && package_json_has_jest(&p)).then_some(p)
+        (fs.is_file(&p) && package_json_has_jest(fs, &p)).then_some(p)
     })
 }
 
@@ -293,14 +280,9 @@ fn load_opts(path: &Path) -> LoadOptions<'static> {
     }
 }
 
-/// How deep `projects` may nest, how many configs one load may read, and how
-/// many projects it may emit. Past a budget the list is not expanded and the
-/// load reports an uncertainty.
 const MAX_PROJECT_DEPTH: u32 = 32;
 const MAX_PROJECT_VISITS: u32 = 1_024;
 const MAX_EMITTED_PROJECTS: u32 = 1_024;
-/// Files inspected while indexing manual mocks, shared by every project of one
-/// [`load_config`].
 const MAX_DISCOVERY_FILES: u32 = 100_000;
 
 struct ProjectLoad {
@@ -314,8 +296,6 @@ struct ProjectLoad {
 
 thread_local! {
     static PROJECT_LOAD: RefCell<Option<ProjectLoad>> = const { RefCell::new(None) };
-    /// Nested [`with_project_load`] calls share one budget. Only the outermost
-    /// drop clears it.
     static PROJECT_LOAD_FRAMES: Cell<u32> = const { Cell::new(0) };
 }
 
@@ -377,7 +357,6 @@ fn project_remember(path: &Path, inputs: &FrameworkInputs) {
     });
 }
 
-/// `false` when this config must not expand `projects` (depth or visit budget).
 fn begin_project(path: &Path) -> bool {
     PROJECT_LOAD.with(|s| {
         let mut slot = s.borrow_mut();
@@ -445,11 +424,11 @@ fn project_budget_uncertainty(path: &Path) -> FrameworkUncertainty {
 }
 
 /// Loads a jest config (file or `package.json`).
-pub fn load_config(path: &Path) -> FrameworkInputs {
-    with_project_load(|| load_config_bounded(path))
+pub fn load_config(fs: &Fsx, path: &Path) -> FrameworkInputs {
+    with_project_load(|| load_config_bounded(fs, path))
 }
 
-fn load_config_bounded(path: &Path) -> FrameworkInputs {
+fn load_config_bounded(fs: &Fsx, path: &Path) -> FrameworkInputs {
     if let Some(hit) = project_memo(path) {
         return hit;
     }
@@ -468,7 +447,7 @@ fn load_config_bounded(path: &Path) -> FrameworkInputs {
         return inputs;
     }
     let expand = begin_project(path);
-    let mut inputs = load_config_once(path, expand);
+    let mut inputs = load_config_once(fs, path, expand);
     if !expand {
         inputs.uncertainties.push(project_budget_uncertainty(path));
     }
@@ -477,8 +456,8 @@ fn load_config_bounded(path: &Path) -> FrameworkInputs {
     inputs
 }
 
-fn load_config_once(path: &Path, expand_projects: bool) -> FrameworkInputs {
-    let loaded = jsconfig::load(path, load_opts(path));
+fn load_config_once(fs: &Fsx, path: &Path, expand_projects: bool) -> FrameworkInputs {
+    let loaded = jsconfig::load(fs, path, load_opts(path));
     let config_dir = path.parent().unwrap_or(Path::new("/")).to_path_buf();
     let mut out = FrameworkInputs {
         framework: "jest",
@@ -489,7 +468,6 @@ fn load_config_once(path: &Path, expand_projects: bool) -> FrameworkInputs {
         Some(v) => v.clone(),
         None => {
             if loaded.uncertainties.is_empty() {
-                // A package.json without a "jest" key, or an empty module: defaults.
                 ConfigVal::Obj(ConfigObj::default())
             } else {
                 out.uncertainties = loaded.uncertainties.clone();
@@ -508,12 +486,9 @@ fn load_config_once(path: &Path, expand_projects: bool) -> FrameworkInputs {
     }
     let mut reader = Reader::new(cfg.clone(), path.to_path_buf(), &loaded.src);
     let root_dir = root_dir_of(&mut reader, &config_dir);
-    // Multi-project. (A config that its own list names is, as that project, its
-    // options without the list.) A load past the project budget is that one
-    // project too: the list is not expanded.
     let listed = expand_projects.then(|| {
         jsconfig::listing_projects(path, || {
-            list_projects(path, &mut reader, &root_dir, &config_dir, &loaded)
+            list_projects(fs, path, &mut reader, &root_dir, &config_dir, &loaded)
         })
     });
     if let Some(Some(Some(projects))) = listed {
@@ -523,13 +498,11 @@ fn load_config_once(path: &Path, expand_projects: bool) -> FrameworkInputs {
             .extend(loaded.uncertainties.iter().cloned());
         return out;
     }
-    let proj = build_project(&mut reader, Some(path), &config_dir, &loaded, true);
+    let proj = build_project(fs, &mut reader, Some(path), &config_dir, &loaded, true);
     out.projects.push(proj);
     out
 }
 
-/// Appends `added` until the emit budget. `false` when the budget is exhausted
-/// (an uncertainty is reported; the caller keeps what was already emitted).
 fn emit_projects(out: &mut Vec<Project>, added: Vec<Project>, reader: &mut Reader<'_>) -> bool {
     for proj in added {
         if !charge_projects(1) {
@@ -545,9 +518,8 @@ fn emit_projects(out: &mut Vec<Project>, added: Vec<Project>, reader: &mut Reade
     true
 }
 
-/// The projects that the config `path` lists (`projects`), `None` when it lists
-/// none.
 fn list_projects(
+    fs: &Fsx,
     path: &Path,
     reader: &mut Reader<'_>,
     root_dir: &Path,
@@ -576,9 +548,9 @@ fn list_projects(
                             // `lstat` says is no directory and has no config file's
                             // extension: a link to a directory is no project directory.
                             let links = fsx::Links::NodeGlob;
-                            let mut ps = fsx::expand_glob(&abs.to_string_lossy(), true, links);
-                            ps.retain(|p| !fsx::is_link(p));
-                            ps.extend(fsx::expand_glob(&abs.to_string_lossy(), false, links));
+                            let mut ps = fs.expand_glob(&abs.to_string_lossy(), true, links);
+                            ps.retain(|p| !fs.is_link(p));
+                            ps.extend(fs.expand_glob(&abs.to_string_lossy(), false, links));
                             ps.sort();
                             ps
                         } else {
@@ -589,14 +561,15 @@ fn list_projects(
                             if !seen_paths.insert(p.clone()) {
                                 continue;
                             }
-                            if !emit_projects(&mut out, project_from_path(&p, loaded), reader) {
+                            if !emit_projects(&mut out, project_from_path(fs, &p, loaded), reader) {
                                 return Some(out);
                             }
                         }
                     }
                     ConfigVal::Obj(_) => {
                         let mut pr = Reader::new(it.clone(), path.to_path_buf(), &loaded.src);
-                        let proj = build_project(&mut pr, Some(path), config_dir, loaded, false);
+                        let proj =
+                            build_project(fs, &mut pr, Some(path), config_dir, loaded, false);
                         if !emit_projects(&mut out, vec![proj], reader) {
                             return Some(out);
                         }
@@ -618,19 +591,17 @@ fn reasons(v: &ConfigVal) -> String {
     rs.join("; ")
 }
 
-/// A `projects` entry that is a path: a config file, or a directory (its
-/// config, else defaults rooted there).
-fn project_from_path(p: &Path, parent: &Loaded) -> Vec<Project> {
-    let cfg_path = if p.fx_is_dir() {
-        config_in_dir(p)
-    } else if p.fx_is_file() {
+fn project_from_path(fs: &Fsx, p: &Path, parent: &Loaded) -> Vec<Project> {
+    let cfg_path = if fs.is_dir(p) {
+        config_in_dir(fs, p)
+    } else if fs.is_file(p) {
         Some(p.to_path_buf())
     } else {
         None
     };
     let mut projects = match cfg_path {
         Some(c) => {
-            let fi = load_config(&c);
+            let fi = load_config(fs, &c);
             let mut ps = fi.projects;
             for pr in &mut ps {
                 pr.uncertainties.extend(fi.uncertainties.iter().cloned());
@@ -640,11 +611,9 @@ fn project_from_path(p: &Path, parent: &Loaded) -> Vec<Project> {
         None => {
             let empty = Loaded::default();
             let mut r = Reader::new(ConfigVal::Obj(ConfigObj::default()), p.to_path_buf(), &[]);
-            vec![build_project(&mut r, None, p, &empty, false)]
+            vec![build_project(fs, &mut r, None, p, &empty, false)]
         }
     };
-    // The root config decides which projects exist: it is an input of every
-    // project.
     for pr in &mut projects {
         for f in parent.files.iter().rev() {
             if !pr.global.config_files.contains(f) {
@@ -670,9 +639,6 @@ fn root_dir_of(r: &mut Reader<'_>, config_dir: &Path) -> PathBuf {
     }
 }
 
-/// Merges a preset into the config (jest semantics: arrays of setup files
-/// concatenate preset-first, `moduleNameMapper` and `transform` merge with
-/// config keys first, other keys from the config win).
 fn merge_preset(cfg: &ConfigVal, preset: &ConfigVal) -> ConfigVal {
     let (ConfigVal::Obj(c), ConfigVal::Obj(p)) = (cfg, preset) else {
         return cfg.clone();
@@ -705,9 +671,6 @@ fn merge_preset(cfg: &ConfigVal, preset: &ConfigVal) -> ConfigVal {
     ConfigVal::Obj(out)
 }
 
-/// Only a closed transform table with one unambiguous ts-jest tuple proves
-/// isolation. A second transform or legacy globals can change which options
-/// win.
 fn isolated_ts_jest(value: &ConfigVal) -> bool {
     let ConfigVal::Obj(config) = value else {
         return false;
@@ -739,13 +702,11 @@ fn isolated_ts_jest(value: &ConfigVal) -> bool {
         && matches!(opts.get("isolatedModules"), Some(ConfigVal::Bool(true)))
 }
 
-/// The preset file for `preset` from `root`: a local path, or
-/// `node_modules/<preset>/jest-preset.*` found walking up.
-fn find_preset(preset: &str, root: &Path) -> Option<PathBuf> {
+fn find_preset(fs: &Fsx, preset: &str, root: &Path) -> Option<PathBuf> {
     if preset.starts_with('.') || preset.starts_with('/') {
         let p = fsx::join(root, preset);
-        return jsconfig::resolve_local(&p).or_else(|| {
-            fsx::first_existing(
+        return jsconfig::resolve_local(fs, &p).or_else(|| {
+            fs.first_existing(
                 &p,
                 &[
                     "jest-preset.json",
@@ -759,7 +720,7 @@ fn find_preset(preset: &str, root: &Path) -> Option<PathBuf> {
     let mut d = Some(root);
     while let Some(dir) = d {
         let pkg = dir.join("node_modules").join(preset);
-        if let Some(f) = fsx::first_existing(
+        if let Some(f) = fs.first_existing(
             &pkg,
             &[
                 "jest-preset.json",
@@ -775,8 +736,6 @@ fn find_preset(preset: &str, root: &Path) -> Option<PathBuf> {
     None
 }
 
-/// jest's default discovery under `root` (default `testMatch`, only
-/// `node_modules` ignored).
 fn fallback_discovery(d: &TestDiscovery, root: &Path) -> TestDiscovery {
     let mut roots = d.roots.clone();
     if !roots.iter().any(|r| root.starts_with(r)) {
@@ -797,19 +756,10 @@ fn fallback_discovery(d: &TestDiscovery, root: &Path) -> TestDiscovery {
     }
 }
 
-/// Whether `d` matches a file below its roots.
-fn finds_a_test(d: &TestDiscovery) -> bool {
-    d.any_test()
+fn finds_a_test(fs: &Fsx, d: &TestDiscovery) -> bool {
+    d.any_test(fs)
 }
 
-/// The directories, extensions and patterns of the discovery that the config
-/// object of `r` writes for a project rooted at `root`: what [`build_project`]
-/// makes its discovery of, read again without its reports, for a config that
-/// was loaded as if the repository were somewhere else ([`jsconfig::as_if`]).
-/// The patterns that leave files out are in [`build_project`]'s order, with the
-/// indexes of the ones that leave a file out of the
-/// file map. [`DiscoverySpec::proved`] compares the result with the discovery
-/// as loaded.
 fn discovery_fields(r: &mut Reader<'_>, root: &Path) -> DiscoveryFields {
     let roots = match r.items("roots") {
         Some(items) => items
@@ -885,7 +835,6 @@ fn discovery_fields(r: &mut Reader<'_>, root: &Path) -> DiscoveryFields {
     }
 }
 
-/// [`discovery_fields`].
 struct DiscoveryFields {
     roots: Vec<PathBuf>,
     extensions: Vec<String>,
@@ -895,6 +844,7 @@ struct DiscoveryFields {
 }
 
 fn build_project(
+    fs: &Fsx,
     r: &mut Reader<'_>,
     config_file: Option<&Path>,
     config_dir: &Path,
@@ -902,7 +852,6 @@ fn build_project(
     whole: bool,
 ) -> Project {
     let root = root_dir_of(r, config_dir);
-    // The preset file that was merged, if one was.
     let mut preset_file: Option<PathBuf> = None;
     let mut global = GlobalInputs {
         config_files: loaded.files.clone(),
@@ -910,8 +859,6 @@ fn build_project(
         ..GlobalInputs::default()
     };
     let mut extra_unc = Vec::new();
-    // An environment-dependent option such as `verbose` need not hide a
-    // literal transform. The check below rejects unknown transform options.
     let known_config = |loaded: &Loaded| {
         loaded.files.len() == 1
             && turborepo_trace_lang_js::extract::config::declarative_config(&loaded.src)
@@ -921,12 +868,11 @@ fn build_project(
                 .all(|u| u.kind == UncertaintyKind::EnvDependent)
     };
     global.isolated_ts_jest = isolated_ts_jest(&r.cfg) && known_config(loaded);
-    // Preset.
     if let Some(preset) = r.string("preset") {
         let preset = replace_root_dir(&preset, &root);
-        match find_preset(&preset, &root) {
+        match find_preset(fs, &preset, &root) {
             Some(f) => {
-                let pl = jsconfig::load(&f, LoadOptions::default());
+                let pl = jsconfig::load(fs, &f, LoadOptions::default());
                 if let Some(pv) = &pl.value {
                     global.isolated_ts_jest = matches!(&r.cfg, ConfigVal::Obj(o) if o.open.is_none())
                         && r.get("transform").is_none()
@@ -964,11 +910,10 @@ fn build_project(
             }
         }
     }
-    // Module-ish entries.
     let add = |r: &mut Reader<'_>, field: &str, role: InputRole, global: &mut GlobalInputs| {
         if let Some(items) = r.items(field) {
             for it in items {
-                if let Some(t) = module_target(&it, &root, &root) {
+                if let Some(t) = module_target(fs, &it, &root, &root) {
                     let e = InputRef { role, target: t };
                     if !global.entries.contains(&e) {
                         global.entries.push(e);
@@ -994,16 +939,7 @@ fn build_project(
     );
     add(r, "resolver", InputRole::Resolver, &mut global);
     add(r, "testRunner", InputRole::TestRunner, &mut global);
-    // A custom resolver decides resolution. One that is the default resolver with
-    // other export conditions for named requests
-    // (`options.defaultResolver(request, { ...options, conditions: request ===
-    // 'x' ? [...] : options.conditions })`) changes nothing but which file of
-    // those requests' packages is picked: recorded per request
-    // ([`ResolutionOverrides::condition_requests`]). Any other resolver makes the
-    // project's resolution uncertain.
     let mut condition_requests: Vec<String> = Vec::new();
-    // Whether a resolver other than the default one with more conditions is
-    // configured.
     let mut resolver_decides = r.get("resolver").is_some_and(|v| !v.is_null());
     if r.get("resolver")
         .is_some_and(|v| !v.is_null() && !matches!(v, ConfigVal::Unknown(_)))
@@ -1016,7 +952,7 @@ fn build_project(
                 Target::Path(p) => Some(p.clone()),
                 Target::Module { .. } => None,
             })
-            .and_then(|p| jsconfig::load(&p, LoadOptions::default()).exported_function)
+            .and_then(|p| jsconfig::load(fs, &p, LoadOptions::default()).exported_function)
             .and_then(|f| f.shape);
         match shape {
             Some(FunctionShape::DefaultResolverConditions(Some(requests))) => {
@@ -1037,18 +973,14 @@ fn build_project(
             ),
         }
     }
-    // Environment.
     let env = r.string("testEnvironment").unwrap_or_else(|| "node".into());
     let env_req = replace_root_dir(&env_request(&env), &root);
-    if let Some(t) = module_target(&Item::Str(env_req), &root, &root) {
+    if let Some(t) = module_target(fs, &Item::Str(env_req), &root, &root) {
         global.entries.push(InputRef {
             role: InputRole::TestEnvironment,
             target: t,
         });
     }
-    // The runner itself: the `jest` the project resolves, with its resolved
-    // dependencies (the default `jest-circus` runner, `jest-runtime`, the
-    // built-in node environment).
     global.entries.push(InputRef {
         role: InputRole::Runner,
         target: Target::Module {
@@ -1067,14 +999,13 @@ fn build_project(
     if uses_next_jest(loaded) {
         for name in NEXT_JEST_READS {
             let p = config_dir.join(name);
-            if p.fx_is_file() {
+            if fs.is_file(&p) {
                 global.reads.push(p);
             } else {
                 global.probes.push(p);
             }
         }
     }
-    // Transforms: `{ regex: 'module' | ['module', options] }`.
     if let Some(tv) = r.get("transform") {
         for alt in tv.alternatives() {
             match alt {
@@ -1087,8 +1018,6 @@ fn build_project(
                         );
                     }
                     for (_, v) in &o.entries {
-                        // Each alternative of an entry (a config that replaces a transformer
-                        // under a condition) names one module: all of them are inputs.
                         let modules: Vec<ConfigVal> = v
                             .alternatives()
                             .into_iter()
@@ -1100,7 +1029,7 @@ fn build_project(
                             })
                             .collect();
                         for it in modules.iter().flat_map(|m| r.items_of("transform", m)) {
-                            if let Some(t) = module_target(&it, &root, &root) {
+                            if let Some(t) = module_target(fs, &it, &root, &root) {
                                 let e = InputRef {
                                     role: InputRole::Transform,
                                     target: t,
@@ -1117,7 +1046,6 @@ fn build_project(
             }
         }
     }
-    // Resolution.
     let mut resolution = ResolutionOverrides {
         condition_requests,
         ..ResolutionOverrides::default()
@@ -1189,10 +1117,7 @@ fn build_project(
         )
     };
     resolution.roots = paths(r, "roots").unwrap_or_else(|| vec![root.clone()]);
-    // How the config writes each directory it searches: below `<rootDir>` or
-    // relative to it without `..` is the same directory of the tree wherever
-    // the checkout is.
-    let repo = fsx::base().unwrap_or_else(|| PathBuf::from("/"));
+    let repo = fs.base().unwrap_or_else(|| PathBuf::from("/"));
     let roots_written: Vec<bool> = match r.items("roots") {
         Some(items) => items
             .into_iter()
@@ -1214,7 +1139,6 @@ fn build_project(
             .collect(),
         None => vec!["node_modules".into()],
     };
-    // Each expression with how the config writes it ([`PatternSpec`]).
     let regexes = |r: &mut Reader<'_>, field: &str| -> Option<Vec<(JsRegex, PatternSpec)>> {
         let items = r.items(field)?;
         let root_s = root.to_string_lossy().into_owned();
@@ -1258,14 +1182,12 @@ fn build_project(
             .collect(),
         None => DEFAULT_EXTENSIONS.iter().map(|s| s.to_string()).collect(),
     };
-    // Discovery.
     let mut discovery = TestDiscovery {
         roots: resolution.roots.clone(),
         extensions: resolution.extensions.clone(),
         absolute: true,
         ..TestDiscovery::default()
     };
-    // The patterns as the config writes them, in the order of `discovery`'s.
     let (mut include_written, mut exclude_written) = (Vec::new(), Vec::new());
     let test_regex = regexes(r, "testRegex").unwrap_or_default();
     if !test_regex.is_empty() {
@@ -1331,11 +1253,6 @@ fn build_project(
         discovery.exclude.push(TestPattern::Regex(re));
         exclude_written.push(spec);
     }
-    // jest matches all of these against the absolute path of a file: the discovery
-    // as the config writes it, for whoever keeps the project to check whether
-    // the place of the checkout decides something ([`crate::location`]).
-    // (`<rootDir>` in the root directory of a project that a config lists inline is
-    // the listing config's directory, which is `config_dir` here.)
     let root_dir_plain = match r.string("rootDir") {
         Some(s) => crate::location::stays_inside(&repo, config_dir, &s.replace("<cwd>/", "")),
         None => config_dir.starts_with(&repo),
@@ -1346,17 +1263,16 @@ fn build_project(
                    exclude: Vec<PatternSpec>,
                    unmapped: Vec<usize>| {
         let repo_s = repo.to_string_lossy().into_owned();
-        // A pattern with the checkout's path in it: the config's own text when one of
-        // its sources spells that path, else computed from where the config is.
         let named = repo_s.len() > 1
             && include
                 .iter()
                 .chain(&exclude)
                 .any(|p| !p.rooted && p.text.contains(repo_s.as_str()));
         let spells_root = named
-            && sources
-                .iter()
-                .any(|f| fsx::read_to_string(f).is_ok_and(|src| src.contains(repo_s.as_str())));
+            && sources.iter().any(|f| {
+                fs.read_to_string(f)
+                    .is_ok_and(|src| src.contains(repo_s.as_str()))
+            });
         let roots = d
             .roots
             .iter()
@@ -1377,25 +1293,18 @@ fn build_project(
         }))
     };
     discovery.spec = spec_of(&discovery, include_written, exclude_written, unmapped);
-    // A discovery that is not kept exactly: something of it has the checkout's path
-    // in its text, or steps out of the config's directory. Whether the config
-    // computed that from its own location (`__dirname`) is what a load at the
-    // real place cannot say, and what a load as if the repository were at the
-    // neutral root says: there the config's location is text that no config
-    // spells ([`DiscoverySpec::proved`]). For the config of the file itself (a
-    // project that a config lists inline is a part of its value).
     if let (Some(spec), Some(file), true) = (discovery.spec.as_deref(), config_file, whole)
         && !spec.exact
         && repo.parent().is_some()
     {
         let neutral = Path::new(crate::location::NEUTRAL_ROOTS[0]);
         let cfg = jsconfig::as_if(&repo, neutral, || {
-            let seen = jsconfig::load(file, load_opts(file));
+            let seen = jsconfig::load(fs, file, load_opts(file));
             let mut cfg = seen
                 .value
                 .unwrap_or_else(|| ConfigVal::Obj(ConfigObj::default()));
             if let Some(f) = &preset_file
-                && let Some(pv) = jsconfig::load(f, LoadOptions::default()).value
+                && let Some(pv) = jsconfig::load(fs, f, LoadOptions::default()).value
             {
                 cfg = merge_preset(&cfg, &pv);
             }
@@ -1422,20 +1331,14 @@ fn build_project(
             discovery.spec = crate::location::shared(proved);
         }
     }
-    // Mocks.
     let automock = r.bool("automock").unwrap_or(false);
-    // Whether a module a test replaces with a mock stays unloaded
-    // ([`crate::mocks`]).
     let esm = r.get("extensionsToTreatAsEsm").is_some_and(|v| {
         !matches!(&v, ConfigVal::Null) && !matches!(&v, ConfigVal::Arr(xs) if xs.is_empty())
     });
-    // Anything but an absent or false value counts (a value the evaluator could not
-    // read).
     let set = |field: &str| {
         r.get(field)
             .is_some_and(|v| !matches!(&v, ConfigVal::Null | ConfigVal::Bool(false)))
     };
-    // jest's own runner by its name is the default.
     let own_runner = r.get("runner").is_some_and(
         |v| matches!(&v, ConfigVal::Str(turborepo_trace_core::eval::Value::Str(s)) if s == "jest-runner"),
     );
@@ -1451,7 +1354,7 @@ fn build_project(
     } else if resolver_decides {
         Some("a custom resolver decides which file a request names".to_owned())
     } else {
-        crate::mocks::transform_keeps_mocks(r.get("transform").as_ref(), &root)
+        crate::mocks::transform_keeps_mocks(fs, r.get("transform").as_ref(), &root)
     };
     let mut mocks = MockPolicy {
         root_mock_dirs: resolution.roots.clone(),
@@ -1470,7 +1373,7 @@ fn build_project(
         // `__mocks__` directory every file is one.)
         let inside = root_d.components().any(|c| c.as_os_str() == "__mocks__");
         let wanted = if inside { "**" } else { "**/__mocks__/**" };
-        fsx::walk_files_matching(root_d, wanted, &mut |p| {
+        fs.walk_files_matching(root_d, wanted, &mut |p| {
             if !charge_discovery() {
                 return;
             }
@@ -1494,7 +1397,6 @@ fn build_project(
                 .strip_suffix(&format!(".{ext}"))
                 .unwrap_or(rel)
                 .to_string();
-            // First path in walk order wins; later files of the same name are ignored.
             if seen_names.insert(name.clone()) {
                 mocks.haste_mocks.push((name, p.to_path_buf()));
             }
@@ -1515,13 +1417,6 @@ fn build_project(
             Some("manual mock index budget exceeded; the haste map may be incomplete".to_owned());
     }
     mocks.haste_mocks.sort();
-    // Never silently zero tests: a config whose discovery can't be read, or matches
-    // nothing although it may not have been read exactly, falls back to jest's
-    // default `testMatch` under `rootDir`, with an uncertainty. A discovery
-    // that was read exactly and matches no file is believed: jest finds no test
-    // either (a config for tests that do not exist yet), and inventing tests
-    // from the default patterns would turn another runner's files
-    // under the same directory into jest tests.
     let exact = !discovery.include.is_empty()
         && matches!(&r.cfg, ConfigVal::Obj(o) if o.open.is_none())
         && loaded.uncertainties.is_empty()
@@ -1540,14 +1435,6 @@ fn build_project(
                 TestPattern::Regex(re) => re.is_supported(),
             });
     if !exact {
-        // Which of the two discoveries it is depends on the files that are there:
-        // whether the configured one matches any, and whether the default one
-        // does. That is a question about every file below the roots, and its
-        // answer matters for few of them: a file the configured discovery
-        // matches is a test whatever else is there (it is itself a file that is
-        // matched), and one that neither matches is none. So the walks are a
-        // part of the load of their own ([`fsx::part`]), which the
-        // discovery names for whoever keeps the load ([`DiscoveryChoice`]).
         let mut fallback = fallback_discovery(&discovery, &root);
         fallback.spec = spec_of(
             &fallback,
@@ -1558,9 +1445,6 @@ fn build_project(
             vec![PatternSpec::jest_regex("/node_modules/")],
             Vec::new(),
         );
-        // The default discovery searches the directories of the configured one below
-        // the same root directory: where those are proved to be the same
-        // directories of the tree at every place, so are the default one's.
         if discovery.spec.as_deref().is_some_and(|s| s.exact)
             && let Some(mut spec) = fallback.spec.as_deref().cloned()
             && !spec.exact
@@ -1572,7 +1456,7 @@ fn build_project(
         let part = format!("discovery {}", root.display());
         let configured_can_match = !discovery.roots.is_empty() && !discovery.include.is_empty();
         let falls_back = fsx::part(&part, || {
-            !finds_a_test(&discovery) && finds_a_test(&fallback)
+            !finds_a_test(fs, &discovery) && finds_a_test(fs, &fallback)
         });
         if falls_back {
             let (kind, why) = if discovery.include.is_empty() {
@@ -1616,7 +1500,6 @@ fn build_project(
                 .into(),
         );
     }
-    // Snapshots.
     let snapshots = match r.get("snapshotResolver") {
         Some(v) if !v.is_null() => SnapshotPolicy::Custom {
             resolver: global
@@ -1627,18 +1510,16 @@ fn build_project(
         },
         _ => SnapshotPolicy::Default,
     };
-    // A second config next to this one would change (or break) the setup.
     if let Some(cf) = config_file
         && let Some(dir) = cf.parent()
     {
         for n in CONFIG_NAMES {
             let p = dir.join(n);
-            if !p.fx_exists() {
+            if !fs.exists(&p) {
                 global.probes.push(p);
             }
         }
     }
-    // Name.
     let name = match r.get("displayName") {
         Some(ConfigVal::Str(v)) if v.is_known() => v.as_str().unwrap_or("").to_string(),
         Some(o @ ConfigVal::Obj(_)) => o
@@ -1650,8 +1531,6 @@ fn build_project(
     let mut unc = extra_unc;
     unc.extend(loaded.uncertainties.iter().cloned());
     unc.append(&mut r.unc);
-    // Paths the config only hands to the fields read here
-    // ([`crate::inputs::ConfigValues`]).
     if let Some(cf) = config_file {
         global.values = config_values(
             &r.cfg,
@@ -1680,6 +1559,10 @@ fn build_project(
 mod tests {
     use super::*;
 
+    fn fs() -> Fsx {
+        Fsx::new(std::sync::Arc::new(turborepo_trace_core::DirCache::new()))
+    }
+
     #[test]
     fn repeated_project_path_is_one_project() {
         let d = tempfile::tempdir().unwrap();
@@ -1696,7 +1579,7 @@ mod tests {
             "module.exports = { projects: ['./pkg', './pkg'] };",
         )
         .unwrap();
-        let inputs = load_config(&root.join("jest.config.js"));
+        let inputs = load_config(&fs(), &root.join("jest.config.js"));
         let names: Vec<_> = inputs.projects.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["child"]);
         assert!(
@@ -1707,6 +1590,62 @@ mod tests {
             "{:?}",
             inputs.uncertainties
         );
+    }
+
+    #[test]
+    fn bracket_access_is_read_as_a_runner_call() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        std::fs::write(root.join("m.ts"), "export const v = 1;\n").unwrap();
+        let test = root.join("a.test.ts");
+        let project = Project {
+            root_dir: root.to_path_buf(),
+            ..Project::default()
+        };
+        let inputs = |src: &[u8]| {
+            Jest.test_inputs(
+                &project,
+                &test,
+                src,
+                &crate::SimpleResolver::default(),
+                &fs(),
+            )
+        };
+        let t = inputs(
+            b"import { v } from './m';\njest.mock('./m', () => ({ v: 2 }));\njest['requireActual']('./m');\n",
+        );
+        assert!(t.replaced.is_empty(), "{:?}", t.replaced);
+        assert!(
+            t.entries.iter().any(|e| {
+                e.role == InputRole::RequireActual
+                    && matches!(&e.target, Target::Module { request, .. } if request == "./m")
+            }),
+            "{:?}",
+            t.entries
+        );
+        let t = inputs(b"jest['requireActual']('./m');\n");
+        assert!(
+            t.entries.iter().any(|e| e.role == InputRole::RequireActual),
+            "{:?}",
+            t.entries
+        );
+        let t = inputs(b"jest.mock('./m', () => ({}));\njest[name]('./m');\n");
+        assert!(
+            t.uncertainties
+                .iter()
+                .any(|u| u.kind == UncertaintyKind::ComputedSpecifier),
+            "{:?}",
+            t.uncertainties
+        );
+        let t = inputs(b"jest['fn']();\nvi['spyOn'](obj, 'method');\n");
+        assert!(
+            t.uncertainties
+                .iter()
+                .all(|u| u.kind != UncertaintyKind::ComputedSpecifier),
+            "{:?}",
+            t.uncertainties
+        );
+        assert!(t.mock_hazards.is_empty(), "{:?}", t.mock_hazards);
     }
 
     #[test]
@@ -1722,7 +1661,7 @@ mod tests {
             "module.exports = { rootDir: '.' };",
         )
         .unwrap();
-        let inputs = load_config(&root.join("jest.config.js"));
+        let inputs = load_config(&fs(), &root.join("jest.config.js"));
         let mocks = &inputs.projects[0].mocks.haste_mocks;
         let fs_mocks: Vec<_> = mocks.iter().filter(|(n, _)| n == "fs").collect();
         assert_eq!(fs_mocks.len(), 1);

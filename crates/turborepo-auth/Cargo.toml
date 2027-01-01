@@ -15,7 +15,6 @@ native-tls = ["turborepo-api-client/native-tls"]
 rustls-tls = ["turborepo-http/rustls-tls"]
 
 [dependencies]
-chrono.workspace = true
 hostname = "0.3.1"
 rand = "0.9.3"
 reqwest.workspace = true
@@ -27,9 +26,9 @@ tracing.workspace = true
 turbopath.workspace = true
 turborepo-ai-agents = { workspace = true }
 turborepo-api-client = { workspace = true }
-turborepo-dirs = { version = "0.1.0", path = "../turborepo-dirs" }
+turborepo-dirs = { workspace = true }
 turborepo-http = { workspace = true }
-turborepo-json-rewrite = { path = "../turborepo-json-rewrite" }
+turborepo-json-rewrite = { workspace = true }
 turborepo-secret = { workspace = true }
 turborepo-stdio = { workspace = true }
 turborepo-style = { workspace = true }
@@ -39,11 +38,11 @@ url = { workspace = true }
 webbrowser = { workspace = true }
 
 [dev-dependencies]
+chrono = { workspace = true }
 http = { workspace = true }
 httpmock = { workspace = true }
 insta = { workspace = true }
+proptest = { workspace = true }
 tempfile = { workspace = true }
-# The client test exercises the certificate policy, so the test build asks for
-# `rustls-tls` and for the loopback chain that proves it.
 turborepo-http = { workspace = true, features = ["rustls-tls", "test-support"] }
 turborepo-vercel-api-mock = { workspace = true }

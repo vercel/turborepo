@@ -55,12 +55,10 @@ describe("stabilize-env-mode", () => {
   });
 
   it("migrates env-mode has-both", () => {
-    // load the fixture for the test
     const { root, read, readOptional } = useFixture({
       fixture: "has-both"
     });
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: false, print: false }
@@ -92,12 +90,10 @@ describe("stabilize-env-mode", () => {
   });
 
   it("migrates env-mode has-duplicates", () => {
-    // load the fixture for the test
     const { root, read, readOptional } = useFixture({
       fixture: "has-duplicates"
     });
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: false, print: false }
@@ -134,12 +130,10 @@ describe("stabilize-env-mode", () => {
   });
 
   it("migrates env-mode has-empty", () => {
-    // load the fixture for the test
     const { root, read, readOptional } = useFixture({
       fixture: "has-empty"
     });
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: false, print: false }
@@ -168,12 +162,10 @@ describe("stabilize-env-mode", () => {
   });
 
   it("migrates env-mode has-neither", () => {
-    // load the fixture for the test
     const { root, read, readOptional } = useFixture({
       fixture: "has-neither"
     });
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: false, print: false }
@@ -199,12 +191,10 @@ describe("stabilize-env-mode", () => {
   });
 
   it("migrates env-mode has-new", () => {
-    // load the fixture for the test
     const { root, read, readOptional } = useFixture({
       fixture: "has-new"
     });
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: false, print: false }
@@ -233,12 +223,10 @@ describe("stabilize-env-mode", () => {
   });
 
   it("migrates env-mode has-old", () => {
-    // load the fixture for the test
     const { root, read, readOptional } = useFixture({
       fixture: "has-old"
     });
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: false, print: false }
@@ -267,12 +255,10 @@ describe("stabilize-env-mode", () => {
   });
 
   it("migrates env-mode workspace-configs", () => {
-    // load the fixture for the test
     const { root, read, readOptional } = useFixture({
       fixture: "workspace-configs"
     });
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: false, print: false }
@@ -338,14 +324,12 @@ describe("stabilize-env-mode", () => {
   });
 
   it("errors if no turbo.json can be found", () => {
-    // load the fixture for the test
     const { root, read, readOptional } = useFixture({
       fixture: "no-turbo-json"
     });
 
     expect(readOptional("turbo.json")).toBeUndefined();
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: false, print: false }
@@ -359,12 +343,10 @@ describe("stabilize-env-mode", () => {
   });
 
   it("errors if package.json config exists and has not been migrated", () => {
-    // load the fixture for the test
     const { root } = useFixture({
       fixture: "old-config"
     });
 
-    // run the transformer
     const result = transformer({
       root,
       options: { force: false, dryRun: false, print: false }

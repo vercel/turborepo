@@ -91,8 +91,6 @@ pub(super) fn update(
         Event::ToggleSidebar => {
             app.update_sidebar_toggle();
         }
-        // Stream toggles are handled in the render loop (they have terminal
-        // and sink side effects); nothing to do at the `App` level.
         Event::ToggleStream { .. } => {}
         Event::ToggleHelpPopup => {
             app.showing_help_popup = !app.showing_help_popup;
@@ -140,7 +138,6 @@ pub(super) fn update(
             app.search_remove_char()?;
         }
         Event::PaneSizeQuery(callback) => {
-            // If caller has already hung up do nothing
             callback.send(app.pane_size()).ok();
         }
     }
@@ -175,11 +172,12 @@ mod test {
 
     use tempfile::tempdir;
     use turbopath::AbsoluteSystemPathBuf;
+    use turborepo_log::CacheOutcome;
 
     use super::*;
     use crate::{
         app::App,
-        event::{CacheResult, Event, OutputLogs, TaskResult},
+        event::{Event, OutputLogs, TaskResult},
         preferences::PreferenceLoader,
         task::TaskState,
     };
@@ -309,7 +307,7 @@ mod test {
             Event::Status {
                 task: "missing".into(),
                 status: "building".into(),
-                result: CacheResult::Miss,
+                result: CacheOutcome::Miss,
                 output_logs: OutputLogs::Full,
             },
             None,
@@ -342,7 +340,6 @@ mod test {
         assert!(!app.done, "an unknown task must not end the terminal UI");
         assert_eq!(displayed(&app), ["a"]);
 
-        // The tasks the terminal UI does know still take their events.
         update(
             &mut app,
             Event::StartTask {

@@ -1,11 +1,3 @@
-//! Go scope selection at the filter and inference boundary.
-//!
-//! Every case builds repository knowledge from in-memory observation inputs
-//! (`RepositoryContributor` plus the discovery/manifest seams), so no test here
-//! invokes `go` or the assembled `turbo` binary. End-to-end coverage for real
-//! Go execution, caching, pruning, pass-through arguments, and process
-//! behaviour lives in `crates/turborepo/tests/go_workspace_test.rs`.
-
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
 use std::{collections::HashMap, sync::Arc};
@@ -16,12 +8,11 @@ use turborepo_repository::{
     change_mapper::PackageInclusionReason,
     package_graph::{PackageGraph, PackageName},
     package_json::PackageJson,
-    package_manager::PackageManager,
+    package_manager::JsPackageManager,
     relationships::{DependencyKind, Relationship},
     toolchain::{
-        DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
-        DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId,
-        WorkspaceRoot,
+        DiscoveredPackage, DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor,
+        ToolchainId, WorkspaceRoot,
     },
 };
 use turborepo_scope::{
@@ -30,9 +21,6 @@ use turborepo_scope::{
     parse_target_selectors,
 };
 
-/// Native scopes observed in memory: `api` depends on `lib`, `service/v2` is a
-/// versioned identity, and `independent` shares no relationship with any of
-/// them.
 struct GoFixtureContributor {
     root: AbsoluteSystemPathBuf,
 }
@@ -42,52 +30,57 @@ impl RepositoryContributor for GoFixtureContributor {
         ToolchainId::GO
     }
 
-    fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-        Box::pin(async move {
-            let package = |name: &str, directory: &str, relationships: Vec<Relationship>| {
-                DiscoveredPackage::package(
-                    Some(name.to_string()),
-                    self.root.join_components(
-                        &directory.split('/').chain(["go.mod"]).collect::<Vec<_>>(),
-                    ),
-                )
-                .with_native_relationships(relationships)
-            };
-            let packages = vec![
-                package(
-                    "api",
-                    "apps/api",
-                    vec![Relationship::internal("lib", DependencyKind::Production)],
-                ),
-                package("lib", "packages/lib", Vec::new()),
-                package("service/v2", "apps/service", Vec::new()),
-                package("independent", "tools/independent", Vec::new()),
-                DiscoveredPackage::aggregate(
-                    "go-workspace".to_string(),
-                    self.root.join_component("go.work"),
-                )
-                .with_native_relationships(
-                    ["api", "independent", "lib", "service/v2"]
-                        .into_iter()
-                        .map(|name| Relationship::internal(name, DependencyKind::Production))
-                        .collect(),
-                ),
-            ];
-            Ok(DiscoveredPackages::new(
-                packages,
-                vec![WorkspaceRoot::new("go", self.root.clone())],
-            ))
-        })
+    fn discover_packages(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackages,
+        turborepo_repository::toolchain::Error,
+    > {
+        let package = |name: &str, directory: &str, relationships: Vec<Relationship>| {
+            DiscoveredPackage::package(
+                Some(name.to_string()),
+                self.root
+                    .join_components(&directory.split('/').chain(["go.mod"]).collect::<Vec<_>>()),
+            )
+            .with_native_relationships(relationships)
+        };
+        let packages = vec![
+            package(
+                "api",
+                "apps/api",
+                vec![Relationship::internal("lib", DependencyKind::Production)],
+            ),
+            package("lib", "packages/lib", Vec::new()),
+            package("service/v2", "apps/service", Vec::new()),
+            package("independent", "tools/independent", Vec::new()),
+            DiscoveredPackage::aggregate(
+                "go-workspace".to_string(),
+                self.root.join_component("go.work"),
+            )
+            .with_native_relationships(
+                ["api", "independent", "lib", "service/v2"]
+                    .into_iter()
+                    .map(|name| Relationship::internal(name, DependencyKind::Production))
+                    .collect(),
+            ),
+        ];
+        Ok(DiscoveredPackages::new(
+            packages,
+            vec![WorkspaceRoot::new("go", self.root.clone())],
+        ))
     }
 
-    fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-        Box::pin(async move {
-            let output = self.discover_packages().await?;
-            Ok(DiscoveredPackageScopes::from_full_observation(
-                output.packages(),
-                output.workspace_roots(),
-            ))
-        })
+    fn discover_package_scopes(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackageScopes,
+        turborepo_repository::toolchain::Error,
+    > {
+        let output = self.discover_packages()?;
+        Ok(DiscoveredPackageScopes::from_full_observation(
+            output.packages(),
+            output.workspace_roots(),
+        ))
     }
 }
 
@@ -101,7 +94,7 @@ fn runtime() -> tokio::runtime::Runtime {
 fn go_graph(root: &AbsoluteSystemPath) -> PackageGraph {
     runtime()
         .block_on(
-            PackageGraph::builder_optional(root, None)
+            turborepo_javascript::graph_builder_optional(root, None)
                 .with_package_jsons(Some(HashMap::new()))
                 .with_contributor(Arc::new(GoFixtureContributor {
                     root: root.to_owned(),
@@ -111,11 +104,10 @@ fn go_graph(root: &AbsoluteSystemPath) -> PackageGraph {
         .unwrap()
 }
 
-/// A JavaScript package that shares a directory with the `lib` Go module.
 fn colocated_graph(root: &AbsoluteSystemPath) -> PackageGraph {
     let javascript = root.join_components(&["packages", "lib", "package.json"]);
     let response = turborepo_repository::discovery::DiscoveryResponse {
-        package_manager: PackageManager::Npm,
+        package_manager: JsPackageManager::npm(),
         workspaces: vec![
             turborepo_repository::discovery::WorkspaceData::new(javascript.clone(), None).unwrap(),
         ],
@@ -123,24 +115,26 @@ fn colocated_graph(root: &AbsoluteSystemPath) -> PackageGraph {
     let manifests = HashMap::from([(
         javascript,
         PackageJson {
-            name: Some(turborepo_errors::Spanned::new("@repo/lib".to_string())),
+            name: Some(turborepo_spanned::Spanned::new("@repo/lib".to_string())),
             ..PackageJson::default()
         },
     )]);
     runtime()
         .block_on(
-            PackageGraph::builder(root, PackageJson::default())
+            turborepo_javascript::graph_builder(root, PackageJson::default())
                 .with_package_discovery(move || {
                     let response = response.clone();
                     async move { Ok(response) }
                 })
                 .with_package_json_loader(move |path: &AbsoluteSystemPath| {
                     manifests.get(path).cloned().ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::NotFound,
-                            "missing fixture manifest",
-                        )
-                        .into()
+                        turborepo_repository::package_json::Error::Io {
+                            operation: "manifest_loader",
+                            source: std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                "missing fixture manifest",
+                            ),
+                        }
                     })
                 })
                 .without_external_dependencies()
@@ -152,7 +146,6 @@ fn colocated_graph(root: &AbsoluteSystemPath) -> PackageGraph {
         .unwrap()
 }
 
-/// Reports a fixed change set for the `HEAD` affected range.
 struct HeadChanges(Vec<&'static str>);
 
 impl GitChangeDetector for HeadChanges {

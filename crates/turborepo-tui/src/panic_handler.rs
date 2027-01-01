@@ -88,26 +88,13 @@ pub fn restore_terminal_best_effort() -> bool {
     let tui_active = TUI_ACTIVE.load(Ordering::SeqCst);
     let raw_mode_enabled = RAW_MODE_ENABLED.load(Ordering::SeqCst);
 
-    // Nothing to restore if we never modified terminal state. Note that raw
-    // mode is tracked separately from the alternate screen: a panic while
-    // streaming logs (TUI inactive) still needs raw mode restored.
     if !tui_active && !raw_mode_enabled {
         return false;
     }
 
-    // Try to restore terminal state. This is important because if we panic while
-    // the TUI is active, the terminal will be left in a broken state (raw mode,
-    // alternate screen, mouse capture enabled).
-    //
-    // We use raw escape sequences instead of crossterm to avoid any potential
-    // panics from crossterm itself.
     let mut stdout = turborepo_stdio::stdout();
 
-    // Only the alternate-screen-related restoration is gated on `tui_active`;
-    // these sequences are meaningless (though harmless) when we're already on
-    // the main screen streaming logs.
     if tui_active {
-        // Disable mouse capture (multiple modes to cover all cases)
         // CSI ? 1000 l - Disable normal mouse tracking
         // CSI ? 1002 l - Disable button event mouse tracking
         // CSI ? 1003 l - Disable any event mouse tracking
@@ -126,9 +113,6 @@ pub fn restore_terminal_best_effort() -> bool {
         let _ = stdout.flush();
     }
 
-    // Disable raw mode - this is the one crossterm call we make, but it's
-    // relatively safe as it just makes a tcsetattr syscall. Restored whenever
-    // raw mode was enabled, regardless of whether the TUI was active.
     if raw_mode_enabled {
         let _ = crossterm::terminal::disable_raw_mode();
     }
@@ -142,22 +126,15 @@ mod test {
 
     use super::*;
 
-    // Note: These tests modify global state (TUI_ACTIVE, MOUSE_CAPTURE_ENABLED)
-    // and must run serially to avoid interference with each other or other tests
-    // that check TUI state.
-
     #[test]
     #[serial]
     fn test_tui_active_flag() {
-        // Reset to known state
         set_tui_inactive();
         assert!(!is_tui_active());
 
-        // Set active
         set_tui_active();
         assert!(is_tui_active());
 
-        // Set inactive again
         set_tui_inactive();
         assert!(!is_tui_active());
     }
@@ -165,15 +142,12 @@ mod test {
     #[test]
     #[serial]
     fn test_mouse_capture_flag() {
-        // Reset to known state
         set_mouse_capture_disabled();
         assert!(!is_mouse_capture_enabled());
 
-        // Set enabled
         set_mouse_capture_enabled();
         assert!(is_mouse_capture_enabled());
 
-        // Set disabled again
         set_mouse_capture_disabled();
         assert!(!is_mouse_capture_enabled());
     }
@@ -181,39 +155,30 @@ mod test {
     #[test]
     #[serial]
     fn test_restore_skipped_when_inactive() {
-        // Reset to known state
         set_tui_inactive();
         set_raw_mode_disabled();
 
-        // Should return false and not attempt restoration
         assert!(!restore_terminal_best_effort());
     }
 
     #[test]
     #[serial]
     fn test_restore_runs_when_only_raw_mode() {
-        // Raw mode enabled without the TUI being active (streaming logs).
         set_tui_inactive();
         set_raw_mode_enabled();
 
         assert!(restore_terminal_best_effort());
 
-        // Clean up
         set_raw_mode_disabled();
     }
 
     #[test]
     #[serial]
     fn test_restore_runs_when_active() {
-        // Set active
         set_tui_active();
 
-        // Should return true indicating restoration was attempted
-        // Note: This will write escape sequences to stdout, but that's harmless in
-        // tests
         assert!(restore_terminal_best_effort());
 
-        // Clean up
         set_tui_inactive();
     }
 }

@@ -6,7 +6,7 @@
 
 use camino::Utf8Path;
 use turbopath::RelativeUnixPath;
-use turborepo_errors::Spanned;
+use turborepo_spanned::Spanned;
 use turborepo_task_id::TaskName;
 use turborepo_unescape::UnescapedString;
 
@@ -91,11 +91,9 @@ impl Glob {
             turbo_root = true;
             stripped
         } else if without_negation.starts_with(TURBO_ROOT) {
-            // Leading $TURBO_ROOT$ without slash
             let (span, text) = value.span_and_text("turbo.json");
             return Err(Error::InvalidTurboRootNeedsSlash { span, text });
         } else if without_negation.contains(TURBO_ROOT) {
-            // non leading $TURBO_ROOT$
             let (span, text) = value.span_and_text("turbo.json");
             return Err(Error::InvalidTurboRootUse { span, text });
         } else {

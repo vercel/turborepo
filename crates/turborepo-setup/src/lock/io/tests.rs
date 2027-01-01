@@ -7,6 +7,8 @@ use crate::lock::{Document, Installation, SCHEMA_VERSION, Tool};
 
 #[path = "edge_tests.rs"]
 mod edge_tests;
+#[path = "property_tests.rs"]
+mod property_tests;
 
 pub(super) fn selection(declarations: DeclarationMap, version: &str) -> Lock {
     Lock::new(Document {
@@ -262,15 +264,15 @@ fn probe_keeps_all_native_locations_and_never_resolves_latest() {
                 {"name":"pnpm","onFail":"warn"}]}});
     fs::write(root.path().join("package.json"), manifest.to_string()).unwrap();
     let current = probe_native(root.path()).unwrap();
-    assert_eq!(current["node"].len(), 5); // Includes both runtime alternatives.
-    assert_eq!(current["pnpm"].len(), 6); // Includes advisory npm and name-only pnpm.
+    assert_eq!(current["node"].len(), 5);
+    assert_eq!(current["pnpm"].len(), 6);
     assert!(
         current["node"]
             .iter()
             .any(|d| d.field.as_deref() == Some("devEngines.runtime[0]") && d.request.is_none())
     );
     let lock = selection(current.clone(), "24.0.0");
-    assert!(lock.matches_native(&current).unwrap()); // No release index exists.
+    assert!(lock.matches_native(&current).unwrap());
     for id in ["node", "pnpm"] {
         for index in 0..current[id].len() {
             for change in ["file", "field", "request", "remove"] {
@@ -405,7 +407,6 @@ fn own_inputs_are_bounded_and_no_partial_probe_or_write_succeeds() {
     assert!(Lock::read(root.path()).is_err());
     assert!(write(root.path(), &fixture("24.0.0")).is_err());
     assert_eq!(fs::read(root.path().join(LOCK_NAME)).unwrap(), oversized);
-    // 32 alternatives produce 96 locations, beyond the schema provenance bound.
     fs::remove_file(root.path().join(".node-version")).unwrap();
     let entries: Vec<_> = (0..32)
         .map(|_| json!({"name":"pnpm","version":"*","onFail":"warn"}))
@@ -553,7 +554,6 @@ fn rust_toolchain_files_declare_rustup_only_when_enabled_and_unambiguous() {
                 request: None,
             }]
         );
-        // Content changes are the channel's provenance, not the installer's.
         fs::write(root.path().join(file), channel(file, "nightly")).unwrap();
         let changed = probe_native_in(root.path(), rust).unwrap();
         assert_eq!(changed["rustup"], declared["rustup"]);

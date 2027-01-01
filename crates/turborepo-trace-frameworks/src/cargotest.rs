@@ -28,10 +28,7 @@
 
 use std::path::{Path, PathBuf};
 
-use turborepo_trace_core::{
-    Fsx, Platform, Specifier, TraceOptions, UncertaintyKind,
-    fsx::{self, PathFsx},
-};
+use turborepo_trace_core::{Fsx, Platform, Specifier, TraceOptions, UncertaintyKind, fsx};
 use turborepo_trace_lang_rust::{
     CargoProject, CrateIdentity, Package, build_script_inputs, manifest::TargetKind,
 };
@@ -49,8 +46,6 @@ use crate::{
 #[derive(Copy, Clone, Debug, Default)]
 pub struct CargoTest;
 
-/// Files in the workspace root that configure how every test of the workspace
-/// runs: `cargo nextest` and `insta`.
 const RUN_CONFIG_FILES: &[&str] = &[".config/nextest.toml", ".config/insta.yaml"];
 
 /// Everything the adapter knows about one package's tests.
@@ -88,8 +83,6 @@ pub struct CrateInputs {
     pub uncertainties: Vec<FrameworkUncertainty>,
 }
 
-/// The cargo project model over `fs`, the cache of an [`fsx::direct`] section:
-/// the model asks the cache itself.
 fn project_model(fs: &std::sync::Arc<turborepo_trace_core::DirCache>) -> CargoProject {
     CargoProject::new(
         std::sync::Arc::clone(fs),
@@ -98,16 +91,15 @@ fn project_model(fs: &std::sync::Arc<turborepo_trace_core::DirCache>) -> CargoPr
     )
 }
 
-fn is_package_manifest(path: &Path) -> bool {
-    fsx::read_to_string(path)
+fn is_package_manifest(fs: &Fsx, path: &Path) -> bool {
+    fs.read_to_string(path)
         .ok()
         .and_then(|s| s.parse::<toml_lite::Table>().ok())
         .is_some_and(|t| t.has_package)
 }
 
-/// Minimal check for `[package]` without pulling a TOML parser into this crate.
 mod toml_lite {
-    pub struct Table {
+    pub(crate) struct Table {
         pub has_package: bool,
     }
     impl std::str::FromStr for Table {
@@ -124,13 +116,18 @@ mod toml_lite {
 
 impl CargoTest {
     /// The test inputs of the package in `dir` (see the module docs).
-    pub fn crate_inputs(&self, dir: &Path) -> Option<CrateInputs> {
-        fsx::direct(|fs| self.crate_inputs_with(&project_model(fs), dir))
+    pub fn crate_inputs(&self, fs: &Fsx, dir: &Path) -> Option<CrateInputs> {
+        fs.direct(|cache| self.crate_inputs_with(fs, &project_model(cache), dir))
     }
 
     /// [`CargoTest::crate_inputs`] with a caller-provided project model (shared
     /// fs cache).
-    pub fn crate_inputs_with(&self, model: &CargoProject, dir: &Path) -> Option<CrateInputs> {
+    pub fn crate_inputs_with(
+        &self,
+        fs: &Fsx,
+        model: &CargoProject,
+        dir: &Path,
+    ) -> Option<CrateInputs> {
         let pkg = model.package_at(dir)?;
         let ws = model.workspace_of(&pkg);
         let mut out = CrateInputs {
@@ -141,7 +138,7 @@ impl CargoTest {
         };
         out.config_files.push(pkg.manifest_path());
         let root_manifest = ws.root.join("Cargo.toml");
-        if ws.root != pkg.dir && root_manifest.fx_is_file() {
+        if ws.root != pkg.dir && fs.is_file(&root_manifest) {
             out.config_files.push(root_manifest);
         }
         out.config_files.extend(ws.lock_path.clone());
@@ -157,7 +154,7 @@ impl CargoTest {
         // look for it in the workspace root.
         for name in RUN_CONFIG_FILES {
             let f = ws.root.join(name);
-            if f.fx_is_file() {
+            if fs.is_file(&f) {
                 out.config_files.push(f);
             }
         }
@@ -171,13 +168,12 @@ impl CargoTest {
             .collect();
         if let Some(b) = pkg.build_script() {
             out.build_script = Some(b.root.clone());
-            self.build_inputs(&pkg, &b.root, &mut out);
+            self.build_inputs(fs, &pkg, &b.root, &mut out);
         }
         for d in model.crate_deps(&pkg.dir, TargetKind::Test) {
             if d.kind != turborepo_trace_lang_rust::manifest::DepKind::Dev {
                 continue;
             }
-            // A locked dependency has an identity even if Cargo has not downloaded it.
             if let Some(identity) = d.identity {
                 out.dev_dependencies.push(identity);
             } else if let Err(why) = d.target {
@@ -185,7 +181,7 @@ impl CargoTest {
                     kind: UncertaintyKind::UnresolvedSpecifier,
                     file: pkg.manifest_path(),
                     line: fsx::line_of_field(
-                        &fsx::read(pkg.manifest_path()).unwrap_or_default(),
+                        &fs.read(pkg.manifest_path()).unwrap_or_default(),
                         &d.key,
                     ),
                     field: Some("dev-dependencies".into()),
@@ -196,13 +192,13 @@ impl CargoTest {
         Some(out)
     }
 
-    fn build_inputs(&self, pkg: &Package, script: &Path, out: &mut CrateInputs) {
+    fn build_inputs(&self, fs: &Fsx, pkg: &Package, script: &Path, out: &mut CrateInputs) {
         let whole = MembershipSpec {
             dir: pkg.dir.clone(),
             pattern: "**".into(),
             reason: "build script without rerun-if-changed reruns on any package change".into(),
         };
-        let Ok(src) = fsx::read(script) else {
+        let Ok(src) = fs.read(script) else {
             out.build_memberships.push(whole);
             return;
         };
@@ -216,20 +212,19 @@ impl CargoTest {
             match &r.spec {
                 Specifier::Literal(s) => {
                     let p = fsx::join(&pkg.dir, s);
-                    if p.fx_is_dir() {
+                    if fs.is_dir(&p) {
                         out.build_memberships.push(MembershipSpec {
                             dir: p,
                             pattern: "**".into(),
                             reason: format!("cargo:rerun-if-changed={s}"),
                         });
-                    } else if p.fx_is_file() {
+                    } else if fs.is_file(&p) {
                         out.build_files.push(p);
                     } else {
                         out.build_probes.push(p);
                     }
                 }
                 Specifier::Pattern(parts) => {
-                    // Static prefix directory plus a glob for the rest.
                     let shown = r.spec.to_string();
                     let prefix = match parts.first() {
                         Some(turborepo_trace_core::Part::Lit(l)) => {
@@ -287,11 +282,11 @@ impl Framework for CargoTest {
         &["Cargo.toml"]
     }
 
-    fn is_config_file(&self, path: &Path, _fs: &Fsx) -> bool {
-        path.file_name().is_some_and(|n| n == "Cargo.toml") && is_package_manifest(path)
+    fn is_config_file(&self, path: &Path, fs: &Fsx) -> bool {
+        path.file_name().is_some_and(|n| n == "Cargo.toml") && is_package_manifest(fs, path)
     }
 
-    fn discover(&self, root: &Path, _fs: &Fsx) -> Vec<PathBuf> {
+    fn discover(&self, root: &Path, fs: &Fsx) -> Vec<PathBuf> {
         let mut out = Vec::new();
         let mut visit = |d: &Path| {
             if d.components()
@@ -300,23 +295,23 @@ impl Framework for CargoTest {
                 return;
             }
             let m = d.join("Cargo.toml");
-            if m.fx_is_file() && is_package_manifest(&m) {
+            if fs.is_file(&m) && is_package_manifest(fs, &m) {
                 out.push(m);
             }
         };
-        if !fsx::walk_dirs(root, &mut visit) {
-            fsx::walk_real_dirs(root, &mut visit);
+        if !fs.walk_dirs(root, &mut visit) {
+            fs.walk_real_dirs(root, &mut visit);
         }
         out.sort();
         out.dedup();
         out
     }
 
-    fn config_for(&self, test: &Path, _fs: &Fsx) -> Option<PathBuf> {
+    fn config_for(&self, test: &Path, fs: &Fsx) -> Option<PathBuf> {
         let mut d = test.parent();
         while let Some(dir) = d {
             let m = dir.join("Cargo.toml");
-            if m.fx_is_file() && is_package_manifest(&m) {
+            if fs.is_file(&m) && is_package_manifest(fs, &m) {
                 return Some(m);
             }
             d = dir.parent();
@@ -324,14 +319,14 @@ impl Framework for CargoTest {
         None
     }
 
-    fn load(&self, config: &Path, _fs: &Fsx) -> FrameworkInputs {
+    fn load(&self, config: &Path, fs: &Fsx) -> FrameworkInputs {
         let mut fi = FrameworkInputs {
             framework: self.id(),
             config_file: Some(config.to_path_buf()),
             ..Default::default()
         };
         let dir = config.parent().unwrap_or(Path::new("/")).to_path_buf();
-        let Some(ci) = self.crate_inputs(&dir) else {
+        let Some(ci) = self.crate_inputs(fs, &dir) else {
             fi.uncertainties.push(FrameworkUncertainty {
                 kind: UncertaintyKind::ParseIncomplete,
                 file: config.to_path_buf(),
@@ -360,7 +355,6 @@ impl Framework for CargoTest {
                 target: Target::Path(b.clone()),
             });
         }
-        // A library appearing later is linked into every integration test.
         if ci.lib.is_none() {
             global.probes.push(dir.join("src/lib.rs"));
         }
@@ -412,17 +406,15 @@ impl Framework for CargoTest {
         test: &Path,
         _src: &[u8],
         _resolver: &dyn ModuleResolver,
-        _fs: &Fsx,
+        fs: &Fsx,
     ) -> TestInputs {
         let mut out = TestInputs {
             test: test.to_path_buf(),
             package: project.global.package.clone(),
             ..Default::default()
         };
-        // The package, its targets and (for a unit test) its dev-dependencies, from the
-        // project model.
-        let Some((pkg, dev)) = fsx::direct(|fs| {
-            let model = project_model(fs);
+        let Some((pkg, dev)) = fs.direct(|cache| {
+            let model = project_model(cache);
             let pkg = model.package_at(&project.root_dir)?;
             let unit = matches!(
                 pkg.target_of(test).map(|t| t.kind),
@@ -438,7 +430,6 @@ impl Framework for CargoTest {
             return out;
         };
         match pkg.target_of(test).map(|t| t.kind) {
-            // Unit tests: the crate root is traced; dev-dependencies are linked too.
             Some(TargetKind::Lib | TargetKind::Bin) => {
                 for d in dev {
                     if d.kind == turborepo_trace_lang_rust::manifest::DepKind::Dev
@@ -452,9 +443,6 @@ impl Framework for CargoTest {
                     }
                 }
             }
-            // Integration tests: the library is linked (the Rust resolver attaches it, its
-            // build script and dependencies to test crate roots); listed here too so the
-            // adapter output is complete on its own.
             Some(_) => {
                 if let Some(l) = pkg.lib() {
                     out.entries.push(InputRef {
@@ -464,7 +452,6 @@ impl Framework for CargoTest {
                 }
             }
             None => {
-                // `tests/foo.rs` not (yet) a target, e.g. with `autotests = false`.
                 out.uncertainties.push(FrameworkUncertainty {
                     kind: UncertaintyKind::UnsupportedSyntax,
                     file: test.to_path_buf(),

@@ -122,9 +122,8 @@ impl Declaration {
 #[derive(Debug, Clone)]
 pub struct NodeRequirements {
     declarations: Vec<Declaration>,
-    // Provenance only: policies must never become unconstrained OR branches.
     policy_sources: Vec<NodeSource>,
-    runtime_end: usize, // Leading runtime alternatives are OR; the remainder AND.
+    runtime_end: usize,
 }
 
 #[derive(Debug, Clone)]

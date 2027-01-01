@@ -1,25 +1,3 @@
-//! `turbo trace lint`: checks of first-party code that exit non-zero when a
-//! rule is broken.
-//!
-//! A rule is a named function from the graph to findings ([`Rule`], registered
-//! in [`RULES`]). The command runs the enabled rules and then, for all of them
-//! alike:
-//!
-//! 1. drops findings in excluded files (`[lint] exclude`, `--exclude`);
-//! 2. applies inline suppressions ([`suppress`]): `// turbo-trace-ignore
-//!    <rule>: <reason>`;
-//! 3. matches the rest against the committed baseline, when the test harness's
-//!    `lint-harness` feature is on;
-//! 4. prints the report ([`output`]) and fails on a new error-level finding, a
-//!    stale baseline entry of an error-level rule, or an invalid suppression.
-//!
-//! # Adding a rule
-//!
-//! Write `fn my_rule(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>>` in a new file
-//! of this directory and add one [`Rule`] to [`RULES`]. Nothing else changes:
-//! the severity setting (`[lint.rules]`, `--rule`), excludes, suppressions, the
-//! baseline and the three output formats work on [`Finding`]s.
-
 #[cfg(feature = "lint-harness")]
 mod baseline;
 #[cfg(feature = "lint-harness")]
@@ -55,26 +33,17 @@ use crate::{
     graph::{GraphLoc, open},
 };
 
-/// The graph the rules read: the stored graph with the derived layer applied
-/// (`crate::graph::derived`: per-test working directories, hints, cross-file
-/// binding), as `affected` and `uncertainty` evaluate it. Node ids are those of
-/// the stored graph.
-pub type Derived<'g> = Patched<'g, Graph>;
+pub(crate) type Derived<'g> = Patched<'g, Graph>;
 
-/// How a rule's findings count.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Severity {
-    /// The rule does not run.
+pub(crate) enum Severity {
     Off,
-    /// Findings are reported and never fail the check.
     Warn,
-    /// A new finding fails the check.
     Error,
 }
 
 impl Severity {
-    /// `off`, `warn` or `error`.
-    pub fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Severity::Off => "off",
             Severity::Warn => "warn",
@@ -82,8 +51,7 @@ impl Severity {
         }
     }
 
-    /// Parses `off`, `warn` or `error`.
-    pub fn parse(s: &str) -> Option<Severity> {
+    pub(crate) fn parse(s: &str) -> Option<Severity> {
         match s {
             "off" => Some(Severity::Off),
             "warn" => Some(Severity::Warn),
@@ -93,9 +61,8 @@ impl Severity {
     }
 }
 
-/// The tests a finding holds on the uncertainty floor.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct Cost {
+pub(crate) struct Cost {
     /// Tests that reach the finding's file: selected on every change while it
     /// is open.
     pub reached: usize,
@@ -109,9 +76,8 @@ pub struct Cost {
     pub bounded: bool,
 }
 
-/// One violation of a rule.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Finding {
+pub(crate) struct Finding {
     /// The name of the rule that produced it ([`Rule::name`]).
     pub rule: &'static str,
     /// The file, relative to the repository root.
@@ -131,8 +97,7 @@ pub struct Finding {
     pub fix: String,
 }
 
-/// A lint rule.
-pub struct Rule {
+pub(crate) struct Rule {
     /// The name used in `--rule`, `[lint.rules]`, suppression comments and the
     /// baseline: lowercase words joined by `-`.
     pub name: &'static str,
@@ -146,8 +111,7 @@ pub struct Rule {
     pub run: fn(&Ctx<'_, '_>) -> Result<Vec<Finding>>,
 }
 
-/// Every rule, in the order they run and are documented. Add new rules here.
-pub const RULES: &[Rule] = &[
+pub(crate) const RULES: &[Rule] = &[
     Rule {
         name: "unconstrained-load",
         default: Severity::Error,
@@ -200,28 +164,18 @@ pub const RULES: &[Rule] = &[
     },
 ];
 
-/// A suppression comment without a reason, without a rule, or naming an unknown
-/// rule. Always an error; not in the baseline.
-pub const INVALID_SUPPRESSION: &str = "invalid-suppression";
-/// A suppression comment that matches no finding of an enabled rule. Always a
-/// warning; not in the baseline.
-pub const UNUSED_SUPPRESSION: &str = "unused-suppression";
+pub(crate) const INVALID_SUPPRESSION: &str = "invalid-suppression";
+pub(crate) const UNUSED_SUPPRESSION: &str = "unused-suppression";
 
-/// The rule called `name`.
-pub fn rule(name: &str) -> Option<&'static Rule> {
+pub(crate) fn rule(name: &str) -> Option<&'static Rule> {
     RULES.iter().find(|r| r.name == name)
 }
 
-/// The known rule names, for error messages.
-pub fn rule_names() -> String {
+pub(crate) fn rule_names() -> String {
     RULES.iter().map(|r| r.name).collect::<Vec<_>>().join(", ")
 }
 
-/// What a rule can read. Rules that need none of the lazily computed parts do
-/// not pay for them.
-// Not every part has a rule that reads it yet: this is the interface for new rules.
-#[allow(dead_code)]
-pub struct Ctx<'a, 'g> {
+pub(crate) struct Ctx<'a, 'g> {
     /// The repository root (absolute, canonical).
     pub root: &'a Path,
     /// The stored graph, without the derived layer.
@@ -247,10 +201,7 @@ pub struct Ctx<'a, 'g> {
 }
 
 impl Ctx<'_, '_> {
-    /// The uncertainty floor of the entries: every first-party file with open
-    /// records ([`FloorReport::sites`]) and the entries that reach it.
-    /// Computed on first use and shared by the rules.
-    pub fn floor(&self) -> &FloorReport {
+    pub(crate) fn floor(&self) -> &FloorReport {
         self.floor.get_or_init(|| {
             let t = Instant::now();
             let report = self.engine.floor_for_runners(
@@ -266,12 +217,7 @@ impl Ctx<'_, '_> {
         })
     }
 
-    /// [`Ctx::floor`] as it is without the bound of the declared packages
-    /// ([`AffectedOptions::loads_declared`], `crate::loads`): the module loads
-    /// with an unknown target are sites of this report, with the tests that
-    /// reach them. The same report as [`Ctx::floor`] where that bound does
-    /// not apply.
-    pub fn floor_without_bounds(&self) -> &FloorReport {
+    pub(crate) fn floor_without_bounds(&self) -> &FloorReport {
         if !self.options.loads_declared {
             return self.floor();
         }
@@ -290,16 +236,12 @@ impl Ctx<'_, '_> {
         })
     }
 
-    /// What every first-party package declares, as what one load from it can
-    /// reach (`crate::loads::reach`, read from the manifests).
-    pub fn reach(&self) -> &LoadReach {
+    pub(crate) fn reach(&self) -> &LoadReach {
         self.reach
             .get_or_init(|| crate::loads::reach(self.derived, self.root).0)
     }
 
-    /// The module loads that the declared packages bound, with the packages of
-    /// the tests that reach each one.
-    pub fn bounded_loads(&self) -> &BoundedSites {
+    pub(crate) fn bounded_loads(&self) -> &BoundedSites {
         self.bounded.get_or_init(|| {
             self.engine.bounded_sites(
                 self.reach(),
@@ -311,9 +253,6 @@ impl Ctx<'_, '_> {
     }
 }
 
-/// The cost of every `unconstrained-load` finding for `entries`, by file and
-/// line, as `lint` reports it: the summary of `why` shows it next to the
-/// constructs that are such findings (`crate::witness`).
 pub(crate) fn load_costs<'g>(
     root: &Path,
     graph: &'g Graph,
@@ -344,14 +283,10 @@ pub(crate) fn load_costs<'g>(
         .collect()
 }
 
-/// What became of a finding.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Status {
-    /// Not in the baseline: fails the check when its severity is `error`.
+pub(crate) enum Status {
     New,
-    /// Accepted by a baseline entry.
     Baselined,
-    /// Silenced by a suppression comment, with its reason.
     Suppressed(String),
 }
 
@@ -365,9 +300,8 @@ impl Status {
     }
 }
 
-/// A finding with its severity and status.
 #[derive(Clone, Debug)]
-pub struct Item {
+pub(crate) struct Item {
     /// The finding.
     pub finding: Finding,
     /// The severity of its rule.
@@ -376,9 +310,8 @@ pub struct Item {
     pub status: Status,
 }
 
-/// A baseline entry (or part of its count) without a finding.
 #[derive(Clone, Debug)]
-pub struct Stale {
+pub(crate) struct Stale {
     /// Rule name.
     pub rule: String,
     /// Repo-relative file.
@@ -391,8 +324,7 @@ pub struct Stale {
     pub severity: Severity,
 }
 
-/// Everything the output formats print.
-pub struct Report {
+pub(crate) struct Report {
     /// Every finding: by file, line, rule and key.
     pub items: Vec<Item>,
     /// Baseline entries without a finding.
@@ -411,9 +343,7 @@ impl Report {
             .count()
     }
 
-    /// Whether the check fails: a new error-level finding (invalid suppressions
-    /// are such findings) or a stale entry of an error-level rule.
-    pub fn failed(&self) -> bool {
+    pub(crate) fn failed(&self) -> bool {
         self.items
             .iter()
             .any(|i| i.status == Status::New && i.severity == Severity::Error)
@@ -487,17 +417,13 @@ impl Default for LintCmd {
     }
 }
 
-/// The settings of one run: defaults, then `[lint]`, then the command line.
 struct Settings {
-    /// Severity per rule name.
     severity: BTreeMap<&'static str, Severity>,
     tests: Vec<String>,
     exclude: Vec<Glob>,
-    /// Absolute path and the name to print; `None` with `--no-baseline`.
     baseline: Option<(PathBuf, String)>,
 }
 
-/// `<rule>=<severity>` of `--rule` or one `[lint.rules]` entry.
 fn set_severity(
     severity: &mut BTreeMap<&'static str, Severity>,
     name: &str,
@@ -520,7 +446,7 @@ fn set_severity(
     Ok(())
 }
 
-fn settings(cmd: &LintCmd, root: &Path) -> Result<Settings> {
+fn settings(cmd: &LintCmd, root: &Path, cwd: &Path) -> Result<Settings> {
     #[cfg(feature = "lint-harness")]
     let conf = if cmd.no_config {
         config::Config::default()
@@ -564,11 +490,8 @@ fn settings(cmd: &LintCmd, root: &Path) -> Result<Settings> {
     let baseline = if cmd.no_baseline {
         None
     } else if let Some(p) = &cmd.baseline {
-        // Like every path on the command line: relative to the current directory.
-        let cwd = std::env::current_dir().context("cannot read current directory")?;
         Some((cwd.join(p), p.display().to_string()))
     } else {
-        // In the configuration: relative to the repository root.
         let name = conf
             .baseline
             .clone()
@@ -577,8 +500,7 @@ fn settings(cmd: &LintCmd, root: &Path) -> Result<Settings> {
     };
     #[cfg(not(feature = "lint-harness"))]
     let baseline = {
-        // `turbo trace lint` reads no baseline file and no configuration file.
-        let _ = root;
+        let _ = (root, cwd);
         None
     };
     Ok(Settings {
@@ -589,15 +511,13 @@ fn settings(cmd: &LintCmd, root: &Path) -> Result<Settings> {
     })
 }
 
-// Invariant: `Baseline::matches` answers once per key, and the keys are the
-// open findings in this order.
 #[allow(clippy::expect_used)]
-pub fn cmd_lint(cmd: LintCmd, out: &mut dyn Write) -> Result<ExitCode> {
+pub(crate) fn cmd_lint(cmd: LintCmd, out: &mut dyn Write) -> Result<ExitCode> {
     let t0 = Instant::now();
     let (root, _) = cmd.loc.resolve()?;
     let root = std::fs::canonicalize(&root).unwrap_or(root);
-    // Before the graph: a wrong rule name or severity fails at once.
-    let set = settings(&cmd, &root)?;
+    let cwd = cmd.loc.working_dir(&root);
+    let set = settings(&cmd, &root, &cwd)?;
     if cmd.list_rules {
         for r in RULES {
             writeln!(
@@ -613,8 +533,6 @@ pub fn cmd_lint(cmd: LintCmd, out: &mut dyn Write) -> Result<ExitCode> {
 
     let g = open(&cmd.loc, cmd.no_refresh, cmd.stats)?;
     let t_graph = t0.elapsed();
-    // The same evaluation as `uncertainty` (and `affected` without its strict
-    // flags).
     let opts = selection_options(&root, false, Policy::Affected);
     let aopts = opts.affected.clone();
     let t = Instant::now();
@@ -622,7 +540,7 @@ pub fn cmd_lint(cmd: LintCmd, out: &mut dyn Write) -> Result<ExitCode> {
     let t_derived = t.elapsed();
     let engine = Engine::with_options(&dg, opts);
     let t = Instant::now();
-    let entries = collect_entries(&g, &root, &[], &[], &set.tests)?;
+    let entries = collect_entries(&g, &root, &cwd, &[], &[], &set.tests)?;
     let runtime = runtime_entries(&g, &root, &entries.set);
     let t_entries = t.elapsed();
 
@@ -649,7 +567,6 @@ pub fn cmd_lint(cmd: LintCmd, out: &mut dyn Write) -> Result<ExitCode> {
         }
         ran += 1;
         let found = (r.run)(&ctx).with_context(|| format!("rule {}", r.name))?;
-        // The severity, the baseline and the suppressions go by this name.
         if let Some(f) = found.iter().find(|f| f.rule != r.name) {
             bail!("rule {} returned a finding named {}", r.name, f.rule);
         }
@@ -660,7 +577,6 @@ pub fn cmd_lint(cmd: LintCmd, out: &mut dyn Write) -> Result<ExitCode> {
     findings
         .sort_by(|a, b| (&a.file, a.line, a.rule, &a.key).cmp(&(&b.file, b.line, b.rule, &b.key)));
 
-    // Suppression comments, read from the files that have findings.
     let t = Instant::now();
     let enabled = |name: &str| rule(name).map(|r| set.severity[r.name] != Severity::Off);
     let sup = suppress::apply(&root, &findings, &enabled);
@@ -713,8 +629,6 @@ pub fn cmd_lint(cmd: LintCmd, out: &mut dyn Write) -> Result<ExitCode> {
         let mut stale = Vec::new();
         if let Some((path, _)) = &set.baseline {
             let b = baseline::Baseline::load(path)?;
-            // Entries of rules that did not run and of excluded files are not judged: the
-            // check did not look there.
             let in_scope = |e: &baseline::Entry| {
                 rule(&e.rule).is_none_or(|r| set.severity[r.name] != Severity::Off)
                     && !set.exclude.iter().any(|g| g.matches(&e.file))
@@ -742,8 +656,6 @@ pub fn cmd_lint(cmd: LintCmd, out: &mut dyn Write) -> Result<ExitCode> {
     };
     #[cfg(not(feature = "lint-harness"))]
     let stale: Vec<Stale> = Vec::new();
-    // Problems with the suppression comments themselves: never suppressed or
-    // baselined.
     for f in sup.meta {
         items.push(Item {
             severity: if f.rule == INVALID_SUPPRESSION {
@@ -795,10 +707,6 @@ pub fn cmd_lint(cmd: LintCmd, out: &mut dyn Write) -> Result<ExitCode> {
     })
 }
 
-/// The entries that `affected` evaluates without type-only edges: jest and
-/// vitest tests whose runner transpiles file by file
-/// (`turborepo_trace_graph::barrel::modes`). None with
-/// `TURBO_TRACE_DEBUG_TYPE_EDGES=0`, as for `affected`.
 fn runtime_entries(
     g: &turborepo_trace_store::Graph,
     root: &std::path::Path,

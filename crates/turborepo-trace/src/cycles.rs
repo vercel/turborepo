@@ -1,26 +1,11 @@
-//! `affected`: which modified files are part of an import cycle.
-//!
-//! Export-level tracking (`turborepo_trace_lang_js::symbols`) compares what a
-//! modified module does when it is loaded. For a module outside every import
-//! cycle that is the code of its load-time statements: everything it imports
-//! has run before it. A module on a cycle can be loaded while a module it
-//! imports has not run yet, and then a statement that only names an import
-//! (`export const routes = [Home]`, `memo(Component)`) finds a binding that is
-//! not initialized: under ES module semantics the read throws, under a CommonJS
-//! transpilation it yields `undefined`. So for those modules such statements
-//! are compared as load-time code.
-
 use turborepo_trace_graph::{GraphView, NodeId, RefFlags, RefKind};
 
-/// Edges that load a module when the importing module is loaded.
 fn loads(kind: RefKind, flags: RefFlags) -> bool {
     matches!(kind, RefKind::Import | RefKind::Require | RefKind::ReExport)
         && !flags.contains(RefFlags::TYPE_ONLY)
 }
 
-/// For each of `files`: whether the node is on a cycle of static, non-type-only
-/// module loads (an iterative Tarjan over what the files reach).
-pub fn on_cycle<G: GraphView>(g: &G, files: &[NodeId]) -> Vec<bool> {
+pub(crate) fn on_cycle<G: GraphView>(g: &G, files: &[NodeId]) -> Vec<bool> {
     const UNSEEN: u32 = u32::MAX;
     let n = g.node_count() as usize;
     let mut index = vec![UNSEEN; n];
@@ -41,7 +26,6 @@ pub fn on_cycle<G: GraphView>(g: &G, files: &[NodeId]) -> Vec<bool> {
         if index[root.index()] != UNSEEN {
             continue;
         }
-        // (node, its targets, the next target to look at)
         let mut work: Vec<(u32, Vec<u32>, usize)> = Vec::new();
         let mut enter = |v: u32,
                          work: &mut Vec<(u32, Vec<u32>, usize)>,

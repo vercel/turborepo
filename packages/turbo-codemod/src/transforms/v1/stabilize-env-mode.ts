@@ -1,7 +1,6 @@
 import type { TurboJsonEdit } from "@turbo/utils/turbo-json";
 import { defineTurboJsonTransform } from "../../runner";
 
-// transformer details
 const TRANSFORMER = "stabilize-env-mode";
 const DESCRIPTION =
   "Rewrite experimentalPassThroughEnv and experimentalGlobalPassThroughEnv";

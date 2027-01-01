@@ -1,4 +1,8 @@
-use std::{fmt::Debug, sync::Mutex, time::Duration};
+use std::{
+    fmt::Debug,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use tokio::{select, sync, time::Instant};
 use tracing::trace;
@@ -74,7 +78,6 @@ impl Debouncer {
             select! {
                 _ = self.bump.notified() => {
                     trace!("debouncer notified");
-                    // reset timeout
                     let current_serial = {
                         let current_serial = self
                             .serial
@@ -86,8 +89,6 @@ impl Debouncer {
                         current_serial
                     };
                     if current_serial == serial {
-                        // we timed out between the serial update and the notification.
-                        // ignore this notification, we've already bumped the timer
                         continue;
                     } else {
                         serial = current_serial;
@@ -95,8 +96,6 @@ impl Debouncer {
                     }
                 }
                 _ = timeout => {
-                    // check if serial is still valid. It's possible a bump came in before the timeout,
-                    // but we haven't been notified yet.
                     let mut current_serial_opt = self
                         .serial
                         .lock()
@@ -105,8 +104,6 @@ impl Debouncer {
                         return;
                     };
                     if current_serial == serial {
-                        // if the serial is what we last observed, and the timer expired, we timed out.
-                        // we're done. Mark that we won't accept any more bumps and return
                         *current_serial_opt = None;
                         return;
                     } else {
@@ -119,6 +116,62 @@ impl Debouncer {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct RefreshVersion(pub(crate) usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RefreshCompletion {
+    IgnoreStale,
+    Publish,
+    Rerun,
+}
+
+#[derive(Debug)]
+pub(crate) enum PendingRefresh {
+    Current {
+        version: RefreshVersion,
+        debouncer: Arc<Debouncer>,
+    },
+    RerunAfterCurrent {
+        version: RefreshVersion,
+    },
+}
+
+impl PendingRefresh {
+    pub(crate) fn new(version: RefreshVersion, debouncer: Arc<Debouncer>) -> Self {
+        Self::Current { version, debouncer }
+    }
+
+    pub(crate) fn version(&self) -> RefreshVersion {
+        match self {
+            Self::Current { version, .. } | Self::RerunAfterCurrent { version } => *version,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_rerun_scheduled(&self) -> bool {
+        matches!(self, Self::RerunAfterCurrent { .. })
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        if let Self::Current { version, debouncer } = self
+            && !debouncer.bump()
+        {
+            *self = Self::RerunAfterCurrent { version: *version };
+        }
+    }
+
+    pub(crate) fn complete(&self, completed: RefreshVersion) -> RefreshCompletion {
+        if completed != self.version() {
+            return RefreshCompletion::IgnoreStale;
+        }
+        match self {
+            Self::Current { .. } => RefreshCompletion::Publish,
+            Self::RerunAfterCurrent { .. } => RefreshCompletion::Rerun,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -126,7 +179,7 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use crate::debouncer::Debouncer;
+    use crate::debouncer::{Debouncer, PendingRefresh, RefreshCompletion, RefreshVersion};
 
     #[tokio::test]
     async fn test_debouncer() {
@@ -136,17 +189,71 @@ mod tests {
             debouncer_copy.debounce().await;
         });
         for _ in 0..10 {
-            // assert that we can continue bumping it past the original timeout
             tokio::time::sleep(Duration::from_millis(2)).await;
             assert!(debouncer.bump());
         }
         let start = Instant::now();
         handle.await.unwrap();
         let end = Instant::now();
-        // give some wiggle room to account for race conditions, but assert that we
-        // didn't immediately complete after the last bump
         assert!(end - start > Duration::from_millis(5));
-        // we shouldn't be able to bump it after it's run out it's timeout
         assert!(!debouncer.bump());
+    }
+
+    #[tokio::test]
+    async fn pending_refresh_transition_matrix() {
+        #[derive(Clone, Copy)]
+        enum Phase {
+            Debouncing,
+            InFlight,
+            RerunScheduled,
+        }
+
+        let current = RefreshVersion(7);
+        let stale = RefreshVersion(6);
+
+        for phase in [Phase::Debouncing, Phase::InFlight, Phase::RerunScheduled] {
+            let mut refresh = match phase {
+                Phase::Debouncing => {
+                    PendingRefresh::new(current, Arc::new(Debouncer::new(Duration::from_secs(1))))
+                }
+                Phase::InFlight => {
+                    let debouncer = Arc::new(Debouncer::new(Duration::ZERO));
+                    debouncer.debounce().await;
+                    PendingRefresh::new(current, debouncer)
+                }
+                Phase::RerunScheduled => PendingRefresh::RerunAfterCurrent { version: current },
+            };
+
+            assert_eq!(refresh.version(), current);
+            assert_eq!(refresh.complete(stale), RefreshCompletion::IgnoreStale);
+            assert_eq!(
+                refresh.complete(current),
+                match phase {
+                    Phase::Debouncing | Phase::InFlight => RefreshCompletion::Publish,
+                    Phase::RerunScheduled => RefreshCompletion::Rerun,
+                }
+            );
+
+            refresh.invalidate();
+            assert_eq!(refresh.version(), current);
+            assert_eq!(
+                refresh.is_rerun_scheduled(),
+                !matches!(phase, Phase::Debouncing)
+            );
+            assert_eq!(refresh.complete(stale), RefreshCompletion::IgnoreStale);
+            assert_eq!(
+                refresh.complete(current),
+                match phase {
+                    Phase::Debouncing => RefreshCompletion::Publish,
+                    Phase::InFlight | Phase::RerunScheduled => RefreshCompletion::Rerun,
+                }
+            );
+
+            refresh.invalidate();
+            assert_eq!(
+                refresh.is_rerun_scheduled(),
+                !matches!(phase, Phase::Debouncing)
+            );
+        }
     }
 }

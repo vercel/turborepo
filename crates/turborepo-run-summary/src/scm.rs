@@ -33,16 +33,15 @@ impl SCMState {
         if turborepo_ci::is_ci()
             && let Some(vendor) = Vendor::infer()
         {
-            if let Some(sha_env_var) = vendor.sha_env_var {
+            if let Some(sha_env_var) = vendor.sha_env_var() {
                 state.sha = env_vars.get(sha_env_var).cloned()
             }
 
-            if let Some(branch_env_var) = vendor.branch_env_var {
+            if let Some(branch_env_var) = vendor.branch_env_var() {
                 state.branch = env_vars.get(branch_env_var).cloned()
             }
         }
 
-        // Fall back to using git, resolving the branch and SHA in one subprocess.
         if state.branch.is_none() && state.sha.is_none() {
             let (branch, sha) = scm.get_current_branch_and_sha(dir);
             if state.branch.is_none() {
@@ -56,12 +55,10 @@ impl SCMState {
         state
     }
 
-    // Used in observability/otel.rs to populate RunMetricsPayload.scm_branch
     pub(crate) fn branch(&self) -> Option<&str> {
         self.branch.as_deref()
     }
 
-    // Used in observability/otel.rs to populate RunMetricsPayload.scm_revision
     pub(crate) fn sha(&self) -> Option<&str> {
         self.sha.as_deref()
     }

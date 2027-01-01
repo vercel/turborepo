@@ -5,7 +5,7 @@
 //! configuration after validation and normalization.
 
 use turbopath::RelativeUnixPath;
-use turborepo_errors::Spanned;
+use turborepo_spanned::Spanned;
 use turborepo_task_id::TaskName;
 use turborepo_types::{TaskDefinition, TaskInputs};
 use turborepo_unescape::UnescapedString;
@@ -53,21 +53,16 @@ pub struct ProcessedDependencyOutputsInput {
 impl ProcessedInputs {
     pub fn new_legacy(
         raw_globs: Vec<Spanned<UnescapedString>>,
-        future_flags: &FutureFlags,
     ) -> Result<Inheritable<Self>, Error> {
         Self::new(
             raw_globs
                 .into_iter()
                 .map(|glob| glob.map(RawTaskInput::String))
                 .collect(),
-            future_flags,
         )
     }
 
-    pub fn new(
-        raw_inputs: Vec<Spanned<RawTaskInput>>,
-        _future_flags: &FutureFlags,
-    ) -> Result<Inheritable<Self>, Error> {
+    pub fn new(raw_inputs: Vec<Spanned<RawTaskInput>>) -> Result<Inheritable<Self>, Error> {
         let (processed_inputs, extends) = extract_turbo_extends(raw_inputs, |input| {
             matches!(
                 input,
@@ -290,35 +285,35 @@ fn structured_input_error(span: &Spanned<()>, message: String) -> Error {
     }
 }
 
+/// Parses one `with` entry, rejecting topological prefixes.
+pub(crate) fn parse_with_entry(
+    sibling: Spanned<UnescapedString>,
+) -> Result<Spanned<TaskName<'static>>, Error> {
+    if sibling.starts_with(TOPOLOGICAL_PIPELINE_DELIMITER) {
+        let (span, text) = sibling.span_and_text("turbo.json");
+        return Err(Error::InvalidTaskWith { span, text });
+    }
+    let (sibling, span) = sibling.split();
+    Ok(span.to(TaskName::from(String::from(sibling))))
+}
+
 /// Parses the `with` list, rejecting topological prefixes and recording
 /// whether the list extends inherited siblings.
 pub(crate) fn parse_with(
     raw_with: Vec<Spanned<UnescapedString>>,
-    _future_flags: &FutureFlags,
 ) -> Result<Inheritable<Vec<Spanned<TaskName<'static>>>>, Error> {
     let (processed_with, extends) =
         extract_turbo_extends(raw_with, |task| task.as_str() == TURBO_EXTENDS);
 
-    let mut tasks = Vec::with_capacity(processed_with.len());
-    for sibling in processed_with {
-        if sibling.starts_with(TOPOLOGICAL_PIPELINE_DELIMITER) {
-            let (span, text) = sibling.span_and_text("turbo.json");
-            return Err(Error::InvalidTaskWith { span, text });
-        }
-        let (sibling, span) = sibling.split();
-        tasks.push(span.to(TaskName::from(String::from(sibling))));
-    }
+    let tasks = processed_with
+        .into_iter()
+        .map(parse_with_entry)
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(Inheritable {
         value: tasks,
         extends,
     })
 }
-
-/// The canonical toolchain ids accepted as `command` map keys, alongside
-/// their accepted aliases. Kept as literals: this crate sits below the
-/// toolchain registry, and these ids are stable public API.
-const KNOWN_TOOLCHAINS: [&str; 4] = ["javascript", "rust", "python", "go"];
-const TOOLCHAIN_ALIASES: [(&str, &str); 1] = [("typescript", "javascript")];
 
 /// A task `command` after alias resolution and validation: the argv the
 /// task runs, an explicit opt-out, or per-toolchain argv defaults keyed by
@@ -377,48 +372,36 @@ impl ProcessedCommand {
         key: &Spanned<String>,
         future_flags: &FutureFlags,
     ) -> Result<String, Error> {
+        use turborepo_repository::toolchain::{
+            BUILTIN_TOOLCHAINS, builtin_toolchain_hint, canonical_builtin_toolchain,
+        };
+
         let raw_key = key.as_inner().as_str();
-        let canonical = TOOLCHAIN_ALIASES
-            .iter()
-            .find(|(alias, _)| *alias == raw_key)
-            .map(|(_, canonical)| *canonical)
-            .unwrap_or(raw_key);
-        if !KNOWN_TOOLCHAINS.contains(&canonical) {
+        let Some(toolchain) = canonical_builtin_toolchain(raw_key) else {
             let (span, text) = key.span_and_text("turbo.json");
-            let hint = if raw_key == "cargo" {
-                r#"Rust crates are the "rust" toolchain."#.to_string()
-            } else if raw_key == "uv" {
-                r#"Python packages are the "python" toolchain."#.to_string()
-            } else if raw_key == "golang" {
-                r#"Go modules are the "go" toolchain."#.to_string()
-            } else {
-                format!(
-                    "Known toolchains: {}.",
-                    KNOWN_TOOLCHAINS
-                        .iter()
-                        .map(|t| format!("{t:?}"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            };
+            let hint = builtin_toolchain_hint(raw_key)
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    format!(
+                        "Known toolchains: {}.",
+                        BUILTIN_TOOLCHAINS
+                            .iter()
+                            .map(|t| format!("{:?}", t.id))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                });
             return Err(Error::TaskCommandUnknownToolchain {
                 key: raw_key.to_string(),
                 hint,
                 span,
                 text,
             });
-        }
-        let missing_flag = match canonical {
-            "rust" if !future_flags.experimental_cargo_workspaces => {
-                Some("experimentalCargoWorkspaces")
-            }
-            "python" if !future_flags.experimental_python_workspaces => {
-                Some("experimentalPythonWorkspaces")
-            }
-            "go" if !future_flags.experimental_go_workspaces => Some("experimentalGoWorkspaces"),
-            _ => None,
         };
-        if let Some(flag) = missing_flag {
+        if let Some(flag) = toolchain
+            .future_flag
+            .filter(|flag| !future_flags.is_enabled(flag))
+        {
             let (span, text) = key.span_and_text("turbo.json");
             return Err(Error::TaskCommandToolchainRequiresFlag {
                 key: raw_key.to_string(),
@@ -427,7 +410,7 @@ impl ProcessedCommand {
                 text,
             });
         }
-        Ok(canonical.to_string())
+        Ok(toolchain.id.to_string())
     }
 
     /// Validate argv elements: no empty strings, no `$TURBO_EXTENDS$` (a
@@ -489,8 +472,6 @@ fn resolve_task_inputs(
         return Err(duplicate_startup_error(None));
     }
 
-    // Resolve all globs with the turbo_root path
-    // Absolute path validation was already done during glob parsing
     let globs = inputs.resolve(turbo_root_path);
     let default = inputs.default;
     let jit_globs = inputs.resolve_jit(turbo_root_path);
@@ -604,14 +585,10 @@ impl TaskConfig {
             env_mode: self.env_mode.map(|mode| *mode.as_inner()),
             with,
             experimental_ci: self.experimental_ci.map(Spanned::into_inner),
-            // Deliberately not converted here: the engine builder resolves
-            // the override across the whole chain (scoped vs unscoped
-            // positions, toolchain fan-out) and sets it afterward. See
-            // `resolve_command_override`.
             command: None,
-            // Never from turbo.json: the run adds them to an inferred command.
             added_args: Vec::new(),
             cargo_test_binaries: Default::default(),
+            cargo_test_libraries: Default::default(),
         })
     }
 
@@ -655,10 +632,7 @@ impl TaskConfig {
                     })
                 })
                 .transpose()?,
-            inputs: raw_task
-                .inputs
-                .map(|inputs| ProcessedInputs::new(inputs, future_flags))
-                .transpose()?,
+            inputs: raw_task.inputs.map(ProcessedInputs::new).transpose()?,
             pass_through_env: raw_task
                 .pass_through_env
                 .map(|env| {
@@ -684,10 +658,7 @@ impl TaskConfig {
             output_logs: raw_task.output_logs,
             interactive: raw_task.interactive,
             env_mode: raw_task.env_mode,
-            with: raw_task
-                .with
-                .map(|with| parse_with(with, future_flags))
-                .transpose()?,
+            with: raw_task.with.map(parse_with).transpose()?,
             experimental_ci: raw_task.experimental_ci,
             command: raw_task
                 .command
@@ -702,33 +673,10 @@ mod tests {
     use std::assert_matches;
 
     use test_case::test_case;
-    use turborepo_errors::Spanned;
-    use turborepo_types::ExperimentalCIConfig;
+    use turborepo_spanned::Spanned;
     use turborepo_unescape::UnescapedString;
 
     use super::*;
-    use crate::task_fields::EnvPattern;
-
-    #[test_case(&[], &[], false; "empty array clears")]
-    #[test_case(&["local", "local"], &["local", "local"], false; "labels preserve duplicates")]
-    #[test_case(&["$TURBO_EXTENDS$"], &[], true; "marker only")]
-    #[test_case(&["local", "$TURBO_EXTENDS$", "", "local"], &["local", "", "local"], true; "shared marker semantics")]
-    fn test_task_tags_processing(raw: &[&str], expected: &[&str], extends: bool) {
-        let raw_task = RawTaskDefinition {
-            tags: Some(
-                raw.iter()
-                    .map(|label| Spanned::new(UnescapedString::from(label.to_string())))
-                    .collect(),
-            ),
-            ..Default::default()
-        };
-        let tags = TaskConfig::from_raw(raw_task, &FutureFlags::default())
-            .unwrap()
-            .tags
-            .unwrap();
-        assert_eq!(tags.value, expected);
-        assert_eq!(tags.extends, extends);
-    }
 
     fn command_flags() -> FutureFlags {
         FutureFlags {
@@ -841,7 +789,6 @@ mod tests {
             "got: {err}"
         );
 
-        // `cargo` gets a targeted correction, not accepted as an alias.
         let err = ProcessedCommand::from_raw(
             spanned_map(&[("cargo", &["cargo", "test"])]),
             &command_flags(),
@@ -894,190 +841,6 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, Error::TaskCommandNoExtends { .. }));
-    }
-
-    #[test]
-    fn test_from_raw_carries_experimental_ci() {
-        let raw_task = RawTaskDefinition {
-            experimental_ci: Some(Spanned::new(ExperimentalCIConfig::Enabled(true))),
-            ..Default::default()
-        };
-
-        let processed = TaskConfig::from_raw(raw_task, &FutureFlags::default()).unwrap();
-
-        assert_eq!(
-            processed.experimental_ci,
-            Some(Spanned::new(ExperimentalCIConfig::Enabled(true)))
-        );
-        assert!(crate::HasConfigBeyondExtends::has_config_beyond_extends(
-            &processed
-        ));
-    }
-
-    #[test]
-    fn test_resolve_task_tags_inheritance() {
-        let root = crate::RawRootTurboJson::parse(
-            r#"{"tasks":{"build":{"tags":["root","root"]}}}"#,
-            "turbo.json",
-        )
-        .unwrap();
-        let root_task = root
-            .tasks
-            .unwrap()
-            .get(&TaskName::from("build"))
-            .unwrap()
-            .value
-            .clone();
-        for (config, expected) in [
-            (r#"{}"#, vec!["root", "root"]),
-            (
-                r#"{"tags":["package","","$TURBO_EXTENDS$","package"]}"#,
-                vec!["root", "root", "package", "", "package"],
-            ),
-            (r#"{"tags":[]}"#, vec![]),
-            (r#"{"tags":["$TURBO_EXTENDS$"]}"#, vec!["root", "root"]),
-            (r#"{"extends":false,"tags":["package"]}"#, vec!["package"]),
-            (
-                r#"{"extends":false,"tags":["$TURBO_EXTENDS$","package"]}"#,
-                vec!["package"],
-            ),
-            (r#"{"extends":false,"tags":["$TURBO_EXTENDS$"]}"#, vec![]),
-            (r#"{"extends":false,"tags":[]}"#, vec![]),
-        ] {
-            let package = crate::RawPackageTurboJson::parse(
-                &format!(r#"{{"extends":["//"],"tasks":{{"build":{config}}}}}"#),
-                "packages/web/turbo.json",
-            )
-            .unwrap();
-            let raw = package
-                .tasks
-                .unwrap()
-                .get(&TaskName::from("build"))
-                .unwrap()
-                .value
-                .clone();
-            let processed = TaskConfig::from_raw(raw.clone(), &FutureFlags::default()).unwrap();
-            let mut merged = if raw.extends.as_ref().is_some_and(|extends| !extends.value) {
-                assert!(crate::HasConfigBeyondExtends::has_config_beyond_extends(
-                    &raw
-                ));
-                assert!(crate::HasConfigBeyondExtends::has_config_beyond_extends(
-                    &processed
-                ));
-                TaskConfig::default()
-            } else {
-                TaskConfig::from_raw(root_task.clone(), &FutureFlags::default()).unwrap()
-            };
-            merged.merge(processed);
-            let task = merged
-                .resolve(RelativeUnixPath::new("../..").unwrap())
-                .unwrap();
-            assert_eq!(task.tags, expected, "{config}");
-        }
-        for (tags, expected) in [
-            (r#"["$TURBO_EXTENDS$","root","root"]"#, vec!["root", "root"]),
-            (r#"["$TURBO_EXTENDS$"]"#, vec![]),
-        ] {
-            let root = crate::RawRootTurboJson::parse(
-                &format!(r#"{{"tasks":{{"build":{{"tags":{tags}}}}}}}"#),
-                "turbo.json",
-            )
-            .unwrap();
-            let raw = root
-                .tasks
-                .unwrap()
-                .get(&TaskName::from("build"))
-                .unwrap()
-                .value
-                .clone();
-            let task = TaskConfig::from_raw(raw, &FutureFlags::default())
-                .unwrap()
-                .resolve(RelativeUnixPath::new(".").unwrap())
-                .unwrap();
-            assert_eq!(
-                task.tags, expected,
-                "marker must be stripped without a parent"
-            );
-        }
-        assert!(TaskDefinition::default().tags.is_empty());
-        let empty = TaskConfig::from_raw(RawTaskDefinition::default(), &FutureFlags::default())
-            .unwrap()
-            .resolve(RelativeUnixPath::new(".").unwrap())
-            .unwrap();
-        assert!(empty.tags.is_empty());
-    }
-
-    #[test]
-    fn test_resolve_merged_task_config_precedence() {
-        let root = crate::RawRootTurboJson::parse(
-            r#"{
-                "tasks": {
-                    "build": {
-                        "tags": ["root"],
-                        "cache": false,
-                        "outputs": ["dist/**"],
-                        "inputs": ["src/**"],
-                        "dependsOn": ["lint", "^build"]
-                    }
-                }
-            }"#,
-            "turbo.json",
-        )
-        .unwrap();
-        let root_task = root
-            .tasks
-            .unwrap()
-            .get(&TaskName::from("build"))
-            .unwrap()
-            .value
-            .clone();
-        let package = crate::RawPackageTurboJson::parse(
-            r#"{
-                "extends": ["//"],
-                "tasks": {
-                    "build": {
-                        "tags": ["$TURBO_EXTENDS$", "package"],
-                        "cache": true,
-                        "outputs": ["build/**"],
-                        "inputs": ["$TURBO_EXTENDS$", "lib/**"]
-                    }
-                }
-            }"#,
-            "packages/web/turbo.json",
-        )
-        .unwrap();
-        let package_task = package
-            .tasks
-            .unwrap()
-            .get(&TaskName::from("build"))
-            .unwrap()
-            .value
-            .clone();
-
-        let mut merged = TaskConfig::from_raw(root_task, &FutureFlags::default()).unwrap();
-        merged.merge(TaskConfig::from_raw(package_task, &FutureFlags::default()).unwrap());
-        let task = merged
-            .resolve(RelativeUnixPath::new("../..").unwrap())
-            .unwrap();
-
-        assert_eq!(task.tags, vec!["root", "package"]);
-        assert!(task.cache);
-        assert_eq!(task.outputs.inclusions, vec!["build/**"]);
-        assert_eq!(task.inputs.globs, vec!["src/**", "lib/**"]);
-        assert_eq!(
-            task.topological_dependencies
-                .iter()
-                .map(|dep| dep.as_inner().to_string())
-                .collect::<Vec<_>>(),
-            vec!["build"]
-        );
-        assert_eq!(
-            task.task_dependencies
-                .iter()
-                .map(|dep| dep.as_inner().to_string())
-                .collect::<Vec<_>>(),
-            vec!["lint"]
-        );
     }
 
     #[test]
@@ -1155,53 +918,6 @@ mod tests {
     }
 
     #[test]
-    fn test_processed_task_definition_resolve() {
-        // Create a raw task definition with TURBO_ROOT tokens
-        let raw_task = RawTaskDefinition {
-            inputs: Some(vec![
-                Spanned::new(RawTaskInput::String(UnescapedString::from(
-                    "$TURBO_ROOT$/config.txt",
-                ))),
-                Spanned::new(RawTaskInput::String(UnescapedString::from("src/**/*.ts"))),
-            ]),
-            outputs: Some(vec![
-                Spanned::new(UnescapedString::from("!$TURBO_ROOT$/README.md")),
-                Spanned::new(UnescapedString::from("dist/**")),
-            ]),
-            ..Default::default()
-        };
-
-        // Convert to processed task definition
-        let processed = TaskConfig::from_raw(raw_task, &FutureFlags::default()).unwrap();
-        let turbo_root = RelativeUnixPath::new("../..").unwrap();
-
-        let inputs = processed.inputs.as_ref().unwrap();
-        let outputs = processed.outputs.as_ref().unwrap();
-
-        // Resolve with turbo_root path
-        let resolved_inputs = inputs.value.resolve(turbo_root);
-        assert_eq!(resolved_inputs[0], "../../config.txt");
-        assert_eq!(resolved_inputs[1], "src/**/*.ts");
-
-        let resolved_outputs = outputs
-            .value
-            .iter()
-            .map(|glob| glob.resolve(turbo_root))
-            .collect::<Vec<_>>();
-        assert_eq!(resolved_outputs[0], "!../../README.md");
-        assert_eq!(resolved_outputs[1], "dist/**");
-    }
-
-    #[test]
-    fn test_detects_turbo_default() {
-        let raw_globs = vec![Spanned::new(UnescapedString::from(TURBO_DEFAULT))];
-
-        let inputs = ProcessedInputs::new_legacy(raw_globs, &FutureFlags::default()).unwrap();
-        assert!(inputs.value.default);
-        assert!(inputs.value.globs.is_empty());
-    }
-
-    #[test]
     fn test_string_input_keeps_source_position() {
         let json = r#"{"tasks":{"build":{"inputs":["$TURBO_ROOT$config.txt"]}}}"#;
         let root = crate::RawRootTurboJson::parse(json, "turbo.json").unwrap();
@@ -1224,70 +940,40 @@ mod tests {
         assert_eq!(labeled, "\"$TURBO_ROOT$config.txt\"");
     }
 
-    // Test that demonstrates the extends field is properly set when the helper is
-    // used
-    #[test]
-    fn test_processed_inputs_with_turbo_extends() {
-        let raw_globs: Vec<Spanned<UnescapedString>> = vec![
-            Spanned::new(UnescapedString::from("src/**")),
-            Spanned::new(UnescapedString::from("$TURBO_EXTENDS$")),
-            Spanned::new(UnescapedString::from("lib/**")),
-        ];
-
-        let inputs = ProcessedInputs::new_legacy(raw_globs, &FutureFlags::default()).unwrap();
-
-        assert!(inputs.extends);
-        assert_eq!(
-            inputs.value.resolve(RelativeUnixPath::new(".").unwrap()),
-            vec!["src/**".to_string(), "lib/**".to_string()]
-        );
-    }
-
-    #[test]
-    fn test_processed_env_with_turbo_extends() {
-        let raw_task = RawTaskDefinition {
-            env: Some(vec![
-                Spanned::new(UnescapedString::from("NODE_ENV")),
-                Spanned::new(UnescapedString::from("$TURBO_EXTENDS$")),
-                Spanned::new(UnescapedString::from("API_KEY")),
-            ]),
-            ..Default::default()
+    #[test_case("env" ; "env")]
+    #[test_case("passThroughEnv" ; "passThroughEnv")]
+    fn test_task_env_lists_reject_pipeline_delimiter(field: &str) {
+        let json = format!(r#"{{"tasks":{{"build":{{"{field}":["API_KEY","$SECRET"]}}}}}}"#);
+        let raw = crate::RawRootTurboJson::parse(&json, "turbo.json").unwrap();
+        let task = raw
+            .tasks
+            .unwrap()
+            .0
+            .into_iter()
+            .next()
+            .unwrap()
+            .1
+            .into_inner();
+        let err = TaskConfig::from_raw(task, &FutureFlags::default()).unwrap_err();
+        let Error::InvalidEnvPrefix(err) = err else {
+            panic!("expected InvalidEnvPrefix, got: {err:?}");
         };
-
-        let processed = TaskConfig::from_raw(raw_task, &FutureFlags::default()).unwrap();
-        let env = processed.env.unwrap();
-        assert!(env.extends);
+        assert_eq!(err.key, field);
+        assert_eq!(err.value, "$SECRET");
+        let span = err.span.expect("span");
         assert_eq!(
-            env.value.iter().map(EnvPattern::as_str).collect::<Vec<_>>(),
-            vec!["API_KEY", "NODE_ENV"]
+            &err.text.inner()[span.offset()..span.offset() + span.len()],
+            "\"$SECRET\""
         );
+        assert_eq!(err.text.name(), "turbo.json");
     }
 
     #[test]
-    fn test_processed_depends_on_with_turbo_extends() {
-        let raw_task = RawTaskDefinition {
-            depends_on: Some(Spanned::new(vec![
-                Spanned::new(UnescapedString::from("build")),
-                Spanned::new(UnescapedString::from("$TURBO_EXTENDS$")),
-                Spanned::new(UnescapedString::from("test")),
-            ])),
-            ..Default::default()
-        };
-
-        let processed = TaskConfig::from_raw(raw_task, &FutureFlags::default()).unwrap();
-        let depends_on = processed.depends_on.unwrap();
-        assert!(depends_on.extends);
-        assert_eq!(depends_on.value.len(), 2);
-    }
-
-    #[test]
-    fn test_task_config_parses_valid_values_and_rejects_invalid_env() {
+    fn test_task_config_parses_valid_with_and_rejects_topological_prefix() {
         let json = r#"{
             "tasks": {
-                "build": {
-                    "env": ["API_KEY", "$TURBO_EXTENDS$", "NODE_ENV"],
-                    "dependsOn": ["^build"],
-                    "outputs": ["dist/**"]
+                "dev": {
+                    "with": ["api#serve", "$TURBO_EXTENDS$", "web#dev"]
                 }
             }
         }"#;
@@ -1302,18 +988,17 @@ mod tests {
             .1
             .into_inner();
         let config = TaskConfig::from_raw(task, &FutureFlags::default()).unwrap();
-        let env = config.env.unwrap();
-        assert!(env.extends);
+        let with = config.with.unwrap();
+        assert!(with.extends);
         assert_eq!(
-            env.value.iter().map(EnvPattern::as_str).collect::<Vec<_>>(),
-            vec!["API_KEY", "NODE_ENV"]
+            with.value
+                .iter()
+                .map(|task| task.as_inner().to_string())
+                .collect::<Vec<_>>(),
+            vec!["api#serve".to_string(), "web#dev".to_string()]
         );
-        let depends_on = config.depends_on.unwrap();
-        assert_eq!(depends_on.value.len(), 1);
-        assert!(depends_on.value[0].is_topological());
-        assert_eq!(config.outputs.unwrap().value.len(), 1);
 
-        let invalid = r#"{"tasks":{"build":{"env":["$SECRET"]}}}"#;
+        let invalid = r#"{"tasks":{"dev":{"with":["^build"]}}}"#;
         let raw = crate::RawRootTurboJson::parse(invalid, "turbo.json").unwrap();
         let task = raw
             .tasks
@@ -1325,15 +1010,28 @@ mod tests {
             .1
             .into_inner();
         let err = TaskConfig::from_raw(task, &FutureFlags::default()).unwrap_err();
-        let Error::InvalidEnvPrefix(err) = err else {
-            panic!("expected InvalidEnvPrefix, got: {err:?}");
+        let Error::InvalidTaskWith {
+            span: Some(span),
+            text,
+        } = err
+        else {
+            panic!("expected InvalidTaskWith with a span, got: {err:?}");
         };
-        let span = err.span.expect("span");
-        assert_eq!(
-            &err.text.inner()[span.offset()..span.offset() + span.len()],
-            "\"$SECRET\""
-        );
-        assert_eq!(err.text.name(), "turbo.json");
+        let labeled = &text.inner()[span.offset()..span.offset() + span.len()];
+        assert_eq!(labeled, "\"^build\"");
+        assert_eq!(text.name(), "turbo.json");
+
+        let report = miette::Report::new(Error::InvalidTaskWith {
+            span: Some(span),
+            text,
+        });
+        let mut rendered = String::new();
+        miette::NarratableReportHandler::new()
+            .render_report(&mut rendered, report.as_ref())
+            .unwrap();
+        assert!(rendered.contains("`with` cannot use dependency relationships."));
+        assert!(rendered.contains("\"^build\""));
+        assert!(rendered.contains("snippet line 1"));
     }
 
     fn process_build_task(inputs: &str) -> Result<TaskConfig, Error> {

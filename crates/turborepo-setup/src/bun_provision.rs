@@ -12,6 +12,7 @@ use turborepo_download::{ApprovedOrigin, DownloadClient, ExpectedSha256, Limits}
 use turborepo_tool_install::{Export, SetupSession, Staging, Tool};
 
 use crate::{
+    AdapterId,
     lock::{Artifact, Format, Installation, Lock, Platform},
     node_metadata::{Checksums, MAX_CHECKSUM_BYTES},
     node_provision::move_tree,
@@ -61,7 +62,11 @@ pub enum Error {
     #[error(transparent)]
     Install(#[from] turborepo_tool_install::Error),
     #[error("Bun staging I/O failed")]
-    Io(#[from] io::Error),
+    Io {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
 }
 
 /// Official archive target. x64 uses the `-baseline` build so one portable
@@ -120,7 +125,7 @@ pub(crate) fn validate(tool: &crate::lock::Tool, declaration: &Declaration) -> R
     let Installation::Managed { artifacts } = &tool.installation else {
         return Err(Error::InvalidLock);
     };
-    if tool.adapter != "bun" || !tool.options.is_empty() {
+    if tool.adapter != AdapterId::Bun.as_str() || !tool.options.is_empty() {
         return Err(Error::InvalidLock);
     }
     for (platform, parts) in artifacts {
@@ -141,7 +146,6 @@ pub(crate) fn validate(tool: &crate::lock::Tool, declaration: &Declaration) -> R
 
 pub struct BunTransport {
     client: DownloadClient,
-    // Test transport changes only the origin; lock provenance remains official.
     origin: String,
 }
 impl BunTransport {
@@ -247,8 +251,11 @@ impl BunPlan {
         if !qualified {
             return Err(Error::UnsupportedTarget);
         }
-        let bun = lock.tools().get("bun").ok_or(Error::InvalidLock)?;
-        if bun.adapter != "bun" || !bun.options.is_empty() {
+        let bun = lock
+            .tools()
+            .get(AdapterId::Bun.as_str())
+            .ok_or(Error::InvalidLock)?;
+        if bun.adapter != AdapterId::Bun.as_str() || !bun.options.is_empty() {
             return Err(Error::InvalidLock);
         }
         let Installation::Managed { artifacts } = &bun.installation else {
@@ -265,7 +272,7 @@ impl BunPlan {
         let (_, spelling) = crate::node::lock_target(platform).ok_or(Error::UnsupportedTarget)?;
         Ok(Self {
             tool: Tool {
-                id: "bun".into(),
+                id: AdapterId::Bun.as_str().into(),
                 version: bun.version.clone(),
                 platform: spelling.into(),
                 artifact_sha256: artifact.sha256_or(Error::InvalidLock)?.to_owned(),
@@ -368,14 +375,29 @@ impl PreparedBun {
         destination: &Path,
     ) -> Result<(), turborepo_tool_install::Error> {
         if tool != &self.tool
-            || std::fs::symlink_metadata(destination)?
+            || std::fs::symlink_metadata(destination)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                })?
                 .file_type()
                 .is_symlink()
-            || std::fs::read_dir(destination)?.next().is_some()
+            || std::fs::read_dir(destination)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                })?
+                .next()
+                .is_some()
         {
             return Err(turborepo_tool_install::Error::InvalidInventory);
         }
-        move_tree(&self.tree.root_path(), destination)?;
+        move_tree(&self.tree.root_path(), destination).map_err(|source| {
+            turborepo_tool_install::Error::Io {
+                operation: "stage",
+                source,
+            }
+        })?;
         Ok(())
     }
 }

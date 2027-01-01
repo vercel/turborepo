@@ -1,9 +1,3 @@
-//! turborepo-discovery
-//!
-//! This package contains a number of strategies for discovering various things
-//! about a workspace. These traits come with a basic implementation and some
-//! adaptors that can be used to compose them together.
-
 use futures::StreamExt;
 use tracing::Instrument;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
@@ -11,7 +5,7 @@ use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use crate::{
     bootstrap::javascript::{JavaScriptWorkspace, PackageManagerFallback, ResolvedJavaScript},
     package_json::PackageJson,
-    package_manager::{self, PackageManager},
+    package_manager::{self, JsPackageManager},
     repo_files::RepoFiles,
 };
 
@@ -66,7 +60,7 @@ impl WorkspaceData {
 #[derive(Debug, Clone)]
 pub struct DiscoveryResponse {
     pub workspaces: Vec<WorkspaceData>,
-    pub package_manager: PackageManager,
+    pub package_manager: JsPackageManager,
 }
 
 #[derive(Debug)]
@@ -128,7 +122,6 @@ pub async fn discover_turbo_config_path(
         tokio::fs::try_exists(turbo_jsonc.as_path())
     );
 
-    // Discovery has historically treated stat errors as a missing optional config.
     select_turbo_config_path(
         directory,
         turbo_json_exists.unwrap_or_default(),
@@ -144,7 +137,6 @@ pub type DiscoveryFuture<'a> = std::pin::Pin<
 
 /// Defines a strategy for discovering packages on the filesystem.
 pub trait PackageDiscovery {
-    // desugar to assert that the future is Send
     /// Discover packages on the filesystem. In the event that this would block,
     /// some strategies may return `Err(Error::Unavailable)`. If you want to
     /// wait, use `discover_packages_blocking` which will wait for the result.
@@ -172,11 +164,6 @@ where
     }
 }
 
-/// We want to allow for lazily generating the PackageDiscovery implementation
-/// to prevent unnecessary work. This trait allows us to do that.
-///
-/// Note: there is a blanket implementation for everything that implements
-/// PackageDiscovery
 pub trait PackageDiscoveryBuilder {
     type Output: PackageDiscovery;
     type Error: std::error::Error;
@@ -195,14 +182,14 @@ pub trait PackageDiscoveryBuilder {
 
 pub struct LocalPackageDiscovery {
     repo_root: AbsoluteSystemPathBuf,
-    package_manager: PackageManager,
+    package_manager: JsPackageManager,
     resolved: Option<ResolvedJavaScript>,
     discover_turbo_json: bool,
     repo_files: RepoFiles,
 }
 
 impl LocalPackageDiscovery {
-    pub fn new(repo_root: AbsoluteSystemPathBuf, package_manager: PackageManager) -> Self {
+    pub fn new(repo_root: AbsoluteSystemPathBuf, package_manager: JsPackageManager) -> Self {
         Self {
             repo_root,
             package_manager,
@@ -228,7 +215,7 @@ impl LocalPackageDiscovery {
 
 pub struct LocalPackageDiscoveryBuilder {
     repo_root: AbsoluteSystemPathBuf,
-    package_manager: Option<PackageManager>,
+    package_manager: Option<JsPackageManager>,
     resolved_javascript: Option<ResolvedJavaScript>,
     package_json: Option<PackageJson>,
     allow_missing_package_manager: bool,
@@ -239,7 +226,7 @@ pub struct LocalPackageDiscoveryBuilder {
 impl LocalPackageDiscoveryBuilder {
     pub fn new(
         repo_root: AbsoluteSystemPathBuf,
-        package_manager: Option<PackageManager>,
+        package_manager: Option<JsPackageManager>,
         package_json: Option<PackageJson>,
     ) -> Self {
         Self {
@@ -257,7 +244,7 @@ impl LocalPackageDiscoveryBuilder {
         self.allow_missing_package_manager = allow_missing_package_manager;
     }
 
-    pub fn with_package_manager(&mut self, package_manager: Option<PackageManager>) -> &mut Self {
+    pub fn with_package_manager(&mut self, package_manager: Option<JsPackageManager>) -> &mut Self {
         self.package_manager = package_manager;
         self
     }
@@ -288,13 +275,13 @@ impl PackageDiscoveryBuilder for LocalPackageDiscoveryBuilder {
             (Some(package_manager), resolved) => (package_manager, resolved),
             (None, Some(resolved)) => {
                 if self.allow_missing_package_manager {
-                    (resolved.package_manager().clone(), Some(resolved))
+                    (*resolved.package_manager(), Some(resolved))
                 } else {
                     let package_json = self.package_json.map(Ok).unwrap_or_else(|| {
                         PackageJson::load(&self.repo_root.join_component("package.json"))
                     })?;
                     let strict =
-                        PackageManager::get_package_manager(&self.repo_root, &package_json)?;
+                        JsPackageManager::get_package_manager(&self.repo_root, &package_json)?;
                     (strict, Some(resolved))
                 }
             }
@@ -308,7 +295,7 @@ impl PackageDiscoveryBuilder for LocalPackageDiscoveryBuilder {
                     &self.repo_files,
                     fallback,
                 )?;
-                (resolved.package_manager().clone(), Some(resolved))
+                (*resolved.package_manager(), Some(resolved))
             }
         };
 
@@ -347,12 +334,10 @@ impl PackageDiscovery for LocalPackageDiscovery {
                     }
                 },
                 Some(Err(error)) => match error.as_ref() {
-                    // if there is not a list of workspaces, it is not necessarily an error. just
-                    // report no workspaces
                     package_manager::Error::Workspace(_) => {
                         return Ok(DiscoveryResponse {
                             workspaces: vec![],
-                            package_manager: self.package_manager.clone(),
+                            package_manager: self.package_manager,
                         });
                     }
                     _ => {
@@ -369,7 +354,7 @@ impl PackageDiscovery for LocalPackageDiscovery {
                     Err(package_manager::Error::Workspace(_)) => {
                         return Ok(DiscoveryResponse {
                             workspaces: vec![],
-                            package_manager: self.package_manager.clone(),
+                            package_manager: self.package_manager,
                         });
                     }
                     Err(e) => return Err(Error::Failed(Box::new(e))),
@@ -384,13 +369,10 @@ impl PackageDiscovery for LocalPackageDiscovery {
                         .into_iter()
                         .map(|package_json| WorkspaceData::new(package_json, None))
                         .collect::<Result<_, _>>()?,
-                    package_manager: self.package_manager.clone(),
+                    package_manager: self.package_manager,
                 });
             }
 
-            // `buffered` keeps discovery order deterministic while letting the
-            // per-workspace config discovery run concurrently — sequentially these
-            // per-workspace syscalls cost ~20ms on large monorepos.
             futures::stream::iter(package_paths.into_iter().map(|path| async move {
                 let package_dir = path.parent().expect("non-root");
                 let turbo_json = discover_turbo_config_path(package_dir).await?;
@@ -405,13 +387,11 @@ impl PackageDiscovery for LocalPackageDiscovery {
             .collect::<Result<Vec<_>, _>>()
             .map(|workspaces| DiscoveryResponse {
                 workspaces,
-                package_manager: self.package_manager.clone(),
+                package_manager: self.package_manager,
             })
         })
     }
 
-    // there is no notion of waiting for upstream deps here, so this is the same as
-    // the non-blocking
     fn discover_packages_blocking(&self) -> DiscoveryFuture<'_> {
         self.discover_packages()
     }
@@ -522,15 +502,16 @@ mod local_tests {
     async fn turbo_json_discovery_can_be_disabled() {
         let (_dir, repo_root) = npm_workspace();
 
-        let with_turbo_json = LocalPackageDiscovery::new(repo_root.clone(), PackageManager::Npm)
-            .discover_packages()
-            .await
-            .unwrap();
+        let with_turbo_json =
+            LocalPackageDiscovery::new(repo_root.clone(), JsPackageManager::npm())
+                .discover_packages()
+                .await
+                .unwrap();
         assert_eq!(with_turbo_json.workspaces.len(), 1);
         assert!(with_turbo_json.workspaces[0].turbo_json.is_some());
 
         let mut builder =
-            LocalPackageDiscoveryBuilder::new(repo_root, Some(PackageManager::Npm), None);
+            LocalPackageDiscoveryBuilder::new(repo_root, Some(JsPackageManager::npm()), None);
         builder.with_turbo_json_discovery(false);
         let without_turbo_json = builder.build().unwrap().discover_packages().await.unwrap();
         assert_eq!(without_turbo_json.workspaces.len(), 1);
@@ -547,7 +528,7 @@ mod local_tests {
         turbo_json.remove_file().unwrap();
         turbo_jsonc.create_with_contents("{}").unwrap();
 
-        let discovery = LocalPackageDiscovery::new(repo_root.clone(), PackageManager::Npm)
+        let discovery = LocalPackageDiscovery::new(repo_root.clone(), JsPackageManager::npm())
             .discover_packages()
             .await
             .unwrap();
@@ -555,7 +536,7 @@ mod local_tests {
 
         turbo_json.create_with_contents("{}").unwrap();
 
-        let error = LocalPackageDiscovery::new(repo_root, PackageManager::Npm)
+        let error = LocalPackageDiscovery::new(repo_root, JsPackageManager::npm())
             .discover_packages()
             .await
             .unwrap_err();
@@ -564,6 +545,139 @@ mod local_tests {
                 .to_string()
                 .contains("Found both turbo.json and turbo.jsonc")
         );
+    }
+
+    #[tokio::test]
+    async fn discovers_expected_nested_member_paths_and_handles_no_manifest_and_single_package() {
+        // Isolated empty root (no package.json) fails cleanly at build time.
+        let empty_dir = TempDir::new().unwrap();
+        let empty_root = AbsoluteSystemPathBuf::try_from(empty_dir.path()).unwrap();
+        assert!(matches!(
+            LocalPackageDiscoveryBuilder::new(empty_root, None, None).build(),
+            Err(package_manager::Error::PackageJson(_))
+        ));
+
+        // Single-package root without workspaces discovers zero child workspaces.
+        let single_dir = TempDir::new().unwrap();
+        let single_root = AbsoluteSystemPathBuf::try_from(single_dir.path()).unwrap();
+        single_root
+            .join_component("package.json")
+            .create_with_contents(r#"{"name":"single","packageManager":"npm@10.0.0"}"#)
+            .unwrap();
+        let single = LocalPackageDiscovery::new(single_root, JsPackageManager::npm())
+            .discover_packages()
+            .await
+            .unwrap();
+        assert!(single.workspaces.is_empty());
+        assert_eq!(single.package_manager, JsPackageManager::npm());
+
+        // Multi-package root with nested members, exclusions, and an isolated sibling
+        // root.
+        let repo_dir = TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(repo_dir.path()).unwrap();
+        let sibling_dir = TempDir::new().unwrap();
+        let sibling_root = AbsoluteSystemPathBuf::try_from(sibling_dir.path()).unwrap();
+        sibling_root
+            .join_component("package.json")
+            .create_with_contents(r#"{"name":"sibling"}"#)
+            .unwrap();
+
+        repo_root
+            .join_component("package.json")
+            .create_with_contents(
+                r#"{"name":"root","packageManager":"npm@10.0.0","workspaces":["apps/*","packages/*","!packages/excluded"]}"#,
+            )
+            .unwrap();
+
+        let web_dir = repo_root.join_components(&["apps", "web"]);
+        let ui_dir = repo_root.join_components(&["packages", "ui"]);
+        let excluded_dir = repo_root.join_components(&["packages", "excluded"]);
+        for (dir, name) in [
+            (&web_dir, "web"),
+            (&ui_dir, "ui"),
+            (&excluded_dir, "excluded"),
+        ] {
+            dir.create_dir_all().unwrap();
+            dir.join_component("package.json")
+                .create_with_contents(format!(r#"{{"name":"{name}"}}"#))
+                .unwrap();
+        }
+        let web_turbo = web_dir.join_component("turbo.json");
+        let ui_turbo = ui_dir.join_component("turbo.jsonc");
+        web_turbo.create_with_contents("{}").unwrap();
+        ui_turbo.create_with_contents("{}").unwrap();
+
+        #[cfg(unix)]
+        let linked_pkg_dir = {
+            // In-repo symlinked workspace member is discovered with its turbo.json.
+            let target = repo_root.join_components(&["vendor", "linked"]);
+            target.create_dir_all().unwrap();
+            target
+                .join_component("package.json")
+                .create_with_contents(r#"{"name":"linked"}"#)
+                .unwrap();
+            target
+                .join_component("turbo.json")
+                .create_with_contents("{}")
+                .unwrap();
+            let linked = repo_root.join_components(&["packages", "linked"]);
+            std::os::unix::fs::symlink(target.as_std_path(), linked.as_std_path()).unwrap();
+            linked
+        };
+
+        let discovery = LocalPackageDiscovery::new(repo_root.clone(), JsPackageManager::npm())
+            .discover_packages()
+            .await
+            .unwrap();
+        let mut actual: Vec<_> = discovery
+            .workspaces
+            .into_iter()
+            .map(|ws| {
+                (
+                    ws.workspace_root().to_owned(),
+                    ws.package_json().to_owned(),
+                    ws.turbo_json().map(ToOwned::to_owned),
+                )
+            })
+            .collect();
+        actual.sort();
+
+        let mut expected = vec![
+            (
+                web_dir.clone(),
+                web_dir.join_component("package.json"),
+                Some(web_turbo),
+            ),
+            (
+                ui_dir.clone(),
+                ui_dir.join_component("package.json"),
+                Some(ui_turbo),
+            ),
+        ];
+        #[cfg(unix)]
+        expected.push((
+            linked_pkg_dir.clone(),
+            linked_pkg_dir.join_component("package.json"),
+            Some(linked_pkg_dir.join_component("turbo.json")),
+        ));
+        expected.sort();
+
+        assert_eq!(actual, expected);
+
+        // A symlink escaping outside the isolated repo root is explicitly rejected.
+        #[cfg(unix)]
+        {
+            let escaped = repo_root.join_components(&["packages", "escaped"]);
+            std::os::unix::fs::symlink(sibling_root.as_std_path(), escaped.as_std_path()).unwrap();
+            let err = LocalPackageDiscovery::new(repo_root, JsPackageManager::npm())
+                .discover_packages()
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Failed(_)) && err.to_string().contains("escaped"),
+                "expected WorkspacePackageOutsideRepo error for escaped symlink, got: {err:?}"
+            );
+        }
     }
 }
 
@@ -578,15 +692,13 @@ mod caching_tests {
     fn test_caching_package_discovery() {
         let rt = Runtime::new().unwrap();
         rt.block_on(async {
-            let primary = StaticPackageDiscovery::empty(PackageManager::Npm);
+            let primary = StaticPackageDiscovery::empty(JsPackageManager::npm());
             let observed = primary.clone();
             let discovery = CachingPackageDiscovery::new(primary);
 
-            // First call should use primary discovery
             let _first_result = discovery.discover_packages().await.unwrap();
             assert_eq!(observed.calls(), 1);
 
-            // Second call should use cached data and not increase call count
             let _second_result = discovery.discover_packages().await.unwrap();
             assert_eq!(observed.calls(), 1);
         });

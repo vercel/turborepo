@@ -235,6 +235,106 @@ pub struct Manifest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManifestError(pub String);
 
+/// Rustc accepts attached and separate lint names, long options, and
+/// response files. Cargo also uses unit separators for encoded flags.
+pub fn flags_enforce_docs(flags: &str) -> bool {
+    let mut level = false;
+    for arg in flags
+        .split(|c: char| c.is_whitespace() || c == '\x1f')
+        .filter(|arg| !arg.is_empty())
+    {
+        if arg.starts_with('@') {
+            return true;
+        }
+        let lint = if level {
+            level = false;
+            arg
+        } else if let Some(rest) = ["-D", "-F", "--deny", "--forbid"]
+            .iter()
+            .find_map(|flag| arg.strip_prefix(flag))
+        {
+            if rest.is_empty() {
+                level = true;
+                continue;
+            }
+            rest.trim_start_matches('=')
+        } else {
+            continue;
+        };
+        if matches!(lint, "missing_docs" | "missing-docs" | "warnings")
+            || lint.starts_with("rustdoc::")
+        {
+            return true;
+        }
+    }
+    level
+}
+
+/// Check build, target and environment settings. A configuration include
+/// can supply flags outside the file being inspected, so keep the edit.
+pub fn config_enforces_docs(text: &str) -> bool {
+    fn check(table: &Table) -> bool {
+        table.iter().any(|(key, value)| {
+            let key = key.to_ascii_lowercase();
+            if key == "include" {
+                return true;
+            }
+            if key.ends_with("rustflags") || key.ends_with("rustdocflags") {
+                return match value.get("value").unwrap_or(value) {
+                    Value::String(flags) => flags_enforce_docs(flags),
+                    Value::Array(args) => args
+                        .iter()
+                        .map(Value::as_str)
+                        .collect::<Option<Vec<_>>>()
+                        .is_none_or(|args| flags_enforce_docs(&args.join("\x1f"))),
+                    _ => true,
+                };
+            }
+            value.as_table().is_some_and(check)
+        })
+    }
+    toml::from_str::<Table>(text).map_or(true, |table| check(&table))
+}
+
+/// Whether missing documentation can fail compilation. `None` requests the
+/// containing workspace manifest when the package inherits lint settings.
+pub fn enforces_docs(text: &str, workspace: bool) -> Option<bool> {
+    let Ok(manifest) = toml::from_str::<Table>(text) else {
+        return Some(true);
+    };
+    let local = manifest.get("lints");
+    let inherit = local
+        .and_then(|l| l.get("workspace"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    let lints = if workspace || inherit {
+        if !workspace
+            && manifest
+                .get("package")
+                .and_then(|p| p.get("workspace"))
+                .is_some()
+        {
+            // An explicit workspace path need not be an ancestor.
+            return Some(true);
+        }
+        manifest.get("workspace")?.get("lints")
+    } else {
+        local
+    };
+    let rust = lints.and_then(|l| l.get("rust"));
+    let level = |name: &str| {
+        let value = rust?.get(name)?;
+        value.as_str().or_else(|| value.get("level")?.as_str())
+    };
+    // A module can enable missing_docs locally. A manifest-wide warning
+    // denial therefore matters even without a manifest missing_docs entry.
+    let missing = level("missing_docs").or_else(|| level("missing-docs"));
+    Some(
+        matches!(missing, Some("deny" | "forbid"))
+            || matches!(level("warnings"), Some("deny" | "forbid")),
+    )
+}
+
 impl Manifest {
     /// Parses the manifest text of the `Cargo.toml` in `dir`.
     pub fn parse(dir: &Path, text: &str) -> Result<Manifest, ManifestError> {
@@ -419,7 +519,6 @@ impl Manifest {
             let p = dir.join(rel);
             fs.is_file(&p).then_some(p)
         };
-        // lib
         let lib_path = match self.lib.as_ref().and_then(|l| l.path.as_deref()) {
             Some(p) => Some(normalize(&dir.join(p))),
             None => file("src/lib.rs"),
@@ -444,14 +543,11 @@ impl Manifest {
                     .unwrap_or_else(|| crate_name.clone())
                     .replace('-', "_"),
                 root,
-                // `test` and `doctest` both default to true for a library:
-                // either makes `cargo test` run tests from its crate root.
                 tested: decl.test.unwrap_or(true) || (decl.doctest.unwrap_or(true) && doctestable),
                 required_features: Vec::new(),
                 proc_macro: decl.proc_macro,
             });
         }
-        // bins
         let mut bins = Vec::new();
         for d in &self.bins {
             let name = d.name.clone().unwrap_or_else(|| pkg.clone());
@@ -613,7 +709,6 @@ fn target_list(t: &Table, key: &str) -> Vec<TargetDecl> {
         .unwrap_or_default()
 }
 
-/// A dependency entry; returns it and whether it says `workspace = true`.
 fn dep_from(
     key: &str,
     v: &Value,
@@ -665,7 +760,6 @@ fn dep_from(
     (d, inherited)
 }
 
-/// `<dir>/*.rs` and `<dir>/*/main.rs`, as `(name, root)`, sorted by name.
 fn discover(fs: &DirCache, dir: &Path) -> Vec<(String, PathBuf)> {
     let Some(listing) = fs.list(dir) else {
         return Vec::new();
@@ -709,13 +803,8 @@ pub fn member_glob_matches(pat: &str, rel: &str) -> bool {
             .all(|(a, b)| seg_matches(a.as_bytes(), b.as_bytes()))
 }
 
-/// Cells filled while matching one segment. Past this, the segment is treated
-/// as a match so a member is not dropped because matching stopped.
 const MAX_GLOB_CELLS: usize = 100_000;
 
-/// `*` / `?` match of one path segment. Dynamic programming, so a run of stars
-/// cannot backtrack exponentially. A segment that would exceed
-/// [`MAX_GLOB_CELLS`] matches: excluding it would hide a workspace member.
 fn seg_matches(pat: &[u8], text: &[u8]) -> bool {
     if pat.len().saturating_mul(text.len().saturating_add(1)) > MAX_GLOB_CELLS {
         return true;
@@ -753,6 +842,31 @@ fn seg_matches(pat: &[u8], text: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compiler_doc_lint_settings() {
+        for flags in [
+            "-Dmissing_docs",
+            "--deny missing-docs",
+            "-F\x1fwarnings",
+            "--forbid=missing_docs",
+            "@flags",
+        ] {
+            assert!(flags_enforce_docs(flags), "{flags}");
+        }
+        assert!(config_enforces_docs(
+            r#"[env]
+RUSTFLAGS = { value = "-Dmissing\u005fdocs", force = true }"#
+        ));
+        assert!(config_enforces_docs(
+            r#"[build]
+rustdocflags = ["-D", "warnings"]"#
+        ));
+        assert!(!config_enforces_docs(
+            r#"[build]
+rustflags = ["--cfg", "tokio_unstable", "-D", "unused-imports"]"#
+        ));
+    }
 
     #[test]
     fn workspace_diff_only_accepts_plain_path_entries() {

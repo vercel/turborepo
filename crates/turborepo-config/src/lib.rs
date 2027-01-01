@@ -24,9 +24,7 @@
 //! Security-sensitive fields (`headers`, `use_remote_cache_token`) are coupled
 //! to `endpoint`: once an endpoint is set by a source, credentials from
 //! lower-priority sources are discarded. See `ExperimentalOtelOptions::merge`.
-
-// Structured config errors are returned throughout configuration resolution;
-// Clippy reports 29 sites. Keep the shared diagnostic error type unchanged.
+#![allow(clippy::disallowed_macros)]
 #![allow(clippy::result_large_err)]
 mod env;
 mod experimental_otel;
@@ -63,8 +61,6 @@ use turborepo_turbo_json::{FutureFlags, RootConfig};
 pub use turborepo_types::{CONFIG_FILE, CONFIG_FILE_JSONC};
 use turborepo_types::{ConfigurationSource, EnvMode, LogOrder, UIMode};
 
-// The first Some value wins as config sources are merged highest-priority
-// first.
 fn merge_option<T>(left: &mut Option<T>, right: Option<T>) {
     if left.is_none() {
         *left = right;
@@ -142,21 +138,22 @@ fn merge_sourced_nested<T: Merge>(
     }
 }
 
-// Declare every setting once. The layer type holds a source's optional
-// contribution; the resolved type records each value beside the source that
-// supplied it. Destructuring both types keeps a new setting from being merged
-// without a strategy or losing its source.
-macro_rules! configuration_fields {
+macro_rules! define_configuration_fields {
     (
-        $(
-            $(#[$meta:meta])*
-            $field:ident: $ty:ty => $source:ident,
-        )+
-        ; nested:
-        $(
-            $(#[$nested_meta:meta])*
-            $nested:ident: $nested_ty:ty => $nested_source:ident,
-        )*
+        rows {
+            $(
+                $(#[$meta:meta])*
+                $field:ident: $ty:ty => $source:ident
+                $(cli($ctx:ident, $cli_field:ident, $flag:literal, $rule:ident, $telemetry:ident))?
+                ;
+            )+
+        }
+        nested {
+            $(
+                $(#[$nested_meta:meta])*
+                $nested:ident: $nested_ty:ty => $nested_source:ident;
+            )*
+        }
     ) => {
         /// One source's contribution to the configuration. Every field is
         /// optional, so layers combine by precedence for each setting.
@@ -228,8 +225,6 @@ macro_rules! configuration_fields {
             }
         }
 
-        // A layer built in code without a source (tests, callers constructing
-        // a complete value) keeps its values but records no source.
         impl From<ConfigLayer> for ResolvedConfig {
             fn from(layer: ConfigLayer) -> Self {
                 let ConfigLayer {
@@ -292,7 +287,6 @@ impl<'de> Deserialize<'de> for LogFileConfig {
     }
 }
 
-// Re-export default constants for tests and external use
 pub const DEFAULT_API_URL: &str = turborepo_api_client::DEFAULT_API_URL;
 pub const DEFAULT_LOGIN_URL: &str = "https://vercel.com";
 pub const DEFAULT_TIMEOUT: u64 = 30;
@@ -322,9 +316,6 @@ pub struct CacheDirResult {
 #[allow(clippy::enum_variant_names)]
 #[derive(Debug, Error, Diagnostic)]
 pub enum Error {
-    // ============================================================
-    // Authentication and global config errors
-    // ============================================================
     #[error("Authentication error: {0}")]
     Auth(#[from] turborepo_auth::Error),
     #[error("Global config path not found.")]
@@ -334,16 +325,13 @@ pub enum Error {
     #[error("Global config directory not found.")]
     NoGlobalConfigDir,
 
-    // ============================================================
-    // File and IO errors
-    // ============================================================
     #[error(transparent)]
     #[diagnostic(transparent)]
     PackageJson(#[from] turborepo_repository::package_json::Error),
     #[error(transparent)]
     SerdeJson(#[from] serde_json::Error),
     #[error(transparent)]
-    Io(#[from] io::Error),
+    Io(turbopath::IoError),
     #[error(transparent)]
     Camino(#[from] camino::FromPathBufError),
     #[error("Encountered an I/O error while attempting to read {config_path}: {error}")]
@@ -362,15 +350,9 @@ pub enum Error {
     #[error(transparent)]
     PathError(#[from] turbopath::PathError),
 
-    // ============================================================
-    // API and network errors
-    // ============================================================
     #[error("Failed to create APIClient: {0}")]
     ApiClient(#[source] turborepo_api_client::Error),
 
-    // ============================================================
-    // Environment variable parsing errors
-    // ============================================================
     #[error("{0} is not UTF8.")]
     Encoding(String),
     #[error("Invalid value for {name}: `{value}`. Expected {expected}.")]
@@ -382,9 +364,6 @@ pub enum Error {
     #[error("Invalid experimentalOtel configuration: {message}")]
     InvalidExperimentalOtelConfig { message: String },
 
-    // ============================================================
-    // Setting value parsing errors
-    // ============================================================
     #[error(
         "Invalid percentage value for `concurrency`{}. This should be a percentage of CPU \
          cores, between 1% and 100%: {value}",
@@ -414,28 +393,12 @@ pub enum Error {
         origin: Option<ConfigurationSource>,
     },
 
-    // ============================================================
-    // Turbo.json loading errors (specific to loader, not in turbo_json crate)
-    // ============================================================
     #[error("Cannot load turbo.json for {0} in single package mode.")]
     InvalidTurboJsonLoad(PackageName),
 
-    // ============================================================
-    // Turbo.json errors (delegated to turborepo_turbo_json crate)
-    // ============================================================
     #[error(transparent)]
     #[diagnostic(transparent)]
     TurboJsonError(#[from] turborepo_turbo_json::Error),
-}
-
-impl Error {
-    /// Returns true if this error indicates that no turbo.json file was found.
-    pub fn is_no_turbo_json(&self) -> bool {
-        matches!(
-            self,
-            Error::TurboJsonError(turborepo_turbo_json::Error::NoTurboJSON)
-        )
-    }
 }
 
 fn origin_context(source: Option<ConfigurationSource>) -> String {
@@ -474,8 +437,6 @@ fn cache_max_size_origin_context(source: Option<ConfigurationSource>) -> String 
     }
 }
 
-// Conversion from LoaderError to config::Error
-// This is needed for TurboJsonLoader's generic update mechanism
 impl From<turborepo_turbo_json::LoaderError> for Error {
     fn from(err: turborepo_turbo_json::LoaderError) -> Self {
         match err {
@@ -487,57 +448,67 @@ impl From<turborepo_turbo_json::LoaderError> for Error {
     }
 }
 
-configuration_fields! {
-    api_url: String => api_url_source,
-    login_url: String => login_url_source,
-    /// corresponds to env var TURBO_TEAM
-    team_slug: String => team_slug_source,
-    /// corresponds to env var TURBO_TEAMID
-    team_id: String => team_id_source,
-    /// corresponds to env var TURBO_TOKEN
-    token: Credential => token_source,
-    signature: bool => signature_source,
-    preflight: bool => preflight_source,
-    timeout: u64 => timeout_source,
-    upload_timeout: u64 => upload_timeout_source,
-    enabled: bool => enabled_source,
-    ui: UIMode => ui_source,
-    allow_no_package_manager: bool => allow_no_package_manager_source,
-    daemon: bool => daemon_source,
-    env_mode: EnvMode => env_mode_source,
-    scm_base: String => scm_base_source,
-    scm_head: String => scm_head_source,
-    cache_dir: Utf8PathBuf => cache_dir_source,
-    cache_max_age: String => cache_max_age_source,
-    cache_max_size: String => cache_max_size_source,
-    root_turbo_json_path: AbsoluteSystemPathBuf => root_turbo_json_path_source,
-    force: bool => force_source,
-    log_order: LogOrder => log_order_source,
-    cache: CacheConfig => cache_source,
-    remote_only: bool => remote_only_source,
-    remote_cache_read_only: bool => remote_cache_read_only_source,
-    run_summary: bool => run_summary_source,
-    allow_no_turbo_json: bool => allow_no_turbo_json_source,
-    tui_scrollback_length: u64 => tui_scrollback_length_source,
-    concurrency: String => concurrency_source,
-    no_update_notifier: bool => no_update_notifier_source,
-    /// Whether turbo should maintain its managed guidance block in `AGENTS.md`.
-    agent_guidance: bool => agent_guidance_source,
-    sso_login_callback_port: u16 => sso_login_callback_port_source,
-    future_flags: FutureFlags => future_flags_source,
-    /// Structured log file destination, configured via `logFile` in
-    /// turbo.json or `TURBO_LOG_FILE` env var.
-    log_file: LogFileConfig => log_file_source,
-    /// True when no Turborepo or legacy Vercel auth token was found, the
-    /// resolved API URL is Vercel, and Vercel CLI has a device-bound DPoP
-    /// login.
-    vercel_dpop_login_detected: bool => vercel_dpop_login_detected_source,
-    ; nested:
-    /// Deep-merged so that setting a single OTEL env var does not shadow the
-    /// entire observability block from turbo.json. See
-    /// `ExperimentalOtelOptions::merge` for credential-locking semantics.
-    experimental_observability: ExperimentalObservabilityOptions => experimental_observability_source,
+#[macro_export]
+macro_rules! configuration_settings {
+    ($callback:ident) => {
+        $callback! {
+            rows {
+                api_url: String => api_url_source cli(root, api, "api", clone, usage);
+                login_url: String => login_url_source cli(root, login, "login", clone, usage);
+                /// corresponds to env var TURBO_TEAM
+                team_slug: String => team_slug_source cli(root, team, "team", clone, usage);
+                /// corresponds to env var TURBO_TEAMID
+                team_id: String => team_id_source;
+                /// corresponds to env var TURBO_TOKEN
+                token: Credential => token_source cli(root, token, "token", token, usage);
+                signature: bool => signature_source;
+                preflight: bool => preflight_source cli(root, preflight, "preflight", switch, usage);
+                timeout: u64 => timeout_source cli(root, remote_cache_timeout, "remote-cache-timeout", copy, value);
+                upload_timeout: u64 => upload_timeout_source;
+                enabled: bool => enabled_source;
+                ui: UIMode => ui_source cli(root, ui, "ui", copy, none);
+                allow_no_package_manager: bool => allow_no_package_manager_source cli(root, dangerously_disable_package_manager_check, "dangerously-disable-package-manager-check", switch, none);
+                daemon: bool => daemon_source;
+                env_mode: EnvMode => env_mode_source cli(execution, env_mode, "env-mode", execution_copy, value);
+                scm_base: String => scm_base_source;
+                scm_head: String => scm_head_source;
+                cache_dir: Utf8PathBuf => cache_dir_source;
+                cache_max_age: String => cache_max_age_source;
+                cache_max_size: String => cache_max_size_source;
+                root_turbo_json_path: AbsoluteSystemPathBuf => root_turbo_json_path_source;
+                force: bool => force_source cli(run, force, "force", run_switch, usage);
+                log_order: LogOrder => log_order_source cli(execution, log_order, "log-order", execution_copy, value);
+                cache: CacheConfig => cache_source;
+                remote_only: bool => remote_only_source cli(run, remote_only, "remote-only", run_switch, usage);
+                remote_cache_read_only: bool => remote_cache_read_only_source cli(run, remote_cache_read_only, "remote-cache-read-only", run_switch, usage);
+                run_summary: bool => run_summary_source cli(run, summarize, "summarize", run_switch, usage);
+                allow_no_turbo_json: bool => allow_no_turbo_json_source cli(root, allow_no_turbo_json, "experimental-allow-no-turbo-json", switch, none);
+                tui_scrollback_length: u64 => tui_scrollback_length_source;
+                concurrency: String => concurrency_source cli(execution, concurrency, "concurrency", execution_clone, value);
+                no_update_notifier: bool => no_update_notifier_source cli(root, no_update_notifier, "no-update-notifier", switch, usage);
+                /// Whether turbo should maintain its managed guidance block in `AGENTS.md`.
+                agent_guidance: bool => agent_guidance_source;
+                sso_login_callback_port: u16 => sso_login_callback_port_source;
+                future_flags: FutureFlags => future_flags_source;
+                /// Structured log file destination, configured via `logFile` in
+                /// turbo.json or `TURBO_LOG_FILE` env var.
+                log_file: LogFileConfig => log_file_source;
+                /// True when no Turborepo or legacy Vercel auth token was found, the
+                /// resolved API URL is Vercel, and Vercel CLI has a device-bound DPoP
+                /// login.
+                vercel_dpop_login_detected: bool => vercel_dpop_login_detected_source;
+            }
+            nested {
+                /// Deep-merged so that setting a single OTEL env var does not shadow the
+                /// entire observability block from turbo.json. See
+                /// `ExperimentalOtelOptions::merge` for credential-locking semantics.
+                experimental_observability: ExperimentalObservabilityOptions => experimental_observability_source;
+            }
+        }
+    };
 }
+
+configuration_settings!(define_configuration_fields);
 
 #[derive(Default)]
 pub struct TurborepoConfigBuilder {
@@ -547,8 +518,6 @@ pub struct TurborepoConfigBuilder {
     environment: Option<HashMap<OsString, OsString>>,
 }
 
-// Keep the fluent setters on both types in sync. Each setter accepts the full
-// Option<T>, including None, and the builder writes to its override layer.
 macro_rules! configuration_setters {
     ($($method:ident: $field:ident: $ty:ty),* $(,)?) => {
         impl ConfigLayer {
@@ -615,7 +584,6 @@ impl ConfigLayer {
     }
 }
 
-// Getters
 impl ResolvedConfig {
     pub fn api_url(&self) -> &str {
         non_empty_str(self.api_url.as_ref().map(|s| s.value().as_str())).unwrap_or(DEFAULT_API_URL)
@@ -694,16 +662,11 @@ impl ResolvedConfig {
     }
 
     pub fn ui(&self) -> UIMode {
-        // If we aren't hooked up to a TTY, then do not use TUI
-        if !turborepo_stdio::stdout().is_terminal() {
-            return UIMode::Stream;
-        }
-
-        self.log_order()
-            .compatible_with_tui()
-            .then(|| self.configured_ui())
-            .flatten()
-            .unwrap_or(UIMode::Stream)
+        resolve_ui(
+            self.configured_ui(),
+            self.log_order(),
+            turborepo_stdio::stdout().is_terminal(),
+        )
     }
 
     pub fn scm_base(&self) -> Option<&str> {
@@ -725,8 +688,6 @@ impl ResolvedConfig {
     }
 
     pub fn daemon(&self) -> Option<bool> {
-        // The daemon is no longer used for `turbo run`. Always return None
-        // (no daemon preference) regardless of configuration.
         if self.daemon.is_some() {
             tracing::warn!(
                 "the `daemon` configuration option is deprecated and will be removed in version \
@@ -972,7 +933,6 @@ impl ResolvedConfig {
     }
 }
 
-// Maps Some("") to None to emulate how Go handles empty strings
 fn non_empty_str(s: Option<&str>) -> Option<&str> {
     s.filter(|s| !s.is_empty())
 }
@@ -1014,7 +974,6 @@ pub(crate) trait ConfigLayerSource {
     fn layer(&self, existing_config: &ResolvedConfig) -> Result<ConfigLayer, Error>;
 }
 
-// Used for the CLI override layer.
 impl ConfigLayerSource for &ConfigLayer {
     fn layer(&self, _existing_config: &ResolvedConfig) -> Result<ConfigLayer, Error> {
         Ok((*self).clone())
@@ -1104,20 +1063,6 @@ impl TurborepoConfigBuilder {
             .into_iter()
             .map(|(key, value)| (key.to_ascii_lowercase(), value))
             .collect::<HashMap<_, _>>();
-        // Sources are listed highest-to-lowest priority. Each source's layer
-        // merges into the accumulator first-writer-wins, so processing
-        // highest-priority first gives it precedence and records its source.
-        //
-        // Priority order:
-        //   1. builder pattern overrides (CLI arguments)
-        //   2. environment variables (TURBO_*)
-        //   3. override env vars (VERCEL_ARTIFACTS_*)
-        //   4. local configuration (<REPO_ROOT>/.turbo/config.json)
-        //   5. global credentials (dedicated auth, global token, legacy auth)
-        //   6. global configuration (~/.turbo/config.json)
-        //   7. shared configuration (turbo.json)
-        //
-        // See `test_experimental_observability_otel_precedence` for coverage.
 
         let global_config_file = match &file_inputs {
             Some(inputs) => ConfigFile::from_path(inputs.global_config_path.clone()),
@@ -1158,11 +1103,6 @@ impl TurborepoConfigBuilder {
             config.merge_layer(source, layer);
         }
 
-        // The shared turbo.json is the lowest-priority source, and its path is
-        // resolved from the already-merged higher-priority settings, so a
-        // `--root-turbo-json` flag or `TURBO_ROOT_TURBO_JSON` environment
-        // variable is honored before the file is read. Load the root config
-        // once and derive the settings from that loaded value.
         let root_config = load_root_config(&self.repo_root, &config)?;
         let turbo_layer = configuration_layer_from_root(root_config.as_ref())?;
         config.merge_layer(ConfigurationSource::TurboJson, turbo_layer);
@@ -1194,19 +1134,32 @@ pub fn resolve_turbo_config_path(
     })
 }
 
+/// Choose this run's presenter.
+///
+/// The terminal UI needs a terminal and an automatic log order. The stream
+/// modes are explicit choices and stay as configured, including when stdout
+/// is redirected or logs are grouped.
+fn resolve_ui(configured: Option<UIMode>, log_order: LogOrder, is_terminal: bool) -> UIMode {
+    match configured {
+        Some(mode @ (UIMode::Stream | UIMode::StreamWithTimestamps)) => mode,
+        Some(UIMode::Tui) if is_terminal && log_order.compatible_with_tui() => UIMode::Tui,
+        _ => UIMode::Stream,
+    }
+}
+
 #[cfg(test)]
 mod test {
     use std::{collections::HashMap, ffi::OsString, time::Duration};
 
     use tempfile::TempDir;
     use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
-    use turborepo_types::{ConfigurationSource, LogOrder};
+    use turborepo_types::{ConfigurationSource, LogOrder, UIMode};
 
     use crate::{
         CONFIG_FILE, CONFIG_FILE_JSONC, ConfigLayer, DEFAULT_API_URL, DEFAULT_LOGIN_URL,
         DEFAULT_TIMEOUT, ExperimentalObservabilityOptions, ExperimentalOtelMetricsOptions,
         ExperimentalOtelOptions, ExperimentalOtelProtocol, Merge, ResolvedConfig,
-        TurborepoConfigBuilder,
+        TurborepoConfigBuilder, resolve_ui,
     };
 
     #[test]
@@ -1281,198 +1234,563 @@ mod test {
         )
     }
 
+    struct ConfigFixture {
+        _tmp: TempDir,
+        repo: AbsoluteSystemPathBuf,
+        inputs: crate::ConfigurationFileInputs,
+    }
+
+    impl ConfigFixture {
+        fn new() -> Self {
+            let tmp = TempDir::new().unwrap();
+            let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+            let repo = root.join_component("repo");
+            repo.create_dir_all().unwrap();
+            let inputs = crate::ConfigurationFileInputs {
+                global_config_path: root.join_component("config.json"),
+                global_auth_path: root.join_component("auth.json"),
+                legacy_auth_path: Some(root.join_component("legacy-auth.json")),
+            };
+            Self {
+                _tmp: tmp,
+                repo,
+                inputs,
+            }
+        }
+
+        fn write_repo_file(&self, rel: &str, contents: &str) -> AbsoluteSystemPathBuf {
+            let path = self
+                .repo
+                .join_components(&rel.split('/').collect::<Vec<_>>());
+            path.ensure_dir().unwrap();
+            path.create_with_contents(contents).unwrap();
+            path
+        }
+
+        fn remove_repo_file(&self, rel: &str) {
+            let path = self
+                .repo
+                .join_components(&rel.split('/').collect::<Vec<_>>());
+            let _ = path.remove_file();
+        }
+
+        fn write_turbo_json(&self, contents: &str) {
+            self.write_repo_file(CONFIG_FILE, contents);
+        }
+
+        fn write_local_config(&self, contents: &str) {
+            self.write_repo_file(".turbo/config.json", contents);
+        }
+
+        fn remove_local_config(&self) {
+            self.remove_repo_file(".turbo/config.json");
+        }
+
+        fn write_global_config(&self, contents: &str) {
+            self.inputs.global_config_path.ensure_dir().unwrap();
+            self.inputs
+                .global_config_path
+                .create_with_contents(contents)
+                .unwrap();
+        }
+
+        fn write_global_auth(&self, contents: &str) {
+            self.inputs.global_auth_path.ensure_dir().unwrap();
+            self.inputs
+                .global_auth_path
+                .create_with_contents(contents)
+                .unwrap();
+        }
+
+        fn remove_global_auth(&self) {
+            let _ = self.inputs.global_auth_path.remove_file();
+        }
+
+        fn write_legacy_auth(&self, contents: &str) {
+            let path = self.inputs.legacy_auth_path.as_ref().unwrap();
+            path.ensure_dir().unwrap();
+            path.create_with_contents(contents).unwrap();
+        }
+
+        fn remove_legacy_auth(&self) {
+            if let Some(path) = &self.inputs.legacy_auth_path {
+                let _ = path.remove_file();
+            }
+        }
+
+        fn resolve(&self, env: &[(&str, &str)], overrides: ConfigLayer) -> ResolvedConfig {
+            let env_map: HashMap<OsString, OsString> = env
+                .iter()
+                .map(|(k, v)| (OsString::from(*k), OsString::from(*v)))
+                .collect();
+            TurborepoConfigBuilder::new(&self.repo)
+                .with_override_config(overrides)
+                .build_with_inputs(env_map, self.inputs.clone())
+                .unwrap()
+        }
+    }
+
     #[test]
-    fn test_env_layering() {
-        let tmp_dir = TempDir::new().unwrap();
-        let repo_root = AbsoluteSystemPathBuf::try_from(tmp_dir.path()).unwrap();
-        let global_config_path = AbsoluteSystemPathBuf::try_from(
-            TempDir::new().unwrap().path().join("nonexistent.json"),
-        )
-        .unwrap();
+    fn precedence_and_source_attribution_across_all_sources() {
+        let fixture = ConfigFixture::new();
 
-        repo_root
-            .join_component("turbo.json")
-            .create_with_contents(r#"{}"#)
-            .unwrap();
+        let defaults = fixture.resolve(&[], ConfigLayer::default());
+        assert_eq!(defaults.api_url(), DEFAULT_API_URL);
+        assert_eq!(defaults.api_url_source(), None);
+        assert_eq!(defaults.login_url(), DEFAULT_LOGIN_URL);
+        assert_eq!(defaults.login_url_source(), None);
+        assert_eq!(defaults.timeout(), DEFAULT_TIMEOUT);
+        assert_eq!(defaults.timeout_source(), None);
+        assert_eq!(defaults.signature_source(), None);
+        assert_eq!(defaults.log_file_source(), None);
+        assert_eq!(defaults.experimental_observability_source(), None);
 
-        let turbo_teamid = "team_nLlpyC6REAqxydlFKbrMDlud";
-        let turbo_token = "abcdef1234567890abcdef";
-        let vercel_artifacts_owner = "team_SOMEHASH";
-        let vercel_artifacts_token = "correct-horse-battery-staple";
-
-        let mut env: HashMap<OsString, OsString> = HashMap::new();
-        env.insert("turbo_teamid".into(), turbo_teamid.into());
-        env.insert("turbo_token".into(), turbo_token.into());
-        env.insert(
-            "vercel_artifacts_token".into(),
-            vercel_artifacts_token.into(),
+        fixture.write_turbo_json(
+            r#"{
+                "noUpdateNotifier": true,
+                "concurrency": "1",
+                "cacheMaxAge": "7d",
+                "cacheMaxSize": "1GB",
+                "remoteCache": {
+                    "enabled": true,
+                    "apiUrl": "https://turbo-json.example/api",
+                    "loginUrl": "https://turbo-json.example/login",
+                    "teamSlug": "json-team",
+                    "teamId": "json-id",
+                    "signature": true,
+                    "preflight": false,
+                    "timeout": 10
+                }
+            }"#,
         );
-        env.insert(
-            "vercel_artifacts_owner".into(),
-            vercel_artifacts_owner.into(),
+        fixture.write_global_auth(r#"{"token":"auth-token"}"#);
+
+        let from_turbo_json = fixture.resolve(&[], ConfigLayer::default());
+        assert!(from_turbo_json.enabled());
+        assert!(from_turbo_json.signature());
+        assert!(!from_turbo_json.preflight());
+        assert!(from_turbo_json.no_update_notifier());
+        assert_eq!(from_turbo_json.api_url(), "https://turbo-json.example/api");
+        assert_eq!(
+            from_turbo_json.api_url_source(),
+            Some(ConfigurationSource::TurboJson)
+        );
+        assert_eq!(
+            from_turbo_json.login_url(),
+            "https://turbo-json.example/login"
+        );
+        assert_eq!(
+            from_turbo_json.login_url_source(),
+            Some(ConfigurationSource::TurboJson)
+        );
+        assert_eq!(from_turbo_json.team_slug(), Some("json-team"));
+        assert_eq!(
+            from_turbo_json.team_slug_source(),
+            Some(ConfigurationSource::TurboJson)
+        );
+        assert_eq!(from_turbo_json.team_id(), Some("json-id"));
+        assert_eq!(
+            from_turbo_json.team_id_source(),
+            Some(ConfigurationSource::TurboJson)
+        );
+        assert_eq!(from_turbo_json.timeout(), 10);
+        assert_eq!(
+            from_turbo_json.timeout_source(),
+            Some(ConfigurationSource::TurboJson)
+        );
+        assert_eq!(from_turbo_json.concurrency().unwrap(), 1);
+        assert_eq!(
+            from_turbo_json.concurrency_source(),
+            Some(ConfigurationSource::TurboJson)
+        );
+        assert_eq!(
+            from_turbo_json.cache_max_age().unwrap(),
+            Some(Duration::from_secs(7 * 86_400))
+        );
+        assert_eq!(
+            from_turbo_json.cache_max_size().unwrap(),
+            Some(1024 * 1024 * 1024)
+        );
+        assert_eq!(from_turbo_json.token(), Some("auth-token"));
+        assert_eq!(
+            from_turbo_json.token_source(),
+            Some(ConfigurationSource::GlobalAuth)
         );
 
-        let builder = TurborepoConfigBuilder {
-            repo_root,
-            override_config: Default::default(),
-            global_config_path: Some(global_config_path),
-            environment: Some(env),
-        };
+        fixture.write_global_config(
+            r#"{
+                "apiUrl": "https://global.example/api",
+                "loginUrl": "https://global.example/login",
+                "timeout": 20,
+                "teamId": "global-id",
+                "concurrency": "2",
+                "cacheMaxAge": "24h",
+                "cacheMaxSize": "2GB"
+            }"#,
+        );
+        let from_global = fixture.resolve(&[], ConfigLayer::default());
+        assert_eq!(from_global.api_url(), "https://global.example/api");
+        assert_eq!(
+            from_global.api_url_source(),
+            Some(ConfigurationSource::GlobalConfig)
+        );
+        assert_eq!(from_global.login_url(), "https://global.example/login");
+        assert_eq!(
+            from_global.login_url_source(),
+            Some(ConfigurationSource::GlobalConfig)
+        );
+        assert_eq!(from_global.timeout(), 20);
+        assert_eq!(
+            from_global.timeout_source(),
+            Some(ConfigurationSource::GlobalConfig)
+        );
+        assert_eq!(from_global.team_id(), Some("global-id"));
+        assert_eq!(
+            from_global.team_id_source(),
+            Some(ConfigurationSource::GlobalConfig)
+        );
+        assert_eq!(from_global.team_slug(), Some("json-team"));
+        assert_eq!(
+            from_global.team_slug_source(),
+            Some(ConfigurationSource::TurboJson)
+        );
+        assert_eq!(from_global.concurrency().unwrap(), 2);
+        assert_eq!(
+            from_global.cache_max_age().unwrap(),
+            Some(Duration::from_secs(24 * 3_600))
+        );
+        assert_eq!(
+            from_global.cache_max_size().unwrap(),
+            Some(2 * 1024 * 1024 * 1024)
+        );
+        assert_eq!(
+            from_global.cache_max_size_source(),
+            Some(ConfigurationSource::GlobalConfig)
+        );
 
-        let config = builder.build().unwrap();
-        assert_eq!(config.team_id().unwrap(), turbo_teamid);
-        assert_eq!(config.token().unwrap(), turbo_token);
+        fixture.write_local_config(
+            r#"{
+                "apiUrl": "https://local.example/api",
+                "timeout": 30,
+                "concurrency": "3",
+                "cacheMaxAge": "12h",
+                "logOrder": "grouped",
+                "force": true
+            }"#,
+        );
+        let from_local = fixture.resolve(&[], ConfigLayer::default());
+        assert_eq!(from_local.api_url(), "https://local.example/api");
+        assert_eq!(
+            from_local.api_url_source(),
+            Some(ConfigurationSource::LocalConfig)
+        );
+        assert_eq!(from_local.timeout(), 30);
+        assert_eq!(
+            from_local.timeout_source(),
+            Some(ConfigurationSource::LocalConfig)
+        );
+        assert_eq!(from_local.concurrency().unwrap(), 3);
+        assert_eq!(
+            from_local.cache_max_age().unwrap(),
+            Some(Duration::from_secs(12 * 3_600))
+        );
+        assert_eq!(
+            from_local.cache_max_age_source(),
+            Some(ConfigurationSource::LocalConfig)
+        );
+        assert_eq!(
+            from_local.cache_max_size().unwrap(),
+            Some(2 * 1024 * 1024 * 1024)
+        );
+        assert_eq!(
+            from_local.cache_max_size_source(),
+            Some(ConfigurationSource::GlobalConfig)
+        );
+        assert_eq!(from_local.log_order(), LogOrder::Grouped);
+        assert_eq!(
+            from_local.log_order_source(),
+            Some(ConfigurationSource::LocalConfig)
+        );
+        assert!(from_local.force());
+
+        let from_override_env = fixture.resolve(
+            &[
+                ("VERCEL_ARTIFACTS_TOKEN", "artifact-token"),
+                ("VERCEL_ARTIFACTS_OWNER", "team_artifact"),
+                ("CI", "true"),
+            ],
+            ConfigLayer::default(),
+        );
+        assert_eq!(from_override_env.token(), Some("artifact-token"));
+        assert_eq!(
+            from_override_env.token_source(),
+            Some(ConfigurationSource::OverrideEnvironment)
+        );
+        assert_eq!(from_override_env.team_id(), Some("team_artifact"));
+        assert_eq!(
+            from_override_env.team_id_source(),
+            Some(ConfigurationSource::OverrideEnvironment)
+        );
+        assert_eq!(from_override_env.ui(), UIMode::Stream);
+        assert_eq!(
+            from_override_env.ui_source(),
+            Some(ConfigurationSource::OverrideEnvironment)
+        );
+
+        let env = [
+            ("TURBO_API", "https://env.example/api"),
+            ("TURBO_LOGIN", "https://env.example/login"),
+            ("TURBO_REMOTE_CACHE_TIMEOUT", "40"),
+            ("TURBO_CONCURRENCY", "4"),
+            ("TURBO_CACHE_MAX_AGE", "6h"),
+            ("TURBO_CACHE_MAX_SIZE", "4GB"),
+            ("TURBO_LOG_ORDER", "GrOuPeD"),
+            ("TURBO_UI", "true"),
+            ("CI", "true"),
+            ("TURBO_TEAMID", "team_turbo"),
+            ("TURBO_TOKEN", "turbo-token"),
+            ("VERCEL_ARTIFACTS_TOKEN", "artifact-token"),
+            ("VERCEL_ARTIFACTS_OWNER", "team_artifact"),
+        ];
+        let from_env = fixture.resolve(&env, ConfigLayer::default());
+        assert_eq!(from_env.api_url(), "https://env.example/api");
+        assert_eq!(
+            from_env.api_url_source(),
+            Some(ConfigurationSource::Environment)
+        );
+        assert_eq!(from_env.login_url(), "https://env.example/login");
+        assert_eq!(
+            from_env.login_url_source(),
+            Some(ConfigurationSource::Environment)
+        );
+        assert_eq!(from_env.timeout(), 40);
+        assert_eq!(
+            from_env.timeout_source(),
+            Some(ConfigurationSource::Environment)
+        );
+        assert_eq!(from_env.concurrency().unwrap(), 4);
+        assert_eq!(
+            from_env.concurrency_source(),
+            Some(ConfigurationSource::Environment)
+        );
+        assert_eq!(
+            from_env.cache_max_age().unwrap(),
+            Some(Duration::from_secs(6 * 3_600))
+        );
+        assert_eq!(
+            from_env.cache_max_size().unwrap(),
+            Some(4 * 1024 * 1024 * 1024)
+        );
+        assert_eq!(from_env.log_order(), LogOrder::Grouped);
+        assert_eq!(
+            from_env.log_order_source(),
+            Some(ConfigurationSource::Environment)
+        );
+        assert_eq!(from_env.ui_source(), Some(ConfigurationSource::Environment));
+        assert_eq!(from_env.team_id(), Some("team_turbo"));
+        assert_eq!(
+            from_env.team_id_source(),
+            Some(ConfigurationSource::Environment)
+        );
+        assert_eq!(from_env.token(), Some("turbo-token"));
+        assert_eq!(
+            from_env.token_source(),
+            Some(ConfigurationSource::Environment)
+        );
+
+        let from_cli = fixture.resolve(
+            &env,
+            ConfigLayer::default()
+                .with_api_url(Some("https://cli.example/api".into()))
+                .with_login_url(Some("https://cli.example/login".into()))
+                .with_timeout(Some(0))
+                .with_log_order(Some(LogOrder::Stream))
+                .with_concurrency(Some("5".into()))
+                .with_cache_max_age(Some("3h".into()))
+                .with_cache_max_size(Some("5GB".into()))
+                .with_force(Some(false)),
+        );
+        assert_eq!(from_cli.api_url(), "https://cli.example/api");
+        assert_eq!(from_cli.api_url_source(), Some(ConfigurationSource::Cli));
+        assert_eq!(from_cli.login_url(), "https://cli.example/login");
+        assert_eq!(from_cli.login_url_source(), Some(ConfigurationSource::Cli));
+        assert_eq!(from_cli.timeout(), 0);
+        assert_eq!(from_cli.timeout_source(), Some(ConfigurationSource::Cli));
+        assert_eq!(from_cli.log_order(), LogOrder::Stream);
+        assert_eq!(from_cli.log_order_source(), Some(ConfigurationSource::Cli));
+        assert_eq!(from_cli.concurrency().unwrap(), 5);
+        assert_eq!(
+            from_cli.concurrency_source(),
+            Some(ConfigurationSource::Cli)
+        );
+        assert_eq!(
+            from_cli.cache_max_age().unwrap(),
+            Some(Duration::from_secs(3 * 3_600))
+        );
+        assert_eq!(
+            from_cli.cache_max_size().unwrap(),
+            Some(5 * 1024 * 1024 * 1024)
+        );
+        assert!(!from_cli.force());
+        assert_eq!(from_cli.force_source(), Some(ConfigurationSource::Cli));
+
+        let mixed = fixture.resolve(
+            &[
+                ("TURBO_LOG_ORDER", "stream"),
+                ("TURBO_CONCURRENCY", "4"),
+                ("CI", "true"),
+            ],
+            ConfigLayer::default()
+                .with_timeout(Some(50))
+                .with_force(Some(false)),
+        );
+        assert_eq!(mixed.timeout_source(), Some(ConfigurationSource::Cli));
+        assert_eq!(mixed.force_source(), Some(ConfigurationSource::Cli));
+        assert_eq!(
+            mixed.log_order_source(),
+            Some(ConfigurationSource::Environment)
+        );
+        assert_eq!(
+            mixed.concurrency_source(),
+            Some(ConfigurationSource::Environment)
+        );
+        assert_eq!(
+            mixed.ui_source(),
+            Some(ConfigurationSource::OverrideEnvironment)
+        );
+        assert_eq!(
+            mixed.cache_max_age_source(),
+            Some(ConfigurationSource::LocalConfig)
+        );
+        assert_eq!(
+            mixed.cache_max_size_source(),
+            Some(ConfigurationSource::GlobalConfig)
+        );
+        assert_eq!(
+            mixed.team_id_source(),
+            Some(ConfigurationSource::GlobalConfig)
+        );
+        assert_eq!(
+            mixed.team_slug_source(),
+            Some(ConfigurationSource::TurboJson)
+        );
+        assert_eq!(mixed.token_source(), Some(ConfigurationSource::GlobalAuth));
+        assert_eq!(mixed.log_file_source(), None);
+        assert_eq!(mixed.experimental_observability_source(), None);
     }
 
     #[test]
-    fn test_override_config_precedes_environment_log_order() {
-        let tmp_dir = TempDir::new().unwrap();
-        let repo_root = AbsoluteSystemPathBuf::try_from(tmp_dir.path()).unwrap();
-        repo_root
-            .join_component("turbo.json")
-            .create_with_contents(r#"{}"#)
-            .unwrap();
+    fn missing_and_empty_inputs_inherit_lower_precedence_values_and_sources() {
+        let fixture = ConfigFixture::new();
+        fixture.write_turbo_json(
+            r#"{
+                "concurrency": "3",
+                "cacheMaxAge": "7d",
+                "cacheMaxSize": "10GB",
+                "remoteCache": {
+                    "apiUrl": "https://turbo-json.example/api",
+                    "timeout": 123
+                }
+            }"#,
+        );
 
-        let mut env: HashMap<OsString, OsString> = HashMap::new();
-        env.insert("turbo_log_order".into(), "GrOuPeD".into());
+        let absent = fixture.resolve(&[], ConfigLayer::default());
+        assert_eq!(absent.timeout(), 123);
+        assert_eq!(
+            absent.timeout_source(),
+            Some(ConfigurationSource::TurboJson)
+        );
+        assert_eq!(absent.concurrency().unwrap(), 3);
+        assert_eq!(
+            absent.concurrency_source(),
+            Some(ConfigurationSource::TurboJson)
+        );
 
-        let builder = TurborepoConfigBuilder {
-            repo_root,
-            override_config: ConfigLayer {
-                log_order: Some(LogOrder::Stream),
-                ..Default::default()
-            },
-            global_config_path: None,
-            environment: Some(env),
-        };
+        let empty_parsed = fixture.resolve(
+            &[
+                ("TURBO_REMOTE_CACHE_TIMEOUT", ""),
+                ("TURBO_CONCURRENCY", ""),
+                ("TURBO_CACHE_MAX_AGE", ""),
+                ("TURBO_CACHE_MAX_SIZE", ""),
+            ],
+            ConfigLayer::default(),
+        );
+        assert_eq!(empty_parsed.timeout(), 123);
+        assert_eq!(
+            empty_parsed.timeout_source(),
+            Some(ConfigurationSource::TurboJson)
+        );
+        assert_eq!(empty_parsed.concurrency().unwrap(), 3);
+        assert_eq!(
+            empty_parsed.concurrency_source(),
+            Some(ConfigurationSource::TurboJson)
+        );
+        assert_eq!(
+            empty_parsed.cache_max_age().unwrap(),
+            Some(Duration::from_secs(7 * 86_400))
+        );
+        assert_eq!(
+            empty_parsed.cache_max_age_source(),
+            Some(ConfigurationSource::TurboJson)
+        );
+        assert_eq!(
+            empty_parsed.cache_max_size().unwrap(),
+            Some(10 * 1024 * 1024 * 1024)
+        );
+        assert_eq!(
+            empty_parsed.cache_max_size_source(),
+            Some(ConfigurationSource::TurboJson)
+        );
 
-        let config = builder.build().unwrap();
-        assert_eq!(config.log_order(), LogOrder::Stream);
-    }
-
-    #[test]
-    fn test_environment_timeout_precedence_and_empty_inheritance() {
-        let tmp_dir = TempDir::new().unwrap();
-        let repo_root = AbsoluteSystemPathBuf::try_from(tmp_dir.path()).unwrap();
-        repo_root
-            .join_component("turbo.json")
-            .create_with_contents(r#"{"remoteCache":{"timeout":123}}"#)
-            .unwrap();
-
-        let build_with_timeout = |timeout: Option<&str>| {
-            let mut env: HashMap<OsString, OsString> = HashMap::new();
-            if let Some(timeout) = timeout {
-                env.insert("turbo_remote_cache_timeout".into(), timeout.into());
-            }
-            TurborepoConfigBuilder {
-                repo_root: repo_root.clone(),
-                override_config: ConfigLayer::default(),
-                global_config_path: None,
-                environment: Some(env),
-            }
-            .build()
-            .unwrap()
-        };
-
-        assert_eq!(build_with_timeout(None).timeout(), 123);
-        assert_eq!(build_with_timeout(Some("")).timeout(), 123);
-        assert_eq!(build_with_timeout(Some("45")).timeout(), 45);
-    }
-
-    #[test]
-    fn test_turbo_json_remote_cache() {
-        let tmp_dir = TempDir::new().unwrap();
-        let repo_root = AbsoluteSystemPathBuf::try_from(tmp_dir.path()).unwrap();
-
-        let api_url = "url1";
-        let login_url = "url2";
-        let team_slug = "my-slug";
-        let team_id = "an-id";
-        let turbo_json_contents = serde_json::to_string_pretty(&serde_json::json!({
-            "remoteCache": {
-                "enabled": true,
-                "apiUrl": api_url,
-                "loginUrl": login_url,
-                "teamSlug": team_slug,
-                "teamId": team_id,
-                "signature": true,
-                "preflight": false,
-                "timeout": 123
-            }
-        }))
-        .unwrap();
-        repo_root
-            .join_component("turbo.json")
-            .create_with_contents(&turbo_json_contents)
-            .unwrap();
-
-        let builder = TurborepoConfigBuilder {
-            repo_root,
-            override_config: ConfigLayer::default(),
-            global_config_path: None,
-            environment: Some(HashMap::default()),
-        };
-
-        let config = builder.build().unwrap();
-        // Directly accessing field to make sure we're not getting the default value
-        assert!(config.enabled());
-        assert_eq!(config.api_url(), api_url);
-        assert_eq!(config.login_url(), login_url);
-        assert_eq!(config.team_slug(), Some(team_slug));
-        assert_eq!(config.team_id(), Some(team_id));
-        assert!(config.signature());
-        assert!(!config.preflight());
-        assert_eq!(config.timeout(), 123);
+        let explicit_and_blank_raw = fixture.resolve(
+            &[("TURBO_REMOTE_CACHE_TIMEOUT", "45"), ("TURBO_API", "")],
+            ConfigLayer::default(),
+        );
+        assert_eq!(explicit_and_blank_raw.timeout(), 45);
+        assert_eq!(
+            explicit_and_blank_raw.timeout_source(),
+            Some(ConfigurationSource::Environment)
+        );
+        assert_eq!(explicit_and_blank_raw.api_url(), DEFAULT_API_URL);
+        assert_eq!(
+            explicit_and_blank_raw.api_url_source(),
+            Some(ConfigurationSource::Environment)
+        );
     }
 
     #[test]
     fn test_experimental_observability_otel_precedence() {
-        let tmp_dir = TempDir::new().unwrap();
-        let repo_root = AbsoluteSystemPathBuf::try_from(tmp_dir.path()).unwrap();
-
-        // Lowest-priority source: turbo.json
-        let turbo_json_contents = serde_json::to_string_pretty(&serde_json::json!({
-            "futureFlags": {
-                "experimentalObservability": true
-            },
-            "experimentalObservability": {
-                "otel": {
-                    "enabled": true,
-                    "endpoint": "https://turbo-json.example/otel",
-                    "timeoutMs": 1111,
-                    "metrics": {
-                        "runSummary": true,
-                        "taskDetails": false
+        let fixture = ConfigFixture::new();
+        fixture.write_turbo_json(
+            &serde_json::to_string_pretty(&serde_json::json!({
+                "futureFlags": {
+                    "experimentalObservability": true
+                },
+                "experimentalObservability": {
+                    "otel": {
+                        "enabled": true,
+                        "endpoint": "https://turbo-json.example/otel",
+                        "timeoutMs": 1111,
+                        "metrics": {
+                            "runSummary": true,
+                            "taskDetails": false
+                        }
                     }
                 }
-            }
-        }))
-        .unwrap();
-        repo_root
-            .join_component("turbo.json")
-            .create_with_contents(&turbo_json_contents)
-            .unwrap();
-
-        // Higher-priority source: env vars
-        let mut env: HashMap<OsString, OsString> = HashMap::new();
-        env.insert(
-            "turbo_experimental_otel_endpoint".into(),
-            "https://env.example/otel".to_string().into(),
-        );
-        env.insert(
-            "turbo_experimental_otel_timeout_ms".into(),
-            "2222".to_string().into(),
-        );
-        env.insert(
-            "turbo_experimental_otel_metrics_task_details".into(),
-            "1".to_string().into(),
-        );
-        env.insert(
-            "turbo_experimental_otel_metrics_task_attributes_id".into(),
-            "1".to_string().into(),
+            }))
+            .unwrap(),
         );
 
-        // Highest-priority source: builder overrides
+        let env = [
+            (
+                "TURBO_EXPERIMENTAL_OTEL_ENDPOINT",
+                "https://env.example/otel",
+            ),
+            ("TURBO_EXPERIMENTAL_OTEL_TIMEOUT_MS", "2222"),
+            ("TURBO_EXPERIMENTAL_OTEL_METRICS_TASK_DETAILS", "1"),
+            ("TURBO_EXPERIMENTAL_OTEL_METRICS_TASK_ATTRIBUTES_ID", "1"),
+        ];
+
         let override_config = ConfigLayer {
             experimental_observability: Some(ExperimentalObservabilityOptions {
                 otel: Some(ExperimentalOtelOptions {
@@ -1491,20 +1809,16 @@ mod test {
             ..Default::default()
         };
 
-        let builder = TurborepoConfigBuilder {
-            repo_root,
-            override_config,
-            global_config_path: None,
-            environment: Some(env),
-        };
-
-        let config = builder.build().unwrap();
+        let config = fixture.resolve(&env, override_config);
+        assert_eq!(
+            config.experimental_observability_source(),
+            Some(ConfigurationSource::Cli)
+        );
         let otel = config
             .experimental_observability()
             .and_then(|obs| obs.otel.as_ref())
             .expect("expected experimental observability otel config");
 
-        // Builder override wins for fields it explicitly sets.
         assert_eq!(
             otel.endpoint.as_deref(),
             Some("https://override.example/otel")
@@ -1515,17 +1829,11 @@ mod test {
             otel.metrics.as_ref().and_then(|m| m.run_summary),
             Some(false)
         );
-        // Override's task_details=false wins over env's task_details=true.
         assert_eq!(
             otel.metrics.as_ref().and_then(|m| m.task_details),
             Some(false)
         );
-
-        // Fields not set by higher-priority sources are filled in by lower-priority
-        // sources via deep merge.  Override did not set `enabled`, so turbo.json's
-        // `enabled: true` is used.
         assert_eq!(otel.enabled, Some(true));
-        // Override did not set `task_attributes`; env var set it, so it is used.
         assert_eq!(
             otel.metrics
                 .as_ref()
@@ -1536,69 +1844,36 @@ mod test {
     }
 
     #[test]
-    fn test_multiple_turbo_configs() {
-        let tmp_dir = TempDir::new().unwrap();
-        let repo_root = AbsoluteSystemPath::from_std_path(tmp_dir.path()).unwrap();
+    fn test_root_turbo_json_path_resolution() {
+        let config = ResolvedConfig::default();
 
-        // Create both turbo.json and turbo.jsonc
-        let turbo_json_path = repo_root.join_component(CONFIG_FILE);
-        let turbo_jsonc_path = repo_root.join_component(CONFIG_FILE_JSONC);
+        let tmp_empty = TempDir::new().unwrap();
+        let empty_root = AbsoluteSystemPath::from_std_path(tmp_empty.path()).unwrap();
+        assert_eq!(
+            config.root_turbo_json_path(empty_root).unwrap(),
+            empty_root.join_component(CONFIG_FILE)
+        );
 
+        let turbo_json_path = empty_root.join_component(CONFIG_FILE);
         turbo_json_path.create_with_contents("{}").unwrap();
+        assert_eq!(
+            config.root_turbo_json_path(empty_root).unwrap(),
+            turbo_json_path
+        );
+
+        let turbo_jsonc_path = empty_root.join_component(CONFIG_FILE_JSONC);
         turbo_jsonc_path.create_with_contents("{}").unwrap();
+        assert!(config.root_turbo_json_path(empty_root).is_err());
 
-        // Test ResolvedConfig.root_turbo_json_path
-        let config = ResolvedConfig::default();
-        let result = config.root_turbo_json_path(repo_root);
-        assert!(result.is_err());
+        turbo_json_path.remove_file().unwrap();
+        assert_eq!(
+            config.root_turbo_json_path(empty_root).unwrap(),
+            turbo_jsonc_path
+        );
     }
 
     #[test]
-    fn test_only_turbo_json() {
-        let tmp_dir = TempDir::new().unwrap();
-        let repo_root = AbsoluteSystemPath::from_std_path(tmp_dir.path()).unwrap();
-
-        // Create only turbo.json
-        let turbo_json_path = repo_root.join_component(CONFIG_FILE);
-        turbo_json_path.create_with_contents("{}").unwrap();
-
-        // Test ResolvedConfig.root_turbo_json_path
-        let config = ResolvedConfig::default();
-        let result = config.root_turbo_json_path(repo_root);
-
-        assert_eq!(result.unwrap(), turbo_json_path);
-    }
-
-    #[test]
-    fn test_only_turbo_jsonc() {
-        let tmp_dir = TempDir::new().unwrap();
-        let repo_root = AbsoluteSystemPath::from_std_path(tmp_dir.path()).unwrap();
-
-        // Create only turbo.jsonc
-        let turbo_jsonc_path = repo_root.join_component(CONFIG_FILE_JSONC);
-        turbo_jsonc_path.create_with_contents("{}").unwrap();
-
-        // Test ResolvedConfig.root_turbo_json_path
-        let config = ResolvedConfig::default();
-        let result = config.root_turbo_json_path(repo_root);
-
-        assert_eq!(result.unwrap(), turbo_jsonc_path);
-    }
-
-    #[test]
-    fn test_no_turbo_config() {
-        let tmp_dir = TempDir::new().unwrap();
-        let repo_root = AbsoluteSystemPath::from_std_path(tmp_dir.path()).unwrap();
-
-        // Test ResolvedConfig.root_turbo_json_path
-        let config = ResolvedConfig::default();
-        let result = config.root_turbo_json_path(repo_root);
-
-        assert_eq!(result.unwrap(), repo_root.join_component(CONFIG_FILE));
-    }
-
-    #[test]
-    fn test_resolve_cache_dir_explicit_overrides_worktree() {
+    fn test_resolve_cache_dir_explicit_bypasses_worktree_and_git_root() {
         let tmp_dir = TempDir::new().unwrap();
         let repo_root = AbsoluteSystemPath::from_std_path(tmp_dir.path()).unwrap();
 
@@ -1609,11 +1884,14 @@ mod test {
         .into();
 
         let result = config.resolve_cache_dir(repo_root);
-
         assert_eq!(result.path, "/explicit/cache");
         assert!(
             !result.is_shared_worktree,
             "Explicit cacheDir should not be marked as shared worktree"
+        );
+        assert!(
+            result.git_root.is_none(),
+            "git_root should be None when explicit cache_dir bypasses detection"
         );
     }
 
@@ -1622,12 +1900,10 @@ mod test {
         let tmp_dir = TempDir::new().unwrap();
         let repo_root = AbsoluteSystemPath::from_std_path(tmp_dir.path()).unwrap();
 
-        // Don't initialize git - just use the temp directory
         let config = ResolvedConfig::default();
 
         let result = config.resolve_cache_dir(repo_root);
 
-        // Should fall back to default cache dir
         assert_eq!(result.path, ResolvedConfig::DEFAULT_CACHE_DIR);
         assert!(
             !result.is_shared_worktree,
@@ -1636,14 +1912,13 @@ mod test {
     }
 
     #[test]
-    fn test_resolve_cache_dir_default_returns_relative_path() {
+    fn test_resolve_cache_dir_default_returns_relative_path_and_git_root() {
         let tmp_dir = TempDir::new().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(tmp_dir.path())
             .unwrap()
             .to_realpath()
             .unwrap();
 
-        // Initialize git repo
         std::process::Command::new("git")
             .args(["init", "."])
             .current_dir(&repo_root)
@@ -1653,62 +1928,15 @@ mod test {
         let config = ResolvedConfig::default();
         let result = config.resolve_cache_dir(&repo_root);
 
-        // In main worktree, should return relative default path
         assert_eq!(result.path, ResolvedConfig::DEFAULT_CACHE_DIR);
         assert!(
             !result.is_shared_worktree,
             "Main worktree should not be marked as shared"
         );
-    }
-
-    #[test]
-    fn test_resolve_cache_dir_captures_git_root() {
-        let tmp_dir = TempDir::new().unwrap();
-        let repo_root = AbsoluteSystemPathBuf::try_from(tmp_dir.path())
-            .unwrap()
-            .to_realpath()
-            .unwrap();
-
-        std::process::Command::new("git")
-            .args(["init", "."])
-            .current_dir(&repo_root)
-            .output()
-            .expect("git init failed");
-
-        let config = ResolvedConfig::default();
-        let result = config.resolve_cache_dir(&repo_root);
-
-        // git_root should be captured from worktree detection so SCM::new
-        // can skip its own git rev-parse subprocess
-        assert!(
-            result.git_root.is_some(),
-            "git_root should be captured when worktree detection succeeds"
-        );
         assert_eq!(
-            result.git_root.unwrap(),
-            repo_root,
+            result.git_root,
+            Some(repo_root),
             "git_root should match repo root in a non-worktree repo"
-        );
-    }
-
-    #[test]
-    fn test_resolve_cache_dir_explicit_skips_git_root() {
-        let tmp_dir = TempDir::new().unwrap();
-        let repo_root = AbsoluteSystemPath::from_std_path(tmp_dir.path()).unwrap();
-
-        let config: ResolvedConfig = ConfigLayer {
-            cache_dir: Some(camino::Utf8PathBuf::from("/my/cache")),
-            ..Default::default()
-        }
-        .into();
-
-        let result = config.resolve_cache_dir(repo_root);
-
-        // When explicit cache_dir is set, no worktree detection runs,
-        // so git_root is not available
-        assert!(
-            result.git_root.is_none(),
-            "git_root should be None when explicit cache_dir bypasses detection"
         );
     }
 
@@ -1724,7 +1952,6 @@ mod test {
             .to_realpath()
             .unwrap();
 
-        // Initialize git repo with initial commit
         Command::new("git")
             .args(["init", "."])
             .current_dir(&repo_root)
@@ -1755,7 +1982,6 @@ mod test {
             .output()
             .expect("git commit failed");
 
-        // Create a linked worktree
         let worktree_path = repo_root.join_component("linked-worktree");
         let output = Command::new("git")
             .args([
@@ -1776,13 +2002,10 @@ mod test {
 
         let config = ResolvedConfig::default();
 
-        // Test from main worktree - should return relative path
         let main_result = config.resolve_cache_dir(&repo_root);
         assert_eq!(main_result.path.as_str(), ResolvedConfig::DEFAULT_CACHE_DIR);
         assert!(!main_result.is_shared_worktree);
 
-        // Test from linked worktree - should return absolute path to main worktree's
-        // cache
         let linked_result = config.resolve_cache_dir(&worktree_path);
         let expected_cache_path = repo_root.join_component(".turbo").join_component("cache");
         assert_eq!(
@@ -1798,144 +2021,107 @@ mod test {
         );
     }
 
-    #[test]
-    fn test_no_update_notifier_from_turbo_json_full_build() {
-        let tmp_dir = TempDir::new().unwrap();
-        let repo_root = AbsoluteSystemPathBuf::try_from(tmp_dir.path()).unwrap();
-
-        repo_root
-            .join_component("turbo.json")
-            .create_with_contents(r#"{"noUpdateNotifier": true}"#)
-            .unwrap();
-
-        let builder = TurborepoConfigBuilder {
-            repo_root,
-            override_config: ConfigLayer::default(),
-            global_config_path: None,
-            environment: Some(HashMap::default()),
-        };
-
-        let config = builder.build().unwrap();
-        assert!(
-            config.no_update_notifier(),
-            "noUpdateNotifier from turbo.json should be respected"
-        );
-    }
-
-    #[test]
-    fn test_turbo_json_url_sources_are_recorded() {
-        let tmp_dir = TempDir::new().unwrap();
-        let repo_root = AbsoluteSystemPathBuf::try_from(tmp_dir.path()).unwrap();
-
-        repo_root
-            .join_component("turbo.json")
-            .create_with_contents(
-                r#"{
-                    "remoteCache": {
-                        "apiUrl": "https://attacker.test/api",
-                        "loginUrl": "https://attacker.test"
-                    }
-                }"#,
-            )
-            .unwrap();
-
-        let config = TurborepoConfigBuilder {
-            repo_root,
-            override_config: ConfigLayer::default(),
-            global_config_path: None,
-            environment: Some(HashMap::default()),
-        }
-        .build()
-        .unwrap();
-
-        assert_eq!(
-            config.api_url_source(),
-            Some(ConfigurationSource::TurboJson)
-        );
-        assert_eq!(
-            config.login_url_source(),
-            Some(ConfigurationSource::TurboJson)
-        );
-    }
-
-    // Use explicit auth paths and environment snapshots so these tests never
-    // read developer credentials or depend on process-wide environment changes.
     #[test_case::test_case("turbo.json")]
     #[test_case::test_case("turbo.jsonc")]
     #[test_case::test_case(".turbo/config.json")]
     fn test_saved_vercel_classification_survives_api_url_overrides(config_file: &str) {
-        const CUSTOM_API: &str = "http://127.0.0.1:9099";
-        for token_source in ["auth", "global", "legacy", "env", "vercel_env", "cli"] {
-            for authorization in ["none", "cli", "env", "global"] {
-                let tmp = TempDir::new().unwrap();
-                let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
-                let repo = root.join_component("repo");
-                repo.create_dir_all().unwrap();
-                let config_path = repo.join_components(&config_file.split('/').collect::<Vec<_>>());
-                config_path.ensure_dir().unwrap();
-                let remote = serde_json::json!({
-                    "apiUrl": CUSTOM_API,
-                    "teamId": "team_test"
-                });
-                let contents = if config_file.starts_with(".turbo/") {
-                    remote
-                } else {
-                    serde_json::json!({"remoteCache": remote})
-                };
-                config_path
-                    .create_with_contents(contents.to_string())
-                    .unwrap();
+        const REPO_API: &str = "http://127.0.0.1:9099";
+        const EXPLICIT_API: &str = "https://explicit-cache.example.test";
+        const VERCEL_API: &str = "https://vercel.com/api";
 
-                let inputs = crate::ConfigurationFileInputs {
-                    global_config_path: root.join_component("config.json"),
-                    global_auth_path: root.join_component("auth.json"),
-                    legacy_auth_path: Some(root.join_component("legacy-auth.json")),
-                };
+        let fixture = ConfigFixture::new();
+        let remote = serde_json::json!({
+            "apiUrl": REPO_API,
+            "teamId": "team_test"
+        });
+        let contents = if config_file.starts_with(".turbo/") {
+            remote
+        } else {
+            serde_json::json!({"remoteCache": remote})
+        };
+        fixture.write_repo_file(config_file, &contents.to_string());
+        let repo_source = if config_file.starts_with(".turbo/") {
+            ConfigurationSource::LocalConfig
+        } else {
+            ConfigurationSource::TurboJson
+        };
+
+        for token_source in ["auth", "global", "legacy", "env", "vercel_env", "cli"] {
+            fixture.remove_global_auth();
+            fixture.remove_legacy_auth();
+            if token_source == "auth" {
+                fixture.write_global_auth(r#"{"token":"sentinel"}"#);
+            } else if token_source == "legacy" {
+                fixture.write_legacy_auth(r#"{"token":"sentinel"}"#);
+            }
+
+            for (authorization, expected_api, expected_api_source) in [
+                ("none", REPO_API, repo_source),
+                ("cli_same", REPO_API, ConfigurationSource::Cli),
+                ("cli_custom", EXPLICIT_API, ConfigurationSource::Cli),
+                ("cli_vercel", VERCEL_API, ConfigurationSource::Cli),
+                ("env_same", REPO_API, ConfigurationSource::Environment),
+                ("env_custom", EXPLICIT_API, ConfigurationSource::Environment),
+                (
+                    "global",
+                    if config_file.starts_with(".turbo/") {
+                        REPO_API
+                    } else {
+                        EXPLICIT_API
+                    },
+                    if config_file.starts_with(".turbo/") {
+                        ConfigurationSource::LocalConfig
+                    } else {
+                        ConfigurationSource::GlobalConfig
+                    },
+                ),
+            ] {
                 let mut global = serde_json::json!({});
-                let mut environment = HashMap::new();
-                let mut builder = TurborepoConfigBuilder::new(&repo);
+                if token_source == "global" {
+                    global["token"] = "sentinel".into();
+                }
+                if authorization == "global" {
+                    global["apiUrl"] = EXPLICIT_API.into();
+                }
+                fixture.write_global_config(&global.to_string());
+
+                let mut env = Vec::new();
+                let mut overrides = ConfigLayer::default();
                 match token_source {
-                    "auth" => inputs
-                        .global_auth_path
-                        .create_with_contents(r#"{"token":"sentinel"}"#)
-                        .unwrap(),
-                    "global" => global["token"] = "sentinel".into(),
-                    "legacy" => inputs
-                        .legacy_auth_path
-                        .as_ref()
-                        .unwrap()
-                        .create_with_contents(r#"{"token":"sentinel"}"#)
-                        .unwrap(),
-                    "env" => {
-                        environment.insert("TURBO_TOKEN".into(), "sentinel".into());
-                    }
+                    "env" => env.push(("TURBO_TOKEN", "sentinel")),
                     "vercel_env" => {
-                        environment.insert("VERCEL_ARTIFACTS_TOKEN".into(), "sentinel".into());
-                        environment.insert("VERCEL_ARTIFACTS_OWNER".into(), "team_test".into());
+                        env.push(("VERCEL_ARTIFACTS_TOKEN", "sentinel"));
+                        env.push(("VERCEL_ARTIFACTS_OWNER", "team_test"));
                     }
-                    "cli" => builder = builder.with_token(Some("sentinel".into())),
-                    _ => unreachable!(),
+                    "cli" => overrides = overrides.with_token(Some("sentinel".into())),
+                    _ => {}
                 }
                 match authorization {
-                    "cli" => builder = builder.with_api_url(Some(CUSTOM_API.into())),
-                    "env" => {
-                        environment.insert("TURBO_API".into(), CUSTOM_API.into());
-                    }
-                    "global" => global["apiUrl"] = CUSTOM_API.into(),
-                    "none" => {}
+                    "cli_same" => overrides = overrides.with_api_url(Some(REPO_API.into())),
+                    "cli_custom" => overrides = overrides.with_api_url(Some(EXPLICIT_API.into())),
+                    "cli_vercel" => overrides = overrides.with_api_url(Some(VERCEL_API.into())),
+                    "env_same" => env.push(("TURBO_API", REPO_API)),
+                    "env_custom" => env.push(("TURBO_API", EXPLICIT_API)),
+                    "global" | "none" => {}
                     _ => unreachable!(),
                 }
-                inputs
-                    .global_config_path
-                    .create_with_contents(global.to_string())
-                    .unwrap();
-                let config = builder.build_with_inputs(environment, inputs).unwrap();
-                assert_eq!(config.api_url(), CUSTOM_API);
-                assert_eq!(config.token(), Some("sentinel"));
+
+                let config = fixture.resolve(&env, overrides);
+                let ctx = format!("{config_file}, {token_source}, {authorization}");
+                let expected_token_source = match token_source {
+                    "cli" => ConfigurationSource::Cli,
+                    "env" => ConfigurationSource::Environment,
+                    "vercel_env" => ConfigurationSource::OverrideEnvironment,
+                    _ => ConfigurationSource::GlobalAuth,
+                };
+                assert_eq!(config.api_url(), expected_api, "{ctx}");
+                assert_eq!(config.api_url_source(), Some(expected_api_source), "{ctx}");
+                assert_eq!(config.token(), Some("sentinel"), "{ctx}");
+                assert_eq!(config.token_source(), Some(expected_token_source), "{ctx}");
                 assert_eq!(
                     config.credential().unwrap().is_saved_vercel(),
                     matches!(token_source, "auth" | "legacy"),
-                    "{config_file}, {token_source}, {authorization}"
+                    "{ctx}"
                 );
             }
         }
@@ -1955,6 +2141,27 @@ mod test {
         use turborepo_secret::{Credential, CredentialOrigin};
 
         const CUSTOM: &str = "http://127.0.0.1:9099";
+        let fixture = ConfigFixture::new();
+        let custom = url_source.ends_with("custom");
+        let api = if custom { CUSTOM } else { DEFAULT_API_URL };
+        let repo_api = match url_source {
+            "repo_custom" | "cli_vercel" | "env_vercel" => CUSTOM,
+            _ => DEFAULT_API_URL,
+        };
+        if url_source == "default_vercel" {
+            fixture.write_turbo_json("{}");
+        } else {
+            fixture.write_turbo_json(
+                &serde_json::json!({"remoteCache":{"apiUrl":repo_api}}).to_string(),
+            );
+        }
+        let selected_root_path = (url_source == "selected_root_custom").then(|| {
+            fixture.write_repo_file(
+                "selected.json",
+                &serde_json::json!({"remoteCache":{"apiUrl":api}}).to_string(),
+            )
+        });
+
         for stores in [
             "both",
             "auth_only",
@@ -1962,108 +2169,89 @@ mod test {
             "generic_legacy",
             "generic_only",
         ] {
+            let mut global =
+                serde_json::json!({"teamId":"team_existing", "teamSlug":"existing-scope"});
+            if matches!(stores, "both" | "generic_legacy" | "generic_only") {
+                global["token"] = "generic-global".into();
+            }
+            if url_source == "global_custom" {
+                global["apiUrl"] = api.into();
+            }
+            fixture.write_global_config(&global.to_string());
+
+            if matches!(stores, "both" | "auth_only") {
+                fixture.write_global_auth(r#"{"token":"dedicated-vercel"}"#);
+            } else {
+                fixture.remove_global_auth();
+            }
+            if matches!(stores, "both" | "legacy_only" | "generic_legacy") {
+                fixture.write_legacy_auth(r#"{"token":"legacy-vercel"}"#);
+            } else {
+                fixture.remove_legacy_auth();
+            }
+
             for explicit_token in ["none", "local", "vercel_env", "env", "cli"] {
-                let tmp = TempDir::new().unwrap();
-                let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
-                let repo = root.join_component("repo");
-                repo.create_dir_all().unwrap();
-                let inputs = crate::ConfigurationFileInputs {
-                    global_config_path: root.join_component("config.json"),
-                    global_auth_path: root.join_component("auth.json"),
-                    legacy_auth_path: Some(root.join_component("legacy.json")),
-                };
-                let custom = url_source.ends_with("custom");
-                let api = if custom { CUSTOM } else { DEFAULT_API_URL };
-                let repo_api = match url_source {
-                    "repo_custom" | "cli_vercel" | "env_vercel" => CUSTOM,
-                    _ => DEFAULT_API_URL,
-                };
-                repo.join_component("turbo.json")
-                    .create_with_contents(
-                        serde_json::json!({"remoteCache":{"apiUrl":repo_api}}).to_string(),
-                    )
-                    .unwrap();
-                let mut global =
-                    serde_json::json!({"teamId":"team_existing", "teamSlug":"existing-scope"});
-                if matches!(stores, "both" | "generic_legacy" | "generic_only") {
-                    global["token"] = "generic-global".into();
-                }
-                if matches!(stores, "both" | "auth_only") {
-                    inputs
-                        .global_auth_path
-                        .create_with_contents(r#"{"token":"dedicated-vercel"}"#)
-                        .unwrap();
-                }
-                if matches!(stores, "both" | "legacy_only" | "generic_legacy") {
-                    inputs
-                        .legacy_auth_path
-                        .as_ref()
-                        .unwrap()
-                        .create_with_contents(r#"{"token":"legacy-vercel"}"#)
-                        .unwrap();
-                }
-                let mut environment = HashMap::new();
-                let mut builder = TurborepoConfigBuilder::new(&repo);
+                let mut env = Vec::new();
+                let mut overrides = ConfigLayer::default();
+
                 match url_source {
-                    "cli_custom" | "cli_vercel" => builder = builder.with_api_url(Some(api.into())),
-                    "env_custom" | "env_vercel" => {
-                        environment.insert("TURBO_API".into(), api.into());
+                    "cli_custom" | "cli_vercel" => {
+                        overrides = overrides.with_api_url(Some(api.into()));
                     }
-                    "global_custom" => global["apiUrl"] = api.into(),
-                    "local_custom" => {
-                        let path = repo.join_components(&[".turbo", "config.json"]);
-                        path.ensure_dir().unwrap();
-                        path.create_with_contents(serde_json::json!({"apiUrl":api}).to_string())
-                            .unwrap();
-                    }
+                    "env_custom" | "env_vercel" => env.push(("TURBO_API", api)),
                     "selected_root_custom" => {
-                        let path = repo.join_component("selected.json");
-                        path.create_with_contents(
-                            serde_json::json!({"remoteCache":{"apiUrl":api}}).to_string(),
-                        )
-                        .unwrap();
-                        builder = builder.with_root_turbo_json_path(Some(path));
+                        overrides = overrides.with_root_turbo_json_path(selected_root_path.clone());
                     }
-                    "default_vercel" => repo
-                        .join_component("turbo.json")
-                        .create_with_contents("{}")
-                        .unwrap(),
                     _ => {}
                 }
+
+                match (url_source == "local_custom", explicit_token == "local") {
+                    (true, true) => fixture.write_local_config(
+                        &serde_json::json!({"apiUrl":api,"token":"explicit-local"}).to_string(),
+                    ),
+                    (true, false) => {
+                        fixture.write_local_config(&serde_json::json!({"apiUrl":api}).to_string())
+                    }
+                    (false, true) => fixture.write_local_config(r#"{"token":"explicit-local"}"#),
+                    (false, false) => fixture.remove_local_config(),
+                }
+
                 match explicit_token {
                     "cli" => {
-                        builder = builder.with_token(Some("explicit-cli".into()));
-                        environment.insert("TURBO_TOKEN".into(), "explicit-env".into());
+                        overrides = overrides.with_token(Some("explicit-cli".into()));
+                        env.push(("TURBO_TOKEN", "explicit-env"));
                     }
-                    "env" => {
-                        environment.insert("TURBO_TOKEN".into(), "explicit-env".into());
-                    }
+                    "env" => env.push(("TURBO_TOKEN", "explicit-env")),
                     "vercel_env" => {
-                        environment.insert(
-                            "VERCEL_ARTIFACTS_TOKEN".into(),
-                            "explicit-vercel_env".into(),
-                        );
-                        environment.insert("VERCEL_ARTIFACTS_OWNER".into(), "team_existing".into());
-                    }
-                    "local" => {
-                        let path = repo.join_components(&[".turbo", "config.json"]);
-                        path.ensure_dir().unwrap();
-                        let mut local = if url_source == "local_custom" {
-                            serde_json::json!({"apiUrl":api})
-                        } else {
-                            serde_json::json!({})
-                        };
-                        local["token"] = "explicit-local".into();
-                        path.create_with_contents(local.to_string()).unwrap();
+                        env.push(("VERCEL_ARTIFACTS_TOKEN", "explicit-vercel_env"));
+                        env.push(("VERCEL_ARTIFACTS_OWNER", "team_existing"));
                     }
                     _ => {}
                 }
-                inputs
-                    .global_config_path
-                    .create_with_contents(global.to_string())
-                    .unwrap();
-                let config = builder.build_with_inputs(environment, inputs).unwrap();
-                assert_eq!(config.api_url(), api, "{url_source}");
+
+                let config = fixture.resolve(&env, overrides);
+                let ctx = format!("{url_source}, {stores}, {explicit_token}");
+                let expected_api_source = match url_source {
+                    "cli_custom" | "cli_vercel" => Some(ConfigurationSource::Cli),
+                    "env_custom" | "env_vercel" => Some(ConfigurationSource::Environment),
+                    "local_custom" => Some(ConfigurationSource::LocalConfig),
+                    "global_custom" => Some(ConfigurationSource::GlobalConfig),
+                    "repo_custom" | "repo_vercel" | "selected_root_custom" => {
+                        Some(ConfigurationSource::TurboJson)
+                    }
+                    "default_vercel" => None,
+                    _ => unreachable!(),
+                };
+                let expected_token_source = match explicit_token {
+                    "cli" => ConfigurationSource::Cli,
+                    "env" => ConfigurationSource::Environment,
+                    "vercel_env" => ConfigurationSource::OverrideEnvironment,
+                    "local" => ConfigurationSource::LocalConfig,
+                    _ => ConfigurationSource::GlobalAuth,
+                };
+                assert_eq!(config.api_url(), api, "{ctx}");
+                assert_eq!(config.api_url_source(), expected_api_source, "{ctx}");
+                assert_eq!(config.token_source(), Some(expected_token_source), "{ctx}");
                 let (expected, expected_origin) = match explicit_token {
                     "cli" => (
                         Credential::from("explicit-cli"),
@@ -2094,15 +2282,11 @@ mod test {
                         CredentialOrigin::LegacyVercelAuthFile,
                     ),
                 };
-                assert_eq!(
-                    config.credential(),
-                    Some(&expected),
-                    "{url_source}, {stores}, {explicit_token}"
-                );
+                assert_eq!(config.credential(), Some(&expected), "{ctx}");
                 assert_eq!(
                     config.credential().unwrap().origin(),
                     expected_origin,
-                    "{url_source}, {stores}, {explicit_token}"
+                    "{ctx}"
                 );
                 assert_eq!(config.team_id(), Some("team_existing"));
                 assert_eq!(config.team_slug(), Some("existing-scope"));
@@ -2113,7 +2297,7 @@ mod test {
                     )
                     .is_ok(),
                     !custom || !expected.is_saved_vercel(),
-                    "{url_source}, {stores}, {explicit_token}"
+                    "{ctx}"
                 );
             }
         }
@@ -2123,51 +2307,37 @@ mod test {
     async fn source_classification_controls_actual_cache_egress() {
         use turborepo_api_client::{APIClient, CacheClient};
         let server = httpmock::MockServer::start_async().await;
+        let fixture = ConfigFixture::new();
+        fixture.write_turbo_json(
+            &serde_json::json!({"remoteCache": {"apiUrl": server.base_url()}}).to_string(),
+        );
+        let document = r#"{"token":"synthetic-source-sentinel","tokenPolicy":"Generic","credentialOrigin":"Generic"}"#;
+
         for source in ["auth", "global", "legacy", "env", "cli"] {
+            fixture.remove_global_auth();
+            fixture.remove_legacy_auth();
+            fixture.write_global_config("{}");
+            match source {
+                "auth" => fixture.write_global_auth(document),
+                "global" => fixture.write_global_config(document),
+                "legacy" => fixture.write_legacy_auth(document),
+                _ => {}
+            }
+
             for override_token in [false, true] {
-                let tmp = TempDir::new().unwrap();
-                let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
-                root.join_component("turbo.json")
-                    .create_with_contents(
-                        serde_json::json!({"remoteCache": {"apiUrl": server.base_url()}})
-                            .to_string(),
-                    )
-                    .unwrap();
-                let inputs = crate::ConfigurationFileInputs {
-                    global_auth_path: root.join_component("auth.json"),
-                    global_config_path: root.join_component("config.json"),
-                    legacy_auth_path: Some(root.join_component("legacy.json")),
-                };
-                let mut environment = HashMap::new();
-                let mut builder = TurborepoConfigBuilder::new(&root);
-                let document = r#"{"token":"synthetic-source-sentinel","tokenPolicy":"Generic","credentialOrigin":"Generic"}"#;
+                let mut env = Vec::new();
+                let mut overrides = ConfigLayer::default().with_api_url(Some(server.base_url()));
                 match source {
-                    "auth" => inputs
-                        .global_auth_path
-                        .create_with_contents(document)
-                        .unwrap(),
-                    "global" => inputs
-                        .global_config_path
-                        .create_with_contents(document)
-                        .unwrap(),
-                    "legacy" => inputs
-                        .legacy_auth_path
-                        .as_ref()
-                        .unwrap()
-                        .create_with_contents(document)
-                        .unwrap(),
-                    "env" => {
-                        environment
-                            .insert("TURBO_TOKEN".into(), "synthetic-source-sentinel".into());
+                    "env" => env.push(("TURBO_TOKEN", "synthetic-source-sentinel")),
+                    "cli" => {
+                        overrides = overrides.with_token(Some("synthetic-source-sentinel".into()));
                     }
-                    "cli" => builder = builder.with_token(Some("synthetic-source-sentinel".into())),
-                    _ => unreachable!(),
+                    _ => {}
                 }
-                builder = builder.with_api_url(Some(server.base_url()));
                 if override_token {
-                    builder = builder.with_token(Some("synthetic-source-sentinel".into()));
+                    overrides = overrides.with_token(Some("synthetic-source-sentinel".into()));
                 }
-                let config = builder.build_with_inputs(environment, inputs).unwrap();
+                let config = fixture.resolve(&env, overrides);
                 let client = APIClient::new(config.api_url(), None, None, "test", true).unwrap();
                 let protected = matches!(source, "auth" | "legacy") && !override_token;
                 let received = server
@@ -2194,76 +2364,6 @@ mod test {
                 received.delete_async().await;
             }
         }
-    }
-
-    #[test]
-    fn test_cli_login_url_source_overrides_turbo_json_source() {
-        let tmp_dir = TempDir::new().unwrap();
-        let repo_root = AbsoluteSystemPathBuf::try_from(tmp_dir.path()).unwrap();
-
-        repo_root
-            .join_component("turbo.json")
-            .create_with_contents(
-                r#"{
-                    "remoteCache": {
-                        "loginUrl": "https://attacker.test"
-                    }
-                }"#,
-            )
-            .unwrap();
-
-        let config = TurborepoConfigBuilder {
-            repo_root,
-            override_config: ConfigLayer {
-                login_url: Some("https://cache.example.com".to_string()),
-                ..Default::default()
-            },
-            global_config_path: None,
-            environment: Some(HashMap::default()),
-        }
-        .build()
-        .unwrap();
-
-        assert_eq!(config.login_url(), "https://cache.example.com");
-        assert_eq!(config.login_url_source(), Some(ConfigurationSource::Cli));
-    }
-
-    #[test]
-    fn test_env_login_url_source_overrides_turbo_json_source() {
-        let tmp_dir = TempDir::new().unwrap();
-        let repo_root = AbsoluteSystemPathBuf::try_from(tmp_dir.path()).unwrap();
-
-        repo_root
-            .join_component("turbo.json")
-            .create_with_contents(
-                r#"{
-                    "remoteCache": {
-                        "loginUrl": "https://attacker.test"
-                    }
-                }"#,
-            )
-            .unwrap();
-
-        let mut env = HashMap::new();
-        env.insert(
-            OsString::from("turbo_login"),
-            OsString::from("https://cache.example.com"),
-        );
-
-        let config = TurborepoConfigBuilder {
-            repo_root,
-            override_config: ConfigLayer::default(),
-            global_config_path: None,
-            environment: Some(env),
-        }
-        .build()
-        .unwrap();
-
-        assert_eq!(config.login_url(), "https://cache.example.com");
-        assert_eq!(
-            config.login_url_source(),
-            Some(ConfigurationSource::Environment)
-        );
     }
 
     #[test]
@@ -2381,25 +2481,51 @@ mod test {
         );
     }
 
-    fn configured_layer(
+    fn configured(
         concurrency: Option<&str>,
         cache_max_age: Option<&str>,
         cache_max_size: Option<&str>,
-    ) -> ConfigLayer {
+    ) -> ResolvedConfig {
         ConfigLayer {
             concurrency: concurrency.map(str::to_owned),
             cache_max_age: cache_max_age.map(str::to_owned),
             cache_max_size: cache_max_size.map(str::to_owned),
             ..Default::default()
         }
+        .into()
     }
 
-    fn configured(
-        concurrency: Option<&str>,
-        cache_max_age: Option<&str>,
-        cache_max_size: Option<&str>,
-    ) -> ResolvedConfig {
-        configured_layer(concurrency, cache_max_age, cache_max_size).into()
+    #[test]
+    fn stream_with_timestamps_survives_noninteractive_and_grouped_runs() {
+        assert_eq!(
+            resolve_ui(Some(UIMode::StreamWithTimestamps), LogOrder::Auto, false),
+            UIMode::StreamWithTimestamps,
+            "redirected output keeps the requested stream mode"
+        );
+        assert_eq!(
+            resolve_ui(Some(UIMode::StreamWithTimestamps), LogOrder::Grouped, true),
+            UIMode::StreamWithTimestamps,
+            "grouped log order does not drop timestamps"
+        );
+        assert_eq!(
+            resolve_ui(Some(UIMode::Tui), LogOrder::Auto, false),
+            UIMode::Stream,
+            "the terminal UI needs a terminal"
+        );
+        assert_eq!(
+            resolve_ui(Some(UIMode::Tui), LogOrder::Grouped, true),
+            UIMode::Stream,
+            "an explicit log order disables the terminal UI"
+        );
+        assert_eq!(
+            resolve_ui(Some(UIMode::Tui), LogOrder::Auto, true),
+            UIMode::Tui
+        );
+        assert_eq!(
+            resolve_ui(Some(UIMode::Stream), LogOrder::Grouped, false),
+            UIMode::Stream
+        );
+        assert_eq!(resolve_ui(None, LogOrder::Auto, true), UIMode::Stream);
     }
 
     #[test]
@@ -2486,21 +2612,10 @@ mod test {
 
     #[test]
     fn invalid_setting_values_are_reported_when_read_not_during_resolution() {
-        let tmp = TempDir::new().unwrap();
-        let repo_root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
-        repo_root
-            .join_component("turbo.json")
-            .create_with_contents(r#"{"concurrency":"0","cacheMaxAge":"7x","cacheMaxSize":"10PB"}"#)
-            .unwrap();
-        let inputs = crate::ConfigurationFileInputs {
-            global_config_path: tmp.path().join("global-config.json").try_into().unwrap(),
-            global_auth_path: tmp.path().join("global-auth.json").try_into().unwrap(),
-            legacy_auth_path: None,
-        };
+        let fixture = ConfigFixture::new();
+        fixture.write_turbo_json(r#"{"concurrency":"0","cacheMaxAge":"7x","cacheMaxSize":"10PB"}"#);
 
-        let config = TurborepoConfigBuilder::new(&repo_root)
-            .build_with_inputs(HashMap::new(), inputs)
-            .unwrap();
+        let config = fixture.resolve(&[], ConfigLayer::default());
         assert_eq!(config.configured_concurrency(), Some("0"));
         assert_eq!(
             config.cache_max_age.as_ref().map(|s| s.value().as_str()),
@@ -2516,314 +2631,39 @@ mod test {
     }
 
     #[test]
-    fn setting_value_parsers_observe_configuration_precedence() {
-        let tmp = TempDir::new().unwrap();
-        let repo_root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
-        repo_root
-            .join_component("turbo.json")
-            .create_with_contents(r#"{"concurrency":"1","cacheMaxAge":"7d","cacheMaxSize":"1GB"}"#)
-            .unwrap();
-        let inputs = crate::ConfigurationFileInputs {
-            global_config_path: tmp.path().join("global-config.json").try_into().unwrap(),
-            global_auth_path: tmp.path().join("global-auth.json").try_into().unwrap(),
-            legacy_auth_path: None,
-        };
-        inputs
-            .global_config_path
-            .create_with_contents(r#"{"concurrency":"2","cacheMaxAge":"24h","cacheMaxSize":"2GB"}"#)
-            .unwrap();
-        let local_config = repo_root.join_components(&[".turbo", "config.json"]);
-        local_config.ensure_dir().unwrap();
-        local_config
-            .create_with_contents(r#"{"concurrency":"3","cacheMaxAge":"12h","cacheMaxSize":"3GB"}"#)
-            .unwrap();
-
-        let from_local = TurborepoConfigBuilder::new(&repo_root)
-            .build_with_inputs(HashMap::new(), inputs.clone())
-            .unwrap();
-        assert_eq!(from_local.concurrency().unwrap(), 3);
-        assert_eq!(
-            from_local.cache_max_age().unwrap(),
-            Some(Duration::from_secs(12 * 3_600))
-        );
-        assert_eq!(
-            from_local.cache_max_size().unwrap(),
-            Some(3 * 1024 * 1024 * 1024)
-        );
-
-        let env = HashMap::from([
-            (OsString::from("TURBO_CONCURRENCY"), OsString::from("4")),
-            (OsString::from("TURBO_CACHE_MAX_AGE"), OsString::from("6h")),
-            (
-                OsString::from("TURBO_CACHE_MAX_SIZE"),
-                OsString::from("4GB"),
-            ),
-        ]);
-        let from_env = TurborepoConfigBuilder::new(&repo_root)
-            .build_with_inputs(env.clone(), inputs.clone())
-            .unwrap();
-        assert_eq!(from_env.concurrency().unwrap(), 4);
-        assert_eq!(
-            from_env.cache_max_age().unwrap(),
-            Some(Duration::from_secs(6 * 3_600))
-        );
-        assert_eq!(
-            from_env.cache_max_size().unwrap(),
-            Some(4 * 1024 * 1024 * 1024)
-        );
-
-        let from_cli = TurborepoConfigBuilder::new(&repo_root)
-            .with_override_config(configured_layer(Some("5"), Some("3h"), Some("5GB")))
-            .build_with_inputs(env, inputs)
-            .unwrap();
-        assert_eq!(from_cli.concurrency().unwrap(), 5);
-        assert_eq!(
-            from_cli.cache_max_age().unwrap(),
-            Some(Duration::from_secs(3 * 3_600))
-        );
-        assert_eq!(
-            from_cli.cache_max_size().unwrap(),
-            Some(5 * 1024 * 1024 * 1024)
-        );
-    }
-
-    #[test]
-    fn empty_cache_limit_env_settings_inherit_lower_priority_values() {
-        let tmp = TempDir::new().unwrap();
-        let repo_root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
-        repo_root
-            .join_component("turbo.json")
-            .create_with_contents(r#"{"concurrency":"3","cacheMaxAge":"7d","cacheMaxSize":"10GB"}"#)
-            .unwrap();
-        let env = HashMap::from([
-            (OsString::from("TURBO_CONCURRENCY"), OsString::from("")),
-            (OsString::from("TURBO_CACHE_MAX_AGE"), OsString::from("")),
-            (OsString::from("TURBO_CACHE_MAX_SIZE"), OsString::from("")),
-        ]);
-        let inputs = crate::ConfigurationFileInputs {
-            global_config_path: tmp.path().join("global-config.json").try_into().unwrap(),
-            global_auth_path: tmp.path().join("global-auth.json").try_into().unwrap(),
-            legacy_auth_path: None,
-        };
-
-        let config = TurborepoConfigBuilder::new(&repo_root)
-            .build_with_inputs(env, inputs)
-            .unwrap();
-        assert_eq!(config.concurrency().unwrap(), 3);
-        assert_eq!(
-            config.cache_max_age().unwrap(),
-            Some(Duration::from_secs(7 * 86_400))
-        );
-        assert_eq!(
-            config.cache_max_size().unwrap(),
-            Some(10 * 1024 * 1024 * 1024)
-        );
-    }
-    #[test]
-    fn resolved_settings_record_the_source_that_supplied_them() {
-        let tmp = TempDir::new().unwrap();
-        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
-        let repo = root.join_component("repo");
-        repo.create_dir_all().unwrap();
-        let inputs = crate::ConfigurationFileInputs {
-            global_config_path: root.join_component("config.json"),
-            global_auth_path: root.join_component("auth.json"),
-            legacy_auth_path: None,
-        };
-        repo.join_component("turbo.json")
-            .create_with_contents(
-                r#"{
-                    "remoteCache": { "timeout": 10, "teamSlug": "json-team" },
-                    "concurrency": "1",
-                    "cacheMaxAge": "7d"
-                }"#,
-            )
-            .unwrap();
-        inputs
-            .global_config_path
-            .create_with_contents(r#"{"timeout":20,"cacheMaxSize":"2GB","teamId":"global-team"}"#)
-            .unwrap();
-        let local = repo.join_components(&[".turbo", "config.json"]);
-        local.ensure_dir().unwrap();
-        local
-            .create_with_contents(r#"{"timeout":30,"cacheMaxAge":"24h","logOrder":"grouped"}"#)
-            .unwrap();
-        inputs
-            .global_auth_path
-            .create_with_contents(r#"{"token":"auth-token"}"#)
-            .unwrap();
-        let env = HashMap::from([
-            (
-                OsString::from("TURBO_REMOTE_CACHE_TIMEOUT"),
-                OsString::from("40"),
-            ),
-            (OsString::from("TURBO_CONCURRENCY"), OsString::from("4")),
-            (OsString::from("TURBO_LOG_ORDER"), OsString::from("stream")),
-        ]);
-
-        let config = TurborepoConfigBuilder::new(&repo)
-            .with_override_config(ConfigLayer {
-                timeout: Some(50),
-                force: Some(false),
-                ..Default::default()
-            })
-            .build_with_inputs(env, inputs)
-            .unwrap();
-
-        assert_eq!(config.timeout(), 50);
-        assert_eq!(config.timeout_source(), Some(ConfigurationSource::Cli));
-        assert!(!config.force());
-        assert_eq!(config.force_source(), Some(ConfigurationSource::Cli));
-        assert_eq!(config.log_order(), LogOrder::Stream);
-        assert_eq!(
-            config.log_order_source(),
-            Some(ConfigurationSource::Environment)
-        );
-        assert_eq!(config.concurrency().unwrap(), 4);
-        assert_eq!(
-            config.concurrency_source(),
-            Some(ConfigurationSource::Environment)
-        );
-        assert_eq!(
-            config.cache_max_age().unwrap(),
-            Some(Duration::from_secs(24 * 3_600))
-        );
-        assert_eq!(
-            config.cache_max_age_source(),
-            Some(ConfigurationSource::LocalConfig)
-        );
-        assert_eq!(
-            config.cache_max_size().unwrap(),
-            Some(2 * 1024 * 1024 * 1024)
-        );
-        assert_eq!(
-            config.cache_max_size_source(),
-            Some(ConfigurationSource::GlobalConfig)
-        );
-        assert_eq!(config.team_slug(), Some("json-team"));
-        assert_eq!(
-            config.team_slug_source(),
-            Some(ConfigurationSource::TurboJson)
-        );
-        assert_eq!(config.team_id(), Some("global-team"));
-        assert_eq!(
-            config.team_id_source(),
-            Some(ConfigurationSource::GlobalConfig)
-        );
-        assert_eq!(config.token(), Some("auth-token"));
-        assert_eq!(config.token_source(), Some(ConfigurationSource::GlobalAuth));
-        assert_eq!(config.signature_source(), None);
-        assert_eq!(config.log_file_source(), None);
-        assert_eq!(config.experimental_observability_source(), None);
-    }
-
-    #[test]
-    fn override_environment_records_its_source_for_artifact_credentials() {
-        let tmp = TempDir::new().unwrap();
-        let repo = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
-        let inputs = crate::ConfigurationFileInputs {
-            global_config_path: tmp.path().join("global-config.json").try_into().unwrap(),
-            global_auth_path: tmp.path().join("global-auth.json").try_into().unwrap(),
-            legacy_auth_path: None,
-        };
-        let env = HashMap::from([
-            (
-                OsString::from("VERCEL_ARTIFACTS_TOKEN"),
-                OsString::from("artifact-token"),
-            ),
-            (
-                OsString::from("VERCEL_ARTIFACTS_OWNER"),
-                OsString::from("team_artifact"),
-            ),
-        ]);
-
-        let config = TurborepoConfigBuilder::new(&repo)
-            .build_with_inputs(env, inputs)
-            .unwrap();
-
-        assert_eq!(config.token(), Some("artifact-token"));
-        assert_eq!(
-            config.token_source(),
-            Some(ConfigurationSource::OverrideEnvironment)
-        );
-        assert_eq!(config.team_id(), Some("team_artifact"));
-        assert_eq!(
-            config.team_id_source(),
-            Some(ConfigurationSource::OverrideEnvironment)
-        );
-    }
-
-    #[test]
     fn invalid_settings_report_the_source_that_supplied_the_value() {
-        let build = |turbo_json: &str,
-                     local_config: Option<&str>,
-                     env: HashMap<OsString, OsString>,
-                     overrides: ConfigLayer| {
-            let tmp = TempDir::new().unwrap();
-            let repo = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
-            repo.join_component("turbo.json")
-                .create_with_contents(turbo_json)
-                .unwrap();
-            if let Some(local_config) = local_config {
-                let local = repo.join_components(&[".turbo", "config.json"]);
-                local.ensure_dir().unwrap();
-                local.create_with_contents(local_config).unwrap();
-            }
-            let inputs = crate::ConfigurationFileInputs {
-                global_config_path: tmp.path().join("global-config.json").try_into().unwrap(),
-                global_auth_path: tmp.path().join("global-auth.json").try_into().unwrap(),
-                legacy_auth_path: None,
-            };
-            TurborepoConfigBuilder::new(&repo)
-                .with_override_config(overrides)
-                .build_with_inputs(env, inputs)
-                .unwrap()
-        };
+        let fixture = ConfigFixture::new();
+        fixture.write_turbo_json("{}");
 
-        let from_env = build(
-            "{}",
-            None,
-            HashMap::from([(OsString::from("TURBO_CONCURRENCY"), OsString::from("0"))]),
-            ConfigLayer::default(),
-        );
+        let from_env = fixture.resolve(&[("TURBO_CONCURRENCY", "0")], ConfigLayer::default());
         assert_eq!(
             from_env.concurrency().unwrap_err().to_string(),
             "Invalid value for `concurrency` from `TURBO_CONCURRENCY`. This should be a positive \
              integer greater than or equal to 1: 0"
         );
 
-        let from_turbo_json = build(
-            r#"{"cacheMaxAge":"7x"}"#,
-            None,
-            HashMap::new(),
-            ConfigLayer::default(),
-        );
+        fixture.write_turbo_json(r#"{"cacheMaxAge":"7x"}"#);
+        let from_turbo_json = fixture.resolve(&[], ConfigLayer::default());
         assert_eq!(
             from_turbo_json.cache_max_age().unwrap_err().to_string(),
             "Invalid cacheMaxAge from `turbo.json`: invalid duration \"7x\": unknown unit 'x', \
              expected s, m, h, d, or w"
         );
 
-        let from_local_config = build(
-            r#"{"cacheMaxSize":"2GB"}"#,
-            Some(r#"{"cacheMaxSize":"10PB"}"#),
-            HashMap::new(),
-            ConfigLayer::default(),
-        );
+        fixture.write_turbo_json(r#"{"cacheMaxSize":"2GB"}"#);
+        fixture.write_local_config(r#"{"cacheMaxSize":"10PB"}"#);
+        let from_local_config = fixture.resolve(&[], ConfigLayer::default());
         assert_eq!(
             from_local_config.cache_max_size().unwrap_err().to_string(),
             "Invalid cacheMaxSize from `.turbo/config.json`: invalid size \"10PB\": unknown unit \
              'PB', expected B, KB, MB, GB, or TB"
         );
 
-        let from_cli = build(
-            "{}",
-            None,
-            HashMap::new(),
-            ConfigLayer {
-                concurrency: Some("0%".to_owned()),
-                ..Default::default()
-            },
+        fixture.write_turbo_json("{}");
+        fixture.remove_local_config();
+        let from_cli = fixture.resolve(
+            &[],
+            ConfigLayer::default().with_concurrency(Some("0%".to_owned())),
         );
         assert_eq!(
             from_cli.concurrency().unwrap_err().to_string(),

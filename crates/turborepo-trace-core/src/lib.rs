@@ -33,11 +33,7 @@
 //!
 //! Platforms: macOS and Linux only. Paths are raw bytes and need not be UTF-8.
 
-// Every public item is documented (the workspace lint, kept per crate here).
 #![warn(missing_docs)]
-
-// Unix only at run time: on other platforms the crate compiles (`os` has the
-// fallbacks) and `turbo trace` refuses to run.
 
 mod analyze;
 pub mod api;
@@ -46,11 +42,13 @@ pub mod boundary;
 pub mod debug;
 pub mod env;
 pub mod eval;
+pub mod fact;
 pub mod fs;
 pub mod fsx;
 pub mod glob;
 pub mod glob_regex;
 pub mod intern;
+pub mod jsonc;
 pub mod lang;
 pub mod lexkit;
 pub mod located;
@@ -63,6 +61,7 @@ pub mod os;
 pub mod output;
 pub mod platform;
 pub mod record;
+pub mod repo;
 pub mod resolve_path;
 mod sched;
 pub mod timing;
@@ -70,12 +69,13 @@ mod trace;
 
 pub use analyze::{AnalyzeInput, AnalyzedEdge, CachedExtraction, FILE_HEAD_BYTES, FileAnalysis};
 pub use boundary::PackageBoundary;
+pub use fact::Fact;
 pub use fs::DirCache;
 pub use fsx::Fsx;
 pub use intern::PathInterner;
 pub use lang::{
-    EnvRoot, ExtraEdge, ExtractCx, LangId, Language, LanguageSet, PackageIdentity, ProjectCx,
-    RefSink, Resolution, ResolveCx, Resolver,
+    EnvRoot, ExtraEdge, ExtractCx, LangId, LangTraits, Language, LanguageSet, ModuleRef,
+    PackageIdentity, ProjectCx, RefSink, Resolution, ResolveCx, Resolver,
 };
 pub use memo::Memo;
 pub use model::*;

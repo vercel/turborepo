@@ -1,28 +1,14 @@
-//! Shared, construction-scoped repository observation and contributor planning.
-//!
-//! The built-in ecosystems are declared once, in [`ecosystem_descriptors`], and
-//! a [`Registry`] is that list filtered down to the ones this invocation
-//! enables. Root recognition reads each enabled native adapter once; membership
-//! uses its lazy scope inventory, never full discovery. Optional JavaScript
-//! metadata is owned once by the root observation, not cloned into native
-//! contributor plans. Plans are immutable snapshots, not filesystem caches.
-//! Rebuild explicitly at process/config boundaries (notably shim -> CLI), and
-//! after graph-defining changes in watch mode; do not re-probe between root
-//! loading and graph building.
-
 pub mod javascript;
 
 use std::sync::{Arc, OnceLock};
 
-use serde_json::{Map, Value};
-use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_CONFIG_FILE_BYTES};
+use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 
 use crate::{
     bootstrap::javascript::ResolvedJavaScript,
     repo_files::RepoFiles,
     toolchain::{
-        self, DiscoveredPackageScopes, DiscoveredScopeKind, ProbeEnv, RepositoryContributor,
-        ToolchainId,
+        self, DiscoveredScopeKind, PackageManifest, ProbeEnv, RepositoryContributor, ToolchainId,
     },
 };
 
@@ -92,7 +78,7 @@ pub trait ToolchainBootstrap: Send + Sync {
     }
 }
 
-type ScopeInventory = Result<DiscoveredPackageScopes, Arc<toolchain::Error>>;
+type ScopeInventory = Result<crate::toolchain::DiscoveredPackageScopes, Arc<toolchain::Error>>;
 
 /// A recognized root and the contributor that can answer membership queries.
 ///
@@ -161,10 +147,9 @@ impl BootstrapWorkspace {
         if !self.root.contains(target) {
             return Ok(false);
         }
-        let inventory = self.inventory.get_or_init(|| {
-            futures::executor::block_on(self.contributor.discover_package_scopes())
-                .map_err(Arc::new)
-        });
+        let inventory = self
+            .inventory
+            .get_or_init(|| self.contributor.discover_package_scopes().map_err(Arc::new));
         let inventory = inventory.as_ref().map_err(|source| BootstrapError {
             toolchain: self.id(),
             path: self.manifest_path.clone(),
@@ -226,10 +211,16 @@ impl RepositoryBootstrap {
         let observed = javascript::JavaScriptBootstrap::observe(root, &self.repo_files);
         let (javascript, missing_javascript) = match observed {
             Ok(workspace) => (Some(workspace), None),
-            Err(crate::package_json::Error::Io(io))
+            Err(crate::package_json::Error::Io { source: io, .. })
                 if io.kind() == std::io::ErrorKind::NotFound =>
             {
-                (None, Some(crate::package_json::Error::Io(io)))
+                (
+                    None,
+                    Some(crate::package_json::Error::Io {
+                        operation: "observe",
+                        source: io,
+                    }),
+                )
             }
             Err(error) => return Err(error.into()),
         };
@@ -327,10 +318,6 @@ impl RootObservation {
         {
             return Err(error);
         }
-        // A native workspace may contain package.json solely for repository
-        // metadata. Keep JS-only validation unchanged, but do not manufacture a
-        // JavaScript graph participant (and require a JS package manager) for an
-        // otherwise native-only root.
         let has_native_workspace = !self.plan.native_workspaces.is_empty();
         let workspace = self
             .javascript
@@ -412,45 +399,10 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// Enable the built-in ecosystems identified by `enabled`.
-    /// Unknown IDs are ignored; register their implementation with
-    /// `with_adapter`. JavaScript is intentionally not a built-in bootstrap
-    /// adapter.
-    pub fn new(enabled: impl IntoIterator<Item = ToolchainId>) -> Self {
-        let enabled = enabled.into_iter().collect::<Vec<_>>();
+    /// Build a registry from this invocation's descriptors, in order.
+    pub fn from_descriptors(descriptors: impl IntoIterator<Item = EcosystemDescriptor>) -> Self {
         Self {
-            descriptors: ecosystem_descriptors()
-                .iter()
-                .filter(|descriptor| enabled.contains(&descriptor.id))
-                .cloned()
-                .collect(),
-        }
-    }
-
-    /// Interpret a `futureFlags` object, typed or already serialized. Only a
-    /// boolean `true` enables an ecosystem, and a value that does not serialize
-    /// to an object enables none; flag names live with the rest of each
-    /// ecosystem's declaration.
-    pub fn from_flags(flags: &impl serde::Serialize) -> Self {
-        let flags = serde_json::to_value(flags).ok();
-        let flags = flags.as_ref().and_then(Value::as_object);
-        Self {
-            descriptors: ecosystem_descriptors()
-                .iter()
-                .filter(|descriptor| flags.is_some_and(|flags| descriptor.enabled_by(flags)))
-                .cloned()
-                .collect(),
-        }
-    }
-
-    /// Enable every built-in ecosystem whose root manifest `dir` holds.
-    pub fn from_root_manifests(dir: &AbsoluteSystemPath) -> Self {
-        Self {
-            descriptors: ecosystem_descriptors()
-                .iter()
-                .filter(|descriptor| descriptor.defines_root(dir))
-                .cloned()
-                .collect(),
+            descriptors: descriptors.into_iter().collect(),
         }
     }
 
@@ -469,6 +421,7 @@ impl Registry {
                 id,
                 built_in: None,
                 adapter,
+                package_manifests: &[],
             }),
         }
         self
@@ -558,30 +511,57 @@ impl Registry {
 ///
 /// A descriptor carries the `futureFlags` key that switches the ecosystem on,
 /// the root manifest that defines its workspace, the wording of its opt-in
-/// diagnostic, and the adapter that recognizes that root. Callers iterate
+/// diagnostic, the adapter that recognizes that root, and the manifests that
+/// define package boundaries in file-oriented models. Callers iterate
 /// declarations instead of matching toolchain ids, so a new ecosystem needs no
 /// edit here or in them.
 #[derive(Clone)]
 pub struct EcosystemDescriptor {
     id: ToolchainId,
-    built_in: Option<BuiltIn>,
+    built_in: Option<EcosystemDeclaration>,
     adapter: Arc<dyn ToolchainBootstrap>,
+    package_manifests: &'static [PackageManifest],
 }
 
 /// The declarative half of a built-in ecosystem.
 #[derive(Clone, Copy)]
-struct BuiltIn {
-    future_flag: &'static str,
-    root_manifest: &'static str,
+pub struct EcosystemDeclaration {
+    pub future_flag: &'static str,
+    pub root_manifest: &'static str,
     /// How the root definition reads to a user, as in "a Cargo workspace".
-    root_description: &'static str,
+    pub root_description: &'static str,
     /// The support the flag switches on, as in "Cargo package".
-    support_noun: &'static str,
+    pub support_noun: &'static str,
     /// What become packages once enabled, as in "Rust crates".
-    member_noun: &'static str,
+    pub member_noun: &'static str,
 }
 
 impl EcosystemDescriptor {
+    pub fn new(
+        id: ToolchainId,
+        declaration: Option<EcosystemDeclaration>,
+        adapter: Arc<dyn ToolchainBootstrap>,
+    ) -> Self {
+        Self {
+            id,
+            built_in: declaration,
+            adapter,
+            package_manifests: &[],
+        }
+    }
+
+    /// Declares the manifests that define package boundaries in file-oriented
+    /// repository models.
+    pub fn with_package_manifests(mut self, manifests: &'static [PackageManifest]) -> Self {
+        self.package_manifests = manifests;
+        self
+    }
+
+    /// The manifests that define package boundaries for this ecosystem.
+    pub fn package_manifests(&self) -> &'static [PackageManifest] {
+        self.package_manifests
+    }
+
     pub fn id(&self) -> ToolchainId {
         self.id.clone()
     }
@@ -599,6 +579,24 @@ impl EcosystemDescriptor {
             .is_some_and(|built_in| dir.join_component(built_in.root_manifest).exists())
     }
 
+    /// Whether `dir` holds either this ecosystem's root manifest or any of its
+    /// declared package manifests.
+    pub fn has_any_manifest(&self, dir: &AbsoluteSystemPath) -> bool {
+        self.defines_root(dir)
+            || self
+                .package_manifests
+                .iter()
+                .any(|manifest| dir.join_component(manifest.file_name()).exists())
+    }
+
+    /// The repository-root-relative resolution lockfile owned by this
+    /// ecosystem's [`ResolutionDiff`], when it provides one.
+    pub fn resolution_file(&self) -> Option<String> {
+        self.adapter
+            .resolution_diff()
+            .map(|diff| diff.resolution_file().to_owned())
+    }
+
     /// The diagnostic for a filter that names a package this ecosystem would
     /// provide, when the repository defines its root but has not enabled it.
     /// `None` for an adapter registered without declarations.
@@ -613,598 +611,19 @@ impl EcosystemDescriptor {
             built_in.future_flag,
         ))
     }
-
-    fn enabled_by(&self, flags: &Map<String, Value>) -> bool {
-        self.built_in.is_some_and(|built_in| {
-            flags.get(built_in.future_flag).and_then(Value::as_bool) == Some(true)
-        })
-    }
-}
-
-/// Every built-in native ecosystem, in registration order. JavaScript is not
-/// listed: it has no bootstrap adapter and is always enabled.
-pub fn ecosystem_descriptors() -> &'static [EcosystemDescriptor] {
-    static DESCRIPTORS: OnceLock<Vec<EcosystemDescriptor>> = OnceLock::new();
-    DESCRIPTORS.get_or_init(|| {
-        vec![
-            EcosystemDescriptor {
-                id: ToolchainId::RUST,
-                built_in: Some(BuiltIn {
-                    future_flag: "experimentalCargoWorkspaces",
-                    root_manifest: crate::cargo::CARGO_TOML,
-                    root_description: "a Cargo workspace",
-                    support_noun: "Cargo package",
-                    member_noun: "Rust crates",
-                }),
-                adapter: Arc::new(RustBootstrap),
-            },
-            EcosystemDescriptor {
-                id: ToolchainId::PYTHON,
-                built_in: Some(BuiltIn {
-                    future_flag: "experimentalPythonWorkspaces",
-                    root_manifest: crate::uv::PYPROJECT_TOML,
-                    root_description: "a pyproject.toml",
-                    support_noun: "Python package",
-                    member_noun: "uv workspace members",
-                }),
-                adapter: Arc::new(PythonBootstrap),
-            },
-            EcosystemDescriptor {
-                id: ToolchainId::GO,
-                built_in: Some(BuiltIn {
-                    future_flag: "experimentalGoWorkspaces",
-                    root_manifest: crate::go::GO_WORK,
-                    root_description: "a go.work file",
-                    support_noun: "Go workspace",
-                    member_noun: "Go modules",
-                }),
-                adapter: Arc::new(GoBootstrap),
-            },
-        ]
-    })
-}
-
-struct RustBootstrap;
-
-impl ToolchainBootstrap for RustBootstrap {
-    fn id(&self) -> ToolchainId {
-        ToolchainId::RUST
-    }
-
-    fn probe(
-        &self,
-        dir: &AbsoluteSystemPath,
-    ) -> Result<Option<BootstrapWorkspace>, BootstrapError> {
-        let path = dir.join_component(crate::cargo::CARGO_TOML);
-        let error = |source| BootstrapError::new(self.id(), path.clone(), source);
-        let Some(contents) = path
-            .read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)
-            .map_err(|source| error(crate::cargo::Error::WorkspaceFileRead(source)))?
-        else {
-            return Ok(None);
-        };
-        // Match Cargo's in-process inventory parser, without expanding members.
-        let document: toml_edit::DocumentMut = contents
-            .parse()
-            .map_err(|source| error(crate::cargo::Error::ManifestParse(Box::new(source))))?;
-        let Some(workspace) = document.get("workspace") else {
-            return Ok(None);
-        };
-        if workspace.as_table().is_none() {
-            return Err(error(crate::cargo::Error::NotAWorkspace));
-        }
-        Ok(Some(BootstrapWorkspace::new(
-            dir.to_owned(),
-            path,
-            crate::cargo::CargoContributor::new(dir.to_owned()),
-        )))
-    }
-
-    fn contributor(
-        &self,
-        dir: &AbsoluteSystemPath,
-        options: ContributorOptions,
-    ) -> Option<Arc<dyn RepositoryContributor>> {
-        Some(crate::cargo::CargoContributor::new_with_options(
-            dir.to_owned(),
-            options.resolve_external_dependencies,
-            options.probe_env,
-        ))
-    }
-
-    fn resolution_diff(&self) -> Option<Arc<dyn crate::resolution_diff::ResolutionDiff>> {
-        Some(Arc::new(crate::cargo::CargoResolutionDiff))
-    }
-}
-
-struct PythonBootstrap;
-
-impl ToolchainBootstrap for PythonBootstrap {
-    fn id(&self) -> ToolchainId {
-        ToolchainId::PYTHON
-    }
-
-    fn probe(
-        &self,
-        dir: &AbsoluteSystemPath,
-    ) -> Result<Option<BootstrapWorkspace>, BootstrapError> {
-        let path = dir.join_component(crate::uv::PYPROJECT_TOML);
-        if !crate::uv::is_workspace_root(dir)
-            .map_err(|source| BootstrapError::new(self.id(), path.clone(), source))?
-        {
-            return Ok(None);
-        }
-        Ok(Some(BootstrapWorkspace::new(
-            dir.to_owned(),
-            path,
-            crate::uv::UvContributor::new(dir.to_owned()),
-        )))
-    }
-
-    fn contributor(
-        &self,
-        dir: &AbsoluteSystemPath,
-        options: ContributorOptions,
-    ) -> Option<Arc<dyn RepositoryContributor>> {
-        Some(crate::uv::UvContributor::new_with_probe_env(
-            dir.to_owned(),
-            options.probe_env,
-        ))
-    }
-
-    fn resolution_diff(&self) -> Option<Arc<dyn crate::resolution_diff::ResolutionDiff>> {
-        Some(Arc::new(crate::uv::UvResolutionDiff))
-    }
-}
-
-struct GoBootstrap;
-
-impl ToolchainBootstrap for GoBootstrap {
-    fn id(&self) -> ToolchainId {
-        ToolchainId::GO
-    }
-
-    fn probe(
-        &self,
-        dir: &AbsoluteSystemPath,
-    ) -> Result<Option<BootstrapWorkspace>, BootstrapError> {
-        let path = dir.join_component(crate::go::GO_WORK);
-        let Some(contents) = path
-            .read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)
-            .map_err(|source| {
-                BootstrapError::new(
-                    self.id(),
-                    path.clone(),
-                    crate::go::Error::ManifestRead {
-                        path: path.to_string(),
-                        source,
-                    },
-                )
-            })?
-        else {
-            return Ok(None);
-        };
-        // Share the inventory parser without checking members, their paths,
-        // secondary workspaces, or whether the member list is empty.
-        crate::go::validate_workspace_root(&contents, &path)
-            .map_err(|source| BootstrapError::new(self.id(), path.clone(), source))?;
-        Ok(Some(BootstrapWorkspace::new(
-            dir.to_owned(),
-            path,
-            crate::go::GoContributor::new(dir.to_owned()),
-        )))
-    }
-
-    fn contributor(
-        &self,
-        dir: &AbsoluteSystemPath,
-        options: ContributorOptions,
-    ) -> Option<Arc<dyn RepositoryContributor>> {
-        Some(crate::go::GoContributor::new_with_probe_env(
-            dir.to_owned(),
-            options.probe_env,
-        ))
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use test_case::test_case;
-
     use super::*;
-    use crate::toolchain::{
-        DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackageScope, WorkspaceRoot,
-    };
+    use crate::toolchain::{DiscoveredPackageScope, DiscoveredPackageScopes, WorkspaceRoot};
 
     fn write(root: &AbsoluteSystemPath, path: &str, contents: &str) {
         let path = AbsoluteSystemPathBuf::from_unknown(root, path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         path.create_with_contents(contents).unwrap();
-    }
-
-    fn fixture(root: &AbsoluteSystemPath, id: &ToolchainId) -> &'static str {
-        if *id == ToolchainId::RUST {
-            write(
-                root,
-                "Cargo.toml",
-                "[workspace]\nmembers = [\"members/*\"]\nexclude = \
-                 [\"members/excluded\"]\n[workspace.metadata]\nname = \"workspace\"\n",
-            );
-            for member in ["owned", "excluded"] {
-                write(
-                    root,
-                    &format!("members/{member}/Cargo.toml"),
-                    &format!("[package]\nname = \"{member}\"\nversion = \"0.1.0\"\n"),
-                );
-            }
-            "Cargo.toml"
-        } else if *id == ToolchainId::PYTHON {
-            write(
-                root,
-                "pyproject.toml",
-                "[tool.uv.workspace]\nmembers = [\"members/*\"]\nexclude = \
-                 [\"members/excluded\"]\n[tool.turbo]\nname = \"workspace\"\n",
-            );
-            for member in ["owned", "excluded"] {
-                write(
-                    root,
-                    &format!("members/{member}/pyproject.toml"),
-                    &format!("[project]\nname = \"{member}\"\nversion = \"0.1.0\"\n"),
-                );
-            }
-            "pyproject.toml"
-        } else {
-            write(root, "go.work", "go 1.22\nuse (\n ./members/owned\n)\n");
-            for member in ["owned", "excluded"] {
-                write(
-                    root,
-                    &format!("members/{member}/go.mod"),
-                    &format!("module example.com/{member}\ngo 1.22\n"),
-                );
-            }
-            "go.work"
-        }
-    }
-
-    #[test_case(ToolchainId::RUST, None; "rust_without_package_json")]
-    #[test_case(ToolchainId::PYTHON, None; "python_without_package_json")]
-    #[test_case(ToolchainId::GO, None; "go_without_package_json")]
-    #[test_case(ToolchainId::RUST, Some(r#"{"name":"unrelated"}"#); "rust_with_irrelevant_package_json")]
-    #[test_case(ToolchainId::PYTHON, Some(r#"{"name":"unrelated"}"#); "python_with_irrelevant_package_json")]
-    #[test_case(ToolchainId::GO, Some(r#"{"name":"unrelated"}"#); "go_with_irrelevant_package_json")]
-    #[test_case(ToolchainId::RUST, Some("not JSON"); "rust_with_malformed_package_json")]
-    #[test_case(ToolchainId::PYTHON, Some("not JSON"); "python_with_malformed_package_json")]
-    #[test_case(ToolchainId::GO, Some("not JSON"); "go_with_malformed_package_json")]
-    fn native_membership(id: ToolchainId, package_json: Option<&str>) {
-        let temp = tempfile::tempdir().unwrap();
-        let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
-        let manifest = fixture(&root, &id);
-        if let Some(contents) = package_json {
-            // Even malformed JavaScript is irrelevant to native root eligibility.
-            write(&root, "package.json", contents);
-        }
-        let registry = Registry::new([id.clone()]);
-        let workspaces = registry.probe(&root).unwrap();
-        assert_eq!(workspaces.len(), 1);
-        let workspace = &workspaces[0];
-        assert_eq!(workspace.id(), id);
-        assert_eq!(workspace.root(), &*root);
-        assert_eq!(workspace.manifest_path(), &*root.join_component(manifest));
-        assert!(workspace.owns(&root).unwrap());
-        for path in [
-            "members/owned",
-            "members/owned/src/deep/file",
-            "members/owned/package.json",
-        ] {
-            assert!(
-                workspace
-                    .owns(&AbsoluteSystemPathBuf::from_unknown(&root, path))
-                    .unwrap(),
-                "{path}"
-            );
-        }
-        for path in [
-            "members/excluded",
-            "members/excluded/src",
-            "members/owned-other",
-            "unrelated/src",
-        ] {
-            assert!(
-                !workspace
-                    .owns(&AbsoluteSystemPathBuf::from_unknown(&root, path))
-                    .unwrap(),
-                "{path}"
-            );
-        }
-        assert!(!workspace.owns(root.parent().unwrap()).unwrap());
-        assert_eq!(
-            registry
-                .contributor(&id, &root, ContributorOptions::default())
-                .unwrap()
-                .id(),
-            id
-        );
-        assert!(
-            registry
-                .contributor(
-                    &ToolchainId::new("disabled"),
-                    &root,
-                    ContributorOptions::default()
-                )
-                .is_none()
-        );
-    }
-
-    #[test_case(ToolchainId::RUST; "rust")]
-    #[test_case(ToolchainId::PYTHON; "python")]
-    #[test_case(ToolchainId::GO; "go")]
-    fn native_probe_does_not_read_members(id: ToolchainId) {
-        let temp = tempfile::tempdir().unwrap();
-        let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
-        fixture(&root, &id);
-        let member_manifest = if id == ToolchainId::RUST {
-            "members/owned/Cargo.toml"
-        } else if id == ToolchainId::PYTHON {
-            "members/owned/pyproject.toml"
-        } else {
-            "members/owned/go.mod"
-        };
-        write(&root, member_manifest, "[");
-        let workspaces = Registry::new([id.clone()]).probe(&root).unwrap();
-        assert!(workspaces[0].owns(&root).unwrap());
-        let target = AbsoluteSystemPathBuf::from_unknown(&root, "members/owned/src");
-        let error = workspaces[0].owns(&target).unwrap_err();
-        assert_eq!(error.toolchain, id);
-        assert!(error.source.downcast_ref::<toolchain::Error>().is_some());
-    }
-
-    #[test_case(ToolchainId::RUST, "Cargo.toml"; "rust")]
-    #[test_case(ToolchainId::PYTHON, "pyproject.toml"; "python")]
-    #[test_case(ToolchainId::GO, "go.work"; "go")]
-    fn malformed_native_manifests_preserve_errors(id: ToolchainId, manifest: &str) {
-        let temp = tempfile::tempdir().unwrap();
-        let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
-        write(&root, manifest, "[");
-        let registry = Registry::new([id.clone()]);
-        let error = registry.probe(&root).unwrap_err();
-        assert_eq!(error.toolchain, id);
-        assert_eq!(error.path, root.join_component(manifest));
-        let RootObservationError::Bootstrap(observed_error) = RepositoryBootstrap::new(registry)
-            .observe(&root)
-            .unwrap_err()
-        else {
-            panic!("common observation must preserve native bootstrap errors");
-        };
-        assert_eq!(observed_error.toolchain, id);
-        assert_eq!(observed_error.path, error.path);
-        if id == ToolchainId::RUST {
-            assert!(error.source.downcast_ref::<crate::cargo::Error>().is_some());
-        } else if id == ToolchainId::PYTHON {
-            assert!(error.source.downcast_ref::<crate::uv::Error>().is_some());
-        } else {
-            assert!(error.source.downcast_ref::<crate::go::Error>().is_some());
-            assert!(error.to_string().contains("go.work"));
-        }
-    }
-
-    #[test_case("unsupported ./member\n"; "unknown_directive")]
-    #[test_case("use (\n ./member\n"; "unterminated_block")]
-    #[test_case("use ./member ./other\n"; "extra_use_argument")]
-    #[test_case("go 1.23\n"; "duplicate_go_directive")]
-    #[test_case("use \"./member\n"; "unterminated_quote")]
-    fn go_probe_rejects_malformed_root_without_reading_members(directive: &str) {
-        let temp = tempfile::tempdir().unwrap();
-        let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
-        let manifest = root.join_component(crate::go::GO_WORK);
-        // The missing member must not hide a subsequent root syntax error.
-        write(
-            &root,
-            crate::go::GO_WORK,
-            &format!("go 1.22\nuse ./missing\n{directive}"),
-        );
-        let error = Registry::new([ToolchainId::GO]).probe(&root).unwrap_err();
-        assert_eq!(error.toolchain, ToolchainId::GO);
-        assert_eq!(error.path, manifest);
-        assert!(matches!(
-            error.source.downcast_ref::<crate::go::Error>(),
-            Some(
-                crate::go::Error::MalformedGoWork { .. }
-                    | crate::go::Error::UnknownGoWorkDirective { .. }
-            )
-        ));
-        assert!(Registry::default().probe(&root).unwrap().is_empty());
-    }
-
-    #[test_case("go 1.22\n"; "no_members")]
-    #[test_case("go 1.22\nuse (\n)\n"; "empty_use_block")]
-    #[test_case("go 1.22\nuse ./missing\n"; "missing_member")]
-    fn go_probe_recognizes_root_before_member_validation(contents: &str) {
-        let temp = tempfile::tempdir().unwrap();
-        let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
-        write(&root, crate::go::GO_WORK, contents);
-        root.join_component("missing").create_dir_all().unwrap();
-        let workspaces = Registry::new([ToolchainId::GO]).probe(&root).unwrap();
-        assert_eq!(workspaces.len(), 1);
-        assert!(workspaces[0].owns(&root).unwrap());
-        let error = workspaces[0]
-            .owns(&root.join_component("missing"))
-            .unwrap_err();
-        let toolchain::Error::Failed(native) =
-            error.source.downcast_ref::<toolchain::Error>().unwrap()
-        else {
-            panic!("expected a retained native inventory error");
-        };
-        let native = native.downcast_ref::<crate::go::Error>().unwrap();
-        assert!(matches!(
-            native,
-            crate::go::Error::EmptyWorkspace | crate::go::Error::MissingGoMod { .. }
-        ));
-    }
-
-    #[test_case("[project]\nname = 42\n"; "project_type_error")]
-    #[test_case("[tool.uv.workspace]\nmembers = [42]\n"; "member_type_error")]
-    fn python_probe_preserves_native_root_parser_type_errors(contents: &str) {
-        let temp = tempfile::tempdir().unwrap();
-        let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
-        write(&root, crate::uv::PYPROJECT_TOML, contents);
-        let error = Registry::new([ToolchainId::PYTHON])
-            .probe(&root)
-            .unwrap_err();
-        assert_eq!(error.toolchain, ToolchainId::PYTHON);
-        assert_eq!(error.path, root.join_component(crate::uv::PYPROJECT_TOML));
-        assert!(matches!(
-            error.source.downcast_ref::<crate::uv::Error>(),
-            Some(crate::uv::Error::ManifestParse { .. })
-        ));
-    }
-
-    #[test]
-    fn flags_are_boolean_and_disabled_manifests_are_not_read() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
-        // Reading any disabled manifest would fail (they are directories).
-        for manifest in ["Cargo.toml", "pyproject.toml", "go.work"] {
-            std::fs::create_dir(root.join_component(manifest)).unwrap();
-        }
-        for value in [
-            Value::Bool(false),
-            Value::Null,
-            Value::String("true".into()),
-            Value::Number(1.into()),
-        ] {
-            let flags = [
-                "experimentalCargoWorkspaces",
-                "experimentalPythonWorkspaces",
-                "experimentalGoWorkspaces",
-            ]
-            .into_iter()
-            .map(|flag| (flag.to_string(), value.clone()))
-            .collect::<Map<String, Value>>();
-            let registry = Registry::from_flags(&flags);
-            assert_eq!(registry.enabled_ids().count(), 0);
-            assert!(registry.probe(&root).unwrap().is_empty());
-        }
-        assert!(Registry::default().probe(&root).unwrap().is_empty());
-        for (flag, id) in [
-            ("experimentalCargoWorkspaces", ToolchainId::RUST),
-            ("experimentalPythonWorkspaces", ToolchainId::PYTHON),
-            ("experimentalGoWorkspaces", ToolchainId::GO),
-        ] {
-            let flags = [(flag.to_string(), Value::Bool(true))]
-                .into_iter()
-                .collect::<Map<String, Value>>();
-            let registry = Registry::from_flags(&flags);
-            assert_eq!(
-                registry.enabled_ids().collect::<Vec<_>>(),
-                std::slice::from_ref(&id)
-            );
-            assert_eq!(registry.probe(&root).unwrap_err().toolchain, id);
-        }
-    }
-
-    #[test]
-    fn absent_and_non_workspace_manifests_do_not_recognize_a_root() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
-        let registry = Registry::new([ToolchainId::RUST, ToolchainId::PYTHON, ToolchainId::GO]);
-        assert!(registry.probe(&root).unwrap().is_empty());
-        write(&root, "Cargo.toml", "[package]\nname = \"not-workspace\"\n");
-        write(
-            &root,
-            "pyproject.toml",
-            "[project]\nname = \"not-workspace\"\n",
-        );
-        assert!(registry.probe(&root).unwrap().is_empty());
-    }
-
-    #[test]
-    fn all_enabled_native_roots_are_reported() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
-        let ids = [ToolchainId::RUST, ToolchainId::PYTHON, ToolchainId::GO];
-        for id in &ids {
-            fixture(&root, id);
-        }
-        let registry = Registry::new(ids.clone());
-        assert_eq!(
-            registry
-                .probe(&root)
-                .unwrap()
-                .iter()
-                .map(BootstrapWorkspace::id)
-                .collect::<Vec<_>>(),
-            ids
-        );
-    }
-
-    /// The opt-in diagnostics are user-facing copy, so moving them into the
-    /// declarations must not reword them.
-    #[test]
-    fn descriptor_help_keeps_its_wording() {
-        for (id, help) in [
-            (
-                ToolchainId::RUST,
-                "This repository contains a Cargo workspace, but Cargo package support is not \
-                 enabled. Rust crates become packages when \
-                 `futureFlags.experimentalCargoWorkspaces` is set in the root turbo.json.",
-            ),
-            (
-                ToolchainId::PYTHON,
-                "This repository contains a pyproject.toml, but Python package support is not \
-                 enabled. uv workspace members become packages when \
-                 `futureFlags.experimentalPythonWorkspaces` is set in the root turbo.json.",
-            ),
-            (
-                ToolchainId::GO,
-                "This repository contains a go.work file, but Go workspace support is not \
-                 enabled. Go modules become packages when `futureFlags.experimentalGoWorkspaces` \
-                 is set in the root turbo.json.",
-            ),
-        ] {
-            let descriptor = ecosystem_descriptors()
-                .iter()
-                .find(|descriptor| descriptor.id() == id)
-                .unwrap();
-            assert_eq!(descriptor.disabled_package_help().as_deref(), Some(help));
-        }
-    }
-
-    /// A caller without configuration reads the same declarations: each root
-    /// manifest enables its own ecosystem, and nothing else.
-    #[test]
-    fn root_manifests_enable_exactly_their_ecosystem() {
-        for descriptor in ecosystem_descriptors() {
-            let temp = tempfile::tempdir().unwrap();
-            let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
-            fixture(&root, &descriptor.id());
-            assert_eq!(
-                Registry::from_root_manifests(&root)
-                    .enabled_ids()
-                    .collect::<Vec<_>>(),
-                [descriptor.id()],
-                "{} root",
-                descriptor.id()
-            );
-        }
-
-        let temp = tempfile::tempdir().unwrap();
-        let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
-        assert!(Registry::from_root_manifests(&root).is_empty());
-        let ids = ecosystem_descriptors()
-            .iter()
-            .map(EcosystemDescriptor::id)
-            .collect::<Vec<_>>();
-        for id in &ids {
-            fixture(&root, id);
-        }
-        assert_eq!(
-            Registry::from_root_manifests(&root)
-                .enabled_ids()
-                .collect::<Vec<_>>(),
-            ids
-        );
     }
 
     struct FourthAdapter {
@@ -1250,13 +669,17 @@ mod tests {
             ToolchainId::new("fourth")
         }
 
-        fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
+        fn discover_packages(
+            &self,
+        ) -> Result<crate::toolchain::DiscoveredPackages, crate::toolchain::Error> {
             panic!("bootstrap must never invoke full discovery")
         }
 
-        fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
+        fn discover_package_scopes(
+            &self,
+        ) -> Result<crate::toolchain::DiscoveredPackageScopes, crate::toolchain::Error> {
             self.inventories.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async {
+            {
                 Ok(DiscoveredPackageScopes::new(
                     vec![
                         DiscoveredPackageScope::new(
@@ -1274,7 +697,7 @@ mod tests {
                     ],
                     vec![WorkspaceRoot::new("fourth", self.root.clone())],
                 ))
-            })
+            }
         }
     }
 
@@ -1323,13 +746,17 @@ mod tests {
             self.inventory.id()
         }
 
-        fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
+        fn discover_package_scopes(
+            &self,
+        ) -> Result<crate::toolchain::DiscoveredPackageScopes, crate::toolchain::Error> {
             self.inventory.discover_package_scopes()
         }
 
-        fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
+        fn discover_packages(
+            &self,
+        ) -> Result<crate::toolchain::DiscoveredPackages, crate::toolchain::Error> {
             self.full_calls.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async {
+            {
                 use crate::toolchain::{DiscoveredPackage, DiscoveredPackages};
                 let root = &self.inventory.root;
                 Ok(DiscoveredPackages::new(
@@ -1349,7 +776,7 @@ mod tests {
                     ],
                     vec![WorkspaceRoot::new("fourth", root.clone())],
                 ))
-            })
+            }
         }
     }
 
@@ -1400,7 +827,6 @@ mod tests {
         assert_eq!(full_calls.load(Ordering::SeqCst), 0);
         assert!(factory_options.lock().unwrap().is_empty());
 
-        // A plan must not recognize again, even if the root definition changes.
         std::fs::remove_file(root.join_component("fourth.workspace")).unwrap();
         let graph = PackageGraphBuilder::new_optional(&root, None)
             .without_external_dependencies()
@@ -1440,7 +866,6 @@ mod tests {
         );
         assert!(!loaded.has_unloaded_scopes());
         assert_eq!(full_calls.load(Ordering::SeqCst), 2);
-        // Reusing the snapshot must not retain a previous builder's options.
         PackageGraphBuilder::new_optional(&root, None)
             .with_bootstrap_plan(&contributor_plan)
             .build_lazy()
@@ -1489,5 +914,166 @@ mod tests {
         );
         let registry = registry.with_adapter(Arc::new(FourthAdapter { inventories }));
         assert_eq!(registry.enabled_ids().count(), 1);
+    }
+
+    struct FailingFourthAdapter;
+
+    impl ToolchainBootstrap for FailingFourthAdapter {
+        fn id(&self) -> ToolchainId {
+            ToolchainId::new("fourth")
+        }
+
+        fn probe(
+            &self,
+            dir: &AbsoluteSystemPath,
+        ) -> Result<Option<BootstrapWorkspace>, BootstrapError> {
+            let manifest = dir.join_component("fourth.workspace");
+            if !manifest.exists() {
+                return Ok(None);
+            }
+            Err(BootstrapError::new(
+                self.id(),
+                manifest,
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "malformed workspace"),
+            ))
+        }
+    }
+
+    #[test]
+    fn observe_covers_root_nested_member_explicit_config_and_no_manifest() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
+        let sibling_temp = tempfile::tempdir().unwrap();
+        let sibling_root = AbsoluteSystemPathBuf::try_from(sibling_temp.path()).unwrap();
+        let external_temp = tempfile::tempdir().unwrap();
+        let external_config = AbsoluteSystemPathBuf::try_from(external_temp.path())
+            .unwrap()
+            .join_component("selected.json");
+        external_config.create_with_contents("{}").unwrap();
+
+        // No manifest at an isolated root.
+        let empty = RepositoryBootstrap::new(Registry::default())
+            .observe(&root)
+            .unwrap();
+        assert_eq!(empty.root(), &*root);
+        assert!(!empty.is_repository());
+        assert!(!empty.is_workspace());
+        assert!(!empty.owns(&root).unwrap());
+        assert!(empty.root_package_json().is_none());
+        let missing_err = empty.into_graph_parts().unwrap_err();
+        assert!(matches!(
+            missing_err,
+            crate::package_json::Error::Io { ref source, .. }
+                if source.kind() == std::io::ErrorKind::NotFound
+        ));
+
+        // Native root without package.json + displaced explicit config does not
+        // reanchor root.
+        write(&root, "fourth.workspace", "member\n");
+        let inventories = Arc::new(AtomicUsize::new(0));
+        let registry = Registry::default().with_adapter(Arc::new(FourthAdapter {
+            inventories: inventories.clone(),
+        }));
+        let native_only = RepositoryBootstrap::new(registry.clone())
+            .with_config_path(external_config.clone())
+            .observe(&root)
+            .unwrap();
+        assert_eq!(native_only.root(), &*root);
+        assert!(native_only.is_repository());
+        assert!(native_only.is_workspace());
+        assert!(native_only.owns(&root).unwrap());
+        assert!(native_only.owns(&root.join_component("member")).unwrap());
+        assert!(
+            native_only
+                .owns(&AbsoluteSystemPathBuf::from_unknown(&root, "member/src"))
+                .unwrap()
+        );
+        assert!(!native_only.owns(&root.join_component("unrelated")).unwrap());
+        assert!(!native_only.owns(&sibling_root).unwrap());
+        assert!(native_only.root_package_json().is_none());
+        assert_eq!(
+            native_only.contributor_plan().config_path(),
+            Some(&*external_config)
+        );
+        let (js_pkg, plan) = native_only.into_graph_parts().unwrap();
+        assert!(js_pkg.is_none());
+        assert_eq!(plan.root(), &*root);
+        assert_eq!(plan.config_path(), Some(&*external_config));
+
+        // Incidental root package.json stays non-participating beside a native
+        // workspace.
+        write(
+            &root,
+            "package.json",
+            r#"{"name":"incidental","private":true}"#,
+        );
+        let with_incidental = RepositoryBootstrap::new(registry.clone())
+            .observe(&root)
+            .unwrap();
+        assert!(with_incidental.is_workspace());
+        assert!(with_incidental.root_package_json().is_none());
+        let (js_pkg, resolved, _) = with_incidental.into_graph_parts_with_javascript().unwrap();
+        assert!(js_pkg.is_none());
+        assert!(resolved.is_none());
+
+        // Participating root package.json joins the graph alongside native workspaces.
+        write(
+            &root,
+            "package.json",
+            r#"{"name":"mixed","packageManager":"npm@10.0.0"}"#,
+        );
+        let with_participating = RepositoryBootstrap::new(registry.clone())
+            .observe(&root)
+            .unwrap();
+        assert_eq!(
+            with_participating
+                .root_package_json()
+                .and_then(|pkg| pkg.name.as_deref())
+                .map(String::as_str),
+            Some("mixed")
+        );
+        let (js_pkg, resolved, _) = with_participating
+            .into_graph_parts_with_javascript()
+            .unwrap();
+        assert_eq!(
+            js_pkg
+                .as_ref()
+                .and_then(|pkg| pkg.name.as_deref())
+                .map(String::as_str),
+            Some("mixed")
+        );
+        assert_eq!(
+            resolved.unwrap().package_manager(),
+            &crate::package_manager::JsPackageManager::npm()
+        );
+
+        // Malformed root package.json propagates a package.json error.
+        write(&root, "package.json", "{");
+        assert!(matches!(
+            RepositoryBootstrap::new(registry).observe(&root),
+            Err(RootObservationError::PackageJson(_))
+        ));
+
+        // Invalid enabled native workspace marker propagates BootstrapError with exact
+        // path, both with and without an incidental root package.json.
+        let failing_registry = Registry::default().with_adapter(Arc::new(FailingFourthAdapter));
+        for has_package_json in [false, true] {
+            if has_package_json {
+                write(&root, "package.json", r#"{"name":"incidental"}"#);
+            } else {
+                std::fs::remove_file(root.join_component("package.json")).unwrap();
+            }
+            let err = RepositoryBootstrap::new(failing_registry.clone())
+                .observe(&root)
+                .unwrap_err();
+            match err {
+                RootObservationError::Bootstrap(bootstrap_err) => {
+                    assert_eq!(bootstrap_err.toolchain, ToolchainId::new("fourth"));
+                    assert_eq!(bootstrap_err.path, root.join_component("fourth.workspace"));
+                    assert!(bootstrap_err.to_string().contains("fourth workspace at "));
+                }
+                other => panic!("expected Bootstrap error, got {other:?}"),
+            }
+        }
     }
 }

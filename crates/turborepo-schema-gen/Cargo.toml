@@ -16,17 +16,12 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
-# Schema generation
 schemars = { workspace = true }
-ts-rs = { workspace = true }
 
-# Serialization
 serde_json = { workspace = true }
 
 turborepo-stdio = { workspace = true }
-# CLI
 usage = { workspace = true }
 
-# Turborepo types
-turborepo-turbo-json = { path = "../turborepo-turbo-json" }
-turborepo-types = { path = "../turborepo-types" }
+turborepo-turbo-json = { workspace = true }
+turborepo-types = { workspace = true }

@@ -36,7 +36,6 @@
 //! # use turborepo_trace_graph::GraphView;
 //! ```
 
-// Every public item is documented.
 #![warn(missing_docs)]
 
 pub mod barrel;
@@ -58,8 +57,9 @@ pub mod vocab;
 
 pub use change::{
     AffectedOptions, AffectedReport, Cause, Change, ChangeKind, ChangeList, ChangeSet,
-    ChangeSource, Disposition, EntryResult, GivenChanges, Policy, ScopedPackage, UncertainSite,
-    UncertaintyCounts, UncertaintyNote, Verdict, config_consumption, runtime_data_consumption,
+    ChangeSource, Disposition, EntryResult, GivenChanges, Policy, ScopedPackage, SourceEdit,
+    UncertainSite, UncertaintyCounts, UncertaintyNote, Verdict, config_consumption,
+    runtime_data_consumption,
 };
 pub use engine::{Engine, EngineOptions, FUNCTIONS, QueryResult, Value};
 pub use floor::{
@@ -82,4 +82,7 @@ pub use view::{
     Adjacency, Edge, GraphView, Membership, NodeId, PackageId, PackageInfo, PackageVersion, Span,
     Uncertainty,
 };
-pub use vocab::{EdgeAttr, EdgeFilter, Effect, Origin, Phase, RefFlags, RefKind, UncertaintyKind};
+pub use vocab::{
+    EdgeAttr, EdgeFilter, EdgeMark, Effect, Origin, Phase, ReadAssumption, RefFlags, RefKind,
+    UncertaintyKind,
+};

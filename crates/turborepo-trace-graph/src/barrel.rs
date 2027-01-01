@@ -99,6 +99,7 @@ use std::{
 use crate::{
     change::{Cause, Change, ChangeKind, ChangeSet, EntryResult, Verdict},
     engine::Engine,
+    output::show,
     set::NodeSet,
     view::{Edge, GraphView, NodeId},
     vocab::EdgeFilter,
@@ -272,13 +273,8 @@ pub struct Candidate {
     pub reordered: bool,
 }
 
-/// The tracked name that stands for "the order of the module's exports changed"
-/// ([`Candidate::reordered`]). No import by name reads it.
 const ORDER: &str = "*";
 
-/// Prefix of the tracked names that stand for "the binding of this export
-/// changed" ([`Candidate::rebound`]); they travel with the name through `export
-/// *`.
 const REBOUND: char = '\u{1}';
 
 /// One import declaration (or `require`) of a tracked module by a file
@@ -581,24 +577,24 @@ impl PruneReport {
                 Reason::Barrel(f, Some(b)) if b != entry => writeln!(
                     out,
                     "  {} skipped: not imported through {}, side-effect free",
-                    g.path(f),
-                    g.path(b)
+                    show(g.path(f)),
+                    show(g.path(b))
                 )?,
                 Reason::Barrel(f, _) => writeln!(
                     out,
                     "  {} skipped: none of its exports is used, side-effect free",
-                    g.path(f)
+                    show(g.path(f))
                 )?,
                 Reason::Unused(f, names) if names.is_empty() => writeln!(
                     out,
                     "  {} skipped: none of its exports changed, and it does the same when it is \
                      loaded",
-                    g.path(f)
+                    show(g.path(f))
                 )?,
                 Reason::Unused(f, names) => writeln!(
                     out,
                     "  {} skipped: only {} changed in it, and nothing this entry loads uses {}",
-                    g.path(f),
+                    show(g.path(f)),
                     list(&names),
                     if names.len() == 1 { "it" } else { "them" }
                 )?,
@@ -606,34 +602,36 @@ impl PruneReport {
                     out,
                     "  {} skipped: only types, comments or formatting changed (same JavaScript as \
                      at the base revision)",
-                    g.path(f)
+                    show(g.path(f))
                 )?,
                 Reason::TypeOnly(f, Some((a, b))) => writeln!(
                     out,
                     "  {} not followed: {} imports {} only for types, which the test runner does \
                      not load",
-                    g.path(f),
-                    g.path(a),
-                    g.path(b)
+                    show(g.path(f)),
+                    show(g.path(a)),
+                    show(g.path(b))
                 )?,
                 Reason::Mocked(m, importer, at) if importer == entry => writeln!(
                     out,
-                    "  not selected through {}: replaced by the mock at {at}",
-                    g.path(m)
+                    "  not selected through {}: replaced by the mock at {}",
+                    show(g.path(m)),
+                    show(&at)
                 )?,
                 Reason::Mocked(m, importer, at) => writeln!(
                     out,
-                    "  not selected through {}: replaced by the mock at {at} (loaded by {})",
-                    g.path(m),
-                    g.path(importer)
+                    "  not selected through {}: replaced by the mock at {} (loaded by {})",
+                    show(g.path(m)),
+                    show(&at),
+                    show(g.path(importer))
                 )?,
                 Reason::Unregistered(mock, module, by, others) => writeln!(
                     out,
                     "  not selected through {}: the mock of {} for tests that load {}{}, which \
                      the test does not",
-                    g.path(mock),
-                    g.path(module),
-                    g.path(by),
+                    show(g.path(mock)),
+                    show(g.path(module)),
+                    show(g.path(by)),
                     match others {
                         0 => String::new(),
                         n => format!(" (or one of {n} other file(s) that register it)"),
@@ -643,7 +641,7 @@ impl PruneReport {
                     out,
                     "  {} not followed: reached only through type-only imports, which the test \
                      runner does not load",
-                    g.path(f)
+                    show(g.path(f))
                 )?,
             }
         }
@@ -690,14 +688,25 @@ impl PruneReport {
                     out,
                     "  {}: none of its exports changed (the order of its exports, or a name that \
                      was added or removed)",
-                    g.path(r.changed)
+                    show(g.path(r.changed))
                 )?;
             } else {
-                writeln!(out, "  {}: only {} changed", g.path(r.changed), list(names))?;
+                writeln!(
+                    out,
+                    "  {}: only {} changed",
+                    show(g.path(r.changed)),
+                    list(names)
+                )?;
             }
         }
-        let (file, name, from) = (g.path(r.node), display_name(&r.name), g.path(r.from));
-        let detail = detail(r).map(|d| format!(" ({d})")).unwrap_or_default();
+        let (file, name, from) = (
+            show(g.path(r.node)).to_string(),
+            show(&display_name(&r.name)).to_string(),
+            show(g.path(r.from)).to_string(),
+        );
+        let detail = detail(r)
+            .map(|d| format!(" ({})", show(&d)))
+            .unwrap_or_default();
         match r.how {
             How::Entry => writeln!(out, "  {file} uses {name} of {from}{detail}"),
             How::LoadTime => writeln!(
@@ -732,12 +741,11 @@ impl PruneReport {
     }
 }
 
-/// Up to four names, then how many more.
 fn list(names: &[String]) -> String {
     let mut out = names
         .iter()
         .take(4)
-        .map(String::as_str)
+        .map(|n| show(n).to_string())
         .collect::<Vec<_>>()
         .join(", ");
     if names.len() > 4 {
@@ -746,9 +754,6 @@ fn list(names: &[String]) -> String {
     out
 }
 
-/// The change set without the candidates' own modifications, and the
-/// candidates' nodes (with candidate indexes; erased-equal files are numbered
-/// after the barrel candidates). Used by [`Engine::affected_with`].
 pub(crate) fn split_changes<G: GraphView>(
     g: &G,
     changes: &ChangeSet,
@@ -758,14 +763,12 @@ pub(crate) fn split_changes<G: GraphView>(
     for (i, c) in b.candidates.iter().enumerate() {
         by_path.insert(c.path.as_str(), i);
     }
-    // An erased-equal file wins over a barrel candidate of the same path.
     for (i, p) in b.erased.iter().enumerate() {
         by_path.insert(p.as_str(), b.candidates.len() + i);
     }
     let mut rest = changes.clone();
     let mut cands = Vec::new();
     rest.files.retain(|c: &Change| {
-        // An added file is a candidate only when the caller lists it as one.
         let Some(&i) = matches!(c.kind, ChangeKind::Modified | ChangeKind::Added)
             .then(|| by_path.get(c.path.as_str()))
             .flatten()
@@ -785,8 +788,6 @@ pub(crate) fn split_changes<G: GraphView>(
     (rest, cands)
 }
 
-/// Removes from `seeds` the candidates that nothing in `rest` (the seeds of the
-/// change set without the candidates' modifications) seeds; returns them.
 pub(crate) fn defer(
     seeds: &mut Vec<(NodeId, Cause)>,
     rest: &[(NodeId, Cause)],
@@ -856,9 +857,6 @@ fn forwarded(kind: &ReExportKind) -> Forwarded<'static> {
 /// How the edge `e` of a file with the module shape `shape` reads the module it
 /// leads to (the default of [`ModuleSource::reading`]).
 pub fn reading_of(shape: Option<&Shape>, e: &Edge<'_>) -> Reading<'static> {
-    // The edge a module mapper adds next to an import's own edge (it has no span)
-    // reads what the file's import of that specifier reads, when there is
-    // exactly one.
     if let (Some(shape), Some(orig)) = (shape, aliased_edge(e)) {
         if !shape.understood || shape.uses_all {
             return Reading::All(None);
@@ -916,10 +914,8 @@ pub fn reading_of(shape: Option<&Shape>, e: &Edge<'_>) -> Reading<'static> {
     }
 }
 
-/// `(name of the re-exported module, name of B)` for the `names` B exposes.
 fn forward(kind: &Forwarded<'_>, names: &BTreeSet<String>) -> Vec<(String, String)> {
     match kind {
-        // The markers of [`ORDER`] and [`REBOUND`] travel with the names.
         Forwarded::Star => names
             .iter()
             .filter(|n| n.strip_prefix(REBOUND).unwrap_or(n) != "default")
@@ -939,8 +935,6 @@ fn forward(kind: &Forwarded<'_>, names: &BTreeSet<String>) -> Vec<(String, Strin
     }
 }
 
-/// Transforms that only transpile (no type checking). `ts-jest` is decided
-/// separately.
 const TRANSPILE_ONLY: &[&str] = &[
     "babel-jest",
     "@swc/jest",
@@ -953,19 +947,11 @@ const TRANSPILE_ONLY: &[&str] = &[
     "ts-jest",
 ];
 
-/// The transformer `next/jest` installs: SWC, which compiles each file on its
-/// own.
 const NEXT_SWC_TRANSFORMER: &str = "next/dist/build/swc/jest-transformer";
 
-/// Compilers a transformer of the repository may wrap: they compile one file at
-/// a time and cannot report type errors. Their plugins and presets are matched
-/// by prefix.
 const TRANSPILERS: &[&str] = &["@babel/core", "@swc/core", "esbuild", "sucrase"];
 const TRANSPILER_PREFIXES: &[&str] = &["@babel/", "@swc/", "babel-plugin-", "babel-preset-"];
 
-/// Node builtins that cannot start a type check. `child_process`,
-/// `worker_threads` and `vm` are left out: they can run a compiler the import
-/// graph does not show.
 const PLAIN_BUILTINS: &[&str] = &[
     "assert",
     "buffer",
@@ -984,12 +970,8 @@ const PLAIN_BUILTINS: &[&str] = &[
     "zlib",
 ];
 
-/// How many files of a first-party transformer are inspected.
 const MAX_TRANSFORMER_FILES: usize = 64;
 
-/// What loading the package request `spec` means for a transformer:
-/// `Some(true)` a transpiler, `Some(false)` something that cannot type-check
-/// either (a plain builtin), `None` anything else.
 fn transformer_import(spec: &str) -> Option<bool> {
     let name = spec.strip_prefix("node:").unwrap_or(spec);
     let pkg = package_of(name);
@@ -1003,16 +985,9 @@ fn transformer_import(spec: &str) -> Option<bool> {
     {
         return Some(true);
     }
-    // Version lookups (`require('next/package.json').version`) load no code.
     spec.ends_with("/package.json").then_some(false)
 }
 
-/// Whether the first-party transformer module `t` can only transpile: it and
-/// the first-party files it loads have no uncertainty, load a known transpiler,
-/// and load nothing else but plain builtins. A type check needs the TypeScript
-/// compiler (or a tool that embeds it) in the transformer's process, and the
-/// transformer would have to load it. Anything the list does not know keeps the
-/// conservative answer.
 fn only_transpiles<G: GraphView>(g: &G, t: NodeId) -> bool {
     let mut seen = vec![t];
     let mut transpiler = false;
@@ -1054,7 +1029,6 @@ fn only_transpiles<G: GraphView>(g: &G, t: NodeId) -> bool {
     transpiler
 }
 
-/// The package name of a module request (`@scope/name/sub` → `@scope/name`).
 fn package_of(request: &str) -> &str {
     let mut it = request.match_indices('/');
     let cut = if request.starts_with('@') {
@@ -1065,8 +1039,6 @@ fn package_of(request: &str) -> &str {
     cut.map_or(request, |(i, _)| &request[..i])
 }
 
-/// A config value this reader could parse. [`Cfg::Other`] is a value it could
-/// not (a call, a binding, a spread).
 enum Cfg {
     Bool(bool),
     Str(String),
@@ -1238,7 +1210,6 @@ impl<'a> CfgCur<'a> {
         {
             return self.string().map(Cfg::Str);
         }
-        // `defineConfig({...})` is the object. The wrapper is not an option.
         let mark = self.i;
         let name = self.ident_span().map(str::to_owned);
         if let Some(name) = name {
@@ -1251,12 +1222,10 @@ impl<'a> CfgCur<'a> {
             }
             self.i = mark;
         }
-        // A number, a binding, a call: not an option this reader can trust.
         self.bump();
         Some(Cfg::Other)
     }
 
-    /// The identifier at the cursor, if any. Consumes it.
     fn ident_span(&mut self) -> Option<&str> {
         self.skip();
         let start = self.i;
@@ -1350,8 +1319,6 @@ impl<'a> CfgCur<'a> {
     }
 }
 
-/// The exported config object, ignoring comments. `None` when the text is not a
-/// config this reader can parse.
 fn config_object(text: &str) -> Option<Cfg> {
     let mut c = CfgCur { s: text, i: 0 };
     c.skip();
@@ -1391,8 +1358,6 @@ fn is_ts_jest_name(s: &str) -> bool {
         || s.contains("/node_modules/ts-jest")
 }
 
-/// `isolatedModules` and `diagnostics: false` in a ts-jest options object.
-/// `Err` when an option that would decide is present but not a boolean.
 fn read_ts_opts(v: &Cfg, isolated: &mut bool, diag_off: &mut bool) -> Result<(), ()> {
     let Cfg::Obj(o) = v else {
         return if matches!(v, Cfg::Other) {
@@ -1441,8 +1406,6 @@ fn read_transform_entry(v: &Cfg, isolated: &mut bool, diag_off: &mut bool) -> Re
     }
 }
 
-/// Effective ts-jest options in a parsed config. `None` when isolation cannot
-/// be established from the text (comments and unrelated settings do not count).
 fn ts_jest_options(text: &str) -> Option<(bool, bool)> {
     let root = config_object(text)?;
     let Cfg::Obj(entries) = root else {
@@ -1475,8 +1438,6 @@ fn ts_jest_options(text: &str) -> Option<(bool, bool)> {
     Some((isolated, diag_off))
 }
 
-/// Whether vitest type-checks this config. `None` when that cannot be read.
-/// A comment and an unrelated setting are not `test.typecheck`.
 fn vitest_typechecks(text: &str) -> Option<bool> {
     let root = config_object(text)?;
     let Cfg::Obj(root) = root else {
@@ -1501,8 +1462,6 @@ fn vitest_typechecks(text: &str) -> Option<bool> {
     })
 }
 
-/// vitest type tests (`*.test-d.ts`), which `vitest --typecheck` runs through
-/// `tsc`.
 fn is_type_test(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     name.contains(".test-d.") || name.contains(".spec-d.")
@@ -1514,7 +1473,6 @@ fn is_type_test(path: &str) -> bool {
 /// of both jest and vitest (matched by a config of each) gets the weaker of the
 /// two answers.
 pub fn entry_runner<G: GraphView>(g: &G, source: &dyn ModuleSource, entry: NodeId) -> Runner {
-    // Config files per runner: jest, vitest (`None`: not a test of that runner).
     let mut configs: [Option<Vec<NodeId>>; 2] = [None, None];
     let mut ts_jest = false;
     let mut isolated_transform = false;
@@ -1557,9 +1515,6 @@ pub fn entry_runner<G: GraphView>(g: &G, source: &dyn ModuleSource, entry: NodeI
             {
                 isolated_transform = true
             }
-            // A transform that may type-check: anything but a known transpiler package,
-            // next's SWC transformer, or a file of the repository that only wraps such
-            // compilers ([`only_transpiles`]).
             "transform"
                 if !(TRANSPILE_ONLY.contains(&package_of(request))
                     || request == NEXT_SWC_TRANSFORMER
@@ -1617,9 +1572,6 @@ pub fn entry_runner<G: GraphView>(g: &G, source: &dyn ModuleSource, entry: NodeI
     }
 }
 
-/// Reverse BFS from `seeds` over the edges `filter` accepts; returns parents
-/// (`u32::MAX` for none and for seeds, which are marked in `seen`) and the
-/// visit order.
 pub(crate) fn bfs<G: GraphView>(
     engine: &Engine<'_, G>,
     filter: EdgeFilter,
@@ -1651,7 +1603,6 @@ pub(crate) fn bfs<G: GraphView>(
     (parent, order)
 }
 
-/// The chain from a BFS root to `n` (root first).
 pub(crate) fn chain(parent: &[u32], mut n: NodeId) -> Vec<NodeId> {
     let mut v = vec![n];
     while parent[n.index()] != u32::MAX {
@@ -1662,20 +1613,12 @@ pub(crate) fn chain(parent: &[u32], mut n: NodeId) -> Vec<NodeId> {
     v
 }
 
-/// What [`track`] found for one deferred candidate.
 struct Tracked {
-    /// Relevant nodes with their path from `f` (`f` first, the relevant node
-    /// last), the tracked name each reads and how.
     relevant: Vec<(NodeId, Vec<NodeId>, String, How)>,
-    /// The direct re-exporters of `f`.
     barrels: Vec<NodeId>,
-    /// Files that passed the change on through some of their exports only.
     passed: usize,
 }
 
-/// The name walk from one deferred candidate `f`. `deferred`: the deferred
-/// barrel candidates (changed files that may still pass another file's change
-/// on).
 #[allow(clippy::too_many_arguments)]
 fn track<G: GraphView>(
     engine: &Engine<'_, G>,
@@ -1694,7 +1637,6 @@ fn track<G: GraphView>(
     let g = engine.graph();
     let rev = engine.reverse();
     let mut state: HashMap<NodeId, BTreeSet<String>> = HashMap::new();
-    // (node, name) -> (node, name) it carries, towards `f` (for witnesses).
     let mut via: HashMap<(NodeId, String), (NodeId, String)> = HashMap::new();
     let mut tracked: BTreeSet<String> = exports.iter().cloned().collect();
     tracked.extend(rebound.iter().map(|n| format!("{REBOUND}{n}")));
@@ -1703,22 +1645,17 @@ fn track<G: GraphView>(
     }
     state.insert(f, tracked);
     let mut work = vec![f];
-    // (relevant node, tracked node it reads, a tracked name it reads, how)
     let mut relevant: Vec<(NodeId, NodeId, String, How)> = Vec::new();
     let mut is_relevant = NodeSet::new(g.node_count());
     let mut barrels = Vec::new();
     let mut passed = NodeSet::new(g.node_count());
-    // The tracked files whose importers were announced ([`ModuleSource::prepare`]).
     let mut announced = NodeSet::new(g.node_count());
     while let Some(n) = work.pop() {
         let names = state.get(&n).cloned().unwrap_or_default();
-        // The names of `n` whose binding changed (they travel with a marker).
         let rebound_here: Vec<&str> = names
             .iter()
             .filter_map(|n| n.strip_prefix(REBOUND))
             .collect();
-        // The importers that are asked below and for the files that wait behind `n`,
-        // announced together, each file's once.
         let mut asked: Vec<&str> = Vec::new();
         for &m in std::iter::once(&n).chain(&work) {
             if !announced.insert(m) {
@@ -1746,24 +1683,16 @@ fn track<G: GraphView>(
                 continue;
             }
             let s = NodeId(s);
-            // A file that no waiting entry loads decides nothing, and neither does anything
-            // that imports it.
             if is_relevant.contains(s) || !needed.contains(s) {
                 continue;
             }
             let path = g.path(s);
-            // A tracked name of `n` that `s` reads (for witnesses).
             let mut hit: Option<String> = None;
             let mut any_edge = false;
-            // (name of `n`, name of `s`)
             let mut grown: Vec<(String, String)> = Vec::new();
             let mut reexports = false;
-            // The imports of `n` that read tracked names, for [`ModuleSource::taint`];
-            // `opaque`: a read that is not an import the module shape knows.
             let mut imports: Vec<TaintedImport> = Vec::new();
             let mut opaque = false;
-            // A re-export by name of a binding that was added, removed or redeclared:
-            // linking `s` can fail.
             let mut relinked: Option<String> = None;
             let first = || names.iter().next().cloned().unwrap_or_default();
             let is_rebound = |name: &str| rebound_here.contains(&name);
@@ -1773,8 +1702,6 @@ fn track<G: GraphView>(
                 }
                 any_edge = true;
                 match b.source.reading(path, &e) {
-                    // An import of the whole module: with no changed export there is nothing
-                    // for it to read.
                     Reading::All(Some(_)) if names.is_empty() => {}
                     Reading::All(Some(start)) => {
                         hit.get_or_insert_with(first);
@@ -1789,9 +1716,6 @@ fn track<G: GraphView>(
                                 .collect(),
                         });
                     }
-                    // Not an import the module shape knows (a file read, a membership, a
-                    // framework edge, `import()`): it may see the file itself, whatever its
-                    // exports are.
                     Reading::All(None) => {
                         hit.get_or_insert_with(first);
                         opaque = true;
@@ -1804,7 +1728,6 @@ fn track<G: GraphView>(
                             .collect();
                         if let Some(u) = read.first() {
                             hit.get_or_insert_with(|| u.clone());
-                            // Member-level changes are known for the candidate itself.
                             let members = if n == f {
                                 members
                                     .iter()
@@ -1845,12 +1768,7 @@ fn track<G: GraphView>(
                 continue;
             }
             if let Some(name) = hit {
-                // The exports through which `s` passes the change on, when that is the only
-                // way it can: by its definition-level facts, else all of them when it is pure.
                 let through: Result<Vec<String>, How> = if entries.contains(s) {
-                    // An entry runs everything it reads. It passes nothing on, and is not
-                    // selected, only when no statement of it reads what changed: it names
-                    // the change in types, or reads other members of a changed table.
                     if opaque {
                         Err(How::Edge)
                     } else if !changed.contains(s) && b.source.reads(path, &imports) == Some(false)
@@ -1870,9 +1788,6 @@ fn track<G: GraphView>(
                             passed.insert(s);
                             Ok(t.exports)
                         }
-                        // Without facts a pure file passes the change on through all its
-                        // exports, unless a binding it imports changed: then loading the
-                        // file itself may fail.
                         None => (!changed.contains(s)
                             && imports.iter().all(|i| i.rebound.is_empty()))
                         .then(|| b.source.pure_exports(path))
@@ -1897,10 +1812,6 @@ fn track<G: GraphView>(
                     }
                 }
             }
-            // An entry is not a barrel on the way to an importer: what loads it may read
-            // what it exports (a framework calls the handlers of a route file, a runner the
-            // default export of its config, a plugin makes a test of every export of a
-            // file). An entry that forwards a tracked name uses it.
             if let Some((name, _)) = grown.first().filter(|_| entries.contains(s)) {
                 is_relevant.insert(s);
                 relevant.push((s, n, name.clone(), How::Entry));
@@ -1955,9 +1866,6 @@ fn track<G: GraphView>(
     }
 }
 
-/// Decides the entries the deferred candidates affect; see the module
-/// documentation. `filter` is the traversal filter of this evaluation pass
-/// ([`modes`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve<G: GraphView>(
     engine: &Engine<'_, G>,
@@ -1970,8 +1878,6 @@ pub(crate) fn resolve<G: GraphView>(
     results: &mut Vec<EntryResult>,
 ) -> PruneReport {
     let g = engine.graph();
-    // `TURBO_TRACE_DEBUG_BARREL_TIMING=1` prints where this step
-    // spends its time (stderr), like `TURBO_TRACE_DEBUG_MOCKS_TIMING`.
     let timing =
         turborepo_trace_core::debug::var_os("BARREL_TIMING").map(|_| std::time::Instant::now());
     let lap = |what: &str| {
@@ -1989,7 +1895,6 @@ pub(crate) fn resolve<G: GraphView>(
     let cause = |n: NodeId| Cause::Modified {
         path: g.path(n).to_owned(),
     };
-    // Erased-equal files are numbered after the barrel candidates.
     let barrel_d: Vec<(NodeId, usize)> = deferred
         .iter()
         .copied()
@@ -2001,16 +1906,11 @@ pub(crate) fn resolve<G: GraphView>(
         .map(|d| d.0)
         .collect();
     let is_erased = NodeSet::from_iter_in(g.node_count(), erased_d.iter().copied());
-    // Entries that reach a candidate at all: the ones whose runner allows skipping
-    // it wait for the walks below, the others are affected. An erased-equal
-    // file needs a runner that transpiles file by file, and a modified entry
-    // always runs.
     let mut pending: Vec<NodeId> = Vec::new();
     let mut owner: HashMap<NodeId, NodeId> = HashMap::new();
     let mut runners: HashMap<NodeId, Runner> = HashMap::new();
     let barrel_nodes: Vec<NodeId> = barrel_d.iter().map(|d| d.0).collect();
     let is_candidate = NodeSet::from_iter_in(g.node_count(), barrel_nodes.iter().copied());
-    // The files from which a barrel candidate is reached.
     let mut reach = NodeSet::new(g.node_count());
     for (cands, erased) in [(&erased_d, true), (&barrel_nodes, false)] {
         if cands.is_empty() {
@@ -2027,8 +1927,6 @@ pub(crate) fn resolve<G: GraphView>(
                 continue;
             }
             let runner = *runners.entry(n).or_insert_with(|| b.runner(g, n));
-            // A modified entry always runs: nothing in the graph reads the exports of a
-            // route file, and the name walk only looks at importers.
             let skippable = if erased {
                 runner == Runner::Isolated && !is_erased.contains(n)
             } else {
@@ -2057,9 +1955,6 @@ pub(crate) fn resolve<G: GraphView>(
         pending.len(),
         runners.len()
     ));
-    // The walks only have to look at what a waiting entry loads on its way to a
-    // candidate: the files between the two (every file on such a way is one
-    // from which the candidate is reached).
     let mut needed = NodeSet::new(g.node_count());
     if !barrel_d.is_empty() {
         let fwd = engine.forward();
@@ -2079,7 +1974,6 @@ pub(crate) fn resolve<G: GraphView>(
             }
         }
     }
-    // Name walks.
     let mut changed = NodeSet::new(g.node_count());
     for c in &changes.files {
         if let Some(n) = g.node_by_path(&c.path) {
@@ -2090,8 +1984,6 @@ pub(crate) fn resolve<G: GraphView>(
     let mut prefix: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
     for &(f, i) in &barrel_d {
         let c = &b.candidates[i];
-        // The walks decide the entries that wait: with none waiting there is nothing to
-        // find out.
         let Tracked {
             relevant,
             barrels,
@@ -2123,7 +2015,6 @@ pub(crate) fn resolve<G: GraphView>(
             barrels,
             relevant: relevant.len(),
             entries: 0,
-            // For --explain: `Resource.Rules` for a table of which one member changed.
             changed: c.narrowed.then(|| {
                 c.exports
                     .iter()
@@ -2152,9 +2043,6 @@ pub(crate) fn resolve<G: GraphView>(
             }
         }
     }
-    // A mock of a module that the answers relied on sees the calls that were taken
-    // to only build a value: the entries that load a file with such a mock and
-    // a file that relied on the module are affected.
     if let (false, Some(&(f, _))) = (pending.is_empty(), barrel_d.first()) {
         let nodes = |paths: &[String]| -> Vec<NodeId> {
             paths.iter().filter_map(|p| g.node_by_path(p)).collect()
@@ -2201,7 +2089,6 @@ pub(crate) fn resolve<G: GraphView>(
         barrel_d.len(),
         roots.len()
     ));
-    // Readers of the erased-equal files that don't go through the transpiler.
     if !erased_d.is_empty() {
         let readers = if pending.is_empty() {
             Vec::new()
@@ -2236,13 +2123,12 @@ pub(crate) fn resolve<G: GraphView>(
             reached.insert(n);
         }
         for &e in &pending {
-            // (An entry that waits for an erased-equal file may be a modified candidate.)
             if !reached.contains(e) || is_affected.contains(e) {
                 continue;
             }
             let tail = chain(&parent, e);
             let mut witness = prefix.get(&tail[0]).cloned().unwrap_or_default();
-            witness.pop(); // the relevant node starts `tail`
+            witness.pop();
             witness.extend(tail);
             is_affected.insert(e);
             results.push(EntryResult {
@@ -2254,7 +2140,6 @@ pub(crate) fn resolve<G: GraphView>(
             });
         }
     }
-    // Skipped entries, attributed to the candidate their shortest chain starts at.
     let mut per: HashMap<NodeId, usize> = HashMap::new();
     for &e in &pending {
         if !is_affected.contains(e) {

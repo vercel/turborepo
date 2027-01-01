@@ -1,14 +1,3 @@
-//! A jest project's discovery as its config writes it, without the place of the
-//! checkout (`turborepo_trace_frameworks::location::DiscoverySpec`), for
-//! configs that compute their patterns and directories from their own location.
-//!
-//! `testMatch: [path.join(__dirname, 'src/**/*.test.js')]` evaluates to a
-//! pattern with the checkout's absolute path in it, like a pattern that spells
-//! that path out. The adapter loads such a config once more as if the
-//! repository were at a neutral root: what the config computed from its
-//! location has that root in its text, what it spelled has not.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -16,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use turborepo_trace_core::{DirCache, Fsx, fsx};
+use turborepo_trace_core::{DirCache, Fsx};
 use turborepo_trace_frameworks::{
     FrameworkInputs, framework,
     location::{ProjectSpec, Tree, verdict},
@@ -28,13 +17,12 @@ fn write(root: &Path, rel: &str, content: &str) {
     std::fs::write(p, content).unwrap();
 }
 
-/// Loads the jest config at `rel` as the graph build does: confined to the
-/// repository.
 fn load(repo: &Path, rel: &str) -> FrameworkInputs {
-    let fs = Arc::new(DirCache::new());
-    fs.confine(repo, []);
+    let cache = Arc::new(DirCache::new());
+    cache.confine(repo, []);
+    let fs = Fsx::new(cache);
     let jest = framework("jest").unwrap();
-    fsx::with_fs(&fs, || jest.load(&repo.join(rel), &Fsx))
+    jest.load(&repo.join(rel), &fs)
 }
 
 fn repo(name: &str) -> (tempfile::TempDir, PathBuf) {
@@ -47,9 +35,6 @@ fn repo(name: &str) -> (tempfile::TempDir, PathBuf) {
 
 const HEAD: &str = "const path = require('node:path');\n";
 
-/// Patterns, directories and a root directory computed from `__dirname`, in a
-/// config of the root and in one of a package that spreads a shared base: kept
-/// exactly, and the place decides nothing.
 #[test]
 fn what_a_config_computes_from_its_own_location_is_kept_exactly() {
     let (_d, root) = repo("checkout");
@@ -64,8 +49,6 @@ fn what_a_config_computes_from_its_own_location_is_kept_exactly() {
              modulePathIgnorePatterns: [`${{__dirname}}/lib/gen/`],\n}};\n"
         ),
     );
-    // A shared base, and a package config that adds what it computes from its own
-    // place.
     write(
         &root,
         "jest.base.js",
@@ -111,14 +94,11 @@ fn what_a_config_computes_from_its_own_location_is_kept_exactly() {
         let d = &inputs.projects[0].discovery;
         let (spec, fell_back) = ProjectSpec::of(d).expect("jest keeps a spec");
         assert!(spec.exact(), "{config}: {:?}", spec.configured.inexact);
-        // No text of the place is in it.
         let text = spec.to_text();
         assert!(
             !text.contains(root.to_str().unwrap()) && !text.contains("checkout"),
             "{text}"
         );
-        // Taken at the place it was loaded at, it is the discovery as loaded; at
-        // another place it finds the same files.
         let m = d.matcher().rooted(&root);
         let found: Vec<&str> = files
             .iter()
@@ -143,10 +123,6 @@ fn what_a_config_computes_from_its_own_location_is_kept_exactly() {
     }
 }
 
-/// A pattern that names the checkout's directory, by spelling its path or by
-/// stepping out and back in through its name, is not what the config computed
-/// from its location alone: such a discovery is not kept exactly, and at this
-/// place it finds its tests as jest does.
 #[test]
 fn a_pattern_through_the_checkouts_name_is_not_kept_exactly() {
     let (_d, root) = repo("checkout");
@@ -180,7 +156,6 @@ fn a_pattern_through_the_checkouts_name_is_not_kept_exactly() {
         );
         let inputs = load(&root, &format!("{dir}/jest.config.js"));
         let d = &inputs.projects[0].discovery;
-        // jest finds the test in this checkout.
         assert!(
             d.matcher()
                 .rooted(&root)
@@ -191,9 +166,6 @@ fn a_pattern_through_the_checkouts_name_is_not_kept_exactly() {
         let files = vec![format!("{dir}/checks/one.js")];
         let exact = spec.exact();
         let dependent = verdict(&spec, fell_back, &root, &Tree::new(&files)).dependent;
-        // Either the spec says that the place decides (the path is the config's own
-        // text, matched as written everywhere), or it is not kept exactly: in
-        // both cases the root is recorded.
         assert!(
             !exact || dependent,
             "{dir}: exact {exact}, dependent {dependent}"

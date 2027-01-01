@@ -124,8 +124,8 @@ fn test_task_tags_inheritance() {
                 turbo_json(json!({"extends": ["//", "shared-config"], "tasks": {"build": local}})),
             ),
         ]));
-        let tasks = TaskInheritanceResolver::new(&loader)
-            .resolve(&PackageName::from("app"))
+        let tasks = ConfigResolver::new(ChainLoaderAdapter(&loader), Validator::new())
+            .task_names(&PackageName::from("app"), &HashSet::new())
             .unwrap();
         assert!(tasks.contains(&TaskName::from("build")));
         let engine = EngineBuilder::new(&repo_root, &package_graph, &loader, false)
@@ -146,8 +146,6 @@ fn test_task_tags_inheritance() {
 
 #[test]
 fn test_task_extends_false_excludes_task() {
-    // shared-config defines build and lint tasks
-    // app extends shared-config but opts out of lint with extends: false
     let turbo_jsons = vec![
         (
             PackageName::Root,
@@ -182,13 +180,11 @@ fn test_task_extends_false_excludes_task() {
 
     let loader = TestTurboJsonLoader::new(turbo_jsons);
 
-    // Collect tasks for app
     let mut tasks = HashSet::new();
     let mut visited = HashSet::new();
     collect_tasks_from_extends_chain(&loader, &PackageName::from("app"), &mut tasks, &mut visited)
         .unwrap();
 
-    // app should have build (inherited) and test (from root) but NOT lint
     assert!(
         tasks.contains(&TaskName::from("build")),
         "Should have build from shared-config"
@@ -203,10 +199,8 @@ fn test_task_extends_false_excludes_task() {
     );
 }
 
-// Test task-level extends: false with local config creates fresh definition
 #[test]
 fn test_task_extends_false_with_config_creates_fresh_task() {
-    // app has extends: false on build but provides its own config
     let turbo_jsons = vec![
         (
             PackageName::Root,
@@ -242,7 +236,6 @@ fn test_task_extends_false_with_config_creates_fresh_task() {
 
     let loader = TestTurboJsonLoader::new(turbo_jsons);
 
-    // Collect tasks for app - should still have build (as fresh definition)
     let mut tasks = HashSet::new();
     let mut visited = HashSet::new();
     collect_tasks_from_extends_chain(&loader, &PackageName::from("app"), &mut tasks, &mut visited)
@@ -254,10 +247,8 @@ fn test_task_extends_false_with_config_creates_fresh_task() {
     );
 }
 
-// Test error when extends: false is used on a task not in the extends chain
 #[test]
 fn test_task_extends_false_on_nonexistent_task_errors() {
-    // app tries to opt out of "nonexistent" task that doesn't exist in chain
     let turbo_jsons = vec![
         (
             PackageName::Root,
@@ -282,7 +273,6 @@ fn test_task_extends_false_on_nonexistent_task_errors() {
 
     let loader = TestTurboJsonLoader::new(turbo_jsons);
 
-    // Should error because "nonexistent" is not in the extends chain
     let mut tasks = HashSet::new();
     let mut visited = HashSet::new();
     let result = collect_tasks_from_extends_chain(
@@ -303,7 +293,6 @@ fn test_task_extends_false_on_nonexistent_task_errors() {
     );
 }
 
-// Test that extends: true is a no-op (same as omitting the field)
 #[test]
 fn test_task_extends_true_is_noop() {
     let turbo_jsons = vec![
@@ -330,7 +319,6 @@ fn test_task_extends_true_is_noop() {
 
     let loader = TestTurboJsonLoader::new(turbo_jsons);
 
-    // Should have build task (inherited normally)
     let mut tasks = HashSet::new();
     let mut visited = HashSet::new();
     collect_tasks_from_extends_chain(&loader, &PackageName::from("app"), &mut tasks, &mut visited)
@@ -342,8 +330,6 @@ fn test_task_extends_true_is_noop() {
     );
 }
 
-// Test that has_task_definition_in_run returns false for tasks excluded via
-// extends: false
 #[test]
 fn test_has_task_definition_returns_false_for_excluded_tasks() {
     let turbo_jsons = vec![
@@ -371,7 +357,6 @@ fn test_has_task_definition_returns_false_for_excluded_tasks() {
 
     let loader = TestTurboJsonLoader::new(turbo_jsons);
 
-    // build should still be found (inherited from root)
     let task_name = TaskName::from("build");
     let task_id = TaskId::try_from("app#build").unwrap();
     let has_build = EngineBuilder::has_task_definition_in_run(
@@ -383,7 +368,6 @@ fn test_has_task_definition_returns_false_for_excluded_tasks() {
     .unwrap();
     assert!(has_build, "build should be found via extends chain");
 
-    // lint should NOT be found (excluded via extends: false)
     let task_name = TaskName::from("lint");
     let task_id = TaskId::try_from("app#lint").unwrap();
     let has_lint = EngineBuilder::has_task_definition_in_run(
@@ -399,8 +383,6 @@ fn test_has_task_definition_returns_false_for_excluded_tasks() {
     );
 }
 
-// Test that has_task_definition_in_run returns true for extends: false WITH
-// config
 #[test]
 fn test_has_task_definition_returns_true_for_excluded_tasks_with_config() {
     let turbo_jsons = vec![
@@ -430,7 +412,6 @@ fn test_has_task_definition_returns_true_for_excluded_tasks_with_config() {
 
     let loader = TestTurboJsonLoader::new(turbo_jsons);
 
-    // build should be found (has extends: false but also has config)
     let task_name = TaskName::from("build");
     let task_id = TaskId::try_from("app#build").unwrap();
     let has_build = EngineBuilder::has_task_definition_in_run(
@@ -446,15 +427,6 @@ fn test_has_task_definition_returns_true_for_excluded_tasks_with_config() {
     );
 }
 
-// ==================== Additional Test Coverage ====================
-// The following tests cover gaps identified in the test coverage review
-
-// Test multi-level task-level extends: A extends B, B has extends: false on
-// task from C NOTE: The current implementation behavior is that `extends:
-// false` only applies to the package where it's defined. If pkg-a extends
-// pkg-b, and pkg-b excludes a task from pkg-c, pkg-a will still see the
-// task because it collects from the full chain. This is intentional:
-// exclusions are package-local, not propagated through the chain.
 #[test]
 fn test_multi_level_task_extends_false() {
     let repo_root_dir = TempDir::with_prefix("repo").unwrap();
@@ -469,14 +441,6 @@ fn test_multi_level_task_extends_false() {
         },
     );
 
-    // Chain: pkg-a extends pkg-b extends pkg-c extends root
-    // pkg-c defines "lint" task
-    // pkg-b excludes "lint" task via extends: false
-    // pkg-a extends pkg-b
-    //
-    // Correct behavior: pkg-a should NOT see "lint" because exclusions propagate
-    // through the extends chain. When pkg-b excludes "lint", all packages that
-    // extend pkg-b (like pkg-a) will also not see "lint".
     let turbo_jsons = vec![
         (
             PackageName::Root,
@@ -517,7 +481,6 @@ fn test_multi_level_task_extends_false() {
 
     let loader = TestTurboJsonLoader::new(turbo_jsons);
 
-    // pkg-a should NOT see lint because exclusions propagate through extends chain
     let mut tasks = HashSet::new();
     let mut visited = HashSet::new();
     collect_tasks_from_extends_chain(
@@ -532,13 +495,11 @@ fn test_multi_level_task_extends_false() {
         tasks.contains(&TaskName::from("build")),
         "Should have build from root"
     );
-    // lint is NOT visible to pkg-a because pkg-b's exclusion propagates
     assert!(
         !tasks.contains(&TaskName::from("lint")),
         "Should NOT have lint - exclusions propagate through extends chain"
     );
 
-    // pkg-b itself should also NOT see lint
     let mut tasks_b = HashSet::new();
     let mut visited_b = HashSet::new();
     collect_tasks_from_extends_chain(
@@ -554,7 +515,6 @@ fn test_multi_level_task_extends_false() {
     );
 }
 
-// Test that pkg-a can re-add an excluded task by defining it explicitly
 #[test]
 fn test_multi_level_task_extends_false_re_add() {
     let repo_root_dir = TempDir::with_prefix("repo").unwrap();
@@ -569,8 +529,6 @@ fn test_multi_level_task_extends_false_re_add() {
         },
     );
 
-    // Even though pkg-b excludes lint, pkg-a can re-add it by defining it
-    // explicitly
     let turbo_jsons = vec![
         (
             PackageName::Root,
@@ -603,7 +561,6 @@ fn test_multi_level_task_extends_false_re_add() {
             turbo_json(json!({
                 "extends": ["//", "pkg-b"],
                 "tasks": {
-                    // Explicitly define lint to re-add it (overrides pkg-b's exclusion)
                     "lint": { "cache": false }
                 }
             })),
@@ -614,7 +571,6 @@ fn test_multi_level_task_extends_false_re_add() {
 
     let loader = TestTurboJsonLoader::new(turbo_jsons);
 
-    // pkg-a should see lint because it explicitly defines it
     let mut tasks = HashSet::new();
     let mut visited = HashSet::new();
     collect_tasks_from_extends_chain(
@@ -635,7 +591,6 @@ fn test_multi_level_task_extends_false_re_add() {
     );
 }
 
-// Test multiple tasks excluded with extends: false in the same package
 #[test]
 fn test_multiple_tasks_excluded_with_extends_false() {
     let turbo_jsons = vec![
@@ -672,7 +627,6 @@ fn test_multiple_tasks_excluded_with_extends_false() {
     collect_tasks_from_extends_chain(&loader, &PackageName::from("app"), &mut tasks, &mut visited)
         .unwrap();
 
-    // Should have build and deploy from root, custom from app
     assert!(
         tasks.contains(&TaskName::from("build")),
         "Should have build"
@@ -685,7 +639,6 @@ fn test_multiple_tasks_excluded_with_extends_false() {
         tasks.contains(&TaskName::from("custom")),
         "Should have custom"
     );
-    // lint and test should be excluded
     assert!(
         !tasks.contains(&TaskName::from("lint")),
         "Should NOT have lint"
@@ -696,7 +649,6 @@ fn test_multiple_tasks_excluded_with_extends_false() {
     );
 }
 
-// Test extends: false on the same task in multiple packages in the chain
 #[test]
 fn test_extends_false_same_task_multiple_packages() {
     let repo_root_dir = TempDir::with_prefix("repo").unwrap();
@@ -710,7 +662,6 @@ fn test_extends_false_same_task_multiple_packages() {
         },
     );
 
-    // Both pkg-a and pkg-b exclude "lint" task
     let turbo_jsons = vec![
         (
             PackageName::Root,
@@ -765,7 +716,6 @@ fn test_extends_false_same_task_multiple_packages() {
     );
 }
 
-// Test empty tasks objects in intermediate packages
 #[test]
 fn test_empty_tasks_in_intermediate_packages() {
     let repo_root_dir = TempDir::with_prefix("repo").unwrap();
@@ -780,8 +730,6 @@ fn test_empty_tasks_in_intermediate_packages() {
         },
     );
 
-    // pkg-a extends pkg-b extends pkg-c extends root
-    // pkg-b has empty tasks object
     let turbo_jsons = vec![
         (
             PackageName::Root,
@@ -832,7 +780,6 @@ fn test_empty_tasks_in_intermediate_packages() {
     )
     .unwrap();
 
-    // Should have all tasks despite empty tasks in pkg-b
     assert!(
         tasks.contains(&TaskName::from("root-task")),
         "Should have root-task from root"
@@ -847,7 +794,6 @@ fn test_empty_tasks_in_intermediate_packages() {
     );
 }
 
-// Test extends: false with different config types (inputs, outputs, env)
 #[test]
 fn test_extends_false_with_various_configs() {
     let repo_root_dir = TempDir::with_prefix("repo").unwrap();
@@ -899,7 +845,6 @@ fn test_extends_false_with_various_configs() {
 
     let loader = TestTurboJsonLoader::new(turbo_jsons);
 
-    // All tasks should be found since they have config beyond extends
     let engine = EngineBuilder::new(&repo_root, &package_graph, &loader, false)
         .with_future_flags(FutureFlags::default())
         .with_tasks(vec![
@@ -911,7 +856,6 @@ fn test_extends_false_with_various_configs() {
         .build()
         .unwrap();
 
-    // All tasks should be in the engine
     let expected = deps! {
         "app#build" => ["___ROOT___"],
         "app#lint" => ["___ROOT___"],
@@ -981,7 +925,6 @@ fn test_extends_false_description_and_env_mode_are_config() {
     );
 }
 
-// Test add_all_tasks with excluded tasks - full engine build
 #[test]
 fn test_add_all_tasks_with_excluded_tasks_full_build() {
     let repo_root_dir = TempDir::with_prefix("repo").unwrap();
@@ -1020,7 +963,6 @@ fn test_add_all_tasks_with_excluded_tasks_full_build() {
 
     let loader = TestTurboJsonLoader::new(turbo_jsons);
 
-    // Use add_all_tasks mode
     let engine = EngineBuilder::new(&repo_root, &package_graph, &loader, false)
         .with_future_flags(FutureFlags::default())
         .add_all_tasks()
@@ -1028,7 +970,6 @@ fn test_add_all_tasks_with_excluded_tasks_full_build() {
         .build()
         .unwrap();
 
-    // Should have build and test, but NOT lint
     let task_ids: HashSet<_> = engine
         .task_lookup()
         .keys()
@@ -1083,17 +1024,8 @@ fn test_add_all_tasks_with_transit_node() {
 
     let loader = TestTurboJsonLoader::new(turbo_jsons);
 
-    // Simulate what devtools does:
-    // - Collect task keys from turbo.json (type-check, transit - both without //#)
-    // - Also add //#type-check because it's in root package.json scripts
-    // The key is that //#type-check is enabled but //#transit is NOT explicitly
-    // enabled - it only has a definition in turbo.json.
     let engine = EngineBuilder::new(&repo_root, &package_graph, &loader, false)
-        .with_root_tasks(vec![
-            // This simulates having a "type-check" script in root package.json
-            // Devtools adds it with //#  prefix
-            TaskName::from("//#type-check"),
-        ])
+        .with_root_tasks(vec![TaskName::from("//#type-check")])
         .add_all_tasks()
         .with_workspaces(vec![
             PackageName::Root,
@@ -1109,21 +1041,17 @@ fn test_add_all_tasks_with_transit_node() {
         .map(|id| id.to_string())
         .collect();
 
-    // Should have root tasks
     assert!(
         task_ids.contains("//#type-check"),
         "Should have //#type-check"
     );
     assert!(task_ids.contains("//#transit"), "Should have //#transit");
 
-    // Should have workspace transit tasks from ^transit dependency
     assert!(task_ids.contains("app#transit"), "Should have app#transit");
     assert!(task_ids.contains("lib#transit"), "Should have lib#transit");
 
-    // Verify the dependency graph structure
     let deps = all_dependencies(&engine);
 
-    // //#type-check should depend on //#transit
     let type_check_deps = deps.get(&TaskId::try_from("//#type-check").unwrap());
     assert!(
         type_check_deps.is_some(),
@@ -1137,7 +1065,6 @@ fn test_add_all_tasks_with_transit_node() {
     );
 }
 
-// Test interaction with dependsOn and topological dependencies
 #[test]
 fn test_extends_false_with_dependson_topo() {
     let repo_root_dir = TempDir::with_prefix("repo").unwrap();
@@ -1187,8 +1114,6 @@ fn test_extends_false_with_dependson_topo() {
         .build()
         .unwrap();
 
-    // app#build should depend on lib#build (^build) and app#prepare (fresh
-    // definition)
     let expected = deps! {
         "app#build" => ["lib#build", "app#prepare"],
         "lib#build" => ["___ROOT___"],
@@ -1197,7 +1122,6 @@ fn test_extends_false_with_dependson_topo() {
     assert_eq!(all_dependencies(&engine), expected);
 }
 
-// Test order of extends array affecting task resolution
 #[test]
 fn test_extends_order_affects_resolution() {
     let repo_root_dir = TempDir::with_prefix("repo").unwrap();
@@ -1212,8 +1136,6 @@ fn test_extends_order_affects_resolution() {
         },
     );
 
-    // config-a and config-b both define same task with different configs
-    // Order in extends should determine which is used
     let turbo_jsons = vec![
         (
             PackageName::Root,
@@ -1252,13 +1174,11 @@ fn test_extends_order_affects_resolution() {
 
     let loader = TestTurboJsonLoader::new(turbo_jsons);
 
-    // Tasks should be discovered from both - deduplication happens by task name
     let mut tasks = HashSet::new();
     let mut visited = HashSet::new();
     collect_tasks_from_extends_chain(&loader, &PackageName::from("app"), &mut tasks, &mut visited)
         .unwrap();
 
-    // Should have build task (deduplicated)
     assert!(
         tasks.contains(&TaskName::from("build")),
         "Should have build task"
@@ -1455,8 +1375,6 @@ fn test_nested_extends_respects_explicit_later_entry() {
     assert!(!task_definition(&engine, "app-b#build").cache);
 }
 
-// Test that extends: false requires the task to exist in the chain (error case
-// verification)
 #[test]
 fn test_extends_false_error_message_quality() {
     let turbo_jsons = vec![
@@ -1497,7 +1415,6 @@ fn test_extends_false_error_message_quality() {
     let err = result.unwrap_err();
     let err_string = err.to_string();
 
-    // Error should mention the task name
     assert!(
         err_string.contains("nonexistent-task"),
         "Error should mention the task name: {}",
@@ -1505,7 +1422,6 @@ fn test_extends_false_error_message_quality() {
     );
 }
 
-// Test extends: true mixed with extends: false in same package
 #[test]
 fn test_extends_true_and_false_mixed() {
     let turbo_jsons = vec![
@@ -1541,9 +1457,6 @@ fn test_extends_true_and_false_mixed() {
     collect_tasks_from_extends_chain(&loader, &PackageName::from("app"), &mut tasks, &mut visited)
         .unwrap();
 
-    // build should be inherited (extends: true)
-    // lint should be excluded (extends: false)
-    // test should be inherited (no extends field = normal inheritance)
     assert!(
         tasks.contains(&TaskName::from("build")),
         "Should have build"
@@ -1555,8 +1468,6 @@ fn test_extends_true_and_false_mixed() {
     );
 }
 
-// Test task discovery when workspace has no turbo.json but extends from a
-// package that DOES have one
 #[test]
 fn test_workspace_without_turbo_json_with_extends_in_root() {
     let repo_root_dir = TempDir::with_prefix("repo").unwrap();
@@ -1571,9 +1482,6 @@ fn test_workspace_without_turbo_json_with_extends_in_root() {
         },
     );
 
-    // shared-config defines tasks
-    // app-with-config extends shared-config
-    // app-without-config has NO turbo.json (should fallback to root)
     let turbo_jsons = vec![
         (
             PackageName::Root,
@@ -1599,14 +1507,12 @@ fn test_workspace_without_turbo_json_with_extends_in_root() {
                 "tasks": {}
             })),
         ),
-        // Note: app-without-config has NO turbo.json entry
     ]
     .into_iter()
     .collect();
 
     let loader = TestTurboJsonLoader::new(turbo_jsons);
 
-    // app-with-config should have both root-build and shared-build
     let mut tasks1 = HashSet::new();
     let mut visited1 = HashSet::new();
     collect_tasks_from_extends_chain(
@@ -1620,7 +1526,6 @@ fn test_workspace_without_turbo_json_with_extends_in_root() {
     assert!(tasks1.contains(&TaskName::from("root-build")));
     assert!(tasks1.contains(&TaskName::from("shared-build")));
 
-    // app-without-config should fallback to root (only root-build)
     let mut tasks2 = HashSet::new();
     let mut visited2 = HashSet::new();
     collect_tasks_from_extends_chain(
@@ -1632,13 +1537,9 @@ fn test_workspace_without_turbo_json_with_extends_in_root() {
     .unwrap();
 
     assert!(tasks2.contains(&TaskName::from("root-build")));
-    // Should NOT have shared-build since app-without-config doesn't extend
-    // shared-config
     assert!(!tasks2.contains(&TaskName::from("shared-build")));
 }
 
-// Test partial exclusion - only exclude task for specific package via extends:
-// false
 #[test]
 fn test_partial_exclusion_specific_package() {
     let repo_root_dir = TempDir::with_prefix("repo").unwrap();
@@ -1684,7 +1585,6 @@ fn test_partial_exclusion_specific_package() {
 
     let loader = TestTurboJsonLoader::new(turbo_jsons);
 
-    // app1 should NOT have lint
     let mut tasks1 = HashSet::new();
     let mut visited1 = HashSet::new();
     collect_tasks_from_extends_chain(
@@ -1697,7 +1597,6 @@ fn test_partial_exclusion_specific_package() {
     assert!(tasks1.contains(&TaskName::from("build")));
     assert!(!tasks1.contains(&TaskName::from("lint")));
 
-    // app2 SHOULD have lint (exclusion is package-specific)
     let mut tasks2 = HashSet::new();
     let mut visited2 = HashSet::new();
     collect_tasks_from_extends_chain(
@@ -1711,8 +1610,6 @@ fn test_partial_exclusion_specific_package() {
     assert!(tasks2.contains(&TaskName::from("lint")));
 }
 
-// Test that engine building with multiple workspaces handles exclusions
-// correctly
 #[test]
 fn test_engine_multiple_workspaces_with_exclusions() {
     let repo_root_dir = TempDir::with_prefix("repo").unwrap();
@@ -1757,7 +1654,6 @@ fn test_engine_multiple_workspaces_with_exclusions() {
 
     let loader = TestTurboJsonLoader::new(turbo_jsons);
 
-    // Build with both workspaces
     let engine = EngineBuilder::new(&repo_root, &package_graph, &loader, false)
         .with_future_flags(FutureFlags::default())
         .with_tasks(Some(Spanned::new(TaskName::from("build"))))
@@ -1765,7 +1661,6 @@ fn test_engine_multiple_workspaces_with_exclusions() {
         .build()
         .unwrap();
 
-    // Only app2#build should be in the engine (app1 excluded it)
     let task_ids: HashSet<_> = engine
         .task_lookup()
         .keys()
@@ -1779,9 +1674,8 @@ fn test_engine_multiple_workspaces_with_exclusions() {
     assert!(task_ids.contains("app2#build"), "Should have app2#build");
 }
 
-// Test cyclic extends with task exclusion doesn't cause issues
 #[test]
-fn test_cyclic_extends_with_task_exclusion() {
+fn test_cyclic_extends_with_task_exclusion_errors() {
     let repo_root_dir = TempDir::with_prefix("repo").unwrap();
     let repo_root = AbsoluteSystemPathBuf::new(repo_root_dir.path().to_str().unwrap()).unwrap();
     let _package_graph = mock_package_graph(
@@ -1793,7 +1687,6 @@ fn test_cyclic_extends_with_task_exclusion() {
         },
     );
 
-    // Create a cycle with task exclusions
     let turbo_jsons = vec![
         (
             PackageName::Root,
@@ -1828,46 +1721,24 @@ fn test_cyclic_extends_with_task_exclusion() {
 
     let loader = TestTurboJsonLoader::new(turbo_jsons);
 
-    // Should handle cycle gracefully even with task exclusion
     let mut tasks = HashSet::new();
     let mut visited = HashSet::new();
-    collect_tasks_from_extends_chain(
+    let err = collect_tasks_from_extends_chain(
         &loader,
         &PackageName::from("pkg-a"),
         &mut tasks,
         &mut visited,
     )
-    .unwrap();
-
-    // Should have build and custom-b, but NOT lint
+    .unwrap_err();
+    assert!(matches!(err, BuilderError::CyclicExtends(_)), "got {err:?}");
     assert!(
-        tasks.contains(&TaskName::from("build")),
-        "Should have build"
-    );
-    assert!(
-        tasks.contains(&TaskName::from("custom-b")),
-        "Should have custom-b from pkg-b"
-    );
-    assert!(
-        !tasks.contains(&TaskName::from("lint")),
-        "Should NOT have lint - excluded"
+        err.to_string().contains("pkg-a -> pkg-b -> pkg-a"),
+        "cycle diagnostic should show the cycle: {err}"
     );
 }
 
-// Test that task_definition_chain correctly handles extends: false in
-// intermediate packages. This ensures that when a shared-config package
-// uses `extends: false` for a task, packages extending from it will
-// use the shared-config's definition, not the root's.
 #[test]
 fn test_task_definition_chain_with_extends_false_in_intermediate() {
-    // Scenario:
-    // - Root turbo.json: defines build: { cache: true, outputs: ["dist/**"] }
-    // - shared-config/turbo.json: extends root, defines build: { extends: false,
-    //   cache: false }
-    // - app/turbo.json: extends shared-config, empty tasks
-    //
-    // Expected: app#build should use shared-config's cache: false, NOT root's
-    // cache: true
     let turbo_jsons = vec![
         (
             PackageName::Root,
@@ -1915,7 +1786,6 @@ fn test_task_definition_chain_with_extends_false_in_intermediate() {
     let engine_builder = EngineBuilder::new(&repo_root, &package_graph, &loader, false)
         .with_future_flags(FutureFlags::default());
 
-    // Verify task_definition_chain gets definitions from shared-config, not root
     let task_name = TaskName::from("build");
     let task_id = TaskId::try_from("app#build").unwrap();
     let task_id_spanned = Spanned::new(task_id);
@@ -1928,8 +1798,6 @@ fn test_task_definition_chain_with_extends_false_in_intermediate() {
         "task_definition_chain should return definitions for app#build"
     );
 
-    // Should use shared-config's cache: false (not root's cache: true)
-    // The first definition in the chain should be from shared-config
     if let Some(first_def) = definitions.first() {
         assert_eq!(
             first_def.cache.as_ref().map(|c| *c.as_inner()),
@@ -1938,7 +1806,6 @@ fn test_task_definition_chain_with_extends_false_in_intermediate() {
         );
     }
 
-    // There should only be one definition (shared-config's), not two
     assert_eq!(
         definitions.len(),
         1,

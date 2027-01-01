@@ -8,10 +8,9 @@ use std::{collections::BTreeMap, sync::Arc};
 use biome_deserialize_macros::Deserializable;
 use schemars::JsonSchema;
 use serde::Serialize;
-use ts_rs::TS;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_CONFIG_FILE_BYTES};
-use turborepo_errors::{Spanned, WithMetadata};
 use turborepo_repository::package_graph::ROOT_PKG_NAME;
+use turborepo_spanned::{Spanned, WithMetadata};
 use turborepo_task_id::TaskName;
 use turborepo_types::{EnvMode, ExperimentalCIConfig, OutputLogsMode, UIMode};
 use turborepo_unescape::UnescapedString;
@@ -25,6 +24,18 @@ use crate::{
     task_fields::{DependsOnEntry, EnvPattern, Glob},
 };
 
+/// This is a relative Unix-style path (e.g. `./src/index.ts` or
+/// `src/index.ts`).  Absolute paths (e.g. `/tmp/foo`) are not valid.
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+#[schemars(rename = "RelativeUnixPath")]
+struct RelativeUnixPathSchema(String);
+
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+#[schemars(rename = "EnvWildcard")]
+struct EnvWildcardSchema(String);
+
 /// An object representing the task dependency graph of your project.
 ///
 /// turbo interprets these conventions to schedule, execute, and cache the
@@ -34,44 +45,6 @@ use crate::{
 #[derive(Serialize, Default, Debug, PartialEq, Clone, JsonSchema)]
 #[serde(transparent)]
 pub struct Pipeline(pub BTreeMap<TaskName<'static>, Spanned<RawTaskDefinition>>);
-
-/// Custom TS implementation for Pipeline to generate Record<string, Pipeline>
-/// where "Pipeline" here refers to RawTaskDefinition (the task config).
-/// This is needed because Pipeline is a transparent wrapper around BTreeMap,
-/// and we need to produce a TypeScript indexed object type.
-impl TS for Pipeline {
-    type WithoutGenerics = Self;
-    type OptionInnerType = Self;
-
-    fn name() -> String {
-        // Don't emit a named type - inline it instead
-        String::new()
-    }
-
-    fn inline() -> String {
-        // Inline as an indexed object type: { [script: string]: Pipeline }
-        // Note: "Pipeline" in TS refers to RawTaskDefinition due to the rename
-        "{ [script: string]: Pipeline }".to_string()
-    }
-
-    fn inline_flattened() -> String {
-        Self::inline()
-    }
-
-    fn decl() -> String {
-        // No separate declaration needed - it's inlined
-        String::new()
-    }
-
-    fn decl_concrete() -> String {
-        String::new()
-    }
-
-    fn dependencies() -> Vec<ts_rs::Dependency> {
-        // Depends on RawTaskDefinition (exported as "Pipeline")
-        vec![]
-    }
-}
 
 impl Pipeline {
     pub fn insert(&mut self, key: TaskName<'static>, value: Spanned<RawTaskDefinition>) {
@@ -115,23 +88,24 @@ pub trait HasConfigBeyondExtends {
 /// cache.
 ///
 /// Documentation: https://turborepo.dev/docs/core-concepts/remote-caching
-#[derive(Clone, Debug, Default, Serialize, Deserializable, JsonSchema, TS)]
+#[derive(Clone, Debug, Default, Serialize, Deserializable, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[schemars(rename = "RemoteCache", rename_all = "camelCase")]
-#[ts(export, rename = "RemoteCache")]
 pub struct RawRemoteCacheOptions {
     /// Set endpoint for API calls to the remote cache.
     ///
     /// Documentation: https://turborepo.dev/docs/core-concepts/remote-caching#self-hosting
+    ///
+    /// @defaultValue `"https://api.vercel.com"`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub api_url: Option<Spanned<String>>,
 
     /// Set endpoint for requesting tokens during `turbo login`.
     ///
     /// Documentation: https://turborepo.dev/docs/core-concepts/remote-caching#self-hosting
+    ///
+    /// @defaultValue `"https://vercel.com"`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub login_url: Option<Spanned<String>>,
 
     /// The slug of the Remote Cache team.
@@ -139,7 +113,6 @@ pub struct RawRemoteCacheOptions {
     /// Value will be passed as `slug` in the querystring for all Remote
     /// Cache HTTP calls.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub team_slug: Option<Spanned<String>>,
 
     /// The ID of the Remote Cache team.
@@ -147,7 +120,6 @@ pub struct RawRemoteCacheOptions {
     /// Value will be passed as `teamId` in the querystring for all Remote
     /// Cache HTTP calls. Must start with `team_` or it will not be used.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub team_id: Option<Spanned<String>>,
 
     /// Indicates if signature verification is enabled for requests to the
@@ -157,24 +129,27 @@ pub struct RawRemoteCacheOptions {
     /// value of the environment variable `TURBO_REMOTE_CACHE_SIGNATURE_KEY`.
     /// Turborepo will reject any downloaded artifacts that have an invalid
     /// signature or are missing a signature.
+    ///
+    /// @defaultValue `false`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub signature: Option<Spanned<bool>>,
 
     /// When enabled, any HTTP request will be preceded by an OPTIONS request
     /// to determine if the request is supported by the endpoint.
     ///
     /// Documentation: https://developer.mozilla.org/en-US/docs/Web/HTTP/CORS#preflighted_requests
+    ///
+    /// @defaultValue `false`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub preflight: Option<Spanned<bool>>,
 
     /// Sets a timeout for remote cache operations.
     ///
     /// Value is given in seconds and only whole values are accepted.
     /// If `0` is passed, then there is no timeout for any cache operations.
+    ///
+    /// @defaultValue `30`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "number | null")]
     pub timeout: Option<Spanned<u64>>,
 
     /// Indicates if the remote cache is enabled.
@@ -185,16 +160,18 @@ pub struct RawRemoteCacheOptions {
     /// to a remote cache.
     ///
     /// Documentation: https://turborepo.dev/docs/core-concepts/remote-caching
+    ///
+    /// @defaultValue `true`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub enabled: Option<Spanned<bool>>,
 
     /// Sets a timeout for remote cache uploads.
     ///
     /// Value is given in seconds and only whole values are accepted.
     /// If `0` is passed, then there is no timeout for any remote cache uploads.
+    ///
+    /// @defaultValue `60`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "number | null")]
     pub upload_timeout: Option<Spanned<u64>>,
 }
 
@@ -269,88 +246,112 @@ pub struct RawObservabilityOtelTaskAttributes {
 /// When `futureFlags.globalConfiguration` is enabled, these fields live
 /// under the top-level `"global"` key instead of being scattered across
 /// the root of turbo.json.
-///
-/// When adding a new field, also update:
-/// 1. The corresponding top-level field on `RawTurboJson`
-/// 2. `resolve_global_config()` on `RawTurboJson`
-/// 3. `validate_no_top_level_global_keys()` in this file
-/// 4. `WithMetadata` impl in `parser.rs`
-/// 5. `GlobalConfig` in `config-v2.ts` and `generate_global_config_interface()`
-///    in schema-gen
-#[derive(Serialize, Default, Debug, Clone, Deserializable, JsonSchema, TS)]
+#[derive(Serialize, Default, Debug, Clone, Deserializable, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[schemars(rename = "GlobalConfig", rename_all = "camelCase")]
-#[ts(export, rename = "GlobalConfig")]
 #[deserializable(unknown_fields = "deny")]
 pub struct RawGlobalConfig {
     /// A list of globs for files that implicitly affect all tasks.
     ///
-    /// These files are prepended to every task's `inputs` during engine
-    /// construction rather than being folded into the global hash. This
-    /// allows individual tasks to exclude specific global files via
-    /// negation globs.
+    /// These files are prepended to every task's `inputs` instead of being
+    /// included in the global hash. Tasks can exclude specific files via
+    /// negation globs (e.g. `"inputs": ["$TURBO_DEFAULT$",
+    /// "!$TURBO_ROOT$/tsconfig.json"]`).
+    ///
+    /// Replaces `globalDependencies` when `futureFlags.globalConfiguration` is
+    /// enabled.
+    ///
+    /// @defaultValue `[]`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub inputs: Option<Vec<Spanned<UnescapedString>>>,
 
     /// A list of environment variables for implicit global hash dependencies.
     ///
     /// Unlike `inputs` (which become per-task inputs), these variables are
     /// included in the global hash and affect all task hashes uniformly.
+    ///
+    /// Replaces `globalEnv` when `futureFlags.globalConfiguration` is enabled.
+    ///
+    /// @defaultValue `[]`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[schemars(with = "Option<Vec<EnvWildcardSchema>>")]
     pub env: Option<Vec<Spanned<UnescapedString>>>,
 
     /// An allowlist of environment variables that should be made available to
     /// all tasks, but should not contribute to the task's cache key.
+    ///
+    /// Replaces `globalPassThroughEnv` when `futureFlags.globalConfiguration`
+    /// is enabled.
+    ///
+    /// @defaultValue `null`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[schemars(with = "Option<Vec<EnvWildcardSchema>>")]
     pub pass_through_env: Option<Vec<Spanned<UnescapedString>>>,
 
     /// Enable use of the UI for `turbo`.
+    ///
+    /// Documentation: https://turborepo.dev/docs/reference/configuration#ui
+    ///
+    /// @defaultValue `"stream"`
     #[serde(skip_serializing_if = "Option::is_none", rename = "ui")]
-    #[ts(optional)]
     pub ui: Option<Spanned<UIMode>>,
 
     /// Disable package manager declaration checks in root `package.json`.
+    ///
+    /// @defaultValue `false`
     #[serde(
         skip_serializing_if = "Option::is_none",
         rename = "dangerouslyDisablePackageManagerCheck"
     )]
     #[deserializable(rename = "dangerouslyDisablePackageManagerCheck")]
-    #[ts(optional, rename = "dangerouslyDisablePackageManagerCheck")]
     pub allow_no_package_manager: Option<Spanned<bool>>,
 
     /// Deprecated: The daemon is no longer used for `turbo run`.
+    ///
+    /// @defaultValue `false`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub daemon: Option<Spanned<bool>>,
 
     /// Turborepo's Environment Modes allow you to control which environment
     /// variables are available to a task at runtime.
+    ///
+    /// Documentation: https://turborepo.dev/docs/reference/configuration#envmode
+    ///
+    /// @defaultValue `"strict"`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub env_mode: Option<Spanned<EnvMode>>,
 
     /// Specify the filesystem cache directory.
+    ///
+    /// Documentation: https://turborepo.dev/docs/reference/configuration#cachedir
+    ///
+    /// @defaultValue `".turbo/cache"`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[schemars(with = "Option<RelativeUnixPathSchema>")]
     pub cache_dir: Option<Spanned<UnescapedString>>,
 
     /// When set to `true`, disables the update notification that appears when
     /// a new version of `turbo` is available.
+    ///
+    /// @defaultValue `false`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub no_update_notifier: Option<Spanned<bool>>,
 
     /// Set/limit the maximum concurrency for task execution.
+    ///
+    /// Documentation: https://turborepo.dev/docs/reference/configuration#concurrency
+    ///
+    /// @defaultValue `"10"`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub concurrency: Option<Spanned<String>>,
 
-    /// Configuration options when interfacing with the remote cache.
+    /// Configuration options that control how turbo interfaces with the remote
+    /// cache.
+    ///
+    /// Documentation: https://turborepo.dev/docs/core-concepts/remote-caching
+    ///
+    /// @defaultValue `{}`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub remote_cache: Option<RawRemoteCacheOptions>,
 
     /// Maximum age of local cache entries before automatic eviction.
@@ -358,8 +359,9 @@ pub struct RawGlobalConfig {
     /// Accepts a human-readable duration string (e.g. `"7d"`, `"24h"`,
     /// `"2w"`). Set to `"0"` to disable eviction (the default).
     /// Entries older than this value are removed at the start of each run.
+    ///
+    /// @defaultValue `"0"`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub cache_max_age: Option<Spanned<UnescapedString>>,
 
     /// Maximum total size of the local filesystem cache.
@@ -367,23 +369,22 @@ pub struct RawGlobalConfig {
     /// Accepts a human-readable size string (e.g. `"10GB"`, `"500MB"`).
     /// When exceeded, the oldest entries are evicted until the cache is
     /// under the limit. Set to `"0"` to disable (the default).
+    ///
+    /// @defaultValue `"0"`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub cache_max_size: Option<Spanned<UnescapedString>>,
 
     /// Experimental observability configuration for OpenTelemetry export.
-    /// Excluded from JSON Schema and TypeScript types (`#[ts(skip)]`)
+    /// Excluded from JSON Schema and TypeScript types (`#[schemars(skip)]`)
     /// because this is gated behind a separate `experimentalObservability`
     /// future flag.
     #[serde(rename = "experimentalObservability")]
     #[serde(skip_serializing_if = "Option::is_none")]
     #[deserializable(rename = "experimentalObservability")]
     #[schemars(skip)]
-    #[ts(skip)]
     pub experimental_observability: Option<RawExperimentalObservability>,
 }
 
-// Root turbo.json
 #[derive(Default, Debug, Clone, Deserializable)]
 pub struct RawRootTurboJson {
     pub span: Spanned<()>,
@@ -392,15 +393,11 @@ pub struct RawRootTurboJson {
     pub schema: Option<UnescapedString>,
     /// Controls whether turbo maintains a root `AGENTS.md` block for AI agents.
     pub agent_guidance: Option<Spanned<bool>>,
-    // Global root filesystem dependencies
     pub global_dependencies: Option<Vec<Spanned<UnescapedString>>>,
     pub global_env: Option<Vec<Spanned<UnescapedString>>>,
     pub global_pass_through_env: Option<Vec<Spanned<UnescapedString>>>,
-    // Tasks is a map of task entries which define the task graph
-    // and cache behavior on a per task or per package-task basis.
     pub tasks: Option<Pipeline>,
     pub pipeline: Option<Spanned<Pipeline>>,
-    // Configuration options when interfacing with the remote cache
     pub remote_cache: Option<RawRemoteCacheOptions>,
     pub ui: Option<Spanned<UIMode>>,
     #[deserializable(rename = "dangerouslyDisablePackageManagerCheck")]
@@ -426,7 +423,7 @@ pub struct RawRootTurboJson {
     pub _comment: Option<String>,
 }
 
-// Package turbo.json
+/// A `turbo.json` file in a package in the monorepo (not the root)
 #[derive(Default, Debug, Clone, Deserializable)]
 pub struct RawPackageTurboJson {
     pub span: Spanned<()>,
@@ -437,7 +434,6 @@ pub struct RawPackageTurboJson {
     pub pipeline: Option<Spanned<Pipeline>>,
     pub tags: Option<Spanned<Vec<Spanned<String>>>>,
     pub boundaries: Option<Spanned<BoundariesConfig>>,
-    // Parsed only to reject it with a root-only diagnostic.
     pub setup: Option<Spanned<RawSetupPolicy>>,
     #[deserializable(rename = "//")]
     pub _comment: Option<String>,
@@ -450,38 +446,38 @@ pub struct RawPackageTurboJson {
 /// the outputs of tasks in your project.
 ///
 /// Documentation: https://turborepo.dev/docs/reference/configuration
-#[derive(Serialize, Default, Debug, Clone, Deserializable, JsonSchema, TS)]
+#[derive(Serialize, Default, Debug, Clone, Deserializable, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[schemars(rename_all = "camelCase")]
-#[ts(export)]
 pub struct RawTurboJson {
-    // Internal field - excluded from schema
     #[serde(skip)]
     #[schemars(skip)]
-    #[ts(skip)]
     pub span: Spanned<()>,
 
     /// JSON Schema URL for validation.
+    ///
+    /// @defaultValue `https://turborepo.dev/schema.v2.json`
     #[serde(rename = "$schema", skip_serializing_if = "Option::is_none")]
-    #[ts(optional, rename = "$schema")]
     pub schema: Option<UnescapedString>,
 
     /// Controls whether turbo maintains a root `AGENTS.md` block for AI agents.
     ///
     /// Defaults to `false`. Set to `true` to opt in to future automatic
     /// updates.
+    ///
+    /// @defaultValue `false`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub agent_guidance: Option<Spanned<bool>>,
 
     /// This key is only available in Workspace Configs and cannot be used in
     /// your root turbo.json.
     ///
     /// Tells turbo to extend your root `turbo.json` and overrides with the
-    /// keys provided in your Workspace Configs. Currently, only the `["//"]`
+    /// keys provided in your Workspace Configs. Currently, only the `"//"`
     /// value is allowed.
+    ///
+    /// @defaultValue `["//"]`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub extends: Option<Spanned<Vec<UnescapedString>>>,
 
     /// A list of globs to include in the set of implicit global hash
@@ -497,8 +493,9 @@ pub struct RawTurboJson {
     ///   `tsconfig.json`, `jest.config.ts`, `.eslintrc`, etc.)
     ///
     /// Documentation: https://turborepo.dev/docs/reference/configuration#globaldependencies
+    ///
+    /// @defaultValue `[]`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub global_dependencies: Option<Vec<Spanned<UnescapedString>>>,
 
     /// A list of environment variables for implicit global hash dependencies.
@@ -506,8 +503,10 @@ pub struct RawTurboJson {
     /// The variables included in this list will affect all task hashes.
     ///
     /// Documentation: https://turborepo.dev/docs/reference/configuration#globalenv
+    ///
+    /// @defaultValue `[]`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[schemars(with = "Option<Vec<EnvWildcardSchema>>")]
     pub global_env: Option<Vec<Spanned<UnescapedString>>>,
 
     /// An allowlist of environment variables that should be made available to
@@ -515,8 +514,10 @@ pub struct RawTurboJson {
     /// `AWS_SECRET_KEY`.
     ///
     /// Documentation: https://turborepo.dev/docs/reference/configuration#globalpassthroughenv
+    ///
+    /// @defaultValue `null`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[schemars(with = "Option<Vec<EnvWildcardSchema>>")]
     pub global_pass_through_env: Option<Vec<Spanned<UnescapedString>>>,
 
     /// An object representing the task dependency graph of your project.
@@ -525,28 +526,30 @@ pub struct RawTurboJson {
     /// outputs of tasks in your project.
     ///
     /// Documentation: https://turborepo.dev/docs/reference/configuration#tasks
+    ///
+    /// @defaultValue `{}`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub tasks: Option<Pipeline>,
 
-    // Deprecated field - excluded from schema
     #[serde(skip_serializing)]
     #[schemars(skip)]
-    #[ts(skip)]
     pub pipeline: Option<Spanned<Pipeline>>,
 
-    /// Configuration options when interfacing with the remote cache.
+    /// Configuration options that control how turbo interfaces with the remote
+    /// cache.
     ///
     /// Documentation: https://turborepo.dev/docs/core-concepts/remote-caching
+    ///
+    /// @defaultValue `{}`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub remote_cache: Option<RawRemoteCacheOptions>,
 
     /// Enable use of the UI for `turbo`.
     ///
     /// Documentation: https://turborepo.dev/docs/reference/configuration#ui
+    ///
+    /// @defaultValue `"stream"`
     #[serde(skip_serializing_if = "Option::is_none", rename = "ui")]
-    #[ts(optional)]
     pub ui: Option<Spanned<UIMode>>,
 
     /// Disable package manager declaration checks in root `package.json`.
@@ -554,34 +557,44 @@ pub struct RawTurboJson {
     /// This is highly discouraged as it leaves `turbo` dependent on system
     /// configuration to infer the correct package manager. Some turbo features
     /// are disabled if this is set to true.
+    ///
+    /// @defaultValue `false`
     #[serde(
         skip_serializing_if = "Option::is_none",
         rename = "dangerouslyDisablePackageManagerCheck"
     )]
-    #[ts(optional, rename = "dangerouslyDisablePackageManagerCheck")]
     pub allow_no_package_manager: Option<Spanned<bool>>,
 
     /// Deprecated: The daemon is no longer used for `turbo run` and this
     /// option will be removed in version 3.0.
     ///
     /// Documentation: https://turborepo.dev/docs/reference/configuration#daemon
+    ///
+    /// @defaultValue `false`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub daemon: Option<Spanned<bool>>,
 
     /// Turborepo's Environment Modes allow you to control which environment
-    /// variables are available to a task at runtime.
+    /// variables are available to a task at runtime:
+    ///
+    /// - `"strict"`: Filter environment variables to only those that are
+    ///   specified in the `env` and `globalEnv` keys in `turbo.json`.
+    /// - `"loose"`: Allow all environment variables for the process to be
+    ///   available.
     ///
     /// Documentation: https://turborepo.dev/docs/reference/configuration#envmode
+    ///
+    /// @defaultValue `"strict"`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub env_mode: Option<Spanned<EnvMode>>,
 
     /// Specify the filesystem cache directory.
     ///
     /// Documentation: https://turborepo.dev/docs/reference/configuration#cachedir
+    ///
+    /// @defaultValue `".turbo/cache"`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[schemars(with = "Option<RelativeUnixPathSchema>")]
     pub cache_dir: Option<Spanned<UnescapedString>>,
 
     /// Maximum age of local cache entries before automatic eviction.
@@ -589,8 +602,9 @@ pub struct RawTurboJson {
     /// Accepts a human-readable duration string (e.g. `"7d"`, `"24h"`,
     /// `"2w"`). Set to `"0"` to disable eviction (the default).
     /// Entries older than this value are removed at the start of each run.
+    ///
+    /// @defaultValue `"0"`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub cache_max_age: Option<Spanned<UnescapedString>>,
 
     /// Maximum total size of the local filesystem cache.
@@ -598,53 +612,53 @@ pub struct RawTurboJson {
     /// Accepts a human-readable size string (e.g. `"10GB"`, `"500MB"`).
     /// When exceeded, the oldest entries are evicted until the cache is
     /// under the limit. Set to `"0"` to disable (the default).
+    ///
+    /// @defaultValue `"0"`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub cache_max_size: Option<Spanned<UnescapedString>>,
 
     /// When set to `true`, disables the update notification that appears when
     /// a new version of `turbo` is available.
     ///
     /// Documentation: https://turborepo.dev/docs/reference/configuration#noupdatenotifier
+    ///
+    /// @defaultValue `false`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub no_update_notifier: Option<Spanned<bool>>,
 
     /// Arbitrary string labels for this package. In the root configuration,
     /// these labels apply to the root package.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub tags: Option<Spanned<Vec<Spanned<String>>>>,
 
-    /// Configuration for `turbo boundaries`.
-    ///
-    /// Allows users to restrict a package's dependencies and dependents.
+    /// Configuration for `turbo boundaries`. Allows users to restrict a
+    /// package's dependencies and dependents.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub boundaries: Option<Spanned<BoundariesConfig>>,
 
-    /// Set/limit the maximum concurrency for task execution.
+    /// Set/limit the maximum concurrency for task execution. Must be an
+    /// integer greater than or equal to `1` or a percentage value like `50%`.
     ///
-    /// Must be an integer greater than or equal to `1` or a percentage value
-    /// like `50%`. Use `1` to force serial execution (one task at a time).
-    /// Use `100%` to use all available logical processors.
+    /// - Use `1` to force serial execution (one task at a time).
+    /// - Use `100%` to use all available logical processors.
     ///
     /// Documentation: https://turborepo.dev/docs/reference/configuration#concurrency
+    ///
+    /// @defaultValue `"10"`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub concurrency: Option<Spanned<String>>,
 
     /// Opt into breaking changes prior to major releases, experimental
     /// features, and beta features.
+    ///
+    /// @defaultValue `{}`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub future_flags: Option<Spanned<FutureFlags>>,
 
     /// Experimental observability configuration for OpenTelemetry export.
     #[serde(rename = "experimentalObservability")]
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
-    #[ts(skip)]
     pub experimental_observability: Option<RawExperimentalObservability>,
 
     /// Global configuration block.
@@ -653,50 +667,40 @@ pub struct RawTurboJson {
     /// like `inputs`, `env`, `ui`, etc. are placed here instead of at the
     /// top level.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub global: Option<Spanned<RawGlobalConfig>>,
 
     /// Repository policy for `turbo setup`. Only allowed in the root
     /// turbo.json and requires `futureFlags.experimentalSetup`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "SetupPolicy")]
     pub setup: Option<Spanned<RawSetupPolicy>>,
 
-    // Internal field - excluded from schema
     #[deserializable(rename = "//")]
     #[serde(skip)]
     #[schemars(skip)]
-    #[ts(skip)]
     pub _comment: Option<String>,
 }
 
-#[derive(Serialize, Default, Debug, PartialEq, Clone, Deserializable, JsonSchema, TS)]
+#[derive(Serialize, Default, Debug, PartialEq, Clone, Deserializable, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[schemars(rename = "StructuredInput", rename_all = "camelCase")]
-#[ts(export, rename = "StructuredInput")]
 #[deserializable(unknown_fields = "deny")]
 pub struct RawStructuredInput {
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub mode: Option<Spanned<UnescapedString>>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub globs: Option<Vec<Spanned<UnescapedString>>>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub with_defaults: Option<Spanned<bool>>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub from: Option<Vec<Spanned<UnescapedString>>>,
 }
 
-#[derive(Serialize, Debug, PartialEq, Clone, JsonSchema, TS)]
+#[derive(Serialize, Debug, PartialEq, Clone, JsonSchema)]
 #[serde(untagged)]
 #[schemars(rename = "TaskInput")]
-#[ts(export, rename = "TaskInput")]
 pub enum RawTaskInput {
     String(UnescapedString),
     Structured(RawStructuredInput),
@@ -758,10 +762,9 @@ macro_rules! task_definition {
         /// workspace package with a `package.json` scripts object with a matching
         /// key, it will apply the pipeline task configuration to that npm script
         /// during execution.
-        #[derive(Serialize, Default, Debug, PartialEq, Clone, Deserializable, JsonSchema, TS)]
+        #[derive(Serialize, Default, Debug, PartialEq, Clone, Deserializable, JsonSchema)]
         #[serde(rename_all = "camelCase")]
         #[schemars(rename = "Pipeline", rename_all = "camelCase")]
-        #[ts(export, rename = "Pipeline")]
         #[deserializable(unknown_fields = "deny")]
         pub struct RawTaskDefinition {
             $(#[$extends_attr])*
@@ -826,10 +829,8 @@ macro_rules! task_definition {
 }
 
 task_definition! {
-    // Internal field - excluded from schema
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
-    #[ts(skip)]
     extends: Option<Spanned<bool>> => Option<Spanned<bool>>,
 
     /// A human-readable description of what this task does.
@@ -837,14 +838,14 @@ task_definition! {
     /// This field is for documentation purposes only and does not affect
     /// task execution or caching behavior.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     description: Option<Spanned<UnescapedString>> => Option<Spanned<UnescapedString>>,
 
     /// Arbitrary string labels for this task. Package configurations replace
     /// inherited tags by default; an empty array clears them. Include
     /// `$TURBO_EXTENDS$` to append labels to inherited tags.
+    ///
+    /// @defaultValue `[]`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     tags: Option<Vec<Spanned<UnescapedString>>> => Option<Inheritable<Vec<String>>>,
 
     /// Whether or not to cache the outputs of the task.
@@ -853,31 +854,40 @@ task_definition! {
     /// development mode tasks.
     ///
     /// Documentation: https://turborepo.dev/docs/reference/configuration#cache
+    ///
+    /// @defaultValue `true`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     cache: Option<Spanned<bool>> => Option<Spanned<bool>>,
 
     /// The list of tasks that this task depends on.
     ///
     /// Prefixing an item in `dependsOn` with a `^` prefix tells turbo that
     /// this task depends on the package's topological dependencies completing
-    /// the task first. Items without a `^` prefix express the relationships
-    /// between tasks within the same package.
+    /// the task first. (e.g. "A package's build tasks should only run once
+    /// all of its workspace dependencies have completed their own build
+    /// commands.")
+    ///
+    /// Items in `dependsOn` without a `^` prefix express the relationships
+    /// between tasks within the same package (e.g. "A package's test and lint
+    /// commands depend on its own build being completed first.")
     ///
     /// Documentation: https://turborepo.dev/docs/reference/configuration#dependson
+    ///
+    /// @defaultValue `[]`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     depends_on: Option<Spanned<Vec<Spanned<UnescapedString>>>> => Option<Inheritable<Vec<Spanned<DependsOnEntry>>>>,
 
     /// A list of environment variables that this task depends on.
     ///
     /// Note: If you are migrating from a turbo version 1.5 or below, you may
     /// be used to prefixing your variables with a `$`. You no longer need to
-    /// use the `$` prefix.
+    /// use the `$` prefix. (e.g. `$GITHUB_TOKEN` → `GITHUB_TOKEN`)
     ///
     /// Documentation: https://turborepo.dev/docs/reference/configuration#env
+    ///
+    /// @defaultValue `[]`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[schemars(with = "Option<Vec<EnvWildcardSchema>>")]
     env: Option<Vec<Spanned<UnescapedString>>> => Option<Inheritable<Vec<EnvPattern>>>,
 
     /// The set of glob patterns to consider as inputs to this task.
@@ -888,8 +898,9 @@ task_definition! {
     /// If omitted or empty, all files in the package are considered as inputs.
     ///
     /// Documentation: https://turborepo.dev/docs/reference/configuration#inputs
+    ///
+    /// @defaultValue `[]`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     inputs: Option<Vec<Spanned<RawTaskInput>>> => Option<Inheritable<ProcessedInputs>>,
 
     /// An allowlist of environment variables that should be made available
@@ -897,8 +908,10 @@ task_definition! {
     /// cache key, e.g. `AWS_SECRET_KEY`.
     ///
     /// Documentation: https://turborepo.dev/docs/reference/configuration#passthroughenv
+    ///
+    /// @defaultValue `null`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[schemars(with = "Option<Vec<EnvWildcardSchema>>")]
     pass_through_env: Option<Vec<Spanned<UnescapedString>>> => Option<Inheritable<Vec<EnvPattern>>>,
 
     /// Indicates whether the task exits or not.
@@ -907,8 +920,9 @@ task_definition! {
     /// task and will ensure that other tasks cannot depend on it.
     ///
     /// Documentation: https://turborepo.dev/docs/reference/configuration#persistent
+    ///
+    /// @defaultValue `false`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     persistent: Option<Spanned<bool>> => Option<Spanned<bool>>,
 
     /// Label a persistent task as interruptible to allow it to be restarted
@@ -920,8 +934,9 @@ task_definition! {
     /// tasks, set `interruptible` to `true`.
     ///
     /// Documentation: https://turborepo.dev/docs/reference/configuration#interruptible
+    ///
+    /// @defaultValue `false`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     interruptible: Option<Spanned<bool>> => Option<Spanned<bool>>,
 
     /// The set of glob patterns indicating a task's cacheable filesystem
@@ -933,15 +948,27 @@ task_definition! {
     /// specified.
     ///
     /// Documentation: https://turborepo.dev/docs/reference/configuration#outputs
+    ///
+    /// @defaultValue `[]`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     outputs: Option<Vec<Spanned<UnescapedString>>> => Option<Inheritable<Vec<Glob>>>,
 
     /// Output mode for the task.
     ///
+    /// "full": Displays all output
+    ///
+    /// "hash-only": Show only the hashes of the tasks
+    ///
+    /// "new-only": Only show output from cache misses
+    ///
+    /// "errors-only": Only show output from task failures
+    ///
+    /// "none": Hides all task output
+    ///
     /// Documentation: https://turborepo.dev/docs/reference/run#--output-logs-option
+    ///
+    /// @defaultValue `"full"`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     output_logs: Option<Spanned<OutputLogsMode>> => Option<Spanned<OutputLogsMode>>,
 
     /// Mark a task as interactive allowing it to receive input from stdin.
@@ -950,14 +977,13 @@ task_definition! {
     /// they receive from stdin can change the outcome of the task.
     ///
     /// Documentation: https://turborepo.dev/docs/reference/configuration#interactive
+    ///
+    /// @defaultValue `false`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     interactive: Option<Spanned<bool>> => Option<Spanned<bool>>,
 
-    // Internal field - excluded from schema
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
-    #[ts(skip)]
     env_mode: Option<Spanned<EnvMode>> => Option<Spanned<EnvMode>>,
 
     /// A list of tasks that will run alongside this task.
@@ -966,16 +992,16 @@ task_definition! {
     /// starts execution.
     ///
     /// Documentation: https://turborepo.dev/docs/reference/configuration#with
+    ///
+    /// @defaultValue `[]`
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(rename = "with")]
-    #[ts(optional)]
     with: Option<Vec<Spanned<UnescapedString>>> => Option<Inheritable<Vec<Spanned<TaskName<'static>>>>>,
 
     #[serde(rename = "experimentalCI")]
     #[serde(skip_serializing_if = "Option::is_none")]
     #[deserializable(rename = "experimentalCI")]
     #[schemars(skip)]
-    #[ts(skip)]
     experimental_ci: Option<Spanned<ExperimentalCIConfig>> => Option<Spanned<ExperimentalCIConfig>>,
 
     /// The command this task runs, replacing the toolchain's own resolution
@@ -984,7 +1010,6 @@ task_definition! {
     /// Experimental, gated behind `futureFlags.experimentalTaskCommand`.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
-    #[ts(skip)]
     command: Option<Spanned<RawCommand>> => Option<ProcessedCommand>,
 }
 
@@ -1097,7 +1122,6 @@ impl TryFrom<RawRootTurboJson> for RawTurboJson {
 /// Returns an error if any top-level global key is set when the
 /// `globalConfiguration` future flag is enabled.
 fn validate_no_top_level_global_keys(root: &RawRootTurboJson) -> Result<(), Error> {
-    // For Spanned<T> fields we can point at the exact location.
     macro_rules! check_spanned {
         ($field:expr, $key:literal, $hint:literal) => {
             if let Some(val) = &$field {
@@ -1112,7 +1136,6 @@ fn validate_no_top_level_global_keys(root: &RawRootTurboJson) -> Result<(), Erro
         };
     }
 
-    // For non-Spanned fields (Vecs, plain structs) we report without a span.
     macro_rules! check_present {
         ($field:expr, $key:literal, $hint:literal) => {
             if $field.is_some() {
@@ -1225,12 +1248,16 @@ impl RawTurboJson {
         path: &AbsoluteSystemPath,
         is_root: impl FnOnce() -> bool,
     ) -> Result<Option<RawTurboJson>, Error> {
-        let Some(contents) = path.read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)? else {
+        let Some(contents) = path
+            .read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)
+            .map_err(|source| Error::Io {
+                operation: "read_with_root_check",
+                source,
+            })?
+        else {
             return Ok(None);
         };
 
-        // Anchoring the path can fail if the path resides outside of the repository
-        // Just display absolute path in that case.
         let root_relative_path = repo_root.anchor(path).map_or_else(
             |_| path.as_str().to_owned(),
             |relative| relative.to_string(),
@@ -1258,47 +1285,6 @@ impl RawTurboJson {
 
         this
     }
-
-    // NOTE: This method depends on turborepo-task-access types
-    // (`TaskAccessTraceFile`) and has been commented out for now. It will be
-    // re-enabled when the dependency structure is resolved.
-    //
-    // pub fn from_task_access_trace(trace: &HashMap<String, TaskAccessTraceFile>)
-    // -> Option<Self> {     if trace.is_empty() {
-    //         return None;
-    //     }
-    //
-    //     let mut pipeline = Pipeline::default();
-    //
-    //     for (task_name, trace_file) in trace {
-    //         let spanned_outputs: Vec<Spanned<UnescapedString>> = trace_file
-    //             .outputs
-    //             .iter()
-    //             .map(|output| Spanned::new(output.clone()))
-    //             .collect();
-    //         let task_definition = RawTaskDefinition {
-    //             outputs: Some(spanned_outputs),
-    //             env: Some(
-    //                 trace_file
-    //                     .accessed
-    //                     .env_var_keys
-    //                     .iter()
-    //                     .map(|unescaped_string|
-    // Spanned::new(unescaped_string.clone()))                     .collect(),
-    //             ),
-    //             ..Default::default()
-    //         };
-    //
-    //         let name = TaskName::from(task_name.as_str());
-    //         let root_task = name.into_root_task();
-    //         pipeline.insert(root_task, Spanned::new(task_definition.clone()));
-    //     }
-    //
-    //     Some(RawTurboJson {
-    //         tasks: Some(pipeline),
-    //         ..RawTurboJson::default()
-    //     })
-    // }
 }
 
 /// A root `turbo.json` (or `turbo.jsonc`) that has been read from disk and
@@ -1322,7 +1308,13 @@ impl RootConfig {
         repo_root: &AbsoluteSystemPath,
         path: &AbsoluteSystemPath,
     ) -> Result<Option<RootConfig>, Error> {
-        let Some(contents) = path.read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)? else {
+        let Some(contents) = path
+            .read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)
+            .map_err(|source| Error::Io {
+                operation: "read",
+                source,
+            })?
+        else {
             return Ok(None);
         };
         Self::load(repo_root, path, &contents).map(Some)
@@ -1336,8 +1328,6 @@ impl RootConfig {
         path: &AbsoluteSystemPath,
         contents: &str,
     ) -> Result<RootConfig, Error> {
-        // Anchoring the path can fail if the path resides outside of the
-        // repository; display the absolute path in that case.
         let root_relative_path = repo_root.anchor(path).map_or_else(
             |_| path.as_str().to_owned(),
             |relative| relative.to_string(),
@@ -1346,9 +1336,6 @@ impl RootConfig {
         let (mut raw, setup_policy) =
             RawTurboJson::from_root(RawRootTurboJson::parse(contents, &root_relative_path)?)?;
         let unflattened_global = raw.global.clone();
-        // Flatten the `global` key into the top-level fields once at load time,
-        // so settings derivation reads the flattened fields directly. This is a
-        // reading path; a later call is a no-op.
         raw.resolve_global_config();
 
         Ok(RootConfig {
@@ -1395,9 +1382,6 @@ mod test {
 
     use super::{RawTurboJson, RootConfig};
 
-    // A checkout can commit `turbo.json` as a link to a host stream. Reading it
-    // is refused instead of read until memory runs out, and a command that found
-    // no configuration before the fix now reports the file it cannot read.
     #[cfg(unix)]
     #[test]
     fn read_refuses_a_config_linked_to_a_device() -> Result<(), Box<dyn std::error::Error>> {

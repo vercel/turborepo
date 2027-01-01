@@ -7,14 +7,20 @@ use turborepo_auth::{
     sso_login as auth_sso_login,
 };
 use turborepo_secret::SecretString;
-use turborepo_telemetry::events::command::{CommandEventBuilder, LoginMethod};
+use turborepo_telemetry::events::{
+    EventBuilder,
+    command::{CommandEventBuilder, LoginMethod},
+};
 
-use crate::commands::ConfigCtx;
+use crate::{
+    cli::{CliCommand, Error as CliError},
+    commands::ConfigCtx,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("Failed to read user input. {0}")]
-    UserInput(#[from] dialoguer::Error),
+    UserInput(#[from] turbopath::IoError),
     #[error(transparent)]
     Config(#[from] crate::config::Error),
     #[error(transparent)]
@@ -24,14 +30,53 @@ pub enum Error {
     #[error("The provided credentials do not have cache access. Please double check them.")]
     NoCacheAccess,
     #[error(transparent)]
-    Io(#[from] std::io::Error),
+    Io(turbopath::IoError),
     #[error(transparent)]
     SerdeJson(#[from] serde_json::Error),
     #[error(transparent)]
     TurboJsonParse(#[from] turborepo_turbo_json::parser::BiomeParseError),
 }
 
-pub async fn login(
+/// Logs in to the current Turborepo session.
+pub(crate) struct Login {
+    pub sso_team: Option<String>,
+    pub force: bool,
+    pub manual: bool,
+}
+
+/// The test-run early return or the configuration the login command reads.
+pub(crate) enum LoginContext {
+    TestRun,
+    Config(Box<ConfigCtx>),
+}
+
+impl CliCommand for Login {
+    type Context = LoginContext;
+    const NAME: &'static str = "login";
+
+    async fn run(self, context: LoginContext, event: CommandEventBuilder) -> Result<i32, CliError> {
+        let base = match context {
+            LoginContext::TestRun => {
+                turborepo_stdio::stdoutln!("Login test run successful");
+                return Ok(0);
+            }
+            LoginContext::Config(base) => *base,
+        };
+        event.track_ui_mode(base.ui_mode());
+        let event_child = event.child();
+        login(
+            &base,
+            event_child,
+            self.sso_team.as_deref(),
+            self.force,
+            self.manual,
+        )
+        .await?;
+        Ok(0)
+    }
+}
+
+pub(crate) async fn login(
     base: &ConfigCtx,
     telemetry: CommandEventBuilder,
     sso_team: Option<&str>,

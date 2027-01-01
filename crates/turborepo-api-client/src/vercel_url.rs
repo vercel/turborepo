@@ -10,7 +10,7 @@ use url::Url;
 use crate::{Credential, Error, Result};
 
 /// The default Vercel API URL.
-pub const DEFAULT_API_URL: &str = "https://vercel.com/api";
+pub const DEFAULT_API_URL: &str = "https://api.vercel.com";
 
 fn is_vercel_host(host: &str) -> bool {
     host == "vercel.com" || host.ends_with(".vercel.com")
@@ -100,6 +100,9 @@ mod tests {
     /// to the exact API origins.
     #[test]
     fn saved_vercel_destinations_are_exact_https_origins() {
+        assert!(is_approved_vercel_destination(
+            &Url::parse(DEFAULT_API_URL).unwrap()
+        ));
         for approved in [
             "https://vercel.com/api",
             "https://api.vercel.com/login",

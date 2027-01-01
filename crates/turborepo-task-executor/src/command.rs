@@ -195,12 +195,8 @@ pub struct ToolchainCommandProvider<'a> {
     /// Lazily resolved package-manager binary path for JS framing.
     package_manager_binary: std::sync::OnceLock<Result<std::path::PathBuf, which::Error>>,
     managed_path: bool,
-    /// Lazily resolved cargo binary path for Cargo framing.
-    cargo_binary: std::sync::OnceLock<Result<std::path::PathBuf, which::Error>>,
-    /// Lazily resolved uv binary path for Python framing.
-    uv_binary: std::sync::OnceLock<Result<std::path::PathBuf, which::Error>>,
-    /// Lazily resolved go binary path for Go framing.
-    go_binary: std::sync::OnceLock<Result<std::path::PathBuf, which::Error>>,
+    /// Lazily resolved native tool binary paths keyed by tool name.
+    tool_binaries: std::sync::Mutex<HashMap<String, Option<std::path::PathBuf>>>,
 }
 
 impl<'a> ToolchainCommandProvider<'a> {
@@ -218,9 +214,7 @@ impl<'a> ToolchainCommandProvider<'a> {
             added_args: HashMap::new(),
             package_manager_binary: std::sync::OnceLock::new(),
             managed_path: false,
-            cargo_binary: std::sync::OnceLock::new(),
-            uv_binary: std::sync::OnceLock::new(),
-            go_binary: std::sync::OnceLock::new(),
+            tool_binaries: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -274,17 +268,23 @@ impl<'a> ToolchainCommandProvider<'a> {
         }
     }
 
-    /// Cargo, uv and Go stay optional here: a missing tool is reported by the
-    /// native command resolver with its own guidance.
-    fn tool_binary<'b>(
+    /// Native tool binaries stay optional here so the native command resolver
+    /// reports missing tools with its own guidance.
+    fn tool_binary(
         &self,
-        cell: &'b std::sync::OnceLock<Result<std::path::PathBuf, which::Error>>,
         name: &str,
         environment: &EnvironmentVariableMap,
-    ) -> Option<&'b std::path::Path> {
-        cell.get_or_init(|| self.lookup(name, environment))
-            .as_deref()
-            .ok()
+    ) -> Option<std::path::PathBuf> {
+        let mut cache = self
+            .tool_binaries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cached) = cache.get(name) {
+            return cached.clone();
+        }
+        let resolved = self.lookup(name, environment).ok();
+        cache.insert(name.to_string(), resolved.clone());
+        resolved
     }
 
     fn package_context(
@@ -303,7 +303,7 @@ impl<'a> ToolchainCommandProvider<'a> {
 impl<'a, E: From<CommandProviderError>> CommandProvider<E> for ToolchainCommandProvider<'a> {
     fn has_command(&self, task_id: &TaskId) -> bool {
         match self.command_overrides.get(task_id) {
-            Some(TaskCommandOverride::OptOut) => false,
+            Some(TaskCommandOverride::OptOut | TaskCommandOverride::Aggregate) => false,
             Some(TaskCommandOverride::Argv(argv)) => !argv.is_empty(),
             None => self
                 .package_graph
@@ -326,7 +326,7 @@ impl<'a, E: From<CommandProviderError>> CommandProvider<E> for ToolchainCommandP
         // while retaining ecosystem framing.
         let command_override = self.command_overrides.get(task_id);
         let override_command = match command_override {
-            Some(TaskCommandOverride::OptOut) => return Ok(None),
+            Some(TaskCommandOverride::OptOut | TaskCommandOverride::Aggregate) => return Ok(None),
             Some(TaskCommandOverride::Argv(argv)) => Some(argv.as_slice()),
             None => None,
         };
@@ -339,17 +339,10 @@ impl<'a, E: From<CommandProviderError>> CommandProvider<E> for ToolchainCommandP
                     Some(NativeCommandProgram::PackageManager) => {
                         (self.package_manager_binary(environment)?, None)
                     }
-                    Some(NativeCommandProgram::Tool(tool)) if tool == "cargo" => (
-                        None,
-                        self.tool_binary(&self.cargo_binary, tool, environment),
-                    ),
-                    Some(NativeCommandProgram::Tool(tool)) if tool == "uv" => {
-                        (None, self.tool_binary(&self.uv_binary, tool, environment))
+                    Some(NativeCommandProgram::Tool(tool)) => {
+                        (None, self.tool_binary(tool, environment))
                     }
-                    Some(NativeCommandProgram::Tool(tool)) if tool == "go" => {
-                        (None, self.tool_binary(&self.go_binary, tool, environment))
-                    }
-                    Some(NativeCommandProgram::Tool(_)) | None => (None, None),
+                    None => (None, None),
                 }
             };
             // What the run adds narrows the native command only.
@@ -367,7 +360,7 @@ impl<'a, E: From<CommandProviderError>> CommandProvider<E> for ToolchainCommandP
                 &native_task,
                 self.package_graph.javascript().package_manager(),
                 package_manager_binary,
-                tool_binary,
+                tool_binary.as_deref(),
                 self.task_args.args_for_task(task_id),
                 override_command,
             )
@@ -427,7 +420,7 @@ impl<'a, E: From<CommandProviderError>> CommandProvider<E> for ToolchainCommandP
             cmd.env("TURBO_MFE_PORT", port.to_string());
         }
 
-        // We always open stdin and the visitor will close it depending on task
+        // We always open stdin and the scheduler will close it depending on task
         // configuration
         cmd.open_stdin();
 
@@ -690,12 +683,11 @@ mod tests {
 
     use tempfile::TempDir;
     use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPath};
-    use turborepo_errors::Spanned;
     use turborepo_microfrontends::TurborepoMfeConfig as MfeConfig;
     use turborepo_repository::{
-        bootstrap::Registry, package_json::PackageJson, package_manager::PackageManager,
-        toolchain::ToolchainId,
+        package_json::PackageJson, package_manager::JsPackageManager, toolchain::ToolchainId,
     };
+    use turborepo_spanned::Spanned;
     use turborepo_task_id::TaskName;
 
     use super::*;
@@ -766,7 +758,7 @@ mod tests {
     #[tokio::test]
     async fn pure_root_override_uses_generic_command_path() {
         let (_tempdir, repo_root, _package_dir) = create_test_repo();
-        let graph = PackageGraph::builder_optional(&repo_root, None)
+        let graph = turborepo_javascript::graph_builder_optional(&repo_root, None)
             .build()
             .await
             .unwrap();
@@ -840,8 +832,8 @@ mod tests {
         let package_path = AbsoluteSystemPathBuf::try_from(package_dir)
             .unwrap()
             .join_component("package.json");
-        PackageGraph::builder(repo_root, PackageJson::default())
-            .with_package_manager(PackageManager::Npm)
+        turborepo_javascript::graph_builder(repo_root, PackageJson::default())
+            .with_package_manager(JsPackageManager::npm())
             .with_package_jsons(Some(HashMap::from([(package_path, package_json)])))
             .with_allow_no_package_manager(true)
             .build()
@@ -853,8 +845,8 @@ mod tests {
         repo_root: &AbsoluteSystemPathBuf,
         root_json: PackageJson,
     ) -> PackageGraph {
-        PackageGraph::builder(repo_root, root_json)
-            .with_package_manager(PackageManager::Npm)
+        turborepo_javascript::graph_builder(repo_root, root_json)
+            .with_package_manager(JsPackageManager::npm())
             .with_package_jsons(Some(HashMap::new()))
             .with_allow_no_package_manager(true)
             .build()
@@ -891,8 +883,8 @@ mod tests {
             )
             .unwrap();
 
-        PackageGraph::builder_optional(repo_root, None)
-            .with_bootstrap_registry(&Registry::new([ToolchainId::RUST]))
+        turborepo_javascript::graph_builder_optional(repo_root, None)
+            .with_bootstrap_registry(&turborepo_ecosystems::registry([ToolchainId::RUST]))
             .build()
             .await
             .unwrap()
@@ -1447,7 +1439,7 @@ mod tests {
         let (_tempdir, repo_root, _package_dir) = create_test_repo();
         let environment = EnvironmentVariableMap::default();
         let config = mfe_configs("configs");
-        let pure_root = PackageGraph::builder_optional(&repo_root, None)
+        let pure_root = turborepo_javascript::graph_builder_optional(&repo_root, None)
             .build()
             .await
             .unwrap();
@@ -1535,5 +1527,108 @@ mod tests {
             error,
             CommandProviderError::InvalidMfePackageContext { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn test_toolchain_command_provider_resolves_arbitrary_native_tool_binary() {
+        use std::sync::Arc;
+
+        use turborepo_repository::{
+            native_tasks::{
+                NativeCommandArguments, NativeCommandProgram, NativeTask, WorkingDirectoryPolicy,
+            },
+            package_graph::PackageGraphBuilder,
+            toolchain::{
+                DiscoveredPackage, DiscoveredPackageScopes, DiscoveredPackages,
+                RepositoryContributor, ToolchainId, WorkspaceRoot,
+            },
+        };
+
+        struct CustomToolContributor {
+            root: AbsoluteSystemPathBuf,
+        }
+
+        impl RepositoryContributor for CustomToolContributor {
+            fn id(&self) -> ToolchainId {
+                ToolchainId::new("custom")
+            }
+
+            fn discover_package_scopes(
+                &self,
+            ) -> Result<DiscoveredPackageScopes, turborepo_repository::toolchain::Error>
+            {
+                let (packages, roots, _, _, _) = self.discover_packages()?.into_parts();
+                Ok(DiscoveredPackageScopes::from_full_observation(
+                    &packages, &roots,
+                ))
+            }
+
+            fn discover_packages(
+                &self,
+            ) -> Result<DiscoveredPackages, turborepo_repository::toolchain::Error> {
+                let manifest = self.root.join_components(&["pkg", "custom.toml"]);
+                let task = NativeTask::command_task(
+                    "check",
+                    "custom-tool check".to_string(),
+                    NativeCommandProgram::Tool("custom-tool".to_string()),
+                    NativeCommandArguments::new(vec!["check".to_string()]),
+                    None,
+                    WorkingDirectoryPolicy::RepositoryRoot,
+                );
+                Ok(DiscoveredPackages::new(
+                    vec![
+                        DiscoveredPackage::package(Some("custom-pkg".to_string()), manifest)
+                            .with_native_tasks(vec![task]),
+                    ],
+                    vec![WorkspaceRoot::new("custom", self.root.clone())],
+                ))
+            }
+        }
+
+        let (_tempdir, repo_root, _package_dir) = create_test_repo();
+        let pkg_dir = repo_root.join_component("pkg");
+        pkg_dir.create_dir_all().unwrap();
+        pkg_dir
+            .join_component("custom.toml")
+            .create_with_contents("")
+            .unwrap();
+
+        let bin_dir = tempfile::tempdir().unwrap();
+        let tool_name = if cfg!(windows) {
+            "custom-tool.cmd"
+        } else {
+            "custom-tool"
+        };
+        let tool_path = bin_dir.path().join(tool_name);
+        std::fs::write(&tool_path, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&tool_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&tool_path, perms).unwrap();
+        }
+
+        let graph = PackageGraphBuilder::new_optional(&repo_root, None)
+            .with_contributor(Arc::new(CustomToolContributor {
+                root: repo_root.clone(),
+            }))
+            .build()
+            .await
+            .unwrap();
+
+        let provider =
+            ToolchainCommandProvider::new(&graph, TaskArgs::new(&[], &[]), None, HashMap::new())
+                .with_managed_path();
+        let mut env = EnvironmentVariableMap::default();
+        env.insert("PATH".into(), bin_dir.path().to_string_lossy().into_owned());
+        let cmd: Option<Command> = <ToolchainCommandProvider<'_> as CommandProvider<
+            CommandProviderError,
+        >>::command(
+            &provider, &TaskId::new("custom-pkg", "check"), &env
+        )
+        .unwrap();
+        let cmd = cmd.expect("custom tool command resolved");
+        assert_eq!(cmd.program(), tool_path.as_os_str());
     }
 }

@@ -65,8 +65,6 @@ impl UvRequirement {
                 reason: reason.into(),
             };
             let text = std::str::from_utf8(&bytes).map_err(|_| invalid("expected UTF-8"))?;
-            // Duplicate keys are TOML syntax errors. Do not echo parser
-            // diagnostics: they can quote unrelated configuration values.
             let table: toml::Table = text.parse().map_err(|_| invalid("expected valid TOML"))?;
             let (settings, field) = if file == "uv.toml" {
                 (Some(&table), "required-version")

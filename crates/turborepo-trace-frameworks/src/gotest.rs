@@ -23,10 +23,7 @@
 
 use std::path::{Path, PathBuf};
 
-use turborepo_trace_core::{
-    Fsx, Platform, UncertaintyKind,
-    fsx::{self, PathFsx},
-};
+use turborepo_trace_core::{Fsx, Platform, UncertaintyKind, fsx};
 use turborepo_trace_lang_go::{
     BuildContext, header::scan_go_header, modules::is_bundled_std, package::package_files,
 };
@@ -46,55 +43,35 @@ pub struct GoTest;
 
 const CONFIG_NAMES: &[&str] = &["go.mod"];
 
-/// Maximum number of `testdata` files listed as entries; above it the
-/// membership alone stands for them and an uncertainty is reported.
 const MAX_TESTDATA: usize = 10_000;
 
-/// Whether a directory is skipped by `./...` patterns.
 fn skipped_dir(name: &str) -> bool {
     name == "testdata" || name == "vendor" || name.starts_with('.') || name.starts_with('_')
 }
 
-fn module_path(go_mod: &Path) -> Option<String> {
-    let src = fsx::read_to_string(go_mod).ok()?;
+fn module_path(fs: &Fsx, go_mod: &Path) -> Option<String> {
+    let src = fs.read_to_string(go_mod).ok()?;
     turborepo_trace_lockfile::gosum::parse_go_mod(&src)
         .ok()?
         .module
 }
 
-/// The `go.work` above `dir` (nearest), if any.
-fn go_work_above(dir: &Path) -> Option<PathBuf> {
+fn go_work_above(fs: &Fsx, dir: &Path) -> Option<PathBuf> {
     dir.ancestors()
         .map(|d| d.join("go.work"))
-        .find(|w| w.fx_is_file())
+        .find(|w| fs.is_file(w))
 }
 
-/// The most nested-module directories collected for one module. Past it the
-/// listing is incomplete: excludes are not treated as the full set, and the
-/// load reports an uncertainty so selection does not skip the module's tests.
 const MAX_NESTED_MODULES: usize = 8_192;
 
-/// Directories of nested modules below `root` (not `root` itself), for
-/// discovery excludes: the ones `./...` would reach (not below a skipped
-/// directory), outermost only. The second value is set when the walk hit
-/// [`MAX_NESTED_MODULES`] and stopped collecting.
-///
-/// The `go.mod` files below the root say which they are, and the walk asks for
-/// those alone ([`fsx::walk_files_matching`]): a caller that keeps the result
-/// (the load of the module, for every Go file below it) depends on that
-/// listing, not on the entries of every directory of the module.
-///
-/// Outermost directories are the ones no earlier path in sorted order prefixes.
-/// After sorting, the last kept path is the only one that can still prefix the
-/// next, so nested paths drop in one pass and sibling modules stay.
-fn nested_modules(root: &Path) -> (Vec<PathBuf>, bool) {
-    nested_modules_limited(root, MAX_NESTED_MODULES)
+fn nested_modules(fs: &Fsx, root: &Path) -> (Vec<PathBuf>, bool) {
+    nested_modules_limited(fs, root, MAX_NESTED_MODULES)
 }
 
-fn nested_modules_limited(root: &Path, limit: usize) -> (Vec<PathBuf>, bool) {
+fn nested_modules_limited(fs: &Fsx, root: &Path, limit: usize) -> (Vec<PathBuf>, bool) {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut truncated = false;
-    fsx::walk_files_matching(root, "**/go.mod", &mut |p| {
+    fs.walk_files_matching(root, "**/go.mod", &mut |p| {
         if truncated {
             return;
         }
@@ -116,14 +93,11 @@ fn nested_modules_limited(root: &Path, limit: usize) -> (Vec<PathBuf>, bool) {
     (outermost_dirs(dirs), truncated)
 }
 
-/// The outermost directories of `dirs`: a path nested under an earlier one is
-/// dropped. `dirs` need not be sorted.
 fn outermost_dirs(mut dirs: Vec<PathBuf>) -> Vec<PathBuf> {
     dirs.sort();
     dirs.dedup();
     let mut kept: Vec<PathBuf> = Vec::new();
     for d in dirs {
-        // Do not pop a sibling. `/mod/a` is outermost even when `/mod/c` follows.
         if kept.last().is_some_and(|top| d.starts_with(top)) {
             continue;
         }
@@ -132,30 +106,24 @@ fn outermost_dirs(mut dirs: Vec<PathBuf>) -> Vec<PathBuf> {
     kept
 }
 
-/// Walks directories below `root` as `./...` does; `f` returns whether to
-/// descend.
-fn walk_go_dirs(root: &Path, f: &mut dyn FnMut(&Path) -> bool) {
-    fn go(dir: &Path, depth: usize, f: &mut dyn FnMut(&Path) -> bool) {
+fn walk_go_dirs(fs: &Fsx, root: &Path, f: &mut dyn FnMut(&Path) -> bool) {
+    fn go(fs: &Fsx, dir: &Path, depth: usize, f: &mut dyn FnMut(&Path) -> bool) {
         if depth > 64 || !f(dir) {
             return;
         }
-        let Some(entries) = fsx::read_dir(dir) else {
+        let Some(entries) = fs.read_dir(dir) else {
             return;
         };
         for d in entries.into_iter().filter(|(_, d)| *d).map(|(p, _)| p) {
             let name = d.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if !skipped_dir(name) && !fsx::skip_dir(name) {
-                go(&d, depth + 1, f);
+                go(fs, &d, depth + 1, f);
             }
         }
     }
-    go(root, 0, f);
+    go(fs, root, 0, f);
 }
 
-/// Collects `testdata` entries up to [`MAX_TESTDATA`] and counts the overflow.
-/// Once the entry cap is reached the deduplication set is no longer grown: no
-/// further path can become an entry, so retaining it would only copy a large
-/// fixture tree's path set.
 struct TestdataEntries<'a> {
     out: &'a mut Vec<InputRef>,
     seen: std::collections::HashSet<PathBuf>,
@@ -192,8 +160,6 @@ impl TestdataEntries<'_> {
 }
 
 impl GoTest {
-    /// The build context tests are selected for: the host, every target
-    /// included.
     fn build_context() -> BuildContext {
         let mut cx = BuildContext::new(Platform::host());
         cx.all_targets = true;
@@ -206,7 +172,6 @@ impl Framework for GoTest {
         "gotest"
     }
 
-    /// `go test` runs the tests of a package in the package's directory.
     fn test_cwds(&self, _project: &Project, test: &Path) -> Vec<PathBuf> {
         test.parent().map(Path::to_path_buf).into_iter().collect()
     }
@@ -219,11 +184,11 @@ impl Framework for GoTest {
         path.file_name().is_some_and(|n| n == "go.mod")
     }
 
-    fn discover(&self, root: &Path, _fs: &Fsx) -> Vec<PathBuf> {
+    fn discover(&self, root: &Path, fs: &Fsx) -> Vec<PathBuf> {
         let mut out = Vec::new();
-        walk_go_dirs(root, &mut |d| {
+        walk_go_dirs(fs, root, &mut |d| {
             let m = d.join("go.mod");
-            if m.fx_is_file() {
+            if fs.is_file(&m) {
                 out.push(m);
             }
             true
@@ -231,17 +196,17 @@ impl Framework for GoTest {
         out
     }
 
-    fn config_for(&self, test: &Path, _fs: &Fsx) -> Option<PathBuf> {
+    fn config_for(&self, test: &Path, fs: &Fsx) -> Option<PathBuf> {
         test.parent()?
             .ancestors()
             .map(|d| d.join("go.mod"))
-            .find(|m| m.fx_is_file())
+            .find(|m| fs.is_file(m))
     }
 
-    fn load(&self, config: &Path, _fs: &Fsx) -> FrameworkInputs {
+    fn load(&self, config: &Path, fs: &Fsx) -> FrameworkInputs {
         let root = config.parent().unwrap_or(Path::new("/")).to_path_buf();
         let mut uncertainties = Vec::new();
-        let module = module_path(config);
+        let module = module_path(fs, config);
         let package = module.as_ref().map(|m| PackageRef {
             ecosystem: "go",
             name: m.clone(),
@@ -261,20 +226,20 @@ impl Framework for GoTest {
         let mut config_files = vec![config.to_path_buf()];
         let mut probes = Vec::new();
         let sum = root.join("go.sum");
-        if sum.fx_is_file() {
+        if fs.is_file(&sum) {
             config_files.push(sum);
         } else {
             probes.push(sum);
         }
-        if let Some(w) = go_work_above(&root) {
+        if let Some(w) = go_work_above(fs, &root) {
             let ws = w.with_file_name("go.work.sum");
-            if ws.fx_is_file() {
+            if fs.is_file(&ws) {
                 config_files.push(ws);
             }
             config_files.push(w);
         }
         let modules_txt = root.join("vendor/modules.txt");
-        if modules_txt.fx_is_file() {
+        if fs.is_file(&modules_txt) {
             config_files.push(modules_txt);
         }
         let mut exclude = vec![
@@ -283,7 +248,7 @@ impl Framework for GoTest {
             TestPattern::Glob("**/.*/**".into()),
             TestPattern::Glob("**/_*/**".into()),
         ];
-        let (nested, nested_truncated) = nested_modules(&root);
+        let (nested, nested_truncated) = nested_modules(fs, &root);
         if nested_truncated {
             uncertainties.push(FrameworkUncertainty {
                 kind: UncertaintyKind::PatternTooBroad,
@@ -341,7 +306,7 @@ impl Framework for GoTest {
         test: &Path,
         src: &[u8],
         _resolver: &dyn ModuleResolver,
-        _fs: &Fsx,
+        fs: &Fsx,
     ) -> TestInputs {
         let mut out = TestInputs {
             test: test.to_path_buf(),
@@ -351,9 +316,7 @@ impl Framework for GoTest {
         let Some(dir) = test.parent() else {
             return out;
         };
-        // (The scanner asks the cache itself.)
-        let pf = fsx::direct(|fs| package_files(fs, dir, &Self::build_context()));
-        // The whole package directory, every target.
+        let pf = fs.direct(|cache| package_files(cache, dir, &Self::build_context()));
         let mut files: Vec<&PathBuf> = pf
             .go
             .iter()
@@ -373,17 +336,14 @@ impl Framework for GoTest {
             pattern: "*".into(),
             reason: "go test compiles every file of the package directory".into(),
         });
-        // testdata/**.
         let td = dir.join("testdata");
-        if td.fx_is_dir() {
+        if fs.is_dir(&td) {
             let (n, truncated) = {
                 let mut entries = TestdataEntries::new(&mut out.entries);
-                if !fsx::walk_files(&td, &mut |p| entries.visit(p)) {
+                if !fs.walk_files(&td, &mut |p| entries.visit(p)) {
                     entries.truncated = true;
-                    // Once the entry cap is reached, a retry cannot add entries
-                    // and would only recount paths the first pass retained.
                     if entries.count < MAX_TESTDATA {
-                        fsx::walk_real_files(&td, &mut |p| entries.visit(p));
+                        fs.walk_real_files(&td, &mut |p| entries.visit(p));
                     }
                 }
                 (entries.count, entries.truncated)
@@ -409,8 +369,6 @@ impl Framework for GoTest {
         } else {
             out.probes.push(td);
         }
-        // Imports of every test file of the directory (the given source for the test
-        // itself, which may be unsaved or not yet on disk).
         let mut imports: Vec<String> = pf.test_imports.clone();
         imports.extend(scan_go_header(src).imports);
         for c in pf.conditional.iter().filter(|c| {
@@ -445,6 +403,10 @@ mod tests {
     use super::*;
     use crate::SimpleResolver;
 
+    fn fs() -> Fsx {
+        Fsx::new(std::sync::Arc::new(turborepo_trace_core::DirCache::new()))
+    }
+
     fn fixture() -> PathBuf {
         fsx::normalize(
             &PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -455,14 +417,14 @@ mod tests {
     #[test]
     fn project_and_discovery() {
         let root = fixture();
-        let found = GoTest.discover(&root, &Fsx);
+        let found = GoTest.discover(&root, &fs());
         assert!(found.contains(&root.join("go.mod")));
         assert!(found.contains(&root.join("lib/go.mod")));
-        let inputs = GoTest.load(&root.join("go.mod"), &Fsx);
+        let inputs = GoTest.load(&root.join("go.mod"), &fs());
         let p = &inputs.projects[0];
         assert_eq!(p.name, "example.com/basic");
         assert!(p.global.config_files.contains(&root.join("go.sum")));
-        let tests = p.discovery.enumerate();
+        let tests = p.discovery.enumerate(&fs());
         let rel: Vec<_> = tests
             .iter()
             .map(|t| {
@@ -472,8 +434,6 @@ mod tests {
                     .into_owned()
             })
             .collect();
-        // Nested modules (lib/, the fake module cache) and testdata are not this
-        // project's.
         assert_eq!(
             rel,
             [
@@ -483,7 +443,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            GoTest.config_for(&root.join("internal/util/util_test.go"), &Fsx),
+            GoTest.config_for(&root.join("internal/util/util_test.go"), &fs()),
             Some(root.join("go.mod"))
         );
     }
@@ -491,15 +451,15 @@ mod tests {
     #[test]
     fn test_inputs_cover_package_testdata_and_imports() {
         let root = fixture();
-        let inputs = GoTest.load(&root.join("go.mod"), &Fsx);
+        let inputs = GoTest.load(&root.join("go.mod"), &fs());
         let test = root.join("internal/util/util_test.go");
-        let src = fsx::read(&test).unwrap();
+        let src = fs().read(&test).unwrap();
         let ti = GoTest.test_inputs(
             &inputs.projects[0],
             &test,
             &src,
             &SimpleResolver::default(),
-            &Fsx,
+            &fs(),
         );
         let paths: Vec<String> = ti
             .entries
@@ -551,14 +511,13 @@ mod tests {
             ]
         );
         assert!(ti.probes.is_empty());
-        // A package without testdata probes for it.
         let main_test = root.join("main_test.go");
         let ti = GoTest.test_inputs(
             &inputs.projects[0],
             &main_test,
-            &fsx::read(&main_test).unwrap(),
+            &fs().read(&main_test).unwrap(),
             &SimpleResolver::default(),
-            &Fsx,
+            &fs(),
         );
         assert_eq!(ti.probes, [root.join("testdata")]);
     }
@@ -567,7 +526,6 @@ mod tests {
     fn testdata_entries_bound_dedup_after_the_cap() {
         let mut out = Vec::new();
         let mut entries = TestdataEntries::new(&mut out);
-        // Duplicates under the cap are not listed twice.
         entries.visit(Path::new("/t/duplicate"));
         entries.visit(Path::new("/t/duplicate"));
         assert_eq!(entries.out.len(), 1);
@@ -585,7 +543,6 @@ mod tests {
         assert!(entries.truncated);
         assert_eq!(entries.seen.len(), MAX_TESTDATA);
         assert_eq!(entries.count, MAX_TESTDATA + 10);
-        // A retained path visited again after the cap is not counted twice.
         entries.visit(Path::new("/t/f1"));
         assert_eq!(entries.count, MAX_TESTDATA + 10);
     }
@@ -602,22 +559,20 @@ mod tests {
         for i in 0..=MAX_TESTDATA {
             std::fs::write(td.join(format!("f{i}")), []).unwrap();
         }
-        // An empty chain past MAX_DEPTH makes the bounded walk incomplete,
-        // which triggers the real-tree retry.
         let mut deep = td.join("deep");
         for _ in 0..65 {
             deep = deep.join("deep");
         }
         std::fs::create_dir_all(&deep).unwrap();
 
-        let inputs = GoTest.load(&root.join("go.mod"), &Fsx);
-        let src = fsx::read(&test).unwrap();
+        let inputs = GoTest.load(&root.join("go.mod"), &fs());
+        let src = fs().read(&test).unwrap();
         let ti = GoTest.test_inputs(
             &inputs.projects[0],
             &test,
             &src,
             &SimpleResolver::default(),
-            &Fsx,
+            &fs(),
         );
         let testdata = ti
             .entries
@@ -670,7 +625,7 @@ mod tests {
             std::fs::create_dir(&dir).unwrap();
             std::fs::write(dir.join("go.mod"), format!("module example.com/m{i}\n")).unwrap();
         }
-        let inputs = GoTest.load(&root.join("go.mod"), &Fsx);
+        let inputs = GoTest.load(&root.join("go.mod"), &fs());
         assert!(
             inputs.uncertainties.is_empty(),
             "{:?}",
@@ -697,7 +652,7 @@ mod tests {
             excludes.iter().any(|g| g.starts_with("m2/")),
             "{excludes:?}"
         );
-        let (kept, truncated) = nested_modules_limited(root, 1);
+        let (kept, truncated) = nested_modules_limited(&fs(), root, 1);
         assert!(truncated);
         assert!(kept.len() <= 1, "{kept:?}");
     }

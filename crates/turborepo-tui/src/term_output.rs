@@ -4,11 +4,12 @@ use std::{
 };
 
 use turborepo_ghostty as ghostty;
+use turborepo_log::CacheOutcome;
 use turborepo_ui::has_bare_lf;
 
 use super::{
     Error,
-    event::{CacheResult, Direction, OutputLogs, TaskResult},
+    event::{Direction, OutputLogs, TaskResult},
 };
 
 /// Per-task raw output is kept in memory up to this size, then rolls over to
@@ -40,7 +41,7 @@ pub struct TerminalOutput<W> {
     pub status: Option<String>,
     pub output_logs: Option<OutputLogs>,
     pub task_result: Option<TaskResult>,
-    pub cache_result: Option<CacheResult>,
+    pub cache_result: Option<CacheOutcome>,
     pub scrollback_len: u64,
     /// Pending selection start position (row, col) - set on mouse down, used on
     /// first drag
@@ -82,19 +83,15 @@ impl<W> TerminalOutput<W> {
     /// stream in memory.
     pub fn read_output_from(&mut self, offset: usize) -> Vec<u8> {
         let mut buf = Vec::with_capacity(self.output_len.saturating_sub(offset));
-        // Push buffered writes into the spool before reading it back.
         let result = self.output.flush().and_then(|_| {
             let spool = self.output.get_mut();
             spool.seek(SeekFrom::Start(offset as u64)).and_then(|_| {
-                // Restore the write position so later writes keep appending.
                 let result = std::io::Read::read_to_end(spool, &mut buf);
                 let _ = spool.seek(SeekFrom::Start(self.output_len as u64));
                 result
             })
         });
         if let Err(err) = result {
-            // Replay is best-effort; a failed spool read must not break the
-            // TUI.
             tracing::debug!("failed to read spooled task output: {err}");
         }
         buf
@@ -115,8 +112,6 @@ impl<W> TerminalOutput<W> {
         let normalized = normalize_newlines(bytes);
         self.parser.process(&normalized);
         if let Err(err) = self.output.write_all(&normalized) {
-            // Spool writes are in-memory or to an anonymous temp file; a
-            // failure means replay data is lost, never that the TUI breaks.
             tracing::debug!("failed to spool task output: {err}");
         }
         self.output_len += normalized.len();
@@ -154,7 +149,7 @@ impl<W> TerminalOutput<W> {
             OutputLogs::None => LogBehavior::Nothing,
             OutputLogs::HashOnly => LogBehavior::Status,
             OutputLogs::NewOnly => {
-                if matches!(self.cache_result, Some(super::event::CacheResult::Miss),) {
+                if matches!(self.cache_result, Some(super::event::CacheOutcome::Miss),) {
                     LogBehavior::Full
                 } else {
                     LogBehavior::Status
@@ -228,8 +223,6 @@ impl<W> TerminalOutput<W> {
     ) -> Result<(), Error> {
         match event.kind {
             crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
-                // Shift held at click time means the user is preventing the
-                // copy before it starts, so don't anchor a selection. Most
                 // terminals never deliver shifted mouse events (shift
                 // bypasses mouse capture for native selection), but honor
                 // them when they do arrive.
@@ -254,8 +247,6 @@ impl<W> TerminalOutput<W> {
             }
             crossterm::event::MouseEventKind::ScrollDown => (),
             crossterm::event::MouseEventKind::ScrollUp => (),
-            // Hover means the button is up; drop any stale drag anchor from
-            // a release that the terminal never delivered to us.
             crossterm::event::MouseEventKind::Moved => {
                 self.cancel_selection_drag();
             }
@@ -299,7 +290,6 @@ impl<W> TerminalOutput<W> {
     }
 
     pub fn clear_logs(&mut self) {
-        // A fresh spool releases any rolled-over temp file.
         self.output = new_spool();
         self.output_len = 0;
         self.parser.reset();
@@ -341,7 +331,6 @@ mod spool_tests {
         let mut output = TerminalOutput::<std::io::Empty>::new(24, 80, None, 1000)?;
 
         let mut expected = Vec::new();
-        // 2 MiB of line output, past the 1 MiB spool threshold.
         for i in 0..32768u32 {
             expected.extend_from_slice(format!("line number {i} of the build log\r\n").as_bytes());
         }
@@ -378,8 +367,6 @@ mod spool_tests {
         assert_eq!(output.read_output_from(0), b"first\r\n");
         output.process(b"second\r\n");
         assert_eq!(output.read_output_from(0), b"first\r\nsecond\r\n");
-        // Offset 6 is the trailing newline of \"first\"; the second write
-        // begins at offset 7.
         assert_eq!(output.read_output_from(7), b"second\r\n");
         Ok(())
     }
@@ -457,8 +444,6 @@ mod newline_tests {
             row: 0,
             modifiers: crossterm::event::KeyModifiers::empty(),
         })?;
-        // Release ends the drag. The selection itself survives at this
-        // layer so `App` can copy it before clearing the highlight.
         assert!(!output.is_selecting());
         assert!(output.has_selection());
         Ok(())
@@ -589,7 +574,6 @@ mod newline_tests {
         })?;
         assert!(output.has_selection());
 
-        // The drag ends but the selection stays for a later `c` copy.
         output.handle_mouse(MouseEvent {
             kind: MouseEventKind::Up(MouseButton::Left),
             column: 4,

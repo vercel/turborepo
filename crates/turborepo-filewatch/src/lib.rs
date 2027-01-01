@@ -1,13 +1,10 @@
 //! File watching utilities for Turborepo. Includes a file watcher that is
 //! designed to work across multiple platforms, with consistent behavior and
 //! consistent ordering.
-//!
-//! The watcher owns the platform backends, the subscription registry, and the
-//! cookie files that order events. Watchers that derive repository state from
-//! these events live in `turborepo-repository-watcher`.
 
 #![deny(clippy::all)]
 #![allow(clippy::mutable_key_type)]
+#![allow(clippy::disallowed_macros)]
 
 use std::{
     collections::{HashMap, HashSet},
@@ -23,13 +20,15 @@ use notify::Event;
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::debug;
-use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, PathRelation};
+use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 
 mod backend;
 pub mod cookies;
 #[cfg(target_os = "macos")]
 mod fsevent;
 mod optional_watch;
+#[cfg(test)]
+mod source_state_tests;
 pub mod watch_ignore;
 
 pub use optional_watch::OptionalWatch;
@@ -114,7 +113,7 @@ impl WatchInterest {
         let _ = control.send(WatcherControl::Refresh(None));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     fn paths(&self) -> Vec<PathBuf> {
         self.0
             .lock()
@@ -129,7 +128,7 @@ impl WatchInterest {
 #[derive(Debug)]
 enum WatcherControl {
     Refresh(
-        #[cfg_attr(not(target_os = "linux"), expect(dead_code))]
+        #[cfg_attr(not(any(target_os = "linux", test)), expect(dead_code))]
         Option<tokio::sync::oneshot::Sender<()>>,
     ),
 }
@@ -226,7 +225,7 @@ impl SubscriptionRegistry {
         state.entries.clear();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     fn physical_paths(&self) -> Vec<PathBuf> {
         self.state
             .lock()
@@ -323,8 +322,6 @@ impl WatchSource {
             );
         }
 
-        // Registration must precede readiness: on Linux the initial physical
-        // walk and readiness cookie can depend on this coverage.
         if let Some(control) = &self.registry.control {
             if let Some(interest) = &scope.physical {
                 interest.bind(control.clone());
@@ -495,10 +492,6 @@ impl From<notify::Error> for NotifyError {
 }
 
 pub struct FileSystemWatcher {
-    // _exit_ch exists to trigger a close on the receiver when an instance
-    // of this struct is dropped. The task that is receiving events will exit,
-    // dropping the other sender for the broadcast channel, causing all receivers
-    // to be notified of a close.
     _exit_ch: tokio::sync::oneshot::Sender<()>,
     cookie_dir: AbsoluteSystemPathBuf,
     source: WatchSource,
@@ -509,9 +502,6 @@ impl FileSystemWatcher {
         root: &AbsoluteSystemPath,
         repository_ignore: Arc<dyn WatchIgnore>,
     ) -> Result<Self, WatchError> {
-        // We already store logs in .turbo and recommend it be gitignore'd.
-        // Watchman uses .git, but we can't guarantee that git is present _or_
-        // that the turbo root is the same as the git root.
         Self::new(
             root,
             root.join_components(&[".turbo", "cookies"]),
@@ -526,11 +516,7 @@ impl FileSystemWatcher {
     ) -> Result<Self, WatchError> {
         tracing::debug!("initing file-system watcher");
 
-        if root.relation_to_path(&cookie_dir) != PathRelation::Parent {
-            return Err(WatchError::Setup(format!(
-                "Invalid cookie directory: {root} does not contain {cookie_dir}"
-            )));
-        }
+        backend::validate_cookie_dir(root, &cookie_dir)?;
 
         let (exit_ch, exit_signal) = tokio::sync::oneshot::channel();
         let (ready_tx, ready_rx) = watch::channel(SourceState::Starting);
@@ -659,7 +645,6 @@ fn route_event(registry: &SubscriptionRegistry, event: Result<&Event, NotifyErro
 #[cfg(test)]
 mod test {
     use std::{
-        assert_matches,
         path::Path,
         sync::{Arc, atomic::AtomicUsize},
         time::Duration,
@@ -795,9 +780,6 @@ mod test {
     fn explicit_watch_cleanup_tolerates_already_removed_watch() {
         use notify::Watcher;
 
-        // Exercise both backend removal and ordinary reconciliation running
-        // before the explicit watch list has been refreshed. No event timing
-        // or filesystem deletion is needed to reproduce the stale bookkeeping.
         for ordinary_cleanup in [false, true] {
             let (repo_root, _tmp) = temp_dir();
             let repo_root = repo_root.to_realpath().unwrap();
@@ -844,7 +826,6 @@ mod test {
                 watcher.unwatch(&output).unwrap();
             }
 
-            // Repeated cleanup must succeed and clear both tracking sets.
             for _ in 0..2 {
                 crate::backend::active::refresh_explicit_watches(
                     repo_root.as_std_path(),
@@ -860,7 +841,6 @@ mod test {
                 assert!(explicit_watched.is_empty());
             }
 
-            // A later subscription must install a real backend watch again.
             crate::backend::active::refresh_explicit_watches(
                 repo_root.as_std_path(),
                 cookie_dir.as_std_path(),
@@ -913,103 +893,6 @@ mod test {
     }
 
     #[tokio::test]
-    async fn scoped_subscription_drops_irrelevant_burst_before_channel() {
-        let registry = Arc::new(super::SubscriptionRegistry::new(None));
-        let (_ready_tx, ready) = tokio::sync::watch::channel(super::SourceState::Ready);
-        let source = super::WatchSource {
-            ready,
-            registry: registry.clone(),
-            repository_ignore: None,
-        };
-        let mut subscription = source
-            .subscribe(super::WatchScope::predicate(|path| {
-                !path
-                    .components()
-                    .any(|component| component.as_os_str() == ".cache")
-            }))
-            .await
-            .unwrap();
-
-        for index in 0..30_000 {
-            let event = Event {
-                paths: vec![Path::new("repo/.cache").join(format!("output-{index}"))],
-                kind: EventKind::Create(notify::event::CreateKind::File),
-                attrs: Default::default(),
-            };
-            super::route_event(&registry, Ok(&event));
-        }
-
-        let source_path = Path::new("repo/src/index.ts").to_path_buf();
-        let event = Event {
-            paths: vec![source_path.clone()],
-            kind: EventKind::Create(notify::event::CreateKind::File),
-            attrs: Default::default(),
-        };
-        super::route_event(&registry, Ok(&event));
-
-        let received = subscription.recv().await.unwrap().unwrap();
-        assert_eq!(received.paths, vec![source_path]);
-    }
-
-    #[tokio::test]
-    async fn startup_failure_reaches_waiting_subscriber() {
-        let registry = Arc::new(super::SubscriptionRegistry::new(None));
-        let (ready_tx, ready) = tokio::sync::watch::channel(super::SourceState::Starting);
-        let source = super::WatchSource {
-            ready,
-            registry: registry.clone(),
-            repository_ignore: None,
-        };
-        let subscription = tokio::spawn({
-            let source = source.clone();
-            async move { source.subscribe(super::WatchScope::all()).await }
-        });
-        tokio::task::yield_now().await;
-
-        let cause = Arc::new(super::WatchError::Setup(
-            "injected startup failure".to_string(),
-        ));
-        ready_tx
-            .send(super::SourceState::Failed(cause.clone()))
-            .unwrap();
-        registry.close();
-
-        let error = match subscription.await.unwrap() {
-            Ok(_) => panic!("expected startup failure"),
-            Err(error) => error,
-        };
-        let super::SubscribeError::Startup(received) = error else {
-            panic!("expected startup failure, got {error}");
-        };
-        assert!(Arc::ptr_eq(&cause, &received));
-    }
-
-    #[tokio::test]
-    async fn startup_failure_reaches_late_subscriber() {
-        let registry = Arc::new(super::SubscriptionRegistry::new(None));
-        let cause = Arc::new(super::WatchError::Setup(
-            "retained startup failure".to_string(),
-        ));
-        let (_ready_tx, ready) =
-            tokio::sync::watch::channel(super::SourceState::Failed(cause.clone()));
-        registry.close();
-        let source = super::WatchSource {
-            ready,
-            registry,
-            repository_ignore: None,
-        };
-
-        let error = match source.subscribe(super::WatchScope::all()).await {
-            Ok(_) => panic!("expected startup failure"),
-            Err(error) => error,
-        };
-        let super::SubscribeError::Startup(received) = error else {
-            panic!("expected startup failure, got {error}");
-        };
-        assert!(Arc::ptr_eq(&cause, &received));
-    }
-
-    #[tokio::test]
     async fn setup_task_failure_preserves_concrete_cause() {
         let (repo_root, _tmp) = temp_dir();
         let repo_root = repo_root.to_realpath().unwrap();
@@ -1056,7 +939,7 @@ mod test {
         let repository_ignore: Arc<dyn super::WatchIgnore> =
             TestIgnore::new(repo_root.as_std_path());
         let registry = Arc::new(super::SubscriptionRegistry::new(None));
-        crate::backend::prepare_cookie_dir(&cookie_dir)
+        crate::backend::prepare_cookie_dir(&repo_root, &cookie_dir)
             .await
             .unwrap();
         let _started = crate::backend::active::start_attempt(
@@ -1200,85 +1083,6 @@ mod test {
         assert_eq!(queued.paths, vec![source.as_std_path().to_owned()]);
     }
 
-    #[tokio::test]
-    async fn fatal_driver_failure_reaches_subscriber_before_close() {
-        let registry = Arc::new(super::SubscriptionRegistry::new(None));
-        let (_ready_tx, ready) = tokio::sync::watch::channel(super::SourceState::Ready);
-        let source = super::WatchSource {
-            ready,
-            registry: registry.clone(),
-            repository_ignore: None,
-        };
-        let mut subscription = source.subscribe(super::WatchScope::all()).await.unwrap();
-
-        super::route_fatal_driver_error(
-            &registry,
-            "failed to reconcile filesystem watches",
-            &super::WatchError::Setup("injected failure".to_string()),
-        );
-        registry.close();
-
-        let error = subscription.recv().await.unwrap().unwrap_err();
-        assert!(!error.is_invalidation());
-        assert!(error.to_string().contains("injected failure"));
-    }
-
-    #[tokio::test]
-    async fn rescan_events_bypass_subscription_scopes() {
-        let (sender, source) = super::WatchSource::channel();
-        let mut first = source
-            .subscribe(super::WatchScope::predicate(|path| path.ends_with("first")))
-            .await
-            .unwrap();
-        let mut second = source
-            .subscribe(super::WatchScope::predicate(|path| {
-                path.ends_with("second")
-            }))
-            .await
-            .unwrap();
-        sender
-            .send(Ok(Event::new(EventKind::Other)
-                .set_flag(notify::event::Flag::Rescan)
-                .add_path(Path::new("outside-both-scopes").to_path_buf())))
-            .await
-            .unwrap();
-
-        assert!(first.recv().await.unwrap().is_err());
-        assert!(second.recv().await.unwrap().is_err());
-    }
-
-    #[tokio::test]
-    async fn dropping_scoped_subscription_unregisters_it() {
-        let registry = Arc::new(super::SubscriptionRegistry::new(None));
-        let (_ready_tx, ready) = tokio::sync::watch::channel(super::SourceState::Ready);
-        let source = super::WatchSource {
-            ready,
-            registry: registry.clone(),
-            repository_ignore: None,
-        };
-        let subscription = source.subscribe(super::WatchScope::all()).await.unwrap();
-        assert_eq!(
-            registry
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .entries
-                .len(),
-            1
-        );
-
-        drop(subscription);
-
-        assert!(
-            registry
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .entries
-                .is_empty()
-        );
-    }
-
     macro_rules! expect_filesystem_event {
         ($recv:ident, $expected_path:expr, $pattern:pat) => {
             'outer: loop {
@@ -1312,13 +1116,6 @@ mod test {
 
     #[tokio::test]
     async fn test_file_watching() {
-        // Directory layout:
-        // <repoRoot>/
-        //	 .git/
-        //   node_modules/
-        //     some-dep/
-        //   parent/
-        //     child/
         let (repo_root, _tmp_repo_root) = temp_dir();
         let repo_root = repo_root.to_realpath().unwrap();
 
@@ -1370,13 +1167,6 @@ mod test {
 
     #[tokio::test]
     async fn test_file_watching_subfolder_deletion() {
-        // Directory layout:
-        // <repoRoot>/
-        //	 .git/
-        //   node_modules/
-        //     some-dep/
-        //   parent/
-        //     child/
         let (repo_root, _tmp_repo_root) = temp_dir();
         let repo_root = repo_root.to_realpath().unwrap();
 
@@ -1394,11 +1184,9 @@ mod test {
 
         expect_watching(&mut recv, &[&repo_root, &parent_path, &child_path]).await;
 
-        // Delete parent folder during file watching
         parent_path.remove_dir_all().unwrap();
         expect_filesystem_event!(recv, parent_path, EventKind::Remove(_));
 
-        // Ensure we get events when creating file in deleted directory
         child_path.create_dir_all().unwrap();
         expect_filesystem_event!(recv, parent_path, EventKind::Create(_));
         expect_filesystem_event!(recv, child_path, EventKind::Create(_));
@@ -1412,13 +1200,6 @@ mod test {
 
     #[tokio::test]
     async fn test_file_watching_root_deletion() {
-        // Directory layout:
-        // <repoRoot>/
-        //	 .git/
-        //   node_modules/
-        //     some-dep/
-        //   parent/
-        //     child/
         let (repo_root, _tmp_repo_root) = temp_dir();
         let repo_root = repo_root.to_realpath().unwrap();
 
@@ -1441,13 +1222,6 @@ mod test {
 
     #[tokio::test]
     async fn test_file_watching_subfolder_rename() {
-        // Directory layout:
-        // <repoRoot>/
-        //	 .git/
-        //   node_modules/
-        //     some-dep/
-        //   parent/
-        //     child/
         let (repo_root, _tmp_repo_root) = temp_dir();
         let repo_root = repo_root.to_realpath().unwrap();
 
@@ -1472,13 +1246,6 @@ mod test {
 
     #[tokio::test]
     async fn test_file_watching_root_rename() {
-        // Directory layout:
-        // <repoRoot>/
-        //	 .git/
-        //   node_modules/
-        //     some-dep/
-        //   parent/
-        //     child/
         let (tmp_root, _tmp_repo_root) = temp_dir();
         let tmp_root = tmp_root.to_realpath().unwrap();
         let repo_root = tmp_root.join_component("repo_root");
@@ -1504,13 +1271,6 @@ mod test {
 
     #[tokio::test]
     async fn test_file_watching_symlink_create() {
-        // Directory layout:
-        // <repoRoot>/
-        //	 .git/
-        //   node_modules/
-        //     some-dep/
-        //   parent/
-        //     child/
         let (repo_root, _tmp_repo_root) = temp_dir();
         let repo_root = repo_root.to_realpath().unwrap();
 
@@ -1527,13 +1287,10 @@ mod test {
         let mut recv = watcher.subscribe().await.unwrap();
         expect_watching(&mut recv, &[&repo_root, &parent_path, &child_path]).await;
 
-        // Create symlink during file watching
         let symlink_path = repo_root.join_component("symlink");
         symlink_path.symlink_to_dir(child_path.as_str()).unwrap();
         expect_filesystem_event!(recv, symlink_path, EventKind::Create(_));
 
-        // we expect that events in the symlinked directory will be raised with the
-        // original path
         let symlink_subfile = symlink_path.join_component("symlink_subfile");
         symlink_subfile.create_with_contents("hello").unwrap();
         let expected_subfile_path = child_path.join_component("symlink_subfile");
@@ -1542,14 +1299,6 @@ mod test {
 
     #[tokio::test]
     async fn test_file_watching_symlink_delete() {
-        // Directory layout:
-        // <repoRoot>/
-        //	 .git/
-        //   node_modules/
-        //     some-dep/
-        //   parent/
-        //     child/
-        //   symlink -> parent/child
         let (repo_root, _tmp_repo_root) = temp_dir();
         let repo_root = repo_root.to_realpath().unwrap();
 
@@ -1568,7 +1317,6 @@ mod test {
         let mut recv = watcher.subscribe().await.unwrap();
         expect_watching(&mut recv, &[&repo_root, &parent_path, &child_path]).await;
 
-        // Delete symlink during file watching
         // Note that on Windows, to remove a symlink to a directory
         // remove_dir is required.
         #[cfg(windows)]
@@ -1580,15 +1328,6 @@ mod test {
 
     #[tokio::test]
     async fn test_file_watching_symlink_rename() {
-        // Directory layout:
-        // <repoRoot>/
-        //	 .git/
-        //   node_modules/
-        //     some-dep/
-        //   parent/
-        //     child/
-        //   symlink -> parent/child
-
         let (repo_root, _tmp_repo_root) = temp_dir();
         let repo_root = repo_root.to_realpath().unwrap();
 
@@ -1607,7 +1346,6 @@ mod test {
         let mut recv = watcher.subscribe().await.unwrap();
         expect_watching(&mut recv, &[&repo_root, &parent_path, &child_path]).await;
 
-        // Delete symlink during file watching
         let new_symlink_path = repo_root.join_component("new_symlink");
         symlink_path.rename(&new_symlink_path).unwrap();
         expect_filesystem_event!(
@@ -1619,21 +1357,9 @@ mod test {
 
     // Watching a directory on windows locks it, so we cannot rename it.
     // Since we are recursively watching parents, we also cannot rename parents.
-    // Note the contrast to the root of our watch, which we don't lock,
-    // but instead rely on watching the parent directory. This means we
-    // have permission to rename or delete the repo root, but not anything
-    // else in the path.
     #[cfg(not(target_os = "windows"))]
     #[tokio::test]
     async fn test_file_watching_root_parent_rename() {
-        // Directory layout:
-        // repo_parent/
-        //   repo_root/
-        //     .git/
-        //     node_modules/
-        //       some-dep/
-        //     parent/
-        //       child/
         let (tmp_root, _tmp_repo_root) = temp_dir();
         let tmp_root = tmp_root.to_realpath().unwrap().join_component("layer");
         let repo_root = tmp_root.join_components(&["repo_parent", "repo_root"]);
@@ -1664,14 +1390,6 @@ mod test {
 
     #[tokio::test]
     async fn test_file_watching_root_parent_delete() {
-        // Directory layout:
-        // repo_parent/
-        //   repo_root/
-        //     .git/
-        //     node_modules/
-        //       some-dep/
-        //     parent/
-        //       child/
         let (tmp_root, _tmp_repo_root) = temp_dir();
         let tmp_root = tmp_root.to_realpath().unwrap();
         let repo_root = tmp_root.join_components(&["repo_parent", "repo_root"]);
@@ -1698,9 +1416,6 @@ mod test {
         );
     }
 
-    // Verify that node_modules and .git are excluded from inotify watch
-    // registration on Linux to avoid exhausting the OS watch limit in large
-    // monorepos. No .gitignore is needed — these are hardcoded exclusions.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn test_file_watching_hardcoded_exclusions() {
@@ -1724,8 +1439,6 @@ mod test {
 
         expect_watching(&mut recv, &[&repo_root, &src_dir]).await;
 
-        // Write to node_modules and .git — should NOT generate watch events
-        // because these subtrees are never registered with inotify.
         node_modules
             .join_components(&["some-dep", "lib", "index.js"])
             .create_with_contents("module.exports = {}")
@@ -1735,8 +1448,6 @@ mod test {
             .create_with_contents("initial commit")
             .unwrap();
 
-        // Write a sentinel to a watched directory so we can drain
-        // the event stream and confirm no node_modules/.git events arrived.
         let sentinel = src_dir.join_component("sentinel.js");
         sentinel.create_with_contents("export {}").unwrap();
 
@@ -1942,47 +1653,38 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_close() {
-        let (repo_root, _tmp_repo_root) = temp_dir();
-        let repo_root = repo_root.to_realpath().unwrap();
-
-        let mut recv = {
-            // create and immediately drop the watcher, which should trigger the exit
-            // channel
-            let watcher = fs_watcher(&repo_root);
-            watcher.subscribe().await.unwrap()
-        };
-
-        // There may be spurious events, but we should expect a close in short order
-        tokio::time::timeout(Duration::from_millis(100), async move {
-            loop {
-                if let Err(e) = recv.recv().await {
-                    assert_matches!(e, broadcast::error::RecvError::Closed);
-                    return;
-                }
-            }
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
     async fn scoped_subscription_closes_with_watcher() {
         let (repo_root, _tmp_repo_root) = temp_dir();
         let repo_root = repo_root.to_realpath().unwrap();
 
         let watcher = fs_watcher(&repo_root);
         let source = watcher.source();
-        let mut subscription = source.subscribe(super::WatchScope::all()).await.unwrap();
+        let mut unscoped = watcher.subscribe().await.unwrap();
+        let mut scoped = source
+            .subscribe(super::WatchScope::predicate(|path| {
+                path.ends_with("target")
+            }))
+            .await
+            .unwrap();
         drop(watcher);
 
         tokio::time::timeout(Duration::from_millis(100), async {
             loop {
-                if matches!(
-                    subscription.recv().await,
-                    Err(broadcast::error::RecvError::Closed)
-                ) {
-                    break;
+                match unscoped.recv().await {
+                    Ok(_) => continue,
+                    Err(err) => {
+                        assert!(matches!(err, broadcast::error::RecvError::Closed));
+                        break;
+                    }
+                }
+            }
+            loop {
+                match scoped.recv().await {
+                    Ok(_) => continue,
+                    Err(err) => {
+                        assert!(matches!(err, broadcast::error::RecvError::Closed));
+                        break;
+                    }
                 }
             }
         })
@@ -2012,6 +1714,112 @@ mod test {
             Err(err) => err,
         };
         assert!(matches!(err, super::WatchError::Setup(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn cookie_dir_symlink_is_rejected_without_touching_external_directory() {
+        for cookies_is_symlink in [false, true] {
+            let (outer, _tmp) = temp_dir();
+            let outer = outer.to_realpath().unwrap();
+            let repo_root = outer.join_component("repo");
+            let external = outer.join_component("external");
+            repo_root.create_dir_all().unwrap();
+            external.create_dir_all().unwrap();
+            let external_cookies = external.join_component("cookies");
+            external_cookies.create_dir_all().unwrap();
+            let sentinel = external_cookies.join_component("keep.txt");
+            sentinel.create_with_contents("keep").unwrap();
+
+            if cookies_is_symlink {
+                repo_root.join_component(".turbo").create_dir_all().unwrap();
+                repo_root
+                    .join_components(&[".turbo", "cookies"])
+                    .symlink_to_dir(external_cookies.as_str())
+                    .unwrap();
+            } else {
+                repo_root
+                    .join_component(".turbo")
+                    .symlink_to_dir(external.as_str())
+                    .unwrap();
+            }
+
+            let err = match FileSystemWatcher::new_with_default_cookie_dir(
+                &repo_root,
+                TestIgnore::new(repo_root.as_std_path()),
+            ) {
+                Ok(watcher) => {
+                    let _ = watcher.source().ready().await;
+                    panic!(
+                        "expected symlink rejection (sentinel exists: {})",
+                        sentinel.exists()
+                    )
+                }
+                Err(err) => err,
+            };
+            assert!(matches!(err, super::WatchError::Setup(_)), "{err}");
+            assert!(sentinel.exists(), "external file was removed");
+            assert!(external_cookies.exists(), "external directory was removed");
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_cookie_dir_preserves_unrelated_files_and_clears_cookies() {
+        let (outer, _tmp) = temp_dir();
+        let outer = outer.to_realpath().unwrap();
+        let repo_root = outer.join_component("repo");
+        repo_root.create_dir_all().unwrap();
+        let cookie_dir = repo_root.join_components(&[".turbo", "cookies"]);
+        cookie_dir.create_dir_all().unwrap();
+        let stale_cookie = cookie_dir.join_component("1.cookie");
+        let stale_readiness = cookie_dir.join_component(".turbo-cookie");
+        let unrelated = cookie_dir.join_component("keep.txt");
+        let nested = cookie_dir.join_component("nested");
+        let nested_file = nested.join_component("keep.txt");
+        stale_cookie.create_with_contents("stale").unwrap();
+        stale_readiness.create_with_contents("stale").unwrap();
+        unrelated.create_with_contents("keep").unwrap();
+        nested.create_dir_all().unwrap();
+        nested_file.create_with_contents("keep").unwrap();
+
+        crate::backend::prepare_cookie_dir(&repo_root, &cookie_dir)
+            .await
+            .unwrap();
+
+        assert!(!stale_cookie.exists());
+        assert!(!stale_readiness.exists());
+        assert!(unrelated.exists());
+        assert!(nested_file.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prepare_cookie_dir_removes_case_variant_cookie_links() {
+        let (outer, _tmp) = temp_dir();
+        let outer = outer.to_realpath().unwrap();
+        let repo_root = outer.join_component("repo");
+        repo_root.create_dir_all().unwrap();
+        let external = outer.join_component("external.txt");
+        external.create_with_contents("keep").unwrap();
+        let cookie_dir = repo_root.join_components(&[".turbo", "cookies"]);
+        cookie_dir.create_dir_all().unwrap();
+        let stale_readiness = cookie_dir.join_component(".TURBO-COOKIE");
+        let stale_numbered = cookie_dir.join_component("7.COOKIE");
+        stale_readiness.symlink_to_file(external.as_str()).unwrap();
+        stale_numbered.symlink_to_file(external.as_str()).unwrap();
+
+        crate::backend::prepare_cookie_dir(&repo_root, &cookie_dir)
+            .await
+            .unwrap();
+
+        assert!(
+            std::fs::symlink_metadata(stale_readiness.as_std_path()).is_err(),
+            "case-variant readiness cookie link must be removed"
+        );
+        assert!(
+            std::fs::symlink_metadata(stale_numbered.as_std_path()).is_err(),
+            "case-variant numbered cookie link must be removed"
+        );
+        assert!(external.exists(), "external target must be preserved");
     }
 
     #[test]
@@ -2120,7 +1928,7 @@ mod test {
         let repo_root = outer.join_component("repo");
         repo_root.create_dir_all().unwrap();
         let cookie_dir = repo_root.join_components(&[".turbo", "cookies"]);
-        crate::backend::prepare_cookie_dir(&cookie_dir)
+        crate::backend::prepare_cookie_dir(&repo_root, &cookie_dir)
             .await
             .unwrap();
         let cookie_path = cookie_dir.join_component(".turbo-cookie");
@@ -2142,7 +1950,9 @@ mod test {
             crate::backend::recursive::RecursivePolicy {
                 watch_ancestors: false,
                 ignore_startup_errors: false,
-                allow_control_parent: crate::backend::allow_all_control_parents,
+                control_watch: crate::backend::recursive::ControlWatchPolicy::ParentDirectories {
+                    allow_parent: crate::backend::allow_all_control_parents,
+                },
             },
         )
         .await;
@@ -2152,7 +1962,7 @@ mod test {
         };
         assert!(strict_err.to_string().contains("initial scan failed"));
 
-        crate::backend::prepare_cookie_dir(&cookie_dir)
+        crate::backend::prepare_cookie_dir(&repo_root, &cookie_dir)
             .await
             .unwrap();
         let recorded = Arc::new(Mutex::new(Vec::new()));
@@ -2183,7 +1993,9 @@ mod test {
             crate::backend::recursive::RecursivePolicy {
                 watch_ancestors: true,
                 ignore_startup_errors: true,
-                allow_control_parent: crate::backend::allow_all_control_parents,
+                control_watch: crate::backend::recursive::ControlWatchPolicy::ParentDirectories {
+                    allow_parent: crate::backend::allow_all_control_parents,
+                },
             },
         )
         .await
@@ -2244,6 +2056,403 @@ mod test {
             .unwrap_err();
         assert!(invalidation.is_invalidation());
 
+        let _ = exit_tx.send(());
+        driver.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn exact_control_watch_omits_home_parent_and_detects_external_ignore_updates() {
+        use std::sync::{Mutex, RwLock};
+
+        use notify::{EventHandler, RecursiveMode};
+
+        struct RecordingWatcher(Arc<Mutex<Vec<(std::path::PathBuf, RecursiveMode)>>>);
+
+        impl crate::backend::WatchHandle for RecordingWatcher {
+            fn watch_path(&mut self, path: &Path, mode: RecursiveMode) -> notify::Result<()> {
+                self.0.lock().unwrap().push((path.to_owned(), mode));
+                Ok(())
+            }
+
+            fn unwatch_path(&mut self, _path: &Path) -> notify::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct ExternalControlIgnore {
+            git_config: std::path::PathBuf,
+            next_global: std::path::PathBuf,
+            controls: RwLock<Vec<std::path::PathBuf>>,
+            loaded_next_rules: RwLock<Option<String>>,
+        }
+
+        impl crate::WatchIgnore for ExternalControlIgnore {
+            fn refresh_for_event<'a>(
+                &'a self,
+                paths: &'a [std::path::PathBuf],
+            ) -> crate::WatchIgnoreRefreshFuture<'a> {
+                let mut controls = self.controls.write().unwrap();
+                let previous = controls.clone();
+                let config_changed = paths.iter().any(|path| path == &self.git_config);
+                let control_changed = paths.iter().any(|path| controls.contains(path));
+                if config_changed {
+                    *controls = vec![self.git_config.clone(), self.next_global.clone()];
+                    *self.loaded_next_rules.write().unwrap() =
+                        std::fs::read_to_string(&self.next_global).ok();
+                    // Simulate an edit to the new excludes file between this
+                    // config refresh read and `ControlFileWatcher::reconcile`
+                    // snapshotting its baseline.
+                    std::fs::write(&self.next_global, "v2/\n").unwrap();
+                } else if paths.iter().any(|path| path == &self.next_global) {
+                    *self.loaded_next_rules.write().unwrap() =
+                        std::fs::read_to_string(&self.next_global).ok();
+                }
+                Box::pin(async move {
+                    Ok(crate::WatchIgnoreRefresh {
+                        invalidates_consumers: config_changed || control_changed,
+                        previous_controls: (config_changed || control_changed).then_some(previous),
+                    })
+                })
+            }
+
+            fn control_paths(&self) -> Vec<std::path::PathBuf> {
+                self.controls.read().unwrap().clone()
+            }
+
+            fn is_relevant(&self, _path: &Path, _is_dir: bool) -> bool {
+                true
+            }
+
+            fn should_refresh(&self, path: &Path) -> bool {
+                self.controls.read().unwrap().iter().any(|c| c == path)
+            }
+
+            fn into_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+                self
+            }
+        }
+
+        async fn expect_invalidation(sub: &mut super::WatchSubscription) {
+            let err = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            assert!(err.is_invalidation());
+        }
+
+        let (home, _tmp) = temp_dir();
+        let home = home.to_realpath().unwrap();
+        let repo_root = home.join_component("repo");
+        repo_root.create_dir_all().unwrap();
+        let git_config = repo_root.join_components(&[".git", "config"]);
+        git_config.ensure_dir().unwrap();
+        git_config.create_with_contents("[core]\n").unwrap();
+        let global_ignore = home.join_component(".gitignore_global");
+        global_ignore.create_with_contents("aaa/\n").unwrap();
+        let missing_control = home.join_components(&[".config", "git", "ignore"]);
+        let next_global_ignore = home.join_component(".gitignore_next");
+        next_global_ignore.create_with_contents("v1/\n").unwrap();
+        let sibling_icons = home.join_components(&["sibling", "node_modules", "icons"]);
+        sibling_icons.create_dir_all().unwrap();
+
+        let cookie_dir = repo_root.join_components(&[".turbo", "cookies"]);
+        crate::backend::prepare_cookie_dir(&repo_root, &cookie_dir)
+            .await
+            .unwrap();
+        let cookie_path = cookie_dir.join_component(".turbo-cookie");
+
+        let external_ignore = Arc::new(ExternalControlIgnore {
+            git_config: git_config.as_std_path().to_owned(),
+            next_global: next_global_ignore.as_std_path().to_owned(),
+            controls: RwLock::new(vec![
+                git_config.as_std_path().to_owned(),
+                global_ignore.as_std_path().to_owned(),
+                missing_control.as_std_path().to_owned(),
+            ]),
+            loaded_next_rules: RwLock::new(None),
+        });
+        let repository_ignore: Arc<dyn super::WatchIgnore> = external_ignore.clone();
+        let registry = Arc::new(super::SubscriptionRegistry::new(None));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_clone = recorded.clone();
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+
+        let started = crate::backend::recursive::start_recursive(
+            repo_root.clone(),
+            cookie_dir,
+            repository_ignore.clone(),
+            registry.clone(),
+            move |mut handler| {
+                handler.handle_event(Ok(Event::new(EventKind::Create(
+                    notify::event::CreateKind::File,
+                ))
+                .add_path(cookie_path.as_std_path().to_owned())));
+                tokio::spawn(async move {
+                    while let Some(event) = event_rx.recv().await {
+                        handler.handle_event(event);
+                    }
+                });
+                Ok(RecordingWatcher(recorded_clone))
+            },
+            crate::backend::recursive::RecursivePolicy {
+                watch_ancestors: false,
+                ignore_startup_errors: false,
+                control_watch: crate::backend::recursive::ControlWatchPolicy::ExactPaths {
+                    poll_interval: Duration::from_millis(20),
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            recorded.lock().unwrap().as_slice(),
+            &[(repo_root.as_std_path().to_owned(), RecursiveMode::Recursive)],
+            "primary recursive watcher must watch only repo_root, never $HOME"
+        );
+
+        let (_ready_tx, ready) = tokio::sync::watch::channel(super::SourceState::Ready);
+        let source = super::WatchSource {
+            ready,
+            registry,
+            repository_ignore: Some(repository_ignore),
+        };
+        let mut subscription = source.subscribe(super::WatchScope::all()).await.unwrap();
+
+        started.mark_ready();
+        let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
+        let driver = tokio::spawn(started.run(exit_rx));
+
+        for i in 0..50 {
+            let file = sibling_icons.join_component(&format!("icon-{i}.svg"));
+            file.create_with_contents("<svg/>").unwrap();
+            file.remove_file().unwrap();
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), subscription.recv())
+                .await
+                .is_err(),
+            "changes in a sibling directory under $HOME must not emit events or invalidations"
+        );
+
+        global_ignore.create_with_contents("bbb/\n").unwrap();
+        expect_invalidation(&mut subscription).await;
+
+        let staging = home.join_component(".gitignore_global.tmp");
+        staging.create_with_contents("ccc/\n").unwrap();
+        std::fs::rename(staging.as_std_path(), global_ignore.as_std_path()).unwrap();
+        expect_invalidation(&mut subscription).await;
+
+        global_ignore.remove_file().unwrap();
+        expect_invalidation(&mut subscription).await;
+
+        global_ignore.create_with_contents("ddd/\n").unwrap();
+        expect_invalidation(&mut subscription).await;
+
+        missing_control.ensure_dir().unwrap();
+        missing_control.create_with_contents("ignored/\n").unwrap();
+        expect_invalidation(&mut subscription).await;
+
+        event_tx
+            .send(Ok(Event::new(EventKind::Modify(ModifyKind::Any))
+                .add_path(git_config.as_std_path().to_owned())))
+            .unwrap();
+        expect_invalidation(&mut subscription).await;
+        expect_invalidation(&mut subscription).await;
+        assert_eq!(
+            external_ignore.loaded_next_rules.read().unwrap().as_deref(),
+            Some("v2/\n"),
+            "edit between config refresh and reconcile baseline must trigger one follow-up refresh"
+        );
+
+        global_ignore.create_with_contents("eee/\n").unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), subscription.recv())
+                .await
+                .is_err(),
+            "unchanged watch set and retired control file must not loop or emit invalidations"
+        );
+
+        next_global_ignore.create_with_contents("v3/\n").unwrap();
+        expect_invalidation(&mut subscription).await;
+        assert_eq!(
+            external_ignore.loaded_next_rules.read().unwrap().as_deref(),
+            Some("v3/\n")
+        );
+
+        let _ = exit_tx.send(());
+        driver.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn service_cookie_synchronizes_external_control_watcher_before_delivery() {
+        use std::sync::RwLock;
+
+        use notify::EventHandler;
+
+        struct NoopWatch;
+
+        impl crate::backend::WatchHandle for NoopWatch {
+            fn watch_path(
+                &mut self,
+                _path: &Path,
+                _mode: notify::RecursiveMode,
+            ) -> notify::Result<()> {
+                Ok(())
+            }
+
+            fn unwatch_path(&mut self, _path: &Path) -> notify::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct GlobalIgnore {
+            global: std::path::PathBuf,
+            loaded_rules: RwLock<Option<String>>,
+        }
+
+        impl crate::WatchIgnore for GlobalIgnore {
+            fn refresh_for_event<'a>(
+                &'a self,
+                paths: &'a [std::path::PathBuf],
+            ) -> crate::WatchIgnoreRefreshFuture<'a> {
+                let matched = paths.iter().any(|path| path == &self.global);
+                if matched {
+                    *self.loaded_rules.write().unwrap() =
+                        std::fs::read_to_string(&self.global).ok();
+                }
+                Box::pin(async move {
+                    Ok(crate::WatchIgnoreRefresh {
+                        invalidates_consumers: matched,
+                        previous_controls: None,
+                    })
+                })
+            }
+
+            fn control_paths(&self) -> Vec<std::path::PathBuf> {
+                vec![self.global.clone()]
+            }
+
+            fn is_relevant(&self, _path: &Path, _is_dir: bool) -> bool {
+                true
+            }
+
+            fn should_refresh(&self, path: &Path) -> bool {
+                path == self.global
+            }
+
+            fn into_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+                self
+            }
+        }
+
+        let (home, _tmp) = temp_dir();
+        let home = home.to_realpath().unwrap();
+        let repo_root = home.join_component("repo");
+        repo_root.create_dir_all().unwrap();
+        let global_ignore = home.join_component(".gitignore_global");
+        global_ignore.create_with_contents("v1/\n").unwrap();
+
+        let cookie_dir = repo_root.join_components(&[".turbo", "cookies"]);
+        crate::backend::prepare_cookie_dir(&repo_root, &cookie_dir)
+            .await
+            .unwrap();
+        let readiness_cookie = cookie_dir.join_component(".turbo-cookie");
+
+        let ignore = Arc::new(GlobalIgnore {
+            global: global_ignore.as_std_path().to_owned(),
+            loaded_rules: RwLock::new(Some("v1/\n".to_string())),
+        });
+        let repository_ignore: Arc<dyn super::WatchIgnore> = ignore.clone();
+        let registry = Arc::new(super::SubscriptionRegistry::new(None));
+        let (event_tx, event_rx) = std::sync::mpsc::channel::<crate::EventResult>();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let mut started_tx = Some(started_tx);
+
+        let start = tokio::spawn({
+            let repo_root = repo_root.clone();
+            let cookie_dir = cookie_dir.clone();
+            let registry = registry.clone();
+            async move {
+                crate::backend::recursive::start_recursive(
+                    repo_root,
+                    cookie_dir,
+                    repository_ignore,
+                    registry,
+                    move |mut handler| {
+                        if let Some(tx) = started_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        std::thread::spawn(move || {
+                            while let Ok(event) = event_rx.recv() {
+                                handler.handle_event(event);
+                            }
+                        });
+                        Ok(NoopWatch)
+                    },
+                    crate::backend::recursive::RecursivePolicy {
+                        watch_ancestors: false,
+                        ignore_startup_errors: false,
+                        control_watch: crate::backend::recursive::ControlWatchPolicy::ExactPaths {
+                            poll_interval: Duration::from_secs(60),
+                        },
+                    },
+                )
+                .await
+            }
+        });
+
+        started_rx.await.unwrap();
+        event_tx
+            .send(Ok(Event::new(EventKind::Create(
+                notify::event::CreateKind::File,
+            ))
+            .add_path(readiness_cookie.as_std_path().to_owned())))
+            .unwrap();
+
+        let started = start.await.unwrap().unwrap();
+        started.mark_ready();
+        let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
+        let driver = tokio::spawn(started.run(exit_rx));
+
+        let (_ready_tx, ready) = tokio::sync::watch::channel(super::SourceState::Ready);
+        let source = super::WatchSource {
+            ready,
+            registry,
+            repository_ignore: None,
+        };
+        let mut subscription = source.subscribe(super::WatchScope::all()).await.unwrap();
+
+        for (serial, rules) in [(1usize, "v2/\n"), (2usize, "v3/\n")] {
+            global_ignore.create_with_contents(rules).unwrap();
+            let cookie_path = cookie_dir.join_component(&format!("{serial}.cookie"));
+            event_tx
+                .send(Ok(Event::new(EventKind::Create(
+                    notify::event::CreateKind::File,
+                ))
+                .add_path(cookie_path.as_std_path().to_owned())))
+                .unwrap();
+
+            let first = tokio::time::timeout(Duration::from_secs(1), subscription.recv())
+                .await
+                .expect("timed out waiting for invalidation before cookie")
+                .expect("subscription closed");
+            assert!(
+                first.as_ref().is_err_and(|err| err.is_invalidation()),
+                "expected invalidation before service cookie {serial}, got {first:?}"
+            );
+            assert_eq!(ignore.loaded_rules.read().unwrap().as_deref(), Some(rules));
+
+            let second = tokio::time::timeout(Duration::from_secs(1), subscription.recv())
+                .await
+                .expect("timed out waiting for service cookie")
+                .expect("subscription closed")
+                .expect("expected cookie event after invalidation");
+            assert_eq!(second.paths, vec![cookie_path.as_std_path().to_owned()]);
+        }
+
+        drop(event_tx);
         let _ = exit_tx.send(());
         driver.await.unwrap();
     }

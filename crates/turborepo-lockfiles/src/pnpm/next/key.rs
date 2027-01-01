@@ -1,8 +1,3 @@
-//! Package keys and references as text, with the semantics of pnpm's
-//! `PkgNameVerPeer`, `SnapshotDepRef` and `ImporterDepVersion`. A key is
-//! `name@version` plus peer groups; a reference is `version`, `alias@version`
-//! or `link:<path>`.
-
 use std::cmp::Ordering;
 
 pub(super) fn split(key: &str) -> Option<(&str, &str)> {
@@ -31,7 +26,6 @@ pub(super) fn package_key(key: &str) -> &str {
     }
 }
 
-/// Port of pnpm `without_groups` over a reference's text.
 pub(super) fn without_groups(reference: &str) -> &str {
     if reference.starts_with("link:") {
         return reference;
@@ -43,7 +37,6 @@ pub(super) fn as_link_target(reference: &str) -> Option<&str> {
     reference.strip_prefix("link:")
 }
 
-/// Port of pnpm `looks_like_alias`.
 pub(super) fn looks_like_alias(value: &str) -> bool {
     if value.starts_with('@') {
         return true;
@@ -64,7 +57,6 @@ pub(super) fn resolve(alias: &str, reference: &str) -> Option<String> {
     Some(format!("{alias}@{reference}"))
 }
 
-/// Port of pnpm `with_key` and `importer_version_with_key`.
 pub(super) fn with_key(reference: &str, key: &str) -> String {
     if reference.starts_with("link:") {
         return reference.to_string();
@@ -78,7 +70,6 @@ pub(super) fn with_key(reference: &str, key: &str) -> String {
     }
 }
 
-/// Port of pnpm `compare_names`.
 pub(super) fn compare_names(left: &str, right: &str) -> Ordering {
     name_parts(left).cmp(&name_parts(right))
 }
@@ -90,7 +81,6 @@ fn name_parts(name: &str) -> (Option<&str>, &str) {
     }
 }
 
-/// Port of pnpm `link_path_to_peer_version`.
 pub(super) fn link_path_to_peer_version(rel_path: &str) -> String {
     let trimmed = rel_path.trim_start_matches('.');
     let mut out = String::with_capacity(rel_path.len());
@@ -123,7 +113,6 @@ pub(super) fn link_path_to_peer_version(rel_path: &str) -> String {
     }
 }
 
-/// Port of pnpm `create_peer_dep_graph_hash`.
 pub(super) fn create_peer_dep_graph_hash(mut segments: Vec<String>, max_length: usize) -> String {
     use sha2::{Digest, Sha256};
     segments.sort();

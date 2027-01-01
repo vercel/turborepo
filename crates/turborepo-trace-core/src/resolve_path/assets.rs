@@ -64,8 +64,8 @@
 //! repository is seen from another place ([`AssetRules::readings`],
 //! [`with_readings`]): every file that its trailing components name from the
 //! root (for a climb, the one path that follows the directories
-//! above the root). A reading that exists is an edge with the reading as its
-//! specifier ([`turborepo_trace_core::output::ELSEWHERE_PREFIX`]); one that
+//! above the root). A reading that exists is an edge marked
+//! [`EdgeMark::Elsewhere`] with the reading as its specifier; one that
 //! does not leaves the probes of its lookup. The same at every place, and an
 //! over-approximation rather than an assumption.
 //!
@@ -85,11 +85,11 @@ use std::{
 
 pub use crate::fs::is_temp_path;
 use crate::{
-    Base, ExtraEdge, FileId, Origin, PackageBoundary, Part, RawRef, RefFlags, RefKind, Resolution,
-    ResolveCx, Span, Specifier, Target, Uncertainty, UncertaintyKind, UncertaintyScope,
+    Base, EdgeMark, ExtraEdge, FileId, Origin, PackageBoundary, Part, RawRef, ReadAssumption,
+    RefFlags, RefKind, Resolution, ResolveCx, Span, Specifier, Target, Uncertainty,
+    UncertaintyKind, UncertaintyScope,
     eval::{ExpandOptions, Expansion, PatPart, expand_with},
     fs::{FileKind, normalize},
-    output::{ELSEWHERE_PREFIX, SPECIAL_CASE_PREFIX},
     resolve_path::{PathResolver, PathResolverConfig},
 };
 
@@ -185,9 +185,6 @@ impl AssetRules {
 
     /// Every file below `dir` matching `keep`, as `<dir>/**`.
     pub fn tree_glob(&self, dir: &Path, cx: &ResolveCx<'_>, keep: fn(&Path) -> bool) -> GlobOut {
-        // A directory whose name is not Unicode cannot be written as a pattern
-        // without inventing a different path. Truncation makes the caller cover
-        // the directory with uncertainty instead.
         if dir.to_str().is_none() {
             return GlobOut {
                 pattern: String::new(),
@@ -230,8 +227,6 @@ impl AssetRules {
         if dir == cx.from_dir && !allow_own_dir {
             return Some("the referencing file's own directory".into());
         }
-        // `fs.readdirSync(__dirname)` lists the own directory even when it is also the
-        // cwd.
         if dir == cx.options.cwd && !(allow_own_dir && dir == cx.from_dir) {
             return Some("the runtime working directory".into());
         }
@@ -247,10 +242,6 @@ impl AssetRules {
         None
     }
 
-    /// Whether `target` is outside the package boundary of the referencing file
-    /// ([`PackageBoundary::is_outside_from`]). A marker directory above the
-    /// checkout is no
-    /// boundary ([`turborepo_trace_core::DirCache::local_offset`]).
     fn is_outside(&self, cx: &ResolveCx<'_>, target: &Path) -> bool {
         self.boundary
             .is_outside_from(cx.from_path, cx.fs.local_offset(cx.from_path), target)
@@ -279,8 +270,6 @@ impl AssetRules {
         self.resolve_path_at(r, spec, base, true, cx)
     }
 
-    /// [`AssetRules::resolve_path_in`]; `located`: `base` is a directory the
-    /// language knows (see [`AssetRules::readings`]).
     fn resolve_path_at(
         &self,
         r: &RawRef<'_>,
@@ -296,9 +285,6 @@ impl AssetRules {
         if crate::fs::exceeds_lookup_budget(&path) {
             return lookup_refused(r, spec);
         }
-        // Outside the repository, or inside it at this place only (an absolute path, a
-        // climb above the base that comes back in through the checkout's own name): not
-        // looked up where it lands, and read as the repository seen from another place.
         if cx.is_host_path(&path) || cx.names_host_path(base, spec) {
             let mut host = host_reference(r, &path, spec, cx);
             let Readings {
@@ -334,7 +320,6 @@ impl AssetRules {
                     .as_ref()
                     .is_some_and(|u| u.kind == UncertaintyKind::CaseMismatch);
                 if probe && !case_mismatch {
-                    // A probe of a missing path (`existsSync`) is normal: keep a quiet record.
                     return Resolution::target(Target::Unresolved);
                 }
                 res
@@ -349,8 +334,6 @@ impl AssetRules {
             return host_reference(r, dir, "", cx);
         }
         if let Some(why) = self.invalid_dir(dir, cx, r.kind == RefKind::FsReadDir) {
-            // Reading the cwd or an ancestor as a whole is not modelled; a plain fs probe
-            // of such a directory (`existsSync(process.cwd())`) is harmless.
             if r.kind == RefKind::FsRead {
                 return Resolution::target(Target::Unresolved);
             }
@@ -365,9 +348,6 @@ impl AssetRules {
         let pattern = g.pattern.clone();
         let mut res = Resolution::target(g.into_target(cx));
         if truncated {
-            // Covered: a non-module reference reads contents below `dir` only, so the
-            // directory bounds every file it can read (the matches beyond the cap
-            // included).
             let u = Uncertainty::new(
                 UncertaintyKind::PatternTooBroad,
                 r.span,
@@ -413,8 +393,6 @@ impl AssetRules {
         self.resolve_pattern_at(r, parts, base, true, cx)
     }
 
-    /// [`AssetRules::resolve_pattern_in`]; `located`: `base` is a directory the
-    /// language knows (see [`AssetRules::readings`]).
     fn resolve_pattern_at(
         &self,
         r: &RawRef<'_>,
@@ -435,15 +413,12 @@ impl AssetRules {
         let Some(PatPart::Lit(first)) = parts.first() else {
             return too_broad("starts with a wildcard".into());
         };
-        // The static directory: the literal prefix up to its last `/`.
         let static_dir = match first.rfind('/') {
             Some(i) => normalize(&base.join(&first[..=i])),
             None => base.to_path_buf(),
         };
         if host_pattern_dir(&static_dir, base, first, cx) {
             let mut host = host_reference(r, &static_dir, first, cx);
-            // The static directory as the repository seen from another place: the pattern
-            // below each directory it may name.
             let prefix = static_prefix(first);
             let shown = format!("{first}*");
             let Readings {
@@ -453,19 +428,11 @@ impl AssetRules {
             if truncated {
                 host.uncertainty = Some(elsewhere_truncated(r, &shown));
             }
-            // A directory computed directly below a place the repository may be mounted at
-            // (`/app/${dir}/x.json`): mounted there, the path would be `*/x.json` from the
-            // root, a glob over the whole repository, and is not read that way. An
-            // assumption, so the read keeps a record that `--strict` counts
-            // ([`crate::output::MOUNT_READ_NOTE`]).
             if self.computed_below_mount(r, first, parts.len(), parts.get(1), cx)
                 && host.uncertainty.is_none()
             {
                 host.uncertainty = Some(mount_record(r));
             }
-            // Mounted at the static directory itself: for a name that is computed as a
-            // whole (`'/app/' + name`). A pattern with more to it (`'/srv/x/' + v +
-            // '/node_modules/pkg/index.js'`) would be a glob over the whole repository.
             if first.ends_with('/') && parts.len() == 2 && matches!(parts[1], PatPart::Wild { .. })
             {
                 readings.extend(self.root_reading(prefix, &shown, cx));
@@ -482,8 +449,6 @@ impl AssetRules {
         if self.is_outside(cx, &static_dir) {
             return Resolution::target(Target::Unresolved);
         }
-        // nft's `validWildcard`: `<dir>/*` for the own dir, cwd, a marker dir or an
-        // ancestor.
         let rest_is_wild = match first.rfind('/') {
             Some(i) => i + 1 == first.len(),
             None => first.is_empty(),
@@ -496,8 +461,6 @@ impl AssetRules {
         }
         match cx.fs.stat(&static_dir).map(|s| s.kind) {
             Some(FileKind::Dir) => {}
-            // A missing directory (or a file in its place) matches nothing; for probes this is
-            // normal. The extractor's uncertainty, if any, is kept.
             _ => return Resolution::target(Target::Unresolved),
         }
         let Some(g) = self.glob(&parts, base, cx, self.keep) else {
@@ -573,10 +536,6 @@ impl AssetRules {
                 cx.from_path.display()
             );
             Resolution::unresolved(match &r.uncertainty {
-                // What the pattern names depends on more than the files below this base
-                // (the working directory of whoever runs the file, the environment): that
-                // nothing matches from here says nothing about where it runs, so the
-                // extractor's record stays, with its kind.
                 Some(u) if u.kind != UncertaintyKind::PartialSpecifier => {
                     Uncertainty::new(u.kind, u.span, format!("{}; {what}", u.detail))
                         .with_origin(u.origin)
@@ -694,7 +653,7 @@ impl AssetRules {
                     e.rel.clone()
                 };
                 Reading {
-                    label: format!("{ELSEWHERE_PREFIX}{}", e.sentence(shown, &what)),
+                    label: e.sentence(shown, &what),
                     rel: e.rel,
                 }
             })
@@ -731,20 +690,11 @@ impl AssetRules {
         }
         let e = crate::fs::mounted_at(spelled)?;
         Some(Reading {
-            label: format!(
-                "{ELSEWHERE_PREFIX}{}",
-                e.sentence(shown, "the files of the repository")
-            ),
+            label: e.sentence(shown, "the files of the repository"),
             rel: e.rel,
         })
     }
 
-    /// Whether the pattern of the read `r` (its first literal `first`, `len`
-    /// parts, `second` the part after the first) has a computed directory
-    /// directly below an absolute directory the repository may be mounted
-    /// at (`` `/app/${dir}/x.json` ``): the reading "mounted there"
-    /// ([`AssetRules::root_reading`]) is not taken for it, which is an
-    /// assumption with a record of its own ([`mount_record`]).
     fn computed_below_mount(
         &self,
         r: &RawRef<'_>,
@@ -793,8 +743,6 @@ impl AssetRules {
         match spec {
             Specifier::Literal(s) => {
                 let p = normalize(&base.join(&**s));
-                // Outside, or inside at this place only: written as an absolute path or as a
-                // climb above the base.
                 if !cx.is_host_path(&p) && !cx.names_host_path(base, s) {
                     return None;
                 }
@@ -833,8 +781,6 @@ impl AssetRules {
                     if truncated {
                         host.uncertainty = Some(elsewhere_truncated(r, &shown));
                     }
-                    // (A directory computed directly below a place the repository may be
-                    // mounted at: see [`AssetRules::computed_below_mount`].)
                     if is_probe_kind(r.kind)
                         && first.ends_with('/')
                         && parts.len() > 2
@@ -844,8 +790,6 @@ impl AssetRules {
                     {
                         host.uncertainty = Some(mount_record(r));
                     }
-                    // For a read, not a module load: a load by an absolute path keeps
-                    // the record of a module that may be the machine's.
                     if is_probe_kind(r.kind)
                         && first.ends_with('/')
                         && parts.len() == 2
@@ -870,7 +814,7 @@ impl AssetRules {
 
     /// An asset-directory edge for package special cases: every asset below
     /// `dir`, with a [`UncertaintyKind::PatternTooBroad`] record when
-    /// truncated. `label` is prefixed with [`SPECIAL_CASE_PREFIX`].
+    /// truncated. The edge is marked [`EdgeMark::SpecialCase`].
     pub fn dir_edge(
         &self,
         dir: &Path,
@@ -879,7 +823,7 @@ impl AssetRules {
     ) -> ExtraEdge {
         let g = self.dir_glob(dir, cx);
         let truncated = g.truncated;
-        let mut e = ExtraEdge::new(RefKind::Asset, g.into_target(cx), special_spec(label));
+        let mut e = ExtraEdge::special_case(RefKind::Asset, g.into_target(cx), label);
         if truncated {
             e = e.with_uncertainty(Uncertainty::new(
                 UncertaintyKind::PatternTooBroad,
@@ -895,26 +839,17 @@ impl AssetRules {
     }
 }
 
-/// The record of a read with a computed directory directly below a place the
-/// repository may be mounted at
-/// ([`turborepo_trace_core::output::MOUNT_READ_NOTE`]): ignored by default,
-/// open under `--strict`.
 fn mount_record(r: &RawRef<'_>) -> Uncertainty {
+    let assumption = ReadAssumption::Mount;
     Uncertainty::new(
         UncertaintyKind::GeneratedFile,
         r.span,
-        format!("{} {}", r.spec, crate::output::MOUNT_READ_NOTE),
+        format!("{} {}", r.spec, assumption.note()),
     )
+    .with_assumption(assumption)
     .with_origin(Origin::Data)
 }
 
-/// The record of a written path too long to be read as the repository seen from
-/// another place ([`turborepo_trace_core::fs::MAX_ELSEWHERE_COMPONENTS`],
-/// [`turborepo_trace_core::fs::MAX_ELSEWHERE_BYTES`]): what it names is open,
-/// not empty. It replaces the record the reference has (a host path's
-/// `unresolved_specifier` says only that it was not looked up), which counts as
-/// resolved once its probes are tracked, and the readings it was cut short of
-/// made no probes.
 fn elsewhere_truncated(r: &RawRef<'_>, shown: &str) -> Uncertainty {
     Uncertainty::new(
         UncertaintyKind::PatternTooBroad,
@@ -935,9 +870,9 @@ fn elsewhere_truncated(r: &RawRef<'_>, shown: &str) -> Uncertainty {
 /// A read, listing, glob or asset path is an external reference: an unresolved
 /// edge with the reference's specifier and no uncertainty of its own (the
 /// extractor's, if any, stays); below a temporary directory that the source
-/// writes out it keeps a `generated_file`
-/// record ([`turborepo_trace_core::output::TEMP_READ_NOTE`]: ignored by
-/// default). A module load keeps a record, because code runs that the graph
+/// writes out it keeps a `generated_file` record marked
+/// [`ReadAssumption::Temp`]: ignored by default. A module load keeps a record,
+/// because code runs that the graph
 /// does not have: open when the module comes from a temporary directory
 /// (generated at run time, from files the site does not name), and otherwise
 /// the record of a module that is not installed.
@@ -959,16 +894,15 @@ pub fn host_reference(
 ) -> Resolution {
     let absolute = spelled.starts_with('/');
     if is_probe_kind(r.kind) {
-        // A read below a temporary directory that the code writes out: what is there
-        // was made at run time. An assumption (a build step may copy a file of
-        // the repository there), so it keeps a record that `--strict` counts.
         if absolute && is_temp_path(path) {
+            let assumption = ReadAssumption::Temp;
             return Resolution::unresolved(
                 Uncertainty::new(
                     UncertaintyKind::GeneratedFile,
                     r.span,
-                    format!("{} {}", r.spec, crate::output::TEMP_READ_NOTE),
+                    format!("{} {}", r.spec, assumption.note()),
                 )
+                .with_assumption(assumption)
                 .with_origin(Origin::Data),
             );
         }
@@ -997,9 +931,6 @@ pub fn host_reference(
         )
         .with_origin(Origin::Data)
     } else {
-        // What the text says is how the path is written, not where it lands: at the one
-        // place where an absolute path points into the checkout it is no path "outside
-        // the repository" (a shard shows it from the root on there).
         let what = if absolute {
             "is an absolute path"
         } else if spelled.is_empty() {
@@ -1015,8 +946,6 @@ pub fn host_reference(
     })
 }
 
-/// The literal prefix of a pattern's first literal up to its last `/`: what
-/// names the pattern's static directory.
 fn static_prefix(first: &str) -> &str {
     first.rfind('/').map_or("", |i| &first[..=i])
 }
@@ -1062,7 +991,6 @@ pub fn above_base_pattern(
     let whence = if first.starts_with('/') {
         "starts at the filesystem root".to_owned()
     } else {
-        // Levels above the base at the end of the literal prefix.
         let depth = base
             .strip_prefix(&cx.options.base)
             .map_or(0, |rel| rel.components().count() as isize);
@@ -1099,8 +1027,8 @@ pub struct Reading {
     /// The file or directory it may name, as a path from the repository root.
     /// Empty: the root itself ([`AssetRules::root_reading`]).
     pub rel: String,
-    /// The specifier of the edges to what is found there: [`ELSEWHERE_PREFIX`]
-    /// and the reading in one sentence.
+    /// The reading in one sentence; the edges to what is found there are
+    /// marked [`EdgeMark::Elsewhere`].
     pub label: String,
 }
 
@@ -1162,7 +1090,8 @@ pub fn with_readings(
             if matches!(t, Target::Unresolved) {
                 continue;
             }
-            let mut e = ExtraEdge::new(r.kind, t, reading.label.as_str());
+            let mut e =
+                ExtraEdge::new(r.kind, t, reading.label.as_str()).with_mark(EdgeMark::Elsewhere);
             e.uncertainty = record.take();
             host.extra.push(e);
             found = true;
@@ -1255,12 +1184,9 @@ fn alternatives(
     if out.targets.is_empty() {
         out.targets.push(Target::Unresolved);
     }
-    // Fs probes of missing branches stay quiet; module alternatives are conditional
-    // by nature.
     if !(quiet && is_probe_kind(r.kind)) && out.uncertainty.is_none() {
         out.uncertainty = match &r.uncertainty {
             Some(u) => Some(u.clone()),
-            // The values of an expression, each resolved: nothing is left unknown.
             None if values && quiet && all_resolved => None,
             None => Some(Uncertainty::new(
                 UncertaintyKind::ConditionalResolution,
@@ -1272,10 +1198,6 @@ fn alternatives(
     out
 }
 
-/// How much a branch's record says about what the reference can reach: an open
-/// record (2: nothing bounds the branch), a covered one (1: a scope bounds it),
-/// or one a directory membership stands for (0:
-/// [`UncertaintyKind::PartialSpecifier`], a glob that was expanded completely).
 fn record_rank(u: &Uncertainty) -> u8 {
     match (u.is_covered(), u.kind) {
         (true, _) => 1,
@@ -1284,13 +1206,6 @@ fn record_rank(u: &Uncertainty) -> u8 {
     }
 }
 
-/// The record of a reference after one more branch. A reference carries one
-/// record, so the one that says the most wins ([`record_rank`]; the earlier
-/// branch on a tie): an open branch makes the reference open, and a branch
-/// truncated at `--max-glob` keeps its scope next to a branch that was expanded
-/// completely. Without this, the files beyond the cap of a later branch would
-/// be neither edges nor inside a scope. Two covered branches with
-/// different scopes get one scope that contains both ([`merge_scopes`]).
 fn merge_branch_records(
     acc: Option<Uncertainty>,
     next: Option<Uncertainty>,
@@ -1313,9 +1228,6 @@ fn merge_branch_records(
     }
 }
 
-/// One scope that contains `a` and `b`: their common ancestor directory, with
-/// each pattern prefixed by its directory's path below it
-/// (`{a/<pattern>,b/<pattern>}`).
 fn merge_scopes(a: &UncertaintyScope, b: &UncertaintyScope) -> UncertaintyScope {
     let mut dir = PathBuf::new();
     for (x, y) in a.dir.components().zip(b.dir.components()) {
@@ -1326,14 +1238,10 @@ fn merge_scopes(a: &UncertaintyScope, b: &UncertaintyScope) -> UncertaintyScope 
     }
     let below = |s: &UncertaintyScope| -> String {
         let rel = s.dir.strip_prefix(&dir).unwrap_or(&s.dir);
-        // Not representable as a literal prefix: cover the ancestor rather than
-        // a lossy stand-in that would miss the real path.
         let Some(rel) = rel.to_str() else {
             return "**".to_owned();
         };
         let rel = rel.to_owned();
-        // A directory name with glob syntax can't be written as a literal prefix: cover
-        // everything below the common ancestor instead.
         if rel.contains(['*', '?', '[', ']', '{', '}', ',']) {
             "**".to_owned()
         } else if rel.is_empty() {
@@ -1402,9 +1310,6 @@ pub fn is_probe_kind(kind: RefKind) -> bool {
     matches!(kind, RefKind::FsRead | RefKind::FsReadDir | RefKind::Asset)
 }
 
-/// A path that [`crate::fs::exceeds_lookup_budget`] refuses. A probe of a
-/// missing path stays quiet. Anything else is unresolved, including the
-/// case-mismatch retry, which would walk the same ancestors.
 fn lookup_refused(r: &RawRef<'_>, spec: &str) -> Resolution {
     if is_probe_kind(r.kind) {
         return Resolution::target(Target::Unresolved);
@@ -1425,10 +1330,6 @@ pub fn names_only(r: &RawRef<'_>) -> bool {
     r.flags.contains(RefFlags::NAMES)
 }
 
-/// The record of a names-only reference whose expansion was truncated: what a
-/// complete expansion gets (the extractor's own record, else
-/// `PartialSpecifier`), with the truncation noted. A directory membership
-/// stands for it.
 fn names_only_truncated(r: &RawRef<'_>, what: String) -> Uncertainty {
     let what =
         format!("{what}; names only, so the directory membership covers additions and deletions");
@@ -1479,14 +1380,12 @@ pub fn glob_scope(pattern: &str) -> Option<UncertaintyScope> {
     if !pattern.starts_with('/') || dir.is_empty() {
         return None;
     }
-    // A comma would split the alternatives: any one character stands for it.
     let forms: Vec<String> = membership_patterns(&pattern[cut + 1..])
         .into_iter()
         .map(|p| p.replace(',', "?"))
         .collect();
     let pattern = match forms.as_slice() {
         [one] => one.clone(),
-        // `*` in one segment or across several: everything below the directory.
         [single, _] if single == "*" => "**".to_owned(),
         _ => format!("{{{}}}", forms.join(",")),
     };
@@ -1537,7 +1436,6 @@ pub fn display_rel(path: &Path, cx: &ResolveCx<'_>) -> String {
     match path.strip_prefix(base) {
         Ok(rel) if rel.as_os_str().is_empty() => ".".to_owned(),
         Ok(rel) => rel.display().to_string(),
-        // An ancestor of the base: `..` per level.
         Err(_) if base.starts_with(path) => {
             let ups = base.components().count() - path.components().count();
             vec![".."; ups].join("/")
@@ -1558,12 +1456,6 @@ pub fn pattern_parts(pat: &str) -> Vec<PatPart> {
         }
     }
     out
-}
-
-/// An [`ExtraEdge`] spec for a package special case: `label` with
-/// [`SPECIAL_CASE_PREFIX`], so `--format summary` lists the hit.
-pub fn special_spec(label: impl std::fmt::Display) -> Box<str> {
-    format!("{SPECIAL_CASE_PREFIX}{label}").into()
 }
 
 /// Removes duplicate file ids, keeping first occurrences.
@@ -1600,9 +1492,7 @@ mod tests {
                 pattern: p.into(),
             })
         };
-        // One wildcard for the whole rest: everything below the static directory.
         assert_eq!(glob_scope("/r/data/*"), s("/r/data", "**"));
-        // Literal text narrows it: the same forms as the glob's memberships.
         assert_eq!(
             glob_scope("/r/*/package.json"),
             s("/r", "{*/package.json,*/**/*/package.json}")
@@ -1615,7 +1505,6 @@ mod tests {
             glob_scope("/r/svc-*/src/routes.ts"),
             s("/r", "{svc-*/src/routes.ts,svc-*/**/*/src/routes.ts}")
         );
-        // Glob syntax and commas in literal text match any one character.
         assert_eq!(
             glob_scope("/r/app/[id]/a,b/*.ts"),
             s("/r/app", "{?id?/a?b/*.ts,?id?/a?b/*/**/*.ts}")
@@ -1637,24 +1526,20 @@ mod tests {
             matches: Vec::new(),
             truncated: true,
         };
-        // A content read: covered by the pattern.
         let u = glob_uncertainty(&r, &g, 2);
         assert_eq!(u.kind, UncertaintyKind::PatternTooBroad);
         assert_eq!(
             u.scope.as_ref().map(|s| &*s.pattern),
             Some("{*/package.json,*/**/*/package.json}")
         );
-        // An existence check or a listing: no scope, the kind of a complete expansion.
         r.flags = RefFlags::NAMES;
         let u = glob_uncertainty(&r, &g, 2);
         assert_eq!(u.kind, UncertaintyKind::PartialSpecifier);
         assert!(u.scope.is_none());
         assert!(u.detail.contains("truncated; names only"), "{}", u.detail);
-        // The extractor's own record keeps its kind (a cwd-relative path stays one).
         r.uncertainty = Some(rec(UncertaintyKind::CwdDependent, "dir"));
         let u = glob_uncertainty(&r, &g, 2);
         assert_eq!(u.kind, UncertaintyKind::CwdDependent);
-        // A module load is never names-only.
         r.kind = RefKind::Require;
         r.uncertainty = None;
         let u = glob_uncertainty(&r, &g, 2);
@@ -1678,18 +1563,15 @@ mod tests {
         let partial = || rec(UncertaintyKind::PartialSpecifier, "2 matches");
         let open = || rec(UncertaintyKind::PatternTooBroad, "not expanded");
         let merge = |a: Option<Uncertainty>, b: Option<Uncertainty>| merge_branch_records(a, b);
-        // A truncated branch after a complete one keeps its scope, in either order.
         let m = merge(Some(partial()), Some(scoped("/r/data", "**"))).unwrap();
         assert_eq!(m.scope, scoped("/r/data", "**").scope);
         let m = merge(Some(scoped("/r/data", "**")), Some(partial())).unwrap();
         assert!(m.is_covered());
-        // An open branch makes the reference open.
         let m = merge(Some(scoped("/r/data", "**")), Some(open())).unwrap();
         assert!(!m.is_covered());
         assert_eq!(m.kind, UncertaintyKind::PatternTooBroad);
         let m = merge(Some(partial()), Some(open())).unwrap();
         assert_eq!(&*m.detail, "not expanded");
-        // Ties keep the earlier branch; a missing record changes nothing.
         let m = merge(
             Some(partial()),
             Some(rec(UncertaintyKind::PartialSpecifier, "x")),
@@ -1715,13 +1597,11 @@ mod tests {
             merge_scopes(&s("/r/a", "*.md"), &s("/r/a", "*.txt")),
             s("/r/a", "{*.md,*.txt}")
         );
-        // One scope is the common ancestor itself.
         assert_eq!(
             merge_scopes(&s("/r", "*/x"), &s("/r/a", "**")),
             s("/r", "{*/x,a/**}")
         );
         assert_eq!(merge_scopes(&s("/r", "**"), &s("/r/a", "*")), s("/r", "**"));
-        // A directory name with glob syntax is not written as a prefix.
         assert_eq!(
             merge_scopes(&s("/r/[id]", "*"), &s("/r/b", "*")),
             s("/r", "**")
@@ -1748,13 +1628,10 @@ mod tests {
         }
     }
 
-    /// A resolve context for a file in `/work/repo` (nothing is read: the paths
-    /// do not exist).
     fn with_cx<R>(confined: bool, from: &str, f: impl FnOnce(&ResolveCx<'_>) -> R) -> R {
         with_cx_at("/work/repo", confined, from, f)
     }
 
-    /// [`with_cx`] for a checkout at `base`.
     fn with_cx_at<R>(
         base: &str,
         confined: bool,
@@ -1786,7 +1663,6 @@ mod tests {
         RawRef::new(kind, Specifier::Literal(spec.into()), Span::new(1, 2))
     }
 
-    /// [`AssetRules::host_reference_at`] where no reading finds anything.
     fn host_reference_at(
         r: &RawRef<'_>,
         spec: &Specifier<'_>,
@@ -1812,16 +1688,12 @@ mod tests {
             ] {
                 assert!(cx.is_host_path(Path::new(p)), "{p}");
             }
-            // The directories the checkout happens to live below are the machine's too.
             for p in ["/work", "/"] {
                 assert!(cx.is_host_path(Path::new(p)), "{p}");
             }
-            // Inside the base, and a declared environment root.
             for p in ["/work/repo", "/work/repo/data", "/opt/modcache/m@v1/f"] {
                 assert!(!cx.is_host_path(Path::new(p)), "{p}");
             }
-            // A pattern above the base: host when spelled as an absolute path, not when it
-            // climbs there or starts at `/`.
             let base = Path::new("/work/repo");
             let host = |dir: &str, first: &str| host_pattern_dir(Path::new(dir), base, first, cx);
             assert!(host("/work", "/work/"));
@@ -1830,8 +1702,6 @@ mod tests {
             assert!(!host("/work", "../"));
             assert!(!host("/", "/"));
             assert!(!host("/work/repo/data", "data/"));
-            // Inside the base at this place only: an absolute spelling, and a climb above
-            // the base that comes back in through the checkout's own name.
             assert!(host("/work/repo/data", "/work/repo/data/"));
             assert!(host("/work/repo/data", "../repo/data/"));
             assert!(!host("/work/repo/data", "src/../data/"));
@@ -1841,11 +1711,9 @@ mod tests {
             assert_eq!(display_rel(Path::new("/"), cx), "../..");
             assert_eq!(display_rel(Path::new("/tmp/x"), cx), "/tmp/x");
         });
-        // A file outside the base (third-party code in a store) may name its neighbors.
         with_cx(true, "/store/pkg/index.js", |cx| {
             assert!(!cx.is_host_path(Path::new("/store/pkg/data.json")));
         });
-        // `trace` is not confined: nothing is a host path.
         with_cx(false, "/work/repo/src/a.js", |cx| {
             assert!(!cx.is_host_path(Path::new("/tmp/x")));
         });
@@ -1872,29 +1740,26 @@ mod tests {
     fn host_references_by_kind() {
         let rules = AssetRules::new(PackageBoundary::NODE_MODULES);
         with_cx(true, "/work/repo/src/a.js", |cx| {
-            // Reads, listings and assets: an external reference, nothing else. Below a
-            // temporary directory that the code writes out: with the record of a path that
-            // is taken to name no file of the repository.
             for kind in [RefKind::FsRead, RefKind::FsReadDir, RefKind::Asset] {
                 let res = rules.resolve_path(&raw(kind, "/tmp/out"), "/tmp/out", cx);
                 assert_eq!(&res.targets[..], [Target::Unresolved], "{kind}");
                 let u = res.uncertainty.expect("the record of a temporary path");
+                let detail = format!("/tmp/out {}", ReadAssumption::Temp.note());
                 assert_eq!(
-                    (u.kind, u.origin, &*u.detail),
+                    (u.kind, u.origin, u.detail.as_ref()),
                     (
                         UncertaintyKind::GeneratedFile,
                         Origin::Data,
-                        "/tmp/out is below a temporary directory: what is there is made at run \
-                         time, not a file of the repository"
+                        detail.as_str()
                     ),
                     "{kind}"
                 );
+                assert_eq!(u.assumption, Some(ReadAssumption::Temp), "{kind}");
                 for spec in ["../../other/x", "../../../tmp/x"] {
                     let res = rules.resolve_path(&raw(kind, spec), spec, cx);
                     assert_eq!(res, Resolution::target(Target::Unresolved), "{kind} {spec}");
                 }
             }
-            // A glob whose static directory is a host path.
             let parts = [
                 Part::Lit("/proc/".into()),
                 Part::Wild {
@@ -1909,7 +1774,6 @@ mod tests {
             );
             let res = rules.resolve_pattern(&r, &parts, cx);
             assert_eq!(res, Resolution::target(Target::Unresolved));
-            // A module: a record, by where it comes from.
             let r = raw(RefKind::Require, "/usr/lib/addon.node");
             let u = host_reference(
                 &r,
@@ -1938,8 +1802,6 @@ mod tests {
                 (UncertaintyKind::ComputedSpecifier, Origin::Data)
             );
             assert!(u.scope.is_none());
-            // `host_reference_at`: literals and the static directory of patterns; nothing
-            // for a path inside the base or a pattern without a directory.
             let base = Path::new("/work/repo/src");
             let lit = |s: &'static str| Specifier::Literal(s.into());
             let r = raw(RefKind::Require, "x");
@@ -1955,7 +1817,6 @@ mod tests {
                 },
             ]);
             assert!(host_reference_at(&r, &pat, base, cx).is_some());
-            // A pattern that climbs above the base is neither expanded nor external.
             let pat = Specifier::Pattern(vec![
                 Part::Lit("../../".into()),
                 Part::Wild {
@@ -1981,9 +1842,6 @@ mod tests {
         });
     }
 
-    /// What a module load that leaves the repository is, at a checkout at
-    /// `base`: the kind of its record and the text after the specifier, or
-    /// `None` when it stays inside.
     fn load_at(base: &str, spec: &'static str) -> Option<(UncertaintyKind, String)> {
         let from = format!("{base}/src/a.js");
         with_cx_at(base, true, &from, |cx| {
@@ -2013,26 +1871,18 @@ mod tests {
             let load = |spec| load_at(base, spec);
             let unresolved =
                 |text: &str| Some((UncertaintyKind::UnresolvedSpecifier, text.to_owned()));
-            // A relative path that leaves the repository is outside it, whatever the
-            // directories above are: not a temporary file below `/tmp`, not metadata below
-            // a directory called `.git`.
             assert_eq!(load("../../sibling/x.js"), unresolved(LEAVES), "{base}");
             assert_eq!(
                 load("../../../../../../far.js"),
                 unresolved(LEAVES),
                 "{base}"
             );
-            // Also when the names above lead back in: the checkout is called `repo` here.
             assert_eq!(load("../../repo/src/b.js"), unresolved(LEAVES), "{base}");
-            // A temporary directory is one the source writes out.
             let temp = Some((UncertaintyKind::ComputedSpecifier, TEMP.to_owned()));
             assert_eq!(load("/tmp/out/bundle.js"), temp, "{base}");
             assert_eq!(load("/tmp/ci/repo/src/b.js"), temp, "{base}");
             assert_eq!(load("/usr/lib/addon.node"), unresolved(ABSOLUTE), "{base}");
-            // An absolute path into the checkout of one machine is not looked up there
-            // either, and the text does not call it a path outside the repository.
             assert_eq!(load("/work/repo/src/b.js"), unresolved(ABSOLUTE), "{base}");
-            // The repository's own metadata, and metadata the source names.
             assert_eq!(load("../.git/hooks/x.js"), unresolved(GIT), "{base}");
             assert_eq!(
                 load("../../other/.git/hooks/x.js"),
@@ -2040,11 +1890,9 @@ mod tests {
                 "{base}"
             );
             assert_eq!(load("/srv/.git/hooks/x.js"), unresolved(GIT), "{base}");
-            // Inside.
             assert_eq!(load("./b.js"), None, "{base}");
             assert_eq!(load("../lib/b.js"), None, "{base}");
         }
-        // A pattern: the text counts the climb on what the source writes.
         for base in places {
             let from = format!("{base}/src/a.js");
             with_cx_at(base, true, &from, |cx| {
@@ -2072,7 +1920,6 @@ mod tests {
                     Some("x: starts at the filesystem root; not expanded".into()),
                     "{base}"
                 );
-                // A read below a host directory is an external reference: no record.
                 assert_eq!(detail("../../sibling/"), None, "{base}");
                 assert!(
                     host_reference_at(&r, &pat("../../sibling/"), cx.from_dir, cx).is_some(),

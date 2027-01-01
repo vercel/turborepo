@@ -12,8 +12,9 @@ use crate::Error;
 /// Single gateway for building `git` subprocesses in a repository.
 ///
 /// Holds the located `git` binary and the repository root. Every command drops
-/// inherited `GIT_DIR`, `GIT_WORK_TREE`, and `GIT_INDEX_FILE` redirections and
-/// sets `GIT_OPTIONAL_LOCKS=0` so queries answer for the directory they run in.
+/// inherited `GIT_DIR`, `GIT_WORK_TREE`, and `GIT_INDEX_FILE` redirections,
+/// drops pathspec-environment overrides, and sets `GIT_OPTIONAL_LOCKS=0` so
+/// queries answer for the directory they run in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitCli {
     bin: PathBuf,
@@ -85,7 +86,11 @@ impl GitCli {
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE");
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_LITERAL_PATHSPECS")
+            .env_remove("GIT_GLOB_PATHSPECS")
+            .env_remove("GIT_NOGLOB_PATHSPECS")
+            .env_remove("GIT_ICASE_PATHSPECS");
         command
     }
 
@@ -104,7 +109,15 @@ impl GitCli {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let output = self.command_in(dir).args(args).output()?;
+        let output =
+            self.command_in(dir)
+                .args(args)
+                .output()
+                .map_err(|source| crate::Error::Io {
+                    operation: "output_in",
+                    source,
+                    backtrace: std::backtrace::Backtrace::capture(),
+                })?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
             return Err(Error::git_error(stderr));
@@ -122,7 +135,15 @@ impl GitCli {
     /// Resolve the Git repository root containing [`Self::root`] via
     /// `git rev-parse --show-cdup`, preserving any symlinks in [`Self::root`].
     pub fn find_git_root(&self) -> Result<PathBuf, Error> {
-        let rev_parse = self.command().args(["rev-parse", "--show-cdup"]).output()?;
+        let rev_parse = self
+            .command()
+            .args(["rev-parse", "--show-cdup"])
+            .output()
+            .map_err(|source| crate::Error::Io {
+                operation: "find_git_root",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         if !rev_parse.status.success() {
             let stderr = String::from_utf8_lossy(&rev_parse.stderr);
             return Err(Error::git_error(format!(
@@ -132,7 +153,11 @@ impl GitCli {
         let cursor = std::io::Cursor::new(rev_parse.stdout);
         let mut lines = cursor.byte_lines();
         if let Some(line) = lines.next() {
-            let tail = cdup_bytes_to_path(line?)?;
+            let tail = cdup_bytes_to_path(line.map_err(|source| crate::Error::Io {
+                operation: "find_git_root",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?)?;
             Ok(normalize_lexically(&self.root.join(tail)))
         } else {
             let stderr = String::from_utf8_lossy(&rev_parse.stderr);
@@ -156,9 +181,6 @@ fn cdup_bytes_to_path(raw: Vec<u8>) -> Result<PathBuf, Error> {
     }
 }
 
-/// Resolve a path git printed against `base`, the directory its command ran
-/// in, and normalize it so a caller can compare it with a path of its own that
-/// it normalized the same way.
 pub(crate) fn resolve_path(base: &Path, raw: &[u8]) -> Option<PathBuf> {
     let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
     if raw.is_empty() {
@@ -173,9 +195,6 @@ pub(crate) fn resolve_path(base: &Path, raw: &[u8]) -> Option<PathBuf> {
     Some(normalize_path(&path))
 }
 
-/// Resolve symlinks and `.`/`..` on the deepest existing ancestor, then append
-/// any still-missing components lexically. A path that does not exist yet then
-/// keeps the same spelling as when it appears, including symlinked parents.
 pub(crate) fn normalize_path(path: &Path) -> PathBuf {
     let mut suffix = Vec::new();
     let mut ancestor = path;
@@ -264,6 +283,10 @@ mod tests {
         assert_eq!(envs.get(OsStr::new("GIT_DIR")), Some(&None));
         assert_eq!(envs.get(OsStr::new("GIT_WORK_TREE")), Some(&None));
         assert_eq!(envs.get(OsStr::new("GIT_INDEX_FILE")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("GIT_LITERAL_PATHSPECS")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("GIT_GLOB_PATHSPECS")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("GIT_NOGLOB_PATHSPECS")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("GIT_ICASE_PATHSPECS")), Some(&None));
 
         let other = root.join_component("sub");
         let sub_cmd = cli.command_in(&other);
@@ -328,10 +351,10 @@ mod tests {
         let cli = GitCli::with_bin(missing, root);
 
         let root_err = cli.find_git_root().unwrap_err();
-        assert_matches!(root_err, Error::Io(_, _));
+        assert_matches!(root_err, Error::Io { .. });
 
         let output_err = cli.output(["status"]).unwrap_err();
-        assert_matches!(output_err, Error::Io(_, _));
+        assert_matches!(output_err, Error::Io { .. });
     }
 
     #[test]
@@ -364,7 +387,7 @@ mod tests {
         let dir_err = cli
             .output_in(&non_existent_dir, ["rev-parse", "--show-toplevel"])
             .unwrap_err();
-        assert_matches!(dir_err, Error::Io(_, _));
+        assert_matches!(dir_err, Error::Io { .. });
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -430,5 +453,9 @@ mod tests {
         assert_eq!(envs.get(OsStr::new("GIT_DIR")), Some(&None));
         assert_eq!(envs.get(OsStr::new("GIT_WORK_TREE")), Some(&None));
         assert_eq!(envs.get(OsStr::new("GIT_INDEX_FILE")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("GIT_LITERAL_PATHSPECS")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("GIT_GLOB_PATHSPECS")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("GIT_NOGLOB_PATHSPECS")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("GIT_ICASE_PATHSPECS")), Some(&None));
     }
 }

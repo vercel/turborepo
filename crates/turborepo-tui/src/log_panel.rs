@@ -43,7 +43,7 @@ fn event_to_line(event: &LogEvent) -> Line<'_> {
     Line::from(vec![badge, source, message])
 }
 
-pub fn log_panel_area(area: Rect, event_count: usize) -> Rect {
+pub(crate) fn log_panel_area(area: Rect, event_count: usize) -> Rect {
     let screen_width = area.width;
     let screen_height = area.height;
 
@@ -52,7 +52,6 @@ pub fn log_panel_area(area: Rect, event_count: usize) -> Rect {
         .max(MIN_WIDTH)
         .min(screen_width);
 
-    // +4 for border + padding, +1 for the empty-state message
     let content_lines = event_count.max(1);
     let popup_height = min((content_lines + 4) as u16, screen_height);
 
@@ -72,7 +71,7 @@ pub fn log_panel_area(area: Rect, event_count: usize) -> Rect {
     result
 }
 
-pub fn render_log_panel(f: &mut ratatui::Frame, events: &[LogEvent]) {
+pub(crate) fn render_log_panel(f: &mut ratatui::Frame, events: &[LogEvent]) {
     let area = log_panel_area(*f.buffer_mut().area(), events.len());
     let area = area.intersection(*f.buffer_mut().area());
     f.render_widget(Clear, area);

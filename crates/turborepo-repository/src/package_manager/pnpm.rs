@@ -11,7 +11,10 @@ use turbopath::{AbsoluteSystemPath, MAX_CONFIG_FILE_BYTES, RelativeUnixPath, Rel
 use super::npmrc;
 use crate::{
     package_json::PackageJson,
-    package_manager::{Error, PackageManager},
+    package_manager::{
+        Error,
+        javascript::{JsPackageManager, LockfileFormat},
+    },
     repo_files::RepoFiles,
 };
 
@@ -19,11 +22,6 @@ pub const LOCKFILE: &str = "pnpm-lock.yaml";
 pub const WORKSPACE_CONFIGURATION_PATH: &str = "pnpm-workspace.yaml";
 
 /// A representation of the pnpm versions have different treatment by turbo.
-///
-/// Not all behaviors are gated by this enum, lockfile interpretations are
-/// decided by `lockfileVersion` in `pnpm-lock.yaml`. In the future, this would
-/// be better represented by the semver to allow better gating of behavior
-/// based on when it changed in pnpm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PnpmVersion {
     Pnpm6,
@@ -45,27 +43,32 @@ impl<'a> PnpmDetector<'a> {
     }
 
     #[expect(clippy::expect_used, reason = "static semver ranges are valid")]
-    pub fn detect_pnpm6_or_pnpm(version: &Version) -> Result<PackageManager, Error> {
+    pub fn detect_pnpm6_or_pnpm(version: &Version) -> Result<JsPackageManager, Error> {
         let pnpm6_constraint: Range = "<7.0.0".parse().expect("valid version");
         let pnpm9_constraint: Range = ">=9.0.0-alpha.0".parse().expect("valid version");
         if pnpm6_constraint.satisfies(version) {
-            Ok(PackageManager::Pnpm6)
+            Ok(JsPackageManager::pnpm6())
         } else if pnpm9_constraint.satisfies(version) {
-            Ok(PackageManager::Pnpm9)
+            Ok(JsPackageManager::pnpm9())
         } else {
-            Ok(PackageManager::Pnpm)
+            Ok(JsPackageManager::pnpm())
         }
     }
 }
 
-/// Detect the pnpm variant from a `pnpm-lock.yaml` on disk.
-pub fn detect_from_lockfile(repo_root: &AbsoluteSystemPath) -> Result<PackageManager, Error> {
+/// Detect the pnpm version from a `pnpm-lock.yaml` on disk.
+pub fn detect_from_lockfile(repo_root: &AbsoluteSystemPath) -> Result<LockfileFormat, Error> {
     let lockfile_path = repo_root.join_component(LOCKFILE);
-    let contents = lockfile_path.read()?;
+    let contents = lockfile_path
+        .read()
+        .map_err(|source| crate::package_manager::Error::Io {
+            operation: "detect_from_lockfile",
+            source,
+        })?;
     Ok(detect_from_lockfile_contents(&contents))
 }
 
-pub(crate) fn detect_from_lockfile_contents(contents: &[u8]) -> PackageManager {
+pub(crate) fn detect_from_lockfile_contents(contents: &[u8]) -> LockfileFormat {
     #[derive(Deserialize)]
     struct PnpmLockfileHeader {
         #[serde(rename = "lockfileVersion")]
@@ -79,7 +82,7 @@ pub(crate) fn detect_from_lockfile_contents(contents: &[u8]) -> PackageManager {
     detect_pnpm_from_lockfile_version(&header.lockfile_version)
 }
 
-fn detect_pnpm_from_lockfile_version(version: &str) -> PackageManager {
+fn detect_pnpm_from_lockfile_version(version: &str) -> LockfileFormat {
     let major = version
         .trim_matches('\'')
         .trim_matches('"')
@@ -87,14 +90,14 @@ fn detect_pnpm_from_lockfile_version(version: &str) -> PackageManager {
         .next()
         .unwrap_or_default();
     match major {
-        "9" => PackageManager::Pnpm9,
-        "6" => PackageManager::Pnpm6,
-        _ => PackageManager::Pnpm,
+        "9" => LockfileFormat::Pnpm(PnpmVersion::Pnpm9),
+        "6" => LockfileFormat::Pnpm(PnpmVersion::Pnpm6),
+        _ => LockfileFormat::Pnpm(PnpmVersion::Pnpm7And8),
     }
 }
 
 impl Iterator for PnpmDetector<'_> {
-    type Item = Result<PackageManager, Error>;
+    type Item = Result<JsPackageManager, Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.found {
@@ -104,7 +107,7 @@ impl Iterator for PnpmDetector<'_> {
 
         let pnpm_lockfile = self.repo_root.join_component(LOCKFILE);
 
-        pnpm_lockfile.exists().then(|| Ok(PackageManager::Pnpm))
+        pnpm_lockfile.exists().then(|| Ok(JsPackageManager::pnpm()))
     }
 }
 
@@ -221,8 +224,6 @@ pub fn link_workspace_packages_from_path(
     link_workspace_packages_resolved(pnpm_version, repo_root, workspace.as_ref())
 }
 
-/// Whether pnpm links workspace packages, using a `pnpm-workspace.yaml`
-/// already read by resolution instead of reading it again.
 pub(crate) fn link_workspace_packages_resolved(
     pnpm_version: PnpmVersion,
     repo_root: &AbsoluteSystemPath,
@@ -279,8 +280,6 @@ pub(crate) struct PnpmWorkspace {
     pub catalogs: HashMap<String, HashMap<String, String>>,
 }
 
-/// Read the `catalog` field of `pnpm-workspace.yaml`.
-///
 /// pnpm 12 lets the default catalog carry its settings beside its entries, as
 /// in `catalog: { unused: prune, entries: { zod: ^4.0.0 } }`. Without `entries`
 /// every key is a package, `unused` included, which is how pnpm reads it.
@@ -345,12 +344,8 @@ enum LinkWorkspacePackages {
 }
 
 /// A parsed `pnpm-workspace.yaml` and the file it came from.
-///
-/// A resolution reads this file once and passes the parsed settings on, so
-/// workspace globs, `linkWorkspacePackages`, and catalogs all come from the
-/// same read.
 #[derive(Debug, Clone)]
-pub(crate) struct PnpmWorkspaceFile {
+pub struct PnpmWorkspaceFile {
     path: &'static str,
     workspace: Arc<PnpmWorkspace>,
 }
@@ -358,7 +353,12 @@ pub(crate) struct PnpmWorkspaceFile {
 impl PnpmWorkspaceFile {
     pub(crate) fn read(repo_root: &AbsoluteSystemPath, path: &'static str) -> Result<Self, Error> {
         let workspace_yaml_path = repo_root.join_component(path);
-        let workspace_yaml = workspace_yaml_path.read_to_string_bounded(MAX_CONFIG_FILE_BYTES)?;
+        let workspace_yaml = workspace_yaml_path
+            .read_to_string_bounded(MAX_CONFIG_FILE_BYTES)
+            .map_err(|source| crate::package_manager::Error::Io {
+                operation: "read",
+                source,
+            })?;
         let workspace = serde_yaml_ng::from_str(&workspace_yaml)?;
         Ok(Self {
             path,
@@ -457,63 +457,15 @@ impl PnpmCatalogs {
     }
 }
 
-#[derive(Debug)]
-pub struct NotPnpmError {
-    package_manager: PackageManager,
-}
-
-impl std::fmt::Display for NotPnpmError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_fmt(format_args!(
-            "Package managers other than pnpm cannot have pnpm version: {:?}",
-            self.package_manager
-        ))
-    }
-}
-
-impl TryFrom<&'_ PackageManager> for PnpmVersion {
-    type Error = NotPnpmError;
-
-    fn try_from(value: &PackageManager) -> Result<Self, Self::Error> {
-        match value {
-            PackageManager::Pnpm9 => Ok(Self::Pnpm9),
-            PackageManager::Pnpm => Ok(Self::Pnpm7And8),
-            PackageManager::Pnpm6 => Ok(Self::Pnpm6),
-            PackageManager::Berry
-            | PackageManager::Yarn
-            | PackageManager::Npm
-            | PackageManager::Bun
-            | PackageManager::Vlt
-            | PackageManager::Nub { .. }
-            | PackageManager::Aube { .. } => Err(NotPnpmError {
-                package_manager: value.clone(),
-            }),
-        }
-    }
-}
-
 #[cfg(test)]
 mod test {
-    use std::{collections::BTreeMap, fs::File};
+    use std::collections::BTreeMap;
 
     use serde_json::json;
-    use tempfile::tempdir;
     use test_case::test_case;
-    use turbopath::{AbsoluteSystemPathBuf, RelativeUnixPathBuf};
+    use turbopath::RelativeUnixPathBuf;
 
     use super::*;
-
-    #[test]
-    fn test_detect_pnpm() -> Result<(), Error> {
-        let repo_root = tempdir()?;
-        let repo_root_path = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
-        let lockfile_path = repo_root.path().join(LOCKFILE);
-        File::create(lockfile_path)?;
-        let package_manager = PackageManager::detect_package_manager(&repo_root_path)?;
-        assert_eq!(package_manager, PackageManager::Pnpm);
-
-        Ok(())
-    }
 
     #[test]
     fn test_patch_pruning() {
@@ -565,8 +517,6 @@ mod test {
             .unwrap();
         let patches = vec![RelativeUnixPathBuf::new("patches/foo@1.0.0.patch").unwrap()];
         let pruned = prune_patches(&package_json, &patches, repo_root);
-        // prune_patches should NOT migrate workspace yaml patches into
-        // package.json — that would change its content and invalidate caches.
         assert_eq!(
             pruned
                 .pnpm
@@ -603,12 +553,12 @@ mod test {
         );
     }
 
-    #[test_case("6.0.0", PackageManager::Pnpm6)]
-    #[test_case("7.0.0", PackageManager::Pnpm)]
-    #[test_case("8.0.0", PackageManager::Pnpm)]
-    #[test_case("9.0.0", PackageManager::Pnpm9)]
-    #[test_case("9.0.0-alpha.0", PackageManager::Pnpm9)]
-    fn test_version_detection(version: &str, expected: PackageManager) {
+    #[test_case("6.0.0", JsPackageManager::pnpm6())]
+    #[test_case("7.0.0", JsPackageManager::pnpm())]
+    #[test_case("8.0.0", JsPackageManager::pnpm())]
+    #[test_case("9.0.0", JsPackageManager::pnpm9())]
+    #[test_case("9.0.0-alpha.0", JsPackageManager::pnpm9())]
+    fn test_version_detection(version: &str, expected: JsPackageManager) {
         let version = Version::parse(version).unwrap();
         assert_eq!(
             PnpmDetector::detect_pnpm6_or_pnpm(&version).unwrap(),
@@ -647,7 +597,6 @@ mod test {
 
     #[test_case(PnpmVersion::Pnpm6, None, true)]
     #[test_case(PnpmVersion::Pnpm7And8, None, true)]
-    // Pnpm <9 doesn't use workspace config
     #[test_case(PnpmVersion::Pnpm7And8, Some(false), true)]
     #[test_case(PnpmVersion::Pnpm7And8, Some(true), true)]
     #[test_case(PnpmVersion::Pnpm9, None, false)]
@@ -841,8 +790,6 @@ catalogs:
         assert!(read_catalogs(repo_root, &RepoFiles::new()).is_none());
     }
 
-    /// pnpm 12 moved the default catalog's entries under `catalog.entries` so
-    /// that `catalog.unused` can sit beside them.
     const PNPM_12_WORKSPACE: &str =
         "packages:\n  - \"apps/*\"\ncatalog:\n  unused: prune\n  entries:\n    zod: \"^4.0.0\"\n";
 
@@ -870,7 +817,6 @@ catalogs:
             .unwrap();
         let catalogs = read_catalogs(repo_root, &RepoFiles::new()).expect("should read catalogs");
         assert_eq!(catalogs.resolve("zod", "catalog:"), Some("^4.0.0"));
-        // `unused` configures the catalog, it is not an entry in it.
         assert_eq!(catalogs.resolve("unused", "catalog:"), None);
     }
 

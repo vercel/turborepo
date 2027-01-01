@@ -1,11 +1,11 @@
 import path from "node:path";
 import type { Schema } from "@turbo/types";
 import {
-  editTurboJson,
   readTurboJson,
   type TurboJson,
   type TurboJsonEdit
 } from "@turbo/utils/turbo-json";
+import { editTurboJson } from "@turbo/utils/turbo-json-edit";
 import {
   getTurboConfigs,
   getWorkspaceConfigs,
@@ -171,9 +171,6 @@ export function defineTurboJsonTransform<T = Schema>(
       }
 
       const resolvedRootConfigPath = path.resolve(rootConfigPath);
-      // `getTurboConfigs` skips workspace configs it cannot parse with only a
-      // warning. Walk the workspace manifests too so a malformed workspace
-      // config aborts the transform before the root is written.
       let workspaceEntries: ReturnType<typeof getWorkspaceConfigs>;
       try {
         workspaceEntries = getWorkspaceConfigs(resolvedRoot, { cache: false });

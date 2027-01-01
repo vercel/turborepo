@@ -53,11 +53,11 @@ fn closure<G: GraphView>(g: &G, seeds: &[NodeId]) -> HashSet<u32> {
 
 /// The relation for `app` over `graph` (paths relative to `graph_root`).
 pub fn relation_from_sites<G: GraphView>(
+    fs: &turborepo_trace_core::Fsx,
     app: &NextApp,
     graph: &G,
     graph_root: &Path,
 ) -> InvokeRelation {
-    // First-party code files of the graph.
     let mut scan: Vec<PathBuf> = Vec::new();
     for i in 0..graph.node_count() {
         let n = NodeId(i);
@@ -76,7 +76,7 @@ pub fn relation_from_sites<G: GraphView>(
         }
     }
     let imports = GraphImports::from_graph(graph, graph_root);
-    let raw = scan_sites(&scan, &default_url_apis(), &imports);
+    let raw = scan_sites(fs, &scan, &default_url_apis(), &imports);
     let resolved: Vec<ResolvedSite> = resolve_sites(app, &raw, &RequestContext::default());
     let rel = |p: &Path| -> String {
         p.strip_prefix(graph_root)
@@ -96,7 +96,6 @@ pub fn relation_from_sites<G: GraphView>(
 
     let mut out = InvokeRelation::new();
     for r in &app.table.routes {
-        // Slot pages and defaults are part of the routes that render them.
         if r.slot.is_some() && r.intercept.is_none() {
             continue;
         }

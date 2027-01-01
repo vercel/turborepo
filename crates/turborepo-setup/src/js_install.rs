@@ -40,8 +40,12 @@ pub enum Error {
         changed: String,
         fix: &'static str,
     },
-    #[error("JavaScript dependency setup I/O failed: {0}")]
-    Io(#[from] io::Error),
+    #[error("JavaScript dependency setup I/O failed: {source}")]
+    Io {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
 }
 
 /// How a frozen install refuses every registry and network request, using
@@ -168,7 +172,10 @@ impl Frozen {
         let mut protected = Vec::new();
         for name in self.lockfiles {
             let path = root.join(name);
-            let before = read(&path)?;
+            let before = read(&path).map_err(|source| crate::js_install::Error::Io {
+                operation: "run",
+                source,
+            })?;
             protected.push((*name, path, before));
         }
         let status = wait(
@@ -180,15 +187,32 @@ impl Frozen {
         );
         let mut changed = Vec::new();
         for (name, path, before) in &protected {
-            if read(path)? != *before {
+            if read(path).map_err(|source| crate::js_install::Error::Io {
+                operation: "run",
+                source,
+            })? != *before
+            {
                 match before {
-                    Some(bytes) => fs::write(path, bytes)?,
-                    None => fs::remove_file(path)?,
+                    Some(bytes) => {
+                        fs::write(path, bytes).map_err(|source| crate::js_install::Error::Io {
+                            operation: "run",
+                            source,
+                        })?
+                    }
+                    None => {
+                        fs::remove_file(path).map_err(|source| crate::js_install::Error::Io {
+                            operation: "run",
+                            source,
+                        })?
+                    }
                 }
                 changed.push(*name);
             }
         }
-        let status = status?;
+        let status = status.map_err(|source| crate::js_install::Error::Io {
+            operation: "run",
+            source,
+        })?;
         if !changed.is_empty() {
             let command = std::iter::once(self.program()).chain(args.iter().copied());
             return Err(Error::LockChanged {

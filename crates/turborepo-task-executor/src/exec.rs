@@ -1,12 +1,3 @@
-//! Task execution logic for Turborepo.
-//!
-//! This module contains the core task execution infrastructure, including:
-//! - `TaskExecutor`: Executes a single task with caching, output handling, and
-//!   error collection
-//! - `TaskErrorCollector` and `TaskWarningCollector`: The run's error and
-//!   warning lists, shared with each executor
-//! - Result types (`ExecOutcome`, `SuccessOutcome`, `InternalError`)
-
 use std::{
     collections::HashMap,
     future::Future,
@@ -15,24 +6,21 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::sync::oneshot;
-use tracing::{Instrument, error};
+use tracing::Instrument;
 use turbopath::AnchoredSystemPathBuf;
 use turborepo_cache::CacheHitMetadata;
 use turborepo_env::{EnvironmentVariableMap, platform::PlatformEnv};
+use turborepo_log::{RunErrorScope, RunEvent, RunEventSender, TrackedErrors};
 use turborepo_process::{ChildExit, ChildStdin, Command, ProcessManager};
 use turborepo_run_cache::TaskCache;
-use turborepo_run_summary::TaskTracker;
+use turborepo_run_summary::{TaskExecutionSummary, TaskTracker};
+use turborepo_setup_engine::ManagedError;
 use turborepo_task_graph::{TaskError, TaskWarning};
 use turborepo_task_id::TaskId;
-use turborepo_telemetry::events::{TrackedErrors, task::PackageTaskEventBuilder};
 use turborepo_types::{ContinueMode, StopExecution};
 
-use crate::TaskAccessProvider;
+use crate::TaskHook;
 
-/// Per-group mutexes for commands marked with a serial group (see
-/// [`Command::serial_group`]). At most one command per group runs at a time,
-/// process-wide.
 fn serial_group_lock(group: &str) -> Arc<tokio::sync::Mutex<()>> {
     static GROUPS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
     let mut groups = GROUPS
@@ -42,9 +30,6 @@ fn serial_group_lock(group: &str) -> Arc<tokio::sync::Mutex<()>> {
     groups.entry(group.to_string()).or_default().clone()
 }
 
-// Allow normal output draining to finish quietly before emitting one
-// diagnostic. This delay never stops draining or changes when a task is allowed
-// to finish.
 const OUTPUT_WAIT_STATUS_DELAY: Duration = Duration::from_secs(5);
 
 async fn wait_for_output<T>(
@@ -79,26 +64,18 @@ fn emit_output_wait_status(log: &turborepo_log::LogHandle, task_id: &str) {
 /// These are the signed i32 representations of the unsigned NT status codes.
 #[cfg(windows)]
 mod windows_oom {
-    /// STATUS_NO_MEMORY (0xC0000017) - insufficient memory to complete
-    /// operation
-    pub const STATUS_NO_MEMORY: i32 = 0xC0000017_u32 as i32;
-    /// STATUS_STACK_OVERFLOW (0xC00000FD) - stack overflow, often
-    /// memory-related
-    pub const STATUS_STACK_OVERFLOW: i32 = 0xC00000FD_u32 as i32;
-    /// STATUS_COMMITMENT_LIMIT (0xC000012D) - system committed memory limit
-    /// reached
-    pub const STATUS_COMMITMENT_LIMIT: i32 = 0xC000012D_u32 as i32;
+    pub(crate) const STATUS_NO_MEMORY: i32 = 0xC0000017_u32 as i32;
+    pub(crate) const STATUS_STACK_OVERFLOW: i32 = 0xC00000FD_u32 as i32;
+    pub(crate) const STATUS_COMMITMENT_LIMIT: i32 = 0xC000012D_u32 as i32;
 
-    /// Check if an exit code indicates an out-of-memory condition on Windows.
-    pub fn is_oom_exit_code(code: i32) -> bool {
+    pub(crate) fn is_oom_exit_code(code: i32) -> bool {
         matches!(
             code,
             STATUS_NO_MEMORY | STATUS_STACK_OVERFLOW | STATUS_COMMITMENT_LIMIT
         )
     }
 
-    /// Get a human-readable description of the Windows OOM exit code.
-    pub fn oom_description(code: i32) -> &'static str {
+    pub(crate) fn oom_description(code: i32) -> &'static str {
         match code {
             STATUS_NO_MEMORY => "STATUS_NO_MEMORY: insufficient memory",
             STATUS_STACK_OVERFLOW => "STATUS_STACK_OVERFLOW: stack overflow",
@@ -108,7 +85,6 @@ mod windows_oom {
     }
 }
 
-/// Get a description for an OOM-related exit code, if applicable.
 fn oom_description(code: i32) -> Option<&'static str> {
     #[cfg(windows)]
     {
@@ -128,11 +104,16 @@ fn oom_description(code: i32) -> Option<&'static str> {
     }
 }
 
-// =============================================================================
-// Result Types
-// =============================================================================
+/// Why a task was stopped before it produced a terminal result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelReason {
+    /// A shutdown stopped the task and stops every task in the run.
+    Shutdown,
+    /// The task was stopped so that it can restart; dependent tasks stop.
+    Restarted,
+}
 
-/// The outcome of task execution.
+/// The outcome of an execution attempt.
 #[derive(Debug)]
 pub enum ExecOutcome {
     /// All operations during execution succeeded
@@ -142,11 +123,34 @@ pub enum ExecOutcome {
         exit_code: Option<i32>,
         message: String,
     },
-    /// Task didn't execute normally due to a shutdown being initiated by
-    /// another task
-    Shutdown,
-    /// Task was stopped to be restarted
-    Restarted,
+    /// The task was stopped before it produced a terminal result.
+    Canceled(CancelReason),
+}
+
+/// What a dispatched task produced for the run.
+#[derive(Debug)]
+pub enum TaskOutcomeResult {
+    /// The task ran and reached an execution result or was canceled in flight.
+    Executed(ExecOutcome),
+    /// The task was only checked for cache existence in a dry run.
+    DryRun,
+}
+
+/// Everything one task execution produced.
+#[derive(Debug)]
+pub struct TaskOutcome {
+    /// The task that produced this outcome.
+    pub task_id: TaskId<'static>,
+    /// What happened to the task.
+    pub result: TaskOutcomeResult,
+    /// The cache facts this task produced.
+    pub cache: CacheRecord,
+    /// The run-summary execution record, when the task was tracked.
+    pub execution: Option<TaskExecutionSummary>,
+    /// The errors this task recorded for the run.
+    pub errors: Vec<TaskError>,
+    /// The warnings this task recorded for the run.
+    pub warnings: Vec<TaskWarning>,
 }
 
 /// The type of successful outcome.
@@ -164,9 +168,9 @@ pub enum SuccessOutcome {
 #[derive(Debug, thiserror::Error)]
 pub enum InternalError {
     #[error("managed setup validation failed: {0}")]
-    ManagedTools(String),
+    ManagedTools(ManagedError),
     #[error(transparent)]
-    Io(#[from] std::io::Error),
+    Io(turbopath::IoError),
     #[error("unable to determine why task exited")]
     UnknownChildExit,
     #[error("unable to find package manager binary: {0}")]
@@ -187,78 +191,6 @@ pub struct CacheRecord {
     pub expanded_outputs: Option<Vec<AnchoredSystemPathBuf>>,
 }
 
-// =============================================================================
-// Collectors
-// =============================================================================
-
-/// The task errors a run collected, shared with the executors it creates.
-///
-/// Clones share one list, so every task of a run reports into the same place.
-#[derive(Clone, Default)]
-pub struct TaskErrorCollector {
-    errors: Arc<Mutex<Vec<TaskError>>>,
-}
-
-impl TaskErrorCollector {
-    /// Push an error from a spawn failure.
-    pub fn push_spawn_error(&self, task_id: String, error: std::io::Error) {
-        self.push(TaskError::from_spawn(task_id, error));
-    }
-
-    /// Push an error from task execution.
-    pub fn push_execution_error(&self, task_id: String, command: String, exit_code: i32) {
-        self.push(TaskError::from_execution(task_id, command, exit_code));
-    }
-
-    fn push(&self, error: TaskError) {
-        self.errors
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(error);
-    }
-
-    /// Move the collected errors out, leaving the list empty.
-    ///
-    /// A watch-mode run spawns persistent tasks that outlive the visit and can
-    /// still hold a clone of the collector, so the list is drained rather than
-    /// reclaimed from the last reference.
-    pub fn take(&self) -> Vec<TaskError> {
-        std::mem::take(
-            &mut *self
-                .errors
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
-    }
-}
-
-/// The task warnings a run collected, shared with the executors it creates.
-#[derive(Clone, Default)]
-pub struct TaskWarningCollector {
-    warnings: Arc<Mutex<Vec<TaskWarning>>>,
-}
-
-impl TaskWarningCollector {
-    /// Create and push a warning for missing platform env vars, if applicable.
-    pub fn push_platform_env_warning(&self, task_id: &str, missing_vars: Vec<String>) {
-        if let Some(warning) = TaskWarning::new(task_id, missing_vars) {
-            self.warnings
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(warning);
-        }
-    }
-
-    /// The warnings collected so far.
-    pub fn warnings(&self) -> Vec<TaskWarning> {
-        self.warnings
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    }
-}
-
-// =============================================================================
 /// Executes a single task.
 ///
 /// This struct encapsulates all the logic for executing a task, including:
@@ -268,45 +200,39 @@ impl TaskWarningCollector {
 /// - Saving to cache on success
 /// - Reporting errors and warnings
 ///
-/// It uses the concrete `TaskCache` from turborepo-run-cache and the run's
-/// error and warning collectors, and is generic over the task-access hook so
-/// that automatic caching works without this crate depending on
+/// It uses the concrete `TaskCache` from turborepo-run-cache, reports errors,
+/// warnings, and cache facts through its [`TaskOutcome`], and holds a
+/// [`TaskHook`] so automatic caching works without this crate depending on
 /// `turborepo-task-access`.
-pub struct TaskExecutor<A> {
-    // Task identification
+pub struct TaskExecutor {
     pub task_id: TaskId<'static>,
     pub task_id_for_display: String,
     pub task_hash: String,
 
-    // Execution
     pub cmd: Command,
     pub execution_env: EnvironmentVariableMap,
     pub manager: ProcessManager,
     pub managed_environment: Option<Arc<dyn crate::ManagedEnvironment>>,
     pub takes_input: bool,
 
-    // Configuration
     pub continue_on_error: ContinueMode,
 
-    // Cache
     pub task_cache: TaskCache,
 
-    // Collectors
-    pub errors: TaskErrorCollector,
-    pub warnings: TaskWarningCollector,
-    pub task_access: A,
+    pub task_hook: Arc<dyn TaskHook>,
 
-    // Platform env validation
     pub platform_env: PlatformEnv,
+
+    pub run_events: RunEventSender,
 }
 
-impl<A: TaskAccessProvider> TaskExecutor<A> {
+impl TaskExecutor {
     /// Execute the task.
     ///
     /// This is the main entry point for task execution. It:
     /// 1. Starts tracking
     /// 2. Executes the task (checking cache, running process)
-    /// 3. Reports the outcome via the callback
+    /// 3. Reports the stop result through `on_result`
     /// 4. Saves outputs to cache (off the critical path)
     /// 5. Reports the cache facts its caller records
     pub async fn execute(
@@ -314,125 +240,116 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
         parent_span_id: Option<tracing::Id>,
         tracker: TaskTracker<()>,
         mut task_handle: turborepo_log::grouping::TaskHandle,
-        callback: oneshot::Sender<Result<(), StopExecution>>,
-        telemetry: &PackageTaskEventBuilder,
-    ) -> Result<CacheRecord, InternalError> {
+        on_result: impl FnOnce(Result<(), StopExecution>),
+    ) -> Result<TaskOutcome, InternalError> {
         let tracker: TaskTracker<chrono::DateTime<chrono::Local>> = tracker.start().await;
         let task_start = Instant::now();
         let span = tracing::debug_span!("execute_task", task = %self.task_id.task());
         span.follows_from(parent_span_id);
 
         let mut record = CacheRecord::default();
+        let mut errors = Vec::new();
+        let mut warnings = Vec::new();
         let result = self
-            .execute_inner(&mut task_handle, telemetry, &mut record)
+            .execute_inner(&mut task_handle, &mut record, &mut errors, &mut warnings)
             .instrument(span)
             .await;
         let task_duration = task_start.elapsed();
 
-        // Flush any buffered output before reporting the terminal lifecycle
-        // event to sinks.
-        task_handle.finish(task_result_for_outcome(&result));
+        let CompletionPlan {
+            task_result,
+            stop,
+            save_outputs,
+            effect,
+        } = CompletionPlan::new(&result, self.continue_on_error);
 
-        // Send the callback as early as possible after output is flushed.
-        // For cache hits, this unblocks dependent tasks before the tracker
-        // bookkeeping runs, shaving latency off the critical path.
-        match &result {
-            Ok(ExecOutcome::Success(_)) => {
-                callback.send(Ok(())).ok();
-            }
-            Ok(ExecOutcome::Task { .. }) => {
-                callback
-                    .send(stop_execution_for_task_error(self.continue_on_error))
-                    .ok();
-            }
-            Ok(ExecOutcome::Shutdown) | Err(_) => {
-                callback.send(Err(StopExecution::AllTasks)).ok();
-            }
-            Ok(ExecOutcome::Restarted) => {
-                callback.send(Err(StopExecution::DependentTasks)).ok();
-            }
-        }
+        task_handle.finish(task_result);
+        on_result(stop);
 
-        let should_save = should_save_outputs_after_execute(&result);
-
-        // Tracker bookkeeping happens after the callback so dependents can
-        // start while we update summaries, and before cache saving so the
-        // task's recorded end_time does not include waiting for Git state
-        // capture or cache writes.
-        match result {
-            Ok(ExecOutcome::Success(outcome)) => {
-                match outcome {
-                    SuccessOutcome::CacheHit => tracker.cached().await,
-                    SuccessOutcome::Run | SuccessOutcome::RunOutputError => {
-                        tracker.build_succeeded(0).await
-                    }
-                };
-            }
-            Ok(ExecOutcome::Task { exit_code, message }) => {
-                tracker.build_failed(exit_code, message).await;
-                match self.continue_on_error {
-                    ContinueMode::Always | ContinueMode::DependenciesSuccessful => (),
-                    ContinueMode::Never => self.manager.stop().await,
+        let execution = match effect {
+            CompletionEffect::CacheHit => Some(tracker.cached().await),
+            CompletionEffect::Succeeded => Some(tracker.build_succeeded(0).await),
+            CompletionEffect::Failed {
+                exit_code,
+                message,
+                stop_processes,
+            } => {
+                let execution = tracker.build_failed(exit_code, message).await;
+                if stop_processes {
+                    self.manager.stop().await;
                 }
+                Some(execution)
             }
-            Ok(ExecOutcome::Shutdown) => {
+            CompletionEffect::Canceled { stop_processes } => {
                 tracker.cancel();
-                self.manager.stop().await;
+                if stop_processes {
+                    self.manager.stop().await;
+                }
+                None
             }
-            Ok(ExecOutcome::Restarted) => {
-                tracker.cancel();
-            }
-            Err(e) => {
-                tracker.cancel();
-                self.manager.stop().await;
-                return Err(e);
-            }
-        }
+        };
 
-        // Cache save runs after the callback and summary timestamp so
-        // dependent tasks can start and recorded durations reflect task
-        // execution while we walk the filesystem and write to cache.
-        if should_save
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(e) => return Err(e),
+        };
+
+        if save_outputs
             && self
-                .task_access
+                .task_hook
                 .can_cache(&self.task_hash, &self.task_id_for_display)
                 .unwrap_or(true)
         {
+            self.task_cache.save_build_state().await;
             if let Err(e) = self
                 .task_cache
-                .save_outputs(task_duration, telemetry)
+                .save_outputs(task_duration)
                 .instrument(tracing::info_span!("cache_save", task = %self.task_id))
                 .await
             {
-                error!("error caching output: {e}");
+                turborepo_log::error(
+                    turborepo_log::Source::turbo(turborepo_log::Subsystem::Cache),
+                    format!("error caching output: {e}"),
+                )
+                .emit();
             } else {
                 record.expanded_outputs = Some(self.task_cache.expanded_outputs().to_vec());
             }
         }
 
-        Ok(record)
+        Ok(TaskOutcome {
+            task_id: self.task_id.clone(),
+            result: TaskOutcomeResult::Executed(outcome),
+            cache: record,
+            execution,
+            errors,
+            warnings,
+        })
     }
 
     async fn execute_inner(
         &mut self,
         task_handle: &mut turborepo_log::grouping::TaskHandle,
-        telemetry: &PackageTaskEventBuilder,
         record: &mut CacheRecord,
+        errors: &mut Vec<TaskError>,
+        warnings: &mut Vec<TaskWarning>,
     ) -> Result<ExecOutcome, InternalError> {
         if let Some(tools) = &self.managed_environment {
             tools.revalidate().map_err(InternalError::ManagedTools)?;
         }
         if !self.task_cache.is_caching_disabled() {
             let missing_platform_env = self.platform_env.validate(&self.execution_env);
-            if !missing_platform_env.is_empty() {
-                self.warnings
-                    .push_platform_env_warning(&self.task_id_for_display, missing_platform_env);
+            if !missing_platform_env.is_empty()
+                && let Some(warning) =
+                    TaskWarning::new(&self.task_id_for_display, missing_platform_env)
+            {
+                warnings.push(warning);
             }
         }
 
         let cache_result = validated_restore(
             self.task_cache
-                .restore_outputs(task_handle, telemetry)
+                .restore_outputs(task_handle)
                 .instrument(tracing::info_span!("cache_restore", task = %self.task_id)),
             self.managed_environment.as_deref(),
         )
@@ -445,7 +362,7 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
             }
             Ok(None) => (),
             Err(e) => {
-                telemetry.track_error(TrackedErrors::ErrorFetchingFromCache);
+                self.record_error(TrackedErrors::ErrorFetchingFromCache);
                 task_handle.emit(turborepo_log::LogEvent::new(
                     turborepo_log::Level::Error,
                     turborepo_log::Source::task(&self.task_id_for_display),
@@ -463,19 +380,17 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
             None => None,
         };
 
-        // The task is only presented as running once its process is about
-        // to exist. Everything before this point — cache restore, waiting
-        // on the serial group — happens while the task is still pending,
-        // and cache hits finish without ever starting.
+        let mut cmd = self.cmd.clone();
+        let compiler_cache = self.task_cache.compiler_cache(|| cmd.clone().into()).await;
+        if let Some(cache) = &compiler_cache {
+            cmd.envs(cache.environment());
+        }
+
         task_handle.started(self.task_cache.output_logs());
 
-        // Recheck at the actual spawn boundary, after cache waits and serial
-        // group acquisition. Selection-time validation is not a lease.
         if let Some(tools) = &self.managed_environment {
             tools.revalidate().map_err(InternalError::ManagedTools)?;
         }
-        // Spawn the process
-        let cmd = self.cmd.clone();
         let mut process =
             match self
                 .manager
@@ -489,15 +404,14 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
                         format!("command finished with error: {e}"),
                     ));
                     let error_string = e.to_string();
-                    self.errors
-                        .push_spawn_error(self.task_id_for_display.clone(), e);
+                    errors.push(TaskError::from_spawn(self.task_id_for_display.clone(), e));
                     return Ok(ExecOutcome::Task {
                         exit_code: None,
                         message: error_string,
                     });
                 }
                 None => {
-                    return Ok(ExecOutcome::Shutdown);
+                    return Ok(ExecOutcome::Canceled(CancelReason::Shutdown));
                 }
             };
 
@@ -535,18 +449,13 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
             None
         };
 
-        // Create output writer and pipe outputs.
-        // The stdout_writer is scoped so that TaskHandleWriter drops before
-        // the error handling section, which needs &mut task_handle for emit().
         let exit_status = {
             let writer = task_handle.writer(turborepo_log::OutputChannel::Stdout);
             let mut stdout_writer = self.task_cache.output_writer(writer).inspect_err(|_| {
-                telemetry.track_error(TrackedErrors::FailedToCaptureOutputs);
+                self.record_error(TrackedErrors::FailedToCaptureOutputs);
             })?;
 
             let mut exit_observer = process.clone();
-            // Report through the run logger, not the task's grouped/cached output:
-            // otherwise a held-open task could hide its own waiting diagnostic.
             let log =
                 turborepo_log::log(turborepo_log::Source::turbo(turborepo_log::Subsystem::Run));
             let result = wait_for_output(
@@ -558,28 +467,36 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
             let status = match result {
                 Ok(Some(exit_status)) => exit_status,
                 Err(e) => {
-                    telemetry.track_error(TrackedErrors::FailedToPipeOutputs);
-                    return Err(e.into());
+                    self.record_error(TrackedErrors::FailedToPipeOutputs);
+                    return Err(InternalError::Io(turbopath::IoError::new("run", e)));
                 }
                 Ok(None) => {
-                    telemetry.track_error(TrackedErrors::UnknownChildExit);
-                    error!("unable to determine why child exited");
+                    self.record_error(TrackedErrors::UnknownChildExit);
+                    tracing::debug!("unable to determine why child exited");
                     return Err(InternalError::UnknownChildExit);
                 }
             };
 
             if let Err(e) = stdout_writer.flush() {
-                error!("error flushing logs: {e}");
+                turborepo_log::error(
+                    turborepo_log::Source::turbo(turborepo_log::Subsystem::Logs),
+                    format!("error flushing logs: {e}"),
+                )
+                .emit();
             }
             status
         };
         match exit_status {
-            ChildExit::Finished(Some(0)) => Ok(ExecOutcome::Success(SuccessOutcome::Run)),
+            ChildExit::Finished(Some(0)) => {
+                if let Some(cache) = compiler_cache {
+                    cache.finish(&mut self.task_cache);
+                }
+                Ok(ExecOutcome::Success(SuccessOutcome::Run))
+            }
             ChildExit::Finished(Some(code)) => {
                 if let Err(e) = self.task_cache.on_error(task_handle) {
-                    error!("error reading logs: {e}");
+                    tracing::debug!("error reading logs: {e}");
                 }
-                // Check if this looks like an OOM-related exit code
                 let message = if let Some(oom_desc) = oom_description(code) {
                     format!(
                         "command {} was killed (exit code {}): {}, likely ran out of memory",
@@ -596,11 +513,11 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
                     self.continue_on_error,
                     &message,
                 );
-                self.errors.push_execution_error(
+                errors.push(TaskError::from_execution(
                     self.task_id_for_display.clone(),
                     process.label().to_string(),
                     code,
-                );
+                ));
                 Ok(ExecOutcome::Task {
                     exit_code: Some(code),
                     message,
@@ -608,7 +525,7 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
             }
             ChildExit::Finished(None) | ChildExit::Failed => {
                 if let Err(e) = self.task_cache.on_error(task_handle) {
-                    error!("error reading logs: {e}");
+                    tracing::debug!("error reading logs: {e}");
                 }
                 let message = format!("command {} exited unexpectedly", process.label());
                 Self::emit_task_error(
@@ -617,11 +534,11 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
                     self.continue_on_error,
                     &message,
                 );
-                self.errors.push_execution_error(
+                errors.push(TaskError::from_execution(
                     self.task_id_for_display.clone(),
                     process.label().to_string(),
                     1,
-                );
+                ));
                 Ok(ExecOutcome::Task {
                     exit_code: Some(1),
                     message,
@@ -630,7 +547,7 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
             ChildExit::KilledExternal => {
                 const SIGKILL_EXIT_CODE: i32 = 137;
                 if let Err(e) = self.task_cache.on_error(task_handle) {
-                    error!("error reading logs: {e}");
+                    tracing::debug!("error reading logs: {e}");
                 }
                 let message = format!(
                     "command {} was killed (exit code {}), likely due to running out of memory",
@@ -643,11 +560,11 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
                     self.continue_on_error,
                     &message,
                 );
-                self.errors.push_execution_error(
+                errors.push(TaskError::from_execution(
                     self.task_id_for_display.clone(),
                     process.label().to_string(),
                     SIGKILL_EXIT_CODE,
-                );
+                ));
                 Ok(ExecOutcome::Task {
                     exit_code: Some(SIGKILL_EXIT_CODE),
                     message,
@@ -655,12 +572,21 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
             }
             ChildExit::Killed | ChildExit::Interrupted => {
                 if process.is_closing() {
-                    Ok(ExecOutcome::Shutdown)
+                    Ok(ExecOutcome::Canceled(CancelReason::Shutdown))
                 } else {
-                    Ok(ExecOutcome::Restarted)
+                    Ok(ExecOutcome::Canceled(CancelReason::Restarted))
                 }
             }
         }
+    }
+
+    fn record_error(&self, error: TrackedErrors) {
+        self.run_events.emit(RunEvent::Error {
+            scope: RunErrorScope::TaskExecution {
+                task: self.task_id.to_string(),
+            },
+            error,
+        });
     }
 
     fn emit_task_error(
@@ -669,8 +595,6 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
         continue_on_error: ContinueMode,
         _message: &str,
     ) {
-        // In strict mode (Never), the run-level error summary already
-        // reports the failure — no need to duplicate it here.
         if matches!(
             continue_on_error,
             ContinueMode::Always | ContinueMode::DependenciesSuccessful
@@ -684,8 +608,6 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
     }
 }
 
-/// Cache I/O can await a remote fetch or another setup transaction. A hit is
-/// not success until the original managed selection is current after that wait.
 async fn validated_restore<F: std::future::Future>(
     restore: F,
     tools: Option<&dyn crate::ManagedEnvironment>,
@@ -705,20 +627,93 @@ fn stop_execution_for_task_error(continue_on_error: ContinueMode) -> Result<(), 
     }
 }
 
-fn task_result_for_outcome(
-    result: &Result<ExecOutcome, InternalError>,
-) -> turborepo_log::TaskResult {
-    match result {
-        Ok(ExecOutcome::Task { .. }) => turborepo_log::TaskResult::Failure,
-        Ok(ExecOutcome::Success(SuccessOutcome::CacheHit)) => turborepo_log::TaskResult::CacheHit,
-        Ok(ExecOutcome::Success(SuccessOutcome::Run | SuccessOutcome::RunOutputError))
-        | Ok(ExecOutcome::Shutdown | ExecOutcome::Restarted)
-        | Err(_) => turborepo_log::TaskResult::Success,
-    }
+/// What a finished execution means for the run, decided before any effect
+/// runs.
+pub(crate) struct CompletionPlan<'a> {
+    task_result: turborepo_log::TaskResult,
+    pub(crate) stop: Result<(), StopExecution>,
+    save_outputs: bool,
+    effect: CompletionEffect<'a>,
 }
 
-fn should_save_outputs_after_execute(result: &Result<ExecOutcome, InternalError>) -> bool {
-    matches!(result, Ok(ExecOutcome::Success(SuccessOutcome::Run)))
+enum CompletionEffect<'a> {
+    CacheHit,
+    Succeeded,
+    Failed {
+        exit_code: Option<i32>,
+        message: &'a str,
+        stop_processes: bool,
+    },
+    Canceled {
+        stop_processes: bool,
+    },
+}
+
+impl<'a> CompletionPlan<'a> {
+    pub(crate) fn new(
+        result: &'a Result<ExecOutcome, InternalError>,
+        continue_on_error: ContinueMode,
+    ) -> Self {
+        match result {
+            Ok(ExecOutcome::Success(SuccessOutcome::CacheHit)) => Self {
+                task_result: turborepo_log::TaskResult::CacheHit,
+                stop: Ok(()),
+                save_outputs: false,
+                effect: CompletionEffect::CacheHit,
+            },
+            Ok(ExecOutcome::Success(SuccessOutcome::Run)) => Self {
+                task_result: turborepo_log::TaskResult::Success,
+                stop: Ok(()),
+                save_outputs: true,
+                effect: CompletionEffect::Succeeded,
+            },
+            Ok(ExecOutcome::Success(SuccessOutcome::RunOutputError)) => Self {
+                task_result: turborepo_log::TaskResult::Success,
+                stop: Ok(()),
+                save_outputs: false,
+                effect: CompletionEffect::Succeeded,
+            },
+            Ok(ExecOutcome::Task { exit_code, message }) => Self {
+                task_result: turborepo_log::TaskResult::Failure,
+                stop: stop_execution_for_task_error(continue_on_error),
+                save_outputs: false,
+                effect: CompletionEffect::Failed {
+                    exit_code: *exit_code,
+                    message,
+                    stop_processes: matches!(continue_on_error, ContinueMode::Never),
+                },
+            },
+            Ok(ExecOutcome::Canceled(CancelReason::Shutdown)) | Err(_) => Self {
+                task_result: turborepo_log::TaskResult::Success,
+                stop: Err(StopExecution::AllTasks),
+                save_outputs: false,
+                effect: CompletionEffect::Canceled {
+                    stop_processes: true,
+                },
+            },
+            Ok(ExecOutcome::Canceled(CancelReason::Restarted)) => Self {
+                task_result: turborepo_log::TaskResult::Success,
+                stop: Err(StopExecution::DependentTasks),
+                save_outputs: false,
+                effect: CompletionEffect::Canceled {
+                    stop_processes: false,
+                },
+            },
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stops_processes(&self) -> bool {
+        matches!(
+            self.effect,
+            CompletionEffect::Failed {
+                stop_processes: true,
+                ..
+            } | CompletionEffect::Canceled {
+                stop_processes: true,
+            }
+        )
+    }
 }
 
 /// Execution context for dry runs.
@@ -731,32 +726,49 @@ pub struct DryRunExecutor {
 
 impl DryRunExecutor {
     #[tracing::instrument(skip_all, fields(task = %self.task_id))]
-    pub async fn execute_dry_run(
-        &self,
-        tracker: TaskTracker<()>,
-    ) -> Result<CacheRecord, InternalError> {
+    pub async fn execute_dry_run(&self, run_events: &turborepo_log::RunEventSender) -> TaskOutcome {
         let mut record = CacheRecord::default();
         if let Ok(Some(status)) = self.task_cache.exists().await {
             record.hit = Some(status);
         }
-        tracker.dry_run().await;
-        Ok(record)
+        run_events.emit(turborepo_log::RunEvent::TaskFinished {
+            task: self.task_id.to_string(),
+            outcome: turborepo_log::TaskOutcome::DryRun,
+        });
+        TaskOutcome {
+            task_id: self.task_id.clone(),
+            result: TaskOutcomeResult::DryRun,
+            cache: record,
+            execution: None,
+            errors: Vec::new(),
+            warnings: Vec::new(),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use tokio::sync::oneshot;
+
     use super::*;
     use crate::ManagedEnvironment;
 
+    fn stop_callback(
+        callback: oneshot::Sender<Result<(), StopExecution>>,
+    ) -> impl FnOnce(Result<(), StopExecution>) {
+        move |result| {
+            callback.send(result).ok();
+        }
+    }
+
     struct FileGeneration(std::path::PathBuf);
     impl crate::ManagedEnvironment for FileGeneration {
-        fn revalidate(&self) -> Result<EnvironmentVariableMap, String> {
+        fn revalidate(&self) -> Result<EnvironmentVariableMap, ManagedError> {
             match std::fs::read(&self.0) {
                 Ok(bytes) if bytes == b"selected generation" => {
                     Ok(EnvironmentVariableMap::default())
                 }
-                _ => Err("setup generation changed; run turbo setup".into()),
+                _ => Err(ManagedError::GenerationChanged),
             }
         }
         fn cache_identity(&self) -> &str {
@@ -771,7 +783,7 @@ mod tests {
             let path = directory.path().join("generation");
             std::fs::write(&path, b"selected generation").unwrap();
             let tools = FileGeneration(path.clone());
-            tools.revalidate().unwrap(); // Selection before the restore wait.
+            tools.revalidate().unwrap();
             let (started, waiting) = oneshot::channel();
             let (resume, resumed) = oneshot::channel();
             let restore = async {
@@ -838,7 +850,6 @@ mod tests {
         );
         tokio::pin!(wait);
         assert_pending(wait.as_mut()).await;
-        // A running task must not produce post-exit waiting diagnostics.
         tokio::time::advance(Duration::from_secs(10)).await;
         assert_pending(wait.as_mut()).await;
         assert!(collector.events().is_empty());
@@ -862,8 +873,6 @@ mod tests {
         );
         assert!(event.message().contains("docs#typecheck"));
         assert!(event.message().contains("stdout or stderr open"));
-        // Keeping output open longer must neither repeat the message nor end
-        // the wait. Completion still comes only from the output future.
         for _ in 0..3 {
             tokio::time::advance(Duration::from_secs(10)).await;
             assert_pending(wait.as_mut()).await;
@@ -903,9 +912,8 @@ mod tests {
 
     #[test]
     fn only_successful_task_runs_save_outputs() {
-        assert!(should_save_outputs_after_execute(&Ok(
-            ExecOutcome::Success(SuccessOutcome::Run)
-        )));
+        let saves = |result| CompletionPlan::new(&result, ContinueMode::Never).save_outputs;
+        assert!(saves(Ok(ExecOutcome::Success(SuccessOutcome::Run))));
 
         for result in [
             Ok(ExecOutcome::Success(SuccessOutcome::CacheHit)),
@@ -914,91 +922,136 @@ mod tests {
                 exit_code: Some(1),
                 message: "failed".to_string(),
             }),
-            Ok(ExecOutcome::Shutdown),
-            Ok(ExecOutcome::Restarted),
+            Ok(ExecOutcome::Canceled(CancelReason::Shutdown)),
+            Ok(ExecOutcome::Canceled(CancelReason::Restarted)),
             Err(InternalError::UnknownChildExit),
         ] {
-            assert!(!should_save_outputs_after_execute(&result));
+            assert!(!saves(result));
         }
     }
 
-    #[test]
-    fn task_errors_from_every_executor_reach_one_list() {
-        let errors = TaskErrorCollector::default();
-        let executor_errors = errors.clone();
-        executor_errors.push_spawn_error("web#build".to_owned(), std::io::Error::other("no shell"));
-        errors.push_execution_error("web#build".to_owned(), "next build".to_owned(), 2);
-
-        let collected = errors.take();
-        assert_eq!(collected.len(), 2);
-        assert_eq!(collected[0].task_id(), "web#build");
-        assert!(matches!(
-            collected[0].cause(),
-            turborepo_task_graph::TaskErrorCause::Spawn { .. }
-        ));
-        assert_eq!(collected[1].exit_code(), Some(2));
-        assert!(errors.take().is_empty(), "taking drains the list");
-    }
-
-    #[test]
-    fn platform_env_warnings_are_shared_and_read_back() {
-        let warnings = TaskWarningCollector::default();
-        let executor_warnings = warnings.clone();
-        executor_warnings.push_platform_env_warning("web#build", Vec::new());
-        assert!(
-            warnings.warnings().is_empty(),
-            "a task with no missing variables has no warning"
+    #[tokio::test]
+    async fn task_errors_emit_one_run_event_per_handle() {
+        struct Capture(std::sync::Mutex<Vec<turborepo_log::RunEvent>>);
+        impl turborepo_log::LogSink for Capture {
+            fn emit(&self, _event: &turborepo_log::LogEvent) {}
+            fn run_event(&self, event: &turborepo_log::RunEvent) {
+                self.0.lock().unwrap().push(event.clone());
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_root = turbopath::AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        let (_cache, task_cache) = build_task_cache(
+            &repo_root,
+            "build",
+            "hash-errors",
+            turborepo_types::OutputLogsMode::Full,
+        )
+        .await;
+        let capture = Arc::new(Capture(std::sync::Mutex::new(Vec::new())));
+        let run_events = RunEventSender::new(Arc::new(turborepo_log::Logger::new(vec![Box::new(
+            capture.clone(),
+        )])));
+        let mut executor = make_executor(
+            "build",
+            "hash-errors",
+            node_command(&repo_root, "process.exit(0)"),
+            ProcessManager::new(false, false),
+            false,
+            task_cache,
         );
+        executor.run_events = run_events;
+        executor.record_error(TrackedErrors::FailedToPipeOutputs);
 
-        executor_warnings.push_platform_env_warning("web#build", vec!["TURBO_TOKEN".to_owned()]);
-        let collected = warnings.warnings();
-        assert_eq!(collected.len(), 1);
-        assert_eq!(collected[0].task_id(), "web#build");
+        let events = capture.0.lock().unwrap().clone();
+        let [RunEvent::Error { scope, error }] = events.as_slice() else {
+            panic!("expected one error event, got {events:?}");
+        };
+        assert_eq!(*error, TrackedErrors::FailedToPipeOutputs);
         assert_eq!(
-            collected[0].missing_platform_env(),
-            &["TURBO_TOKEN".to_owned()]
+            scope,
+            &RunErrorScope::TaskExecution {
+                task: "//#build".to_string()
+            }
         );
     }
 
     #[test]
     fn task_result_matches_execution_outcome() {
+        let task_result = |result| CompletionPlan::new(&result, ContinueMode::Never).task_result;
         assert_eq!(
-            task_result_for_outcome(&Ok(ExecOutcome::Success(SuccessOutcome::Run))),
+            task_result(Ok(ExecOutcome::Success(SuccessOutcome::Run))),
             turborepo_log::TaskResult::Success
         );
         assert_eq!(
-            task_result_for_outcome(&Ok(ExecOutcome::Success(SuccessOutcome::RunOutputError))),
+            task_result(Ok(ExecOutcome::Success(SuccessOutcome::RunOutputError))),
             turborepo_log::TaskResult::Success
         );
         assert_eq!(
-            task_result_for_outcome(&Ok(ExecOutcome::Success(SuccessOutcome::CacheHit))),
+            task_result(Ok(ExecOutcome::Success(SuccessOutcome::CacheHit))),
             turborepo_log::TaskResult::CacheHit
         );
         assert_eq!(
-            task_result_for_outcome(&Ok(ExecOutcome::Task {
+            task_result(Ok(ExecOutcome::Task {
                 exit_code: Some(1),
                 message: "failed".to_string(),
             })),
             turborepo_log::TaskResult::Failure
         );
         assert_eq!(
-            task_result_for_outcome(&Ok(ExecOutcome::Shutdown)),
+            task_result(Ok(ExecOutcome::Canceled(CancelReason::Shutdown))),
             turborepo_log::TaskResult::Success
         );
         assert_eq!(
-            task_result_for_outcome(&Ok(ExecOutcome::Restarted)),
+            task_result(Ok(ExecOutcome::Canceled(CancelReason::Restarted))),
             turborepo_log::TaskResult::Success
         );
         assert_eq!(
-            task_result_for_outcome(&Err(InternalError::UnknownChildExit)),
+            task_result(Err(InternalError::UnknownChildExit)),
             turborepo_log::TaskResult::Success
         );
+    }
+
+    #[test]
+    fn cancellation_plan_matches_cancel_reason() {
+        let shutdown = CompletionPlan::new(
+            &Ok(ExecOutcome::Canceled(CancelReason::Shutdown)),
+            ContinueMode::Never,
+        );
+        assert_eq!(shutdown.stop, Err(StopExecution::AllTasks));
+        assert!(matches!(
+            shutdown.effect,
+            CompletionEffect::Canceled {
+                stop_processes: true
+            }
+        ));
+
+        let restarted = CompletionPlan::new(
+            &Ok(ExecOutcome::Canceled(CancelReason::Restarted)),
+            ContinueMode::Never,
+        );
+        assert_eq!(restarted.stop, Err(StopExecution::DependentTasks));
+        assert!(matches!(
+            restarted.effect,
+            CompletionEffect::Canceled {
+                stop_processes: false
+            }
+        ));
+
+        let error = CompletionPlan::new(&Err(InternalError::UnknownChildExit), ContinueMode::Never);
+        assert_eq!(error.stop, Err(StopExecution::AllTasks));
+        assert!(matches!(
+            error.effect,
+            CompletionEffect::Canceled {
+                stop_processes: true
+            }
+        ));
     }
 
     #[derive(Clone, Copy, Default)]
     struct TestTaskAccess;
 
-    impl TaskAccessProvider for TestTaskAccess {
+    impl TaskHook for TestTaskAccess {
         fn is_enabled(&self) -> bool {
             false
         }
@@ -1011,7 +1064,9 @@ mod tests {
             None
         }
 
-        async fn save(&self) {}
+        fn save(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+            Box::pin(async {})
+        }
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -1142,11 +1197,40 @@ mod tests {
         }
     }
 
+    fn log_collector() -> &'static Arc<turborepo_log::sinks::collector::CollectorSink> {
+        use std::sync::OnceLock;
+
+        use turborepo_log::sinks::collector::CollectorSink;
+
+        static COLLECTOR: OnceLock<Arc<CollectorSink>> = OnceLock::new();
+        COLLECTOR.get_or_init(|| {
+            let collector = Arc::new(CollectorSink::new());
+            let _ = turborepo_log::init(turborepo_log::Logger::new(vec![Box::new(
+                collector.clone(),
+            )]));
+            collector
+        })
+    }
+
     async fn build_task_cache(
         repo_root: &turbopath::AbsoluteSystemPathBuf,
         task: &str,
         hash: &str,
         output_logs: turborepo_types::OutputLogsMode,
+    ) -> (turborepo_cache::AsyncCache, TaskCache) {
+        let definition = turborepo_types::TaskDefinition {
+            cache: true,
+            output_logs,
+            ..Default::default()
+        };
+        build_task_cache_with_definition(repo_root, task, hash, definition).await
+    }
+
+    async fn build_task_cache_with_definition(
+        repo_root: &turbopath::AbsoluteSystemPathBuf,
+        task: &str,
+        hash: &str,
+        definition: turborepo_types::TaskDefinition,
     ) -> (turborepo_cache::AsyncCache, TaskCache) {
         std::fs::write(
             repo_root.join_component("package.json").as_std_path(),
@@ -1157,7 +1241,7 @@ mod tests {
             &repo_root.join_component("package.json"),
         )
         .unwrap();
-        let graph = turborepo_repository::package_graph::PackageGraph::builder(repo_root, pkg_json)
+        let graph = turborepo_javascript::graph_builder(repo_root, pkg_json)
             .build()
             .await
             .unwrap();
@@ -1180,7 +1264,7 @@ mod tests {
             cache_max_size: None,
         };
         let async_cache =
-            turborepo_cache::AsyncCache::new(&cache_opts, repo_root, None, None, None).unwrap();
+            turborepo_cache::AsyncCache::new(&cache_opts, repo_root, None, None).unwrap();
         let scm_state = turborepo_scm::LazyGitState::new();
         scm_state.resolve(None);
         let run_cache = Arc::new(turborepo_run_cache::RunCache::new(
@@ -1192,12 +1276,8 @@ mod tests {
             turborepo_style::ColorConfig::new(false),
             false,
             scm_state,
+            RunEventSender::new(Arc::new(turborepo_log::Logger::new(vec![]))),
         ));
-        let definition = turborepo_types::TaskDefinition {
-            cache: true,
-            output_logs,
-            ..Default::default()
-        };
         let task_cache = run_cache
             .task_cache(turborepo_run_cache::TaskCacheContext {
                 task_definition: &definition,
@@ -1226,7 +1306,7 @@ mod tests {
         manager: ProcessManager,
         takes_input: bool,
         task_cache: TaskCache,
-    ) -> TaskExecutor<TestTaskAccess> {
+    ) -> TaskExecutor {
         TaskExecutor {
             task_id: TaskId::new("//", task).into_owned(),
             task_id_for_display: task.to_string(),
@@ -1238,10 +1318,9 @@ mod tests {
             takes_input,
             continue_on_error: ContinueMode::Never,
             task_cache,
-            errors: TaskErrorCollector::default(),
-            warnings: TaskWarningCollector::default(),
-            task_access: TestTaskAccess,
+            task_hook: Arc::new(TestTaskAccess),
             platform_env: PlatformEnv::default(),
+            run_events: RunEventSender::new(Arc::new(turborepo_log::Logger::new(vec![]))),
         }
     }
 
@@ -1279,15 +1358,13 @@ mod tests {
                 task_cache,
             );
             let (cb_tx, cb_rx) = oneshot::channel();
-            let telemetry = PackageTaskEventBuilder::new("//", "build");
 
             executor
                 .execute(
                     None,
                     TaskTracker::noop(TaskId::new("//", "build").into_owned()),
                     handle,
-                    cb_tx,
-                    &telemetry,
+                    stop_callback(cb_tx),
                 )
                 .await
                 .unwrap();
@@ -1301,7 +1378,7 @@ mod tests {
                         c,
                         RecordedCall::TaskEvent(turborepo_log::TaskEvent::CacheStatus {
                             task,
-                            result: turborepo_log::CacheResult::Miss,
+                            result: turborepo_log::CacheOutcome::Miss,
                             output_logs: turborepo_log::OutputLogs::Full,
                             ..
                         }) if task == "//#build"
@@ -1365,15 +1442,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cache_save_failure_emits_one_log_event() {
+        let collector = log_collector();
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_root = turbopath::AbsoluteSystemPathBuf::try_from(tmp.path())
+            .unwrap()
+            .to_realpath()
+            .unwrap();
+        let definition = turborepo_types::TaskDefinition {
+            cache: true,
+            output_logs: turborepo_types::OutputLogsMode::Full,
+            outputs: turborepo_types::TaskOutputs {
+                inclusions: vec!["[".to_string()],
+                exclusions: Vec::new(),
+            },
+            ..Default::default()
+        };
+        let (_async_cache, task_cache) =
+            build_task_cache_with_definition(&repo_root, "build", "hash-bad-glob", definition)
+                .await;
+
+        let sink = OrderedTestSink::new(StdinPolicy::Return);
+        let logger = Arc::new(turborepo_log::Logger::new(vec![Box::new(sink)]));
+        let grouping = turborepo_log::grouping::GroupingLayer::new(
+            logger,
+            turborepo_log::grouping::GroupingMode::Passthrough,
+        );
+        let mut executor = make_executor(
+            "build",
+            "hash-bad-glob",
+            node_command(&repo_root, ""),
+            ProcessManager::new(false, false),
+            false,
+            task_cache,
+        );
+        let (cb_tx, cb_rx) = oneshot::channel();
+
+        executor
+            .execute(
+                None,
+                TaskTracker::noop(TaskId::new("//", "build").into_owned()),
+                grouping.task("//#build"),
+                stop_callback(cb_tx),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cb_rx.await.unwrap(), Ok(()));
+
+        let events = collector.events();
+        let errors: Vec<_> = events
+            .iter()
+            .filter(|event| event.message().starts_with("error caching output:"))
+            .collect();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].level(), turborepo_log::Level::Error);
+        assert_eq!(
+            errors[0].source(),
+            &turborepo_log::Source::turbo(turborepo_log::Subsystem::Cache)
+        );
+    }
+
+    #[tokio::test]
     async fn execute_cache_hit_finishes_without_starting() {
         let tmp = tempfile::tempdir().unwrap();
         let repo_root = turbopath::AbsoluteSystemPathBuf::try_from(tmp.path())
             .unwrap()
             .to_realpath()
             .unwrap();
-        let telemetry = PackageTaskEventBuilder::new("//", "build");
 
-        // First run populates the local cache.
         let (first_async_cache, first_cache) = build_task_cache(
             &repo_root,
             "build",
@@ -1401,15 +1537,13 @@ mod tests {
                 None,
                 TaskTracker::noop(TaskId::new("//", "build").into_owned()),
                 first_grouping.task("//#build"),
-                cb_tx,
-                &telemetry,
+                stop_callback(cb_tx),
             )
             .await
             .unwrap();
         assert_eq!(cb_rx.await.unwrap(), Ok(()));
         first_async_cache.wait().await.unwrap();
 
-        // Second run hits the cache and must finish without ever emitting Started.
         let (_second_async_cache, second_cache) = build_task_cache(
             &repo_root,
             "build",
@@ -1434,17 +1568,16 @@ mod tests {
             second_cache,
         );
         let (cb_tx, cb_rx) = oneshot::channel();
-        let record = second_exec
+        let outcome = second_exec
             .execute(
                 None,
                 TaskTracker::noop(TaskId::new("//", "build").into_owned()),
                 second_grouping.task_with_label("//#build", "build"),
-                cb_tx,
-                &telemetry,
+                stop_callback(cb_tx),
             )
             .await
             .unwrap();
-        assert!(record.hit.is_some());
+        assert!(outcome.cache.hit.is_some());
         assert_eq!(cb_rx.await.unwrap(), Ok(()));
 
         let calls = second_sink.snapshot();
@@ -1462,7 +1595,7 @@ mod tests {
                     c,
                     RecordedCall::TaskEvent(turborepo_log::TaskEvent::CacheStatus {
                         task,
-                        result: turborepo_log::CacheResult::Hit,
+                        result: turborepo_log::CacheOutcome::Hit,
                         ..
                     }) if task == "//#build"
                 )
@@ -1523,23 +1656,20 @@ mod tests {
             task_cache,
         );
         let (cb_tx, cb_rx) = oneshot::channel();
-        let telemetry = PackageTaskEventBuilder::new("//", "test");
 
-        executor
+        let outcome = executor
             .execute(
                 None,
                 TaskTracker::noop(TaskId::new("//", "test").into_owned()),
                 grouping.task_with_label("//#test", "test"),
-                cb_tx,
-                &telemetry,
+                stop_callback(cb_tx),
             )
             .await
             .unwrap();
         assert_eq!(cb_rx.await.unwrap(), Err(StopExecution::AllTasks));
-        let collected = executor.errors.take();
-        assert_eq!(collected.len(), 1);
-        assert_eq!(collected[0].task_id(), "test");
-        assert_eq!(collected[0].exit_code(), Some(2));
+        assert_eq!(outcome.errors.len(), 1);
+        assert_eq!(outcome.errors[0].task_id(), "test");
+        assert_eq!(outcome.errors[0].exit_code(), Some(2));
 
         let calls = sink.snapshot();
         let begin_pos = calls
@@ -1608,7 +1738,6 @@ mod tests {
             task_cache,
         );
         let (cb_tx, cb_rx) = oneshot::channel();
-        let telemetry = PackageTaskEventBuilder::new("//", "dev");
 
         let stopper = {
             let manager = manager.clone();
@@ -1624,8 +1753,7 @@ mod tests {
                 None,
                 TaskTracker::noop(TaskId::new("//", "dev").into_owned()),
                 grouping.task("//#dev"),
-                cb_tx,
-                &telemetry,
+                stop_callback(cb_tx),
             ),
         )
         .await
@@ -1691,7 +1819,6 @@ mod tests {
             task_cache,
         );
         let (cb_tx, cb_rx) = oneshot::channel();
-        let telemetry = PackageTaskEventBuilder::new("//", "lint");
 
         tokio::time::timeout(
             Duration::from_secs(10),
@@ -1699,8 +1826,7 @@ mod tests {
                 None,
                 TaskTracker::noop(TaskId::new("//", "lint").into_owned()),
                 grouping.task("//#lint"),
-                cb_tx,
-                &telemetry,
+                stop_callback(cb_tx),
             ),
         )
         .await
@@ -1758,7 +1884,6 @@ mod tests {
             task_cache,
         );
         let (cb_tx, cb_rx) = oneshot::channel();
-        let telemetry = PackageTaskEventBuilder::new("//", "dev");
 
         tokio::time::timeout(
             Duration::from_secs(10),
@@ -1766,8 +1891,7 @@ mod tests {
                 None,
                 TaskTracker::noop(TaskId::new("//", "dev").into_owned()),
                 grouping.task_with_label("//#dev", "dev"),
-                cb_tx,
-                &telemetry,
+                stop_callback(cb_tx),
             ),
         )
         .await
@@ -1802,9 +1926,6 @@ mod tests {
         assert!(output_pos < finished_pos);
     }
 
-    /// Regression test for #12393 and closed-sink stdin ownership: when sinks
-    /// decline stdin (stream mode or a disconnected terminal UI), the executor
-    /// keeps the returned handle alive so persistent children do not see EOF.
     #[cfg(not(windows))]
     #[tokio::test]
     async fn execute_holds_returned_pty_stdin_open_when_sinks_decline() {
@@ -1843,7 +1964,6 @@ mod tests {
             task_cache,
         );
         let (cb_tx, cb_rx) = oneshot::channel();
-        let telemetry = PackageTaskEventBuilder::new("//", "dev");
 
         tokio::time::timeout(
             Duration::from_secs(10),
@@ -1851,8 +1971,7 @@ mod tests {
                 None,
                 TaskTracker::noop(TaskId::new("//", "dev").into_owned()),
                 grouping.task("//#dev"),
-                cb_tx,
-                &telemetry,
+                stop_callback(cb_tx),
             ),
         )
         .await

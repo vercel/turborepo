@@ -1,32 +1,3 @@
-//! The selection document: `affected --format selection`.
-//!
-//! One JSON document for a CI pipeline. It carries two things side by side:
-//!
-//! - what the selection **would** run: per package, the `selected` test files
-//!   with the reason they are selected, the `unselected` ones (known and
-//!   cleared) and the `unknown` ones (files that look like tests and are no
-//!   entry of this evaluation);
-//! - what the caller **must** run: `run`, at the top and per package. It is
-//!   decided by the [`Mode`]: `shadow` (the default) makes it the full set,
-//!   `enforce` makes it the selection. It is also the full set whenever
-//!   everything must run for another reason: a file that steers the selection
-//!   changed, the diff could not be read, an error.
-//!
-//! So one integration serves both positions of the switch: the pipeline always
-//! reads `run`, and the report after the tests ([`crate::ci::compare`]) reads
-//! `selected`.
-//!
-//! The document is a function of the two source trees, the repository's
-//! configuration and the mode: static analysis only. Nothing an earlier run
-//! produced is read for it (no test results, timings, recordings or reports); a
-//! restored graph (`--restore`) is checked against the working tree and only
-//! saves time. That is why end-to-end specs selected by recorded visits
-//! (`--tests playwright`) are refused in this format.
-//!
-//! The schema is versioned ([`VERSION`]). A reader must treat an unknown
-//! `version`, an unreadable document or a value of `run` it does not know as
-//! "run everything".
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -36,12 +7,8 @@ use turborepo_trace_graph::{
 };
 use turborepo_trace_store::Graph;
 
-/// The `schema` field of the document.
 pub(crate) const SCHEMA: &str = "turbotrace-selection";
-/// The `version` field: bumped when a field changes meaning or goes away. New
-/// fields don't bump it.
 pub(crate) const VERSION: u32 = 2;
-/// The debug variable of the switch ([`Mode`]): `TURBO_TRACE_DEBUG_MODE`.
 pub(crate) const MODE_ENV: &str = "MODE";
 /// The switch: what `run` carries.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,21 +20,14 @@ pub enum Mode {
     Enforce,
 }
 
-/// Where the mode came from.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum ModeSource {
-    /// Neither the flag nor the environment variable was given.
     Default,
-    /// `--mode`.
     Flag,
-    /// `TURBO_TRACE_DEBUG_MODE`.
     Env,
 }
 
-/// The mode of this run: `--mode`, else `TURBO_TRACE_DEBUG_MODE`, else
-/// `shadow`. A value of the variable that is neither `shadow` nor `enforce` is
-/// `shadow`, with a note.
 pub(crate) fn resolve_mode(flag: Option<Mode>) -> (Mode, ModeSource, Option<String>) {
     resolve_mode_from(
         flag,
@@ -94,181 +54,113 @@ fn resolve_mode_from(flag: Option<Mode>, env: Option<&str>) -> (Mode, ModeSource
     }
 }
 
-/// What must run: of the whole document, or of one package or task.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum Run {
-    /// Every test.
     All,
-    /// The `selected` tests and the `unknown` ones; the `unselected` ones may
-    /// be skipped.
     Selected,
-    /// Nothing is selected and nothing is unknown: the package or task need not
-    /// start. (Never the value of the document's own `run`.)
     None,
 }
 
-/// Why `run` is what it is.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Reason {
-    /// `shadow` or `enforce` (the mode decided), `inputs-changed` (a file that
-    /// steers the selection changed), `diff-unreadable` (the base revision
-    /// or the diff could not be read), `error` (anything else failed).
     pub(crate) code: String,
-    /// One readable sentence.
     pub(crate) detail: String,
-    /// For `inputs-changed`: the changed paths.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) paths: Vec<String>,
 }
 
-/// One selected test file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Selected {
-    /// Relative to the repository root.
     pub(crate) path: String,
-    /// Why the file is selected.
     pub(crate) reason: crate::api::Reason,
-    /// The frameworks that run the file.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) frameworks: Vec<String>,
 }
 
-/// What one test launch of a task covers.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) struct Launch {
-    /// `jest`, `vitest`, ...
     pub(crate) framework: String,
-    /// The directory it runs in, relative to the repository root (`.`: the
-    /// root).
     pub(crate) dir: String,
 }
 
-/// A package script that starts tests.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Task {
-    /// The task id in the graph: `task:<package dir>#<script>`.
     pub(crate) id: String,
-    /// The script name (`test`): with the package name, the id a task runner
-    /// knows it by.
     pub(crate) name: String,
-    /// The test launches of its command, with those of the scripts the command
-    /// starts.
     pub(crate) runs: Vec<Launch>,
-    /// Those of `runs` that the command starts in its own package: itself, or
-    /// through a script of the same package. The others are started by the
-    /// scripts of other packages that the command runs (`turbo run test`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) own_runs: Vec<Launch>,
-    /// Whether the task must start, and with what.
     pub(crate) run: Run,
-    /// Known test files its launches cover.
     pub(crate) tests: usize,
-    /// How many of them are selected.
     pub(crate) selected: usize,
-    /// Set when the command starts tests in a way that can't be mapped to
-    /// files: the task always starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) unmapped: Option<String>,
 }
 
-/// The tests of one package.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Package {
-    /// The package name (`@acme/web`); the directory when it has none.
     pub(crate) name: String,
-    /// Its directory relative to the repository root (`.`: the root package).
     pub(crate) dir: String,
-    /// What must run: `all`, `selected` (its `selected` and `unknown` files;
-    /// `unselected` may be skipped) or `none` (the package's tests need not
-    /// start).
     pub(crate) run: Run,
-    /// The same under `enforce`, whatever the mode of this document: what
-    /// flipping the switch would make of `run`.
     pub(crate) would_run: Run,
-    /// Known test files: `selected` plus `unselected`.
     pub(crate) tests: usize,
-    /// What the selection would run.
     #[serde(default)]
     pub(crate) selected: Vec<Selected>,
-    /// Known test files that the change can't affect.
     #[serde(default)]
     pub(crate) unselected: Vec<String>,
-    /// Files that look like tests and are no entry of this evaluation: they
-    /// always run.
     #[serde(default)]
     pub(crate) unknown: Vec<String>,
-    /// The scripts that start tests.
     #[serde(default)]
     pub(crate) tasks: Vec<Task>,
-    /// The frameworks of the `unselected` files, by path (not part of the
-    /// written document: `selected` items carry theirs).
     #[serde(skip)]
     pub(crate) frameworks: BTreeMap<String, Vec<String>>,
 }
 
-/// Totals.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Counts {
-    /// Known test files.
     pub(crate) tests: usize,
-    /// Selected test files.
     pub(crate) selected: usize,
-    /// Known test files that may be skipped under this document's `run`.
     pub(crate) skipped: usize,
-    /// Files that look like tests and are not known.
     pub(crate) unknown: usize,
-    /// Packages with tests.
     pub(crate) packages: usize,
-    /// Packages whose tests start under this document's `run`.
     pub(crate) packages_run: usize,
-    /// Packages whose tests would start under `enforce`.
     pub(crate) packages_selected: usize,
 }
 
-/// The document.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Document {
-    /// [`SCHEMA`].
+    #[serde(skip)]
+    pub(crate) skip_exact: BTreeSet<String>,
+    #[serde(skip)]
+    pub(crate) harness_names: Option<BTreeSet<String>>,
+    #[serde(skip)]
+    pub(crate) functions: BTreeMap<String, Vec<String>>,
+    #[serde(skip)]
+    pub(crate) source_only: bool,
     pub(crate) schema: String,
-    /// [`VERSION`].
     pub(crate) version: u32,
-    /// The trace version that wrote it.
     #[serde(default)]
     pub(crate) turbotrace: String,
-    /// The position of the switch.
     pub(crate) mode: Mode,
-    /// Where the mode came from.
     pub(crate) mode_source: ModeSource,
-    /// What the caller must run: `all` or `selected`.
     pub(crate) run: Run,
-    /// Why.
     pub(crate) reason: Reason,
-    /// The base revision (`--since`), as given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) base: Option<String>,
-    /// The commit the working tree was compared with: the merge base of `base`
-    /// and HEAD, or `base` itself with `--exact-base`. Absent when it could
-    /// not be told.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) base_commit: Option<String>,
-    /// Every merge base, when the history has several (a criss-cross merge):
-    /// the changes against each count.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) merge_bases: Vec<String>,
-    /// The `--tests` frameworks.
     #[serde(default)]
     pub(crate) frameworks: Vec<String>,
-    /// Totals.
     #[serde(default)]
     pub(crate) counts: Counts,
-    /// Per package, sorted by directory.
     #[serde(default)]
     pub(crate) packages: Vec<Package>,
 }
 
 impl Document {
-    /// The full-set document of a failed run: no lists, `run: all`.
     pub(crate) fn failed(
         mode: Mode,
         mode_source: ModeSource,
@@ -278,6 +170,10 @@ impl Document {
         frameworks: Vec<String>,
     ) -> Document {
         Document {
+            skip_exact: BTreeSet::new(),
+            harness_names: None,
+            functions: BTreeMap::new(),
+            source_only: false,
             schema: SCHEMA.to_owned(),
             version: VERSION,
             turbotrace: env!("CARGO_PKG_VERSION").to_owned(),
@@ -298,7 +194,6 @@ impl Document {
         }
     }
 
-    /// Parses and validates a document.
     #[cfg(test)]
     pub(crate) fn parse(text: &str) -> anyhow::Result<Document> {
         #[derive(Deserialize)]
@@ -328,38 +223,26 @@ impl Document {
     }
 }
 
-/// What [`build`] reads.
 pub(crate) struct Input<'a> {
+    pub(crate) known_tests_only: bool,
+    pub(crate) source_only: bool,
     pub(crate) g: &'a Graph,
     pub(crate) report: &'a AffectedReport,
-    /// The entries of the evaluation.
     pub(crate) entries: &'a NodeSet,
-    /// Entries that exist and are no graph node, with the verdict the policy
-    /// gives them.
     pub(crate) missing: &'a [String],
     pub(crate) missing_verdict: Option<Verdict>,
-    /// Every changed path, before any is set aside.
     pub(crate) changes: &'a [Change],
     pub(crate) frameworks: &'a [String],
     pub(crate) base: Option<&'a str>,
-    /// The commit `base` resolved to, and every merge base when there are
-    /// several.
     pub(crate) base_commit: Option<&'a str>,
     pub(crate) merge_bases: &'a [String],
     pub(crate) mode: Mode,
     pub(crate) mode_source: ModeSource,
-    /// `--run-all-if-changed` globs.
     pub(crate) run_all: &'a [Glob],
-    /// `--not-tests` globs.
     pub(crate) not_tests: &'a [Glob],
-    /// `--full-package` globs over package directories.
     pub(crate) full_packages: &'a [Glob],
 }
 
-/// The files that look like tests of the asked `frameworks` and are no entry
-/// of the evaluation (`entries`): the selection does not know what they read,
-/// so they always run (the document's `unknown`, `UnknownTest` in `turbo
-/// trace`).
 pub(crate) fn unknown_tests(
     g: &Graph,
     entries: &NodeSet,
@@ -378,12 +261,7 @@ pub(crate) fn unknown_tests(
     if !(js || py || go) {
         return Vec::new();
     }
-    // The tests of a framework that was not asked for are known tests, of that
-    // framework: not unknown ones of this evaluation (`--tests jest` in a vitest
-    // repository lists nothing).
     let mut others = NodeSet::new(g.node_count());
-    // Packages where jest or vitest found tests: a config of theirs decides what
-    // a test is there. Elsewhere jest and vitest run with their defaults.
     let mut configured = std::collections::HashSet::new();
     for (fw, _) in turborepo_trace_store::fw::GRAPH_FRAMEWORKS {
         let tests = g.tests(Some(*fw));
@@ -415,11 +293,6 @@ pub(crate) fn unknown_tests(
         .collect()
 }
 
-/// The test files jest and vitest take without a config: jest's default
-/// `testMatch` (`__tests__/**`, `test.js`, `spec.js`, `*.test.js`, ...) and
-/// vitest's default `include`, for the frameworks asked for. vitest's default
-/// `exclude` is not applied: it is relative to the project's root, and a file
-/// it would leave out counts as one more unknown test, which runs.
 struct JsDefaults(Vec<turborepo_trace_frameworks::pattern::CompiledPattern>);
 
 impl JsDefaults {
@@ -439,15 +312,12 @@ impl JsDefaults {
         )
     }
 
-    /// Whether `path` (repository-relative) is a test file by these defaults.
     fn matches(&self, path: &str) -> bool {
         let abs = format!("/{path}");
         self.0.iter().any(|p| p.matches(&abs))
     }
 }
 
-/// Whether a path looks like a test file of a framework family that was asked
-/// for.
 fn test_like(path: &str, js: bool, py: bool, go: bool) -> bool {
     let base = path.rsplit('/').next().unwrap_or(path);
     let Some((stem, ext)) = base.rsplit_once('.') else {
@@ -463,9 +333,6 @@ fn test_like(path: &str, js: bool, py: bool, go: bool) -> bool {
     }
 }
 
-/// The entries of `sorted` (by path) whose path is `dir` or below it, as
-/// [`under`] says: `dir` itself, then the contiguous range of paths that start
-/// with `dir/`.
 fn below<'s, 'p>(sorted: &'s [(&'p str, NodeId)], dir: &str) -> Vec<&'s (&'p str, NodeId)> {
     let dir = dir.trim_end_matches('/');
     if dir.is_empty() || dir == "." {
@@ -481,7 +348,6 @@ fn below<'s, 'p>(sorted: &'s [(&'p str, NodeId)], dir: &str) -> Vec<&'s (&'p str
     out
 }
 
-/// Whether `path` is `dir` or below it (`.` and the empty string: everything).
 #[cfg(test)]
 fn under(dir: &str, path: &str) -> bool {
     let dir = dir.trim_end_matches('/');
@@ -503,11 +369,8 @@ struct Acc {
     frameworks: BTreeMap<String, Vec<String>>,
 }
 
-/// Builds the document of an evaluation.
 pub(crate) fn build(i: &Input<'_>) -> Document {
     let g = i.g;
-    // First-party packages by directory (`.`: the root), for paths that are no
-    // node.
     let mut by_dir: BTreeMap<String, String> = BTreeMap::new();
     for p in 0..g.package_count() {
         let info = g.package_info(PackageId(p));
@@ -536,7 +399,6 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
     };
     let mut acc: BTreeMap<String, Acc> = BTreeMap::new();
 
-    // 1. Selected and unselected entries.
     let mut hit = NodeSet::new(g.node_count());
     for e in &i.report.entries {
         if !matches!(e.verdict, Verdict::Affected | Verdict::Unknown) {
@@ -569,8 +431,6 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
             }
         }
     }
-    // Entries that are no graph node: selected unless the policy ignores
-    // uncertainty.
     for m in i.missing {
         let a = acc.entry(dir_of_path(m)).or_default();
         match i.missing_verdict {
@@ -583,29 +443,26 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
         }
     }
 
-    // 2. Files that look like tests and are no entry.
-    // A framework `turbo trace` lists no tests of (pytest: the Python language is
-    // not part of it) is never asked for, also not by `all`: a task that starts its
-    // tests always starts (step 3).
     let asked = |f: &str| {
         crate::api::Framework::from_id(f).is_some()
             && i.frameworks.iter().any(|t| t == f || t == "all")
     };
-    for n in unknown_tests(g, i.entries, i.frameworks, i.not_tests) {
-        acc.entry(dir_of_node(n))
-            .or_default()
-            .unknown
-            .push(g.path(n).to_owned());
+    // An unconfigured test is a fallback for a possible executable change,
+    // not an additional reader of every source file in the repository.
+    if !i.source_only && !i.known_tests_only {
+        for n in unknown_tests(g, i.entries, i.frameworks, i.not_tests) {
+            acc.entry(dir_of_node(n))
+                .or_default()
+                .unknown
+                .push(g.path(n).to_owned());
+        }
     }
 
-    // 3. The scripts that start tests.
     let runs = crate::workflows::Runs::new(g);
     let selected_paths: BTreeSet<&str> = acc
         .values()
         .flat_map(|a| a.selected.iter().map(|s| s.path.as_str()))
         .collect();
-    // Per framework, its tests that are entries, by path: the tests below a
-    // launch directory are one range of them (no scan of every test per task).
     let mut tests_of: BTreeMap<&str, Vec<(&str, NodeId)>> = BTreeMap::new();
     let mut tasks: Vec<(String, Task)> = Vec::new();
     for (n, rec) in g.tasks() {
@@ -620,9 +477,6 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
         let (mut tests, mut selected) = (0usize, 0usize);
         let mut seen = NodeSet::new(g.node_count());
         let mut list = Vec::new();
-        // A launch of a runner this selection has no verdicts for (mocha, `node
-        // --test`, Playwright, or a framework that was not asked for): the task
-        // always starts.
         let mut foreign: Option<String> = None;
         let mut outputs_before: Option<Vec<(String, String)>> = None;
         for (fw, d) in launched.launches() {
@@ -658,13 +512,7 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
                 v.sort_unstable();
                 v
             });
-            // The tests of the launch: those at or below its directory; for the
-            // Node.js test runner those its glob names.
             let node_test = fw_static == turborepo_trace_frameworks::nodetest::ID;
-            // A Node test launch whose files are not under the package that declares
-            // the task (a parent-directory `cd`, a `../` pattern) is not associated
-            // with those files. The task runs whole so enforced selection cannot
-            // skip the checks it actually starts.
             if node_test && launch_leaves_package(d, dir) {
                 foreign.get_or_insert_with(|| {
                     format!(
@@ -680,9 +528,6 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
             } else {
                 below(all, d)
             };
-            // A run of the Node.js test runner that searches where a task before it
-            // writes its outputs (a build the task depends on, a `pre` script):
-            // the compiled test files it finds there are no files of the graph.
             if node_test {
                 let (searched, _) = turborepo_trace_core::glob::split_static_prefix(d);
                 let searched = searched.trim_end_matches('/');
@@ -707,9 +552,6 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
                     });
                 }
             }
-            // A run of the Node.js test runner that names files of which none is a
-            // test of the graph (the output directory of a build): what it runs
-            // is not known.
             if node_test
                 && of_launch.is_empty()
                 && !turborepo_trace_frameworks::nodetest::is_default_glob(d)
@@ -754,12 +596,7 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
             },
         ));
     }
-    // A file that only the Node.js test runner takes as a test, and that the mapped
-    // run of no task names: the adapter read a run in a script (behind a program
-    // it does not interpret) that no task is known to start. Nothing says the file
-    // runs as that run says, so it is listed like a test the selection does not
-    // know: it always runs.
-    if asked(turborepo_trace_frameworks::nodetest::ID) {
+    if !i.source_only && !i.known_tests_only && asked(turborepo_trace_frameworks::nodetest::ID) {
         let globs: Vec<crate::workflows::LaunchGlob> = tasks
             .iter()
             .flat_map(|(_, t)| &t.runs)
@@ -782,8 +619,6 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
         }
     }
     for (dir, t) in tasks {
-        // A task of a directory that is no package of the graph goes to the enclosing
-        // one.
         let key = if by_dir.contains_key(&dir) || acc.contains_key(&dir) {
             dir
         } else {
@@ -792,7 +627,6 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
         acc.entry(key).or_default().tasks.push(t);
     }
 
-    // 4. Whether everything must run, and the document.
     let mut inputs: Vec<String> = i
         .changes
         .iter()
@@ -849,10 +683,6 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
         a.tasks.sort_by(|x, y| x.id.cmp(&y.id));
         a.name = by_dir.get(&dir).cloned().unwrap_or_else(|| dir.clone());
         let unmapped = a.tasks.iter().any(|t| t.unmapped.is_some());
-        // Under `enforce`: nothing to run, a part, or (nothing may be skipped)
-        // everything. A package named by `--full-package` runs whole or not at
-        // all: a part of its tests would break something it checks over the
-        // whole run (a coverage threshold).
         let whole = i.full_packages.iter().any(|x| x.matches(&dir));
         let would_run = if a.unselected.is_empty()
             || (whole && (!a.selected.is_empty() || !a.unknown.is_empty() || unmapped))
@@ -907,6 +737,10 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
         });
     }
     Document {
+        skip_exact: BTreeSet::new(),
+        harness_names: None,
+        functions: BTreeMap::new(),
+        source_only: i.source_only,
         schema: SCHEMA.to_owned(),
         version: VERSION,
         turbotrace: env!("CARGO_PKG_VERSION").to_owned(),
@@ -927,9 +761,6 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
     }
 }
 
-/// Whether a Node.js test-runner launch glob names files outside the package
-/// directory `package_dir` (empty or `.` is the repository root, which covers
-/// every package).
 fn launch_leaves_package(glob: &str, package_dir: &str) -> bool {
     let pkg = package_dir.trim_matches('/');
     if pkg.is_empty() || pkg == "." {
@@ -995,9 +826,7 @@ mod tests {
             m(None, Some("shadow")),
             (Mode::Shadow, ModeSource::Env, false)
         );
-        // Anything else is the full set, and says so.
         assert_eq!(m(None, Some("on")), (Mode::Shadow, ModeSource::Env, true));
-        // The flag wins.
         assert_eq!(
             m(Some(Mode::Shadow), Some("enforce")),
             (Mode::Shadow, ModeSource::Flag, false)
@@ -1084,8 +913,6 @@ mod tests {
 
     #[test]
     fn utf8_asset_outside_testdata_stays_a_change_path() {
-        // Enforced selection matches the decoded path as written. A UTF-8 name
-        // outside testdata is not a test file and is under its package.
         let asset = "pkg/assets/é.txt";
         assert!(!test_like(asset, false, false, true));
         assert!(under("pkg", asset));
@@ -1141,7 +968,6 @@ mod tests {
         let other = text.replace(SCHEMA, "something-else");
         assert!(Document::parse(&other).is_err());
         assert!(Document::parse("[]").is_err());
-        // Fields a later minor adds are ignored.
         let more = text.replacen('{', "{\"later\":true,", 1);
         assert_eq!(Document::parse(&more).unwrap(), doc);
     }

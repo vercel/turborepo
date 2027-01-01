@@ -57,13 +57,14 @@ use std::{
     },
 };
 
-use turborepo_trace_core::{Observations, UncertaintyKind, fsx};
+use turborepo_trace_core::{Fsx, Observations, UncertaintyKind, fsx};
 
 use self::{
     eval::{Exp, Glob, Issue, Origin, Var, Vars, has_unknown, pattern_match, subst_stem},
     parse::{Db, push_issue},
 };
 use crate::{
+    recognizers::util::{Args, DoubleDash, WordArg},
     registry::{Recognition, RecognizeCx, Recognizer},
     sources::{DiscoveredTask, SourceCx, TaskSource, Workspace},
     spec::{Command, OutputKind, TaskId, TaskRef, TaskSpec},
@@ -82,21 +83,15 @@ pub fn recognizers() -> Vec<&'static dyn Recognizer> {
 /// Default makefile names, in GNU make's lookup order.
 pub const MAKEFILE_NAMES: &[&str] = &["GNUmakefile", "makefile", "Makefile"];
 
-/// How deep below a package root makefiles are looked for.
 const MAX_DEPTH: usize = 8;
-/// Maximum number of targets per makefile.
 const MAX_TARGETS: usize = 5_000;
-/// Pattern-rule candidates and recursive attempts in one makefile.
 const MAX_IMPLICIT_WORK: usize = 8_192;
-/// Expanded recipe bytes charged across every target of one makefile.
 const MAX_RECIPE_BYTES: usize = 1024 * 1024;
-/// Owned probe-path bytes copied into task specs. The paths themselves live in
-/// one [`Observations`] set; this only bounds the compatibility copies.
 const MAX_PROBE_COPY_BYTES: usize = 64 * 1024;
 
 /// The makefile GNU make would read in `dir`.
-pub fn find_makefile(dir: &Path) -> Option<PathBuf> {
-    fsx::first_existing(dir, MAKEFILE_NAMES)
+pub fn find_makefile(fs: &Fsx, dir: &Path) -> Option<PathBuf> {
+    fs.first_existing(dir, MAKEFILE_NAMES)
 }
 
 /// One recipe of a target, with what its automatic variables refer to.
@@ -139,16 +134,11 @@ pub struct Analysis {
     pub db: Db,
     /// Targets by name.
     pub targets: BTreeMap<String, Target>,
-    /// Recipe bytes already expanded for this makefile.
     recipe_work: Arc<AtomicUsize>,
-    /// Makefile and missing-include paths, owned once and referenced by every
-    /// task.
     probes: Arc<Observations>,
-    /// Bytes of those paths copied into task specs.
     probe_copy: Arc<AtomicUsize>,
 }
 
-/// A pattern rule usable for implicit targets.
 #[derive(Clone, Debug)]
 struct PatternRule {
     targets: Vec<String>,
@@ -158,8 +148,6 @@ struct PatternRule {
     issues: Vec<Issue>,
 }
 
-/// GNU make's built-in pattern rules that matter for builds (C, C++, assembler,
-/// linking).
 const BUILTIN_RULES: &[(&str, &str, &str)] = &[
     ("%.o", "%.c", "$(COMPILE.c) $(OUTPUT_OPTION) $<"),
     ("%.o", "%.cc", "$(COMPILE.cc) $(OUTPUT_OPTION) $<"),
@@ -177,18 +165,16 @@ const BUILTIN_RULES: &[(&str, &str, &str)] = &[
 ];
 
 /// Parses `makefile` and resolves its targets.
-pub fn analyze(makefile: &Path) -> Analysis {
-    let db = parse::parse_file(makefile);
+pub fn analyze(fs: &Fsx, makefile: &Path) -> Analysis {
+    let db = parse::parse_file(fs, makefile);
     resolve(db)
 }
 
 /// Resolves the targets of a parsed makefile.
-// Invariant: `n` is a key of `a.targets`.
 #[allow(clippy::expect_used)]
 pub fn resolve(db: Db) -> Analysis {
     let mut targets: BTreeMap<String, Target> = BTreeMap::new();
     for r in db.rules.iter().filter(|r| !r.pattern) {
-        let shared_recipe = Arc::new(r.recipe.clone());
         for t in &r.targets {
             if parse::is_special_target(t) || t.is_empty() {
                 continue;
@@ -213,7 +199,7 @@ pub fn resolve(db: Db) -> Analysis {
             }
             if !r.recipe.is_empty() {
                 let rec = Recipe {
-                    lines: Arc::clone(&shared_recipe),
+                    lines: Arc::clone(&r.recipe),
                     stem: r.stem.clone().unwrap_or_else(|| explicit_stem(&db, t)),
                     first: r.prereqs.first().cloned(),
                 };
@@ -244,7 +230,6 @@ pub fn resolve(db: Db) -> Analysis {
                 .chain(t.order_only.iter().cloned())
         })
         .collect();
-    // Explicit targets without a recipe get one from a pattern rule.
     let mut implicit_budget = ImplicitBudget {
         work: 0,
         failed: HashMap::new(),
@@ -266,7 +251,6 @@ pub fn resolve(db: Db) -> Analysis {
             }
         }
     }
-    // Prerequisites built through pattern rules become (implicit) targets.
     let mut queue: Vec<String> = a
         .targets
         .values()
@@ -308,7 +292,6 @@ pub fn resolve(db: Db) -> Analysis {
     a
 }
 
-/// `$*` of an explicit rule: the target without a known suffix.
 fn explicit_stem(db: &Db, t: &str) -> String {
     let base_start = t.rfind('/').map_or(0, |i| i + 1);
     match t[base_start..].rfind('.') {
@@ -334,15 +317,12 @@ fn same_pattern(a: &PatternRule, b: &PatternRule) -> bool {
         && *a.recipe == *b.recipe
 }
 
-/// Work shared by every implicit-rule search in one makefile.
 struct ImplicitBudget {
     work: usize,
-    /// Failed lookups, keyed by file and remaining depth.
     failed: HashMap<(String, usize), ()>,
     incomplete: bool,
 }
 
-/// A pattern rule applied to one file.
 struct Implicit {
     prereqs: Vec<String>,
     order_only: Vec<String>,
@@ -351,8 +331,6 @@ struct Implicit {
 }
 
 impl Analysis {
-    /// User pattern rules with a recipe, then the built-in ones they don't
-    /// cancel.
     fn pattern_rules(&self) -> Vec<PatternRule> {
         let mut out = Vec::new();
         let mut cancelled: BTreeSet<(String, String)> = BTreeSet::new();
@@ -367,7 +345,7 @@ impl Analysis {
                 targets: r.targets.clone(),
                 prereqs: r.prereqs.clone(),
                 order_only: r.order_only.clone(),
-                recipe: Arc::new(r.recipe.clone()),
+                recipe: Arc::clone(&r.recipe),
                 issues: r.issues.clone(),
             };
             if out.iter().any(|e: &PatternRule| same_pattern(e, &rule)) {
@@ -398,9 +376,6 @@ impl Analysis {
         out
     }
 
-    /// The pattern rule GNU make would use for `file`: every prerequisite
-    /// exists, is mentioned in the makefile, or can itself be made by a
-    /// pattern rule (bounded chain).
     fn implicit(
         &self,
         rules: &[PatternRule],
@@ -426,7 +401,6 @@ impl Analysis {
                     budget.failed.insert((file.to_string(), depth), ());
                     return None;
                 }
-                // Match-anything rules only for direct targets.
                 if tp == "%" && depth > 0 {
                     continue;
                 }
@@ -449,7 +423,7 @@ impl Analysis {
                 let ok = prereqs.iter().all(|p| {
                     mentions.contains(p)
                         || self.targets.contains_key(p)
-                        || fsx::exists(&fsx::join(&self.db.dir, p))
+                        || self.db.fs.exists(&fsx::join(&self.db.dir, p))
                         || self
                             .implicit(rules, mentions, p, depth + 1, budget)
                             .is_some()
@@ -499,7 +473,7 @@ impl Analysis {
             if !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
                 continue;
             }
-            let mut e = Exp::new(&self.db.vars, &self.db.dir);
+            let mut e = Exp::new(&self.db.fs, &self.db.vars, &self.db.dir);
             let val = e.var(k);
             if !has_unknown(&val) && e.issues.is_empty() {
                 out.insert(k.clone(), val);
@@ -515,7 +489,7 @@ impl Analysis {
         let mut globs = Vec::new();
         let tvars = self.target_vars(&t.name, &mut issues, &mut globs);
         for r in &t.recipes {
-            let mut e = Exp::new(&self.db.vars, &self.db.dir);
+            let mut e = Exp::new(&self.db.fs, &self.db.vars, &self.db.dir);
             e.push_locals(tvars.clone());
             let mut auto = Vars::new();
             let mut set = |k: &str, v: String| {
@@ -602,7 +576,6 @@ impl Analysis {
         (lines, issues, globs)
     }
 
-    /// The target-specific (and pattern-specific) variables of `target`.
     fn target_vars(&self, target: &str, issues: &mut Vec<Issue>, globs: &mut Vec<Glob>) -> Vars {
         let mut out = Vars::new();
         for tv in &self.db.target_vars {
@@ -618,7 +591,7 @@ impl Analysis {
                 .get(&tv.name)
                 .cloned()
                 .or_else(|| self.db.vars.get(&tv.name).cloned());
-            let mut e = Exp::new(&self.db.vars, &self.db.dir);
+            let mut e = Exp::new(&self.db.fs, &self.db.vars, &self.db.dir);
             e.push_locals(out.clone());
             let var = match tv.op.as_str() {
                 ":=" | "::=" | ":::=" => Var::simple(e.expand(&tv.rhs)),
@@ -690,17 +663,10 @@ impl Analysis {
                 continue;
             }
             if self.db.phony.contains(p) || order_only {
-                // An order-only file (`| $(BUILD_DIR)`): only its existence matters.
                 continue;
             }
-            // A file or directory (no filesystem check: see outputs below).
             d.spec.input(fsx::join(dir, p));
         }
-        // A file target is an output. Bare names (`test`, `build`, `app`) are usually
-        // phony or directories (`test/` would cover sources); their recipes'
-        // recognizers report what they write (`cc -o app`). No filesystem check
-        // here: a probe in task discovery would be shared by every task of the
-        // package and link them all to this producer.
         if !t.phony && !t.recipes.is_empty() && name.contains(['/', '.']) {
             d.spec
                 .output_of_kind(fsx::join(dir, name), OutputKind::Declared);
@@ -726,7 +692,6 @@ impl Analysis {
         Some(d)
     }
 
-    /// Whether this task may own a copy of the shared probe paths.
     fn admit_probe_copy(&self) -> bool {
         let n = self
             .probes
@@ -755,9 +720,6 @@ fn probe_observations(db: &Db) -> Observations {
     o
 }
 
-/// Matches a target pattern: (stem for `$*`, directory part, stem without the
-/// directory). A pattern without `/` matches the file name, the directory going
-/// into the stem.
 fn match_target(tp: &str, f: &str) -> Option<(String, String, String)> {
     if !tp.contains('/')
         && let Some(i) = f.rfind('/')
@@ -776,8 +738,6 @@ fn match_target(tp: &str, f: &str) -> Option<(String, String, String)> {
     Some((s.to_string(), String::new(), s.to_string()))
 }
 
-/// Splits an expanded recipe line at newlines that are not continuations (a
-/// multi-line variable expands to several recipe lines).
 fn split_recipe(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -795,7 +755,6 @@ fn split_recipe(s: &str) -> Vec<String> {
     out
 }
 
-/// Removes leading whitespace and the `@`, `-`, `+` recipe prefixes.
 fn strip_recipe_prefixes(s: &str) -> &str {
     let mut t = s.trim_start();
     while let Some(r) = t
@@ -808,9 +767,6 @@ fn strip_recipe_prefixes(s: &str) -> &str {
     t
 }
 
-/// Unknown markers to shell text: a literal placeholder after `=` or `:` in the
-/// same word (`-X main.version=$(VERSION)`, `app:$(TAG)`), else an unset
-/// variable (a dynamic word).
 fn recipe_text(s: &str) -> String {
     if !has_unknown(s) {
         return s.to_string();
@@ -858,7 +814,6 @@ impl TaskSource for MakeSource {
             &|n| MAKEFILE_NAMES.contains(&n),
             "**/{GNUmakefile,makefile,Makefile}",
         );
-        // One makefile per directory, in GNU make's preference order.
         let mut by_dir: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
         for f in found {
             let Some(dir) = f.parent() else { continue };
@@ -875,11 +830,8 @@ impl TaskSource for MakeSource {
         }
         let mut out = Vec::new();
         for mk in by_dir.values() {
-            // Directory listings made while evaluating the makefile (`$(wildcard)`) become
-            // memberships of the tasks that use them instead of observations shared by
-            // every task of the package.
             turborepo_trace_core::record::pause_listings(|| {
-                let a = analyze(mk);
+                let a = analyze(cx.fs, mk);
                 for name in a.targets.keys() {
                     if let Some(mut t) = a.task(cx.workspace, name) {
                         if walk_incomplete {
@@ -917,12 +869,6 @@ impl TaskSource for MakeSource {
     }
 }
 
-/// [`SourceCx::find_files`] without recording its directory listings, which
-/// would be observations shared by every task of the package (the store links a
-/// task to the producer of any output inside a directory it listed). Records
-/// one narrow listing instead (`listing`, a glob relative to the package
-/// directory), so adding a matching file still re-discovers the package's
-/// tasks.
 pub(crate) fn find_quietly(
     cx: &SourceCx<'_>,
     max_depth: usize,
@@ -941,13 +887,6 @@ fn find_quietly_status(
     use std::sync::{Arc, OnceLock};
 
     use turborepo_trace_core::record;
-    // Every source of the package walks the same tree (the root package's is the
-    // whole repository): walk once per shared dir cache, package and depth,
-    // keeping every file, then filter by name. `pred` only selects files, never
-    // which directories are entered. Which directories the walk enters depends
-    // on the packages nested below this one (`SourceCx::owns`): their roots are
-    // part of the key. Packages are sorted by `rel`, so they form one
-    // contiguous block.
     let nested = {
         use std::hash::{Hash, Hasher};
         let pkgs = &cx.workspace.packages;
@@ -975,6 +914,7 @@ fn find_quietly_status(
     let all = M
         .get_or_init(crate::recognizers::bins::RecMemo::new)
         .get_or(
+            cx.fs,
             (
                 cx.workspace.root.clone(),
                 cx.package.dir.clone(),
@@ -1013,7 +953,6 @@ impl Recognizer for MakeRun {
     fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
         out.tool("system", "make");
         if cmd.arg_words().iter().any(|w| w.dynamic) {
-            // `make -C $$d` in a loop: any directory, any target.
             out.uncertain(
                 UncertaintyKind::UnknownCommand,
                 "make with computed arguments",
@@ -1021,33 +960,57 @@ impl Recognizer for MakeRun {
             cx.whole_package(out, "make with computed arguments");
             return Recognition::Partial;
         }
+        const MAKE_VALUE_FLAGS: &[&str] = &[
+            "-C",
+            "--directory",
+            "-f",
+            "--file",
+            "--makefile",
+            "-o",
+            "-W",
+            "-I",
+            "--old-file",
+            "--assume-old",
+            "--what-if",
+            "--new-file",
+            "--assume-new",
+            "--include-dir",
+            "-O",
+        ];
         let mut dir = cmd.cwd.clone();
         let mut file: Option<String> = None;
         let mut targets = Vec::new();
-        let words: Vec<&str> = cmd.args().collect();
-        let mut i = 0;
-        while i < words.len() {
-            let w = words[i];
-            i += 1;
-            let take = |i: &mut usize| -> Option<String> {
-                let v = words.get(*i).map(|s| s.to_string());
-                *i += 1;
-                v
+        let mut args = Args::new(cmd, 0, MAKE_VALUE_FLAGS).double_dash(DoubleDash::Word);
+        while let Some(arg) = args.next_word_arg() {
+            let (word, value) = match arg {
+                WordArg::Opt { word, value, .. } => (word, value),
+                WordArg::Pos { word, .. } => (word, None),
+            };
+            let w = word.text.as_str();
+            let take = |args: &mut Args<'_>, value: Option<&str>| -> Option<String> {
+                if let Some(v) = value {
+                    return Some(v.to_string());
+                }
+                args.take_word().map(|w| w.text.clone())
             };
             match w {
                 "-C" | "--directory" => {
-                    if let Some(d) = take(&mut i) {
+                    if let Some(d) = take(&mut args, value) {
                         dir = fsx::join(&dir, &d);
                     }
                 }
-                "-f" | "--file" | "--makefile" => file = take(&mut i),
+                "-f" | "--file" | "--makefile" => file = take(&mut args, value),
                 "-o" | "-W" | "-I" | "--old-file" | "--assume-old" | "--what-if" | "--new-file"
                 | "--assume-new" | "--include-dir" | "-O" => {
-                    let _ = take(&mut i);
+                    let _ = take(&mut args, value);
                 }
                 "-j" | "--jobs" | "-l" | "--load-average" | "--max-load" => {
-                    if words.get(i).is_some_and(|n| n.parse::<f64>().is_ok()) {
-                        i += 1;
+                    if args
+                        .remaining_words()
+                        .first()
+                        .is_some_and(|n| n.text.parse::<f64>().is_ok())
+                    {
+                        let _ = args.take_word();
                     }
                 }
                 "-n" | "--dry-run" | "--just-print" | "--recon" | "-q" | "--question" | "-p"
@@ -1065,17 +1028,16 @@ impl Recognizer for MakeRun {
                     file = Some(w[2..].to_string());
                 }
                 _ if w.starts_with('-') => {}
-                // `VAR=value` overrides.
                 _ if w.contains('=') => {}
                 _ => targets.push(w.to_string()),
             }
         }
-        let default_mk = find_makefile(&dir);
+        let default_mk = find_makefile(cx.fs, &dir);
         let mk = match &file {
             Some(f) => Some(fsx::join(&dir, f)),
             None => default_mk.clone(),
         };
-        let Some(mk) = mk.filter(|m| fsx::is_file(m)) else {
+        let Some(mk) = mk.filter(|m| cx.fs.is_file(m)) else {
             out.uncertain(
                 UncertaintyKind::UnknownCommand,
                 format!("make: no makefile in {}", rel_of(cx.repo_root, &dir)),
@@ -1084,7 +1046,6 @@ impl Recognizer for MakeRun {
             return Recognition::Partial;
         };
         if default_mk.as_deref() != Some(mk.as_path()) {
-            // Tasks exist only for the default makefile of a directory.
             out.config(mk.clone());
             out.uncertain(
                 UncertaintyKind::UnknownCommand,
@@ -1094,8 +1055,6 @@ impl Recognizer for MakeRun {
             return Recognition::Partial;
         }
         if !discoverable(cx.repo_root, &mk) {
-            // No `make:` tasks exist for it (outside the repo, too deep, or in a skipped
-            // directory such as `build/`).
             out.config(mk.clone());
             out.uncertain(
                 UncertaintyKind::UnknownCommand,
@@ -1107,7 +1066,7 @@ impl Recognizer for MakeRun {
             out.membership(dir, "**", "make in an undiscovered directory");
             return Recognition::Partial;
         }
-        let a = analyze(&mk);
+        let a = analyze(cx.fs, &mk);
         if targets.is_empty() {
             match a.db.default_goal() {
                 Some(g) => targets.push(g),
@@ -1151,9 +1110,6 @@ impl Recognizer for MakeRun {
     }
 }
 
-/// Whether [`MakeSource`] discovers makefile `mk` (inside the repo, at most
-/// [`MAX_DEPTH`] directories down, not in a skipped directory), so `make:` ids
-/// for it resolve.
 fn discoverable(repo_root: &Path, mk: &Path) -> bool {
     let Ok(rel) = mk.strip_prefix(repo_root) else {
         return false;
@@ -1183,7 +1139,6 @@ pub fn rel_of(root: &Path, p: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use turborepo_trace_core::Fsx;
 
     use super::*;
 
@@ -1280,6 +1235,18 @@ mod tests {
     }
 
     #[test]
+    fn static_pattern_recipe_is_shared() {
+        let a = an("a.o b.o c.o: %.o: %.c\n\techo shared-recipe\n");
+        let p0 = Arc::as_ptr(&a.targets["a.o"].recipes[0].lines);
+        let p1 = Arc::as_ptr(&a.targets["b.o"].recipes[0].lines);
+        let p2 = Arc::as_ptr(&a.targets["c.o"].recipes[0].lines);
+        assert_eq!(p0, p1);
+        assert_eq!(p1, p2);
+        assert_eq!(a.recipe_lines(&a.targets["a.o"]).0, ["echo shared-recipe"]);
+        assert_eq!(a.recipe_lines(&a.targets["c.o"]).0, ["echo shared-recipe"]);
+    }
+
+    #[test]
     fn recipe_budget_stops_across_targets() {
         let line = "x".repeat(80_000);
         let mut src = String::new();
@@ -1316,7 +1283,6 @@ mod tests {
         }
         let a = an(&src);
         let ws = Workspace::from_roots(Path::new("/nonexistent-mk"), ["."]);
-        // Discovery asks for every target. The budget is charged per ask.
         let built: Vec<_> = (0..80)
             .filter_map(|i| a.task(&ws, &format!("t{i}")))
             .collect();
@@ -1354,7 +1320,7 @@ mod tests {
         let cx = crate::sources::SourceCx {
             workspace: &ws,
             package: &ws.packages[0],
-            fs: &Fsx,
+            fs: crate::test_fs(),
         };
         let (files, incomplete) = cx.find_files_capped(4, &|n| n == "Makefile");
         let _ = std::fs::remove_dir_all(&root);

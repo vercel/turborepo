@@ -1,0 +1,35 @@
+[package]
+name = "turbo-updater"
+version = "0.1.0"
+edition = { workspace = true }
+description = "Minimal wrapper around update-informer to provide npm registry support and consistent UI"
+license = "MIT"
+publish = false
+
+[package.metadata]
+concept = "The notice that tells a user a newer `turbo` version exists."
+
+[features]
+# Allows configuring a specific tls backend for reqwest.
+native-tls = ["reqwest/native-tls"]
+rustls-tls = ["turborepo-http/rustls-tls"]
+
+[lints]
+workspace = true
+
+[dependencies]
+console = { workspace = true }
+reqwest = { workspace = true }
+semver = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["net", "rt", "time"] }
+turborepo-http = { workspace = true }
+turborepo-repository = { workspace = true }
+turborepo-stdio = { workspace = true }
+update-informer = { git = "https://github.com/nicholaslyang/update-informer.git", default-features = false }
+
+[dev-dependencies]
+httpmock = { workspace = true }
+turborepo-http = { workspace = true, features = ["rustls-tls", "test-support"] }

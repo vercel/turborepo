@@ -22,9 +22,9 @@
   "exports": {
     "./convert-case": "./src/convert-case.ts",
     "./create-project": "./src/create-project.ts",
+    "./describe-repo": "./src/describe-repo.ts",
     "./examples": "./src/examples.ts",
     "./get-turbo-configs": "./src/get-turbo-configs.ts",
-    "./get-turbo-root": "./src/get-turbo-root.ts",
     "./is-folder-empty": "./src/is-folder-empty.ts",
     "./is-writeable": "./src/is-writeable.ts",
     "./logger": "./src/logger.ts",
@@ -33,11 +33,13 @@
     "./regular-file": "./src/regular-file.ts",
     "./search-up": "./src/search-up.ts",
     "./turbo-json": "./src/turbo-json.ts",
+    "./turbo-json-edit": "./src/turbo-json-edit.ts",
     "./types": "./src/types.ts",
     "./validate-directory": "./src/validate-directory.ts",
     "./vlt": "./src/vlt.ts"
   },
   "dependencies": {
+    "@turbo/repository": "workspace:*",
     "jsonc-parser": "catalog:",
     "undici": "^6.29.1"
   },
@@ -53,6 +55,7 @@
     "@types/gradient-string": "catalog:",
     "@types/js-yaml": "catalog:",
     "@types/node": "catalog:",
+    "@types/semver": "catalog:",
     "async-retry": "1.3.3",
     "execa": "catalog:",
     "fast-glob": "catalog:",
@@ -62,6 +65,7 @@
     "js-yaml": "catalog:",
     "ora": "catalog:",
     "picocolors": "catalog:",
+    "semver": "catalog:",
     "tar": "catalog:",
     "typescript": "catalog:",
     "typescript-7": "catalog:",

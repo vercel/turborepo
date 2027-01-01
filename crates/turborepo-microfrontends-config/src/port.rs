@@ -100,7 +100,7 @@ mod tests {
     use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
     use turborepo_microfrontends::TurborepoMfeConfig;
     use turborepo_repository::{
-        package_graph::PackageGraph, package_json::PackageJson, package_manager::PackageManager,
+        package_graph::PackageGraph, package_json::PackageJson, package_manager::JsPackageManager,
     };
 
     use super::{
@@ -137,8 +137,8 @@ mod tests {
         root.join_component("pnpm-workspace.yaml")
             .create_with_contents("packages:\n  - 'apps/*'\n  - 'apps/*/packages/*'\n")
             .unwrap();
-        PackageGraph::builder(root, package_json)
-            .with_package_manager(PackageManager::Pnpm)
+        turborepo_javascript::graph_builder(root, package_json)
+            .with_package_manager(JsPackageManager::pnpm())
             .build()
             .await
             .unwrap()
@@ -218,8 +218,8 @@ mod tests {
             "workspaces": ["apps/*"],
         }))
         .unwrap();
-        let graph = PackageGraph::builder(&root, root_manifest)
-            .with_package_manager(PackageManager::Pnpm)
+        let graph = turborepo_javascript::graph_builder(&root, root_manifest)
+            .with_package_manager(JsPackageManager::pnpm())
             .build()
             .await
             .unwrap();
@@ -245,9 +245,12 @@ mod tests {
             }
             fn discover_packages(
                 &self,
-            ) -> turborepo_repository::toolchain::DiscoverPackagesFuture<'_> {
+            ) -> Result<
+                turborepo_repository::toolchain::DiscoveredPackages,
+                turborepo_repository::toolchain::Error,
+            > {
                 let root = self.root.clone();
-                Box::pin(async move {
+                {
                     let aggregate = turborepo_repository::toolchain::DiscoveredPackage::aggregate(
                         "agg".to_string(),
                         root.join_components(&["agg", "package.json"]),
@@ -263,12 +266,15 @@ mod tests {
                             root,
                         )],
                     ))
-                })
+                }
             }
             fn discover_package_scopes(
                 &self,
-            ) -> turborepo_repository::toolchain::DiscoverPackageScopesFuture<'_> {
-                Box::pin(async { Ok(Default::default()) })
+            ) -> Result<
+                turborepo_repository::toolchain::DiscoveredPackageScopes,
+                turborepo_repository::toolchain::Error,
+            > {
+                Ok(Default::default())
             }
         }
 
@@ -279,7 +285,7 @@ mod tests {
                 r#"{"name":"root-app","packageManager":"npm@10.5.0","workspaces":[]}"#,
             )
             .unwrap();
-        let graph = PackageGraph::builder(
+        let graph = turborepo_javascript::graph_builder(
             &root,
             PackageJson::from_value(json!({
                 "name": "root-app",
@@ -288,7 +294,7 @@ mod tests {
             }))
             .unwrap(),
         )
-        .with_package_manager(PackageManager::Npm)
+        .with_package_manager(JsPackageManager::npm())
         .with_contributor(std::sync::Arc::new(AggregateContributor {
             root: root.clone(),
         }))
@@ -306,23 +312,6 @@ mod tests {
             resolve_port_for_directory(&graph, &root, &aggregate_src, &configs),
             Err(PortResolutionError::NoPackageJson)
         ));
-    }
-
-    #[test]
-    fn package_name_mapping_and_automatic_ports_are_preserved() {
-        let mapped = configs(
-            &["my-app"],
-            r#"{"applications":{"vercel-project":{"packageName":"my-app","development":{"local":{"port":3005}}}}}"#,
-        );
-        assert_eq!(resolve_port_for_package(&mapped, "my-app").unwrap(), 3005);
-
-        let automatic = configs(
-            &["web"],
-            r#"{"applications":{"web":{"development":{"local":{}}}}}"#,
-        );
-        let port = resolve_port_for_package(&automatic, "web").unwrap();
-        assert!((3000..=8000).contains(&port));
-        assert_eq!(resolve_port_for_package(&automatic, "web").unwrap(), port);
     }
 
     #[test]

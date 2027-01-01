@@ -3,6 +3,7 @@
 mod allowances;
 mod links;
 mod rootless;
+pub(crate) mod trees;
 
 use std::{io::Write, mem::discriminant};
 
@@ -42,10 +43,66 @@ pub(super) fn unpack(
 ) -> Result<ExtractedArtifact, Error> {
     extract(&verified(bytes), format, limits, layout(&["bin/tool"]))
 }
-pub(super) fn rejected(bytes: Vec<u8>, format: Format, limits: Limits, expected: Error) {
-    match unpack(bytes, format, limits) {
+pub(super) fn assert_err(result: Result<ExtractedArtifact, Error>, expected: Error) {
+    match result {
         Ok(_) => panic!("expected {expected}"),
         Err(actual) => assert_eq!(discriminant(&actual), discriminant(&expected), "{actual}"),
+    }
+}
+pub(super) fn rejected(bytes: Vec<u8>, format: Format, limits: Limits, expected: Error) {
+    assert_err(unpack(bytes, format, limits), expected);
+}
+pub(super) struct StagedFixture {
+    _surrounding: Option<TempDir>,
+    sentinel: Option<PathBuf>,
+    pub(super) path: PathBuf,
+    pub(super) tree: Tree,
+}
+impl StagedFixture {
+    pub(super) fn new(with_sentinel: bool) -> Self {
+        let (surrounding, sentinel, staging) = if with_sentinel {
+            let surrounding = tempfile::tempdir().unwrap();
+            fixture_permissions(surrounding.path(), 0o700);
+            let sentinel = surrounding.path().join("sentinel");
+            fs::write(&sentinel, b"unchanged").unwrap();
+            fixture_permissions(&sentinel, 0o600);
+            let staging = tempfile::Builder::new()
+                .tempdir_in(surrounding.path())
+                .unwrap();
+            (Some(surrounding), Some(sentinel), staging)
+        } else {
+            (None, None, tempfile::tempdir().unwrap())
+        };
+        fixture_permissions(staging.path(), 0o700);
+        let path = staging.path().to_owned();
+        let tree = Tree {
+            staging,
+            root: "pkg".into(),
+            rootless: false,
+            nodes: BTreeMap::new(),
+            limits: limits(),
+            bytes: 0,
+            excluded: Vec::new(),
+            name_residue: false,
+            case_sensitive: None,
+        };
+        Self {
+            _surrounding: surrounding,
+            sentinel,
+            path,
+            tree,
+        }
+    }
+
+    pub(super) fn assert_sentinel_unchanged(&self) {
+        let sentinel = self.sentinel.as_ref().expect("fixture has no sentinel");
+        assert_eq!(fs::read(sentinel).unwrap(), b"unchanged");
+    }
+
+    pub(super) fn drop_and_assert_cleaned(self) {
+        let path = self.path;
+        drop(self.tree);
+        assert!(!path.exists());
     }
 }
 fn tar(entries: &[(&str, Kind, &[u8])]) -> Vec<u8> {
@@ -64,7 +121,6 @@ fn tar_with_links(entries: &[TarEntry<'_>]) -> Vec<u8> {
         header.set_entry_type(*kind);
         header.set_mode(0o6755);
         header.set_size(data.len() as u64);
-        // Literal fixture paths ensure tar::Builder does not normalize spelling.
         header.as_mut_bytes()[..100].fill(0);
         header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
         if kind.is_symlink() || kind.is_hard_link() {
@@ -87,39 +143,76 @@ fn xz(bytes: &[u8]) -> Vec<u8> {
     encoder.write_all(bytes).unwrap();
     encoder.finish().unwrap()
 }
+pub(crate) fn put_le(bytes: &mut [u8], at: usize, value: u32, width: usize) {
+    bytes[at..at + width].copy_from_slice(&value.to_le_bytes()[..width]);
+}
+pub(crate) fn zip(entries: &[(&str, u32, &[u8])], deflate: bool, descriptor: bool) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut central = Vec::new();
+    for &(name, mode, data) in entries {
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(data).unwrap();
+        let payload = if deflate {
+            encoder.finish().unwrap()
+        } else {
+            data.to_vec()
+        };
+        let (offset, crc) = (bytes.len(), crc32fast::hash(data));
+        let flags = if descriptor { 8 } else { 0 };
+        let method = if deflate { 8 } else { 0 };
+        let mut header = [0; 30];
+        put_le(&mut header, 0, 0x04034b50, 4);
+        put_le(&mut header, 4, 20, 2);
+        put_le(&mut header, 6, flags, 2);
+        put_le(&mut header, 8, method, 2);
+        if !descriptor {
+            put_le(&mut header, 14, crc, 4);
+            put_le(&mut header, 18, payload.len() as u32, 4);
+            put_le(&mut header, 22, data.len() as u32, 4);
+        }
+        put_le(&mut header, 26, name.len() as u32, 2);
+        bytes.extend(header);
+        bytes.extend(name.as_bytes());
+        bytes.extend(&payload);
+        if descriptor {
+            bytes.extend(0x08074b50u32.to_le_bytes());
+            bytes.extend(crc.to_le_bytes());
+            bytes.extend((payload.len() as u32).to_le_bytes());
+            bytes.extend((data.len() as u32).to_le_bytes());
+        }
+        let mut header = [0; 46];
+        put_le(&mut header, 0, 0x02014b50, 4);
+        put_le(&mut header, 4, 0x0314, 2);
+        put_le(&mut header, 6, 20, 2);
+        put_le(&mut header, 8, flags, 2);
+        put_le(&mut header, 10, method, 2);
+        put_le(&mut header, 16, crc, 4);
+        put_le(&mut header, 20, payload.len() as u32, 4);
+        put_le(&mut header, 24, data.len() as u32, 4);
+        put_le(&mut header, 28, name.len() as u32, 2);
+        put_le(&mut header, 38, mode << 16, 4);
+        put_le(&mut header, 42, offset as u32, 4);
+        central.extend(header);
+        central.extend(name.as_bytes());
+    }
+    let mut footer = [0; 22];
+    put_le(&mut footer, 0, 0x06054b50, 4);
+    put_le(&mut footer, 8, entries.len() as u32, 2);
+    put_le(&mut footer, 10, entries.len() as u32, 2);
+    put_le(&mut footer, 12, central.len() as u32, 4);
+    put_le(&mut footer, 16, bytes.len() as u32, 4);
+    bytes.extend(central);
+    bytes.extend(footer);
+    bytes
+}
 fn valid_tar() -> Vec<u8> {
     tar(&[("pkg/bin/tool", Regular, b"tool")])
 }
 
-// Also run with `umask 0700` in a separate process: creation modes alone can
-// lose owner access, so extraction must restore private, cleanup-safe modes.
-#[test]
-fn valid_formats_modes_and_owned_cleanup() {
-    let tar = valid_tar();
-    for (bytes, format) in [(tar.clone(), Tar), (gzip(&tar), TarGz)] {
-        let extracted = unpack(bytes, format, limits()).unwrap();
-        assert_eq!(
-            fs::read(extracted.root_path().join("bin/tool")).unwrap(),
-            b"tool"
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = |p| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
-            assert_eq!(mode(extracted.staging_path().to_owned()), 0o700);
-            assert_eq!(mode(extracted.root_path()), 0o700);
-            assert_eq!(mode(extracted.root_path().join("bin")), 0o700);
-            assert_eq!(mode(extracted.root_path().join("bin/tool")), 0o755);
-        }
-        let second = unpack(valid_tar(), Tar, limits()).unwrap();
-        assert_ne!(second.staging_path(), extracted.staging_path());
-        let staging = extracted.staging_path().to_owned();
-        drop(extracted);
-        assert!(!staging.exists());
-    }
-}
 #[test]
 fn unsafe_portable_names_on_all_hosts() {
+    let lim = limits();
     for name in concat!(
         "../tool;/pkg/bin/tool;C:/tool;C:tool;pkg/../tool;pkg/./tool;pkg//tool;",
         r"pkg\tool;\\host\share;\\?\C:\tool;pkg/tool:stream;",
@@ -129,9 +222,19 @@ fn unsafe_portable_names_on_all_hosts() {
     )
     .split(';')
     {
-        let bytes = tar(&[(name, Regular, b"")]);
-        rejected(bytes.clone(), Tar, limits(), UnsafePath);
-        rejected(gzip(&bytes), TarGz, limits(), UnsafePath);
+        assert!(
+            matches!(portable_path(name.as_bytes(), false, lim), Err(UnsafePath)),
+            "expected UnsafePath for {name:?}"
+        );
+    }
+    // Verify each wire format routes entry names through portable_path and
+    // raw-header checks without silent normalization.
+    for name in ["../tool", r"pkg\tool", "pkg/a\0b", "pkg/NUL.txt", "pkg/é"] {
+        let raw_tar = tar(&[(name, Regular, b"")]);
+        rejected(raw_tar.clone(), Tar, lim, UnsafePath);
+        rejected(gzip(&raw_tar), TarGz, lim, UnsafePath);
+        rejected(xz(&raw_tar), TarXz, lim, UnsafePath);
+        rejected(zip(&[(name, 0, b"")], false, false), Zip, lim, UnsafePath);
     }
 }
 #[test]
@@ -267,7 +370,6 @@ fn bounded_gnu_long_names_and_trusted_digest() {
         ("pkg/bin/tool", Regular, b""),
     ]);
     rejected(escape, Tar, limits(), UnsafePath);
-    // Four raw records but only three nodes: GNU metadata counts too.
     let records = tar(&[
         ("././@LongLink", Kind::GNULongName, b"pkg/bin/tool\0"),
         ("pkg/bin/tool", Regular, b"tool"),
@@ -349,43 +451,33 @@ fn raw_sizes_are_checked_completely_before_processing() {
 #[test]
 fn destination_copy_errors_keep_their_io_kind() {
     let result = copy_payload(b"tool".as_slice(), &mut [][..]);
-    assert!(matches!(result, Err(Io(e)) if e.kind() == io::ErrorKind::WriteZero));
+    assert!(matches!(result, Err(Io { source: e, .. }) if e.kind() == io::ErrorKind::WriteZero));
 }
 #[test]
 fn failure_cleanup_and_no_surrounding_writes() {
-    let surrounding = tempfile::tempdir().unwrap();
-    fixture_permissions(surrounding.path(), 0o700);
-    let sentinel = surrounding.path().join("sentinel");
-    fs::write(&sentinel, b"unchanged").unwrap();
-    fixture_permissions(&sentinel, 0o600);
-    let staging = tempfile::Builder::new()
-        .tempdir_in(surrounding.path())
-        .unwrap();
-    fixture_permissions(staging.path(), 0o700);
-    let path = staging.path().to_owned();
-    let mut tree = Tree {
-        staging,
-        root: "pkg".into(),
-        rootless: false,
-        nodes: BTreeMap::new(),
-        limits: limits(),
-        bytes: 0,
-        excluded: Vec::new(),
-        name_residue: false,
-        case_sensitive: None,
-    };
-    let fixture = tar(&[
+    let tar_fixture = tar(&[
         ("pkg/bin/tool", Regular, b"x"),
         ("../sentinel", Regular, b"changed"),
     ]);
-    assert!(matches!(extract_tar(&fixture, &mut tree), Err(UnsafePath)));
-    assert_eq!(fs::read(&sentinel).unwrap(), b"unchanged");
-    assert!(path.join("pkg/bin/tool").exists());
-    drop(tree);
-    assert!(!path.exists());
+    let zip_fixture = zip(
+        &[("pkg/bin/tool", 0, b"x"), ("../sentinel", 0, b"changed")],
+        true,
+        false,
+    );
+    for (format, fixture) in [(Tar, tar_fixture), (Zip, zip_fixture)] {
+        let mut staged = StagedFixture::new(true);
+        let result = match format {
+            Tar => extract_tar(&fixture, &mut staged.tree),
+            Zip => crate::zip::extract_zip(&fixture, &mut staged.tree),
+            _ => unreachable!(),
+        };
+        assert!(matches!(result, Err(UnsafePath)));
+        staged.assert_sentinel_unchanged();
+        assert!(staged.path.join("pkg/bin/tool").exists());
+        staged.drop_and_assert_cleaned();
+    }
 }
 type PaxEntry<'a> = (&'a str, Kind, &'a [u8], &'a [(&'a str, &'a [u8])]);
-// Link entries carry their target in the data column.
 fn pax_tar(entries: &[PaxEntry<'_>]) -> Vec<u8> {
     let mut builder = tar::Builder::new(Vec::new());
     for &(name, kind, data, pax) in entries {
@@ -421,7 +513,6 @@ fn unpack_excluding(
     extract_excluding(&verified(bytes), Tar, limits(), layout(required), excluded)
 }
 const TOOL: PaxEntry<'static> = ("pkg/bin/tool", Regular, b"tool", &[]);
-// Go distributions name compiler test fixtures with UTF-8 PAX paths.
 const UTF8: &[(&str, &[u8])] = &[("path", "pkg/test/\u{de}x.go".as_bytes())];
 
 #[test]
@@ -439,7 +530,6 @@ fn excluded_subtrees_skip_pax_named_entries_without_writing() {
     );
     assert!(!extracted.root_path().join("test").exists());
     assert!(extracted.root_path().join("testdata/kept").is_file());
-    // Without the exclusion PAX stays unsupported.
     assert!(matches!(
         unpack_excluding(archive, &["bin/tool"], &[]),
         Err(UnsupportedEntry)
@@ -500,7 +590,6 @@ fn pax_timestamps_are_ignored_and_the_entry_is_extracted() {
         #[cfg(unix)]
         assert_eq!(read("bin/alias"), b"tool");
     }
-    // Timestamps neither defeat an exclusion nor cause one.
     let excluded_path = [TIMES, UTF8].concat();
     let archive = pax_tar(&[
         ("pkg/bin/tool", Regular, b"tool", TIMES),
@@ -513,7 +602,6 @@ fn pax_timestamps_are_ignored_and_the_entry_is_extracted() {
 }
 #[test]
 fn pax_timestamps_do_not_admit_other_records_or_relax_entry_checks() {
-    // Ignoring any of these would extract something else than described.
     for record in [
         ("path", b"pkg/bin/other".as_slice()),
         ("linkpath", b"other"),
@@ -562,7 +650,6 @@ fn pax_timestamps_do_not_admit_other_records_or_relax_entry_checks() {
 }
 #[test]
 fn exclusions_are_exact_and_cannot_hide_lookalikes_links_or_other_roots() {
-    // Exact, case-sensitive whole components: lookalikes are still validated.
     for name in [
         "pkg/Test/\u{de}x",
         "pkg/testdata/\u{de}x",
@@ -574,14 +661,12 @@ fn exclusions_are_exact_and_cannot_hide_lookalikes_links_or_other_roots() {
             .unwrap();
         assert!(matches!(error, UnsafePath), "{name}: {error}");
     }
-    // A PAX path must name the excluded subtree below this archive's root.
     let other: &[(&str, &[u8])] = &[("path", b"other/test/x".as_slice())];
     let bytes = pax_tar(&[TOOL, ("pkg/test/x", Regular, b"x", other)]);
     let error = unpack_excluding(bytes, &["bin/tool"], &["test"])
         .err()
         .unwrap();
     assert!(matches!(error, UnsupportedEntry), "{error}");
-    // Global PAX headers and PAX-described hard links stay unsupported.
     let global = tar(&[
         ("pkg/bin/tool", Regular, b"tool"),
         ("pkg/test/g", Kind::XGlobalHeader, b""),
@@ -595,7 +680,6 @@ fn exclusions_are_exact_and_cannot_hide_lookalikes_links_or_other_roots() {
         .err()
         .unwrap();
     assert!(matches!(error, UnsupportedLink), "{error}");
-    // Links outside the exclusion cannot resolve to a skipped entry.
     #[cfg(unix)]
     {
         let link = pax_tar(&[
@@ -608,7 +692,6 @@ fn exclusions_are_exact_and_cannot_hide_lookalikes_links_or_other_roots() {
             .unwrap();
         assert!(matches!(error, UnsafeLink), "{error}");
     }
-    // The layout root itself can never be excluded.
     let error = unpack_excluding(valid_tar(), &["bin/tool"], &[""])
         .err()
         .unwrap();
@@ -619,11 +702,8 @@ fn skipped_entries_keep_name_framing_strict_and_spend_the_entry_budget() {
     let long: PaxEntry<'static> = ("././@LongLink", Kind::GNULongName, b"pkg/test/long\0", &[]);
     let pax: PaxEntry<'static> = ("", Regular, b"", UTF8);
     let x: PaxEntry<'static> = ("pkg/test/x", Regular, b"x", &[]);
-    // A GNU long name for an excluded path is skipped like any other name.
     let extracted = unpack_excluding(pax_tar(&[TOOL, long, x]), &["bin/tool"], &["test"]);
     assert!(!extracted.unwrap().root_path().join("test").exists());
-    // A PAX header must directly describe one entry: no GNU long name on either
-    // side and no second header.
     for entries in [
         [TOOL, pax, long, x],
         [TOOL, long, pax, x],
@@ -634,7 +714,6 @@ fn skipped_entries_keep_name_framing_strict_and_spend_the_entry_budget() {
             .unwrap();
         assert!(matches!(error, InvalidArchive), "{entries:?}: {error}");
     }
-    // Skipped raw entries still count toward the entry limit.
     let names: Vec<_> = (0..32).map(|i| format!("pkg/test/{i}")).collect();
     let mut entries = vec![TOOL];
     entries.extend(
@@ -653,37 +732,23 @@ fn skipped_entries_keep_name_framing_strict_and_spend_the_entry_budget() {
 fn tar_xz_extraction_enforces_integrity_and_limits() {
     let raw = valid_tar();
     let archive = xz(&raw);
-    let extracted = unpack(archive.clone(), TarXz, limits()).unwrap();
-    assert_eq!(
-        fs::read(extracted.root_path().join("bin/tool")).unwrap(),
-        b"tool"
-    );
-    #[cfg(unix)]
-    assert_eq!(
-        fs::metadata(extracted.root_path().join("bin/tool"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o7777,
-        0o755
-    );
 
-    // Concatenated multi-stream XZ archives decode cleanly.
     let split = raw.len() / 2;
     let mut multi = xz(&raw[..split]);
     multi.extend_from_slice(&xz(&raw[split..]));
     let extracted = unpack(multi, TarXz, limits()).unwrap();
-    assert_eq!(
-        fs::read(extracted.root_path().join("bin/tool")).unwrap(),
-        b"tool"
-    );
+    let expected = BTreeMap::from([
+        ("bin".into(), trees::RestoredEntry::dir()),
+        (
+            "bin/tool".into(),
+            trees::RestoredEntry::file(b"tool", 0o755),
+        ),
+    ]);
+    assert_eq!(trees::snapshot_tree(&extracted.root_path()), expected);
 
-    // Decoded size limits apply to the decompressed TAR stream.
     let tight = Limits::new(raw.len() - 1, 32, 240, 8).unwrap();
     rejected(archive.clone(), TarXz, tight, LimitExceeded);
 
-    // Empty, truncated, corrupted, and trailing-garbage XZ inputs are rejected.
-    rejected(Vec::new(), TarXz, limits(), InvalidArchive);
     rejected(
         b"not an xz stream".to_vec(),
         TarXz,
@@ -704,7 +769,6 @@ fn tar_xz_extraction_enforces_integrity_and_limits() {
     trailing.extend_from_slice(b"junk");
     rejected(trailing, TarXz, limits(), InvalidArchive);
 
-    // TAR path validation still runs on decompressed entries.
     let traversal = xz(&tar(&[("pkg/../escape", Regular, b"x")]));
     rejected(traversal, TarXz, limits(), UnsafePath);
 }

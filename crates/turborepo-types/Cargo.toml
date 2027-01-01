@@ -14,14 +14,12 @@ workspace = true
 [dependencies]
 biome_deserialize = { workspace = true }
 biome_deserialize_macros = { workspace = true }
-globwalk = { version = "0.1.0", path = "../turborepo-globwalk" }
+globwalk = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-ts-rs = { workspace = true }
 turbopath = { workspace = true }
-turborepo-errors = { workspace = true }
 turborepo-secret = { workspace = true }
+turborepo-spanned = { workspace = true }
 turborepo-task-id = { workspace = true }
-wax = { workspace = true }

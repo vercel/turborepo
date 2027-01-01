@@ -1,18 +1,20 @@
-use std::{os::unix::fs::MetadataExt, path::Path, sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use notify::{EventHandler, PollWatcher, RecursiveMode, Watcher};
 use tokio::sync::{mpsc, oneshot};
-use tracing::{debug, warn};
+use tracing::warn;
 use turbopath::AbsoluteSystemPathBuf;
 
 use crate::{
     SubscriptionRegistry, WatchError, WatchIgnore, WatcherControl,
     backend::{
-        WatchHandle, allow_all_control_parents, prepare_cookie_dir,
-        recursive::{RecursivePolicy, RecursiveStarted, start_recursive},
+        WatchHandle, prepare_cookie_dir,
+        recursive::{ControlWatchPolicy, RecursivePolicy, RecursiveStarted, start_recursive},
     },
     fsevent::FsEventWatcher,
 };
+
+const CONTROL_FILE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 pub(crate) type ControlReceiver = ();
 
@@ -69,7 +71,7 @@ pub(crate) async fn start(
     registry: Arc<SubscriptionRegistry>,
     _watch_control_rx: ControlReceiver,
 ) -> Result<StartedWatcher, WatchError> {
-    prepare_cookie_dir(&cookie_dir).await?;
+    prepare_cookie_dir(&watch_root, &cookie_dir).await?;
     let fsevents = match start_attempt(
         MacOsBackend::Fsevents,
         watch_root.clone(),
@@ -87,7 +89,7 @@ pub(crate) async fn start(
         "FSEvents failed during file-watcher startup: {fsevents}. Falling back to filesystem \
          polling, which may use additional CPU and I/O"
     );
-    prepare_cookie_dir(&cookie_dir).await?;
+    prepare_cookie_dir(&watch_root, &cookie_dir).await?;
     start_attempt(
         MacOsBackend::Poll,
         watch_root,
@@ -145,25 +147,33 @@ fn policy_for(backend: MacOsBackend) -> RecursivePolicy {
         MacOsBackend::Fsevents => RecursivePolicy {
             watch_ancestors: false,
             ignore_startup_errors: false,
-            allow_control_parent: shares_device_with_root,
+            control_watch: ControlWatchPolicy::ExactPaths {
+                poll_interval: CONTROL_FILE_POLL_INTERVAL,
+            },
         },
         MacOsBackend::Poll => RecursivePolicy {
             watch_ancestors: false,
             ignore_startup_errors: true,
-            allow_control_parent: allow_all_control_parents,
+            control_watch: ControlWatchPolicy::ExactPaths {
+                poll_interval: CONTROL_FILE_POLL_INTERVAL,
+            },
         },
     }
 }
 
-fn shares_device_with_root(repo_root: &Path, control: &Path, parent: &Path) -> bool {
-    let root_device = std::fs::metadata(repo_root).map(|metadata| metadata.dev());
-    let parent_device = std::fs::metadata(parent).map(|metadata| metadata.dev());
-    if matches!((root_device, parent_device), (Ok(root), Ok(parent)) if root != parent) {
-        debug!(
-            path = %control.display(),
-            "skipping cross-device Git control watch"
-        );
-        return false;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_backends_watch_external_controls_by_exact_path() {
+        assert!(matches!(
+            policy_for(MacOsBackend::Fsevents).control_watch,
+            ControlWatchPolicy::ExactPaths { .. }
+        ));
+        assert!(matches!(
+            policy_for(MacOsBackend::Poll).control_watch,
+            ControlWatchPolicy::ExactPaths { .. }
+        ));
     }
-    true
 }

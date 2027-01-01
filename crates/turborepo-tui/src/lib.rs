@@ -5,6 +5,8 @@ mod app;
 mod clipboard;
 mod debouncer;
 pub mod event;
+#[cfg(test)]
+mod event_invariants_test;
 mod handle;
 mod input;
 mod keymap;
@@ -14,7 +16,7 @@ pub mod panic_handler;
 mod popup;
 mod preferences;
 mod run;
-pub mod scroll;
+mod scroll;
 mod search;
 mod size;
 mod spinner;
@@ -28,36 +30,16 @@ mod view;
 use clipboard::copy_to_clipboard;
 use debouncer::Debouncer;
 use event::{Event, TaskResult};
-pub use handle::{AppReceiver, TuiSender};
+use handle::AppReceiver;
+pub use handle::TuiSender;
 use input::InputOptions;
-pub use pane::TerminalPane;
 pub use panic_handler::restore_terminal_best_effort;
-pub use run::{run_app, spawn_run_app, terminal_big_enough};
+pub use run::{spawn_run_app, terminal_big_enough};
 use size::SizeInfo;
-pub use table::TaskTable;
-pub use term_output::TerminalOutput;
+use term_output::TerminalOutput;
 pub use tui_sink::TuiSink;
 
 const PANE_LEFT_PADDING_WITH_SIDEBAR: u16 = 1;
-
-// Re-export documentation for panic handler integration:
-//
-// ## Panic Recovery
-//
-// The [`restore_terminal_best_effort`] function should be called from your
-// panic handler if using the terminal UI. It will restore terminal state (raw
-// mode, alternate screen, mouse capture) only if the terminal UI was active,
-// making panic messages visible. This is a best-effort operation that ignores
-// all errors since we're already in a panic context.
-//
-// Example usage in a panic handler:
-// ```ignore
-// pub fn panic_handler(panic_info: &std::panic::PanicHookInfo) {
-//     // Restore terminal first so panic message is visible
-//     turborepo_tui::restore_terminal_best_effort();
-//     // ... rest of panic handling
-// }
-// ```
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -70,7 +52,7 @@ pub enum Error {
     #[error("Unable to write to stdin for '{name}': {e}")]
     Stdin { name: String, e: std::io::Error },
     #[error(transparent)]
-    Io(#[from] std::io::Error),
+    Io(turbopath::IoError),
     #[error("Unable to persist preferences.")]
     Preferences(#[from] preferences::Error),
     #[error(transparent)]

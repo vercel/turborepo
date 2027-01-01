@@ -1,6 +1,3 @@
-//! The query engine: lazily built indexes, traversal primitives, and evaluation
-//! of parsed expressions.
-
 use std::{
     collections::{HashMap, HashSet},
     sync::{Mutex, OnceLock},
@@ -77,8 +74,6 @@ pub struct Engine<'g, G: GraphView> {
     members: OnceLock<MembershipIndex<'g>>,
     inputs: OnceLock<InputIndex<'g>>,
     uncertain: OnceLock<Vec<NodeId>>,
-    /// Scopes of covered first-party uncertainties (see
-    /// [`Engine::covered_scopes`]).
     #[allow(clippy::type_complexity)]
     covered: OnceLock<Vec<(NodeId, String, String, Option<Glob>)>>,
     queues: Mutex<Vec<Vec<u32>>>,
@@ -207,9 +202,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
         })
     }
 
-    /// The scopes of covered first-party uncertainties: `(node, dir, pattern,
-    /// glob)`, with `None` for an invalid pattern (it then covers
-    /// everything below `dir`, conservative).
     fn covered_scopes(&self) -> &[(NodeId, String, String, Option<Glob>)] {
         self.covered.get_or_init(|| {
             let mut out = Vec::new();
@@ -312,6 +304,7 @@ impl<'g, G: GraphView> Engine<'g, G> {
                         kind: u.kind,
                         line: u.line,
                         detail: u.detail.to_owned(),
+                        assumption: u.assumption,
                         scope,
                         disposition,
                     });
@@ -351,7 +344,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
             .unwrap_or_else(|| vec![NONE; self.g.node_count() as usize])
     }
 
-    /// Returns a parent array; every entry touched must be listed in `touched`.
     fn put_parents(&self, mut p: Vec<u32>, touched: &[u32]) {
         for &t in touched {
             p[t as usize] = NONE;
@@ -362,10 +354,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(p);
     }
-
-    // ---------------------------------------------------------------------------------
-    // Traversal primitives
-    // ---------------------------------------------------------------------------------
 
     fn closure(&self, adj: &Adjacency, seeds: &NodeSet, depth: Option<u32>) -> NodeSet {
         let filter = self.opts.traversal;
@@ -403,10 +391,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
         self.closure(self.reverse(), x, depth)
     }
 
-    /// Multi-source BFS over `adj` from `seeds`, recording in `parent` the node
-    /// each visited node was reached from (seeds point to themselves).
-    /// Stops early when `stop` returns true for a newly reached node,
-    /// returning it. `q` ends up holding every visited node.
     fn bfs_parents(
         &self,
         adj: &Adjacency,
@@ -418,16 +402,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
         self.bfs_parents_with(adj, self.opts.traversal, seeds, parent, q, stop, false, &[])
     }
 
-    /// [`Engine::bfs_parents`] over the edges `filter` accepts.
-    ///
-    /// `own_tests`: `adj` is the reverse adjacency and the walk looks for the
-    /// entries a change reaches. An edge that only the tests of its source's
-    /// own package have ([`EdgeAttr::is_test`]) then carries the change to the
-    /// source for those tests alone: after everything else is reached, the
-    /// walk goes on from such a source up its module tree (`mod` and `embed`
-    /// edges) to the roots of the crates it is compiled into, and stops
-    /// there. What depends on one of those files another way is not reached
-    /// through them.
     #[allow(clippy::too_many_arguments)]
     fn bfs_parents_with(
         &self,
@@ -441,7 +415,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
         test_seeds: &[NodeId],
     ) -> Option<NodeId> {
         let all = filter.is_all();
-        // The sources of test-only edges, with the node each was reached from.
         let mut own: Vec<(u32, u32)> = test_seeds.iter().map(|s| (s.0, s.0)).collect();
         for s in seeds {
             if parent[s.index()] == NONE {
@@ -471,8 +444,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
                 }
             }
         }
-        // Everything a change reaches whatever runs it is reached. What is left
-        // is reached as test code of its own crate.
         let mut head = q.len();
         for (t, n) in own {
             if parent[t as usize] == NONE {
@@ -591,10 +562,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
         }
     }
 
-    // ---------------------------------------------------------------------------------
-    // affected
-    // ---------------------------------------------------------------------------------
-
     /// Calls `f(node, probe)` for every probe matched by adding (or deleting)
     /// `path`: the path itself or one of its ancestor directories.
     pub fn match_probes(&self, path: &str, f: &mut dyn FnMut(NodeId, &str)) {
@@ -657,7 +624,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
                 }
             });
         } else {
-            // (The index matches the path against every pattern of its directories.)
             self.membership_index().matches(path, |n, d, pattern| {
                 if d == parent && pattern == pattern_of_name {
                     f(n, d, pattern);
@@ -682,8 +648,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
         if self.g.has_lookups() {
             let mut globs: HashMap<String, Option<Glob>> = HashMap::new();
             for (dir, rest) in crate::index::dir_splits(path) {
-                // Views usually list a directory's memberships grouped by pattern; remember
-                // the verdict for the previous pattern so each run is matched once.
                 let mut last: Option<(String, bool)> = None;
                 self.g.membership_lookup(dir, &mut |n, d, pat| {
                     let hit = match &last {
@@ -707,11 +671,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
         }
     }
 
-    /// Whether `path` is an own-files membership hub.
-    ///
-    /// The shard stores `#members:… (own files)`. The composed node path is
-    /// that id with the leading `#` removed (`members:… (own files)`), or
-    /// the same name under a package directory.
     fn own_files_hub(path: &str) -> bool {
         path.ends_with(" (own files)")
             && path.split('/').any(|part| {
@@ -740,13 +699,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
         }
     }
 
-    /// Seeds for a change set: node → first cause. Also returns unmatched
-    /// changes. With `after_change`, deleted paths also match probes
-    /// ([`AffectedOptions::after_change`]). `filter`: the traversal filter
-    /// of the evaluation pass (importers of changed packages are seeded
-    /// over the edges it accepts). When the caller has a separate test walk,
-    /// hand it edits confined to the test build. Do not mark them seen: a
-    /// second, ordinary cause on the same node still has to reach consumers.
     pub(crate) fn seeds(
         &self,
         changes: &ChangeSet,
@@ -768,23 +720,26 @@ impl<'g, G: GraphView> Engine<'g, G> {
             let node = g.node_by_path(&c.path);
             match c.kind {
                 ChangeKind::Modified | ChangeKind::Added => {
-                    // An "added" path that is already a node means the graph is stale; treat
-                    // it as modified (conservative).
                     if let Some(n) = node {
                         matched = true;
-                        if c.kind == ChangeKind::Modified
-                            && changes.test_only.contains(&n)
-                            && let Some(own) = test_seeds.as_deref_mut()
-                        {
-                            own.push(n);
-                        } else {
-                            add(
+                        match (
+                            c.kind,
+                            changes.source_edits.get(&n),
+                            test_seeds.as_deref_mut(),
+                        ) {
+                            (ChangeKind::Modified, Some(crate::SourceEdit::Text), _) => {}
+                            (
+                                ChangeKind::Modified,
+                                Some(crate::SourceEdit::Tests | crate::SourceEdit::TestBody),
+                                Some(own),
+                            ) => own.push(n),
+                            _ => add(
                                 n,
                                 &|| Cause::Modified {
                                     path: c.path.clone(),
                                 },
                                 &mut seeds,
-                            );
+                            ),
                         }
                     }
                 }
@@ -813,9 +768,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
                         &mut seeds,
                     );
                 }),
-                // On a graph built after the change, a file that resolved to the deleted path
-                // now probes it (or falls back to a later candidate after probing it). On a
-                // "before" graph a deleted path was present, so no probe can name it.
                 ChangeKind::Deleted if after_change => self.match_probes(&c.path, &mut |n, _| {
                     matched = true;
                     add(
@@ -828,15 +780,12 @@ impl<'g, G: GraphView> Engine<'g, G> {
                 }),
                 ChangeKind::Deleted | ChangeKind::Modified => {}
             }
-            // What was looked for below the path ([`Engine::match_probes_below`]).
             if c.kind != ChangeKind::Deleted || after_change {
                 self.match_probes_below(&c.path, &mut |n, probe| {
                     matched = true;
                     add(n, &|| below_cause(c, probe), &mut seeds);
                 });
             }
-            // Config inputs: any change to a file that a resolution read (but for the
-            // readers the caller found untouched by this change, `ChangeSet::spared`).
             let spared: Option<&Vec<NodeId>> = changes
                 .spared
                 .iter()
@@ -860,9 +809,25 @@ impl<'g, G: GraphView> Engine<'g, G> {
                     &mut seeds,
                 );
             });
-            // Covered uncertainty: any change inside a scope (its contents, added or
-            // deleted files) can change what the reference reads.
             self.match_scopes(&c.path, &mut |n, dir, pattern| {
+                // Reading a directory observes its listing. A truncated
+                // listing is not evidence of a byte read of every descendant.
+                if (changes.text_edit(g, c) || changes.test_body_edit(g, c))
+                    && g.uncertainties(n)
+                        .filter(|u| {
+                            u.scope.is_some_and(|scope| {
+                                crate::mem::normalize(scope.dir) == dir && scope.pattern == pattern
+                            })
+                        })
+                        .all(|u| {
+                            u.span.is_some()
+                                && g.out_edges(n).any(|edge| {
+                                    edge.span == u.span && edge.attr.kind() == RefKind::FsReadDir
+                                })
+                        })
+                {
+                    return;
+                }
                 matched = true;
                 add(
                     n,
@@ -894,8 +859,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
                 unmatched.push(c.clone());
             }
         }
-        // Directories the change made or removed: the lookups that asked for one by
-        // name.
         for c in &changes.dirs {
             self.match_dir(&c.path, &mut |n, dir, pattern| {
                 add(
@@ -910,8 +873,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
                 );
             });
         }
-        // Nodes the caller seeds directly; those only type resolution observes, when
-        // the pass follows type-only edges.
         let types = !filter.exclude_flags.contains(RefFlags::TYPE_ONLY);
         let typed = changes.type_seeds.iter().filter(|_| types);
         for (n, cause) in changes.seeds.iter().chain(typed) {
@@ -935,21 +896,51 @@ impl<'g, G: GraphView> Engine<'g, G> {
             }
         }
         if !changes.scoped.is_empty() {
-            // Per changed package: the importers it changed for. A package's own nodes are
-            // seeded only when it is traced (more than its opaque node); otherwise the
-            // linking files of the listed importers are.
             let np = g.package_count() as usize;
-            let mut scope: Vec<Option<Vec<bool>>> = vec![None; np];
+            enum ScopeSet {
+                Shared(usize),
+                Owned(std::collections::HashSet<u32>),
+            }
+            impl ScopeSet {
+                fn contains(&self, sets: &[std::collections::HashSet<u32>], id: u32) -> bool {
+                    match self {
+                        ScopeSet::Shared(index) => sets[*index].contains(&id),
+                        ScopeSet::Owned(set) => set.contains(&id),
+                    }
+                }
+            }
+            let mut scope: Vec<Option<ScopeSet>> = (0..np).map(|_| None).collect();
+            let mut sets: Vec<std::collections::HashSet<u32>> = Vec::new();
+            let mut set_by_ptr: std::collections::HashMap<usize, usize> =
+                std::collections::HashMap::new();
             for s in &changes.scoped {
+                let ptr = s.importers.as_ptr() as usize;
+                let idx = match set_by_ptr.get(&ptr) {
+                    Some(&idx) => idx,
+                    None => {
+                        let set = s.importers.iter().map(|i| i.0).collect();
+                        sets.push(set);
+                        let idx = sets.len() - 1;
+                        set_by_ptr.insert(ptr, idx);
+                        idx
+                    }
+                };
                 let Some(slot) = scope.get_mut(s.package.0 as usize) else {
                     continue;
                 };
-                let set = slot.get_or_insert_with(|| vec![false; np]);
-                for i in &s.importers {
-                    if let Some(b) = set.get_mut(i.0 as usize) {
-                        *b = true;
+                *slot = Some(match slot.take() {
+                    None => ScopeSet::Shared(idx),
+                    Some(ScopeSet::Shared(prev)) if prev == idx => ScopeSet::Shared(idx),
+                    Some(ScopeSet::Shared(prev)) => {
+                        let mut merged = sets[prev].clone();
+                        merged.extend(sets[idx].iter().copied());
+                        ScopeSet::Owned(merged)
                     }
-                }
+                    Some(ScopeSet::Owned(mut set)) => {
+                        set.extend(sets[idx].iter().copied());
+                        ScopeSet::Owned(set)
+                    }
+                });
             }
             let mut members: Vec<Vec<NodeId>> = vec![Vec::new(); np];
             for i in 0..g.node_count() {
@@ -960,8 +951,8 @@ impl<'g, G: GraphView> Engine<'g, G> {
                 }
             }
             let rev = self.reverse();
-            for (p, importers) in scope.iter().enumerate() {
-                let Some(importers) = importers else { continue };
+            for (p, slot) in scope.iter().enumerate() {
+                let Some(importers) = slot else { continue };
                 let package = PackageId(p as u32);
                 let traced = members[p].iter().any(|&n| g.lang(n).is_some());
                 for &n in &members[p] {
@@ -971,7 +962,7 @@ impl<'g, G: GraphView> Engine<'g, G> {
                     let (srcs, attrs) = rev.neighbors(n);
                     for (&s, &a) in srcs.iter().zip(attrs) {
                         let s = NodeId(s);
-                        if filter.accepts(a) && importers[g.package(s).0 as usize] {
+                        if filter.accepts(a) && importers.contains(&sets, g.package(s).0) {
                             add(s, &|| Cause::Package { package }, &mut seeds);
                         }
                     }
@@ -1011,13 +1002,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
         self.affected_with(changes, entries, opts, None).0
     }
 
-    /// One evaluation pass of [`Engine::affected_with`]
-    /// (`crate::barrel::modes`) over the edges `filter` accepts:
-    /// [`Engine::affected`] with export-level tracing through barrel
-    /// files and erased-equal files. Modified [`crate::barrel::Candidate`]s and
-    /// [`crate::barrel::Barrels::erased`] files that nothing else seeds are
-    /// skipped for entries that cannot observe their change (see
-    /// [`crate::barrel`]).
     pub(crate) fn affected_pass(
         &self,
         changes: &ChangeSet,
@@ -1036,8 +1020,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
             filter,
             (!task_mode).then_some(&mut test_seeds),
         );
-        // Task mode (`crate::taskmode`): a byte read carries the read file's own change
-        // one hop, and the walk skips byte reads and listing-only links.
         let base = filter;
         let filter = if task_mode {
             let mut seeded = NodeSet::from_iter_in(g.node_count(), seeds.iter().map(|s| s.0));
@@ -1060,8 +1042,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
 
         let mut parent = self.take_parents();
         let mut q = self.take_queue();
-        // A task is not the test of a crate: it has the test code of every
-        // crate it builds.
         let own_tests = !task_mode;
         self.bfs_parents_with(
             rev,
@@ -1083,7 +1063,11 @@ impl<'g, G: GraphView> Engine<'g, G> {
                 witness.reverse();
                 let first = witness[0];
                 let cause = cause_of.get(&first.0).map(|c| (*c).clone()).or_else(|| {
-                    changes.test_only.contains(&first).then(|| Cause::Modified {
+                    matches!(
+                        changes.source_edits.get(&first),
+                        Some(crate::SourceEdit::Tests | crate::SourceEdit::TestBody)
+                    )
+                    .then(|| Cause::Modified {
                         path: g.path(first).to_owned(),
                     })
                 });
@@ -1112,7 +1096,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
             _ => crate::barrel::PruneReport::default(),
         };
 
-        // Entries the change reaches only through modules they replace with a mock.
         if let Some(b) = barrels.filter(|b| b.mocks) {
             let nodes: Vec<NodeId> = seeds
                 .iter()
@@ -1132,10 +1115,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
         }
 
         if opts.policy != Policy::Ignore {
-            // Sites whose open records all are entry-resolved
-            // (`GraphView::is_entry_resolved`) only count for entries outside
-            // `resolved_entries`; every other site counts for every entry that
-            // reaches it.
             let exempt = g.resolved_entries();
             let mut uncertain: Vec<NodeId> = Vec::new();
             let mut per_entry: Vec<NodeId> = Vec::new();
@@ -1187,7 +1166,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
                         && !is_affected.contains(n)
                         && !exempt.is_some_and(|x| x.contains(n))
                     {
-                        // An entry both passes reach keeps the first pass's site.
                         is_affected.insert(n);
                         let mut witness = Self::chain(&parent, n);
                         witness.reverse();
@@ -1214,8 +1192,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
             }
         }
         self.put_queue(q);
-        // A pass without type-only edges: which entries the change reaches only through
-        // them.
         if barrels.is_some() && base != self.opts.traversal {
             let nodes: Vec<NodeId> = seeds
                 .iter()
@@ -1243,10 +1219,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
         };
         (report, pruned)
     }
-
-    // ---------------------------------------------------------------------------------
-    // Filters
-    // ---------------------------------------------------------------------------------
 
     /// Nodes of `x` that are the target of at least one edge accepted by `f`
     /// whose source is also in `x`. This is how `kind`, `phase` and `flags`
@@ -1289,10 +1261,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
             })
             .collect())
     }
-
-    // ---------------------------------------------------------------------------------
-    // Evaluation
-    // ---------------------------------------------------------------------------------
 
     /// Parses and evaluates a query.
     pub fn query(&self, src: &str) -> Result<QueryResult, QueryError> {
@@ -1512,7 +1480,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
             .collect()
     }
 
-    // Invariant: the parser checked the function's arity.
     #[allow(clippy::expect_used)]
     fn call(
         &self,
@@ -1778,7 +1745,6 @@ pub const FUNCTIONS: &[&str] = &[
     "deleted",
 ];
 
-/// The cause of a node that looked for `probe` below the changed path of `c`.
 fn below_cause(c: &Change, probe: &str) -> Cause {
     match c.kind {
         ChangeKind::Added => Cause::Probe {
@@ -1837,7 +1803,6 @@ mod tests {
         b.membership(web, "apps/web", "**");
         let own = b.file("#members:** (own files)");
         b.membership(own, "", "**");
-        // The composed graph renders the hub without the leading `#`.
         let rendered = b.file("members:** (own files)");
         b.membership(rendered, "", "**");
         let plain = b.file("#members:**");
@@ -1852,7 +1817,6 @@ mod tests {
             out.sort();
             out
         };
-        // The directory is gone from the walk; the recursive matcher still covers it.
         assert_eq!(
             hits("scripts/only.js"),
             [
@@ -1861,7 +1825,6 @@ mod tests {
                 "members:** (own files)"
             ]
         );
-        // A nested workspace package is not an own file. A plain `**` still matches.
         assert_eq!(
             hits("apps/web/src/index.ts"),
             ["#members:**", "apps/web/#members:apps/web/** (own files)"]

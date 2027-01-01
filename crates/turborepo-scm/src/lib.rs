@@ -4,6 +4,7 @@
 //! Turborepo's library for interacting with source control management (SCM).
 //! Currently we only support git. We use SCM for finding changed files,
 //! for getting the previous version of a lockfile, and for hashing files.
+#![allow(clippy::disallowed_macros)]
 
 use std::{
     backtrace::{self, Backtrace},
@@ -12,7 +13,7 @@ use std::{
     io::Read,
     path::PathBuf,
     process::Child,
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 
 use thiserror::Error;
@@ -22,39 +23,52 @@ use turbopath::{
     RelativeUnixPathBuf,
 };
 
+mod anchored_path;
 pub(crate) mod crlf;
 mod env_local;
 mod file_hash_mode;
 #[cfg(test)]
 mod file_hash_mode_tests;
 pub mod git;
+mod git_base;
 mod git_cli;
 mod git_state;
 mod hash_object;
 mod ignore_snapshot;
+pub mod input_matching;
+pub mod input_selection;
 mod ls_tree;
 pub mod manual;
 mod oid_hash;
 pub mod package_deps;
+pub mod parallel;
 mod repo_index;
 pub mod slowest_files;
+pub mod source_view;
 mod status;
 pub mod worktree;
 
+#[cfg(test)]
+mod content_hash_parity_tests;
 #[cfg(test)]
 mod git_index_regression_tests;
 mod git_path;
 #[cfg(test)]
 mod input_selection_differential_tests;
 #[cfg(test)]
+mod input_selection_proptest;
+#[cfg(test)]
 mod symlink_inputs_tests;
 #[cfg(test)]
 mod test_utils;
 
+pub use anchored_path::{GitPath, PackagePath, RepoPath};
 pub use file_hash_mode::FileHashMode;
+pub use git_base::GitBase;
 pub use git_cli::GitCli;
 pub use git_state::{GitState, LazyGitState};
 pub use ignore_snapshot::{IgnoreSnapshot, IgnoreWalk};
+pub use input_selection::{HashPolicy, InputSpec, SelectedFiles};
 pub use oid_hash::OidHash;
 pub use package_deps::FileHashMethod;
 pub use repo_index::RepoGitIndex;
@@ -72,8 +86,14 @@ pub enum Error {
     GitRequired(AbsoluteSystemPathBuf),
     #[error("Git command failed due to unsupported version. Upgrade to git 2.18 or newer: {0}")]
     GitVersion(String),
-    #[error("I/O error: {0}")]
-    Io(#[from] std::io::Error, #[backtrace] backtrace::Backtrace),
+    #[error("I/O error: {source}")]
+    Io {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+        #[backtrace]
+        backtrace: backtrace::Backtrace,
+    },
     #[error("I/O error while hashing {path}: {source}")]
     HashFile {
         path: AbsoluteSystemPathBuf,
@@ -84,6 +104,8 @@ pub enum Error {
     },
     #[error("Path error: {0}")]
     Path(#[from] PathError, #[backtrace] backtrace::Backtrace),
+    #[error("{0}")]
+    BaseUnknown(String, #[backtrace] backtrace::Backtrace),
     #[error("Could not find git binary")]
     GitBinaryNotFound(#[from] which::Error),
     #[error("encoding error: {0}")]
@@ -113,15 +135,10 @@ pub enum Error {
 pub type GitHashes = HashMap<RelativeUnixPathBuf, OidHash>;
 
 fn is_os_resource_error(e: &std::io::Error) -> bool {
-    matches!(
-        e.raw_os_error(),
-        Some(24) // EMFILE: too many open files
-        | Some(12) // ENOMEM: out of memory
-    )
+    matches!(e.raw_os_error(), Some(24) | Some(12))
 }
 
 fn walk_error_is_resource_exhaustion(e: &globwalk::WalkError) -> bool {
-    // Walk the error source chain looking for an underlying io::Error.
     let mut source: Option<&dyn std::error::Error> = Some(e);
     while let Some(err) = source {
         if let Some(io_err) = err.downcast_ref::<std::io::Error>()
@@ -131,8 +148,6 @@ fn walk_error_is_resource_exhaustion(e: &globwalk::WalkError) -> bool {
         }
         source = err.source();
     }
-    // wax wraps errors in ways that can break the downcast chain.
-    // Fall back to checking the Display string.
     let msg = e.to_string();
     msg.contains("Too many open files") || msg.contains("os error 24")
 }
@@ -155,7 +170,7 @@ impl Error {
     /// many open files) where a fallback to manual hashing would also fail.
     pub fn is_resource_exhaustion(&self) -> bool {
         match self {
-            Error::Io(e, _) => is_os_resource_error(e),
+            Error::Io { source: e, .. } => is_os_resource_error(e),
             Error::HashFile { source, .. } => is_os_resource_error(source),
             Error::Walk(e) => walk_error_is_resource_exhaustion(e),
             _ => false,
@@ -170,12 +185,7 @@ impl Error {
 fn read_git_error_to_string<R: Read>(stderr: &mut R) -> Option<String> {
     let mut buf = String::new();
     let bytes_read = stderr.read_to_string(&mut buf).ok()?;
-    if bytes_read > 0 {
-        // something failed with git, report that error
-        Some(buf)
-    } else {
-        None
-    }
+    if bytes_read > 0 { Some(buf) } else { None }
 }
 
 pub(crate) fn wait_for_success<R: Read, T>(
@@ -186,29 +196,13 @@ pub(crate) fn wait_for_success<R: Read, T>(
     parse_result: Result<T, Error>,
 ) -> Result<T, Error> {
     if let Err(parse_err) = parse_result {
-        // In this case, we don't care about waiting for the child to exit,
-        // we need to kill it. It's possible that we didn't read all of the output,
-        // or that the child process doesn't know to exit.
-        // For good measure close off `stdin`
         child.stdin.take();
         match child.kill() {
             Ok(()) => {
-                // If we successfully sent the signal, then we wait for process to exit
-                // Do not error if wait fails as that can indicate the pid has already been
-                // reaped.
                 child.wait().ok();
             }
             Err(e) => {
                 debug!("failed to kill git process: {e}");
-                // There are exactly 3 reasons why killing a child could fail:
-                // - Invalid signal number (Unix only, would indicate Rust stdlib is faulty)
-                // - Insufficient permission (Windows + Unix) (Not sure how this could happen
-                //   given we're talking about a child process)
-                // - Process has already exited (Windows + Unix)
-                // The final option is by far the most likely in which case `try_call` is a
-                // nonblocking option that will reap the child pid if it has
-                // already exited. We use this over `wait` to avoid blocking on a process
-                // exiting which possibly did not receive our kill signal.
                 child.try_wait().ok();
             }
         };
@@ -230,13 +224,14 @@ pub(crate) fn wait_for_success<R: Read, T>(
         );
         return Err(Error::Git(err_text, Backtrace::capture()));
     }
-    // TODO: if we've successfully parsed the output, but the command is hanging for
-    // some reason, we will currently block forever.
-    let exit_status = child.wait()?;
+    let exit_status = child.wait().map_err(|source| crate::Error::Io {
+        operation: "wait_for_success",
+        source,
+        backtrace: std::backtrace::Backtrace::capture(),
+    })?;
     if exit_status.success() {
         return parse_result;
     }
-    // We successfully parsed, but the command failed.
     let stderr_output = read_git_error_to_string(stderr);
     let stderr_text = stderr_output
         .map(|stderr| format!(" stderr: {stderr}"))
@@ -262,13 +257,9 @@ pub struct GitRepo {
     attrs: OnceLock<Option<crlf::GitAttrs>>,
     github_actions_remote_base_ref_fallback: bool,
     file_hash_mode: FileHashMode,
-    /// Optional recorder for the slowest-to-hash files. Set by long-running
-    /// consumers (the file watcher) so they can diagnose a stalled startup.
     slowest_files: Option<std::sync::Arc<SlowestFiles>>,
-    /// Change-detection results started early by [`SCM::prefetch_changes`].
-    /// Shared by clones so the handle that consumes a result need not be the
-    /// one that started it.
     change_prefetch: std::sync::Arc<git::ChangePrefetch>,
+    repo_index: Option<Arc<RepoGitIndex>>,
 }
 
 impl GitRepo {
@@ -282,6 +273,7 @@ impl GitRepo {
             file_hash_mode: FileHashMode::ContentOnly,
             slowest_files: None,
             change_prefetch: Default::default(),
+            repo_index: None,
         }
     }
 
@@ -321,6 +313,7 @@ impl Clone for GitRepo {
             file_hash_mode: self.file_hash_mode,
             slowest_files: self.slowest_files.clone(),
             change_prefetch: self.change_prefetch.clone(),
+            repo_index: self.repo_index.clone(),
         }
     }
 }
@@ -383,7 +376,44 @@ pub enum SCM {
     Manual(FileHashMode),
 }
 
+/// The repository policy for constructing an [`SCM`] handle.
+#[derive(Debug, Clone)]
+pub struct ScmOptions {
+    /// Pre-resolved git root from worktree detection, when available.
+    pub git_root: Option<AbsoluteSystemPathBuf>,
+    pub file_hash_mode: FileHashMode,
+    pub github_actions_remote_base_ref_fallback: bool,
+}
+
+impl ScmOptions {
+    pub fn new(file_hash_mode: FileHashMode) -> Self {
+        Self {
+            git_root: None,
+            file_hash_mode,
+            github_actions_remote_base_ref_fallback: false,
+        }
+    }
+}
+
+impl Default for ScmOptions {
+    fn default() -> Self {
+        Self::new(FileHashMode::ContentOnly)
+    }
+}
+
 impl SCM {
+    /// Construct the one SCM handle for a repository using its resolved policy.
+    pub fn from_options(repo_root: &AbsoluteSystemPath, options: ScmOptions) -> SCM {
+        let scm = match options.git_root {
+            Some(git_root) => SCM::new_with_git_root(repo_root, git_root),
+            None => SCM::new(repo_root),
+        };
+        scm.with_file_hash_mode(options.file_hash_mode)
+            .with_github_actions_remote_base_ref_fallback(
+                options.github_actions_remote_base_ref_fallback,
+            )
+    }
+
     #[tracing::instrument]
     pub fn new(path_in_repo: &AbsoluteSystemPath) -> SCM {
         GitRepo::find(path_in_repo)
@@ -450,6 +480,26 @@ impl SCM {
         matches!(self, SCM::Manual(_))
     }
 
+    /// Choose the repository index view for package input hashing.
+    ///
+    /// A Git handle without an index hashes defaults through per-package Git
+    /// commands and explicit inputs through a directory walk. The chosen view
+    /// is shared by every package input and tracked output query on the
+    /// returned handle. Has no effect on a manual handle.
+    pub fn with_repo_index(mut self, repo_index: Arc<RepoGitIndex>) -> Self {
+        if let SCM::Git(git) = &mut self {
+            git.repo_index = Some(repo_index);
+        }
+        self
+    }
+
+    pub(crate) fn repo_index(&self) -> Option<&RepoGitIndex> {
+        match self {
+            SCM::Git(git) => git.repo_index.as_deref(),
+            SCM::Manual(_) => None,
+        }
+    }
+
     pub fn git_root(&self) -> Option<&AbsoluteSystemPath> {
         match self {
             SCM::Git(git) => Some(git.root()),
@@ -501,12 +551,9 @@ impl SCM {
 
     /// Build a repo-wide git index that caches `git ls-tree` and `git status`
     /// results. Returns `None` for manual SCM mode or when the package count
-    /// is too small to benefit. Callers should build this once before parallel
-    /// file hashing and pass it through to `get_package_file_hashes`.
+    /// is too small to benefit. Callers choose this view for hashing with
+    /// [`SCM::with_repo_index`].
     pub fn build_repo_index(&self, package_count: usize) -> Option<RepoGitIndex> {
-        // The repo index trades 2N subprocess spawns for 2 repo-wide git
-        // commands + a BTreeMap build. For small repos, the overhead of
-        // scanning the entire repo outweighs the subprocess savings.
         if package_count < 16 {
             debug!(
                 "skipping repo index for small repo (package_count={})",
@@ -650,7 +697,6 @@ mod tests {
 
         #[cfg(unix)]
         let mut cmd = {
-            // Shell script to simulate a command that hangs
             let sh = r#"
             echo "some error text" >&2
             echo "started"
@@ -673,18 +719,12 @@ mod tests {
             .unwrap();
         let mut stderr = cmd.stderr.take().unwrap();
         let mut stdout = cmd.stdout.take().unwrap();
-        // read from stdout to ensure the process has started
         let mut buf = vec![0; 8];
         stdout.read_exact(&mut buf).unwrap();
-        // simulate a parsing error. Any error will work here
         let parse_result: Result<(), super::Error> =
             Err(Error::GitVersion("any error".to_string()));
-        // Previously, this would hang forever trying to read from stderr
         let err =
             wait_for_success(cmd, &mut stderr, "hanging.sh", &root, parse_result).unwrap_err();
-        // Note that we aren't guaranteed to have captured stderr, notably on windows.
-        // We should, however, have our injected error of "any error" in the error
-        // message.
         assert!(err.to_string().contains("any error"));
     }
 

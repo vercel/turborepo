@@ -31,6 +31,8 @@ pub(super) enum MaintenanceStatus {
     Locked,
     /// `AGENTS.md` is a symlink whose target is outside the repository root.
     OutsideRepository,
+    /// `AGENTS.md` resolves inside a Git administrative directory.
+    GitMetadata,
 }
 
 /// Update the managed guidance only when an agent is detected and the root
@@ -97,12 +99,9 @@ fn upsert(repo_root: &Path) -> io::Result<MaintenanceStatus> {
     let agents_path = match fs::canonicalize(&agents_path) {
         Ok(resolved) => resolved,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            // A dangling link must still be created through, not replaced.
             match fs::read_link(&agents_path) {
                 Ok(target) => {
                     let lexical = normalize_lexically(&repo_root.join(target));
-                    // The parent directory may itself be a symlink leaving the
-                    // repository, so resolve it before the containment check.
                     match (lexical.parent(), lexical.file_name()) {
                         (Some(parent), Some(name)) => fs::canonicalize(parent)
                             .map(|parent| parent.join(name))
@@ -115,9 +114,11 @@ fn upsert(repo_root: &Path) -> io::Result<MaintenanceStatus> {
         }
         Err(error) => return Err(error),
     };
-    // Never edit, or create, a file outside the repository on behalf of a link.
     if !agents_path.starts_with(&repo_root) {
         return Ok(MaintenanceStatus::OutsideRepository);
+    }
+    if is_git_metadata_path(&repo_root, &agents_path) {
+        return Ok(MaintenanceStatus::GitMetadata);
     }
     let original = match fs::read_to_string(&agents_path) {
         Ok(contents) => Some(contents),
@@ -133,8 +134,6 @@ fn upsert(repo_root: &Path) -> io::Result<MaintenanceStatus> {
 
     let temp_path = write_temp_file(&agents_path, &updated, original.as_deref())?;
 
-    // Do not replace the file if another editor changed it after we read it.
-    // All turbo invocations additionally share the pid lock above.
     match replace_if_unchanged(&agents_path, &temp_path, original.as_deref()) {
         Ok(true) => Ok(MaintenanceStatus::Updated),
         Ok(false) => {
@@ -146,6 +145,21 @@ fn upsert(repo_root: &Path) -> io::Result<MaintenanceStatus> {
             Err(error)
         }
     }
+}
+
+fn is_git_metadata_path(repo_root: &Path, path: &Path) -> bool {
+    let has_git_component = path.strip_prefix(repo_root).ok().is_some_and(|relative| {
+        relative.components().any(|component| {
+            matches!(
+                component,
+                Component::Normal(name) if name.to_string_lossy().eq_ignore_ascii_case(".git")
+            )
+        })
+    });
+    if has_git_component {
+        return true;
+    }
+    fs::canonicalize(repo_root.join(".git")).is_ok_and(|git_dir| path.starts_with(git_dir))
 }
 
 /// Removes `.` and resolves `..` components without touching the filesystem,
@@ -221,18 +235,15 @@ fn write_temp_file(
     let Some(parent) = agents_path.parent() else {
         return Err(io::Error::other("AGENTS.md has no parent directory"));
     };
-    let permissions = original
-        .and_then(|_| fs::metadata(agents_path).ok())
-        .map(|metadata| metadata.permissions());
+    let permissions = match original {
+        Some(_) => Some(fs::metadata(agents_path)?.permissions()),
+        None => None,
+    };
 
     loop {
         let id = TEMP_FILE_ID.fetch_add(1, Ordering::Relaxed);
         let temp_path = parent.join(format!(".AGENTS.md.{}.{}.tmp", std::process::id(), id));
-        let mut file = match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)
-        {
+        let mut file = match create_temp_file(&temp_path, permissions.is_some()) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
@@ -254,6 +265,21 @@ fn write_temp_file(
     }
 }
 
+fn create_temp_file(temp_path: &Path, private: bool) -> io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if private {
+            options.mode(0o600);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    options.open(temp_path)
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -266,8 +292,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        BEGIN_MARKER, END_MARKER, MANAGED_BLOCK, MaintenanceStatus, find_bundled_docs_index,
-        maintain, replace_if_unchanged, upsert,
+        BEGIN_MARKER, END_MARKER, MANAGED_BLOCK, MaintenanceStatus, create_temp_file,
+        find_bundled_docs_index, maintain, replace_if_unchanged, upsert,
     };
 
     fn install_docs(root: &Path) -> std::path::PathBuf {
@@ -426,8 +452,6 @@ mod tests {
                 })
             })
             .collect::<Vec<_>>();
-        // Join every worker before asserting so a failure cannot drop the
-        // temporary directory while other workers are still using it.
         let results = handles
             .into_iter()
             .map(|handle| handle.join())
@@ -469,6 +493,21 @@ mod tests {
 
         assert!(!replace_if_unchanged(&agents, &temp_file, Some("initial content")).unwrap());
         assert_eq!(fs::read_to_string(agents).unwrap(), "user edit");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn creates_private_staging_file_before_writing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new().unwrap();
+        let staged = temp.path().join(".AGENTS.md.tmp");
+        let _file = create_temp_file(&staged, true).unwrap();
+
+        assert_eq!(
+            fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     #[cfg(unix)]
@@ -601,6 +640,66 @@ mod tests {
                 .unwrap()
                 .contains(MANAGED_BLOCK)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leaves_git_metadata_untouched_through_a_symlink() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("repo");
+        let git = root.join(".git");
+        fs::create_dir_all(&git).unwrap();
+        let config = git.join("config");
+        let original = "[core]\n\trepositoryformatversion = 0\n";
+        fs::write(&config, original).unwrap();
+        let agents = root.join("AGENTS.md");
+        std::os::unix::fs::symlink(".git/config", &agents).unwrap();
+
+        assert_eq!(upsert(&root).unwrap(), MaintenanceStatus::GitMetadata);
+        assert!(fs::symlink_metadata(&agents).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(&config).unwrap(), original);
+        assert!(!fs::read_dir(&git).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leaves_worktree_git_file_untouched_through_a_symlink() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("repo");
+        fs::create_dir(&root).unwrap();
+        let git_file = root.join(".git");
+        let original = "gitdir: /somewhere/else\n";
+        fs::write(&git_file, original).unwrap();
+        let agents = root.join("AGENTS.md");
+        std::os::unix::fs::symlink(".git", &agents).unwrap();
+
+        assert_eq!(upsert(&root).unwrap(), MaintenanceStatus::GitMetadata);
+        assert_eq!(fs::read_to_string(&git_file).unwrap(), original);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leaves_git_metadata_untouched_when_git_directory_is_a_link() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("repo");
+        fs::create_dir(&root).unwrap();
+        let git = root.join("git-admin");
+        fs::create_dir(&git).unwrap();
+        let config = git.join("config");
+        let original = "[core]\n\trepositoryformatversion = 0\n";
+        fs::write(&config, original).unwrap();
+        std::os::unix::fs::symlink("git-admin", root.join(".git")).unwrap();
+        let agents = root.join("AGENTS.md");
+        std::os::unix::fs::symlink(".git/config", &agents).unwrap();
+
+        assert_eq!(upsert(&root).unwrap(), MaintenanceStatus::GitMetadata);
+        assert_eq!(fs::read_to_string(&config).unwrap(), original);
     }
 
     #[cfg(unix)]

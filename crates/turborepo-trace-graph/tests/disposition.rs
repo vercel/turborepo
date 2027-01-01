@@ -1,27 +1,10 @@
-//! How `affected` treats each class of uncertainty record
-//! ([`AffectedOptions::disposition`]).
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use turborepo_trace_graph::{
     AffectedOptions, ChangeKind, ChangeSet, Disposition, Effect, Engine, GraphView, MemGraph,
-    NodeSet, Origin, RefKind, UncertaintyKind, Verdict,
+    NodeSet, Origin, ReadAssumption, RefKind, UncertaintyKind, Verdict,
 };
 
-/// One test per uncertain module:
-///
-/// ```text
-/// test/unresolved.test.ts → src/unresolved.ts  (import './missing' doesn't resolve; probes src/missing.ts)
-/// test/generated.test.ts  → src/generated.ts   (committed generated file, no producing task)
-/// test/envread.test.ts    → src/envread.ts     (readFileSync(process.env.X))
-/// test/envload.test.ts    → src/envload.ts     (require(process.env.X))
-/// test/param.test.ts      → src/param.ts       (readFileSync(p), p a parameter)
-/// test/paramload.test.ts  → src/paramload.ts   (require(p), p a parameter)
-/// test/data.test.ts       → src/data.ts        (readFileSync(row.path))
-/// svc/app_test.go         → svc/app.go         (import of a module that isn't in the module cache)
-/// test/plain.test.ts      → src/plain.ts
-/// ```
 fn graph() -> MemGraph {
     let mut b = MemGraph::builder();
     let pair = |b: &mut turborepo_trace_graph::GraphBuilder, name: &str| {
@@ -138,7 +121,6 @@ fn default_dispositions() {
 fn only_open_records_select_on_unrelated_changes() {
     let g = graph();
     let opts = AffectedOptions::default();
-    // An unrelated change: only the tests that reach an open record.
     assert_eq!(
         selected(&g, ChangeKind::Modified, "README.md", &opts),
         [
@@ -150,8 +132,6 @@ fn only_open_records_select_on_unrelated_changes() {
             "test/paramload.test.ts"
         ]
     );
-    // The unresolved import is covered by its probes: adding the missing file
-    // selects it.
     assert_eq!(
         selected(&g, ChangeKind::Added, "src/missing.ts", &opts),
         [
@@ -164,7 +144,6 @@ fn only_open_records_select_on_unrelated_changes() {
             "test/unresolved.test.ts"
         ]
     );
-    // Edits of the uncertain files themselves select their tests as usual.
     assert_eq!(
         selected(&g, ChangeKind::Modified, "src/generated.ts", &opts),
         [
@@ -200,5 +179,45 @@ fn strict_counts_everything() {
             "test/paramload.test.ts",
             "test/unresolved.test.ts"
         ]
+    );
+}
+
+#[test]
+fn read_assumptions_are_typed_not_matched_in_detail() {
+    let mut b = MemGraph::builder();
+    let typed = b.file("src/typed.ts");
+    let text_only = b.file("src/text_only.ts");
+    b.uncertainty(
+        typed,
+        UncertaintyKind::GeneratedFile,
+        1,
+        "detail without the sentence",
+    )
+    .uncertainty_assumption(ReadAssumption::Temp);
+    let text_detail = format!("/tmp/x {}", ReadAssumption::Temp.note());
+    b.uncertainty(text_only, UncertaintyKind::GeneratedFile, 2, &text_detail);
+    let g = b.build().unwrap();
+    let u = |path: &str| {
+        let n = g.node_by_path(path).unwrap();
+        g.uncertainties(n).next().unwrap()
+    };
+    let default = AffectedOptions::default();
+    assert_eq!(
+        default.disposition(&u("src/typed.ts"), Some("js")),
+        Disposition::Ignored
+    );
+    let open_temp = default.clone().temp_reads(false);
+    assert_eq!(
+        open_temp.disposition(&u("src/typed.ts"), Some("js")),
+        Disposition::Open
+    );
+    assert_eq!(
+        open_temp.disposition(&u("src/text_only.ts"), Some("js")),
+        Disposition::Ignored
+    );
+    let open_mount = default.mount_reads(false);
+    assert_eq!(
+        open_mount.disposition(&u("src/typed.ts"), Some("js")),
+        Disposition::Ignored
     );
 }

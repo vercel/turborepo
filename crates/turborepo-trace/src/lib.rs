@@ -11,14 +11,16 @@
 //! changed files from turbo's [`SCM`](turborepo_scm::SCM) ([`Repo`]).
 //!
 //! The typed API ([`affected`], [`explain`], [`why`], [`lint`]) is what `turbo
-//! trace` calls. `why` explains a selection with the selection's own results
+//! trace` and `turbo run`'s test narrowing call, through a [`Session`] that
+//! restores, saves, and evicts the graph through turbo's cache around the
+//! selection. `why` explains a selection with the selection's own results
 //! (`witness`). `commands` (hidden) has the option set of `affected`, `lint`,
 //! and `graph build`, for the crate's tests (`src/bin/trace_test_harness.rs`).
 //!
-//! Everything here is synchronous and CPU-bound (rayon inside): async callers
-//! use `spawn_blocking`.
+//! The selection is synchronous and CPU-bound (rayon inside):
+//! [`Session::select`] runs it in place on the async worker, between the
+//! graph's cache transport steps.
 
-// Every public item is documented.
 #![warn(missing_docs)]
 
 mod adapter;
@@ -38,6 +40,7 @@ mod exportsdiff;
 mod gonames;
 mod gosumdiff;
 mod graph;
+mod host;
 mod jsblank;
 mod langs;
 mod lint;
@@ -46,14 +49,18 @@ mod loads;
 mod lockdiff;
 mod names;
 mod nextconfigdiff;
+#[cfg(feature = "rust")]
+mod rust_functions;
 mod rustnames;
 mod selection;
 mod services;
+mod session;
 mod steering;
 mod task_entries;
 pub mod transport;
 mod tsconfigdiff;
 mod tsgovern;
+mod turboconfig;
 mod witness;
 mod workflows;
 mod xfile;
@@ -66,6 +73,8 @@ pub use api::{
 };
 pub use error::Error;
 pub use graph::evict_graph;
+pub use host::DiskModel;
+pub use session::Session;
 
 /// The exit code of a command: `0` success; `affected --exit-code` and `lint`
 /// give `1` and `2` their meanings.
@@ -85,17 +94,20 @@ impl From<u8> for ExitCode {
     }
 }
 
-/// The full option set of each command and `graph build`, for the crate's
-/// tests. The test harness drives the library through these options.
+/// The option set of each command and `graph build`, for the crate's tests.
+/// The test harness drives the library through these options and owns the
+/// `affected` options that only its command line sets (`HarnessOptions`).
 /// `turbo trace` uses the typed API at the crate root.
 #[doc(hidden)]
 pub mod commands {
     use std::io::Write;
 
+    pub use turborepo_trace_core::Externals;
+
     use crate::{Error, ExitCode};
     pub use crate::{
-        affected::{AffectedCmd, AffectedFormat, OnUncertain},
-        graph::{BuildCmd, BuildOpts, GraphExternals, GraphLoc},
+        affected::{AffectedCmd, AffectedFormat, HarnessOptions, OnUncertain},
+        graph::{BuildCmd, BuildOpts, GraphLoc},
         langs::LangArgs,
         lint::{LintCmd, LintFormat},
         selection::Mode,
@@ -103,8 +115,12 @@ pub mod commands {
     };
 
     /// `affected`.
-    pub fn affected(cmd: AffectedCmd, out: &mut dyn Write) -> Result<ExitCode, Error> {
-        finish(crate::affected::cmd_affected(cmd, out))
+    pub fn affected<H: HarnessOptions + ?Sized>(
+        cmd: AffectedCmd,
+        harness: &H,
+        out: &mut dyn Write,
+    ) -> Result<ExitCode, Error> {
+        finish(crate::affected::cmd_affected(cmd, harness, out))
     }
 
     /// `lint`.
@@ -132,18 +148,16 @@ pub mod commands {
             let d = crate::graph::derived(&g, false)?;
             Ok(f(&d, &root))
         })();
-        turborepo_trace_store::wait_for_cache_writes();
         opened.map_err(Error::from)
     }
 
-    /// Cache writes a graph build left in the background finish before a
-    /// command returns (the process may exit right after), and
-    /// `TURBO_TRACE_DEBUG_TIMING` reports its spans.
-    pub(crate) fn finish(r: anyhow::Result<ExitCode>) -> Result<ExitCode, Error> {
+    pub(crate) fn finish_anyhow<T>(r: anyhow::Result<T>) -> anyhow::Result<T> {
         turborepo_trace_core::timing::mark("command done (results dropped)");
-        turborepo_trace_store::wait_for_cache_writes();
-        turborepo_trace_core::timing::mark("background cache writes done");
         turborepo_trace_core::timing::report_spans();
-        r.map_err(Error::from)
+        r
+    }
+
+    pub(crate) fn finish(r: anyhow::Result<ExitCode>) -> Result<ExitCode, Error> {
+        finish_anyhow(r).map_err(Error::from)
     }
 }

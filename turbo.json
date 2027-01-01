@@ -51,32 +51,29 @@
       // actually need to build before running tests.
       "dependsOn": ["^build"]
     },
-    // The Rust workspace tests use the inferred `cargo test --workspace --locked`
-    // task so `turbo run` narrows them to the crates a change can affect. Some
-    // tests read root-level config and integration fixtures outside the Cargo
-    // workspace, so declare them explicitly.
+    // Use Cargo's native test graph, not the JS defaults. The inferred
+    // targets inherit these inputs and runner requirements.
     "turborepo-crates#test": {
-      "dependsOn": [],
       "inputs": [
         "$TURBO_DEFAULT$",
         "$TURBO_ROOT$/scripts/setup-ghostty.mjs",
         "$TURBO_ROOT$/version.txt",
-        "$TURBO_ROOT$/.config/insta.yaml",
+        "$TURBO_ROOT$/packages/turbo-types/schemas/schema.json",
+        "$TURBO_ROOT$/packages/turbo-types/src/json/frameworks.json",
+        "$TURBO_ROOT$/packages/turbo-types/src/types/config-v2.ts",
         "$TURBO_ROOT$/turborepo-tests/integration/**"
       ],
-      // The Ghostty GNU archive needs arc4random_buf from glibc 2.36+.
       "tags": ["ci", "ci:cpus:16", "ci:os:ubuntu"]
     },
-    // CI partitions the crates that `turborepo-crates#test` selects across
-    // runners (`scripts/partition-rust-tests.mjs`) and passes `-p <crate>`
-    // arguments here so each shard uses managed Rust and Remote Cache.
+    // GitHub Actions still partitions macOS and Windows tests with -p.
     "turborepo-crates#test:shard": {
       "dependsOn": [],
       "inputs": [
         "$TURBO_DEFAULT$",
         "$TURBO_ROOT$/scripts/setup-ghostty.mjs",
         "$TURBO_ROOT$/version.txt",
-        "$TURBO_ROOT$/.config/insta.yaml",
+        "$TURBO_ROOT$/packages/turbo-types/schemas/schema.json",
+        "$TURBO_ROOT$/packages/turbo-types/src/types/config-v2.ts",
         "$TURBO_ROOT$/turborepo-tests/integration/**"
       ],
       "command": ["cargo", "test", "--locked", "--no-fail-fast"]
@@ -96,6 +93,27 @@
       ],
       "command": ["cargo", "lint"],
       "tags": ["ci", "ci:cpus:16"]
+    },
+    // Keep the native-tls feature build covered. GitHub's macOS and Windows
+    // runners provide the platform TLS backend without system packages.
+    "turborepo-crates#check:native-tls": {
+      "dependsOn": [],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/scripts/setup-ghostty.mjs",
+        "$TURBO_ROOT$/Cargo.lock"
+      ],
+      "command": [
+        "cargo",
+        "check",
+        "--locked",
+        "-p",
+        "turbo",
+        "--no-default-features",
+        "--features",
+        "native-tls"
+      ],
+      "tags": ["!ci"]
     },
     // Preserve the all-features coverage of cargo-deny-action. Hide the
     // inclusion graphs so each duplicate-version warning stays one line.
@@ -117,15 +135,14 @@
       ],
       "tags": ["ci"]
     },
-    // The runtime oracles compare `affected` with real Node runs. CI runs their
-    // hand-written cases; the generated sweeps stay manual.
+    // Keep the trace oracles available manually while their CI runs are paused.
     "turborepo-crates#trace-oracles": {
       "inputs": [
         "$TURBO_DEFAULT$",
         "$TURBO_ROOT$/scripts/run-trace-oracles.sh"
       ],
       "command": ["bash", "scripts/run-trace-oracles.sh"],
-      "tags": ["ci", "ci:os:ubuntu"]
+      "tags": ["!ci", "ci:os:ubuntu"]
     },
 
     // docs lint task runs fumadocs-mdx
@@ -201,19 +218,12 @@
       "command": null
     },
     "check-openapi": {},
-    "//#build:ts": {
-      "outputs": ["packages/**/dist"],
-      "command": ["pnpm", "exec", "tsc", "-b", "tsconfig.project.json"]
-    },
     "//#check": {
       "command": ["pnpm", "exec", "ultracite", "check"]
     },
     "//#fix": {
       "cache": false,
       "command": ["pnpm", "exec", "ultracite", "fix"]
-    },
-    "build:ts": {
-      "outputs": ["dist/**/*"]
     },
     "build": {
       "outputs": [

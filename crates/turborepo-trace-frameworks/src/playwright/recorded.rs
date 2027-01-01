@@ -47,7 +47,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use turborepo_trace_core::fsx;
+use turborepo_trace_core::Fsx;
 
 use crate::{
     nextjs::{
@@ -218,8 +218,8 @@ struct Probe {
 
 /// Reads every recording under `dir` (recursively). Other JSON files are
 /// ignored, except build fingerprints, which are listed.
-pub fn load_dir(dir: &Path) -> Result<Loaded, String> {
-    if !fsx::is_dir(dir) {
+pub fn load_dir(fs: &Fsx, dir: &Path) -> Result<Loaded, String> {
+    if !fs.is_dir(dir) {
         return Err(format!("{}: not a directory", dir.display()));
     }
     let mut files: Vec<PathBuf> = Vec::new();
@@ -229,14 +229,14 @@ pub fn load_dir(dir: &Path) -> Result<Loaded, String> {
             files.push(p.to_path_buf());
         }
     };
-    if !fsx::walk_files(dir, &mut visit) {
-        fsx::walk_real_files(dir, &mut visit);
+    if !fs.walk_files(dir, &mut visit) {
+        fs.walk_real_files(dir, &mut visit);
     }
     files.sort();
     files.dedup();
     let mut out = Loaded::default();
     for f in files {
-        let Ok(bytes) = fsx::read(&f) else {
+        let Ok(bytes) = fs.read(&f) else {
             out.problems.push((f, "unreadable".to_string()));
             continue;
         };
@@ -332,7 +332,6 @@ pub fn by_spec(recordings: &[Recording]) -> BTreeMap<&str, Vec<TestRuns<'_>>> {
     out
 }
 
-/// Three-valued condition result.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Tri {
     Yes,
@@ -361,8 +360,6 @@ struct Rule {
     source: String,
     regex: JsRegex,
     destination: Option<String>,
-    /// Parameter names of the source in group order; `None` if the source could
-    /// not be read.
     names: Option<Vec<String>>,
     has: Vec<Cond>,
     missing: Vec<Cond>,
@@ -377,7 +374,6 @@ fn conds(v: Option<&Value>) -> Vec<Cond> {
             Cond {
                 kind: s("type").unwrap_or_default(),
                 key: s("key").unwrap_or_default().to_ascii_lowercase(),
-                // Next matches the whole value.
                 value: s("value").map(|v| JsRegex::new(format!("^(?:{v})$"), "")),
             }
         })
@@ -412,11 +408,7 @@ pub struct RouteMapper<'a> {
     locales: Vec<String>,
     default_locale: Option<String>,
     not_found: Vec<String>,
-    /// A regex of the manifest that no engine runs: no request can be mapped
-    /// soundly.
     broken: Option<String>,
-    /// The middleware matchers: `None` without middleware, `Some(None)` when it
-    /// runs on every path (or a matcher cannot be read).
     middleware: Option<Option<Vec<JsRegex>>>,
 }
 
@@ -570,8 +562,6 @@ impl<'a> RouteMapper<'a> {
         if let Some(m) = rule.regex.find_at(path, 0) {
             return Some(m);
         }
-        // With i18n the rules carry a locale group; a path without a locale has the
-        // default.
         let d = self.default_locale.as_deref()?;
         let first = path.trim_start_matches('/').split('/').next().unwrap_or("");
         if self.locales.contains(&first.to_ascii_lowercase()) {
@@ -596,7 +586,6 @@ impl<'a> RouteMapper<'a> {
         match c.kind.as_str() {
             "header" if c.key == "next-url" => {
                 if r.kind == RequestKind::Nav {
-                    // Hard or soft: not known.
                     Tri::Maybe
                 } else {
                     value(r.req.get("next-url").map(String::as_str))
@@ -639,9 +628,6 @@ impl<'a> RouteMapper<'a> {
         out
     }
 
-    /// The destination of a rewrite for a matched path: `Ok(path)`, or
-    /// `Err(origin)` for another origin (`Err("")` if it could not be
-    /// computed).
     fn destination(&self, rule: &Rule, m: &crate::pattern::RegexMatch) -> Result<String, String> {
         let dest = rule.destination.as_deref().ok_or_else(String::new)?;
         let filled = if dest.contains(':') {
@@ -683,8 +669,6 @@ impl<'a> RouteMapper<'a> {
         }
     }
 
-    /// Files, then `afterFiles` rewrites, dynamic routes, `fallback` rewrites,
-    /// not found.
     fn files(
         &self,
         path: &str,
@@ -724,8 +708,6 @@ impl<'a> RouteMapper<'a> {
         out.routes.extend(self.not_found.iter().cloned());
     }
 
-    /// Applies the rewrites of `phase` to `path`. True if one certainly
-    /// applied.
     fn rewrites(
         &self,
         phase: Phase,
@@ -780,7 +762,6 @@ impl<'a> RouteMapper<'a> {
             RequestKind::Data => self.data_path(&r.path),
             _ => r.path.clone(),
         };
-        // The server names the route.
         for h in ["x-matched-path", "x-nextjs-matched-path"] {
             if let Some(v) = r.res.get(h) {
                 let page = v.strip_suffix(".rsc").unwrap_or(v);
@@ -840,7 +821,6 @@ impl<'a> RouteMapper<'a> {
                 }
             }
         }
-        // `beforeFiles` rewrites, then the files.
         let mut candidates: Vec<String> = vec![path.clone()];
         for rule in self.rules.iter().filter(|x| x.phase == Phase::Before) {
             let Some(m) = self.rule_matches(rule, &path) else {
@@ -882,8 +862,6 @@ impl<'a> RouteMapper<'a> {
     }
 }
 
-/// The path a server action's response redirects to (`x-action-redirect:
-/// /path;push`).
 fn action_redirect(r: &Request) -> Option<String> {
     let v = r.res.get("x-action-redirect")?;
     let url = v.split(';').next()?;
@@ -936,10 +914,6 @@ impl Visits {
         self.recordings += 1;
         let host = rec.base_host();
         let test = rec.title.join(" › ");
-        // What the server answered for each path. A URL change carries no headers of
-        // its own: it is resolved with the answers for its path (the document,
-        // the RSC payload or the prefetch the router used), which say where a
-        // middleware sent it.
         let mut answers: BTreeMap<String, Vec<&Request>> = BTreeMap::new();
         for r in &rec.requests {
             if matches!(
@@ -950,7 +924,6 @@ impl Visits {
                     | RequestKind::Data
             ) && r.status.is_some_and(|s| !(300..400).contains(&s))
             {
-                // A Pages Router navigation asks for the data of the page it goes to.
                 let path = if r.kind == RequestKind::Data {
                     mapper.data_path(&r.path)
                 } else {
@@ -958,8 +931,6 @@ impl Visits {
                 };
                 answers.entry(path).or_default().push(r);
             }
-            // A server action that redirects answers with the page it redirects to: the
-            // rewrite headers of that response are the target's.
             if let Some(target) = action_redirect(r) {
                 answers.entry(target).or_default().push(r);
             }
@@ -998,8 +969,6 @@ impl Visits {
                         ..Resolution::default()
                     });
                 }
-                // The action ran on the route of its own path, which other answers for
-                // that path name; its own headers name the redirect target.
                 (_, own) if action_redirect(r).is_some() => {
                     let own: Vec<&&Request> = own
                         .into_iter()
@@ -1154,7 +1123,6 @@ mod tests {
         let r = m.resolve(&req(RequestKind::Document, "/nope/x"), None);
         assert!(r.not_found);
         assert_eq!(r.routes.into_iter().collect::<Vec<_>>(), ["/_not-found"]);
-        // Prefetches and build assets are not visits.
         assert!(routes(&m, &req(RequestKind::Prefetch, "/about")).is_empty());
         assert!(routes(&m, &req(RequestKind::Asset, "/_next/static/chunks/a.js")).is_empty());
     }
@@ -1177,12 +1145,10 @@ mod tests {
     fn rewrites_follow_nexts_order() {
         let f = fp(Value::Null);
         let m = RouteMapper::new(&f);
-        // afterFiles: the destination's route.
         assert_eq!(
             routes(&m, &req(RequestKind::Document, "/p/hello")),
             ["/blog/[slug]"]
         );
-        // A host condition that does not hold: the rule is skipped (not found).
         assert_eq!(
             routes(&m, &req(RequestKind::Api, "/v1/polls")),
             ["/_not-found"]
@@ -1190,7 +1156,6 @@ mod tests {
         let mut api = req(RequestKind::Api, "/v1/polls");
         api.host = Some("api.example.com:3000".into());
         assert_eq!(routes(&m, &api), ["/api/v1/[...path]"]);
-        // A fallback rewrite to another origin.
         let r = m.resolve(&req(RequestKind::Fetch, "/ext/a/b"), None);
         assert_eq!(r.external.as_deref(), Some("other.example.com"));
         assert!(r.routes.is_empty());
@@ -1200,16 +1165,13 @@ mod tests {
     fn interception_depends_on_next_url() {
         let f = fp(Value::Null);
         let m = RouteMapper::new(&f);
-        // A hard load: the page.
         assert_eq!(
             routes(&m, &req(RequestKind::Document, "/photos/photo/1")),
             ["/photos/photo/[id]"]
         );
-        // A soft navigation from /photos: the intercepting route.
         let mut soft = req(RequestKind::Rsc, "/photos/photo/1");
         soft.req.insert("next-url".into(), "/photos".into());
         assert_eq!(routes(&m, &soft), ["/photos/(.)photo/[id]"]);
-        // A URL change alone does not say which: both.
         assert_eq!(
             routes(&m, &req(RequestKind::Nav, "/photos/photo/1")),
             ["/photos/(.)photo/[id]", "/photos/photo/[id]"]
@@ -1220,18 +1182,14 @@ mod tests {
     fn redirects() {
         let f = fp(Value::Null);
         let m = RouteMapper::new(&f);
-        // A redirect rule answered: no route.
         let mut r = req(RequestKind::Document, "/old-about");
         r.status = Some(307);
         let res = m.resolve(&r, None);
         assert_eq!(res.redirect_rule.as_deref(), Some("/old-about"));
         assert!(res.routes.is_empty());
-        // A 3xx without a rule: the route (or the middleware in front of it)
-        // redirected.
         let mut r = req(RequestKind::Document, "/blog/x");
         r.status = Some(307);
         assert_eq!(routes(&m, &r), ["/blog/[slug]"]);
-        // The request API followed a redirect: the first hop has no status.
         let mut r = req(RequestKind::Api, "/old-about");
         r.status = None;
         let res = m.resolve(&r, None);
@@ -1265,7 +1223,6 @@ mod tests {
 
     #[test]
     fn a_url_change_is_resolved_with_the_answer_for_its_path() {
-        // A middleware in front of every page rewrites /login to /blog/login.
         let f = fp(serde_json::json!({
             "global": {"middleware": "m"},
             "middleware_matchers": [{"regexp": "^/(?!api).*$", "originalSource": "/((?!api).*)"}]
@@ -1292,25 +1249,18 @@ mod tests {
             .insert("x-middleware-rewrite".into(), "/blog/about".into());
         let mut v = Visits::default();
         v.add(&m, &rec(vec![doc, req(RequestKind::Nav, "/about")]));
-        // Not /about: the middleware sent the path elsewhere, and the URL change says
-        // nothing else.
         assert_eq!(
             v.routes.keys().cloned().collect::<Vec<_>>(),
             ["/blog/[slug]"]
         );
         assert!(v.unmapped.is_empty());
-        // A URL change without any answer for its path: the middleware may have
-        // rewritten it.
         let mut v = Visits::default();
         v.add(&m, &rec(vec![req(RequestKind::Nav, "/about")]));
         assert_eq!(v.unmapped.len(), 1);
-        // The middleware does not run on /api: the manifest decides.
         let mut v = Visits::default();
         v.add(&m, &rec(vec![req(RequestKind::Nav, "/api/hello")]));
         assert_eq!(v.routes.keys().cloned().collect::<Vec<_>>(), ["/api/hello"]);
         assert!(v.unmapped.is_empty());
-        // A server action that redirects: its response answers for the target, and the
-        // action itself ran on the route of its own path.
         let mut page = req(RequestKind::Document, "/about");
         page.res
             .insert("x-middleware-rewrite".into(), "/blog/about".into());
@@ -1333,7 +1283,6 @@ mod tests {
         );
         assert_eq!(v.routes["/blog/[slug]"].kind, RequestKind::Document);
         assert!(v.unmapped.is_empty());
-        // A Pages Router navigation: the answer is the data request of the page.
         let mut v = Visits::default();
         v.add(
             &m,
@@ -1366,17 +1315,17 @@ mod tests {
         w("other.json", r#"{"hello":1}"#);
         w("broken.json", "{");
         w("notes.txt", "not json");
-        let l = load_dir(d.path()).unwrap();
+        let fs = Fsx::new(std::sync::Arc::new(turborepo_trace_core::DirCache::new()));
+        let l = load_dir(&fs, d.path()).unwrap();
         assert_eq!(l.recordings.len(), 1);
         let kinds: Vec<RequestKind> = l.recordings[0].requests.iter().map(|r| r.kind).collect();
-        // A kind a newer recorder wrote is kept as `Other` (and maps to nothing).
         assert_eq!(kinds, [RequestKind::Document, RequestKind::Other]);
         assert!(l.recordings[0].as_expected());
         assert_eq!(l.fingerprints.len(), 1);
         assert!(l.fingerprints[0].ends_with("fingerprint.json"));
         assert_eq!(l.problems.len(), 1);
         assert!(l.problems[0].1.contains("newer"));
-        assert!(load_dir(&d.path().join("missing")).is_err());
+        assert!(load_dir(&fs, &d.path().join("missing")).is_err());
     }
 
     #[test]
@@ -1391,7 +1340,6 @@ mod tests {
             ["/about"]
         );
         assert_eq!(routes(&m, &req(RequestKind::Document, "/docs")), ["/"]);
-        // Outside the base path nothing of the app answers.
         assert!(
             m.resolve(&req(RequestKind::Document, "/about"), None)
                 .not_found

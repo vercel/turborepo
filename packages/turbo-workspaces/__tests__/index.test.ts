@@ -17,7 +17,7 @@ describe("Node entrypoint", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     jest.mocked(execa).mockResolvedValue({
-      stdout: "",
+      stdout: "# yarn lockfile v1\n",
       stderr: "",
       exitCode: 0,
       command: "",
@@ -274,11 +274,9 @@ describe("Node entrypoint", () => {
           fixture: `./${fixtureManager}/${fixtureType}`
         });
 
-        // read
         const details = await getWorkspaceDetails({ root });
         expect(details.packageManager).toBe(fixtureManager);
 
-        // convert
         const convertWrapper = () =>
           convert({
             root,
@@ -292,7 +290,6 @@ describe("Node entrypoint", () => {
           );
         } else {
           await expect(convertWrapper()).resolves.toBeUndefined();
-          // read again
           const convertedDetails = await getWorkspaceDetails({
             root
           });

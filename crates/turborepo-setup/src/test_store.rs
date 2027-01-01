@@ -1,7 +1,6 @@
 //! A fixture tool store for adapter tests: a private store per test, and the
 //! setup session `turbo setup` would hold over it for one repository.
 #![allow(clippy::unwrap_used)]
-// Only Unix adapter tests exercise force, check and publication helpers.
 #![cfg_attr(windows, allow(dead_code))]
 
 use std::{
@@ -66,7 +65,6 @@ pub(crate) struct TestStore {
 impl TestStore {
     pub(crate) fn open(repo: &Path) -> Self {
         let home = tempfile::tempdir().unwrap();
-        // Each test owns one tiny store handle for its whole run.
         let store: &'static UserStore = Box::leak(Box::new(
             UserStore::at(&home.path().join("store"), repo).unwrap(),
         ));

@@ -50,7 +50,6 @@ fn yarn_classic_and_modern_lock_launch_the_managed_node_and_repeat_without_traff
         declare(&f, &format!("yarn@{version}"));
         let u = f.upstream_with(routes(version, package));
         assert_eq!(f.run(&u, LOCAL).unwrap(), 0);
-        // One portable registry package, as on Unix.
         let base = package.rsplit('/').next().unwrap();
         let yarn = &lock(&f)["tools"]["yarn"];
         assert_eq!(yarn["version"], version);
@@ -71,7 +70,6 @@ fn yarn_classic_and_modern_lock_launch_the_managed_node_and_repeat_without_traff
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         names.sort();
-        // Node's bundled npm is exported beside Yarn, as on Unix.
         assert_eq!(
             names,
             ["node.exe", "npm.cmd", "npx.cmd", "yarn.cmd", "yarnpkg.cmd"]
@@ -105,7 +103,6 @@ fn yarn_classic_and_modern_lock_launch_the_managed_node_and_repeat_without_traff
         }
         assert_eq!(u.hits(), hits);
         assert_eq!(f.manifest(), manifest);
-        // A changed declaration fails frozen setup before traffic or writes.
         declare(&f, drifted);
         assert!(f.run(&u, FROZEN).is_err());
         assert_eq!(u.hits(), hits);

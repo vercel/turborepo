@@ -89,6 +89,63 @@ Turborepo natively registers tasks that are common to all Cargo workspaces.
 
 You can use [`--filter`](/docs/reference/run#--filter-string) to target a specific crate in the workspace.
 
+### Inspect and run a crate's test targets
+
+When a crate has multiple test targets, Turborepo can infer `test:lib`, `test:doc`, `test:bin:<name>`, and `test:integration:<name>` from Cargo metadata. The crate's `test` task depends on those tasks instead of running the tests again. Each task uses Cargo to build and run its target.
+
+For example, if `app` has `tests/smoke.rs`, you can inspect the graph and run just that integration test target:
+
+```bash title="Terminal"
+turbo run app#test --dry=json
+turbo run app#test:integration:smoke
+```
+
+Configure an inferred target like any other task. This example disables caching for the smoke tests and makes them wait for `db:setup`:
+
+```json title="turbo.json"
+{
+  "tasks": {
+    "app#test:integration:smoke": {
+      "cache": false,
+      "dependsOn": ["db:setup"]
+    }
+  }
+}
+```
+
+### Workspace test targets
+
+`turbo run test` also expands the workspace's inferred `test` task. Each child keeps `--workspace` so Cargo resolves features across all workspace members. For example, if two crates have `tests/smoke.rs`, `acme-rust#test:integration:smoke` runs both targets in one Cargo invocation. Turborepo groups targets to avoid a separate cold build for every binary on distributed runners:
+
+- With multiple binary names, `test:unit` runs binary and library unit tests together. Otherwise, `test:lib` and `test:bin:<name>` run separately.
+- With multiple integration test names, `test:integration` runs them together. You can still request an individual `test:integration:<name>` or `test:bin:<name>` directly.
+- `test:doc` runs doctests. `test:examples` builds examples with Cargo's test profile without running them.
+
+Turborepo hashes separate Rust source files by test group when it can identify their owners. For example, editing an integration test module doesn't invalidate the unit, doctest, or example groups. A separate `#[cfg(test)] mod checks;` file belongs to the unit group. Inline tests still share a file with production code, so editing them invalidates every group. Manifests, fixtures, and files with unknown owners stay in every group's default inputs.
+
+Each group invokes Cargo independently. Compilation artifacts are not shared across machines.
+
+```bash title="Terminal"
+turbo run test --dry=json
+turbo run acme-rust#test:integration:smoke
+```
+
+Set `tags`, `inputs`, `env`, and `passThroughEnv` on `acme-rust#test` once. Its children inherit those settings even when you run a child directly. Configure a child to override the inherited settings.
+
+Turborepo keeps a single command for an affected-test selection, `--only`, arguments passed to `test`, or parent settings such as `outputs`, `dependsOn`, `cache`, and `command`. It also keeps one command when explicit selectors could change coverage, for example with required features or a shared target enabled in one crate but disabled in another.
+
+### Excluding tests from the workspace suite
+
+To leave certain tests out of the inferred workspace suite without replacing its command, use the optional `[workspace.metadata.turborepo.test]` table. This applies locally and in CI. It does not change direct crate tasks or `cargo test`.
+
+```toml title="Cargo.toml"
+[workspace.metadata.turborepo.test]
+exclude = ["experimental-*"]
+skip = ["requires_network::"]
+```
+
+`exclude` matches workspace package names with globs. Each pattern must match a member, and at least one member must remain. Excluded crates can still compile as dependencies. `skip` passes each substring to the test harness with `--skip`; only use it with compatible harnesses.
+
 ### Affected tests
 
 On macOS, Linux, and Windows, the workspace package's `test` task uses [Cargo's unit graph](https://doc.rust-lang.org/cargo/reference/unstable.html#unit-graph) to select affected crates. This requires nightly Cargo with `--unit-graph` support. Turborepo uses the active toolchain and does not install or switch to nightly for test selection.
@@ -211,6 +268,20 @@ To find these files, check the `.d` dep-info file Cargo writes next to each buil
 Automatic output caching stores only the exact final `bin`, `cdylib`, and `staticlib` deliverables. It does not cache Cargo's incremental `target/` state or use profile or target wildcards.
 
 Library builds default to `cache: false` because their Cargo-internal artifacts are not stable Turborepo outputs. Enabling library build caching requires an explicit `cache: true`; configure `outputs` as needed to describe restorable artifacts. `outputs` alone does not override the uncached default.
+
+#### Reusing compiler results on a cache miss
+
+When you edit a test, Turborepo still runs Cargo on a task cache miss. On a fresh worker, Turborepo can restore one archive of [sccache](https://github.com/mozilla/sccache) entries before Cargo starts. sccache decides which compiler results it can reuse. An exact task hit skips both tools.
+
+Each run uses a private copy of the compiler cache. If a successful run adds entries, Turborepo saves the full archive under the same key. Runs that only reuse entries skip the upload. Concurrent uploads replace the archive rather than merging their changes.
+
+Editing Rust source alone does not change the archive key. The key includes the compiler, sccache version, host platform, Cargo arguments, build settings, root manifest, and lockfile.
+
+CI workers can share the archive across different checkout paths. Turborepo tells sccache to ignore the checkout root when matching compiler entries. Crates that read `CARGO_MANIFEST_DIR` or `CARGO_MANIFEST_PATH` with `env!` or `option_env!` still rebuild when those paths change. This protection does not cover [procedural macros that read paths directly from the environment](https://github.com/mozilla/sccache/blob/v0.23.0/docs/Rust.md).
+
+This applies to inferred, cacheable `build` and `test` commands on x64 and Arm64 macOS and Linux. Turborepo uses the default `target/` directory and skips the compiler cache if the profile already exists or you configured a compiler wrapper. It downloads a pinned sccache release into the user tool store on first use and verifies its checksum. If the tool is unavailable, Cargo runs normally.
+
+Compiler archives use your task cache settings. Only share a cache with trusted writers. Restoring a large archive over a slow connection can take longer than compiling locally.
 
 #### Layouts
 

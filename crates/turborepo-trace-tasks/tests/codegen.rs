@@ -1,10 +1,6 @@
-//! Code generator recognizer fixtures
-//! (`fixtures/tasks/codegen/<family>/commands.txt`: one command per line → the
-//! recognized `TaskSpec`), the `//go:generate` task source, and generated-file
-//! linking over discovered tasks. Paths are shown relative to the fixture root.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
 
 use std::{
     collections::BTreeMap,
@@ -12,7 +8,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use turborepo_trace_core::Fsx;
 use turborepo_trace_tasks::{
     Options, discover,
     registry::{Budget, RecognizeCx, registry},
@@ -20,6 +15,10 @@ use turborepo_trace_tasks::{
     sources::Workspace,
     spec::TaskSpec,
 };
+
+fn test_fs() -> &'static turborepo_trace_core::Fsx {
+    Box::leak(Box::new(turborepo_trace_core::Fsx::default()))
+}
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -38,7 +37,7 @@ fn family(name: &str) -> String {
     let ws = Workspace::from_roots(&root, Vec::<String>::new());
     let pkg = &ws.packages[0];
     let scripts: Vec<String> =
-        turborepo_trace_tasks::sources::read_json(&root.join("package.json"))
+        turborepo_trace_tasks::sources::read_json(test_fs(), &root.join("package.json"))
             .and_then(|m| {
                 m.get("scripts")
                     .and_then(|s| s.as_object())
@@ -55,7 +54,10 @@ fn family(name: &str) -> String {
         let parsed = shell::parse(line, &root, &env);
         let mut spec = TaskSpec::default();
         spec.uncertainties.extend(parsed.uncertainties.clone());
+        let __ws_56 =
+            turborepo_trace_tasks::sources::Workspace::from_roots(&root, Vec::<String>::new());
         let cx = RecognizeCx {
+            workspace: &__ws_56,
             repo_root: &root,
             package_root: &pkg.dir,
             env: &env,
@@ -63,7 +65,7 @@ fn family(name: &str) -> String {
             scripts: &scripts,
             depth: 0,
             budget: &Budget::default(),
-            fs: &Fsx,
+            fs: test_fs(),
         };
         let mut recs = Vec::new();
         for c in &parsed.commands {
@@ -106,9 +108,6 @@ family_test!(sqlc);
 family_test!(golang);
 family_test!(python);
 
-/// Every `//go:generate` directive of the Go module fixture becomes a task
-/// (`testdata/` is skipped), and generated files link back to the directive
-/// that writes them.
 #[test]
 fn gogenerate_source() {
     let root = fixtures().join("golang");
@@ -164,7 +163,6 @@ fn gogenerate_source() {
         producers("ej/model_easyjson.go"),
         ["gogenerate:ej/model.go:3"]
     );
-    // The stringer task reads its package, not its own output.
     let stringer = set
         .get(&"gogenerate:color/color.go:3".parse().unwrap())
         .unwrap();
@@ -177,16 +175,13 @@ fn gogenerate_source() {
     assert_eq!(m.exclude, ["color_string.go"]);
 }
 
-/// The end-to-end fixtures' tasks, as discovered (the graph-level checks are in
-/// the CLI's `codegen_e2e` test).
 #[test]
 fn e2e_tasks() {
     let mut out = String::new();
     for name in ["e2e-js", "e2e-go", "e2e-python"] {
         let root = fixtures().join(name);
-        let ws = Workspace::discover(&root);
+        let ws = common::workspace(&root);
         let set = discover(&ws, &Options::default());
-        // Only script and directive tasks: other task sources are not under test here.
         for t in set
             .tasks
             .iter()

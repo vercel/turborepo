@@ -3,12 +3,12 @@ use std::{io::Write, mem, time::Duration};
 use ratatui::widgets::TableState;
 use tokio::time::Instant;
 use tracing::{debug, trace};
-use turborepo_log::LogSink;
+use turborepo_log::{CacheOutcome, LogSink};
 use turborepo_ui::TerminalSink;
 
 use super::{
     Error, InputOptions, SizeInfo,
-    event::{CacheResult, Direction, OutputLogs, PaneSize, TaskResult},
+    event::{Direction, OutputLogs, PaneSize, TaskResult},
     preferences::PreferenceLoader,
     scroll::ScrollMomentum,
     search::SearchResults,
@@ -33,7 +33,7 @@ pub enum LayoutSections {
     },
 }
 
-pub struct App<W> {
+pub(crate) struct App<W> {
     pub(super) size: SizeInfo,
     /// One entry per task, keyed by task name.
     pub(super) tasks: Tasks<W>,
@@ -59,7 +59,7 @@ pub struct App<W> {
 }
 
 #[derive(Clone)]
-pub struct SelectionAutoscroll {
+pub(crate) struct SelectionAutoscroll {
     task: String,
     direction: Direction,
     row: u16,
@@ -68,7 +68,7 @@ pub struct SelectionAutoscroll {
 }
 
 impl<W> App<W> {
-    pub fn new(
+    pub(crate) fn new(
         rows: u16,
         cols: u16,
         tasks: Vec<String>,
@@ -81,8 +81,6 @@ impl<W> App<W> {
         let pane_cols = size.pane_cols_with_sidebar(preferences.is_task_list_visible());
         let tasks = Tasks::new(pane_rows, pane_cols, tasks, scrollback_len)?;
 
-        // Attempt to load the previous selection. Only a task that is still in
-        // the list can be selected.
         let selected_task = preferences
             .active_task()
             .filter(|active_task| tasks.contains(active_task))
@@ -133,7 +131,7 @@ impl<W> App<W> {
         }
     }
 
-    pub fn active_task(&self) -> Result<&str, Error> {
+    pub(crate) fn active_task(&self) -> Result<&str, Error> {
         self.tasks.name_at(self.selected_index())
     }
 
@@ -154,7 +152,7 @@ impl<W> App<W> {
 
     /// Stay on the selected task when the list reorders under it, without
     /// snapping an independently scrolled task-list viewport back.
-    pub fn pin_selection(&mut self) {
+    pub(crate) fn pin_selection(&mut self) {
         if let Ok(active_task) = self.active_task() {
             self.selected_task = Some(active_task.to_owned());
             self.task_list_scroll.select(Some(self.selected_index()));
@@ -209,13 +207,11 @@ impl<W> App<W> {
     }
 
     pub(super) fn update_task_selection_pinned_state(&mut self) -> Result<(), Error> {
-        // Preferences assume a pinned state when there is an active task.
-        // This `None` creates "un-pinned-ness" on the next TUI startup.
         self.preferences.set_active_task(None);
         Ok(())
     }
 
-    pub fn get_full_task(&self) -> Result<&TerminalOutput<W>, Error> {
+    pub(crate) fn get_full_task(&self) -> Result<&TerminalOutput<W>, Error> {
         let active_task = self.active_task()?;
         self.tasks
             .get(active_task)
@@ -225,8 +221,7 @@ impl<W> App<W> {
             })
     }
 
-    pub fn get_full_task_mut(&mut self) -> Result<&mut TerminalOutput<W>, Error> {
-        // Clippy is wrong here, we need this to avoid a borrow checker error
+    pub(crate) fn get_full_task_mut(&mut self) -> Result<&mut TerminalOutput<W>, Error> {
         #[allow(clippy::unnecessary_to_owned)]
         let active_task = self.active_task()?.to_owned();
         self.tasks
@@ -235,7 +230,7 @@ impl<W> App<W> {
             .ok_or(Error::TaskNotFound { name: active_task })
     }
 
-    pub fn cancel_selection_drag(&mut self) {
+    pub(crate) fn cancel_selection_drag(&mut self) {
         self.selection_autoscroll = None;
         if let Some(task_name) = self.selection_drag_task.take()
             && let Some(entry) = self.tasks.get_mut(&task_name)
@@ -272,16 +267,12 @@ impl<W> App<W> {
                     .names_in_displayed_order()
                     .skip(self.selected_index() + 1),
             )
-            .or_else(|| {
-                // Wrap around to first match
-                results.first_match(self.tasks.names_in_displayed_order())
-            })
+            .or_else(|| results.first_match(self.tasks.names_in_displayed_order()))
             .map(str::to_owned);
 
         if let Some(task) = next_task
             && let Some(index) = self.tasks.index_of(&task)
         {
-            // Safe to ignore error as we're in a navigation flow
             let _ = self.select_task_at(index);
         }
     }
@@ -297,16 +288,12 @@ impl<W> App<W> {
                     .rev()
                     .skip(num_rows - self.selected_index()),
             )
-            .or_else(|| {
-                // Wrap around to last match
-                results.first_match(self.tasks.names_in_displayed_order().rev())
-            })
+            .or_else(|| results.first_match(self.tasks.names_in_displayed_order().rev()))
             .map(str::to_owned);
 
         if let Some(task) = prev_task
             && let Some(index) = self.tasks.index_of(&task)
         {
-            // Safe to ignore error as we're in a navigation flow
             let _ = self.select_task_at(index);
         }
     }
@@ -319,7 +306,7 @@ impl<W> App<W> {
     }
 
     #[tracing::instrument(skip(self))]
-    pub fn next(&mut self) {
+    pub(crate) fn next(&mut self) {
         let num_rows = self.tasks.len();
         if num_rows == 0 {
             return;
@@ -337,7 +324,7 @@ impl<W> App<W> {
     }
 
     #[tracing::instrument(skip(self))]
-    pub fn previous(&mut self) {
+    pub(crate) fn previous(&mut self) {
         let num_rows = self.tasks.len();
         if num_rows == 0 {
             return;
@@ -354,10 +341,22 @@ impl<W> App<W> {
         self.persist_active_task().ok();
     }
 
+    fn max_task_list_scroll_offset(&self) -> usize {
+        let visible_rows = usize::from(self.size.task_list_visible_task_rows());
+        self.tasks.len().saturating_sub(visible_rows)
+    }
+
+    fn clamp_task_list_scroll(&mut self) {
+        let offset = self
+            .task_list_scroll
+            .offset()
+            .min(self.max_task_list_scroll_offset());
+        *self.task_list_scroll.offset_mut() = offset;
+    }
+
     fn scroll_task_list(&mut self, direction: Direction) -> Result<(), Error> {
         let lines = self.task_list_scroll_momentum.on_scroll_event(direction);
-        let visible_rows = usize::from(self.size.task_list_visible_task_rows());
-        let max_offset = self.tasks.len().saturating_sub(visible_rows);
+        let max_offset = self.max_task_list_scroll_offset();
         let offset = match direction {
             Direction::Down => self
                 .task_list_scroll
@@ -377,7 +376,7 @@ impl<W> App<W> {
     }
 
     #[tracing::instrument(skip_all)]
-    pub fn scroll_terminal_output(
+    pub(crate) fn scroll_terminal_output(
         &mut self,
         direction: Direction,
         use_momentum: bool,
@@ -395,50 +394,48 @@ impl<W> App<W> {
         Ok(())
     }
 
-    pub fn scroll_terminal_output_by_page(&mut self, direction: Direction) -> Result<(), Error> {
+    pub(crate) fn scroll_terminal_output_by_page(
+        &mut self,
+        direction: Direction,
+    ) -> Result<(), Error> {
         self.log_scroll_momentum.reset();
         let pane_rows = self.size.pane_rows();
         let task = self.get_full_task_mut()?;
-        // Scroll by the height of the terminal pane
         task.scroll_by(direction, usize::from(pane_rows))?;
 
         Ok(())
     }
 
-    pub fn enter_search(&mut self) -> Result<(), Error> {
+    pub(crate) fn enter_search(&mut self) -> Result<(), Error> {
         self.cancel_selection_drag();
-        // Ensure task list is visible when searching
         if !self.preferences.is_task_list_visible() {
             self.preferences.set_is_task_list_visible(Some(true));
+            self.resize_task_outputs();
         }
 
         self.section_focus = LayoutSections::Search {
             previous_selection: self.active_task()?.to_string(),
             results: SearchResults::new(self.tasks.names_in_displayed_order()),
         };
-        // We set scroll as we want to keep the current selection
         self.pin_selection();
         Ok(())
     }
 
-    pub fn exit_search(&mut self, restore_scroll: bool) {
+    pub(crate) fn exit_search(&mut self, restore_scroll: bool) {
         self.cancel_selection_drag();
         let mut prev_focus = LayoutSections::TaskList;
         mem::swap(&mut self.section_focus, &mut prev_focus);
         match prev_focus {
             LayoutSections::Search {
                 previous_selection, ..
-            } if restore_scroll && self.select_task(&previous_selection).is_err() =>
-            // If the task that was selected is no longer in the task list we reset
-            // scrolling.
-            {
+            } if restore_scroll && self.select_task(&previous_selection).is_err() => {
                 self.reset_scroll()
             }
             _ => {}
         }
     }
 
-    pub fn lock_search(&mut self) {
+    pub(crate) fn lock_search(&mut self) {
         self.cancel_selection_drag();
         if let LayoutSections::Search { results, .. } = &self.section_focus {
             self.section_focus = LayoutSections::SearchLocked {
@@ -447,7 +444,7 @@ impl<W> App<W> {
         }
     }
 
-    pub fn search_scroll(&mut self, direction: Direction) -> Result<(), Error> {
+    pub(crate) fn search_scroll(&mut self, direction: Direction) -> Result<(), Error> {
         self.cancel_selection_drag();
         let LayoutSections::Search { results, .. } = &self.section_focus else {
             debug!("scrolling search while not searching");
@@ -463,18 +460,18 @@ impl<W> App<W> {
         Ok(())
     }
 
-    pub fn search_enter_char(&mut self, c: char) -> Result<(), Error> {
+    pub(crate) fn search_enter_char(&mut self, c: char) -> Result<(), Error> {
         self.cancel_selection_drag();
         let LayoutSections::Search { results, .. } = &mut self.section_focus else {
             debug!("modifying search query while not searching");
             return Ok(());
         };
         results.modify_query(|s| s.push(c));
-        self.update_search_results();
+        self.reconcile_search_selection();
         Ok(())
     }
 
-    pub fn search_remove_char(&mut self) -> Result<(), Error> {
+    pub(crate) fn search_remove_char(&mut self) -> Result<(), Error> {
         self.cancel_selection_drag();
         let LayoutSections::Search { results, .. } = &mut self.section_focus else {
             debug!("modified search query while not searching");
@@ -487,27 +484,36 @@ impl<W> App<W> {
         if query_was_empty {
             self.exit_search(true);
         } else {
-            self.update_search_results();
+            self.reconcile_search_selection();
         }
         Ok(())
     }
 
-    fn update_search_results(&mut self) {
-        let LayoutSections::Search { results, .. } = &self.section_focus else {
-            return;
-        };
-
-        // if currently selected task is in results stay on it
-        // if not we go forward looking for a task in results
-        if let Some(result) = results
+    fn first_match_from_selection(&self, results: &SearchResults) -> Option<String> {
+        results
             .first_match(
                 self.tasks
                     .names_in_displayed_order()
                     .skip(self.selected_index()),
             )
             .or_else(|| results.first_match(self.tasks.names_in_displayed_order()))
-        {
-            self.selected_task = Some(result.to_owned());
+            .map(str::to_owned)
+    }
+
+    fn reconcile_search_selection(&mut self) {
+        let next = match &self.section_focus {
+            LayoutSections::Search { results, .. } => self.first_match_from_selection(results),
+            LayoutSections::SearchLocked { results } => {
+                if self.active_task().is_ok_and(|task| results.is_match(task)) {
+                    return;
+                }
+                self.first_match_from_selection(results)
+            }
+            LayoutSections::TaskList | LayoutSections::Pane => return,
+        };
+
+        if let Some(result) = next {
+            self.selected_task = Some(result);
             self.sync_selection();
             self.cancel_selection_drag_if_task_changed();
         }
@@ -528,15 +534,12 @@ impl<W> App<W> {
     /// running, and a finished task starts again, as it does when a watch run
     /// starts a task that completed in an earlier run.
     #[tracing::instrument(skip(self, output_logs))]
-    pub fn start_task(&mut self, task: &str, output_logs: OutputLogs) -> Result<(), Error> {
+    pub(crate) fn start_task(&mut self, task: &str, output_logs: OutputLogs) -> Result<(), Error> {
         debug!("starting {task}");
-        // Name of currently highlighted task.
-        // We will use this after the order switches.
         let highlighted_task = self.active_task()?.to_string();
 
         self.tasks.start(task, output_logs)?;
 
-        // If user hasn't interacted, keep highlighting top-most task in list.
         self.select_task(&highlighted_task)?;
 
         Ok(())
@@ -548,21 +551,18 @@ impl<W> App<W> {
     /// so cache hits legitimately finish straight from the planned state —
     /// they never ran.
     #[tracing::instrument(skip(self, result))]
-    pub fn finish_task(&mut self, task: &str, result: TaskResult) -> Result<(), Error> {
+    pub(crate) fn finish_task(&mut self, task: &str, result: TaskResult) -> Result<(), Error> {
         debug!("finishing task {task}");
-        // Name of currently highlighted task.
-        // We will use this after the order switches.
         let highlighted_task = self.active_task()?.to_string();
 
         self.tasks.finish(task, result)?;
 
-        // Find the highlighted task from before the list movement in the new list.
         self.select_task(&highlighted_task)?;
 
         Ok(())
     }
 
-    pub fn has_stdin(&self) -> Result<bool, Error> {
+    pub(crate) fn has_stdin(&self) -> Result<bool, Error> {
         if let Some(entry) = self.tasks.get(self.active_task()?) {
             Ok(entry.output().stdin.is_some())
         } else {
@@ -570,7 +570,7 @@ impl<W> App<W> {
         }
     }
 
-    pub fn interact(&mut self) -> Result<(), Error> {
+    pub(crate) fn interact(&mut self) -> Result<(), Error> {
         if matches!(self.section_focus, LayoutSections::Pane) {
             self.section_focus = LayoutSections::TaskList
         } else if self.has_stdin()? {
@@ -580,7 +580,7 @@ impl<W> App<W> {
     }
 
     #[tracing::instrument(skip(self))]
-    pub fn update_tasks(&mut self, tasks: Vec<String>) -> Result<(), Error> {
+    pub(crate) fn update_tasks(&mut self, tasks: Vec<String>) -> Result<(), Error> {
         if tasks.is_empty() {
             debug!("got request to update task list to empty list, ignoring request");
             return Ok(());
@@ -589,21 +589,21 @@ impl<W> App<W> {
         let (rows, cols) = self.output_size();
         self.tasks.replace(tasks, rows, cols)?;
 
-        // The task the user pinned may have been removed: go back to the top of
-        // the list then.
         if self.selected_task.is_some() && !self.is_task_selection_pinned() {
             trace!("selected task was removed from list");
             self.reset_scroll();
         }
         self.sync_selection();
         self.update_search_tasks();
-        self.update_search_results();
+        self.reconcile_search_selection();
+        self.clamp_task_list_scroll();
+        self.cancel_selection_drag_if_task_changed();
 
         Ok(())
     }
 
     #[tracing::instrument(skip(self))]
-    pub fn restart_tasks(&mut self, tasks: Vec<String>) -> Result<(), Error> {
+    pub(crate) fn restart_tasks(&mut self, tasks: Vec<String>) -> Result<(), Error> {
         debug!("tasks to reset: {tasks:?}");
         let highlighted_task = self.active_task()?.to_owned();
         let (rows, cols) = self.output_size();
@@ -616,12 +616,13 @@ impl<W> App<W> {
             debug!("was unable to find {highlighted_task} after restart");
             self.reset_scroll();
         }
+        self.reconcile_search_selection();
 
         Ok(())
     }
 
     /// Persist all task output after closing the TUI
-    pub fn persist_tasks(&mut self) -> std::io::Result<()> {
+    pub(crate) fn persist_tasks(&mut self) -> std::io::Result<()> {
         for task_name in self.tasks.started_names() {
             if let Some(entry) = self.tasks.get(&task_name) {
                 entry.output().persist_screen(&task_name)?;
@@ -636,7 +637,7 @@ impl<W> App<W> {
     /// owned the screen. They're already stored in `self.log_events` with ANSI
     /// color codes baked in — we just need to replay the `Subsystem::Summary`
     /// subset to the terminal now that we've left the alternate screen.
-    pub fn persist_summary(&self) -> std::io::Result<()> {
+    pub(crate) fn persist_summary(&self) -> std::io::Result<()> {
         let mut stdout = turborepo_stdio::stdout().lock();
         for event in &self.log_events {
             if event.source() == &turborepo_log::Source::turbo(turborepo_log::Subsystem::Summary) {
@@ -663,7 +664,7 @@ impl<W> App<W> {
     /// produced since the previous excursion rather than re-printing the whole
     /// history each time. If a task's buffer shrinks (e.g. logs were cleared)
     /// the watermark resets and the remaining output is replayed in full.
-    pub fn replay_to_sink(&mut self, sink: &TerminalSink, filter: Option<&str>) {
+    pub(crate) fn replay_to_sink(&mut self, sink: &TerminalSink, filter: Option<&str>) {
         for task_name in self.tasks.started_names() {
             if filter.is_some_and(|selected| selected != task_name) {
                 continue;
@@ -686,11 +687,11 @@ impl<W> App<W> {
     }
 
     #[tracing::instrument(skip(self))]
-    pub fn set_status(
+    pub(crate) fn set_status(
         &mut self,
         task: String,
         status: String,
-        result: CacheResult,
+        result: CacheOutcome,
         output_logs: OutputLogs,
     ) -> Result<(), Error> {
         let entry = self
@@ -702,13 +703,14 @@ impl<W> App<W> {
         let output = entry.output_mut();
         output.status = Some(status);
         output.cache_result = Some(result);
-        // Cache hits finish without ever starting, so `StartTask` cannot be
-        // relied on to deliver the output verbosity before persistence.
         output.output_logs = Some(output_logs);
         Ok(())
     }
 
-    pub fn handle_mouse(&mut self, event: crossterm::event::MouseEvent) -> Result<(), Error> {
+    pub(crate) fn handle_mouse(
+        &mut self,
+        event: crossterm::event::MouseEvent,
+    ) -> Result<(), Error> {
         self.handle_mouse_at(event, Instant::now())
     }
 
@@ -751,9 +753,6 @@ impl<W> App<W> {
             self.cancel_selection_drag();
         }
 
-        // Releasing the left button ends a selection wherever the cursor is,
-        // so handle it before any hit-testing. Whatever was selected gets
-        // copied to the clipboard automatically.
         if matches!(
             event.kind,
             crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left)
@@ -777,9 +776,6 @@ impl<W> App<W> {
             };
             self.selection_drag_task = None;
             self.selection_autoscroll = None;
-            // Shift prevents the automatic copy, leaving the selection in
-            // place so the user can still copy it with `c` or dismiss it by
-            // clicking.
             if should_copy {
                 self.copy_selection()?;
             }
@@ -815,9 +811,8 @@ impl<W> App<W> {
 
         let pane_left_padding = self.size.pane_left_padding_with_sidebar(has_sidebar);
         let pane_rows = self.size.pane_rows();
+        let pane_cols = self.size.pane_cols_with_sidebar(has_sidebar);
         debug!("original mouse event: {event:?}, table_width: {table_width}");
-        // Mouse-down events must start in the content. Drags may reach the pane titles
-        // to scroll.
         if event.column >= table_width && (event.row > 0 || is_selection_drag) {
             let selection_scroll = if is_selection_drag && event.row == 0 {
                 Some(Direction::Up)
@@ -826,15 +821,18 @@ impl<W> App<W> {
             } else {
                 None
             };
-            event.row = event.row.saturating_sub(1).min(pane_rows.saturating_sub(1));
-            // Subtract the width of the table and the pane's link-safe left padding.
-            event.column = event
-                .column
-                .saturating_sub(table_width.saturating_add(pane_left_padding));
-            debug!("translated mouse event: {event:?}");
-
             let task_name = self.active_task()?.to_owned();
             let task = self.get_full_task_mut()?;
+            let (task_rows, task_cols) = task.size();
+            let max_row = pane_rows.min(task_rows).saturating_sub(1);
+            let max_col = pane_cols.min(task_cols).saturating_sub(1);
+            event.row = event.row.saturating_sub(1).min(max_row);
+            event.column = event
+                .column
+                .saturating_sub(table_width.saturating_add(pane_left_padding))
+                .min(max_col);
+            debug!("translated mouse event: {event:?}");
+
             task.handle_mouse_with_scroll(event, selection_scroll)?;
             if is_selection_down && task.is_selecting() {
                 self.selection_drag_task = Some(task_name.clone());
@@ -890,15 +888,12 @@ impl<W> App<W> {
     /// header, the key-binds footer, or empty space below the last task leave
     /// the selection unchanged.
     fn handle_task_list_click(&mut self, clicked_row: u16) {
-        // Row 0 is the table header.
         let Some(row_in_list) = clicked_row.checked_sub(1) else {
             return;
         };
         if row_in_list >= self.size.task_list_visible_task_rows() {
             return;
         }
-        // The table scrolls when tasks overflow the screen, so translate the
-        // clicked row into an index in the full task list.
         let index = self.task_list_scroll.offset() + usize::from(row_in_list);
         if index >= self.tasks.len() {
             return;
@@ -907,14 +902,13 @@ impl<W> App<W> {
         self.persist_active_task().ok();
     }
 
-    pub fn copy_selection(&mut self) -> Result<(), Error> {
+    pub(crate) fn copy_selection(&mut self) -> Result<(), Error> {
         self.cancel_selection_drag();
         let task = self.get_full_task_mut()?;
         let Some(text) = task.copy_selection() else {
             return Ok(());
         };
         super::copy_to_clipboard(&text);
-        // The selection has served its purpose; drop the highlight.
         task.clear_selection()?;
         self.clipboard_notice_expiry = Some(Instant::now() + CLIPBOARD_NOTICE_DURATION);
         Ok(())
@@ -953,34 +947,36 @@ impl<W> App<W> {
     }
 
     /// Resets scroll state
-    pub fn reset_scroll(&mut self) {
+    pub(crate) fn reset_scroll(&mut self) {
         self.selected_task = None;
         self.task_list_scroll.select(Some(0));
+        *self.task_list_scroll.offset_mut() = 0;
         self.reattach_task_list_scroll();
         self.cancel_selection_drag_if_task_changed();
     }
 
-    pub fn resize(&mut self, rows: u16, cols: u16) {
+    pub(crate) fn resize(&mut self, rows: u16, cols: u16) {
         self.cancel_selection_drag();
         self.size.resize(rows, cols);
+        self.clamp_task_list_scroll();
         self.resize_task_outputs();
     }
 
-    pub fn jump_to_logs_top(&mut self) -> Result<(), Error> {
+    pub(crate) fn jump_to_logs_top(&mut self) -> Result<(), Error> {
         self.log_scroll_momentum.reset();
         let task = self.get_full_task_mut()?;
         task.scroll_to_top()?;
         Ok(())
     }
 
-    pub fn jump_to_logs_bottom(&mut self) -> Result<(), Error> {
+    pub(crate) fn jump_to_logs_bottom(&mut self) -> Result<(), Error> {
         self.log_scroll_momentum.reset();
         let task = self.get_full_task_mut()?;
         task.scroll_to_bottom()?;
         Ok(())
     }
 
-    pub fn clear_task_logs(&mut self) -> Result<(), Error> {
+    pub(crate) fn clear_task_logs(&mut self) -> Result<(), Error> {
         self.cancel_selection_drag();
         let task = self.get_full_task_mut()?;
         task.clear_logs();
@@ -990,7 +986,7 @@ impl<W> App<W> {
 
 impl<W: Write> App<W> {
     /// Insert a stdin to be associated with a task
-    pub fn insert_stdin(&mut self, task: &str, stdin: Option<W>) -> Result<(), Error> {
+    pub(crate) fn insert_stdin(&mut self, task: &str, stdin: Option<W>) -> Result<(), Error> {
         let entry = self
             .tasks
             .get_mut(task)
@@ -1002,7 +998,7 @@ impl<W: Write> App<W> {
     }
 
     #[tracing::instrument(skip_all)]
-    pub fn forward_input(&mut self, bytes: &[u8]) -> Result<(), Error> {
+    pub(crate) fn forward_input(&mut self, bytes: &[u8]) -> Result<(), Error> {
         if matches!(self.section_focus, LayoutSections::Pane) {
             let task_output = self.get_full_task_mut()?;
             if let Some(stdin) = &mut task_output.stdin {
@@ -1021,7 +1017,7 @@ impl<W: Write> App<W> {
     }
 
     #[tracing::instrument(skip(self, output))]
-    pub fn process_output(&mut self, task: &str, output: &[u8]) -> Result<(), Error> {
+    pub(crate) fn process_output(&mut self, task: &str, output: &[u8]) -> Result<(), Error> {
         let entry = self
             .tasks
             .get_mut(task)
@@ -1069,7 +1065,7 @@ mod test {
     use turborepo_style::ColorConfig;
 
     use super::*;
-    use crate::{event::CacheResult, task::TaskState};
+    use crate::{event::CacheOutcome, task::TaskState};
 
     fn count<W>(app: &App<W>, matches: impl Fn(TaskState) -> bool) -> usize {
         app.tasks
@@ -1092,19 +1088,20 @@ mod test {
 
     #[test]
     fn replay_offset_resumes_from_watermark_when_buffer_grows() {
-        // No prior excursion: start from the beginning.
         assert_eq!(replay_offset(0, 10), 0);
-        // Buffer grew past the watermark: resume from the watermark.
         assert_eq!(replay_offset(4, 10), 4);
-        // Buffer unchanged: nothing new to replay.
         assert_eq!(replay_offset(10, 10), 10);
-        // Buffer shrank (logs cleared): replay everything remaining.
         assert_eq!(replay_offset(10, 3), 0);
     }
 
     #[test]
     fn replay_to_sink_advances_watermark_for_started_tasks() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "replay_to_sink_advances_watermark_for_started_tasks",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1125,19 +1122,14 @@ mod test {
         app.start_task("a", OutputLogs::Full)?;
         app.process_output("a", b"hello\r\n")?;
 
-        // First excursion replays all of task "a"'s output and records the
-        // watermark. Task "b" hasn't started, so nothing of it was emitted.
         app.replay_to_sink(&sink, None);
         assert_eq!(app.tasks.get("a").map(|entry| entry.replayed()), Some(7));
         assert_eq!(app.tasks.get("b").map(|entry| entry.replayed()), Some(0));
 
-        // More output arrives; the next excursion advances the watermark by
-        // exactly the new bytes (no re-replay of the earlier history).
         app.process_output("a", b"world\r\n")?;
         app.replay_to_sink(&sink, None);
         assert_eq!(app.tasks.get("a").map(|entry| entry.replayed()), Some(14));
 
-        // No new output: the watermark holds steady.
         app.replay_to_sink(&sink, None);
         assert_eq!(app.tasks.get("a").map(|entry| entry.replayed()), Some(14));
 
@@ -1146,7 +1138,12 @@ mod test {
 
     #[test]
     fn single_task_replay_preserves_other_tasks_backlog() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "single_task_replay_preserves_other_tasks_backlog",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1169,13 +1166,10 @@ mod test {
         app.process_output("a", b"a-history\r\n")?;
         app.process_output("b", b"b-history\r\n")?;
 
-        // Streaming only task "a" must not advance task "b"'s watermark:
-        // "b"'s bytes never reached the screen.
         app.replay_to_sink(&sink, Some("a"));
         assert_eq!(app.tasks.get("a").map(|entry| entry.replayed()), Some(11));
         assert_eq!(app.tasks.get("b").map(|entry| entry.replayed()), Some(0));
 
-        // A later stream-all excursion still replays task "b"'s full backlog.
         app.replay_to_sink(&sink, None);
         assert_eq!(app.tasks.get("b").map(|entry| entry.replayed()), Some(11));
 
@@ -1184,7 +1178,8 @@ mod test {
 
     #[test]
     fn test_scroll() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir()
+            .map_err(|source| crate::Error::Io(turbopath::IoError::new("test_scroll", source)))?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1232,7 +1227,9 @@ mod test {
 
     #[test]
     fn test_selection_follows() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new("test_selection_follows", source))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1260,7 +1257,9 @@ mod test {
 
     #[test]
     fn test_restart_task() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new("test_restart_task", source))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1273,7 +1272,6 @@ mod test {
         );
         app.next();
         app.next();
-        // Start all tasks
         app.start_task("b", OutputLogs::Full)?;
         app.start_task("a", OutputLogs::Full)?;
         app.start_task("c", OutputLogs::Full)?;
@@ -1292,7 +1290,6 @@ mod test {
             "a is second (done), b is last (done)"
         );
 
-        // Restart b
         app.restart_tasks(vec!["b".to_string()])?;
         app.start_task("b", OutputLogs::Full)?;
         assert_eq!(
@@ -1301,7 +1298,6 @@ mod test {
             "b is second (running), c is first (running)"
         );
 
-        // Restart a
         app.restart_tasks(vec!["a".to_string()])?;
         app.start_task("a", OutputLogs::Full)?;
         assert_eq!(
@@ -1319,7 +1315,9 @@ mod test {
 
     #[test]
     fn test_selection_stable() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new("test_selection_stable", source))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1334,7 +1332,6 @@ mod test {
         app.next();
         assert_eq!(app.task_list_scroll.selected(), Some(2), "selected c");
         assert_eq!(app.tasks.name_at(2)?, "c", "selected c");
-        // start c which moves it to "running" which is before "planned"
         app.start_task("c", OutputLogs::Full)?;
         assert_eq!(
             app.task_list_scroll.selected(),
@@ -1349,9 +1346,6 @@ mod test {
             "selection stays on c"
         );
         assert_eq!(app.tasks.name_at(0)?, "c", "selected c");
-        // c
-        // a
-        // b <-
         app.next();
         app.next();
         assert_eq!(app.task_list_scroll.selected(), Some(2), "selected b");
@@ -1359,9 +1353,6 @@ mod test {
         app.finish_task("a", TaskResult::Success)?;
         assert_eq!(app.task_list_scroll.selected(), Some(1), "b stays selected");
         assert_eq!(app.tasks.name_at(1)?, "b", "selected b");
-        // c <-
-        // b
-        // a
         app.previous();
         app.finish_task("c", TaskResult::Success)?;
         assert_eq!(app.task_list_scroll.selected(), Some(2), "c stays selected");
@@ -1371,7 +1362,9 @@ mod test {
 
     #[test]
     fn test_forward_stdin() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new("test_forward_stdin", source))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1385,17 +1378,14 @@ mod test {
         app.next();
         assert_eq!(app.task_list_scroll.selected(), Some(1), "selected b");
         assert_eq!(app.tasks.name_at(1)?, "b", "selected b");
-        // start c which moves it to "running" which is before "planned"
         app.start_task("a", OutputLogs::Full)?;
         app.start_task("b", OutputLogs::Full)?;
         app.insert_stdin("a", Some(Vec::new())).unwrap();
         app.insert_stdin("b", Some(Vec::new())).unwrap();
 
-        // Interact and type "hello"
         app.interact()?;
         app.forward_input(b"hello!").unwrap();
 
-        // Exit interaction and move up
         app.interact()?;
         app.previous();
         app.interact()?;
@@ -1426,7 +1416,8 @@ mod test {
 
     #[test]
     fn test_interact() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir()
+            .map_err(|source| crate::Error::Io(turbopath::IoError::new("test_interact", source)))?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1458,7 +1449,9 @@ mod test {
 
     #[test]
     fn test_task_status() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new("test_task_status", source))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1472,11 +1465,10 @@ mod test {
         app.next();
         assert_eq!(app.task_list_scroll.selected(), Some(1), "selected b");
         assert_eq!(app.tasks.name_at(1)?, "b", "selected b");
-        // set status for a
         app.set_status(
             "a".to_string(),
             "building".to_string(),
-            CacheResult::Hit,
+            CacheOutcome::Hit,
             OutputLogs::Full,
         )?;
 
@@ -1490,7 +1482,12 @@ mod test {
 
     #[test]
     fn test_finish_task_from_planned_state() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_finish_task_from_planned_state",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1502,7 +1499,6 @@ mod test {
             2048,
         );
 
-        // Cache hits finish without ever starting: planned -> finished.
         app.finish_task("a", TaskResult::CacheHit)?;
         assert_eq!(
             app.tasks.get("a").unwrap().state(),
@@ -1511,18 +1507,20 @@ mod test {
             },
             "task should be finished"
         );
-        // Persistence on TUI exit covers finished tasks, so the replayed
-        // logs of a never-started cache hit still land in the terminal.
         assert!(app.tasks.started_names().contains(&"a".to_string()));
 
-        // Unknown tasks remain a hard error.
         assert!(app.finish_task("missing", TaskResult::Success).is_err());
         Ok(())
     }
 
     #[test]
     fn test_set_status_carries_output_logs() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_set_status_carries_output_logs",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1537,7 +1535,7 @@ mod test {
         app.set_status(
             "a".to_string(),
             "cache hit, replaying logs".to_string(),
-            CacheResult::Hit,
+            CacheOutcome::Hit,
             OutputLogs::HashOnly,
         )?;
         assert_eq!(
@@ -1550,7 +1548,12 @@ mod test {
 
     #[test]
     fn test_restarting_task_no_scroll() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_restarting_task_no_scroll",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1586,7 +1589,9 @@ mod test {
 
     #[test]
     fn test_restarting_task() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new("test_restarting_task", source))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1623,7 +1628,8 @@ mod test {
 
     #[test]
     fn test_resize() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir()
+            .map_err(|source| crate::Error::Io(turbopath::IoError::new("test_resize", source)))?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1664,7 +1670,12 @@ mod test {
 
     #[test]
     fn test_update_empty_task_list() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_update_empty_task_list",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1684,7 +1695,9 @@ mod test {
 
     #[test]
     fn test_restart_missing_task() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new("test_restart_missing_task", source))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1706,7 +1719,12 @@ mod test {
 
     #[test]
     fn test_search_backspace_exits_search() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_search_backspace_exits_search",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1733,7 +1751,12 @@ mod test {
 
     #[test]
     fn test_search_moves_with_typing() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_search_moves_with_typing",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1762,7 +1785,9 @@ mod test {
 
     #[test]
     fn test_search_scroll() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new("test_search_scroll", source))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1795,7 +1820,12 @@ mod test {
 
     #[test]
     fn test_exit_search_restore_selection() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_exit_search_restore_selection",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1820,7 +1850,12 @@ mod test {
 
     #[test]
     fn test_exit_search_keep_selection() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_exit_search_keep_selection",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1845,7 +1880,12 @@ mod test {
 
     #[test]
     fn test_select_update_task_removes_task() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_select_update_task_removes_task",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1859,7 +1899,6 @@ mod test {
         app.enter_search()?;
         app.search_enter_char('b')?;
         assert_eq!(app.active_task()?, "ab");
-        // Remove selected task ab
         app.update_tasks(vec!["a".into(), "abc".into()])?;
         assert_eq!(app.active_task()?, "abc");
         Ok(())
@@ -1867,7 +1906,12 @@ mod test {
 
     #[test]
     fn test_select_restart_tasks_reorders_tasks() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_select_restart_tasks_reorders_tasks",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1883,7 +1927,6 @@ mod test {
         assert_eq!(app.active_task()?, "ab");
         app.start_task("ab", OutputLogs::Full)?;
         assert_eq!(app.active_task()?, "ab");
-        // Restart ab
         app.restart_tasks(vec!["ab".into()])?;
         assert_eq!(app.active_task()?, "ab");
         Ok(())
@@ -1891,7 +1934,9 @@ mod test {
 
     #[test]
     fn test_search_lock() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new("test_search_lock", source))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1907,7 +1952,6 @@ mod test {
             2048,
         );
 
-        // Enter search mode and type query
         app.enter_search()?;
         assert!(matches!(app.section_focus, LayoutSections::Search { .. }));
         app.search_enter_char('a')?;
@@ -1915,14 +1959,12 @@ mod test {
         app.search_enter_char('p')?;
         assert_eq!(app.active_task()?, "app-a");
 
-        // Lock the search
         app.lock_search();
         assert!(
             matches!(app.section_focus, LayoutSections::SearchLocked { .. }),
             "search should be locked"
         );
 
-        // Verify we're still on the same task
         assert_eq!(app.active_task()?, "app-a");
 
         Ok(())
@@ -1930,7 +1972,12 @@ mod test {
 
     #[test]
     fn test_locked_search_navigation() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_locked_search_navigation",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1947,7 +1994,6 @@ mod test {
             2048,
         );
 
-        // Enter search and lock with "app" query
         app.enter_search()?;
         app.search_enter_char('a')?;
         app.search_enter_char('p')?;
@@ -1955,7 +2001,6 @@ mod test {
         assert_eq!(app.active_task()?, "app-a");
         app.lock_search();
 
-        // Navigate down should only go to next matching task (app-b)
         app.next();
         assert_eq!(
             app.active_task()?,
@@ -1963,7 +2008,6 @@ mod test {
             "should skip to next matching task"
         );
 
-        // Navigate down again should wrap to first match
         app.next();
         assert_eq!(
             app.active_task()?,
@@ -1971,7 +2015,6 @@ mod test {
             "should wrap around to first matching task"
         );
 
-        // Navigate up should wrap to last match
         app.previous();
         assert_eq!(
             app.active_task()?,
@@ -1979,7 +2022,6 @@ mod test {
             "should wrap to last matching task"
         );
 
-        // Navigate up should go to previous match
         app.previous();
         assert_eq!(app.active_task()?, "app-a");
 
@@ -1988,7 +2030,12 @@ mod test {
 
     #[test]
     fn test_locked_search_only_shows_matches() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_locked_search_only_shows_matches",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -2005,7 +2052,6 @@ mod test {
             2048,
         );
 
-        // Search for "build" - tasks are sorted alphabetically so build-api comes first
         app.enter_search()?;
         app.search_enter_char('b')?;
         app.search_enter_char('u')?;
@@ -2015,7 +2061,6 @@ mod test {
         assert_eq!(app.active_task()?, "build-api");
         app.lock_search();
 
-        // Navigate through all tasks - should only hit "build" tasks
         let mut visited = vec![app.active_task()?.to_string()];
         app.next();
         visited.push(app.active_task()?.to_string());
@@ -2037,7 +2082,9 @@ mod test {
 
     #[test]
     fn test_exit_locked_search() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new("test_exit_locked_search", source))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -2053,7 +2100,6 @@ mod test {
             2048,
         );
 
-        // Enter search, lock it
         app.enter_search()?;
         app.search_enter_char('a')?;
         app.search_enter_char('p')?;
@@ -2064,18 +2110,15 @@ mod test {
             LayoutSections::SearchLocked { .. }
         ));
 
-        // Exit should go back to normal task list
         app.exit_search(false);
         assert!(
             matches!(app.section_focus, LayoutSections::TaskList),
             "should exit to task list"
         );
 
-        // Navigation should now go through all tasks
         app.next();
         app.next();
         app.next();
-        // Starting from app-a, should cycle through app-b, pkg-a, back to app-a
         assert_eq!(app.active_task()?, "app-a");
 
         Ok(())
@@ -2083,7 +2126,12 @@ mod test {
 
     #[test]
     fn test_locked_search_with_single_match() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_locked_search_with_single_match",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -2099,7 +2147,6 @@ mod test {
             2048,
         );
 
-        // Search for unique string
         app.enter_search()?;
         app.search_enter_char('u')?;
         app.search_enter_char('n')?;
@@ -2110,7 +2157,6 @@ mod test {
         assert_eq!(app.active_task()?, "unique");
         app.lock_search();
 
-        // Navigate should stay on the same task
         app.next();
         assert_eq!(app.active_task()?, "unique", "should stay on single match");
         app.previous();
@@ -2121,7 +2167,12 @@ mod test {
 
     #[test]
     fn test_locked_search_maintains_filter_after_task_changes() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_locked_search_maintains_filter_after_task_changes",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -2137,7 +2188,6 @@ mod test {
             2048,
         );
 
-        // Lock search for "app"
         app.enter_search()?;
         app.search_enter_char('a')?;
         app.search_enter_char('p')?;
@@ -2145,10 +2195,8 @@ mod test {
         app.lock_search();
         assert_eq!(app.active_task()?, "app-a");
 
-        // Start a task
         app.start_task("app-a", OutputLogs::Full)?;
 
-        // Navigation should still only show "app" tasks
         app.next();
         assert_eq!(
             app.active_task()?,
@@ -2161,7 +2209,12 @@ mod test {
 
     #[test]
     fn test_search_wrap_around_empty_results() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_search_wrap_around_empty_results",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -2177,13 +2230,11 @@ mod test {
             2048,
         );
 
-        // Search for something that doesn't match anything
         app.enter_search()?;
         app.search_enter_char('x')?;
         app.search_enter_char('y')?;
         app.search_enter_char('z')?;
 
-        // Try to scroll - should not panic or change selection
         let initial_task = app.active_task()?.to_string();
         app.search_scroll(Direction::Down)?;
         assert_eq!(app.active_task()?, initial_task);
@@ -2195,7 +2246,12 @@ mod test {
 
     #[test]
     fn test_search_shows_hidden_task_list() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_search_shows_hidden_task_list",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -2211,14 +2267,11 @@ mod test {
             2048,
         );
 
-        // Hide the task list
         app.preferences.set_is_task_list_visible(Some(false));
         assert!(!app.preferences.is_task_list_visible());
 
-        // Enter search mode
         app.enter_search()?;
 
-        // Task list should now be visible
         assert!(
             app.preferences.is_task_list_visible(),
             "task list should be visible after entering search"
@@ -2229,10 +2282,12 @@ mod test {
 
     #[test]
     fn test_persist_tasks_called_on_cache_hit_only() -> Result<(), Error> {
-        // This test verifies that persist_tasks works correctly for cached tasks.
-        // When all tasks are cache hits, the TUI terminal is never started,
-        // but persist_tasks should still output the task logs.
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_persist_tasks_called_on_cache_hit_only",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -2244,28 +2299,24 @@ mod test {
             2048,
         );
 
-        // Simulate a full cache hit scenario:
-        // 1. Set status as cache hit (this doesn't start the task in running state)
         app.set_status(
             "a".to_string(),
             "cached".to_string(),
-            CacheResult::Hit,
+            CacheOutcome::Hit,
             OutputLogs::Full,
         )?;
         app.set_status(
             "b".to_string(),
             "cached".to_string(),
-            CacheResult::Hit,
+            CacheOutcome::Hit,
             OutputLogs::Full,
         )?;
 
-        // 2. Start and finish tasks with CacheHit result
         app.start_task("a", OutputLogs::Full)?;
         app.start_task("b", OutputLogs::Full)?;
         app.finish_task("a", TaskResult::CacheHit)?;
         app.finish_task("b", TaskResult::CacheHit)?;
 
-        // 3. Get the list of started tasks - this should include both tasks
         let tasks_started = app.tasks.started_names();
         assert_eq!(
             tasks_started.len(),
@@ -2275,8 +2326,12 @@ mod test {
         assert!(tasks_started.contains(&"a".to_string()));
         assert!(tasks_started.contains(&"b".to_string()));
 
-        // 4. Verify persist_tasks doesn't error (it writes to the task's output)
-        app.persist_tasks()?;
+        app.persist_tasks().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_persist_tasks_called_on_cache_hit_only",
+                source,
+            ))
+        })?;
 
         Ok(())
     }
@@ -2285,7 +2340,12 @@ mod test {
     fn test_handle_mouse_with_hidden_sidebar() -> Result<(), Error> {
         use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_handle_mouse_with_hidden_sidebar",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -2297,28 +2357,22 @@ mod test {
             2048,
         );
 
-        // Start a task so we have something to interact with
         app.start_task("app-a", OutputLogs::Full)?;
 
-        // Get the task list width when visible
         let table_width_visible = app.size.task_list_width();
         assert!(
             table_width_visible > 0,
             "task list should have non-zero width"
         );
 
-        // Test with sidebar visible - mouse at column 0 should be ignored
-        // because it's within the task list area
         let mouse_event_col_0 = MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: 0,
             row: 1,
             modifiers: crossterm::event::KeyModifiers::empty(),
         };
-        // This should not error, and should not crash
         app.handle_mouse(mouse_event_col_0)?;
 
-        // Test with sidebar visible - mouse at column >= table_width should work
         let mouse_event_in_pane = MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: table_width_visible,
@@ -2327,11 +2381,9 @@ mod test {
         };
         app.handle_mouse(mouse_event_in_pane)?;
 
-        // Now hide the sidebar using the toggle function (which also resizes terminals)
         app.update_sidebar_toggle();
         assert!(!app.preferences.is_task_list_visible());
 
-        // Verify terminal outputs were resized to full width
         let full_pane_cols = app.size.pane_cols_with_sidebar(false);
         assert!(
             full_pane_cols > table_width_visible as u16,
@@ -2345,19 +2397,14 @@ mod test {
             );
         }
 
-        // With sidebar hidden, mouse at column 0 should now be processed
-        // (it's in the pane area, not the task list)
         let mouse_event_col_0_hidden = MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: 0,
             row: 1,
             modifiers: crossterm::event::KeyModifiers::empty(),
         };
-        // This should work without error - previously this would have been
-        // incorrectly ignored because the column check would fail
         app.handle_mouse(mouse_event_col_0_hidden)?;
 
-        // Test dragging at column 5 with sidebar hidden
         let mouse_event_drag_hidden = MouseEvent {
             kind: MouseEventKind::Drag(MouseButton::Left),
             column: 5,
@@ -2366,11 +2413,9 @@ mod test {
         };
         app.handle_mouse(mouse_event_drag_hidden)?;
 
-        // Toggle sidebar back to visible
         app.update_sidebar_toggle();
         assert!(app.preferences.is_task_list_visible());
 
-        // Verify terminal outputs were resized back
         let sidebar_pane_cols = app.size.pane_cols_with_sidebar(true);
         for (name, entry) in app.tasks.iter() {
             let (_, cols) = entry.output().size();
@@ -2387,7 +2432,12 @@ mod test {
     fn test_click_task_list_row_selects_task() -> Result<(), Error> {
         use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_click_task_list_row_selects_task",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -2410,12 +2460,10 @@ mod test {
             modifiers: KeyModifiers::empty(),
         };
 
-        // Row 0 is the header; clicking it leaves the selection alone.
         app.handle_mouse(click(0))?;
         assert_eq!(app.active_task()?, "a");
         assert!(!app.is_task_selection_pinned());
 
-        // Rows 1..=3 map to the three tasks.
         app.handle_mouse(click(2))?;
         assert_eq!(app.active_task()?, "b");
         assert_eq!(app.task_list_scroll.selected(), Some(1));
@@ -2428,12 +2476,9 @@ mod test {
         app.handle_mouse(click(3))?;
         assert_eq!(app.active_task()?, "c");
 
-        // Clicking empty space below the last task leaves the selection alone.
         app.handle_mouse(click(4))?;
         assert_eq!(app.active_task()?, "c");
 
-        // Clicks at or right of the table edge belong to the pane, not the
-        // task list.
         app.start_task("a", OutputLogs::Full)?;
         app.handle_mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
@@ -2450,11 +2495,15 @@ mod test {
     fn test_click_task_list_accounts_for_scroll_and_footer() -> Result<(), Error> {
         use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_click_task_list_accounts_for_scroll_and_footer",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
-        // 6 rows on screen: header, 3 task rows, 2 footer rows.
         let mut app: App<()> = App::new_for_test(
             6,
             100,
@@ -2471,15 +2520,12 @@ mod test {
             modifiers: KeyModifiers::empty(),
         };
 
-        // Scrolled down two rows, so the first visible task row is task-2.
         *app.task_list_scroll.offset_mut() = 2;
         app.handle_mouse(click(1))?;
         assert_eq!(app.active_task()?, "task-2");
         app.handle_mouse(click(3))?;
         assert_eq!(app.active_task()?, "task-4");
 
-        // Rows 4 and 5 are the key-binds footer; clicking there leaves the
-        // selection alone even though more tasks exist below the fold.
         app.handle_mouse(click(4))?;
         assert_eq!(app.active_task()?, "task-4");
         app.handle_mouse(click(5))?;
@@ -2492,7 +2538,12 @@ mod test {
     fn test_mouse_wheel_over_task_list_scrolls_viewport_without_selecting() -> Result<(), Error> {
         use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
 
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_mouse_wheel_over_task_list_scrolls_viewport_without_selecting",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
         let mut app: App<()> = App::new_for_test(
@@ -2540,7 +2591,12 @@ mod test {
     fn test_mouse_release_copies_selection_and_shows_notice() -> Result<(), Error> {
         use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_mouse_release_copies_selection_and_shows_notice",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -2580,14 +2636,11 @@ mod test {
             pane_column + 4,
             KeyModifiers::empty(),
         ))?;
-        // Releasing the button copies the selection, clears the highlight,
-        // and shows the notice.
         assert!(app.clipboard_notice_expiry.is_some());
         assert!(!app.get_full_task()?.has_selection());
         assert!(!app.get_full_task()?.is_selecting());
         assert!(!app.clear_expired_clipboard_notice());
 
-        // Once the deadline passes the notice clears and requests a rerender.
         app.clipboard_notice_expiry = Some(Instant::now() - Duration::from_millis(1));
         assert!(app.clear_expired_clipboard_notice());
         assert!(app.clipboard_notice_expiry.is_none());
@@ -2599,7 +2652,12 @@ mod test {
     fn test_mouse_release_with_shift_keeps_selection_for_manual_copy() -> Result<(), Error> {
         use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_mouse_release_with_shift_keeps_selection_for_manual_copy",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -2638,12 +2696,9 @@ mod test {
             pane_column + 4,
             KeyModifiers::SHIFT,
         ))?;
-        // No automatic copy, but the selection is kept so it can still be
-        // copied with `c`.
         assert!(app.clipboard_notice_expiry.is_none());
         assert!(app.get_full_task()?.has_selection());
 
-        // `c` copies the held selection, then drops the highlight.
         app.copy_selection()?;
         assert!(app.clipboard_notice_expiry.is_some());
         assert!(!app.get_full_task()?.has_selection());
@@ -2655,7 +2710,12 @@ mod test {
     fn test_hover_after_swallowed_release_ends_drag_and_keeps_selection() -> Result<(), Error> {
         use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
 
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_hover_after_swallowed_release_ends_drag_and_keeps_selection",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -2687,8 +2747,6 @@ mod test {
         ))?;
         assert!(app.get_full_task()?.is_selecting());
 
-        // The user held shift and released: the terminal swallowed the
-        // shifted release, so the next thing we see is a hover event.
         app.handle_mouse(mouse(MouseEventKind::Moved, pane_column + 4))?;
         assert!(!app.get_full_task()?.is_selecting());
         assert!(app.get_full_task()?.has_selection());
@@ -2702,7 +2760,12 @@ mod test {
     -> Result<(), Error> {
         use crossterm::event::{MouseButton, MouseEventKind};
 
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "selection_autoscroll_continues_on_deadlines_and_stops_away_from_boundary",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
         let mut app: App<Vec<u8>> = App::new(
@@ -2785,7 +2848,12 @@ mod test {
     fn selection_autoscroll_stops_on_release() -> Result<(), Error> {
         use crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
 
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "selection_autoscroll_stops_on_release",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
         let mut app: App<Vec<u8>> = App::new(
@@ -2836,7 +2904,12 @@ mod test {
     fn selection_drag_is_cancelled_on_task_navigation_and_reordering() -> Result<(), Error> {
         use crossterm::event::{MouseButton, MouseEventKind};
 
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "selection_drag_is_cancelled_on_task_navigation_and_reordering",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
         let mut app: App<()> = App::new_for_test(
@@ -2890,7 +2963,12 @@ mod test {
     fn parser_reconstruction_cancels_selection_drag_and_autoscroll() -> Result<(), Error> {
         use crossterm::event::{MouseButton, MouseEventKind};
 
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "parser_reconstruction_cancels_selection_drag_and_autoscroll",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
         let mut app: App<()> = App::new_for_test(
@@ -2931,7 +3009,12 @@ mod test {
     fn search_and_clear_logs_cancel_selection_drag() -> Result<(), Error> {
         use crossterm::event::{MouseButton, MouseEventKind};
 
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "search_and_clear_logs_cancel_selection_drag",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
         let mut app: App<()> = App::new_for_test(
@@ -2967,7 +3050,12 @@ mod test {
     fn manual_copy_cancels_selection_drag_and_autoscroll() -> Result<(), Error> {
         use crossterm::event::{MouseButton, MouseEventKind};
 
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "manual_copy_cancels_selection_drag_and_autoscroll",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
         let mut app: App<Vec<u8>> = App::new(
@@ -3001,7 +3089,12 @@ mod test {
 
     #[test]
     fn test_start_task_idempotent_when_already_running() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_start_task_idempotent_when_already_running",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -3013,14 +3106,10 @@ mod test {
             2048,
         );
 
-        // Start task a normally (planned -> running)
         app.start_task("a", OutputLogs::Full)?;
         assert_eq!(running(&app), 1);
         assert_eq!(planned(&app), 1);
 
-        // Call start_task again while a is already running. This can happen
-        // when a concurrent watch run sends StartTask for a task that hasn't
-        // been fully stopped yet. Should not error.
         app.start_task("a", OutputLogs::Full)?;
         assert_eq!(
             running(&app),
@@ -3033,7 +3122,12 @@ mod test {
 
     #[test]
     fn test_start_task_restarts_finished_task() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_start_task_restarts_finished_task",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -3045,15 +3139,11 @@ mod test {
             2048,
         );
 
-        // Run task a to completion
         app.start_task("a", OutputLogs::Full)?;
         app.finish_task("a", TaskResult::Success)?;
         assert_eq!(finished(&app), 1);
         assert_eq!(running(&app), 0);
 
-        // Call start_task on the finished task. This happens when a watch
-        // rebuild starts a task that completed in a prior run but wasn't
-        // moved back to planned via restart_tasks. Should move it to running.
         app.start_task("a", OutputLogs::Full)?;
         assert_eq!(running(&app), 1, "finished task should move to running");
         assert_eq!(finished(&app), 0, "task should no longer be in finished");
@@ -3063,7 +3153,12 @@ mod test {
 
     #[test]
     fn test_pin_selection_preserves_detached_task_list_viewport() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_pin_selection_preserves_detached_task_list_viewport",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -3090,7 +3185,12 @@ mod test {
     #[test]
     fn test_locked_search_navigation_recovers_after_selected_task_disappears() -> Result<(), Error>
     {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_locked_search_navigation_recovers_after_selected_task_disappears",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -3114,7 +3214,6 @@ mod test {
         app.lock_search();
         assert_eq!(app.active_task()?, "app-a");
 
-        // Watch update removes the currently selected task while keeping other matches.
         app.update_tasks(vec![
             "app-b".to_string(),
             "app-c".to_string(),
@@ -3129,6 +3228,124 @@ mod test {
         app.previous();
         assert_eq!(app.active_task()?, "app-b");
 
+        Ok(())
+    }
+
+    fn test_app(
+        tasks: impl IntoIterator<Item = String>,
+        rows: u16,
+        cols: u16,
+    ) -> Result<(App<()>, tempfile::TempDir), Error> {
+        let repo_root_tmp = tempdir()
+            .map_err(|source| crate::Error::Io(turbopath::IoError::new("test_app", source)))?;
+        let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
+            .expect("Failed to create AbsoluteSystemPathBuf");
+        let app = App::new_for_test(
+            rows,
+            cols,
+            tasks.into_iter().collect(),
+            PreferenceLoader::new(&repo_root),
+            2048,
+        );
+        Ok((app, repo_root_tmp))
+    }
+
+    #[test]
+    fn resize_clamps_detached_task_list_scroll() -> Result<(), Error> {
+        let (mut app, _tmp) = test_app((0..20).map(|i| format!("task-{i:02}")), 6, 100)?;
+        app.scroll_task_list(Direction::Down)?;
+        *app.task_list_scroll.offset_mut() = app.max_task_list_scroll_offset();
+
+        app.resize(20, 100);
+
+        assert!(app.task_list_scroll_detached);
+        assert_eq!(
+            app.task_list_scroll.offset(),
+            app.max_task_list_scroll_offset()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resize_keeps_last_page_visible_in_detached_task_list() -> Result<(), Error> {
+        let (mut app, _tmp) = test_app((0..20).map(|i| format!("task-{i:02}")), 6, 100)?;
+        app.scroll_task_list(Direction::Down)?;
+        *app.task_list_scroll.offset_mut() = app.max_task_list_scroll_offset();
+        app.resize(20, 100);
+
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 20))
+            .expect("test terminal should initialize");
+        terminal
+            .draw(|frame| crate::view::view(&mut app, frame))
+            .expect("test terminal should draw");
+        let buffer = terminal.backend().buffer();
+        let rendered = (0..20)
+            .map(|row| {
+                (0..100)
+                    .map(|col| buffer[ratatui::layout::Position::new(col, row)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(
+            rendered.contains("task-03") && rendered.contains("task-19"),
+            "resize should keep the full last page of tasks visible"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn task_removal_clamps_task_list_scroll() -> Result<(), Error> {
+        let (mut app, _tmp) = test_app(["a", "b", "c", "d", "e"].map(str::to_owned), 6, 100)?;
+        app.scroll_task_list(Direction::Down)?;
+        *app.task_list_scroll.offset_mut() = app.max_task_list_scroll_offset();
+        assert!(app.task_list_scroll.offset() > 0);
+
+        app.update_tasks(vec!["a".into(), "b".into()])?;
+
+        assert_eq!(app.task_list_scroll.offset(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn task_removal_cancels_selection_drag() -> Result<(), Error> {
+        use crossterm::event::{MouseButton, MouseEventKind};
+
+        let (mut app, _tmp) = test_app(["a", "b", "c"].map(str::to_owned), 10, 80)?;
+        let pane_column = app.size.task_list_width();
+        let now = Instant::now();
+        app.handle_mouse_at(
+            mouse_event(MouseEventKind::Down(MouseButton::Left), 2, pane_column),
+            now,
+        )?;
+        app.handle_mouse_at(
+            mouse_event(MouseEventKind::Drag(MouseButton::Left), 0, pane_column),
+            now,
+        )?;
+        assert!(app.selection_drag_task.is_some());
+        assert!(app.selection_autoscroll.is_some());
+
+        app.update_tasks(vec!["b".into(), "c".into()])?;
+
+        assert!(app.selection_drag_task.is_none());
+        assert!(app.selection_autoscroll.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn locked_search_selects_a_match_after_task_removal() -> Result<(), Error> {
+        let (mut app, _tmp) = test_app(["a-other", "b-app", "z-app"].map(str::to_owned), 10, 100)?;
+        app.enter_search()?;
+        for c in "app".chars() {
+            app.search_enter_char(c)?;
+        }
+        assert_eq!(app.active_task()?, "b-app");
+        app.lock_search();
+
+        app.update_tasks(vec!["a-other".into(), "z-app".into()])?;
+
+        assert_eq!(app.active_task()?, "z-app");
         Ok(())
     }
 }

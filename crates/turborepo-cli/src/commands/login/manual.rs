@@ -5,7 +5,7 @@ use turborepo_json_rewrite::set_path;
 use turborepo_types::APIClientOpts;
 
 use super::{Error, write_token};
-use crate::commands::ConfigCtx;
+use crate::{cli::prompt, commands::ConfigCtx};
 
 #[derive(Default, Debug, PartialEq)]
 struct ManualLoginOptions<'a> {
@@ -28,24 +28,20 @@ enum TeamIdentifier<T> {
 }
 
 /// Manually write a turborepo token, API url, teamid
-pub async fn login_manual(base: &ConfigCtx, force: bool) -> Result<(), Error> {
+pub(crate) async fn login_manual(base: &ConfigCtx, force: bool) -> Result<(), Error> {
     let manual_login_opts = force
         .then(ManualLoginOptions::default)
         .unwrap_or_else(|| ManualLoginOptions::from(base.api_client_opts()));
     let mut api_client = base.api_client()?;
-    // fill in the missing information via prompts
     let ResolvedManualLoginOptions {
         api_url,
         team_identifier,
         token,
     } = manual_login_opts.resolve()?;
-    // Check credentials
     api_client.with_base_url(api_url);
     let token = Token::new(token);
     check_credentials(&api_client, &token, &team_identifier).await?;
-    // update global config with token (manual login has no OAuth token set)
     write_token(token, None)?;
-    // ensure api url & team id/slug are present in turbo.json
     let turbo_json_path = base.root_turbo_json_path()?;
     write_remote(&turbo_json_path, api_client.base_url(), team_identifier)?;
     Ok(())
@@ -54,13 +50,10 @@ pub async fn login_manual(base: &ConfigCtx, force: bool) -> Result<(), Error> {
 impl<'a> From<&'a APIClientOpts> for ManualLoginOptions<'a> {
     fn from(value: &'a APIClientOpts) -> Self {
         let api_url = Some(value.api_url.as_str())
-            // We ignore the default value for api_url
             .filter(|api_url| *api_url != crate::config::ResolvedConfig::default().api_url());
         let team_id = value.team_id.as_deref().map(TeamIdentifier::Id);
         let team_slug = value.team_slug.as_deref().map(TeamIdentifier::Slug);
         let team_identifier = team_id.or(team_slug);
-        // We always ask for a token even if one is present as the user probably wants a
-        // new token when they run `turbo login`.
         let token = None;
         ManualLoginOptions {
             api_url,
@@ -96,13 +89,12 @@ impl ManualLoginOptions<'_> {
             Some(TeamIdentifier::Id(id)) => TeamIdentifier::Id(id.to_string()),
             Some(TeamIdentifier::Slug(slug)) => TeamIdentifier::Slug(slug.to_string()),
             None => {
-                // figure out
-                let ask_for_team_id = dialoguer::Select::new()
-                    .with_prompt("How do you want to specify your team?")
-                    .items(["id", "slug"])
-                    .default(0)
-                    .interact()?
-                    == 0;
+                let ask_for_team_id =
+                    prompt::select("How do you want to specify your team?", &["id", "slug"], 0)
+                        .map_err(|error| {
+                            turbopath::IoError::new("select_team_identifier", error)
+                        })?
+                        == 0;
                 if ask_for_team_id {
                     TeamIdentifier::Id(Self::ask("Team Id", false)?)
                 } else {
@@ -124,10 +116,11 @@ impl ManualLoginOptions<'_> {
 
     fn ask(prompt: &'static str, pass: bool) -> Result<String, Error> {
         Ok(if pass {
-            dialoguer::Password::new().with_prompt(prompt).interact()
+            prompt::password(prompt)
+                .map_err(|error| turbopath::IoError::new("read_password", error))?
         } else {
-            dialoguer::Input::new().with_prompt(prompt).interact_text()
-        }?)
+            prompt::input(prompt).map_err(|error| turbopath::IoError::new("read_input", error))?
+        })
     }
 }
 
@@ -151,7 +144,10 @@ fn write_remote(
     team_id: TeamIdentifier<String>,
 ) -> Result<(), Error> {
     let turbo_json_before = root_turbo_json
-        .read_existing_to_string()?
+        .read_existing_to_string()
+        .map_err(|source| {
+            crate::commands::login::Error::Io(turbopath::IoError::new("write_remote", source))
+        })?
         .unwrap_or_else(|| r#"{}"#.to_string());
     let with_api_url = set_path(
         &turbo_json_before,
@@ -167,8 +163,14 @@ fn write_remote(
         &["remoteCache", key],
         &serde_json::to_string(&value)?,
     )?;
-    root_turbo_json.ensure_dir()?;
-    root_turbo_json.create_with_contents(with_team)?;
+    root_turbo_json.ensure_dir().map_err(|source| {
+        crate::commands::login::Error::Io(turbopath::IoError::new("write_remote", source))
+    })?;
+    root_turbo_json
+        .create_with_contents(with_team)
+        .map_err(|source| {
+            crate::commands::login::Error::Io(turbopath::IoError::new("write_remote", source))
+        })?;
     Ok(())
 }
 
@@ -183,7 +185,7 @@ mod test {
     #[test]
     fn test_default_api_url_filtered_out() {
         let api_opts = APIClientOpts {
-            api_url: "https://vercel.com/api".into(),
+            api_url: crate::config::DEFAULT_API_URL.into(),
             api_url_source: None,
             team_id: None,
             team_slug: None,

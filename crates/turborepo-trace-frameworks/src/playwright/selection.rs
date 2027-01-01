@@ -185,7 +185,6 @@ pub struct Reach {
 }
 
 impl Reach {
-    /// `visits`, `requests`, `calls a server action on`.
     fn verb(&self) -> String {
         match self.kind {
             RequestKind::Document | RequestKind::Nav | RequestKind::Rsc | RequestKind::Data => {
@@ -198,8 +197,6 @@ impl Reach {
         }
     }
 
-    /// The route with the concrete path when they differ: `/blog/[slug] (as
-    /// /blog/a)`.
     fn target(&self, route: &str) -> String {
         if matches!(route, "/_not-found" | "/404" | "/_error") && self.path != route {
             format!("{} (no route matches it: the not-found page)", self.path)
@@ -211,7 +208,6 @@ impl Reach {
     }
 }
 
-/// The components of a changed route in a developer's words.
 fn components(c: &[String]) -> String {
     let words: Vec<&str> = c
         .iter()
@@ -328,18 +324,11 @@ pub struct Comparison<'a> {
     base: &'a Fingerprint,
     head: &'a Fingerprint,
     diff: &'a FingerprintDiff,
-    /// Reasons that hold for every spec.
     global: Vec<Why>,
-    /// Added or re-patterned routes: (route, regex).
     added_routes: Vec<(String, JsRegex)>,
-    /// Added and removed rules: (change, rule kind, source, regex).
     rules: Vec<(&'static str, String, String, JsRegex)>,
-    /// The middleware differs: the matchers of both builds (`None`: it runs
-    /// everywhere).
     middleware: Option<Option<Vec<JsRegex>>>,
-    /// Routes whose own output changed, and added and removed routes.
     moved: BTreeSet<String>,
-    /// Per route: the moved routes it requests out of a recorder's sight.
     unseen: RefCell<BTreeMap<String, Vec<String>>>,
 }
 
@@ -356,7 +345,6 @@ fn matchers(fp: &Fingerprint) -> Option<Vec<JsRegex>> {
     Some(out)
 }
 
-/// The label of a rule phase.
 fn rule_kind(phase: &str) -> String {
     phase.split(':').next().unwrap_or(phase).to_string()
 }
@@ -380,8 +368,6 @@ impl<'a> Comparison<'a> {
                     if middleware.is_some() {
                         continue;
                     }
-                    // A build without middleware has no matchers; one with middleware and
-                    // unreadable matchers runs it everywhere.
                     let sides: Vec<Option<Vec<JsRegex>>> = [base, head]
                         .iter()
                         .filter(|fp| fp.global.contains_key("middleware"))
@@ -486,11 +472,6 @@ impl<'a> Comparison<'a> {
         }
     }
 
-    /// The changed, added or removed routes that `route` requests,
-    /// transitively, where a recorder cannot see it: through `fetch`, SWR,
-    /// React Query and tRPC call sites of either build (a URL that could
-    /// not be evaluated stands for every handler). Redirects,
-    /// server actions and navigations are requests of the browser.
     fn unseen(&self, route: &str) -> Vec<String> {
         if self.moved.is_empty() {
             return Vec::new();
@@ -599,7 +580,6 @@ impl<'a> Comparison<'a> {
                 }
             }
         }
-        // One reason per rule and per added route is enough.
         let mut seen: BTreeSet<usize> = BTreeSet::new();
         for p in &visits.paths {
             for (i, (change, kind, source, re)) in self.rules.iter().enumerate() {
@@ -620,7 +600,6 @@ impl<'a> Comparison<'a> {
                 continue;
             };
             for (i, (route, re)) in self.added_routes.iter().enumerate() {
-                // A route the spec already reached is covered by its own comparison.
                 if !seen.contains(&i) && !visits.routes.contains_key(route) && re.is_match(&rp) {
                     seen.insert(i);
                     out.push(Why::RouteAdded {
@@ -629,7 +608,6 @@ impl<'a> Comparison<'a> {
                     });
                 }
             }
-            // A file added to `public/` answers before any route.
             let file = rp.trim_start_matches('/');
             if !file.is_empty() {
                 let (b, h) = (self.base.public.get(file), self.head.public.get(file));
@@ -809,7 +787,6 @@ mod tests {
             ["visits /about, which was removed"]
         );
         assert!(reasons(&base, &head, &[("/", RequestKind::Document)]).is_empty());
-        // A new static route takes a path a dynamic route served.
         let head = fp("b2", |v| {
             v["routes"]["/blog/new"] = v["routes"]["/about"].clone();
             v["route_regexes"]
@@ -845,17 +822,12 @@ mod tests {
         );
         assert!(reasons(&base, &head, &[("/", RequestKind::Document)]).is_empty());
 
-        // The middleware runs on /dashboard only.
         let head = fp("b2", |v| v["global"]["middleware"] = "m2".into());
         assert!(reasons(&base, &head, ABOUT).is_empty());
         assert_eq!(
             reasons(&base, &head, &[("/dashboard/x", RequestKind::Document)]),
-            [
-                "middleware changed, and it runs on /dashboard/x, which the spec requests",
-                // No route matches /dashboard/x in this table.
-            ]
+            ["middleware changed, and it runs on /dashboard/x, which the spec requests"]
         );
-        // Without readable matchers it runs everywhere.
         let head = fp("b2", |v| {
             v["global"]["middleware"] = "m2".into();
             v.as_object_mut().unwrap().remove("middleware_matchers");
@@ -865,7 +837,6 @@ mod tests {
 
     #[test]
     fn invoked_routes_count_only_where_a_recorder_cannot_see() {
-        // The home page redirects to /about and fetches /api/hello in its code.
         let invokes = |v: &mut Value| {
             v["routes"]["/"]["invokes"] = serde_json::json!([
                 {"kind": "redirect", "target": {"route": "/about"}},
@@ -881,10 +852,7 @@ mod tests {
         };
         let base = fp("b1", invokes);
         let home: &[(&str, RequestKind)] = &[("/", RequestKind::Document)];
-        // The redirect target changed: had the spec been redirected, /about would be in
-        // its recording.
         assert!(reasons(&base, &fp("b2", change("/about")), home).is_empty());
-        // The handler the page's code fetches changed: the request may be the server's.
         assert_eq!(
             reasons(&base, &fp("b2", change("/api/hello")), home),
             ["visits /, which invokes /api/hello, which changed"]

@@ -193,7 +193,7 @@ fn manager_switch_changes_only_permitted_exports_and_removal_never_refreshes_nod
         } else {
             registry_routes(&pnpm_bytes())
         };
-        let world = World::new(routes, |_| {}); // No Node endpoint, even for a bundled switch.
+        let world = World::new(routes, |_| {});
         let next = apply(p, Mode::Local, false, &world).unwrap().lock;
         assert_eq!(node_identity(&next), node_identity(&original));
         assert_eq!(next.tools().len(), 2);
@@ -336,7 +336,6 @@ fn unsupported_native_choices_fail_before_traffic_and_preserved_npm_preflights_e
             &[],
         );
     }
-    // Missing artifact integrity cannot even enter the captured resolver.
     let repo = root(Some("24.x"), json!({"packageManager":"npm@10.0.0"}));
     let old = apply(repo.path(), Mode::Local, false, &npm_fixture("10.0.0"))
         .unwrap()
@@ -452,8 +451,6 @@ fn registry_mismatch_integrity_and_drift_never_publish_partial_cohorts() {
         } else if failure == "bytes" {
             routes[1].1 = b"corrupt".to_vec();
         }
-        // No authored pin would use bundled npm, so force the independent path
-        // while retaining the same authoritative Node release/artifact bytes.
         if pin.is_empty() {
             let mut old = Snapshot::capture_with(p, Ecosystems::default())
                 .unwrap()

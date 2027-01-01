@@ -1,7 +1,3 @@
-//! Check the features Cargo unifies across members on a manifest change.
-//! The base needs manifests, its lockfile and target names, not source code.
-//! Never copy Cargo configuration, links or executables from the base. Cargo
-//! runs in the current workspace with the same probe environment as the head.
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -9,30 +5,23 @@ use std::{
     process::Command,
 };
 
+use turborepo_scm::GitBase;
 use turborepo_trace_graph::{Change, GraphView, Patch};
 
-use super::{TestPlan, UnitGraph};
-use crate::lockdiff::Git;
+use super::{TestPlan, UnitGraph, cargo_relative};
 
-/// Compare the features of each test's complete compilation graph, including
-/// build dependencies and third-party crates. The same source can appear in
-/// several modes, so keep one entry per unit and ignore Cargo's unit order.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct FeatureUnit<'a>(&'a Path, &'a str, &'a str, &'a BTreeSet<String>);
 
 impl UnitGraph {
     fn by_root<'a>(&'a self, root: &Path) -> Option<BTreeMap<String, Vec<FeatureUnit<'a>>>> {
         let mut out = BTreeMap::<String, Vec<_>>::new();
-        // A large workspace can have many roots over the same dependencies.
-        // If comparing them would take too much work, run all Cargo tests.
         let mut remaining = 1_000_000usize;
         let mut seen = vec![None; self.units.len()];
         let mut pending = Vec::new();
         for &i in &self.roots {
-            let path = Path::new(&self.units.get(i)?.target.src_path)
-                .strip_prefix(root)
-                .ok()?;
-            let key = turborepo_trace_core::fs::graph_path(path).into_owned();
+            let src = Path::new(&self.units.get(i)?.target.src_path);
+            let key = turborepo_trace_core::fs::graph_path(cargo_relative(src, root)?).into_owned();
             let features = out.entry(key).or_default();
             pending.push(i);
             while let Some(index) = pending.pop() {
@@ -44,7 +33,7 @@ impl UnitGraph {
                 if !unit.features.is_empty() {
                     let src = Path::new(&unit.target.src_path);
                     features.push(FeatureUnit(
-                        src.strip_prefix(root).unwrap_or(src),
+                        cargo_relative(src, root).unwrap_or(src),
                         &unit.target.name,
                         &unit.mode,
                         &unit.features,
@@ -61,10 +50,16 @@ impl UnitGraph {
 }
 
 impl TestPlan {
-    fn feature_changes(&self, root: &Path, git: &Git) -> Option<BTreeSet<String>> {
+    fn feature_changes(&self, root: &Path, git: &GitBase) -> Option<BTreeSet<String>> {
         let tmp = base_manifests(root, git)?;
         let dir = tmp.path().canonicalize().ok()?;
-        let old = UnitGraph::load(root, &dir.join("Cargo.toml"), &self.probe_env).ok()?;
+        let old = UnitGraph::load_excluding(
+            root,
+            &dir.join("Cargo.toml"),
+            &self.probe_env,
+            &self.excluded,
+        )
+        .ok()?;
         let before = old.by_root(&dir)?;
         let after = self.graph.by_root(&self.cargo_root)?;
         Some(
@@ -75,20 +70,14 @@ impl TestPlan {
         )
     }
 
-    /// A workspace member can change the feature flags of a different test
-    /// binary without changing its source, manifest or lockfile. If either
-    /// graph is unavailable, no root can be proved unchanged.
     pub(crate) fn feature_inputs(
         &self,
         root: &Path,
-        git: Option<&Git>,
+        git: Option<&GitBase>,
         g: &impl GraphView,
         changes: &[Change],
         patch: &mut Patch,
     ) {
-        // The root manifest already reaches the workspace. Member manifests
-        // normally only reach their own crate and its dependents. Any one of
-        // the changed paths can carry the additional edges for this query.
         let Some(manifest) = changes
             .iter()
             .map(|c| c.path.as_str())
@@ -107,7 +96,7 @@ impl TestPlan {
     }
 }
 
-fn base_manifests(root: &Path, git: &Git) -> Option<tempfile::TempDir> {
+fn base_manifests(root: &Path, git: &GitBase) -> Option<tempfile::TempDir> {
     let read = git.reader()?;
     let tree = Command::new("git")
         .current_dir(root)
@@ -154,4 +143,33 @@ fn base_manifests(root: &Path, git: &Git) -> Option<tempfile::TempDir> {
         fs::write(tmp.path().join(path), read(path)?).ok()?;
     }
     Some(tmp)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_windows_unit_paths_keep_the_same_feature_graph() {
+        let graph: UnitGraph = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "roots": [0, 1],
+            "units": [
+                {"pkg_id": "app", "mode": "test", "features": [],
+                 "dependencies": [{"index": 1}],
+                 "target": {"name": "app", "kind": ["bin"],
+                            "src_path": r"\\?\C:\repo\app\src\main.rs"}},
+                {"pkg_id": "lib-a", "mode": "test", "features": ["extra"],
+                 "dependencies": [],
+                 "target": {"name": "lib_a", "kind": ["lib"],
+                            "src_path": r"C:\repo\lib-a\src\lib.rs"}}
+            ]
+        }))
+        .unwrap();
+        let plain = graph.by_root(Path::new(r"C:\repo")).unwrap();
+        let verbatim = graph.by_root(Path::new(r"\\?\C:\repo")).unwrap();
+        assert!(plain == verbatim);
+        assert_eq!(plain["app/src/main.rs"][0].0, Path::new("lib-a/src/lib.rs"));
+        assert!(graph.by_root(Path::new(r"C:\rep")).is_none());
+    }
 }

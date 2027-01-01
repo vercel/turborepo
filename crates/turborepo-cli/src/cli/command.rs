@@ -1,4 +1,4 @@
-use std::future::Future;
+use std::{future::Future, pin::Pin};
 
 use turborepo_telemetry::events::{
     EventBuilder, command::CommandEventBuilder, generic::GenericEventBuilder,
@@ -27,22 +27,47 @@ pub(crate) trait CliCommand {
 
 /// Starts the command's telemetry event before building its context, then runs
 /// the command and returns its exit code or error.
-pub(crate) async fn dispatch<C: CliCommand>(
+pub(crate) fn dispatch<'a, C: CliCommand + 'a>(
     command: C,
-    root_telemetry: &GenericEventBuilder,
-    build_context: impl FnOnce() -> Result<C::Context, Error>,
-) -> Result<i32, Error> {
-    let event = CommandEventBuilder::new(C::NAME).with_parent(root_telemetry);
-    event.track_call();
+    root_telemetry: &'a GenericEventBuilder,
+    build_context: impl FnOnce() -> Result<C::Context, Error> + 'a,
+) -> Pin<Box<impl Future<Output = Result<i32, Error>> + 'a>>
+where
+    C::Context: 'a,
+{
+    Box::pin(async move {
+        let event = CommandEventBuilder::new(C::NAME, root_telemetry.telemetry())
+            .with_parent(root_telemetry);
+        event.track_call();
+        let context = build_context()?;
+        command.run(context, event).await
+    })
+}
+
+/// A command that must finish before the runtime, telemetry, and version
+/// banner start.
+pub(crate) trait PreRuntimeCommand {
+    type Context;
+    type Error;
+
+    /// Runs the command and returns its process exit code.
+    fn run(self, context: Self::Context) -> Result<i32, Self::Error>;
+}
+
+/// Builds the command's context and runs it before runtime startup.
+pub(crate) fn dispatch_pre_runtime<C: PreRuntimeCommand>(
+    command: C,
+    build_context: impl FnOnce() -> Result<C::Context, C::Error>,
+) -> Result<i32, C::Error> {
     let context = build_context()?;
-    command.run(context, event).await
+    command.run(context)
 }
 
 #[cfg(test)]
 mod tests {
     use turborepo_telemetry::events::{command::CommandEventBuilder, generic::GenericEventBuilder};
 
-    use super::{CliCommand, dispatch};
+    use super::{CliCommand, PreRuntimeCommand, dispatch, dispatch_pre_runtime};
     use crate::cli::Error;
 
     struct Exit(i32);
@@ -80,30 +105,53 @@ mod tests {
 
     #[test]
     fn dispatch_returns_the_commands_exit_code() {
-        let root = GenericEventBuilder::new();
+        let root = GenericEventBuilder::new(turborepo_telemetry::Telemetry::default());
         let result = futures::executor::block_on(dispatch(Exit(7), &root, || Ok(())));
         assert!(matches!(result, Ok(7)));
     }
 
     #[test]
     fn dispatch_passes_the_built_context_to_the_command() {
-        let root = GenericEventBuilder::new();
+        let root = GenericEventBuilder::new(turborepo_telemetry::Telemetry::default());
         let result = futures::executor::block_on(dispatch(NeedsContext, &root, || Ok(9)));
         assert!(matches!(result, Ok(9)));
     }
 
     #[test]
     fn dispatch_propagates_a_command_error() {
-        let root = GenericEventBuilder::new();
+        let root = GenericEventBuilder::new(turborepo_telemetry::Telemetry::default());
         let result = futures::executor::block_on(dispatch(Failing, &root, || Ok(())));
         assert!(matches!(result, Err(Error::NoCommand)));
     }
 
     #[test]
     fn dispatch_propagates_a_context_error_without_running_the_command() {
-        let root = GenericEventBuilder::new();
+        let root = GenericEventBuilder::new(turborepo_telemetry::Telemetry::default());
         let result =
             futures::executor::block_on(dispatch(NeedsContext, &root, || Err(Error::NoCommand)));
+        assert!(matches!(result, Err(Error::NoCommand)));
+    }
+
+    struct Immediate(i32);
+
+    impl PreRuntimeCommand for Immediate {
+        type Context = u8;
+        type Error = Error;
+
+        fn run(self, code: u8) -> Result<i32, Error> {
+            Ok(self.0 + i32::from(code))
+        }
+    }
+
+    #[test]
+    fn dispatch_pre_runtime_passes_the_built_context_to_the_command() {
+        let result = dispatch_pre_runtime(Immediate(7), || Ok(9));
+        assert!(matches!(result, Ok(16)));
+    }
+
+    #[test]
+    fn dispatch_pre_runtime_propagates_a_context_error_without_running_the_command() {
+        let result = dispatch_pre_runtime(Immediate(7), || Err(Error::NoCommand));
         assert!(matches!(result, Err(Error::NoCommand)));
     }
 }

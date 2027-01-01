@@ -1,70 +1,10 @@
-//! CI workflow changes in `affected`: which jobs changed, and which tests they
-//! run.
-//!
-//! A workflow file can't change what the application does, but it can change
-//! how CI runs the tests: the runner image, tool versions, environment,
-//! services, the test command. Treating the file as an input of everything
-//! selects every test for every deploy-job edit; ignoring it skips tests whose
-//! job changed. The model here:
-//!
-//! 1. **Changed jobs.** A job (`gha:<workflow>#<job>`) changes when
-//!    - its *effective definition* differs between the base revision and the
-//!      working tree ([`turborepo_trace_tasks::sources::gha::def`]: the job's
-//!      keys, the workflow-level keys that affect execution, and the local
-//!      actions its steps use; triggers, path filters, names, concurrency, a
-//!      job-level `if`, comments and formatting are not part of it). Without a
-//!      base revision, every job whose definition is read from a changed file;
-//!    - one of its *definition files* changed (`TaskRec::runs`, `def:`
-//!      entries): the script a step runs with an interpreter, a shell script
-//!      and the files it sources, a file a step names (`node-version-file:
-//!      .nvmrc`), a local action's code, a test runner's config; or a file such
-//!      a script imports *inside the CI tooling area*: below `.github/` or
-//!      below the script's own directory;
-//!    - a job it needs, or a job of a reusable workflow it calls, changed (the
-//!      job consumes their outputs, artifacts and results).
-//!
-//!    Application code is not part of a job's definition. A source file that a
-//!    job's script imports from a package, or that a job's build or test
-//!    command reads, is an *input* of the job: the job is an affected task (the
-//!    graph says so), but how it runs its tests did not change, so it selects
-//!    none here. Directory listings, `paths:` filters, `hashFiles` and
-//!    whole-package fallbacks are never followed.
-//! 2. **What a changed job selects.** The tests it runs (`TaskRec::runs`,
-//!    [`turborepo_trace_tasks::runs`]): test-runner invocations of its steps,
-//!    the package scripts and turbo tasks they start (transitively), and the
-//!    jobs of reusable workflows it calls. Not the jobs it needs. A job that
-//!    starts no tests selects none. Every test is selected only on evidence of
-//!    a test launch that can't be mapped (a task runner named with a test task
-//!    in text the recognizers can't see through), or for a computed task name
-//!    in a job that is otherwise known to run tests. Nothing else flows out of
-//!    a job.
-//!
-//!    The same holds for a package script: when a definition file of a script
-//!    that itself launches tests changes (`"test": "jest -c
-//!    jest.ci.config.js"`, a wrapper script that starts the runner), the tests
-//!    that script's command runs are selected: its own test runs and the tasks
-//!    the command starts. The tasks the script merely depends on (a `dependsOn`
-//!    entry that provisions a database) are not: they run before it, as
-//!    processes of their own, and their definition did not change.
-//!
-//!    The script's own text is its definition as well ([`script_effects`]):
-//!    `"test": "go test ./..."` that becomes `"test": "go test -race ./..."`
-//!    selects the tests the command runs.
-//! 3. **The files themselves.** A modified workflow or action file is not a
-//!    file change for the graph (it would reach every task of the root package
-//!    and every whole-directory listing). Code that reads it through an
-//!    explicit reference still counts: entries that reach the file through
-//!    file-to-file edges are affected.
-//!
-//! [`effects`] computes this for a change set; [`Effects::apply`] adds the
-//! verdicts to the engine's report.
-
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
 };
 
 use turbopath::{MAX_CONFIG_FILE_BYTES, read_regular_file_bounded};
+use turborepo_scm::GitBase;
 use turborepo_trace_graph::{
     AffectedReport, Cause, Change, ChangeKind, Engine, EntryResult, GraphView, NodeId, NodeSet,
     PackageId, PackageVersion, RefKind, Verdict,
@@ -72,15 +12,10 @@ use turborepo_trace_graph::{
 use turborepo_trace_store::Graph;
 use turborepo_trace_tasks::sources::gha::def::{self, Defs, JobDef};
 
-use crate::lockdiff::Git;
-
-/// The graph the engine runs on: the store's graph with its derived layer. Node
-/// ids are those of the base graph.
 type View<'g> = turborepo_trace_graph::Patched<'g, Graph>;
 
-/// What workflow changes add to an `affected` query.
 #[derive(Debug, Default)]
-pub struct Effects {
+pub(crate) struct Effects {
     /// Modified workflow and action files handled here: not file changes for
     /// the engine.
     pub drop: BTreeSet<String>,
@@ -99,7 +34,6 @@ pub struct Effects {
     pub notes: Vec<String>,
 }
 
-/// `gha:<workflow>#<job>` → (workflow path, job id).
 fn job_of(id: &str) -> Option<(&str, &str)> {
     id.strip_prefix("gha:")?.rsplit_once('#')
 }
@@ -108,7 +42,6 @@ fn is_pseudo(g: &Graph, n: NodeId) -> bool {
     turborepo_trace_store::tasks::is_pseudo_lang(g.lang(n))
 }
 
-/// Whether `path` is `dir` or below it (`.`: everything).
 fn under(dir: &str, path: &str) -> bool {
     let dir = dir.trim_end_matches('/');
     dir.is_empty()
@@ -119,11 +52,6 @@ fn under(dir: &str, path: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// Whether the test at `path` is one the launch `(framework, dir)` of a run
-/// record starts: a test at or below the directory. For the Node.js test
-/// runner the record holds the glob of the files the run names
-/// (`turborepo_trace_tasks::recognizers::nodetest`), from the repository root
-/// on, and the test is one the glob matches.
 pub(crate) fn launch_matches(framework: &str, dir: &str, path: &str) -> bool {
     if framework == turborepo_trace_frameworks::nodetest::ID {
         return LaunchGlob::new(dir).matches(path);
@@ -131,7 +59,6 @@ pub(crate) fn launch_matches(framework: &str, dir: &str, path: &str) -> bool {
     under(dir, path)
 }
 
-/// The compiled glob of a Node.js test runner launch ([`launch_matches`]).
 pub(crate) struct LaunchGlob(turborepo_trace_frameworks::pattern::CompiledPattern);
 
 impl LaunchGlob {
@@ -147,55 +74,38 @@ impl LaunchGlob {
     }
 }
 
-/// Resolves the `runs` records of task nodes to tests.
 pub(crate) struct Runs<'g> {
     g: &'g Graph,
-    /// Task records by node.
     recs: HashMap<NodeId, &'g turborepo_trace_store::shard::ArchivedTaskRec>,
-    /// Package scripts by name: (package root, `.` for the repository root;
-    /// node).
     scripts: HashMap<String, Vec<(String, NodeId)>>,
-    /// First-party package names by root.
     names: HashMap<String, String>,
-    /// Test nodes per framework.
     tests: HashMap<String, Vec<NodeId>>,
 }
 
-/// Which tasks name a task ([`Runs::parent_index`]).
 #[derive(Default)]
 pub(crate) struct ParentIndex<'g> {
-    /// Script name → (referencing task, its package selector).
     by_script: HashMap<&'g str, Vec<(NodeId, &'g str)>>,
-    /// Task id → referencing tasks.
     by_id: HashMap<&'g str, Vec<NodeId>>,
 }
 
-/// What one job runs.
 #[derive(Default)]
 pub(crate) struct JobRuns {
-    /// Test runs: (framework, directory).
     tests: BTreeSet<(String, String)>,
-    /// The first test launch that can't be mapped.
     unknown: Option<String>,
-    /// The first task runner with a computed task name.
     computed: Option<String>,
 }
 
 impl JobRuns {
-    /// Why every test counts, if it does: a launch that can't be mapped, or a
-    /// computed task name in a task that is known to run tests.
     pub(crate) fn every_test(&self) -> Option<&str> {
         self.unknown
             .as_deref()
             .or_else(|| self.computed.as_deref().filter(|_| !self.tests.is_empty()))
     }
 
-    /// Whether the task runs any test.
     pub(crate) fn any(&self) -> bool {
         !self.tests.is_empty() || self.unknown.is_some()
     }
 
-    /// The test launches that are mapped: (framework, directory).
     pub(crate) fn launches(&self) -> impl Iterator<Item = (&str, &str)> {
         self.tests
             .iter()
@@ -237,7 +147,6 @@ impl<'g> Runs<'g> {
         }
     }
 
-    /// The script tasks `script:<sel>#<name>` names.
     fn scripts_of(&self, sel: &str, name: &str) -> Vec<NodeId> {
         let Some(list) = self.scripts.get(name) else {
             return Vec::new();
@@ -251,8 +160,6 @@ impl<'g> Runs<'g> {
             .collect()
     }
 
-    /// Whether the selector of a `script:<sel>#<name>` record names the package
-    /// at `root`.
     fn selects(&self, sel: &str, root: &str) -> bool {
         if sel == "*" {
             return true;
@@ -267,10 +174,6 @@ impl<'g> Runs<'g> {
                     || pkg.is_some_and(|p| turborepo_trace_core::glob::matches(sel, p))))
     }
 
-    /// The references of every task, by what they name: which tasks run a
-    /// script of a given name (with their selector), and which name a task
-    /// by id. The inverse of what [`Runs::of`] follows: run records, and
-    /// for tasks other than workflow jobs their task dependencies.
     pub(crate) fn parent_index(&self) -> ParentIndex<'g> {
         let mut ix = ParentIndex::default();
         for (&n, &rec) in &self.recs {
@@ -293,7 +196,6 @@ impl<'g> Runs<'g> {
         ix
     }
 
-    /// The tasks that run or depend on the task at `n` directly.
     pub(crate) fn parents(&self, n: NodeId, ix: &ParentIndex<'g>) -> Vec<NodeId> {
         let Some(rec) = self.recs.get(&n) else {
             return Vec::new();
@@ -312,8 +214,6 @@ impl<'g> Runs<'g> {
         out
     }
 
-    /// The services the task at `n` starts itself (`service:<task id>`
-    /// records): the nodes of the tasks that define them.
     pub(crate) fn own_services(&self, n: NodeId) -> Vec<NodeId> {
         let Some(rec) = self.recs.get(&n) else {
             return Vec::new();
@@ -325,32 +225,18 @@ impl<'g> Runs<'g> {
             .collect()
     }
 
-    /// Every task node with a record.
     pub(crate) fn tasks(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.recs.keys().copied()
     }
 
-    /// Everything the task at `start` runs: its own records, the tasks they
-    /// name, and for tasks other than workflow jobs their task dependencies
-    /// (a job's dependencies include the jobs it needs, which it does not
-    /// run).
     pub(crate) fn of(&self, start: NodeId) -> JobRuns {
         self.walk(start, true)
     }
 
-    /// What the command of the package script at `start` runs: its own records
-    /// and the tasks they name, with everything those run ([`Runs::of`]).
-    /// Not the script's own task dependencies: a task runner starts them
-    /// before the script, as processes of their own, and nothing the
-    /// script's command is made of reaches them.
     pub(crate) fn of_command(&self, start: NodeId) -> JobRuns {
         self.walk(start, false)
     }
 
-    /// What the command of the package script at `start` starts in its own
-    /// package: its own records, and those of the scripts of the same package
-    /// that it runs (`pnpm run test:unit`). Not what the scripts of other
-    /// packages start (`turbo run test` in the root package).
     pub(crate) fn of_own_command(&self, start: NodeId) -> JobRuns {
         let package = |n: NodeId| {
             let id = self.recs.get(&n)?.id.as_str();
@@ -362,14 +248,10 @@ impl<'g> Runs<'g> {
         self.walk_where(start, false, &|n| own.is_some() && package(n) == own)
     }
 
-    /// [`Runs::of`]; with `own_deps` off, without the task dependencies of
-    /// `start` itself.
     fn walk(&self, start: NodeId, own_deps: bool) -> JobRuns {
         self.walk_where(start, own_deps, &|_| true)
     }
 
-    /// [`Runs::walk`] over the tasks that `follow` admits (`start` is always
-    /// read).
     fn walk_where(
         &self,
         start: NodeId,
@@ -413,13 +295,6 @@ impl<'g> Runs<'g> {
         out
     }
 
-    /// The directories (from the repository root) that the tasks before the
-    /// package script at `n` write their outputs to, each with its task: the
-    /// tasks it depends on (turbo's `dependsOn`, transitively) and its `pre`
-    /// script. A runner that searches a directory for test files after them
-    /// finds what they built there. Directories that the Node.js test runner
-    /// never enters (a name that starts with a dot, `node_modules`) are left
-    /// out.
     pub(crate) fn outputs_before(&self, n: NodeId) -> Vec<(String, String)> {
         let Some(rec) = self.recs.get(&n) else {
             return Vec::new();
@@ -495,8 +370,6 @@ impl<'g> Runs<'g> {
         out
     }
 
-    /// Whether the task at `n` launches tests itself: one of its own commands
-    /// is a test runner or a test launch that can't be mapped.
     fn launches(&self, n: NodeId) -> bool {
         self.recs.get(&n).is_some_and(|rec| {
             rec.runs.iter().any(|r| {
@@ -506,7 +379,6 @@ impl<'g> Runs<'g> {
         })
     }
 
-    /// The test nodes of `runs`.
     pub(crate) fn tests_of(&mut self, runs: &JobRuns) -> Vec<NodeId> {
         if runs.every_test().is_some() {
             return self.g.tests(None);
@@ -514,8 +386,6 @@ impl<'g> Runs<'g> {
         self.mapped_tests_of(runs)
     }
 
-    /// The test nodes of the launches of `runs` that are mapped to a framework
-    /// and a directory.
     pub(crate) fn mapped_tests_of(&mut self, runs: &JobRuns) -> Vec<NodeId> {
         let mut out = Vec::new();
         for (fw, dir) in &runs.tests {
@@ -535,40 +405,31 @@ impl<'g> Runs<'g> {
     }
 }
 
-/// Computes the workflow effects of `changes` (see the module docs). `git`
-/// supplies the base revision's files.
-pub fn effects(
+pub(crate) fn effects(
     g: &Graph,
     engine: &Engine<'_, View<'_>>,
     root: &Path,
     changes: &[Change],
-    git: Option<&Git>,
+    git: Option<&GitBase>,
 ) -> Effects {
     let mut fx = Effects::default();
-    // Workflow jobs in the graph.
     let jobs: Vec<(NodeId, &str, &str)> = g
         .tasks()
         .into_iter()
         .filter_map(|(n, t)| job_of(t.id.as_str()).map(|(wf, job)| (n, wf, job)))
         .collect();
-    // Without workflow jobs there are still the package scripts whose definition
-    // files changed (step 2).
     if changes.is_empty() {
         return fx;
     }
     let changed: BTreeMap<&str, ChangeKind> =
         changes.iter().map(|c| (c.path.as_str(), c.kind)).collect();
-    // Seed jobs: (node, the changed file).
     let mut seeds: BTreeMap<NodeId, String> = BTreeMap::new();
 
-    // 1. Definitions.
     if !jobs.is_empty()
         && changes
             .iter()
             .any(|c| def::is_workflow_file(&c.path) || def::is_action_file(&c.path))
     {
-        // A workflow or a local action is small configuration; a committed link
-        // to a host stream is refused rather than read to the end.
         let read_new =
             |p: &str| read_regular_file_bounded(root.join(p), MAX_CONFIG_FILE_BYTES).ok();
         let read_old = |p: &str| match changed.get(p) {
@@ -589,7 +450,6 @@ pub fn effects(
                     .collect()
             };
             let Some(new) = new_defs.workflow(wf) else {
-                // Unreadable now: whatever it defined is unknown.
                 if changed.contains_key(wf) {
                     definition_files.insert(wf.to_owned());
                     for n in nodes(None) {
@@ -598,7 +458,6 @@ pub fn effects(
                 }
                 continue;
             };
-            // The changed files this workflow's jobs are defined by.
             let touched = |d: &JobDef| -> Option<String> {
                 d.files
                     .iter()
@@ -620,7 +479,6 @@ pub fn effects(
             for (job, d) in &new {
                 compared += 1;
                 let differs = match (&old, git) {
-                    // No base revision: every job defined by a changed file.
                     (_, None) => touched(d).is_some(),
                     (Some(o), Some(_)) => match o.get(job) {
                         None => true,
@@ -656,13 +514,6 @@ pub fn effects(
         ));
     }
 
-    // 2. Definition files: what a task's commands *are* (the script a step runs, a
-    //    file a
-    // step names, a test runner's config), recorded as `def:` entries. For a job,
-    // also what such a script imports inside the CI tooling area. Application
-    // code that a job script imports, or that a build or test command reads, is
-    // an input of the job, not a change of how it runs its tests: it is not
-    // followed here.
     let rev = engine.reverse();
     let fwd = engine.forward();
     let mut runs = Runs::new(g);
@@ -672,8 +523,6 @@ pub fn effects(
         .enumerate()
         .map(|(i, c)| (c.path.as_str(), i))
         .collect();
-    // A changed file that the definition file `def` imports inside the tooling
-    // area.
     let mut memo: HashMap<String, Option<usize>> = HashMap::new();
     let mut tooling_hit = |def: &str| -> Option<usize> {
         if let Some(h) = memo.get(def) {
@@ -691,8 +540,6 @@ pub fn effects(
             }
             let (succs, attrs) = fwd.neighbors(NodeId(n));
             for (&s, attr) in succs.iter().zip(attrs) {
-                // A directory listing or a manifest consulted during resolution is not a
-                // reference to the file's contents.
                 if matches!(attr.kind(), RefKind::FsReadDir | RefKind::Manifest) {
                     continue;
                 }
@@ -711,8 +558,6 @@ pub fn effects(
         memo.insert(def.to_owned(), hit);
         hit
     };
-    // Package scripts (and other tasks) whose own definition file changed and that
-    // launch tests themselves: the task and the changed file.
     let mut launchers: BTreeMap<NodeId, String> = BTreeMap::new();
     let mut nodes: Vec<NodeId> = runs.recs.keys().copied().collect();
     nodes.sort_unstable();
@@ -744,8 +589,6 @@ pub fn effects(
             launchers.insert(n, changes[i].path.clone());
         }
     }
-    // Entries that read a dropped file through explicit references (file-to-file
-    // edges).
     if !fx.drop.is_empty() {
         let reach = &mut fx.readers;
         let mut queue: std::collections::VecDeque<NodeId> = Default::default();
@@ -774,7 +617,6 @@ pub fn effects(
         }
     }
 
-    // 3. Jobs that need or call a changed job.
     let mut todo: Vec<NodeId> = seeds.keys().copied().collect();
     fx.jobs = seeds;
     while let Some(k) = todo.pop() {
@@ -791,7 +633,6 @@ pub fn effects(
         return fx;
     }
 
-    // 4. The tests the changed jobs (and changed test-launching scripts) run.
     let mut unmapped: Vec<String> = Vec::new();
     let changed_tasks: Vec<(NodeId, String)> = fx
         .jobs
@@ -800,8 +641,6 @@ pub fn effects(
         .map(|(n, p)| (*n, p.clone()))
         .collect();
     for (j, path) in changed_tasks {
-        // A job runs its steps and everything they start in the environment it defines.
-        // A package script's definition files are those of its own command.
         let r = if job_set.contains(&j) {
             runs.of(j)
         } else {
@@ -837,15 +676,6 @@ pub fn effects(
     fx
 }
 
-/// Whether `go test` started in `launch` (for the packages below it) runs the
-/// test file at `path`: a `./...` pattern stays in its module (it does not
-/// enter a directory below `launch` that has a `go.mod`, which `has_go_mod`
-/// tells), and it leaves out `vendor`, `testdata` and the directories whose
-/// name starts with `.` or `_`.
-///
-/// A launch at the repository root runs every test below it: the root also
-/// stands for a launch that the text of a script names without saying where
-/// ([`turborepo_trace_tasks::runs`]).
 pub(crate) fn go_test_runs(launch: &str, path: &str, has_go_mod: &dyn Fn(&str) -> bool) -> bool {
     let launch = launch.trim_end_matches('/');
     if launch.is_empty() || launch == "." {
@@ -857,7 +687,6 @@ pub(crate) fn go_test_runs(launch: &str, path: &str, has_go_mod: &dyn Fn(&str) -
     else {
         return false;
     };
-    // The directories from the launch's down to the file's.
     let dirs = rest.rsplit_once('/').map_or("", |(dirs, _)| dirs);
     let mut dir = launch.to_owned();
     for d in dirs.split('/').filter(|d| !d.is_empty()) {
@@ -873,8 +702,6 @@ pub(crate) fn go_test_runs(launch: &str, path: &str, has_go_mod: &dyn Fn(&str) -
     true
 }
 
-/// Tells whether a directory (relative to `root`) has a `go.mod`, for
-/// [`go_test_runs`]: asked once per directory.
 pub(crate) fn go_mod_dirs(root: &Path) -> impl Fn(&str) -> bool + '_ {
     let known: std::cell::RefCell<HashMap<String, bool>> = Default::default();
     move |dir: &str| {
@@ -887,24 +714,11 @@ pub(crate) fn go_mod_dirs(root: &Path) -> impl Fn(&str) -> bool + '_ {
     }
 }
 
-/// The package scripts whose command changed, added to `fx`: each selects the
-/// tests its command runs ([`Runs::of_command`]), as a changed definition
-/// file of the script does.
-///
-/// A script is changed when its text in the `scripts` of a changed
-/// `package.json` differs from the base revision's (a new script too). Without
-/// a base revision to read, and for a manifest that is new or that does not
-/// parse on one side, every script of the manifest counts. A command with
-/// other flags, another working directory or another runner can change the
-/// outcome of every test it starts, whether or not a file the tests load
-/// changed. A launch that can't be mapped to files adds nothing here: its task
-/// runs whole on every change (`uncoveredTasks`). `skip` names the changes
-/// that are handled elsewhere.
-pub fn script_effects(
+pub(crate) fn script_effects(
     g: &Graph,
     root: &Path,
     changes: &[Change],
-    git: Option<&Git>,
+    git: Option<&GitBase>,
     skip: &dyn Fn(&str) -> bool,
     fx: &mut Effects,
 ) {
@@ -948,7 +762,6 @@ pub fn script_effects(
                 continue;
             }
             scripts += 1;
-            // `go test` stays in the module of the directory it starts in.
             let launches: Vec<(String, String)> = started
                 .launches()
                 .map(|(fw, d)| (fw.to_owned(), d.to_owned()))
@@ -982,9 +795,7 @@ pub fn script_effects(
 }
 
 impl Effects {
-    /// Adds the verdicts to `report`: among `entries`, the changed jobs, the
-    /// tests they run and the readers of dropped files are affected.
-    pub fn apply(&self, g: &Graph, entries: &NodeSet, report: &mut AffectedReport) {
+    pub(crate) fn apply(&self, g: &Graph, entries: &NodeSet, report: &mut AffectedReport) {
         if self.jobs.is_empty() && self.tests.is_empty() && self.readers.is_empty() {
             return;
         }
@@ -1006,7 +817,6 @@ impl Effects {
                 uncertain: None,
             };
             match at.get(&entry) {
-                // A change is a stronger reason than uncertainty.
                 Some(&i) if report.entries[i].cause.is_none() => report.entries[i] = result,
                 Some(_) => {}
                 None => {
@@ -1025,7 +835,6 @@ impl Effects {
             if !entries.contains(n) {
                 continue;
             }
-            // The path back from the dropped file, then the other way round.
             let mut chain = vec![n];
             let mut at = n;
             while let Some(&prev) = self.readers.get(&at) {
@@ -1064,22 +873,18 @@ mod tests {
 
     #[test]
     fn go_test_stays_in_its_module_and_skips_what_the_pattern_skips() {
-        // Modules: the package's, and one of its own below it.
         let has_go_mod = |dir: &str| matches!(dir, "services/queue" | "services/queue/tools");
         for (launch, path, runs) in [
             ("services/queue", "services/queue/q_test.go", true),
             ("services/queue", "services/queue/worker/w_test.go", true),
-            // A launch below the module's directory.
             (
                 "services/queue/worker",
                 "services/queue/worker/w_test.go",
                 true,
             ),
-            // The repository root: everything.
             (".", "pkg/p_test.go", true),
             (".", "services/queue/tools/t_test.go", true),
             (".", "services/queue/vendor/dep/d_test.go", true),
-            // A module of its own below the launch directory.
             ("services/queue", "services/queue/tools/t_test.go", false),
             (
                 "services/queue",
@@ -1087,7 +892,6 @@ mod tests {
                 false,
             ),
             ("services", "services/queue/q_test.go", false),
-            // Directories a `./...` pattern leaves out.
             (
                 "services/queue",
                 "services/queue/vendor/dep/d_test.go",
@@ -1100,7 +904,6 @@ mod tests {
             ),
             ("services/queue", "services/queue/_old/d_test.go", false),
             ("services/queue", "services/queue/.cache/d_test.go", false),
-            // Not below the launch directory.
             ("services/queue", "services/mail/m_test.go", false),
             ("services/que", "services/queue/q_test.go", false),
         ] {

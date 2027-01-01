@@ -294,8 +294,6 @@ fn check_owners(file: &File, trusted: &[Sid]) -> io::Result<()> {
         let allowed_grant = header.AceType == 0
             && header.AceSize >= 16
             && allowed(unsafe { ace.cast::<u8>().add(8).cast() });
-        // Deny entries (type 1) only remove access. Reject every other grant
-        // and ACE type, regardless of inheritance flags or another deny.
         if header.AceType != 1 && !allowed_grant {
             return Err(unsafe_descriptor());
         }
@@ -368,7 +366,6 @@ mod tests {
         assert!(icacls(&parent, &["/grant", "*S-1-1-0:(OI)(CI)(IO)(R)"]));
         assert!(!private(&parent, true));
         assert!(private(&child, true));
-        // The owner is unchanged; only the inherited grant differs.
         assert!(icacls(&child, &["/inheritance:e"]));
         assert!(!private(&child, true));
         // Changing the owner needs elevation, which CI runners have.

@@ -40,14 +40,12 @@ use crate::{
     vocab::{EdgeAttr, Effect, Origin, UncertaintyKind},
 };
 
-/// Identifies one uncertainty record of a node: kind, line and span.
 type UncKey = (u32, UncertaintyKind, u32, Option<Span>);
 
 fn key_of(n: NodeId, u: &Uncertainty<'_>) -> UncKey {
     (n.0, u.kind, u.line, u.span)
 }
 
-/// An uncertainty record a patch adds to a node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Added {
     kind: UncertaintyKind,
@@ -55,39 +53,28 @@ struct Added {
     detail: String,
     effect: Effect,
     origin: Origin,
-    /// See [`Uncertainty::loading_file`].
     loading_file: Option<u32>,
 }
 
 /// Derived facts to layer on a graph (see the module documentation).
 #[derive(Clone, Debug, Default)]
 pub struct Patch {
-    /// Interned labels, paths, directories and patterns.
     strings: Vec<String>,
     string_ix: HashMap<String, u32>,
-    /// `(from, to, attr, label)`.
     edges: Vec<(u32, u32, EdgeAttr, u32)>,
-    /// `(node, path)`.
     probes: Vec<(u32, u32)>,
-    /// `(node, path)`.
     inputs: Vec<(u32, u32)>,
-    /// `(node, dir, pattern)`.
     memberships: Vec<(u32, u32, u32)>,
-    /// `(node, tag)`.
     tags: Vec<(u32, u32)>,
     dropped: HashSet<UncKey>,
     added: HashMap<u32, Vec<Added>>,
-    /// Entry-resolved records with their replacement detail text.
     resolved: HashMap<UncKey, String>,
     resolved_entries: Option<NodeSet>,
-    /// `(from, to)`: every base edge between the two nodes is removed.
     cuts: Vec<(u32, u32)>,
 }
 
-/// Version of [`Patch::to_bytes`].
 const PATCH_MAGIC: &[u8; 8] = b"DTPATCH3";
 
-/// [`Added::loading_file`] in [`Patch::to_bytes`]: no loading file.
 const NONE_FILE: u32 = u32::MAX;
 
 struct Enc(Vec<u8>);
@@ -238,8 +225,6 @@ impl Patch {
             e.u32(n);
             e.u32(t);
         }
-        // Cut edges, as a trailing section that is only there when the patch cuts
-        // something: a patch without cuts has the bytes it always had.
         if !self.cuts.is_empty() {
             let mut cuts = self.cuts.clone();
             cuts.sort_unstable();
@@ -318,7 +303,6 @@ impl Patch {
                 p.cuts.push((d.u32()?, d.u32()?));
             }
         }
-        // Every string index must exist.
         let n = p.strings.len() as u32;
         let ok = p.edges.iter().all(|e| e.3 < n)
             && p.probes
@@ -631,7 +615,6 @@ impl Patch {
     }
 }
 
-/// CSR lists per node over a table of strings.
 #[derive(Default)]
 struct PerNode<T> {
     off: Vec<u32>,
@@ -666,7 +649,6 @@ impl<T: Clone> PerNode<T> {
     }
 }
 
-/// Node lists per string id (CSR), for the lookups by path.
 #[derive(Default)]
 struct ByString<T> {
     off: Vec<u32>,
@@ -700,33 +682,22 @@ pub struct Patched<'g, G: GraphView> {
     base: &'g G,
     strings: Vec<String>,
     string_ix: HashMap<String, u32>,
-    /// Extra edges per node: `(to, attr, label)`.
     edges: PerNode<(u32, u16, u32)>,
     probes: PerNode<u32>,
     inputs: PerNode<u32>,
     memberships: PerNode<(u32, u32)>,
-    /// Nodes per probed path, input path and membership directory (with the
-    /// pattern).
     probe_ix: ByString<u32>,
-    /// The ids of the probed paths in the order of the paths, for the lookup of
-    /// what lies below a path ([`GraphView::probe_lookup_below`]).
     probe_sorted: std::sync::OnceLock<Vec<u32>>,
     input_ix: ByString<u32>,
     member_ix: ByString<(u32, u32)>,
-    /// Nodes per tag.
     tag_ix: ByString<u32>,
     dropped: HashSet<UncKey>,
     added: HashMap<u32, Vec<Added>>,
     resolved: HashMap<UncKey, String>,
     resolved_entries: Option<NodeSet>,
-    /// Nodes whose uncertainty records the patch touches.
     touched: NodeSet,
-    /// The base adjacency plus the extra edges, minus the cut ones (`None`
-    /// without extra or cut edges).
     fwd: Option<Adjacency>,
-    /// Cut node pairs.
     cut: HashSet<(u32, u32)>,
-    /// The nodes that have a cut edge.
     cut_from: NodeSet,
 }
 
@@ -744,8 +715,6 @@ impl<'g, G: GraphView> Patched<'g, G> {
         let ns = patch.strings.len();
         let probe_ix = ByString::build(ns, patch.probes.iter().map(|&(x, p)| (p, x)).collect());
         let input_ix = ByString::build(ns, patch.inputs.iter().map(|&(x, p)| (p, x)).collect());
-        // Per directory grouped by pattern, like the store's lookup (the engine matches
-        // each run of one pattern once).
         let member_ix = ByString::build(
             ns,
             patch
@@ -764,8 +733,6 @@ impl<'g, G: GraphView> Patched<'g, G> {
                 .collect(),
         );
         let cut: HashSet<(u32, u32)> = patch.cuts.iter().copied().collect();
-        // A cut concerns the edges of a few nodes: only their rows are looked at edge
-        // by edge.
         let mut cut_from = NodeSet::new(n);
         for &(from, _) in &cut {
             if from < n {
@@ -892,6 +859,7 @@ impl<G: GraphView> GraphView for Patched<'_, G> {
                 line: 0,
                 span: None,
                 specifier: Some(self.strings[l as usize].as_str()),
+                mark: crate::vocab::EdgeMark::None,
                 request: None,
             }))
     }
@@ -926,6 +894,7 @@ impl<G: GraphView> GraphView for Patched<'_, G> {
                 line: a.line,
                 span: None,
                 detail: a.detail.as_str(),
+                assumption: None,
                 scope: None,
                 effect: a.effect,
                 origin: a.origin,
@@ -987,7 +956,6 @@ impl<G: GraphView> GraphView for Patched<'_, G> {
         if self.probe_ix.items.is_empty() {
             return;
         }
-        // The patch's probed paths in order, made on the first such lookup.
         let sorted = self.probe_sorted.get_or_init(|| {
             let mut ids: Vec<u32> = (0..self.strings.len() as u32)
                 .filter(|&i| !self.probe_ix.get(i).is_empty())
@@ -1061,8 +1029,6 @@ impl<G: GraphView> GraphView for Patched<'_, G> {
 
     fn resolved_entries(&self) -> Option<&NodeSet> {
         match (&self.resolved_entries, self.base.resolved_entries()) {
-            // A base that is itself patched keeps its own records; this layer's set applies
-            // to this layer's records (`is_entry_resolved`).
             (Some(s), _) => Some(s),
             (None, b) => b,
         }
@@ -1117,7 +1083,6 @@ mod codec_tests {
         assert_eq!(q.dropped_count(), 2);
         assert_eq!(q.resolved_count(), 1);
         assert!(q.resolved_entries().is_some_and(|s| s.contains(NodeId(4))));
-        // Anything else is rejected.
         assert!(Patch::from_bytes(&bytes[..bytes.len() - 1]).is_none());
         assert!(Patch::from_bytes(b"DTPATCH0").is_none());
         assert!(Patch::from_bytes(&Patch::new().to_bytes()).is_some_and(|p| p.is_empty()));
@@ -1132,7 +1097,6 @@ mod codec_tests {
         p.cut(NodeId(3), NodeId(2));
         p.cut(NodeId(4), NodeId(2));
         let bytes = p.to_bytes();
-        // A patch without cuts keeps the bytes it had before cuts existed.
         assert!(bytes.starts_with(&plain) && bytes.len() > plain.len());
         let q = Patch::from_bytes(&bytes).expect("decodes");
         assert_eq!(q.to_bytes(), bytes, "deterministic and complete");
@@ -1152,11 +1116,6 @@ mod tests {
 
     const ATTR: EdgeAttr = EdgeAttr::new(RefKind::Require, Phase::Runtime, RefFlags::NONE);
 
-    /// ```text
-    /// svc/a/x.test.ts ─┐                     svc/a/src/routes.ts
-    /// svc/b/y.test.ts ─┼→ helper.ts (cwd_dependent@3: process.cwd() + '/src/routes')
-    /// tools/run.ts ────┘                     svc/b/src/routes.ts
-    /// ```
     fn graph() -> MemGraph {
         let mut b = MemGraph::builder();
         let ta = b.file("svc/a/x.test.ts");
@@ -1235,17 +1194,14 @@ mod tests {
     #[test]
     fn entry_resolved_records_only_count_for_other_entries() {
         let g = graph();
-        // Without the patch every entry that reaches the helper is uncertain.
         let plain = Patched::new(&g, Patch::new());
         let r = run(&plain, ChangeKind::Modified, "unrelated.ts", ALL);
         assert_eq!(r.len(), 3);
         assert!(r.iter().all(|x| x.2));
 
         let pg = Patched::new(&g, patch(&g));
-        // An unrelated change: only the entry outside the resolved set stays uncertain.
         let r = run(&pg, ChangeKind::Modified, "unrelated.ts", ALL);
         assert_eq!(r, [("tools/run.ts".to_owned(), Verdict::Affected, true)]);
-        // A service's routes select that service's test through the patch's edge.
         let r = run(&pg, ChangeKind::Modified, "svc/a/src/routes.ts", ALL);
         assert_eq!(
             r,
@@ -1297,7 +1253,6 @@ mod tests {
         assert!(pg.has_uncertainty(id("tools/run.ts")));
         let r = run(&pg, ChangeKind::Modified, "unrelated.ts", ALL);
         assert_eq!(r, [("tools/run.ts".to_owned(), Verdict::Affected, true)]);
-        // The view's edges and adjacency agree.
         let pg = Patched::new(&g, patch(&g));
         let n = id("svc/a/x.test.ts");
         let outs: Vec<_> = pg.out_edges(n).filter_map(|e| e.to).collect();

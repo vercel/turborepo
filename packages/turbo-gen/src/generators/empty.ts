@@ -24,7 +24,6 @@ export async function generate({ project, opts }: TurboGeneratorArguments) {
     }
   };
 
-  // update dependencies
   for (const group of Object.keys(dependencies)) {
     const deps = dependencies[group as keyof DependencyGroups];
     if (deps && Object.keys(deps).length > 0) {
@@ -35,16 +34,13 @@ export async function generate({ project, opts }: TurboGeneratorArguments) {
     }
   }
 
-  // write the directory
   fs.mkdirSync(location.absolute, { recursive: true });
 
-  // create package.json
   fs.writeFileSync(
     path.join(location.absolute, "package.json"),
     JSON.stringify(packageJson, null, 2)
   );
 
-  // create README
   fs.writeFileSync(path.join(location.absolute, "README.md"), `# \`${name}\``);
 
   logger.log();

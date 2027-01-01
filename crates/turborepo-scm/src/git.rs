@@ -99,10 +99,9 @@ impl SCM {
         _path: &AbsoluteSystemPath,
     ) -> (Option<String>, Option<String>) {
         match self {
-            Self::Git(git) => git.get_current_branch_and_sha().unwrap_or_else(|_| {
-                // Preserve partial results for unusual states such as an unborn branch.
-                (git.get_current_branch().ok(), git.get_current_sha().ok())
-            }),
+            Self::Git(git) => git
+                .get_current_branch_and_sha()
+                .unwrap_or_else(|_| (git.get_current_branch().ok(), git.get_current_sha().ok())),
             Self::Manual(_) => (None, None),
         }
     }
@@ -140,12 +139,7 @@ impl SCM {
         let Self::Git(git) = self else {
             return Ok(HashSet::new());
         };
-        let pathspec = git.root().anchor(turbo_root)?;
-        let pathspec = if pathspec.as_str().is_empty() {
-            String::new()
-        } else {
-            format!(":(literal){}", pathspec.to_unix())
-        };
+        let pathspec = git.literal_pathspec(turbo_root)?;
         let output = git.execute_git_command(
             &["ls-files", "--cached", "--with-tree=HEAD", "-z"],
             &pathspec,
@@ -391,8 +385,6 @@ impl SCM {
                                 }
                             }
                         };
-                    // Committed changes are known first; their base content is
-                    // fetched while the uncommitted-change scans still run.
                     let files = if key.with_status {
                         worker
                             .changed_files_with_status(
@@ -469,12 +461,9 @@ impl ChangedFilesKey {
     }
 }
 
-/// The revision a range's previous file contents are read from: `from_commit`,
-/// or its merge base with `to_commit` (`HEAD` when absent).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RangeBase {
     from_commit: Option<String>,
-    /// Only meaningful for merge-base ranges; `None` otherwise.
     to_commit: Option<String>,
     merge_base: bool,
 }
@@ -489,7 +478,6 @@ impl RangeBase {
     }
 }
 
-/// A prefetched base-revision file: its path and `git show` result.
 type PrefetchedContent = (AbsoluteSystemPathBuf, Result<Vec<u8>, Error>);
 
 enum PrefetchedFiles {
@@ -504,7 +492,6 @@ struct PrefetchedChanges {
 
 type PreviousContentEntry = (RangeBase, AbsoluteSystemPathBuf, Result<Vec<u8>, Error>);
 
-/// Pending and completed prefetched change-detection results.
 #[derive(Default)]
 pub(crate) struct ChangePrefetch {
     pending: std::sync::Mutex<Vec<(ChangedFilesKey, std::thread::JoinHandle<PrefetchedChanges>)>>,
@@ -623,7 +610,6 @@ impl GitHubEvent {
             return None;
         }
 
-        // Extract the base ref from the push event
         let first_commit = self.commits.first()?;
         let id = &first_commit.id;
         Some(format!("{id}^"))
@@ -706,18 +692,6 @@ impl GitRepo {
         Ok(())
     }
 
-    /// Compute a hash summarizing all uncommitted state in the working tree.
-    /// Uses `git status --porcelain -z` (which files are dirty/untracked) and
-    /// `git diff HEAD` (the actual content changes for tracked files) as inputs
-    /// to a SHA-256 hash. Returns `None` if the working tree is clean or if
-    /// git commands fail (with a warning logged).
-    ///
-    /// The diff output is streamed through the hasher to avoid buffering
-    /// arbitrarily large diffs into memory. `--no-ext-diff` and `--no-binary`
-    /// ensure deterministic, bounded output regardless of user git config.
-    ///
-    /// Note: content of untracked files (not yet `git add`ed) is not included
-    /// in the diff — only their filenames from `git status` contribute.
     fn get_dirty_hash(&self) -> Option<String> {
         use sha2::{Digest, Sha256};
 
@@ -748,12 +722,6 @@ impl GitRepo {
         let mut hasher = Sha256::new();
         let has_status = repo_index.append_dirty_status_to_hasher(&mut hasher);
 
-        // If the repo index proved the working tree clean of unstaged
-        // changes, and the index's cache-tree equals HEAD's tree (no staged
-        // changes), then `git diff HEAD` is guaranteed to produce no output
-        // — skip spawning it. On stat-stale indexes (snapshot-restored
-        // workspaces) that subprocess re-hashes every tracked file with
-        // sha1dc and costs seconds of serial wall time.
         let info_attributes_exists = self
             .root()
             .join_components(&[".git", "info", "attributes"])
@@ -772,8 +740,6 @@ impl GitRepo {
                     .head_tree_oid()
                     .is_some_and(|head_tree| head_tree == root)
             {
-                // The diff would have contributed nothing to the hasher, so
-                // the resulting hash is identical to the diff-running path.
                 if !has_status {
                     return None;
                 }
@@ -784,10 +750,6 @@ impl GitRepo {
         self.finish_dirty_hash(hasher, has_status)
     }
 
-    /// Returns true when git provably performs no eol conversion at checkin:
-    /// `core.autocrlf` is unset or false, no `core.attributesFile` is
-    /// configured, and no default global/system attribute files exist.
-    /// Conservative on any failure.
     fn eol_conversion_inert(&self) -> bool {
         let Ok(output) = self.execute_git_command(&["config", "-z", "--list"], "") else {
             return false;
@@ -831,8 +793,6 @@ impl GitRepo {
         !std::path::Path::new("/etc/gitattributes").exists()
     }
 
-    /// Resolve `HEAD^{tree}` to its oid. `None` on failure (unborn HEAD,
-    /// corrupt repo) — callers treat that as "nothing proven".
     fn head_tree_oid(&self) -> Option<String> {
         let output = self
             .execute_git_command(&["rev-parse", "HEAD^{tree}"], "")
@@ -845,14 +805,6 @@ impl GitRepo {
     fn finish_dirty_hash(&self, mut hasher: sha2::Sha256, has_status: bool) -> Option<String> {
         use sha2::Digest;
 
-        // Try `git diff HEAD` first. In a freshly initialized repo with no
-        // commits, HEAD doesn't exist and git exits with code 128. Fall back
-        // to `git diff --cached` which diffs the index against an empty tree,
-        // correctly capturing staged file content without needing HEAD.
-        //
-        // Both commands disable Git's opportunistic index refresh. The dirty
-        // hash is metadata, so collecting it must not mutate the repository or
-        // contend with a concurrent Git command for .git/index.lock.
         let diff_has_content = match self.stream_diff_into_hasher(
             &[
                 "-c",
@@ -895,8 +847,6 @@ impl GitRepo {
         Some(hex::encode(hasher.finalize()))
     }
 
-    /// Spawn a git diff subprocess, streaming its stdout into `hasher`.
-    /// Returns whether the diff had content, or `None` if the command failed.
     fn stream_diff_into_hasher(&self, args: &[&str], hasher: &mut sha2::Sha256) -> Option<bool> {
         use std::{io::Read, process::Stdio};
 
@@ -938,37 +888,21 @@ impl GitRepo {
 
     /// for GitHub Actions environment variables, see: https://docs.github.com/en/actions/writing-workflows/choosing-what-your-workflow-does/store-information-in-variables#default-environment-variables
     pub fn get_github_base_ref(base_ref_env: CIEnv) -> Option<String> {
-        // make sure we're running in a CI environment
         if !base_ref_env.is_github_actions {
             return None;
         }
 
-        /*
-         * The name of the base ref or target branch of the pull request in a
-         * workflow run.
-         *
-         * This variable only has a value when the event that triggers a workflow run
-         * is either `pull_request` or `pull_request_target`.
-         * For example, `main`
-         *
-         * So environment variable is empty in a regular commit
-         */
         if let Ok(pr) = base_ref_env.github_base_ref
             && !pr.is_empty()
         {
             return Some(pr);
         }
 
-        // we must be in a push event
-        // try reading from the GITHUB_EVENT_PATH file
         if let Ok(event_path) = base_ref_env.github_event_path {
-            // Try to open the event file and read the contents
             let data = fs::read_to_string(event_path).ok()?;
 
-            // Parse the JSON data from the file
             let json: GitHubEvent = serde_json::from_str(&data).ok()?;
 
-            // Extract the base ref from the pull request event if available
             let base_ref = &json.before;
 
             // the base_ref will be UNKNOWN_SHA on first push
@@ -997,10 +931,6 @@ impl GitRepo {
 
         if let Some(github_base_ref) = Self::get_github_base_ref(env) {
             Self::validate_git_ref(&github_base_ref)?;
-            // we don't fall through to checking against main or master
-            // because at this point we know we're in a GITHUB CI environment
-            // and we should really know by now what the base ref is
-            // so it's better to just error if something went wrong
             let local_result =
                 self.execute_git_command(&["rev-parse", "--end-of-options", &github_base_ref], "");
             match local_result {
@@ -1040,9 +970,15 @@ impl GitRepo {
         default_base_ref(|branch| self.execute_git_command(&["rev-parse", branch], "").is_ok())
     }
 
-    /// `on_committed` runs with the committed (`diff-tree`) changes as soon
-    /// as they are known, while the uncommitted-change scans may still be
-    /// running. It is not called if the committed diff fails.
+    fn literal_pathspec(&self, turbo_root: &AbsoluteSystemPath) -> Result<String, Error> {
+        let pathspec = self.root().anchor(turbo_root)?;
+        if pathspec.as_str().is_empty() {
+            Ok(String::new())
+        } else {
+            Ok(format!(":(literal){}", pathspec.to_unix()))
+        }
+    }
+
     fn changed_files(
         &self,
         turbo_root: &AbsoluteSystemPath,
@@ -1052,8 +988,8 @@ impl GitRepo {
         merge_base: bool,
         on_committed: impl FnOnce(&HashSet<AnchoredSystemPathBuf>),
     ) -> Result<HashSet<AnchoredSystemPathBuf>, Error> {
-        let turbo_root_relative_to_git_root = self.root().anchor(turbo_root)?;
-        let pathspec = turbo_root_relative_to_git_root.as_str();
+        let pathspec = self.literal_pathspec(turbo_root)?;
+        let pathspec = pathspec.as_str();
 
         let mut files = HashSet::new();
 
@@ -1071,8 +1007,6 @@ impl GitRepo {
 
         args.extend(["--end-of-options", &valid_from, to_commit]);
 
-        // We only care about non-tracked files if we haven't specified both ends up the
-        // comparison
         if !include_uncommitted {
             let output = self.execute_git_command(&args, pathspec)?;
             self.add_files_from_stdout(&mut files, turbo_root, output)?;
@@ -1080,12 +1014,7 @@ impl GitRepo {
             return Ok(files);
         }
 
-        // The three queries are independent read-only git invocations, so they
-        // run concurrently. Results are applied, and errors reported, in the
-        // same order as running them one after another.
         std::thread::scope(|scope| {
-            // Add untracked files or unstaged changes, i.e. files that are not in git at
-            // all
             let ls_files = scope.spawn(|| {
                 self.execute_git_command(
                     &[
@@ -1098,9 +1027,7 @@ impl GitRepo {
                     pathspec,
                 )
             });
-            // Include any files that have been staged, but not committed
             let staged = scope.spawn(|| {
-                // Both sides of a rename can affect different packages.
                 self.execute_git_command(
                     &["diff", "--name-only", "--cached", "--no-renames", "-z"],
                     pathspec,
@@ -1134,8 +1061,8 @@ impl GitRepo {
         let to_commit = to_commit.unwrap_or("HEAD");
         Self::validate_git_ref(to_commit)?;
         let bases = self.resolve_range_bases(&valid_from, to_commit, merge_base)?;
-        let turbo_root_relative_to_git_root = self.root().anchor(turbo_root)?;
-        let pathspec = turbo_root_relative_to_git_root.as_str();
+        let pathspec = self.literal_pathspec(turbo_root)?;
+        let pathspec = pathspec.as_str();
 
         let untracked: BTreeSet<AnchoredSystemPathBuf> = if include_uncommitted {
             let output = self.execute_git_command(
@@ -1149,27 +1076,17 @@ impl GitRepo {
 
         let mut files = Vec::new();
         for base in &bases {
-            let mut args = vec![
-                "diff",
-                "--raw",
-                "--no-renames",
-                "-z",
-                "--end-of-options",
-                base.as_str(),
-            ];
-            if !include_uncommitted {
-                args.push(to_commit);
-            }
-            let output = self.execute_git_command(&args, pathspec)?;
             let mut by_path: BTreeMap<AnchoredSystemPathBuf, ChangedFile> = self
-                .changed_files_from_raw_diff(turbo_root, output)?
+                .changed_files_against_base(
+                    base,
+                    (!include_uncommitted).then_some(to_commit),
+                    turbo_root,
+                )?
                 .into_iter()
                 .map(|file| (file.path.clone(), file))
                 .collect();
             for path in &untracked {
                 match by_path.get_mut(path) {
-                    // Tracked at the base and removed from the index, but still
-                    // present untracked in the working tree: both ends have it.
                     Some(file) if file.status != ChangedFileStatus::Added => {
                         file.status = ChangedFileStatus::Modified;
                     }
@@ -1240,6 +1157,28 @@ impl GitRepo {
         Ok(bases)
     }
 
+    pub(crate) fn changed_files_against_base(
+        &self,
+        base: &str,
+        to_commit: Option<&str>,
+        turbo_root: &AbsoluteSystemPath,
+    ) -> Result<Vec<ChangedFile>, Error> {
+        let pathspec = self.literal_pathspec(turbo_root)?;
+        let mut args = vec![
+            "diff",
+            "--raw",
+            "--no-renames",
+            "-z",
+            "--end-of-options",
+            base,
+        ];
+        if let Some(to) = to_commit {
+            args.push(to);
+        }
+        let output = self.execute_git_command(&args, &pathspec)?;
+        self.changed_files_from_raw_diff(turbo_root, output)
+    }
+
     fn changed_files_from_raw_diff(
         &self,
         turbo_root: &AbsoluteSystemPath,
@@ -1290,7 +1229,11 @@ impl GitRepo {
             command.arg("--").arg(pathspec);
         }
 
-        let output = command.output()?;
+        let output = command.output().map_err(|source| crate::Error::Io {
+            operation: "execute_git_command",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -1329,6 +1272,11 @@ impl GitRepo {
         Ok(anchored_to_turbo_root_file_path)
     }
 
+    pub(crate) fn show_file_at(&self, revision: &str, path: &str) -> Result<Vec<u8>, Error> {
+        let arg = format!("{revision}:{path}");
+        self.execute_git_command(&["show", "--end-of-options", &arg], "")
+    }
+
     fn previous_content_at(
         &self,
         base: &RangeBase,
@@ -1336,12 +1284,10 @@ impl GitRepo {
     ) -> Result<Vec<u8>, Error> {
         let anchored_file_path = self.root().anchor(file_path)?;
         let revision = self.resolve_range_base(base)?;
-        let arg = format!("{}:{}", revision, anchored_file_path.to_unix());
-
-        self.execute_git_command(&["show", "--end-of-options", &arg], "")
+        let path = anchored_file_path.to_unix();
+        self.show_file_at(&revision, path.as_str())
     }
 
-    /// Resolves the revision `diff-tree` compares against for this range.
     fn resolve_range_base(&self, base: &RangeBase) -> Result<String, Error> {
         let valid_from = self.resolve_base(base.from_commit.as_deref(), CIEnv::new())?;
         if !base.merge_base {
@@ -1388,14 +1334,9 @@ pub fn previous_content(
     from_commit: Option<&str>,
     file_path: String,
 ) -> Result<Vec<u8>, Error> {
-    // If git root is not absolute, we error.
     let git_root = AbsoluteSystemPathBuf::try_from(git_root)?;
     let scm = SCM::new(&git_root);
 
-    // However for file path we handle both absolute and relative paths
-    // Note that we assume any relative file path is relative to the git root
-    // FIXME: this is probably wrong. We should know the path to the lockfile
-    // exactly
     let absolute_file_path = AbsoluteSystemPathBuf::from_unknown(&git_root, file_path);
 
     scm.previous_content(from_commit, &absolute_file_path)
@@ -1419,7 +1360,7 @@ mod tests {
 
     use super::{CIEnv, ChangedFileStatus, InvalidRange, default_base_ref, previous_content};
     use crate::{
-        Error, GitRepo, RepoGitIndex, SCM,
+        Error, GitRepo, RepoGitIndex, SCM, ScmOptions,
         git::{GitHubCommit, GitHubEvent},
     };
 
@@ -1468,7 +1409,11 @@ mod tests {
     }
 
     fn setup_repository(initial_head: Option<&str>) -> Result<(TempDir, PathBuf), Error> {
-        let repo_root = tempfile::tempdir()?;
+        let repo_root = tempfile::tempdir().map_err(|source| crate::Error::Io {
+            operation: "setup_repository",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
         run_git(repo_root.path(), &["init"]);
         if let Some(branch) = initial_head {
             run_git(
@@ -1495,19 +1440,51 @@ mod tests {
             } else {
                 path.clone()
             };
-            fs::create_dir_all(&dir)?;
-            fs::write(dir.join(".gitignore"), "ignored.txt\n")?;
+            fs::create_dir_all(&dir).map_err(|source| crate::Error::Io {
+                operation: "tracked_changed_files_exclude_generated_outputs_and_keep_deletions",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
+            fs::write(dir.join(".gitignore"), "ignored.txt\n").map_err(|source| {
+                crate::Error::Io {
+                    operation: "tracked_changed_files_exclude_generated_outputs_and_keep_deletions",
+                    source,
+                    backtrace: std::backtrace::Backtrace::capture(),
+                }
+            })?;
             for file in ["tracked.txt", "removed.txt", "deleted.txt"] {
-                fs::write(dir.join(file), "original")?;
+                fs::write(dir.join(file), "original").map_err(|source| crate::Error::Io {
+                    operation: "tracked_changed_files_exclude_generated_outputs_and_keep_deletions",
+                    source,
+                    backtrace: std::backtrace::Backtrace::capture(),
+                })?;
             }
             run_git(&path, &["add", "."]);
             run_git(&path, &["commit", "-m", "Initial"]);
-            fs::write(dir.join("generated.txt"), "generated")?;
-            fs::write(dir.join("ignored.txt"), "generated")?;
-            fs::write(dir.join("staged.txt"), "staged")?;
+            fs::write(dir.join("generated.txt"), "generated").map_err(|source| {
+                crate::Error::Io {
+                    operation: "tracked_changed_files_exclude_generated_outputs_and_keep_deletions",
+                    source,
+                    backtrace: std::backtrace::Backtrace::capture(),
+                }
+            })?;
+            fs::write(dir.join("ignored.txt"), "generated").map_err(|source| crate::Error::Io {
+                operation: "tracked_changed_files_exclude_generated_outputs_and_keep_deletions",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
+            fs::write(dir.join("staged.txt"), "staged").map_err(|source| crate::Error::Io {
+                operation: "tracked_changed_files_exclude_generated_outputs_and_keep_deletions",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
             run_git(&dir, &["add", "staged.txt"]);
             run_git(&dir, &["rm", "--cached", "removed.txt"]);
-            fs::remove_file(dir.join("deleted.txt"))?;
+            fs::remove_file(dir.join("deleted.txt")).map_err(|source| crate::Error::Io {
+                operation: "tracked_changed_files_exclude_generated_outputs_and_keep_deletions",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
             let root = AbsoluteSystemPath::from_std_path(&dir)?;
             let scm = SCM::new(root);
             let changed: HashSet<_> = [
@@ -1519,11 +1496,11 @@ mod tests {
                 "ignored.txt",
             ]
             .into_iter()
-            .map(|file| AnchoredSystemPathBuf::from_raw(file).unwrap())
+            .map(|file| AnchoredSystemPathBuf::try_from(file).unwrap())
             .collect();
             let expected: HashSet<_> = ["tracked.txt", "removed.txt", "deleted.txt", "staged.txt"]
                 .into_iter()
-                .map(|file| AnchoredSystemPathBuf::from_raw(file).unwrap())
+                .map(|file| AnchoredSystemPathBuf::try_from(file).unwrap())
                 .collect();
             assert_eq!(scm.tracked_changed_files(root, &changed)?, expected);
             assert!(
@@ -1534,8 +1511,8 @@ mod tests {
             run_git(&dir, &["add", "-u"]);
             run_git(&path, &["commit", "-m", "Remove tracked files"]);
             let selected = scm.tracked_changed_files(root, &changed)?;
-            assert!(!selected.contains(&AnchoredSystemPathBuf::from_raw("deleted.txt")?));
-            assert!(!selected.contains(&AnchoredSystemPathBuf::from_raw("removed.txt")?));
+            assert!(!selected.contains(&AnchoredSystemPathBuf::try_from("deleted.txt")?));
+            assert!(!selected.contains(&AnchoredSystemPathBuf::try_from("removed.txt")?));
         }
         Ok(())
     }
@@ -1543,8 +1520,18 @@ mod tests {
     #[test]
     fn dirty_hash_does_not_refresh_git_index() -> Result<(), Error> {
         let (_repo, path) = setup_repository(Some("main"))?;
-        fs::write(path.join(".gitattributes"), "*.txt text\n")?;
-        fs::write(path.join("file.txt"), "contents\n")?;
+        fs::write(path.join(".gitattributes"), "*.txt text\n").map_err(|source| {
+            crate::Error::Io {
+                operation: "dirty_hash_does_not_refresh_git_index",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            }
+        })?;
+        fs::write(path.join("file.txt"), "contents\n").map_err(|source| crate::Error::Io {
+            operation: "dirty_hash_does_not_refresh_git_index",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
         run_git(&path, &["add", "."]);
         run_git(&path, &["commit", "-m", "Initial"]);
 
@@ -1554,19 +1541,44 @@ mod tests {
             .build_repo_index(16)
             .expect("failed to build repo index");
         let index_path = root.join_components(&[".git", "index"]);
-        let index_before = fs::read(index_path.as_std_path())?;
+        let index_before =
+            fs::read(index_path.as_std_path()).map_err(|source| crate::Error::Io {
+                operation: "dirty_hash_does_not_refresh_git_index",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
-        // Make the working tree stat-dirty without changing file content. The
-        // .gitattributes file forces the dirty-hash path to run git diff rather
-        // than using the repo-index clean-tree shortcut.
         let file = root.join_component("file.txt");
-        fs::write(file.as_std_path(), "contents\n")?;
-        let file_handle = fs::File::options().write(true).open(file.as_std_path())?;
+        fs::write(file.as_std_path(), "contents\n").map_err(|source| crate::Error::Io {
+            operation: "dirty_hash_does_not_refresh_git_index",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
+        let file_handle = fs::File::options()
+            .write(true)
+            .open(file.as_std_path())
+            .map_err(|source| crate::Error::Io {
+                operation: "dirty_hash_does_not_refresh_git_index",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         file_handle
-            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(1))?;
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(1))
+            .map_err(|source| crate::Error::Io {
+                operation: "dirty_hash_does_not_refresh_git_index",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         assert!(scm.get_dirty_hash_from_repo_index(&repo_index).is_none());
-        assert_eq!(index_before, fs::read(index_path.as_std_path())?);
+        assert_eq!(
+            index_before,
+            fs::read(index_path.as_std_path()).map_err(|source| crate::Error::Io {
+                operation: "dirty_hash_does_not_refresh_git_index",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?
+        );
         Ok(())
     }
 
@@ -1630,8 +1642,6 @@ mod tests {
         let scm = SCM::new(git_root);
 
         let turbo_root = AbsoluteSystemPathBuf::try_from(turbo_root.as_path())?;
-        // Replicating the `--filter` behavior where we only do a merge base
-        // if both ends of the git range are specified.
         let merge_base = to_commit.is_some();
         let Ok(files) = scm.changed_files(
             &turbo_root,
@@ -1673,10 +1683,12 @@ mod tests {
     #[test]
     fn test_current_branch_and_sha() -> Result<(), Error> {
         let (_repo, root) = setup_repository(Some("main"))?;
-        fs::write(root.join("file.txt"), "contents")?;
+        fs::write(root.join("file.txt"), "contents").map_err(|source| crate::Error::Io {
+            operation: "test_current_branch_and_sha",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
         let sha = commit_file(&root, Path::new("file.txt"), None);
-        // A tag that shadows the branch name must not make Git disambiguate the
-        // reported branch as `heads/main`.
         run_git(&root, &["tag", "main"]);
         let root = AbsoluteSystemPath::from_std_path(&root)?;
         let scm = SCM::new(root);
@@ -1709,7 +1721,11 @@ mod tests {
 
     #[test]
     fn test_shallow_clone() -> Result<(), Error> {
-        let tmp_dir = tempfile::tempdir()?;
+        let tmp_dir = tempfile::tempdir().map_err(|source| crate::Error::Io {
+            operation: "test_shallow_clone",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
 
         let git_binary = which("git")?;
         let output = Command::new(git_binary)
@@ -1720,7 +1736,12 @@ mod tests {
                 "https://github.com/vercel/app-playground.git",
                 tmp_dir.path().to_str().unwrap(),
             ])
-            .output()?;
+            .output()
+            .map_err(|source| crate::Error::Io {
+                operation: "test_shallow_clone",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         assert!(output.status.success());
 
         assert!(
@@ -1754,11 +1775,19 @@ mod tests {
 
         let file = repo_root.path().join("foo.js");
         let file_path = Path::new("foo.js");
-        fs::write(&file, "let z = 0;")?;
+        fs::write(&file, "let z = 0;").map_err(|source| crate::Error::Io {
+            operation: "test_deleted_files",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
 
         let first_commit_sha = commit_file(&repo_path, file_path, None);
 
-        fs::remove_file(&file)?;
+        fs::remove_file(&file).map_err(|source| crate::Error::Io {
+            operation: "test_deleted_files",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
         let _second_commit_sha = commit_delete(&repo_path, file_path);
 
         let git_root = repo_root.path().to_owned();
@@ -1781,7 +1810,11 @@ mod tests {
 
         let file = repo_root.path().join("foo.js");
         let file_path = Path::new("foo.js");
-        fs::write(&file, "let z = 0;")?;
+        fs::write(&file, "let z = 0;").map_err(|source| crate::Error::Io {
+            operation: "test_renamed_files",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
 
         let first_commit_sha = commit_file(&repo_path, file_path, None);
 
@@ -1815,13 +1848,31 @@ mod tests {
     ) -> Result<(), Error> {
         let (_repo, repo_path) = setup_repository(None)?;
         let turbo_root = repo_path.join(prefix);
-        fs::create_dir_all(turbo_root.join("packages/util"))?;
-        fs::create_dir_all(turbo_root.join("packages/another"))?;
+        fs::create_dir_all(turbo_root.join("packages/util")).map_err(|source| {
+            crate::Error::Io {
+                operation: "test_staged_rename_includes_both_paths",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            }
+        })?;
+        fs::create_dir_all(turbo_root.join("packages/another")).map_err(|source| {
+            crate::Error::Io {
+                operation: "test_staged_rename_includes_both_paths",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            }
+        })?;
         let source = Path::new(prefix).join("packages/util").join(source_name);
         let destination = Path::new(prefix)
             .join("packages/another")
             .join(destination_name);
-        fs::write(repo_path.join(&source), "module.exports = 42;\n")?;
+        fs::write(repo_path.join(&source), "module.exports = 42;\n").map_err(|source| {
+            crate::Error::Io {
+                operation: "test_staged_rename_includes_both_paths",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            }
+        })?;
         commit_file(&repo_path, &source, None);
         run_git(&repo_path, &["config", "diff.renames", "true"]);
         run_git(
@@ -1864,29 +1915,38 @@ mod tests {
     fn test_merge_base() -> Result<(), Error> {
         let (repo_root, repo_path) = setup_repository(None)?;
         let first_file = repo_root.path().join("foo.js");
-        fs::write(first_file, "let z = 0;")?;
-        // Create a base commit. This will *not* be the merge base
+        fs::write(first_file, "let z = 0;").map_err(|source| crate::Error::Io {
+            operation: "test_merge_base",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
         let first_commit_sha = commit_file(&repo_path, Path::new("foo.js"), None);
 
         let second_file = repo_root.path().join("bar.js");
-        fs::write(second_file, "let y = 1;")?;
-        // This commit will be the merge base
+        fs::write(second_file, "let y = 1;").map_err(|source| crate::Error::Io {
+            operation: "test_merge_base",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
         let second_commit_sha =
             commit_file(&repo_path, Path::new("bar.js"), Some(&first_commit_sha));
 
         let third_file = repo_root.path().join("baz.js");
-        fs::write(third_file, "let x = 2;")?;
-        // Create a first commit off of merge base
+        fs::write(third_file, "let x = 2;").map_err(|source| crate::Error::Io {
+            operation: "test_merge_base",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
         let third_commit_sha =
             commit_file(&repo_path, Path::new("baz.js"), Some(&second_commit_sha));
 
-        // Move HEAD back to merge base without resetting the working tree.
-        // `git reset --soft` moves HEAD but keeps the index and working tree intact,
-        // matching the old git2 `set_head_detached` behavior.
         run_git(&repo_path, &["reset", "--soft", &second_commit_sha]);
         let fourth_file = repo_root.path().join("qux.js");
-        fs::write(fourth_file, "let w = 3;")?;
-        // Create a second commit off of merge base
+        fs::write(fourth_file, "let w = 3;").map_err(|source| crate::Error::Io {
+            operation: "test_merge_base",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
         let fourth_commit_sha =
             commit_file(&repo_path, Path::new("qux.js"), Some(&second_commit_sha));
 
@@ -1920,13 +1980,31 @@ mod tests {
         let root = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
         let lockfile = root.join_component("yarn.lock");
 
-        fs::write(repo_root.path().join("yarn.lock"), "branch point")?;
+        fs::write(repo_root.path().join("yarn.lock"), "branch point").map_err(|source| {
+            crate::Error::Io {
+                operation: "previous_content_in_range_reads_at_merge_base",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            }
+        })?;
         let branch_point = commit_file(&repo_path, Path::new("yarn.lock"), None);
         run_git(&repo_path, &["checkout", "-b", "feature"]);
-        fs::write(repo_root.path().join("yarn.lock"), "feature")?;
+        fs::write(repo_root.path().join("yarn.lock"), "feature").map_err(|source| {
+            crate::Error::Io {
+                operation: "previous_content_in_range_reads_at_merge_base",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            }
+        })?;
         commit_file(&repo_path, Path::new("yarn.lock"), None);
         run_git(&repo_path, &["checkout", "main"]);
-        fs::write(repo_root.path().join("yarn.lock"), "main tip")?;
+        fs::write(repo_root.path().join("yarn.lock"), "main tip").map_err(|source| {
+            crate::Error::Io {
+                operation: "previous_content_in_range_reads_at_merge_base",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            }
+        })?;
         commit_file(&repo_path, Path::new("yarn.lock"), None);
         run_git(&repo_path, &["checkout", "feature"]);
 
@@ -1954,16 +2032,49 @@ mod tests {
     #[test]
     fn prefetched_changes_match_direct_queries_and_are_consumed_once() -> Result<(), Error> {
         let (repo_root, repo_path) = setup_repository(Some("main"))?;
-        fs::write(repo_root.path().join("yarn.lock"), "old")?;
-        fs::write(repo_root.path().join("foo.js"), "let z = 0;")?;
+        fs::write(repo_root.path().join("yarn.lock"), "old").map_err(|source| {
+            crate::Error::Io {
+                operation: "prefetched_changes_match_direct_queries_and_are_consumed_once",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            }
+        })?;
+        fs::write(repo_root.path().join("foo.js"), "let z = 0;").map_err(|source| {
+            crate::Error::Io {
+                operation: "prefetched_changes_match_direct_queries_and_are_consumed_once",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            }
+        })?;
         run_git(&repo_path, &["add", "yarn.lock"]);
         let base = commit_file(&repo_path, Path::new("foo.js"), None);
-        fs::write(repo_root.path().join("yarn.lock"), "new")?;
+        fs::write(repo_root.path().join("yarn.lock"), "new").map_err(|source| {
+            crate::Error::Io {
+                operation: "prefetched_changes_match_direct_queries_and_are_consumed_once",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            }
+        })?;
         commit_file(&repo_path, Path::new("yarn.lock"), None);
-        // Unstaged, untracked, and staged changes on top of the commits.
-        fs::write(repo_root.path().join("foo.js"), "let z = 1;")?;
-        fs::write(repo_root.path().join("untracked.js"), "")?;
-        fs::write(repo_root.path().join("staged.js"), "")?;
+        fs::write(repo_root.path().join("foo.js"), "let z = 1;").map_err(|source| {
+            crate::Error::Io {
+                operation: "prefetched_changes_match_direct_queries_and_are_consumed_once",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            }
+        })?;
+        fs::write(repo_root.path().join("untracked.js"), "").map_err(|source| {
+            crate::Error::Io {
+                operation: "prefetched_changes_match_direct_queries_and_are_consumed_once",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            }
+        })?;
+        fs::write(repo_root.path().join("staged.js"), "").map_err(|source| crate::Error::Io {
+            operation: "prefetched_changes_match_direct_queries_and_are_consumed_once",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
         run_git(&repo_path, &["add", "staged.js"]);
 
         let root = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
@@ -1987,7 +2098,6 @@ mod tests {
             }],
             vec![lockfile.clone(), root.join_component("pnpm-lock.yaml")],
         );
-        // Clones share the prefetched results.
         let clone = scm.clone();
         let SCM::Git(git) = &clone else {
             panic!("expected git scm");
@@ -2013,8 +2123,6 @@ mod tests {
             git.change_prefetch.previous_content.lock().unwrap().len(),
             1
         );
-        // Content prefetched for a merge-base range is served only to the
-        // same range, not to a plain read at the base tip.
         assert_eq!(
             clone.previous_content(Some(&base), &lockfile)?,
             direct_previous
@@ -2034,7 +2142,6 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        // Consumed results fall back to direct queries.
         assert_eq!(
             scm.changed_files(&root, Some(&base), None, true, true, true)?
                 .unwrap(),
@@ -2045,7 +2152,6 @@ mod tests {
             direct_previous
         );
 
-        // A mismatched query is not served from the prefetch.
         scm.prefetch_changes(
             vec![super::ChangedFilesRequest {
                 turbo_root: root.clone(),
@@ -2071,7 +2177,6 @@ mod tests {
             HashSet::from(["yarn.lock".to_string()])
         );
 
-        // Errors are preserved through the prefetch.
         scm.prefetch_changes(
             vec![super::ChangedFilesRequest {
                 turbo_root: root.clone(),
@@ -2088,7 +2193,6 @@ mod tests {
                 .is_err()
         );
 
-        // Status prefetches are served to the status query, not to changed_files.
         let direct_status = direct_scm
             .changed_files_with_status(&root, Some(&base), None, true, true, true)?
             .unwrap();
@@ -2130,16 +2234,21 @@ mod tests {
         let (repo_root, repo_path) = setup_repository(None)?;
         let turbo_root = repo_root.path();
         let file = repo_root.path().join("foo.js");
-        fs::write(file, "let z = 0;")?;
+        fs::write(file, "let z = 0;").map_err(|source| crate::Error::Io {
+            operation: "test_changed_files",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
 
-        // First commit (we need a base commit to compare against)
         let first_commit_sha = commit_file(&repo_path, Path::new("foo.js"), None);
 
-        // Now change another file
         let new_file = repo_root.path().join("bar.js");
-        fs::write(new_file, "let y = 1;")?;
+        fs::write(new_file, "let y = 1;").map_err(|source| crate::Error::Io {
+            operation: "test_changed_files",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
 
-        // Test that uncommitted file is marked as changed
         let files = changed_files(
             repo_root.path().to_path_buf(),
             turbo_root.to_path_buf(),
@@ -2149,8 +2258,6 @@ mod tests {
         )?;
         assert_eq!(files, HashSet::from(["bar.js".to_string()]));
 
-        // Test that uncommitted file in index is not marked as changed when not
-        // checking uncommitted
         let files = changed_files(
             repo_root.path().to_path_buf(),
             turbo_root.to_path_buf(),
@@ -2160,8 +2267,6 @@ mod tests {
         )?;
         assert_eq!(files, HashSet::new());
 
-        // Test that uncommitted file in index is marked as changed when
-        // checking uncommitted
         let files = changed_files(
             repo_root.path().to_path_buf(),
             turbo_root.to_path_buf(),
@@ -2171,11 +2276,8 @@ mod tests {
         )?;
         assert_eq!(files, HashSet::from(["bar.js".to_string()]));
 
-        // Add file to index
         run_git(&repo_path, &["add", "bar.js"]);
 
-        // Test that uncommitted file in index is not marked as changed when not
-        // checking uncommitted
         let files = changed_files(
             repo_root.path().to_path_buf(),
             turbo_root.to_path_buf(),
@@ -2185,7 +2287,6 @@ mod tests {
         )?;
         assert_eq!(files, HashSet::new());
 
-        // Test that uncommitted file in index is still marked as changed
         let files = changed_files(
             repo_root.path().to_path_buf(),
             turbo_root.to_path_buf(),
@@ -2195,11 +2296,9 @@ mod tests {
         )?;
         assert_eq!(files, HashSet::from(["bar.js".to_string()]));
 
-        // Now commit file
         let second_commit_sha =
             commit_file(&repo_path, Path::new("bar.js"), Some(&first_commit_sha));
 
-        // Test that only second file is marked as changed when we check commit range
         let files = changed_files(
             repo_root.path().to_path_buf(),
             turbo_root.to_path_buf(),
@@ -2209,12 +2308,18 @@ mod tests {
         )?;
         assert_eq!(files, HashSet::from(["bar.js".to_string()]));
 
-        // Create a file nested in subdir
-        fs::create_dir_all(repo_root.path().join("subdir"))?;
+        fs::create_dir_all(repo_root.path().join("subdir")).map_err(|source| crate::Error::Io {
+            operation: "test_changed_files",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
         let new_file = repo_root.path().join("subdir").join("baz.js");
-        fs::write(new_file, "let x = 2;")?;
+        fs::write(new_file, "let x = 2;").map_err(|source| crate::Error::Io {
+            operation: "test_changed_files",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
 
-        // The new directory and files are not yet committed, they shouldn't show up.
         let files = changed_files(
             repo_root.path().to_path_buf(),
             repo_root.path().to_path_buf(),
@@ -2224,7 +2329,6 @@ mod tests {
         )?;
         assert_eq!(files, HashSet::from(["bar.js".to_string()]));
 
-        // Since we are only specifying the first commit, the new file should show up
         let files = changed_files(
             repo_root.path().to_path_buf(),
             repo_root.path().to_path_buf(),
@@ -2237,14 +2341,12 @@ mod tests {
             HashSet::from([format!("subdir{}baz.js", std::path::MAIN_SEPARATOR)])
         );
 
-        // Commit the new file so it shows up in the changed files
         let third_commit_sha = commit_file(
             &repo_path,
             &Path::new("subdir").join("baz.js"),
             Some(&second_commit_sha),
         );
 
-        // Test that `turbo_root` filters out files not in the specified directory
         let files = changed_files(
             repo_root.path().to_path_buf(),
             repo_root.path().join("subdir"),
@@ -2261,17 +2363,21 @@ mod tests {
     fn test_changed_files_with_root_as_relative() -> Result<(), Error> {
         let (repo_root, repo_path) = setup_repository(None)?;
         let file = repo_root.path().join("foo.js");
-        fs::write(file, "let z = 0;")?;
+        fs::write(file, "let z = 0;").map_err(|source| crate::Error::Io {
+            operation: "test_changed_files_with_root_as_relative",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
 
-        // First commit (we need a base commit to compare against)
         commit_file(&repo_path, Path::new("foo.js"), None);
 
-        // Now change another file
         let new_file = repo_root.path().join("bar.js");
-        fs::write(new_file, "let y = 1;")?;
+        fs::write(new_file, "let y = 1;").map_err(|source| crate::Error::Io {
+            operation: "test_changed_files_with_root_as_relative",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
 
-        // Test that uncommitted file is marked as changed with the parameters that Go
-        // will pass
         let files = changed_files(
             repo_root.path().to_path_buf(),
             repo_root.path().to_path_buf(),
@@ -2284,23 +2390,37 @@ mod tests {
         Ok(())
     }
 
-    // Tests that we can use a subdir as the turbo_root path
-    // (occurs when the monorepo is nested inside a subdirectory of git repository)
     #[test]
     fn test_changed_files_with_subdir_as_turbo_root() -> Result<(), Error> {
         let (repo_root, repo_path) = setup_repository(None)?;
 
-        fs::create_dir(repo_root.path().join("subdir"))?;
-        // Create additional nested directory to test that we return a system path
-        // and not a normalized unix path
-        fs::create_dir(repo_root.path().join("subdir").join("src"))?;
+        fs::create_dir(repo_root.path().join("subdir")).map_err(|source| crate::Error::Io {
+            operation: "test_changed_files_with_subdir_as_turbo_root",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
+        fs::create_dir(repo_root.path().join("subdir").join("src")).map_err(|source| {
+            crate::Error::Io {
+                operation: "test_changed_files_with_subdir_as_turbo_root",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            }
+        })?;
 
         let file = repo_root.path().join("subdir").join("foo.js");
-        fs::write(file, "let z = 0;")?;
+        fs::write(file, "let z = 0;").map_err(|source| crate::Error::Io {
+            operation: "test_changed_files_with_subdir_as_turbo_root",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
         let first_commit_sha = commit_file(&repo_path, Path::new("subdir/foo.js"), None);
 
         let new_file = repo_root.path().join("subdir").join("src").join("bar.js");
-        fs::write(new_file, "let y = 1;")?;
+        fs::write(new_file, "let y = 1;").map_err(|source| crate::Error::Io {
+            operation: "test_changed_files_with_subdir_as_turbo_root",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
 
         let files = changed_files(
             repo_root.path().to_path_buf(),
@@ -2355,10 +2475,19 @@ mod tests {
 
         let root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
         let file = root.join_component("foo.js");
-        file.create_with_contents("let z = 0;")?;
+        file.create_with_contents("let z = 0;")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_previous_content",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         let first_commit_sha = commit_file(&repo_path, Path::new("foo.js"), None);
-        fs::write(&file, "let z = 1;")?;
+        fs::write(&file, "let z = 1;").map_err(|source| crate::Error::Io {
+            operation: "test_previous_content",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
         let second_commit_sha =
             commit_file(&repo_path, Path::new("foo.js"), Some(&first_commit_sha));
 
@@ -2393,10 +2522,19 @@ mod tests {
         let root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
 
         let file = root.join_component("foo.js");
-        file.create_with_contents("let z = 0;")?;
+        file.create_with_contents("let z = 0;")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_revparse",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         let first_commit_sha = commit_file(&repo_path, Path::new("foo.js"), None);
-        fs::write(&file, "let z = 1;")?;
+        fs::write(&file, "let z = 1;").map_err(|source| crate::Error::Io {
+            operation: "test_revparse",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
         let second_commit_sha =
             commit_file(&repo_path, Path::new("foo.js"), Some(&first_commit_sha));
 
@@ -2422,7 +2560,11 @@ mod tests {
         assert_eq!(content, b"let z = 0;");
 
         let new_file = repo_root.path().join("bar.js");
-        fs::write(new_file, "let y = 0;")?;
+        fs::write(new_file, "let y = 0;").map_err(|source| crate::Error::Io {
+            operation: "test_revparse",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
         let third_commit_sha =
             commit_file(&repo_path, Path::new("bar.js"), Some(&second_commit_sha));
         run_git(&repo_path, &["branch", "release-1", &third_commit_sha]);
@@ -2462,7 +2604,12 @@ mod tests {
         let (repo_root, repo_path) = setup_repository(Some("main"))?;
         let root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
         let file = root.join_component("todo.txt");
-        file.create_with_contents("test remote base ref fallback")?;
+        file.create_with_contents("test remote base ref fallback")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_github_base_ref_remote_fallback_respects_flag",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         let commit = commit_file(&repo_path, Path::new("todo.txt"), None);
 
         run_git(&repo_path, &["checkout", "--detach", &commit]);
@@ -2497,11 +2644,69 @@ mod tests {
     }
 
     #[test]
+    fn test_from_options_applies_github_actions_fallback() -> Result<(), Error> {
+        let (repo_root, repo_path) = setup_repository(Some("main"))?;
+        let root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
+        let file = root.join_component("todo.txt");
+        file.create_with_contents("test shared SCM options")
+            .map_err(|source| Error::Io {
+                operation: "test_from_options_applies_github_actions_fallback",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
+        let commit = commit_file(&repo_path, Path::new("todo.txt"), None);
+
+        run_git(&repo_path, &["checkout", "--detach", &commit]);
+        run_git(&repo_path, &["branch", "-D", "main"]);
+        run_git(
+            &repo_path,
+            &["update-ref", "refs/remotes/origin/main", &commit],
+        );
+
+        let github_env = || CIEnv {
+            is_github_actions: true,
+            github_base_ref: Ok("main".to_string()),
+            github_event_path: Err(VarError::NotPresent),
+        };
+
+        let enabled = SCM::from_options(
+            &root,
+            ScmOptions {
+                github_actions_remote_base_ref_fallback: true,
+                ..Default::default()
+            },
+        );
+        let SCM::Git(enabled) = enabled else {
+            panic!("expected a git SCM");
+        };
+        assert_eq!(
+            enabled.resolve_base(None, github_env())?,
+            "origin/main".to_string()
+        );
+
+        let disabled = SCM::from_options(&root, ScmOptions::default());
+        let SCM::Git(disabled) = disabled else {
+            panic!("expected a git SCM");
+        };
+        assert_matches!(
+            disabled.resolve_base(None, github_env()),
+            Err(Error::UnableToResolveRef)
+        );
+
+        Ok(())
+    }
+
+    #[test]
     fn test_github_base_ref_remote_fallback_errors_when_refs_are_missing() -> Result<(), Error> {
         let (repo_root, repo_path) = setup_repository(Some("main"))?;
         let root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
         let file = root.join_component("todo.txt");
-        file.create_with_contents("test missing base refs")?;
+        file.create_with_contents("test missing base refs")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_github_base_ref_remote_fallback_errors_when_refs_are_missing",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         commit_file(&repo_path, Path::new("todo.txt"), None);
 
         let mut git = GitRepo::find(&root).unwrap();
@@ -2522,7 +2727,12 @@ mod tests {
         let root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
 
         let file = root.join_component("todo.txt");
-        file.create_with_contents("1. make async Rust good")?;
+        file.create_with_contents("1. make async Rust good")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_base_resolution_uses_override_before_default_branches",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         commit_file(&repo_path, Path::new("todo.txt"), None);
 
         let git = GitRepo::find(&root).unwrap();
@@ -2539,11 +2749,24 @@ mod tests {
         let root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
 
         let file = root.join_component("todo.txt");
-        file.create_with_contents("1. reject git option injection")?;
+        file.create_with_contents("1. reject git option injection")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_changed_files_rejects_option_like_refs",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         commit_file(&repo_path, Path::new("todo.txt"), None);
 
-        let target = NamedTempFile::new()?;
-        fs::write(target.path(), "keep")?;
+        let target = NamedTempFile::new().map_err(|source| crate::Error::Io {
+            operation: "test_changed_files_rejects_option_like_refs",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
+        fs::write(target.path(), "keep").map_err(|source| crate::Error::Io {
+            operation: "test_changed_files_rejects_option_like_refs",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
         let injected_ref = format!("--output={}", target.path().display());
 
         let scm = SCM::new(&root);
@@ -2554,7 +2777,14 @@ mod tests {
             base_result,
             Err(Error::InvalidGitRef(ref git_ref)) if git_ref == &injected_ref
         );
-        assert_eq!(fs::read_to_string(target.path())?, "keep");
+        assert_eq!(
+            fs::read_to_string(target.path()).map_err(|source| crate::Error::Io {
+                operation: "test_changed_files_rejects_option_like_refs",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?,
+            "keep"
+        );
 
         let head_result =
             scm.changed_files(&root, Some("HEAD"), Some(&injected_ref), false, false, true);
@@ -2563,7 +2793,14 @@ mod tests {
             head_result,
             Err(Error::InvalidGitRef(ref git_ref)) if git_ref == &injected_ref
         );
-        assert_eq!(fs::read_to_string(target.path())?, "keep");
+        assert_eq!(
+            fs::read_to_string(target.path()).map_err(|source| crate::Error::Io {
+                operation: "test_changed_files_rejects_option_like_refs",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?,
+            "keep"
+        );
 
         Ok(())
     }
@@ -2574,11 +2811,24 @@ mod tests {
         let root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
 
         let file = root.join_component("todo.txt");
-        file.create_with_contents("1. reject git option injection")?;
+        file.create_with_contents("1. reject git option injection")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_previous_content_rejects_option_like_ref",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         commit_file(&repo_path, Path::new("todo.txt"), None);
 
-        let target = NamedTempFile::new()?;
-        fs::write(target.path(), "keep")?;
+        let target = NamedTempFile::new().map_err(|source| crate::Error::Io {
+            operation: "test_previous_content_rejects_option_like_ref",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
+        fs::write(target.path(), "keep").map_err(|source| crate::Error::Io {
+            operation: "test_previous_content_rejects_option_like_ref",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
         let injected_ref = format!("--output={}", target.path().display());
         let result = previous_content(
             repo_root.path().to_path_buf(),
@@ -2590,14 +2840,25 @@ mod tests {
             result,
             Err(Error::InvalidGitRef(ref git_ref)) if git_ref == &injected_ref
         );
-        assert_eq!(fs::read_to_string(target.path())?, "keep");
+        assert_eq!(
+            fs::read_to_string(target.path()).map_err(|source| crate::Error::Io {
+                operation: "test_previous_content_rejects_option_like_ref",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?,
+            "keep"
+        );
 
         Ok(())
     }
 
     #[test]
     fn test_error_cases() -> Result<(), Error> {
-        let repo_dir = tempfile::tempdir()?;
+        let repo_dir = tempfile::tempdir().map_err(|source| crate::Error::Io {
+            operation: "test_error_cases",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
         let repo_does_not_exist = changed_files(
             repo_dir.path().to_path_buf(),
             repo_dir.path().to_path_buf(),
@@ -2628,7 +2889,11 @@ mod tests {
         );
         assert_matches!(file_does_not_exist, Err(Error::Git(_, _)));
 
-        let turbo_root = tempfile::tempdir()?;
+        let turbo_root = tempfile::tempdir().map_err(|source| crate::Error::Io {
+            operation: "test_error_cases",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
         let turbo_root_is_not_subdir_of_git_root = changed_files(
             repo_root.path().to_path_buf(),
             turbo_root.path().to_path_buf(),
@@ -2650,10 +2915,13 @@ mod tests {
         let (repo_root, repo_path) = setup_repository(Some("my-main"))?;
         let root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
 
-        // WARNING:
-        // if you do not make a commit, git will show you that you have no branches.
         let file = root.join_component("todo.txt");
-        file.create_with_contents("1. explain why async Rust is good")?;
+        file.create_with_contents("1. explain why async Rust is good")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_changed_files_no_base",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         let _first_commit = commit_file(&repo_path, Path::new("todo.txt"), None);
 
         let scm = SCM::new(&root);
@@ -2677,36 +2945,43 @@ mod tests {
         let (repo_root, repo_path) = setup_repository(None)?;
         let root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
 
-        // Test various Unicode filenames that should be properly handled with -z flag
         let test_files = vec![
-            "测试文件.txt",      // Chinese
-            "テストファイル.js", // Japanese
-            "файл.rs",           // Cyrillic
+            "测试文件.txt",
+            "テストファイル.js",
+            "файл.rs",
             "file with spaces.txt",
             "emoji_🚀.md",
-            "café.ts",  // Latin with diacritics
-            "ñoño.jsx", // Spanish with tildes
-            "αβγ.py",   // Greek
+            "café.ts",
+            "ñoño.jsx",
+            "αβγ.py",
         ];
 
-        // Create initial commit with a base file
         let base_file = root.join_component("base.txt");
-        base_file.create_with_contents("base content")?;
+        base_file
+            .create_with_contents("base content")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_unicode_filenames_in_changed_files",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         let first_commit_sha = commit_file(&repo_path, Path::new("base.txt"), None);
 
-        // Create and commit all Unicode files
         for filename in &test_files {
             let file_path = root.join_component(filename);
-            file_path.create_with_contents(format!("content for {}", filename))?;
+            file_path
+                .create_with_contents(format!("content for {}", filename))
+                .map_err(|source| crate::Error::Io {
+                    operation: "test_unicode_filenames_in_changed_files",
+                    source,
+                    backtrace: std::backtrace::Backtrace::capture(),
+                })?;
         }
 
-        // Get changed files with uncommitted Unicode files
         let scm = SCM::new(&root);
         let files = scm
             .changed_files(&root, Some("HEAD"), None, true, false, false)?
             .unwrap();
 
-        // Verify all Unicode files are detected in uncommitted changes
         for filename in &test_files {
             assert!(
                 files.iter().any(|f| f.to_string().contains(filename)),
@@ -2715,13 +2990,11 @@ mod tests {
             );
         }
 
-        // Commit all Unicode files
         let mut last_commit = first_commit_sha.clone();
         for filename in &test_files {
             last_commit = commit_file(&repo_path, Path::new(filename), Some(&last_commit));
         }
 
-        // Test committed Unicode files in range
         let files = changed_files(
             repo_root.path().to_path_buf(),
             repo_root.path().to_path_buf(),
@@ -2730,7 +3003,6 @@ mod tests {
             false,
         )?;
 
-        // Verify all Unicode files are detected in commit range
         for filename in &test_files {
             assert!(
                 files.iter().any(|f| f.contains(filename)),
@@ -2739,10 +3011,15 @@ mod tests {
             );
         }
 
-        // Test modification of Unicode files
         let modified_file = "测试文件.txt";
         let file_path = root.join_component(modified_file);
-        file_path.create_with_contents("modified content")?;
+        file_path
+            .create_with_contents("modified content")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_unicode_filenames_in_changed_files",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         let files = scm
             .changed_files(&root, Some("HEAD"), None, true, false, false)?
@@ -2754,10 +3031,13 @@ mod tests {
             modified_file
         );
 
-        // Test deletion of Unicode files
         let delete_file = "emoji_🚀.md";
         let file_path = root.join_component(delete_file);
-        std::fs::remove_file(file_path.as_std_path())?;
+        std::fs::remove_file(file_path.as_std_path()).map_err(|source| crate::Error::Io {
+            operation: "test_unicode_filenames_in_changed_files",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
 
         let files = scm
             .changed_files(&root, Some("HEAD"), None, true, false, false)?
@@ -2910,7 +3190,6 @@ mod tests {
         ; "first commit has a parent"
     )]
     fn test_get_github_base_ref(test_case: TestCase, expected: Option<&str>) -> Result<(), Error> {
-        // note: we must bind here because otherwise the temporary file will be dropped
         let temp_file = if test_case.env.github_event_path.is_ok() {
             let temp_file = NamedTempFile::new().expect("Failed to create temporary file");
             fs::write(temp_file.path(), test_case.event_json)
@@ -2939,7 +3218,7 @@ mod tests {
             GitHubCommit {
                 id: "insert-famous-sha-here".to_string(),
             };
-            2049 // 2049 is one over the limit
+            2049
         ];
 
         let github_event = GitHubEvent {
@@ -2950,77 +3229,6 @@ mod tests {
         let actual = github_event.get_parent_ref_of_first_commit();
 
         assert_eq!(None, actual);
-    }
-
-    #[test]
-    fn test_dirty_hash_clean_tree_returns_none() {
-        let (repo_root, repo_path) = setup_repository(None).unwrap();
-        let file = repo_root.path().join("foo.txt");
-        fs::write(&file, "initial").unwrap();
-        commit_file(&repo_path, Path::new("foo.txt"), None);
-
-        let git_root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
-        let scm = SCM::new(&git_root);
-        assert_eq!(scm.get_dirty_hash(), None);
-    }
-
-    #[test]
-    fn test_dirty_hash_unstaged_changes() {
-        let (repo_root, repo_path) = setup_repository(None).unwrap();
-        let file = repo_root.path().join("foo.txt");
-        fs::write(&file, "initial").unwrap();
-        commit_file(&repo_path, Path::new("foo.txt"), None);
-
-        fs::write(&file, "modified").unwrap();
-
-        let git_root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
-        let scm = SCM::new(&git_root);
-        assert!(scm.get_dirty_hash().is_some());
-    }
-
-    #[test]
-    fn test_dirty_hash_staged_changes() {
-        let (repo_root, repo_path) = setup_repository(None).unwrap();
-        let file = repo_root.path().join("foo.txt");
-        fs::write(&file, "initial").unwrap();
-        commit_file(&repo_path, Path::new("foo.txt"), None);
-
-        fs::write(&file, "staged content").unwrap();
-        run_git(repo_root.path(), &["add", "foo.txt"]);
-
-        let git_root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
-        let scm = SCM::new(&git_root);
-        assert!(scm.get_dirty_hash().is_some());
-    }
-
-    #[test]
-    fn test_dirty_hash_untracked_file() {
-        let (repo_root, repo_path) = setup_repository(None).unwrap();
-        let file = repo_root.path().join("foo.txt");
-        fs::write(&file, "initial").unwrap();
-        commit_file(&repo_path, Path::new("foo.txt"), None);
-
-        fs::write(repo_root.path().join("untracked.txt"), "new file").unwrap();
-
-        let git_root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
-        let scm = SCM::new(&git_root);
-        assert!(scm.get_dirty_hash().is_some());
-    }
-
-    #[test]
-    fn test_dirty_hash_deterministic() {
-        let (repo_root, repo_path) = setup_repository(None).unwrap();
-        let file = repo_root.path().join("foo.txt");
-        fs::write(&file, "initial").unwrap();
-        commit_file(&repo_path, Path::new("foo.txt"), None);
-
-        fs::write(&file, "dirty").unwrap();
-
-        let git_root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
-        let scm = SCM::new(&git_root);
-        let hash1 = scm.get_dirty_hash();
-        let hash2 = scm.get_dirty_hash();
-        assert_eq!(hash1, hash2);
     }
 
     #[test]
@@ -3052,10 +3260,6 @@ mod tests {
         );
     }
 
-    /// Differential matrix: the repo-index dirty hash must agree with the
-    /// `git status`-based dirty hash on whether the tree is dirty, across
-    /// every class of working-tree state. This is the contract that protects
-    /// cache provenance metadata from regressing.
     #[test]
     fn test_dirty_hash_paths_agree_across_states() {
         type Mutation = fn(&Path);
@@ -3123,9 +3327,6 @@ mod tests {
             (
                 "racy_rewrite_same_content",
                 |root| {
-                    // Rewrite identical content: mtime changes, content does
-                    // not. The gix index conservatively classifies this as
-                    // modified; the dirty hash must not.
                     let path = root.join("foo.txt");
                     let content = fs::read(&path).unwrap();
                     fs::write(&path, content).unwrap();
@@ -3134,19 +3335,22 @@ mod tests {
             ),
         ];
 
+        let (repo_root, _repo_path) = setup_repository(None).unwrap();
+        fs::write(repo_root.path().join("foo.txt"), "initial").unwrap();
+        fs::write(repo_root.path().join(".gitignore"), "*.tmp\n").unwrap();
+        run_git(repo_root.path(), &["add", "foo.txt", ".gitignore"]);
+        run_git(repo_root.path(), &["commit", "-q", "-m", "initial"]);
+
+        let git_root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
+        let scm = SCM::new(&git_root);
+        let git = make_git_repo(&git_root);
+
         for (name, mutate, expected_dirty) in cases {
-            let (repo_root, repo_path) = setup_repository(None).unwrap();
-            fs::write(repo_root.path().join("foo.txt"), "initial").unwrap();
-            fs::write(repo_root.path().join(".gitignore"), "*.tmp\n").unwrap();
-            commit_file(&repo_path, Path::new("foo.txt"), None);
-            run_git(repo_root.path(), &["add", ".gitignore"]);
-            run_git(repo_root.path(), &["commit", "-q", "-m", "gitignore"]);
+            run_git(repo_root.path(), &["reset", "--hard", "-q", "HEAD"]);
+            run_git(repo_root.path(), &["clean", "-fdx", "-q"]);
 
             mutate(repo_root.path());
 
-            let git_root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
-            let scm = SCM::new(&git_root);
-            let git = make_git_repo(&git_root);
             let repo_index = RepoGitIndex::new(&git).unwrap();
 
             let old = scm.get_dirty_hash();
@@ -3162,9 +3366,12 @@ mod tests {
                 *expected_dirty,
                 "{name}: repo-index path expected dirty={expected_dirty}, got {new:?}"
             );
+            assert_eq!(
+                old,
+                scm.get_dirty_hash(),
+                "{name}: status-based dirty hash must be deterministic"
+            );
 
-            // Determinism: rebuilding the index over the same state must
-            // reproduce the same hash.
             let repo_index2 = RepoGitIndex::new(&git).unwrap();
             let new2 = scm.get_dirty_hash_from_repo_index(&repo_index2);
             assert_eq!(
@@ -3175,32 +3382,7 @@ mod tests {
     }
 
     #[test]
-    fn test_dirty_hash_from_repo_index_unstaged_modification() {
-        // Regression test: an unstaged modification to a tracked file must
-        // produce a dirty hash. An earlier version of the repo-index path
-        // short-circuited on `git diff --cached` (staged-only) and missed
-        // this, the most common dirty state.
-        let (repo_root, repo_path) = setup_repository(None).unwrap();
-        let file = repo_root.path().join("foo.txt");
-        fs::write(&file, "initial").unwrap();
-        commit_file(&repo_path, Path::new("foo.txt"), None);
-
-        fs::write(&file, "modified but not staged").unwrap();
-
-        let git_root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
-        let scm = SCM::new(&git_root);
-        let git = make_git_repo(&git_root);
-        let repo_index = RepoGitIndex::new(&git).unwrap();
-
-        assert!(
-            scm.get_dirty_hash_from_repo_index(&repo_index).is_some(),
-            "unstaged modification must produce a dirty hash"
-        );
-    }
-
-    #[test]
     fn test_dirty_hash_from_repo_index_untracked_name_sensitivity() {
-        // Different untracked file names must produce different hashes.
         let (repo_root, repo_path) = setup_repository(None).unwrap();
         fs::write(repo_root.path().join("foo.txt"), "initial").unwrap();
         commit_file(&repo_path, Path::new("foo.txt"), None);
@@ -3225,9 +3407,6 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn test_dirty_hash_untracked_symlink_agreement() {
-        // An untracked symlink is the one entry class where the repo-index
-        // untracked walk (regular files only) and `git status` (lists
-        // symlinks) could disagree. Pin whatever the truth is.
         let (repo_root, repo_path) = setup_repository(None).unwrap();
         fs::write(repo_root.path().join("foo.txt"), "initial").unwrap();
         commit_file(&repo_path, Path::new("foo.txt"), None);
@@ -3249,7 +3428,6 @@ mod tests {
         );
         assert!(new.is_some(), "untracked symlink must dirty the tree");
 
-        // A broken symlink is still untracked state.
         fs::remove_file(repo_root.path().join("untracked_link")).unwrap();
         std::os::unix::fs::symlink("does_not_exist", repo_root.path().join("broken_link")).unwrap();
         let repo_index = RepoGitIndex::new(&git).unwrap();
@@ -3264,60 +3442,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_dirty_hash_from_repo_index_clean_tree_returns_none() {
-        let (repo_root, repo_path) = setup_repository(None).unwrap();
-        let file = repo_root.path().join("foo.txt");
-        fs::write(&file, "initial").unwrap();
-        commit_file(&repo_path, Path::new("foo.txt"), None);
-
-        let git_root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
-        let scm = SCM::new(&git_root);
-        let git = make_git_repo(&git_root);
-        let repo_index = RepoGitIndex::new(&git).unwrap();
-
-        assert_eq!(scm.get_dirty_hash_from_repo_index(&repo_index), None);
-    }
-
-    #[test]
-    fn test_dirty_hash_from_repo_index_untracked_file() {
-        let (repo_root, repo_path) = setup_repository(None).unwrap();
-        let file = repo_root.path().join("foo.txt");
-        fs::write(&file, "initial").unwrap();
-        commit_file(&repo_path, Path::new("foo.txt"), None);
-
-        fs::write(repo_root.path().join("untracked.txt"), "new file").unwrap();
-
-        let git_root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
-        let scm = SCM::new(&git_root);
-        let git = make_git_repo(&git_root);
-        let repo_index = RepoGitIndex::new(&git).unwrap();
-
-        assert!(scm.get_dirty_hash_from_repo_index(&repo_index).is_some());
-    }
-
-    #[test]
-    fn test_dirty_hash_from_repo_index_staged_changes() {
-        let (repo_root, repo_path) = setup_repository(None).unwrap();
-        let file = repo_root.path().join("foo.txt");
-        fs::write(&file, "initial").unwrap();
-        commit_file(&repo_path, Path::new("foo.txt"), None);
-
-        fs::write(&file, "staged content").unwrap();
-        run_git(repo_root.path(), &["add", "foo.txt"]);
-
-        let git_root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
-        let scm = SCM::new(&git_root);
-        let git = make_git_repo(&git_root);
-        let repo_index = RepoGitIndex::new(&git).unwrap();
-
-        assert!(scm.get_dirty_hash_from_repo_index(&repo_index).is_some());
-    }
-
-    /// After `git read-tree HEAD` every index entry loses its stat info, so
-    /// every tracked file becomes a verification candidate (the
-    /// snapshot-restored-workspace scenario). On a clean tree the
-    /// verification pass must prove `git diff HEAD` empty and skip it.
     #[test]
     fn test_dirty_hash_stale_index_clean_tree_skips_diff() {
         let (repo_root, repo_path) = setup_repository(None).unwrap();
@@ -3348,8 +3472,6 @@ mod tests {
         assert_eq!(scm.get_dirty_hash(), None, "subprocess path must agree");
     }
 
-    /// A genuinely modified file on a stale index must block the skip and
-    /// produce a dirty hash through the diff path.
     #[test]
     fn test_dirty_hash_stale_index_modified_file() {
         let (repo_root, repo_path) = setup_repository(None).unwrap();
@@ -3369,8 +3491,6 @@ mod tests {
         assert!(scm.get_dirty_hash().is_some(), "subprocess path must agree");
     }
 
-    /// Staged changes invalidate the index's cache-tree, so the skip gate
-    /// must not fire even when every candidate verifies clean.
     #[test]
     fn test_dirty_hash_stale_index_staged_change_blocks_skip() {
         let (repo_root, repo_path) = setup_repository(None).unwrap();
@@ -3394,8 +3514,6 @@ mod tests {
         assert!(scm.get_dirty_hash().is_some(), "subprocess path must agree");
     }
 
-    /// An exec-bit flip is content-identical but `git diff HEAD` reports it
-    /// as a mode change. Verification must not let the skip fire.
     #[cfg(unix)]
     #[test]
     fn test_dirty_hash_stale_index_exec_bit_flip() {
@@ -3428,10 +3546,6 @@ mod tests {
         assert!(scm.get_dirty_hash().is_some(), "subprocess path must agree");
     }
 
-    /// CRLF-containing content that raw-matches the index blocks the skip
-    /// (git's checkin conversion could disagree under configs we don't
-    /// read), but the diff then confirms cleanliness — both paths must
-    /// still report clean.
     #[test]
     fn test_dirty_hash_stale_index_crlf_content_stays_clean() {
         let (repo_root, _repo_path) = setup_repository(None).unwrap();
@@ -3458,8 +3572,6 @@ mod tests {
             ),
             "CRLF text content must make the proof eol-sensitive, got {evidence:?}"
         );
-        // Whether the skip fires depends on the machine's git config; the
-        // observable result must be clean either way (skip and diff agree).
         assert_eq!(
             scm.get_dirty_hash_from_repo_index(&repo_index),
             None,
@@ -3468,10 +3580,6 @@ mod tests {
         assert_eq!(scm.get_dirty_hash(), None, "subprocess path must agree");
     }
 
-    /// Binary content with CRLFs must not be treated as config-independent:
-    /// a forced `text` attribute from a global/system attributes file makes
-    /// git eol-convert even binary content, so the proof must stay
-    /// eol-sensitive.
     #[test]
     fn test_dirty_hash_stale_index_binary_crlf_content_stays_eol_sensitive() {
         let (repo_root, _repo_path) = setup_repository(None).unwrap();
@@ -3498,8 +3606,6 @@ mod tests {
             ),
             "binary CRLF content must make the proof eol-sensitive, got {evidence:?}"
         );
-        // Whether the skip fires depends on the machine's git config; the
-        // observable result must be clean either way (skip and diff agree).
         assert_eq!(
             scm.get_dirty_hash_from_repo_index(&repo_index),
             None,
@@ -3508,7 +3614,6 @@ mod tests {
         assert_eq!(scm.get_dirty_hash(), None, "subprocess path must agree");
     }
 
-    /// A retargeted symlink on a stale index must be caught as dirty.
     #[cfg(unix)]
     #[test]
     fn test_dirty_hash_stale_index_symlink_retarget() {
@@ -3533,8 +3638,6 @@ mod tests {
         assert!(scm.get_dirty_hash().is_some(), "subprocess path must agree");
     }
 
-    /// Verified stat-stale entries must yield identical package hashes to a
-    /// fresh index, with nothing left to re-hash per package.
     #[test]
     fn test_stale_index_package_hashes_match_fresh() {
         let (repo_root, repo_path) = setup_repository(None).unwrap();
@@ -3604,19 +3707,35 @@ mod tests {
     fn changed_files_with_status_reports_each_change() -> Result<(), Error> {
         let (repo_root, repo_path) = setup_repository(Some("main"))?;
         for name in ["modified.txt", "deleted.txt", "renamed.txt", "keep.txt"] {
-            fs::write(repo_path.join(name), "old")?;
+            fs::write(repo_path.join(name), "old").map_err(|source| crate::Error::Io {
+                operation: "changed_files_with_status_reports_each_change",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         }
         run_git(&repo_path, &["add", "."]);
         run_git(&repo_path, &["commit", "-m", "base"]);
         run_git(&repo_path, &["checkout", "-b", "work"]);
-        fs::write(repo_path.join("modified.txt"), "new")?;
+        fs::write(repo_path.join("modified.txt"), "new").map_err(|source| crate::Error::Io {
+            operation: "changed_files_with_status_reports_each_change",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
         run_git(&repo_path, &["rm", "deleted.txt"]);
         run_git(&repo_path, &["mv", "renamed.txt", "moved.txt"]);
         run_git(&repo_path, &["add", "-A"]);
         run_git(&repo_path, &["commit", "-m", "work"]);
-        fs::write(repo_path.join("staged.txt"), "new")?;
+        fs::write(repo_path.join("staged.txt"), "new").map_err(|source| crate::Error::Io {
+            operation: "changed_files_with_status_reports_each_change",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
         run_git(&repo_path, &["add", "staged.txt"]);
-        fs::write(repo_path.join("untracked.txt"), "new")?;
+        fs::write(repo_path.join("untracked.txt"), "new").map_err(|source| crate::Error::Io {
+            operation: "changed_files_with_status_reports_each_change",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
 
         let root = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
         let scm = SCM::new(&root);
@@ -3663,17 +3782,57 @@ mod tests {
     #[test]
     fn changed_files_with_status_marks_links_at_base() -> Result<(), Error> {
         let (repo_root, repo_path) = setup_repository(Some("main"))?;
-        fs::write(repo_path.join("target.txt"), "target")?;
-        std::os::unix::fs::symlink("target.txt", repo_path.join("link.txt"))?;
-        std::os::unix::fs::symlink("target.txt", repo_path.join("gone.txt"))?;
-        std::os::unix::fs::symlink("target.txt", repo_path.join("same.txt"))?;
+        fs::write(repo_path.join("target.txt"), "target").map_err(|source| crate::Error::Io {
+            operation: "changed_files_with_status_marks_links_at_base",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
+        std::os::unix::fs::symlink("target.txt", repo_path.join("link.txt")).map_err(|source| {
+            crate::Error::Io {
+                operation: "changed_files_with_status_marks_links_at_base",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            }
+        })?;
+        std::os::unix::fs::symlink("target.txt", repo_path.join("gone.txt")).map_err(|source| {
+            crate::Error::Io {
+                operation: "changed_files_with_status_marks_links_at_base",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            }
+        })?;
+        std::os::unix::fs::symlink("target.txt", repo_path.join("same.txt")).map_err(|source| {
+            crate::Error::Io {
+                operation: "changed_files_with_status_marks_links_at_base",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            }
+        })?;
         run_git(&repo_path, &["add", "-A"]);
         run_git(&repo_path, &["commit", "-m", "base"]);
         run_git(&repo_path, &["checkout", "-b", "work"]);
-        fs::remove_file(repo_path.join("link.txt"))?;
-        std::os::unix::fs::symlink("other.txt", repo_path.join("link.txt"))?;
-        fs::remove_file(repo_path.join("gone.txt"))?;
-        fs::write(repo_path.join("new.txt"), "new")?;
+        fs::remove_file(repo_path.join("link.txt")).map_err(|source| crate::Error::Io {
+            operation: "changed_files_with_status_marks_links_at_base",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
+        std::os::unix::fs::symlink("other.txt", repo_path.join("link.txt")).map_err(|source| {
+            crate::Error::Io {
+                operation: "changed_files_with_status_marks_links_at_base",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            }
+        })?;
+        fs::remove_file(repo_path.join("gone.txt")).map_err(|source| crate::Error::Io {
+            operation: "changed_files_with_status_marks_links_at_base",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
+        fs::write(repo_path.join("new.txt"), "new").map_err(|source| crate::Error::Io {
+            operation: "changed_files_with_status_marks_links_at_base",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
         run_git(&repo_path, &["add", "-A"]);
         run_git(&repo_path, &["commit", "-m", "work"]);
 
@@ -3701,11 +3860,19 @@ mod tests {
     fn changed_files_with_status_keeps_untracked_addition_removed_from_index() -> Result<(), Error>
     {
         let (repo_root, repo_path) = setup_repository(Some("main"))?;
-        fs::write(repo_path.join("keep.txt"), "old")?;
+        fs::write(repo_path.join("keep.txt"), "old").map_err(|source| crate::Error::Io {
+            operation: "changed_files_with_status_keeps_untracked_addition_removed_from_index",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
         run_git(&repo_path, &["add", "."]);
         run_git(&repo_path, &["commit", "-m", "base"]);
         run_git(&repo_path, &["checkout", "-b", "work"]);
-        fs::write(repo_path.join("new.txt"), "new")?;
+        fs::write(repo_path.join("new.txt"), "new").map_err(|source| crate::Error::Io {
+            operation: "changed_files_with_status_keeps_untracked_addition_removed_from_index",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
         run_git(&repo_path, &["add", "new.txt"]);
         run_git(&repo_path, &["commit", "-m", "add"]);
         run_git(&repo_path, &["rm", "--cached", "new.txt"]);
@@ -3736,7 +3903,11 @@ mod tests {
     #[test]
     fn changed_files_with_status_honors_allow_unknown_objects() -> Result<(), Error> {
         let (repo_root, repo_path) = setup_repository(Some("main"))?;
-        fs::write(repo_path.join("a.txt"), "a")?;
+        fs::write(repo_path.join("a.txt"), "a").map_err(|source| crate::Error::Io {
+            operation: "changed_files_with_status_honors_allow_unknown_objects",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
         run_git(&repo_path, &["add", "a.txt"]);
         run_git(&repo_path, &["commit", "-m", "base"]);
         let root = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
@@ -3764,13 +3935,25 @@ mod tests {
     #[test]
     fn changed_files_with_status_drops_changes_reverted_to_the_base() -> Result<(), Error> {
         let (repo_root, repo_path) = setup_repository(Some("main"))?;
-        fs::write(repo_path.join("x.txt"), "one")?;
+        fs::write(repo_path.join("x.txt"), "one").map_err(|source| crate::Error::Io {
+            operation: "changed_files_with_status_drops_changes_reverted_to_the_base",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
         run_git(&repo_path, &["add", "x.txt"]);
         run_git(&repo_path, &["commit", "-m", "base"]);
         run_git(&repo_path, &["checkout", "-b", "work"]);
-        fs::write(repo_path.join("x.txt"), "two")?;
+        fs::write(repo_path.join("x.txt"), "two").map_err(|source| crate::Error::Io {
+            operation: "changed_files_with_status_drops_changes_reverted_to_the_base",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
         run_git(&repo_path, &["commit", "-am", "change"]);
-        fs::write(repo_path.join("x.txt"), "one")?;
+        fs::write(repo_path.join("x.txt"), "one").map_err(|source| crate::Error::Io {
+            operation: "changed_files_with_status_drops_changes_reverted_to_the_base",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
 
         let root = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
         let scm = SCM::new(&root);
@@ -3784,16 +3967,32 @@ mod tests {
     #[test]
     fn changed_files_with_status_compares_every_merge_base() -> Result<(), Error> {
         let (repo_root, repo_path) = setup_repository(Some("main"))?;
-        fs::write(repo_path.join("a.txt"), "base")?;
-        fs::write(repo_path.join("m.txt"), "base")?;
+        fs::write(repo_path.join("a.txt"), "base").map_err(|source| crate::Error::Io {
+            operation: "changed_files_with_status_compares_every_merge_base",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
+        fs::write(repo_path.join("m.txt"), "base").map_err(|source| crate::Error::Io {
+            operation: "changed_files_with_status_compares_every_merge_base",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
         run_git(&repo_path, &["add", "-A"]);
         run_git(&repo_path, &["commit", "-m", "base"]);
         run_git(&repo_path, &["checkout", "-b", "feature"]);
-        fs::write(repo_path.join("a.txt"), "feature")?;
+        fs::write(repo_path.join("a.txt"), "feature").map_err(|source| crate::Error::Io {
+            operation: "changed_files_with_status_compares_every_merge_base",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
         run_git(&repo_path, &["commit", "-am", "feature: a"]);
         let f1 = run_git(&repo_path, &["rev-parse", "HEAD"]);
         run_git(&repo_path, &["checkout", "main"]);
-        fs::write(repo_path.join("m.txt"), "main")?;
+        fs::write(repo_path.join("m.txt"), "main").map_err(|source| crate::Error::Io {
+            operation: "changed_files_with_status_compares_every_merge_base",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
         run_git(&repo_path, &["commit", "-am", "main: m"]);
         let m1 = run_git(&repo_path, &["rev-parse", "HEAD"]);
         run_git(
@@ -3805,7 +4004,11 @@ mod tests {
             &repo_path,
             &["merge", "--no-ff", "-m", "feature merges main", &m1],
         );
-        fs::write(repo_path.join("c.txt"), "feature")?;
+        fs::write(repo_path.join("c.txt"), "feature").map_err(|source| crate::Error::Io {
+            operation: "changed_files_with_status_compares_every_merge_base",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
         run_git(&repo_path, &["add", "c.txt"]);
         run_git(&repo_path, &["commit", "-m", "feature: c"]);
 
@@ -3859,8 +4062,6 @@ mod tests {
         let turbo_root = AbsoluteSystemPathBuf::try_from(turbo_root_dir.path()).unwrap();
         let repo = make_git_repo(&git_root);
 
-        // Path is valid and relative, but when joined with git_root it produces an
-        // absolute path that isn't under turbo_root — reanchoring fails.
         let stdout = b"some/file.txt\0".to_vec();
         let mut files = HashSet::new();
         let result = repo.add_files_from_stdout(&mut files, &turbo_root, stdout);
@@ -3874,16 +4075,28 @@ mod tests {
         let root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
 
         let file = root.join_component("foo.txt");
-        file.create_with_contents("content")?;
+        file.create_with_contents("content")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_changed_files_propagates_path_error",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         commit_file(&repo_path, Path::new("foo.txt"), None);
 
         let new_file = root.join_component("bar.txt");
-        new_file.create_with_contents("new content")?;
+        new_file
+            .create_with_contents("new content")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_changed_files_propagates_path_error",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
-        // Use a turbo_root that is NOT a subdirectory of the git root.
-        // The turbo_root_relative_to_git_root check at the start of changed_files
-        // will fail, producing Error::Path.
-        let separate_dir = tempfile::tempdir()?;
+        let separate_dir = tempfile::tempdir().map_err(|source| crate::Error::Io {
+            operation: "test_changed_files_propagates_path_error",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
         let bad_turbo_root = AbsoluteSystemPathBuf::try_from(separate_dir.path()).unwrap();
         let scm = SCM::new(&root);
 

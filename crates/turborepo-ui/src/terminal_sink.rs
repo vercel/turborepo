@@ -4,12 +4,13 @@ use std::{
     collections::HashMap,
     io::Write,
     sync::{Arc, Mutex, MutexGuard},
+    time::SystemTime,
 };
 
 use turborepo_log::{Level, LogEvent, LogSink, OutputChannel, Source};
 use turborepo_style::{BOLD, BOLD_RED, BOLD_YELLOW_REVERSE, ColorConfig, GREY, YELLOW};
 
-use crate::ColorSelector;
+use crate::color_selector::ColorSelector;
 
 /// Normalize lone `\n` to `\r\n`.
 ///
@@ -249,17 +250,30 @@ impl LockedWriter {
 ///   Silences all output while the TUI owns the screen, and owns the
 ///   raw-terminal flag and optional single-task filter during stream toggles.
 ///
+/// When constructed [`with_timestamps`](TerminalSink::with_timestamps),
+/// streamed task output and info, warning, and error lines start with a grey
+/// `[HH:MM:SS.mmm]` clock for the `stream-with-experimental-timestamps` UI
+/// mode. GitHub Actions workflow markers stay unprefixed.
+///
 /// On GitHub Actions, `Error` events also emit a `::error::` annotation
 /// line before the formatted output so the runner can parse it.
 pub struct TerminalSink {
     color_config: ColorConfig,
     stdout_reserved: bool,
     ci_annotations: bool,
+    timestamps: bool,
+    clock: fn(SystemTime) -> String,
     color_selector: ColorSelector,
     tasks: Mutex<HashMap<String, TaskRenderState>>,
     screen: Mutex<ScreenOwner>,
     stdout: LockedWriter,
     stderr: LockedWriter,
+}
+
+fn local_timestamp(time: SystemTime) -> String {
+    chrono::DateTime::<chrono::Local>::from(time)
+        .format("%H:%M:%S%.3f")
+        .to_string()
 }
 
 impl TerminalSink {
@@ -287,12 +301,26 @@ impl TerminalSink {
             color_config,
             stdout_reserved,
             ci_annotations,
+            timestamps: false,
+            clock: local_timestamp,
             color_selector: ColorSelector::default(),
             tasks: Mutex::new(HashMap::new()),
             screen: Mutex::new(ScreenOwner::Free),
             stdout: LockedWriter::new(stdout),
             stderr: LockedWriter::new(stderr),
         }
+    }
+
+    /// Prefix each rendered line with the current local time.
+    pub fn with_timestamps(mut self, timestamps: bool) -> Self {
+        self.timestamps = timestamps;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_clock(mut self, clock: fn(SystemTime) -> String) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Whether stdout is permanently reserved for machine-readable output.
@@ -346,7 +374,47 @@ impl TerminalSink {
         }
     }
 
-    fn write_task_output(&self, task: &str, bytes: &[u8], raw: bool) {
+    /// The `[HH:MM:SS.mmm] ` prefix for output emitted at `emitted_at`, or
+    /// empty when timestamps are off.
+    fn timestamp_prefix(&self, emitted_at: SystemTime) -> String {
+        if !self.timestamps {
+            return String::new();
+        }
+        let timestamp = (self.clock)(emitted_at);
+        let grey_timestamp = self
+            .color_config
+            .apply(GREY.apply_to(format!("[{timestamp}]")));
+        format!("{grey_timestamp} ")
+    }
+
+    /// Prefix every line in `text` with `prefix`.
+    fn prefix_lines(&self, prefix: &str, text: &str) -> String {
+        if !self.timestamps {
+            return text.to_owned();
+        }
+        let mut prefixed = String::with_capacity(text.len() + prefix.len());
+        for line in text.split_inclusive('\n') {
+            prefixed.push_str(prefix);
+            prefixed.push_str(line);
+        }
+        prefixed
+    }
+
+    fn render_task_prefix(&self, base: &str, emitted_at: SystemTime) -> String {
+        if self.timestamps {
+            format!("{}{base}", self.timestamp_prefix(emitted_at))
+        } else {
+            base.to_owned()
+        }
+    }
+
+    fn write_task_output(
+        &self,
+        task: &str,
+        bytes: &[u8],
+        raw: bool,
+        emitted_at: Option<SystemTime>,
+    ) {
         let mut tasks = self
             .tasks
             .lock()
@@ -359,14 +427,15 @@ impl TerminalSink {
 
         let mut rendered = Vec::with_capacity(bytes.len() + bytes.len() / 2);
 
-        // Split on newlines. For each complete line, render prefix + line.
         for line in split_inclusive_byte(bytes, b'\n') {
             if line.ends_with(b"\n") {
+                let prefix = self
+                    .render_task_prefix(&state.prefix, emitted_at.unwrap_or_else(SystemTime::now));
                 if state.line_buffer.is_empty() {
-                    render_prefixed_line(&mut rendered, &state.prefix, line, raw);
+                    render_prefixed_line(&mut rendered, &prefix, line, raw);
                 } else {
                     state.line_buffer.extend_from_slice(line);
-                    render_prefixed_line(&mut rendered, &state.prefix, &state.line_buffer, raw);
+                    render_prefixed_line(&mut rendered, &prefix, &state.line_buffer, raw);
                     state.line_buffer.clear();
                 }
             } else {
@@ -463,12 +532,9 @@ impl LogSink for TerminalSink {
                 if self.stdout_reserved {
                     return;
                 }
-                // Print the raw message — it may carry its own ANSI
-                // formatting (e.g., summary colors). Don't wrap in GREY.
-                self.stdout.write(
-                    format!("{}\n", event.message()).as_bytes(),
-                    policy.raw_terminal,
-                );
+                let prefix = self.timestamp_prefix(event.timestamp());
+                let message = self.prefix_lines(&prefix, &format!("{}\n", event.message()));
+                self.stdout.write(message.as_bytes(), policy.raw_terminal);
             }
             Level::Warn | Level::Error => {
                 if let Some(line) = self.format_stderr(event) {
@@ -479,20 +545,18 @@ impl LogSink for TerminalSink {
         }
     }
 
-    fn task_output(&self, task: &str, _channel: OutputChannel, bytes: &[u8]) {
-        if self.stdout_reserved {
-            return;
-        }
-        let Some(policy) = self.render_policy() else {
-            return;
-        };
-        match stream_disposition(policy.filter.as_deref(), task) {
-            StreamDisposition::Suppress => {}
-            StreamDisposition::Verbatim => self.stdout.write(bytes, policy.raw_terminal),
-            StreamDisposition::Prefixed => {
-                self.write_task_output(task, bytes, policy.raw_terminal);
-            }
-        }
+    fn task_output(&self, task: &str, channel: OutputChannel, bytes: &[u8]) {
+        self.emit_task_output(task, channel, bytes, None);
+    }
+
+    fn task_output_at(
+        &self,
+        task: &str,
+        channel: OutputChannel,
+        bytes: &[u8],
+        emitted_at: SystemTime,
+    ) {
+        self.emit_task_output(task, channel, bytes, Some(emitted_at));
     }
 
     fn register_task(&self, task: &str, prefix: &str) {
@@ -525,8 +589,6 @@ impl LogSink for TerminalSink {
         if self.stdout_reserved || self.is_tui_active() {
             return;
         }
-        // Error tasks use a red header instead of ::group::, so
-        // emitting ::endgroup:: would be unpaired.
         if self.ci_annotations && !is_error {
             self.stdout.write_line("::endgroup::");
         }
@@ -534,6 +596,28 @@ impl LogSink for TerminalSink {
 }
 
 impl TerminalSink {
+    fn emit_task_output(
+        &self,
+        task: &str,
+        _channel: OutputChannel,
+        bytes: &[u8],
+        emitted_at: Option<SystemTime>,
+    ) {
+        if self.stdout_reserved {
+            return;
+        }
+        let Some(policy) = self.render_policy() else {
+            return;
+        };
+        match stream_disposition(policy.filter.as_deref(), task) {
+            StreamDisposition::Suppress => {}
+            StreamDisposition::Verbatim => self.stdout.write(bytes, policy.raw_terminal),
+            StreamDisposition::Prefixed => {
+                self.write_task_output(task, bytes, policy.raw_terminal, emitted_at);
+            }
+        }
+    }
+
     fn format_stderr(&self, event: &LogEvent) -> Option<String> {
         let badge = match event.level() {
             Level::Error => self.color_config.apply(BOLD_RED.apply_to(" ERROR ")),
@@ -549,20 +633,10 @@ impl TerminalSink {
             _ => return None,
         };
 
-        // Build the output up front so it can be newline-normalized in one
-        // pass before writing (important under raw mode).
-        let mut line = String::new();
+        let mut human = String::new();
 
-        // GitHub Actions annotation — must start the line for
-        // the runner to parse it as a workflow command.
-        if self.ci_annotations && event.level() == Level::Error {
-            line.push_str(&format!("::error::{}\n", event.message()));
-        }
-
-        // Task-scoped events get the task ID prefix so the user
-        // knows which task produced the warning/error.
         if let Source::Task(id) = event.source() {
-            line.push_str(
+            human.push_str(
                 &self
                     .color_config
                     .apply(BOLD.apply_to(format!("{id}: ")))
@@ -570,21 +644,30 @@ impl TerminalSink {
             );
         }
 
-        line.push_str(&format!(
+        human.push_str(&format!(
             "{badge} {}",
             self.color_config
                 .apply(message_style.apply_to(event.message()))
         ));
 
         for (key, value) in event.fields() {
-            line.push_str(&format!(
+            human.push_str(&format!(
                 " {}",
                 self.color_config
                     .apply(GREY.apply_to(format!("{key}={value}")))
             ));
         }
 
-        line.push('\n');
+        human.push('\n');
+
+        let mut line = String::new();
+        // GitHub Actions annotation — must start the line for
+        // the runner to parse it as a workflow command.
+        if self.ci_annotations && event.level() == Level::Error {
+            line.push_str(&format!("::error::{}\n", event.message()));
+        }
+        let prefix = self.timestamp_prefix(event.timestamp());
+        line.push_str(&self.prefix_lines(&prefix, &human));
         Some(line)
     }
 }
@@ -633,11 +716,33 @@ impl Write for Recorder {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{
+        io::{self, Write},
+        sync::Arc,
+        time::Duration,
+    };
 
+    use proptest::{
+        prelude::*,
+        test_runner::{Config as ProptestConfig, FileFailurePersistence},
+    };
     use turborepo_log::{Logger, Source, Subsystem, sinks::collector::CollectorSink};
+    use turborepo_style::ColorStripWriter;
 
     use super::*;
+
+    const DEFAULT_CASES: u32 = 96;
+    const EXTENDED_CASES: u32 = 512;
+
+    fn proptest_config(cases: u32) -> ProptestConfig {
+        ProptestConfig {
+            cases,
+            failure_persistence: Some(Box::new(FileFailurePersistence::WithSource(
+                "proptest-regressions",
+            ))),
+            ..ProptestConfig::default()
+        }
+    }
 
     fn info_event(msg: &str) -> LogEvent {
         LogEvent::new(Level::Info, Source::turbo(Subsystem::Run), msg)
@@ -655,55 +760,720 @@ mod tests {
         LogEvent::new(Level::Warn, Source::task(task), msg)
     }
 
+    fn fixed_clock(_: SystemTime) -> String {
+        "14:32:15.123".to_owned()
+    }
+
+    fn epoch_millis_clock(time: SystemTime) -> String {
+        time.duration_since(SystemTime::UNIX_EPOCH)
+            .expect("test time is after the epoch")
+            .as_millis()
+            .to_string()
+    }
+
+    fn configured_sink(
+        color_config: ColorConfig,
+        stdout_reserved: bool,
+        ci_annotations: bool,
+        timestamps: bool,
+        clock: fn(SystemTime) -> String,
+    ) -> (Arc<TerminalSink>, Recorder, Recorder) {
+        let stdout = Recorder::default();
+        let stderr = Recorder::default();
+        let sink = Arc::new(
+            TerminalSink::with_writers(
+                color_config,
+                stdout_reserved,
+                ci_annotations,
+                stdout.clone(),
+                stderr.clone(),
+            )
+            .with_timestamps(timestamps)
+            .with_clock(clock),
+        );
+        (sink, stdout, stderr)
+    }
+
     fn buffered_sink(
         stdout_reserved: bool,
         ci_annotations: bool,
     ) -> (Arc<TerminalSink>, Recorder, Recorder) {
-        let stdout = Recorder::default();
-        let stderr = Recorder::default();
-        let sink = Arc::new(TerminalSink::with_writers(
+        configured_sink(
             ColorConfig::new(true),
             stdout_reserved,
             ci_annotations,
-            stdout.clone(),
-            stderr.clone(),
-        ));
-        (sink, stdout, stderr)
+            false,
+            fixed_clock,
+        )
+    }
+
+    fn timestamped_sink(
+        color_config: ColorConfig,
+        ci_annotations: bool,
+    ) -> (Arc<TerminalSink>, Recorder, Recorder) {
+        configured_sink(color_config, false, ci_annotations, true, fixed_clock)
+    }
+
+    fn strip_sgr_whole_and_bytewise(bytes: &[u8]) -> Vec<u8> {
+        let mut whole = Vec::new();
+        {
+            let mut writer = ColorStripWriter::new(&mut whole, true);
+            writer.write_all(bytes).unwrap();
+        }
+        let mut bytewise = Vec::new();
+        {
+            let mut writer = ColorStripWriter::new(&mut bytewise, true);
+            for b in bytes.chunks(1) {
+                writer.write_all(b).unwrap();
+            }
+        }
+        assert_eq!(whole, bytewise, "1-byte and whole SGR stripping must agree");
+        whole
+    }
+
+    fn partition_bytes<'a>(input: &'a [u8], cut_points: &[usize]) -> Vec<&'a [u8]> {
+        if input.is_empty() {
+            return vec![&[]];
+        }
+        let mut offsets: Vec<usize> = cut_points.iter().map(|&p| p % (input.len() + 1)).collect();
+        offsets.sort_unstable();
+        let mut chunks = Vec::with_capacity(offsets.len() + 1);
+        let mut start = 0;
+        for end in offsets {
+            chunks.push(&input[start..end]);
+            start = end;
+        }
+        chunks.push(&input[start..]);
+        chunks
+    }
+
+    fn reference_normalize_newlines(bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut prev = None;
+        for &b in bytes {
+            if b == b'\n' && prev != Some(b'\r') {
+                out.push(b'\r');
+            }
+            out.push(b);
+            prev = Some(b);
+        }
+        out
+    }
+
+    fn reference_prefixed_output(prefix: &str, payload: &[u8], raw_terminal: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        for line in payload.split_inclusive(|&b| b == b'\n') {
+            if !line.ends_with(b"\n") {
+                continue;
+            }
+            for (idx, chunk) in line.split_inclusive(|&b| b == b'\r').enumerate() {
+                if idx == 0 || chunk != b"\n" {
+                    out.extend_from_slice(prefix.as_bytes());
+                }
+                if raw_terminal {
+                    out.extend_from_slice(&reference_normalize_newlines(chunk));
+                } else {
+                    out.extend_from_slice(chunk);
+                }
+            }
+        }
+        out
+    }
+
+    struct SinkTaskWriter<'a> {
+        sink: &'a TerminalSink,
+        task: &'a str,
+        emitted_at: SystemTime,
+    }
+
+    impl Write for SinkTaskWriter<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.sink
+                .task_output_at(self.task, OutputChannel::Stdout, buf, self.emitted_at);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn run_task_chunks(
+        color_config: ColorConfig,
+        timestamps: bool,
+        raw_terminal: bool,
+        prefix: &str,
+        chunks: &[&[u8]],
+        strip_input: Option<bool>,
+        trailing_newline: bool,
+    ) -> Vec<u8> {
+        let (sink, stdout, _) =
+            configured_sink(color_config, false, false, timestamps, fixed_clock);
+        sink.register_task("task", prefix);
+        let _guard = if raw_terminal {
+            let mut guard = sink.try_acquire_screen().expect("acquire screen");
+            guard.set_raw_terminal(true);
+            guard.stream(None);
+            Some(guard)
+        } else {
+            None
+        };
+        let ts = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+
+        if let Some(strip) = strip_input {
+            let mut writer = ColorStripWriter::new(
+                SinkTaskWriter {
+                    sink: &sink,
+                    task: "task",
+                    emitted_at: ts,
+                },
+                strip,
+            );
+            for chunk in chunks {
+                writer.write_all(chunk).unwrap();
+            }
+            if trailing_newline {
+                writer.write_all(b"\n").unwrap();
+            }
+            writer.flush().unwrap();
+        } else {
+            for chunk in chunks {
+                sink.task_output_at("task", OutputChannel::Stdout, chunk, ts);
+            }
+            if trailing_newline {
+                sink.task_output_at("task", OutputChannel::Stdout, b"\n", ts);
+            }
+        }
+        stdout.bytes()
+    }
+
+    fn newline_bytes_strategy() -> impl Strategy<Value = Vec<u8>> {
+        let piece = prop_oneof![
+            3 => Just(b"\n".to_vec()),
+            3 => Just(b"\r\n".to_vec()),
+            2 => Just(b"\r".to_vec()),
+            2 => Just(b"\r\r\n".to_vec()),
+            2 => Just("café 🚀 日本語".as_bytes().to_vec()),
+            2 => Just(b"\x1b[31mred\x1b[0m".to_vec()),
+            1 => Just(b"x".repeat(31)),
+            1 => Just(b"y".repeat(32)),
+            1 => Just(b"z".repeat(65)),
+            2 => prop::collection::vec(any::<u8>(), 0..=8),
+        ];
+        prop::collection::vec(piece, 0..20).prop_map(|parts| parts.concat())
+    }
+
+    fn task_stream_strategy()
+    -> impl Strategy<Value = (bool, bool, bool, Vec<u8>, Vec<u8>, Vec<usize>)> {
+        let segment = prop_oneof![
+            3 => Just(b"hello ".to_vec()),
+            3 => Just("café 日本語 🚀 e\u{0301}".as_bytes().to_vec()),
+            3 => Just(b"\x1b[31mred\x1b[39m".to_vec()),
+            2 => Just(b"\x1b[38:2::255:0:0mrgb\x1b[m".to_vec()),
+            2 => Just(b"\x1b[1A\x1b[2K\x1b]0;title\x07".to_vec()),
+            2 => Just(b"50%\r100%".to_vec()),
+            2 => Just(b"\r".to_vec()),
+            1 => Just(b"a".repeat(31)),
+            1 => Just(b"b".repeat(32)),
+            1 => Just(b"c".repeat(64)),
+            1 => Just(b"d".repeat(80)),
+        ];
+        let line_ending = prop_oneof![Just(b"\n".to_vec()), Just(b"\r\n".to_vec())];
+        let complete_line = (prop::collection::vec(segment.clone(), 0..=4), line_ending).prop_map(
+            |(parts, end)| {
+                let mut line = parts.concat();
+                line.extend_from_slice(&end);
+                line
+            },
+        );
+        let trailing_partial =
+            prop::collection::vec(segment, 0..=3).prop_map(|parts| parts.concat());
+
+        (
+            any::<bool>(),
+            any::<bool>(),
+            any::<bool>(),
+            prop::collection::vec(complete_line, 0..=6).prop_map(|lines| lines.concat()),
+            trailing_partial,
+            prop::collection::vec(0usize..512, 0..24),
+        )
+    }
+
+    #[derive(Debug, Clone)]
+    struct EventSpec {
+        level: u8,
+        task: Option<String>,
+        message: String,
+        fields: Vec<(&'static str, String)>,
+    }
+
+    fn utf8_label_strategy() -> impl Strategy<Value = String> {
+        prop_oneof![
+            Just("web:build".to_owned()),
+            Just("api".to_owned()),
+            Just("café-🚀".to_owned()),
+            Just("日本語タスク".to_owned()),
+            Just("plain text".to_owned()),
+            Just("line1\nline2".to_owned()),
+            Just("cache miss 100%".to_owned()),
+        ]
+    }
+
+    fn event_stream_strategy() -> impl Strategy<Value = (bool, bool, bool, Vec<EventSpec>)> {
+        let field = (
+            prop_oneof![Just("code"), Just("pkg"), Just("lang")],
+            prop_oneof![
+                Just("1".to_owned()),
+                Just("café".to_owned()),
+                Just("日本語".to_owned()),
+                Just("🚀".to_owned()),
+            ],
+        );
+        let event = (
+            0u8..3u8,
+            proptest::option::of(prop_oneof![
+                Just("app-a".to_owned()),
+                Just("café:build".to_owned()),
+                Just("日本語:test".to_owned()),
+            ]),
+            utf8_label_strategy(),
+            prop::collection::vec(field, 0..=3),
+        )
+            .prop_map(|(level, task, message, fields)| EventSpec {
+                level,
+                task,
+                message,
+                fields,
+            });
+        (
+            any::<bool>(),
+            any::<bool>(),
+            any::<bool>(),
+            prop::collection::vec(event, 1..=8),
+        )
+    }
+
+    fn assert_normalize_newlines_case(input: &[u8]) {
+        let actual = normalize_newlines(input);
+        let expected = reference_normalize_newlines(input);
+        assert_eq!(actual, expected, "normalize_newlines must match oracle");
+        assert_eq!(
+            has_bare_lf(input),
+            actual != input,
+            "has_bare_lf must agree with whether normalization changes bytes"
+        );
+        assert!(
+            !has_bare_lf(&actual),
+            "normalized output must contain no bare LF"
+        );
+        assert_eq!(
+            normalize_newlines(&actual),
+            actual,
+            "normalize_newlines must be idempotent"
+        );
+    }
+
+    fn assert_prefixed_task_output_case(
+        timestamps: bool,
+        raw_terminal: bool,
+        empty_prefix: bool,
+        complete_lines: &[u8],
+        trailing_partial: &[u8],
+        cut_points: &[usize],
+    ) {
+        let mut raw_payload = Vec::with_capacity(complete_lines.len() + trailing_partial.len());
+        raw_payload.extend_from_slice(complete_lines);
+        raw_payload.extend_from_slice(trailing_partial);
+
+        let prefix = if empty_prefix { "" } else { "app:build" };
+        let plain_prefix = match (timestamps, empty_prefix) {
+            (false, true) => String::new(),
+            (false, false) => "app:build: ".to_owned(),
+            (true, true) => "[14:32:15.123] ".to_owned(),
+            (true, false) => "[14:32:15.123] app:build: ".to_owned(),
+        };
+
+        let chunks = partition_bytes(&raw_payload, cut_points);
+        let single_bytes: Vec<&[u8]> = raw_payload.chunks(1).collect();
+
+        let expected_plain = reference_prefixed_output(&plain_prefix, &raw_payload, raw_terminal);
+        for color_config in [ColorConfig::new(true), ColorConfig::disabled_by_user()] {
+            let whole = run_task_chunks(
+                color_config,
+                timestamps,
+                raw_terminal,
+                prefix,
+                &[&raw_payload],
+                None,
+                false,
+            );
+            assert_eq!(whole, expected_plain, "whole write matches oracle");
+            assert_eq!(
+                run_task_chunks(
+                    color_config,
+                    timestamps,
+                    raw_terminal,
+                    prefix,
+                    &chunks,
+                    None,
+                    false,
+                ),
+                whole,
+                "arbitrary chunking matches whole write"
+            );
+            assert_eq!(
+                run_task_chunks(
+                    color_config,
+                    timestamps,
+                    raw_terminal,
+                    prefix,
+                    &single_bytes,
+                    None,
+                    false,
+                ),
+                whole,
+                "1-byte chunking matches whole write"
+            );
+        }
+
+        let mut flushed_payload = raw_payload.clone();
+        flushed_payload.push(b'\n');
+        let expected_flushed =
+            reference_prefixed_output(&plain_prefix, &flushed_payload, raw_terminal);
+        assert_eq!(
+            run_task_chunks(
+                ColorConfig::new(true),
+                timestamps,
+                raw_terminal,
+                prefix,
+                &chunks,
+                None,
+                true,
+            ),
+            expected_flushed,
+            "buffered partial line flushes identically to whole write"
+        );
+
+        let stripped_payload = strip_sgr_whole_and_bytewise(&raw_payload);
+        let stripped_chunks = partition_bytes(&stripped_payload, cut_points);
+        let stripped_single: Vec<&[u8]> = stripped_payload.chunks(1).collect();
+
+        let colored_whole = run_task_chunks(
+            ColorConfig::new(false),
+            timestamps,
+            raw_terminal,
+            prefix,
+            &[&stripped_payload],
+            None,
+            false,
+        );
+        assert_eq!(
+            run_task_chunks(
+                ColorConfig::new(false),
+                timestamps,
+                raw_terminal,
+                prefix,
+                &stripped_chunks,
+                None,
+                false,
+            ),
+            colored_whole,
+            "color-on arbitrary chunking matches whole write"
+        );
+        assert_eq!(
+            run_task_chunks(
+                ColorConfig::new(false),
+                timestamps,
+                raw_terminal,
+                prefix,
+                &stripped_single,
+                None,
+                false,
+            ),
+            colored_whole,
+            "color-on 1-byte chunking matches whole write"
+        );
+        let plain_for_stripped = run_task_chunks(
+            ColorConfig::new(true),
+            timestamps,
+            raw_terminal,
+            prefix,
+            &[&stripped_payload],
+            None,
+            false,
+        );
+        assert_eq!(
+            strip_sgr_whole_and_bytewise(&colored_whole),
+            plain_for_stripped,
+            "stripping color-on sink output matches non-color sink output"
+        );
+
+        let expected_composed_stripped =
+            reference_prefixed_output(&plain_prefix, &stripped_payload, raw_terminal);
+        let composed_whole = run_task_chunks(
+            ColorConfig::disabled_by_user(),
+            timestamps,
+            raw_terminal,
+            prefix,
+            &[&raw_payload],
+            Some(true),
+            false,
+        );
+        assert_eq!(
+            composed_whole, expected_composed_stripped,
+            "ColorStripWriter -> TerminalSink whole write strips task SGR and preserves \
+             non-SGR/UTF-8"
+        );
+        assert_eq!(
+            run_task_chunks(
+                ColorConfig::disabled_by_user(),
+                timestamps,
+                raw_terminal,
+                prefix,
+                &chunks,
+                Some(true),
+                false,
+            ),
+            expected_composed_stripped,
+            "ColorStripWriter -> TerminalSink arbitrary chunks match whole write"
+        );
+        assert_eq!(
+            run_task_chunks(
+                ColorConfig::disabled_by_user(),
+                timestamps,
+                raw_terminal,
+                prefix,
+                &single_bytes,
+                Some(true),
+                false,
+            ),
+            expected_composed_stripped,
+            "ColorStripWriter -> TerminalSink 1-byte chunks match whole write"
+        );
+        assert_eq!(
+            run_task_chunks(
+                ColorConfig::new(true),
+                timestamps,
+                raw_terminal,
+                prefix,
+                &chunks,
+                Some(false),
+                false,
+            ),
+            expected_plain,
+            "disabled ColorStripWriter -> TerminalSink preserves task SGR across chunks"
+        );
+    }
+
+    fn emit_spec(logger: &Arc<Logger>, spec: &EventSpec) {
+        let source = match &spec.task {
+            Some(task) => Source::task(task.as_str()),
+            None => Source::turbo(Subsystem::Run),
+        };
+        let handle = logger.handle(source);
+        let mut builder = match spec.level {
+            0 => handle.info(spec.message.as_str()),
+            1 => handle.warn(spec.message.as_str()),
+            _ => handle.error(spec.message.as_str()),
+        };
+        for &(k, ref v) in &spec.fields {
+            builder = builder.field(k, v.as_str());
+        }
+        builder.emit();
+    }
+
+    fn assert_events_color_equivalence_case(
+        timestamps: bool,
+        ci_annotations: bool,
+        raw_terminal: bool,
+        specs: &[EventSpec],
+    ) {
+        let run = |color_config: ColorConfig| -> (Vec<u8>, Vec<u8>) {
+            let (sink, stdout, stderr) =
+                configured_sink(color_config, false, ci_annotations, timestamps, fixed_clock);
+            let _guard = if raw_terminal {
+                let mut guard = sink.try_acquire_screen().expect("acquire screen");
+                guard.set_raw_terminal(true);
+                guard.stream(None);
+                Some(guard)
+            } else {
+                None
+            };
+            let logger = Arc::new(Logger::new(vec![Box::new(sink)]));
+            for spec in specs {
+                emit_spec(&logger, spec);
+            }
+            (stdout.bytes(), stderr.bytes())
+        };
+
+        let (on_out, on_err) = run(ColorConfig::new(false));
+        let (off_out, off_err) = run(ColorConfig::new(true));
+        let (user_off_out, user_off_err) = run(ColorConfig::disabled_by_user());
+
+        assert_eq!(off_out, user_off_out);
+        assert_eq!(off_err, user_off_err);
+        assert_eq!(
+            strip_sgr_whole_and_bytewise(&on_out),
+            off_out,
+            "stripped color-on stdout matches non-color stdout"
+        );
+        assert_eq!(
+            strip_sgr_whole_and_bytewise(&on_err),
+            off_err,
+            "stripped color-on stderr matches non-color stderr"
+        );
+
+        if raw_terminal {
+            assert!(!has_bare_lf(&on_out));
+            assert!(!has_bare_lf(&on_err));
+            assert!(!has_bare_lf(&off_out));
+            assert!(!has_bare_lf(&off_err));
+        }
+
+        if ci_annotations {
+            let on_err_str = std::str::from_utf8(&on_err).expect("valid utf-8 stderr");
+            let off_err_str = std::str::from_utf8(&off_err).expect("valid utf-8 stderr");
+            for spec in specs.iter().filter(|s| s.level == 2) {
+                let first_line = spec.message.split('\n').next().unwrap_or("");
+                let needle = format!("::error::{first_line}");
+                assert!(
+                    on_err_str
+                        .lines()
+                        .any(|line| line.trim_end_matches('\r') == needle),
+                    "color-on stderr must keep unprefixed ::error:: line: {on_err_str:?}"
+                );
+                assert!(
+                    off_err_str
+                        .lines()
+                        .any(|line| line.trim_end_matches('\r') == needle),
+                    "color-off stderr must keep unprefixed ::error:: line: {off_err_str:?}"
+                );
+            }
+        }
     }
 
     #[test]
-    fn emits_all_levels_without_panic() {
-        let (sink, stdout, stderr) = buffered_sink(false, false);
-        let collector = Arc::new(CollectorSink::new());
-        let logger = Arc::new(Logger::new(vec![
-            Box::new(sink),
-            Box::new(collector.clone()),
-        ]));
-
-        let handle = logger.handle(Source::turbo(Subsystem::Cache));
-        handle.info("test info").emit();
-        handle.warn("test warning").emit();
-        handle.error("test error").field("code", 1).emit();
-
-        assert_eq!(collector.events().len(), 3);
-        assert_eq!(stdout.text(), "test info\n");
-        assert!(stderr.text().contains("test warning"));
-        assert!(stderr.text().contains("test error"));
+    fn proptest_normalize_newlines_and_has_bare_lf_match_oracle() {
+        proptest!(
+            proptest_config(DEFAULT_CASES),
+            |(input in newline_bytes_strategy())| {
+                assert_normalize_newlines_case(&input);
+            }
+        );
     }
 
     #[test]
-    fn unreserved_sink_enables_all_levels() {
-        let (sink, _, _) = buffered_sink(false, false);
+    fn proptest_prefixed_task_output_chunking_and_color_strip_equivalence() {
+        proptest!(
+            proptest_config(DEFAULT_CASES),
+            |((timestamps, raw_terminal, empty_prefix, lines, partial, cuts) in task_stream_strategy())| {
+                assert_prefixed_task_output_case(
+                    timestamps,
+                    raw_terminal,
+                    empty_prefix,
+                    &lines,
+                    &partial,
+                    &cuts,
+                );
+            }
+        );
+    }
+
+    #[test]
+    fn proptest_events_color_strip_matches_non_color_output() {
+        proptest!(
+            proptest_config(DEFAULT_CASES),
+            |((timestamps, ci_annotations, raw_terminal, specs) in event_stream_strategy())| {
+                assert_events_color_equivalence_case(
+                    timestamps,
+                    ci_annotations,
+                    raw_terminal,
+                    &specs,
+                );
+            }
+        );
+    }
+
+    #[test]
+    #[ignore = "extended proptest exploration for TerminalSink"]
+    fn extended_terminal_sink_exploration() {
+        proptest!(
+            proptest_config(EXTENDED_CASES),
+            |(input in newline_bytes_strategy())| {
+                assert_normalize_newlines_case(&input);
+            }
+        );
+        proptest!(
+            proptest_config(EXTENDED_CASES),
+            |((timestamps, raw_terminal, empty_prefix, lines, partial, cuts) in task_stream_strategy())| {
+                assert_prefixed_task_output_case(
+                    timestamps,
+                    raw_terminal,
+                    empty_prefix,
+                    &lines,
+                    &partial,
+                    &cuts,
+                );
+            }
+        );
+        proptest!(
+            proptest_config(EXTENDED_CASES),
+            |((timestamps, ci_annotations, raw_terminal, specs) in event_stream_strategy())| {
+                assert_events_color_equivalence_case(
+                    timestamps,
+                    ci_annotations,
+                    raw_terminal,
+                    &specs,
+                );
+            }
+        );
+    }
+
+    #[test]
+    fn emits_ordered_streams_and_respects_logger_fanout() {
+        let (sink, stdout, stderr) = buffered_sink(false, true);
+        sink.register_task("api", "api");
 
         assert!(!sink.stdout_reserved());
         assert!(sink.enabled(Level::Info));
         assert!(sink.enabled(Level::Warn));
         assert!(sink.enabled(Level::Error));
+
+        let collector = Arc::new(CollectorSink::new());
+        let logger = Arc::new(Logger::new(vec![
+            Box::new(sink.clone()),
+            Box::new(collector.clone()),
+        ]));
+
+        let handle = logger.handle(Source::turbo(Subsystem::Cache));
+        handle.info("prelude").emit();
+        sink.begin_task_group("api", false);
+        sink.task_output("api", OutputChannel::Stdout, b"build\n");
+        logger.handle(Source::task("api")).warn("slow").emit();
+        handle.error("boom").field("code", 1).emit();
+        sink.task_output("api", OutputChannel::Stdout, b"done\n");
+        sink.end_task_group("api", false);
+
+        let guard = sink.try_acquire_screen().expect("acquire screen");
+        handle.warn("while guard held").emit();
+        drop(guard);
+
+        assert_eq!(collector.events().len(), 4);
+        assert_eq!(
+            stdout.text(),
+            "prelude\n::group::api\napi: build\napi: done\n::endgroup::\n",
+            "stdout keeps stream ordering and group markers"
+        );
+        assert_eq!(
+            stderr.text(),
+            "api:  WARNING  slow\n::error::boom\n ERROR  boom code=1\n",
+            "stderr keeps warnings, annotations, fields, and drops events while guard is held"
+        );
     }
 
     #[test]
-    fn stdout_reserved_suppresses_info_and_task_output_but_keeps_stderr() {
-        let (sink, stdout, stderr) = buffered_sink(true, false);
+    fn stdout_reserved_suppresses_stdout_and_survives_screen_guard_lifecycle() {
+        let (sink, stdout, stderr) = buffered_sink(true, true);
         sink.register_task("a", "a");
 
         assert!(sink.stdout_reserved());
@@ -711,25 +1481,49 @@ mod tests {
         assert!(sink.enabled(Level::Warn));
         assert!(sink.enabled(Level::Error));
 
+        sink.begin_task_group("a", false);
         sink.emit(&info_event("prelude"));
         sink.task_output("a", OutputChannel::Stdout, b"task stdout\n");
+        sink.end_task_group("a", false);
         sink.emit(&warn_event("cache warning"));
+
+        let mut guard = sink.try_acquire_screen().expect("acquire screen");
+        assert!(!sink.enabled(Level::Info));
+        assert!(!sink.enabled(Level::Warn));
+        sink.emit(&warn_event("hidden warn"));
+
+        guard.stream(None);
+        assert!(!sink.enabled(Level::Info));
+        assert!(sink.enabled(Level::Warn));
+        sink.emit(&info_event("must not leak"));
+        sink.emit(&warn_event("visible warn"));
+
+        drop(guard);
+
+        assert!(!sink.enabled(Level::Info));
+        assert!(sink.enabled(Level::Warn));
+        assert!(sink.enabled(Level::Error));
+        sink.emit(&info_event("still reserved"));
+        sink.emit(&warn_event("after drop warn"));
 
         assert!(
             stdout.bytes().is_empty(),
-            "reserved stdout must receive no info or task output"
+            "reserved stdout must never receive info, task output, or group markers"
         );
-        assert!(
-            stderr.text().contains("cache warning"),
-            "stderr warnings must still emit when stdout is reserved"
-        );
+        let stderr_text = stderr.text();
+        assert!(stderr_text.contains("cache warning"));
+        assert!(!stderr_text.contains("hidden warn"));
+        assert!(stderr_text.contains("visible warn"));
+        assert!(stderr_text.contains("after drop warn"));
     }
 
     #[test]
-    fn screen_guard_is_exclusive_and_restores_on_drop() {
-        let (sink, stdout, stderr) = buffered_sink(false, false);
+    fn screen_guard_exclusivity_filtering_raw_mode_and_drop_reset() {
+        let (sink, stdout, stderr) = buffered_sink(false, true);
+        sink.register_task("a", "a");
+        sink.register_task("b", "b");
 
-        let guard = sink
+        let mut guard = sink
             .try_acquire_screen()
             .expect("first screen acquisition should succeed");
         assert!(
@@ -740,62 +1534,17 @@ mod tests {
         assert!(!sink.enabled(Level::Warn));
         assert!(!sink.enabled(Level::Error));
 
+        sink.begin_task_group("a", false);
         sink.emit(&info_event("hidden info"));
         sink.emit(&warn_event("hidden warn"));
-        assert!(stdout.bytes().is_empty());
-        assert!(stderr.bytes().is_empty());
+        sink.end_task_group("a", false);
+        assert!(stdout.take().is_empty());
+        assert!(stderr.take().is_empty());
 
-        drop(guard);
-
-        assert!(sink.enabled(Level::Info));
-        assert!(sink.enabled(Level::Warn));
-        assert!(sink.enabled(Level::Error));
-        assert!(
-            sink.try_acquire_screen().is_some(),
-            "screen must be acquirable again after guard drop"
-        );
-    }
-
-    #[test]
-    fn stdout_reserved_survives_screen_guard_toggle_and_drop() {
-        let (sink, stdout, stderr) = buffered_sink(true, false);
-        let mut guard = sink.try_acquire_screen().expect("acquire screen");
-
-        assert!(!sink.enabled(Level::Info));
-        assert!(!sink.enabled(Level::Warn));
-
-        guard.stream(None);
-        assert!(!sink.enabled(Level::Info));
-        assert!(sink.enabled(Level::Warn));
-
-        sink.emit(&info_event("must not leak"));
-        sink.emit(&warn_event("visible warn"));
-        assert!(stdout.bytes().is_empty());
-        assert!(stderr.text().contains("visible warn"));
-
-        drop(guard);
-
-        assert!(!sink.enabled(Level::Info));
-        assert!(sink.enabled(Level::Warn));
-        assert!(sink.enabled(Level::Error));
-
-        sink.emit(&info_event("still reserved"));
-        sink.emit(&warn_event("after drop warn"));
-        assert!(stdout.bytes().is_empty());
-        assert!(stderr.text().contains("after drop warn"));
-    }
-
-    #[test]
-    fn screen_guard_owns_raw_terminal_and_stream_filter_and_resets_both_on_drop() {
-        let (sink, stdout, stderr) = buffered_sink(false, false);
-        sink.register_task("a", "a");
-        sink.register_task("b", "b");
-
-        let mut guard = sink.try_acquire_screen().expect("acquire screen");
         guard.set_raw_terminal(true);
         guard.stream(Some("a".to_string()));
 
-        sink.task_output("a", OutputChannel::Stdout, b"a-line\n");
+        sink.task_output("a", OutputChannel::Stdout, b"10%\r20%\n");
         sink.task_output("b", OutputChannel::Stdout, b"b-line\n");
         sink.emit(&task_warn_event("a", "a-warn"));
         sink.emit(&task_warn_event("b", "b-warn"));
@@ -803,8 +1552,8 @@ mod tests {
 
         assert_eq!(
             stdout.take(),
-            b"a-line\r\nturbo-info\r\n",
-            "selected task streams verbatim and non-task info passes under raw mode"
+            b"10%\r20%\r\nturbo-info\r\n",
+            "selected task streams verbatim with raw-mode newlines and non-task info passes"
         );
         let stderr_text = String::from_utf8_lossy(&stderr.take()).into_owned();
         assert!(stderr_text.contains("a-warn") && stderr_text.contains("\r\n"));
@@ -817,21 +1566,28 @@ mod tests {
         assert!(stderr.take().is_empty());
 
         guard.stream(None);
-        sink.task_output("b", OutputChannel::Stdout, b"b-raw\n");
+        sink.task_output("b", OutputChannel::Stdout, b"b-raw\r\n");
         assert_eq!(
             stdout.take(),
-            b"b: b-raw\r\n",
+            b"b: b-raw\r\r\n",
             "take_screen clears the filter while keeping raw mode active"
         );
 
         drop(guard);
 
+        assert!(sink.enabled(Level::Info));
+        assert!(sink.enabled(Level::Warn));
+        assert!(sink.enabled(Level::Error));
         sink.task_output("a", OutputChannel::Stdout, b"a-cooked\n");
         sink.task_output("b", OutputChannel::Stdout, b"b-cooked\n");
         assert_eq!(
             stdout.take(),
             b"a: a-cooked\nb: b-cooked\n",
             "dropping ScreenGuard resets raw mode and task filter"
+        );
+        assert!(
+            sink.try_acquire_screen().is_some(),
+            "screen must be acquirable again after guard drop"
         );
     }
 
@@ -861,55 +1617,27 @@ mod tests {
     }
 
     #[test]
-    fn single_task_stream_is_verbatim_and_all_tasks_are_prefixed() {
-        assert_eq!(
-            stream_disposition(None, "a"),
-            StreamDisposition::Prefixed,
-            "no filter streams every task with its prefix"
-        );
-        assert_eq!(
-            stream_disposition(Some("a"), "a"),
-            StreamDisposition::Verbatim,
-            "the selected task's output is shown exactly as in the TUI"
-        );
-        assert_eq!(
-            stream_disposition(Some("a"), "b"),
-            StreamDisposition::Suppress,
-            "other tasks are dropped while a single task is streamed"
-        );
-    }
+    fn task_output_isolates_partial_lines_unregistered_tasks_empty_prefix_and_long_buffers() {
+        let (sink, stdout, _) = buffered_sink(false, false);
+        sink.register_task("a", "a");
+        sink.register_task("b", "b");
+        sink.register_task("none", "");
 
-    #[test]
-    fn write_bytes_normalizes_newlines_under_raw_mode() {
-        let mut buf = Vec::new();
-        write_bytes(&mut buf, b"a\nb\n", false);
-        assert_eq!(buf, b"a\nb\n", "no normalization when not in raw mode");
+        sink.task_output("a", OutputChannel::Stdout, b"one\ntwo\npart");
+        assert_eq!(stdout.take(), b"a: one\na: two\n");
 
-        let mut buf = Vec::new();
-        write_bytes(&mut buf, b"a\nb\r\n", true);
-        assert_eq!(
-            buf, b"a\r\nb\r\n",
-            "lone \\n becomes \\r\\n, existing \\r\\n untouched"
-        );
-    }
+        sink.task_output("b", OutputChannel::Stdout, b"cache hit\n");
+        assert_eq!(stdout.take(), b"b: cache hit\n");
 
-    #[test]
-    fn has_bare_lf_matches_normalization() {
-        for (bytes, bare) in [
-            (&b""[..], false),
-            (b"\n", true),
-            (b"\r\n", false),
-            (b"\r", false),
-            (b"a\r\nb\r\n", false),
-            (b"a\r\nb\n", true),
-            (b"\nb\r\n", true),
-            (b"\r\r\n\n", true),
-            (b"no newline", false),
-        ] {
-            assert_eq!(has_bare_lf(bytes), bare, "{bytes:?}");
-            assert_eq!(normalize_newlines(bytes) != bytes, bare, "{bytes:?}");
-        }
-        // Long input exercises the vectorized scan, with the only bare LF last.
+        sink.task_output("a", OutputChannel::Stdout, b"ial\n");
+        assert_eq!(stdout.take(), b"a: partial\n");
+
+        sink.task_output("none", OutputChannel::Stdout, b"unprefixed\n");
+        assert_eq!(stdout.take(), b"unprefixed\n");
+
+        sink.task_output("unregistered", OutputChannel::Stdout, b"raw\n");
+        assert_eq!(stdout.take(), b"raw\n");
+
         let mut long = b"line\r\n".repeat(10_000);
         assert!(!has_bare_lf(&long));
         long.push(b'\n');
@@ -917,205 +1645,74 @@ mod tests {
     }
 
     #[test]
-    fn split_inclusive_byte_matches_std() {
-        let long = "x".repeat(100);
-        let inputs = [
-            String::new(),
-            "\n".to_string(),
-            "a\nb".to_string(),
-            "a\n\n".to_string(),
-            "no break".to_string(),
-            format!("{long}\n{long}"),
-            format!("{}\n", "y".repeat(31)),
-            format!("{}\n", "y".repeat(32)),
-            format!("{}\n{}\n", "y".repeat(63), "z".repeat(64)),
-            format!("\r{long}\r\n{long}\r"),
-        ];
-        for input in &inputs {
-            for needle in *b"\n\r" {
-                let bytes = input.as_bytes();
-                let ours: Vec<&[u8]> = split_inclusive_byte(bytes, needle).collect();
-                let std: Vec<&[u8]> = bytes.split_inclusive(|b| *b == needle).collect();
-                assert_eq!(ours, std, "{input:?} split on {needle}");
-            }
-        }
-    }
-
-    #[test]
-    fn render_prefixed_line_matches_per_chunk_writes() {
-        let render = |line: &[u8], raw: bool| {
-            let mut out = Vec::new();
-            render_prefixed_line(&mut out, "P:", line, raw);
-            out
-        };
-        assert_eq!(render(b"a\n", false), b"P:a\n");
-        assert_eq!(render(b"b\r\n", false), b"P:b\r\n");
-        assert_eq!(render(b"x\ry\n", false), b"P:x\rP:y\n");
-        assert_eq!(render(b"a\n", true), b"P:a\r\n");
-        // Each `\r`-delimited chunk is normalized on its own, as when the
-        // chunks were written separately.
-        assert_eq!(render(b"b\r\n", true), b"P:b\r\r\n");
-        assert_eq!(render(b"x\ry\n", true), b"P:x\rP:y\r\n");
-    }
-
-    #[test]
-    fn screen_guard_only_suppresses_terminal_sink() {
-        let (sink, stdout, stderr) = buffered_sink(false, false);
-        let collector = Arc::new(CollectorSink::new());
-        let logger = Arc::new(Logger::new(vec![
-            Box::new(sink.clone()),
-            Box::new(collector.clone()),
-        ]));
-
-        let handle = logger.handle(Source::turbo(Subsystem::Cache));
-        handle.warn("before guard").emit();
-
-        let _guard = sink.try_acquire_screen().expect("acquire screen");
-        handle.warn("while guard held").emit();
-
-        assert_eq!(collector.events().len(), 2);
-        assert!(stderr.text().contains("before guard"));
-        assert!(!stderr.text().contains("while guard held"));
-        assert!(stdout.bytes().is_empty());
-    }
-
-    #[test]
-    fn task_output_prefixes_whole_lines_and_holds_partial_ones() {
-        let (sink, stdout, _) = buffered_sink(false, false);
-        sink.register_task("a", "a");
-        sink.register_task("b", "b");
-
-        sink.task_output("a", OutputChannel::Stdout, b"one\ntwo\npart");
-        assert_eq!(
-            stdout.take(),
-            b"a: one\na: two\n",
-            "every complete line carries the task's prefix and an incomplete one waits"
-        );
-
-        sink.task_output("a", OutputChannel::Stdout, b"ial\n");
-        assert_eq!(
-            stdout.take(),
-            b"a: partial\n",
-            "the prefix belongs to the line, not to the chunk it arrived in"
-        );
-
-        sink.task_output("b", OutputChannel::Stdout, b"cache hit\n");
-        assert_eq!(
-            stdout.take(),
-            b"b: cache hit\n",
-            "each task keeps its own prefix and its own partial line"
-        );
-
-        sink.task_output("unregistered", OutputChannel::Stdout, b"raw\n");
-        assert_eq!(
-            stdout.take(),
-            b"raw\n",
-            "output from a task nobody registered passes through unprefixed"
-        );
-    }
-
-    #[test]
-    fn carriage_returns_restart_the_prefixed_line() {
-        let (sink, stdout, _) = buffered_sink(false, false);
-        sink.register_task("build", "build");
-
-        sink.task_output("build", OutputChannel::Stdout, b"10%\r20%\r100%\n");
-        assert_eq!(
-            stdout.take(),
-            b"build: 10%\rbuild: 20%\rbuild: 100%\n",
-            "a progress bar's carriage returns rewrite the prefix at the line start"
-        );
-    }
-
-    #[test]
-    fn streamed_task_output_keeps_carriage_returns_verbatim() {
-        let (sink, stdout, _) = buffered_sink(false, false);
-        sink.register_task("build", "build");
-        let mut guard = sink.try_acquire_screen().expect("acquire screen");
-        guard.set_raw_terminal(true);
-        guard.stream(Some("build".to_string()));
-
-        sink.task_output("build", OutputChannel::Stdout, b"10%\r20%\n");
-        assert_eq!(
-            stdout.take(),
-            b"10%\r20%\r\n",
-            "a streamed task writes verbatim, with lone newlines normalized for raw mode"
-        );
-    }
-
-    #[test]
-    fn github_actions_groups_wrap_a_grouped_task() {
-        let (sink, stdout, _) = buffered_sink(false, true);
+    fn github_actions_groups_error_headers_and_unprefixed_timestamps() {
+        let (sink, stdout, stderr) = timestamped_sink(ColorConfig::new(true), true);
         sink.register_task("api", "api");
 
         sink.begin_task_group("api", false);
         sink.task_output("api", OutputChannel::Stdout, b"compiled\n");
         sink.end_task_group("api", false);
 
-        assert_eq!(
-            stdout.take(),
-            b"::group::api\napi: compiled\n::endgroup::\n",
-            "the group opens, holds the prefixed output and closes"
-        );
-    }
-
-    #[test]
-    fn github_actions_error_group_is_headed_but_not_closed() {
-        let (sink, stdout, _) = buffered_sink(false, true);
-
-        sink.begin_task_group("api", true);
-        sink.task_output("api", OutputChannel::Stdout, b"failed\n");
-        sink.end_task_group("api", true);
-
-        assert_eq!(
-            stdout.take(),
-            b"\x1b[;31mapi\x1b[;0m\nfailed\n",
-            "an error task gets a red header and no ::endgroup:: to leave unpaired"
-        );
-    }
-
-    #[test]
-    fn groups_stay_off_when_stdout_is_reserved_or_the_tui_owns_the_screen() {
-        let (reserved, reserved_stdout, _) = buffered_sink(true, true);
-        reserved.begin_task_group("api", false);
-        reserved.end_task_group("api", false);
-        assert!(
-            reserved_stdout.bytes().is_empty(),
-            "reserved stdout gets no group markers"
-        );
-
-        let (sink, stdout, _) = buffered_sink(false, true);
-        let _guard = sink.try_acquire_screen().expect("acquire screen");
-        sink.begin_task_group("api", false);
-        sink.end_task_group("api", false);
-        assert!(
-            stdout.bytes().is_empty(),
-            "the TUI owns the screen, so the runner gets no group markers"
-        );
-    }
-
-    #[test]
-    fn lines_keep_their_order_on_the_stream_they_belong_to() {
-        let (sink, stdout, stderr) = buffered_sink(false, true);
-        sink.register_task("api", "api");
-
-        sink.emit(&info_event("prelude"));
-        sink.begin_task_group("api", false);
-        sink.task_output("api", OutputChannel::Stdout, b"build\n");
-        sink.emit(&task_warn_event("api", "slow"));
+        sink.begin_task_group("fail", true);
+        sink.task_output("fail", OutputChannel::Stdout, b"failed\n");
+        sink.end_task_group("fail", true);
         sink.emit(&error_event("boom"));
-        sink.task_output("api", OutputChannel::Stdout, b"done\n");
-        sink.end_task_group("api", false);
 
         assert_eq!(
             stdout.text(),
-            "prelude\n::group::api\napi: build\napi: done\n::endgroup::\n",
-            "stdout keeps the order its lines were written in"
+            "::group::api\n[14:32:15.123] api: \
+             compiled\n::endgroup::\n\x1b[;31mfail\x1b[;0m\nfailed\n",
+            "group markers stay unprefixed and error groups emit red header without ::endgroup::"
         );
         assert_eq!(
             stderr.text(),
-            "api:  WARNING  slow\n::error::boom\n ERROR  boom\n",
-            "warnings and errors keep their order on stderr, annotations first"
+            "::error::boom\n[14:32:15.123]  ERROR  boom\n",
+            "only the human error line carries the clock"
+        );
+    }
+
+    #[test]
+    fn timestamps_mode_preserves_emission_times_grey_styling_and_progress_restamping() {
+        let (sink, stdout, _) = configured_sink(
+            ColorConfig::new(true),
+            false,
+            false,
+            true,
+            epoch_millis_clock,
+        );
+        sink.register_task("a", "a");
+
+        sink.emit(&LogEvent::with_timestamp(
+            Level::Info,
+            Source::turbo(Subsystem::Run),
+            "event",
+            SystemTime::UNIX_EPOCH + Duration::from_millis(400),
+        ));
+        sink.task_output_at(
+            "a",
+            OutputChannel::Stdout,
+            b"10%\r100%\n",
+            SystemTime::UNIX_EPOCH + Duration::from_millis(500),
+        );
+        sink.task_output_at(
+            "a",
+            OutputChannel::Stdout,
+            b"second\n",
+            SystemTime::UNIX_EPOCH + Duration::from_millis(900),
+        );
+
+        assert_eq!(
+            stdout.text(),
+            "[400] event\n[500] a: 10%\r[500] a: 100%\n[900] a: second\n",
+            "events and buffered output keep their emission timestamps across \\r rewrites"
+        );
+
+        let (colored, colored_stdout, _) = timestamped_sink(ColorConfig::new(false), false);
+        colored.emit(&info_event("hello"));
+        assert_eq!(
+            colored_stdout.text(),
+            "\x1b[2m[14:32:15.123]\x1b[0m hello\n",
+            "the clock is rendered grey before the message when color is enabled"
         );
     }
 }

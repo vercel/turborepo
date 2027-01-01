@@ -13,7 +13,6 @@
 //! - [`HashTrackerInfo`]: Provides access to task hash information
 
 pub mod output_plan;
-pub mod task_input_matching;
 
 use std::{fmt, str::FromStr, sync::Arc};
 
@@ -23,13 +22,12 @@ pub use output_plan::{OutputPlan, OutputRequest, StructuredOutput};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use ts_rs::TS;
 use turbopath::{
     AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf, RelativeUnixPath,
     RelativeUnixPathBuf,
 };
-use turborepo_errors::Spanned;
 use turborepo_secret::Credential;
+use turborepo_spanned::Spanned;
 use turborepo_task_id::{TaskId, TaskName};
 
 /// Configuration file names.
@@ -52,21 +50,10 @@ fn config_files_preserve_names_and_order() {
 ///
 /// Documentation: https://turborepo.dev/docs/reference/configuration#envmode
 #[derive(
-    Copy,
-    Clone,
-    Debug,
-    Default,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    Eq,
-    Deserializable,
-    JsonSchema,
-    TS,
+    Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize, Eq, Deserializable, JsonSchema,
 )]
 #[serde(rename_all = "lowercase")]
 #[schemars(rename_all = "lowercase")]
-#[ts(export)]
 pub enum EnvMode {
     /// Allow all environment variables for the process to be available.
     Loose,
@@ -119,9 +106,8 @@ pub enum StopExecution {
 /// - `none`: Hides all task output
 ///
 /// Documentation: https://turborepo.dev/docs/reference/run#--output-logs-option
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Deserializable, Serialize, JsonSchema, TS)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Deserializable, Serialize, JsonSchema)]
 #[schemars(rename = "OutputLogs")]
-#[ts(export, rename = "OutputLogs")]
 pub enum OutputLogsMode {
     /// Displays all output.
     #[serde(rename = "full")]
@@ -204,21 +190,10 @@ impl FromStr for DryRunMode {
 ///
 /// Documentation: https://turborepo.dev/docs/reference/configuration#ui
 #[derive(
-    Serialize,
-    Deserialize,
-    Debug,
-    Default,
-    Copy,
-    Clone,
-    Deserializable,
-    PartialEq,
-    Eq,
-    JsonSchema,
-    TS,
+    Serialize, Deserialize, Debug, Default, Copy, Clone, Deserializable, PartialEq, Eq, JsonSchema,
 )]
 #[serde(rename_all = "camelCase")]
 #[schemars(rename = "UI", rename_all = "camelCase")]
-#[ts(export, rename = "UI")]
 pub enum UIMode {
     /// Use the terminal user interface.
     #[default]
@@ -259,6 +234,11 @@ impl FromStr for UIMode {
 impl UIMode {
     pub fn use_tui(&self) -> bool {
         matches!(self, Self::Tui)
+    }
+
+    /// Whether this mode prefixes rendered output lines with timestamps.
+    pub fn should_include_timestamps(&self) -> bool {
+        matches!(self, Self::StreamWithTimestamps)
     }
 }
 
@@ -304,8 +284,6 @@ impl FromStr for LogOrder {
 
 impl LogOrder {
     pub fn compatible_with_tui(&self) -> bool {
-        // If the user requested a specific order to the logs, then this isn't
-        // compatible with the TUI and means we cannot use it.
         matches!(self, Self::Auto)
     }
 }
@@ -411,7 +389,6 @@ pub enum ResolvedLogPrefix {
 impl From<LogPrefix> for ResolvedLogPrefix {
     fn from(value: LogPrefix) -> Self {
         match value {
-            // We default to task-prefixed logs
             LogPrefix::Auto | LogPrefix::Task => ResolvedLogPrefix::Task,
             LogPrefix::None => ResolvedLogPrefix::None,
         }
@@ -742,53 +719,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn env_mode_display() {
-        assert_eq!(format!("{}", EnvMode::Loose), "loose");
-        assert_eq!(format!("{}", EnvMode::Strict), "strict");
-    }
-
-    #[test]
-    fn output_logs_mode_display() {
-        assert_eq!(format!("{}", OutputLogsMode::Full), "full");
-        assert_eq!(format!("{}", OutputLogsMode::None), "none");
-        assert_eq!(format!("{}", OutputLogsMode::HashOnly), "hash-only");
-        assert_eq!(format!("{}", OutputLogsMode::NewOnly), "new-only");
-        assert_eq!(format!("{}", OutputLogsMode::ErrorsOnly), "errors-only");
-    }
-
-    #[test]
-    fn output_logs_mode_default() {
-        assert_eq!(OutputLogsMode::default(), OutputLogsMode::Full);
-    }
-
-    #[test]
-    fn env_mode_default() {
+    fn enum_wire_formats_defaults_and_parsing() {
+        assert_eq!(ContinueMode::default(), ContinueMode::Never);
         assert_eq!(EnvMode::default(), EnvMode::Strict);
-    }
+        assert_eq!(LogOrder::default(), LogOrder::Auto);
+        assert_eq!(LogPrefix::default(), LogPrefix::Auto);
+        assert_eq!(OutputLogsMode::default(), OutputLogsMode::Full);
+        assert_eq!(UIMode::default(), UIMode::Tui);
 
-    #[test]
-    fn enums_parse_known_values_and_reject_unknown() {
-        assert_eq!("never".parse(), Ok(ContinueMode::Never));
-        assert_eq!(
-            "dependencies-successful".parse(),
-            Ok(ContinueMode::DependenciesSuccessful)
-        );
-        assert_eq!("always".parse(), Ok(ContinueMode::Always));
+        for (wire, expected) in [
+            ("never", ContinueMode::Never),
+            (
+                "dependencies-successful",
+                ContinueMode::DependenciesSuccessful,
+            ),
+            ("always", ContinueMode::Always),
+        ] {
+            assert_eq!(wire.parse(), Ok(expected));
+            assert_eq!(expected.to_string(), wire);
+        }
         assert_eq!(
             "sometimes".parse::<ContinueMode>(),
             Err("invalid continue mode: sometimes".into())
         );
 
-        assert_eq!("loose".parse(), Ok(EnvMode::Loose));
-        assert_eq!("strict".parse(), Ok(EnvMode::Strict));
+        for (wire, expected) in [("loose", EnvMode::Loose), ("strict", EnvMode::Strict)] {
+            assert_eq!(wire.parse(), Ok(expected));
+            assert_eq!(expected.to_string(), wire);
+            assert_eq!(serde_json::to_value(expected).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_value::<EnvMode>(serde_json::json!(wire)).unwrap(),
+                expected
+            );
+        }
         assert_eq!(
             "unknown".parse::<EnvMode>(),
             Err("expected one of: loose, strict".into())
         );
 
-        assert_eq!("auto".parse(), Ok(LogOrder::Auto));
-        assert_eq!("stream".parse(), Ok(LogOrder::Stream));
-        assert_eq!("grouped".parse(), Ok(LogOrder::Grouped));
+        for (wire, expected, tui_compatible) in [
+            ("auto", LogOrder::Auto, true),
+            ("stream", LogOrder::Stream, false),
+            ("grouped", LogOrder::Grouped, false),
+        ] {
+            assert_eq!(wire.parse(), Ok(expected));
+            assert_eq!(expected.to_string(), wire);
+            assert_eq!(expected.compatible_with_tui(), tui_compatible);
+            assert_eq!(serde_json::to_value(expected).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_value::<LogOrder>(serde_json::json!(wire)).unwrap(),
+                expected
+            );
+        }
         assert_eq!("StReAm".parse(), Ok(LogOrder::Stream));
         assert_eq!("GROUPED".parse(), Ok(LogOrder::Grouped));
         assert_eq!(
@@ -796,48 +778,69 @@ mod tests {
             Err("invalid log order: sideways".into())
         );
 
-        assert_eq!("auto".parse(), Ok(LogPrefix::Auto));
-        assert_eq!("none".parse(), Ok(LogPrefix::None));
-        assert_eq!("task".parse(), Ok(LogPrefix::Task));
+        for (wire, expected) in [
+            ("auto", LogPrefix::Auto),
+            ("none", LogPrefix::None),
+            ("task", LogPrefix::Task),
+        ] {
+            assert_eq!(wire.parse(), Ok(expected));
+            assert_eq!(expected.to_string(), wire);
+            assert_eq!(serde_json::to_value(expected).unwrap(), wire);
+        }
         assert_eq!(
             "blah".parse::<LogPrefix>(),
             Err("invalid log prefix: blah".into())
         );
 
-        assert_eq!("full".parse(), Ok(OutputLogsMode::Full));
-        assert_eq!("none".parse(), Ok(OutputLogsMode::None));
-        assert_eq!("hash-only".parse(), Ok(OutputLogsMode::HashOnly));
-        assert_eq!("new-only".parse(), Ok(OutputLogsMode::NewOnly));
-        assert_eq!("errors-only".parse(), Ok(OutputLogsMode::ErrorsOnly));
+        for (wire, expected) in [
+            ("full", OutputLogsMode::Full),
+            ("none", OutputLogsMode::None),
+            ("hash-only", OutputLogsMode::HashOnly),
+            ("new-only", OutputLogsMode::NewOnly),
+            ("errors-only", OutputLogsMode::ErrorsOnly),
+        ] {
+            assert_eq!(wire.parse(), Ok(expected));
+            assert_eq!(expected.to_string(), wire);
+            assert_eq!(serde_json::to_value(expected).unwrap(), wire);
+        }
         assert_eq!(
             "everything".parse::<OutputLogsMode>(),
             Err("invalid output logs mode: everything".into())
         );
 
-        assert_eq!("tui".parse(), Ok(UIMode::Tui));
-        assert_eq!("stream".parse(), Ok(UIMode::Stream));
-        assert_eq!(
-            "stream-with-experimental-timestamps".parse(),
-            Ok(UIMode::StreamWithTimestamps)
-        );
+        for (wire, expected, use_tui, timestamps) in [
+            ("tui", UIMode::Tui, true, false),
+            ("stream", UIMode::Stream, false, false),
+            (
+                "stream-with-experimental-timestamps",
+                UIMode::StreamWithTimestamps,
+                false,
+                true,
+            ),
+        ] {
+            assert_eq!(wire.parse(), Ok(expected));
+            assert_eq!(expected.to_string(), wire);
+            assert_eq!(expected.use_tui(), use_tui);
+            assert_eq!(expected.should_include_timestamps(), timestamps);
+            assert_eq!(serde_json::to_value(expected).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_value::<UIMode>(serde_json::json!(wire)).unwrap(),
+                expected
+            );
+        }
         assert_eq!(
             "fancy".parse::<UIMode>(),
             Err("invalid UI mode: fancy".into())
         );
 
-        assert_eq!("text".parse(), Ok(DryRunMode::Text));
-        assert_eq!("json".parse(), Ok(DryRunMode::Json));
+        for (wire, expected) in [("text", DryRunMode::Text), ("json", DryRunMode::Json)] {
+            assert_eq!(wire.parse(), Ok(expected));
+            assert_eq!(expected.to_string(), wire);
+        }
         assert_eq!(
             "yaml".parse::<DryRunMode>(),
             Err("invalid dry-run mode: yaml".into())
         );
-    }
-
-    #[test]
-    fn task_outputs_default() {
-        let outputs = TaskOutputs::default();
-        assert!(outputs.inclusions.is_empty());
-        assert!(outputs.exclusions.is_empty());
     }
 
     #[test]
@@ -858,28 +861,24 @@ mod tests {
     }
 
     #[test]
-    fn task_inputs_default() {
-        let inputs = TaskInputs::default();
-        assert!(inputs.globs.is_empty());
-        assert!(!inputs.default);
+    fn task_inputs_constructors_and_defaults() {
+        let default = TaskInputs::default();
+        assert!(default.globs.is_empty());
+        assert!(!default.default);
+        assert!(default.eager);
+
+        let explicit = TaskInputs::new(vec!["src/**".to_string()]);
+        assert_eq!(explicit.globs, vec!["src/**".to_string()]);
+        assert!(!explicit.default);
+        assert!(explicit.eager);
+
+        let with_default = explicit.with_default(true);
+        assert_eq!(with_default.globs, vec!["src/**".to_string()]);
+        assert!(with_default.default);
     }
 
     #[test]
-    fn task_inputs_new() {
-        let inputs = TaskInputs::new(vec!["src/**".to_string()]);
-        assert_eq!(inputs.globs, vec!["src/**".to_string()]);
-        assert!(!inputs.default);
-    }
-
-    #[test]
-    fn task_inputs_with_default() {
-        let inputs = TaskInputs::new(vec!["src/**".to_string()]).with_default(true);
-        assert_eq!(inputs.globs, vec!["src/**".to_string()]);
-        assert!(inputs.default);
-    }
-
-    #[test]
-    fn test_task_log_filename() {
+    fn legacy_task_log_paths_escape_colons() {
         assert_eq!(task_log_filename("build"), "turbo-build.log");
         assert_eq!(
             task_log_filename("build:prod"),
@@ -889,15 +888,14 @@ mod tests {
             task_log_filename("build:prod:extra"),
             "turbo-build$colon$prod$colon$extra.log"
         );
-    }
-
-    #[test]
-    fn test_sharable_workspace_relative_log_file() {
-        let path = sharable_workspace_relative_log_file("build", None);
-        assert_eq!(path.as_str(), ".turbo/turbo-build.log");
-
-        let path = sharable_workspace_relative_log_file("build:prod", None);
-        assert_eq!(path.as_str(), ".turbo/turbo-build$colon$prod.log");
+        assert_eq!(
+            sharable_workspace_relative_log_file("build", None).as_str(),
+            ".turbo/turbo-build.log"
+        );
+        assert_eq!(
+            sharable_workspace_relative_log_file("build:prod", None).as_str(),
+            ".turbo/turbo-build$colon$prod.log"
+        );
     }
 
     #[test]
@@ -953,7 +951,6 @@ mod tests {
                 assert!(paths.insert(unix.as_str().to_lowercase()), "{name}#{task}");
             }
         }
-        // Delimiter-like names must not alias a different identity tuple.
         assert_ne!(
             sharable_workspace_relative_log_file("bc", Some("a")),
             sharable_workspace_relative_log_file("c", Some("ab")),
@@ -1008,29 +1005,7 @@ mod tests {
     }
 
     #[test]
-    fn test_hashable_outputs_includes_log_file() {
-        let task_def = TaskDefinition {
-            outputs: TaskOutputs {
-                inclusions: vec!["dist/**".to_string()],
-                exclusions: vec!["dist/temp".to_string()],
-            },
-            ..Default::default()
-        };
-
-        let result = task_def.hashable_outputs("build", None);
-
-        // Log file should be included and outputs should be sorted
-        assert!(
-            result
-                .inclusions
-                .contains(&".turbo/turbo-build.log".to_string())
-        );
-        assert!(result.inclusions.contains(&"dist/**".to_string()));
-        assert_eq!(result.exclusions, vec!["dist/temp".to_string()]);
-    }
-
-    #[test]
-    fn test_hashable_outputs_sorts_outputs() {
+    fn hashable_outputs_includes_escaped_log_file_and_sorts_outputs() {
         let task_def = TaskDefinition {
             outputs: TaskOutputs {
                 inclusions: vec!["z-output".to_string(), "a-output".to_string()],
@@ -1040,8 +1015,6 @@ mod tests {
         };
 
         let result = task_def.hashable_outputs("build", None);
-
-        // Should be sorted
         assert_eq!(
             result.inclusions,
             vec![
@@ -1052,41 +1025,34 @@ mod tests {
         );
         assert_eq!(
             result.exclusions,
-            vec!["a-exclude".to_string(), "z-exclude".to_string(),]
+            vec!["a-exclude".to_string(), "z-exclude".to_string()]
+        );
+
+        let escaped = TaskDefinition::default().hashable_outputs("build:prod", None);
+        assert_eq!(
+            escaped.inclusions,
+            vec![".turbo/turbo-build$colon$prod.log".to_string()]
         );
     }
 
     #[test]
-    fn test_hashable_outputs_escapes_colons() {
-        let task_def = TaskDefinition::default();
-        let result = task_def.hashable_outputs("build:prod", None);
-
-        assert!(
-            result
-                .inclusions
-                .contains(&".turbo/turbo-build$colon$prod.log".to_string())
-        );
-    }
-
-    #[test]
-    fn test_task_outputs_ext_is_empty() {
-        let outputs = TaskOutputs {
-            inclusions: vec![],
-            exclusions: vec![],
-        };
+    fn task_outputs_default_and_is_empty() {
+        let outputs = TaskOutputs::default();
+        assert!(outputs.inclusions.is_empty());
+        assert!(outputs.exclusions.is_empty());
         assert!(outputs.is_empty());
 
-        let outputs = TaskOutputs {
+        let with_inclusions = TaskOutputs {
             inclusions: vec!["dist/**".to_string()],
             exclusions: vec![],
         };
-        assert!(!outputs.is_empty());
+        assert!(!with_inclusions.is_empty());
 
-        let outputs = TaskOutputs {
+        let with_exclusions = TaskOutputs {
             inclusions: vec![],
             exclusions: vec!["node_modules".to_string()],
         };
-        assert!(!outputs.is_empty());
+        assert!(!with_exclusions.is_empty());
     }
 
     #[test]
@@ -1345,6 +1311,12 @@ impl biome_deserialize::DeserializationVisitor for ExperimentalCIConfigVisitor {
     }
 }
 
+/// Library test targets for a Cargo shard. `--lib` alone skips doctests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct CargoLibraryTests {
+    pub doctests: bool,
+}
+
 /// Constructed from a RawTaskDefinition, this represents the fully resolved
 /// configuration for a task.
 #[derive(Debug, PartialEq, Clone, Eq)]
@@ -1354,77 +1326,46 @@ pub struct TaskDefinition {
     pub outputs: TaskOutputs,
     pub cache: bool,
 
-    // This field is custom-marshalled from `env` and `depends_on`
     pub env: Vec<String>,
 
     pub pass_through_env: Option<Vec<String>>,
 
-    // TopologicalDependencies are tasks from package dependencies.
-    // E.g. "build" is a topological dependency in:
-    // dependsOn: ['^build'].
-    // This field is custom-marshalled from rawTask.DependsOn
     pub topological_dependencies: Vec<Spanned<TaskName<'static>>>,
 
-    // TaskDependencies are anything that is not a topological dependency
-    // E.g. both something and //whatever are TaskDependencies in:
-    // dependsOn: ['something', '//whatever']
-    // This field is custom-marshalled from rawTask.DependsOn
     pub task_dependencies: Vec<Spanned<TaskName<'static>>>,
 
-    // Inputs indicate the list of files this Task depends on. If any of those files change
-    // we can conclude that any cached outputs or logs for this Task should be invalidated.
     pub inputs: TaskInputs,
 
-    // OutputMode determines how we should log the output.
     pub output_logs: OutputLogsMode,
 
-    // Persistent indicates whether the Task is expected to exit or not
-    // Tasks marked Persistent do not exit (e.g. watch mode or dev servers)
     pub persistent: bool,
 
-    // Indicates whether a persistent task can be interrupted in the middle of execution
-    // by watch mode
     pub interruptible: bool,
 
-    // Interactive marks that a task can have its stdin written to.
-    // Tasks that take stdin input cannot be cached as their outputs may depend on the
-    // input.
     pub interactive: bool,
 
-    // Override for global env mode setting
     pub env_mode: Option<EnvMode>,
 
-    // Tasks that will get added to the graph if this one is
-    // It contains no guarantees regarding ordering, just that this will also get run.
-    // It will also not affect the task's hash aside from the definition getting folded into the
-    // hash.
     pub with: Option<Vec<Spanned<TaskName<'static>>>>,
 
-    // Experimental CI configuration. Not interpreted by turborepo; carried
-    // through resolution so tooling can read it (e.g. via `turbo query`).
     pub experimental_ci: Option<ExperimentalCIConfig>,
 
-    // The task's resolved `command` override, when one applies to this
-    // package. `None` means the toolchain resolves the command as usual;
-    // per-toolchain map defaults have already been fanned out to their
-    // packages by the engine builder.
     pub command: Option<TaskCommandOverride>,
 
-    // Arguments the run adds to the command the toolchain resolves, after the
-    // command's own arguments and before the pass-through arguments: what
-    // narrows `cargo test --workspace` to the crates whose tests a change can
-    // affect. Never from turbo.json, and never with an argv `command`. Part
-    // of the task's hash.
     pub added_args: Vec<String>,
 
     /// Dry-run information for Cargo shards. Missing packages require all
     /// targets. Only selectors in `added_args` change this task's execution.
     pub cargo_test_binaries: std::collections::BTreeMap<String, Vec<String>>,
+    pub cargo_test_libraries: std::collections::BTreeMap<String, CargoLibraryTests>,
 }
 
 /// A task's resolved `command` override.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TaskCommandOverride {
+    /// The inferred command is fulfilled by dependencies in the resolved graph.
+    /// Unlike an opt-out, this task still participates in selection.
+    Aggregate,
     /// Explicitly no command: the task is a no-op for this package.
     OptOut,
     /// Replaces the process argv the toolchain would have constructed: program
@@ -1456,6 +1397,7 @@ impl Default for TaskDefinition {
             command: Default::default(),
             added_args: Default::default(),
             cargo_test_binaries: Default::default(),
+            cargo_test_libraries: Default::default(),
         }
     }
 }
@@ -1643,9 +1585,6 @@ pub fn sharable_workspace_relative_log_file(
     match namespace {
         None => log_dir.join_component(&task_log_filename(task_name)),
         Some(namespace) => {
-            // Length framing makes the original identity tuple unambiguous.
-            // Readable labels are sanitized and bounded; the short digest
-            // disambiguates sanitization, truncation, and case-folding aliases.
             let hash = Sha256::new()
                 .chain_update(b"turborepo-task-log-v1\0")
                 .chain_update((namespace.len() as u64).to_le_bytes())
@@ -1695,15 +1634,6 @@ impl TaskDefinition {
         hashable
     }
 }
-
-// ============================================================================
-// Extension Traits for TaskDefinition and TaskOutputs
-// ============================================================================
-//
-// These extension traits provide additional functionality for TaskDefinition
-// and TaskOutputs that requires dependencies not available in the core type
-// definitions. They are defined here in turborepo-types so they can be used
-// across multiple crates.
 
 /// Extension trait for TaskDefinition providing path and output methods.
 pub trait TaskDefinitionExt {
@@ -1784,16 +1714,6 @@ impl TaskOutputsExt for TaskOutputs {
             .collect()
     }
 }
-
-// ============================================================================
-// Cross-Crate Abstraction Traits
-// ============================================================================
-//
-// These traits define interfaces that allow higher-level crates (like
-// turborepo-run-summary) to depend on abstractions rather than concrete
-// implementations from lower-level crates (like turborepo-task-graph,
-// turborepo-task-hash). This enables proper dependency direction where
-// infrastructure crates don't need to depend on reporting/presentation crates.
 
 /// Trait for accessing engine information (task definitions, dependencies).
 ///
@@ -1954,7 +1874,6 @@ impl TaskDefinitionHashInfo for TaskDefinition {
     }
 
     fn hashable_outputs(&self, task_id: &TaskId, namespace: Option<&str>) -> TaskOutputs {
-        // Delegate to the canonical implementation in TaskDefinition
         TaskDefinition::hashable_outputs(self, task_id.task(), namespace)
     }
 }

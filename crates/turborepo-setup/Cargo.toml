@@ -12,7 +12,6 @@ concept = "The `turbo.lock` model, and the per-tool adapters that resolve and pr
 workspace = true
 
 [features]
-# Cross-crate fixtures only. Consumers must enable this via dev-dependencies.
 test-support = ["turborepo-download/test-support"]
 
 [dependencies]
@@ -28,6 +27,7 @@ serde_yaml_ng = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt", "time", "net"] }
 toml = { workspace = true }
 turbopath = { workspace = true }
 turborepo-archive = { workspace = true }
@@ -50,6 +50,7 @@ dunce = { workspace = true }
 
 [dev-dependencies]
 flate2 = { workspace = true }
+proptest = { workspace = true }
 reqwest = { workspace = true }
 tar = { workspace = true }
 tempfile = { workspace = true }

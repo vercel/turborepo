@@ -58,6 +58,10 @@ fn inputs(
 ) -> PackageInputsHashes {
     let scm = SCM::new(root);
     let index = indexed.then(|| scm.build_repo_index(16).unwrap());
+    let scm = match index {
+        Some(index) => scm.with_repo_index(std::sync::Arc::new(index)),
+        None => scm,
+    };
     let tasks: Vec<_> = definitions.keys().cloned().map(TaskNode::Task).collect();
     PackageInputsHashes::calculate_file_hashes(
         &scm,
@@ -65,7 +69,6 @@ fn inputs(
         graph,
         definitions,
         root,
-        index.as_ref(),
         expanded,
     )
     .unwrap()
@@ -80,7 +83,7 @@ async fn tracked_outputs_preserve_executable_hashes_before_union() {
 
     let (_tmp, root, graph) = repository().await;
     let file = root.join_components(&["packages", "app", "dist", "LICENSE"]);
-    let package = AnchoredSystemPathBuf::from_raw("packages/app").unwrap();
+    let package = AnchoredSystemPathBuf::try_from("packages/app").unwrap();
     let output = RelativeUnixPathBuf::new("dist/LICENSE").unwrap();
     for mode in [FileHashMode::ContentOnly, FileHashMode::ExecutableBit] {
         for backend in ["git", "index", "manual"] {
@@ -101,17 +104,18 @@ async fn tracked_outputs_preserve_executable_hashes_before_union() {
                 for permissions in [0o644, 0o755, 0o644] {
                     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(permissions))
                         .unwrap();
-                    let index = match backend {
-                        "index" => Some(scm.build_repo_index(16).unwrap()),
+                    let indexed_scm = match backend {
+                        "index" => Some(scm.clone().with_repo_index(std::sync::Arc::new(
+                            scm.build_repo_index(16).unwrap(),
+                        ))),
                         _ => None,
                     };
                     let hashes = PackageInputsHashes::calculate_file_hashes(
-                        &scm,
+                        indexed_scm.as_ref().unwrap_or(&scm),
                         tasks.iter(),
                         &graph,
                         &definitions,
                         &root,
-                        index.as_ref(),
                         true,
                     )
                     .unwrap();
@@ -124,7 +128,7 @@ async fn tracked_outputs_preserve_executable_hashes_before_union() {
                     let expected = scm
                         .hash_files(
                             &root.resolve(&package),
-                            [AnchoredSystemPathBuf::from_raw(output.as_str()).unwrap()].into_iter(),
+                            [AnchoredSystemPathBuf::try_from(output.as_str()).unwrap()].into_iter(),
                         )
                         .unwrap();
                     assert_eq!(
@@ -343,12 +347,15 @@ fn deferred_hash(
                     .package_task_context(&PackageName::from("app"))
                     .unwrap(),
                 dependency_set: &[],
-                telemetry: PackageTaskEventBuilder::new("app", "build"),
+                telemetry: PackageTaskEventBuilder::new(
+                    "app",
+                    "build",
+                    turborepo_telemetry::Telemetry::default(),
+                ),
             },
             DeferredHashInputs {
                 scm: &SCM::new(root),
                 repo_root: root,
-                repo_index: None,
                 dependency_output_hashes: None,
                 dependency_output_producers: &HashSet::new(),
             },

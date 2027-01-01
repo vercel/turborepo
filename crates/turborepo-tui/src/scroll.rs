@@ -4,7 +4,7 @@ use crate::event::Direction;
 
 /// The maximum number of lines that can be scrolled per event.
 /// Increase for a higher top speed; decrease for a lower top speed.
-const MAX_VELOCITY: f32 = 12.0; // max lines per event
+const MAX_VELOCITY: f32 = 12.0;
 
 /// The minimum number of lines to scroll per event (when not accelerating).
 /// Usually leave at 1.0 for single-line scrolls.
@@ -33,7 +33,7 @@ const THROTTLE_TIME: Duration = Duration::from_millis(50);
 const THROTTLE_FACTOR: u8 = 3;
 
 /// Tracks and computes momentum-based scrolling.
-pub struct ScrollMomentum {
+pub(crate) struct ScrollMomentum {
     velocity: f32,
     last_event: Option<Instant>,
     last_direction: Option<Direction>,
@@ -48,7 +48,7 @@ impl Default for ScrollMomentum {
 
 impl ScrollMomentum {
     /// Create a new ScrollMomentum tracker.
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             velocity: 0.0,
             last_event: None,
@@ -59,7 +59,7 @@ impl ScrollMomentum {
 
     /// Call this on every scroll event (mouse wheel, key, etc).
     /// Returns the number of lines to scroll for this event.
-    pub fn on_scroll_event(&mut self, direction: Direction) -> usize {
+    pub(crate) fn on_scroll_event(&mut self, direction: Direction) -> usize {
         let now = Instant::now();
         let last_event = self.last_event.replace(now);
         let last_direction = self.last_direction.replace(direction);
@@ -91,7 +91,7 @@ impl ScrollMomentum {
     }
 
     /// Reset the momentum (e.g. on focus loss or scroll stop)
-    pub fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.velocity = 0.0;
         self.last_event = None;
         self.last_direction = None;

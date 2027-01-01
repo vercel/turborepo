@@ -8,7 +8,6 @@ use serde_json::json;
 use tempfile::TempDir;
 use test_case::test_case;
 use turbopath::AbsoluteSystemPathBuf;
-use turborepo_errors::Spanned;
 use turborepo_lockfiles::Lockfile;
 use turborepo_repository::{
     native_tasks::{
@@ -16,27 +15,28 @@ use turborepo_repository::{
     },
     package_graph::{PackageGraph, PackageName, ROOT_PKG_NAME},
     package_json::{DependencyKind, PackageJson},
-    package_manager::PackageManager,
+    package_manager::JsPackageManager,
     relationships::Relationship,
     test_support::StaticPackageDiscovery,
     toolchain::{
-        DerivedInputSafety, DerivedOutputs, DerivedTaskIO, DiscoverPackageScopesFuture,
-        DiscoverPackagesFuture, DiscoveredPackage, DiscoveredPackageScopes, DiscoveredPackages,
-        RepositoryContributor, ToolchainId, WorkspaceRoot,
+        DerivedInputSafety, DerivedOutputs, DerivedTaskIO, DiscoveredPackage,
+        DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId,
+        WorkspaceRoot,
     },
 };
+use turborepo_spanned::Spanned;
 use turborepo_task_id::{TaskId, TaskName};
 use turborepo_turbo_json::{
-    FutureFlags, RawPackageTurboJson, RawRootTurboJson, RawTurboJson, TurboJson,
+    ConfigResolver, FutureFlags, RawPackageTurboJson, RawRootTurboJson, RawTurboJson, TurboJson,
+    Validator,
 };
 use turborepo_types::{OutputLogsMode, TaskDefinition};
 
 use crate::{
-    BuilderError, Built, CyclicExtends, EngineBuilder, TaskGraph, TaskInheritanceResolver, TaskNode,
+    BuilderError, Built, CyclicExtends, EngineBuilder, TaskGraph, TaskNode,
+    loader::ChainLoaderAdapter,
 };
 
-/// Test implementation of TurboJsonLoader that returns pre-configured
-/// TurboJson structures without reading from disk.
 struct TestTurboJsonLoader {
     turbo_jsons: HashMap<PackageName, TurboJson>,
 }
@@ -48,15 +48,11 @@ impl TestTurboJsonLoader {
 }
 
 impl crate::TurboJsonLoader for TestTurboJsonLoader {
-    fn load(&self, package: &PackageName) -> Result<&TurboJson, BuilderError> {
-        self.turbo_jsons
-            .get(package)
-            .ok_or_else(|| BuilderError::TurboJson(turborepo_turbo_json::Error::NoTurboJSON))
+    fn load(&self, package: &PackageName) -> Result<Option<&TurboJson>, BuilderError> {
+        Ok(self.turbo_jsons.get(package))
     }
 }
 
-// Only used to prevent package graph construction from attempting to read
-// lockfile from disk
 #[derive(Debug)]
 struct MockLockfile;
 impl Lockfile for MockLockfile {
@@ -109,51 +105,66 @@ impl RepositoryContributor for AggregateContributor {
         ToolchainId::new("aggregate-test")
     }
 
-    fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-        Box::pin(async move {
-            let command = |name: &str| {
-                NativeTask::command_task(
-                    name,
-                    format!("tool {name}"),
-                    NativeCommandProgram::Tool("tool".to_string()),
-                    NativeCommandArguments::new(vec![name.to_string()]),
-                    None,
-                    WorkingDirectoryPolicy::RepositoryRoot,
+    fn discover_packages(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackages,
+        turborepo_repository::toolchain::Error,
+    > {
+        let command = |name: &str| {
+            NativeTask::command_task(
+                name,
+                format!("tool {name}"),
+                NativeCommandProgram::Tool("tool".to_string()),
+                NativeCommandArguments::new(vec![name.to_string()]),
+                None,
+                WorkingDirectoryPolicy::RepositoryRoot,
+            )
+        };
+        let test = |name| {
+            let mut task = command(name);
+            task.set_prerequisites(["compile".to_owned()]);
+            task
+        };
+        Ok(DiscoveredPackages::new(
+            vec![
+                DiscoveredPackage::aggregate(
+                    "cargo-workspace".to_owned(),
+                    self.repo_root.join_component("Cargo.toml"),
                 )
-            };
-            Ok(DiscoveredPackages::new(
-                vec![
-                    DiscoveredPackage::aggregate(
-                        "cargo-workspace".to_owned(),
-                        self.repo_root.join_component("Cargo.toml"),
-                    )
-                    .with_native_tasks(vec![
-                        NativeTask::aggregate("all", ["check", "lint"]),
-                        command("check"),
-                        command("lint"),
-                    ]),
-                    DiscoveredPackage::aggregate(
-                        "other-workspace".to_owned(),
-                        self.repo_root.join_component("Other.toml"),
-                    )
-                    .with_native_tasks(vec![
-                        NativeTask::aggregate("all", ["check"]),
-                        command("check"),
-                    ]),
-                ],
-                vec![WorkspaceRoot::new("aggregate-test", self.repo_root.clone())],
-            ))
-        })
+                .with_native_tasks(vec![
+                    NativeTask::aggregate("all", ["check", "lint"]),
+                    command("check"),
+                    command("lint"),
+                    NativeTask::aggregate("test", ["unit", "integration"]),
+                    test("unit"),
+                    test("integration"),
+                    command("compile"),
+                ]),
+                DiscoveredPackage::aggregate(
+                    "other-workspace".to_owned(),
+                    self.repo_root.join_component("Other.toml"),
+                )
+                .with_native_tasks(vec![
+                    NativeTask::aggregate("all", ["check"]),
+                    command("check"),
+                ]),
+            ],
+            vec![WorkspaceRoot::new("aggregate-test", self.repo_root.clone())],
+        ))
     }
 
-    fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-        Box::pin(async move {
-            let output = self.discover_packages().await?;
-            Ok(DiscoveredPackageScopes::from_full_observation(
-                output.packages(),
-                output.workspace_roots(),
-            ))
-        })
+    fn discover_package_scopes(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackageScopes,
+        turborepo_repository::toolchain::Error,
+    > {
+        let output = self.discover_packages()?;
+        Ok(DiscoveredPackageScopes::from_full_observation(
+            output.packages(),
+            output.workspace_roots(),
+        ))
     }
 }
 
@@ -164,8 +175,8 @@ fn mock_aggregate_package_graph(repo_root: &AbsoluteSystemPathBuf) -> PackageGra
         .unwrap();
     runtime
         .block_on(
-            PackageGraph::builder_optional(repo_root, None)
-                .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+            turborepo_javascript::graph_builder_optional(repo_root, None)
+                .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
                 .with_package_jsons(Some(HashMap::new()))
                 .with_contributor(Arc::new(AggregateContributor {
                     repo_root: repo_root.clone(),
@@ -189,64 +200,71 @@ impl RepositoryContributor for StubIOContributor {
         ToolchainId::new("stub-io")
     }
 
-    fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-        Box::pin(async move {
-            let package =
-                |name: &str, dependencies: &[&str]| {
-                    DiscoveredPackage::package(
-                    Some(name.to_string()),
-                    self.repo_root
-                        .join_components(&["packages", name, "stub.json"]),
-                )
-                .with_native_relationships(
-                    dependencies
-                        .iter()
-                        .map(|dependency| {
-                            Relationship::internal(*dependency, DependencyKind::Production)
-                        })
-                        .collect(),
-                )
-                .with_task_contract(
-                    turborepo_repository::task_contracts::ScopeTaskContract::derived(
-                        ToolchainId::new("stub-io"),
-                        Some(turborepo_repository::task_contracts::TaskEnvironmentRequirement::new(
+    fn discover_packages(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackages,
+        turborepo_repository::toolchain::Error,
+    > {
+        let package = |name: &str, dependencies: &[&str]| {
+            DiscoveredPackage::package(
+                Some(name.to_string()),
+                self.repo_root
+                    .join_components(&["packages", name, "stub.json"]),
+            )
+            .with_native_relationships(
+                dependencies
+                    .iter()
+                    .map(|dependency| {
+                        Relationship::internal(*dependency, DependencyKind::Production)
+                    })
+                    .collect(),
+            )
+            .with_task_contract(
+                turborepo_repository::task_contracts::ScopeTaskContract::derived(
+                    ToolchainId::new("stub-io"),
+                    Some(
+                        turborepo_repository::task_contracts::TaskEnvironmentRequirement::new(
                             turborepo_repository::task_contracts::TaskEnvironmentDomain::new(
                                 "stub-io",
                             ),
                             self.environment.clone(),
-                        )),
-                        std::collections::BTreeMap::new(),
-                        ["build", "test"]
-                            .into_iter()
-                            .map(|task| {
-                                (
-                                    task.to_string(),
-                                    DerivedTaskIO {
-                                        outputs: self.outputs.clone(),
-                                        input_safety: self.input_safety.clone(),
-                                        ..Default::default()
-                                    },
-                                )
-                            })
-                            .collect(),
+                        ),
                     ),
-                )
-                };
-            Ok(DiscoveredPackages::new(
-                vec![package("app", &["lib"]), package("lib", &[])],
-                vec![WorkspaceRoot::new("stub-io", self.repo_root.clone())],
-            ))
-        })
+                    std::collections::BTreeMap::new(),
+                    ["build", "test"]
+                        .into_iter()
+                        .map(|task| {
+                            (
+                                task.to_string(),
+                                DerivedTaskIO {
+                                    outputs: self.outputs.clone(),
+                                    input_safety: self.input_safety.clone(),
+                                    ..Default::default()
+                                },
+                            )
+                        })
+                        .collect(),
+                ),
+            )
+        };
+        Ok(DiscoveredPackages::new(
+            vec![package("app", &["lib"]), package("lib", &[])],
+            vec![WorkspaceRoot::new("stub-io", self.repo_root.clone())],
+        ))
     }
 
-    fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-        Box::pin(async move {
-            let output = self.discover_packages().await?;
-            Ok(DiscoveredPackageScopes::from_full_observation(
-                output.packages(),
-                output.workspace_roots(),
-            ))
-        })
+    fn discover_package_scopes(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackageScopes,
+        turborepo_repository::toolchain::Error,
+    > {
+        let output = self.discover_packages()?;
+        Ok(DiscoveredPackageScopes::from_full_observation(
+            output.packages(),
+            output.workspace_roots(),
+        ))
     }
 }
 
@@ -259,8 +277,8 @@ fn stub_io_package_graph(
         .build()
         .unwrap();
     rt.block_on(
-        PackageGraph::builder(repo_root, PackageJson::default())
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+        turborepo_javascript::graph_builder(repo_root, PackageJson::default())
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_lockfile(Some(Box::new(MockLockfile)))
             .with_package_jsons(Some(HashMap::new()))
             .with_contributor(toolchain)
@@ -279,8 +297,8 @@ fn task_definition_repo_enumeration_uses_authoritative_scopes() {
         .unwrap();
     let package_graph = runtime
         .block_on(
-            PackageGraph::builder_optional(&repo_root, None)
-                .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+            turborepo_javascript::graph_builder_optional(&repo_root, None)
+                .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
                 .with_package_jsons(Some(HashMap::new()))
                 .with_contributor(Arc::new(AggregateContributor {
                     repo_root: repo_root.clone(),
@@ -328,8 +346,8 @@ fn task_definition_repo_enumeration_uses_authoritative_scopes() {
 
     let graph_with_root = runtime
         .block_on(
-            PackageGraph::builder(&repo_root, PackageJson::default())
-                .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+            turborepo_javascript::graph_builder(&repo_root, PackageJson::default())
+                .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
                 .with_lockfile(Some(Box::new(MockLockfile)))
                 .with_package_jsons(Some(HashMap::new()))
                 .with_contributor(Arc::new(AggregateContributor {
@@ -356,8 +374,8 @@ fn memberless_pure_cargo_preserves_root_task_namespace() {
         .unwrap();
     let package_graph = runtime
         .block_on(
-            PackageGraph::builder_optional(&repo_root, None)
-                .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+            turborepo_javascript::graph_builder_optional(&repo_root, None)
+                .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
                 .with_package_jsons(Some(HashMap::new()))
                 .build(),
         )
@@ -431,8 +449,8 @@ fn mock_package_graph(
         .unwrap();
 
     rt.block_on(
-        PackageGraph::builder(repo_root, PackageJson::default())
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+        turborepo_javascript::graph_builder(repo_root, PackageJson::default())
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_lockfile(Some(Box::new(MockLockfile)))
             .with_package_jsons(Some(jsons))
             .build(),
@@ -454,15 +472,14 @@ fn turbo_json(value: serde_json::Value) -> TurboJson {
     TurboJson::try_from(raw).unwrap()
 }
 
-/// Helper function to collect tasks from extends chain using
-/// TaskInheritanceResolver
 fn collect_tasks_from_extends_chain<L: crate::TurboJsonLoader>(
     loader: &L,
     workspace: &PackageName,
     tasks: &mut HashSet<TaskName<'static>>,
     _visited: &mut HashSet<PackageName>,
 ) -> Result<(), BuilderError> {
-    let resolved_tasks = TaskInheritanceResolver::new(loader).resolve(workspace)?;
+    let resolver = ConfigResolver::new(ChainLoaderAdapter(loader), Validator::new());
+    let resolved_tasks = resolver.task_names(workspace, &HashSet::new())?;
     tasks.extend(resolved_tasks);
     Ok(())
 }
@@ -497,6 +514,7 @@ fn test_task_definition(
         (
             PackageName::from("b"),
             turbo_json(json!({
+                "extends": ["//"],
                 "tasks": {
                     "build": { "inputs": ["outer"]},
                     "special": {},
@@ -571,6 +589,7 @@ fn task_names(tasks: &[Spanned<TaskName<'static>>]) -> Vec<String> {
 mod core;
 mod dependency_outputs;
 mod extends;
+mod generated;
 mod go;
 mod inheritance;
 mod jit_dependency;

@@ -17,12 +17,7 @@ pub fn start_spinner(color_config: &ColorConfig, message: &str) -> ProgressBar {
     let pb = ProgressBar::new_spinner();
     let ticks = spinner_ticks(color_config);
     let tick_strings: Vec<&str> = ticks.iter().map(String::as_str).collect();
-    pb.set_style(
-        ProgressStyle::default_spinner()
-            // For more spinners check out the cli-spinners project:
-            // https://github.com/sindresorhus/cli-spinners/blob/main/spinners.json
-            .tick_strings(&tick_strings),
-    );
+    pb.set_style(ProgressStyle::default_spinner().tick_strings(&tick_strings));
     pb.set_message(message.to_string());
     // Ticking draws immediately, so it starts only once style and message are
     // set; otherwise the first frame is indicatif's unstyled default.
@@ -196,16 +191,10 @@ impl ColorConfig {
     }
 
     /// Apply the UI color mode to the given styled object
-    ///
-    /// This is required to match the Go turborepo coloring logic which differs
-    /// from console's coloring detection.
     pub fn apply<D>(&self, obj: StyledObject<D>) -> StyledObject<D> {
-        // Setting this to false will skip emitting any ansi codes associated
-        // with the style when the object is displayed.
         obj.force_styling(!self.should_strip_ansi())
     }
 
-    // Ported from Go code. Converts an index to a color along the rainbow
     fn rainbow_rgb(i: usize) -> (u8, u8, u8) {
         let f = 0.275;
         let r = (f * i as f64 + 4.0 * PI / 3.0).sin() * 127.0 + 128.0;
@@ -222,7 +211,6 @@ impl ColorConfig {
         }
 
         // On the macOS Terminal, the rainbow colors don't show up correctly.
-        // Instead, we print in bold magenta
         if matches!(env::var("TERM_PROGRAM"), Ok(terminal_program) if terminal_program == "Apple_Terminal")
         {
             return BOLD.apply_to(MAGENTA.apply_to(text)).to_string().into();
@@ -254,83 +242,167 @@ pub static BOLD_RED: LazyLock<Style> = LazyLock::new(|| Style::new().red().bold(
 
 pub const RESET: &str = "\x1b[0m";
 
-pub use dialoguer::theme::ColorfulTheme as DialoguerTheme;
-
 #[cfg(test)]
 mod test {
+    use std::io::Write;
+
     use super::*;
 
-    #[test]
-    fn test_color_config_strips_ansi() {
-        let color_config = ColorConfig::new(true);
-        let grey_str = GREY.apply_to("gray");
-        assert_eq!(format!("{}", color_config.apply(grey_str)), "gray");
+    fn strip_bytes_whole_and_bytewise(input: &[u8]) -> Vec<u8> {
+        let mut whole = Vec::new();
+        {
+            let mut writer = ColorStripWriter::new(&mut whole, true);
+            writer.write_all(input).unwrap();
+        }
+        let mut bytewise = Vec::new();
+        {
+            let mut writer = ColorStripWriter::new(&mut bytewise, true);
+            for b in input.chunks(1) {
+                writer.write_all(b).unwrap();
+            }
+        }
+        assert_eq!(whole, bytewise, "1-byte and whole stripping must agree");
+        whole
     }
 
     #[test]
-    fn test_color_config_resets_term() {
-        let color_config = ColorConfig::new(false);
-        let grey_str = GREY.apply_to("gray");
+    fn exhaustive_color_inference_matrix() {
+        let force_values = [
+            None,
+            Some("0"),
+            Some("false"),
+            Some("1"),
+            Some("2"),
+            Some("3"),
+            Some("true"),
+            Some(""),
+            Some("invalid"),
+        ];
+
+        for force_color in force_values {
+            for no_color in [false, true] {
+                for is_terminal in [false, true] {
+                    for supports_ansi in [false, true] {
+                        let actual = ColorConfig::infer_from(
+                            force_color,
+                            no_color,
+                            is_terminal,
+                            supports_ansi,
+                        );
+                        let (expected_strip, expected_user_disabled) = match force_color {
+                            Some("0" | "false") => (true, true),
+                            Some("1" | "2" | "3" | "true") => (!supports_ansi, false),
+                            _ if no_color => (true, true),
+                            _ => (!(is_terminal && supports_ansi), false),
+                        };
+
+                        assert_eq!(
+                            actual.should_strip_ansi(),
+                            expected_strip,
+                            "should_strip_ansi mismatch for force_color={force_color:?} \
+                             no_color={no_color} is_terminal={is_terminal} \
+                             supports_ansi={supports_ansi}"
+                        );
+                        assert_eq!(
+                            actual.color_disabled_by_user(),
+                            expected_user_disabled,
+                            "color_disabled_by_user mismatch for force_color={force_color:?} \
+                             no_color={no_color} is_terminal={is_terminal} \
+                             supports_ansi={supports_ansi}"
+                        );
+                    }
+                }
+            }
+        }
+
+        assert!(!ColorConfig::new(false).should_strip_ansi());
+        assert!(!ColorConfig::new(false).color_disabled_by_user());
+        assert!(ColorConfig::new(true).should_strip_ansi());
+        assert!(!ColorConfig::new(true).color_disabled_by_user());
+        assert!(ColorConfig::disabled_by_user().should_strip_ansi());
+        assert!(ColorConfig::disabled_by_user().color_disabled_by_user());
+    }
+
+    #[test]
+    fn styled_output_stripped_matches_non_color_output_including_unicode() {
+        let on = ColorConfig::new(false);
+        let off_modes = [ColorConfig::new(true), ColorConfig::disabled_by_user()];
+
         assert_eq!(
-            format!("{}", color_config.apply(grey_str)),
+            format!("{}", on.apply(GREY.apply_to("gray"))),
             "\u{1b}[2mgray\u{1b}[0m"
         );
-    }
 
-    #[test]
-    fn test_infer_color_precedence() {
-        let off_by_user = |c: ColorConfig| c.should_strip_ansi() && c.color_disabled_by_user();
-        let off_inferred = |c: ColorConfig| c.should_strip_ansi() && !c.color_disabled_by_user();
-        let on = |c: ColorConfig| !c.should_strip_ansi();
+        let all_styles: [&Style; 11] = [
+            &GREY,
+            &LIGHT_GREY,
+            &CYAN,
+            &BOLD,
+            &MAGENTA,
+            &YELLOW,
+            &BOLD_YELLOW_REVERSE,
+            &UNDERLINE,
+            &BOLD_CYAN,
+            &BOLD_GREEN,
+            &BOLD_RED,
+        ];
+        let samples = ["", "gray", "café 🚀 日本語", "line 1\nline 2"];
 
-        assert!(off_by_user(ColorConfig::infer_from(None, true, true, true)));
-        assert!(off_by_user(ColorConfig::infer_from(
-            Some("0"),
-            false,
-            true,
-            true
-        )));
-        assert!(off_by_user(ColorConfig::infer_from(
-            Some("0"),
-            true,
-            true,
-            true
-        )));
-        // FORCE_COLOR turning color on wins over NO_COLOR, on any console.
-        assert!(on(ColorConfig::infer_from(Some("3"), true, false, true)));
-        assert!(off_inferred(ColorConfig::infer_from(
-            Some("3"),
-            true,
-            true,
-            false
-        )));
-        // NO_COLOR is a user request even where ANSI isn't supported.
-        assert!(off_by_user(ColorConfig::infer_from(
-            None, true, true, false
-        )));
-        // A non-TTY or a console without ANSI support isn't a user request.
-        assert!(off_inferred(ColorConfig::infer_from(
-            None, false, false, true
-        )));
-        assert!(off_inferred(ColorConfig::infer_from(
-            None, false, true, false
-        )));
-        assert!(on(ColorConfig::infer_from(None, false, true, true)));
-    }
+        for style in all_styles {
+            for sample in samples {
+                let colored = format!("{}", on.apply(style.apply_to(sample)));
+                if !sample.is_empty() {
+                    assert!(
+                        colored.contains('\x1b'),
+                        "enabled style must emit ANSI for {sample:?}"
+                    );
+                }
+                let stripped = strip_bytes_whole_and_bytewise(colored.as_bytes());
+                assert_eq!(stripped, sample.as_bytes());
 
-    #[test]
-    fn spinner_ticks_follow_color_config() {
-        let styled = spinner_ticks(&ColorConfig::new(false));
-        assert!(
-            styled.iter().any(|tick| tick.contains('\x1b')),
-            "a spinner frame is styled when color is on: {styled:?}"
-        );
-        for off in [ColorConfig::new(true), ColorConfig::disabled_by_user()] {
+                for off in off_modes {
+                    assert_eq!(format!("{}", off.apply(style.apply_to(sample))), sample);
+                }
+            }
+        }
+
+        for sample in samples {
+            let mut colored_buf = Vec::new();
+            cwriteln!(&mut colored_buf, on, BOLD_CYAN, "msg: {sample}").unwrap();
+            let stripped = strip_bytes_whole_and_bytewise(&colored_buf);
+            for off in off_modes {
+                let mut plain_buf = Vec::new();
+                cwriteln!(&mut plain_buf, off, BOLD_CYAN, "msg: {sample}").unwrap();
+                assert_eq!(plain_buf, format!("msg: {sample}\n").as_bytes());
+                assert_eq!(stripped, plain_buf);
+                assert_eq!(format!("{}", color!(off, YELLOW, "{sample}")), sample);
+            }
+
+            let rainbow_on = on.rainbow(sample);
             assert_eq!(
-                spinner_ticks(&off),
-                ["   ", ">  ", ">> ", ">>>", ">>>"],
-                "no spinner frame carries ANSI once color is off"
+                strip_bytes_whole_and_bytewise(rainbow_on.as_bytes()),
+                sample.as_bytes()
             );
+            for off in off_modes {
+                let rainbow_off = off.rainbow(sample);
+                assert!(matches!(rainbow_off, Cow::Borrowed(_)));
+                assert_eq!(rainbow_off.as_ref(), sample);
+            }
+        }
+
+        let styled_ticks = spinner_ticks(&on);
+        assert!(
+            styled_ticks.iter().any(|tick| tick.contains('\x1b')),
+            "a spinner frame is styled when color is on: {styled_ticks:?}"
+        );
+        let stripped_ticks: Vec<String> = styled_ticks
+            .iter()
+            .map(|tick| String::from_utf8(strip_bytes_whole_and_bytewise(tick.as_bytes())).unwrap())
+            .collect();
+        for off in off_modes {
+            let plain_ticks = spinner_ticks(&off);
+            assert_eq!(plain_ticks, ["   ", ">  ", ">> ", ">>>", ">>>"]);
+            assert_eq!(stripped_ticks, plain_ticks);
         }
     }
 }

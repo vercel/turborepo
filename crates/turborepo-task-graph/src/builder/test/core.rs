@@ -47,7 +47,6 @@ fn test_entrypoint_exclusions_preserve_referenced_tasks(
         .build()
         .unwrap();
 
-    // Exclusions choose entrypoints, not which referenced tasks may be visited.
     assert!(engine.task_definition(&TaskId::new("a", "build")).is_some());
     assert!(
         engine
@@ -118,6 +117,52 @@ fn test_default_engine() {
     assert_eq!(all_dependencies(&engine), expected);
 }
 
+#[test]
+fn ignore_package_dependencies_keeps_same_package_and_explicit_dependencies() {
+    let repo_root_dir = TempDir::with_prefix("repo").unwrap();
+    let repo_root = AbsoluteSystemPathBuf::new(repo_root_dir.path().to_str().unwrap()).unwrap();
+    let package_graph = mock_package_graph(
+        &repo_root,
+        package_jsons! {
+            repo_root,
+            "a" => [],
+            "b" => ["a"],
+            "c" => ["b"]
+        },
+    );
+    let loader = TestTurboJsonLoader::new(HashMap::from([(
+        PackageName::Root,
+        turbo_json(json!({
+            "tasks": {
+                "build": { "dependsOn": ["^build", "prepare", "a#special"] },
+                "prepare": {},
+                "a#special": {}
+            }
+        })),
+    )]));
+    let engine = EngineBuilder::new(&repo_root, &package_graph, &loader, false)
+        .with_tasks(Some(Spanned::new(TaskName::from("build"))))
+        .with_workspaces(vec![
+            PackageName::from("a"),
+            PackageName::from("b"),
+            PackageName::from("c"),
+        ])
+        .ignore_package_dependencies()
+        .build()
+        .unwrap();
+
+    let expected = deps! {
+        "a#build" => ["a#prepare", "a#special"],
+        "a#prepare" => ["___ROOT___"],
+        "a#special" => ["___ROOT___"],
+        "b#build" => ["a#special", "b#prepare"],
+        "b#prepare" => ["___ROOT___"],
+        "c#build" => ["a#special", "c#prepare"],
+        "c#prepare" => ["___ROOT___"]
+    };
+    assert_eq!(all_dependencies(&engine), expected);
+}
+
 fn aggregate_engine(
     repo_root: &AbsoluteSystemPathBuf,
     root_config: serde_json::Value,
@@ -140,6 +185,24 @@ fn aggregate_engine_for_task(
     pass_through_args: Vec<String>,
     task: &str,
 ) -> Result<TaskGraph<Built, TaskDefinition>, BuilderError> {
+    aggregate_engine_for_tasks(
+        repo_root,
+        root_config,
+        aggregate_config,
+        pass_through_args,
+        vec![task.to_string()],
+        false,
+    )
+}
+
+fn aggregate_engine_for_tasks(
+    repo_root: &AbsoluteSystemPathBuf,
+    root_config: serde_json::Value,
+    aggregate_config: Option<serde_json::Value>,
+    pass_through_args: Vec<String>,
+    tasks: Vec<String>,
+    tasks_only: bool,
+) -> Result<TaskGraph<Built, TaskDefinition>, BuilderError> {
     let package_graph = mock_aggregate_package_graph(repo_root);
     let flags = FutureFlags {
         experimental_task_command: true,
@@ -159,11 +222,108 @@ fn aggregate_engine_for_task(
         &TestTurboJsonLoader::new(configs),
         false,
     )
-    .with_tasks(Some(Spanned::new(TaskName::from(task).into_owned())))
+    .with_tasks(
+        tasks
+            .iter()
+            .map(|task| Spanned::new(TaskName::from(task.as_str()).into_owned()))
+            .collect::<Vec<_>>(),
+    )
     .with_workspaces(vec![PackageName::from("cargo-workspace")])
-    .with_task_io_context(pass_through_args, vec![task.to_string()], HashMap::new())
+    .with_task_io_context(pass_through_args, tasks, HashMap::new())
+    .with_tasks_only(tasks_only)
     .with_future_flags(flags)
     .build()
+}
+
+#[test]
+fn native_commands_share_an_executable_prerequisite() {
+    let repo = TempDir::new().unwrap();
+    let root = AbsoluteSystemPathBuf::try_from(repo.path().to_path_buf()).unwrap();
+    let engine = aggregate_engine_for_task(
+        &root,
+        json!({"tasks": {"unit": {"dependsOn": ["cargo-workspace#compile", "lint"]}}}),
+        None,
+        vec![],
+        "test",
+    )
+    .unwrap();
+    assert_eq!(
+        all_dependencies(&engine),
+        deps! {
+            "cargo-workspace#test" => ["cargo-workspace#unit", "cargo-workspace#integration"],
+            "cargo-workspace#unit" => ["cargo-workspace#compile", "cargo-workspace#lint"],
+            "cargo-workspace#integration" => ["cargo-workspace#compile"],
+            "cargo-workspace#compile" => ["___ROOT___"],
+            "cargo-workspace#lint" => ["___ROOT___"]
+        }
+    );
+    for id in [
+        "cargo-workspace#unit",
+        "cargo-workspace#integration",
+        "cargo-workspace#compile",
+    ] {
+        assert!(task_definition(&engine, id).command.is_none());
+    }
+    assert_eq!(
+        task_definition(&engine, "cargo-workspace#unit")
+            .task_dependencies
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn replacing_a_native_command_drops_only_its_inferred_prerequisites() {
+    let repo = TempDir::new().unwrap();
+    let root = AbsoluteSystemPathBuf::try_from(repo.path().to_path_buf()).unwrap();
+    let config = json!({
+        "tasks": {"cargo-workspace#unit": {
+            "command": ["echo", "replacement"],
+            "dependsOn": ["lint"]
+        }}
+    });
+    let engine = aggregate_engine_for_task(&root, config, None, vec![], "unit").unwrap();
+    assert_eq!(
+        all_dependencies(&engine),
+        deps! {
+            "cargo-workspace#unit" => ["cargo-workspace#lint"],
+            "cargo-workspace#lint" => ["___ROOT___"]
+        }
+    );
+}
+
+#[test]
+fn tasks_only_preserves_selected_inferred_prerequisites() {
+    let repo = TempDir::new().unwrap();
+    let root = AbsoluteSystemPathBuf::try_from(repo.path().to_path_buf()).unwrap();
+    let tasks_only_engine = |tasks: &[&str]| {
+        aggregate_engine_for_tasks(
+            &root,
+            json!({ "tasks": {} }),
+            None,
+            vec![],
+            tasks.iter().map(|task| (*task).to_owned()).collect(),
+            true,
+        )
+        .unwrap()
+    };
+
+    let both = tasks_only_engine(&["unit", "compile"]);
+    assert_eq!(
+        all_dependencies(&both),
+        deps! {
+            "cargo-workspace#unit" => ["cargo-workspace#compile"],
+            "cargo-workspace#compile" => ["___ROOT___"]
+        }
+    );
+
+    let unit_only = tasks_only_engine(&["unit"]);
+    assert_eq!(
+        all_dependencies(&unit_only),
+        deps! {
+            "cargo-workspace#unit" => ["___ROOT___"]
+        }
+    );
 }
 
 #[test]
@@ -375,12 +535,6 @@ fn native_aggregate_rejects_pass_through_with_qualified_children() {
 fn test_dependencies_on_unspecified_packages() {
     let repo_root_dir = TempDir::with_prefix("repo").unwrap();
     let repo_root = AbsoluteSystemPathBuf::new(repo_root_dir.path().to_str().unwrap()).unwrap();
-    // app1 -> libA
-    //              \
-    //                > libB -> libD
-    //              /
-    //       app2 <
-    //              \ libC
     let package_graph = mock_package_graph(
         &repo_root,
         package_jsons! {
@@ -952,7 +1106,6 @@ fn test_engine_tasks_only_package_deps() {
         .build()
         .unwrap();
 
-    // With task only we shouldn't do package tasks dependencies either
     let expected = deps! {
         "b#build" => ["___ROOT___"]
     };
@@ -991,15 +1144,11 @@ fn test_engine_tasks_only_task_dep() {
         .build()
         .unwrap();
 
-    // With task only we shouldn't do package tasks dependencies either
     let expected = deps! {
         "b#build" => ["___ROOT___"]
     };
     assert_eq!(all_dependencies(&engine), expected);
 }
-
-// Note: test_validate_task_name has been moved to turborepo-task-graph crate
-// See: crates/turborepo-task-graph/src/validate.rs
 
 #[test]
 fn test_run_package_task_exact() {
@@ -1204,6 +1353,7 @@ fn test_filter_removes_task_def() {
         (
             PackageName::from("app1"),
             turbo_json(json!({
+                "extends": ["//"],
                 "tasks": {
                     "app1-only": {},
                 }
@@ -1256,7 +1406,6 @@ fn test_path_to_root() {
             .as_str(),
         "."
     );
-    // libA is located at packages/libA
     assert_eq!(
         engine
             .path_to_root(&TaskId::new("libA", "build"))

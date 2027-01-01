@@ -309,7 +309,6 @@ mod tests {
         assert_eq!(current.shortfall(&every).is_none(), target().is_some());
         assert!(current.shortfall(&Requirement::new(1, ["node"])).is_some());
         let Some(host) = target() else { return };
-        // Newer peers may advertise features this reader does not know.
         let peer_here = peer(host, r#""future-adapter","node","pnpm""#);
         assert_eq!(
             peer_here.shortfall(&Requirement::new(0, ["node", "pnpm"])),
@@ -322,7 +321,6 @@ mod tests {
         );
         let next = peer_here.shortfall(&Requirement::new(1, ["node"])).unwrap();
         assert!(next.contains("schema 0, not 1"), "{next}");
-        // A peer built for another target never satisfies this host's turbo.
         for other in [
             "macos-arm64",
             "macos-x64",
@@ -345,7 +343,6 @@ mod tests {
 
     #[test]
     fn compatibility_is_explicit_schema_membership_not_a_cli_version_floor() {
-        // Synthetic peer responses, not capabilities of this partially shipped CLI.
         let peer = Capabilities::parse(
             br#"{"abiVersion":1,"cliVersion":"old-build","managedRunSchemas":[0,2]}"#,
         )
@@ -371,7 +368,6 @@ mod tests {
             r#"{"abiVersion":1,"cliVersion":"v","managedRunSchemas":[4294967296]}"#,
             r#"{"abiVersion":1,"cliVersion":"v","managedRunSchemas":[],"experimentalSetup":{}}"#,
             r#"{"abiVersion":1,"cliVersion":"v","managedRunSchemas":[],"experimentalSetup":{"lockSchema":0,"target":"t","features":[],"complete":true}}"#,
-            // The earlier Node/pnpm-only scope is not this contract.
             r#"{"abiVersion":1,"cliVersion":"v","managedRunSchemas":[],"experimentalNodePnpm":{"contractVersion":1,"lockSchema":0,"platform":"macos-arm64"}}"#,
         ] {
             assert_eq!(Capabilities::parse(bytes.as_bytes()), Err(Error::Json));

@@ -74,7 +74,11 @@ pub enum Error {
     #[error("invalid or corrupt archive")]
     InvalidArchive,
     #[error("archive or staging I/O operation failed")]
-    Io(#[from] io::Error),
+    Io {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -217,7 +221,6 @@ fn extract_inner(
         return Err(Error::LimitExceeded);
     }
     let rootless = layout.root.is_empty();
-    // The synthetic directory does not spend the caller's budgets.
     let limits = if rootless {
         Limits {
             bytes: limits.bytes,
@@ -259,9 +262,17 @@ fn extract_inner(
     builder.prefix("turborepo-archive-");
     #[cfg(unix)]
     builder.permissions(fs::Permissions::from_mode(0o700));
-    let staging = builder.tempdir()?;
+    let staging = builder.tempdir().map_err(|source| crate::Error::Io {
+        operation: "extract_inner",
+        source,
+    })?;
     #[cfg(unix)]
-    fs::set_permissions(staging.path(), fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(staging.path(), fs::Permissions::from_mode(0o700)).map_err(|source| {
+        crate::Error::Io {
+            operation: "extract_inner",
+            source,
+        }
+    })?;
     let artifact = artifact.as_bytes();
     let mut tree = Tree {
         staging,
@@ -489,13 +500,23 @@ impl Tree {
                     return Err(Error::LimitExceeded);
                 }
                 if is_dir {
+                    #[allow(unused_mut)]
                     let mut dir = fs::DirBuilder::new();
                     #[cfg(unix)]
                     dir.mode(0o700);
                     let destination = self.staging.path().join(&prefix);
-                    dir.create(&destination)?;
+                    dir.create(&destination)
+                        .map_err(|source| crate::Error::Io {
+                            operation: "entry",
+                            source,
+                        })?;
                     #[cfg(unix)]
-                    fs::set_permissions(destination, fs::Permissions::from_mode(0o700))?;
+                    fs::set_permissions(destination, fs::Permissions::from_mode(0o700)).map_err(
+                        |source| crate::Error::Io {
+                            operation: "entry",
+                            source,
+                        },
+                    )?;
                 }
                 let node = Node {
                     path: prefix.clone(),
@@ -511,7 +532,12 @@ impl Tree {
             options.write(true).create_new(true);
             #[cfg(unix)]
             options.mode(0o600);
-            let mut output = options.open(self.staging.path().join(&path))?;
+            let mut output = options
+                .open(self.staging.path().join(&path))
+                .map_err(|source| crate::Error::Io {
+                    operation: "entry",
+                    source,
+                })?;
             let remaining = self.limits.bytes - self.bytes;
             let actual = copy_payload(reader.take(remaining as u64 + 1), &mut output)?;
             if actual > remaining as u64 {
@@ -522,7 +548,12 @@ impl Tree {
             }
             self.bytes += actual as usize;
             #[cfg(unix)]
-            output.set_permissions(fs::Permissions::from_mode(0o600 | (mode & 0o777)))?;
+            output
+                .set_permissions(fs::Permissions::from_mode(0o600 | (mode & 0o777)))
+                .map_err(|source| crate::Error::Io {
+                    operation: "entry",
+                    source,
+                })?;
             #[cfg(not(unix))]
             let _ = mode;
         }
@@ -533,9 +564,6 @@ impl Tree {
         if self.nodes.values().all(|node| node.link.is_none()) {
             return Ok(());
         }
-        // Directory containment plus link-target edges form the filesystem graph.
-        // Kahn's algorithm rejects file chains and directory traversal cycles
-        // without recursion or creating even one symlink on a validation failure.
         let indices: BTreeMap<_, _> = self
             .nodes
             .values()
@@ -579,7 +607,12 @@ impl Tree {
         for node in self.nodes.values() {
             if let Some(target) = &node.link {
                 let destination = self.staging.path().join(&node.path);
-                std::os::unix::fs::symlink(target, &destination)?;
+                std::os::unix::fs::symlink(target, &destination).map_err(|source| {
+                    crate::Error::Io {
+                        operation: "finish_links",
+                        source,
+                    }
+                })?;
                 // macOS applies umask to symlinks and checks their permissions
                 // for read_link. Never chmod through a link into its target.
                 #[cfg(target_os = "macos")]
@@ -589,7 +622,10 @@ impl Tree {
                     nix::sys::stat::Mode::from_bits_truncate(0o777),
                     nix::sys::stat::FchmodatFlags::NoFollowSymlink,
                 )
-                .map_err(io::Error::from)?;
+                .map_err(|source| crate::Error::Io {
+                    operation: "finish_links",
+                    source: io::Error::from(source),
+                })?;
             }
         }
         Ok(())
@@ -608,8 +644,6 @@ fn link_target(
     let mut parts: Vec<_> = path.split('/').collect();
     parts.pop();
     for component in target.split('/') {
-        // Check the original traversal, not just its normalized result: a/../b
-        // cannot hide a symlink or regular-file intermediate component.
         if let Some(tree) = tree
             && !tree.node(&parts.join("/")).is_some_and(|n| n.directory)
         {
@@ -713,8 +747,6 @@ fn extract_tar(bytes: &[u8], tree: &mut Tree) -> Result<(), Error> {
             if pending.is_some() || pax.is_some() {
                 return Err(Error::InvalidArchive);
             }
-            // Room for a path and three timestamps: 32 bytes for each timestamp
-            // record and for the framing around the path.
             if size > tree.limits.path_bytes as u64 + 4 * 32 {
                 return Err(Error::LimitExceeded);
             }
@@ -753,7 +785,6 @@ fn extract_tar(bytes: &[u8], tree: &mut Tree) -> Result<(), Error> {
         let name = pending
             .take()
             .unwrap_or_else(|| entry.path_bytes().into_owned());
-        // A PAX-named entry is skipped without trusting its header name.
         if matches!(pax.take(), Some(PaxHeader::ExcludedPath)) || tree.excluded(&name) {
             continue;
         }
@@ -790,7 +821,10 @@ fn extract_tar(bytes: &[u8], tree: &mut Tree) -> Result<(), Error> {
 }
 
 fn copy_payload(mut reader: impl Read, mut writer: impl io::Write) -> Result<u64, Error> {
-    Ok(io::copy(&mut reader, &mut writer)?)
+    io::copy(&mut reader, &mut writer).map_err(|source| crate::Error::Io {
+        operation: "copy_payload",
+        source,
+    })
 }
 
 fn checked_tar_size(raw: &[u8; 12]) -> Result<u64, Error> {

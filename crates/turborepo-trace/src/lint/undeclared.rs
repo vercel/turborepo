@@ -1,35 +1,3 @@
-//! The rule `undeclared-dependency`: a first-party file that requires, imports
-//! or reads a file of a first-party package its own package does not declare.
-//!
-//! The rule of the product is "you must not require, import, or read files
-//! outside of the packages you depend on": a file loads only files of its own
-//! package and of the packages that package declares
-//! (`turborepo_trace_graph::loads`). `affected` assumes it for what it
-//! cannot see (a module load with an unknown target selects a test only for a
-//! change in a package that the loading file's package or the test's package
-//! declares) and never cuts an edge it can see. This rule is the enforcement
-//! side of that assumption. This rule reports the edges it can see that break
-//! it ([`turborepo_trace_graph::Engine::undeclared_dependencies`]): a reference
-//! from a file of package `P` to a file of a package that neither `P` nor a
-//! package around `P` declares (the root's dependencies resolve from every
-//! package). Each one is a place where a computed load next to it could leave
-//! the declared packages in the same way.
-//!
-//! Left out: references into the root package's own files (the root cannot be
-//! declared), and the edges a test runner draws for a test (its configuration,
-//! setup files, environment and mocks: no reference of the file). In a
-//! workspace whose packages are hoisted every package resolves every other one,
-//! so nothing is undeclared there.
-//!
-//! The key of a finding is `<loads|reads|types> <package directory>/ (<how it
-//! is written>)`: without the line and without the specifier, so that the
-//! baseline holds one entry per file, target package and kind of reference,
-//! with a count.
-//!
-//! Off by default: a repository that never held to the rule has one finding per
-//! such reference, and most of them are reads by tools and tests that walk
-//! other packages.
-
 use anyhow::Result;
 use turborepo_trace_graph::{
     GraphView, PackageId,
@@ -40,11 +8,9 @@ use super::{Ctx, Finding};
 
 const RULE: &str = "undeclared-dependency";
 
-/// Why the finding matters to the selection, at the end of every message.
 const ASSUMED: &str =
     "test selection assumes that a file reaches only its own package and the packages it declares";
 
-/// `packages/a/`, or `the root package`.
 fn label<G: GraphView>(g: &G, p: PackageId) -> String {
     let root = g.package_info(p).root.trim_matches('/');
     if root.is_empty() || root == "." {
@@ -54,7 +20,6 @@ fn label<G: GraphView>(g: &G, p: PackageId) -> String {
     }
 }
 
-/// `loads`, `reads` or `types`: what the reference does with the file.
 fn kind(d: &UndeclaredDependency) -> &'static str {
     if d.read {
         "reads"
@@ -65,7 +30,6 @@ fn kind(d: &UndeclaredDependency) -> &'static str {
     }
 }
 
-/// What is wrong, in one line.
 fn message(d: &UndeclaredDependency, file: &str, target: &str, from: &str, name: &str) -> String {
     let verb = match kind(d) {
         "reads" => "reads",
@@ -93,7 +57,6 @@ fn message(d: &UndeclaredDependency, file: &str, target: &str, from: &str, name:
     format!("{verb} {file} of {target} ({written}): {declared}; {ASSUMED}")
 }
 
-/// How to fix it: declare the package, or stop reaching into it.
 fn fix(d: &UndeclaredDependency, from: &str, name: &str) -> String {
     let manifest = if from == "the root package" {
         "package.json".to_owned()
@@ -127,8 +90,7 @@ fn fix(d: &UndeclaredDependency, from: &str, name: &str) -> String {
     format!("{declare}\n{stop}")
 }
 
-/// `undeclared-dependency`.
-pub fn undeclared_dependencies(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
+pub(crate) fn undeclared_dependencies(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
     let g = ctx.derived;
     let found = ctx.engine.undeclared_dependencies(ctx.reach());
     let mut out = Vec::with_capacity(found.findings.len());

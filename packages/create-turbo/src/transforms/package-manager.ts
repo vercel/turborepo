@@ -14,7 +14,6 @@ export async function transform(args: TransformInput): TransformResult {
       root,
       to: packageManager.name,
       options: {
-        // skip install after conversion- we will do it later
         skipInstall: true
       }
     });

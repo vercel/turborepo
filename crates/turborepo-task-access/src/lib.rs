@@ -1,7 +1,11 @@
+#![allow(clippy::disallowed_macros)]
+
 use std::{
     collections::HashMap,
     fs::File,
+    future::Future,
     io::Write,
+    pin::Pin,
     sync::{Arc, Mutex},
 };
 
@@ -9,30 +13,30 @@ use serde::Deserialize;
 use tracing::{debug, warn};
 use turbopath::{AbsoluteSystemPathBuf, PathRelation};
 use turborepo_cache::AsyncCache;
-use turborepo_errors::Spanned;
 use turborepo_gitignore::ensure_turbo_is_gitignored;
 use turborepo_repository::native_tasks::ScopeNativeTasks;
 use turborepo_run_cache::ConfigCache;
 use turborepo_scm::{LazyGitState, SCM};
-use turborepo_task_executor::TaskAccessProvider;
+use turborepo_spanned::Spanned;
+use turborepo_task_executor::TaskHook;
 use turborepo_task_id::TaskName;
 use turborepo_turbo_json::{Pipeline, RawTaskDefinition, RawTurboJson, TASK_ACCESS_CONFIG_PATH};
 use turborepo_unescape::UnescapedString;
 
-// Environment variable key that will be used to enable, and set the expected
-// trace location
 const TASK_ACCESS_ENV_KEY: &str = "TURBOREPO_TRACE_FILE";
-/// File name where the task is expected to leave a trace result
 const TASK_ACCESS_TRACE_NAME: &str = "trace.json";
-/// File name where the task is expected to leave a trace result
 const TURBO_CONFIG_FILE: &str = "turbo.json";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ToFileError {
     #[error("Unable to serialize traced config: {0}")]
     Serialize(#[from] serde_json::Error),
-    #[error("Unable to write traced config: {0}")]
-    IO(#[from] std::io::Error),
+    #[error("Unable to write traced config: {source}")]
+    IO {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("Unable to cache traced config: {0}")]
     Cache(#[from] turborepo_cache::CacheError),
 }
@@ -141,7 +145,6 @@ impl TaskAccessTraceFile {
     }
 
     pub fn can_cache(&self, repo_root: &AbsoluteSystemPathBuf) -> bool {
-        // network
         if self.accessed.network {
             turborepo_log::warn(
                 turborepo_log::Source::turbo(turborepo_log::Subsystem::TaskAccess),
@@ -151,12 +154,10 @@ impl TaskAccessTraceFile {
             return false;
         }
 
-        // file system
         for unescaped_str in &self.accessed.file_paths {
             match AbsoluteSystemPathBuf::new(unescaped_str.to_string()) {
                 Ok(path) => {
                     let relation = path.relation_to_path(repo_root);
-                    // only paths within the repo can be automatically cached
                     if relation == PathRelation::Parent || relation == PathRelation::Divergent {
                         turborepo_log::warn(
                             turborepo_log::Source::turbo(turborepo_log::Subsystem::TaskAccess),
@@ -235,9 +236,7 @@ impl TaskAccess {
         let trace_by_task = Arc::new(Mutex::new(HashMap::<String, TaskAccessTraceFile>::new()));
         let mut config_cache = Option::<ConfigCache>::None;
 
-        // we only want to setup the config cacher if task access tracing is enabled
         if enabled {
-            // make sure .turbo is ignored
             match ensure_turbo_is_gitignored(&repo_root) {
                 Ok(_) => debug!("Automatically added .turbo to .gitignore"),
                 Err(e) => {
@@ -336,8 +335,6 @@ impl TaskAccess {
         }
     }
 
-    // Whether we can cache the given task, returning None if task access isn't
-    // enabled or the trace can't be found
     pub fn can_cache(&self, task_hash: &str, task_id: &str) -> Option<bool> {
         if !self.is_enabled() {
             return None;
@@ -352,7 +349,6 @@ impl TaskAccess {
     }
 
     async fn to_file(&self) -> Result<(), ToFileError> {
-        // if task access tracing is not enabled, we don't need to do anything
         if !self.is_enabled() {
             return Ok(());
         }
@@ -366,12 +362,20 @@ impl TaskAccess {
                 RawTurboJson::from_task_access_trace(&trace_by_task)
             };
             if traced_config.is_some() {
-                // convert the traced_config to json and write the file to disk
                 let traced_config_json = serde_json::to_string_pretty(&traced_config)?;
                 let file_path = self.repo_root.join_components(&TASK_ACCESS_CONFIG_PATH);
-                let mut file = File::create(file_path)?;
-                write!(file, "{traced_config_json}")?;
-                file.flush()?;
+                let mut file = File::create(file_path).map_err(|source| ToFileError::IO {
+                    operation: "to_file",
+                    source,
+                })?;
+                write!(file, "{traced_config_json}").map_err(|source| ToFileError::IO {
+                    operation: "to_file",
+                    source,
+                })?;
+                file.flush().map_err(|source| ToFileError::IO {
+                    operation: "to_file",
+                    source,
+                })?;
                 config_cache.save().await?;
             }
         }
@@ -380,7 +384,7 @@ impl TaskAccess {
     }
 }
 
-impl TaskAccessProvider for TaskAccess {
+impl TaskHook for TaskAccess {
     fn is_enabled(&self) -> bool {
         TaskAccess::is_enabled(self)
     }
@@ -393,8 +397,8 @@ impl TaskAccessProvider for TaskAccess {
         TaskAccess::can_cache(self, task_hash, task_id)
     }
 
-    async fn save(&self) {
-        TaskAccess::save(self).await
+    fn save(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(TaskAccess::save(self))
     }
 }
 
@@ -403,21 +407,10 @@ mod tests {
     use std::collections::BTreeMap;
 
     use tempfile::tempdir;
-    use turborepo_errors::Spanned;
     use turborepo_repository::native_tasks::{ScopeNativeTasks, observation_from_scripts};
+    use turborepo_spanned::Spanned;
 
     use super::*;
-
-    fn trace_with_outputs(outputs: Vec<UnescapedString>) -> TaskAccessTraceFile {
-        TaskAccessTraceFile {
-            accessed: TaskAccessTraceAccess {
-                network: false,
-                file_paths: Vec::new(),
-                env_var_keys: Vec::new(),
-            },
-            outputs,
-        }
-    }
 
     fn root_tasks(build_script: &str) -> ScopeNativeTasks {
         let observation = observation_from_scripts(
@@ -425,6 +418,20 @@ mod tests {
             &BTreeMap::from([("build".into(), Spanned::new(build_script.into()))]),
         );
         ScopeNativeTasks::Available(observation.tasks.into_boxed_slice())
+    }
+
+    fn task_access_for_tests(repo_root: AbsoluteSystemPathBuf, enabled: bool) -> TaskAccess {
+        TaskAccess {
+            repo_root,
+            trace_by_task: Arc::new(Mutex::new(HashMap::new())),
+            config_cache: None,
+            enabled,
+        }
+    }
+
+    fn write_trace_json(path: &AbsoluteSystemPathBuf, contents: &str) {
+        path.ensure_dir().unwrap();
+        path.create_with_contents(contents).unwrap();
     }
 
     #[test]
@@ -451,81 +458,184 @@ mod tests {
     }
 
     #[test]
-    fn creates_turbo_json_from_task_access_trace() {
-        assert!(RawTurboJson::from_task_access_trace(&HashMap::new()).is_none());
+    fn disabled_task_access_never_overrides_caching() {
+        let temp = tempdir().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
+        let access = task_access_for_tests(repo_root.clone(), false);
+        let hook: &dyn TaskHook = &access;
 
-        let trace = HashMap::from([(
-            "build".to_string(),
-            TaskAccessTraceFile {
-                accessed: TaskAccessTraceAccess {
-                    network: false,
-                    file_paths: Vec::new(),
-                    env_var_keys: vec!["NODE_ENV".into()],
+        assert!(!hook.is_enabled());
+
+        for (hash, network) in [("cacheable-hash", false), ("network-hash", true)] {
+            let (env_key, trace_path) = hook.get_env_var(hash);
+            assert_eq!(env_key, TASK_ACCESS_ENV_KEY);
+            assert_eq!(trace_path, trace_file_path(&repo_root, hash));
+            write_trace_json(
+                &trace_path,
+                &serde_json::json!({
+                    "accessed": {
+                        "network": network,
+                        "filePaths": [],
+                        "envVarKeys": ["NODE_ENV"]
+                    },
+                    "outputs": ["dist/**"]
+                })
+                .to_string(),
+            );
+            assert_eq!(hook.can_cache(hash, "build"), None);
+        }
+
+        assert!(access.trace_by_task.lock().unwrap().is_empty());
+        assert!(
+            RawTurboJson::from_task_access_trace(&access.trace_by_task.lock().unwrap()).is_none()
+        );
+    }
+
+    #[test]
+    fn enabled_task_access_evaluates_trace_files_for_cache_overrides() {
+        let repo = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(repo.path())
+            .unwrap()
+            .to_realpath()
+            .unwrap();
+        let outside_root = AbsoluteSystemPathBuf::try_from(outside.path())
+            .unwrap()
+            .to_realpath()
+            .unwrap();
+
+        let inside_file = repo_root.join_components(&["src", "index.ts"]);
+        inside_file.ensure_dir().unwrap();
+        inside_file.create_with_contents("export {}\n").unwrap();
+        let outside_file = outside_root.join_component("secret.txt");
+        outside_file.create_with_contents("secret").unwrap();
+        let outside_output = outside_root.join_component("dist");
+
+        let access = task_access_for_tests(repo_root.clone(), true);
+        let hook: &dyn TaskHook = &access;
+
+        assert!(hook.is_enabled());
+        assert_eq!(hook.can_cache("missing-hash", "missing"), None);
+
+        let (_, malformed_path) = hook.get_env_var("malformed-hash");
+        write_trace_json(&malformed_path, "{ not valid json");
+        assert_eq!(hook.can_cache("malformed-hash", "malformed"), None);
+
+        let (env_key, ok_trace_path) = hook.get_env_var("cacheable-hash");
+        assert_eq!(env_key, TASK_ACCESS_ENV_KEY);
+        assert_eq!(ok_trace_path, trace_file_path(&repo_root, "cacheable-hash"));
+        write_trace_json(
+            &ok_trace_path,
+            &serde_json::json!({
+                "accessed": {
+                    "network": false,
+                    "filePaths": [inside_file.as_str(), "relative/ignored.txt"],
+                    "envVarKeys": ["NODE_ENV"]
                 },
-                outputs: vec!["dist/**".into()],
-            },
-        )]);
-        let config = RawTurboJson::from_task_access_trace(&trace).unwrap();
+                "outputs": ["dist/**", "apps/web/.next/**", "!dist/ignored/**"]
+            })
+            .to_string(),
+        );
+        assert_eq!(hook.can_cache("cacheable-hash", "build"), Some(true));
+
+        let disallowed_cases = [
+            (
+                "network-hash",
+                "net-task",
+                serde_json::json!({
+                    "accessed": { "network": true, "filePaths": [], "envVarKeys": [] },
+                    "outputs": ["dist/**"]
+                }),
+            ),
+            (
+                "outside-file-hash",
+                "outside-file-task",
+                serde_json::json!({
+                    "accessed": {
+                        "network": false,
+                        "filePaths": [outside_file.as_str()],
+                        "envVarKeys": []
+                    },
+                    "outputs": []
+                }),
+            ),
+            (
+                "outside-abs-output-hash",
+                "outside-abs-task",
+                serde_json::json!({
+                    "accessed": { "network": false, "filePaths": [], "envVarKeys": [] },
+                    "outputs": [outside_output.as_str()]
+                }),
+            ),
+            (
+                "outside-rel-output-hash",
+                "outside-rel-task",
+                serde_json::json!({
+                    "accessed": { "network": false, "filePaths": [], "envVarKeys": [] },
+                    "outputs": ["../outside/**"]
+                }),
+            ),
+            (
+                "outside-negated-output-hash",
+                "outside-neg-task",
+                serde_json::json!({
+                    "accessed": { "network": false, "filePaths": [], "envVarKeys": [] },
+                    "outputs": ["!../outside/**"]
+                }),
+            ),
+            (
+                "windows-drive-output-hash",
+                "win-drive-task",
+                serde_json::json!({
+                    "accessed": { "network": false, "filePaths": [], "envVarKeys": [] },
+                    "outputs": ["C:\\outside\\dist"]
+                }),
+            ),
+            (
+                "windows-root-output-hash",
+                "win-root-task",
+                serde_json::json!({
+                    "accessed": { "network": false, "filePaths": [], "envVarKeys": [] },
+                    "outputs": ["\\outside\\dist"]
+                }),
+            ),
+        ];
+
+        for (hash, task_id, body) in disallowed_cases {
+            let (_, path) = hook.get_env_var(hash);
+            write_trace_json(&path, &body.to_string());
+            assert_eq!(
+                hook.can_cache(hash, task_id),
+                Some(false),
+                "{task_id} must override caching to false"
+            );
+        }
+
+        let recorded = access.trace_by_task.lock().unwrap();
+        let config = RawTurboJson::from_task_access_trace(&recorded).unwrap();
         let tasks = config.tasks.unwrap();
+        assert_eq!(tasks.len(), 1, "only the cacheable task is recorded");
         let build = tasks
             .get(&TaskName::from("build").into_root_task())
             .unwrap();
-
+        let outputs: Vec<&str> = build
+            .outputs
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|o| o.as_inner().as_str())
+            .collect();
+        let env: Vec<&str> = build
+            .env
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|e| e.as_inner().as_str())
+            .collect();
         assert_eq!(
-            build.outputs.as_ref().unwrap()[0].as_inner().as_str(),
-            "dist/**"
+            outputs,
+            vec!["dist/**", "apps/web/.next/**", "!dist/ignored/**"]
         );
-        assert_eq!(
-            build.env.as_ref().unwrap()[0].as_inner().as_str(),
-            "NODE_ENV"
-        );
-    }
-
-    #[test]
-    fn can_cache_allows_generated_outputs_inside_repo() {
-        let temp = tempdir().unwrap();
-        let repo_root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
-        let trace = trace_with_outputs(vec!["dist/**".into(), "apps/web/.next/**".into()]);
-
-        assert!(trace.can_cache(&repo_root));
-    }
-
-    #[test]
-    fn can_cache_rejects_accessed_file_outside_repo() {
-        let repo = tempdir().unwrap();
-        let outside = tempdir().unwrap();
-        let repo_root = AbsoluteSystemPathBuf::try_from(repo.path()).unwrap();
-        let outside_file = outside.path().join("secret.txt");
-        std::fs::write(&outside_file, b"secret").unwrap();
-        let trace = TaskAccessTraceFile {
-            accessed: TaskAccessTraceAccess {
-                network: false,
-                file_paths: vec![outside_file.to_string_lossy().into_owned().into()],
-                env_var_keys: Vec::new(),
-            },
-            outputs: Vec::new(),
-        };
-
-        assert!(!trace.can_cache(&repo_root));
-    }
-
-    #[test]
-    fn can_cache_rejects_generated_absolute_output_outside_repo() {
-        let repo = tempdir().unwrap();
-        let outside = tempdir().unwrap();
-        let repo_root = AbsoluteSystemPathBuf::try_from(repo.path()).unwrap();
-        let outside_output = outside.path().join("dist");
-        let trace = trace_with_outputs(vec![outside_output.to_string_lossy().into_owned().into()]);
-
-        assert!(!trace.can_cache(&repo_root));
-    }
-
-    #[test]
-    fn can_cache_rejects_generated_relative_output_that_traverses_outside_repo() {
-        let temp = tempdir().unwrap();
-        let repo_root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
-        let trace = trace_with_outputs(vec!["../outside/**".into()]);
-
-        assert!(!trace.can_cache(&repo_root));
+        assert_eq!(env, vec!["NODE_ENV"]);
     }
 }

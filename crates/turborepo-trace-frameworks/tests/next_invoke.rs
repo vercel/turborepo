@@ -1,13 +1,9 @@
-//! What routes invoke (`nextjs::invoke`) over
-//! `fixtures/frameworks/next-invoke`: sites per idiom, wrapper derivation
-//! across files, and the per-route relation.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
+use turborepo_trace_core::Fsx;
 use turborepo_trace_frameworks::{
     common::SimpleResolver,
     nextjs::{
@@ -22,6 +18,10 @@ use turborepo_trace_frameworks::{
 };
 use turborepo_trace_graph::{EdgeSpec, MemGraph, RefKind};
 
+fn new_fs() -> Fsx {
+    Fsx::new(std::sync::Arc::new(turborepo_trace_core::DirCache::new()))
+}
+
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../turborepo-trace-testkit/fixtures/frameworks")
@@ -30,9 +30,28 @@ fn fixture(name: &str) -> PathBuf {
         .expect("fixture exists")
 }
 
+fn load_app(root: &Path) -> NextApp {
+    let package_name = std::fs::read_to_string(root.join("package.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(str::to_owned));
+    let model = turborepo_trace_testkit::repo_model(root);
+    let microfrontends = model
+        .get()
+        .microfrontends(root, root, package_name.as_deref());
+    NextApp::load_with(
+        &new_fs(),
+        root,
+        &turborepo_trace_frameworks::nextjs::LoadOptions {
+            microfrontends: Some(microfrontends),
+            ..Default::default()
+        },
+    )
+}
+
 fn code_files(root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    turborepo_trace_core::fsx::walk_files(root, &mut |p| {
+    new_fs().walk_files(root, &mut |p| {
         if p.extension().is_some_and(|e| e == "ts" || e == "tsx") {
             files.push(p.to_path_buf());
         }
@@ -41,8 +60,6 @@ fn code_files(root: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// A graph of the fixture: import and re-export edges, resolved relative to the
-/// importer.
 fn graph(root: &Path, files: &[PathBuf]) -> MemGraph {
     let mut b = MemGraph::builder();
     b.package("next-invoke", None, "");
@@ -52,15 +69,19 @@ fn graph(root: &Path, files: &[PathBuf]) -> MemGraph {
         .collect();
     let r = SimpleResolver::default();
     for (i, f) in files.iter().enumerate() {
-        let js = JsFile::read(f).unwrap();
+        let js = JsFile::read(&new_fs(), f).unwrap();
         let specs = js
             .imports
             .iter()
             .map(|i| (&i.module, RefKind::Import))
             .chain(js.reexports.iter().map(|r| (&r.module, RefKind::ReExport)));
         for (spec, kind) in specs {
-            let to =
-                turborepo_trace_frameworks::ModuleResolver::resolve(&r, spec, f.parent().unwrap());
+            let to = turborepo_trace_frameworks::ModuleResolver::resolve(
+                &r,
+                &new_fs(),
+                spec,
+                f.parent().unwrap(),
+            );
             if let Some(to) = to
                 && let Some(j) = files.iter().position(|x| *x == to)
             {
@@ -91,8 +112,13 @@ fn setup_of(name: &str) -> Setup {
 
 fn setup_at(root: PathBuf) -> Setup {
     let files = code_files(&root);
-    let app = NextApp::load(&root);
-    let scan = invoke::scan(&files, &default_url_apis(), &SimpleResolver::default());
+    let app = load_app(&root);
+    let scan = invoke::scan(
+        &new_fs(),
+        &files,
+        &default_url_apis(),
+        &SimpleResolver::default(),
+    );
     let g = graph(&root, &files);
     let opts = RelationOptions {
         graph_root: root.clone(),
@@ -129,7 +155,6 @@ fn target_text(t: &SiteTarget) -> String {
     }
 }
 
-/// The sites of one file as `line kind method via → targets` lines.
 fn sites_of(s: &Setup, file: &str) -> Vec<String> {
     s.scan
         .sites
@@ -149,7 +174,6 @@ fn sites_of(s: &Setup, file: &str) -> Vec<String> {
         .collect()
 }
 
-/// The dependency targets of a route: `kind target` lines.
 fn invoked(s: &Setup, route: &str) -> Vec<String> {
     let mut v: Vec<String> = s.rel.routes[route]
         .iter()
@@ -199,32 +223,23 @@ fn relation_snapshot() {
     );
 }
 
-/// The wrapper that adds an origin and an `/api` prefix behind `startsWith`
-/// guards, and calls `fetch` from a callback through a second function: its
-/// call sites are the sites.
 #[test]
 fn fetch_wrapper_with_guards() {
     let s = setup();
-    // No site inside the wrapper: its callers carry the URLs.
     assert!(sites_of(&s, "lib/http/client.ts").is_empty());
     let items = sites_of(&s, "components/items.tsx");
-    // `request(ROUTES.health)`: an object-constant member, already under
-    // `/api`.
     assert!(
         items.iter().any(|l| l.contains("/api/health")
             && !l.contains("/api/api/")
             && l.contains("[request > send > fetch]")),
         "{items:#?}"
     );
-    // `request(`${itemsPath('v1')}/${id}`, { method: 'DELETE' })`: a
-    // function constant, and the method through `{ ...init, headers }`.
     assert!(
         items
             .iter()
             .any(|l| l.contains(" DELETE ") && l.contains("/api/v1/items/*")),
         "{items:#?}"
     );
-    // `request('/v3/reports')`: the prefix is added; no route serves it.
     let backend = invoked(&s, "app/settings/page");
     assert!(
         backend.contains(&"fetch external /api/v3/reports".to_string()),
@@ -237,8 +252,6 @@ fn fetch_wrapper_with_guards() {
     );
 }
 
-/// The typed client: a barrel re-export, overloads, a destructured call result,
-/// `{param}` placeholders substituted in a loop, and a query string appended.
 #[test]
 fn typed_client_through_barrel() {
     let s = setup();
@@ -255,42 +268,30 @@ fn typed_client_through_barrel() {
     );
 }
 
-/// SWR: an inline fetcher receives the key; a wrapper hook that forwards key
-/// and fetcher binds its callers' fetchers; a fetcher function is applied to
-/// the key.
 #[test]
 fn swr_keys_and_fetchers() {
     let s = setup();
-    // `useSWR<{...} | null>(cond ? `/api/teams/${id}?…` : null, async (url) =>
-    // fetch(url))`.
     let card = sites_of(&s, "components/team-card.tsx");
     assert_eq!(card.len(), 1, "{card:#?}");
     assert!(
         card[0].contains(" swr ") && card[0].contains("/api/teams/*"),
         "{card:#?}"
     );
-    // `useDeferredSWR(team ? membersKey(team.id) : null, async (url) => fetch(url,
-    // …))`.
     let members = sites_of(&s, "components/members.tsx");
     assert_eq!(members.len(), 1, "{members:#?}");
     assert!(members[0].contains("/api/teams/*/members"), "{members:#?}");
-    // `useDeferredSWR(`/api/dash?…`, async (path) => request(path, …))`.
     let dash = sites_of(&s, "components/dash.tsx");
     assert_eq!(dash.len(), 1, "{dash:#?}");
     assert!(
         dash[0].contains("/api/dash") && !dash[0].contains("unknown"),
         "{dash:#?}"
     );
-    // `useDeferredSWR(url, loadJobs)` with `url = useMemo(() =>
-    // `${ROUTES.jobs}?…`)`.
     let jobs = sites_of(&s, "components/jobs.tsx");
     assert_eq!(jobs.len(), 1, "{jobs:#?}");
     assert!(
         jobs[0].contains("/api/jobs") && jobs[0].contains("loadJobs"),
         "{jobs:#?}"
     );
-    // `usePathSWR('/v1/items/{id}', …)`: the hook's fetcher builds the URL from
-    // the hook's parameter.
     let items = sites_of(&s, "components/items.tsx");
     assert!(
         items.iter().any(|l| l.contains(" swr ")
@@ -298,7 +299,6 @@ fn swr_keys_and_fetchers() {
             && l.contains("/api/v1/items/*")),
         "{items:#?}"
     );
-    // The wrapper hooks themselves have no site.
     assert!(sites_of(&s, "lib/http/hooks.ts").is_empty());
 
     let team = invoked(&s, "app/teams/[teamId]/page");
@@ -311,7 +311,6 @@ fn swr_keys_and_fetchers() {
     );
 }
 
-/// Unknown URLs stay in the relation, once per site, with the expression.
 #[test]
 fn unknown_sites() {
     let s = setup();
@@ -334,7 +333,6 @@ fn unknown_sites() {
         2
     );
     assert_eq!(s.rel.stats.pages_with_unknown, 2);
-    // Pages that do not reach the unknown sites have none.
     assert!(
         !s.rel.routes["app/page"]
             .iter()
@@ -342,7 +340,6 @@ fn unknown_sites() {
     );
 }
 
-/// A URL that is a prop: the JSX element is the call.
 #[test]
 fn component_props() {
     let s = setup();
@@ -360,7 +357,6 @@ fn component_props() {
     );
 }
 
-/// Redirects are dependencies; links are listed as navigations.
 #[test]
 fn redirects_and_navigations() {
     let s = setup();
@@ -371,9 +367,6 @@ fn redirects_and_navigations() {
         && i.target == Target::Route("app/settings/page".into())));
 }
 
-/// Server actions: every use of an action export, with how it is used; a barrel
-/// does not hide the module that declares the action; an inline action belongs
-/// to its file.
 #[test]
 fn server_actions() {
     let s = setup();
@@ -387,7 +380,6 @@ fn server_actions() {
     assert!(has("bind", "renameTeam"), "{form:#?}");
     assert!(has("call", "deleteTeam"), "{form:#?}");
     assert!(has("hook:useAction", "inviteMember"), "{form:#?}");
-    // The page with the form: the actions of its closure and its own inline action.
     let page = invoked(&s, "app/teams/new/page");
     for a in ["createTeam", "renameTeam", "deleteTeam", "inviteMember"] {
         assert!(
@@ -399,7 +391,6 @@ fn server_actions() {
         page.contains(&"action action app/teams/new/page.tsx#<inline:subscribe>".to_string()),
         "{page:#?}"
     );
-    // Other pages invoke no action.
     assert!(
         !invoked(&s, "app/page")
             .iter()
@@ -407,9 +398,6 @@ fn server_actions() {
     );
 }
 
-/// TanStack Query: `queryFn` / `mutationFn` bodies are the sites, of kind
-/// `query`, and they reach the pages that use the custom hook through the
-/// module graph.
 #[test]
 fn tanstack_query_hooks() {
     let s = setup();
@@ -435,8 +423,6 @@ fn tanstack_query_hooks() {
     );
 }
 
-/// tRPC: procedure paths from client chains and a server-side caller, the
-/// router tree across files, and the HTTP entry as the serving route.
 #[test]
 fn trpc_procedures() {
     let s = setup();
@@ -500,19 +486,21 @@ fn trpc_procedures() {
         )),
         "{targets:#?}"
     );
-    // The server-side caller.
     assert!(targets.iter().any(|t| t.0 == "greeting"), "{targets:#?}");
     assert_eq!(s.rel.stats.to_procedure, 6);
 }
 
-/// The bound of unknown targets: an unevaluable URL reaches only the handler
-/// routes that a URL-like string of the page's closure matches.
 #[test]
 fn unknown_bound() {
     let root = fixture("next-invoke");
     let files = code_files(&root);
-    let app = NextApp::load(&root);
-    let scan = invoke::scan(&files, &default_url_apis(), &SimpleResolver::default());
+    let app = load_app(&root);
+    let scan = invoke::scan(
+        &new_fs(),
+        &files,
+        &default_url_apis(),
+        &SimpleResolver::default(),
+    );
     let g = graph(&root, &files);
     let opts = RelationOptions {
         graph_root: root.clone(),
@@ -521,8 +509,6 @@ fn unknown_bound() {
     };
     let trpc = scan.trpc_index(&app, &root);
     let rel = invoke::relation(&app, &g, &scan.sites, &scan.strings, &trpc, &opts);
-    // The settings page has two unknown sites; the only URL-like strings of its
-    // closure that match a handler are `/api/health` (a prop) and nothing else.
     let bound: Vec<&String> = rel.routes["app/settings/page"]
         .iter()
         .filter(|i| i.via == ["url-like string".to_string()])
@@ -535,12 +521,9 @@ fn unknown_bound() {
     assert!(rel.stats.bounded);
     assert_eq!(rel.stats.pages_with_unknown, 2);
     assert_eq!(rel.stats.bound_added, [0; 6]);
-    // In the consumer's relation the bounded unknown (`computeUrl(…)`) is gone; the
-    // URL read from storage comes from outside the code and stays unknown
-    // (every handler). So do the four of the sources page.
     assert_eq!(rel.stats.pages_unbounded, 2);
     assert_eq!(rel.stats.unbounded_sites, 5);
-    let b = invoke::build_relation(&app, &g, &root);
+    let b = invoke::build_relation(&new_fs(), &app, &g, &root);
     let unknown: Vec<String> = b
         .routes
         .values()
@@ -565,10 +548,6 @@ fn unknown_bound() {
     );
 }
 
-/// Where an unknown URL comes from is found by resolving the expression's
-/// identifiers, not by its text: `next` is a search parameter, React state
-/// holds what an input event gave it, a page's props are the request; a member
-/// that is merely named `query` is none of these.
 #[test]
 fn unknown_sources() {
     let s = setup();
@@ -580,25 +559,19 @@ fn unknown_sources() {
         u[2].contains("sessionStorage.getItem('last') [storage]"),
         "{u:#?}"
     );
-    // The component's prop is bound at its JSX use, in the page.
     let p = sites_of(&s, "app/sources/page.tsx");
     assert_eq!(p.len(), 2, "{p:#?}");
-    // A page is called by the framework: its site is not a wrapper waiting for
-    // callers.
     assert!(p[0].contains("searchParams.u [request]"), "{p:#?}");
     assert!(p[1].ends_with("unknown call: pick('a')"), "{p:#?}");
     assert_eq!(s.rel.stats.unknown_sources["request"], 2);
     assert_eq!(s.rel.stats.unknown_sources["storage"], 2);
     assert_eq!(s.rel.stats.unknown_sources["input"], 1);
-    // What a function of unknown body returns is the code's.
     assert_eq!(s.rel.stats.unknown_sources["code"], 2);
     assert!(invoke::outside_input("call: x() [storage]"));
     assert!(!invoke::outside_input("member: client.query"));
     assert!(!invoke::outside_input("identifier: url [param]"));
 }
 
-/// Where the links and redirects of a route's closure lead: `kind route` lines,
-/// ` (wide)` for a target that only an arbitrary middleware prefix reaches.
 fn goes_to(s: &Setup, route: &str) -> Vec<String> {
     let mut v: Vec<String> = s.rel.routes[route]
         .iter()
@@ -616,10 +589,6 @@ fn goes_to(s: &Setup, route: &str) -> Vec<String> {
     v
 }
 
-/// The target of a link or a redirect is requested like a URL a spec names:
-/// where the middleware runs for it, it is matched behind the segment the
-/// middleware puts in front (`fixtures/frameworks/next-invoke-locale`: every
-/// page is under `/[locale]`).
 #[test]
 fn link_and_redirect_targets_behind_the_middleware_prefix() {
     let s = setup_of("next-invoke-locale");
@@ -631,7 +600,6 @@ fn link_and_redirect_targets_behind_the_middleware_prefix() {
         let v = goes_to(&s, route);
         assert!(!v.iter().any(|x| x == line), "{route}: {line} in {v:#?}");
     };
-    // `redirect('/login')` and `router.push('/login/verify')`.
     has(
         "app/[locale]/login/verify/page",
         "redirect app/[locale]/login/page",
@@ -640,9 +608,6 @@ fn link_and_redirect_targets_behind_the_middleware_prefix() {
         "app/[locale]/login/page",
         "navigation app/[locale]/login/verify/page",
     );
-    // A URL with an unknown part: by Next's precedence the poll page behind the
-    // locale; the page behind the fixed segment `embed` only if the middleware
-    // put `embed` there.
     has(
         "app/[locale]/new/page",
         "navigation app/[locale]/poll/[id]/page",
@@ -655,10 +620,7 @@ fn link_and_redirect_targets_behind_the_middleware_prefix() {
         "app/[locale]/new/page",
         "navigation app/embed/poll/[id]/page",
     );
-    // `<a href="/">` in the layout: the page of `/[locale]`, which the path alone
-    // names nowhere.
     has("app/[locale]/login/page", "navigation app/[locale]/page");
-    // The middleware's matcher leaves `/docs` alone: the path is matched as it is.
     let docs: Vec<_> = s.rel.routes["app/[locale]/page"]
         .iter()
         .filter(|i| i.url.as_deref() == Some("/docs/intro"))
@@ -668,8 +630,6 @@ fn link_and_redirect_targets_behind_the_middleware_prefix() {
         docs,
         [(Target::Route("app/docs/[slug]/page".into()), false)]
     );
-    // The middleware is a library's: its file has no redirect or rewrite of its
-    // own.
     assert!(s.rel.middleware.is_empty());
 }
 
@@ -686,9 +646,6 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-/// A middleware that builds its rewrite target from the request can send a
-/// request to any page: the targets by precedence stay, and wide targets, which
-/// could say nothing more, are not listed.
 #[test]
 fn no_wide_targets_under_a_middleware_whose_own_target_is_unknown() {
     let d = tempfile::tempdir().unwrap();
@@ -722,7 +679,6 @@ fn no_wide_targets_under_a_middleware_whose_own_target_is_unknown() {
             .unwrap()
             .contains("\"wide\"")
     );
-    // Without a matcher the middleware runs for `/docs` too.
     let home = goes_to(&s, "app/[locale]/page");
     assert!(
         home.iter().any(|x| x == "navigation app/docs/[slug]/page"),
@@ -730,8 +686,6 @@ fn no_wide_targets_under_a_middleware_whose_own_target_is_unknown() {
     );
 }
 
-/// A redirect in a function that a layout calls to load its data belongs to
-/// every route below the layout, and leads to the page behind the locale.
 #[test]
 fn a_redirect_in_a_layouts_loader() {
     let s = setup_of("next-invoke-locale");
@@ -750,7 +704,6 @@ fn a_redirect_in_a_layouts_loader() {
             assert!(v.iter().any(|x| x == line), "{route}: {line} not in {v:#?}");
         }
     }
-    // Not a route that does not load the loader.
     assert!(
         !goes_to(&s, "app/[locale]/new/page")
             .iter()
@@ -758,8 +711,6 @@ fn a_redirect_in_a_layouts_loader() {
     );
 }
 
-/// A wide target is marked in the stored relation and is no target for the
-/// build fingerprints.
 #[test]
 fn wide_targets_are_marked_and_left_out_of_the_build_relation() {
     use turborepo_trace_frameworks::nextjs::build::invokes::InvokeTarget;
@@ -785,14 +736,10 @@ fn wide_targets_are_marked_and_left_out_of_the_build_relation() {
         !targets.contains(&"app/embed/poll/[id]/page"),
         "{targets:#?}"
     );
-    // The app without a middleware has no wide target.
     let plain = serde_json::to_string(&setup().shared).unwrap();
     assert!(!plain.contains("\"wide\""));
 }
 
-/// A component that is given an `href` is a link: the app's own wrapper of
-/// `next/link` (it spreads its props, so its file names no URL) and a component
-/// of a package. The site is the element with the attribute.
 #[test]
 fn an_href_given_to_a_component_is_a_link() {
     let s = setup_of("next-invoke-locale");
@@ -802,12 +749,9 @@ fn an_href_given_to_a_component_is_a_link() {
             "7 navigation - [<a href>] -> /",
             "8 navigation - [<Link href>] -> /new",
             "9 navigation - [<Button href>] -> /login",
-            // `href="#help"` stays on the page: no site.
         ]
     );
     assert!(sites_of(&s, "components/link.tsx").is_empty());
-    // The layout renders the navigation: every page below it links to the new-poll
-    // page and to the login page.
     for route in ["app/[locale]/admin/users/page", "app/[locale]/page"] {
         let v = goes_to(&s, route);
         for line in [
@@ -817,6 +761,5 @@ fn an_href_given_to_a_component_is_a_link() {
             assert!(v.iter().any(|x| x == line), "{route}: {line} not in {v:#?}");
         }
     }
-    // A page that the layout is not above.
     assert!(goes_to(&s, "app/docs/[slug]/page").is_empty());
 }

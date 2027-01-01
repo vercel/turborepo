@@ -88,14 +88,10 @@ fn classify_error(err: &BuilderError) -> ErrorKind {
             ErrorKind::NoExtends
         }
         BuilderError::Validation { errors } => {
-            if errors.iter().any(|error| {
-                matches!(
-                    error,
-                    turborepo_config::Error::TurboJsonError(
-                        turborepo_turbo_json::Error::NoExtends { .. }
-                    )
-                )
-            }) {
+            if errors
+                .iter()
+                .any(|error| matches!(error, turborepo_turbo_json::Error::NoExtends { .. }))
+            {
                 ErrorKind::NoExtends
             } else {
                 ErrorKind::Other
@@ -166,7 +162,8 @@ fn observe_inheritance(
 ) -> Observation {
     let workspace = PackageName::from(workspace);
     let task_id = TaskId::try_from(task_id).unwrap();
-    match TaskInheritanceResolver::new(loader).resolve(&workspace) {
+    let resolver = ConfigResolver::new(ChainLoaderAdapter(loader), Validator::new());
+    match resolver.task_names(&workspace, &HashSet::new()) {
         Ok(tasks) => {
             let present = tasks.iter().any(|task| {
                 task.task() == task_id.task()
@@ -181,7 +178,10 @@ fn observe_inheritance(
                 Observation::absent()
             }
         }
-        Err(err) => Observation::error(&err),
+        Err(err) => {
+            let err: BuilderError = err.into();
+            Observation::error(&err)
+        }
     }
 }
 
@@ -248,8 +248,6 @@ fn assert_observation(case: &str, walker: &str, expected: Expected, actual: &Obs
     }
 }
 
-/// Records each walker's current answer over shared fixtures so a later
-/// migration has to decide which behavior to keep before an answer changes.
 #[test]
 fn test_extends_walkers_table() {
     let cases = vec![
@@ -364,11 +362,11 @@ fn test_extends_walkers_table() {
                     json!({"extends": ["//", "pkg-a"], "tasks": {"task-b": {}}}),
                 ),
             ],
-            existence: Expected::Present,
+            existence: Expected::Error(ErrorKind::CyclicExtends, "pkg-a -> pkg-b -> pkg-a"),
             definition: Expected::Error(ErrorKind::CyclicExtends, "pkg-a -> pkg-b -> pkg-a"),
-            inheritance: Expected::Present,
+            inheritance: Expected::Error(ErrorKind::CyclicExtends, "pkg-a -> pkg-b -> pkg-a"),
             last_cache: None,
-            diverges: true,
+            diverges: false,
         },
         Case {
             name: "missing_extends_target",
@@ -382,11 +380,11 @@ fn test_extends_walkers_table() {
                     json!({"extends": ["//", "missing-config"], "tasks": {}}),
                 ),
             ],
-            existence: Expected::Present,
+            existence: Expected::Error(ErrorKind::MissingTurboJsonExtends, "missing-config"),
             definition: Expected::Error(ErrorKind::MissingTurboJsonExtends, "missing-config"),
-            inheritance: Expected::Present,
+            inheritance: Expected::Error(ErrorKind::MissingTurboJsonExtends, "missing-config"),
             last_cache: None,
-            diverges: true,
+            diverges: false,
         },
         Case {
             name: "package_config_without_extends",
@@ -397,11 +395,11 @@ fn test_extends_walkers_table() {
                 ("//", json!({"tasks": {"build": {}}})),
                 ("app", json!({"extends": [], "tasks": {}})),
             ],
-            existence: Expected::Present,
+            existence: Expected::Error(ErrorKind::NoExtends, "NoExtends"),
             definition: Expected::Error(ErrorKind::NoExtends, "NoExtends"),
-            inheritance: Expected::Present,
+            inheritance: Expected::Error(ErrorKind::NoExtends, "NoExtends"),
             last_cache: None,
-            diverges: true,
+            diverges: false,
         },
         Case {
             name: "extends_false_without_inherited_task",

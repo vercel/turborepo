@@ -14,19 +14,12 @@ use crate::{ArchivePathRemap, format::generate_temp_path};
 
 const MANIFEST_VERSION: u32 = 2;
 
-/// Records the size, mtime, and mode of each file, every directory, and the
-/// target of each symlink in a cache archive's outputs, as they were on disk
-/// when the archive was saved or restored. Used to skip redundant writes on
-/// subsequent restores of the same hash, and to skip the restore entirely
-/// when every recorded entry still matches.
 #[derive(Debug, Serialize, Deserialize)]
-pub struct RestoreManifest {
+pub(crate) struct RestoreManifest {
     #[serde(default)]
     version: u32,
-    /// symlink path (relative to anchor) -> link target, in unix form, for
-    /// each entry in `files` with `is_symlink` set. Readers that predate
-    /// symlink entries see those as empty files that never match, so they
-    /// never treat a symlink as unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    anchor: Option<String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     link_targets: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -39,13 +32,11 @@ pub struct RestoreManifest {
     pub order: Vec<String>,
 }
 
-/// Returned by [`RestoreManifest::read_at_most`] for a manifest over the
-/// caller's size limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ManifestTooLarge;
+pub(crate) struct ManifestTooLarge;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub struct FileEntry {
+pub(crate) struct FileEntry {
     pub size: u64,
     pub mtime_nanos: i128,
     pub mode: u32,
@@ -60,6 +51,7 @@ impl Default for RestoreManifest {
     fn default() -> Self {
         Self {
             version: MANIFEST_VERSION,
+            anchor: None,
             link_targets: HashMap::new(),
             applied_remaps: BTreeMap::new(),
             files: HashMap::new(),
@@ -69,15 +61,20 @@ impl Default for RestoreManifest {
 }
 
 impl RestoreManifest {
-    pub fn new() -> Self {
-        Self::default()
+    pub(crate) fn for_anchor(anchor: &AbsoluteSystemPath) -> Self {
+        Self {
+            anchor: Some(anchor.as_str().to_owned()),
+            ..Self::default()
+        }
     }
 
-    /// Records every entry in `paths` (relative to `anchor`) as it currently
-    /// is on disk: regular files, directories, and symlinks.
+    pub(crate) fn matches_anchor(&self, anchor: &AbsoluteSystemPath) -> bool {
+        self.anchor.as_deref() == Some(anchor.as_str())
+    }
+
     #[cfg(test)]
-    pub fn from_disk(anchor: &AbsoluteSystemPath, paths: &[AnchoredSystemPathBuf]) -> Self {
-        let mut manifest = Self::new();
+    pub(crate) fn from_disk(anchor: &AbsoluteSystemPath, paths: &[AnchoredSystemPathBuf]) -> Self {
+        let mut manifest = Self::for_anchor(anchor);
         for path in paths {
             let disk_path = anchor.resolve(path);
             let key = path.to_unix().into_inner();
@@ -97,11 +94,7 @@ impl RestoreManifest {
         manifest
     }
 
-    /// Check if a file on disk matches the manifest entry.
-    /// Returns true only if the file exists and has the expected size,
-    /// mtime, and permissions matching what we recorded when we last
-    /// wrote it.
-    pub fn file_matches(&self, path: &str, disk_path: &AbsoluteSystemPath) -> bool {
+    pub(crate) fn file_matches(&self, path: &str, disk_path: &AbsoluteSystemPath) -> bool {
         let Some(expected) = self.files.get(path) else {
             return false;
         };
@@ -151,8 +144,7 @@ impl RestoreManifest {
         duration.as_nanos() as i128 == expected.mtime_nanos
     }
 
-    /// Record a file that was just written to disk.
-    pub fn record_file(
+    pub(crate) fn record_file(
         &mut self,
         path: String,
         disk_path: &AbsoluteSystemPath,
@@ -160,15 +152,18 @@ impl RestoreManifest {
         self.record_file_metadata(path, &disk_path.symlink_metadata()?)
     }
 
-    /// Record a file that was just written to disk, using metadata already
-    /// obtained for it (e.g. from the open file handle after the last write).
-    pub fn record_file_metadata(
+    pub(crate) fn record_file_metadata(
         &mut self,
         path: String,
         meta: &std::fs::Metadata,
     ) -> Result<(), Error> {
         let mtime_nanos = meta
-            .modified()?
+            .modified()
+            .map_err(|source| crate::cache_archive::Error::IO {
+                operation: "record_file_metadata",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?
             .duration_since(UNIX_EPOCH)
             .map_err(|e| Error::InvalidManifest(e.to_string()))?
             .as_nanos() as i128;
@@ -195,8 +190,7 @@ impl RestoreManifest {
         Ok(())
     }
 
-    /// Record a directory entry in the manifest.
-    pub fn record_dir(&mut self, path: String) {
+    pub(crate) fn record_dir(&mut self, path: String) {
         self.order.push(path.clone());
         self.files.insert(
             path,
@@ -210,8 +204,7 @@ impl RestoreManifest {
         );
     }
 
-    /// Record a symlink entry and its target in the manifest.
-    pub fn record_symlink(&mut self, path: String, target: &str) {
+    pub(crate) fn record_symlink(&mut self, path: String, target: &str) {
         self.link_targets
             .insert(path.clone(), target.into_unix().into_string());
         self.order.push(path.clone());
@@ -227,21 +220,16 @@ impl RestoreManifest {
         );
     }
 
-    pub fn record_remap(&mut self, archive_unix: String, disk_unix: String) {
+    pub(crate) fn record_remap(&mut self, archive_unix: String, disk_unix: String) {
         self.applied_remaps.insert(archive_unix, disk_unix);
     }
 
-    /// Check every file in the manifest against disk. If ALL match,
-    /// return the list of file paths (suitable for returning from fetch
-    /// without opening the tar). Returns None if any file is stale, if
-    /// the manifest predates recording every kind of entry, or if its
-    /// recorded remaps do not match `remap`.
-    pub fn validate_all(
+    pub(crate) fn validate_all(
         &self,
         anchor: &AbsoluteSystemPath,
         remap: &ArchivePathRemap,
     ) -> Option<Vec<turbopath::AnchoredSystemPathBuf>> {
-        if self.version != MANIFEST_VERSION {
+        if self.version != MANIFEST_VERSION || !self.matches_anchor(anchor) {
             return None;
         }
         if !self.applied_remaps.is_empty() {
@@ -257,9 +245,6 @@ impl RestoreManifest {
                 return None;
             }
         }
-        // Use the order vec when present so the returned list matches
-        // the original archive order. Fall back to HashMap keys for
-        // manifests written before order tracking was added.
         let keys: Vec<&str> = if self.order.len() == self.files.len() {
             self.order.iter().map(|s| s.as_str()).collect()
         } else {
@@ -285,20 +270,15 @@ impl RestoreManifest {
     }
 
     #[cfg(test)]
-    pub fn read(path: &AbsoluteSystemPath) -> Option<Self> {
+    pub(crate) fn read(path: &AbsoluteSystemPath) -> Option<Self> {
         let contents = std::fs::read_to_string(path.as_path()).ok()?;
         serde_json::from_str(&contents).ok()
     }
 
-    /// Like [`Self::read`], but returns `Err(ManifestTooLarge)` without
-    /// reading the file when it is larger than `max_bytes`.
-    pub fn read_at_most(
+    pub(crate) fn read_at_most(
         path: &AbsoluteSystemPath,
         max_bytes: u64,
     ) -> Result<Option<Self>, ManifestTooLarge> {
-        // The manifest comes from the checkout: it is opened as a regular file
-        // and read one byte past the limit, so a link to a stream is refused and
-        // a file that keeps growing is too large instead of read in full.
         let Ok(file) = turbopath::open_regular_file(path.as_path()) else {
             return Ok(None);
         };
@@ -313,21 +293,33 @@ impl RestoreManifest {
         Ok(serde_json::from_slice(&contents).ok())
     }
 
-    pub fn write_atomic(&self, path: &AbsoluteSystemPath) -> Result<(), Error> {
-        // A restored archive can leave a link in the cache directory, naming
-        // Git metadata as its target. A fresh name, created exclusively, is
-        // what keeps this write off that link.
+    pub(crate) fn write_atomic(&self, path: &AbsoluteSystemPath) -> Result<(), Error> {
         let tmp_path = generate_temp_path(path);
         let file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(tmp_path.as_path())?;
+            .open(tmp_path.as_path())
+            .map_err(|source| crate::cache_archive::Error::IO {
+                operation: "write_atomic",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         let mut writer = BufWriter::new(file);
         serde_json::to_writer(&mut writer, self)
             .map_err(|e| Error::InvalidManifest(e.to_string()))?;
-        std::io::Write::flush(&mut writer)?;
+        std::io::Write::flush(&mut writer).map_err(|source| crate::cache_archive::Error::IO {
+            operation: "write_atomic",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
         drop(writer);
-        std::fs::rename(tmp_path.as_path(), path.as_path())?;
+        std::fs::rename(tmp_path.as_path(), path.as_path()).map_err(|source| {
+            crate::cache_archive::Error::IO {
+                operation: "write_atomic",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            }
+        })?;
         Ok(())
     }
 }
@@ -348,7 +340,7 @@ mod tests {
         let link = anchor.join_component("link");
         link.symlink_to_file("a.txt")?;
         let manifest =
-            RestoreManifest::from_disk(anchor, &[AnchoredSystemPathBuf::from_raw("link")?]);
+            RestoreManifest::from_disk(anchor, &[AnchoredSystemPathBuf::try_from("link")?]);
         assert!(manifest.file_matches("link", &link));
 
         // `a.txt/` names the same path but is a broken link (ENOTDIR).

@@ -33,7 +33,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use turborepo_trace_core::{UncertaintyKind, fsx};
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 
 use crate::{
     recognizers::util::{Args, opt, opts},
@@ -52,31 +52,20 @@ pub fn recognizers() -> Vec<&'static dyn Recognizer> {
     vec![&ToxCli, &NoxCli]
 }
 
-/// An unknown substitution: an unknown shell variable, so the word is computed.
 const UNKNOWN: &str = "${__TOX_UNKNOWN}";
 
-/// A substitution or scan that stopped because its budget was spent.
 const TRUNC: &str = "${__TOX_TRUNCATED}";
 
-/// Bytes one substituted value may grow to.
 const MAX_SUBST_VALUE: usize = 1 << 20;
 
-/// Bytes of substituted text one environment may retain.
 const MAX_SUBST_TOTAL: usize = 4 << 20;
 
-/// Substitution steps and input bytes one environment may scan.
 const MAX_SUBST_WORK: usize = 2 << 20;
 
-/// Bytes of one continued Python expression or decorator.
 const MAX_PY_BYTES: usize = 1 << 20;
 
-/// Characters one Python scan may feed.
 const MAX_PY_WORK: usize = 2 << 20;
 
-/// Bracket and quote state for a Python expression read a line at a time.
-///
-/// [`paren_depth`] rescans the whole string. Continuation loops that called it
-/// on the growing expression were quadratic. This feeds each line once.
 #[derive(Debug)]
 pub(crate) struct PyCont {
     depth: i32,
@@ -97,8 +86,6 @@ impl PyCont {
         }
     }
 
-    /// Feeds `s` into the same bracket and quote rules as [`paren_depth`].
-    /// `false` once the byte or work budget is spent. State stops moving then.
     pub(crate) fn feed(&mut self, s: &str) -> bool {
         if self.over {
             return false;
@@ -148,9 +135,6 @@ impl SubstBudget {
         }
     }
 
-    /// Charges `n` bytes and one step. `false` when the per-value cap, the
-    /// cumulative cap, or the work cap would be exceeded. The caller must not
-    /// clone or append the value after `false`.
     fn charge(&mut self, n: usize) -> bool {
         if self.over || self.work == 0 || n > MAX_SUBST_VALUE || self.bytes < n {
             self.over = true;
@@ -220,13 +204,10 @@ pub(crate) fn ini_get<'a>(ini: &'a Ini, section: &str, key: &str) -> Option<&'a 
         .map(|(_, v)| v.as_str())
 }
 
-/// Splits `py38-django` into factors.
 fn factors(env: &str) -> Vec<&str> {
     env.split('-').collect()
 }
 
-/// Applies factor conditions: keeps lines whose `f1,f2-f3:` prefix matches
-/// `env` (and unconditional lines), with the prefix removed.
 fn factor_filter(value: &str, env: &str) -> Vec<String> {
     let fs = factors(env);
     let mut out = Vec::new();
@@ -255,7 +236,6 @@ fn factor_filter(value: &str, env: &str) -> Vec<String> {
     out
 }
 
-/// One environment's settings.
 #[derive(Clone, Debug, Default)]
 struct EnvCfg {
     commands: Vec<String>,
@@ -264,7 +244,6 @@ struct EnvCfg {
     setenv: Vec<(String, String)>,
     passenv: Vec<String>,
     skip_install: bool,
-    /// A substitution or env-list expansion exceeded its budget.
     truncated: bool,
 }
 
@@ -277,7 +256,6 @@ struct IniCx<'a> {
 }
 
 impl IniCx<'_> {
-    /// The value of `key` for this environment (env section, then `[testenv]`).
     fn get(&self, key: &str) -> Option<String> {
         let alt = key.replace('_', "");
         for sec in env_sections(self.ini, self.env)
@@ -312,7 +290,6 @@ impl IniCx<'_> {
                 return TRUNC.into();
             }
             let after = &rest[i + 1..];
-            // Nested braces (`{env:A:{env:B}}`) are rare: take up to the matching `}`.
             let mut d = 0;
             let mut end = None;
             for (j, c) in after.char_indices() {
@@ -344,8 +321,6 @@ impl IniCx<'_> {
         out
     }
 
-    /// Appends `piece` only when the per-value and cumulative budgets still
-    /// hold.
     fn push_piece(&self, out: &mut String, piece: &str) -> bool {
         if piece.is_empty() {
             return !self.budget.borrow().over;
@@ -494,8 +469,6 @@ impl IniCx<'_> {
     }
 }
 
-/// Sections that configure `env` (`testenv:env`, or a section whose brace
-/// expansion includes it).
 fn env_sections(ini: &Ini, env: &str) -> Vec<String> {
     ini.iter()
         .filter_map(|(s, _)| {
@@ -508,14 +481,10 @@ fn env_sections(ini: &Ini, env: &str) -> Vec<String> {
         .collect()
 }
 
-/// Expands `py{38,39}-{a,b}` and splits `a, b` / newline lists.
 fn expand_env_names(s: &str) -> Vec<String> {
     expand_env_names_limited(s).0
 }
 
-/// Expands env names. On a brace-budget miss the raw part is kept (so the
-/// section is not dropped) and the flag is set. A partial alternative list is
-/// not returned: that would silently drop names.
 fn expand_env_names_limited(s: &str) -> (Vec<String>, bool) {
     let mut out = Vec::new();
     let mut truncated = false;
@@ -537,7 +506,6 @@ fn expand_env_names_limited(s: &str) -> (Vec<String>, bool) {
     (out, truncated)
 }
 
-/// Splits on commas and newlines outside braces.
 fn split_env_list(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -563,11 +531,9 @@ fn split_env_list(s: &str) -> Vec<String> {
         .collect()
 }
 
-/// A tox configuration: the file and every environment's settings.
 struct ToxConfig {
     file: PathBuf,
     envs: Vec<(String, EnvCfg)>,
-    /// An env list or a substitution exceeded its budget.
     truncated: bool,
 }
 
@@ -621,7 +587,6 @@ fn ini_config(file: PathBuf, src: &str, dir: &Path) -> ToxConfig {
     }
 }
 
-/// Quotes one argument for a command line.
 fn quote(a: &str) -> String {
     if !a.is_empty()
         && a.bytes()
@@ -730,20 +695,18 @@ fn toml_config(file: PathBuf, t: &toml::Table, dir: &Path) -> ToxConfig {
     }
 }
 
-/// The tox configuration of `dir`: `tox.ini`, else `tox.toml`, else
-/// `pyproject.toml` `[tool.tox]` (native or `legacy_tox_ini`).
-fn tox_config(dir: &Path) -> Option<ToxConfig> {
+fn tox_config(fs: &Fsx, dir: &Path) -> Option<ToxConfig> {
     let ini = dir.join("tox.ini");
-    if let Ok(s) = fsx::read_to_string(&ini) {
+    if let Ok(s) = fs.read_to_string(&ini) {
         return Some(ini_config(ini, &s, dir));
     }
     let tt = dir.join("tox.toml");
-    if let Ok(s) = fsx::read_to_string(&tt) {
+    if let Ok(s) = fs.read_to_string(&tt) {
         let t: toml::Table = toml::from_str(&s).unwrap_or_default();
         return Some(toml_config(tt, &t, dir));
     }
     let pp = dir.join("pyproject.toml");
-    let s = fsx::read_to_string(&pp).ok()?;
+    let s = fs.read_to_string(&pp).ok()?;
     let t: toml::Table = toml::from_str(&s).ok()?;
     let tox = t.get("tool")?.get("tox")?.as_table()?;
     if let Some(legacy) = tox.get("legacy_tox_ini").and_then(|v| v.as_str()) {
@@ -766,7 +729,7 @@ impl TaskSource for Tox {
 
     fn discover(&self, cx: &SourceCx<'_>) -> Vec<DiscoveredTask> {
         let dir = &cx.package.dir;
-        let Some(cfg) = tox_config(dir) else {
+        let Some(cfg) = tox_config(cx.fs, dir) else {
             return Vec::new();
         };
         let rel = repo_rel(&cx.workspace.root, dir);
@@ -800,9 +763,9 @@ impl TaskSource for Tox {
                 }
             }
             t.spec.env.extend(e.passenv.iter().cloned());
-            requirements(&e.deps, dir, &mut t.spec);
+            requirements(cx.fs, &e.deps, dir, &mut t.spec);
             if !e.skip_install {
-                package_configs(dir, &mut t.spec);
+                package_configs(cx.fs, dir, &mut t.spec);
             }
             out.push(t);
         }
@@ -811,10 +774,7 @@ impl TaskSource for Tox {
     }
 }
 
-/// `deps` / `session.install` arguments: requirement and constraint files are
-/// inputs, local paths (`.`, `-e .`) the project configs, names toolchain
-/// packages.
-fn requirements(deps: &[String], dir: &Path, spec: &mut TaskSpec) {
+fn requirements(fs: &Fsx, deps: &[String], dir: &Path, spec: &mut TaskSpec) {
     let mut words: Vec<String> = Vec::new();
     for d in deps {
         words.extend(d.split_whitespace().map(str::to_string));
@@ -847,7 +807,7 @@ fn requirements(deps: &[String], dir: &Path, spec: &mut TaskSpec) {
         }
         if w == "." || w.starts_with("./") || w.starts_with("../") || w.starts_with('/') {
             let p = fsx::join(dir, w.split('[').next().unwrap_or(w));
-            package_configs(&p, spec);
+            package_configs(fs, &p, spec);
             continue;
         }
         let name: String = w
@@ -860,10 +820,10 @@ fn requirements(deps: &[String], dir: &Path, spec: &mut TaskSpec) {
     }
 }
 
-fn package_configs(dir: &Path, spec: &mut TaskSpec) {
+fn package_configs(fs: &Fsx, dir: &Path, spec: &mut TaskSpec) {
     for n in ["pyproject.toml", "setup.py", "setup.cfg"] {
         let p = dir.join(n);
-        if fsx::is_file(&p) {
+        if fs.is_file(&p) {
             spec.config(p);
         }
     }
@@ -902,7 +862,7 @@ impl Recognizer for ToxCli {
         let dir = match opt(&args, &["-c", "--conf"]).or_else(|| opt(&args, &["--root"])) {
             Some(c) => {
                 let p = cmd.path(c);
-                if fsx::is_dir(&p) {
+                if cx.fs.is_dir(&p) {
                     p
                 } else {
                     p.parent().unwrap_or(&cmd.cwd).to_path_buf()
@@ -921,7 +881,7 @@ impl Recognizer for ToxCli {
             || envs.iter().any(|e| e == "ALL")
             || !opts(&args, &["-m", "-f"]).is_empty()
         {
-            envs = tox_config(&dir)
+            envs = tox_config(cx.fs, &dir)
                 .map(|c| c.envs.into_iter().map(|(n, _)| n).collect())
                 .unwrap_or_default();
         }
@@ -979,8 +939,6 @@ pub fn scan_noxfile_inner(src: &str) -> (Vec<NoxSession>, bool) {
             i += 1;
             continue;
         }
-        // The decorator, possibly spanning lines. Quote and bracket depth advance
-        // with each line. The accumulated string is not rescanned.
         let mut cont = PyCont::new();
         if !cont.feed(t) {
             return (out, true);
@@ -1003,7 +961,6 @@ pub fn scan_noxfile_inner(src: &str) -> (Vec<NoxSession>, bool) {
         if cont.over() {
             return (out, true);
         }
-        // Further decorators, then `def name(`.
         while i < lines.len() && !lines[i].trim_start().starts_with("def ") {
             if !file.feed(lines[i]) {
                 return (out, true);
@@ -1048,7 +1005,6 @@ pub fn scan_noxfile_inner(src: &str) -> (Vec<NoxSession>, bool) {
     (out, file.over())
 }
 
-/// `name="x"` in a decorator.
 fn kwarg_str(deco: &str, key: &str) -> Option<String> {
     let i = deco.find(&format!("{key}="))?;
     if deco[..i]
@@ -1061,8 +1017,6 @@ fn kwarg_str(deco: &str, key: &str) -> Option<String> {
     py_string(deco[i + key.len() + 1..].trim_start()).map(|(s, _)| s)
 }
 
-/// A Python string literal at the start of `s` (with `r`/`b`/`u`/`f` prefixes):
-/// its value (`None` for an f-string with substitutions) and its length.
 pub(crate) fn py_string(s: &str) -> Option<(String, usize)> {
     let b = s.as_bytes();
     let mut i = 0;
@@ -1107,8 +1061,6 @@ pub(crate) fn py_string(s: &str) -> Option<(String, usize)> {
     None
 }
 
-/// The text of a call's arguments starting after `(` at `s[0..]`: up to the
-/// matching `)`.
 pub(crate) fn call_args(s: &str) -> Option<&str> {
     let b = s.as_bytes();
     let mut d = 0i32;
@@ -1116,7 +1068,6 @@ pub(crate) fn call_args(s: &str) -> Option<&str> {
     while j < b.len() {
         match b[j] {
             b'\'' | b'"' => {
-                // Skip the string.
                 let rest = &s[j..];
                 match py_string(rest) {
                     Some((_, n)) => {
@@ -1124,8 +1075,6 @@ pub(crate) fn call_args(s: &str) -> Option<&str> {
                         continue;
                     }
                     None => {
-                        // An f-string with substitutions or an unterminated string: skip to
-                        // the closing quote on this line.
                         let q = b[j];
                         j += 1;
                         while j < b.len() && b[j] != q && b[j] != b'\n' {
@@ -1154,7 +1103,6 @@ pub(crate) fn call_args(s: &str) -> Option<&str> {
     None
 }
 
-/// Splits call arguments on top-level commas.
 pub(crate) fn split_args(s: &str) -> Vec<&str> {
     let b = s.as_bytes();
     let mut out = Vec::new();
@@ -1181,7 +1129,6 @@ pub(crate) fn split_args(s: &str) -> Vec<&str> {
                 start = j + 1;
             }
             b'#' => {
-                // A comment: drop it from the current argument.
                 let end = s[j..].find('\n').map_or(s.len(), |e| j + e);
                 if d == 0 && s[start..j].trim().is_empty() {
                     start = end;
@@ -1218,7 +1165,6 @@ fn scan_body(name: &str, body: &str) -> NoxSession {
     let mut i = 0;
     let b = body.as_bytes();
     while i < b.len() {
-        // `session.<method>(`
         if body[i..].starts_with("session.")
             && (i == 0
                 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'.'))
@@ -1246,7 +1192,6 @@ fn scan_body(name: &str, body: &str) -> NoxSession {
                 }
             }
         }
-        // `helper(session` (not a method call on the session itself).
         if body[i..].starts_with("(session")
             && body[i + "(session".len()..]
                 .chars()
@@ -1296,7 +1241,7 @@ impl TaskSource for Nox {
     fn discover(&self, cx: &SourceCx<'_>) -> Vec<DiscoveredTask> {
         let dir = &cx.package.dir;
         let file = dir.join("noxfile.py");
-        let Ok(src) = fsx::read_to_string(&file) else {
+        let Ok(src) = cx.fs.read_to_string(&file) else {
             return Vec::new();
         };
         let rel = repo_rel(&cx.workspace.root, dir);
@@ -1345,7 +1290,7 @@ impl TaskSource for Nox {
                     }
                     "install" | "conda_install" => {
                         let lits: Vec<String> = c.args.iter().flatten().cloned().collect();
-                        requirements(&[lits.join(" ")], &cwd, &mut base.spec);
+                        requirements(cx.fs, &[lits.join(" ")], &cwd, &mut base.spec);
                         if c.args.iter().any(Option::is_none) {
                             base.spec.tool("pypi", "<computed>");
                         }
@@ -1423,8 +1368,6 @@ impl Recognizer for NoxCli {
         out.config(file.clone());
         let dir = file.parent().unwrap_or(&cmd.cwd).to_path_buf();
         let rel = repo_rel(cx.repo_root, &dir);
-        // Sessions: `-s a b`, `--session a`, `-e a` (positionals after -s up to the
-        // next option).
         let words: Vec<&str> = cmd.args().take_while(|w| *w != "--").collect();
         let mut names = Vec::new();
         let mut in_s = false;
@@ -1442,7 +1385,9 @@ impl Recognizer for NoxCli {
             }
         }
         if names.is_empty() {
-            names = fsx::read_to_string(&file)
+            names = cx
+                .fs
+                .read_to_string(&file)
                 .map(|s| scan_noxfile(&s).into_iter().map(|s| s.name).collect())
                 .unwrap_or_default();
         }

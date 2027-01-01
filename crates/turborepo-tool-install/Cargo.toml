@@ -12,7 +12,6 @@ concept = "The per-user store of installed tool trees and their shim environment
 workspace = true
 
 [features]
-# Cross-crate fixtures only. Consumers must enable this via dev-dependencies.
 test-support = []
 
 [dependencies]
@@ -44,7 +43,7 @@ sha2 = { workspace = true, features = ["asm"] }
 rustix = { workspace = true, features = ["fs", "process"] }
 
 [dev-dependencies]
-turborepo-tool-install = { path = ".", features = ["test-support"] }
+turborepo-tool-install = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 libc = { workspace = true }

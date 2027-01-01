@@ -16,7 +16,7 @@ use turborepo_run::opts::Ambient;
 
 /// Short-circuits `turbo login`, `link` and `unlink`, and makes `turbo setup`
 /// refuse, without touching the network or the store.
-pub const TEST_RUN_ENV_VAR: &str = "TURBO_TEST_RUN";
+pub(crate) const TEST_RUN_ENV_VAR: &str = "TURBO_TEST_RUN";
 const TURBO_TOKEN_ENV_VAR: &str = "TURBO_TOKEN";
 const TERM_ENV_VAR: &str = "TERM";
 const TERM_PROGRAM_ENV_VAR: &str = "TERM_PROGRAM";
@@ -106,7 +106,7 @@ impl Env {
     }
 
     /// The detected CI vendor, when running under a recognized CI provider.
-    pub fn ci_vendor(&self) -> Option<&'static Vendor> {
+    pub fn ci_vendor(&self) -> Option<Vendor> {
         Vendor::infer_in(|name| self.var(name).map(str::to_owned))
     }
 
@@ -120,7 +120,7 @@ impl Env {
     pub fn ambient(&self) -> Ambient {
         Ambient {
             has_turbo_token: self.has_turbo_token(),
-            ci_vendor_constant: self.ci_vendor().map(|vendor| vendor.constant),
+            ci_vendor_constant: self.ci_vendor().map(Vendor::constant),
         }
     }
 

@@ -1,5 +1,3 @@
-//! Cargo scope and affectedness planning from injected repository observations.
-//! No Cargo metadata process, Rust compiler, or assembled turbo binary is used.
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
 use std::{collections::HashMap, sync::Arc};
@@ -10,9 +8,8 @@ use turborepo_repository::{
     package_graph::{PackageGraph, PackageName},
     relationships::{DependencyKind, Relationship},
     toolchain::{
-        DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
-        DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId,
-        WorkspaceRoot,
+        DiscoveredPackage, DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor,
+        ToolchainId, WorkspaceRoot,
     },
 };
 use turborepo_scope::{
@@ -28,57 +25,63 @@ impl RepositoryContributor for ObservedCargoWorkspace {
         ToolchainId::RUST
     }
 
-    fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-        Box::pin(async move {
-            let package = |name: &str, relationships: Vec<Relationship>| {
-                DiscoveredPackage::package(
-                    Some(name.to_string()),
-                    self.0.join_components(&["crates", name, "Cargo.toml"]),
-                )
-                .with_native_relationships(relationships)
-            };
-            let packages = vec![
-                package(
-                    "app",
-                    vec![Relationship::internal("lib-a", DependencyKind::Production)],
-                ),
-                package(
-                    "lib-a",
-                    vec![Relationship::internal_input(
-                        "test-util",
-                        DependencyKind::Development,
-                    )],
-                ),
-                package(
+    fn discover_packages(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackages,
+        turborepo_repository::toolchain::Error,
+    > {
+        let package = |name: &str, relationships: Vec<Relationship>| {
+            DiscoveredPackage::package(
+                Some(name.to_string()),
+                self.0.join_components(&["crates", name, "Cargo.toml"]),
+            )
+            .with_native_relationships(relationships)
+        };
+        let packages = vec![
+            package(
+                "app",
+                vec![Relationship::internal("lib-a", DependencyKind::Production)],
+            ),
+            package(
+                "lib-a",
+                vec![Relationship::internal_input(
                     "test-util",
-                    vec![Relationship::internal("lib-a", DependencyKind::Production)],
-                ),
-                DiscoveredPackage::aggregate(
-                    "rust-workspace".to_string(),
-                    self.0.join_component("Cargo.toml"),
-                )
-                .with_native_relationships(
-                    ["app", "lib-a", "test-util"]
-                        .into_iter()
-                        .map(|name| Relationship::internal(name, DependencyKind::Production))
-                        .collect(),
-                ),
-            ];
-            Ok(DiscoveredPackages::new(
-                packages,
-                vec![WorkspaceRoot::new("cargo", self.0.clone())],
-            ))
-        })
+                    DependencyKind::Development,
+                )],
+            ),
+            package(
+                "test-util",
+                vec![Relationship::internal("lib-a", DependencyKind::Production)],
+            ),
+            DiscoveredPackage::aggregate(
+                "rust-workspace".to_string(),
+                self.0.join_component("Cargo.toml"),
+            )
+            .with_native_relationships(
+                ["app", "lib-a", "test-util"]
+                    .into_iter()
+                    .map(|name| Relationship::internal(name, DependencyKind::Production))
+                    .collect(),
+            ),
+        ];
+        Ok(DiscoveredPackages::new(
+            packages,
+            vec![WorkspaceRoot::new("cargo", self.0.clone())],
+        ))
     }
 
-    fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-        Box::pin(async move {
-            let discovery = self.discover_packages().await?;
-            Ok(DiscoveredPackageScopes::from_full_observation(
-                discovery.packages(),
-                discovery.workspace_roots(),
-            ))
-        })
+    fn discover_package_scopes(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackageScopes,
+        turborepo_repository::toolchain::Error,
+    > {
+        let discovery = self.discover_packages()?;
+        Ok(DiscoveredPackageScopes::from_full_observation(
+            discovery.packages(),
+            discovery.workspace_roots(),
+        ))
     }
 }
 
@@ -105,7 +108,7 @@ fn graph(root: &AbsoluteSystemPath) -> PackageGraph {
         .build()
         .unwrap()
         .block_on(
-            PackageGraph::builder_optional(root, None)
+            turborepo_javascript::graph_builder_optional(root, None)
                 .with_package_jsons(Some(HashMap::new()))
                 .with_contributor(Arc::new(ObservedCargoWorkspace(root.to_owned())))
                 .build(),

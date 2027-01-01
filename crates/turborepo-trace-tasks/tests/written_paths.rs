@@ -1,8 +1,3 @@
-//! Absolute paths written by a task command: each is taken from the command's
-//! own source, recorded once, and bounded in number instead of costing a scan
-//! of the growing path list or the command text per argument.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -11,12 +6,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use turborepo_trace_core::Fsx;
 use turborepo_trace_tasks::{
     registry::{Budget, Recognition, RecognizeCx, registry},
     shell,
     spec::TaskSpec,
 };
+
+fn test_fs() -> &'static turborepo_trace_core::Fsx {
+    Box::leak(Box::new(turborepo_trace_core::Fsx::default()))
+}
 
 fn recognize_with(
     script: &str,
@@ -24,7 +22,9 @@ fn recognize_with(
 ) -> (Recognition, TaskSpec, Duration) {
     let dir = std::env::temp_dir();
     let cmd = shell::parse(script, &dir, &env).commands.remove(0);
+    let __ws_25 = turborepo_trace_tasks::sources::Workspace::from_roots(&dir, Vec::<String>::new());
     let cx = RecognizeCx {
+        workspace: &__ws_25,
         repo_root: &dir,
         package_root: &dir,
         env: &env,
@@ -32,7 +32,7 @@ fn recognize_with(
         scripts: &[],
         depth: 0,
         budget: &Budget::default(),
-        fs: &Fsx,
+        fs: test_fs(),
     };
     let mut out = TaskSpec::default();
     let start = Instant::now();
@@ -46,9 +46,6 @@ fn recognize(script: &str) -> (Recognition, TaskSpec, Duration) {
     recognize_with(script, BTreeMap::new())
 }
 
-/// A script with tens of thousands of distinct absolute arguments must stay
-/// linear in its text: the command text is not scanned per argument and the
-/// written paths are not searched linearly per argument.
 #[test]
 fn many_absolute_arguments_stay_bounded() {
     const ARGS: usize = 30_000;
@@ -82,8 +79,6 @@ fn many_absolute_arguments_stay_bounded() {
     );
 }
 
-/// Paths past the written-path bound may be files of any package: the fallback
-/// covers the repository, not just the task's own package.
 #[test]
 fn exhausted_written_paths_cover_the_whole_repository() {
     let repo = Path::new("/repo");
@@ -95,7 +90,9 @@ fn exhausted_written_paths_cover_the_whole_repository() {
     }
     script.push_str(" /app/packages/shared/data.json");
     let cmd = shell::parse(&script, &app, &env).commands.remove(0);
+    let __ws_95 = turborepo_trace_tasks::sources::Workspace::from_roots(repo, Vec::<String>::new());
     let cx = RecognizeCx {
+        workspace: &__ws_95,
         repo_root: repo,
         package_root: &app,
         env: &env,
@@ -103,7 +100,7 @@ fn exhausted_written_paths_cover_the_whole_repository() {
         scripts: &[],
         depth: 0,
         budget: &Budget::default(),
-        fs: &Fsx,
+        fs: test_fs(),
     };
     let mut out = TaskSpec::default();
     let rep = registry().recognize(&cmd, &cx, &mut out);
@@ -125,9 +122,6 @@ fn exhausted_written_paths_cover_the_whole_repository() {
     );
 }
 
-/// The same path written several ways by one command is recorded once; a path
-/// the command did not spell out, but produced by expanding a variable or
-/// tilde, is not recorded as written.
 #[test]
 fn written_paths_are_deduplicated_and_explicit() {
     let (_, out, _) = recognize("cat /outside/a /outside/a --out=/outside/a");

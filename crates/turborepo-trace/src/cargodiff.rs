@@ -1,21 +1,14 @@
-//! A workspace dependency is a template, not a dependency of every member.
-//! Keep the changed manifest as a file: only the implicit workspace links and
-//! resolution inputs of members that do not inherit the changed keys can go.
-
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
 };
 
 use turbopath::{MAX_CONFIG_FILE_BYTES, read_regular_file_bounded};
+use turborepo_scm::GitBase;
 use turborepo_trace_graph::{Change, ChangeKind, GraphView, NodeId, Patch, RefKind};
 use turborepo_trace_lang_rust::manifest::{Manifest, local_dependency_changes};
 use turborepo_trace_store::Graph;
 
-use crate::lockdiff::Git;
-
-/// `Patch::cut` removes every base edge between the two files. An explicit
-/// read, including `include_str!`, must survive alongside the Cargo links.
 fn implicit_reader(g: &Graph, n: NodeId, workspace: NodeId) -> Option<NodeId> {
     let mut member = None;
     let mut inherited = false;
@@ -38,7 +31,7 @@ pub(crate) fn spare(
     root: &Path,
     g: &Graph,
     changes: &[Change],
-    git: Option<&Git>,
+    git: Option<&GitBase>,
     compared_features: bool,
     patch: &mut Patch,
 ) -> Vec<(String, Vec<NodeId>)> {
@@ -70,7 +63,6 @@ pub(crate) fn spare(
         else {
             continue;
         };
-        // Without a Cargo plan the member edits can change unified features.
         if changed.len() > 1 && (path != "Cargo.toml" || !compared_features) {
             continue;
         }
@@ -82,7 +74,6 @@ pub(crate) fn spare(
             };
             let unaffected = members.entry(member).or_insert_with(|| {
                 let path = g.path(member);
-                // A changed member may have inherited the key at the base.
                 if changed.contains(path) {
                     return false;
                 }

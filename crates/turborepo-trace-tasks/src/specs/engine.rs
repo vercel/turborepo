@@ -88,7 +88,6 @@ impl Recognizer for SpecRecognizer {
             cfg_failed: false,
             values: HashMap::new(),
         };
-        // Select the rules.
         let (rules, load_config) = if !s.sub.is_empty() {
             let w0 = pos.first().map_or("", String::as_str);
             let w0 = match &s.subcommand_split {
@@ -124,7 +123,7 @@ impl Recognizer for SpecRecognizer {
             run.args.drain(..n);
             (rules, true)
         } else {
-            match s.variant.iter().find(|v| run.all(&v.when)) {
+            match s.variant.iter().find(|v| run.all(&v.when, out)) {
                 Some(v) => (v.rules.as_slice(), v.config),
                 None if s.variant.is_empty() => (&[][..], true),
                 None => return Recognition::Ignored,
@@ -151,7 +150,6 @@ impl SpecRecognizer {
     }
 }
 
-/// `Full` unless uncertainties were added since `before`.
 fn finish(out: &TaskSpec, before: usize) -> Recognition {
     if out.uncertainties.len() > before {
         Recognition::Partial
@@ -160,13 +158,6 @@ fn finish(out: &TaskSpec, before: usize) -> Recognition {
     }
 }
 
-/// A value item: a string, the directory it is relative to, and the config
-/// objects that enclose it (outermost first), for `${key}` templates and
-/// `base_field`.
-///
-/// The enclosing objects are shared with the walked config, so an item costs
-/// one pointer per enclosing object however large the config is, rather than a
-/// copy of it per value.
 #[derive(Clone, Debug)]
 struct Item {
     text: String,
@@ -179,7 +170,6 @@ impl Item {
         fsx::join(&self.base, &self.text)
     }
 
-    /// The string `key` of the nearest enclosing object that has it.
     fn lookup(&self, key: &str) -> Option<String> {
         self.scope
             .iter()
@@ -188,37 +178,27 @@ impl Item {
     }
 }
 
-/// The located config.
 struct Cfg {
     dir: PathBuf,
     value: Option<Rc<ConfigVal>>,
 }
 
-/// One command being interpreted.
 struct Run<'a> {
     spec: &'a ToolSpec,
     cmd: &'a Command,
     cx: &'a RecognizeCx<'a>,
-    /// Flags (canonical name, value).
     flags: Vec<(String, Option<String>)>,
-    /// Positionals after the subcommand.
     args: Vec<String>,
-    /// The subcommand.
     sub: String,
     cfg: Option<Cfg>,
-    /// A config-level uncertainty was reported (no further "missing field"
-    /// reports).
     cfg_failed: bool,
     values: HashMap<String, Rc<Vec<Item>>>,
 }
 
-/// What walking a key path found.
 #[derive(Default)]
 struct Walk {
     items: Vec<Item>,
-    /// Non-static parts: (concrete path, reason).
     unknown: Vec<(String, String)>,
-    /// Missing keys of iterated elements (concrete paths).
     missing: Vec<String>,
 }
 
@@ -230,8 +210,6 @@ impl Run<'_> {
             .map_or(self.spec.id.as_str(), |c| c.label.as_str())
     }
 
-    /// The directory that becomes a membership when something is not statically
-    /// known.
     fn ctx_dir(&self) -> PathBuf {
         self.cfg
             .as_ref()
@@ -247,18 +225,57 @@ impl Run<'_> {
             .collect()
     }
 
-    fn holds(&self, cond: &str) -> bool {
-        cond.split('|').any(|c| match c {
-            "@args" => !self.args.is_empty(),
-            f => {
-                let c = self.spec.canonical(f);
-                self.flags.iter().any(|(n, _)| n == c)
+    fn holds(&mut self, cond: &str, out: &mut TaskSpec) -> bool {
+        let spec = self.spec;
+        for c in cond.split('|') {
+            if c == "@args" {
+                if !self.args.is_empty() {
+                    return true;
+                }
+                continue;
             }
-        })
+            if let Some(prog) = c.strip_prefix("@program=") {
+                if self.cmd.program_name() == Some(prog) {
+                    return true;
+                }
+                continue;
+            }
+            if let Some(name) = c.strip_prefix("@empty=") {
+                if self.value(name, out).is_empty() {
+                    return true;
+                }
+                continue;
+            }
+            if let Some(name) = c.strip_prefix("@present=") {
+                if !self.value(name, out).is_empty() {
+                    return true;
+                }
+                continue;
+            }
+            let canon = spec.canonical(c).to_string();
+            if self.flags.iter().any(|(n, _)| n == &canon) {
+                return true;
+            }
+        }
+        false
     }
 
-    fn all(&self, conds: &[String]) -> bool {
-        conds.iter().all(|c| self.holds(c))
+    fn all(&mut self, conds: &[String], out: &mut TaskSpec) -> bool {
+        for c in conds {
+            if !self.holds(c, out) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn any(&mut self, conds: &[String], out: &mut TaskSpec) -> bool {
+        for c in conds {
+            if self.holds(c, out) {
+                return true;
+            }
+        }
+        false
     }
 
     fn load_config(&mut self, out: &mut TaskSpec) {
@@ -279,7 +296,7 @@ impl Run<'_> {
                 let mut found = None;
                 while let Some(x) = d {
                     let names: Vec<&str> = c.names.iter().map(String::as_str).collect();
-                    found = fsx::first_existing(x, &names);
+                    found = self.cx.fs.first_existing(x, &names);
                     if found.is_some() || x == self.cx.repo_root {
                         break;
                     }
@@ -289,13 +306,13 @@ impl Run<'_> {
             }
             None => {
                 let names: Vec<&str> = c.names.iter().map(String::as_str).collect();
-                fsx::first_existing(&search_dir, &names)
+                self.cx.fs.first_existing(&search_dir, &names)
             }
         };
         let (dir, value) = match located {
             Some(p) => {
                 let dir = dir_of(&p);
-                let v = config::load(&p, out);
+                let v = config::load(self.cx.fs, &p, out);
                 if v.is_none()
                     && let Some(m) = &c.unreadable
                 {
@@ -306,9 +323,9 @@ impl Run<'_> {
             }
             None => {
                 let from_pkg = c.package_key.as_ref().and_then(|k| {
-                    let pj = find_up(cwd, "package.json", Some(self.cx.repo_root))?;
+                    let pj = find_up(self.cx.fs, cwd, "package.json", Some(self.cx.repo_root))?;
                     out.config(pj.clone());
-                    let v = crate::sources::read_json(&pj)?
+                    let v = crate::sources::read_json(self.cx.fs, &pj)?
                         .get(k)
                         .map(config::from_json)?;
                     Some((dir_of(&pj), v))
@@ -347,7 +364,6 @@ impl Run<'_> {
         });
     }
 
-    /// The items of value `name` (evaluated once).
     fn value(&mut self, name: &str, out: &mut TaskSpec) -> Rc<Vec<Item>> {
         if let Some(v) = self.values.get(name) {
             return v.clone();
@@ -358,7 +374,9 @@ impl Run<'_> {
             base: base.to_path_buf(),
             scope: Vec::new(),
         };
-        let items = if name == "@args" {
+        let items = if name == "@cwd" {
+            vec![item(".", &cwd)]
+        } else if name == "@args" {
             self.args.iter().map(|a| item(a, &cwd)).collect()
         } else if name.starts_with('-') {
             self.flag_values(name)
@@ -374,19 +392,67 @@ impl Run<'_> {
         v
     }
 
+    fn render_value(&mut self, text: &str, out: &mut TaskSpec) -> Option<String> {
+        let mut rendered = String::new();
+        let mut rest = text;
+        while let Some(i) = rest.find("${") {
+            rendered.push_str(&rest[..i]);
+            let after = &rest[i + 2..];
+            let Some(j) = after.find('}') else {
+                rendered.push_str(&rest[i..]);
+                return Some(rendered);
+            };
+            let inner = &after[..j];
+            let (name, def) = match inner.split_once(":-") {
+                Some((n, d)) => (n, Some(d)),
+                None => (inner, None),
+            };
+            let items = if name == "@args"
+                || name == "@cwd"
+                || name.starts_with('-')
+                || self.spec.values.contains_key(name)
+            {
+                self.value(name, out)
+            } else {
+                return None;
+            };
+            match items.first().map(|it| it.text.as_str()) {
+                Some(v) if !v.is_empty() => rendered.push_str(v),
+                _ => rendered.push_str(def?),
+            }
+            rest = &after[j + 1..];
+        }
+        rendered.push_str(rest);
+        Some(rendered)
+    }
+
     fn eval(&mut self, name: &str, vs: &ValueSpec, out: &mut TaskSpec) -> Vec<Item> {
         let cwd = self.cmd.cwd.clone();
         let ctx = self.ctx_dir();
-        let mut items: Vec<Item> = vs
-            .flag
-            .iter()
-            .flat_map(|f| self.flag_values(f))
-            .map(|v| Item {
-                text: v.to_string(),
-                base: cwd.clone(),
-                scope: Vec::new(),
-            })
-            .collect();
+        let mut items: Vec<Item> = if vs.one && !vs.flag.is_empty() {
+            let names: Vec<&str> = vs.flag.iter().map(|f| self.spec.canonical(f)).collect();
+            self.flags
+                .iter()
+                .find(|(n, _)| names.contains(&n.as_str()))
+                .and_then(|(_, v)| v.as_deref())
+                .map(|v| Item {
+                    text: v.to_string(),
+                    base: cwd.clone(),
+                    scope: Vec::new(),
+                })
+                .into_iter()
+                .collect()
+        } else {
+            vs.flag
+                .iter()
+                .flat_map(|f| self.flag_values(f))
+                .map(|v| Item {
+                    text: v.to_string(),
+                    base: cwd.clone(),
+                    scope: Vec::new(),
+                })
+                .collect()
+        };
         let mut uncertain = false;
         let mut report = |w: Walk, items: &mut Vec<Item>, out: &mut TaskSpec, label: &str| {
             for (p, r) in w.unknown {
@@ -423,12 +489,22 @@ impl Run<'_> {
                 report(w, &mut items, out, &label);
             }
         }
-        // `package.json` is read (and recorded) even when an earlier source wins.
+        if items.is_empty()
+            && let Some(n) = vs.pos
+            && let Some(a) = self.args.get(n)
+            && !a.is_empty()
+        {
+            items.push(Item {
+                text: a.clone(),
+                base: cwd.clone(),
+                scope: Vec::new(),
+            });
+        }
         if let Some(k) = &vs.pkg
-            && let Some(pj) = find_up(&cwd, "package.json", Some(self.cx.repo_root))
+            && let Some(pj) = find_up(self.cx.fs, &cwd, "package.json", Some(self.cx.repo_root))
         {
             out.config(pj.clone());
-            if let Some(j) = crate::sources::read_json(&pj) {
+            if let Some(j) = crate::sources::read_json(self.cx.fs, &pj) {
                 let w = self.walk(&Rc::new(config::from_json(&j)), k, &dir_of(&pj), vs);
                 if items.is_empty() {
                     report(w, &mut items, out, "package.json");
@@ -440,7 +516,7 @@ impl Run<'_> {
                 Some(b) => {
                     let first = self.value(b, out).first().map(Item::path);
                     match first {
-                        Some(p) if fsx::is_dir(&p) => p,
+                        Some(p) if self.cx.fs.is_dir(&p) => p,
                         Some(p) => dir_of(&p),
                         None => cwd.clone(),
                     }
@@ -455,12 +531,23 @@ impl Run<'_> {
                 })
             };
             match &vs.default {
-                Some(Default::One(d)) => push(d),
+                Some(Default::One(d)) => {
+                    if let Some(rendered) = self.render_value(d, out)
+                        && !rendered.is_empty()
+                    {
+                        push(&rendered);
+                    }
+                }
                 Some(Default::Candidates(cs)) => {
-                    let found = cs
+                    let cs: Vec<String> = cs
                         .iter()
-                        .position(|c| fsx::exists(&fsx::join(&base, c.trim_end_matches('/'))));
-                    // Missing candidates before the one used are probes.
+                        .filter_map(|c| self.render_value(c, out))
+                        .collect();
+                    let found = cs.iter().position(|c| {
+                        self.cx
+                            .fs
+                            .exists(&fsx::join(&base, c.trim_end_matches('/')))
+                    });
                     for c in &cs[..found.unwrap_or(cs.len())] {
                         let p = fsx::join(&base, c.trim_end_matches('/'));
                         if c.ends_with('/') {
@@ -475,6 +562,31 @@ impl Run<'_> {
                     }
                 }
                 None => {}
+            }
+        }
+        for it in &mut items {
+            if let Some(sep) = &vs.first_sep {
+                it.text = it.text.split(sep.as_str()).next().unwrap_or("").to_string();
+            }
+            if vs.lowercase {
+                it.text = it.text.to_lowercase();
+            }
+        }
+        if vs.one {
+            items.truncate(1);
+        }
+        if let Some(suffix) = &vs.dir_if {
+            for it in &mut items {
+                if it.text.ends_with(suffix.as_str()) {
+                    let p = fsx::join_written_at(Some(self.cx.repo_root), &it.base, &it.text);
+                    it.text = dir_of(&p).to_string_lossy().into_owned();
+                }
+            }
+        }
+        if vs.absolute {
+            for it in &mut items {
+                let p = fsx::join_written_at(Some(self.cx.repo_root), &it.base, &it.text);
+                it.text = p.to_string_lossy().into_owned();
             }
         }
         if vs.base.is_some() {
@@ -494,7 +606,6 @@ impl Run<'_> {
         items
     }
 
-    /// Walks key path `path` of `v`; strings are relative to `base`.
     fn walk(&self, v: &Rc<ConfigVal>, path: &str, base: &Path, vs: &ValueSpec) -> Walk {
         let mut w = Walk::default();
         let segs = parse_path(path).unwrap_or_default();
@@ -653,7 +764,7 @@ impl Run<'_> {
             }
             RuleRef::Rule(r) => r,
         };
-        if !self.all(&r.when) || r.unless.iter().any(|c| self.holds(c)) {
+        if !self.all(&r.when, out) || self.any(&r.unless, out) {
             return;
         }
         let spec = self.spec;
@@ -676,7 +787,27 @@ impl Run<'_> {
             "uncertain" => {
                 if let Some(k) = crate::spec::parse_kind(arg) {
                     let d = r.detail.as_deref().unwrap_or_default();
-                    out.uncertain(k, d.replace("{sub}", &self.sub));
+                    let d = d.replace("{sub}", &self.sub);
+                    if let Some(on) = r.on.as_deref() {
+                        let items = self.value(on, out);
+                        for it in items.iter() {
+                            unknown(out, &self.path_of(it), k, d.clone());
+                        }
+                    } else {
+                        out.uncertain(k, d);
+                    }
+                }
+            }
+            "go_module" => {
+                let items = self.value(arg, out);
+                for it in items.iter() {
+                    let dir = self.path_of(it);
+                    crate::recognizers::run::go_module_configs(
+                        self.cx.fs,
+                        &dir,
+                        self.cx.repo_root,
+                        out,
+                    );
                 }
             }
             "scan" | "toolchain" => {
@@ -697,9 +828,22 @@ impl Run<'_> {
             _ => {
                 let items = self.value(arg, out);
                 for it in items.iter() {
+                    if let Some(suffix) = &r.suffix
+                        && !it.text.ends_with(suffix.as_str())
+                    {
+                        continue;
+                    }
                     self.apply_item(role, r, it, &ctx, read_outputs, out);
                 }
             }
+        }
+    }
+
+    fn path_of(&self, it: &Item) -> PathBuf {
+        if it.base == self.cmd.cwd {
+            self.cmd.path(&it.text)
+        } else {
+            fsx::join_written_at(Some(self.cx.repo_root), &it.base, &it.text)
         }
     }
 
@@ -718,6 +862,9 @@ impl Run<'_> {
             path = path.join(j);
         }
         match role {
+            "input" if r.suffix.is_some() => {
+                out.input(self.path_of(it));
+            }
             "input" => {
                 let role = if r.code {
                     PathRole::Code
@@ -726,16 +873,58 @@ impl Run<'_> {
                 };
                 let reason = r.reason.clone().unwrap_or_else(|| format!("{id} input"));
                 let glob = r.glob.as_deref().unwrap_or("**");
-                add_location(&it.base, &it.text, role, glob, &reason, ctx, out);
+                add_location(
+                    self.cx.fs, &it.base, &it.text, role, glob, &reason, ctx, out,
+                );
             }
             "membership" => {
                 let reason = r.reason.clone().unwrap_or_else(|| id.to_string());
                 out.membership(path, r.glob.as_deref().unwrap_or("**"), reason);
             }
             "config" => add_code_config(&path, out),
+            "go_package" => {
+                let path = self.path_of(it);
+                let is_file = it.text.ends_with(".go") && !self.cx.fs.is_dir(&path);
+                let dir = if is_file { dir_of(&path) } else { path.clone() };
+                let mut exclude = Vec::new();
+                if let Some(suffix) = &r.generated {
+                    let outp = if is_file {
+                        let s = path.to_string_lossy();
+                        PathBuf::from(format!("{}{suffix}", s.trim_end_matches(".go")))
+                    } else {
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        path.join(format!("{name}{suffix}"))
+                    };
+                    if let Ok(rel) = outp.strip_prefix(&dir) {
+                        exclude.push(rel.to_string_lossy().replace('\\', "/"));
+                    }
+                    out.output(outp);
+                } else {
+                    for o in &out.outputs {
+                        if let Ok(rel) = o.path.strip_prefix(&dir) {
+                            exclude.push(rel.to_string_lossy().replace('\\', "/"));
+                        }
+                    }
+                }
+                out.entry(dir.clone(), crate::spec::EntryLang::Go);
+                out.memberships.push(crate::spec::Membership {
+                    dir,
+                    pattern: "*.go".into(),
+                    exclude,
+                    reason: "go package".into(),
+                    data: false,
+                    own: false,
+                });
+            }
             "env" => out.env.push(it.text.clone()),
             "run" => {
-                let parsed = crate::shell::parse(&it.text, &it.base, self.cx.env);
+                let mut parsed = crate::shell::parse(&it.text, &it.base, self.cx.env);
+                for c in &mut parsed.commands {
+                    c.repo_root = Some(self.cx.repo_root.to_path_buf());
+                }
                 if parsed.expansion_budget_exhausted {
                     out.membership(
                         self.cx.repo_root.to_path_buf(),
@@ -749,6 +938,15 @@ impl Run<'_> {
                 }
             }
             "output" => {
+                let mut output_path = if r.raw && Path::new(&it.text).is_absolute() {
+                    PathBuf::from(&it.text)
+                } else {
+                    self.path_of(it)
+                };
+                if let Some(j) = &r.join {
+                    output_path = output_path.join(j);
+                }
+                let path = output_path;
                 let glob = r.glob.as_deref().map(|g| render(g, it));
                 if let Some(reason) = read_outputs {
                     out.membership(path, glob.as_deref().unwrap_or("**"), reason);
@@ -784,8 +982,6 @@ impl Run<'_> {
     }
 }
 
-/// Expands `${key}` / `${key:-default}` with the item's enclosing config
-/// objects.
 fn render(t: &str, it: &Item) -> String {
     let mut out = String::new();
     let mut rest = t;
@@ -827,7 +1023,6 @@ pub fn env_refs(s: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use turborepo_trace_core::Fsx;
 
     use super::*;
     use crate::registry::Budget;
@@ -846,7 +1041,6 @@ mod tests {
         );
     }
 
-    /// Engine features the fixture snapshots do not reach.
     #[test]
     fn interprets_a_spec() {
         let spec = SpecRecognizer::parse(
@@ -883,7 +1077,9 @@ check = [{ use = "write", read_outputs = "gen outputs" }]
         let run = |line: &str| {
             let env = std::collections::BTreeMap::new();
             let cmd = crate::shell::parse(line, &dir, &env).commands.remove(0);
+            let __ws_883 = crate::sources::Workspace::from_roots(&dir, Vec::<String>::new());
             let cx = RecognizeCx {
+                workspace: &__ws_883,
                 repo_root: &dir,
                 package_root: &dir,
                 env: &env,
@@ -891,7 +1087,7 @@ check = [{ use = "write", read_outputs = "gen outputs" }]
                 scripts: &[],
                 depth: 0,
                 budget: &Budget::default(),
-                fs: &Fsx,
+                fs: crate::test_fs(),
             };
             let mut out = TaskSpec::default();
             let r = spec.recognize(&cmd, &cx, &mut out);
@@ -906,7 +1102,6 @@ check = [{ use = "write", read_outputs = "gen outputs" }]
         };
         let (r, out, outputs) = run("gen build");
         assert_eq!(r, Recognition::Full);
-        // No default candidate exists: both are probes, the directory as a membership.
         assert_eq!(out.inputs, [dir.join("schema.x")]);
         assert_eq!(out.memberships[0].dir, dir.join("schema"));
         assert_eq!(out.memberships[0].pattern, "**/*.x");
@@ -926,6 +1121,139 @@ check = [{ use = "write", read_outputs = "gen outputs" }]
         assert_eq!(r, Recognition::Partial);
         assert_eq!(out.uncertainties[0].detail, "gen nope");
         assert_eq!(run("gen").0, Recognition::Ignored);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn converted_go_generators() {
+        use crate::spec::{EntryLang, Toolchain};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tt-spec-go-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let color = dir.join("color");
+        let ej = dir.join("ej");
+        std::fs::create_dir_all(&color).unwrap();
+        std::fs::create_dir_all(&ej).unwrap();
+        std::fs::write(dir.join("go.mod"), "module x\n").unwrap();
+        std::fs::write(dir.join("go.sum"), "").unwrap();
+        std::fs::write(color.join("color.go"), "package color\n").unwrap();
+        std::fs::write(ej.join("model.go"), "package ej\n").unwrap();
+
+        let spec = |id: &str| {
+            crate::specs::specs()
+                .iter()
+                .find(|s| s.id == id)
+                .unwrap_or_else(|| panic!("spec `{id}`"))
+        };
+        let run = |id: &str, cwd: &std::path::Path, line: &str| {
+            let env = std::collections::BTreeMap::new();
+            let cmd = crate::shell::parse(line, cwd, &env).commands.remove(0);
+            let __ws = crate::sources::Workspace::from_roots(&dir, Vec::<String>::new());
+            let cx = RecognizeCx {
+                workspace: &__ws,
+                repo_root: &dir,
+                package_root: cwd,
+                env: &env,
+                task_name: None,
+                scripts: &[],
+                depth: 0,
+                budget: &Budget::default(),
+                fs: crate::test_fs(),
+            };
+            let mut out = TaskSpec::default();
+            let r = spec(id).recognize(&cmd, &cx, &mut out);
+            out.normalize();
+            (r, out)
+        };
+
+        let (r, out) = run("stringer", &color, "stringer -type=Color,Shade");
+        assert_eq!(r, Recognition::Full);
+        assert_eq!(
+            out.outputs.iter().map(|o| &o.path).collect::<Vec<_>>(),
+            [&color.join("color_string.go")]
+        );
+        assert_eq!(
+            out.entries,
+            [crate::spec::TaskEntry {
+                path: color.clone(),
+                lang: EntryLang::Go
+            }]
+        );
+        assert_eq!(out.memberships.len(), 1);
+        assert_eq!(out.memberships[0].dir, color);
+        assert_eq!(out.memberships[0].pattern, "*.go");
+        assert_eq!(out.memberships[0].exclude, ["color_string.go"]);
+        assert_eq!(out.memberships[0].reason, "go package");
+        assert!(out.configs.contains(&dir.join("go.mod")));
+        assert!(out.configs.contains(&dir.join("go.sum")));
+        assert_eq!(
+            out.toolchain,
+            [Toolchain {
+                ecosystem: "go".into(),
+                name: "golang.org/x/tools/cmd/stringer".into()
+            }]
+        );
+
+        let (r, out) = run("stringer", &color, "enumer -type Color");
+        assert_eq!(r, Recognition::Full);
+        assert_eq!(out.outputs[0].path, color.join("color_enumer.go"));
+        assert_eq!(out.toolchain[0].name, "github.com/dmarkham/enumer");
+
+        let (r, out) = run("stringer", &color, "stringer");
+        assert_eq!(r, Recognition::Partial);
+        assert!(out.outputs.is_empty());
+        assert!(out.entries.is_empty());
+        assert_eq!(out.uncertainties[0].detail, "`stringer` without -type");
+        assert!(
+            out.memberships
+                .iter()
+                .any(|m| m.dir == color && m.pattern == "**")
+        );
+
+        let (r, out) = run("easyjson", &ej, "easyjson -all model.go");
+        assert_eq!(r, Recognition::Full);
+        assert_eq!(
+            out.outputs.iter().map(|o| &o.path).collect::<Vec<_>>(),
+            [&ej.join("model_easyjson.go")]
+        );
+        assert_eq!(out.memberships[0].dir, ej);
+        assert_eq!(out.memberships[0].exclude, ["model_easyjson.go"]);
+        assert_eq!(
+            out.toolchain,
+            [Toolchain {
+                ecosystem: "go".into(),
+                name: "github.com/mailru/easyjson/easyjson".into()
+            }]
+        );
+
+        let (r, out) = run(
+            "easyjson",
+            &ej,
+            "easyjson -output_filename named.go model.go",
+        );
+        assert_eq!(r, Recognition::Full);
+        assert_eq!(
+            out.outputs.iter().map(|o| &o.path).collect::<Vec<_>>(),
+            [&ej.join("named.go")]
+        );
+        assert_eq!(out.memberships[0].exclude, ["named.go"]);
+
+        let (r, out) = run("easyjson", &ej, "easyjson");
+        assert_eq!(r, Recognition::Partial);
+        assert!(out.outputs.is_empty());
+        assert_eq!(out.uncertainties[0].detail, "easyjson without inputs");
+        assert!(
+            out.memberships
+                .iter()
+                .any(|m| m.dir == ej && m.pattern == "**")
+        );
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

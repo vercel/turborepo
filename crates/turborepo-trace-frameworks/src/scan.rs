@@ -10,6 +10,7 @@ use turborepo_trace_core::lexkit::{EscapeRules, decode};
 use turborepo_trace_lang_js::{
     Dialect,
     lexer::{Lexer, TokKind, Token},
+    mocks::{self, MockRole},
 };
 
 /// What a runner call does with its module argument.
@@ -25,6 +26,9 @@ pub enum CallKind {
     /// Loads the real module (`jest.requireActual`, `vi.importActual`,
     /// `jest.createMockFromModule`).
     RequireActual,
+    /// A computed member access on a runner object whose method is not known
+    /// (`jest[name]('./a')`): it may replace a module or load the real one.
+    Computed,
     /// `jest.enableAutomock()`.
     EnableAutomock,
 }
@@ -54,17 +58,12 @@ pub struct Scanned {
 }
 
 fn classify(object: &str, method: &str) -> Option<CallKind> {
-    Some(match (object, method) {
-        ("jest", "mock" | "doMock" | "setMock" | "unstable_mockModule") => CallKind::Mock,
-        ("jest", "requireMock") => CallKind::RequireMock,
-        ("jest", "requireActual" | "createMockFromModule" | "genMockFromModule") => {
-            CallKind::RequireActual
-        }
-        ("jest", "enableAutomock") => CallKind::EnableAutomock,
-        ("vi", "mock" | "doMock") => CallKind::Mock,
-        ("vi", "importMock") => CallKind::RequireMock,
-        ("vi", "importActual") => CallKind::RequireActual,
-        _ => return None,
+    Some(match mocks::find_api(object, method)?.role {
+        MockRole::Replace | MockRole::ReplaceLate => CallKind::Mock,
+        MockRole::Actual => CallKind::RequireActual,
+        MockRole::MockOf => CallKind::RequireMock,
+        MockRole::Automock => CallKind::EnableAutomock,
+        MockRole::Unmock | MockRole::AutomockOff | MockRole::Registry => return None,
     })
 }
 
@@ -75,11 +74,7 @@ pub fn scan(src: &[u8], dialect: Dialect, objects: &[&str], pragma: &str) -> Sca
         environment: environment_pragma(src, pragma),
         ..Scanned::default()
     };
-    // Cheap prefilter.
-    if !objects
-        .iter()
-        .any(|o| memfind(src, format!("{o}.").as_bytes()))
-    {
+    if !objects.iter().any(|o| mentions_runner(src, o)) {
         return out;
     }
     let mut lx = Lexer::new(src, dialect);
@@ -105,22 +100,49 @@ pub fn scan(src: &[u8], dialect: Dialect, objects: &[&str], pragma: &str) -> Sca
         if i > 0 && matches!(toks[i - 1].kind, TokKind::Dot | TokKind::OptChain) {
             continue;
         }
-        let (Some(d), Some(m), Some(lp)) = (toks.get(i + 1), toks.get(i + 2), toks.get(i + 3))
-        else {
-            continue;
-        };
-        if d.kind != TokKind::Dot || m.kind != TokKind::Ident || lp.kind != TokKind::LParen {
-            continue;
-        }
-        let method = String::from_utf8_lossy(text(m)).into_owned();
-        let Some(kind) = classify(obj, &method) else {
-            continue;
-        };
         let start = t.start as usize;
         line += src[line_at..start].iter().filter(|b| **b == b'\n').count() as u32;
         line_at = start;
-        // The first argument: a literal, or `import('x')` (vitest).
-        let mut j = i + 4;
+        let (method, call) = match mocks::bracket_access(src, &toks, i) {
+            mocks::Bracket::Known { api, paren } => (api.method.to_owned(), paren),
+            mocks::Bracket::Loose { name, .. } => {
+                out.calls.push(RunnerCall {
+                    call: format!("{obj}['{name}']"),
+                    kind: CallKind::Computed,
+                    request: None,
+                    factory: false,
+                    line,
+                });
+                continue;
+            }
+            mocks::Bracket::Hazard => {
+                out.calls.push(RunnerCall {
+                    call: format!("{obj}[...]"),
+                    kind: CallKind::Computed,
+                    request: None,
+                    factory: false,
+                    line,
+                });
+                continue;
+            }
+            mocks::Bracket::UnknownLiteral => continue,
+            mocks::Bracket::No => {
+                let (Some(d), Some(m), Some(lp)) =
+                    (toks.get(i + 1), toks.get(i + 2), toks.get(i + 3))
+                else {
+                    continue;
+                };
+                if d.kind != TokKind::Dot || m.kind != TokKind::Ident || lp.kind != TokKind::LParen
+                {
+                    continue;
+                }
+                (String::from_utf8_lossy(text(m)).into_owned(), i + 3)
+            }
+        };
+        let Some(kind) = classify(obj, &method) else {
+            continue;
+        };
+        let mut j = call + 1;
         let request = match toks.get(j) {
             Some(a) if matches!(a.kind, TokKind::Str | TokKind::Template) => {
                 j += 1;
@@ -156,7 +178,9 @@ pub fn scan(src: &[u8], dialect: Dialect, objects: &[&str], pragma: &str) -> Sca
                 line,
             });
         } else if !(kind == CallKind::Mock
-            && toks.get(i + 4).is_some_and(|a| a.kind == TokKind::RParen))
+            && toks
+                .get(call + 1)
+                .is_some_and(|a| a.kind == TokKind::RParen))
         {
             out.calls.push(RunnerCall {
                 call: format!("{obj}.{method}"),
@@ -180,8 +204,6 @@ pub fn file_snapshots(src: &[u8], dialect: Dialect) -> Vec<(Option<String>, u32)
     if !memfind(src, NAME) {
         return out;
     }
-    // One pass: the call and the three tokens after it, and the line counted
-    // on from the call before.
     let mut lx = Lexer::new(src, dialect);
     let mut window: std::collections::VecDeque<Token> =
         std::collections::VecDeque::with_capacity(4);
@@ -210,7 +232,6 @@ pub fn file_snapshots(src: &[u8], dialect: Dialect) -> Vec<(Option<String>, u32)
             line += src[counted..at].iter().filter(|b| **b == b'\n').count() as u32;
             counted = at;
         }
-        // A literal first argument that is the whole argument.
         let path = match (window.get(1), window.get(2)) {
             (Some(a), Some(end))
                 if matches!(a.kind, TokKind::Str | TokKind::Template)
@@ -229,6 +250,31 @@ pub fn file_snapshots(src: &[u8], dialect: Dialect) -> Vec<(Option<String>, u32)
 
 fn memfind(h: &[u8], n: &[u8]) -> bool {
     h.windows(n.len()).any(|w| w == n)
+}
+
+fn mentions_runner(src: &[u8], object: &str) -> bool {
+    let bytes = object.as_bytes();
+    if bytes.is_empty() {
+        return true;
+    }
+    let mut from = 0;
+    while from + bytes.len() <= src.len() {
+        let Some(rel) = src[from..].windows(bytes.len()).position(|w| w == bytes) else {
+            return false;
+        };
+        let mut after = from + rel + bytes.len();
+        while src.get(after).is_some_and(|b| b.is_ascii_whitespace()) {
+            after += 1;
+        }
+        if src
+            .get(after)
+            .is_some_and(|b| matches!(b, b'.' | b'[' | b'?'))
+        {
+            return true;
+        }
+        from += rel + 1;
+    }
+    false
 }
 
 /// The value of `@<pragma> value` in the leading comments of `src`.
@@ -298,7 +344,6 @@ mod tests {
                 (None, 7),
             ]
         );
-        // Many calls on many lines: each has its own line.
         let many = "expect(x).toMatchFileSnapshot('./s.txt');\n".repeat(20_000);
         let found = file_snapshots(many.as_bytes(), Dialect::TS);
         assert_eq!(found.len(), 20_000);
@@ -370,5 +415,119 @@ jest.unstable_mockModule('esm-thing', () => ({}));
             environment_pragma(b"const a = 1; // @jest-environment x", "jest-environment"),
             None
         );
+    }
+
+    #[test]
+    fn bracket_access_calls() {
+        let only = scan(
+            b"jest['requireActual']('./a');\n",
+            Dialect::TS,
+            &["jest"],
+            "jest-environment",
+        );
+        assert_eq!(only.calls.len(), 1);
+        assert_eq!(only.calls[0].kind, CallKind::RequireActual);
+        assert_eq!(only.calls[0].request.as_deref(), Some("./a"));
+
+        let utilities = scan(
+            b"jest['fn']();\nvi['spyOn'](obj, 'method');\n",
+            Dialect::TS,
+            &["jest", "vi"],
+            "jest-environment",
+        );
+        assert!(utilities.calls.is_empty(), "{:?}", utilities.calls);
+
+        let src = br#"import { a } from './a';
+jest.mock('./a', () => ({}));
+jest['requireActual']('./a');
+jest?.["requireMock"]('./b');
+jest['unmock']('./c');
+jest[name]('./d');
+jest['mock']('./e', () => ({}));
+"#;
+        let s = scan(src, Dialect::TS, &["jest"], "jest-environment");
+        let got: Vec<_> = s
+            .calls
+            .iter()
+            .map(|c| {
+                (
+                    c.call.as_str(),
+                    c.kind,
+                    c.request.as_deref(),
+                    c.factory,
+                    c.line,
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("jest.mock", CallKind::Mock, Some("./a"), true, 2),
+                (
+                    "jest.requireActual",
+                    CallKind::RequireActual,
+                    Some("./a"),
+                    false,
+                    3
+                ),
+                (
+                    "jest.requireMock",
+                    CallKind::RequireMock,
+                    Some("./b"),
+                    false,
+                    4
+                ),
+                ("jest[...]", CallKind::Computed, None, false, 6),
+                ("jest.mock", CallKind::Mock, Some("./e"), true, 7),
+            ]
+        );
+
+        let src = b"import { b } from './b';\nvi.mock('./b', () => ({}));\nvi[\"importActual\"]('./b');\n";
+        let s = scan(src, Dialect::TS, &["vi"], "vitest-environment");
+        let got: Vec<_> = s
+            .calls
+            .iter()
+            .map(|c| (c.call.as_str(), c.kind, c.request.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("vi.mock", CallKind::Mock, Some("./b")),
+                ("vi.importActual", CallKind::RequireActual, Some("./b")),
+            ]
+        );
+    }
+
+    #[test]
+    fn classify_reads_the_shared_table() {
+        for api in mocks::MOCK_APIS.iter() {
+            let want = match api.role {
+                MockRole::Replace | MockRole::ReplaceLate => Some(CallKind::Mock),
+                MockRole::Actual => Some(CallKind::RequireActual),
+                MockRole::MockOf => Some(CallKind::RequireMock),
+                MockRole::Automock => Some(CallKind::EnableAutomock),
+                MockRole::Unmock | MockRole::AutomockOff | MockRole::Registry => None,
+            };
+            assert_eq!(
+                classify(api.object, api.method),
+                want,
+                "{}.{}",
+                api.object,
+                api.method
+            );
+        }
+    }
+
+    #[test]
+    fn the_vitest_alias_and_automock_off() {
+        let src = b"vitest.mock('./a');\nvitest.importActual('./b');\nvitest.doUnmock('./c');\n";
+        let s = scan(src, Dialect::TS, &["vitest"], "vitest-environment");
+        assert_eq!(s.calls.len(), 2);
+        assert_eq!(s.calls[0].kind, CallKind::Mock);
+        assert_eq!(s.calls[1].kind, CallKind::RequireActual);
+        let src = b"jest.disableAutomock();\njest.enableAutomock();\n";
+        let s = scan(src, Dialect::TS, &["jest"], "jest-environment");
+        assert_eq!(s.calls.len(), 1);
+        assert_eq!(s.calls[0].kind, CallKind::EnableAutomock);
     }
 }

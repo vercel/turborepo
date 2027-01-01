@@ -1,20 +1,10 @@
-//! Foundational change knowledge for watch and affectedness.
-//!
-//! Repository knowledge projects package ownership. Ecosystems contribute
-//! immutable observations about membership/resolution triggers and ignored
-//! byproduct prefixes. Core owns subscriptions, coalescing, and publication.
-//!
-//! JavaScript change facts are projected from repository knowledge plus the
-//! active package manager. Native ecosystems contribute observations with
-//! their package discovery result.
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use turbopath::{AnchoredSystemPath, AnchoredSystemPathBuf};
 
 use crate::{
     external_resolution::ExternalResolutionDomainId, knowledge::RepositoryKnowledge,
-    package_manager::PackageManager, toolchain::WatchSpec,
+    package_manager::JsPackageManager, toolchain::WatchSpec,
 };
 
 /// One repository-root-relative file that can change external dependency
@@ -39,26 +29,14 @@ impl ResolutionFile {
     }
 }
 
-/// Immutable change facts for the repository.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChangeKnowledge {
-    /// Manifest file names that can change package membership wherever they
-    /// appear (e.g. `package.json` for JavaScript).
     membership_file_names: Vec<String>,
-    /// Manifest names whose changes require full package rediscovery.
     rediscovery_file_names: Vec<String>,
-    /// Repo-root-relative unix paths that can change package membership
-    /// (e.g. workspace configuration files).
     membership_paths: Vec<String>,
-    /// Native definition/resolution paths whose changes require rediscovery.
     rediscovery_paths: Vec<String>,
-    /// Repo-root-relative resolution files (e.g. lockfiles) paired with the
-    /// external-resolution domain that owns each file.
     resolution_files: Vec<ResolutionFile>,
-    /// Repo-root-relative directory prefixes containing ecosystem byproducts
-    /// that must not feed watch loops.
     ignore_prefixes: Vec<String>,
-    /// Package identity → repo-relative unix directory for ownership.
     package_directories: BTreeMap<String, String>,
 }
 
@@ -131,7 +109,7 @@ impl ChangeObservation {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum Error {
+pub enum Error {
     #[error("invalid change observation file name {0:?}")]
     InvalidFileName(String),
     #[error("invalid change observation path {0:?}")]
@@ -147,10 +125,9 @@ pub(crate) enum Error {
 }
 
 impl ChangeKnowledge {
-    /// Project package.json change facts and compose validated native facts.
     pub(crate) fn build(
         knowledge: &RepositoryKnowledge,
-        package_manager: Option<&PackageManager>,
+        package_manager: Option<&JsPackageManager>,
         native: Vec<ChangeObservation>,
     ) -> Result<Self, Error> {
         let mut membership_file_names = Vec::new();
@@ -168,7 +145,7 @@ impl ChangeKnowledge {
                     .to_anchored_system_path_buf();
                 resolution_files.push(ResolutionFile::new(
                     path,
-                    crate::package_graph::javascript::RESOLUTION_DOMAIN.clone(),
+                    crate::package_graph::JAVASCRIPT_RESOLUTION_DOMAIN.clone(),
                 ));
                 membership_paths.extend(
                     package_manager
@@ -295,10 +272,13 @@ impl ChangeKnowledge {
 mod tests {
     use turbopath::AbsoluteSystemPathBuf;
 
+    static CARGO_RESOLUTION_DOMAIN: crate::external_resolution::ExternalResolutionDomainId =
+        crate::external_resolution::ExternalResolutionDomainId::from_static("cargo");
+
     use super::*;
     use crate::{
         knowledge::{PackageScopeObservation, ScopeKind, WorkspaceRootObservation},
-        package_manager::PackageManager,
+        package_manager::JsPackageManager,
         toolchain::{ToolchainId, WorkspaceRoot},
     };
 
@@ -352,31 +332,32 @@ mod tests {
     fn javascript_includes_package_json_and_lockfile() {
         let knowledge = javascript_repository();
         let change =
-            ChangeKnowledge::build(&knowledge, Some(&PackageManager::Npm), Vec::new()).unwrap();
+            ChangeKnowledge::build(&knowledge, Some(&JsPackageManager::npm()), Vec::new()).unwrap();
         assert_eq!(change.membership_file_names(), ["package.json"]);
         assert_eq!(
             change.resolution_files(),
             [resolution_file(
                 "package-lock.json",
-                &crate::package_graph::javascript::RESOLUTION_DOMAIN
+                &crate::package_graph::JAVASCRIPT_RESOLUTION_DOMAIN
             )]
         );
         assert!(change.package_directories().contains_key("web"));
         let watch = change.to_watch_spec();
         assert!(watch.definition_file_names.is_empty());
-        assert!(watch.definition_paths.is_empty()); // npm has no workspace config path
+        assert!(watch.definition_paths.is_empty());
     }
 
     #[test]
     fn pnpm_workspace_config_projects_into_watch_spec() {
         let knowledge = javascript_repository();
         let change =
-            ChangeKnowledge::build(&knowledge, Some(&PackageManager::Pnpm), Vec::new()).unwrap();
+            ChangeKnowledge::build(&knowledge, Some(&JsPackageManager::pnpm()), Vec::new())
+                .unwrap();
         assert_eq!(
             change.resolution_files(),
             [resolution_file(
                 "pnpm-lock.yaml",
-                &crate::package_graph::javascript::RESOLUTION_DOMAIN
+                &crate::package_graph::JAVASCRIPT_RESOLUTION_DOMAIN
             )]
         );
         let watch = change.to_watch_spec();
@@ -393,9 +374,9 @@ mod tests {
         let knowledge = javascript_repository();
         let change = ChangeKnowledge::build(
             &knowledge,
-            Some(&PackageManager::Aube {
-                lockfile: Box::new(PackageManager::Pnpm9),
-            }),
+            Some(&JsPackageManager::aube(
+                JsPackageManager::pnpm9().lockfile_format(),
+            )),
             Vec::new(),
         )
         .unwrap();
@@ -436,7 +417,7 @@ mod tests {
         .unwrap();
 
         let change =
-            ChangeKnowledge::build(&knowledge, Some(&PackageManager::Npm), Vec::new()).unwrap();
+            ChangeKnowledge::build(&knowledge, Some(&JsPackageManager::npm()), Vec::new()).unwrap();
         assert_eq!(change.membership_file_names(), ["package.json"]);
         assert!(change.package_directories().contains_key("web"));
     }
@@ -445,17 +426,14 @@ mod tests {
     fn native_observations_do_not_require_matching_scope_provenance() {
         let observation = ChangeObservation::new()
             .with_rediscovery_file_name("Cargo.toml")
-            .with_resolution_file("Cargo.lock", crate::cargo::RESOLUTION_DOMAIN.clone())
+            .with_resolution_file("Cargo.lock", CARGO_RESOLUTION_DOMAIN.clone())
             .with_ignore_prefix("target");
         let change = ChangeKnowledge::build(&empty_repository(), None, vec![observation]).unwrap();
 
         assert_eq!(change.membership_file_names(), ["Cargo.toml"]);
         assert_eq!(
             change.resolution_files(),
-            [resolution_file(
-                "Cargo.lock",
-                &crate::cargo::RESOLUTION_DOMAIN
-            )]
+            [resolution_file("Cargo.lock", &CARGO_RESOLUTION_DOMAIN)]
         );
         assert_eq!(change.ignore_prefixes(), ["target"]);
     }
@@ -464,14 +442,14 @@ mod tests {
     fn change_facts_preserve_core_resolution_priority_and_deduplicate() {
         let cargo = ChangeObservation::new()
             .with_rediscovery_file_name("Cargo.toml")
-            .with_resolution_file("Cargo.lock", crate::cargo::RESOLUTION_DOMAIN.clone());
+            .with_resolution_file("Cargo.lock", CARGO_RESOLUTION_DOMAIN.clone());
         let duplicate = ChangeObservation::new()
-            .with_resolution_file("Cargo.lock", crate::cargo::RESOLUTION_DOMAIN.clone())
+            .with_resolution_file("Cargo.lock", CARGO_RESOLUTION_DOMAIN.clone())
             .with_rediscovery_file_name("Cargo.toml");
 
         let change = ChangeKnowledge::build(
             &javascript_repository(),
-            Some(&PackageManager::Npm),
+            Some(&JsPackageManager::npm()),
             vec![cargo, duplicate],
         )
         .unwrap();
@@ -485,9 +463,9 @@ mod tests {
             [
                 resolution_file(
                     "package-lock.json",
-                    &crate::package_graph::javascript::RESOLUTION_DOMAIN
+                    &crate::package_graph::JAVASCRIPT_RESOLUTION_DOMAIN
                 ),
-                resolution_file("Cargo.lock", &crate::cargo::RESOLUTION_DOMAIN),
+                resolution_file("Cargo.lock", &CARGO_RESOLUTION_DOMAIN),
             ]
         );
     }
@@ -495,7 +473,7 @@ mod tests {
     #[test]
     fn conflicting_resolution_file_owners_are_rejected() {
         let first = ChangeObservation::new()
-            .with_resolution_file("Cargo.lock", crate::cargo::RESOLUTION_DOMAIN.clone());
+            .with_resolution_file("Cargo.lock", CARGO_RESOLUTION_DOMAIN.clone());
         let second = ChangeObservation::new()
             .with_resolution_file("Cargo.lock", ExternalResolutionDomainId::new("other"));
 
@@ -509,7 +487,7 @@ mod tests {
         for observation in [
             ChangeObservation::new().with_rediscovery_file_name("../Cargo.toml"),
             ChangeObservation::new()
-                .with_resolution_file("../Cargo.lock", crate::cargo::RESOLUTION_DOMAIN.clone()),
+                .with_resolution_file("../Cargo.lock", CARGO_RESOLUTION_DOMAIN.clone()),
             ChangeObservation::new()
                 .with_resolution_file("Cargo.lock", ExternalResolutionDomainId::new("")),
             ChangeObservation::new().with_ignore_prefix(""),

@@ -1,12 +1,10 @@
-use std::{any::Any, str::FromStr};
+use std::{any::Any, str::FromStr, sync::Arc};
 
 use semver::Version;
-use serde::Deserialize;
 
 use crate::Lockfile;
 
-mod de;
-mod fast_parse;
+mod parse;
 mod ser;
 
 type Map<K, V> = std::collections::BTreeMap<K, V>;
@@ -22,8 +20,8 @@ pub enum Error {
          its size can hold"
     )]
     Expands { spent: usize, limit: usize },
-    #[error("Unable to convert to structured syml: {0}")]
-    SymlStructure(#[from] serde_json::Error),
+    #[error("Unable to convert from json: {0}")]
+    InvalidEntry(String),
     #[error("Unexpected non-utf8 yarn.lock")]
     NonUTF8(#[from] std::str::Utf8Error),
 }
@@ -33,8 +31,7 @@ pub struct Yarn1Lockfile {
     inner: Map<String, Entry>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 struct Entry {
     name: Option<String>,
     version: String,
@@ -57,21 +54,13 @@ impl FromStr for Yarn1Lockfile {
     type Err = super::Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        // Single-pass fast path for the machine-generated subset; the nom
-        // parser below is the parser of record and handles everything the
-        // fast path declines.
-        if let Some(inner) = fast_parse::parse(s) {
-            return Ok(Self { inner });
-        }
-        tracing::debug!("yarn1 fast parse declined, using general parser");
-        let value = de::parse_syml(s)?;
-        let inner = serde_json::from_value(value)?;
+        let inner = parse::parse(s)?;
         Ok(Self { inner })
     }
 }
 
 impl Lockfile for Yarn1Lockfile {
-    #[tracing::instrument(skip(self, _workspace_path))]
+    #[tracing::instrument(skip_all)]
     fn resolve_package(
         &self,
         _workspace_path: &str,
@@ -90,7 +79,7 @@ impl Lockfile for Yarn1Lockfile {
         Ok(None)
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(skip_all)]
     fn all_dependencies(
         &self,
         key: &str,
@@ -153,8 +142,6 @@ impl Lockfile for Yarn1Lockfile {
 
     fn global_change(&self, other: &dyn Lockfile) -> bool {
         let any_other = other as &dyn Any;
-        // Downcast returns none if the concrete type doesn't match
-        // if the types don't match then we changed package managers
         any_other.downcast_ref::<Self>().is_none()
     }
 
@@ -197,11 +184,6 @@ impl Lockfile for Yarn1Lockfile {
     }
 }
 
-/// Proves per-edge workspace independence for the shared closure DP.
-///
-/// yarn1 resolution never consults the workspace: `resolve_package` ignores
-/// its workspace argument entirely and resolves purely from the lockfile's
-/// `name@specifier` keys, so every edge is globally uniform by construction.
 struct Yarn1EdgeResolver<'a> {
     lockfile: &'a Yarn1Lockfile,
 }
@@ -218,12 +200,6 @@ impl crate::TransitiveEdgeResolver for Yarn1EdgeResolver<'_> {
     }
 }
 
-pub fn yarn_subgraph(contents: &[u8], packages: &[String]) -> Result<Vec<u8>, crate::Error> {
-    let lockfile = Yarn1Lockfile::from_bytes(contents)?;
-    let pruned_lockfile = lockfile.subgraph(&[], packages)?;
-    pruned_lockfile.encode()
-}
-
 impl Entry {
     fn dependency_entries(&self) -> impl Iterator<Item = (String, String)> + '_ {
         self.dependencies
@@ -236,13 +212,7 @@ impl Entry {
 
 const PROTOCOLS: &[&str] = ["", "npm:", "file:", "workspace:", "yarn:"].as_slice();
 
-/// Extracts the file path from a yarn1 lockfile key like
-/// `@scope/pkg@file:./packages/foo`. Returns `None` if the key doesn't use
-/// the `file:` protocol.
 fn extract_file_path(key: &str) -> Option<&str> {
-    // Keys look like `name@file:path` or `name@npm:version`.
-    // The name may be scoped (`@scope/pkg@file:path`) so we find `@file:`
-    // anywhere after the first character.
     let idx = key[1..].find("@file:")? + 1;
     Some(&key[idx + "@file:".len()..])
 }
@@ -268,6 +238,106 @@ fn npm_alias_target_from_key(key: &str) -> Option<&str> {
     let descriptor = key.split(',').next()?.trim();
     let target = descriptor.split_once("@npm:")?.1;
     package_name_from_key(target)
+}
+
+impl Yarn1Lockfile {
+    pub(crate) fn diff_view(&self) -> crate::diff::LockfileView {
+        use crate::diff::{
+            LockfileView, ViewDepKind, ViewEdge, ViewMeta, ViewPackage, ViewTarget,
+            split_descriptors, split_name_at,
+        };
+
+        let names: Vec<String> = self
+            .inner
+            .keys()
+            .map(|key| {
+                let descriptor = split_descriptors(key)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| key.clone());
+                let (name, range) = split_name_at(&descriptor).unwrap_or((&descriptor, ""));
+                match range.strip_prefix("npm:").and_then(split_name_at) {
+                    Some((real, _)) => real.to_string(),
+                    None => name.to_string(),
+                }
+            })
+            .collect();
+        let keys: Vec<&String> = self.inner.keys().collect();
+        let mut groups: std::collections::HashMap<(String, String), Vec<usize>> =
+            std::collections::HashMap::new();
+        for (i, key) in keys.iter().enumerate() {
+            let entry = &self.inner[*key];
+            groups
+                .entry((names[i].clone(), entry.version.clone()))
+                .or_default()
+                .push(i);
+        }
+        let mut ids: Vec<String> = vec![String::new(); keys.len()];
+        for ((name, version), members) in &groups {
+            let source = |i: usize| {
+                let entry = &self.inner[keys[i]];
+                entry
+                    .integrity
+                    .as_deref()
+                    .or(entry.resolved.as_deref())
+                    .unwrap_or("")
+            };
+            let distinct = members.iter().any(|&i| source(i) != source(members[0]));
+            for &i in members {
+                ids[i] = if distinct {
+                    format!("{name}@{version}#{}", source(i))
+                } else {
+                    format!("{name}@{version}")
+                };
+            }
+        }
+        let mut shared_ids: std::collections::HashMap<String, Arc<str>> =
+            std::collections::HashMap::with_capacity(ids.len());
+        let ids: Vec<Arc<str>> = ids
+            .into_iter()
+            .map(|id| match shared_ids.get(&id) {
+                Some(shared) => Arc::clone(shared),
+                None => {
+                    let shared: Arc<str> = Arc::from(id.as_str());
+                    shared_ids.insert(id, Arc::clone(&shared));
+                    shared
+                }
+            })
+            .collect();
+        let mut descriptors = std::collections::BTreeMap::new();
+        for (i, key) in keys.iter().enumerate() {
+            for descriptor in split_descriptors(key) {
+                descriptors.insert(descriptor, Arc::clone(&ids[i]));
+            }
+        }
+        let mut packages = Vec::with_capacity(keys.len());
+        for (i, key) in keys.iter().enumerate() {
+            let entry = &self.inner[*key];
+            let mut pkg =
+                ViewPackage::new(ids[i].to_string(), names[i].clone(), entry.version.clone());
+            pkg.integrity = entry.integrity.clone();
+            pkg.resolution = entry.resolved.clone();
+            for (section, kind) in [
+                (&entry.dependencies, ViewDepKind::Prod),
+                (&entry.optional_dependencies, ViewDepKind::Optional),
+            ] {
+                for (name, range) in section.iter().flatten() {
+                    let target = match descriptors.get(&format!("{name}@{range}")) {
+                        Some(id) => ViewTarget::Package(id.to_string()),
+                        None => ViewTarget::Unresolved(range.clone()),
+                    };
+                    pkg.dependencies.push(ViewEdge {
+                        name: name.clone(),
+                        kind,
+                        target,
+                        specifier: Some(range.clone()),
+                    });
+                }
+            }
+            packages.push(pkg);
+        }
+        LockfileView::from_parts(packages, Vec::new(), descriptors, ViewMeta::default())
+    }
 }
 
 #[cfg(test)]
@@ -374,8 +444,6 @@ is-odd@^3.0.1:
 "#;
         let lockfile = Yarn1Lockfile::from_str(lockfile_content).unwrap();
 
-        // The transitive closure only contains the normal package — the file:
-        // dep was classified as internal so it won't be in `packages`.
         let packages = vec!["is-odd@^3.0.1".to_string()];
         let workspace_packages = vec!["packages/eslint-config".to_string()];
 
@@ -394,8 +462,6 @@ is-odd@^3.0.1:
 
     #[test]
     fn test_turbo_version_rejects_non_semver() {
-        // Malicious version strings that could be used for RCE via npx should be
-        // rejected
         let malicious_versions = [
             "file:./malicious.tgz",
             "https://evil.com/malicious.tgz",
@@ -464,5 +530,81 @@ is-odd@3.0.1:
             Some("sha512-CQpnWPrDwmP1+SMHXZhtLtJv90yiyVfluGsX5iNCVkrhQtU3TQHsUWPG9wkdk9Lgd5yNpAg9jQEo90CBaXgWMA==")
         );
         assert_eq!(entry.registry.as_deref(), Some("npm"));
+    }
+
+    #[test]
+    fn test_resolution_tracing_does_not_record_credentials() {
+        const SECRET: &str = "super-secret-profile-token";
+        let specifier = format!("git+https://user:{SECRET}@example.com/private/repo.git");
+        let key = format!("private@{specifier}");
+        let lockfile = Yarn1Lockfile::from_str(&format!(
+            r#"# yarn lockfile v1
+
+"{key}":
+  version "1.0.0"
+"#
+        ))
+        .unwrap();
+
+        let fields = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = FieldRecorder(fields.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            let package = lockfile
+                .resolve_package("", "private", &specifier)
+                .unwrap()
+                .unwrap();
+            assert_eq!(package.key, key);
+            lockfile.all_dependencies(&key).unwrap();
+        });
+
+        let fields = fields.lock().unwrap().join("\n");
+        assert!(
+            !fields.contains(SECRET),
+            "span fields recorded dependency credentials: {fields}"
+        );
+    }
+
+    #[derive(Clone)]
+    struct FieldRecorder(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for FieldRecorder {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            span.record(&mut FieldVisitor(self.0.clone()));
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+            values.record(&mut FieldVisitor(self.0.clone()));
+        }
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, _event: &tracing::Event<'_>) {}
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    struct FieldVisitor(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl tracing::field::Visit for FieldVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("{}={value:?}", field.name()));
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("{}={value}", field.name()));
+        }
     }
 }

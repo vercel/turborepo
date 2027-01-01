@@ -1,7 +1,3 @@
-//! Next.js route model, matcher, fetch discovery, Playwright extraction and e2e
-//! selection over the `fixtures/frameworks/next-*` apps.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -31,12 +27,35 @@ use turborepo_trace_frameworks::{
 };
 use turborepo_trace_graph::{ChangeKind, ChangeSet, EdgeSpec, MemGraph, RefKind, Verdict};
 
+fn new_fs() -> Fsx {
+    Fsx::new(std::sync::Arc::new(turborepo_trace_core::DirCache::new()))
+}
+
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../turborepo-trace-testkit/fixtures/frameworks")
         .join(name)
         .canonicalize()
         .expect("fixture exists")
+}
+
+fn load_app(root: &Path) -> NextApp {
+    let package_name = std::fs::read_to_string(root.join("package.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(str::to_owned));
+    let model = turborepo_trace_testkit::repo_model(root);
+    let microfrontends = model
+        .get()
+        .microfrontends(root, root, package_name.as_deref());
+    NextApp::load_with(
+        &new_fs(),
+        root,
+        &turborepo_trace_frameworks::nextjs::LoadOptions {
+            microfrontends: Some(microfrontends),
+            ..Default::default()
+        },
+    )
 }
 
 fn redact(s: String, root: &Path) -> String {
@@ -50,11 +69,9 @@ fn snap(name: &str, v: serde_json::Value, root: &Path) {
     );
 }
 
-/// A graph of the fixture: every source file, with import edges resolved
-/// relative to the importer (enough for these fixtures).
 fn graph(root: &Path) -> MemGraph {
     let mut files = Vec::new();
-    turborepo_trace_core::fsx::walk_files(root, &mut |p| {
+    new_fs().walk_files(root, &mut |p| {
         let e = p.extension().and_then(|e| e.to_str()).unwrap_or("");
         if matches!(e, "ts" | "tsx" | "js" | "mjs" | "css" | "json") {
             files.push(p.to_path_buf());
@@ -73,10 +90,11 @@ fn graph(root: &Path) -> MemGraph {
         if f.extension().is_some_and(|e| e == "css" || e == "json") {
             continue;
         }
-        let js = JsFile::read(f).unwrap();
+        let js = JsFile::read(&new_fs(), f).unwrap();
         for imp in &js.imports {
             let to = turborepo_trace_frameworks::ModuleResolver::resolve(
                 &r,
+                &new_fs(),
                 &imp.module,
                 f.parent().unwrap(),
             );
@@ -96,7 +114,7 @@ fn graph(root: &Path) -> MemGraph {
 #[test]
 fn route_table() {
     let root = fixture("next-app");
-    let app = NextApp::load(&root);
+    let app = load_app(&root);
     let routes: Vec<_> = app
         .table
         .routes
@@ -118,21 +136,19 @@ fn route_table() {
         }),
         &root,
     );
-    // Private folders are not routes.
     assert!(
         !app.table
             .routes
             .iter()
             .any(|r| r.file.contains("_components"))
     );
-    // The app/pages `/about` pair is reported.
     assert_eq!(app.table.conflicts.len(), 1);
 }
 
 #[test]
 fn segment_closures() {
     let root = fixture("next-app");
-    let app = NextApp::load(&root);
+    let app = load_app(&root);
     let mut out = serde_json::Map::new();
     for id in [
         "page:app/[team]/settings/page.tsx",
@@ -154,8 +170,6 @@ fn segment_closures() {
             .route("page:app/[team]/settings/page.tsx")
             .unwrap(),
     );
-    // The sidebar slot renders its matching page, the modal slot its default; the
-    // intercepting photo modal is only on soft navigation.
     assert!(
         settings
             .files
@@ -172,7 +186,7 @@ fn segment_closures() {
 #[test]
 fn next_config() {
     let root = fixture("next-app");
-    let app = NextApp::load(&root);
+    let app = load_app(&root);
     let mut c = serde_json::to_value(&app.config).unwrap();
     c.as_object_mut().unwrap().remove("files");
     c.as_object_mut().unwrap().remove("code_files");
@@ -188,10 +202,9 @@ fn next_config() {
             .any(|f| f.ends_with("redirects.mjs"))
     );
 
-    let pages = NextApp::load(&fixture("next-pages"));
+    let pages = load_app(&fixture("next-pages"));
     assert_eq!(pages.config.base_path.as_deref(), Some("/shop"));
     assert_eq!(pages.config.i18n.as_ref().unwrap().locales, ["en", "de"]);
-    // An env-dependent redirect list: kept, marked conditional.
     assert!(pages.config.redirects.iter().all(|r| r.conditional));
 }
 
@@ -213,7 +226,7 @@ fn match_table(app: &NextApp, urls: &[&str]) -> serde_json::Value {
 #[test]
 fn matcher() {
     let root = fixture("next-app");
-    let app = NextApp::load(&root);
+    let app = load_app(&root);
     let v = match_table(
         &app,
         &[
@@ -247,7 +260,6 @@ fn matcher() {
     );
     snap("matcher", v, &root);
 
-    // Templates: `/${team}/settings` is ambiguous with `/dashboard/settings`.
     let m = app.matcher();
     let p = turborepo_trace_frameworks::nextjs::urlpat::UrlPat::from_pieces(&[
         turborepo_trace_frameworks::nextjs::urlpat::Piece::Lit("/".into()),
@@ -271,7 +283,7 @@ fn matcher() {
     )));
 
     let proot = fixture("next-pages");
-    let pages = NextApp::load(&proot);
+    let pages = load_app(&proot);
     let v = match_table(
         &pages,
         &[
@@ -290,9 +302,8 @@ fn matcher() {
 #[test]
 fn framework_inputs() {
     let root = fixture("next-app");
-    let app = NextApp::load(&root);
+    let app = load_app(&root);
     let mut v = serde_json::to_value(app.framework_inputs()).unwrap();
-    // Probes depend on what is absent; keep the snapshot readable.
     let probes = v["projects"][0]["global"]["probes"]
         .as_array()
         .map_or(0, |a| a.len());
@@ -328,7 +339,7 @@ fn framework_inputs() {
 #[test]
 fn fetch_sites() {
     let root = fixture("next-app");
-    let app = NextApp::load(&root);
+    let app = load_app(&root);
     let files: Vec<PathBuf> = [
         "components/members.tsx",
         "components/nav.tsx",
@@ -338,7 +349,12 @@ fn fetch_sites() {
     .iter()
     .map(|f| root.join(f))
     .collect();
-    let sites = select::scan_sites(&files, &default_url_apis(), &SimpleResolver::default());
+    let sites = select::scan_sites(
+        &new_fs(),
+        &files,
+        &default_url_apis(),
+        &SimpleResolver::default(),
+    );
     let resolved = select::resolve_sites(&app, &sites, &RequestContext::default());
     let rows: Vec<_> = resolved
         .iter()
@@ -352,15 +368,9 @@ fn fetch_sites() {
         .collect();
     snap("fetch_sites", serde_json::Value::Array(rows), &root);
     let stats = select::site_stats(&app, &resolved);
-    // SWR `/api/teams/*/members`, `fetch('/api/health')`, and
-    // `getJson('/api/health')` through the derived wrapper.
     assert_eq!(stats.to_handler, 3, "{stats:?}");
     assert!(stats.external >= 2, "{stats:?}");
-    // Only `fetch(window.__ENDPOINT__)`: `fetch(endpoint)` forwards to the local
-    // `ping`, the SWR fetcher's `fetch(u)` to its caller, `getJson`'s
-    // `fetch(url)` to `getJson`.
     assert_eq!(stats.unresolved, 1, "{stats:?}");
-    // ... and `postJson`'s and `getText`'s (return-type annotated) `fetch(url)`.
     assert_eq!(stats.forwarded, 5, "{stats:?}");
     assert!(
         resolved
@@ -377,10 +387,11 @@ fn fetch_sites() {
 }
 
 fn specs(root: &Path) -> Vec<SpecVisits> {
-    let (inputs, _) = playwright::load_config(&root.join("playwright.config.ts"));
+    let (inputs, _) = playwright::load_config(&new_fs(), &root.join("playwright.config.ts"));
     let resolver = SimpleResolver::default();
-    let files = Files::new(&resolver);
-    playwright::discover_specs(&inputs)
+    let h = new_fs();
+    let files = Files::new(&resolver, &h);
+    playwright::discover_specs(&new_fs(), &inputs)
         .iter()
         .map(|s| extract_visits(s, &files, &ExtractOptions::default()))
         .collect()
@@ -391,13 +402,13 @@ fn playwright_config_and_visits() {
     let root = fixture("next-app");
     let pw: &dyn Framework = framework("playwright").unwrap();
     assert_eq!(
-        pw.config_for(&root.join("e2e/home.spec.ts"), &Fsx),
+        pw.config_for(&root.join("e2e/home.spec.ts"), &new_fs()),
         Some(root.join("playwright.config.ts"))
     );
-    let (inputs, base) = playwright::load_config(&root.join("playwright.config.ts"));
+    let (inputs, base) = playwright::load_config(&new_fs(), &root.join("playwright.config.ts"));
     assert_eq!(inputs.projects.len(), 2);
     assert_eq!(base.0[0].1.as_deref(), Some("http://localhost:3000"));
-    let found: Vec<String> = playwright::discover_specs(&inputs)
+    let found: Vec<String> = playwright::discover_specs(&new_fs(), &inputs)
         .iter()
         .map(|p| {
             p.strip_prefix(&root)
@@ -413,7 +424,7 @@ fn playwright_config_and_visits() {
         &root.join("e2e/home.spec.ts"),
         b"",
         &SimpleResolver::default(),
-        &Fsx,
+        &new_fs(),
     );
     assert_eq!(
         ti.memberships[0].dir,
@@ -438,7 +449,6 @@ fn playwright_config_and_visits() {
     );
 }
 
-/// `(path, before, after)`.
 type Versions = (String, Option<Vec<u8>>, Option<Vec<u8>>);
 struct Mem(Vec<Versions>);
 impl Contents for Mem {
@@ -450,8 +460,6 @@ impl Contents for Mem {
     }
 }
 
-/// Contents with unchanged class tokens (the file itself before and after), so
-/// that Tailwind does not make every change global in tests about other inputs.
 struct SameTokens(PathBuf);
 impl Contents for SameTokens {
     fn before(&self, p: &str) -> Option<Vec<u8>> {
@@ -473,18 +481,23 @@ struct Setup {
 
 fn setup() -> Setup {
     let root = fixture("next-app");
-    let app = NextApp::load(&root);
+    let app = load_app(&root);
     let g = graph(&root);
     let specs = specs(&root);
     let mut files = Vec::new();
-    turborepo_trace_core::fsx::walk_files(&root, &mut |p| {
+    new_fs().walk_files(&root, &mut |p| {
         if p.extension().is_some_and(|e| e == "ts" || e == "tsx")
             && !p.to_string_lossy().contains("/e2e/")
         {
             files.push(p.to_path_buf());
         }
     });
-    let raw = select::scan_sites(&files, &default_url_apis(), &SimpleResolver::default());
+    let raw = select::scan_sites(
+        &new_fs(),
+        &files,
+        &default_url_apis(),
+        &SimpleResolver::default(),
+    );
     let sites = select::resolve_sites(&app, &raw, &RequestContext::default());
     let same = SameTokens(root.clone());
     Setup {
@@ -543,8 +556,6 @@ const ALL: [&str; 8] = [
 fn select_route_content() {
     let s = setup();
     use ChangeKind::*;
-    // A component on the team settings page: the team spec, and the spec that may
-    // visit any route.
     let r = run(&s, &[(Modified, "components/members.tsx")], |_| {});
     assert_eq!(
         names(&r),
@@ -553,20 +564,16 @@ fn select_route_content() {
     );
     let team = r.iter().find(|x| x.0 == "team.spec.ts").unwrap();
     assert!(matches!(&team.1, Some(Reason::Route(_))), "{team:?}");
-    // A page reached through a redirect and a helper.
     let r = run(&s, &[(Modified, "components/price.tsx")], |_| {});
     assert_eq!(
         names(&r),
         BTreeSet::from(["blog.spec.ts", "dynamic.spec.ts"]),
         "{r:?}"
     );
-    // The spec itself.
     let r = run(&s, &[(Modified, "e2e/home.spec.ts")], |_| {});
     assert_eq!(names(&r), BTreeSet::from(["home.spec.ts"]));
-    // A page object.
     let r = run(&s, &[(Modified, "e2e/pages/team-page.ts")], |_| {});
     assert_eq!(names(&r), BTreeSet::from(["team.spec.ts"]));
-    // Unrelated file.
     assert!(run(&s, &[(Modified, "README.md")], |_| {}).is_empty());
 }
 
@@ -574,8 +581,6 @@ fn select_route_content() {
 fn select_handlers_via_fetch() {
     let s = setup();
     use ChangeKind::*;
-    // `/api/health` is fetched by members.tsx (team settings) and requested by
-    // api.spec.
     let r = run(&s, &[(Modified, "app/api/health/route.ts")], |_| {});
     let n = names(&r);
     assert!(
@@ -584,8 +589,6 @@ fn select_handlers_via_fetch() {
     );
     assert!(!n.contains("home.spec.ts"), "{r:?}");
     let team = r.iter().find(|x| x.0 == "team.spec.ts").unwrap();
-    // members.tsx also has an unresolved fetch: either reason is a correct
-    // explanation.
     assert!(
         matches!(
             &team.1,
@@ -593,9 +596,6 @@ fn select_handlers_via_fetch() {
         ),
         "{team:?}"
     );
-    // A handler nothing references statically: only specs reaching unresolved fetch
-    // sites. (route.spec reaches the settings page through `waitForURL`,
-    // dynamic.spec may visit any route.)
     let r = run(&s, &[(Modified, "pages/api/hello.ts")], |_| {});
     assert_eq!(
         names(&r),
@@ -634,20 +634,14 @@ fn select_globals() {
 fn select_route_table_changes() {
     let s = setup();
     use ChangeKind::*;
-    // A new static route under /blog competes with /blog/[slug] where the slug is
-    // unknown (dynamic.spec.ts). blog.spec.ts visits `blogPath('hello')`, which
-    // evaluates to `/blog/hello` through the helper's parameter and cannot hit
-    // `/blog/featured`.
     let r = run(&s, &[(Added, "app/blog/featured/page.tsx")], |_| {});
     assert_eq!(names(&r), BTreeSet::from(["dynamic.spec.ts"]), "{r:?}");
-    // A new layout below [team] wraps the team routes.
     let r = run(&s, &[(Added, "app/[team]/settings/loading.tsx")], |_| {});
     assert_eq!(
         names(&r),
         BTreeSet::from(["team.spec.ts", "dynamic.spec.ts", "route.spec.ts"]),
         "{r:?}"
     );
-    // Membership mode: any route file selects everything.
     let r = run(&s, &[(Added, "app/blog/featured/page.tsx")], |o| {
         o.route_table = RouteTableMode::Membership
     });
@@ -658,7 +652,6 @@ fn select_route_table_changes() {
 fn select_ambiguity_policy() {
     let s = setup();
     use ChangeKind::*;
-    // `/${slug}/settings` may hit /dashboard/settings if slug == "dashboard".
     let r = run(&s, &[(Modified, "app/dashboard/settings/page.tsx")], |_| {});
     assert!(names(&r).contains("team.spec.ts"), "{r:?}");
     let r = run(&s, &[(Modified, "app/dashboard/settings/page.tsx")], |o| {
@@ -673,7 +666,6 @@ fn select_tailwind() {
     use ChangeKind::*;
     let path = "components/price.tsx";
     let old = std::fs::read(s.root.join(path)).unwrap();
-    // Strict (the default): a scanned file regenerates the stylesheet → every spec.
     let r = run(&s, &[(Modified, path)], |o| {
         o.tailwind = TailwindMode::Strict;
         o.contents = None;
@@ -724,8 +716,6 @@ fn select_report_snapshot() {
         serde_json::to_value(&r).unwrap(),
         &s.root,
     );
-    // route.spec mocks /api/teams/*/members (page.route); team.spec renders
-    // members.tsx.
     let sel: BTreeSet<_> = r
         .selected()
         .map(|v| v.spec.file_name().unwrap().to_string_lossy().into_owned())

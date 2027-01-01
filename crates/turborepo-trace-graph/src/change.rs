@@ -1,10 +1,13 @@
 //! The change model and `affected` report types.
 
+use std::sync::Arc;
+
 use serde::Serialize;
+use turborepo_trace_core::LangTraits;
 
 use crate::{
     view::{NodeId, PackageId},
-    vocab::{EdgeAttr, Effect, Origin, RefFlags, RefKind, UncertaintyKind},
+    vocab::{EdgeAttr, Effect, Origin, ReadAssumption, RefFlags, RefKind, UncertaintyKind},
 };
 
 /// How a path changed.
@@ -138,9 +141,20 @@ pub struct ChangeSet {
     /// node, probes, scopes, memberships, its other readers) is seeded as
     /// without this.
     pub spared: Vec<(String, Vec<NodeId>)>,
-    /// Modified Rust files whose edits are restricted to their own test
-    /// build. Other causes reaching the same nodes still propagate normally.
-    pub test_only: std::collections::BTreeSet<NodeId>,
+    /// Narrow the initial cause only. Other changes reaching the same node
+    /// still propagate through it normally.
+    pub source_edits: std::collections::BTreeMap<NodeId, SourceEdit>,
+}
+
+/// What changed after the language plugin compared both revisions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceEdit {
+    /// Only readers of the original bytes can observe the difference.
+    Text,
+    /// The test build also observes the difference, but production does not.
+    Tests,
+    /// Only bodies of tests in a known Cargo harness changed.
+    TestBody,
 }
 
 /// A package changed for some importers only (see [`ChangeSet::scoped`]).
@@ -149,10 +163,26 @@ pub struct ScopedPackage {
     /// The changed package.
     pub package: PackageId,
     /// The importers (first-party packages) for which it changed.
-    pub importers: Vec<PackageId>,
+    pub importers: Arc<[PackageId]>,
 }
 
 impl ChangeSet {
+    /// A modified source file with unchanged executable tokens.
+    pub fn text_edit(&self, g: &impl crate::GraphView, change: &Change) -> bool {
+        change.kind == ChangeKind::Modified
+            && !self.source_edits.is_empty()
+            && g.node_by_path(&change.path)
+                .is_some_and(|id| self.source_edits.get(&id) == Some(&SourceEdit::Text))
+    }
+
+    /// A change that does not affect production, but still selects the harness.
+    pub fn test_body_edit(&self, g: &impl crate::GraphView, change: &Change) -> bool {
+        change.kind == ChangeKind::Modified
+            && !self.source_edits.is_empty()
+            && g.node_by_path(&change.path)
+                .is_some_and(|id| self.source_edits.get(&id) == Some(&SourceEdit::TestBody))
+    }
+
     /// An empty change set.
     pub fn new() -> Self {
         Self::default()
@@ -172,6 +202,19 @@ impl ChangeSet {
 
     /// Adds a package changed for `importers` only.
     pub fn push_scoped(&mut self, package: PackageId, importers: Vec<PackageId>) -> &mut Self {
+        self.scoped.push(ScopedPackage {
+            package,
+            importers: importers.into(),
+        });
+        self
+    }
+
+    /// Adds a package changed for a shared `importers` set.
+    pub fn push_scoped_shared(
+        &mut self,
+        package: PackageId,
+        importers: Arc<[PackageId]>,
+    ) -> &mut Self {
         self.scoped.push(ScopedPackage { package, importers });
         self
     }
@@ -189,6 +232,7 @@ impl ChangeSet {
         self.scoped.extend(other.scoped);
         self.seeds.extend(other.seeds);
         self.type_seeds.extend(other.type_seeds);
+        self.source_edits.extend(other.source_edits);
     }
 
     /// Parses `git diff --name-status` output (tab- or space-separated). `A`,
@@ -364,14 +408,14 @@ pub struct AffectedOptions {
     pub python_declared: bool,
     /// Whether a read below a temporary directory that the code writes out
     /// (`/tmp/…`) is taken to name no file of the repository
-    /// ([`crate::output::TEMP_READ_NOTE`]): its record is ignored. `false`
+    /// ([`ReadAssumption::Temp`]): its record is ignored. `false`
     /// (`TURBO_TRACE_DEBUG_TEMP_READS=0`): the record is open, as
     /// under [`strict`](AffectedOptions::strict).
     pub temp_reads: bool,
     /// Whether a read whose path has a computed directory directly below a
     /// place the repository may be mounted at (`` `/app/${dir}/x.json` ``)
     /// is taken to name no directory of the repository
-    /// ([`crate::output::MOUNT_READ_NOTE`]): its record is ignored. `false`
+    /// ([`crate::ReadAssumption::Mount`]): its record is ignored. `false`
     /// (`TURBO_TRACE_DEBUG_MOUNT_READS=0`): the record is open, as under
     /// [`strict`](AffectedOptions::strict).
     pub mount_reads: bool,
@@ -518,6 +562,10 @@ impl AffectedOptions {
     ///
     /// With [`strict`](AffectedOptions::strict), probed and ignored records are
     /// open.
+    ///
+    /// The languages the rows name are the traits of
+    /// [`turborepo_trace_core::LangTraits`]: a language is only ever asked by
+    /// the question it answers.
     pub fn disposition(&self, u: &crate::view::Uncertainty<'_>, lang: Option<&str>) -> Disposition {
         if u.is_covered() {
             return Disposition::Scoped;
@@ -533,57 +581,45 @@ impl AffectedOptions {
             return Disposition::Open;
         }
         let read = u.effect == Effect::Read;
+        let traits = lang.map(LangTraits::of).unwrap_or_default();
         match u.kind {
-            UncertaintyKind::UnresolvedSpecifier if lang == Some("js") => Disposition::Probed,
+            UncertaintyKind::UnresolvedSpecifier if traits.probes_unresolved => Disposition::Probed,
             UncertaintyKind::UnresolvedSpecifier
-                if lang == Some("python") && self.python_declared =>
+                if traits.declares_unresolved && self.python_declared =>
             {
                 Disposition::Probed
             }
-            // A shell reference to a literal path that is not there: its resolution
-            // recorded the probe. A diagnostic of a command (no reference, no probe) stays
-            // open.
             UncertaintyKind::UnresolvedSpecifier
-                if lang == Some("shell") && u.effect != Effect::None && u.origin != Origin::Cwd =>
+                if traits.script_probes && u.effect != Effect::None && u.origin != Origin::Cwd =>
             {
                 Disposition::Probed
             }
-            // A read below a temporary directory, with the assumption about it off.
             UncertaintyKind::GeneratedFile
-                if !self.temp_reads && u.detail.ends_with(crate::output::TEMP_READ_NOTE) =>
+                if !self.temp_reads && u.assumption == Some(ReadAssumption::Temp) =>
             {
                 Disposition::Open
             }
-            // A read with a computed directory directly below a mount point, with the
-            // assumption about it off.
             UncertaintyKind::GeneratedFile
-                if !self.mount_reads && u.detail.ends_with(crate::output::MOUNT_READ_NOTE) =>
+                if !self.mount_reads && u.assumption == Some(ReadAssumption::Mount) =>
             {
                 Disposition::Open
             }
             UncertaintyKind::GeneratedFile => Disposition::Ignored,
-            // The JS environment registry removes the reads it could resolve.
-            // The remaining paths can point inside the repository.
-            UncertaintyKind::EnvDependent if read && lang == Some("js") => Disposition::Open,
+            UncertaintyKind::EnvDependent if read && traits.open_env_reads => Disposition::Open,
             UncertaintyKind::EnvDependent if read => Disposition::Ignored,
             UncertaintyKind::ComputedSpecifier
                 if read && matches!(u.origin, Origin::Env | Origin::Argv) =>
             {
                 Disposition::Ignored
             }
-            // A read (not a module load) whose path is computed, depends on the working
-            // directory, or is a pattern too broad to expand: bounded by the names of the
-            // code loaded with it.
             UncertaintyKind::ComputedSpecifier
             | UncertaintyKind::CwdDependent
             | UncertaintyKind::PatternTooBroad
-                if read && self.named && matches!(lang, Some("js" | "go" | "rust")) =>
+                if read && self.named && traits.named_reads =>
             {
                 Disposition::Named
             }
-            // A module load whose target is not known: the module system resolves it from
-            // the loading file's package, so the declared packages bound it.
-            _ if u.effect == Effect::Load && self.loads_declared && lang == Some("js") => {
+            _ if u.effect == Effect::Load && self.loads_declared && traits.declared_loads => {
                 Disposition::Declared
             }
             _ => Disposition::Open,
@@ -750,6 +786,9 @@ pub struct UncertaintyNote {
     pub line: u32,
     /// Detail.
     pub detail: String,
+    /// For a `generated_file` record with an assumption, which assumption it
+    /// is.
+    pub assumption: Option<ReadAssumption>,
     /// `(dir, pattern)` for a record covered by a scope; `None` otherwise.
     pub scope: Option<(String, String)>,
     /// How the policy treats it: scoped, probed or ignored.

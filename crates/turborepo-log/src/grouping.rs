@@ -9,9 +9,15 @@
 //! TaskExecutor ──► TaskHandle ──► GroupingLayer ──► Logger ──► Sinks
 //! ```
 
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::SystemTime,
+};
 
-use crate::{CacheResult, LogEvent, Logger, OutputChannel, OutputLogs, TaskEvent, TaskResult};
+use crate::{
+    CacheOutcome, LogEvent, Logger, OutputChannel, OutputLogs, RunEvent, RunEventSender, TaskEvent,
+    TaskResult,
+};
 
 /// Whether task output is streamed immediately or buffered for atomic flush.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +56,11 @@ impl GroupingLayer {
     /// Get a reference to the underlying logger.
     pub fn logger(&self) -> &Logger {
         &self.logger
+    }
+
+    /// A handle for emitting typed run events to the underlying logger.
+    pub fn run_event_sender(&self) -> RunEventSender {
+        RunEventSender::new(Arc::clone(&self.logger))
     }
 
     /// Create a [`TaskHandle`] for a task.
@@ -101,6 +112,7 @@ enum BufferedItem {
     Output {
         channel: OutputChannel,
         bytes: Vec<u8>,
+        emitted_at: SystemTime,
     },
 }
 
@@ -137,6 +149,7 @@ impl TaskHandle {
                 buf.push(BufferedItem::Output {
                     channel,
                     bytes: bytes.to_vec(),
+                    emitted_at: SystemTime::now(),
                 });
             }
         }
@@ -152,6 +165,16 @@ impl TaskHandle {
             task: self.task_id.clone(),
             output_logs,
         });
+    }
+
+    /// A handle for emitting typed run events to the sinks.
+    pub fn run_event_sender(&self) -> RunEventSender {
+        self.layer.run_event_sender()
+    }
+
+    /// Emit one typed run event to the sinks.
+    pub fn run_event(&self, event: &RunEvent) {
+        self.layer.logger.run_event(event);
     }
 
     /// Offer this task's stdin handle to the sinks.
@@ -174,7 +197,7 @@ impl TaskHandle {
     pub fn cache_status(
         &self,
         status: impl Into<String>,
-        result: CacheResult,
+        result: CacheOutcome,
         output_logs: OutputLogs,
     ) {
         self.layer.logger.task_event(&TaskEvent::CacheStatus {
@@ -210,10 +233,17 @@ impl TaskHandle {
             for event in buffer {
                 match event {
                     BufferedItem::Log(e) => self.layer.logger.emit(&e),
-                    BufferedItem::Output { channel, bytes } => {
-                        self.layer
-                            .logger
-                            .task_output(&self.task_id, channel, &bytes);
+                    BufferedItem::Output {
+                        channel,
+                        bytes,
+                        emitted_at,
+                    } => {
+                        self.layer.logger.task_output_at(
+                            &self.task_id,
+                            channel,
+                            &bytes,
+                            emitted_at,
+                        );
                     }
                 }
             }
@@ -270,11 +300,14 @@ mod tests {
     use super::*;
     use crate::{Level, LogEvent, LogSink, Source, Subsystem};
 
+    type TimedOutput = (String, OutputChannel, Vec<u8>, SystemTime);
+
     /// Test sink that records all calls for assertions.
     struct RecordingSink {
         events: Mutex<Vec<LogEvent>>,
         task_events: Mutex<Vec<TaskEvent>>,
         output_chunks: Mutex<Vec<(String, OutputChannel, Vec<u8>)>>,
+        timed_output_chunks: Mutex<Vec<TimedOutput>>,
         group_begins: Mutex<Vec<(String, bool)>>,
         group_ends: Mutex<Vec<(String, bool)>>,
     }
@@ -285,6 +318,7 @@ mod tests {
                 events: Mutex::new(Vec::new()),
                 task_events: Mutex::new(Vec::new()),
                 output_chunks: Mutex::new(Vec::new()),
+                timed_output_chunks: Mutex::new(Vec::new()),
                 group_begins: Mutex::new(Vec::new()),
                 group_ends: Mutex::new(Vec::new()),
             }
@@ -301,6 +335,25 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((task.to_string(), channel, bytes.to_vec()));
+        }
+
+        fn task_output_at(
+            &self,
+            task: &str,
+            channel: OutputChannel,
+            bytes: &[u8],
+            emitted_at: SystemTime,
+        ) {
+            self.output_chunks
+                .lock()
+                .unwrap()
+                .push((task.to_string(), channel, bytes.to_vec()));
+            self.timed_output_chunks.lock().unwrap().push((
+                task.to_string(),
+                channel,
+                bytes.to_vec(),
+                emitted_at,
+            ));
         }
 
         fn task_event(&self, event: &TaskEvent) {
@@ -346,7 +399,6 @@ mod tests {
 
         handle.finish(TaskResult::Success);
 
-        // No group markers in passthrough
         assert!(sink.group_begins.lock().unwrap().is_empty());
         assert!(sink.group_ends.lock().unwrap().is_empty());
         assert_eq!(
@@ -367,17 +419,14 @@ mod tests {
         handle.task_output(OutputChannel::Stdout, b"building...\n");
         handle.task_output(OutputChannel::Stderr, b"warning: unused var\n");
 
-        // Nothing reached the sink yet
         assert!(sink.events.lock().unwrap().is_empty());
         assert!(sink.output_chunks.lock().unwrap().is_empty());
 
         handle.finish(TaskResult::Success);
 
-        // Now everything flushed
         assert_eq!(sink.events.lock().unwrap().len(), 1);
         assert_eq!(sink.output_chunks.lock().unwrap().len(), 2);
 
-        // Group markers were emitted
         let begins = sink.group_begins.lock().unwrap();
         assert_eq!(begins.len(), 1);
         assert_eq!(begins[0], ("web#build".to_string(), false));
@@ -388,6 +437,26 @@ mod tests {
     }
 
     #[test]
+    fn grouped_output_keeps_its_emission_time_across_the_flush() {
+        let (sink, layer) = setup(GroupingMode::Grouped);
+        let mut handle = layer.task("web#build");
+
+        let before_write = SystemTime::now();
+        handle.task_output(OutputChannel::Stdout, b"first\n");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let before_finish = SystemTime::now();
+        handle.finish(TaskResult::Success);
+
+        let chunks = sink.timed_output_chunks.lock().unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert!(chunks[0].3 >= before_write);
+        assert!(
+            chunks[0].3 < before_finish,
+            "buffered output keeps its write time instead of using the flush time"
+        );
+    }
+
+    #[test]
     fn cache_status_skips_the_grouped_buffer() {
         let (sink, layer) = setup(GroupingMode::Grouped);
         let mut handle = layer.task("web#build");
@@ -395,12 +464,10 @@ mod tests {
         handle.task_output(OutputChannel::Stdout, b"building...\n");
         handle.cache_status(
             "cache hit, replaying logs",
-            CacheResult::Hit,
+            CacheOutcome::Hit,
             OutputLogs::Full,
         );
 
-        // The status reaches the sink before the task's output does, so a
-        // grouped run does not report a cache hit only once it finished.
         {
             let task_events = sink.task_events.lock().unwrap();
             assert_eq!(task_events.len(), 1);
@@ -409,7 +476,7 @@ mod tests {
                 TaskEvent::CacheStatus {
                     task: "web#build".to_string(),
                     status: "cache hit, replaying logs".to_string(),
-                    result: CacheResult::Hit,
+                    result: CacheOutcome::Hit,
                     output_logs: OutputLogs::Full,
                 }
             );
@@ -427,7 +494,7 @@ mod tests {
 
         handle.cache_status(
             "cache miss, executing abc123",
-            CacheResult::Miss,
+            CacheOutcome::Miss,
             OutputLogs::HashOnly,
         );
 
@@ -436,7 +503,7 @@ mod tests {
             &task_events[0],
             TaskEvent::CacheStatus { task, result, output_logs, .. }
                 if task == "web#build"
-                    && *result == CacheResult::Miss
+                    && *result == CacheOutcome::Miss
                     && *output_logs == OutputLogs::HashOnly
         ));
     }
@@ -555,7 +622,6 @@ mod tests {
             }
         }
 
-        // Unclaimed stdin comes back alive.
         let (_sink, layer) = setup(GroupingMode::Passthrough);
         let handle = layer.task_with_label("web#dev", "web:dev");
         let dropped = Arc::new(AtomicBool::new(false));
@@ -566,7 +632,6 @@ mod tests {
         drop(returned);
         assert!(dropped.load(Ordering::SeqCst));
 
-        // Claimed stdin records the canonical task_id, not the display label.
         struct ClaimSink(Mutex<Option<(String, Box<dyn std::io::Write + Send>)>>);
         impl LogSink for ClaimSink {
             fn emit(&self, _event: &LogEvent) {}
@@ -615,7 +680,6 @@ mod tests {
         let (sink, layer) = setup(GroupingMode::Grouped);
         let handle = layer.task("web#build");
 
-        // Finish without emitting anything
         handle.finish(TaskResult::CacheHit);
 
         assert!(sink.group_begins.lock().unwrap().is_empty());
@@ -650,7 +714,6 @@ mod tests {
 
     #[test]
     fn concurrent_grouped_flushes_do_not_interleave() {
-        // Use an ordering counter to verify serialization
         let order = Arc::new(AtomicUsize::new(0));
         let order_clone = order.clone();
 
@@ -692,19 +755,16 @@ mod tests {
         h1.task_output(OutputChannel::Stdout, b"a-output");
         h2.task_output(OutputChannel::Stdout, b"b-output");
 
-        // Finish sequentially to verify lock serialization
         h1.finish(TaskResult::Success);
         h2.finish(TaskResult::Success);
 
         let log = sink.log.lock().unwrap();
         assert_eq!(log.len(), 4);
 
-        // First task's begin/end must be adjacent (not interleaved)
         assert_eq!(log[0].2, "begin");
         assert_eq!(log[1].2, "end");
         assert_eq!(log[0].1, log[1].1);
 
-        // Second task's begin/end must be adjacent
         assert_eq!(log[2].2, "begin");
         assert_eq!(log[3].2, "end");
         assert_eq!(log[2].1, log[3].1);

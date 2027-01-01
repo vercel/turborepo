@@ -48,11 +48,6 @@ pub enum Runner {
     Isolated,
 }
 
-/// Whether `entry` reaches a first-party type-only edge through a loader that
-/// is not the test transform (config, global setup, a worker, a custom
-/// transformer). Those modules are not proven to use the entry's isolated
-/// transform, so the type-only edge is kept by evaluating the entry with every
-/// edge.
 fn loader_boundary_keeps_types<G: GraphView>(g: &G, entry: NodeId) -> bool {
     use super::erase::{Hop, hop};
 
@@ -92,8 +87,6 @@ fn loader_boundary_keeps_types<G: GraphView>(g: &G, entry: NodeId) -> bool {
     false
 }
 
-/// Whether every edge `a → b` the engine follows is type-only (and there is
-/// one).
 pub(crate) fn type_only_hop<G: GraphView>(g: &G, a: NodeId, b: NodeId) -> bool {
     let mut any = false;
     for e in g.out_edges(a) {
@@ -108,9 +101,6 @@ pub(crate) fn type_only_hop<G: GraphView>(g: &G, a: NodeId, b: NodeId) -> bool {
     any
 }
 
-/// Records in `pruned` the entries of a runtime pass that the change reaches
-/// only through type-only edges: reached from `seeds` over `all` edges, but
-/// neither in `results` nor skipped by another rule.
 pub(crate) fn type_only_skips<G: GraphView>(
     engine: &Engine<'_, G>,
     all: EdgeFilter,
@@ -141,7 +131,6 @@ pub(crate) fn type_only_skips<G: GraphView>(
     pruned.seeds = seeds.to_vec();
 }
 
-/// Both passes' reports as one.
 fn merge(
     g: &impl GraphView,
     (mut r, mut p): (AffectedReport, PruneReport),
@@ -200,8 +189,6 @@ impl<G: GraphView> Engine<'_, G> {
     ) -> (AffectedReport, PruneReport) {
         let all = self.options().traversal;
         let g = self.graph();
-        // Build tasks are evaluated in task mode (`crate::taskmode`), everything else
-        // below.
         if let Some((tasks, rest)) = crate::taskmode::split(g, entries) {
             let out = self.affected_pass(changes, &tasks, opts, barrels, all, true);
             if rest.is_empty() {
@@ -216,10 +203,6 @@ impl<G: GraphView> Engine<'_, G> {
         let mut isolated = NodeSet::new(g.node_count());
         let mut rest = NodeSet::new(g.node_count());
         for n in entries.iter() {
-            // Type-only edges are dropped only for modules the isolated test transform
-            // erases. A runner config, global setup, worker or other loader is not that
-            // transform (ts-node loads a TypeScript jest config). If that cone has a
-            // first-party type-only edge, the entry is evaluated with every edge.
             if b.runner(g, n) == Runner::Isolated && !loader_boundary_keeps_types(g, n) {
                 isolated.insert(n);
             } else {

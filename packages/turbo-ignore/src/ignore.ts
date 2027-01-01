@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import path from "node:path";
 import { existsSync } from "node:fs";
-import { getTurboRoot } from "@turbo/utils/get-turbo-root";
+import { describeRepo } from "@turbo/utils/describe-repo";
 import type { DryRun } from "@turbo/types";
 import { getComparison } from "./get-comparison";
 import { getTask } from "./get-task";
@@ -62,7 +62,6 @@ export function turboIgnore(
     `Using Turborepo to determine if this project is affected by the commit...\n`
   );
 
-  // set default directory
   if (opts.directory) {
     const directory = path.resolve(opts.directory);
     if (existsSync(directory)) {
@@ -77,32 +76,34 @@ export function turboIgnore(
     inputs.directory = process.cwd();
   }
 
-  // check for TURBO_FORCE and bail early if it's set
   if (process.env.TURBO_FORCE === "true") {
     info("`TURBO_FORCE` detected");
     return continueBuild();
   }
 
-  // find the monorepo root
-  const root = getTurboRoot(inputs.directory);
+  let root: string | undefined;
+  try {
+    root = describeRepo(inputs.directory, {
+      fallback: "detect-or-npm",
+      findRoot: true
+    }).root;
+  } catch {
+    root = undefined;
+  }
   if (!root) {
     error("Monorepo root not found. turbo-ignore inferencing failed");
     return continueBuild();
   }
 
-  // Find the workspace from the command-line args, or the package.json at the current directory
   const workspace = getWorkspace(inputs);
   if (!workspace) {
     return continueBuild();
   }
 
-  // Find the version of turbo this project uses
   const turboVersion = getTurboVersion(inputs, root);
 
-  // Identify which task to execute from the command-line args
   const task = getTask(inputs);
 
-  // check the commit message
   const parsedCommit = checkCommit({ workspace });
   if (parsedCommit.result === "skip") {
     info(parsedCommit.reason);
@@ -116,16 +117,12 @@ export function turboIgnore(
     info(parsedCommit.reason);
   }
 
-  // Get the start of the comparison (previous deployment when available, or previous commit by default)
   const comparison = getComparison({ workspace, fallback: inputs.fallback });
   if (!comparison) {
-    // This is either the first deploy of the project, or the first deploy for the branch, either way - build it.
     return continueBuild();
   }
 
-  // If we can't find a turbo version in package.json, don't specify a version
   const turbo = turboVersion ? `turbo@${turboVersion}` : "turbo";
-  // Build and execute the command
   const filterArg = `${workspace}...[${comparison.ref}]`;
   const args = [
     "-y",
@@ -135,7 +132,6 @@ export function turboIgnore(
     `--filter=${filterArg}`,
     "--dry=json"
   ];
-  // For logging, format task with quotes if it contains special characters (like #)
   const displayTask = task.includes("#") ? `"${task}"` : task;
   const command = `npx -y ${turbo} run ${displayTask} --filter="${filterArg}" --dry=json`;
   info(`Analyzing results of \`${command}\``);
@@ -176,7 +172,6 @@ export function turboIgnore(
         if (packages.length === 1) {
           info(`This commit affects "${workspace}"`);
         } else {
-          // subtract 1 because the first package is the workspace itself
           info(
             `This commit affects "${workspace}" and ${packages.length - 1} ${
               packages.length - 1 === 1 ? "dependency" : "dependencies"

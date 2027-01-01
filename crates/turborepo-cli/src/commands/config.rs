@@ -1,11 +1,15 @@
 use camino::Utf8Path;
 use serde::Serialize;
 use turbopath::AbsoluteSystemPathBuf;
-use turborepo_repository::repository_loader::{LoadOptions, RepositoryLoader};
-use turborepo_turbo_json::RootConfig;
+use turborepo_ecosystems::repository_loader::{LoadOptions, RepositoryLoader};
+use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_types::{EnvMode, UIMode};
 
-use crate::{cli, config::ResolvedConfig};
+use super::ResolvedConfigCtx;
+use crate::{
+    cli::{self, CliCommand, Error as CliError},
+    config::ResolvedConfig,
+};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,8 +24,6 @@ struct ConfigOutput<'a> {
     upload_timeout: u64,
     enabled: bool,
     ui: UIMode,
-    // Absent for a pure Cargo workspace, which has no JavaScript package
-    // manager.
     #[serde(skip_serializing_if = "Option::is_none")]
     package_manager: Option<&'static str>,
     daemon: Option<bool>,
@@ -32,14 +34,28 @@ struct ConfigOutput<'a> {
     concurrency: Option<&'a str>,
 }
 
-pub async fn run(
+/// Prints the resolved configuration as JSON.
+pub(crate) struct Config;
+
+impl CliCommand for Config {
+    type Context = ResolvedConfigCtx;
+    const NAME: &'static str = "config";
+
+    async fn run(
+        self,
+        context: ResolvedConfigCtx,
+        _event: CommandEventBuilder,
+    ) -> Result<i32, CliError> {
+        print_config(context.repo_root, &context.config).await?;
+        Ok(0)
+    }
+}
+
+async fn print_config(
     repo_root: AbsoluteSystemPathBuf,
     config: &ResolvedConfig,
-    root_config: Option<&RootConfig>,
 ) -> Result<(), cli::Error> {
-    let future_flags = root_config
-        .map(RootConfig::future_flags)
-        .unwrap_or_default();
+    let future_flags = config.future_flags();
     let features = RepositoryLoader::new(&future_flags);
     let observation = features.observe_root(&repo_root)?;
     let package_graph = features
@@ -87,7 +103,10 @@ mod tests {
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_turbo_json::RootConfig;
 
-    use crate::{Args, Env, cli::resolve_configuration_from_args_and_root};
+    use crate::{
+        Env,
+        cli::{Args, resolve_configuration_from_args_and_root},
+    };
 
     #[test]
     fn config_command_resolution_reuses_root_config_and_honors_custom_path_precedence() {

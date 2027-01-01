@@ -1,4 +1,50 @@
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
+    sync::OnceLock,
+};
+
+use proptest::{
+    prelude::*,
+    test_runner::{
+        Config as ProptestConfig, FileFailurePersistence, TestRunner, contextualize_config,
+    },
+};
+
 use super::*;
+
+mod differential;
+
+pub(crate) fn proptest_config(source_file: &'static str, cases: u32) -> ProptestConfig {
+    contextualize_config(ProptestConfig {
+        cases,
+        source_file: Some(source_file),
+        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource(
+            "proptest-regressions",
+        ))),
+        ..ProptestConfig::default()
+    })
+}
+
+pub(super) fn bundled_yaml() -> &'static str {
+    static YAML: OnceLock<String> = OnceLock::new();
+    YAML.get_or_init(|| String::from_utf8(registry::bundled(1 << 30).unwrap()).unwrap())
+}
+
+pub(super) fn bundled_recipes() -> &'static registry::Recipes {
+    static RECIPES: OnceLock<registry::Recipes> = OnceLock::new();
+    RECIPES.get_or_init(|| Registry::aqua().into_recipes().unwrap())
+}
+
+pub(super) fn bundled_our_yaml() -> &'static aqua::RegistryYaml {
+    static PARSED: OnceLock<aqua::RegistryYaml> = OnceLock::new();
+    PARSED.get_or_init(|| aqua::RegistryYaml::from_yaml(bundled_yaml()).unwrap())
+}
+
+pub(super) fn bundled_reference() -> &'static aqua_registry::RegistryYaml {
+    static REFERENCE: OnceLock<aqua_registry::RegistryYaml> = OnceLock::new();
+    REFERENCE.get_or_init(|| aqua_registry::RegistryYaml::from_yaml(bundled_yaml()).unwrap())
+}
 
 pub(super) fn request(id: &str, version: &str, from: Option<&str>) -> CatalogRequest {
     CatalogRequest {
@@ -9,10 +55,6 @@ pub(super) fn request(id: &str, version: &str, from: Option<&str>) -> CatalogReq
     }
 }
 
-fn bundled() -> Catalog<'static> {
-    Catalog::new(vec![Registry::aqua()])
-}
-
 #[test]
 fn every_bundled_name_is_a_tool_id_for_a_bundled_recipe() {
     use turborepo_turbo_json::{RawRootTurboJson, RawTurboJson};
@@ -20,7 +62,7 @@ fn every_bundled_name_is_a_tool_id_for_a_bundled_recipe() {
     let registry = Registry::aqua();
     let names = registry.names();
     assert!(names.len() > 500, "{}", names.len());
-    let recipes = registry.recipes().unwrap();
+    let recipes = bundled_recipes();
     let mut missing = Vec::new();
     for (name, package) in names {
         let source = format!("aqua:{package}");
@@ -48,15 +90,11 @@ fn every_bundled_name_is_a_tool_id_for_a_bundled_recipe() {
 fn every_bundled_recipe_plans_without_panicking_into_artifacts_the_lock_accepts() {
     use turborepo_setup::lock::{Artifact, Document, Lock, SCHEMA_VERSION};
 
-    // Planning one version renders only that version's templates. The limits
-    // that loading checks are what cover the rest.
-    let registry = Registry::aqua();
-    let recipes = registry.recipes().unwrap();
+    let recipes = bundled_recipes();
     assert!(recipes.all().count() > 2000, "{}", recipes.all().count());
     let request = request("tool", "1.2.3", None);
     let mut installable = 0;
     for (id, recipe) in recipes.all() {
-        eprintln!("{id}");
         let plan = Plan::of(recipe, "aqua:example/tool".into(), &request.version);
         for release in plan.releases {
             let artifacts: BTreeMap<_, _> = release
@@ -96,24 +134,26 @@ fn every_bundled_recipe_plans_without_panicking_into_artifacts_the_lock_accepts(
 
 #[test]
 fn bundled_lookups_answer_as_the_recipe_reader_answers() {
-    use aqua_registry::{AquaPackage, ParsedRegistry, RegistryYaml};
+    use aqua_registry::{AquaPackage, ParsedRegistry};
 
-    let yaml = String::from_utf8(registry::bundled(1 << 30).unwrap()).unwrap();
-    let reader = ParsedRegistry::parse_yaml(&yaml).unwrap();
-    let registry = Registry::aqua();
-    let recipes = registry.recipes().unwrap();
+    let yaml = bundled_yaml();
+    let reader = ParsedRegistry::parse_yaml(yaml).unwrap();
+    let recipes = bundled_recipes();
     let identity = |recipe: &AquaPackage| {
         let repository = (recipe.repo_owner.clone(), recipe.repo_name.clone());
         (recipe.name.clone(), repository, recipe.path.clone())
     };
     let mut asked = 0;
-    for row in RegistryYaml::from_yaml(&yaml).unwrap().packages {
+    for row in &bundled_reference().packages {
         let recipe = &row.package;
         let repository = format!("{}/{}", recipe.repo_owner, recipe.repo_name);
         let ids = [recipe.name.clone(), Some(repository), recipe.path.clone()];
-        for id in ids.into_iter().flatten().chain(row.aliases) {
+        for id in ids.into_iter().flatten().chain(row.aliases.iter().cloned()) {
             let expected = reader.package(&id).ok().as_ref().map(identity);
-            let found = recipes.recipe(&id).map(|(_, recipe)| identity(recipe));
+            let found = recipes.recipe(&id).map(|(_, recipe)| {
+                let repository = (recipe.repo_owner.clone(), recipe.repo_name.clone());
+                (recipe.name.clone(), repository, recipe.path.clone())
+            });
             assert_eq!(found, expected, "{id}");
             asked += 1;
         }
@@ -123,11 +163,21 @@ fn bundled_lookups_answer_as_the_recipe_reader_answers() {
 
 #[test]
 fn bundled_recipes_plan_real_tools() {
-    let catalog = bundled();
-    let plan = catalog.plan(&request("jq", "1.8.1", None)).unwrap();
+    let names = Registry::aqua();
+    let names = names.names();
+    let recipes = bundled_recipes();
+    let plan_tool = |name: &str, version: &str| {
+        let package = names.get(name).unwrap_or_else(|| panic!("missing {name}"));
+        let (canonical, recipe) = recipes
+            .recipe(package)
+            .unwrap_or_else(|| panic!("missing recipe {package}"));
+        Plan::of(recipe, format!("aqua:{canonical}"), version)
+    };
+
+    let plan = plan_tool("jq", "1.8.1");
     assert_eq!(plan.source, "aqua:jqlang/jq");
-    let names: Vec<_> = plan.releases.iter().map(|r| r.name.as_str()).collect();
-    assert_eq!(names, ["jq-1.8.1", "jq-v1.8.1", "v1.8.1", "1.8.1"]);
+    let release_names: Vec<_> = plan.releases.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(release_names, ["jq-1.8.1", "jq-v1.8.1", "v1.8.1", "1.8.1"]);
     let linux = plan.releases[0].platforms[&turborepo_setup::lock::Platform::LinuxX64Gnu]
         .as_ref()
         .unwrap();
@@ -141,7 +191,7 @@ fn bundled_recipes_plan_real_tools() {
         BTreeMap::from([("jq".to_owned(), "jq".to_owned())])
     );
 
-    let zig = catalog.plan(&request("zig", "0.17.0", None)).unwrap();
+    let zig = plan_tool("zig", "0.17.0");
     assert_eq!(zig.source, "aqua:ziglang/zig");
     let zig_release = zig.releases.iter().find(|r| r.name == "0.17.0").unwrap();
     let zig_linux = zig_release.platforms[&turborepo_setup::lock::Platform::LinuxX64Gnu]
@@ -167,45 +217,21 @@ fn bundled_recipes_plan_real_tools() {
         "https://ziglang.org/download/0.17.0/zig-x86_64-windows-0.17.0.zip"
     );
     assert_eq!(zig_win.format, turborepo_turbo_json::ArtifactFormat::Zip);
-}
 
-#[test]
-fn a_release_named_with_a_prefix_and_a_v_is_planned() {
-    let plan = bundled().plan(&request("kustomize", "5.8.3", None));
-    let plan = plan.unwrap();
-    let release = plan.releases.iter().find(|r| r.name == "kustomize/v5.8.3");
-    let linux = release.unwrap().platforms[&turborepo_setup::lock::Platform::LinuxX64Gnu].clone();
+    let kustomize = plan_tool("kustomize", "5.8.3");
+    let kustomize_release = kustomize
+        .releases
+        .iter()
+        .find(|r| r.name == "kustomize/v5.8.3")
+        .unwrap();
+    let kustomize_linux = kustomize_release.platforms
+        [&turborepo_setup::lock::Platform::LinuxX64Gnu]
+        .as_ref()
+        .unwrap();
     assert_eq!(
-        linux.unwrap().url,
+        kustomize_linux.url,
         "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize/v5.8.3/\
          kustomize_v5.8.3_linux_amd64.tar.gz"
-    );
-}
-
-#[test]
-fn unknown_names_and_packages_say_what_to_write() {
-    let catalog = bundled();
-    let error = catalog.plan(&request("zzz-no-such-tool", "1.0.0", None));
-    let message = error.unwrap_err().to_string();
-    assert!(
-        message.contains("\"zzz-no-such-tool\" is not a tool name"),
-        "{message}"
-    );
-    assert!(
-        message.contains("\"from\": \"aqua:<package ID>\""),
-        "{message}"
-    );
-    assert!(message.contains("\"artifacts\""), "{message}");
-
-    let error = catalog.plan(&request(
-        "fixture",
-        "1.0.0",
-        Some("aqua:example/no-such-entry"),
-    ));
-    let message = error.unwrap_err().to_string();
-    assert!(
-        message.contains("no entry \"example/no-such-entry\""),
-        "{message}"
     );
 }
 
@@ -255,66 +281,386 @@ fn linux_url(plan: &Plan) -> String {
     linux.as_ref().unwrap().url.clone()
 }
 
-#[test]
-fn the_first_registry_that_knows_a_tool_id_answers() {
-    let plan = |catalog: &Catalog, id: &str| catalog.plan(&request(id, "1.0.0", None)).unwrap();
+#[derive(Clone, Debug)]
+struct PackageEntry {
+    canonical_id: String,
+    id_style: IdStyle,
+    tag: String,
+    aliases: Vec<String>,
+}
 
-    let in_front = Catalog::new(vec![acme(), aqua()]);
-    let shadowed = plan(&in_front, "raw");
-    assert_eq!(shadowed.source, "acme:raw");
-    assert_eq!(
-        linux_url(&shadowed),
-        "https://downloads.example.test/acme/raw-v1.0.0-linux-amd64"
-    );
-    assert_eq!(plan(&in_front, "acme-cli").source, "acme:acme-cli");
-    assert_eq!(
-        plan(&in_front, "http-tool").source,
-        "aqua:example/http-tool"
-    );
+#[derive(Clone, Copy, Debug)]
+enum IdStyle {
+    Name,
+    Repo,
+    Path,
+}
 
-    let behind = Catalog::new(vec![aqua(), acme()]);
-    let built_in = plan(&behind, "raw");
-    assert_eq!(built_in.source, "aqua:example/raw");
-    assert_eq!(
-        linux_url(&built_in),
-        "https://github.com/example/raw/releases/download/v1.0.0/raw-linux-amd64"
-    );
-    assert_eq!(plan(&behind, "acme-cli").source, "acme:acme-cli");
+impl PackageEntry {
+    fn to_yaml(&self) -> String {
+        let mut out = String::new();
+        match self.id_style {
+            IdStyle::Name => out.push_str(&format!("  - name: {}\n", self.canonical_id)),
+            IdStyle::Repo => {
+                let (owner, repo) = self
+                    .canonical_id
+                    .split_once('/')
+                    .expect("repo style has owner/name");
+                out.push_str(&format!("  - repo_owner: {owner}\n    repo_name: {repo}\n"));
+            }
+            IdStyle::Path => {
+                let cmd = self
+                    .canonical_id
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&self.canonical_id);
+                out.push_str(&format!(
+                    "  - path: {}\n    files:\n      - name: {cmd}\n",
+                    self.canonical_id
+                ));
+            }
+        }
+        out.push_str(&format!(
+            "    type: http\n    url: https://downloads.example.test/{}/{{{{.OS}}}}-{{{{.Arch}}}}\n    \
+             format: raw\n",
+            self.tag
+        ));
+        if !self.aliases.is_empty() {
+            out.push_str("    aliases:\n");
+            for alias in &self.aliases {
+                out.push_str(&format!("      - name: {alias}\n"));
+            }
+        }
+        out
+    }
+}
 
-    let alone = Catalog::new(vec![acme()]);
-    assert_eq!(plan(&alone, "raw").source, "acme:raw");
-    let error = alone.plan(&request("http-tool", "1.0.0", None));
-    assert!(matches!(error, Err(Error::UnknownName { .. })), "{error:?}");
+fn render_registry_yaml(entries: &[PackageEntry]) -> String {
+    let mut yaml = String::from("packages:\n");
+    for entry in entries {
+        yaml.push_str(&entry.to_yaml());
+    }
+    yaml
+}
+
+fn distinct_packages_strategy() -> impl Strategy<Value = Vec<PackageEntry>> {
+    let styles = prop_oneof![
+        Just(IdStyle::Name),
+        Just(IdStyle::Repo),
+        Just(IdStyle::Path),
+    ];
+    let namespaces = prop::sample::select(vec!["org-a", "org-b", "team"]);
+    let leaf_names = prop::sample::select(vec!["alpha", "beta", "gamma", "shared"]);
+    prop::collection::vec((styles, namespaces, leaf_names, 0usize..=2), 2..=7).prop_map(|specs| {
+        let mut seen = BTreeSet::new();
+        let mut entries = Vec::new();
+        for (idx, (style, ns, leaf, alias_count)) in specs.into_iter().enumerate() {
+            let canonical_id = match style {
+                IdStyle::Repo => format!("{ns}/{leaf}-{idx}"),
+                IdStyle::Name if idx % 2 == 0 => format!("{leaf}-{idx}"),
+                IdStyle::Name => format!("{ns}/{leaf}"),
+                IdStyle::Path => format!("{ns}/path/{leaf}"),
+            };
+            if !seen.insert(canonical_id.clone()) {
+                continue;
+            }
+            let mut aliases = Vec::new();
+            for a in 0..alias_count {
+                let alias = format!("alias-{idx}-{a}");
+                if seen.insert(alias.clone()) {
+                    aliases.push(alias);
+                }
+            }
+            entries.push(PackageEntry {
+                canonical_id,
+                id_style: style,
+                tag: format!("pkg-{idx}"),
+                aliases,
+            });
+        }
+        if entries.is_empty() {
+            entries.push(PackageEntry {
+                canonical_id: "org-a/fallback".into(),
+                id_style: IdStyle::Name,
+                tag: "fallback".into(),
+                aliases: vec!["fallback-alias".into()],
+            });
+        }
+        entries
+    })
+}
+
+fn run_package_order_independence(cases: u32) {
+    let mut runner = TestRunner::new(proptest_config(file!(), cases));
+    let strategy = distinct_packages_strategy().prop_flat_map(|entries| {
+        let shuffled = Just(entries.clone()).prop_shuffle();
+        (Just(entries), shuffled)
+    });
+    runner
+        .run(&strategy, |(original, shuffled)| {
+            let yaml_a = render_registry_yaml(&original);
+            let yaml_b = render_registry_yaml(&shuffled);
+            let catalog_a = Catalog::new(vec![declared(yaml_a.as_bytes())]);
+            let catalog_b = Catalog::new(vec![declared(yaml_b.as_bytes())]);
+
+            // Every canonical ID and alias resolves identically regardless of
+            // package declaration order within the registry.
+            for entry in &original {
+                let plan_a = catalog_a
+                    .plan(&request(&entry.canonical_id, "1.0.0", None))
+                    .unwrap();
+                let plan_b = catalog_b
+                    .plan(&request(&entry.canonical_id, "1.0.0", None))
+                    .unwrap();
+                prop_assert_eq!(&plan_a, &plan_b);
+                prop_assert_eq!(&plan_a.source, &format!("acme:{}", entry.canonical_id));
+
+                for alias in &entry.aliases {
+                    let alias_a = catalog_a.plan(&request(alias, "1.0.0", None)).unwrap();
+                    let alias_b = catalog_b.plan(&request(alias, "1.0.0", None)).unwrap();
+                    prop_assert_eq!(&alias_a, &alias_b);
+                    prop_assert_eq!(&alias_a, &plan_a);
+                }
+            }
+
+            for missing in ["shared", "alpha", "beta", "gamma", "not-in-registry"] {
+                let err_a = catalog_a.plan(&request(missing, "1.0.0", None));
+                let err_b = catalog_b.plan(&request(missing, "1.0.0", None));
+                match (err_a, err_b) {
+                    (
+                        Err(Error::UnknownName {
+                            candidates: cand_a,
+                            registries: reg_a,
+                            ..
+                        }),
+                        Err(Error::UnknownName {
+                            candidates: cand_b,
+                            registries: reg_b,
+                            ..
+                        }),
+                    ) => {
+                        prop_assert_eq!(&reg_a, &reg_b);
+                        prop_assert_eq!(&cand_a, &cand_b);
+                        let mut sorted = cand_a.clone();
+                        sorted.sort();
+                        prop_assert_eq!(cand_a, sorted);
+                    }
+                    (Ok(plan_a), Ok(plan_b)) => prop_assert_eq!(plan_a, plan_b),
+                    (a, b) => prop_assert!(false, "mismatch for {missing}: {a:?} vs {b:?}"),
+                }
+            }
+
+            if original.len() >= 2 {
+                let mid = original.len() / 2;
+                let left_yaml = render_registry_yaml(&original[..mid]);
+                let right_yaml = render_registry_yaml(&original[mid..]);
+                let make = |order_left_first: bool| {
+                    let left = Registry::declared("left", "left.yaml", {
+                        let bytes = left_yaml.as_bytes().to_vec();
+                        move |_| Ok(bytes.clone())
+                    });
+                    let right = Registry::declared("right", "right.yaml", {
+                        let bytes = right_yaml.as_bytes().to_vec();
+                        move |_| Ok(bytes.clone())
+                    });
+                    if order_left_first {
+                        Catalog::new(vec![left, right])
+                    } else {
+                        Catalog::new(vec![right, left])
+                    }
+                };
+                let lr = make(true);
+                let rl = make(false);
+                for entry in &original {
+                    for query in std::iter::once(&entry.canonical_id).chain(&entry.aliases) {
+                        prop_assert_eq!(
+                            lr.plan(&request(query, "1.0.0", None)).unwrap(),
+                            rl.plan(&request(query, "1.0.0", None)).unwrap()
+                        );
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]
-fn a_lookup_by_name_records_the_package_that_answered_and_from_is_recorded_as_written() {
-    let catalog = Catalog::new(vec![acme(), aqua()]);
-    let alias = catalog.plan(&request("acme-old", "1.0.0", None)).unwrap();
-    assert_eq!(alias.source, "acme:acme-cli");
-    let canonical = catalog.plan(&request("acme-cli", "1.0.0", None)).unwrap();
-    assert_eq!(alias, canonical);
-    assert_eq!(
-        linux_url(&alias),
-        "https://github.com/acme/cli/releases/download/v1.0.0/acme-cli-linux-amd64"
+fn package_order_within_a_registry_does_not_affect_lookup_or_candidates() {
+    run_package_order_independence(48);
+}
+
+#[test]
+#[ignore = "extended proptest exploration"]
+fn package_order_within_a_registry_does_not_affect_lookup_or_candidates_extended() {
+    run_package_order_independence(256);
+}
+
+fn run_alias_resolution_contracts(cases: u32) {
+    let mut runner = TestRunner::new(proptest_config(file!(), cases));
+    let id_styles = prop_oneof![
+        Just(IdStyle::Name),
+        Just(IdStyle::Repo),
+        Just(IdStyle::Path),
+    ];
+    let strategy = (
+        any::<bool>(),
+        any::<bool>(),
+        id_styles,
+        prop::sample::select(vec!["canon-a", "team/canon-b", "org/sub/canon-c"]),
+        prop::sample::select(vec!["old-a", "legacy/old-b", "compat/v1/old-c"]),
+        0usize..=3,
     );
-    let executables = &alias.releases[0].platforms[&turborepo_setup::lock::Platform::LinuxX64Gnu];
-    let executables = &executables.as_ref().unwrap().executables;
-    assert_eq!(executables.keys().collect::<Vec<_>>(), ["acme-cli"]);
+    runner
+        .run(
+            &strategy,
+            |(
+                alias_before_canonical,
+                dup_alias_second_wins,
+                target_style,
+                raw_target_id,
+                shared_alias,
+                extra_alias_count,
+            )| {
+                // `repo_owner/repo_name` requires exactly two segments.
+                let (target_style, target_id) = match target_style {
+                    IdStyle::Repo if !raw_target_id.contains('/') => {
+                        (IdStyle::Repo, format!("org/{raw_target_id}"))
+                    }
+                    IdStyle::Repo if raw_target_id.matches('/').count() > 1 => {
+                        (IdStyle::Name, raw_target_id.to_owned())
+                    }
+                    other => (other, raw_target_id.to_owned()),
+                };
+                let mut target_aliases = vec!["target-alias".to_owned()];
+                for i in 0..extra_alias_count {
+                    target_aliases.push(format!("extra-alias-{i}"));
+                }
 
-    for from in ["acme:acme-old", "acme:acme-cli"] {
-        let named = catalog.plan(&request("tool", "1.0.0", Some(from)));
-        let named = named.unwrap();
-        assert_eq!(named.source, from);
-        assert_eq!(named.releases, canonical.releases);
-    }
+                let canonical_pkg = PackageEntry {
+                    canonical_id: target_id.clone(),
+                    id_style: target_style,
+                    tag: "canonical-owner".into(),
+                    aliases: target_aliases.clone(),
+                };
+                let colliding_alias_pkg = PackageEntry {
+                    canonical_id: "other/holder".into(),
+                    id_style: IdStyle::Name,
+                    tag: "alias-holder".into(),
+                    aliases: vec![target_id.clone(), shared_alias.into()],
+                };
+                let dup_first = PackageEntry {
+                    canonical_id: "dup/pkg".into(),
+                    id_style: IdStyle::Name,
+                    tag: "dup-v1".into(),
+                    aliases: vec!["dup-only-v1".into()],
+                };
+                let dup_second = PackageEntry {
+                    canonical_id: "dup/pkg".into(),
+                    id_style: IdStyle::Name,
+                    tag: "dup-v2".into(),
+                    aliases: if dup_alias_second_wins {
+                        vec!["dup-only-v2".into(), shared_alias.into()]
+                    } else {
+                        vec!["dup-only-v2".into()]
+                    },
+                };
 
-    // A short name of the built-in registry can stand for an alias.
-    let names = "old\telsewhere/old-name\n";
-    let built_in = Catalog::new(vec![Registry::aqua_for_tests(names, plan::tests::REGISTRY)]);
-    let moved = built_in.plan(&request("old", "1.0.0", None)).unwrap();
-    assert_eq!(moved.source, "aqua:example/moved");
+                let mut entries = if alias_before_canonical {
+                    vec![colliding_alias_pkg, canonical_pkg]
+                } else {
+                    vec![canonical_pkg, colliding_alias_pkg]
+                };
+                entries.push(dup_first);
+                entries.push(dup_second);
 
+                let yaml = render_registry_yaml(&entries);
+                let catalog = Catalog::new(vec![declared(yaml.as_bytes())]);
+
+                let target_plan = catalog.plan(&request(&target_id, "1.0.0", None)).unwrap();
+                prop_assert_eq!(&target_plan.source, &format!("acme:{target_id}"));
+                prop_assert!(linux_url(&target_plan).contains("/canonical-owner/"));
+
+                let expected_cmd = target_id.rsplit('/').next().unwrap();
+                for alias in &target_aliases {
+                    let alias_plan = catalog.plan(&request(alias, "1.0.0", None)).unwrap();
+                    prop_assert_eq!(&alias_plan, &target_plan);
+                    let execs = &alias_plan.releases[0].platforms
+                        [&turborepo_setup::lock::Platform::LinuxX64Gnu]
+                        .as_ref()
+                        .unwrap()
+                        .executables;
+                    prop_assert_eq!(execs.keys().collect::<Vec<_>>(), vec![expected_cmd]);
+                }
+
+                for from in ["acme:target-alias".to_owned(), format!("acme:{target_id}")] {
+                    let from_plan = catalog
+                        .plan(&request("custom-name", "1.0.0", Some(&from)))
+                        .unwrap();
+                    prop_assert_eq!(&from_plan.source, &from);
+                    prop_assert_eq!(&from_plan.releases, &target_plan.releases);
+                }
+
+                let dup_plan = catalog.plan(&request("dup/pkg", "1.0.0", None)).unwrap();
+                prop_assert_eq!(&dup_plan.source, "acme:dup/pkg");
+                prop_assert!(linux_url(&dup_plan).contains("/dup-v2/"));
+                for alias in ["dup-only-v1", "dup-only-v2"] {
+                    let via_alias = catalog.plan(&request(alias, "1.0.0", None)).unwrap();
+                    prop_assert_eq!(&via_alias, &dup_plan);
+                }
+
+                let shared_plan = catalog.plan(&request(shared_alias, "1.0.0", None)).unwrap();
+                if dup_alias_second_wins {
+                    prop_assert_eq!(&shared_plan.source, "acme:dup/pkg");
+                    prop_assert!(linux_url(&shared_plan).contains("/dup-v2/"));
+                } else {
+                    prop_assert_eq!(&shared_plan.source, "acme:other/holder");
+                    prop_assert!(linux_url(&shared_plan).contains("/alias-holder/"));
+                }
+
+                let short_names = "short-target\ttarget-alias\nshort-dup\tdup-only-v1\n";
+                let built_in =
+                    Catalog::new(vec![Registry::aqua_for_tests(short_names, &yaml)]);
+                let via_short = built_in
+                    .plan(&request("short-target", "1.0.0", None))
+                    .unwrap();
+                prop_assert_eq!(&via_short.source, &format!("aqua:{target_id}"));
+                prop_assert!(linux_url(&via_short).contains("/canonical-owner/"));
+                let via_short_dup = built_in.plan(&request("short-dup", "1.0.0", None)).unwrap();
+                prop_assert_eq!(&via_short_dup.source, "aqua:dup/pkg");
+                prop_assert!(linux_url(&via_short_dup).contains("/dup-v2/"));
+
+                if let Some(alias_leaf) = shared_alias.rsplit('/').next()
+                    && alias_leaf != shared_alias
+                {
+                    let err = catalog
+                        .plan(&request(alias_leaf, "1.0.0", None))
+                        .unwrap_err();
+                    prop_assert!(
+                        matches!(&err, Error::UnknownName { candidates, .. } if candidates.is_empty()),
+                        "{err:?}"
+                    );
+                }
+
+                Ok(())
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn alias_resolution_and_canonical_source_contracts() {
+    run_alias_resolution_contracts(32);
+}
+
+#[test]
+#[ignore = "extended proptest exploration"]
+fn alias_resolution_and_canonical_source_contracts_extended() {
+    run_alias_resolution_contracts(128);
+}
+
+#[test]
+fn unrecordable_package_name_is_rejected_with_guidance() {
     let unnamed =
         "packages:\n  - name: acme tools/cli~\n    type: http\n    url: https://e.test/cli\n    \
          aliases:\n      - name: cli\n";
@@ -330,6 +676,220 @@ fn a_lookup_by_name_records_the_package_that_answered_and_from_is_recorded_as_wr
         message.contains("the registry \"acme\" knows \"cli\"") && message.contains("package ID"),
         "{message}"
     );
+}
+
+#[derive(Clone, Debug)]
+struct RegistrySpec {
+    name: String,
+    broken: bool,
+    tools: BTreeSet<String>,
+}
+
+fn registry_stack_strategy() -> impl Strategy<Value = (Vec<RegistrySpec>, String, Option<usize>)> {
+    let tool_universe = prop::sample::select(vec!["alpha", "beta", "gamma", "delta"]);
+    let reg_names = ["first", "second", "third", "fourth"];
+    let stack = (1usize..=4).prop_flat_map(move |count| {
+        prop::collection::vec(
+            (
+                any::<bool>(),
+                prop::collection::btree_set(tool_universe.clone(), 1..=3),
+            ),
+            count..=count,
+        )
+        .prop_map(move |items| {
+            items
+                .into_iter()
+                .enumerate()
+                .map(|(i, (broken, tools))| RegistrySpec {
+                    name: reg_names[i].to_owned(),
+                    broken,
+                    tools: tools.into_iter().map(str::to_owned).collect(),
+                })
+                .collect::<Vec<_>>()
+        })
+    });
+    let query = prop::sample::select(vec!["alpha", "beta", "gamma", "delta", "missing"])
+        .prop_map(str::to_owned);
+    (stack, query, prop::option::of(0usize..4))
+}
+
+fn run_registry_order_and_lazy_reads(cases: u32) {
+    let mut runner = TestRunner::new(proptest_config(file!(), cases));
+    runner
+        .run(
+            &registry_stack_strategy(),
+            |(specs, query, explicit_target)| {
+                let reads: Vec<Cell<usize>> = specs.iter().map(|_| Cell::new(0)).collect();
+                let yamls: Vec<Vec<u8>> = specs
+                    .iter()
+                    .map(|spec| {
+                        if spec.broken {
+                            b"packages: [".to_vec()
+                        } else {
+                            let mut yaml = String::from("packages:\n");
+                            for tool in &spec.tools {
+                                yaml.push_str(&format!(
+                                    "  - name: {tool}\n    type: http\n    \
+                                     url: https://downloads.example.test/{}/{tool}-{{{{.OS}}}}\n    \
+                                     format: raw\n",
+                                    spec.name
+                                ));
+                            }
+                            yaml.into_bytes()
+                        }
+                    })
+                    .collect();
+
+                let build_catalog = || {
+                    let registries = specs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, spec)| {
+                            let bytes = yamls[i].clone();
+                            let count = &reads[i];
+                            Registry::declared(&spec.name, "tools/registry.yaml", move |_| {
+                                count.set(count.get() + 1);
+                                Ok(bytes.clone())
+                            })
+                        })
+                        .collect();
+                    Catalog::new(registries)
+                };
+
+                let catalog = build_catalog();
+                let result = catalog.plan(&request(&query, "1.0.0", None));
+                let first_event = specs
+                    .iter()
+                    .enumerate()
+                    .find(|(_, spec)| spec.broken || spec.tools.contains(&query));
+
+                match first_event {
+                    Some((idx, spec)) if spec.broken => {
+                        prop_assert!(
+                            matches!(
+                                &result,
+                                Err(Error::Registry {
+                                    registry,
+                                    problem: Problem::Malformed { .. },
+                                    ..
+                                }) if registry == &spec.name
+                            ),
+                            "expected malformed registry error for {}: {result:?}",
+                            spec.name
+                        );
+                        for r in reads.iter().take(idx + 1) {
+                            prop_assert_eq!(r.get(), 1);
+                        }
+                        for r in &reads[(idx + 1)..] {
+                            prop_assert_eq!(r.get(), 0);
+                        }
+                    }
+                    Some((idx, spec)) => {
+                        let plan = result.unwrap();
+                        prop_assert_eq!(&plan.source, &format!("{}:{query}", spec.name));
+                        let url = linux_url(&plan);
+                        let expected_segment = format!("/{}/", spec.name);
+                        prop_assert!(
+                            url.contains(&expected_segment),
+                            "expected {url} to contain {expected_segment}"
+                        );
+                        for r in reads.iter().take(idx + 1) {
+                            prop_assert_eq!(r.get(), 1);
+                        }
+                        for r in &reads[(idx + 1)..] {
+                            prop_assert_eq!(r.get(), 0);
+                        }
+                    }
+                    None => {
+                        let expected_names: Vec<_> =
+                            specs.iter().map(|s| s.name.clone()).collect();
+                        prop_assert!(
+                            matches!(
+                                &result,
+                                Err(Error::UnknownName { registries, .. })
+                                    if registries == &expected_names
+                            ),
+                            "expected UnknownName with {expected_names:?}: {result:?}"
+                        );
+                        for r in &reads {
+                            prop_assert_eq!(r.get(), 1);
+                        }
+                    }
+                }
+
+                for r in &reads {
+                    r.set(0);
+                }
+                let catalog = build_catalog();
+                if let Some(target_idx) = explicit_target {
+                    let (target_name, exists) = match specs.get(target_idx) {
+                        Some(spec) => (spec.name.as_str(), true),
+                        None => ("unlisted", false),
+                    };
+                    let from = format!("{target_name}:{query}");
+                    let from_result = catalog.plan(&request("tool", "1.0.0", Some(&from)));
+                    if !exists {
+                        prop_assert!(
+                            matches!(
+                                &from_result,
+                                Err(Error::UnknownRegistry { from: named, .. }) if named == &from
+                            ),
+                            "expected UnknownRegistry for {from}: {from_result:?}"
+                        );
+                        for r in &reads {
+                            prop_assert_eq!(r.get(), 0);
+                        }
+                    } else {
+                        let spec = &specs[target_idx];
+                        if spec.broken {
+                            prop_assert!(
+                                matches!(
+                                    &from_result,
+                                    Err(Error::Registry { registry, .. }) if registry == &spec.name
+                                ),
+                                "expected broken registry {}: {from_result:?}",
+                                spec.name
+                            );
+                        } else if spec.tools.contains(&query) {
+                            let plan = from_result.unwrap();
+                            prop_assert_eq!(&plan.source, &from);
+                            let url = linux_url(&plan);
+                            let expected_segment = format!("/{}/", spec.name);
+                            prop_assert!(
+                                url.contains(&expected_segment),
+                                "expected {url} to contain {expected_segment}"
+                            );
+                        } else {
+                            prop_assert!(
+                                matches!(
+                                    &from_result,
+                                    Err(Error::UnknownPackage { registry, package, .. })
+                                        if registry == &spec.name && package == &query
+                                ),
+                                "expected UnknownPackage for {from}: {from_result:?}"
+                            );
+                        }
+                        for (i, r) in reads.iter().enumerate() {
+                            prop_assert_eq!(r.get(), usize::from(i == target_idx));
+                        }
+                    }
+                }
+
+                Ok(())
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn registry_order_precedence_and_lazy_reads_hold_across_generated_stacks() {
+    run_registry_order_and_lazy_reads(48);
+}
+
+#[test]
+#[ignore = "extended proptest exploration"]
+fn registry_order_precedence_and_lazy_reads_hold_across_generated_stacks_extended() {
+    run_registry_order_and_lazy_reads(256);
 }
 
 #[test]
@@ -356,7 +916,8 @@ fn from_reaches_only_the_registry_it_names() {
             "{from}: {error:?}"
         );
         assert!(
-            error.to_string().contains(&format!("{registry:?}")),
+            error.to_string().contains(&format!("{registry:?}"))
+                && error.to_string().contains(&format!("no entry {package:?}")),
             "{error}"
         );
     }
@@ -427,6 +988,38 @@ fn an_unknown_name_lists_the_registries_that_were_asked_in_order() {
     assert!(message.contains("setup.registries is empty"), "{message}");
     assert!(message.contains("\"artifacts\""), "{message}");
     assert!(!message.contains("\"from\""), "{message}");
+
+    // Single built-in registry reports exact candidate IDs, hides the candidate
+    // line when none match, and prints `aqua:<package ID>` guidance.
+    let unnamed_aqua = Catalog::new(vec![Registry::aqua_for_tests("", plan::tests::REGISTRY)]);
+    let error = unnamed_aqua
+        .plan(&request("raw", "1.0.0", None))
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::UnknownName { candidates, .. }
+            if candidates == &["aqua:example/raw".to_owned(), "aqua:other/raw".to_owned()]),
+        "{error:?}"
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains("\"from\": \"aqua:<package ID>\""),
+        "{message}"
+    );
+    assert!(message.contains("\"artifacts\""), "{message}");
+
+    let error = Catalog::new(vec![aqua()])
+        .plan(&request("zzz-no-such-tool", "1.0.0", None))
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::UnknownName { candidates, .. } if candidates.is_empty()),
+        "{error:?}"
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains("\"zzz-no-such-tool\" is not a tool name"),
+        "{message}"
+    );
+    assert!(!message.contains("Entries with that name"), "{message}");
 }
 
 /// The registry `acme` with this text, counting how often it is read.
@@ -491,8 +1084,6 @@ fn a_lookup_reads_only_the_registries_it_asks_and_each_at_most_once() {
     assert!(plan(&working, "nothing", None).is_err());
     assert_eq!(reads.get(), 1);
 
-    // The built-in registry is read when its short names know the tool or
-    // `from` names it, and not before.
     let unreadable = || Registry::aqua_for_tests("raw\texample/raw\n", "packages: [");
     let names_aqua = |error: Error| {
         let message = error.to_string();
@@ -615,6 +1206,117 @@ fn registry_bytes_are_refused_by_name_before_the_recipe_reader_sees_them() {
 }
 
 #[test]
+fn binary_yaml_preserves_newlines_suffixes_and_node_boundaries() {
+    let binary = "aHR0cHM6Ly9lLnRlc3QvdG9vbA==";
+    for fields in [
+        format!("    url: !!binary {binary}\n    version_constraint: true\n"),
+        format!("    url: !!binary {binary} # comment\n    version_constraint: true\n"),
+        format!("    url: !!binary |\n      {binary}\n"),
+    ] {
+        let plan = planned(&tool(&fields));
+        assert_eq!(linux_url(&plan), "https://e.test/tool", "{fields}");
+    }
+
+    let flow = format!(
+        "packages:\n  - {{name: tool, type: http, url: !!binary \"{binary}\", format: raw}}\n"
+    );
+    assert_eq!(linux_url(&planned(&flow)), "https://e.test/tool");
+
+    for flow_plain in [
+        format!("packages:\n  - {{name: tool, type: http, url: !!binary {binary}, format: raw}}\n"),
+        format!("packages:\n  - {{name: tool, type: http, format: raw, url: !!binary {binary}}}\n"),
+    ] {
+        assert_eq!(
+            linux_url(&planned(&flow_plain)),
+            "https://e.test/tool",
+            "{flow_plain}"
+        );
+    }
+
+    for flow_two in [
+        format!(
+            "packages:\n  - {{name: !!binary dG9vbA==, type: http, url: !!binary {binary}, \
+             format: raw}}\n"
+        ),
+        format!(
+            "packages:\n  - {{name: !!binary \"dG9vbA==\", type: http, url: !!binary \
+             \"{binary}\", format: raw}}\n"
+        ),
+    ] {
+        assert_eq!(
+            linux_url(&planned(&flow_two)),
+            "https://e.test/tool",
+            "{flow_two}"
+        );
+    }
+
+    let (first, rest) = ("aHR0cHM6Ly9lLnRl", "c3QvdG9vbA==");
+    for fields in [
+        format!("    url: !!binary \"{first}\n      {rest}\"\n    version_constraint: true\n"),
+        format!("    url: !!binary '{first}\n      {rest}'\n    version_constraint: true\n"),
+        format!("    url: !!binary {first}\n      {rest}\n    version_constraint: true\n"),
+        format!(
+            "    url: !!binary {first}\n      {rest} # comment\n    version_constraint: true\n"
+        ),
+    ] {
+        let plan = planned(&tool(&fields));
+        assert_eq!(linux_url(&plan), "https://e.test/tool", "{fields}");
+    }
+    let flow_multiline = format!(
+        "packages:\n  - {{name: tool, type: http, url: !!binary \"{first}\n      {rest}\", \
+         format: raw}}\n"
+    );
+    assert_eq!(linux_url(&planned(&flow_multiline)), "https://e.test/tool");
+    let multiline_suffix = format!(
+        "packages:\n  - {{url: !!binary \"{first}\n      {rest}\", name: !!binary dG9vbA==, type: \
+         http, format: raw}}\n"
+    );
+    assert_eq!(
+        linux_url(&planned(&multiline_suffix)),
+        "https://e.test/tool"
+    );
+
+    let unsealed = "packages:\n  - name: !!binary 'dG9vbA==\n";
+    let found = problem(unsealed.as_bytes());
+    assert!(
+        matches!(
+            found,
+            Problem::Malformed {
+                at: Some(Position { line: 2, .. })
+            }
+        ),
+        "{found:?}"
+    );
+
+    let with_block_description = r#"packages:
+  - description: |
+      text
+    name: !!binary "dG9vbA=="
+    type: http
+    format: raw
+    url: https://e.test/tool
+"#;
+    assert_eq!(
+        linux_url(&planned(with_block_description)),
+        "https://e.test/tool"
+    );
+
+    for description in [
+        "    description: Convert !!binary blobs\n",
+        "    description: Convert, !!binary blobs\n",
+        "    description: Convert - !!binary blobs\n",
+        "    description: |\n      Convert !!binary blobs\n",
+        "    description: |\n      !!binary blobs\n",
+        "    description: >-\n      !!binary blobs\n",
+    ] {
+        let plan = planned(&tool(&format!(
+            "{description}    url: https://e.test/tool\n"
+        )));
+        assert_eq!(linux_url(&plan), "https://e.test/tool", "{description}");
+    }
+}
+
+#[test]
 fn text_with_a_template_tag_is_checked_as_the_recipe_reader_decodes_it() {
     // Each of these reaches the reader's template lexer as `{{ aé b }}`, which
     // it cannot slice.
@@ -666,7 +1368,6 @@ fn text_the_recipe_reader_never_renders_can_be_any_text() {
     let plan = planned(&tool(fields));
     assert_eq!(linux_url(&plan), "https://e.test/linux/tool");
 
-    // A tag that is opened and never closed ends with its own text.
     let unclosed = "    url: https://e.test/{{.OS\n    description: \"\u{e9} }}\"\n";
     let plan = planned(&tool(unclosed));
     let linux = &plan.releases[0].platforms[&turborepo_setup::lock::Platform::LinuxX64Gnu];
@@ -768,7 +1469,6 @@ fn version_expressions_use_only_the_vocabulary_of_the_bundled_registry() {
 
     let encoded = tool("    url: https://e.test/tool\n    version_constraint: !!binary MC4uOQ==\n");
     assert_eq!(limit(&encoded), Limit::ExpressionVocabulary);
-    // An alias or a merge puts text under a key that it was not written under.
     let aliased = format!(
         "range: &range 0..9\n{}",
         tool("    url: https://e.test/tool\n    version_constraint: *range\n")
@@ -827,7 +1527,6 @@ fn version_expressions_use_only_the_vocabulary_of_the_bundled_registry() {
         assert_eq!(linux_url(&plan), expected, "{constraint}");
     }
 
-    // The filter of the bundled `denoland/deno`, which a constraint cannot use.
     let filter = "let words = [\"lsp\", \"nightly\"];\nnot any(words, {Version matches #})\n";
     planned(&constrained("version_filter", filter));
 }
@@ -856,7 +1555,6 @@ fn a_package_has_at_most_32_version_prefixes() {
     let plan = planned(&prefixed(32));
     assert_eq!(plan.releases.len(), 32 * 2 + 2);
 
-    // Prefixes count for the package that an alias puts them in.
     let aliased = |prefixes: usize| {
         let shared: String = (0..prefixes)
             .map(|prefix| format!("  - &p{prefix}\n    version_prefix: p{prefix}-\n"))
@@ -886,15 +1584,82 @@ fn a_version_prefix_is_a_release_name_prefix() {
 }
 
 #[test]
-fn the_bundled_registry_is_within_the_limits_that_loading_checks() {
-    let yaml = String::from_utf8(registry::bundled(1 << 30).unwrap()).unwrap();
-    assert!(yaml.len() > 1 << 20, "{}", yaml.len());
-    // A refresh of the bundled registry that fails here uses a word or
-    // operator that is new. Add it to the vocabulary in `registry/limits.rs`
-    // once it is known that evaluating it is bounded.
-    if let Err(error) = Registry::aqua().recipes() {
-        panic!("{error}");
+fn package_ids_are_bounded_before_the_alias_index_is_built() {
+    use turborepo_turbo_json::MAX_PACKAGE_ID_BYTES;
+
+    let registry = |name: &str| {
+        format!(
+            "packages:\n  - name: {name}\n    type: http\n    url: https://e.test/tool\n    \
+             format: raw\n    aliases:\n      - name: old\n"
+        )
+    };
+    let longest = "a".repeat(MAX_PACKAGE_ID_BYTES);
+    let accepted = registry(&longest);
+    let accepted = declared(accepted.as_bytes());
+    assert!(accepted.recipes().is_ok());
+
+    let too_long = "a".repeat(MAX_PACKAGE_ID_BYTES + 1);
+    let rejected = registry(&too_long);
+    assert_eq!(
+        problem(rejected.as_bytes()),
+        Problem::Limit {
+            limit: Limit::PackageIdTooLong,
+            at: None,
+        }
+    );
+
+    let repository = format!(
+        "packages:\n  - type: http\n    repo_owner: {}\n    repo_name: {}\n    url: https://e.test/tool\n    format: raw\n",
+        "o".repeat(200),
+        "n".repeat(100),
+    );
+    assert_eq!(
+        problem(repository.as_bytes()),
+        Problem::Limit {
+            limit: Limit::PackageIdTooLong,
+            at: None,
+        }
+    );
+}
+
+#[test]
+fn a_registry_has_at_most_4096_aliases() {
+    let aliases = |count: usize| {
+        let entries: String = (0..count)
+            .map(|i| format!("      - name: a{i}\n"))
+            .collect();
+        format!(
+            "packages:\n  - name: tool\n    type: http\n    url: https://e.test/tool\n    format: \
+             raw\n    aliases:\n{entries}"
+        )
+    };
+    assert_eq!(limit(&aliases(4097)), Limit::AliasesTooMany);
+    let accepted = aliases(4096);
+    let accepted = declared(accepted.as_bytes());
+    assert!(accepted.recipes().is_ok());
+}
+
+#[test]
+fn aliases_from_anchors_count_toward_the_limit() {
+    let shared: String = (0..64).map(|i| format!("      - name: a{i}\n")).collect();
+    let mut yaml = format!(
+        "packages:\n  - name: first\n    type: http\n    url: https://e.test/tool\n    format: \
+         raw\n    aliases: &shared\n{shared}"
+    );
+    for i in 0..65 {
+        yaml.push_str(&format!(
+            "  - name: p{i}\n    type: http\n    url: https://e.test/tool\n    format: raw\n    \
+             aliases: *shared\n"
+        ));
     }
+    assert_eq!(limit(&yaml), Limit::AliasesTooMany);
+}
+
+#[test]
+fn the_bundled_registry_is_within_the_limits_that_loading_checks() {
+    let yaml = bundled_yaml();
+    assert!(yaml.len() > 1 << 20, "{}", yaml.len());
+    assert!(bundled_recipes().all().count() > 2000);
     for (was, now) in [
         (
             "version_constraint: semver(",

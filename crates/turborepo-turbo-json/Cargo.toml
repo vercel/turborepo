@@ -24,11 +24,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-ts-rs = { workspace = true }
 turbopath = { workspace = true }
-turborepo-errors = { workspace = true }
-turborepo-fixed-map = { workspace = true }
-turborepo-repository = { path = "../turborepo-repository" }
+turborepo-repository = { workspace = true }
+turborepo-spanned = { workspace = true }
 turborepo-task-id = { workspace = true }
 turborepo-types = { workspace = true }
 turborepo-unescape = { workspace = true }
@@ -38,5 +36,6 @@ url = { workspace = true }
 anyhow = { workspace = true }
 insta = { workspace = true }
 pretty_assertions = { workspace = true }
+proptest = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }

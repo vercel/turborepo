@@ -1,51 +1,3 @@
-//! The deep pass: nft's analyses that need the tokens around a site, not just
-//! the call arguments the main recognizer captures. It re-lexes the file into a
-//! token vector (every token, no skimming) and runs only when the file can
-//! contain one of its forms:
-//!
-//! - Path values as assets (nft's "static child" emission). An expression that
-//!   evaluates to a path anchored at `__dirname` / `__filename` /
-//!   `process.cwd()` (or at the file `require.resolve('pkg')` returns) is
-//!   emitted as a [`RefKind::Asset`] even when it never reaches a tracked fs
-//!   call: assigned (`const p = path.join(__dirname, 'x')`), returned,
-//!   exported, passed to `spawn` or an untracked function, or read through an
-//!   undeclared global `fs`. Starting at each anchor (and at each top-level
-//!   constant or `let`/`var` holding an anchored path), the pass grows to the
-//!   largest enclosing expression that still evaluates to a path: the comma-,
-//!   statement- and operator-delimited element around the anchor, then the
-//!   element around its enclosing parenthesis or template substitution, and so
-//!   on. The file's own directory, the cwd, ancestors of the file's directory
-//!   and the file itself are never emitted (nft's `validWildcard`); nor are
-//!   expressions already inside a reference the main pass resolved, nor the
-//!   argument of `createRequire(...)` (the place a `require` function searches
-//!   from: Node does not read it). Missing paths resolve quietly (assets are
-//!   probes), patterns glob, and a directory expands to every file below it
-//!   with a `PartialSpecifier` record added by the resolver.
-//! - Require wrappers: `const load = name => require(name)` (also `function
-//!   load(name)`): calls `load('./x')` are `require` references with
-//!   [`UncertaintyKind::AliasedLoader`].
-//! - Browserify bundles: in a module table entry `[function (r, module,
-//!   exports) {...}, {deps}]`, `r('x')` is a `require` of `x` unless the
-//!   dependency map points `x` at a bundled module id
-//!   ([`UncertaintyKind::AliasedLoader`]).
-//! - pino transports: in a file importing `pino` or `fastify`, an object
-//!   property `target: 'module'` names a module pino loads in a worker thread
-//!   (`OPTIONAL`, with an [`UncertaintyKind::AliasedLoader`] record).
-//!
-//! - Module strings: a string literal in a registry position (an object
-//!   property value or an array element) that looks like a module path
-//!   (`'services/a/src/handlers/get'`, `'./lib/stub.ts'`), such as the handler
-//!   paths of a route table that a framework imports later. Emitted as an
-//!   optional lazy [`RefKind::DynamicImport`] with the base
-//!   [`MODULE_STRING_BASE`]; the resolver turns it into an edge only when it
-//!   names an existing first-party source file, relative to the repository
-//!   root, the file's package or (for `./` and `../`) the file, and otherwise
-//!   drops it without an uncertainty.
-//!
-//! Every guess carries an uncertainty record except a literal anchored path,
-//! which is nft's documented behavior and resolves only if the file exists, and
-//! module strings, which only ever add edges to files that exist.
-
 use std::{collections::HashSet, sync::LazyLock};
 
 use memchr::memmem::Finder;
@@ -62,32 +14,20 @@ use super::{
 };
 use crate::lexer::{Kw, Lexer, NEWLINE_BEFORE, TokKind, Token};
 
-/// Files larger than this are not re-lexed.
 const MAX_DEEP_BYTES: usize = 32 << 20;
-/// Maximum tokens scanned to each side of an element.
 const MAX_SIDE: usize = 1024;
-/// Maximum growth steps from an anchor to its largest path expression.
 const MAX_GROW: usize = 16;
-/// Maximum assets emitted per file.
 const MAX_ASSETS: usize = 512;
-/// Maximum references emitted per wrapper or bundle.
 const MAX_CALLS: usize = 256;
-/// Nested Browserify tables kept. Deeper tables are not scanned; the file is
-/// reported incomplete so a missed require is not treated as absent.
 const MAX_BROWSERIFY_NEST: usize = 8;
 
-/// One Browserify table whose body still encloses the cursor.
 struct BundleWalk {
-    /// Token index of the module's `require` parameter.
     loader_at: usize,
     body_end: usize,
     bundled: Vec<String>,
     calls: usize,
 }
-/// Maximum module strings emitted per file (a large route table has under a
-/// thousand).
 const MAX_MODULE_STRINGS: usize = 4096;
-/// Maximum length of a module string.
 const MAX_MODULE_STRING: usize = 200;
 
 /// The [`turborepo_trace_core::Base::Language`] anchor of a module string: the
@@ -131,9 +71,6 @@ pub fn module_string_shape(s: &[u8]) -> bool {
     !leading && last.iter().any(u8::is_ascii_alphabetic)
 }
 
-/// Whether `src` may contain a module string: a quoted literal of that shape
-/// right after `:`, `[` or `,` (a cheap scan; the deep pass then checks
-/// tokens).
 pub(super) fn may_have_module_strings(src: &[u8]) -> bool {
     for q in memchr::memchr3_iter(b'\'', b'"', b'`', src) {
         let mut i = q;
@@ -156,8 +93,6 @@ pub(super) fn may_have_module_strings(src: &[u8]) -> bool {
 
 pub(super) const NONE: u32 = u32::MAX;
 
-/// A function-local anchored binding: the token index where its scope ends, its
-/// name, and the top-level `let`/`var` value it shadows.
 type Local<'s> = (usize, &'s str, Option<(JsVal, bool)>);
 
 static ANCHOR_FINDERS: LazyLock<[Finder<'static>; 3]> = LazyLock::new(|| {
@@ -170,7 +105,6 @@ static ANCHOR_FINDERS: LazyLock<[Finder<'static>; 3]> = LazyLock::new(|| {
 static BROWSERIFY_FINDER: LazyLock<Finder<'static>> =
     LazyLock::new(|| Finder::new(b"MODULE_NOT_FOUND"));
 
-/// Which analyses a file needs.
 #[derive(Default)]
 struct Want {
     anchors: bool,
@@ -178,7 +112,6 @@ struct Want {
     browserify: bool,
     pino: bool,
     strings: bool,
-    /// Path arguments ([`super::patharg`]).
     path_args: bool,
 }
 
@@ -193,13 +126,9 @@ impl Want {
     }
 }
 
-/// Bracket structure of a token vector.
 pub(super) struct Tree {
-    /// The innermost opener enclosing each token (`NONE` at the top level).
     pub(super) parent: Vec<u32>,
-    /// For an opener, its closer (`NONE` if unclosed).
     close: Vec<u32>,
-    /// For a closer, its opener.
     open: Vec<u32>,
 }
 
@@ -240,8 +169,6 @@ impl Tree {
     }
 }
 
-/// Lexes every token of `src` (without the final `Eof`). `None` if the JSX
-/// heuristic failed.
 fn lex_all(src: &[u8], dialect: crate::lexer::Dialect) -> Option<Vec<Token>> {
     let mut lx = Lexer::new(src, dialect);
     let mut out = Vec::with_capacity(src.len() / 5);
@@ -255,7 +182,6 @@ fn lex_all(src: &[u8], dialect: crate::lexer::Dialect) -> Option<Vec<Token>> {
     (!lx.jsx_failed()).then_some(out)
 }
 
-/// Whether `t` ends an element at its own depth.
 fn is_sep(src: &[u8], t: &Token) -> bool {
     match t.kind {
         TokKind::Comma
@@ -305,8 +231,6 @@ fn is_sep(src: &[u8], t: &Token) -> bool {
     }
 }
 
-/// Automatic semicolon insertion between `prev` and `cur` (a new line starting
-/// with a value after a complete value).
 fn asi_break(prev: &Token, cur: &Token) -> bool {
     cur.flags & NEWLINE_BEFORE != 0
         && matches!(
@@ -328,7 +252,6 @@ fn asi_break(prev: &Token, cur: &Token) -> bool {
         )
 }
 
-/// Whether a value contains an anchored path.
 fn anchored(v: &JsVal) -> bool {
     match v {
         JsVal::Path(..) | JsVal::Url(..) | JsVal::Resolved(..) => true,
@@ -337,10 +260,6 @@ fn anchored(v: &JsVal) -> bool {
     }
 }
 
-/// A path nft never emits: the anchor directory itself, an ancestor, the file
-/// itself, or a pattern without any literal name (the shared rule,
-/// [`anchor::is_trivial`]; the file name only counts for the file's own
-/// directory).
 fn trivial(v: &Value, anchor: Anchor, file_name: Option<&str>) -> bool {
     anchor::is_trivial(v, file_name.filter(|_| anchor == Anchor::FileDir))
 }
@@ -350,7 +269,6 @@ fn useful_leaf(l: &JsVal, file_name: Option<&str>) -> bool {
         JsVal::Path(an, v) | JsVal::Url(an, v) => {
             !trivial(&evaluator::normalize_value(v.clone(), true), *an, file_name)
         }
-        // The resolved module itself is the main pass's `require.resolve` reference.
         JsVal::Resolved(_, v) => !trivial(
             &evaluator::normalize_value(v.clone(), true),
             Anchor::Cwd,
@@ -383,7 +301,6 @@ impl<'s> Recognizer<'s, '_> {
         w
     }
 
-    /// Runs the deep pass (see the module docs) after the main pass.
     pub(super) fn deep_pass(&mut self) {
         let want = self.deep_wanted();
         if !want.any() || self.src.len() > MAX_DEEP_BYTES {
@@ -395,8 +312,6 @@ impl<'s> Recognizer<'s, '_> {
         let tree = Tree::new(&toks);
         let before = self.ex.refs.len();
         if want.anchors {
-            // Bindings declared inside functions ended with their scope in the main pass;
-            // the evaluator modules (`path`, `url`, ...) are rebound for the whole file.
             let saved = self.apis.len();
             self.local_path_bindings(&toks);
             self.deep_assets(&toks, &tree, before);
@@ -418,7 +333,6 @@ impl<'s> Recognizer<'s, '_> {
             self.deep_path_args(&toks, &tree);
         }
         if self.ex.refs.len() > before {
-            // Keep source order (stable: same-start references keep their order).
             if self.collect.enabled {
                 let refs = std::mem::take(&mut self.ex.refs);
                 let spans = std::mem::take(&mut self.collect.spans);
@@ -435,9 +349,6 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
-    /// `NAME = require('path')` (also `url`, `process`, `resolve-from`, with
-    /// `node:`) at any depth, as file-wide bindings. Shadowing is ignored:
-    /// these names are conventional.
     fn local_path_bindings(&mut self, toks: &[Token]) {
         let src = self.src;
         for k in 2..toks.len().saturating_sub(3) {
@@ -449,7 +360,6 @@ impl<'s> Recognizer<'s, '_> {
                 || toks[k + 2].kind != TokKind::Str
                 || toks[k + 3].kind != TokKind::RParen
                 || toks[k - 2].depth == 0
-                // `x = require('url').pathToFileURL(...)` is not the module.
                 || toks.get(k + 4).is_some_and(|n| {
                     matches!(
                         n.kind,
@@ -491,8 +401,6 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
-    /// The element around token `i` (see the module docs): token indices
-    /// `a..=b`.
     fn element(&self, toks: &[Token], tree: &Tree, i: usize) -> Option<(usize, usize)> {
         let src = self.src;
         let d = toks[i].depth;
@@ -536,8 +444,6 @@ impl<'s> Recognizer<'s, '_> {
         Some((a, b))
     }
 
-    /// The largest expression around anchor token `k` that evaluates to an
-    /// anchored path.
     fn grow(&self, toks: &[Token], tree: &Tree, k: usize) -> Option<(usize, usize, Outcome)> {
         let (mut a, mut b) = self.element(toks, tree, k)?;
         let mut best = None;
@@ -562,16 +468,13 @@ impl<'s> Recognizer<'s, '_> {
         best
     }
 
-    /// Path values as assets.
     fn deep_assets(&mut self, toks: &[Token], tree: &Tree, main_refs: usize) {
         let src = self.src;
-        // Spans the main pass already resolved.
         let covered: Vec<Span> = self.ex.refs[..main_refs]
             .iter()
             .filter(|r| !matches!(r.spec, Specifier::Unknown))
             .map(|r| r.span)
             .collect();
-        // Top-level names holding an anchored path.
         let mut names: HashSet<&'s str> = self
             .consts
             .iter()
@@ -582,9 +485,6 @@ impl<'s> Recognizer<'s, '_> {
         let mut seen: HashSet<String> = HashSet::new();
         let mut last = Span::default();
         let mut emitted = 0;
-        // Function-local `const|let|var NAME = <anchored>` bindings, live until their
-        // block closes: (token index where the scope ends, name, the shadowed
-        // `vars` entry).
         let mut locals: Vec<Local<'s>> = Vec::new();
         for k in 0..toks.len() {
             while locals.last().is_some_and(|l| l.0 <= k) {
@@ -601,7 +501,6 @@ impl<'s> Recognizer<'s, '_> {
             }
             let txt = t.text(src);
             let trigger = match txt {
-                // `require.resolve('pkg')`: a path relative to the package's resolved file.
                 b"require" => {
                     toks.get(k + 1).is_some_and(|d| d.kind == TokKind::Dot)
                         && toks.get(k + 2).is_some_and(|c| c.text(src) == b"resolve")
@@ -625,9 +524,6 @@ impl<'s> Recognizer<'s, '_> {
             let Some((a, b, out)) = self.grow(toks, tree, k) else {
                 continue;
             };
-            // `const NAME = <this expression>` inside a function: NAME is an anchor too,
-            // within its block (shadowing beyond that is not tracked; values read through
-            // it carry a record).
             if a >= 3
                 && toks[a - 1].kind == TokKind::Assign
                 && toks[a - 2].kind == TokKind::Ident
@@ -648,7 +544,6 @@ impl<'s> Recognizer<'s, '_> {
                 };
                 let prev = self.vars.insert(name, (out.val.clone(), out.env));
                 locals.push((end, name, prev));
-                // Keep the stack ordered by scope end (inner scopes end first).
                 locals.sort_by_key(|l| std::cmp::Reverse(l.0));
                 names.insert(name);
             }
@@ -710,7 +605,6 @@ impl<'s> Recognizer<'s, '_> {
                 break;
             }
         }
-        // Restore the shadowed top-level values.
         while let Some((_, name, prev)) = locals.pop() {
             match prev {
                 Some(v) => self.vars.insert(name, v),
@@ -719,7 +613,6 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
-    /// The name and parameters of the function whose body opens at token `o`.
     fn function_head(
         &self,
         toks: &[Token],
@@ -750,7 +643,6 @@ impl<'s> Recognizer<'s, '_> {
             }
             out
         };
-        // `name = <head> {`: the binding name before the head starting at `start`.
         let assigned = |mut start: usize| -> Option<&'s str> {
             if start > 0 && toks[start - 1].text(src) == b"async" {
                 start -= 1;
@@ -759,7 +651,6 @@ impl<'s> Recognizer<'s, '_> {
                 .then(|| ident(start - 2))
                 .flatten()
         };
-        // `o` is a body `{`, or the first token of a concise arrow body.
         let prev = o.checked_sub(1)?;
         match toks[prev].kind {
             TokKind::Arrow => {
@@ -796,7 +687,6 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
-    /// Require wrappers (see the module docs).
     fn deep_wrappers(&mut self, toks: &[Token], tree: &Tree) {
         let src = self.src;
         let mut wrappers: Wrappers<&'s str> = Wrappers::new(super::api::LOADER, "require wrapper");
@@ -814,7 +704,6 @@ impl<'s> Recognizer<'s, '_> {
             let Ok(param) = std::str::from_utf8(toks[k + 2].text(src)) else {
                 continue;
             };
-            // A concise arrow body (`name => require(name)`), else the enclosing `{` body.
             let concise = self
                 .element(toks, tree, k)
                 .map(|(a, _)| a)
@@ -894,10 +783,6 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
-    /// Browserify module tables (see the module docs). One walk, with a stack
-    /// of the tables whose bodies enclose the cursor. Each token is visited
-    /// a constant number of times; a deeper nest or an exhausted visit
-    /// budget stops the analysis and reports the file incomplete.
     fn deep_browserify(&mut self, toks: &[Token], tree: &Tree) {
         let src = self.src;
         let budget = toks.len().saturating_mul(4).saturating_add(64);
@@ -958,8 +843,6 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
-    /// The bundle table that starts at `k`, if the tokens have that shape.
-    /// `Err` when reading its dependency map would pass `budget`.
     fn browserify_open(
         &self,
         toks: &[Token],
@@ -1048,9 +931,6 @@ impl<'s> Recognizer<'s, '_> {
         ));
     }
 
-    /// Module strings (see the module docs). Strings inside the span of a
-    /// reference found so far are not scanned (import specifiers, arguments
-    /// of tracked APIs, pino targets).
     fn deep_module_strings(&mut self, toks: &[Token], tree: &Tree) {
         let src = self.src;
         let covered: Vec<Span> = self.ex.refs.iter().map(|r| r.span).collect();
@@ -1068,9 +948,7 @@ impl<'s> Recognizer<'s, '_> {
             let p = p as usize;
             let prev = toks[k - 1].kind;
             let registry = match toks[p].kind {
-                // `key: 'x'` in an object literal.
                 TokKind::LBrace => prev == TokKind::Colon,
-                // An array element; `obj['x']` and `f()['x']` are member accesses.
                 TokKind::LBracket => {
                     matches!(prev, TokKind::LBracket | TokKind::Comma)
                         && !(p > 0
@@ -1119,7 +997,6 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
-    /// pino transport targets (see the module docs).
     fn deep_pino(&mut self, toks: &[Token]) {
         let src = self.src;
         let mut n = 0;
@@ -1163,8 +1040,6 @@ impl<'s> Recognizer<'s, '_> {
     }
 }
 
-/// Token range `a..b` of argument `idx` of the call whose parentheses are `lp`
-/// and `close`.
 fn arg_range(toks: &[Token], lp: usize, close: usize, idx: usize) -> Option<(usize, usize)> {
     let d = toks[lp].depth + 1;
     let mut start = lp + 1;

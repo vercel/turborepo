@@ -1,12 +1,7 @@
-//! Docker task source fixtures (`fixtures/tasks/docker/<case>`): every
-//! `docker:` task (and every task whose commands the docker recognizer handled)
-//! with resolved deps and spec, plus the recognition of each `RUN` command.
-//! Paths are shown relative to the fixture root. Also a no-panic test of the
-//! Dockerfile parser and analysis over random input.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 #![allow(clippy::disallowed_methods)]
+
+mod common;
 
 use std::{
     collections::BTreeMap,
@@ -14,7 +9,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use turborepo_trace_core::Fsx;
 use turborepo_trace_tasks::{
     Options, TaskSet, discover,
     sources::{
@@ -22,6 +16,10 @@ use turborepo_trace_tasks::{
         docker::{self, dockerfile},
     },
 };
+
+fn test_fs() -> &'static turborepo_trace_core::Fsx {
+    Box::leak(Box::new(turborepo_trace_core::Fsx::default()))
+}
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -64,7 +62,14 @@ fn render(set: &TaskSet, root: &Path) -> String {
 }
 
 fn runs(ws: &Workspace, root: &Path, dockerfile: &str) -> String {
-    let a = docker::analyze(ws, &root.join(dockerfile), None, None, &BTreeMap::new());
+    let a = docker::analyze(
+        test_fs(),
+        ws,
+        &root.join(dockerfile),
+        None,
+        None,
+        &BTreeMap::new(),
+    );
     let mut out = format!(
         "## RUN commands of {dockerfile} (context {})\n",
         rel(a.context.display().to_string(), root)
@@ -83,8 +88,6 @@ fn runs(ws: &Workspace, root: &Path, dockerfile: &str) -> String {
     out
 }
 
-/// Whether a membership of `spec` (or an input) names `needle` (a
-/// context-relative source).
 fn copies(spec: &turborepo_trace_tasks::spec::TaskSpec, needle: &str) -> bool {
     spec.inputs.iter().any(|p| p.ends_with(needle))
         || spec.memberships.iter().any(|m| m.pattern.contains(needle))
@@ -102,22 +105,19 @@ fn deps(set: &TaskSet, id: &str) -> Vec<String> {
 #[test]
 fn node_multistage() {
     let root = fixture("node-multistage");
-    let ws = Workspace::discover(&root);
+    let ws = common::workspace(&root);
     let set = discover(&ws, &Options::default());
     let s = render(&set, &root) + &runs(&ws, &root, "apps/web/Dockerfile");
     insta::assert_snapshot!("node_multistage", s);
     let df = "docker:apps/web/Dockerfile";
     assert_eq!(deps(&set, df), [format!("{df}#runner")]);
     assert_eq!(deps(&set, &format!("{df}#runner")), [format!("{df}#build")]);
-    // RUN commands became task deps (turbo --filter, `pnpm build` in the mapped
-    // WORKDIR).
     let build_deps = deps(&set, &format!("{df}#build"));
     assert!(
         build_deps.contains(&"task:apps/web#build".to_string()),
         "{build_deps:?}"
     );
     assert!(build_deps.contains(&format!("{df}#deps")));
-    // The context was inferred as the repo root; `COPY . .` honours .dockerignore.
     let build = set.get(&format!("{df}#build").parse().unwrap()).unwrap();
     let m = build
         .spec
@@ -127,8 +127,6 @@ fn node_multistage() {
         .expect("COPY . membership");
     assert_eq!(m.dir, root);
     assert!(m.exclude.iter().any(|e| e.contains("docs")));
-    // `docker build -f apps/web/Dockerfile .` links to the task; another context
-    // inlines.
     assert_eq!(deps(&set, "task:.#docker:web"), [df]);
     assert_eq!(
         deps(&set, "task:.#docker:web:build-stage"),
@@ -151,7 +149,7 @@ fn node_multistage() {
 #[test]
 fn compose() {
     let root = fixture("compose");
-    let ws = Workspace::discover(&root);
+    let ws = common::workspace(&root);
     let set = discover(&ws, &Options::default());
     let s = render(&set, &root);
     insta::assert_snapshot!("compose", s);
@@ -162,8 +160,6 @@ fn compose() {
     let api = set
         .get(&"docker:compose.yaml#api".parse().unwrap())
         .unwrap();
-    // `args` from the merge key and the service: APP=api; target runtime includes
-    // build.
     assert!(copies(&api.spec, "api/package.json"));
     assert!(api.spec.toolchain.iter().any(|t| t.name == "node:22-slim"));
     assert!(
@@ -175,16 +171,12 @@ fn compose() {
         .get(&"docker:compose.yaml#worker".parse().unwrap())
         .unwrap();
     assert!(copies(&worker.spec, "requirements.txt"));
-    // The worker's own Dockerfile task (context: its directory) exists too.
     assert!(
         set.get(&"docker:worker/Dockerfile".parse().unwrap())
             .is_some()
     );
 }
 
-/// `RUN` command recognition over the Dockerfiles of a repository you name:
-/// `TURBO_TRACE_DEBUG_DOCKER_COVERAGE=<repo> cargo test -p
-/// turborepo-trace-tasks --test docker -- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn run_coverage() {
@@ -192,13 +184,13 @@ fn run_coverage() {
         return;
     };
     let root = PathBuf::from(root).canonicalize().expect("repo");
-    let ws = Workspace::discover(&root);
+    let ws = common::workspace(&root);
     let mut files = Vec::new();
     for p in &ws.packages {
         let cx = turborepo_trace_tasks::sources::SourceCx {
             workspace: &ws,
             package: p,
-            fs: &Fsx,
+            fs: test_fs(),
         };
         files.extend(cx.find_files(8, &docker::is_dockerfile_name));
     }
@@ -208,7 +200,7 @@ fn run_coverage() {
     let mut stages = 0;
     let mut contexts: BTreeMap<String, usize> = BTreeMap::new();
     for f in &files {
-        let a = docker::analyze(&ws, f, None, None, &BTreeMap::new());
+        let a = docker::analyze(test_fs(), &ws, f, None, None, &BTreeMap::new());
         let own = f.parent().unwrap();
         *contexts
             .entry(
@@ -328,6 +320,7 @@ fn parser_never_panics() {
         }
         let _ = dockerfile::parse(&s);
         let a = docker::analyze(
+            test_fs(),
             &ws,
             path,
             Some(&s),

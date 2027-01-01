@@ -6,11 +6,13 @@ use std::{
 
 use notify::{Event, RecursiveMode, Watcher};
 use tracing::warn;
-use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
+use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, PathRelation};
 
 use crate::WatchError;
 
 pub(crate) mod ancestors;
+#[cfg(any(not(target_os = "linux"), test))]
+pub(crate) mod control_files;
 #[cfg(any(not(target_os = "linux"), test))]
 pub(crate) mod recursive;
 
@@ -45,6 +47,7 @@ impl<T: Watcher + Send> WatchHandle for T {
     }
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 pub(crate) fn allow_all_control_parents(
     _repo_root: &Path,
     _control: &Path,
@@ -53,21 +56,140 @@ pub(crate) fn allow_all_control_parents(
     true
 }
 
-pub(crate) async fn prepare_cookie_dir(cookie_dir: &AbsoluteSystemPath) -> Result<(), WatchError> {
+pub(crate) fn validate_cookie_dir(
+    root: &AbsoluteSystemPath,
+    cookie_dir: &AbsoluteSystemPath,
+) -> Result<(), WatchError> {
+    if root == cookie_dir || root.relation_to_path(cookie_dir) != PathRelation::Parent {
+        return Err(WatchError::Setup(format!(
+            "Invalid cookie directory: {root} does not contain {cookie_dir}"
+        )));
+    }
+
+    let relative = cookie_dir
+        .as_std_path()
+        .strip_prefix(root.as_std_path())
+        .map_err(|_| {
+            WatchError::Setup(format!(
+                "Invalid cookie directory: {root} does not contain {cookie_dir}"
+            ))
+        })?;
+    let mut current = root.as_std_path().to_path_buf();
+    for component in relative.components() {
+        let std::path::Component::Normal(segment) = component else {
+            return Err(WatchError::Setup(format!(
+                "Invalid cookie directory: {cookie_dir} must be a descendant of {root}"
+            )));
+        };
+        current.push(segment);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if is_link_like(&metadata) => {
+                return Err(WatchError::Setup(format!(
+                    "Invalid cookie directory: {cookie_dir} traverses symlink {}",
+                    current.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                break;
+            }
+            Err(error) => {
+                return Err(WatchError::Setup(format!(
+                    "failed to inspect cookie directory {cookie_dir}: {error}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_link_like(metadata: &std::fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_cookie_file(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower == READINESS_COOKIE_NAME.to_ascii_lowercase()
+        || lower
+            .strip_suffix(".cookie")
+            .is_some_and(|serial| serial.parse::<usize>().is_ok())
+}
+
+pub(crate) async fn prepare_cookie_dir(
+    root: &AbsoluteSystemPath,
+    cookie_dir: &AbsoluteSystemPath,
+) -> Result<(), WatchError> {
+    let root = root.to_owned();
     let cookie_dir = cookie_dir.to_owned();
-    tokio::task::spawn_blocking(move || setup_cookie_dir(&cookie_dir))
+    tokio::task::spawn_blocking(move || setup_cookie_dir(&root, &cookie_dir))
         .await
         .map_err(|error| WatchError::Setup(format!("cookie setup task failed: {error}")))?
 }
 
-fn setup_cookie_dir(cookie_dir: &AbsoluteSystemPath) -> Result<(), WatchError> {
+fn setup_cookie_dir(
+    root: &AbsoluteSystemPath,
+    cookie_dir: &AbsoluteSystemPath,
+) -> Result<(), WatchError> {
     tracing::debug!("setting up the cookie dir");
+    validate_cookie_dir(root, cookie_dir)?;
 
-    if cookie_dir.exists() {
-        cookie_dir.remove_dir_all().map_err(|e| {
-            WatchError::Setup(format!("failed to clear cookie dir {cookie_dir}: {e}"))
-        })?;
+    match std::fs::symlink_metadata(cookie_dir.as_std_path()) {
+        Ok(metadata) => {
+            if is_link_like(&metadata) || !metadata.is_dir() {
+                return Err(WatchError::Setup(format!(
+                    "failed to setup cookie dir {cookie_dir}: not a directory"
+                )));
+            }
+            let entries = std::fs::read_dir(cookie_dir.as_std_path()).map_err(|e| {
+                WatchError::Setup(format!("failed to clear cookie dir {cookie_dir}: {e}"))
+            })?;
+            for entry in entries {
+                let entry = entry.map_err(|e| {
+                    WatchError::Setup(format!("failed to clear cookie dir {cookie_dir}: {e}"))
+                })?;
+                let file_type = entry.file_type().map_err(|e| {
+                    WatchError::Setup(format!("failed to clear cookie dir {cookie_dir}: {e}"))
+                })?;
+                if (file_type.is_file() || file_type.is_symlink())
+                    && is_cookie_file(&entry.file_name())
+                {
+                    std::fs::remove_file(entry.path()).map_err(|e| {
+                        WatchError::Setup(format!("failed to clear cookie dir {cookie_dir}: {e}"))
+                    })?;
+                }
+            }
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) => {}
+        Err(error) => {
+            return Err(WatchError::Setup(format!(
+                "failed to setup cookie dir {cookie_dir}: {error}"
+            )));
+        }
     }
+
     cookie_dir
         .create_dir_all()
         .map_err(|e| WatchError::Setup(format!("failed to setup cookie dir {cookie_dir}: {e}")))?;
@@ -106,8 +228,6 @@ pub(crate) fn is_not_found(err: &notify::Error) -> bool {
 }
 
 pub(crate) fn is_missing_watch(err: &notify::Error) -> bool {
-    // A backend or another reconciliation pass may already have removed the
-    // watch. Only cleanup is idempotent; watch registration must still fail.
     matches!(err.kind, notify::ErrorKind::WatchNotFound) || is_not_found(err)
 }
 

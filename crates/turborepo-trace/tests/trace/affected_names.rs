@@ -1,8 +1,3 @@
-//! `affected` end to end for reads whose path cannot be evaluated:
-//! they are bounded by the path-like strings and file locations of the code
-//! loaded with them (`turborepo_trace_graph::names`), instead of selecting
-//! their tests on every change.
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -50,19 +45,6 @@ fn affected(root: &Path, extra: &[&str]) -> Vec<String> {
     affected_env(root, extra, &[])
 }
 
-/// A shared reader whose path is a parameter (the shape of a token or config
-/// reader in a shared package), used by the tests of several services:
-///
-/// ```text
-/// packages/reader/index.js            readText(p): fs.readFileSync(p)       p is a parameter
-///                                     readAll(dir): readdirSync(dir) + readFileSync(join(dir, name))
-/// services/a/test/paths.js            the string '/secrets/' (line 3), base from the environment
-/// services/a/test/token.test.js       readText(tokenPath('dev'))            reads services/a/secrets/dev.token
-/// services/b/test/env.test.js         readText(process.env.TOKEN_FILE)      no name in its code
-/// services/c/test/here.test.js        readAll(__dirname)                    its own directory
-/// services/d/test/table.test.js       readText(base + routes.json[i].file)  names from a data file
-/// services/e/test/none.test.js        does not use the reader
-/// ```
 fn repo() -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
@@ -190,6 +172,38 @@ fn resolving_jest_does_not_load_manifest_strings_into_every_test() {
 }
 
 #[test]
+fn large_runtime_manifests_name_paths_beyond_the_data_file_limit() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    write(r, "package.json", r#"{"name":"demo"}"#);
+    write(r, "jest.config.js", "module.exports = {};");
+    write(r, "data/input.txt", "example");
+    write(r, "other.txt", "unrelated");
+    write(
+        r,
+        "read.test.js",
+        r#"const fs = require('fs');
+           function read(p) { return fs.readFileSync(p); }
+           test('reads the configured file', () => read(require('./package-lock.json').file));"#,
+    );
+    let manifest = |path: &str| {
+        format!(
+            r#"{{"padding":[{}0],"file":"{path}"}}"#,
+            "1,\n".repeat(100_000)
+        )
+    };
+    write(r, "package-lock.json", &manifest("data/input.txt"));
+    assert!(affected(r, &["--changed", "other.txt"]).is_empty());
+    assert_eq!(
+        affected(r, &["--changed", "data/input.txt"]),
+        ["read.test.js"]
+    );
+    write(r, "package-lock.json", &manifest("other.txt"));
+    assert_eq!(affected(r, &["--changed", "other.txt"]), ["read.test.js"]);
+    assert!(affected(r, &["--changed", "data/input.txt"]).is_empty());
+}
+
+#[test]
 fn an_oversized_manifest_keeps_its_runtime_reader_selected_without_rust_tests() {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
@@ -235,8 +249,6 @@ export const data = read(pkg.file);"#,
 fn an_unrelated_change_selects_no_reader() {
     let d = repo();
     let r = d.path();
-    // Fidelity: without the names layer the computed reads are open, and every test
-    // that reaches the reader is selected on any change.
     assert_eq!(
         affected_env(
             r,
@@ -245,11 +257,8 @@ fn an_unrelated_change_selects_no_reader() {
         ),
         READERS
     );
-    // With it, a change that nothing names selects nothing.
     assert!(affected(r, &["--changed", "README.md"]).is_empty());
     assert!(affected(r, &["--changed", "services/e/src/x.js"]).is_empty());
-    // The floor report: no test reaches open uncertainty; the reads are bounded by
-    // names.
     let report = ok_env(r, &["floor", "--tests", "jest"], &[]);
     assert!(
         report.contains("uncertainty floor: 0 of 5 entries"),
@@ -270,27 +279,20 @@ fn an_unrelated_change_selects_no_reader() {
 fn a_change_to_a_named_file_selects_the_tests_that_load_the_name() {
     let d = repo();
     let r = d.path();
-    // 'secrets' is a string of services/a/test/paths.js, loaded with the reader by
-    // a's test.
     assert_eq!(
         affected(r, &["--changed", "services/a/secrets/dev.token"]),
         ["services/a/test/token.test.js"]
     );
-    // The directory of services/c's test is named by its use of __dirname.
     assert_eq!(
         affected(r, &["--changed", "services/c/test/notes.txt"]),
         ["services/c/test/here.test.js"]
     );
-    // services/d's route table names handlers/get.sql.
     assert_eq!(
         affected(r, &["--changed", "services/d/handlers/get.sql"]),
         ["services/d/test/table.test.js"]
     );
 }
 
-/// A route table written with JSON escapes names the handlers its test reads:
-/// `\u002f` is the separator a JSON reader sees and an escaped letter is the
-/// letter, so a change to one handler selects the test that reads it.
 #[test]
 fn a_route_table_written_with_escapes_names_its_handlers() {
     let d = tempfile::tempdir().unwrap();
@@ -331,8 +333,6 @@ fn a_file_added_later_is_named_too() {
     let d = repo();
     let r = d.path();
     ok_env(r, &["graph", "build"], &[]);
-    // Not in the graph, and not next to anything the graph knows: only its shape
-    // matches.
     write(r, "services/a/secrets/new.token", "n\n");
     assert_eq!(
         affected(
@@ -349,7 +349,6 @@ fn a_file_added_later_is_named_too() {
         ),
         ["services/a/test/token.test.js"]
     );
-    // A deleted file is named like any other change.
     std::fs::remove_file(r.join("services/d/handlers/get.sql")).unwrap();
     assert_eq!(
         affected(
@@ -358,7 +357,6 @@ fn a_file_added_later_is_named_too() {
         ),
         ["services/d/test/table.test.js"]
     );
-    // The route table lists handlers/put.sql, which did not exist.
     write(r, "services/d/handlers/put.sql", "select 2\n");
     assert_eq!(
         affected(
@@ -408,7 +406,6 @@ fn explain_names_the_string_and_the_read() {
         out.contains("named by the string 'handlers/get.sql' in services/d/routes.json:1"),
         "{out}"
     );
-    // An entry no change reaches says how its computed reads are bounded.
     let out = ok_env(
         r,
         &[
@@ -479,8 +476,6 @@ fn unused_exports_do_not_supply_paths_to_computed_reads() {
         affected(r, &change),
         ["actual.test.js", "also.test.js", "dynamic.test.js"]
     );
-    // A statement that runs at load time can supply the path even if no
-    // importer uses the exports. Refresh must put the fourth test back.
     write(
         r,
         "src/a.js",

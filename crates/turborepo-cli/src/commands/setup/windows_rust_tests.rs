@@ -62,14 +62,12 @@ impl Repo {
         fs::write(root.join("rust-toolchain.toml"), TOOLCHAIN).unwrap();
         let outside = dunce::simplified(root.parent().unwrap()).to_path_buf();
         fs::write(outside.join("manifest.toml"), manifest()).unwrap();
-        // Each step traces its errorlevel, for failure messages.
         let out = outside.display();
         let trace = format!(">>\"{out}\\rustup-trace\" echo");
         let script = [
             "@echo off".to_owned(),
             format!("{trace} [%CMDCMDLINE%] [%CD%] [%RUSTUP_HOME%]"),
             format!(">>\"{out}\\rustup-calls\" echo %*"),
-            // %1 is the staged rustup.exe: the verified installer's bytes.
             "\"%SystemRoot%\\System32\\fc.exe\" /b \"%~1\" \"%SystemRoot%\\System32\\cmd.exe\" \
              >nul || exit /b 9"
                 .to_owned(),
@@ -221,9 +219,9 @@ impl Repo {
 
     /// What managed `turbo run` and `turbo exec` apply, plus the managed bin.
     fn overrides(&self) -> (turborepo_run::EnvironmentVariableMap, PathBuf) {
-        use crate::commands::managed::{ManagedTools, context};
+        use crate::commands::managed::{ManagedTools, context, inspect};
         let root = self.owned.root();
-        let tools = ManagedTools::inspect(
+        let tools = inspect(
             root,
             &root.join("turbo.json"),
             true,
@@ -247,7 +245,6 @@ fn frozen_rust_setup_runs_the_verified_rustup_and_activates_its_proxies() {
     let upstream = repo.upstream();
     assert_eq!(repo.ok(&upstream, FROZEN), 0);
     assert_eq!(upstream.requests()[0], INSTALLER);
-    // One private install by the staged rustup.exe, never rustup-init's setup.
     assert_eq!(repo.calls(), [INSTALL]);
 
     let (env, bin) = repo.overrides();
@@ -272,7 +269,6 @@ fn frozen_rust_setup_runs_the_verified_rustup_and_activates_its_proxies() {
     assert!(same_file::is_same_file(bin.join("rustup.exe"), rustup).unwrap());
     assert_eq!(fs::read(&proxy).unwrap(), repo.installer);
 
-    // Proxies select the private toolchain from these, never user state.
     assert_eq!(env["RUSTUP_TOOLCHAIN"], format!("1.99.0-{HOST}"));
     assert_eq!(env["RUSTUP_AUTO_INSTALL"], "0");
     let home = Path::new(&env["RUSTUP_HOME"]);
@@ -291,10 +287,8 @@ fn frozen_rust_setup_runs_the_verified_rustup_and_activates_its_proxies() {
     let path = std::ffi::OsStr::new(&env["PATH"]);
     assert_eq!(exit_code(path, "cargo /d /c exit 7"), Some(7));
     assert_eq!(exit_code(path, "rustc /d /c exit 8"), Some(8));
-    // The published verified rustup.exe runs too.
     assert_eq!(exit_code(path, "rustup /d /c exit 5"), Some(5));
 
-    // Repeats and checks reuse everything without traffic or a rustup run.
     let manifest = repo.manifest();
     for flags in [FROZEN, CHECK] {
         assert_eq!(repo.ok(&upstream, flags), 0);
@@ -305,7 +299,6 @@ fn frozen_rust_setup_runs_the_verified_rustup_and_activates_its_proxies() {
         fs::read(repo.owned.root().join("turbo.lock")).unwrap(),
         lock
     );
-    // The tool store is the only user state; no ~/.rustup or ~/.cargo.
     let store = ["cargo", "envs", "repos", "tmp", "trees"];
     let home: Vec<_> = fs::read_dir(repo.owned.home())
         .unwrap()
@@ -314,8 +307,6 @@ fn frozen_rust_setup_runs_the_verified_rustup_and_activates_its_proxies() {
         .collect();
     assert_eq!(home, Vec::<OsString>::new());
 
-    // A damaged proxy is reported by --check, and setup renders it again from
-    // the sealed tree without rerunning rustup.
     fs::remove_file(bin.join("rustc.exe")).unwrap();
     assert!(repo.run(&upstream, CHECK).is_err());
     assert_eq!(repo.ok(&upstream, FROZEN), 0);
@@ -365,8 +356,6 @@ fn locked_cargo_dependencies_prefetch_through_the_managed_proxy_and_home() {
     fs::write(root.join("Cargo.lock"), "version = 4\n").unwrap();
     let upstream = repo.upstream();
     assert_eq!(repo.ok(&upstream, FROZEN), 0);
-    // Run the managed `cargo.exe` proxy (a cmd.exe image here) the way the
-    // prefetch does: `fetch --locked` from the root with stdin closed.
     let (_, bin) = repo.overrides();
     let proxy = std::process::Command::new(bin.join("cargo.exe"))
         .args(["fetch", "--locked"])
@@ -377,7 +366,6 @@ fn locked_cargo_dependencies_prefetch_through_the_managed_proxy_and_home() {
         .status()
         .unwrap()
         .code();
-    // Setup prefetches with that proxy and passes its status through.
     for flags in [&["--frozen"][..], &["--frozen"]] {
         assert_eq!(repo.run(&upstream, flags).ok(), proxy, "{flags:?}");
     }
@@ -400,7 +388,6 @@ fn a_failed_private_install_publishes_nothing() {
     let repo = Repo::new();
     repo.lock();
     fs::write(repo.outside.join("rustup.cmd"), "@exit /b 3\r\n").unwrap();
-    // The stand-in's own status proves the staged rustup.exe ran it.
     use turborepo_setup::rust_provision::Error::Rustup;
     let result = repo.run(&repo.upstream(), FROZEN);
     assert!(

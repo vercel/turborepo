@@ -18,6 +18,9 @@ const OPT_OUT_CASES = JSON.parse(
     name: string;
     env: Record<string, string>;
     disabled: boolean;
+    config?: {
+      telemetry_enabled?: boolean;
+    };
   }>;
 };
 
@@ -129,10 +132,13 @@ describe("TelemetryConfig", () => {
         mockConfigPath
       );
 
-      // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment -- types are wrong?
       const parsedSecondArg = JSON.parse(
         mockWriteFileSync.mock.calls[0].arguments[1]
-      );
+      ) as {
+        telemetry_enabled?: boolean;
+        telemetry_id?: string;
+        telemetry_salt?: string;
+      };
       assert.deepEqual(parsedSecondArg.telemetry_enabled, true);
       assert.deepEqual(typeof parsedSecondArg.telemetry_id, "string");
       assert.deepEqual(typeof parsedSecondArg.telemetry_salt, "string");
@@ -146,7 +152,6 @@ describe("TelemetryConfig", () => {
       const mockConfigPath = "/path/to/defaultConfig.json";
       const id = "654321";
       const mockFileContent = JSON.stringify({
-        // missing telemetry_enabled
         telemetry_id: id,
         telemetry_salt: "default-salt"
       });
@@ -187,7 +192,6 @@ describe("TelemetryConfig", () => {
 
       assert.equal(result instanceof TelemetryConfig, true);
       assert.equal(typeof result?.id, "string");
-      // this shouldn't match because we threw away the file and made a new one
       assert.notEqual(result?.id, id);
       assert.equal(result?.config.telemetry_enabled, true);
     });
@@ -197,7 +201,6 @@ describe("TelemetryConfig", () => {
       const salt = "default-salt";
       const mockFileContent = JSON.stringify({
         telemetry_enabled: true,
-        // telemetry_id should be a string
         telemetry_id: true,
         telemetry_salt: salt
       });
@@ -237,7 +240,6 @@ describe("TelemetryConfig", () => {
       );
       assert.equal(result instanceof TelemetryConfig, true);
       assert.equal(typeof result?.id, "string");
-      // this shouldn't match because we threw away the file and made a new one
       assert.notEqual(result?.config.telemetry_salt, salt);
       assert.equal(result?.config.telemetry_enabled, true);
     });
@@ -263,7 +265,6 @@ describe("TelemetryConfig", () => {
       });
 
       const mockJson = JSON.stringify(telemetryConfig.config, null, 2);
-      // this shouldn't throw
       telemetryConfig.tryWrite();
       assert.deepStrictEqual(mockWriteFileSync.mock.calls[0].arguments, [
         "/path/to/config.json",
@@ -273,12 +274,17 @@ describe("TelemetryConfig", () => {
   });
 
   describe("isEnabled", () => {
-    for (const { name, env, disabled } of OPT_OUT_CASES.cases) {
+    for (const {
+      name,
+      env,
+      disabled,
+      config: fixtureConfig
+    } of OPT_OUT_CASES.cases) {
       it(name, () => {
         const config = new TelemetryConfig({
           configPath: "/path/to/config.json",
           config: {
-            telemetry_enabled: true,
+            telemetry_enabled: fixtureConfig?.telemetry_enabled ?? true,
             telemetry_id: "123456",
             telemetry_salt: "private-salt"
           }

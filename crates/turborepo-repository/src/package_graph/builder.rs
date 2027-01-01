@@ -12,41 +12,32 @@ use turborepo_lockfiles::Lockfile;
 use super::{
     ExternalResolutionKnowledge, JavaScriptFacts, PackageGraph, PackageName, PackageNode,
     dep_splitter::{ManifestRelationshipClassifier, WorkspaceNameIndex, WorkspacePathIndex},
-    javascript,
 };
 use crate::{
     bootstrap::{
         ContributorOptions, ContributorPlan, Registry,
         javascript::{JavaScriptWorkspace, PackageManagerFallback, ResolvedJavaScript},
     },
-    discovery::{
-        self, CachingPackageDiscovery, LocalPackageDiscoveryBuilder, PackageDiscovery,
-        PackageDiscoveryBuilder,
-    },
+    discovery::{self, LocalPackageDiscoveryBuilder, PackageDiscovery, PackageDiscoveryBuilder},
     external_resolution::{ExternalResolutionDomain, ExternalResolutionGeneration},
     knowledge::{
         PackageScopeObservation, RelationshipGroup, RelationshipKnowledge, RepositoryKnowledge,
         ScopeKind, WorkspaceRootObservation,
     },
     package_json::{DependencyKind, PackageJson, PackageJsonLoader},
-    package_manager::PackageManager,
+    package_manager::JsPackageManager,
     relationships::{Relationship, RelationshipTarget},
     repo_files::RepoFiles,
     toolchain::{
         DiscoveredPackage, DiscoveredPackageParts, DiscoveredPackageScopes, DiscoveredPackages,
-        DiscoveredScopeKind, JavaScriptContributor, ProbeEnv, RepositoryContributor, ToolchainId,
+        DiscoveredScopeKind, JavaScriptContributorFactory, JavaScriptContributorInputs,
+        JavaScriptToolchain, ProbeEnv, RepositoryContributor, ToolchainId,
     },
 };
 
 pub struct PackageGraphBuilder<'a> {
     repo_root: &'a AbsoluteSystemPath,
-    /// The calling invocation's parsed repository files, shared by discovery,
-    /// lockfile reading, and dependency splitting.
     repo_files: RepoFiles,
-    /// The root `package.json`, when the repository has one. Absent for a
-    /// pure Cargo workspace (`futureFlags.experimentalCargoWorkspaces` with
-    /// no root `package.json`): there is no JavaScript project, so no
-    /// package manager, lockfile, or root manifest to resolve.
     root_package_json: Option<PackageJson>,
     is_single_package: bool,
     package_jsons: Option<HashMap<AbsoluteSystemPathBuf, PackageJson>>,
@@ -54,21 +45,14 @@ pub struct PackageGraphBuilder<'a> {
     lockfile: Option<Arc<dyn Lockfile>>,
     load_lockfile: bool,
     package_discovery: PackageDiscoveryStrategy,
-    package_manager: Option<PackageManager>,
+    package_manager: Option<JsPackageManager>,
     resolved_javascript: Option<ResolvedJavaScript>,
-    /// Toolchains registered in addition to JavaScript (e.g. Cargo when
-    /// `futureFlags.experimentalCargoWorkspaces` is enabled). Their packages
-    /// are discovered alongside JavaScript packages.
+    javascript_factory: Option<JavaScriptContributorFactory>,
     extra_contributors: Vec<Arc<dyn RepositoryContributor>>,
     extra_resolution_diffs: Vec<Arc<dyn crate::resolution_diff::ResolutionDiff>>,
-    /// Resolve registry contributors at construction, after all builder options
-    /// are known. Only adapters recognizing this repository root participate.
     bootstrap_registries: Vec<Registry>,
     bootstrap_plans: Vec<ContributorPlan>,
-    /// The caller will load every contributor, so lazy construction may start
-    /// their toolchain subprocesses up front.
     prefetch_contributors: bool,
-    /// Managed-tool overrides passed to each contributor's toolchain probes.
     probe_env: ProbeEnv,
 }
 
@@ -124,20 +108,16 @@ pub enum Error {
         path: AbsoluteSystemPathBuf,
         repository_root: AbsoluteSystemPathBuf,
     },
-    #[error("repository package knowledge was not constructed")]
-    MissingRepositoryKnowledge,
-    #[error("repository relationship knowledge was not constructed")]
-    MissingRelationshipKnowledge,
     #[error("external resolution generation failed: {0}")]
-    ExternalResolution(String),
+    ExternalResolution(#[source] ExternalResolutionSource),
     #[error("native task knowledge generation failed: {0}")]
-    NativeTasks(String),
+    NativeTasks(#[from] crate::native_tasks::NativeTaskError),
     #[error("Task contract knowledge error: {0}")]
-    TaskContracts(String),
+    TaskContracts(#[from] crate::task_contracts::TaskContractError),
     #[error("Prune knowledge error: {0}")]
-    PruneKnowledge(String),
+    PruneKnowledge(#[from] crate::prune_knowledge::Error),
     #[error("change knowledge is invalid: {0}")]
-    ChangeKnowledge(String),
+    ChangeKnowledge(#[from] crate::change_knowledge::Error),
     #[error("package definition {path} is claimed by both {existing_identity} and {identity}")]
     DuplicateDefinitionPath {
         path: AnchoredSystemPathBuf,
@@ -179,12 +159,19 @@ pub enum Error {
     Contribution(Box<dyn std::error::Error + Send + Sync>),
     #[error(transparent)]
     Bootstrap(#[from] crate::bootstrap::BootstrapError),
+    #[error("JavaScript contributor factory is not registered for this graph")]
+    MissingJavaScriptContributor,
 }
 
-// JavaScript contribution errors map onto the pre-existing variants rather than
-// new ones: consumers match on `Error::PackageJson` (diagnostic rendering,
-// io-NotFound telemetry in the run builder), and those contracts must not
-// depend on whether the error surfaced through a contributor.
+/// Failure while constructing the external-resolution generation.
+#[derive(Debug, thiserror::Error)]
+pub enum ExternalResolutionSource {
+    #[error(transparent)]
+    JavaScript(#[from] crate::package_graph::ResolutionError),
+    #[error(transparent)]
+    Generation(#[from] crate::external_resolution::ExternalResolutionError),
+}
+
 impl From<crate::toolchain::Error> for Error {
     fn from(err: crate::toolchain::Error) -> Self {
         match err {
@@ -296,6 +283,7 @@ impl<'a> PackageGraphBuilder<'a> {
             load_lockfile: true,
             package_manager: None,
             resolved_javascript: None,
+            javascript_factory: None,
             extra_contributors: Vec::new(),
             extra_resolution_diffs: Vec::new(),
             bootstrap_registries: Vec::new(),
@@ -312,8 +300,8 @@ impl<'a> PackageGraphBuilder<'a> {
         self
     }
 
-    pub fn with_package_manager(mut self, package_manager: PackageManager) -> Self {
-        self.package_manager = Some(package_manager.clone());
+    pub fn with_package_manager(mut self, package_manager: JsPackageManager) -> Self {
+        self.package_manager = Some(package_manager);
         if let PackageDiscoveryStrategy::Local(builder) = &mut self.package_discovery {
             builder.with_package_manager(Some(package_manager));
         }
@@ -337,6 +325,13 @@ impl<'a> PackageGraphBuilder<'a> {
     /// again.
     pub fn with_resolved_javascript(mut self, resolved: Option<ResolvedJavaScript>) -> Self {
         self.resolved_javascript = resolved;
+        self
+    }
+
+    /// Register the JavaScript contributor factory that construction uses when
+    /// a root `package.json` is present.
+    pub fn with_javascript_factory(mut self, factory: JavaScriptContributorFactory) -> Self {
+        self.javascript_factory = Some(factory);
         self
     }
 
@@ -462,8 +457,6 @@ impl<'a> PackageGraphBuilder<'a> {
             resolve_external_dependencies: self.load_lockfile,
             probe_env: self.probe_env.clone(),
         };
-        // Legacy convenience registration observes once at construction. Root
-        // loaders instead supply a retained plan, so no second probe occurs.
         for registry in std::mem::take(&mut self.bootstrap_registries) {
             self.bootstrap_plans
                 .push(registry.contributor_plan(self.repo_root)?);
@@ -489,18 +482,12 @@ impl<'a> PackageGraphBuilder<'a> {
 }
 
 impl PackageGraphBuilder<'_> {
-    /// Build the `PackageGraph`.
     #[tracing::instrument(skip(self))]
     pub async fn build(mut self) -> Result<PackageGraph, Error> {
         self.register_bootstrap_contributors()?;
-        // Single-package mode is a JavaScript optimization, not permission to
-        // discard the scopes of explicitly registered native contributors.
         self.is_single_package &= self.extra_contributors.is_empty();
         let is_single_package = self.is_single_package;
 
-        // Resolve the package manager once so the JavaScript contributor does
-        // not re-run discovery for it. A pure Cargo workspace has no root
-        // package.json and therefore no JavaScript package manager.
         let resolved_javascript = self.resolve_javascript();
         let known_pm = self
             .package_manager
@@ -508,7 +495,7 @@ impl PackageGraphBuilder<'_> {
             .or_else(|| {
                 resolved_javascript
                     .as_ref()
-                    .map(|resolved| resolved.package_manager().clone())
+                    .map(|resolved| *resolved.package_manager())
             })
             .map(|pm| pm.with_resolved_nub_lockfile(self.repo_root));
         self.package_manager.clone_from(&known_pm);
@@ -517,7 +504,7 @@ impl PackageGraphBuilder<'_> {
             .with_resolved_javascript(resolved_javascript.clone());
         self.resolved_javascript = resolved_javascript;
 
-        let state = BuildState::new(self)?;
+        let state = ResolvedPackageManager::new(self)?;
 
         match is_single_package {
             true => Ok(state.build_single_package_graph().await?),
@@ -548,7 +535,6 @@ impl PackageGraphBuilder<'_> {
         self.register_bootstrap_contributors()?;
         self.is_single_package &= self.extra_contributors.is_empty();
         if self.is_single_package {
-            // Only a JavaScript-only graph may skip contributor inventories.
             let repo_root = self.repo_root.to_owned();
             let graph = Arc::new(self.build().await?);
             return Ok(LazyPackageGraph {
@@ -564,6 +550,7 @@ impl PackageGraphBuilder<'_> {
             package_discovery,
             package_manager,
             resolved_javascript,
+            javascript_factory,
             extra_contributors,
             extra_resolution_diffs,
             lockfile,
@@ -574,8 +561,6 @@ impl PackageGraphBuilder<'_> {
             ..
         } = self;
 
-        // Resolve the package manager up front exactly as `build` does, so the
-        // typed JavaScript contributor never re-runs discovery for it.
         let resolved_javascript = if package_manager.is_some() {
             None
         } else if let Some(resolved) = resolved_javascript {
@@ -595,7 +580,7 @@ impl PackageGraphBuilder<'_> {
             .or_else(|| {
                 resolved_javascript
                     .as_ref()
-                    .map(|resolved| resolved.package_manager().clone())
+                    .map(|resolved| *resolved.package_manager())
             })
             .map(|pm| pm.with_resolved_nub_lockfile(repo_root));
         let package_discovery =
@@ -605,31 +590,25 @@ impl PackageGraphBuilder<'_> {
             repo_root,
             &root_package_json,
             package_discovery,
-            known_pm.clone(),
+            known_pm,
             resolved_javascript.clone(),
             package_json_loader,
             extra_contributors,
             repo_files.clone(),
             load_lockfile,
             lockfile,
+            javascript_factory.as_ref(),
         )?;
 
-        // JavaScript is authoritative from the start; every other contributor
-        // contributes its subprocess-free scope inventory. An inventory that
-        // fails (for example a malformed manifest) fails construction with
-        // the existing diagnostics — core never falls back to running the
-        // toolchain for a run that may not need it.
-        //
-        // Inventories are taken before JavaScript discovery so that a
-        // prefetch, when requested, can start as soon as a contributor's
-        // static inventory proves it owns scopes, and still overlap the rest
-        // of construction. A contributor whose inventory fails or is empty is
-        // never prefetched: no toolchain subprocess starts until static
-        // analysis says the toolchain is in play. Errors still surface in
-        // their original order: JavaScript first, then each inventory.
+        let inventory_results = turborepo_blocking::block_in_place(|| {
+            use rayon::prelude::*;
+            extra_contributors
+                .par_iter()
+                .map(|contributor| (contributor.id(), contributor.discover_package_scopes()))
+                .collect::<Vec<_>>()
+        });
         let mut inventories = Vec::with_capacity(extra_contributors.len());
-        for contributor in &extra_contributors {
-            let inventory = contributor.discover_package_scopes().await;
+        for (contributor, (id, inventory)) in extra_contributors.iter().zip(inventory_results) {
             let failed = match &inventory {
                 Ok(inventory) => {
                     if prefetch_contributors && !inventory.scopes().is_empty() {
@@ -639,7 +618,7 @@ impl PackageGraphBuilder<'_> {
                 }
                 Err(_) => true,
             };
-            inventories.push((contributor.id(), inventory));
+            inventories.push((id, inventory));
             if failed {
                 break;
             }
@@ -669,7 +648,6 @@ impl PackageGraphBuilder<'_> {
             repo_files,
             root_package_json,
             load_lockfile,
-            package_manager: known_pm,
             resolved_javascript,
             javascript,
             extra_contributors,
@@ -712,17 +690,12 @@ impl LazyPackageGraph {
     }
 }
 
-/// One contributor's retained observation during lazy construction.
 #[derive(Clone)]
 enum ContributorObservation {
-    /// Authoritative full discovery output.
     Full(DiscoveredPackages),
-    /// Subprocess-free scope inventory: identities and workspace roots only.
     Inventory(DiscoveredPackageScopes),
 }
 
-// Compute names from the entire inventory, not just the loaded contributors.
-// Same-toolchain duplicates still reach the normal duplicate-scope diagnostic.
 fn qualify_shared_names(
     outputs: &mut [(ToolchainId, ContributorObservation)],
 ) -> HashMap<String, Vec<String>> {
@@ -791,14 +764,10 @@ pub struct LazyPlan {
     repo_files: RepoFiles,
     root_package_json: Option<PackageJson>,
     load_lockfile: bool,
-    package_manager: Option<PackageManager>,
     resolved_javascript: Option<ResolvedJavaScript>,
-    javascript: Option<Arc<JavaScriptContributor>>,
+    javascript: Option<Arc<dyn JavaScriptToolchain>>,
     extra_contributors: Vec<Arc<dyn RepositoryContributor>>,
     extra_resolution_diffs: Vec<Arc<dyn crate::resolution_diff::ResolutionDiff>>,
-    /// One observation per contributor, JavaScript first when present.
-    /// Inventory-only contributors are replaced — monotonically — by full
-    /// discovery when loaded.
     observations: Vec<(ToolchainId, ContributorObservation)>,
 }
 
@@ -810,28 +779,37 @@ impl LazyPlan {
         graph: &PackageGraph,
     ) -> Result<crate::static_dependencies::StaticAffectedness, Error> {
         let mut result = crate::static_dependencies::StaticAffectedness::default();
-        for owner in graph.unloaded_owners() {
-            match self.contributor(&owner) {
-                Some(contributor) => match contributor.discover_static_dependencies().await? {
-                    Some(packages) => {
-                        let reported = packages
-                            .iter()
-                            .map(|package| package.package.clone())
-                            .collect::<HashSet<_>>();
-                        let expected = graph
-                            .package_task_contexts()
-                            .filter(|context| {
-                                graph.is_real_package(context.package())
-                                    && context.toolchain() == Some(&owner)
-                            })
-                            .map(|context| context.package().to_string())
-                            .collect::<HashSet<_>>();
-                        result.unsupported |= reported != expected;
-                        result.packages.extend(packages);
-                    }
-                    None => result.unsupported = true,
-                },
-                None => result.unsupported = true,
+        let owners = graph.unloaded_owners().into_iter().collect::<Vec<_>>();
+        let discoveries = turborepo_blocking::block_in_place(|| {
+            use rayon::prelude::*;
+            owners
+                .par_iter()
+                .map(|owner| {
+                    self.contributor(owner)
+                        .map(|contributor| contributor.discover_static_dependencies())
+                })
+                .collect::<Vec<_>>()
+        });
+        for (owner, discovery) in owners.into_iter().zip(discoveries) {
+            match discovery {
+                Some(Ok(Some(packages))) => {
+                    let reported = packages
+                        .iter()
+                        .map(|package| package.package.clone())
+                        .collect::<HashSet<_>>();
+                    let expected = graph
+                        .package_task_contexts()
+                        .filter(|context| {
+                            graph.is_real_package(context.package())
+                                && context.toolchain() == Some(&owner)
+                        })
+                        .map(|context| context.package().to_string())
+                        .collect::<HashSet<_>>();
+                    result.unsupported |= reported != expected;
+                    result.packages.extend(packages);
+                }
+                Some(Ok(None)) | None => result.unsupported = true,
+                Some(Err(error)) => return Err(error.into()),
             }
         }
         result.index_inputs();
@@ -844,7 +822,6 @@ impl LazyPlan {
             repo_files: RepoFiles::new(),
             root_package_json: None,
             load_lockfile: false,
-            package_manager: None,
             resolved_javascript: None,
             javascript: None,
             extra_contributors: Vec::new(),
@@ -882,6 +859,7 @@ impl LazyPlan {
     /// converge, and the graph a consumer finalizes is built only after its
     /// demands have settled.
     pub async fn load(&mut self, owners: &HashSet<ToolchainId>) -> Result<PackageGraph, Error> {
+        let mut requests = Vec::new();
         for owner in owners {
             if self
                 .observations
@@ -891,15 +869,21 @@ impl LazyPlan {
                 continue;
             }
             let Some(contributor) = self.contributor(owner) else {
-                // Owners originate from the graph's unloaded scopes, which
-                // only registered contributors produce. Unknown ids cannot
-                // be requested through the public flow; ignore defensively
-                // rather than inventing an error for a caller bug.
                 tracing::debug!(toolchain = %owner, "load requested for an unregistered toolchain");
                 continue;
             };
-            let output = contributor.discover_packages().await?;
-            if let Some(slot) = self.observations.iter_mut().find(|(id, _)| id == owner) {
+            requests.push((owner.clone(), contributor.clone()));
+        }
+        let discoveries = turborepo_blocking::block_in_place(|| {
+            use rayon::prelude::*;
+            requests
+                .par_iter()
+                .map(|(owner, contributor)| (owner.clone(), contributor.discover_packages()))
+                .collect::<Vec<_>>()
+        });
+        for (owner, output) in discoveries {
+            let output = output?;
+            if let Some(slot) = self.observations.iter_mut().find(|(id, _)| id == &owner) {
                 slot.1 = ContributorObservation::Full(output);
             }
         }
@@ -907,38 +891,24 @@ impl LazyPlan {
         Ok(graph)
     }
 
-    /// Recompute the graph from the retained observations: JavaScript and
-    /// loaded contributors assemble authoritatively; inventory-only
-    /// contributors contribute scope nodes and workspace roots. Contributors
-    /// are never invoked here.
     async fn reassemble(&self) -> Result<PackageGraph, Error> {
         let contributions: Vec<(ToolchainId, ContributorObservation)> = self.observations.clone();
         let repo_root: &AbsoluteSystemPath = &self.repo_root;
 
-        let state = BuildState {
+        let state = ResolvedPackageManager {
             repo_root,
             repo_files: self.repo_files.clone(),
             single: false,
             assembler: PackageGraphAssembler::new(self.root_package_json.clone()),
-            knowledge: None,
-            relationship_knowledge: None,
-            native_relationships: HashMap::new(),
-            native_external_resolutions: Vec::new(),
-            native_task_observations: Vec::new(),
-            native_change_observations: Vec::new(),
-            native_prune_domains: Vec::new(),
-            native_resolution_diffs: self.extra_resolution_diffs.clone(),
             root_package_json: self.root_package_json.clone(),
             lockfile: None,
             load_lockfile: self.load_lockfile,
-            package_manager: self.package_manager.clone(),
-            resolved_javascript: self.resolved_javascript.clone(),
             package_jsons: None,
-            state: std::marker::PhantomData,
+            resolved_javascript: self.resolved_javascript.clone(),
             javascript: self.javascript.clone(),
             extra_contributors: self.extra_contributors.clone(),
+            extra_resolution_diffs: self.extra_resolution_diffs.clone(),
             contributions: Some(contributions),
-            unloaded_scopes: BTreeMap::new(),
         };
         let state = state.parse_package_jsons().await?;
         let state = state.resolve_lockfile().await?;
@@ -946,54 +916,58 @@ impl LazyPlan {
     }
 }
 
-struct BuildState<'a, S> {
+struct ResolvedPackageManager<'a> {
     repo_root: &'a AbsoluteSystemPath,
     repo_files: RepoFiles,
     single: bool,
     assembler: PackageGraphAssembler,
-    knowledge: Option<Arc<RepositoryKnowledge>>,
-    relationship_knowledge: Option<Arc<RelationshipKnowledge>>,
+    root_package_json: Option<PackageJson>,
+    lockfile: Option<Arc<dyn Lockfile>>,
+    load_lockfile: bool,
+    package_jsons: Option<HashMap<AbsoluteSystemPathBuf, PackageJson>>,
+    resolved_javascript: Option<ResolvedJavaScript>,
+    javascript: Option<Arc<dyn JavaScriptToolchain>>,
+    extra_contributors: Vec<Arc<dyn RepositoryContributor>>,
+    extra_resolution_diffs: Vec<Arc<dyn crate::resolution_diff::ResolutionDiff>>,
+    contributions: Option<Vec<(ToolchainId, ContributorObservation)>>,
+}
+
+struct ResolvedWorkspaces<'a> {
+    repo_root: &'a AbsoluteSystemPath,
+    repo_files: RepoFiles,
+    assembler: PackageGraphAssembler,
+    knowledge: Arc<RepositoryKnowledge>,
     native_relationships: HashMap<String, Vec<Relationship>>,
     native_external_resolutions: Vec<ExternalResolutionDomain>,
     native_task_observations: Vec<crate::native_tasks::NativeTaskObservation>,
     native_change_observations: Vec<crate::change_knowledge::ChangeObservation>,
     native_prune_domains: Vec<Arc<dyn crate::prune_knowledge::PruneDomain>>,
     native_resolution_diffs: Vec<Arc<dyn crate::resolution_diff::ResolutionDiff>>,
-    /// The root `package.json`, absent for a pure Cargo workspace. See
-    /// [`PackageGraphBuilder::root_package_json`].
+    root_package_json: Option<PackageJson>,
+    load_lockfile: bool,
+    resolved_javascript: Option<ResolvedJavaScript>,
+    javascript: Option<Arc<dyn JavaScriptToolchain>>,
+    unloaded_scopes: BTreeMap<PackageName, ToolchainId>,
+}
+
+struct ResolvedLockfile {
+    assembler: PackageGraphAssembler,
+    knowledge: Arc<RepositoryKnowledge>,
+    relationship_knowledge: Arc<RelationshipKnowledge>,
+    native_external_resolutions: Vec<ExternalResolutionDomain>,
+    native_task_observations: Vec<crate::native_tasks::NativeTaskObservation>,
+    native_change_observations: Vec<crate::change_knowledge::ChangeObservation>,
+    native_prune_domains: Vec<Arc<dyn crate::prune_knowledge::PruneDomain>>,
+    native_resolution_diffs: Vec<Arc<dyn crate::resolution_diff::ResolutionDiff>>,
     root_package_json: Option<PackageJson>,
     lockfile: Option<Arc<dyn Lockfile>>,
     load_lockfile: bool,
-    package_manager: Option<PackageManager>,
-    resolved_javascript: Option<ResolvedJavaScript>,
-    package_jsons: Option<HashMap<AbsoluteSystemPathBuf, PackageJson>>,
-    state: std::marker::PhantomData<S>,
-    /// The JavaScript contributor, kept typed: it reads the lockfile and
-    /// computes the JavaScript external versions, and its package manager and
-    /// lockfile serve dependency splitting and the changed-lockfile comparison
-    /// — documented debt, see `crate::toolchain` module docs. Absent for a
-    /// pure Cargo workspace, where there is no JavaScript project.
-    javascript: Option<Arc<JavaScriptContributor>>,
-    /// Additional package contributors. JavaScript is kept typed above so
-    /// pre-parsed manifest input cannot be routed through an open ID.
-    extra_contributors: Vec<Arc<dyn RepositoryContributor>>,
-    /// Precomputed contributor observations. When `Some`, assembly consumes
-    /// them instead of invoking discovery: the lazy construction path
-    /// supplies one entry per registered contributor (JavaScript first when
-    /// present), each either authoritative full discovery or an
-    /// inventory-only scope observation. The eager
-    /// [`super::PackageGraphBuilder::build`] path leaves this `None`.
-    contributions: Option<Vec<(ToolchainId, ContributorObservation)>>,
-    /// Scopes contributed by inventory-only observations, keyed by scope
-    /// identity and mapped to the owning, not-yet-loaded toolchain. Eager
-    /// construction is always empty. These scopes are graph nodes for
-    /// identity/directory queries — never executable task metadata.
+    package_manager: Option<JsPackageManager>,
+    javascript: Option<Arc<dyn JavaScriptToolchain>>,
     unloaded_scopes: BTreeMap<PackageName, ToolchainId>,
 }
 
 struct PackageGraphAssembler {
-    /// JavaScript workspace manifests keyed by graph identity, for the root
-    /// manifest's dependency classification.
     javascript_manifests: HashMap<PackageName, PackageJson>,
     workspace_graph: Graph<PackageNode, DependencyKind>,
     root_node_index: NodeIndex,
@@ -1003,7 +977,6 @@ struct PackageGraphAssembler {
 
 struct PackageGraphAssembly {
     workspace_graph: Graph<PackageNode, DependencyKind>,
-    root_node_index: NodeIndex,
     root_workspace_index: NodeIndex,
     node_lookup: HashMap<PackageNode, NodeIndex>,
 }
@@ -1075,11 +1048,6 @@ impl PackageGraphAssembler {
         &mut self,
         relationships: &RelationshipKnowledge,
     ) -> Result<(), Error> {
-        // Index workspace nodes by identity string once, so each group and
-        // each dependency edge probes by `&str` instead of allocating a
-        // `PackageName` + `PackageNode` per lookup (previously one per edge).
-        // Borrow the graph fields disjointly: the index reads `node_lookup`
-        // while `add_edge` mutates `workspace_graph`.
         let Self {
             node_lookup,
             workspace_graph,
@@ -1123,32 +1091,19 @@ impl PackageGraphAssembler {
     fn finish(self) -> PackageGraphAssembly {
         PackageGraphAssembly {
             workspace_graph: self.workspace_graph,
-            root_node_index: self.root_node_index,
             root_workspace_index: self.root_workspace_index,
             node_lookup: self.node_lookup,
         }
     }
 }
 
-// Allows us to perform workspace discovery and parse package jsons
-enum ResolvedPackageManager {}
-
-// Allows us to build the workspace graph and list over external dependencies
-enum ResolvedWorkspaces {}
-
-// Allows us to collect all transitive deps
-enum ResolvedLockfile {}
-
-impl<'a> BuildState<'a, ResolvedPackageManager> {
-    fn new(
-        builder: PackageGraphBuilder<'a>,
-    ) -> Result<BuildState<'a, ResolvedPackageManager>, Error> {
+impl<'a> ResolvedPackageManager<'a> {
+    fn new(builder: PackageGraphBuilder<'a>) -> Result<Self, Error> {
         let PackageGraphBuilder {
             repo_root,
             repo_files,
             root_package_json,
             is_single_package: single,
-
             package_jsons,
             package_json_loader,
             lockfile,
@@ -1156,20 +1111,13 @@ impl<'a> BuildState<'a, ResolvedPackageManager> {
             package_discovery,
             package_manager,
             resolved_javascript,
+            javascript_factory,
             extra_contributors,
             extra_resolution_diffs,
-            bootstrap_registries: _,
-            bootstrap_plans: _,
-            prefetch_contributors: _,
-            probe_env: _,
+            ..
         } = builder;
         let assembler = PackageGraphAssembler::new(root_package_json.clone());
 
-        // The discovery strategy is shared (via the JavaScript contributor)
-        // between package discovery and package-manager resolution; the
-        // caching wrapper guarantees the underlying strategy runs once. For a
-        // pure Cargo workspace there is no JavaScript project, so discovery and
-        // the typed contributor are not constructed.
         let (javascript, extra_contributors) = build_contributors(
             repo_root,
             &root_package_json,
@@ -1181,82 +1129,63 @@ impl<'a> BuildState<'a, ResolvedPackageManager> {
             repo_files.clone(),
             load_lockfile,
             lockfile.clone(),
+            javascript_factory.as_ref(),
         )?;
 
-        Ok(BuildState {
+        Ok(Self {
             repo_root,
             repo_files,
             single,
-
             assembler,
-            knowledge: None,
-            relationship_knowledge: None,
-            native_relationships: HashMap::new(),
-            native_external_resolutions: Vec::new(),
-            native_task_observations: Vec::new(),
-            native_change_observations: Vec::new(),
-            native_prune_domains: Vec::new(),
-            native_resolution_diffs: extra_resolution_diffs,
+            root_package_json,
             lockfile,
             load_lockfile,
-            package_manager: None,
-            resolved_javascript,
             package_jsons,
-            root_package_json,
-            state: std::marker::PhantomData,
+            resolved_javascript,
             javascript,
             extra_contributors,
+            extra_resolution_diffs,
             contributions: None,
-            unloaded_scopes: BTreeMap::new(),
         })
     }
 }
 
-/// The typed JavaScript contributor (when a root `package.json` exists) plus
-/// the additional registered contributors, as produced by
-/// [`build_contributors`].
 type ContributorPair = (
-    Option<Arc<JavaScriptContributor>>,
+    Option<Arc<dyn JavaScriptToolchain>>,
     Vec<Arc<dyn RepositoryContributor>>,
 );
 
-/// Construct the typed JavaScript contributor (when a root `package.json`
-/// exists) plus the additional contributors, rejecting duplicate toolchain
-/// ids. Shared by eager construction and lazy (re)computation.
 #[expect(clippy::too_many_arguments)]
 fn build_contributors(
     repo_root: &AbsoluteSystemPath,
     root_package_json: &Option<PackageJson>,
     package_discovery: PackageDiscoveryStrategy,
-    package_manager: Option<PackageManager>,
+    package_manager: Option<JsPackageManager>,
     resolved_javascript: Option<ResolvedJavaScript>,
     package_json_loader: Option<Arc<dyn PackageJsonLoader>>,
     extra_contributors: Vec<Arc<dyn RepositoryContributor>>,
     repo_files: RepoFiles,
     load_lockfile: bool,
     lockfile: Option<Arc<dyn Lockfile>>,
+    javascript_factory: Option<&JavaScriptContributorFactory>,
 ) -> Result<ContributorPair, Error> {
-    // Pure Cargo workspace: with no root package.json there is no JavaScript
-    // project, so the typed JavaScript contributor is neither constructed nor
-    // queried for a package manager. The graph is built entirely from the
-    // extra contributors (Cargo).
-    let javascript = if root_package_json.is_none() {
-        None
-    } else {
-        let mut contributor = JavaScriptContributor::new(
-            CachingPackageDiscovery::from_boxed(package_discovery.build()?),
-            repo_root.to_owned(),
-            package_manager,
-            root_package_json.clone(),
-        )
-        .with_repo_files(repo_files)
-        .with_resolved_javascript(resolved_javascript)
-        .with_external_dependencies(load_lockfile)
-        .with_lockfile(lockfile);
-        if let Some(loader) = package_json_loader {
-            contributor = contributor.with_package_json_loader(loader);
+    let javascript = match root_package_json {
+        None => None,
+        Some(root_package_json) => {
+            let discovery = package_discovery.build()?;
+            let factory = javascript_factory.ok_or(Error::MissingJavaScriptContributor)?;
+            Some(factory(JavaScriptContributorInputs {
+                repo_root: repo_root.to_owned(),
+                root_package_json: root_package_json.clone(),
+                package_discovery: discovery,
+                package_manager,
+                resolved_javascript,
+                package_json_loader,
+                repo_files,
+                resolve_external_dependencies: load_lockfile,
+                lockfile,
+            }))
         }
-        Some(Arc::new(contributor))
     };
     let mut additional_contributors: Vec<Arc<dyn RepositoryContributor>> = Vec::new();
     for contributor in extra_contributors {
@@ -1273,111 +1202,117 @@ fn build_contributors(
     Ok((javascript, additional_contributors))
 }
 
-impl<'a> BuildState<'a, ResolvedPackageManager> {
-    /// Workspace manifests for the JavaScript scopes in `knowledge`, keyed by
-    /// graph identity.
-    ///
-    /// The builder classifies the root manifest's dependencies itself, and that
-    /// rule resolves a workspace specifier against the workspace's declared
-    /// version. Known debt, see `crate::toolchain` module docs.
-    fn javascript_workspace_manifests(
-        &self,
-        knowledge: &RepositoryKnowledge,
-    ) -> HashMap<PackageName, PackageJson> {
-        let Some(javascript) = self.javascript.as_ref() else {
-            return HashMap::new();
-        };
-        let manifests = javascript.workspace_manifests();
-        knowledge
-            .package_json_packages()
-            .filter(|(identity, _)| *identity != "//")
-            .filter_map(|(identity, _)| {
-                let manifest = manifests.get(knowledge.scope(identity)?.definition_path())?;
-                Some((PackageName::from(identity), manifest.clone()))
-            })
-            .collect()
-    }
-
-    fn observe_package(
-        &self,
-        toolchain: ToolchainId,
-        package: DiscoveredPackage,
-    ) -> Result<ObservedPackage, Error> {
-        let DiscoveredPackageParts {
-            name,
-            name_source,
-            scope_kind,
-            manifest_path,
-            native_relationships,
-            native_tasks,
-            task_contract,
-        } = package.into_parts();
-        // Producer-resolved external identities are contributed to the
-        // resolution generation separately.
-        let mut task_contract =
-            task_contract.unwrap_or_else(crate::task_contracts::ScopeTaskContract::empty);
-        if let Some(contract_toolchain) = task_contract.toolchain()
-            && contract_toolchain != &toolchain
-        {
-            return Err(Error::TaskContracts(format!(
-                "scope task contract belongs to {contract_toolchain}, not {toolchain}"
-            )));
-        }
-        if matches!(scope_kind, DiscoveredScopeKind::Aggregate) {
-            task_contract = task_contract.without_package_json_scope();
-        }
-        let native_task_observation =
-            name.clone()
-                .map(|identity| crate::native_tasks::NativeTaskObservation {
-                    scope: identity,
-                    tasks: native_tasks.unwrap_or_default(),
-                    task_contract: task_contract.clone(),
-                });
-        let observation = PackageScopeObservation {
-            identity: name.clone(),
-            name_source,
-            definition_path: manifest_path.clone(),
-            toolchain,
-            scope_kind: match scope_kind {
-                DiscoveredScopeKind::Package => ScopeKind::Package,
-                DiscoveredScopeKind::Aggregate => ScopeKind::Aggregate,
-            },
-            task_contract,
-        };
-        let native_relationships = name.clone().map(|name| (name, native_relationships));
-        if name.is_none() {
-            tracing::debug!(
-                "ignoring package definition at {} since it has no name",
-                manifest_path
-            );
-        }
-        Ok(ObservedPackage {
-            scope: observation,
-            native_relationships,
-            native_tasks: native_task_observation,
+fn javascript_workspace_manifests(
+    javascript: Option<&dyn JavaScriptToolchain>,
+    knowledge: &RepositoryKnowledge,
+) -> HashMap<PackageName, PackageJson> {
+    let Some(javascript) = javascript else {
+        return HashMap::new();
+    };
+    let manifests = javascript.workspace_manifests();
+    knowledge
+        .package_json_packages()
+        .filter(|(identity, _)| *identity != "//")
+        .filter_map(|(identity, _)| {
+            let manifest = manifests.get(knowledge.scope(identity)?.definition_path())?;
+            Some((PackageName::from(identity), manifest.clone()))
         })
-    }
+        .collect()
+}
 
-    // need our own type
+fn observe_package(
+    toolchain: ToolchainId,
+    package: DiscoveredPackage,
+) -> Result<ObservedPackage, Error> {
+    let DiscoveredPackageParts {
+        name,
+        name_source,
+        scope_kind,
+        manifest_path,
+        native_relationships,
+        native_tasks,
+        task_contract,
+    } = package.into_parts();
+    let mut task_contract =
+        task_contract.unwrap_or_else(crate::task_contracts::ScopeTaskContract::empty);
+    if let Some(contract_toolchain) = task_contract.toolchain()
+        && contract_toolchain != &toolchain
+    {
+        return Err(Error::TaskContracts(
+            crate::task_contracts::TaskContractError::ToolchainMismatch {
+                contract: contract_toolchain.clone(),
+                toolchain: toolchain.clone(),
+            },
+        ));
+    }
+    if matches!(scope_kind, DiscoveredScopeKind::Aggregate) {
+        task_contract = task_contract.without_package_json_scope();
+    }
+    let native_task_observation =
+        name.clone()
+            .map(|identity| crate::native_tasks::NativeTaskObservation {
+                scope: identity,
+                tasks: native_tasks.unwrap_or_default(),
+                task_contract: task_contract.clone(),
+            });
+    let observation = PackageScopeObservation {
+        identity: name.clone(),
+        name_source,
+        definition_path: manifest_path.clone(),
+        toolchain,
+        scope_kind: match scope_kind {
+            DiscoveredScopeKind::Package => ScopeKind::Package,
+            DiscoveredScopeKind::Aggregate => ScopeKind::Aggregate,
+        },
+        task_contract,
+    };
+    let native_relationships = name.clone().map(|name| (name, native_relationships));
+    if name.is_none() {
+        tracing::debug!(
+            "ignoring package definition at {} since it has no name",
+            manifest_path
+        );
+    }
+    Ok(ObservedPackage {
+        scope: observation,
+        native_relationships,
+        native_tasks: native_task_observation,
+    })
+}
+
+impl<'a> ResolvedPackageManager<'a> {
     #[tracing::instrument(skip(self))]
-    async fn parse_package_jsons(mut self) -> Result<BuildState<'a, ResolvedWorkspaces>, Error> {
+    async fn parse_package_jsons(self) -> Result<ResolvedWorkspaces<'a>, Error> {
+        let Self {
+            repo_root,
+            repo_files,
+            single: _,
+            mut assembler,
+            root_package_json,
+            lockfile: _,
+            load_lockfile,
+            mut package_jsons,
+            resolved_javascript,
+            javascript,
+            extra_contributors,
+            extra_resolution_diffs,
+            mut contributions,
+        } = self;
         let mut discovered: Vec<(ToolchainId, DiscoveredPackage)> = Vec::new();
         let mut workspace_roots = Vec::new();
-        // Scope observations contributed by inventory-only observations. They
-        // become graph nodes (exactly what full native discovery contributes)
-        // but carry no task, relationship, or contract facts.
         let mut inventory_scopes: Vec<PackageScopeObservation> = Vec::new();
-        // Lazy assembly injects precomputed observations; eager assembly
-        // discovers from the contributors now.
-        let mut contributor_outputs = match self.contributions.take() {
+        let mut native_relationships = HashMap::new();
+        let mut native_external_resolutions = Vec::new();
+        let mut native_task_observations = Vec::new();
+        let mut native_change_observations = Vec::new();
+        let mut native_prune_domains = Vec::new();
+        let mut unloaded_scopes = BTreeMap::new();
+        let mut contributor_outputs = match contributions.take() {
             Some(outputs) => outputs,
             None => {
-                // A pre-supplied set of parsed package.json files (used by the
-                // package-change watcher and tests) stands in for JavaScript
-                // discovery only; other toolchains always discover for themselves.
-                let mut contributor_outputs = Vec::with_capacity(self.extra_contributors.len() + 1);
-                if let Some(javascript) = self.javascript.as_ref() {
-                    let output = match self.package_jsons.take() {
+                let mut contributor_outputs = Vec::with_capacity(extra_contributors.len() + 1);
+                if let Some(javascript) = javascript.as_ref() {
+                    let output = match package_jsons.take() {
                         Some(package_jsons) => {
                             javascript
                                 .discover_preparsed_packages(package_jsons)
@@ -1390,10 +1325,15 @@ impl<'a> BuildState<'a, ResolvedPackageManager> {
                         ContributorObservation::Full(output),
                     ));
                 }
-                for contributor in &self.extra_contributors {
-                    let id = contributor.id();
-                    let output = contributor.discover_packages().await?;
-                    contributor_outputs.push((id, ContributorObservation::Full(output)));
+                let native_outputs = turborepo_blocking::block_in_place(|| {
+                    use rayon::prelude::*;
+                    extra_contributors
+                        .par_iter()
+                        .map(|contributor| (contributor.id(), contributor.discover_packages()))
+                        .collect::<Vec<_>>()
+                });
+                for (id, output) in native_outputs {
+                    contributor_outputs.push((id, ContributorObservation::Full(output?)));
                 }
                 contributor_outputs
             }
@@ -1404,18 +1344,12 @@ impl<'a> BuildState<'a, ResolvedPackageManager> {
                 ContributorObservation::Full(output) => {
                     let (packages, roots, external_resolutions, changes, prune_domains) =
                         output.into_parts();
-                    // Mark every contributor-supplied resolution domain at
-                    // collection: the core lockfile pipeline (the root
-                    // JavaScript domain, appended during assembly) is the only
-                    // other producer, so marking here is exact provenance —
-                    // capability-owned versus core-owned — without naming any
-                    // toolchain.
                     for mut domain in external_resolutions {
                         domain.mark_contributor_supplied();
-                        self.native_external_resolutions.push(domain);
+                        native_external_resolutions.push(domain);
                     }
-                    self.native_change_observations.extend(changes);
-                    self.native_prune_domains.extend(prune_domains);
+                    native_change_observations.extend(changes);
+                    native_prune_domains.extend(prune_domains);
                     workspace_roots.extend(
                         roots
                             .into_iter()
@@ -1432,14 +1366,8 @@ impl<'a> BuildState<'a, ResolvedPackageManager> {
                     );
                     for scope in scopes {
                         let identity = scope.name().map(str::to_string);
-                        // Inventory-only scopes become graph nodes without
-                        // carrying native facts. JavaScript dependency lookup
-                        // uses manifest provenance, so native names cannot
-                        // capture npm dependencies before or after their owner
-                        // is loaded.
                         if let Some(name) = identity.clone() {
-                            self.unloaded_scopes
-                                .insert(PackageName::Other(name), id.clone());
+                            unloaded_scopes.insert(PackageName::Other(name), id.clone());
                         }
                         let scope_kind = scope.scope_kind();
                         let task_contract = if matches!(scope_kind, DiscoveredScopeKind::Package)
@@ -1470,27 +1398,24 @@ impl<'a> BuildState<'a, ResolvedPackageManager> {
         let _span = tracing::info_span!("add_packages").entered();
         let mut observations = Vec::with_capacity(discovered.len());
         for (toolchain, package) in discovered {
-            let observed = self.observe_package(toolchain, package)?;
+            let observed = observe_package(toolchain, package)?;
             observations.push(observed.scope);
             if let Some((source, relationships)) = observed.native_relationships {
-                self.native_relationships.insert(source, relationships);
+                native_relationships.insert(source, relationships);
             }
             if let Some(tasks) = observed.native_tasks {
-                self.native_task_observations.push(tasks);
+                native_task_observations.push(tasks);
             }
         }
-        // Inventory-only scopes join the same knowledge set: identity and
-        // directory queries see them, and task metadata never claims anything
-        // on their behalf.
         observations.extend(inventory_scopes);
-        let root_name = self.root_package_json.as_ref().map(|package_json| {
+        let root_name = root_package_json.as_ref().map(|package_json| {
             package_json
                 .name
                 .as_ref()
                 .map(|name| name.as_inner().clone())
         });
         let mut knowledge =
-            RepositoryKnowledge::build(self.repo_root, root_name, &observations, &workspace_roots)?;
+            RepositoryKnowledge::build(repo_root, root_name, &observations, &workspace_roots)?;
         knowledge.qualified_scopes = qualified_scopes;
         let knowledge = Arc::new(knowledge);
         for root in knowledge.workspace_roots() {
@@ -1501,74 +1426,41 @@ impl<'a> BuildState<'a, ResolvedPackageManager> {
                 "observed native workspace root"
             );
         }
-        self.assembler
-            .add_knowledge(&knowledge, self.javascript_workspace_manifests(&knowledge));
-        self.knowledge = Some(knowledge);
+        assembler.add_knowledge(
+            &knowledge,
+            javascript_workspace_manifests(javascript.as_deref(), &knowledge),
+        );
 
-        let Self {
+        Ok(ResolvedWorkspaces {
             repo_root,
-            single,
+            repo_files,
             assembler,
             knowledge,
-            relationship_knowledge,
             native_relationships,
             native_external_resolutions,
             native_task_observations,
             native_change_observations,
             native_prune_domains,
-            native_resolution_diffs,
+            native_resolution_diffs: extra_resolution_diffs,
             root_package_json,
-            lockfile,
             load_lockfile,
-            package_manager,
             resolved_javascript,
             javascript,
-            extra_contributors,
-            unloaded_scopes,
-            repo_files,
-            ..
-        } = self;
-        Ok(BuildState {
-            repo_root,
-            repo_files,
-            single,
-            assembler,
-            knowledge,
-            relationship_knowledge,
-            native_relationships,
-            native_external_resolutions,
-            native_task_observations,
-            native_change_observations,
-            native_prune_domains,
-            native_resolution_diffs,
-            root_package_json,
-            lockfile,
-            load_lockfile,
-            package_manager,
-            resolved_javascript,
-            javascript,
-            extra_contributors,
-            package_jsons: None,
-            state: std::marker::PhantomData,
-            contributions: None,
             unloaded_scopes,
         })
     }
+}
 
+impl<'a> ResolvedPackageManager<'a> {
     async fn build_single_package_graph(self) -> Result<PackageGraph, Error> {
         let Self {
             single,
             assembler,
-            knowledge,
-            relationship_knowledge: _,
-            native_relationships: _,
-            native_external_resolutions: _,
-            native_task_observations,
-            native_resolution_diffs,
             root_package_json,
             lockfile,
             javascript,
             repo_root,
+            extra_resolution_diffs: native_resolution_diffs,
             ..
         } = self;
         let workspace_roots = match &javascript {
@@ -1578,23 +1470,19 @@ impl<'a> BuildState<'a, ResolvedPackageManager> {
             )],
             None => Vec::new(),
         };
-        let knowledge = match knowledge {
-            Some(knowledge) => knowledge,
-            None => {
-                let root_name = root_package_json.as_ref().map(|package_json| {
-                    package_json
-                        .name
-                        .as_ref()
-                        .map(|name| name.as_inner().clone())
-                });
-                Arc::new(RepositoryKnowledge::build(
-                    repo_root,
-                    root_name,
-                    &[],
-                    &workspace_roots,
-                )?)
-            }
-        };
+        let root_name = root_package_json.as_ref().map(|package_json| {
+            package_json
+                .name
+                .as_ref()
+                .map(|name| name.as_inner().clone())
+        });
+        let knowledge = Arc::new(RepositoryKnowledge::build(
+            repo_root,
+            root_name,
+            &[],
+            &workspace_roots,
+        )?);
+        let mut native_task_observations = Vec::new();
         let relationship_groups = root_package_json
             .as_ref()
             .map(|package_json| {
@@ -1623,7 +1511,6 @@ impl<'a> BuildState<'a, ResolvedPackageManager> {
         )?);
         let PackageGraphAssembly {
             workspace_graph,
-            root_node_index,
             root_workspace_index,
             node_lookup,
         } = assembler.finish();
@@ -1634,16 +1521,12 @@ impl<'a> BuildState<'a, ResolvedPackageManager> {
                     .package_manager()
                     .await?
                     .with_resolved_nub_lockfile(repo_root);
-                // Command resolution is synchronous; record the resolved
-                // package manager on the toolchain so it does not re-run
-                // discovery.
                 Some(package_manager)
             }
             None => None,
         };
 
         debug_assert!(single, "expected single package graph");
-        let mut native_task_observations = native_task_observations;
         if let Some(root_package_json) = &root_package_json {
             native_task_observations.push(crate::native_tasks::observation_from_package_json(
                 "//",
@@ -1656,7 +1539,7 @@ impl<'a> BuildState<'a, ResolvedPackageManager> {
             .collect::<Vec<_>>();
         let native_task_knowledge = Arc::new(
             crate::native_tasks::NativeTaskKnowledge::build(&knowledge, native_task_observations)
-                .map_err(|error| Error::NativeTasks(error.to_string()))?,
+                .map_err(Error::NativeTasks)?,
         );
 
         let task_contract_knowledge = Arc::new({
@@ -1674,7 +1557,7 @@ impl<'a> BuildState<'a, ResolvedPackageManager> {
                 task_contract_observations,
                 root_engines,
             )
-            .map_err(|error| Error::TaskContracts(error.to_string()))?
+            .map_err(Error::TaskContracts)?
         });
         let change_knowledge = Arc::new(
             crate::change_knowledge::ChangeKnowledge::build(
@@ -1682,7 +1565,7 @@ impl<'a> BuildState<'a, ResolvedPackageManager> {
                 package_manager.as_ref(),
                 Vec::new(),
             )
-            .map_err(|error| Error::ChangeKnowledge(error.to_string()))?,
+            .map_err(Error::ChangeKnowledge)?,
         );
         let mut prune_domains: Vec<Arc<dyn crate::prune_knowledge::PruneDomain>> = Vec::new();
         if let (Some(javascript), Some(package_manager), Some(root_package_json)) = (
@@ -1691,17 +1574,15 @@ impl<'a> BuildState<'a, ResolvedPackageManager> {
             root_package_json.as_ref(),
         ) {
             let workspace_manifest_contents = javascript.workspace_manifest_contents();
-            prune_domains.push(Arc::new(
-                crate::package_graph::javascript_prune::JavaScriptPruneKnowledge::new(
-                    repo_root,
-                    &knowledge,
-                    &relationship_knowledge,
-                    package_manager,
-                    root_package_json,
-                    Some(workspace_manifest_contents.as_ref()),
-                    lockfile.clone(),
-                    None,
-                ),
+            prune_domains.push(javascript.prune_domain(
+                repo_root,
+                &knowledge,
+                &relationship_knowledge,
+                package_manager,
+                root_package_json,
+                Some(workspace_manifest_contents.as_ref()),
+                lockfile.clone(),
+                None,
             ));
         }
         let referenced_prune_domains =
@@ -1715,12 +1596,11 @@ impl<'a> BuildState<'a, ResolvedPackageManager> {
                 });
         let prune_knowledge = Arc::new(
             crate::prune_knowledge::PruneKnowledge::new(prune_domains, referenced_prune_domains)
-                .map_err(|error| Error::PruneKnowledge(error.to_string()))?,
+                .map_err(Error::PruneKnowledge)?,
         );
 
         Ok(PackageGraph {
             graph: workspace_graph,
-            root_node_index,
             root_workspace_index,
             node_lookup,
             javascript: JavaScriptFacts {
@@ -1732,7 +1612,7 @@ impl<'a> BuildState<'a, ResolvedPackageManager> {
             relationship_knowledge,
             external_declarations: std::sync::OnceLock::new(),
             relationship_projections: std::sync::OnceLock::new(),
-            external_resolution: std::sync::Mutex::new(ExternalResolutionKnowledge::absent()),
+            external_resolution: ExternalResolutionKnowledge::absent(),
             external_package_identities: std::sync::OnceLock::new(),
             external_dep_to_internal_dependents: std::sync::OnceLock::new(),
             root_internal_dependencies: std::sync::OnceLock::new(),
@@ -1741,30 +1621,22 @@ impl<'a> BuildState<'a, ResolvedPackageManager> {
             change_knowledge,
             prune_knowledge,
             resolution_diffs: native_resolution_diffs,
-            // Single-package construction is always eager: every contributor
-            // was fully discovered, so no scope is inventory-only.
             unloaded_scopes: BTreeMap::new(),
         })
     }
 }
 
-impl<'a> BuildState<'a, ResolvedWorkspaces> {
+impl<'a> ResolvedWorkspaces<'a> {
     #[tracing::instrument(skip(self, lockfile))]
     fn connect_internal_dependencies(
         &mut self,
-        package_manager: Option<&PackageManager>,
+        package_manager: Option<&JsPackageManager>,
         lockfile: Option<&dyn Lockfile>,
-    ) -> Result<(), Error> {
-        let knowledge = self
-            .knowledge
-            .as_deref()
-            .ok_or(Error::MissingRepositoryKnowledge)?;
+    ) -> Result<Arc<RelationshipKnowledge>, Error> {
+        let knowledge = self.knowledge.as_ref();
         let path_index = WorkspacePathIndex::from_knowledge(knowledge);
-        // Built once so alias dependency lookups borrow workspace entries
-        // instead of allocating an owned `PackageName` per dependency query.
         let name_index =
             WorkspaceNameIndex::from_knowledge(knowledge, &self.assembler.javascript_manifests);
-        // Compute once — for pnpm/Berry this reads a config file from disk.
         let (link_workspace_packages, catalogs) = match (&self.resolved_javascript, package_manager)
         {
             (Some(resolved), Some(pm)) => {
@@ -1791,9 +1663,6 @@ impl<'a> BuildState<'a, ResolvedWorkspaces> {
             ),
             (None, None) => (false, None),
         };
-        // Lockfile workspace links are a JavaScript package-manager fact: apply
-        // them to the authored `package.json` scopes that may name a workspace
-        // dependency.
         let javascript_scopes: HashSet<&str> = knowledge
             .package_json_packages()
             .map(|(identity, _)| identity)
@@ -1810,11 +1679,7 @@ impl<'a> BuildState<'a, ResolvedWorkspaces> {
             .map(|identity| (identity, native_relationships.remove(identity)))
             .collect();
         debug_assert!(native_relationships.is_empty());
-        // Release the map's retained capacity before classification allocates
-        // results.
         drop(native_relationships);
-        // Every discovered package supplies its own classified relationships.
-        // Only the root manifest, which no contributor owns, is classified here.
         let classifier = ManifestRelationshipClassifier::new(
             self.repo_root,
             &self.assembler.javascript_manifests,
@@ -1832,16 +1697,12 @@ impl<'a> BuildState<'a, ResolvedWorkspaces> {
                     root_package_json.dependencies_with_kind(),
                 )
             });
-        // RelationshipKnowledge sorts the indexed results before retaining the
-        // immutable generation, so evaluation order doesn't matter.
         let groups = inputs
             .into_iter()
             .map(|(identity, native)| -> Result<_, Error> {
                 let mut relationships = match native {
                     Some(relationships) => relationships,
                     None if identity == "//" => root_relationships.take().unwrap_or_default(),
-                    // Inventory-only scopes and custom contributors that supply
-                    // no relationships have none.
                     None => Vec::new(),
                 };
                 if javascript_scopes.contains(identity)
@@ -1884,10 +1745,6 @@ impl<'a> BuildState<'a, ResolvedWorkspaces> {
                             } else {
                                 DependencyKind::Production
                             };
-                            // Use a synthetic declaration name so a same-name
-                            // external declaration on this manifest cannot
-                            // shadow the lockfile-resolved workspace link in
-                            // relationship projections.
                             relationships.push(Relationship::new(
                                 format!("__lockfile_workspace__:{target_id}"),
                                 kind,
@@ -1902,16 +1759,12 @@ impl<'a> BuildState<'a, ResolvedWorkspaces> {
         let relationship_knowledge = Arc::new(RelationshipKnowledge::build(knowledge, groups)?);
         self.assembler
             .project_relationships(&relationship_knowledge)?;
-        self.relationship_knowledge = Some(relationship_knowledge);
 
-        Ok(())
+        Ok(relationship_knowledge)
     }
 
     #[tracing::instrument(skip(self))]
-    async fn resolve_lockfile(mut self) -> Result<BuildState<'a, ResolvedLockfile>, Error> {
-        // Since we've already performed package discovery, this should just be
-        // a cache hit. A pure Cargo workspace has no JavaScript toolchain and
-        // therefore no package manager or lockfile.
+    async fn resolve_lockfile(mut self) -> Result<ResolvedLockfile, Error> {
         let package_manager = match &self.javascript {
             Some(javascript) => Some(
                 javascript
@@ -1921,10 +1774,6 @@ impl<'a> BuildState<'a, ResolvedWorkspaces> {
             ),
             None => None,
         };
-        // The JavaScript contributor read the lockfile during discovery; the
-        // graph keeps the handle for workspace links. A pure Cargo workspace
-        // has no JavaScript lockfile: Cargo's own lockfile is handled by the
-        // Cargo toolchain.
         let lockfile = if self.load_lockfile {
             self.javascript
                 .as_ref()
@@ -1933,16 +1782,13 @@ impl<'a> BuildState<'a, ResolvedWorkspaces> {
             None
         };
 
-        turborepo_rayon_compat::block_in_place(|| {
+        let relationship_knowledge = turborepo_blocking::block_in_place(|| {
             self.connect_internal_dependencies(package_manager.as_ref(), lockfile.as_deref())
         })?;
 
         let Self {
-            repo_root,
-            single,
             assembler,
             knowledge,
-            relationship_knowledge,
             native_external_resolutions,
             native_task_observations,
             native_change_observations,
@@ -1951,21 +1797,13 @@ impl<'a> BuildState<'a, ResolvedWorkspaces> {
             root_package_json,
             load_lockfile,
             javascript,
-            extra_contributors,
-            resolved_javascript,
             unloaded_scopes,
-            repo_files,
             ..
         } = self;
-        Ok(BuildState {
-            repo_root,
-            repo_files,
-            single,
+        Ok(ResolvedLockfile {
             assembler,
             knowledge,
             relationship_knowledge,
-            // Native contributions were consumed before lockfile setup.
-            native_relationships: HashMap::new(),
             native_external_resolutions,
             native_task_observations,
             native_change_observations,
@@ -1975,12 +1813,7 @@ impl<'a> BuildState<'a, ResolvedWorkspaces> {
             lockfile,
             load_lockfile,
             package_manager,
-            resolved_javascript,
-            package_jsons: None,
-            state: std::marker::PhantomData,
             javascript,
-            extra_contributors,
-            contributions: None,
             unloaded_scopes,
         })
     }
@@ -1990,40 +1823,26 @@ fn build_failure(error: Error) -> discovery::Error {
     discovery::Error::Failed(Box::new(error))
 }
 
-impl BuildState<'_, ResolvedLockfile> {
+impl ResolvedLockfile {
     #[tracing::instrument(skip(self))]
-    async fn build_inner(mut self) -> Result<PackageGraph, discovery::Error> {
-        // External resolution is produced during repository construction and
-        // retained as an immutable generation. Readiness belongs to build().
-        let package_manager = self.package_manager.clone();
-        let arc_lockfile: Option<Arc<dyn Lockfile>> = self.lockfile.take();
-        let load_lockfile = self.load_lockfile;
-        let native_external_resolutions = std::mem::take(&mut self.native_external_resolutions);
+    async fn build_inner(self) -> Result<PackageGraph, discovery::Error> {
         let Self {
             assembler,
             knowledge,
             relationship_knowledge,
-            native_task_observations,
+            mut native_external_resolutions,
+            mut native_task_observations,
             native_change_observations,
-            native_prune_domains,
-            native_resolution_diffs,
+            mut native_prune_domains,
+            mut native_resolution_diffs,
             root_package_json,
+            lockfile: arc_lockfile,
+            load_lockfile,
+            package_manager,
             javascript,
             unloaded_scopes,
-            ..
         } = self;
-        let knowledge = knowledge.ok_or(discovery::Error::Failed(Box::new(
-            Error::MissingRepositoryKnowledge,
-        )))?;
-        let relationship_knowledge = relationship_knowledge.ok_or(discovery::Error::Failed(
-            Box::new(Error::MissingRelationshipKnowledge),
-        ))?;
-        // External resolution is produced during repository construction and
-        // retained as an immutable generation. The root JavaScript lockfile
-        // domain's external versions are computed by its contributor; every
-        // other ecosystem supplies its own domain through discovery.
         let mut external_resolution = ExternalResolutionKnowledge::absent();
-        let mut native_external_resolutions = native_external_resolutions;
         let mut javascript_resolution_domain = None;
         if load_lockfile
             && let (Some(javascript), Some(package_manager)) =
@@ -2031,39 +1850,43 @@ impl BuildState<'_, ResolvedLockfile> {
         {
             let domain = javascript
                 .external_resolution_domain(&knowledge, &relationship_knowledge, package_manager)
-                .map_err(|error| build_failure(Error::ExternalResolution(error.to_string())))?;
+                .map_err(|error| {
+                    build_failure(Error::ExternalResolution(
+                        ExternalResolutionSource::JavaScript(error),
+                    ))
+                })?;
             javascript_resolution_domain = Some(domain.clone());
             native_external_resolutions.push(domain);
         }
         if load_lockfile && !native_external_resolutions.is_empty() {
             let generation =
                 ExternalResolutionGeneration::build(&knowledge, native_external_resolutions)
-                    .map_err(|error| build_failure(Error::ExternalResolution(error.to_string())))?;
+                    .map_err(|error| {
+                        build_failure(Error::ExternalResolution(
+                            ExternalResolutionSource::Generation(error),
+                        ))
+                    })?;
             external_resolution = ExternalResolutionKnowledge::complete(Arc::new(generation));
         }
-        // A changed JavaScript lockfile is compared against the same
-        // declarations and resolution this graph was built from.
-        let mut native_resolution_diffs = native_resolution_diffs;
-        if let (Some(package_manager), Some(root_package_json)) =
-            (package_manager.as_ref(), root_package_json.as_ref())
-        {
-            native_resolution_diffs.push(Arc::new(javascript::resolution_differ(
-                package_manager.clone(),
+        if let (Some(javascript), Some(package_manager), Some(root_package_json)) = (
+            javascript.as_ref(),
+            package_manager.as_ref(),
+            root_package_json.as_ref(),
+        ) {
+            native_resolution_diffs.push(javascript.resolution_differ(
+                *package_manager,
                 root_package_json.clone(),
                 &knowledge,
                 &relationship_knowledge,
                 arc_lockfile.clone(),
-            )));
+            ));
         }
         let PackageGraphAssembly {
             workspace_graph,
-            root_node_index,
             root_workspace_index,
             node_lookup,
         } = assembler.finish();
 
-        // Include root JavaScript scripts when a root package.json exists.
-        let mut native_task_observations = native_task_observations;
         if let Some(root_package_json) = &root_package_json {
             native_task_observations.push(crate::native_tasks::observation_from_package_json(
                 "//",
@@ -2076,9 +1899,7 @@ impl BuildState<'_, ResolvedLockfile> {
             .collect::<Vec<_>>();
         let native_task_knowledge = Arc::new(
             crate::native_tasks::NativeTaskKnowledge::build(&knowledge, native_task_observations)
-                .map_err(|error| {
-                discovery::Error::Failed(Box::new(Error::NativeTasks(error.to_string())))
-            })?,
+                .map_err(|error| discovery::Error::Failed(Box::new(Error::NativeTasks(error))))?,
         );
         let task_contract_knowledge = Arc::new({
             let root_engines = root_package_json
@@ -2095,9 +1916,7 @@ impl BuildState<'_, ResolvedLockfile> {
                 task_contract_observations,
                 root_engines,
             )
-            .map_err(|error| {
-                discovery::Error::Failed(Box::new(Error::TaskContracts(error.to_string())))
-            })?
+            .map_err(|error| discovery::Error::Failed(Box::new(Error::TaskContracts(error))))?
         });
         let change_knowledge = Arc::new(
             crate::change_knowledge::ChangeKnowledge::build(
@@ -2105,29 +1924,24 @@ impl BuildState<'_, ResolvedLockfile> {
                 package_manager.as_ref(),
                 native_change_observations,
             )
-            .map_err(|error| {
-                discovery::Error::Failed(Box::new(Error::ChangeKnowledge(error.to_string())))
-            })?,
+            .map_err(|error| discovery::Error::Failed(Box::new(Error::ChangeKnowledge(error))))?,
         );
-        let mut native_prune_domains = native_prune_domains;
         if let (Some(javascript), Some(package_manager), Some(root_package_json)) = (
             javascript.as_ref(),
             package_manager.as_ref(),
             root_package_json.as_ref(),
         ) {
             let workspace_manifest_contents = javascript.workspace_manifest_contents();
-            let prune_domain =
-                crate::package_graph::javascript_prune::JavaScriptPruneKnowledge::new(
-                    knowledge.repository_root(),
-                    &knowledge,
-                    &relationship_knowledge,
-                    package_manager,
-                    root_package_json,
-                    Some(workspace_manifest_contents.as_ref()),
-                    arc_lockfile.clone(),
-                    javascript_resolution_domain.as_ref(),
-                );
-            native_prune_domains.push(Arc::new(prune_domain));
+            native_prune_domains.push(javascript.prune_domain(
+                knowledge.repository_root(),
+                &knowledge,
+                &relationship_knowledge,
+                package_manager,
+                root_package_json,
+                Some(workspace_manifest_contents.as_ref()),
+                arc_lockfile.clone(),
+                javascript_resolution_domain.as_ref(),
+            ));
         }
         let referenced_prune_domains =
             task_contract_knowledge
@@ -2143,14 +1957,11 @@ impl BuildState<'_, ResolvedLockfile> {
                 native_prune_domains,
                 referenced_prune_domains,
             )
-            .map_err(|error| {
-                discovery::Error::Failed(Box::new(Error::PruneKnowledge(error.to_string())))
-            })?,
+            .map_err(|error| discovery::Error::Failed(Box::new(Error::PruneKnowledge(error))))?,
         );
 
         Ok(PackageGraph {
             graph: workspace_graph,
-            root_node_index,
             root_workspace_index,
             node_lookup,
             javascript: JavaScriptFacts {
@@ -2162,7 +1973,7 @@ impl BuildState<'_, ResolvedLockfile> {
             relationship_knowledge,
             external_declarations: std::sync::OnceLock::new(),
             relationship_projections: std::sync::OnceLock::new(),
-            external_resolution: std::sync::Mutex::new(external_resolution),
+            external_resolution,
             external_package_identities: std::sync::OnceLock::new(),
             external_dep_to_internal_dependents: std::sync::OnceLock::new(),
             root_internal_dependencies: std::sync::OnceLock::new(),
@@ -2173,2533 +1984,5 @@ impl BuildState<'_, ResolvedLockfile> {
             resolution_diffs: native_resolution_diffs,
             unloaded_scopes,
         })
-    }
-}
-
-#[cfg(test)]
-mod test {
-    use std::{
-        collections::{HashMap, HashSet},
-        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-    };
-
-    use turbopath::AnchoredSystemPath;
-    use turborepo_errors::Spanned;
-
-    use super::*;
-    use crate::{
-        test_support::StaticPackageDiscovery,
-        toolchain::{
-            DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackageScope,
-            DiscoveredPackageScopes, DiscoveredPackages, WorkspaceRoot,
-        },
-    };
-
-    #[tokio::test]
-    async fn injected_sources_control_discovery_and_manifest_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = AbsoluteSystemPath::from_std_path(dir.path()).unwrap();
-        let selected = root.join_components(&["apps", "selected", "package.json"]);
-        let undiscovered = root.join_components(&["apps", "undiscovered", "package.json"]);
-        let response = StaticPackageDiscovery::from(crate::discovery::DiscoveryResponse {
-            package_manager: PackageManager::Pnpm6,
-            workspaces: vec![crate::discovery::WorkspaceData::new(selected.clone(), None).unwrap()],
-        });
-        let manifests = HashMap::from([
-            (
-                selected,
-                PackageJson {
-                    name: Some(Spanned::new("selected".to_string())),
-                    ..Default::default()
-                },
-            ),
-            (
-                undiscovered,
-                PackageJson {
-                    name: Some(Spanned::new("undiscovered".to_string())),
-                    ..Default::default()
-                },
-            ),
-        ]);
-        let graph = PackageGraph::builder(root, PackageJson::default())
-            .with_package_discovery(response.clone())
-            .with_package_json_loader(move |path: &AbsoluteSystemPath| {
-                manifests.get(path).cloned().ok_or_else(|| {
-                    std::io::Error::new(std::io::ErrorKind::NotFound, "missing fixture manifest")
-                        .into()
-                })
-            })
-            .without_external_dependencies()
-            .build()
-            .await
-            .unwrap();
-        assert_eq!(
-            graph.javascript().package_manager(),
-            Some(&PackageManager::Pnpm6)
-        );
-        assert!(
-            graph
-                .package_task_context(&PackageName::Other("selected".into()))
-                .is_some()
-        );
-        assert!(
-            graph
-                .package_task_context(&PackageName::Other("undiscovered".into()))
-                .is_none()
-        );
-
-        let error = PackageGraph::builder(root, PackageJson::default())
-            .with_package_discovery(response)
-            .with_package_json_loader(|_path: &AbsoluteSystemPath| {
-                Err(
-                    std::io::Error::new(std::io::ErrorKind::NotFound, "missing fixture manifest")
-                        .into(),
-                )
-            })
-            .without_external_dependencies()
-            .build()
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            error,
-            Error::PackageJson(crate::package_json::Error::Io(ref io))
-                if io.kind() == std::io::ErrorKind::NotFound
-        ));
-    }
-
-    #[tokio::test]
-    async fn missing_bun_patch_fails_with_external_resolution_error() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
-        let manifest = root.join_component("package.json");
-        std::fs::write(
-            &manifest,
-            r#"{"name":"root","dependencies":{"foo":"1.0.0"}}"#,
-        )
-        .unwrap();
-        let lockfile: turborepo_lockfiles::BunLockfile = r#"{
-            "lockfileVersion": 1,
-            "workspaces": { "": { "name": "root" } },
-            "packages": { "foo": ["foo@1.0.0", "", {}, "sha512-foo"] },
-            "patchedDependencies": { "foo@1.0.0": "missing.patch" }
-        }"#
-        .parse()
-        .unwrap();
-        let error = PackageGraph::builder(root, PackageJson::load(&manifest).unwrap())
-            .with_package_manager(PackageManager::Bun)
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Bun))
-            .with_package_jsons(Some(HashMap::new()))
-            .with_lockfile(Some(Box::new(lockfile)))
-            .build()
-            .await
-            .unwrap_err();
-        let Error::Discovery(discovery::Error::Failed(source)) = &error else {
-            panic!("expected a discovery failure, got {error}");
-        };
-        assert!(
-            matches!(source.downcast_ref::<Error>(), Some(Error::ExternalResolution(message))
-                if message.contains("missing.patch") && message.contains("foo@1.0.0")),
-            "{error}"
-        );
-    }
-
-    // npm lets an `optionalDependencies` entry override a same-named
-    // `dependencies` entry, so the workspace declaration it shadows must not
-    // keep the installed registry package out of the external resolution.
-    #[tokio::test]
-    async fn optional_override_resolves_the_installed_external_package() {
-        let root =
-            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
-        let manifest = |value: serde_json::Value| PackageJson::from_value(value).unwrap();
-
-        let package_jsons = HashMap::from([
-            (
-                root.join_components(&["packages", "app", "package.json"]),
-                manifest(serde_json::json!({
-                    "name": "app",
-                    "version": "1.0.0",
-                    "dependencies": { "lib": "workspace:*" },
-                    "optionalDependencies": { "lib": "npm:external-lib@^1.0.0" }
-                })),
-            ),
-            (
-                root.join_components(&["packages", "lib", "package.json"]),
-                manifest(serde_json::json!({ "name": "lib", "version": "1.0.0" })),
-            ),
-        ]);
-        // npm installs the optional override, so `lib` under `node_modules` is
-        // the registry package the lockfile pins, not the workspace link.
-        let lockfile = turborepo_lockfiles::NpmLockfile::load(
-            br#"{
-                "name": "root",
-                "version": "1.0.0",
-                "lockfileVersion": 3,
-                "requires": true,
-                "packages": {
-                    "": { "name": "root", "version": "1.0.0", "workspaces": ["packages/*"] },
-                    "node_modules/app": { "resolved": "packages/app", "link": true },
-                    "packages/app": { "name": "app", "version": "1.0.0" },
-                    "packages/lib": { "name": "lib", "version": "1.0.0" },
-                    "node_modules/lib": {
-                        "name": "external-lib",
-                        "version": "1.2.0",
-                        "resolved": "https://registry.npmjs.org/external-lib/-/external-lib-1.2.0.tgz",
-                        "dependencies": { "transitive": "^1.0.0" }
-                    },
-                    "node_modules/transitive": {
-                        "version": "1.0.0",
-                        "resolved": "https://registry.npmjs.org/transitive/-/transitive-1.0.0.tgz"
-                    }
-                }
-            }"#,
-        )
-        .unwrap();
-
-        let graph =
-            PackageGraphBuilder::new(&root, manifest(serde_json::json!({ "name": "root" })))
-                .with_single_package_mode(false)
-                .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
-                .with_package_jsons(Some(package_jsons))
-                .with_lockfile(Some(Box::new(lockfile)))
-                .build()
-                .await
-                .unwrap();
-
-        let mut identities: Vec<&str> = graph
-            .external_package_identities()
-            .iter()
-            .map(|identity| identity.display_name())
-            .collect();
-        identities.sort_unstable();
-        assert_eq!(identities, vec!["external-lib@1.2.0", "transitive@1.0.0"]);
-    }
-
-    struct RootObservingContributor {
-        id: ToolchainId,
-        roots: Vec<WorkspaceRoot>,
-    }
-
-    impl RepositoryContributor for RootObservingContributor {
-        fn id(&self) -> ToolchainId {
-            self.id.clone()
-        }
-
-        fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-            Box::pin(async move { Ok(DiscoveredPackages::new(Vec::new(), self.roots.clone())) })
-        }
-
-        fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-            Box::pin(async move {
-                let output = self.discover_packages().await?;
-                Ok(DiscoveredPackageScopes::from_full_observation(
-                    output.packages(),
-                    output.workspace_roots(),
-                ))
-            })
-        }
-    }
-
-    struct PackageWithoutRootContributor {
-        root: AbsoluteSystemPathBuf,
-    }
-
-    impl RepositoryContributor for PackageWithoutRootContributor {
-        fn id(&self) -> ToolchainId {
-            ToolchainId::new("missing-root")
-        }
-
-        fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-            Box::pin(async move {
-                Ok(DiscoveredPackages::new(
-                    vec![DiscoveredPackage::package(
-                        Some("orphan".to_string()),
-                        self.root.join_components(&["orphan", "manifest"]),
-                    )],
-                    Vec::new(),
-                ))
-            })
-        }
-
-        fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-            Box::pin(async move {
-                let output = self.discover_packages().await?;
-                Ok(DiscoveredPackageScopes::from_full_observation(
-                    output.packages(),
-                    output.workspace_roots(),
-                ))
-            })
-        }
-    }
-
-    struct PackageContributor {
-        id: ToolchainId,
-        root: AbsoluteSystemPathBuf,
-        packages: Vec<DiscoveredPackage>,
-    }
-
-    impl RepositoryContributor for PackageContributor {
-        fn id(&self) -> ToolchainId {
-            self.id.clone()
-        }
-
-        fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-            Box::pin(async move {
-                Ok(DiscoveredPackages::new(
-                    self.packages.clone(),
-                    vec![WorkspaceRoot::new("custom", self.root.clone())],
-                ))
-            })
-        }
-
-        fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-            Box::pin(async move {
-                let output = self.discover_packages().await?;
-                Ok(DiscoveredPackageScopes::from_full_observation(
-                    output.packages(),
-                    output.workspace_roots(),
-                ))
-            })
-        }
-    }
-
-    fn custom_package(root: &AbsoluteSystemPath, name: &str) -> DiscoveredPackage {
-        let directory = name.replace(['/', '@'], "_");
-        DiscoveredPackage::package(
-            Some(name.to_string()),
-            root.join_components(&["custom-packages", &directory, "custom-manifest"]),
-        )
-    }
-
-    /// Generic lazy-loading fake: counts scope-inventory and full-discovery
-    /// observations separately so substitution is observable. It uses only
-    /// the open `ToolchainId` — no language-specific branches.
-    struct LazyContributor {
-        id: ToolchainId,
-        root: AbsoluteSystemPathBuf,
-        scopes: Vec<DiscoveredPackageScope>,
-        full_packages: Vec<DiscoveredPackage>,
-        inventory_calls: Arc<AtomicUsize>,
-        full_calls: Arc<AtomicUsize>,
-        prefetch_calls: Arc<AtomicUsize>,
-        inventory_fails: bool,
-    }
-
-    impl LazyContributor {
-        fn new(
-            id: ToolchainId,
-            root: &AbsoluteSystemPath,
-            scope_names: &[&str],
-            full_packages: Vec<DiscoveredPackage>,
-        ) -> Self {
-            let scopes = scope_names
-                .iter()
-                .map(|&name| {
-                    DiscoveredPackageScope::new(
-                        Some(name.to_string()),
-                        root.join_components(&["native", name, "manifest"]),
-                    )
-                })
-                .collect();
-            Self {
-                id,
-                root: root.to_owned(),
-                scopes,
-                full_packages,
-                inventory_calls: Arc::new(AtomicUsize::new(0)),
-                full_calls: Arc::new(AtomicUsize::new(0)),
-                prefetch_calls: Arc::new(AtomicUsize::new(0)),
-                inventory_fails: false,
-            }
-        }
-
-        fn native_package(root: &AbsoluteSystemPath, name: &str) -> DiscoveredPackage {
-            DiscoveredPackage::package(
-                Some(name.to_string()),
-                root.join_components(&["native", name, "manifest"]),
-            )
-            .with_native_relationships(Vec::new())
-            .with_native_tasks(vec![crate::native_tasks::NativeTask::command_task(
-                format!("{name}-check"),
-                format!("{name} check"),
-                crate::native_tasks::NativeCommandProgram::Tool("native".to_string()),
-                crate::native_tasks::NativeCommandArguments::new(vec!["check".to_string()]),
-                None,
-                crate::native_tasks::WorkingDirectoryPolicy::PackageDirectory,
-            )])
-        }
-    }
-
-    impl RepositoryContributor for LazyContributor {
-        fn id(&self) -> ToolchainId {
-            self.id.clone()
-        }
-
-        fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-            self.full_calls.fetch_add(1, Ordering::SeqCst);
-            let packages = self.full_packages.clone();
-            let root = self.root.clone();
-            Box::pin(async move {
-                Ok(DiscoveredPackages::new(
-                    packages,
-                    vec![WorkspaceRoot::new("lazy", root)],
-                ))
-            })
-        }
-
-        fn prefetch_packages(&self) {
-            self.prefetch_calls.fetch_add(1, Ordering::SeqCst);
-        }
-
-        fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-            self.inventory_calls.fetch_add(1, Ordering::SeqCst);
-            let scopes = self.scopes.clone();
-            let root = self.root.clone();
-            let fails = self.inventory_fails;
-            Box::pin(async move {
-                if fails {
-                    return Err(crate::toolchain::Error::Failed(
-                        "malformed native manifest".into(),
-                    ));
-                }
-                Ok(DiscoveredPackageScopes::new(
-                    scopes,
-                    vec![WorkspaceRoot::new("lazy", root)],
-                ))
-            })
-        }
-    }
-
-    struct TestBootstrap {
-        contributor: Arc<LazyContributor>,
-        recognizes_root: bool,
-        external_dependencies: Arc<AtomicBool>,
-        factory_calls: Arc<AtomicUsize>,
-    }
-
-    impl crate::bootstrap::ToolchainBootstrap for TestBootstrap {
-        fn id(&self) -> ToolchainId {
-            self.contributor.id()
-        }
-
-        fn probe(
-            &self,
-            root: &AbsoluteSystemPath,
-        ) -> Result<Option<crate::bootstrap::BootstrapWorkspace>, crate::bootstrap::BootstrapError>
-        {
-            Ok(self.recognizes_root.then(|| {
-                crate::bootstrap::BootstrapWorkspace::new(
-                    root.to_owned(),
-                    root.join_component("native-root"),
-                    self.contributor.clone(),
-                )
-            }))
-        }
-
-        fn contributor(
-            &self,
-            _root: &AbsoluteSystemPath,
-            options: ContributorOptions,
-        ) -> Option<Arc<dyn RepositoryContributor>> {
-            self.factory_calls.fetch_add(1, Ordering::SeqCst);
-            self.external_dependencies
-                .store(options.resolve_external_dependencies, Ordering::SeqCst);
-            Some(self.contributor.clone())
-        }
-    }
-
-    #[tokio::test]
-    async fn bootstrap_registry_only_registers_applicable_roots_with_final_options() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
-        for recognizes_root in [false, true] {
-            let contributor = Arc::new(LazyContributor::new(
-                ToolchainId::new("custom-bootstrap"),
-                root,
-                &["native-pkg"],
-                vec![LazyContributor::native_package(root, "native-pkg")],
-            ));
-            let external_dependencies = Arc::new(AtomicBool::new(true));
-            let factory_calls = Arc::new(AtomicUsize::new(0));
-            let registry = Registry::default().with_adapter(Arc::new(TestBootstrap {
-                contributor: contributor.clone(),
-                recognizes_root,
-                external_dependencies: external_dependencies.clone(),
-                factory_calls: factory_calls.clone(),
-            }));
-            let lazy = PackageGraphBuilder::new_optional(root, None)
-                .with_bootstrap_registry(&registry)
-                // This must work even when set after registry registration.
-                .without_external_dependencies()
-                .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
-                .build_lazy()
-                .await
-                .unwrap();
-            assert_eq!(
-                factory_calls.load(Ordering::SeqCst),
-                usize::from(recognizes_root)
-            );
-            assert_eq!(
-                contributor.inventory_calls.load(Ordering::SeqCst),
-                usize::from(recognizes_root)
-            );
-            assert_eq!(contributor.full_calls.load(Ordering::SeqCst), 0);
-            assert_eq!(lazy.graph().has_unloaded_scopes(), recognizes_root);
-            if recognizes_root {
-                assert!(!external_dependencies.load(Ordering::SeqCst));
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn bootstrap_registry_preserves_probe_errors_in_eager_and_lazy_builds() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
-        let path = root.join_component("Cargo.toml");
-        path.create_with_contents("[workspace").unwrap();
-        let builder = || {
-            PackageGraphBuilder::new_optional(root, None)
-                .with_bootstrap_registry(&Registry::new([ToolchainId::RUST]))
-        };
-        for error in [
-            builder().build().await.err().unwrap(),
-            builder().build_lazy().await.err().unwrap(),
-        ] {
-            let Error::Bootstrap(error) = error else {
-                panic!("expected bootstrap error, got {error}");
-            };
-            assert_eq!(error.toolchain, ToolchainId::RUST);
-            assert_eq!(error.path, path);
-        }
-    }
-
-    #[tokio::test]
-    async fn single_package_mode_does_not_discard_registered_native_contributors() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
-        let id = ToolchainId::new("native");
-        let contributor = Arc::new(LazyContributor::new(
-            id.clone(),
-            root,
-            &["native-pkg"],
-            vec![LazyContributor::native_package(root, "native-pkg")],
-        ));
-        let builder = || {
-            PackageGraphBuilder::new_optional(root, None)
-                .with_single_package_mode(true)
-                .with_contributor(contributor.clone())
-        };
-        let graph = builder().build().await.unwrap();
-        let native = PackageName::from("native-pkg");
-        assert_eq!(graph.package_toolchain(&native), Some(&id));
-        assert!(!graph.has_unloaded_scopes());
-        let (graph, mut plan) = builder().build_lazy().await.unwrap().into_parts();
-        assert_eq!(graph.unloaded_scope_owner(&native), Some(&id));
-        assert_eq!(contributor.inventory_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(contributor.full_calls.load(Ordering::SeqCst), 1);
-        let graph = plan.load(&HashSet::from([id.clone()])).await.unwrap();
-        assert_eq!(graph.package_toolchain(&native), Some(&id));
-        assert!(!graph.has_unloaded_scopes());
-        assert_eq!(contributor.full_calls.load(Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test]
-    async fn shared_names_survive_partial_and_full_loading() {
-        let root =
-            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
-        let mut builder = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm));
-        let owners = [ToolchainId::GO, ToolchainId::PYTHON, ToolchainId::RUST];
-        for id in &owners {
-            let dir = root.join_components(&[id.as_str()]);
-            builder = builder.with_contributor(Arc::new(LazyContributor::new(
-                id.clone(),
-                &dir,
-                &["vercel-blob"],
-                vec![LazyContributor::native_package(&dir, "vercel-blob")],
-            )));
-        }
-        let (mut graph, mut plan) = builder.build_lazy().await.unwrap().into_parts();
-        for id in &owners {
-            let name = PackageName::from(format!("{id}:vercel-blob"));
-            assert_eq!(graph.unloaded_scope_owner(&name), Some(id));
-            graph = Arc::new(plan.load(&HashSet::from([id.clone()])).await.unwrap());
-            assert!(
-                graph
-                    .package_task_context(&name)
-                    .unwrap()
-                    .native_tasks()
-                    .registers("vercel-blob-check")
-            );
-        }
-        assert!(!graph.has_unloaded_scopes());
-    }
-
-    #[tokio::test]
-    async fn lazy_build_inventories_scopes_without_full_discovery() {
-        let root =
-            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
-        let contributor = LazyContributor::new(
-            ToolchainId::new("lazy-native"),
-            &root,
-            &["native-pkg"],
-            vec![LazyContributor::native_package(&root, "native-pkg")],
-        );
-        let (inventory_calls, full_calls) = (
-            contributor.inventory_calls.clone(),
-            contributor.full_calls.clone(),
-        );
-
-        let lazy = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
-            .with_contributor(Arc::new(contributor))
-            .build_lazy()
-            .await
-            .unwrap();
-        let graph = lazy.graph();
-
-        assert_eq!(
-            full_calls.load(Ordering::SeqCst),
-            0,
-            "an inventory-only graph never invokes full native discovery"
-        );
-        assert_eq!(inventory_calls.load(Ordering::SeqCst), 1);
-        // The inventory scope is an exact graph node: identity, directory,
-        // and provenance are addressable, and it is marked as belonging to a
-        // not-yet-loaded owner.
-        let native = PackageName::from("native-pkg");
-        assert_eq!(
-            graph.unloaded_scope_owner(&native),
-            Some(&ToolchainId::new("lazy-native"))
-        );
-        assert!(graph.has_unloaded_scopes());
-        assert_eq!(
-            graph.unloaded_owners(),
-            BTreeSet::from([ToolchainId::new("lazy-native")])
-        );
-        assert_eq!(
-            graph.package_toolchain(&native),
-            Some(&ToolchainId::new("lazy-native"))
-        );
-    }
-
-    #[tokio::test]
-    async fn lazy_prefetch_waits_for_a_successful_non_empty_inventory() {
-        let root =
-            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
-        // (scope names, inventory fails, prefetch requested, expected prefetches)
-        let cases: [(&[&str], bool, bool, usize); 4] = [
-            (&["native-pkg"], false, true, 1),
-            (&["native-pkg"], false, false, 0),
-            // Static analysis found nothing to own: no toolchain subprocess.
-            (&[], false, true, 0),
-            // Static analysis rejected the workspace: no toolchain subprocess.
-            (&["native-pkg"], true, true, 0),
-        ];
-        for (scope_names, inventory_fails, prefetch, expected) in cases {
-            let mut contributor = LazyContributor::new(
-                ToolchainId::new("lazy-native"),
-                &root,
-                scope_names,
-                Vec::new(),
-            );
-            contributor.inventory_fails = inventory_fails;
-            let (inventory_calls, prefetch_calls, full_calls) = (
-                contributor.inventory_calls.clone(),
-                contributor.prefetch_calls.clone(),
-                contributor.full_calls.clone(),
-            );
-            let result = PackageGraphBuilder::new(&root, PackageJson::default())
-                .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
-                .with_contributor(Arc::new(contributor))
-                .with_contributor_prefetch(prefetch)
-                .build_lazy()
-                .await;
-            assert_eq!(result.is_err(), inventory_fails);
-            assert_eq!(inventory_calls.load(Ordering::SeqCst), 1);
-            assert_eq!(prefetch_calls.load(Ordering::SeqCst), expected);
-            assert_eq!(full_calls.load(Ordering::SeqCst), 0);
-        }
-    }
-
-    #[tokio::test]
-    async fn lazy_load_replaces_inventory_with_authoritative_facts() {
-        let root =
-            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
-        let contributor = LazyContributor::new(
-            ToolchainId::new("lazy-native"),
-            &root,
-            &["native-pkg"],
-            vec![LazyContributor::native_package(&root, "native-pkg")],
-        );
-        let full_calls = contributor.full_calls.clone();
-
-        let (graph, mut plan) = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
-            .with_contributor(Arc::new(contributor))
-            .build_lazy()
-            .await
-            .unwrap()
-            .into_parts();
-        // The inventory graph marks the scope as belonging to a
-        // not-yet-loaded owner; loading replaces that marking below.
-        assert_eq!(
-            graph.unloaded_scope_owner(&PackageName::from("native-pkg")),
-            Some(&ToolchainId::new("lazy-native"))
-        );
-        assert!(
-            !plan
-                .loaded_owners()
-                .contains(&ToolchainId::new("lazy-native"))
-        );
-
-        let owners = std::iter::once(ToolchainId::new("lazy-native")).collect();
-        let graph = Arc::new(plan.load(&owners).await.unwrap());
-        assert_eq!(full_calls.load(Ordering::SeqCst), 1);
-        assert!(
-            plan.loaded_owners()
-                .contains(&ToolchainId::new("lazy-native"))
-        );
-
-        // The loaded scope is authoritative: no longer inventory-only, with
-        // its native task catalogue present.
-        let native = PackageName::from("native-pkg");
-        assert_eq!(graph.unloaded_scope_owner(&native), None);
-        assert!(!graph.has_unloaded_scopes());
-        assert!(
-            graph
-                .package_task_context(&native)
-                .is_some_and(|context| context.native_tasks().registers("native-pkg-check"))
-        );
-    }
-
-    struct MockDiscovery;
-    impl PackageDiscovery for MockDiscovery {
-        fn discover_packages(&self) -> crate::discovery::DiscoveryFuture<'_> {
-            Box::pin(async {
-                Ok(crate::discovery::DiscoveryResponse {
-                    package_manager: crate::package_manager::PackageManager::Npm,
-                    workspaces: vec![],
-                })
-            })
-        }
-
-        fn discover_packages_blocking(&self) -> crate::discovery::DiscoveryFuture<'_> {
-            self.discover_packages()
-        }
-    }
-
-    #[tokio::test]
-    async fn lazy_inventory_preserves_package_json_contract_classification() {
-        for declares_package_json in [false, true] {
-            let temp = tempfile::tempdir().unwrap();
-            let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
-            let root_json = PackageJson::from_value(serde_json::json!({
-                "name": "root",
-                "dependencies": { "bridge": "workspace:*" }
-            }))
-            .unwrap();
-            let manifest = root.join_components(&["packages", "bridge", "package.json"]);
-            let mut bridge = DiscoveredPackage::package(Some("bridge".to_string()), manifest);
-            if declares_package_json {
-                bridge = bridge.with_task_contract(
-                    crate::task_contracts::ScopeTaskContract::empty().with_package_json_scope(),
-                );
-            }
-            let contributor = Arc::new(PackageContributor {
-                id: ToolchainId::new("contract-inventory"),
-                root: root.clone(),
-                packages: vec![bridge],
-            });
-            let owner = ToolchainId::new("contract-inventory");
-            let builder = || {
-                PackageGraphBuilder::new(&root, root_json.clone())
-                    .with_package_discovery(MockDiscovery)
-                    .with_package_jsons(Some(HashMap::new()))
-                    .with_contributor(contributor.clone())
-                    .without_external_dependencies()
-            };
-            let snapshot = |graph: &PackageGraph| {
-                let members = graph
-                    .repository_knowledge()
-                    .package_json_packages()
-                    .map(|(identity, _)| identity.to_string())
-                    .collect::<Vec<_>>();
-                let mut root_closure = graph
-                    .transitive_closure(Some(&PackageNode::Workspace(PackageName::Root)))
-                    .into_iter()
-                    .map(|node| format!("{node:?}"))
-                    .collect::<Vec<_>>();
-                root_closure.sort();
-                (members, root_closure)
-            };
-
-            let eager = builder().build().await.unwrap();
-            let eager_snapshot = snapshot(&eager);
-            assert_eq!(
-                eager_snapshot.0.iter().any(|member| member == "bridge"),
-                declares_package_json
-            );
-            assert_eq!(
-                eager_snapshot.1.iter().any(|node| node.contains("bridge")),
-                declares_package_json
-            );
-
-            let (inventory, mut plan) = builder().build_lazy().await.unwrap().into_parts();
-            let inventory_snapshot = snapshot(&inventory);
-            assert_eq!(
-                inventory_snapshot, eager_snapshot,
-                "lazy inventory must agree with eager discovery"
-            );
-            let loaded = plan.load(&HashSet::from([owner])).await.unwrap();
-            assert_eq!(
-                snapshot(&loaded),
-                eager_snapshot,
-                "loading the owner must not change membership or dependency edges"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn lazy_load_is_monotone() {
-        let root =
-            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
-        let contributor = LazyContributor::new(
-            ToolchainId::new("lazy-native"),
-            &root,
-            &["native-pkg"],
-            vec![LazyContributor::native_package(&root, "native-pkg")],
-        );
-        let full_calls = contributor.full_calls.clone();
-
-        let (_graph, mut plan) = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
-            .with_contributor(Arc::new(contributor))
-            .build_lazy()
-            .await
-            .unwrap()
-            .into_parts();
-
-        let owners = std::iter::once(ToolchainId::new("lazy-native")).collect();
-        let _ = plan.load(&owners).await.unwrap();
-        let _ = plan.load(&owners).await.unwrap();
-        assert_eq!(
-            full_calls.load(Ordering::SeqCst),
-            1,
-            "loading an already-loaded owner never rediscovers it"
-        );
-    }
-
-    #[tokio::test]
-    async fn custom_toolchain_relationships_come_only_from_native_observations() {
-        let root =
-            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
-        let declared = custom_package(&root, "declared-app").with_native_relationships(vec![
-            Relationship::internal("custom-lib", DependencyKind::Production),
-        ]);
-        let undeclared = custom_package(&root, "undeclared-app");
-        let library = custom_package(&root, "custom-lib");
-        let toolchain = PackageContributor {
-            id: ToolchainId::new("custom-relationships"),
-            root: root.clone(),
-            packages: vec![declared, undeclared, library],
-        };
-
-        let graph = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
-            .with_contributor(Arc::new(toolchain))
-            .build()
-            .await
-            .unwrap();
-
-        let undeclared_dependencies = graph
-            .immediate_dependencies(&PackageNode::Workspace(PackageName::from("undeclared-app")))
-            .unwrap();
-        assert_eq!(undeclared_dependencies.len(), 1);
-        assert!(undeclared_dependencies.contains(&PackageNode::Root));
-        assert!(
-            graph
-                .relationship_knowledge
-                .groups()
-                .iter()
-                .find(|group| group.source() == "undeclared-app")
-                .unwrap()
-                .relationships()
-                .is_empty(),
-            "a scope's edges come only from its own native observations"
-        );
-        assert!(
-            graph
-                .immediate_dependencies(&PackageNode::Workspace(PackageName::from("declared-app")))
-                .unwrap()
-                .contains(&PackageNode::Workspace(PackageName::from("custom-lib")))
-        );
-        let custom_context = graph
-            .package_task_context(&PackageName::from("undeclared-app"))
-            .unwrap();
-        let custom_contract = custom_context.task_contract();
-        assert_eq!(custom_contract.toolchain(), None);
-        assert_eq!(
-            custom_contract.command_map_argv(&[("javascript".into(), vec!["node".into()])]),
-            None
-        );
-    }
-
-    #[tokio::test]
-    async fn javascript_relationships_target_the_qualified_shared_name() {
-        let root =
-            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
-        let package_jsons = HashMap::from([
-            (
-                root.join_components(&["packages", "app", "package.json"]),
-                PackageJson {
-                    name: Some(Spanned::new("app".into())),
-                    dependencies: Some(
-                        [("shared".to_string(), "workspace:*".to_string())]
-                            .into_iter()
-                            .collect(),
-                    ),
-                    ..Default::default()
-                },
-            ),
-            (
-                root.join_components(&["packages", "shared", "package.json"]),
-                PackageJson {
-                    name: Some(Spanned::new("shared".into())),
-                    version: Some("1.0.0".to_string()),
-                    ..Default::default()
-                },
-            ),
-        ]);
-        let native = PackageContributor {
-            id: ToolchainId::new("native-shared"),
-            root: root.clone(),
-            packages: vec![custom_package(&root, "shared").with_native_relationships(Vec::new())],
-        };
-
-        let graph = PackageGraphBuilder::new(
-            &root,
-            PackageJson {
-                name: Some(Spanned::new("root".into())),
-                ..Default::default()
-            },
-        )
-        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
-        .with_package_jsons(Some(package_jsons))
-        .with_contributor(Arc::new(native))
-        .build()
-        .await
-        .unwrap();
-
-        assert!(
-            graph
-                .immediate_dependencies(&PackageNode::Workspace(PackageName::from("app")))
-                .unwrap()
-                .contains(&PackageNode::Workspace(PackageName::from(
-                    "javascript:shared"
-                ))),
-            "a JavaScript workspace dependency resolves to the JavaScript identity"
-        );
-    }
-
-    #[tokio::test]
-    async fn lockfile_linked_workspaces_stay_internal_relationships() {
-        #[derive(Debug)]
-        struct LinkedLockfile;
-        impl Lockfile for LinkedLockfile {
-            fn resolve_package(
-                &self,
-                _workspace_path: &str,
-                _name: &str,
-                _version: &str,
-            ) -> Result<Option<turborepo_lockfiles::Package>, turborepo_lockfiles::Error>
-            {
-                Ok(None)
-            }
-
-            fn all_dependencies(
-                &self,
-                _key: &str,
-            ) -> Result<
-                Option<std::borrow::Cow<'_, BTreeMap<String, String>>>,
-                turborepo_lockfiles::Error,
-            > {
-                Ok(None)
-            }
-
-            fn subgraph(
-                &self,
-                _workspace_packages: &[String],
-                _packages: &[String],
-            ) -> Result<Box<dyn Lockfile>, turborepo_lockfiles::Error> {
-                unreachable!("lockfile pruning is not part of graph construction")
-            }
-
-            fn encode(&self) -> Result<Vec<u8>, turborepo_lockfiles::Error> {
-                unreachable!("lockfile encoding is not part of graph construction")
-            }
-
-            fn global_change(&self, _other: &dyn Lockfile) -> bool {
-                false
-            }
-
-            fn turbo_version(&self) -> Option<String> {
-                None
-            }
-
-            fn workspace_linked_workspaces(
-                &self,
-                workspace_path: &str,
-            ) -> Result<Vec<turborepo_lockfiles::LinkedWorkspace>, turborepo_lockfiles::Error>
-            {
-                if workspace_path != "packages/app" {
-                    return Ok(Vec::new());
-                }
-                Ok(vec![turborepo_lockfiles::LinkedWorkspace {
-                    path: "packages/lib".to_string(),
-                    dev_only: false,
-                }])
-            }
-        }
-
-        let root =
-            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
-        let package_jsons = HashMap::from([
-            (
-                root.join_components(&["packages", "app", "package.json"]),
-                PackageJson {
-                    name: Some(Spanned::new("app".into())),
-                    version: Some("1.0.0".to_string()),
-                    ..Default::default()
-                },
-            ),
-            (
-                root.join_components(&["packages", "lib", "package.json"]),
-                PackageJson {
-                    name: Some(Spanned::new("lib".into())),
-                    version: Some("1.0.0".to_string()),
-                    ..Default::default()
-                },
-            ),
-        ]);
-
-        let graph = PackageGraphBuilder::new(
-            &root,
-            PackageJson {
-                name: Some(Spanned::new("root".into())),
-                ..Default::default()
-            },
-        )
-        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
-        .with_package_jsons(Some(package_jsons))
-        .with_lockfile(Some(Box::new(LinkedLockfile)))
-        .build()
-        .await
-        .unwrap();
-
-        assert!(
-            graph
-                .immediate_dependencies(&PackageNode::Workspace(PackageName::from("app")))
-                .unwrap()
-                .contains(&PackageNode::Workspace(PackageName::from("lib")))
-        );
-        assert!(graph.relationship_knowledge.groups().iter().any(|group| {
-            group.source() == "app"
-                && group.relationships().iter().any(|relationship| {
-                    relationship.kind() == DependencyKind::Production
-                        && relationship.target() == &RelationshipTarget::Internal("lib".to_string())
-                })
-        }));
-    }
-
-    #[tokio::test]
-    async fn reserved_root_identity_is_rejected_in_pure_native_and_mixed_repositories() {
-        let root =
-            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
-        for mixed in [false, true] {
-            let toolchain = PackageContributor {
-                id: ToolchainId::new("reserved-root"),
-                root: root.clone(),
-                packages: vec![custom_package(&root, "//").with_native_relationships(Vec::new())],
-            };
-            let result = PackageGraphBuilder::new_optional(&root, mixed.then(PackageJson::default))
-                .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
-                .with_contributor(Arc::new(toolchain))
-                .build()
-                .await;
-
-            assert!(matches!(result, Err(Error::ReservedRootIdentity { .. })));
-        }
-    }
-
-    #[tokio::test]
-    async fn javascript_packages_have_canonical_identities_paths_and_root_scope() {
-        let root =
-            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
-
-        for root_name in [Some("named-root"), None] {
-            let package_jsons = HashMap::from([
-                (
-                    root.join_components(&["apps", "app", "package.json"]),
-                    PackageJson {
-                        name: Some(
-                            Spanned::new("app".to_string())
-                                .with_range(9..14)
-                                .with_text(r#"{"name": "app"}"#)
-                                .with_path("apps/app/package.json".into()),
-                        ),
-                        ..Default::default()
-                    },
-                ),
-                (
-                    root.join_components(&["packages", "group", "nested", "package.json"]),
-                    PackageJson {
-                        name: Some(Spanned::new("@scope/nested".into())),
-                        ..Default::default()
-                    },
-                ),
-                (
-                    root.join_components(&["packages", "unnamed", "package.json"]),
-                    PackageJson::default(),
-                ),
-            ]);
-            let root_package_json = PackageJson {
-                name: root_name.map(|name| Spanned::new(name.to_string())),
-                ..Default::default()
-            };
-
-            let graph = PackageGraphBuilder::new(&root, root_package_json)
-                .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
-                .with_package_jsons(Some(package_jsons))
-                .build()
-                .await
-                .unwrap();
-
-            let knowledge = graph.repository_knowledge();
-            assert_eq!(knowledge.repository_root(), root.as_ref());
-            let root_scope = knowledge
-                .root_javascript_scope()
-                .expect("a root package.json creates a JavaScript execution scope");
-            assert_eq!(root_scope.user_facing_name(), root_name);
-            assert_eq!(
-                graph
-                    .package_dir(&PackageName::Root)
-                    .expect("root graph scope has a directory")
-                    .to_unix()
-                    .as_str(),
-                ""
-            );
-            assert_eq!(
-                root_scope.definition_path().to_unix().as_str(),
-                "package.json"
-            );
-            assert_eq!(knowledge.packages().count(), 2);
-            assert!(knowledge.scope("//").is_none());
-            assert!(knowledge.scope("unnamed").is_none());
-            assert_eq!(knowledge.aggregate_scopes().count(), 0);
-            assert_ne!(
-                PackageNode::Root,
-                PackageNode::Workspace(PackageName::Root),
-                "the graph sentinel and root execution scope node are distinct"
-            );
-            assert_eq!(graph.root_javascript_scope_name(), Some(root_name));
-            let sentinel = graph
-                .node_view(&PackageNode::Root)
-                .expect("the graph sentinel is always present");
-            assert_eq!(
-                sentinel.kind(),
-                super::super::PackageGraphNodeKind::GraphSentinel
-            );
-            assert_eq!(sentinel.directory(), None);
-            assert_eq!(sentinel.definition_path(), None);
-            assert_eq!(sentinel.toolchain(), None);
-
-            let root_view = graph
-                .node_view(&PackageNode::Workspace(PackageName::Root))
-                .expect("a package.json contributes the root JavaScript scope");
-            assert_eq!(
-                root_view.kind(),
-                super::super::PackageGraphNodeKind::RootJavaScript
-            );
-            assert_eq!(
-                root_view.directory(),
-                Some(knowledge.repository_directory())
-            );
-            assert_eq!(
-                root_view
-                    .definition_path()
-                    .map(|path| path.to_unix().to_string()),
-                Some("package.json".to_string())
-            );
-            assert_eq!(root_view.toolchain(), Some(&ToolchainId::JAVASCRIPT));
-
-            let app_view = graph
-                .node_view(&PackageNode::Workspace(PackageName::from("app")))
-                .expect("the real package has an authoritative view");
-            assert_eq!(app_view.kind(), super::super::PackageGraphNodeKind::Package);
-            assert_eq!(
-                app_view.directory().map(|path| path.to_unix().to_string()),
-                Some("apps/app".to_string())
-            );
-            assert_eq!(
-                app_view
-                    .definition_path()
-                    .map(|path| path.to_unix().to_string()),
-                Some("apps/app/package.json".to_string())
-            );
-            assert_eq!(app_view.toolchain(), Some(&ToolchainId::JAVASCRIPT));
-            let app_contract = graph
-                .package_task_context(&PackageName::from("app"))
-                .unwrap()
-                .task_contract()
-                .clone();
-            assert_eq!(app_contract.toolchain(), Some(&ToolchainId::JAVASCRIPT));
-            assert_eq!(
-                app_contract.command_map_argv(&[("javascript".into(), vec!["node".into()])]),
-                Some(vec!["node".into()])
-            );
-            let app_name_source = app_view
-                .name_source()
-                .expect("the authored JavaScript name retains diagnostic provenance");
-            assert_eq!(app_name_source.range, Some(9..14));
-            assert_eq!(app_name_source.text.as_deref(), Some(r#"{"name": "app"}"#));
-            assert_eq!(
-                app_name_source.path.as_deref(),
-                Some("apps/app/package.json")
-            );
-            assert_eq!(graph.node_views().count(), 4);
-
-            let mut packages = graph
-                .package_task_contexts()
-                .map(|context| {
-                    let definition = graph
-                        .package_definition_path(context.package())
-                        .map(|path| path.to_unix().to_string());
-                    (
-                        context.package().as_str().to_string(),
-                        context.directory().to_unix().to_string(),
-                        definition,
-                    )
-                })
-                .collect::<Vec<_>>();
-            packages.sort();
-
-            assert_eq!(
-                packages,
-                vec![
-                    (
-                        "//".to_string(),
-                        "".to_string(),
-                        Some("package.json".to_string()),
-                    ),
-                    (
-                        "@scope/nested".to_string(),
-                        "packages/group/nested".to_string(),
-                        Some("packages/group/nested/package.json".to_string()),
-                    ),
-                    (
-                        "app".to_string(),
-                        "apps/app".to_string(),
-                        Some("apps/app/package.json".to_string()),
-                    ),
-                ]
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn single_package_mode_exposes_only_the_canonical_root_scope() {
-        let root =
-            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
-        let graph = PackageGraphBuilder::new(
-            &root,
-            PackageJson {
-                name: Some(Spanned::new("user-facing-root-name".into())),
-                dependencies: Some(
-                    [("prod".to_string(), "1".to_string())]
-                        .into_iter()
-                        .collect(),
-                ),
-                optional_dependencies: Some(
-                    [("optional".to_string(), "1".to_string())]
-                        .into_iter()
-                        .collect(),
-                ),
-                dev_dependencies: Some(
-                    [("dev".to_string(), "1".to_string())].into_iter().collect(),
-                ),
-                peer_dependencies: Some(
-                    [("peer".to_string(), "1".to_string())]
-                        .into_iter()
-                        .collect(),
-                ),
-                ..Default::default()
-            },
-        )
-        .with_single_package_mode(true)
-        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
-        .build()
-        .await
-        .unwrap();
-
-        let retained_generation = graph.knowledge.clone();
-        assert!(Arc::ptr_eq(&retained_generation, &graph.knowledge));
-        assert_eq!(
-            retained_generation
-                .root_javascript_scope()
-                .expect("single-package mode retains the root execution scope")
-                .user_facing_name(),
-            Some("user-facing-root-name")
-        );
-        assert_eq!(retained_generation.packages().count(), 0);
-        assert_eq!(
-            graph.external_resolution_fallback_inputs(),
-            Some(vec![root.join_component("package.json")]),
-            "single-package mode must preserve package.json as a global hash input"
-        );
-
-        let contexts = graph.package_task_contexts().collect::<Vec<_>>();
-        assert_eq!(contexts.len(), 1);
-        assert_eq!(contexts[0].package(), &PackageName::Root);
-        assert_eq!(
-            contexts[0]
-                .external_declarations()
-                .iter()
-                .map(|declaration| (declaration.declaration_name(), declaration.kind()))
-                .collect::<Vec<_>>(),
-            vec![
-                ("prod", DependencyKind::Production),
-                ("optional", DependencyKind::Optional),
-                ("dev", DependencyKind::Development),
-                ("peer", DependencyKind::Peer { optional: false }),
-            ]
-        );
-        assert_eq!(
-            graph
-                .package_dir(&PackageName::Root)
-                .unwrap()
-                .to_unix()
-                .to_string(),
-            ""
-        );
-        assert_eq!(
-            graph.package_definition_path(&PackageName::Root),
-            Some(AnchoredSystemPath::new("package.json").unwrap())
-        );
-    }
-
-    // Regression test: relationship projection must produce correct graph
-    // edges and external declaration views regardless of iteration order or
-    // parallelism. This captures edges and declaration projections so any
-    // refactor of the collection phase (e.g. rayon parallelization) is safe.
-    #[tokio::test]
-    async fn test_connect_internal_dependencies_produces_correct_edges() {
-        let root =
-            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
-
-        let mut package_jsons = HashMap::new();
-        // "web" depends on "ui" (workspace:*) and "react" (external)
-        package_jsons.insert(
-            root.join_components(&["apps", "web", "package.json"]),
-            PackageJson {
-                name: Some(Spanned::new("web".into())),
-                version: Some("1.0.0".to_string()),
-                dependencies: Some(
-                    [
-                        ("ui".to_string(), "workspace:*".to_string()),
-                        ("react".to_string(), "^18.0.0".to_string()),
-                    ]
-                    .into_iter()
-                    .collect(),
-                ),
-                ..Default::default()
-            },
-        );
-        // "api" depends on "utils" (workspace:*) and "express" (external)
-        package_jsons.insert(
-            root.join_components(&["apps", "api", "package.json"]),
-            PackageJson {
-                name: Some(Spanned::new("api".into())),
-                version: Some("1.0.0".to_string()),
-                dependencies: Some(
-                    [
-                        ("utils".to_string(), "workspace:*".to_string()),
-                        ("express".to_string(), "^4.0.0".to_string()),
-                    ]
-                    .into_iter()
-                    .collect(),
-                ),
-                ..Default::default()
-            },
-        );
-        // "ui" has no workspace deps, only "csstype" (external)
-        package_jsons.insert(
-            root.join_components(&["packages", "ui", "package.json"]),
-            PackageJson {
-                name: Some(Spanned::new("ui".into())),
-                version: Some("1.0.0".to_string()),
-                dependencies: Some(
-                    [("csstype".to_string(), "^3.0.0".to_string())]
-                        .into_iter()
-                        .collect(),
-                ),
-                ..Default::default()
-            },
-        );
-        // "utils" has no deps at all
-        package_jsons.insert(
-            root.join_components(&["packages", "utils", "package.json"]),
-            PackageJson {
-                name: Some(Spanned::new("utils".into())),
-                version: Some("1.0.0".to_string()),
-                ..Default::default()
-            },
-        );
-
-        let graph = PackageGraphBuilder::new(
-            &root,
-            PackageJson {
-                name: Some(Spanned::new("root".into())),
-                ..Default::default()
-            },
-        )
-        .with_single_package_mode(false)
-        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
-        .with_package_jsons(Some(package_jsons))
-        .build()
-        .await
-        .unwrap();
-
-        let web_relationships = graph
-            .relationship_knowledge
-            .groups()
-            .iter()
-            .find(|group| group.source() == "web")
-            .unwrap()
-            .relationships();
-        assert!(web_relationships.iter().any(|relationship| {
-            relationship.kind() == DependencyKind::Production
-                && relationship.target() == &RelationshipTarget::Internal("ui".to_string())
-        }));
-        assert!(web_relationships.iter().any(|relationship| {
-            relationship.target()
-                == &RelationshipTarget::UnresolvedExternal {
-                    name: "react".to_string(),
-                    specifier: "^18.0.0".to_string(),
-                }
-        }));
-
-        // Verify internal dependency edges via the package graph API
-        let web_name = PackageName::from("web");
-        let api_name = PackageName::from("api");
-        let ui_name = PackageName::from("ui");
-        let utils_name = PackageName::from("utils");
-
-        // web -> ui (internal)
-        let web_deps = graph
-            .immediate_dependencies(&PackageNode::Workspace(web_name.clone()))
-            .unwrap();
-        assert!(
-            web_deps.contains(&PackageNode::Workspace(ui_name.clone())),
-            "web should depend on ui, got: {:?}",
-            web_deps
-        );
-        let mut graph_ordering: Vec<_> = web_deps
-            .iter()
-            .filter_map(|node| match node {
-                PackageNode::Workspace(name) => Some(name.clone()),
-                PackageNode::Root => None,
-            })
-            .collect();
-        graph_ordering.sort();
-        let projected_ordering: Vec<_> = graph
-            .ordering_relationships()
-            .direct_dependencies(&web_name)
-            .expect("web is authoritative")
-            .cloned()
-            .collect();
-        assert_eq!(projected_ordering, graph_ordering);
-
-        let mut graph_dependencies: Vec<_> = graph
-            .dependencies(&PackageNode::Workspace(web_name.clone()))
-            .into_iter()
-            .filter_map(|node| match node {
-                PackageNode::Workspace(name) if name != &web_name => Some(name.clone()),
-                PackageNode::Root | PackageNode::Workspace(_) => None,
-            })
-            .collect();
-        graph_dependencies.sort();
-        assert_eq!(
-            graph
-                .filtering_relationships()
-                .transitive_dependencies(&web_name),
-            Ok(graph_dependencies.clone())
-        );
-        assert_eq!(
-            graph.hash_relationships().dependency_inputs(&web_name),
-            Ok(graph_dependencies)
-        );
-
-        let mut graph_dependents: Vec<_> = graph
-            .ancestors(&PackageNode::Workspace(ui_name.clone()))
-            .into_iter()
-            .filter_map(|node| match node {
-                PackageNode::Workspace(name) if name != &ui_name => Some(name.clone()),
-                PackageNode::Root | PackageNode::Workspace(_) => None,
-            })
-            .collect();
-        graph_dependents.sort();
-        assert_eq!(
-            graph
-                .filtering_relationships()
-                .transitive_dependents(&ui_name),
-            Ok(graph_dependents.clone())
-        );
-        graph_dependents.push(ui_name.clone());
-        graph_dependents.sort();
-        assert_eq!(
-            graph
-                .affected_relationships()
-                .affected_by(std::slice::from_ref(&ui_name)),
-            Ok(graph_dependents)
-        );
-
-        // api -> utils (internal)
-        let api_deps = graph
-            .immediate_dependencies(&PackageNode::Workspace(api_name.clone()))
-            .unwrap();
-        assert!(
-            api_deps.contains(&PackageNode::Workspace(utils_name.clone())),
-            "api should depend on utils, got: {:?}",
-            api_deps
-        );
-
-        // ui has no internal deps -> should connect to root
-        let ui_deps = graph
-            .immediate_dependencies(&PackageNode::Workspace(ui_name.clone()))
-            .unwrap();
-        assert!(
-            ui_deps.contains(&PackageNode::Root),
-            "ui should depend on root (no internal deps), got: {:?}",
-            ui_deps
-        );
-
-        // utils has no internal deps -> should connect to root
-        let utils_deps = graph
-            .immediate_dependencies(&PackageNode::Workspace(utils_name.clone()))
-            .unwrap();
-        assert!(
-            utils_deps.contains(&PackageNode::Root),
-            "utils should depend on root (no internal deps), got: {:?}",
-            utils_deps
-        );
-
-        // Verify external deps are recorded correctly
-        let web_ext: std::collections::BTreeMap<_, _> = graph
-            .external_declarations(&web_name)
-            .iter()
-            .map(|declaration| {
-                (
-                    declaration.package_name().to_string(),
-                    declaration.specifier().to_string(),
-                )
-            })
-            .collect();
-        assert_eq!(web_ext.get("react").map(|v| v.as_str()), Some("^18.0.0"));
-        assert!(
-            !web_ext.contains_key("ui"),
-            "ui should be internal, not external"
-        );
-
-        let api_ext: std::collections::BTreeMap<_, _> = graph
-            .external_declarations(&api_name)
-            .iter()
-            .map(|declaration| {
-                (
-                    declaration.package_name().to_string(),
-                    declaration.specifier().to_string(),
-                )
-            })
-            .collect();
-        assert_eq!(api_ext.get("express").map(|v| v.as_str()), Some("^4.0.0"));
-        assert!(
-            !api_ext.contains_key("utils"),
-            "utils should be internal, not external"
-        );
-
-        let ui_ext: std::collections::BTreeMap<_, _> = graph
-            .external_declarations(&ui_name)
-            .iter()
-            .map(|declaration| {
-                (
-                    declaration.package_name().to_string(),
-                    declaration.specifier().to_string(),
-                )
-            })
-            .collect();
-        assert_eq!(ui_ext.get("csstype").map(|v| v.as_str()), Some("^3.0.0"));
-
-        let utils_ext: std::collections::BTreeMap<_, _> = graph
-            .external_declarations(&utils_name)
-            .iter()
-            .map(|declaration| {
-                (
-                    declaration.package_name().to_string(),
-                    declaration.specifier().to_string(),
-                )
-            })
-            .collect();
-        assert!(
-            utils_ext.is_empty(),
-            "utils should have no external deps, got: {:?}",
-            utils_ext
-        );
-    }
-
-    #[tokio::test]
-    async fn test_dev_dependency_edge_kind() {
-        let root =
-            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
-
-        let graph = PackageGraphBuilder::new(
-            &root,
-            PackageJson {
-                name: Some(Spanned::new("root".into())),
-                ..Default::default()
-            },
-        )
-        .with_single_package_mode(false)
-        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
-        .with_package_jsons(Some({
-            let mut package_jsons = HashMap::new();
-            package_jsons.insert(
-                root.join_components(&["apps", "web", "package.json"]),
-                PackageJson {
-                    name: Some(Spanned::new("web".into())),
-                    version: Some("1.0.0".to_string()),
-                    dependencies: Some(
-                        [("lib".to_string(), "workspace:*".to_string())]
-                            .into_iter()
-                            .collect(),
-                    ),
-                    dev_dependencies: Some(
-                        [("tooling".to_string(), "workspace:*".to_string())]
-                            .into_iter()
-                            .collect(),
-                    ),
-                    ..Default::default()
-                },
-            );
-            package_jsons.insert(
-                root.join_components(&["packages", "lib", "package.json"]),
-                PackageJson {
-                    name: Some(Spanned::new("lib".into())),
-                    version: Some("1.0.0".to_string()),
-                    ..Default::default()
-                },
-            );
-            package_jsons.insert(
-                root.join_components(&["packages", "tooling", "package.json"]),
-                PackageJson {
-                    name: Some(Spanned::new("tooling".into())),
-                    version: Some("1.0.0".to_string()),
-                    ..Default::default()
-                },
-            );
-            package_jsons
-        }))
-        .build()
-        .await
-        .unwrap();
-
-        let web = PackageNode::Workspace(PackageName::from("web"));
-        let lib = PackageNode::Workspace(PackageName::from("lib"));
-        let tooling = PackageNode::Workspace(PackageName::from("tooling"));
-
-        assert_eq!(
-            graph.dependency_kind(&web, &lib),
-            Some(DependencyKind::Production)
-        );
-        assert_eq!(
-            graph.dependency_kind(&web, &tooling),
-            Some(DependencyKind::Development)
-        );
-
-        let web_closure = graph.production_transitive_closure([&web]);
-        assert!(web_closure.contains(&web));
-        assert!(web_closure.contains(&lib));
-        assert!(!web_closure.contains(&tooling));
-    }
-
-    #[tokio::test]
-    async fn test_duplicate_dependency_prefers_production_kind() {
-        let root =
-            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
-
-        let graph = PackageGraphBuilder::new(
-            &root,
-            PackageJson {
-                name: Some(Spanned::new("root".into())),
-                ..Default::default()
-            },
-        )
-        .with_single_package_mode(false)
-        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
-        .with_package_jsons(Some({
-            let mut package_jsons = HashMap::new();
-            package_jsons.insert(
-                root.join_components(&["apps", "web", "package.json"]),
-                PackageJson {
-                    name: Some(Spanned::new("web".into())),
-                    version: Some("1.0.0".to_string()),
-                    dependencies: Some(
-                        [("shared".to_string(), "workspace:*".to_string())]
-                            .into_iter()
-                            .collect(),
-                    ),
-                    dev_dependencies: Some(
-                        [("shared".to_string(), "workspace:*".to_string())]
-                            .into_iter()
-                            .collect(),
-                    ),
-                    peer_dependencies: Some(
-                        [("shared".to_string(), "workspace:*".to_string())]
-                            .into_iter()
-                            .collect(),
-                    ),
-                    ..Default::default()
-                },
-            );
-            package_jsons.insert(
-                root.join_components(&["packages", "shared", "package.json"]),
-                PackageJson {
-                    name: Some(Spanned::new("shared".into())),
-                    version: Some("1.0.0".to_string()),
-                    ..Default::default()
-                },
-            );
-            package_jsons
-        }))
-        .build()
-        .await
-        .unwrap();
-
-        let web = PackageNode::Workspace(PackageName::from("web"));
-        let shared = PackageNode::Workspace(PackageName::from("shared"));
-
-        assert_eq!(
-            graph.dependency_kind(&web, &shared),
-            Some(DependencyKind::Production)
-        );
-        let retained_kinds: Vec<_> = graph
-            .relationship_knowledge
-            .groups()
-            .iter()
-            .find(|group| group.source() == "web")
-            .unwrap()
-            .relationships()
-            .iter()
-            .filter(|relationship| relationship.declaration_name() == "shared")
-            .map(Relationship::kind)
-            .collect();
-        assert_eq!(
-            retained_kinds,
-            [
-                DependencyKind::Production,
-                DependencyKind::Development,
-                DependencyKind::Peer { optional: false },
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn test_peer_workspace_dep_does_not_override_concrete_external_dep() {
-        let root =
-            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
-
-        let graph = PackageGraphBuilder::new(
-            &root,
-            PackageJson {
-                name: Some(Spanned::new("root".into())),
-                ..Default::default()
-            },
-        )
-        .with_single_package_mode(false)
-        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
-        .with_package_jsons(Some({
-            let mut package_jsons = HashMap::new();
-            package_jsons.insert(
-                root.join_components(&["packages", "a", "package.json"]),
-                PackageJson {
-                    name: Some(Spanned::new("a".into())),
-                    version: Some("1.0.0".to_string()),
-                    dependencies: Some(
-                        [("b".to_string(), "workspace:*".to_string())]
-                            .into_iter()
-                            .collect(),
-                    ),
-                    ..Default::default()
-                },
-            );
-            package_jsons.insert(
-                root.join_components(&["packages", "b", "package.json"]),
-                PackageJson {
-                    name: Some(Spanned::new("b".into())),
-                    version: Some("1.0.0".to_string()),
-                    dev_dependencies: Some(
-                        [("buffer".to_string(), "npm:buffer@6.0.3".to_string())]
-                            .into_iter()
-                            .collect(),
-                    ),
-                    peer_dependencies: Some(
-                        [("buffer".to_string(), "workspace:*".to_string())]
-                            .into_iter()
-                            .collect(),
-                    ),
-                    ..Default::default()
-                },
-            );
-            package_jsons.insert(
-                root.join_components(&["packages", "buffer", "package.json"]),
-                PackageJson {
-                    name: Some(Spanned::new("buffer".into())),
-                    version: Some("6.0.3".to_string()),
-                    ..Default::default()
-                },
-            );
-            package_jsons
-        }))
-        .build()
-        .await
-        .unwrap();
-
-        let b = PackageName::from("b");
-        let buffer = PackageName::from("buffer");
-        let b_deps = graph
-            .immediate_dependencies(&PackageNode::Workspace(b.clone()))
-            .unwrap();
-        assert!(
-            !b_deps.contains(&PackageNode::Workspace(buffer)),
-            "peer workspace specifier should not create an internal edge when a concrete external \
-             dependency exists, got: {:?}",
-            b_deps
-        );
-
-        let b_external = {
-            let decls: std::collections::BTreeMap<_, _> = graph
-                .external_declarations(&b)
-                .iter()
-                .map(|d| (d.package_name().to_string(), d.specifier().to_string()))
-                .collect();
-            decls
-        };
-        assert_eq!(
-            b_external.get("buffer").map(|v| v.as_str()),
-            Some("npm:buffer@6.0.3")
-        );
-    }
-
-    #[tokio::test]
-    async fn test_pure_peer_workspace_dep_does_not_create_edge() {
-        let root =
-            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
-
-        let graph = PackageGraphBuilder::new(
-            &root,
-            PackageJson {
-                name: Some(Spanned::new("root".into())),
-                ..Default::default()
-            },
-        )
-        .with_single_package_mode(false)
-        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
-        .with_package_jsons(Some({
-            let mut package_jsons = HashMap::new();
-            package_jsons.insert(
-                root.join_components(&["packages", "a", "package.json"]),
-                PackageJson {
-                    name: Some(Spanned::new("a".into())),
-                    version: Some("1.0.0".to_string()),
-                    dependencies: Some(
-                        [("b".to_string(), "workspace:*".to_string())]
-                            .into_iter()
-                            .collect(),
-                    ),
-                    ..Default::default()
-                },
-            );
-            package_jsons.insert(
-                root.join_components(&["packages", "b", "package.json"]),
-                PackageJson {
-                    name: Some(Spanned::new("b".into())),
-                    version: Some("1.0.0".to_string()),
-                    peer_dependencies: Some(
-                        [("a".to_string(), "workspace:*".to_string())]
-                            .into_iter()
-                            .collect(),
-                    ),
-                    ..Default::default()
-                },
-            );
-            package_jsons
-        }))
-        .build()
-        .await
-        .unwrap();
-
-        let a = PackageName::from("a");
-        let b = PackageName::from("b");
-
-        let a_deps = graph
-            .immediate_dependencies(&PackageNode::Workspace(a.clone()))
-            .unwrap();
-        assert!(
-            a_deps.contains(&PackageNode::Workspace(b.clone())),
-            "a should depend on b, got: {:?}",
-            a_deps
-        );
-
-        let b_deps = graph
-            .immediate_dependencies(&PackageNode::Workspace(b.clone()))
-            .unwrap();
-        assert!(
-            !b_deps.contains(&PackageNode::Workspace(a)),
-            "pure peer workspace specifier should not create an internal edge, got: {:?}",
-            b_deps
-        );
-
-        assert!(
-            graph.find_cycles().is_empty(),
-            "package graph should be acyclic once the pure peer edge is dropped"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_external_peer_dep_is_retained_as_peer_declaration() {
-        let root =
-            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
-
-        let graph = PackageGraphBuilder::new(
-            &root,
-            PackageJson {
-                name: Some(Spanned::new("root".into())),
-                ..Default::default()
-            },
-        )
-        .with_single_package_mode(false)
-        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
-        .with_package_jsons(Some({
-            let mut package_jsons = HashMap::new();
-            package_jsons.insert(
-                root.join_components(&["packages", "a", "package.json"]),
-                PackageJson {
-                    name: Some(Spanned::new("a".into())),
-                    version: Some("1.0.0".to_string()),
-                    peer_dependencies: Some(
-                        [("react".to_string(), "*".to_string())]
-                            .into_iter()
-                            .collect(),
-                    ),
-                    ..Default::default()
-                },
-            );
-            package_jsons
-        }))
-        .build()
-        .await
-        .unwrap();
-
-        let a = PackageName::from("a");
-        let declaration = graph
-            .external_declarations(&a)
-            .iter()
-            .find(|declaration| declaration.package_name() == "react")
-            .expect("external peer should remain available to declaration consumers");
-        assert_eq!(declaration.kind(), DependencyKind::Peer { optional: false });
-        let resolution_inputs =
-            javascript::external_dependencies(&graph.knowledge, &graph.relationship_knowledge);
-        assert!(
-            resolution_inputs
-                .values()
-                .all(|dependencies| !dependencies.contains_key("react")),
-            "external peer dependency must not reach JavaScript resolution inputs, got: \
-             {resolution_inputs:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_external_peers_preserve_optional_metadata() {
-        let root =
-            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
-
-        let graph = PackageGraphBuilder::new(
-            &root,
-            PackageJson {
-                name: Some(Spanned::new("root".into())),
-                ..Default::default()
-            },
-        )
-        .with_single_package_mode(false)
-        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
-        .with_package_jsons(Some({
-            let mut package_jsons = HashMap::new();
-            package_jsons.insert(
-                root.join_components(&["packages", "a", "package.json"]),
-                PackageJson::from_value(serde_json::json!({
-                    "name": "a",
-                    "version": "1.0.0",
-                    "peerDependencies": {
-                        "react": "*",
-                        "lodash": "*"
-                    },
-                    "peerDependenciesMeta": {
-                        "react": { "optional": true }
-                    }
-                }))
-                .unwrap(),
-            );
-            package_jsons
-        }))
-        .build()
-        .await
-        .unwrap();
-
-        let a = PackageName::from("a");
-        let peers: std::collections::BTreeMap<_, _> = graph
-            .external_declarations(&a)
-            .iter()
-            .map(|declaration| (declaration.package_name(), declaration.kind()))
-            .collect();
-        assert_eq!(
-            peers.get("react"),
-            Some(&DependencyKind::Peer { optional: true })
-        );
-        assert_eq!(
-            peers.get("lodash"),
-            Some(&DependencyKind::Peer { optional: false })
-        );
-        let resolution_inputs =
-            javascript::external_dependencies(&graph.knowledge, &graph.relationship_knowledge);
-        assert!(
-            resolution_inputs.values().all(|dependencies| {
-                !dependencies.contains_key("react") && !dependencies.contains_key("lodash")
-            }),
-            "peer dependencies must not reach JavaScript resolution inputs, got: \
-             {resolution_inputs:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_peer_dependencies_do_not_create_internal_edges() {
-        let root =
-            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
-
-        let graph = PackageGraphBuilder::new(
-            &root,
-            PackageJson {
-                name: Some(Spanned::new("root".into())),
-                ..Default::default()
-            },
-        )
-        .with_single_package_mode(false)
-        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
-        .with_package_jsons(Some({
-            let mut package_jsons = HashMap::new();
-            package_jsons.insert(
-                root.join_components(&["packages", "app", "package.json"]),
-                PackageJson {
-                    name: Some(Spanned::new("app".into())),
-                    version: Some("1.0.0".to_string()),
-                    dependencies: Some(
-                        [("lib".to_string(), "workspace:*".to_string())]
-                            .into_iter()
-                            .collect(),
-                    ),
-                    ..Default::default()
-                },
-            );
-            package_jsons.insert(
-                root.join_components(&["packages", "lib", "package.json"]),
-                PackageJson {
-                    name: Some(Spanned::new("lib".into())),
-                    version: Some("1.0.0".to_string()),
-                    peer_dependencies: Some(
-                        [
-                            ("app".to_string(), "workspace:*".to_string()),
-                            ("react".to_string(), "*".to_string()),
-                        ]
-                        .into_iter()
-                        .collect(),
-                    ),
-                    ..Default::default()
-                },
-            );
-            package_jsons
-        }))
-        .build()
-        .await
-        .unwrap();
-
-        let app = PackageNode::Workspace(PackageName::from("app"));
-        let lib_name = PackageName::from("lib");
-        let lib = PackageNode::Workspace(lib_name.clone());
-
-        let lib_closure = graph.transitive_closure([&lib]);
-        assert!(
-            !lib_closure.contains(&app),
-            "package graph closure for lib should exclude pure-peer workspace app, got: \
-             {lib_closure:?}"
-        );
-        assert!(
-            graph.transitive_closure([&app]).contains(&lib),
-            "prune closure for app should include its regular dependency lib"
-        );
-
-        let react = graph
-            .external_declarations(&lib_name)
-            .iter()
-            .find(|declaration| declaration.package_name() == "react")
-            .expect("external peer should remain available to declaration consumers");
-        assert_eq!(react.kind(), DependencyKind::Peer { optional: false });
-        let resolution_inputs =
-            javascript::external_dependencies(&graph.knowledge, &graph.relationship_knowledge);
-        assert!(
-            resolution_inputs
-                .values()
-                .all(|dependencies| !dependencies.contains_key("react")),
-            "external peer must not reach JavaScript resolution inputs, got: {resolution_inputs:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_duplicate_package_names() {
-        let root =
-            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
-        let builder = PackageGraphBuilder::new(
-            &root,
-            PackageJson {
-                name: Some(Spanned::new("root".into())),
-                ..Default::default()
-            },
-        )
-        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
-        .with_package_jsons(Some({
-            let mut map = HashMap::new();
-            map.insert(
-                root.join_components(&["packages", "a", "package.json"]),
-                PackageJson {
-                    name: Some(Spanned::new("foo".into())),
-                    ..Default::default()
-                },
-            );
-            map.insert(
-                root.join_components(&["packages", "b", "package.json"]),
-                PackageJson {
-                    name: Some(Spanned::new("foo".into())),
-                    ..Default::default()
-                },
-            );
-            map
-        }));
-        let error = builder.build().await.unwrap_err();
-        let Error::DuplicateWorkspace {
-            name,
-            path,
-            existing_path,
-        } = error
-        else {
-            panic!("expected duplicate workspace error, got {error:?}");
-        };
-        let mut paths = [path.replace('\\', "/"), existing_path.replace('\\', "/")];
-        paths.sort();
-
-        assert_eq!(name, "foo");
-        assert_eq!(
-            paths,
-            ["packages/a/package.json", "packages/b/package.json"]
-        );
-    }
-
-    #[tokio::test]
-    async fn package_definition_outside_repository_is_a_typed_error() {
-        let root =
-            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
-        let outside = AbsoluteSystemPathBuf::new(if cfg!(windows) {
-            r"C:\outside\package.json"
-        } else {
-            "/outside/package.json"
-        })
-        .unwrap();
-        let result = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
-            .with_package_jsons(Some(HashMap::from([(
-                outside.clone(),
-                PackageJson {
-                    name: Some(Spanned::new("escaped".into())),
-                    ..Default::default()
-                },
-            )])))
-            .build()
-            .await;
-
-        assert!(matches!(
-            result,
-            Err(Error::DefinitionOutsideRepository {
-                path,
-                repository_root,
-            }) if path == outside && repository_root == root
-        ));
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn package_definition_escaping_through_symlink_is_a_typed_error() {
-        let tempdir = tempfile::tempdir().unwrap();
-        let repository = tempdir.path().join("repository");
-        let outside = tempdir.path().join("outside");
-        std::fs::create_dir_all(repository.join("packages")).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        std::fs::write(outside.join("package.json"), "{}").unwrap();
-        std::os::unix::fs::symlink(&outside, repository.join("packages/escaped")).unwrap();
-
-        let root = AbsoluteSystemPathBuf::new(
-            dunce::canonicalize(&repository)
-                .unwrap()
-                .to_string_lossy()
-                .into_owned(),
-        )
-        .unwrap();
-        let definition = root.join_components(&["packages", "escaped", "package.json"]);
-        let result = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
-            .with_package_jsons(Some(HashMap::from([(
-                definition.clone(),
-                PackageJson {
-                    name: Some(Spanned::new("escaped".into())),
-                    ..Default::default()
-                },
-            )])))
-            .build()
-            .await;
-
-        assert!(matches!(
-            result,
-            Err(Error::DefinitionOutsideRepository {
-                path,
-                repository_root,
-            }) if path == definition && repository_root == root
-        ));
-    }
-
-    #[tokio::test]
-    async fn single_package_reports_javascript_and_registered_contributor_roots() {
-        let root =
-            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
-        let graph = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_manager(PackageManager::Npm)
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
-            .with_package_jsons(Some(HashMap::new()))
-            .with_single_package_mode(true)
-            .with_contributor(Arc::new(RootObservingContributor {
-                id: ToolchainId::new("extra"),
-                roots: vec![WorkspaceRoot::new("extra", root.clone())],
-            }))
-            .build()
-            .await
-            .unwrap();
-        let roots = graph
-            .repository_knowledge()
-            .workspace_roots()
-            .collect::<Vec<_>>();
-        assert_eq!(roots.len(), 2);
-        assert!(roots.iter().any(|root| root.kind() == "npm"));
-        assert!(roots.iter().any(|root| root.kind() == "extra"));
-    }
-
-    #[tokio::test]
-    async fn contributor_ids_are_unique() {
-        let root =
-            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
-        let id = ToolchainId::new("duplicate");
-        let result = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
-            .with_package_jsons(Some(HashMap::new()))
-            .with_contributor(Arc::new(RootObservingContributor {
-                id: id.clone(),
-                roots: Vec::new(),
-            }))
-            .with_contributor(Arc::new(RootObservingContributor {
-                id: id.clone(),
-                roots: Vec::new(),
-            }))
-            .build()
-            .await;
-
-        assert!(
-            matches!(result, Err(Error::DuplicateContributor { id: duplicate }) if duplicate == id)
-        );
-
-        let result = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
-            .with_contributor(Arc::new(RootObservingContributor {
-                id: ToolchainId::JAVASCRIPT,
-                roots: Vec::new(),
-            }))
-            .build()
-            .await;
-        assert!(matches!(
-            result,
-            Err(Error::DuplicateContributor { id }) if id == ToolchainId::JAVASCRIPT
-        ));
-    }
-
-    #[tokio::test]
-    async fn contributor_cannot_contribute_multiple_workspace_root_kinds() {
-        let root =
-            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
-        let first = root.join_component("first");
-        let second = root.join_component("second");
-
-        let duplicate = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
-            .with_package_jsons(Some(HashMap::new()))
-            .with_contributor(Arc::new(RootObservingContributor {
-                id: ToolchainId::new("future-one"),
-                roots: vec![
-                    WorkspaceRoot::new("npm", first.clone()),
-                    WorkspaceRoot::new("pnpm", second.clone()),
-                ],
-            }))
-            .build()
-            .await;
-        assert!(matches!(
-            duplicate,
-            Err(Error::MultipleWorkspaceRoots {
-                ref toolchain,
-                ref accepted_kind,
-                ref conflicting_kind,
-                ..
-            }) if toolchain == &ToolchainId::new("future-one")
-                && accepted_kind == "npm"
-                && conflicting_kind == "pnpm"
-        ));
-
-        let graph = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
-            .with_package_jsons(Some(HashMap::new()))
-            .with_contributor(Arc::new(RootObservingContributor {
-                id: ToolchainId::new("future-two"),
-                roots: vec![WorkspaceRoot::new("future-a", first)],
-            }))
-            .with_contributor(Arc::new(RootObservingContributor {
-                id: ToolchainId::new("future-three"),
-                roots: vec![WorkspaceRoot::new("future-b", second)],
-            }))
-            .build()
-            .await
-            .unwrap();
-        assert_eq!(graph.repository_knowledge().workspace_roots().count(), 3);
-    }
-
-    #[tokio::test]
-    async fn same_physical_root_retains_each_core_bound_producer() {
-        let root =
-            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
-        let first = ToolchainId::new("future-first");
-        let second = ToolchainId::new("future-second");
-        let graph = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
-            .with_package_jsons(Some(HashMap::new()))
-            .with_contributor(Arc::new(RootObservingContributor {
-                id: first.clone(),
-                roots: vec![WorkspaceRoot::new("shared", root.clone())],
-            }))
-            .with_contributor(Arc::new(RootObservingContributor {
-                id: second.clone(),
-                roots: vec![WorkspaceRoot::new("shared", root.clone())],
-            }))
-            .build()
-            .await
-            .unwrap();
-        let owners = graph
-            .repository_knowledge()
-            .workspace_roots()
-            .filter(|root| root.kind() == "shared")
-            .map(|root| root.toolchain().clone())
-            .collect::<HashSet<_>>();
-
-        assert_eq!(owners, HashSet::from([first, second]));
-    }
-
-    #[tokio::test]
-    async fn contributed_packages_require_a_workspace_root() {
-        let root =
-            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
-        let result = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
-            .with_package_jsons(Some(HashMap::new()))
-            .with_contributor(Arc::new(PackageWithoutRootContributor {
-                root: root.clone(),
-            }))
-            .build()
-            .await;
-        assert!(matches!(
-            result,
-            Err(Error::MissingWorkspaceRoot { ref toolchain })
-                if toolchain == &ToolchainId::new("missing-root")
-        ));
-
-        // A root returned by another registry entry cannot claim ownership for
-        // the package producer, even when its kind and path would otherwise be
-        // accepted.
-        let cross_producer = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
-            .with_package_jsons(Some(HashMap::new()))
-            .with_contributor(Arc::new(RootObservingContributor {
-                id: ToolchainId::new("spoof-attempt"),
-                roots: vec![WorkspaceRoot::new("claimed", root.clone())],
-            }))
-            .with_contributor(Arc::new(PackageWithoutRootContributor {
-                root: root.clone(),
-            }))
-            .build()
-            .await;
-        assert!(matches!(
-            cross_producer,
-            Err(Error::MissingWorkspaceRoot { ref toolchain })
-                if toolchain == &ToolchainId::new("missing-root")
-        ));
-
-        PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
-            .with_package_jsons(Some(HashMap::new()))
-            .with_contributor(Arc::new(RootObservingContributor {
-                id: ToolchainId::new("empty-no-op"),
-                roots: Vec::new(),
-            }))
-            .build()
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn discovery_manager_must_match_the_authoritative_command_family() {
-        let root =
-            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
-        let mismatch = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_manager(PackageManager::Npm)
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Pnpm9))
-            .build()
-            .await;
-        assert!(matches!(
-            mismatch,
-            Err(Error::Discovery(crate::discovery::Error::InvalidResponse(
-                _
-            )))
-        ));
-
-        for (authoritative, discovered, family) in [
-            (PackageManager::Pnpm9, PackageManager::Pnpm6, "pnpm"),
-            (PackageManager::Berry, PackageManager::Yarn, "yarn"),
-        ] {
-            let graph = PackageGraphBuilder::new(&root, PackageJson::default())
-                .with_package_manager(authoritative.clone())
-                .with_package_discovery(StaticPackageDiscovery::empty(discovered))
-                .build()
-                .await
-                .unwrap();
-            assert_eq!(graph.javascript().package_manager(), Some(&authoritative));
-            assert!(
-                graph
-                    .repository_knowledge()
-                    .workspace_roots()
-                    .any(|root| root.kind() == family)
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn multiple_contributed_cargo_roots_use_generic_core_validation() {
-        let root =
-            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
-        let result = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
-            .with_package_jsons(Some(HashMap::new()))
-            .with_contributor(Arc::new(RootObservingContributor {
-                id: ToolchainId::new("future-cargo-adapter"),
-                roots: vec![
-                    WorkspaceRoot::new("cargo", root.join_component("first")),
-                    WorkspaceRoot::new("cargo", root.join_component("second")),
-                ],
-            }))
-            .build()
-            .await;
-        assert!(matches!(
-            result,
-            Err(Error::MultipleWorkspaceRoots { ref toolchain, .. })
-                if toolchain == &ToolchainId::new("future-cargo-adapter")
-        ));
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn workspace_root_symlink_aliases_deduplicate_by_physical_path() {
-        let tempdir = tempfile::tempdir().unwrap();
-        let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
-        let physical = root.join_component("physical");
-        std::fs::create_dir_all(physical.as_std_path()).unwrap();
-        let alias = root.join_component("alias");
-        std::os::unix::fs::symlink(physical.as_std_path(), alias.as_std_path()).unwrap();
-
-        let graph = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
-            .with_package_jsons(Some(HashMap::new()))
-            .with_contributor(Arc::new(RootObservingContributor {
-                id: ToolchainId::new("future-symlink"),
-                roots: vec![
-                    WorkspaceRoot::new("future-build", physical),
-                    WorkspaceRoot::new("future-build", alias),
-                ],
-            }))
-            .build()
-            .await
-            .unwrap();
-        assert_eq!(
-            graph
-                .repository_knowledge()
-                .workspace_roots()
-                .filter(|root| root.kind() == "future-build")
-                .count(),
-            1
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn workspace_root_symlink_escape_is_rejected() {
-        let repository = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        let root = AbsoluteSystemPathBuf::try_from(repository.path()).unwrap();
-        let outside_root = AbsoluteSystemPathBuf::try_from(outside.path()).unwrap();
-        let alias = root.join_component("escaped");
-        std::os::unix::fs::symlink(outside_root.as_std_path(), alias.as_std_path()).unwrap();
-        let unresolved_root = alias.join_component("not-created");
-
-        let result = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
-            .with_package_jsons(Some(HashMap::new()))
-            .with_contributor(Arc::new(RootObservingContributor {
-                id: ToolchainId::new("future-symlink-escape"),
-                roots: vec![WorkspaceRoot::new("future-build", unresolved_root.clone())],
-            }))
-            .build()
-            .await;
-        assert!(matches!(
-            result,
-            Err(Error::WorkspaceRootOutsideRepository {
-                ref kind,
-                ref path,
-                ..
-            }) if kind == "future-build" && path == &unresolved_root
-        ));
     }
 }

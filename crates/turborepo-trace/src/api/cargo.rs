@@ -1,6 +1,3 @@
-//! Cargo supplies the compilation graph for the inferred workspace test task.
-//! Trace resolves files inside each unit and the inputs read at runtime.
-
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
@@ -12,25 +9,46 @@ use turborepo_repository::toolchain::ProbeEnv;
 use turborepo_trace_graph::{EdgeAttr, GraphView, NodeSet, Patch, Phase, RefFlags, RefKind};
 
 use super::{
-    Error, Framework, Repo, Run, host_defaults, repo_command, scm_changes, selection, supported,
-    unsupported_config,
+    ChangeInput, Error, Framework, Repo, run_selection, scm_source, supported, unsupported_config,
 };
-use crate::affected::Entries;
+use crate::{affected::Entries, selection::Run};
 
-/// A `--test` filter suppresses all other target kinds, including doctests.
-/// Any selected root that cannot be named this way needs the whole package.
+/// The Cargo targets required by a selected package.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CargoTests {
     /// Run every target in the package.
     Package,
     /// Run just these integration test binaries, by Cargo target name.
     Integration(BTreeSet<String>),
+    /// Run the library harness without the package's integration targets.
+    Library {
+        /// Cargo runs these separately from `--lib`.
+        doctests: bool,
+    },
+}
+
+impl CargoTests {
+    fn include(&mut self, other: &Self) {
+        match (self, other) {
+            (Self::Integration(names), Self::Integration(more)) => {
+                names.extend(more.iter().cloned())
+            }
+            (Self::Library { doctests }, Self::Library { doctests: more }) => *doctests |= more,
+            (tests, _) => *tests = Self::Package,
+        }
+    }
 }
 
 /// Test targets and the package features Cargo enabled for them in the
 /// workspace.
 #[derive(Debug, Default)]
 pub struct CargoSelection {
+    /// Exact libtest names safe to skip in every target of this invocation.
+    pub skip_exact: BTreeSet<String>,
+    /// All names in the shared harnesses when configured skips can be expanded.
+    pub harness_names: Option<BTreeSet<String>>,
+    /// Every edit is source trivia with no selected byte reader.
+    pub source_only: bool,
     /// Tests selected by package name.
     pub packages: BTreeMap<String, CargoTests>,
     /// Non-default features, qualified by package for Cargo's `--features`.
@@ -42,6 +60,7 @@ pub struct CargoSelection {
 pub fn affected_cargo_packages(
     repo: &Repo<'_>,
     members: &HashMap<String, String>,
+    excluded: &[String],
     base: Option<String>,
     head: Option<String>,
     probe_env: &ProbeEnv,
@@ -52,14 +71,22 @@ pub fn affected_cargo_packages(
     if unsupported_config(repo).is_some() || members.is_empty() {
         return Ok(None);
     }
-    host_defaults();
-    let mut cmd = repo_command(repo);
-    cmd.tests = vec![Framework::CargoTest.as_str().to_owned()];
-    if scm_changes(repo, &mut cmd, base.as_deref(), head.as_deref()).unwrap_or(0) == 0 {
+    let Ok((source, changed)) = scm_source(repo, base.as_deref(), head.as_deref()) else {
+        return Ok(None);
+    };
+    if changed == 0 {
         return Ok(None);
     }
-    let plan = TestPlan::load(repo.root.as_std_path(), members, probe_env)?;
-    let doc = selection(cmd, Some(&plan))?;
+    let plan = TestPlan::load(repo.root.as_std_path(), members, excluded, probe_env)?;
+    let Ok(mut doc) = crate::commands::finish_anyhow(run_selection(
+        repo,
+        ChangeInput::Source(source),
+        vec![Framework::CargoTest.as_str().to_owned()],
+        false,
+        Some(&plan),
+    )) else {
+        return Ok(None);
+    };
     if doc.run == Run::All {
         return Ok(None);
     }
@@ -70,32 +97,26 @@ pub fn affected_cargo_packages(
                 return Ok(None);
             };
             for root in owners {
-                // Another workspace member may be the only reason Cargo
-                // enabled this target. Excluding it can invalidate --test.
                 if root.requires_features {
                     return Ok(None);
                 }
-                let tests = selected
+                selected
                     .entry(root.package.clone())
-                    .or_insert_with(|| CargoTests::Integration(BTreeSet::new()));
-                if let Some(binary) = &root.integration {
-                    if let CargoTests::Integration(names) = tests {
-                        names.insert(binary.clone());
-                    }
-                } else {
-                    *tests = CargoTests::Package;
-                }
+                    .and_modify(|tests: &mut CargoTests| tests.include(&root.tests))
+                    .or_insert_with(|| root.tests.clone());
             }
         }
         if pkg.tasks.iter().any(|task| task.unmapped.is_some())
             && let Some(name) = super::package_name(repo.packages, &pkg.dir)
             && members.values().any(|member| member == &name)
         {
+            // Only an unmapped task that actually adds a Cargo package can
+            // introduce harnesses outside the analyzed set.
+            doc.skip_exact.clear();
+            doc.harness_names = None;
             selected.insert(name, CargoTests::Package);
         }
     }
-    // Excluding a workspace member can silently remove #[cfg(feature)] tests in
-    // a package it depends on, even when the binary has no required-features.
     let features = plan
         .features
         .into_iter()
@@ -108,6 +129,9 @@ pub fn affected_cargo_packages(
         })
         .collect();
     Ok(Some(CargoSelection {
+        skip_exact: doc.skip_exact,
+        harness_names: doc.harness_names,
+        source_only: doc.source_only,
         packages: selected,
         features,
     }))
@@ -141,19 +165,18 @@ struct Target {
 #[derive(Deserialize)]
 struct Dependency {
     index: usize,
+    #[cfg(feature = "rust")]
+    #[serde(default)]
+    extern_crate_name: Option<String>,
 }
 
 struct TestRoot {
     package: String,
-    integration: Option<String>,
+    tests: CargoTests,
     requires_features: bool,
-    /// Whether `cargo test` runs tests of this root (a test harness or
-    /// doctests), as opposed to a target it only compiles, such as an example.
     tested: bool,
-    /// Whether the target root is below its owning package's directory, where
-    /// the `cargo-test` adapter discovers tests. A root outside its package is
-    /// not traced for that package even when another package's discovery
-    /// happens to cover the same file.
+    #[cfg(feature = "rust")]
+    doctest: bool,
     in_package: bool,
 }
 
@@ -171,20 +194,33 @@ struct MetadataPackage {
 #[cfg(feature = "rust")]
 mod base;
 
+fn cargo_relative<'a>(src: &'a Path, root: &Path) -> Option<&'a Path> {
+    src.strip_prefix(root)
+        .or_else(|_| dunce::simplified(src).strip_prefix(dunce::simplified(root)))
+        .ok()
+}
+
 impl UnitGraph {
-    fn load(root: &Path, manifest: &Path, probe_env: &ProbeEnv) -> anyhow::Result<Self> {
-        let output = probe_env
-            .command("cargo", root)
-            .current_dir(root)
-            .args([
-                "test",
-                "--workspace",
-                "--locked",
-                "--offline",
-                "-Z",
-                "unstable-options",
-                "--unit-graph",
-            ])
+    fn load_excluding(
+        root: &Path,
+        manifest: &Path,
+        probe_env: &ProbeEnv,
+        excluded: &[String],
+    ) -> anyhow::Result<Self> {
+        let mut command = probe_env.command("cargo", root);
+        command.current_dir(root).args([
+            "test",
+            "--workspace",
+            "--locked",
+            "--offline",
+            "-Z",
+            "unstable-options",
+            "--unit-graph",
+        ]);
+        for name in excluded {
+            command.arg("--exclude").arg(name);
+        }
+        let output = command
             .arg("--manifest-path")
             .arg(manifest)
             .output()
@@ -205,29 +241,74 @@ impl UnitGraph {
 }
 
 pub(crate) struct TestPlan {
-    // Cargo preserves the spelling of --manifest-path in its unit paths.
-    // The trace canonicalizes the checkout, adding a verbatim prefix on Windows.
     #[cfg(feature = "rust")]
     cargo_root: PathBuf,
     #[cfg(feature = "rust")]
     graph: UnitGraph,
     #[cfg(feature = "rust")]
-    probe_env: ProbeEnv,
-    // Cargo can compile one source as several targets, even in different packages.
+    pub(crate) probe_env: ProbeEnv,
     roots: HashMap<String, Vec<TestRoot>>,
     features: BTreeMap<String, BTreeSet<String>>,
-    // The same source can be built in several modes. Keep ordinary and
-    // test-only dependencies distinct even when the source paths coincide.
     deps: BTreeMap<String, BTreeSet<(String, bool)>>,
+    #[cfg(feature = "rust")]
+    pub(crate) externs: BTreeMap<String, BTreeSet<(String, String)>>,
+    excluded: Vec<String>,
 }
 
 impl TestPlan {
+    #[cfg(feature = "rust")]
+    pub(crate) fn runs_doctests(&self, target: &str) -> bool {
+        self.roots[target].iter().any(|owner| owner.doctest)
+    }
+
+    /// All test binaries which can share a Cargo invocation with the selected
+    /// roots. Even a sibling harness can contain an identically named test.
+    #[cfg(feature = "rust")]
+    pub(crate) fn harnesses<'a>(&'a self, paths: &BTreeSet<&str>) -> Option<BTreeSet<&'a str>> {
+        let mut packages = HashSet::new();
+        let mut integrations = BTreeSet::<&String>::new();
+        let mut only_integrations = true;
+        for path in paths {
+            for owner in self.roots.get(*path)? {
+                packages.insert(&owner.package);
+                if let CargoTests::Integration(names) = &owner.tests {
+                    integrations.extend(names);
+                } else {
+                    only_integrations = false;
+                }
+            }
+        }
+        let mut targets = BTreeSet::new();
+        for (path, owners) in &self.roots {
+            // `--test` runs the union of target names in each selected
+            // package. Libraries and other binaries won't see these filters.
+            if owners.iter().any(|owner| {
+                if !owner.tested || !packages.contains(&owner.package) {
+                    return false;
+                }
+                if !only_integrations {
+                    return true;
+                }
+                match &owner.tests {
+                    CargoTests::Integration(names) => {
+                        names.iter().any(|n| integrations.contains(n))
+                    }
+                    _ => false,
+                }
+            }) {
+                targets.insert(path.as_str());
+            }
+        }
+        Some(targets)
+    }
+
     fn load(
         root: &Path,
         members: &HashMap<String, String>,
+        excluded: &[String],
         probe_env: &ProbeEnv,
     ) -> anyhow::Result<Self> {
-        let graph = UnitGraph::load(root, &root.join("Cargo.toml"), probe_env)?;
+        let graph = UnitGraph::load_excluding(root, &root.join("Cargo.toml"), probe_env, excluded)?;
         let metadata_output = probe_env
             .command("cargo", root)
             .current_dir(root)
@@ -258,9 +339,11 @@ impl TestPlan {
             .collect();
         let mut roots = HashMap::<String, Vec<_>>::new();
         let mut deps = BTreeMap::<String, BTreeSet<_>>::new();
+        #[cfg(feature = "rust")]
+        let mut externs = BTreeMap::<String, BTreeSet<_>>::new();
         let path = |unit: &Unit| -> anyhow::Result<String> {
             let src = turborepo_trace_core::fs::normalize(Path::new(&unit.target.src_path));
-            let path = src.strip_prefix(root).with_context(|| {
+            let path = cargo_relative(&src, root).with_context(|| {
                 format!(
                     "Cargo target {} is outside {}",
                     src.display(),
@@ -273,8 +356,19 @@ impl TestPlan {
             let src = turborepo_trace_core::fs::normalize(Path::new(&unit.target.src_path));
             package_dirs
                 .get(&unit.pkg_id)
-                .is_some_and(|dir| src.starts_with(dir))
+                .is_some_and(|dir| cargo_relative(&src, dir).is_some())
         };
+        let packages_with = |kind: &str| {
+            graph
+                .roots
+                .iter()
+                .filter_map(|&i| graph.units.get(i))
+                .filter(|unit| unit.mode == "test" && unit.target.kind == [kind])
+                .map(|unit| unit.pkg_id.as_str())
+                .collect::<HashSet<_>>()
+        };
+        let libraries = packages_with("lib");
+        let integrations = packages_with("test");
         let mut features = BTreeMap::new();
         for &i in &graph.roots {
             let unit = graph.units.get(i).context("invalid Cargo root")?;
@@ -287,13 +381,26 @@ impl TestPlan {
                     "Cargo roots of {name} have different feature sets"
                 );
             }
-            let binary = (unit.mode == "test" && unit.target.kind == ["test"])
-                .then(|| unit.target.name.clone());
+            let tests = if unit.mode == "test" && unit.target.kind == ["test"] {
+                CargoTests::Integration(BTreeSet::from([unit.target.name.clone()]))
+            } else if unit.target.kind == ["lib"]
+                && matches!(unit.mode.as_str(), "test" | "doctest")
+                && libraries.contains(unit.pkg_id.as_str())
+                && integrations.contains(unit.pkg_id.as_str())
+            {
+                CargoTests::Library {
+                    doctests: unit.mode == "doctest",
+                }
+            } else {
+                CargoTests::Package
+            };
             roots.entry(path(unit)?).or_default().push(TestRoot {
                 package: name.clone(),
-                integration: binary,
+                tests,
                 requires_features: !unit.target.required_features.is_empty(),
                 tested: matches!(unit.mode.as_str(), "test" | "doctest"),
+                #[cfg(feature = "rust")]
+                doctest: unit.mode == "doctest",
                 in_package: in_package(unit),
             });
         }
@@ -309,6 +416,15 @@ impl TestPlan {
                     .get(dep.index)
                     .context("invalid Cargo dependency")?;
                 if members.contains_key(&target.pkg_id) {
+                    #[cfg(feature = "rust")]
+                    if let Some(name) = &dep.extern_crate_name
+                        && target.target.kind == ["lib"]
+                    {
+                        externs
+                            .entry(path(unit)?)
+                            .or_default()
+                            .insert((name.clone(), path(target)?));
+                    }
                     edges.insert((path(target)?, test));
                 }
             }
@@ -322,17 +438,13 @@ impl TestPlan {
             probe_env: probe_env.clone(),
             roots,
             deps,
+            #[cfg(feature = "rust")]
+            externs,
             features,
+            excluded: excluded.to_vec(),
         })
     }
 
-    /// Replace only workspace package links. In particular an `include_str!`
-    /// of a target's source remains an input regardless of the Cargo graph.
-    ///
-    /// `inventory` is the graph's `cargo-test` test files. A test root the
-    /// inventory does not hold (a target outside its package directory, which
-    /// the adapter does not discover) has no traced inputs: the selection
-    /// cannot tell whether it is affected, so it fails and every test runs.
     pub(crate) fn apply(
         &self,
         g: &impl GraphView,
@@ -346,10 +458,6 @@ impl TestPlan {
         let mut set = NodeSet::new(g.node_count());
         for (path, owners) in &self.roots {
             let n = node(path)?;
-            // A build root (`cargo test` compiles examples) is no test: Cargo
-            // runs no test of it, so the inventory need not know it. Every
-            // owning package's test root must also be below its package
-            // directory, where the adapter discovers tests.
             for root in owners.iter().filter(|root| root.tested) {
                 ensure!(
                     root.in_package && inventory.contains(n),
@@ -361,8 +469,6 @@ impl TestPlan {
         }
         for (path, deps) in &self.deps {
             let from = node(path)?;
-            // A cut removes *all* links between two files, so never cut a
-            // package link that shares its endpoints with e.g. an embed.
             let keep: HashSet<_> = g
                 .out_edges(from)
                 .filter(|e| e.kind() != RefKind::Package)

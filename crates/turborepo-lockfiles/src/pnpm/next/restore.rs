@@ -1,7 +1,3 @@
-//! The peer-suffixed model a v13 document describes: pnpm's
-//! `read/entries.rs` (snapshot entries and importers), plus the mapping of
-//! `packages` metadata and `settings` onto turbo's v9 structs.
-
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
@@ -25,7 +21,7 @@ pub(super) struct Resolved<'g, 'a> {
 }
 
 impl<'g, 'a> Resolved<'g, 'a> {
-    pub fn of(doc: &'g wire::Document<'a>) -> Result<Self, NextFormatError> {
+    pub(crate) fn of(doc: &'g wire::Document<'a>) -> Result<Self, NextFormatError> {
         let graph = Graph::new(doc)?;
         let base_keys = graph.base_keys();
         let keys = graph.keys(&base_keys);
@@ -51,7 +47,6 @@ pub(super) struct Sections {
     pub time: Option<Map<String, String>>,
 }
 
-/// Settings `next` keeps under `settings` that v9 keeps at the top level.
 const LIFTED_SETTINGS: [&str; 6] = [
     "catalogs",
     "overrides",
@@ -172,7 +167,6 @@ fn deserialize<T: for<'de> Deserialize<'de>>(
     T::deserialize(value).map_err(|error| NextFormatError::Syntax(format!("{what}: {error}")))
 }
 
-/// Port of pnpm `snapshot_entry`.
 fn snapshot_entry(
     resolved: &Resolved<'_, '_>,
     sid: Sid,
@@ -285,8 +279,6 @@ fn restore_importer(
     deserialize(Value::Mapping(out), &format!("projects[{id}]"))
 }
 
-/// Metadata fields a v13 entry shares with a v9 `packages` entry, by name.
-/// v13's `specifiers` has no v9 counterpart: pnpm drops it from v9 output.
 const METADATA_FIELDS: [&str; 8] = [
     "version",
     "engines",
@@ -298,9 +290,6 @@ const METADATA_FIELDS: [&str; 8] = [
     "bundledDependencies",
 ];
 
-/// A `packages` entry as the v9 metadata entry it restores to: the
-/// resolution rebuilt (pnpm `into_metadata`) and `peerDependencies` split back
-/// into ranges and `peerDependenciesMeta`. v13 drops `deprecated`.
 fn package_snapshot(package: &Package<'_>) -> Result<PackageSnapshot, NextFormatError> {
     let map = package.map;
     let integrity = map.get("integrity").cloned();

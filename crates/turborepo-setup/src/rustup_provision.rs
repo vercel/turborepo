@@ -15,6 +15,7 @@ use turborepo_download::{ApprovedOrigin, DownloadClient, ExpectedSha256, Limits}
 use turborepo_tool_install::{Export, SetupSession, Staging, Tool};
 
 use crate::{
+    AdapterId,
     lock::{self, Artifact, Declaration, Format, Installation, Lock, Platform},
     rustup::{self, ORIGIN},
 };
@@ -47,13 +48,15 @@ pub enum Error {
     #[error(transparent)]
     Install(#[from] turborepo_tool_install::Error),
     #[error("rustup staging I/O failed")]
-    Io(#[from] io::Error),
+    Io {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
 }
 
 pub struct RustupTransport {
     client: DownloadClient,
-    // Mirror and test transports change only the origin; lock provenance
-    // remains official.
     origin: String,
     /// Fixture-only stand-in runner and its leading arguments.
     #[cfg(any(test, feature = "test-support"))]
@@ -168,7 +171,7 @@ impl RustupTransport {
             );
         }
         let tool = lock::Tool {
-            adapter: "rustup".into(),
+            adapter: AdapterId::Rustup.as_str().into(),
             version: version.to_string(),
             declarations,
             options: BTreeMap::new(),
@@ -176,7 +179,7 @@ impl RustupTransport {
         };
         let candidate = Lock::new(lock::Document {
             schema_version: lock::SCHEMA_VERSION,
-            tools: BTreeMap::from([("rustup".into(), tool.clone())]),
+            tools: BTreeMap::from([(AdapterId::Rustup.as_str().into(), tool.clone())]),
         })?;
         for platform in rustup::PLATFORMS {
             RustupPlan::from_lock(&candidate, platform)?;
@@ -195,12 +198,15 @@ impl RustupPlan {
     /// without modifying the lock.
     pub fn from_lock(lock: &Lock, platform: Platform) -> Result<Self, Error> {
         let (_, spelling) = rustup::target(platform).ok_or(Error::UnsupportedTarget)?;
-        let rustup = lock.tools().get("rustup").ok_or(Error::InvalidLock)?;
+        let rustup = lock
+            .tools()
+            .get(AdapterId::Rustup.as_str())
+            .ok_or(Error::InvalidLock)?;
         let version = rustup::canonical_release(&rustup.version).ok_or(Error::InvalidLock)?;
         let Installation::Managed { artifacts } = &rustup.installation else {
             return Err(Error::InvalidLock);
         };
-        if rustup.adapter != "rustup" || !rustup.options.is_empty() {
+        if rustup.adapter != AdapterId::Rustup.as_str() || !rustup.options.is_empty() {
             return Err(Error::InvalidLock);
         }
         let parts = artifacts.get(&platform).ok_or(Error::MissingTarget)?;
@@ -220,11 +226,10 @@ impl RustupPlan {
         }
         Ok(Self {
             tool: Tool {
-                id: "rustup".into(),
+                id: AdapterId::Rustup.as_str().into(),
                 version: version.to_string(),
                 platform: spelling.into(),
                 artifact_sha256: artifact.sha256_or(Error::InvalidLock)?.to_owned(),
-                // The one binary, written at its executable path.
                 staging: Staging::new("rustup", STAGING_REVISION, &executables)?,
                 executables: Export::files(&executables),
                 vars: BTreeMap::new(),
@@ -322,8 +327,20 @@ impl PreparedRustup {
     ) -> Result<(), turborepo_tool_install::Error> {
         let invalid = turborepo_tool_install::Error::InvalidInventory;
         if tool != &self.tool
-            || fs::symlink_metadata(destination)?.file_type().is_symlink()
-            || fs::read_dir(destination)?.next().is_some()
+            || fs::symlink_metadata(destination)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                })?
+                .file_type()
+                .is_symlink()
+            || fs::read_dir(destination)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                })?
+                .next()
+                .is_some()
         {
             return Err(invalid);
         }
@@ -335,13 +352,28 @@ impl PreparedRustup {
         fs::create_dir(
             path.parent()
                 .ok_or(turborepo_tool_install::Error::UnsafePath)?,
-        )?;
+        )
+        .map_err(|source| turborepo_tool_install::Error::Io {
+            operation: "stage",
+            source,
+        })?;
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o755);
-        // Store flushes the complete staged tree before publication.
-        io::Write::write_all(&mut options.open(path)?, &self.bytes)?;
+        io::Write::write_all(
+            &mut options
+                .open(path)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                })?,
+            &self.bytes,
+        )
+        .map_err(|source| turborepo_tool_install::Error::Io {
+            operation: "stage",
+            source,
+        })?;
         Ok(())
     }
 }

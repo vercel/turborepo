@@ -6,7 +6,7 @@
 
 use convert_case::{Case, Casing};
 use miette::{Diagnostic, NamedSource, SourceSpan};
-use turborepo_errors::TURBO_SITE;
+use turborepo_spanned::TURBO_SITE;
 
 #[derive(Debug, thiserror::Error, Diagnostic)]
 pub enum MissingTaskError {

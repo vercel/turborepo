@@ -1,30 +1,23 @@
-//! Lockfile change detection across ecosystems.
-//!
-//! Every changed resolution file contributes affected packages. A change in one
-//! ecosystem's lockfile must never hide a dependency change in another's, which
-//! package-level `--affected` would otherwise miss.
-
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
 use std::{collections::HashMap, path::Path, sync::Arc};
 
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_repository::{
-    bootstrap::{ContributorOptions, Registry, RepositoryBootstrap},
+    bootstrap::{ContributorOptions, RepositoryBootstrap},
     change_knowledge::ChangeObservation,
     change_mapper::PackageInclusionReason,
     external_resolution::{
         ExternalPackageIdentity, ExternalResolutionData, ExternalResolutionDomain,
         PackageResolution, ResolutionCompleteness,
     },
-    package_graph::{PackageGraph, PackageName, PackageNode},
+    package_graph::{PackageGraph, PackageName},
     package_json::PackageJson,
     relationships::{DependencyKind, Relationship},
     repo_files::RepoFiles,
     toolchain::{
-        DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
-        DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId,
-        WorkspaceRoot,
+        DiscoveredPackage, DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor,
+        ToolchainId, WorkspaceRoot,
     },
 };
 use turborepo_scope::{GitChangeDetector, GitRange, ScopeChangeDetector};
@@ -53,8 +46,6 @@ fn commit(dir: &Path, message: &str) {
     git(dir, &["commit", "-m", message, "--quiet"]);
 }
 
-/// The same npm lockfile with different whitespace, so the two snapshots parse
-/// to identical resolutions.
 fn package_lock(pretty: bool) -> String {
     if pretty {
         r#"{
@@ -85,8 +76,6 @@ fn package_lock(pretty: bool) -> String {
     }
 }
 
-/// A Cargo workspace lockfile where `app` resolves `reg-a` and `lib` resolves
-/// `reg-b`, so only `app`'s closure moves when `reg-a` is bumped.
 fn cargo_lock(reg_a_version: &str) -> String {
     format!(
         r#"version = 4
@@ -116,7 +105,6 @@ checksum = "reg-b-1.0.0"
     )
 }
 
-/// An npm workspace and a Cargo workspace in one repository.
 fn mixed_repository(dir: &Path) {
     write_file(
         dir,
@@ -147,13 +135,11 @@ fn mixed_repository(dir: &Path) {
 }
 
 async fn build_mixed_graph(root: &AbsoluteSystemPath) -> PackageGraph {
-    // Cargo contributes membership from its manifests alone; this test is about
-    // change detection, not about running `cargo metadata`.
-    let observation = RepositoryBootstrap::new(Registry::new([ToolchainId::RUST]))
+    let observation = RepositoryBootstrap::new(turborepo_ecosystems::registry([ToolchainId::RUST]))
         .observe(root)
         .unwrap();
     let (root_package_json, plan) = observation.into_graph_parts().unwrap();
-    let mut builder = PackageGraph::builder_optional(root, root_package_json);
+    let mut builder = turborepo_javascript::graph_builder_optional(root, root_package_json);
     for contributor in plan.contributors(ContributorOptions {
         resolve_external_dependencies: false,
         ..ContributorOptions::default()
@@ -206,8 +192,6 @@ async fn a_javascript_lockfile_edit_does_not_hide_a_cargo_dependency_change() {
     git(dir, &["config", "user.name", "Turbo Test"]);
     commit(dir, "initial");
 
-    // `reg-a` moves for `app` only, and the npm lockfile changes whitespace,
-    // which resolves to no changed npm packages.
     write_file(dir, "Cargo.lock", &cargo_lock("1.0.1"));
     write_file(dir, "package-lock.json", &package_lock(true));
     commit(dir, "bump reg-a");
@@ -235,8 +219,6 @@ async fn a_javascript_lockfile_edit_does_not_hide_a_cargo_dependency_change() {
     );
 }
 
-/// An npm workspace whose packages resolve different registry packages from
-/// one lockfile.
 fn npm_workspace(dir: &Path) {
     write_file(
         dir,
@@ -260,7 +242,6 @@ fn npm_workspace(dir: &Path) {
     );
 }
 
-/// The same npm workspace lockfile with `picocolors` at `picocolors`.
 fn npm_workspace_lock(picocolors: &str) -> String {
     format!(
         r#"{{
@@ -318,7 +299,6 @@ async fn a_javascript_lockfile_change_selects_only_its_affected_workspaces() {
     git(dir, &["config", "user.name", "Turbo Test"]);
     commit(dir, "initial");
 
-    // A whitespace-only edit parses to the same resolution and selects nothing.
     let pretty = serde_json::to_string_pretty(
         &serde_json::from_str::<serde_json::Value>(&npm_workspace_lock("1.0.0")).unwrap(),
     )
@@ -336,8 +316,6 @@ async fn a_javascript_lockfile_change_selects_only_its_affected_workspaces() {
         "a lockfile edit that resolves identically selects no workspace: {unchanged:?}"
     );
 
-    // `picocolors` moves for `shared` only: `web` depends on `shared`, and
-    // `leaf` resolves only `is-number`.
     write_file(dir, "package-lock.json", &npm_workspace_lock("1.0.1"));
     commit(dir, "bump picocolors");
     let changed = changed_packages(&root).await;
@@ -369,9 +347,6 @@ async fn mixed_repository_exposes_resolution_files_membership_edges_and_selectio
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
 
-    // Mixed npm + Cargo repository with internal dependency edges in both
-    // ecosystems: web -> shared (npm) and app -> lib (Cargo), plus acme -> {app,
-    // lib}.
     npm_workspace(dir);
     write_file(dir, "package-lock.json", &npm_workspace_lock("1.0.0"));
     write_file(
@@ -463,14 +438,11 @@ checksum = "reg-b-1.0.0"
 
     let deps_of = |name: &str| -> BTreeSet<String> {
         graph
-            .immediate_dependencies(&PackageNode::Workspace(PackageName::from(name)))
-            .unwrap()
-            .into_iter()
-            .filter_map(|node| match node {
-                PackageNode::Workspace(pkg) => Some(pkg.as_str().to_string()),
-                PackageNode::Root => None,
-            })
-            .collect()
+            .relationships()
+            .ordering()
+            .direct_dependencies(&PackageName::from(name))
+            .map(|dependencies| dependencies.map(|pkg| pkg.as_str().to_string()).collect())
+            .unwrap_or_default()
     };
     assert_eq!(deps_of("web"), BTreeSet::from(["shared".to_string()]));
     assert!(deps_of("shared").is_empty());
@@ -535,9 +507,6 @@ checksum = "reg-b-1.0.0"
     );
 }
 
-/// A Go workspace whose module resolution has no comparison. Its resolution
-/// files are declared with the Go domain through change observation and
-/// external resolution, but no `ResolutionDiff` is registered.
 struct GoWithoutComparison {
     root: AbsoluteSystemPathBuf,
 }
@@ -547,101 +516,98 @@ impl RepositoryContributor for GoWithoutComparison {
         ToolchainId::GO
     }
 
-    fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-        Box::pin(async move {
-            let package = |name: &str, module: &str, relationships: Vec<Relationship>| {
-                DiscoveredPackage::package(
-                    Some(name.to_string()),
-                    self.root.join_components(&["packages", module, "go.mod"]),
-                )
-                .with_native_relationships(relationships)
-            };
-            let go_packages = vec![
-                package(
-                    "api",
-                    "api",
-                    vec![Relationship::internal(
-                        "consumer",
-                        DependencyKind::Production,
-                    )],
-                ),
-                package("consumer", "consumer", Vec::new()),
-                package("independent", "independent", Vec::new()),
-            ];
-            let aggregate = DiscoveredPackage::aggregate(
-                "go-workspace".to_string(),
-                self.root.join_component("go.work"),
+    fn discover_packages(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackages,
+        turborepo_repository::toolchain::Error,
+    > {
+        let package = |name: &str, module: &str, relationships: Vec<Relationship>| {
+            DiscoveredPackage::package(
+                Some(name.to_string()),
+                self.root.join_components(&["packages", module, "go.mod"]),
             )
-            .with_native_relationships(
-                ["api", "consumer", "independent"]
-                    .into_iter()
-                    .map(|name| Relationship::internal(name, DependencyKind::Production))
-                    .collect(),
+            .with_native_relationships(relationships)
+        };
+        let go_packages = vec![
+            package(
+                "api",
+                "api",
+                vec![Relationship::internal(
+                    "consumer",
+                    DependencyKind::Production,
+                )],
+            ),
+            package("consumer", "consumer", Vec::new()),
+            package("independent", "independent", Vec::new()),
+        ];
+        let aggregate = DiscoveredPackage::aggregate(
+            "go-workspace".to_string(),
+            self.root.join_component("go.work"),
+        )
+        .with_native_relationships(
+            ["api", "consumer", "independent"]
+                .into_iter()
+                .map(|name| Relationship::internal(name, DependencyKind::Production))
+                .collect(),
+        );
+        let members = ["api", "consumer", "go-workspace", "independent"];
+        let packages = members
+            .iter()
+            .map(|member| {
+                PackageResolution::new((*member).to_string(), Vec::<ExternalPackageIdentity>::new())
+            })
+            .collect();
+        let resolution = ExternalResolutionDomain::new(
+            turborepo_go::RESOLUTION_DOMAIN.clone(),
+            ToolchainId::GO,
+            turbopath::AnchoredSystemPathBuf::default(),
+            members.map(String::from),
+            [turbopath::AnchoredSystemPathBuf::try_from("go.work.sum").unwrap()],
+            ExternalResolutionData::Resolved {
+                completeness: ResolutionCompleteness::Complete,
+                packages,
+            },
+        );
+        let observation = ChangeObservation::new()
+            .with_resolution_file("go.work.sum", turborepo_go::RESOLUTION_DOMAIN.clone())
+            .with_resolution_file(
+                "packages/api/go.sum",
+                turborepo_go::RESOLUTION_DOMAIN.clone(),
+            )
+            .with_resolution_file(
+                "packages/consumer/go.sum",
+                turborepo_go::RESOLUTION_DOMAIN.clone(),
+            )
+            .with_resolution_file(
+                "packages/independent/go.sum",
+                turborepo_go::RESOLUTION_DOMAIN.clone(),
             );
-            let members = ["api", "consumer", "go-workspace", "independent"];
-            let packages = members
-                .iter()
-                .map(|member| {
-                    PackageResolution::new(
-                        (*member).to_string(),
-                        Vec::<ExternalPackageIdentity>::new(),
-                    )
-                })
-                .collect();
-            let resolution = ExternalResolutionDomain::new(
-                turborepo_repository::go::RESOLUTION_DOMAIN.clone(),
-                ToolchainId::GO,
-                turbopath::AnchoredSystemPathBuf::default(),
-                members.map(String::from),
-                [turbopath::AnchoredSystemPathBuf::from_raw("go.work.sum").unwrap()],
-                ExternalResolutionData::Resolved {
-                    completeness: ResolutionCompleteness::Complete,
-                    packages,
-                },
-            );
-            let observation = ChangeObservation::new()
-                .with_resolution_file(
-                    "go.work.sum",
-                    turborepo_repository::go::RESOLUTION_DOMAIN.clone(),
-                )
-                .with_resolution_file(
-                    "packages/api/go.sum",
-                    turborepo_repository::go::RESOLUTION_DOMAIN.clone(),
-                )
-                .with_resolution_file(
-                    "packages/consumer/go.sum",
-                    turborepo_repository::go::RESOLUTION_DOMAIN.clone(),
-                )
-                .with_resolution_file(
-                    "packages/independent/go.sum",
-                    turborepo_repository::go::RESOLUTION_DOMAIN.clone(),
-                );
-            let mut packages = go_packages;
-            packages.push(aggregate);
-            Ok(
-                DiscoveredPackages::new(
-                    packages,
-                    vec![WorkspaceRoot::new("go", self.root.clone())],
-                )
+        let mut packages = go_packages;
+        packages.push(aggregate);
+        Ok(
+            DiscoveredPackages::new(packages, vec![WorkspaceRoot::new("go", self.root.clone())])
                 .with_external_resolution(resolution)
                 .with_change_observation(observation),
-            )
-        })
+        )
     }
 
-    fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-        Box::pin(async move {
-            let discovered = self.discover_packages().await?;
-            Ok(DiscoveredPackageScopes::from_full_observation(
-                discovered.packages(),
-                discovered.workspace_roots(),
-            ))
-        })
+    fn discover_package_scopes(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackageScopes,
+        turborepo_repository::toolchain::Error,
+    > {
+        let discovered = self.discover_packages()?;
+        Ok(DiscoveredPackageScopes::from_full_observation(
+            discovered.packages(),
+            discovered.workspace_roots(),
+        ))
     }
 }
 
 async fn build_go_mixed_graph(root: &AbsoluteSystemPath) -> PackageGraph {
-    PackageGraph::builder(
+    turborepo_javascript::graph_builder(
         root,
         PackageJson::load(&root.join_component("package.json")).unwrap(),
     )
@@ -676,10 +642,6 @@ async fn go_changed_packages_since(
         .unwrap()
 }
 
-/// The written rule: a domain without a comparison selects all of its own
-/// packages. A Go resolution file change selects every Go package, including
-/// unrelated modules, while a JavaScript lockfile change beside it still goes
-/// to the JavaScript comparison.
 #[tokio::test]
 async fn uncompared_go_resolution_file_selects_every_go_package_and_not_javascript() {
     use std::collections::BTreeSet;
@@ -753,14 +715,11 @@ async fn uncompared_go_resolution_file_selects_every_go_package_and_not_javascri
     );
     let deps_of = |name: &str| -> BTreeSet<String> {
         graph
-            .immediate_dependencies(&PackageNode::Workspace(PackageName::from(name)))
-            .unwrap()
-            .into_iter()
-            .filter_map(|node| match node {
-                PackageNode::Workspace(pkg) => Some(pkg.as_str().to_string()),
-                PackageNode::Root => None,
-            })
-            .collect()
+            .relationships()
+            .ordering()
+            .direct_dependencies(&PackageName::from(name))
+            .map(|dependencies| dependencies.map(|pkg| pkg.as_str().to_string()).collect())
+            .unwrap_or_default()
     };
     assert_eq!(deps_of("web"), BTreeSet::from(["shared".to_string()]));
     assert_eq!(deps_of("api"), BTreeSet::from(["consumer".to_string()]));

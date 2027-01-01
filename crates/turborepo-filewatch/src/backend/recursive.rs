@@ -6,6 +6,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use notify::{EventHandler, RecursiveMode};
@@ -17,32 +18,56 @@ use crate::{
     EventResult, NotifyError, SubscriptionRegistry, WatchError, WatchIgnore,
     backend::{
         READINESS_COOKIE_NAME, READINESS_COOKIE_TIMEOUT, WatchHandle, add_control_watches,
-        ancestors, is_cookie_event, reconcile_control_watches, remove_readiness_cookie,
+        ancestors,
+        control_files::{ControlFileSync, ControlFileWatcher, external_control_paths},
+        is_cookie_event, reconcile_control_watches, remove_readiness_cookie,
         write_readiness_cookie,
     },
     route_event, route_fatal_driver_error,
 };
 
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+pub(crate) enum ControlWatchPolicy {
+    ParentDirectories {
+        allow_parent: fn(&Path, &Path, &Path) -> bool,
+    },
+    ExactPaths {
+        poll_interval: Duration,
+    },
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct RecursivePolicy {
     pub(crate) watch_ancestors: bool,
     pub(crate) ignore_startup_errors: bool,
-    pub(crate) allow_control_parent: fn(&Path, &Path, &Path) -> bool,
+    pub(crate) control_watch: ControlWatchPolicy,
 }
 
+#[derive(Clone)]
 pub(crate) struct RecursiveEventHandler {
     backend_ready: Arc<AtomicBool>,
     ordered_driver_delivery: Arc<AtomicBool>,
     startup_sender: mpsc::UnboundedSender<EventResult>,
+    cookie_dir: AbsoluteSystemPathBuf,
     readiness_cookie: AbsoluteSystemPathBuf,
     watch_root: AbsoluteSystemPathBuf,
     registry: Arc<SubscriptionRegistry>,
     repository_ignore: Arc<dyn WatchIgnore>,
     watch_ancestors: bool,
+    control_sync: Option<ControlFileSync>,
 }
 
 impl EventHandler for RecursiveEventHandler {
     fn handle_event(&mut self, event: EventResult) {
+        if let Some(control_sync) = &self.control_sync
+            && self.backend_ready.load(Ordering::Acquire)
+            && event
+                .as_ref()
+                .is_ok_and(|event| is_service_cookie_event(event, &self.cookie_dir))
+        {
+            control_sync.sync();
+        }
         dispatch_event(
             &self.backend_ready,
             &self.ordered_driver_delivery,
@@ -57,12 +82,28 @@ impl EventHandler for RecursiveEventHandler {
     }
 }
 
+fn is_service_cookie_event(event: &notify::Event, cookie_dir: &AbsoluteSystemPath) -> bool {
+    matches!(event.kind, notify::EventKind::Create(_))
+        && event.paths.iter().any(|path| {
+            path.parent() == Some(cookie_dir.as_std_path())
+                && path.extension().is_some_and(|ext| ext == "cookie")
+        })
+}
+
+enum ControlWatches {
+    ParentDirectories {
+        watched: HashSet<PathBuf>,
+        allow_parent: fn(&Path, &Path, &Path) -> bool,
+    },
+    ExactPaths(ControlFileWatcher),
+}
+
 pub(crate) struct RecursiveStarted<W> {
     watcher: W,
     watch_root: AbsoluteSystemPathBuf,
     recv_file_events: mpsc::UnboundedReceiver<EventResult>,
     registry: Arc<SubscriptionRegistry>,
-    watched: HashSet<PathBuf>,
+    control_watches: ControlWatches,
     repository_ignore: Arc<dyn WatchIgnore>,
     backend_ready: Arc<AtomicBool>,
     policy: RecursivePolicy,
@@ -70,8 +111,6 @@ pub(crate) struct RecursiveStarted<W> {
 
 impl<W: WatchHandle> RecursiveStarted<W> {
     pub(crate) fn mark_ready(&self) {
-        // Keep the startup channel for pre-ready handoff, then route ordinary
-        // events directly on the backend callback thread once ready.
         self.backend_ready.store(true, Ordering::Release);
     }
 
@@ -85,7 +124,7 @@ impl<W: WatchHandle> RecursiveStarted<W> {
                         &self.registry,
                         self.repository_ignore.as_ref(),
                         &mut self.watcher,
-                        &mut self.watched,
+                        &mut self.control_watches,
                         self.policy,
                         event,
                     )
@@ -120,41 +159,70 @@ where
     let backend_ready = Arc::new(AtomicBool::new(false));
     let ordered_driver_delivery = Arc::new(AtomicBool::new(false));
 
-    let handler = RecursiveEventHandler {
+    let mut handler = RecursiveEventHandler {
         backend_ready: backend_ready.clone(),
         ordered_driver_delivery,
         startup_sender: send_file_events,
+        cookie_dir: cookie_dir.clone(),
         readiness_cookie: cookie_dir.join_component(READINESS_COOKIE_NAME),
         watch_root: watch_root.clone(),
         registry: registry.clone(),
         repository_ignore: repository_ignore.clone(),
         watch_ancestors: policy.watch_ancestors,
+        control_sync: None,
     };
 
     let task_root = watch_root.clone();
     let task_ignore = repository_ignore.clone();
+    let control_handler = handler.clone();
     let task = tokio::task::spawn_blocking(move || {
-        let mut watcher = make_watcher(handler)?;
-        watcher.watch_path(task_root.as_std_path(), RecursiveMode::Recursive)?;
-
-        let mut watched = HashSet::new();
-        add_control_watches(
-            task_root.as_std_path(),
-            &task_ignore.control_paths(),
-            &mut watcher,
-            &mut watched,
-            false,
-            policy.allow_control_parent,
-        )?;
+        let (mut watcher, control_watches) = match policy.control_watch {
+            ControlWatchPolicy::ParentDirectories { allow_parent } => {
+                let mut watcher = make_watcher(handler)?;
+                watcher.watch_path(task_root.as_std_path(), RecursiveMode::Recursive)?;
+                let mut watched = HashSet::new();
+                add_control_watches(
+                    task_root.as_std_path(),
+                    &task_ignore.control_paths(),
+                    &mut watcher,
+                    &mut watched,
+                    false,
+                    allow_parent,
+                )?;
+                (
+                    watcher,
+                    ControlWatches::ParentDirectories {
+                        watched,
+                        allow_parent,
+                    },
+                )
+            }
+            ControlWatchPolicy::ExactPaths { poll_interval } => {
+                let paths =
+                    external_control_paths(task_root.as_std_path(), &task_ignore.control_paths());
+                let control_watcher = ControlFileWatcher::new(
+                    paths,
+                    poll_interval,
+                    control_handler,
+                )
+                .map_err(|error| {
+                    WatchError::Setup(format!("failed to start Git control watcher: {error}"))
+                })?;
+                handler.control_sync = Some(control_watcher.sync_handle());
+                let mut watcher = make_watcher(handler)?;
+                watcher.watch_path(task_root.as_std_path(), RecursiveMode::Recursive)?;
+                (watcher, ControlWatches::ExactPaths(control_watcher))
+            }
+        };
 
         if policy.watch_ancestors {
             ancestors::watch_parents(&task_root, &mut watcher)?;
         }
 
-        Ok::<_, WatchError>((watcher, watched))
+        Ok::<_, WatchError>((watcher, control_watches))
     });
 
-    let (watcher, watched) = task.await.map_err(|error| {
+    let (watcher, control_watches) = task.await.map_err(|error| {
         WatchError::Setup(format!("file-watcher startup task failed: {error}"))
     })??;
 
@@ -171,7 +239,7 @@ where
         watch_root,
         recv_file_events,
         registry,
-        watched,
+        control_watches,
         repository_ignore,
         backend_ready,
         policy,
@@ -233,9 +301,6 @@ pub(crate) fn dispatch_event(
                 .any(|path| repository_ignore.should_refresh(path))
         });
         if requires_driver {
-            // Refreshing WatchIgnore can spawn Git and walk the worktree.
-            // Backend callback threads only classify control events and hand
-            // them to the async driver; ordinary bursts remain direct.
             ordered_driver_delivery.store(true, Ordering::Release);
             let _ = startup_sender.send(event);
         } else {
@@ -246,9 +311,6 @@ pub(crate) fn dispatch_event(
             .as_ref()
             .is_ok_and(|event| is_cookie_event(event, readiness_cookie));
         if startup_sender.send(event).is_ok() && establishes_readiness {
-            // Event handlers are invoked in backend order. Publishing only
-            // after the cookie is queued keeps pre-ready events on the startup
-            // channel while allowing the next callback to route directly.
             backend_ready.store(true, Ordering::Release);
         }
     }
@@ -271,12 +333,12 @@ fn route_direct_event(
     }
 }
 
-pub(crate) async fn route_driver_event<W: WatchHandle>(
+async fn route_driver_event<W: WatchHandle>(
     watch_root: &AbsoluteSystemPath,
     registry: &SubscriptionRegistry,
     repository_ignore: &dyn WatchIgnore,
     watcher: &mut W,
-    watched: &mut HashSet<PathBuf>,
+    control_watches: &mut ControlWatches,
     policy: RecursivePolicy,
     event: EventResult,
 ) -> Result<(), WatchError> {
@@ -289,18 +351,39 @@ pub(crate) async fn route_driver_event<W: WatchHandle>(
                     WatchError::Setup(format!("repository ignore refresh task failed: {error}"))
                 })?;
             if let Some(previous_controls) = refresh.previous_controls.as_deref() {
-                reconcile_control_watches(
-                    watch_root.as_std_path(),
-                    previous_controls,
-                    &repository_ignore.control_paths(),
-                    watcher,
-                    watched,
-                    false,
-                    policy.allow_control_parent,
-                    |path| {
-                        is_ordinary_owner(watch_root.as_std_path(), path, policy.watch_ancestors)
-                    },
-                )?;
+                let current_controls = repository_ignore.control_paths();
+                match control_watches {
+                    ControlWatches::ParentDirectories {
+                        watched,
+                        allow_parent,
+                    } => {
+                        reconcile_control_watches(
+                            watch_root.as_std_path(),
+                            previous_controls,
+                            &current_controls,
+                            watcher,
+                            watched,
+                            false,
+                            *allow_parent,
+                            |path| {
+                                is_ordinary_owner(
+                                    watch_root.as_std_path(),
+                                    path,
+                                    policy.watch_ancestors,
+                                )
+                            },
+                        )?;
+                    }
+                    ControlWatches::ExactPaths(control_watcher) => {
+                        let desired =
+                            external_control_paths(watch_root.as_std_path(), &current_controls);
+                        control_watcher.reconcile(desired).map_err(|error| {
+                            WatchError::Setup(format!(
+                                "failed to reconcile Git control watcher: {error}"
+                            ))
+                        })?;
+                    }
+                }
             }
 
             if policy.watch_ancestors {

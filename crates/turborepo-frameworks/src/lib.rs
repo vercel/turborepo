@@ -87,7 +87,11 @@ fn get_frameworks() -> Result<&'static [Framework], &'static serde_json::Error> 
 }
 
 impl Matcher {
-    pub fn test(&self, declarations: PackageExternalDeclarations<'_>, is_monorepo: bool) -> bool {
+    pub(crate) fn test(
+        &self,
+        declarations: PackageExternalDeclarations<'_>,
+        is_monorepo: bool,
+    ) -> bool {
         let has_dep = |dep: &str| -> bool {
             declarations.iter().any(|declaration| {
                 let kind_matches = if is_monorepo {
@@ -429,8 +433,7 @@ mod tests {
         };
 
         use turborepo_repository::{
-            package_graph::{PackageGraph, PackageName},
-            package_manager::PackageManager,
+            package_graph::PackageName, package_manager::JsPackageManager,
             test_support::StaticPackageDiscovery,
         };
 
@@ -466,11 +469,11 @@ mod tests {
         })
         .collect();
         let mut build = std::pin::pin!(
-            PackageGraph::builder(
+            turborepo_javascript::graph_builder(
                 root.try_into().expect("absolute root"),
                 PackageJson::default()
             )
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(manifests))
             .without_external_dependencies()
             .build()

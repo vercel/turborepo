@@ -324,7 +324,6 @@ ruleTester.run(RULES.noUndeclaredEnvVars, rule, {
   ]
 });
 
-// Test that eslint-plugin-turbo does not crash when turbo.json has no tasks/pipeline key
 const emptyTasksCwd = path.join(
   __dirname,
   "../../../../__fixtures__/configs/empty-tasks"
@@ -356,7 +355,6 @@ emptyTasksRuleTester.run(
   }
 );
 
-// Test that the `global` block is read when `futureFlags.globalConfiguration` is enabled
 const globalConfigurationCwd = path.join(
   __dirname,
   "../../../../__fixtures__/configs/global-configuration"
@@ -405,8 +403,6 @@ globalConfigurationRuleTester.run(
   }
 );
 
-// Test that an env wildcard pattern that fails to match does not explore every
-// wildcard split of the key
 const wildcardCwd = path.join(
   __dirname,
   "../../../../__fixtures__/configs/wildcard-matching"
@@ -415,8 +411,6 @@ const wildcardOptions = () => ({
   options: [{ cwd: wildcardCwd }]
 });
 
-// A backtracking matcher needs seconds to fail these keys against the
-// fixture's `*A*A*A*A*A*A*A*A*A*A*B` and `*A*A*A*A*A*A*A*A*A*A*C` patterns.
 const wildcardAdversarialKey = (suffix: string) => `${suffix}${"A".repeat(36)}`;
 const wildcardMatchingKey = (suffix: string) => `${"A".repeat(10)}${suffix}`;
 

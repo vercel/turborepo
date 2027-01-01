@@ -32,7 +32,6 @@ export class TelemetryClient {
   config: TelemetryConfig;
 
   constructor({ api, packageInfo, config, opts }: Args) {
-    // build the telemetry api url with the given base
     const telemetryApi = new URL(ENDPOINT, api);
     this.api = telemetryApi.toString();
     this.packageInfo = packageInfo;
@@ -54,14 +53,10 @@ export class TelemetryClient {
     await Promise.all(this.eventBatches);
   }
 
-  /**
-   * Flushes the telemetry events by sending them to the server.
-   */
   private flushEvents() {
     const batch = this.events.splice(0, this.batchSize);
 
     if (this.config.isEnabled()) {
-      // track the promises on the class
       this.eventBatches.push(
         got.post(this.api, {
           timeout: this.timeout,
@@ -76,13 +71,6 @@ export class TelemetryClient {
     }
   }
 
-  /**
-   * Method that tracks the given key value pair.
-   *
-   * NOTE: This is intentionally private to prevent misuse.
-   * All tracking should be done through the public methods.
-   * If a new event is needed, a new public method should be created.
-   */
   protected track({
     key,
     value,
@@ -113,7 +101,6 @@ export class TelemetryClient {
     if (this.config.isEnabled()) {
       this.events.push({ package: event });
 
-      // flush if we have enough events
       if (this.events.length >= this.batchSize) {
         this.flushEvents();
       }
@@ -122,9 +109,6 @@ export class TelemetryClient {
     return event;
   }
 
-  /**
-   * Closes the client and flushes any pending requests.
-   */
   async close(): Promise<void> {
     while (this.hasPendingEvents()) {
       this.flushEvents();
@@ -174,10 +158,6 @@ export class TelemetryClient {
       value
     });
   }
-
-  ///////////////////
-  // SHARED EVENTS //
-  //////////////////
 
   trackCommandStatus({
     command,

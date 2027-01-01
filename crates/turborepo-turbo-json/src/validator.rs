@@ -56,7 +56,6 @@ impl Validator {
     /// Future flags can enable or disable certain validation rules based on
     /// feature flags defined in the root turbo.json.
     pub fn with_future_flags(self, _future_flags: crate::FutureFlags) -> Self {
-        // Currently a no-op, but allows for future extension
         self
     }
 
@@ -83,10 +82,6 @@ impl Validator {
         package_name: &PackageName,
         turbo_json: &TurboJson,
     ) -> Vec<Error> {
-        // Check if this is the root turbo.json based on its path.
-        // This can happen when a workspace includes "." as a package. In that
-        // case, the root turbo.json would be loaded for that package but should
-        // still be validated with root schema.
         let is_root_turbo_json = turbo_json.is_root_config();
         let validations = match package_name {
             PackageName::Root => ROOT_VALIDATIONS,
@@ -153,13 +148,12 @@ pub fn validate_extends(_validator: &Validator, turbo_json: &TurboJson) -> Vec<E
             text: NamedSource::new(path, text),
         }];
     }
-    // Root must always be first when extending from multiple packages
     if let Some(package_name) = turbo_json
         .extends
         .first()
         .filter(|name| *name != ROOT_PKG_NAME)
     {
-        let _ = package_name; // Used for the filter condition
+        let _ = package_name;
         let path = turbo_json.path().map_or("turbo.json", |p| p.as_ref());
 
         let (span, text) = match turbo_json.text() {
@@ -170,7 +164,6 @@ pub fn validate_extends(_validator: &Validator, turbo_json: &TurboJson) -> Vec<E
             }
             None => (None, String::new()),
         };
-        // Root needs to be first
         return vec![Error::ExtendsRootFirst {
             span,
             text: NamedSource::new(path, text),
@@ -189,14 +182,11 @@ pub fn validate_with_has_no_topo(_validator: &Validator, turbo_json: &TurboJson)
         .tasks
         .values()
         .flat_map(|definition| {
-            definition.with.iter().flatten().filter_map(|with_task| {
-                if with_task.starts_with(TOPOLOGICAL_PIPELINE_DELIMITER) {
-                    let (span, text) = with_task.span_and_text("turbo.json");
-                    Some(Error::InvalidTaskWith { span, text })
-                } else {
-                    None
-                }
-            })
+            definition
+                .with
+                .iter()
+                .flatten()
+                .filter_map(|with_task| crate::processed::parse_with_entry(with_task.clone()).err())
         })
         .collect()
 }
@@ -304,19 +294,16 @@ mod tests {
     #[test]
     fn test_validator_new() {
         let _validator = Validator::new();
-        // Just verify it can be created
     }
 
     #[test]
     fn test_validator_default() {
         let _validator = Validator::default();
-        // Just verify default works
     }
 
     #[test]
     fn test_validator_with_future_flags() {
         let _validator = Validator::new().with_future_flags(crate::FutureFlags::default());
-        // Just verify the builder pattern works
     }
 
     #[test]
@@ -326,8 +313,6 @@ mod tests {
 
     #[test]
     fn test_command_map_rejected_in_scoped_positions() {
-        // Root turbo.json: a package-scoped key already determines the
-        // toolchain, so the map form is noise.
         let raw = crate::RawRootTurboJson::parse(
             r#"{"tasks":{"web#test":{"command":{"javascript":["vitest"]}}}}"#,
             "turbo.json",
@@ -343,7 +328,6 @@ mod tests {
             "got: {errors:?}"
         );
 
-        // Package Configurations scope every task to one package.
         let raw = RawPackageTurboJson::parse(
             r#"{"extends":["//"],"tasks":{"test":{"command":{"javascript":["vitest"]}}}}"#,
             "apps/web/turbo.json",
@@ -375,8 +359,6 @@ mod tests {
 
     #[test]
     fn test_command_valid_positions_pass() {
-        // Unscoped root map + scoped root opt-out + unscoped root argv: all
-        // legal.
         let raw = crate::RawRootTurboJson::parse(
             r#"{"tasks":{
                 "test":{"command":{"javascript":["vitest"]}},
@@ -390,7 +372,6 @@ mod tests {
         let errors = Validator::new().validate_turbo_json(&PackageName::Root, &turbo_json);
         assert!(errors.is_empty(), "got: {errors:?}");
 
-        // Package Configuration opt-out: the natural home.
         let raw = RawPackageTurboJson::parse(
             r#"{"extends":["//"],"tasks":{"test":{"command":null}}}"#,
             "apps/web/turbo.json",
@@ -464,5 +445,20 @@ mod tests {
         let turbo_json = TurboJson::try_from(RawTurboJson::from(raw)).unwrap();
         let errors = Validator::new().validate_turbo_json(&PackageName::from("web"), &turbo_json);
         assert!(errors.is_empty(), "got: {errors:?}");
+    }
+
+    #[test]
+    fn test_with_topological_prefix_rejected_for_unselected_tasks() {
+        let raw = crate::RawRootTurboJson::parse(
+            r#"{"tasks":{"build":{},"dev":{"with":["^build"]}}}"#,
+            "turbo.json",
+        )
+        .unwrap();
+        let turbo_json = TurboJson::try_from(RawTurboJson::try_from(raw).unwrap()).unwrap();
+        let errors = Validator::new().validate_turbo_json(&PackageName::Root, &turbo_json);
+        assert!(
+            matches!(errors.as_slice(), [Error::InvalidTaskWith { .. }]),
+            "got: {errors:?}"
+        );
     }
 }

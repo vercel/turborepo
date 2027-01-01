@@ -13,7 +13,6 @@ import { GeneratorError } from "./utils/error";
 
 const notifyUpdate = createNotifyUpdate({ packageInfo: cliPkg });
 
-// Support http proxy vars
 const agent = new ProxyAgent();
 http.globalAgent = agent;
 https.globalAgent = agent;
@@ -52,7 +51,7 @@ turboGenCli
       "Arguments passed directly to generator"
     ).default([])
   )
-  .action(run);
+  .action((generatorName, opts) => run(generatorName, opts));
 
 turboGenCli
   .command("workspace")
@@ -108,7 +107,7 @@ In this case, you must specify the path to the example separately:
       "Do not filter available dependencies by the workspace type"
     ).default(false)
   )
-  .action(workspace);
+  .action((opts) => workspace(opts));
 
 turboGenCli
   .command("raw", { hidden: true })
@@ -120,7 +119,6 @@ turboGenCli
   .parseAsync()
   .then(() => notifyUpdate())
   .catch(async (error) => {
-    // User pressed Ctrl+C — exit silently.
     if (error?.name === "ExitPromptError") {
       process.exit(0);
     }

@@ -41,35 +41,25 @@ pub fn walk(root: &Path, out_dir: &Path, threads: usize) -> Vec<String> {
     split(walk_stamped(root, out_dir, threads).0).0
 }
 
-/// (2: the list holds the symbolic links too; 3: `.ignore` files are not
-/// obeyed.)
 const MAGIC: &[u8; 8] = b"DTWALK3\n";
 
-/// What a symbolic link's path starts with in the list a walk makes and its
-/// cache holds: a link is no file of the walk (it is not followed, and what it
-/// leads to is reached through resolution), and it is an entry of the tree
-/// ([`Walk::links`]). No path has a NUL.
 const LINK: char = '\0';
 
-/// The files and the symbolic links of a walk's list (both sorted).
 fn split(entries: Vec<String>) -> (Vec<String>, Vec<String>) {
     let (links, files): (Vec<String>, Vec<String>) =
         entries.into_iter().partition(|e| e.starts_with(LINK));
     let links = links.into_iter().map(|l| l[1..].to_owned()).collect();
     (files, links)
 }
-/// Ignore files whose stat is part of the walk stamp.
 const IGNORE_FILES: &[&str] = &[".gitignore"];
 
 fn mtime_ns(m: &std::fs::Metadata) -> i128 {
     m.mtime() as i128 * 1_000_000_000 + m.mtime_nsec() as i128
 }
 
-/// Directory mtimes and ignore-file stamps of one walk.
 #[derive(Default)]
 struct Stamp {
     dirs: Vec<(String, i128)>,
-    /// `(path, mtime_ns, size)`; `size` -1 for a missing file.
     files: Vec<(String, i128, i64)>,
 }
 
@@ -97,17 +87,27 @@ pub struct Walk {
 
 /// A digest identifying the current walk cache file, if any.
 pub fn cache_token(out_dir: &Path) -> Option<u128> {
-    std::fs::read(crate::cache_dir(out_dir).join(crate::cache_file::WALK))
+    cache_token_in(&out_dir.join("cache"))
+}
+
+pub(crate) fn cache_token_in(cache_dir: &Path) -> Option<u128> {
+    std::fs::read(cache_dir.join(crate::cache_file::WALK))
         .ok()
         .map(|b| xxhash_rust::xxh3::xxh3_128(&b))
 }
 
 /// [`walk`], reusing the previous result when no directory changed (see the
-/// module docs). When some did (and no ignore file changed), only the changed
-/// directories and their ancestors are listed again; every other directory's
-/// subtree comes from the cache.
+/// module docs).
 pub fn walk_cached(root: &Path, out_dir: &Path, threads: usize) -> Walk {
-    let cache = crate::cache_dir(out_dir).join(crate::cache_file::WALK);
+    walk_cached_in(root, out_dir, &out_dir.join("cache"), threads)
+}
+
+/// [`walk_cached`] with the walk cache in `cache_dir` (which is not always
+/// below `out_dir`). When some directories changed (and no ignore file
+/// changed), only the changed directories and their ancestors are listed again;
+/// every other directory's subtree comes from the cache.
+pub fn walk_cached_in(root: &Path, out_dir: &Path, cache_dir: &Path, threads: usize) -> Walk {
+    let cache = cache_dir.join(crate::cache_file::WALK);
     let old = std::fs::read(&cache).ok();
     let mut incremental = None;
     if let Some(bytes) = &old
@@ -168,7 +168,7 @@ pub fn walk_cached(root: &Path, out_dir: &Path, threads: usize) -> Walk {
         turborepo_stdio::stderrln!("walk cache: not trusted (recent directories {recent:?})");
     }
     if trusted {
-        crate::create_cache_dir(out_dir);
+        crate::create_cache_dir(out_dir, cache_dir);
         let _ = crate::write_atomic(&cache, &encode(root, &stamp, &files));
     } else {
         let _ = std::fs::remove_file(&cache);
@@ -191,9 +191,6 @@ pub fn walk_cached(root: &Path, out_dir: &Path, threads: usize) -> Walk {
     }
 }
 
-/// Directories whose listing may differ between two walks (sorted), or `None`
-/// if an ignore file both walks obeyed changed (the walked set itself may
-/// differ in unstamped ways).
 fn changed_dirs(old: &Stamp, new: &Stamp) -> Option<Vec<String>> {
     let old_files: std::collections::HashMap<&str, (i128, i64)> = old
         .files
@@ -207,7 +204,6 @@ fn changed_dirs(old: &Stamp, new: &Stamp) -> Option<Vec<String>> {
             return None;
         }
     }
-    // Both lists are sorted by path.
     let mut out = Vec::new();
     let (mut i, mut j) = (0, 0);
     while i < old.dirs.len() || j < new.dirs.len() {
@@ -243,14 +239,11 @@ fn changed_dirs(old: &Stamp, new: &Stamp) -> Option<Vec<String>> {
     Some(out)
 }
 
-/// The stamps of a walk cache written for `root` (not checked against the
-/// tree).
 fn load_stamp(bytes: &[u8], root: &Path) -> Option<Stamp> {
     let (_, mut r) = open_cache(bytes, root)?;
     read_stamp(&mut r)
 }
 
-/// Checks a walk cache's magic, checksum and root; a reader after the root.
 fn open_cache<'a>(bytes: &'a [u8], root: &Path) -> Option<(&'a [u8], Reader<'a>)> {
     if bytes.len() < 16 || &bytes[..8] != MAGIC {
         return None;
@@ -338,8 +331,6 @@ impl Reader<'_> {
     }
 }
 
-/// The stamps and files of a walk cache written for `root` (not checked against
-/// the tree).
 fn load_cache(bytes: &[u8], root: &Path) -> Option<(Stamp, Vec<String>)> {
     let (_, mut r) = open_cache(bytes, root)?;
     let st = read_stamp(&mut r)?;
@@ -351,8 +342,6 @@ fn load_cache(bytes: &[u8], root: &Path) -> Option<(Stamp, Vec<String>)> {
     Some((st, files))
 }
 
-/// A repository path for a debug line. Control characters are escaped so the
-/// path stays on that line. The walk's file list keeps the original spelling.
 fn one_line(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -365,10 +354,6 @@ fn one_line(text: &str) -> String {
     out
 }
 
-/// The cached walk's directories whose mtime changed (or that are gone),
-/// sorted; `None` if an ignore file changed. A missing ignore file in a walked
-/// directory needs no `stat` while that directory keeps its mtime (adding a
-/// file changes it); in a changed directory it is checked.
 fn check(st: &Stamp, root: &Path) -> Option<Vec<String>> {
     let abs = |p: &str| -> PathBuf {
         if p.is_empty() {
@@ -410,7 +395,6 @@ fn check(st: &Stamp, root: &Path) -> Option<Vec<String>> {
     files_ok.then_some(changed)
 }
 
-/// The walk's builder, shared by full and incremental walks.
 fn builder(root: &Path, threads: usize) -> WalkBuilder {
     let mut b = WalkBuilder::new(root);
     b.hidden(false)
@@ -425,9 +409,6 @@ fn builder(root: &Path, threads: usize) -> WalkBuilder {
     b
 }
 
-/// Stamps of the ignore files the walk could have obeyed in `dirs`: present
-/// ones and the missing candidates in each directory, plus `.git/info/exclude`
-/// (with `exclude`).
 fn ignore_stamps<'a>(
     root: &Path,
     dirs: impl Iterator<Item = &'a str>,
@@ -457,12 +438,6 @@ fn ignore_stamps<'a>(
         .collect()
 }
 
-/// The walk after `changed` directories of the cached walk `old` changed (no
-/// ignore file did): directories that changed, their ancestors and new
-/// directories are listed again; any other directory the walk reaches keeps its
-/// cached subtree (it and every directory below it kept their mtimes, so they
-/// list the same entries, and the ignore rules that apply to them are
-/// unchanged).
 fn walk_incremental(
     root: &Path,
     out_dir: &Path,
@@ -490,7 +465,6 @@ fn walk_incremental(
     let pruned_out = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
     let mut b = builder(root, threads);
     {
-        // `filter_entry` takes a 'static closure: it owns its copies.
         let out_dir = out_dir.to_path_buf();
         let root = root.to_path_buf();
         let old_dirs: std::collections::HashSet<String> =
@@ -547,7 +521,6 @@ fn walk_incremental(
     });
     let pruned = std::mem::take(&mut *pruned_out.lock().unwrap_or_else(|e| e.into_inner()));
     let pruned: std::collections::HashSet<String> = pruned.into_iter().collect();
-    // Whether a repo-relative path is a kept directory or lies below one.
     let kept = |p: &str| -> bool {
         let mut q = p;
         loop {
@@ -576,7 +549,6 @@ fn walk_incremental(
     st.dirs
         .extend(old.dirs.iter().filter(|(d, _)| kept(d)).cloned());
     st.dirs.sort_unstable();
-    // Ignore stamps: fresh for the listed directories, cached for the kept ones.
     st.files = ignore_stamps(root, fresh.iter().map(String::as_str), true);
     st.files.extend(
         old.files
@@ -637,9 +609,6 @@ fn walk_stamped(root: &Path, out_dir: &Path, threads: usize) -> (Vec<String>, St
         files: Vec::new(),
     };
     st.dirs.sort_unstable();
-    // Every ignore file the walk could have obeyed: present ones (in the list or
-    // not) and the missing candidates in each walked directory, plus
-    // `.git/info/exclude`.
     st.files = ignore_stamps(root, st.dirs.iter().map(|(d, _)| d.as_str()), true);
     st.files.sort_unstable();
     (files, st)
@@ -667,15 +636,12 @@ mod tests {
             "node_modules/x/index.js",
             ".github/actions/a.js",
             ".turbotrace/store/k",
-            // A graph directory of another build, deeper in the tree.
             "src/.turbotrace/graph.json",
         ] {
             std::fs::create_dir_all(r.join(f).parent().unwrap()).unwrap();
             std::fs::write(r.join(f), "").unwrap();
         }
         std::fs::write(r.join(".gitignore"), "dist/\n").unwrap();
-        // Symbolic links are no files of the walk, and it does not follow them: to a
-        // directory, to a file, to nothing, and one that an ignore rule covers.
         for (target, link) in [
             ("src", "linked"),
             ("../a.ts", "src/link.ts"),
@@ -689,8 +655,6 @@ mod tests {
             files,
             [".github/actions/a.js", ".gitignore", "a.ts", "src/b.ts"]
         );
-        // They are entries of the tree, kept with the cached walk (the second walk, and
-        // the third that lists `src` again and keeps the rest).
         let out = r.join(".turbotrace");
         for round in 0..3 {
             if round == 2 {
@@ -706,8 +670,6 @@ mod tests {
         }
     }
 
-    /// A `.ignore` file hides nothing from the walk (git and the test runners
-    /// do not read it), a `.gitignore` next to it does.
     #[test]
     fn does_not_obey_dot_ignore_files() {
         let t = tempfile::tempdir().unwrap();
@@ -740,7 +702,6 @@ mod tests {
         let out = r.join(".turbotrace");
         std::fs::create_dir_all(r.join("src")).unwrap();
         std::fs::write(r.join("src/a.ts"), "").unwrap();
-        // Make the directories old enough to be trusted.
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
         let set_old = |p: &Path| {
             std::fs::File::open(p).unwrap().set_modified(old).unwrap();
@@ -751,7 +712,6 @@ mod tests {
         assert!(w.unchanged.is_none());
         assert_eq!(w.files, ["src/a.ts"]);
         assert_eq!(w.dirs, ["", "src"]);
-        // `.turbotrace/cache` was created inside the root: refresh the root's mtime.
         set_old(r);
         let _ = walk_cached(r, &out, 2);
         let w = walk_cached(r, &out, 2);
@@ -764,7 +724,6 @@ mod tests {
         let w = walk_cached(r, &out, 2);
         assert!(w.unchanged.is_none());
         assert_eq!(w.files, ["src/a.ts", "src/b.ts"]);
-        // Compared with the previous cache: only `src` lists differently.
         assert_eq!(w.prev, token);
         assert_eq!(w.changed, ["src"]);
         set_old(&r.join("src"));
@@ -772,7 +731,6 @@ mod tests {
         std::fs::write(r.join(".gitignore"), "src/b.ts\n").unwrap();
         let w = walk_cached(r, &out, 2);
         assert_eq!(w.files, [".gitignore", "src/a.ts"]);
-        // A new ignore file: `src` lists differently without an mtime change.
         assert!(w.prev.is_none());
     }
 
@@ -787,7 +745,6 @@ mod tests {
         };
         for f in [
             "a/x.ts",
-            // A sibling that sorts between `a/b` and `a/b/...` (`-` < `/`).
             "a/b-x/v.ts",
             "a/b.d/u.ts",
             "a/b/y.ts",
@@ -829,29 +786,23 @@ mod tests {
             assert_eq!(w.dirs, dirs);
             w
         };
-        // A file added next to `a/b`, `a/b-x` and `a/b.d`: all three subtrees are kept.
         let w = step(&|| put("a/new.ts"));
         assert_eq!(w.changed, ["a"]);
         assert!(w.files.contains(&"a/b/c/d/w.ts".to_string()));
-        // A file added deep down: only that directory and its ancestors are listed
-        // again.
         let w = step(&|| put("a/b/c/new.ts"));
         assert_eq!(w.changed, ["a/b/c"]);
-        // A directory removed, another added with nested content.
         let w = step(&|| {
             std::fs::remove_dir_all(r.join("e/f")).unwrap();
             put("e/n/o/p.ts");
             put("q/r/s.ts");
         });
         assert!(w.dirs.contains(&"e/n/o".to_string()) && !w.dirs.contains(&"e/f".to_string()));
-        // A new ignore file in a changed directory hides an unchanged subdirectory.
         let w = step(&|| std::fs::write(r.join("a/.gitignore"), "b/\n").unwrap());
         assert!(
             !w.files.iter().any(|f| f.starts_with("a/b/")),
             "{:?}",
             w.files
         );
-        // An edited ignore file brings it back.
         step(&|| std::fs::write(r.join("a/.gitignore"), "nothing\n").unwrap());
     }
 }

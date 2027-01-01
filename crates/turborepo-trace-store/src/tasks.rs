@@ -37,8 +37,8 @@ use std::{
 };
 
 use turborepo_trace_core::{
-    AnalyzedEdge, Edge, FileAnalysis, Phase, RefFlags, RefKind, Span, Target, Tracer, Uncertainty,
-    UncertaintyKind, fsx,
+    AnalyzedEdge, Edge, EdgeMark, FileAnalysis, Phase, RefFlags, RefKind, Span, Target, Tracer,
+    Uncertainty, UncertaintyKind,
     glob::{Glob, is_glob, matches},
     record::{self, Observations},
 };
@@ -65,8 +65,6 @@ pub const PART_LANG: &str = "task-part";
 /// Version of the task integration, part of the options digest.
 pub const TASKS_VERSION: &str = "tasks-27";
 
-/// The task workspace of one build, with name and root indexes for dependency
-/// closures.
 pub(crate) struct TaskGraph {
     pub ws: TaskWorkspace,
     by_name: HashMap<String, usize>,
@@ -77,16 +75,14 @@ impl TaskGraph {
         repo: &Path,
         ws: &Workspace,
         manifests: &crate::smallfiles::SmallFiles,
+        model: turborepo_trace_core::repo::Model,
     ) -> Self {
-        // Unrecorded: each package's own manifest is part of its key, and what other
-        // manifests contribute to task resolution is keyed explicitly (dependency
-        // closures, config inputs). Read through the build's manifest cache
-        // (already read by discovery).
         let read = |p: &Path| -> Option<serde_json::Value> {
             serde_json::from_slice(&manifests.read(p)?).ok()
         };
-        let ws =
+        let mut ws =
             TaskWorkspace::from_roots_with(repo, ws.packages.iter().map(|p| p.root.clone()), &read);
+        ws.model = model;
         let mut by_name = HashMap::new();
         for (i, p) in ws.packages.iter().enumerate() {
             if let Some(n) = &p.name {
@@ -96,8 +92,6 @@ impl TaskGraph {
         TaskGraph { ws, by_name }
     }
 
-    /// The package with name `name`, else root `name` (as
-    /// [`TaskWorkspace::package`]).
     fn package_ix(&self, name: &str) -> Option<usize> {
         if let Some(&i) = self.by_name.get(name) {
             return Some(i);
@@ -109,10 +103,6 @@ impl TaskGraph {
             .ok()
     }
 
-    /// The workspace packages the package at `rel` depends on transitively
-    /// (excluding itself), sorted by root:
-    /// [`TaskWorkspace::transitive_deps`] with hash lookups.
-    /// `None` if `rel` is not a package.
     pub(crate) fn closure(&self, rel: &str) -> Option<Vec<usize>> {
         let own = self
             .ws
@@ -134,26 +124,18 @@ impl TaskGraph {
                 todo.extend(self.ws.packages[i].deps.iter().map(String::as_str));
             }
         }
-        // Packages are sorted by root.
         out.sort_unstable();
         out.dedup();
         Some(out)
     }
 }
 
-/// Whether a walked file is a third-party package's file (the target
-/// classification of [`crate::build`] links it to the package, not by path).
 pub(crate) type ThirdPartyFn<'a> = &'a (dyn Fn(&Path) -> bool + Sync);
 
-/// The members of one hub that keep stored edges (third-party files), per
-/// distinct membership `(dir, pattern, excludes)`.
 type HubMemo = std::sync::Mutex<HashMap<HubKey, std::sync::Arc<Vec<PathBuf>>>>;
 
-/// A membership hub's identity: `(directory (absolute), pattern, excludes, own
-/// files only)`.
 type HubKey = (PathBuf, String, Vec<String>, bool);
 
-/// [`HubKey`] by reference.
 struct HubView<'a> {
     dir: &'a Path,
     pattern: &'a str,
@@ -161,70 +143,35 @@ struct HubView<'a> {
     own: bool,
 }
 
-/// Paths to look up for a task entry, input, or config, plus a truncation
-/// reason when a written absolute path exceeded the elsewhere budget.
 #[derive(Default)]
 struct NamedPaths {
     paths: Vec<(PathBuf, Option<String>)>,
     truncated: Option<String>,
 }
 
-/// Task discovery for one build.
 pub(crate) struct Tasks<'a> {
     tracer: &'a Tracer,
     repo: &'a Path,
-    /// Walked files, repo-relative, sorted.
     files: &'a [String],
     graph: &'a TaskGraph,
     ws: &'a TaskWorkspace,
     third_party: ThirdPartyFn<'a>,
     hub_memo: HubMemo,
-    /// [`Tasks::hub_state`] per hub.
     hub_states: std::sync::Mutex<HashMap<HubKey, u128>>,
-    /// [`Tasks::third_party_files`].
     third_party_files: std::sync::OnceLock<Vec<String>>,
-    /// The package roots, for hubs of a package's own files ([`crate::own`]).
     nested: crate::own::Nested,
 }
 
-/// A package's tasks as pseudo-file analyses (path relative to the package
-/// root, analysis) and records (with `file` relative to the first pseudo-file;
-/// the caller offsets it).
 pub(crate) struct PackageTasks {
     pub files: Vec<(String, FileAnalysis, &'static str)>,
     pub recs: Vec<TaskRec>,
-    /// Package roots whose dependency closure the tasks resolved
-    /// ([`crate::shard::Shard::dep_closures`]), sorted.
     pub dep_closures: Vec<String>,
-    /// Membership hubs: the pseudo-file path (relative to the package root) and
-    /// the record (its `file` is set by the caller).
     pub hubs: Vec<(String, crate::shard::HubRec)>,
-    /// Task parts: the pseudo-file path (relative to the package root) and the
-    /// record (its `file` is set by the caller).
     pub parts: Vec<(String, crate::shard::PartRec)>,
-    /// Files whose contents key the shard without being an input of any
-    /// pseudo-file: turbo configs (the tasks' inputs are their sections,
-    /// see [`turborepo_trace_tasks::sources::turbo`]).
     pub key_reads: Vec<PathBuf>,
-    /// Key-only observations of the shard ([`crate::normalize::add_key_only`]):
-    /// what decides which tasks the package has without being an input of
-    /// one.
-    ///
-    /// - In a package where task discovery found **no task**: the listings,
-    ///   probes and reads of every task source (the `.github/workflows`
-    ///   listing, Makefile and task-file probes, the manifest), so the
-    ///   package's first task file re-keys it. With tasks, every task
-    ///   pseudo-file carries them.
-    /// - What a source computed its tasks from beyond its config files
-    ///   ([`turborepo_trace_tasks::Task::decided_by`]: the directories a Python
-    ///   project's package discovery lists, the paths it asks about). A file
-    ///   that no compiled language claims (an `__init__.py` without the Python
-    ///   language) is no entry of the shard, so this is what makes a package
-    ///   that comes or goes re-key it.
     pub discovery: Observations,
 }
 
-/// The repo-relative form of `p` (`""` for the root).
 fn repo_rel(repo: &Path, p: &Path) -> Option<String> {
     p.strip_prefix(repo)
         .ok()
@@ -273,6 +220,7 @@ impl<'a> Tasks<'a> {
                 flags: RefFlags::empty(),
                 span: Span::DUMMY,
                 spec: spec.into(),
+                mark: EdgeMark::None,
                 request: None,
                 uncertainty,
             },
@@ -281,44 +229,15 @@ impl<'a> Tasks<'a> {
         }
     }
 
-    /// `e` as a data edge ([`RefFlags::DATA`]): the task or part reads or
-    /// compiles the target as an input and does not execute it, so the
-    /// target's uncertainty does not propagate to it (changes do).
     fn data(mut e: AnalyzedEdge) -> AnalyzedEdge {
         e.edge.flags |= RefFlags::DATA;
         e
     }
 
-    /// Whether a path a task names (an entry, an input, a config) is a host
-    /// path: outside the repository and the languages' environment roots
-    /// ([`DirCache::is_host_path`]), as the program `/usr/bin/env`,
-    /// `~/.npmrc` or a file in `/tmp`. Whether it exists depends
-    /// on the machine, and it can never be a changed file: it is not looked up
-    /// and gets neither an edge nor a probe.
-    ///
-    /// [`DirCache::is_host_path`]: turborepo_trace_core::DirCache::is_host_path
     fn host(&self, p: &Path) -> bool {
         self.tracer.fs_arc().is_host_path(p)
     }
 
-    /// The paths to look up for a path that a task names (an entry, an input, a
-    /// config), each with the specifier of its edge when it is not the path
-    /// itself:
-    ///
-    /// - an absolute path that a command of the task writes out (`written`,
-    ///   [`turborepo_trace_tasks::spec::TaskSpec::written`]): the files of the
-    ///   repository that its trailing components name, the repository seen from
-    ///   another place ([`turborepo_trace_core::fs::seen_from_elsewhere`]). It
-    ///   is not looked up where it lands, also when that is inside this
-    ///   checkout: the task depends on the same files wherever the repository
-    ///   is checked out, like the script that holds the command;
-    /// - a host path ([`Tasks::host`]): nothing;
-    /// - a path inside the repository: itself.
-    ///
-    /// A path of the list that does not exist is a probe. When an absolute
-    /// written path exceeds the elsewhere budget, `truncated` carries the
-    /// reason so the caller can attach an open uncertainty to the task instead
-    /// of silently dropping the dependency.
     fn named(&self, p: &Path, written: &BTreeSet<PathBuf>) -> NamedPaths {
         if let Some(text) = p.to_str().filter(|_| written.contains(p)) {
             let seen = turborepo_trace_core::fs::seen_from_elsewhere(None, text);
@@ -326,11 +245,7 @@ impl<'a> Tasks<'a> {
                 .readings
                 .into_iter()
                 .map(|e| {
-                    let label = format!(
-                        "{}{}",
-                        turborepo_trace_core::output::ELSEWHERE_PREFIX,
-                        e.sentence(text, &e.rel)
-                    );
+                    let label = e.sentence(text, &e.rel);
                     (self.repo.join(&e.rel), Some(label))
                 })
                 .collect();
@@ -351,14 +266,6 @@ impl<'a> Tasks<'a> {
         }
     }
 
-    /// A task's `inputs` (then its `data_inputs`, flagged `true`) in an order
-    /// that does not depend on where the checkout sits: the files of the
-    /// repository by their path from the root, then the paths outside it by
-    /// their absolute path. (`TaskSpec::normalize` sorts by absolute path,
-    /// and an outside path such as `/app/notes.txt` would sort before the
-    /// checkout's files at one place and after them at another: the edges and
-    /// the shard's bytes would differ between places.) For a task whose
-    /// inputs are all inside the repository this is the order of the spec.
     fn in_place_order<'s>(
         &self,
         inputs: &'s [PathBuf],
@@ -374,9 +281,6 @@ impl<'a> Tasks<'a> {
         out
     }
 
-    /// The key that orders the paths of a task the same at every place
-    /// ([`Tasks::in_place_order`]): inside the repository the path from the
-    /// root, then outside it the absolute path.
     fn place_key<'p>(&self, p: &'p Path) -> (bool, &'p Path) {
         match p.strip_prefix(self.repo) {
             Ok(rel) => (false, rel),
@@ -384,8 +288,6 @@ impl<'a> Tasks<'a> {
         }
     }
 
-    /// `items` in the order of [`Tasks::place_key`] of `path` (stable: items of
-    /// one path keep the spec's order).
     fn by_place<'s, T>(&self, items: &'s [T], path: impl Fn(&T) -> &Path) -> Vec<&'s T> {
         let mut v: Vec<&T> = items.iter().collect();
         v.sort_by(|a, b| self.place_key(path(a)).cmp(&self.place_key(path(b))));
@@ -398,22 +300,14 @@ impl<'a> Tasks<'a> {
             .unwrap_or_else(|| p.to_string_lossy().into_owned())
     }
 
-    /// The pseudo-file path of the task part `kind` at `path`
-    /// (`#tsproject:packages/lib/tsconfig.json`): the same in every package
-    /// that has it.
     fn part_rel(&self, kind: &str, path: &Path) -> String {
         format!("#{kind}:{}", self.display(path))
     }
 
-    /// The members of hub `m` whose edges are stored: walked files that
-    /// classify as third-party, sorted. Memoized per distinct membership
-    /// (the same repo-wide hub in many packages).
     fn hub_special(&self, m: &Membership) -> std::sync::Arc<Vec<PathBuf>> {
         self.hub_special_of(&(m.dir.clone(), m.pattern.clone(), m.exclude.clone(), m.own))
     }
 
-    /// [`Tasks::hub_special`] of the hub `(directory, pattern, excludes, own
-    /// files only)`.
     fn hub_special_of(&self, key: &HubKey) -> std::sync::Arc<Vec<PathBuf>> {
         if let Some(v) = self
             .hub_memo
@@ -423,8 +317,6 @@ impl<'a> Tasks<'a> {
         {
             return std::sync::Arc::clone(v);
         }
-        // Among the walked files that are third-party files at all (usually none): a
-        // repository-wide hub does not classify every file of the repository again.
         let v: std::sync::Arc<Vec<PathBuf>> =
             std::sync::Arc::new(self.members(key, self.third_party_files()));
         self.hub_memo
@@ -435,9 +327,6 @@ impl<'a> Tasks<'a> {
             .clone()
     }
 
-    /// The listings a hub of a package's own files records instead of its
-    /// membership (`crate::own`), or `None` for any other hub: it records
-    /// `(dir, pattern)`.
     fn own_listings(
         &self,
         dir: &str,
@@ -449,19 +338,6 @@ impl<'a> Tasks<'a> {
             .then(|| self.nested.listings(dir, self.files))
     }
 
-    /// The digest of everything a shard stores that depends on **which files**
-    /// the hub `(dir, pattern, exclude, own)` matches now (`dir`
-    /// repo-relative, `""` for the root): the members whose edges are
-    /// stored ([`crate::shard::HubRec::skip`]: third-party files) and, for
-    /// a hub of a package's own files, the listings that cover them. The
-    /// rest of the member list is not in the shard: the composed graph expands
-    /// it from the snapshot's walked-file list.
-    ///
-    /// [`Tasks::package_tasks`] builds a hub's records from the same two
-    /// functions, so a shard whose hubs have this state holds the hub
-    /// records a fresh trace would write: this, not the listing, is what
-    /// the shard key covers of a listing that only hubs
-    /// reference ([`crate::shard::Shard::hub_members`]).
     pub(crate) fn hub_state(
         &self,
         dir: &str,
@@ -508,9 +384,6 @@ impl<'a> Tasks<'a> {
         d
     }
 
-    /// The walked files that are files of a third-party package (repo-relative,
-    /// sorted): vendored modules and the like. Classified once per build,
-    /// on first use.
     fn third_party_files(&self) -> &[String] {
         use rayon::prelude::*;
         crate::once::init_once(&self.third_party_files, || {
@@ -522,8 +395,6 @@ impl<'a> Tasks<'a> {
         })
     }
 
-    /// The files among `files` (walked files, repo-relative, sorted) that match
-    /// the hub `key` (absolute paths).
     fn members(&self, key: &HubKey, files: &[String]) -> Vec<PathBuf> {
         let m = HubView {
             dir: &key.0,
@@ -540,7 +411,6 @@ impl<'a> Tasks<'a> {
             format!("{dir}/")
         };
         let start = files.partition_point(|f| f.as_str() < prefix.as_str());
-        // Compiled once per membership (the root package's hubs see every walked file).
         let pat = Glob::new_lenient(m.pattern);
         let exc: Vec<Glob> = m.exclude.iter().map(|e| Glob::new_lenient(e)).collect();
         let mut out = Vec::new();
@@ -558,8 +428,6 @@ impl<'a> Tasks<'a> {
         out
     }
 
-    /// Discovers, recognizes and converts the tasks of the package rooted at
-    /// `root` (repo-relative, `""` for the root).
     pub(crate) fn package_tasks(&self, root: &str, root_abs: &Path) -> PackageTasks {
         let rel = if root.is_empty() {
             ".".to_string()
@@ -575,7 +443,6 @@ impl<'a> Tasks<'a> {
             key_reads: Vec::new(),
             discovery: Observations::default(),
         };
-        // Packages are sorted by `rel`.
         let Some(pkg) = self
             .ws
             .packages
@@ -586,12 +453,10 @@ impl<'a> Tasks<'a> {
             return out;
         };
         let frame = record::start();
-        let tasks: Vec<Task> = fsx::with_fs(self.tracer.fs_arc(), || {
-            turborepo_trace_tasks::analyze_package(self.ws, pkg, &Options::default())
-        });
+        let fs = turborepo_trace_core::Fsx::new(std::sync::Arc::clone(self.tracer.fs_arc()));
+        let tasks: Vec<Task> =
+            turborepo_trace_tasks::analyze_package_with_fs(&fs, self.ws, pkg, &Options::default());
         let shared_obs = frame.finish();
-        // Discovery re-keys the shard. Putting these in each task's `key` would
-        // incorrectly make task discovery a TypeScript project observation.
         let mut seen = std::collections::HashSet::new();
         for task in &tasks {
             out.discovery.extend_from(&task.decided_by);
@@ -609,7 +474,6 @@ impl<'a> Tasks<'a> {
         if tasks.is_empty() {
             return out;
         }
-        // Toolchain npm packages, resolved once per package.
         let mut npm_tools: BTreeSet<String> = BTreeSet::new();
         for t in &tasks {
             let part_tools = t.spec.parts.iter().flat_map(|p| p.toolchain.iter());
@@ -620,15 +484,12 @@ impl<'a> Tasks<'a> {
             }
         }
         let tool_edges = self.resolve_tools(root_abs, &npm_tools);
-        // Task parts, one per distinct (kind, path) in the package: the first task's
-        // (the same project read by another task gives the same part).
         let mut parts: BTreeMap<String, &turborepo_trace_tasks::spec::TaskPart> = BTreeMap::new();
         for t in &tasks {
             for p in &t.spec.parts {
                 parts.entry(self.part_rel(&p.kind, &p.path)).or_insert(p);
             }
         }
-        // Membership hubs.
         let mut hubs: BTreeMap<Membership, String> = BTreeMap::new();
         let task_memberships = tasks.iter().flat_map(|t| t.spec.memberships.iter());
         let part_memberships = parts.values().flat_map(|p| p.memberships.iter());
@@ -643,16 +504,11 @@ impl<'a> Tasks<'a> {
                     name.push_str(e);
                 }
                 if m.own {
-                    // The package's own files: nested packages are not members.
                     name.push_str(" (own files)");
                 }
                 format!("#members:{name}")
             });
         }
-        // Each hub's edges are the walked files below its directory that match: the
-        // composed graph expands them from the walk (`HubRec`), so only the members
-        // that classify as third-party files keep stored edges. Scanned once
-        // per distinct membership in the build, in parallel, in map order.
         let hub_files: Vec<(String, FileAnalysis, &'static str)> = {
             use rayon::prelude::*;
             let hubs: Vec<(&Membership, &String)> = hubs.iter().collect();
@@ -661,9 +517,6 @@ impl<'a> Tasks<'a> {
                 .map(|(m, hub_rel)| {
                     let path = root_abs.join(hub_rel);
                     let mut obs = Observations::default();
-                    // The own files of a package: the listings that cover them and not the
-                    // nested packages (`crate::own`). What the hub's records take from the
-                    // tree is this and `hub_special`: [`Tasks::hub_state`].
                     match repo_rel(self.repo, &m.dir)
                         .and_then(|dir| self.own_listings(&dir, &m.pattern, &m.exclude, m.own))
                     {
@@ -714,9 +567,6 @@ impl<'a> Tasks<'a> {
             files
         };
         out.files.extend(hub_files);
-        // Part pseudo-files: the part's inputs as edges and observations, like a
-        // task's, but nothing of the tasks that contain it (their manifests,
-        // `turbo.json`, dependencies).
         for (rel_path, p) in &parts {
             let path = root_abs.join(rel_path);
             let mut obs = p.observations.clone();
@@ -725,7 +575,7 @@ impl<'a> Tasks<'a> {
                 if self.host(i) {
                     continue;
                 }
-                if fsx::exists(i) {
+                if self.tracer.fs().exists(i) {
                     let id = self.tracer.intern(i);
                     let e = self.edge(
                         &path,
@@ -735,7 +585,6 @@ impl<'a> Tasks<'a> {
                         Vec::new(),
                         None,
                     );
-                    // A file the part only reads (a type-checked project's `files`).
                     edges.push(if data { Self::data(e) } else { e });
                 } else {
                     obs.missing.push(i.clone());
@@ -745,7 +594,7 @@ impl<'a> Tasks<'a> {
                 if self.host(c) {
                     continue;
                 }
-                if fsx::is_file(c) {
+                if self.tracer.fs().is_file(c) {
                     obs.reads.push(c.clone());
                 } else {
                     obs.missing.push(c.clone());
@@ -795,7 +644,6 @@ impl<'a> Tasks<'a> {
                 }
             }
             obs.dedup();
-            // Outputs that link (a part of a persistent or CI task alone links nothing).
             let mut outputs: Vec<TaskOutputRec> = Vec::new();
             for t in &tasks {
                 if !t
@@ -855,16 +703,16 @@ impl<'a> Tasks<'a> {
                 for e in self.by_place(&t.spec.entries, |e| e.path.as_path()) {
                     let named = self.named(&e.path, written);
                     for (p, reading) in named.paths {
-                        if fsx::exists(&p) {
+                        if self.tracer.fs().exists(&p) {
                             let id = self.tracer.intern(&p);
-                            edges.push(self.edge(
-                                &path,
-                                RefKind::Import,
-                                reading.unwrap_or_else(|| format!("entry {}", self.display(&p))),
-                                vec![id],
-                                Vec::new(),
-                                None,
-                            ));
+                            let (spec, mark) = match reading {
+                                Some(reading) => (reading, EdgeMark::Elsewhere),
+                                None => (format!("entry {}", self.display(&p)), EdgeMark::None),
+                            };
+                            let mut e =
+                                self.edge(&path, RefKind::Import, spec, vec![id], Vec::new(), None);
+                            e.edge.mark = mark;
+                            edges.push(e);
                         } else {
                             obs.missing.push(p);
                         }
@@ -889,19 +737,15 @@ impl<'a> Tasks<'a> {
                 for (i, data) in self.in_place_order(&t.spec.inputs, &t.spec.data_inputs) {
                     let named = self.named(i, written);
                     for (p, reading) in named.paths {
-                        if fsx::exists(&p) {
+                        if self.tracer.fs().exists(&p) {
                             let id = self.tracer.intern(&p);
-                            let e = self.edge(
-                                &path,
-                                RefKind::FsRead,
-                                reading.unwrap_or_else(|| format!("input {}", self.display(&p))),
-                                vec![id],
-                                Vec::new(),
-                                None,
-                            );
-                            // A file the task only reads: a data edge, unless another
-                            // command also runs or copies it (then it is an entry or a
-                            // plain input too).
+                            let (spec, mark) = match reading {
+                                Some(reading) => (reading, EdgeMark::Elsewhere),
+                                None => (format!("input {}", self.display(&p)), EdgeMark::None),
+                            };
+                            let mut e =
+                                self.edge(&path, RefKind::FsRead, spec, vec![id], Vec::new(), None);
+                            e.edge.mark = mark;
                             edges.push(if data { Self::data(e) } else { e });
                         } else {
                             obs.missing.push(p);
@@ -927,7 +771,7 @@ impl<'a> Tasks<'a> {
                 for c in self.by_place(&t.spec.configs, |c| c.as_path()) {
                     let named = self.named(c, written);
                     for (p, _) in named.paths {
-                        if fsx::is_file(&p) {
+                        if self.tracer.fs().is_file(&p) {
                             obs.reads.push(p);
                         } else {
                             obs.missing.push(p);
@@ -961,10 +805,6 @@ impl<'a> Tasks<'a> {
                             Vec::new(),
                             None,
                         );
-                        // A data edge where the task only reads the members. A hub that
-                        // another membership of the task may run or compile (an unknown
-                        // command's package next to the turbo inputs of the same
-                        // directory) also gets a plain edge.
                         edges.push(if m.data { Self::data(e) } else { e });
                     }
                 }
@@ -1004,10 +844,6 @@ impl<'a> Tasks<'a> {
                         Some(Uncertainty::new(kind, Span::DUMMY, detail)),
                     ));
                 }
-                // turbo configs: a task depends on its own entries of the task table and on
-                // the global keys, not on the file as a whole (an edit of the `lint` entry
-                // used to reach every importer of every build output). Its inputs are the
-                // sections, as pseudo-paths; the file's contents key the shard.
                 let mut turbo: Vec<PathBuf> = Vec::new();
                 obs.reads.retain(|p| {
                     let is = turbo_config::is_config(&p.to_string_lossy());
@@ -1053,11 +889,6 @@ impl<'a> Tasks<'a> {
                             },
                         })
                         .collect(),
-                    // Only outputs that link importers to their producer (generated, declared,
-                    // artifacts). In-place edits of source files and CI side effects stay in the
-                    // task's own record but must not make the edited files depend on the task.
-                    // A part's outputs link to the part (`PartRec`). An unplaced write
-                    // (`$BUILD_DIR/x`) is kept: its links are listing-only (`compose::listed`).
                     outputs: self
                         .by_place(&t.spec.outputs, |o| o.path.as_path())
                         .into_iter()
@@ -1085,9 +916,6 @@ impl<'a> Tasks<'a> {
                         .uncertainties
                         .iter()
                         .map(|u| {
-                            // No record names the directory the checkout lives in (a
-                            // recognizer reports a computed working directory by its
-                            // absolute path).
                             let text = format!("{}: {}", u.kind, u.detail);
                             crate::paths::without_repo(&self.repo.to_string_lossy(), &text)
                                 .into_owned()
@@ -1117,9 +945,6 @@ impl<'a> Tasks<'a> {
         out
     }
 
-    /// The locations of the task's output packages (npm only), each an output
-    /// marked with its package name (see
-    /// [`turborepo_trace_tasks::spec::OutputPackage`]).
     fn package_outputs(&self, t: &Task, root_abs: &Path) -> Vec<TaskOutputRec> {
         t.spec
             .output_packages
@@ -1138,7 +963,6 @@ impl<'a> Tasks<'a> {
             .collect()
     }
 
-    /// `require('<name>/package.json')` from the package root, per tool.
     #[allow(clippy::type_complexity)]
     fn resolve_tools(
         &self,
@@ -1185,13 +1009,6 @@ impl<'a> Tasks<'a> {
         out
     }
 
-    /// Resolves the task's references to task ids (existence is checked when
-    /// the graph is composed); records the manifests consulted. For
-    /// `^task`, the result depends only on the package's dependency closure
-    /// (its roots, recorded in `closures` and keyed), so the
-    /// closure's manifests are path-only inputs: a version bump of a low-level
-    /// package does not re-key its transitive dependents, while queries
-    /// still see the manifests as task inputs.
     fn resolve_deps(
         &self,
         pkg: &turborepo_trace_tasks::sources::Package,
@@ -1228,9 +1045,14 @@ impl<'a> Tasks<'a> {
                     for p in &self.ws.packages {
                         let pj = p.dir.join("package.json");
                         obs.reads.push(pj.clone());
-                        let has = turborepo_trace_tasks::sources::read_json(&pj)
-                            .and_then(|m| m.get("scripts").and_then(|s| s.get(name)).map(|_| ()))
-                            .is_some();
+                        let has = turborepo_trace_tasks::sources::read_json(
+                            &turborepo_trace_core::Fsx::new(std::sync::Arc::clone(
+                                self.tracer.fs_arc(),
+                            )),
+                            &pj,
+                        )
+                        .and_then(|m| m.get("scripts").and_then(|s| s.get(name)).map(|_| ()))
+                        .is_some();
                         if has {
                             out.insert(TaskId::script(p.rel.clone(), name.clone()));
                         }
@@ -1305,7 +1127,6 @@ pub fn encode_run(
         TestRun::Task { target } => match target {
             TaskRef::Local { name } => format!("script:{pkg_rel}#{name}"),
             TaskRef::Package { package, name } => format!("script:{package}#{name}"),
-            // The dependencies' tasks: any package (a superset).
             TaskRef::Upstream { name } | TaskRef::All { name } => format!("script:*#{name}"),
             TaskRef::Id { id } => format!("id:{id}"),
         },
@@ -1313,8 +1134,6 @@ pub fn encode_run(
         TestRun::Computed { reason } => format!("computed:{reason}"),
         TestRun::Service { target } => match target {
             TaskRef::Id { id } => format!("service:{id}"),
-            // Services are defined by tasks with ids of their own (compose files); a script
-            // reference would be a task the service definition is in.
             TaskRef::Local { name } => format!("service:task:{pkg_rel}#{name}"),
             TaskRef::Package { package, name } => format!("service:task:{package}#{name}"),
             TaskRef::Upstream { name } | TaskRef::All { name } => format!("service:task:*#{name}"),
@@ -1369,8 +1188,6 @@ fn is_npm_name(n: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'@' | b'/' | b'-' | b'_' | b'.'))
 }
 
-/// Decide once, before parallel analysis, so the same tasks keep their inputs
-/// regardless of scheduling. Explicit per-task inputs are never discarded.
 fn can_copy_discovery(obs: &Observations, tasks: usize) -> bool {
     let paths = obs
         .missing
@@ -1422,15 +1239,6 @@ pub fn is_pseudo_lang(lang: Option<&str>) -> bool {
 /// task id, `members:<dir>/<pattern>`, or a part's `<kind>:<path>`).
 pub fn pseudo_node_path(rel: &str) -> &str {
     rel.strip_prefix('#').unwrap_or(rel)
-}
-
-/// The workspace of `root` as the graph build sees it (every first-party
-/// package, any language), for task discovery without a graph. `out_dir` is
-/// the graph directory, which the walk skips.
-pub fn discover_workspace(root: &Path, out_dir: &Path) -> TaskWorkspace {
-    let files = crate::walk::walk(root, out_dir, 0);
-    let ws = Workspace::discover(root, &files);
-    TaskWorkspace::from_roots(root, ws.packages.iter().map(|p| p.root.clone()))
 }
 
 #[cfg(test)]

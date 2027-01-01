@@ -6,6 +6,7 @@
 // miette's derive macro causes false positives for this lint
 #![allow(unused_assignments)]
 #![deny(clippy::all)]
+#![allow(clippy::disallowed_macros)]
 
 use std::{
     backtrace::Backtrace,
@@ -33,12 +34,19 @@ use url::Url;
 pub use crate::error::{Error, Rejection, Result, is_auth_rejection_status};
 
 pub mod analytics;
+pub mod batching;
+mod credential_provider;
 mod error;
 mod retry;
+mod session;
 mod shared_http_client;
 pub mod telemetry;
 mod vercel_url;
 pub use bytes::Bytes;
+pub use credential_provider::{
+    CredentialProvider, CredentialRecoveryError, CredentialRecoveryFuture, StaticCredentialProvider,
+};
+pub use session::{ApiSession, Attempt, SessionOutcome};
 pub use shared_http_client::SharedHttpClient;
 pub use tokio_stream::Stream;
 pub use vercel_url::{
@@ -132,6 +140,45 @@ fn response_error(response: Response, status: StatusCode) -> Error {
         },
         Err(err) => err.into(),
     }
+}
+
+async fn upload_response_error(response: Response, status: StatusCode) -> Error {
+    #[derive(Deserialize)]
+    struct WrappedAPIError {
+        error: APIError,
+    }
+
+    let message = match response.text().await {
+        Ok(body) => {
+            if let Ok(WrappedAPIError { error }) = serde_json::from_str::<WrappedAPIError>(&body) {
+                let code = error.code.trim();
+                let msg = error.message.trim();
+                match (code.is_empty(), msg.is_empty()) {
+                    (false, false) => format!("{code}: {msg}"),
+                    (true, false) => msg.to_string(),
+                    (false, true) => code.to_string(),
+                    (true, true) => "request failed".to_string(),
+                }
+            } else {
+                let trimmed = body.trim();
+                if trimmed.is_empty() || trimmed.starts_with('<') {
+                    "request failed".to_string()
+                } else {
+                    let single_line = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let mut chars = single_line.chars();
+                    let truncated: String = chars.by_ref().take(200).collect();
+                    if chars.next().is_some() {
+                        format!("{truncated}...")
+                    } else {
+                        truncated
+                    }
+                }
+            }
+        }
+        Err(_) => "request failed".to_string(),
+    };
+
+    Error::HttpStatus { status, message }
 }
 
 async fn legacy_token_rejection_error(
@@ -253,8 +300,6 @@ pub struct APIClient {
     use_preflight: bool,
     timeout: Option<Duration>,
     upload_timeout: Option<Duration>,
-    // Kept on APIClient, not the shared reqwest client: different API clients
-    // (and different teams/tokens on the same client) must not block each other.
     artifact_rate_limits: Arc<Mutex<HashMap<ArtifactRateLimitKey, retry::RateLimit>>>,
 }
 
@@ -590,7 +635,7 @@ impl CacheClient for APIClient {
 
         if !response.status().is_success() {
             let status = response.status();
-            return Err(response_error(response, status));
+            return Err(upload_response_error(response, status).await);
         }
         Ok(())
     }
@@ -765,7 +810,6 @@ impl APIClient {
         team_id: Option<&str>,
         team_slug: Option<&str>,
     ) -> retry::RateLimit {
-        // Keep credentials out of the map, which lives for the lifetime of this client.
         let key = (
             team_id.map(str::to_owned),
             team_slug.map(str::to_owned),
@@ -1197,7 +1241,7 @@ fn build_user_agent(version: &str) -> String {
     format!(
         "turbo {} {} {} {}",
         version,
-        rustc_version_runtime::version(),
+        env!("RUSTC_VERSION"),
         env::consts::OS,
         env::consts::ARCH
     )
@@ -1456,8 +1500,6 @@ mod test {
                 })
                 .await;
             let mut transport = APIClient::build_http_client(None)?;
-            // Exercise saved credentials' redirect policy with a generic test token
-            // so the loopback server does not need an exception to the origin allowlist.
             transport.normal = transport.no_redirect.clone();
             let client =
                 APIClient::new_with_client(transport, server.base_url(), None, None, "test", false);
@@ -1722,7 +1764,6 @@ mod test {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(start_test_server(port, Some(ready_tx)));
 
-        // Wait for server to be ready
         tokio::time::timeout(Duration::from_secs(5), ready_rx)
             .await
             .map_err(|_| anyhow::anyhow!("Test server failed to start"))??;
@@ -1759,8 +1800,6 @@ mod test {
             )
             .await;
 
-        // Since PreflightResponse returns a Url,
-        // do_preflight would error if the Url is relative
         assert!(response.is_ok());
 
         let response = client
@@ -1851,7 +1890,6 @@ mod test {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(start_test_server(port, Some(ready_tx)));
 
-        // Wait for server to be ready
         tokio::time::timeout(Duration::from_secs(5), ready_rx)
             .await
             .map_err(|_| anyhow::anyhow!("Test server failed to start"))??;
@@ -1896,7 +1934,6 @@ mod test {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(start_test_server(port, Some(ready_tx)));
 
-        // Wait for server to be ready
         tokio::time::timeout(Duration::from_secs(5), ready_rx)
             .await
             .map_err(|_| anyhow::anyhow!("Test server failed to start"))??;
@@ -1938,7 +1975,6 @@ mod test {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(start_test_server(port, Some(ready_tx)));
 
-        // Wait for server to be ready
         tokio::time::timeout(Duration::from_secs(5), ready_rx)
             .await
             .map_err(|_| anyhow::anyhow!("Test server failed to start"))??;
@@ -1967,7 +2003,6 @@ mod test {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(start_test_server(port, Some(ready_tx)));
 
-        // Wait for server to be ready
         tokio::time::timeout(Duration::from_secs(5), ready_rx)
             .await
             .map_err(|_| anyhow::anyhow!("Test server failed to start"))??;
@@ -2249,6 +2284,34 @@ mod test {
     }
 
     #[tokio::test]
+    async fn mock_server_rejects_artifact_hash_path_traversal() -> Result<()> {
+        let port = turborepo_vercel_api_mock::request_open_port().unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(start_test_server(port, Some(ready_tx)));
+        tokio::time::timeout(Duration::from_secs(5), ready_rx).await??;
+
+        let http = reqwest::Client::new();
+        for hash in ["%2Fetc%2Fpasswd", "..%2Fsecret", "a%2Fb"] {
+            let get = http
+                .get(format!("http://localhost:{port}/v8/artifacts/{hash}"))
+                .send()
+                .await?;
+            assert_eq!(get.status(), StatusCode::BAD_REQUEST, "GET {hash}");
+
+            let put = http
+                .put(format!("http://localhost:{port}/v8/artifacts/{hash}"))
+                .header("x-artifact-duration-v2", "1")
+                .header("content-length", "0")
+                .send()
+                .await?;
+            assert_eq!(put.status(), StatusCode::BAD_REQUEST, "PUT {hash}");
+        }
+
+        handle.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_api_client_with_upload_timeout() -> Result<()> {
         let port = turborepo_vercel_api_mock::request_open_port().unwrap();
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
@@ -2256,7 +2319,6 @@ mod test {
         tokio::time::timeout(Duration::from_secs(5), ready_rx).await??;
 
         let base_url = format!("http://localhost:{port}");
-        // Ensure separate timeout and upload_timeout both work
         let client = APIClient::new(
             &base_url,
             Some(Duration::from_secs(5)),
@@ -2266,11 +2328,9 @@ mod test {
         )?;
         let token = Credential::generic("test-token".to_string().into());
 
-        // Regular API calls should work (uses client with regular timeout)
         let user = client.get_user(&token).await?;
         assert_eq!(user.user.id, turborepo_vercel_api_mock::EXPECTED_USER_ID);
 
-        // Cache upload should work (uses cache_client with upload timeout)
         let body = b"upload timeout test";
         let artifact_body = tokio_stream::once(Ok(Bytes::copy_from_slice(body)));
         client
@@ -2300,7 +2360,6 @@ mod test {
         tokio::time::timeout(Duration::from_secs(5), ready_rx).await??;
 
         let base_url = format!("http://localhost:{port}");
-        // No timeout specified — should still work
         let client = APIClient::new(&base_url, None, None, "2.0.0", false)?;
         let token = Credential::generic("test-token".to_string().into());
 
@@ -2764,6 +2823,134 @@ mod test {
 
         introspect.assert_calls_async(2).await;
         revoke.assert_calls_async(0).await;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn put_artifact_surfaces_http_status_and_error_body() -> Result<()> {
+        let server = httpmock::MockServer::start_async().await;
+        server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::PUT)
+                    .path("/v8/artifacts/too-large-json");
+                then.status(400).json_body(serde_json::json!({
+                    "error": {
+                        "code": "size_limit_exceeded",
+                        "message": "File size limit exceeded (100 MB)"
+                    }
+                }));
+            })
+            .await;
+        server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::PUT)
+                    .path("/v8/artifacts/too-large-text");
+                then.status(413).body("Request Entity Too Large");
+            })
+            .await;
+        server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::PUT)
+                    .path("/v8/artifacts/html-error");
+                then.status(413)
+                    .body("<html><body>413 Request Entity Too Large</body></html>");
+            })
+            .await;
+        server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::PUT)
+                    .path("/v8/artifacts/server-outage");
+                then.status(503).body("upstream unavailable");
+            })
+            .await;
+
+        let client = APIClient::new(server.base_url(), None, None, "test", false)?;
+        let token = Credential::generic("token".into());
+
+        let json_err = client
+            .put_artifact(
+                "too-large-json",
+                tokio_stream::iter([Ok(Bytes::from_static(b"data"))]),
+                4,
+                10,
+                None,
+                &token,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            json_err.to_string(),
+            "[HTTP 400 Bad Request] size_limit_exceeded: File size limit exceeded (100 MB)"
+        );
+        assert_eq!(json_err.classify(), Rejection::Other);
+
+        let text_err = client
+            .put_artifact(
+                "too-large-text",
+                tokio_stream::iter([Ok(Bytes::from_static(b"data"))]),
+                4,
+                10,
+                None,
+                &token,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            text_err.to_string(),
+            "[HTTP 413 Payload Too Large] Request Entity Too Large"
+        );
+        assert_eq!(text_err.classify(), Rejection::Other);
+
+        let html_err = client
+            .put_artifact(
+                "html-error",
+                tokio_stream::iter([Ok(Bytes::from_static(b"data"))]),
+                4,
+                10,
+                None,
+                &token,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            html_err.to_string(),
+            "[HTTP 413 Payload Too Large] request failed"
+        );
+        assert_eq!(html_err.classify(), Rejection::Other);
+
+        let outage_err = client
+            .put_artifact(
+                "server-outage",
+                tokio_stream::iter([Ok(Bytes::from_static(b"data"))]),
+                4,
+                10,
+                None,
+                &token,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            outage_err.to_string(),
+            "[HTTP 503 Service Unavailable] upstream unavailable"
+        );
+        assert_eq!(outage_err.classify(), Rejection::Outage);
 
         Ok(())
     }

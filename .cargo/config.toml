@@ -3,7 +3,6 @@ lint = "clippy --workspace --features rustls-tls --all-targets -- -D warnings"
 
 [env]
 CARGO_WORKSPACE_DIR = { value = "", relative = true }
-TURBO_PNPM_WORKSPACE_DIR = { value = "", relative = true }
 # Keep Rust and native dependencies aligned with the oldest macOS version we support.
 # This applies to local builds and CI, including release cross-compilation.
 MACOSX_DEPLOYMENT_TARGET = { value = "11.0", force = true }
@@ -20,12 +19,37 @@ rustdocflags = ["-Znormalize-docs"]
 
 [target.x86_64-pc-windows-msvc]
 linker = "rust-lld"
+rustflags = [
+  "--cfg",
+  "tokio_unstable",
+  "-Zshare-generics=y",
+  "-Zthreads=8",
+  "-Csymbol-mangling-version=v0",
+  "-Cllvm-args=-addrsig"
+]
 
 [target.aarch64-pc-windows-msvc]
 linker = "rust-lld"
+rustflags = [
+  "--cfg",
+  "tokio_unstable",
+  "-Zshare-generics=y",
+  "-Zthreads=8",
+  "-Csymbol-mangling-version=v0",
+  "-Cllvm-args=-addrsig"
+]
 
 [target.'cfg(target_os = "macos")']
 linker = "rust-lld"
+rustflags = [
+  "--cfg",
+  "tokio_unstable",
+  "-Zshare-generics=y",
+  "-Zthreads=8",
+  "-Csymbol-mangling-version=v0",
+  "-Cllvm-args=-addrsig",
+  "-Clink-arg=--icf=safe"
+]
 
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))']
 rustflags = [
@@ -35,4 +59,18 @@ rustflags = [
   "-Zthreads=8",
   "-Csymbol-mangling-version=v0",
   "-Clink-arg=-fuse-ld=lld"
+]
+
+# Link with rust-lld to fold identical code and data safely and pack dynamic relocations.
+[target.x86_64-unknown-linux-musl]
+rustflags = [
+  "--cfg",
+  "tokio_unstable",
+  "-Zshare-generics=y",
+  "-Zthreads=8",
+  "-Csymbol-mangling-version=v0",
+  "-Cllvm-args=-addrsig",
+  "-Clinker=rust-lld",
+  "-Clink-arg=--icf=safe",
+  "-Clink-arg=--pack-dyn-relocs=relr"
 ]

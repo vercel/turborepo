@@ -14,8 +14,6 @@ use crate::Error;
 const MIN_SLEEP_TIME_SECS: u64 = 2;
 const MAX_SLEEP_TIME_SECS: u64 = 10;
 const RETRY_MAX: u32 = 2;
-// Allow a full capped Retry-After (10s) after the first attempt while still
-// bounding the total time spent waiting for the coordinator and retry backoff.
 const MAX_RETRY_ELAPSED: Duration = Duration::from_secs(20);
 
 /// Shared cooldown for artifact requests from one APIClient/team/token.
@@ -89,8 +87,6 @@ impl Cooldown {
     async fn publish(&self, delay: Duration) {
         let until = Instant::now() + delay;
         let mut gate = self.rate_limit.0.lock().await;
-        // Concurrent 429s can arrive out of order; never shorten a cooldown
-        // already published by another request.
         *gate = Some(gate.map_or(until, |previous| previous.max(until)));
     }
 }
@@ -161,8 +157,6 @@ pub(crate) async fn make_request(
                 }
                 last_response = Some(response);
                 last_error = None;
-                // The 429 above already published the cooldown the next attempt
-                // waits for, so backing off here would wait a second time.
                 if status == StatusCode::TOO_MANY_REQUESTS && cooldown.is_some() {
                     continue;
                 }
@@ -203,7 +197,7 @@ fn exhausted(response: Option<Response>, error: Option<reqwest::Error>) -> Resul
 
 /// A retry strategy. Note that error statuses and TOO_MANY_REQUESTS are always
 /// retried.
-pub enum RetryStrategy {
+pub(crate) enum RetryStrategy {
     /// Retry in the case of connection issues, but ignore timeouts.
     Connection,
     /// Retry in the case of connection issues and timeouts.
@@ -272,8 +266,6 @@ mod test {
         }
     }
 
-    // A tiny deterministic HTTP server: publish a 429 before starting the
-    // second request, which must wait for Retry-After before its first send.
     #[tokio::test(start_paused = true)]
     async fn waits_for_known_cooldown_before_initial_send() {
         // Keep the runtime runnable so its paused clock advances only when
@@ -336,7 +328,6 @@ mod test {
         first_received_rx.await.unwrap();
         assert_eq!(requests_rx.recv().await, Some(1));
         release_tx.send(()).unwrap();
-        // Wait until the first 429 has published its cooldown.
         for _ in 0..1000 {
             if rate_limit.0.lock().await.is_some() {
                 break;
@@ -349,7 +340,6 @@ mod test {
             RetryStrategy::Timeout,
             Some(rate_limit.clone()),
         ));
-        // An unrelated client/key can send during the cooldown.
         let independent = tokio::spawn(make_request(
             http.get(&url),
             RetryStrategy::Timeout,
@@ -412,7 +402,6 @@ mod test {
             RetryStrategy::Timeout,
             Some(limit.clone()),
         ));
-        // The second must finish while the first still waits for headers.
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(5), second)
                 .await
@@ -613,7 +602,7 @@ mod test {
             .build()
             .unwrap();
 
-        let request_builder = client.get("http://localhost:1").send().await; // bad port
+        let request_builder = client.get("http://localhost:1").send().await;
         let should_retry = RetryStrategy::Connection.should_retry(&request_builder.unwrap_err());
 
         assert_matches!(should_retry, true);
@@ -635,11 +624,9 @@ mod test {
             })
             .await;
 
-        let request_builder = client.get(mock.url("/")); // bad port
+        let request_builder = client.get(mock.url("/"));
         let result = make_request(request_builder, RetryStrategy::Connection, None).await;
 
-        // we should make at most one request and give up if it times out after
-        // connecting
         assert_matches!(result, Err(_));
         req.assert_calls_async(1).await;
     }
@@ -647,8 +634,6 @@ mod test {
     #[tokio::test]
     async fn retries_retryable_statuses_with_and_without_a_cooldown() {
         for shared in [false, true] {
-            // A Retry-After of 0 keeps the shared cooldown from adding a wait of
-            // its own on top of the backoff.
             for (status, retry_after) in [
                 (StatusCode::TOO_MANY_REQUESTS, Some("0")),
                 (StatusCode::SERVICE_UNAVAILABLE, None),
@@ -686,8 +671,6 @@ mod test {
     #[tokio::test]
     async fn sends_a_non_retryable_status_once_with_and_without_a_cooldown() {
         for shared in [false, true] {
-            // 501 is a server error the policy leaves out, so it belongs with the
-            // statuses a caller has to act on rather than wait out.
             for status in [
                 StatusCode::BAD_REQUEST,
                 StatusCode::UNAUTHORIZED,
@@ -722,9 +705,6 @@ mod test {
         }
     }
 
-    // The two loops this replaces reported a body that cannot be replayed
-    // differently. One policy sends it once, returns the answer, and still
-    // publishes a cooldown for a 429 that other requests must respect.
     #[tokio::test]
     async fn a_body_that_cannot_be_replayed_is_sent_once() {
         for shared in [false, true] {

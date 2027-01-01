@@ -224,8 +224,6 @@ fn native_arrays_retain_or_semantics_and_failure_policy() -> TestResult {
 
 #[test]
 fn malformed_fields_do_not_fallback_or_weaken_constraints() -> TestResult {
-    // (input pointer, diagnostic pointer, message, variants); every field is
-    // checked both with and without the other declaration, never falling back.
     let groups: Vec<(&str, &str, &str, Vec<Value>)> = serde_json::from_str(
         r#"[
         ["", "", "object", [null]],
@@ -430,8 +428,6 @@ fn shared_families_do_not_expand_setup_capabilities() -> TestResult {
             continue;
         }
         invalid_at(top, TOP, UNSUPPORTED_MANAGER);
-        // Unsupported capabilities win over malformed versions and policies,
-        // even with an authoritative pin or an ignored alternative.
         for version in [json!(null), json!(42), json!("latest")] {
             for policy in [json!("ignore"), json!(null)] {
                 let entry = json!({"name": family.name(), "version": version, "onFail": policy});

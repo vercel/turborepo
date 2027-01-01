@@ -46,13 +46,21 @@
 //! **Values.** The first source that yields anything wins: `flag` (every
 //! occurrence, relative to the cwd), `field` (key paths into the config,
 //! relative to its directory), `pkg` (a key path into the nearest
-//! `package.json`, which is recorded even when an earlier source wins),
-//! `default` (a string, or candidates of which the first existing wins, with
-//! the missing ones before it recorded as probes; a trailing `/` marks a
-//! directory, probed as a `dir_glob` membership). `base = "cwd"` resolves every
-//! source against the cwd; `default_base = "<value>"` resolves the default
-//! against that value's directory. In rules, `"--flag"` and `"@args"`
-//! (positionals after the subcommand) are values too.
+//! `package.json`, which is recorded even when an earlier source wins), `pos`
+//! (a positional argument after the subcommand), `default` (a string, or
+//! candidates of which the first existing wins, with the missing ones before it
+//! recorded as probes; a trailing `/` marks a directory, probed as a `dir_glob`
+//! membership). `base = "cwd"` resolves every source against the cwd;
+//! `default_base = "<value>"` resolves the default against that value's
+//! directory. In rules, `"--flag"`, `"@args"` (positionals after the
+//! subcommand) and `"@cwd"` (the working directory) are values too.
+//!
+//! A value can keep only the first item (`one`), take the text before a
+//! separator (`first_sep`), lower-case it (`lowercase`), keep a `.go` target's
+//! directory (`dir_if`) or resolve every item to an absolute path (`absolute`).
+//! A `default` string may read other values with `${name}` or
+//! `${name:-fallback}`; a missing or empty value without a fallback yields no
+//! default.
 //!
 //! **Key paths.** `a.b` nested keys, `a[]` every array element, `*` every
 //! object entry (`*!go` except `go`). A non-static part is an uncertainty
@@ -73,14 +81,19 @@
 //! | `config` | config files (code configs also entries) | |
 //! | `env` | env names | |
 //! | `run` | command lines, recognized with the registry from the value's directory | |
+//! | `go_package` | a Go package: module manifests, a Go entry and `*.go` files (minus outputs in it) | `check_dir` (a `.go` target is a file of its parent), `generated` (default output suffix) |
+//! | `go_module` | the Go module manifests above the value's directory | |
 //! | `scan` + `on` | a named [`crate::scanners`] scanner | |
 //! | `toolchain` + `on` | toolchain packages of that ecosystem | |
 //! | `tool` | one toolchain package `<ecosystem>:<name>` | |
-//! | `uncertain` + `detail` | an uncertainty (`{sub}` = the subcommand) | |
+//! | `uncertain` + `detail` | an uncertainty (`{sub}` = the subcommand) | `on` (a value whose directory gets the conservative membership) |
 //! | `use` | a group | `read_outputs` (its outputs become memberships with this reason) |
 //!
 //! Every rule may have `when` (all hold) and `unless` (none holds) conditions:
-//! `--flag` (present), `@args` (positionals), `a|b` (either).
+//! `--flag` (present), `@args` (positionals), `@program=<name>` (the program),
+//! `@present=<value>` / `@empty=<value>` (the value's items), `a|b` (either). A
+//! rule may keep only items whose text ends with `suffix`, and an `output` rule
+//! may keep an absolute path's lexical spelling (`raw`).
 //!
 //! **Flow.** Toolchain; then the subcommand (ignored → `Ignored`; unknown → an
 //! `UnknownCommand` uncertainty with a package membership) or the first variant
@@ -106,6 +119,8 @@ pub const SOURCES: &[(&str, &str)] = &[
     ),
     ("orval", include_str!("../../specs/orval.toml")),
     ("sqlc", include_str!("../../specs/sqlc.toml")),
+    ("stringer", include_str!("../../specs/stringer.toml")),
+    ("easyjson", include_str!("../../specs/easyjson.toml")),
 ];
 
 /// Every spec recognizer, parsed once. Panics on an invalid spec (the
@@ -153,8 +168,6 @@ mod tests {
         }
     }
 
-    /// The worked examples in the crate's `README.md` ("Adding a tool to the
-    /// task recognizers").
     #[test]
     fn documented_examples_parse() {
         let doc = include_str!("../../README.md");

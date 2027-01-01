@@ -1,27 +1,23 @@
-//! Go task selection from injected repository observations, without invoking Go
-//! or turbo.
-
 use std::{collections::HashMap, sync::Arc};
 
 use serde_json::json;
 use tempfile::TempDir;
 use turbopath::AbsoluteSystemPathBuf;
-use turborepo_errors::Spanned;
 use turborepo_repository::{
     native_tasks::{
         NativeCommandArguments, NativeCommandProgram, NativeTask, WorkingDirectoryPolicy,
     },
     package_graph::{PackageGraph, PackageName},
     package_json::PackageJson,
-    package_manager::PackageManager,
+    package_manager::JsPackageManager,
     relationships::{DependencyKind, Relationship},
     test_support::StaticPackageDiscovery,
     toolchain::{
-        DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
-        DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId,
-        WorkspaceRoot,
+        DiscoveredPackage, DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor,
+        ToolchainId, WorkspaceRoot,
     },
 };
+use turborepo_spanned::Spanned;
 use turborepo_task_id::{TaskId, TaskName};
 
 use super::{EngineBuilder, TestTurboJsonLoader, all_dependencies, turbo_json};
@@ -36,65 +32,70 @@ impl RepositoryContributor for GoObservation {
         ToolchainId::GO
     }
 
-    fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-        Box::pin(async move {
-            let native_build = || {
-                NativeTask::command_task(
-                    "build",
-                    "go build".to_string(),
-                    NativeCommandProgram::Tool("go".to_string()),
-                    NativeCommandArguments::new(vec!["build".to_string(), "./...".to_string()]),
-                    None,
-                    WorkingDirectoryPolicy::PackageDirectory,
-                )
-            };
-            let module = |name: &str, directory: &str, relationships| {
-                DiscoveredPackage::package(
-                    Some(name.to_string()),
-                    self.root.join_components(
-                        &directory.split('/').chain(["go.mod"]).collect::<Vec<_>>(),
-                    ),
-                )
-                .with_native_relationships(relationships)
-                .with_native_tasks(vec![native_build()])
-            };
-            let api = module(
-                "api",
-                "apps/api",
-                vec![Relationship::internal("lib", DependencyKind::Production)],
-            );
-            let lib = module("lib", "packages/lib", Vec::new());
-            let workspace = DiscoveredPackage::aggregate(
-                "go-workspace".to_string(),
-                self.root.join_component("go.work"),
-            )
-            .with_native_relationships(vec![
-                Relationship::internal("api", DependencyKind::Production),
-                Relationship::internal("lib", DependencyKind::Production),
-            ])
-            .with_native_tasks(vec![NativeTask::command_task(
-                "typecheck",
-                "go test ./...".to_string(),
+    fn discover_packages(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackages,
+        turborepo_repository::toolchain::Error,
+    > {
+        let native_build = || {
+            NativeTask::command_task(
+                "build",
+                "go build".to_string(),
                 NativeCommandProgram::Tool("go".to_string()),
-                NativeCommandArguments::new(vec!["test".to_string(), "./...".to_string()]),
+                NativeCommandArguments::new(vec!["build".to_string(), "./...".to_string()]),
                 None,
-                WorkingDirectoryPolicy::RepositoryRoot,
-            )]);
-            Ok(DiscoveredPackages::new(
-                vec![api, lib, workspace],
-                vec![WorkspaceRoot::new("go", self.root.clone())],
-            ))
-        })
+                WorkingDirectoryPolicy::PackageDirectory,
+            )
+        };
+        let module = |name: &str, directory: &str, relationships| {
+            DiscoveredPackage::package(
+                Some(name.to_string()),
+                self.root
+                    .join_components(&directory.split('/').chain(["go.mod"]).collect::<Vec<_>>()),
+            )
+            .with_native_relationships(relationships)
+            .with_native_tasks(vec![native_build()])
+        };
+        let api = module(
+            "api",
+            "apps/api",
+            vec![Relationship::internal("lib", DependencyKind::Production)],
+        );
+        let lib = module("lib", "packages/lib", Vec::new());
+        let workspace = DiscoveredPackage::aggregate(
+            "go-workspace".to_string(),
+            self.root.join_component("go.work"),
+        )
+        .with_native_relationships(vec![
+            Relationship::internal("api", DependencyKind::Production),
+            Relationship::internal("lib", DependencyKind::Production),
+        ])
+        .with_native_tasks(vec![NativeTask::command_task(
+            "typecheck",
+            "go test ./...".to_string(),
+            NativeCommandProgram::Tool("go".to_string()),
+            NativeCommandArguments::new(vec!["test".to_string(), "./...".to_string()]),
+            None,
+            WorkingDirectoryPolicy::RepositoryRoot,
+        )]);
+        Ok(DiscoveredPackages::new(
+            vec![api, lib, workspace],
+            vec![WorkspaceRoot::new("go", self.root.clone())],
+        ))
     }
 
-    fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-        Box::pin(async move {
-            let observed = self.discover_packages().await?;
-            Ok(DiscoveredPackageScopes::from_full_observation(
-                observed.packages(),
-                observed.workspace_roots(),
-            ))
-        })
+    fn discover_package_scopes(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackageScopes,
+        turborepo_repository::toolchain::Error,
+    > {
+        let observed = self.discover_packages()?;
+        Ok(DiscoveredPackageScopes::from_full_observation(
+            observed.packages(),
+            observed.workspace_roots(),
+        ))
     }
 }
 
@@ -108,7 +109,7 @@ fn go_build_definition_is_invariant_across_task_entrypoints() {
         .unwrap();
     let graph = runtime
         .block_on(
-            PackageGraph::builder_optional(&root, None)
+            turborepo_javascript::graph_builder_optional(&root, None)
                 .with_package_jsons(Some(HashMap::new()))
                 .with_contributor(Arc::new(GoObservation { root: root.clone() }))
                 .build(),
@@ -127,9 +128,6 @@ fn go_build_definition_is_invariant_across_task_entrypoints() {
     let lib_build = TaskNode::Task(TaskId::new("lib", "build").into_owned());
     let mut reference = None;
 
-    // Indirect through the workspace aggregate, direct build, --only over
-    // both selected modules, an explicit task, a package filter, and multiple
-    // task entrypoints. filterUsingTasks pruning is tested in the CLI smoke.
     for (tasks, workspaces, only) in [
         (vec!["typecheck"], vec!["go-workspace"], false),
         (vec!["build"], vec!["api", "lib"], false),
@@ -162,9 +160,6 @@ fn go_build_definition_is_invariant_across_task_entrypoints() {
         }
         let dependencies = all_dependencies(&engine);
         let api_deps = &dependencies[&api_build];
-        // --only preserves an edge to lib when lib#build is also selected;
-        // filtering to api alone omits that execution edge, not the authored
-        // ^build in the resolved definition.
         assert_eq!(
             api_deps.contains(&lib_build),
             !only || workspaces.contains(&"lib"),
@@ -180,8 +175,8 @@ fn shared_api_graph(root: &AbsoluteSystemPathBuf) -> PackageGraph {
         .unwrap();
     runtime
         .block_on(
-            PackageGraph::builder(root, PackageJson::default())
-                .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+            turborepo_javascript::graph_builder(root, PackageJson::default())
+                .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
                 .with_lockfile(Some(Box::new(super::MockLockfile)))
                 .with_package_jsons(Some(package_jsons! { root, "api" => [] }))
                 .with_contributor(Arc::new(GoObservation { root: root.clone() }))
@@ -242,8 +237,6 @@ fn package_definitions_layer_by_selector_not_internal_id() {
             }
         })),
     )]));
-    // Entrypoints have already been resolved to graph IDs. Probing the
-    // JavaScript package must not discover the Go package's native build.
     assert!(
         !EngineBuilder::has_task_definition_in_repo(
             &loader,

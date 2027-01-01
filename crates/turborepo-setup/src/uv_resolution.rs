@@ -9,6 +9,7 @@ use semver::Version;
 use turborepo_download::{ApprovedOrigin, DownloadClient, Limits};
 
 use crate::{
+    AdapterId,
     lock::{self, Document, Installation, Lock, Tool},
     uv::{self, UvArtifact},
     uv_discovery::UvRequirement,
@@ -90,7 +91,7 @@ pub fn resolve(
         return Err(Error::MissingChecksums(version.clone()));
     }
     let tool = Tool {
-        adapter: "uv".into(),
+        adapter: AdapterId::Uv.as_str().into(),
         version: version.to_string(),
         declarations: vec![requirement.declaration()],
         options: BTreeMap::new(),
@@ -98,7 +99,7 @@ pub fn resolve(
     };
     Lock::new(Document {
         schema_version: lock::SCHEMA_VERSION,
-        tools: BTreeMap::from([("uv".into(), tool.clone())]),
+        tools: BTreeMap::from([(AdapterId::Uv.as_str().into(), tool.clone())]),
     })?;
     Ok(tool)
 }
@@ -111,7 +112,10 @@ pub fn validate(tool: &Tool, requirement: &UvRequirement) -> Result<(), Error> {
     let Installation::Managed { artifacts } = &tool.installation else {
         return Err(invalid().into());
     };
-    if tool.adapter != "uv" || !tool.options.is_empty() || !requirement.matches(&version) {
+    if tool.adapter != AdapterId::Uv.as_str()
+        || !tool.options.is_empty()
+        || !requirement.matches(&version)
+    {
         return Err(invalid().into());
     }
     for (platform, parts) in artifacts {
@@ -129,11 +133,7 @@ pub fn validate(tool: &Tool, requirement: &UvRequirement) -> Result<(), Error> {
 
 pub struct UvTransport {
     pub(crate) client: DownloadClient,
-    // Test transport changes only the origin; lock provenance remains official.
     pub(crate) origin: String,
-    // Archive bytes kept by Python resolution's listing download so the same
-    // setup run provisions that uv without downloading it again. Taken once
-    // and re-verified against the locked digest before use.
     pub(crate) retained: Mutex<Option<Vec<u8>>>,
 }
 

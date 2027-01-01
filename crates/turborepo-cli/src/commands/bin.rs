@@ -7,8 +7,12 @@ use crate::cli::{CliCommand, Error as CliError};
 
 #[derive(Debug, Error)]
 pub enum Error {
-    #[error("Could not get path to `turbo` binary: {0}")]
-    NoCurrentExe(#[from] io::Error),
+    #[error("Could not get path to `turbo` binary: {source}")]
+    NoCurrentExe {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
 }
 
 /// Prints the path to the `turbo` binary that is running.
@@ -25,9 +29,10 @@ impl CliCommand for Bin {
 }
 
 fn print_current_exe(current_exe: impl FnOnce() -> io::Result<PathBuf>) -> Result<(), Error> {
-    let path = current_exe()?;
-    // NOTE: The Go version uses `base.UI.Output`, we should use the Rust equivalent
-    // eventually.
+    let path = current_exe().map_err(|source| crate::commands::bin::Error::NoCurrentExe {
+        operation: "print_current_exe",
+        source,
+    })?;
     turborepo_stdio::stdoutln!("{}", path.to_string_lossy());
 
     Ok(())
@@ -45,7 +50,7 @@ mod tests {
         let Err(error) = result else {
             panic!("expected a missing binary path error");
         };
-        assert!(matches!(error, Error::NoCurrentExe(_)));
+        assert!(matches!(error, Error::NoCurrentExe { .. }));
         assert_eq!(
             error.to_string(),
             "Could not get path to `turbo` binary: gone"

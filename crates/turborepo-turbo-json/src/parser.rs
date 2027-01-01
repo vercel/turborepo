@@ -14,7 +14,7 @@ use biome_json_parser::JsonParserOptions;
 use biome_json_syntax::TextRange;
 use miette::Diagnostic;
 use thiserror::Error;
-use turborepo_errors::{MAX_PARSE_DIAGNOSTICS, ParseDiagnostic, Spanned, WithMetadata};
+use turborepo_spanned::{MAX_PARSE_DIAGNOSTICS, ParseDiagnostic, Spanned, WithMetadata};
 use turborepo_task_id::TaskName;
 use turborepo_unescape::UnescapedString;
 
@@ -121,7 +121,6 @@ impl DeserializationVisitor for RawCommandVisitor {
                 items.push(item);
             }
         }
-        // An empty array is the same opt-out as `null`.
         if items.is_empty() {
             return Some(RawCommand::OptOut);
         }
@@ -581,7 +580,7 @@ pub fn parse_turbo_json<T: Deserializable + WithMetadata>(
     text: &str,
     file_path: &str,
 ) -> Result<T, BiomeParseError> {
-    let (deserialized, errors) = turborepo_errors::json::deserialize_from_json_str::<T>(
+    let (deserialized, errors) = turborepo_spanned::json::deserialize_from_json_str::<T>(
         text,
         JsonParserOptions::default()
             .with_allow_comments()
@@ -744,6 +743,19 @@ mod tests {
     }
 
     #[test]
+    fn test_future_flags_is_root_only() {
+        let json = r#"{"extends":["//"],"futureFlags":{"experimentalSetup":true}}"#;
+        let err = RawPackageTurboJson::parse(json, "packages/web/turbo.json").unwrap_err();
+        let report = miette::Report::new(err);
+        let mut msg = String::new();
+        miette::NarratableReportHandler::new()
+            .render_report(&mut msg, report.as_ref())
+            .unwrap();
+        assert!(msg.contains("Found an unknown key `futureFlags`"), "{msg}");
+        assert!(msg.contains("packages/web/turbo.json"), "{msg}");
+    }
+
+    #[test]
     fn test_experimental_setup_enables_setup_configuration() {
         let json = r#"{"futureFlags":{"experimentalSetup":true},"setup":{}}"#;
         let raw = RawRootTurboJson::parse(json, "turbo.json").unwrap();
@@ -815,13 +827,11 @@ mod tests {
             argv.iter().map(|a| a.as_str()).collect::<Vec<_>>(),
             vec!["cargo", "nextest", "run"]
         );
-        // `null` and `[]` are the same explicit opt-out; absent is absent.
         assert_eq!(command("b"), RawCommand::OptOut);
         assert_eq!(command("c"), RawCommand::OptOut);
         let RawCommand::PerToolchain(entries) = command("d") else {
             panic!("expected map");
         };
-        // Entries keep source order.
         assert_eq!(
             entries
                 .iter()
@@ -916,7 +926,6 @@ mod tests {
 
     #[test]
     fn test_unknown_key_in_task_definition() {
-        // Task definitions should reject unknown keys
         let json = r#"{"tasks": {"build": {"lol": true}}}"#;
         let result = RawPackageTurboJson::parse(json, "packages/foo/turbo.json");
         assert!(

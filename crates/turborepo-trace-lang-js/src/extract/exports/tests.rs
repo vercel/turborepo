@@ -11,7 +11,6 @@ fn scan_shape(src: &[u8], dialect: Dialect) -> Shape<'_> {
         Dialect::JSX => "a.jsx",
         _ => "a.js",
     };
-    // Malformed inputs still exercise the conservative lexer fallback.
     if let Ok(text) = std::str::from_utf8(src)
         && let Some((shape, _)) = super::scan_shape(path, text)
     {
@@ -47,8 +46,6 @@ fn sef(src: &str) -> bool {
     s.side_effect_free
 }
 
-// ---- uses -----------------------------------------------------------------------------
-
 #[test]
 fn named_default_and_type_specifiers() {
     let s = ts("import a, { b, c as d, type E, default as f, 'g h' as g } from './x';\n");
@@ -76,11 +73,9 @@ fn type_imports() {
     assert!(s.uses.iter().all(|u| u.type_only));
     assert_eq!(use_of(&s, "./d"), names(&["default"]));
     assert!(s.executes.is_empty());
-    // `import type from` is a default import named `type`.
     let s = ts("import type from './x';\n");
     assert_eq!(use_of(&s, "./x"), names(&["default"]));
     assert!(!s.uses[0].type_only);
-    // `import {type}` imports the export named `type`; `{type as t}` too.
     let s = ts("import { type, type as t2 } from './x';\n");
     assert_eq!(use_of(&s, "./x"), names(&["type"]));
 }
@@ -157,7 +152,6 @@ fn namespace_used_as_value_uses_everything() {
     ] {
         assert_eq!(use_of(&ts(src), "./x"), Names::All, "{src}");
     }
-    // A property named like the namespace is not a use.
     let s = ts("import * as ns from './x';\nobj.ns(); ns.a;\n");
     assert_eq!(use_of(&s, "./x"), names(&["a"]));
 }
@@ -220,7 +214,6 @@ fn require_shapes() {
 
 #[test]
 fn unrecognized_references_are_not_listed() {
-    // Callers treat references without an entry as using everything.
     let s = js("import('./a'); require.resolve('./b'); module.require('./c'); require(x);\n");
     assert!(s.uses.is_empty(), "{:?}", s.uses);
 }
@@ -248,9 +241,23 @@ fn mocks_use_everything() {
     assert!(!s.uses_all);
     let s = ts("import { a } from './x';\njest[name]('./x');\n");
     assert!(s.uses_all);
-    // Not a mock: a member of something else.
     let s = ts("import { a } from './x';\nfoo.jest.mock('./x');\n");
     assert_eq!(use_of(&s, "./x"), names(&["a"]));
+}
+
+#[test]
+fn every_module_mock_api_records_its_specifier() {
+    for api in crate::mocks::MOCK_APIS.iter().filter(|a| a.takes_module()) {
+        let src = format!("{}['{}']('./x');\n", api.object, api.method);
+        let s = ts(&src);
+        assert_eq!(s.mocked, ["./x"], "{}", api.method);
+        assert!(!s.uses_all, "{}", api.method);
+    }
+    for api in crate::mocks::MOCK_APIS.iter().filter(|a| !a.takes_module()) {
+        let src = format!("{}.{}('./x');\n", api.object, api.method);
+        let s = ts(&src);
+        assert!(s.mocked.is_empty(), "{}", api.method);
+    }
 }
 
 #[test]
@@ -258,9 +265,6 @@ fn escaped_specifiers_are_not_listed() {
     let s = ts("import { a } from './\\x61';\n");
     assert!(s.uses.is_empty());
 }
-
-// ---- re-exports and exports
-// -----------------------------------------------------------
 
 #[test]
 fn reexports() {
@@ -285,7 +289,6 @@ fn reexports() {
     assert_eq!(s.reexports[3].kind, ReExportKind::Named(vec![("T", "T")]));
     assert!(s.reexports[4].type_only && s.reexports[4].kind == ReExportKind::Star);
     assert_eq!(s.executes, ["./a", "./b", "./c"]);
-    // `export *` makes the file's own export set open.
     assert!(s.exports_open);
     assert!(!ts("export * as ns from './b';\n").exports_open);
 }
@@ -346,8 +349,6 @@ fn destructured_bindings_have_local_export_names() {
 
 #[test]
 fn comparisons_do_not_hide_exported_declarators() {
-    // `a < b, c > d` is a comparison, not type arguments: `y` must still be an
-    // export.
     let s = ts("export const x = 1 < 2, y = 3 > 2;\n");
     assert!(s.side_effect_free);
     assert!(!s.exports_open);
@@ -356,7 +357,6 @@ fn comparisons_do_not_hide_exported_declarators() {
 
 #[test]
 fn unclosed_angle_brackets_are_comparisons() {
-    // Repeated comparisons must not hide later declarators.
     let src: String = (0..1000)
         .map(|i| format!("export const a{i} = 1 < 2\n"))
         .collect();
@@ -365,7 +365,6 @@ fn unclosed_angle_brackets_are_comparisons() {
     assert!(!s.exports_open);
     assert_eq!(s.exports.len(), 1000);
 
-    // A type-argument list that closes still hides its own `,`.
     let s = ts("export const a: Map<string, number> = m, b = 1;\n");
     assert!(!s.exports_open);
     assert_eq!(s.exports, ["a", "b"]);
@@ -386,9 +385,6 @@ fn scripts_have_no_module_syntax() {
     assert!(!s.module_syntax);
     assert!(s.side_effect_free);
 }
-
-// ---- side effects
-// ---------------------------------------------------------------------
 
 #[test]
 fn side_effect_free_top_levels() {
@@ -538,9 +534,6 @@ fn malformed_input_is_not_understood() {
 
 #[test]
 fn deep_nesting_does_not_overflow() {
-    // The pure-expression walk stops at `MAX_NESTING` without clearing
-    // `understood`, so a file past it stays understood and not side-effect
-    // free.
     let n = 200_000;
     let src = format!("export const a = {}1{};\n", "[".repeat(n), "]".repeat(n));
     let s = ts(&src);
@@ -555,9 +548,6 @@ fn deep_nesting_does_not_overflow() {
 
 #[test]
 fn deep_statement_nesting_does_not_overflow() {
-    // The statement walk follows nested `export` keywords one call per keyword.
-    // A small fixed stack makes a missing bound fail here instead of eating the
-    // test thread's 8 MiB.
     let src = "export ".repeat(50_000);
     std::thread::Builder::new()
         .stack_size(1 << 20)
@@ -603,7 +593,6 @@ fn deterministic() {
     assert_eq!(scan_shape(src, Dialect::TS), scan_shape(src, Dialect::TS));
 }
 
-/// Best of `n` timings of a scan.
 fn best_of(src: &[u8], n: usize) -> Duration {
     (0..n)
         .map(|_| {
@@ -630,7 +619,6 @@ fn scan_is_linear() {
         "<<<<",
         "((((",
         "export const x = 1 < 2, y = 3 > 2;\n",
-        // Comparisons whose `<` never closes.
         "export const a = 1 < 2\n",
         "export const a = 1 < 2,\n",
     ];
@@ -655,9 +643,6 @@ fn scan_is_linear() {
     }
 }
 
-/// Dumps shapes of the files listed in `$SHAPE_CORPUS` (paths relative to
-/// `$SHAPE_ROOT`) as JSON lines on stdout, for differential checks against a
-/// full parser on real code.
 #[test]
 #[ignore = "corpus dump; needs SHAPE_CORPUS and SHAPE_ROOT"]
 fn shape_corpus_dump() {
@@ -698,9 +683,6 @@ fn shape_corpus_dump() {
 
 #[test]
 fn statement_nesting_does_not_lower_the_expression_limit() {
-    // The statement walk keeps its own budget, so the `export const` wrapper
-    // does not spend the pure-expression walk's. Base branch reports this file
-    // as pure.
     let src = format!(
         "export const a = {}1{};\n",
         "[".repeat(127),

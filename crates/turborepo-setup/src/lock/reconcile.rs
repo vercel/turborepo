@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 use super::{
     Document, Installation, Lock, SCHEMA_VERSION, Snapshot, StorageError, Tool, WriteOutcome,
 };
+use crate::AdapterId;
 
 /// Mutually exclusive resolution/publication modes. Reinstallation/force is
 /// intentionally absent: it never authorizes version resolution.
@@ -165,7 +166,6 @@ pub fn propose(
     )
 }
 
-// Only the sealed baseline consumer can supply a nondisk previous selection.
 pub(crate) fn reconcile_previous(
     snapshot: &Snapshot,
     previous: Option<&Lock>,
@@ -191,7 +191,10 @@ fn coordinate(
     mut check: impl FnMut() -> std::io::Result<()>,
     publish: bool,
 ) -> Result<Outcome, Error> {
-    check().map_err(StorageError::from)?;
+    check().map_err(|source| StorageError::Io {
+        operation: "coordinate",
+        source,
+    })?;
     snapshot.check_native_coverage(None)?;
     snapshot.ensure_current()?;
     let current = snapshot.declarations();
@@ -207,10 +210,6 @@ fn coordinate(
         .chain(previous.into_iter().flat_map(|lock| lock.tools().keys()))
     {
         let old = previous.and_then(|lock| lock.tools().get(id));
-        // Provenance is a set, not declaration precedence. A noncanonical
-        // existing lock must not cause a floating version to refresh.
-        // Additional tools record their whole declaration, so any edit to a
-        // source, digest, layout, or platform list is drift.
         let same = match (old, current.get(id)) {
             _ if additional.contains_key(id) => old == additional.get(id),
             (Some(tool), Some(values)) => {
@@ -239,13 +238,13 @@ fn coordinate(
         .filter(|id| mode == Mode::Refresh || changed.contains(*id))
         .cloned()
         .collect();
-    let ownership_ids = if current.contains_key("node")
-        && !version_ids.contains("node")
-        && ["npm", "pnpm"]
+    let ownership_ids = if current.contains_key(AdapterId::Node.as_str())
+        && !version_ids.contains(AdapterId::Node.as_str())
+        && [AdapterId::Npm.as_str(), AdapterId::Pnpm.as_str()]
             .iter()
             .any(|id| changed.contains(*id) || version_ids.contains(*id))
     {
-        BTreeSet::from(["node".into()])
+        BTreeSet::from([AdapterId::Node.as_str().into()])
     } else {
         BTreeSet::new()
     };
@@ -270,7 +269,6 @@ fn coordinate(
         .clone()
     };
     tools.extend(additional.clone());
-    // Revalidates the merged cohort, including executable collisions.
     let candidate = Lock::new(Document {
         schema_version: SCHEMA_VERSION,
         tools,
@@ -297,13 +295,17 @@ fn coordinate(
             }
         }
     }
-    // Every complete candidate, including unchanged/removal-only selections,
-    // must pass the consumer's host/plan validation BEFORE any writer exists.
-    validate(&candidate).map_err(StorageError::from)?;
+    validate(&candidate).map_err(|source| StorageError::Io {
+        operation: "coordinate",
+        source,
+    })?;
     let publication = match mode {
         Mode::Local | Mode::Refresh if publish => Some(snapshot.commit_checked(&candidate, check)?),
         Mode::Local | Mode::Refresh | Mode::Frozen | Mode::NoLock => {
-            check().map_err(StorageError::from)?;
+            check().map_err(|source| StorageError::Io {
+                operation: "coordinate",
+                source,
+            })?;
             snapshot.ensure_current()?;
             None
         }

@@ -8,9 +8,6 @@ use turbopath::AbsoluteSystemPath;
 
 use crate::Error;
 
-/// Log-file writes are coalesced up to this size. Task output arrives in
-/// chunks of up to 8 KiB, so the default 8 KiB buffer meant about one
-/// `write(2)` per chunk.
 const LOG_FILE_BUFFER_BYTES: usize = 64 * 1024;
 
 /// Receives logs and multiplexes them to a log file and/or a prefixed
@@ -20,8 +17,6 @@ pub struct LogWriter<W> {
     writer: Option<W>,
 }
 
-/// Derive didn't work here.
-/// (we don't actually need `W` to implement `Default` here)
 impl<W> Default for LogWriter<W> {
     fn default() -> Self {
         Self {
@@ -76,8 +71,6 @@ impl<W: Write> Write for LogWriter<W> {
                      both caching is disabled and output logs are set to none."
                 );
 
-                // Returning the buffer's length so callers don't think this is a failure to
-                // create the buffer
                 Ok(buf.len())
             }
         }
@@ -95,7 +88,10 @@ impl<W: Write> Write for LogWriter<W> {
     }
 }
 
-pub fn replay_logs<W: Write>(output: W, log_file_name: &AbsoluteSystemPath) -> Result<(), Error> {
+pub(crate) fn replay_logs<W: Write>(
+    output: W,
+    log_file_name: &AbsoluteSystemPath,
+) -> Result<(), Error> {
     debug!("start replaying logs");
 
     let log_file = File::open(log_file_name).map_err(|err| {
@@ -114,21 +110,13 @@ pub fn replay_logs<W: Write>(output: W, log_file_name: &AbsoluteSystemPath) -> R
     Ok(())
 }
 
-/// Forward `reader` to `output` in large chunks that each end at a newline.
-///
-/// Every write to `output` is a run of whole lines, the same boundaries a
-/// line-at-a-time copy produces, so sinks that process each write on its own
-/// see identical input. A final line without a trailing newline gets one so
-/// the underlying writer always receives full lines.
 fn replay_lines<W: Write, R: Read>(mut output: W, mut reader: R) -> std::io::Result<()> {
     const REPLAY_CHUNK_BYTES: usize = 64 * 1024;
 
     let mut buffer = vec![0u8; REPLAY_CHUNK_BYTES];
-    // Bytes at the start of `buffer` that belong to an unfinished line.
     let mut pending = 0;
     loop {
         if pending == buffer.len() {
-            // A single line longer than the buffer: grow until it fits.
             buffer.resize(buffer.len() * 2, 0);
         }
         let read = match reader.read(&mut buffer[pending..]) {
@@ -138,7 +126,6 @@ fn replay_lines<W: Write, R: Read>(mut output: W, mut reader: R) -> std::io::Res
             Err(err) => return Err(err),
         };
         let end = pending + read;
-        // `buffer[..pending]` has no newline, so only the new bytes need a scan.
         match buffer[pending..end].iter().rposition(|&b| b == b'\n') {
             Some(index) => {
                 let lines_end = pending + index + 1;
@@ -161,33 +148,74 @@ fn replay_lines<W: Write, R: Read>(mut output: W, mut reader: R) -> std::io::Res
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, io::Write};
+    use std::{
+        fs,
+        io::{ErrorKind, Read, Write},
+    };
 
     use anyhow::Result;
     use tempfile::tempdir;
     use turbopath::AbsoluteSystemPathBuf;
 
-    use crate::{LogWriter, logs::replay_logs};
+    use crate::{Error, LogWriter, logs::replay_logs};
 
     #[test]
-    fn test_log_writer() -> Result<()> {
+    fn log_writer_multiplexes_all_target_combinations() -> Result<()> {
+        for (attach_file, attach_writer) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let dir = tempdir()?;
+            let log_file_path = AbsoluteSystemPathBuf::try_from(dir.path().join("logs/test.txt"))?;
+            let mut display_output = Vec::new();
+            let mut log_writer = LogWriter::default();
+
+            if attach_file {
+                log_writer.with_log_file(&log_file_path)?;
+            }
+            if attach_writer {
+                log_writer.with_writer(&mut display_output);
+            }
+
+            writeln!(log_writer, "one fish")?;
+            writeln!(log_writer, "two fish")?;
+            log_writer.flush()?;
+
+            if attach_writer {
+                assert_eq!(String::from_utf8(display_output)?, "one fish\ntwo fish\n");
+            } else {
+                assert!(display_output.is_empty());
+            }
+
+            if attach_file {
+                assert_eq!(log_file_path.read_to_string()?, "one fish\ntwo fish\n");
+            } else {
+                assert!(!log_file_path.exists());
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn log_writer_and_replay_surface_io_errors() -> Result<()> {
         let dir = tempdir()?;
-        let log_file_path = AbsoluteSystemPathBuf::try_from(dir.path().join("test.txt"))?;
-        let mut display_output = Vec::new();
-        let mut log_writer = LogWriter::default();
+        let blocker = dir.path().join("not-a-dir");
+        fs::write(&blocker, b"file")?;
+        let blocked_log = AbsoluteSystemPathBuf::try_from(blocker.join("task.log"))?;
 
-        log_writer.with_log_file(&log_file_path)?;
-        log_writer.with_writer(&mut display_output);
+        let mut log_writer = LogWriter::<Vec<u8>>::default();
+        assert!(matches!(
+            log_writer.with_log_file(&blocked_log),
+            Err(Error::CannotWriteLogs(_))
+        ));
 
-        writeln!(log_writer, "one fish")?;
-        writeln!(log_writer, "two fish")?;
-
-        log_writer.flush()?;
-
-        assert_eq!(String::from_utf8(display_output)?, "one fish\ntwo fish\n");
-
-        let log_file_contents = log_file_path.read_to_string()?;
-        assert_eq!(log_file_contents, "one fish\ntwo fish\n");
+        let missing_log = AbsoluteSystemPathBuf::try_from(dir.path().join("missing.log"))?;
+        let mut output = Vec::new();
+        assert!(matches!(
+            replay_logs(&mut output, &missing_log),
+            Err(Error::CannotReadLogs(_))
+        ));
+        assert!(output.is_empty());
 
         Ok(())
     }
@@ -203,7 +231,6 @@ mod tests {
         Ok(())
     }
 
-    /// Records each write separately so tests can check chunk boundaries.
     #[derive(Default)]
     struct WriteRecorder(Vec<Vec<u8>>);
 
@@ -218,7 +245,6 @@ mod tests {
         }
     }
 
-    /// The previous line-at-a-time replay, used as the reference output.
     fn replay_per_line(contents: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         for line in contents.split_inclusive(|b| *b == b'\n') {
@@ -236,7 +262,6 @@ mod tests {
         for i in 0..20_000 {
             contents.extend_from_slice(format!("line {i}\r\n").as_bytes());
             if i % 1000 == 0 {
-                // A line longer than the replay buffer.
                 contents.extend(std::iter::repeat_n(b'x', 150_000));
                 contents.push(b'\n');
             }
@@ -257,6 +282,54 @@ mod tests {
         let mut recorder = WriteRecorder::default();
         super::replay_lines(&mut recorder, &b""[..])?;
         assert!(recorder.0.is_empty());
+        Ok(())
+    }
+
+    struct FragmentedReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        step: usize,
+        chunk_sizes: &'a [usize],
+    }
+
+    impl Read for FragmentedReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.step += 1;
+            if self.pos < self.data.len() && self.step.is_multiple_of(3) {
+                return Err(std::io::Error::new(ErrorKind::Interrupted, "retry"));
+            }
+            let remaining = &self.data[self.pos..];
+            if remaining.is_empty() {
+                return Ok(0);
+            }
+            let limit = self.chunk_sizes[self.step % self.chunk_sizes.len()];
+            let n = remaining.len().min(buf.len()).min(limit);
+            buf[..n].copy_from_slice(&remaining[..n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn replay_lines_handles_interrupted_and_fragmented_reads() -> Result<()> {
+        let mut contents = Vec::new();
+        contents.extend_from_slice(b"first\r\n");
+        contents.extend_from_slice(&[0xff, 0xfe, b' ', b'b', b'y', b't', b'e', b's', b'\n']);
+        contents.extend(std::iter::repeat_n(b'a', 70_000));
+        contents.push(b'\n');
+        contents.extend_from_slice(b"unterminated tail");
+
+        let mut recorder = WriteRecorder::default();
+        let reader = FragmentedReader {
+            data: &contents,
+            pos: 0,
+            step: 0,
+            chunk_sizes: &[1, 3, 7, 1024, 30_000],
+        };
+        super::replay_lines(&mut recorder, reader)?;
+
+        assert!(recorder.0.iter().all(|chunk| chunk.ends_with(b"\n")));
+        assert_eq!(recorder.0.concat(), replay_per_line(&contents));
         Ok(())
     }
 

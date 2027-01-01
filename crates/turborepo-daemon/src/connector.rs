@@ -8,7 +8,6 @@ use std::{
 use command_group::AsyncCommandGroup;
 use notify::{Config, Event, EventKind, Watcher};
 use pidlock::PidFileError;
-use sysinfo::{Pid, ProcessExt, ProcessRefreshKind, RefreshKind, SystemExt};
 use thiserror::Error;
 use tokio::{sync::mpsc, time::timeout};
 use tonic::transport::Endpoint;
@@ -25,7 +24,7 @@ pub enum DaemonConnectorError {
     Fork(ForkError),
     /// There was a problem reading the pid file.
     #[error("the process in the pid is not the daemon ({0}) and still running ({1})")]
-    WrongPidProcess(Pid, Pid),
+    WrongPidProcess(u32, u32),
     /// The daemon is not running and will not be started.
     #[error("daemon is not running")]
     NotRunning,
@@ -56,8 +55,12 @@ pub enum DaemonConnectorError {
 pub enum ForkError {
     #[error("daemon exited before we could connect")]
     Exited,
-    #[error("unable to spawn daemon: {0}")]
-    Spawn(#[from] std::io::Error),
+    #[error("unable to spawn daemon: {source}")]
+    Spawn {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -118,7 +121,6 @@ impl DaemonConnector {
             let conn = match self.get_connection(self.paths.sock_file.clone()).await {
                 Err(DaemonConnectorError::Watcher(_)) => continue,
                 Err(DaemonConnectorError::Socket(e)) => {
-                    // assume the server is not yet ready
                     debug!("socket error: {}", e);
                     tokio::time::sleep(DaemonConnector::SOCKET_ERROR_WAIT).await;
                     continue;
@@ -151,7 +153,7 @@ impl DaemonConnector {
     /// Gets the PID of the daemon process.
     ///
     /// If a daemon is not running, it starts one.
-    async fn get_or_start_daemon(&self) -> Result<sysinfo::Pid, DaemonConnectorError> {
+    async fn get_or_start_daemon(&self) -> Result<u32, DaemonConnectorError> {
         debug!("looking for pid in lockfile: {:?}", self.paths.pid_file);
 
         let pidfile = self.pid_lock();
@@ -159,7 +161,7 @@ impl DaemonConnector {
         match pidfile.get_owner()? {
             Some(pid) => {
                 debug!("found pid: {}", pid);
-                Ok(sysinfo::Pid::from(pid as usize))
+                Ok(pid)
             }
             None if self.can_start_server => {
                 debug!("no pid found, starting daemon");
@@ -170,9 +172,13 @@ impl DaemonConnector {
     }
 
     /// Starts the daemon process, returning its PID.
-    async fn start_daemon(&self) -> Result<sysinfo::Pid, DaemonConnectorError> {
-        let binary_path =
-            std::env::current_exe().map_err(|e| DaemonConnectorError::Fork(e.into()))?;
+    async fn start_daemon(&self) -> Result<u32, DaemonConnectorError> {
+        let binary_path = std::env::current_exe().map_err(|e| {
+            DaemonConnectorError::Fork(ForkError::Spawn {
+                operation: "start_daemon",
+                source: e,
+            })
+        })?;
         let mut command =
             Self::daemon_command(binary_path, &self.repo_root, &self.custom_turbo_json_path);
 
@@ -182,12 +188,16 @@ impl DaemonConnector {
             .group()
             .kill_on_drop(false)
             .spawn()
-            .map_err(|e| DaemonConnectorError::Fork(e.into()))?;
+            .map_err(|e| {
+                DaemonConnectorError::Fork(ForkError::Spawn {
+                    operation: "start_daemon",
+                    source: e,
+                })
+            })?;
 
         group
             .inner()
             .id()
-            .map(|id| sysinfo::Pid::from(id as usize))
             .ok_or(DaemonConnectorError::Fork(ForkError::Exited))
     }
 
@@ -248,7 +258,6 @@ impl DaemonConnector {
 
         #[cfg(not(target_os = "windows"))]
         let make_service = move |_| {
-            // we clone the reference counter here and move it into the async closure
             let path = path.clone();
             async move {
                 let stream = tokio::net::UnixStream::connect(path.as_path()).await?;
@@ -266,8 +275,6 @@ impl DaemonConnector {
             }
         };
 
-        // note, this endpoint is just a placeholder. the actual path is passed in via
-        // make_service
         Endpoint::from_static("http://[::]:50051")
             .timeout(Self::CONNECT_TIMEOUT)
             .connect_with_connector(tower::service_fn(make_service))
@@ -282,7 +289,7 @@ impl DaemonConnector {
     async fn kill_live_server(
         &self,
         client: DaemonClient<()>,
-        pid: sysinfo::Pid,
+        pid: u32,
     ) -> Result<(), DaemonConnectorError> {
         if client.stop().await.is_err() {
             self.kill_dead_server(pid).await?;
@@ -301,41 +308,27 @@ impl DaemonConnector {
 
     /// Kills a server that is not responding.
     #[tracing::instrument(skip(self))]
-    async fn kill_dead_server(&self, pid: sysinfo::Pid) -> Result<(), DaemonConnectorError> {
+    async fn kill_dead_server(&self, pid: u32) -> Result<(), DaemonConnectorError> {
         let lock = self.pid_lock();
 
-        let system = sysinfo::System::new_with_specifics(
-            RefreshKind::new().with_processes(ProcessRefreshKind::new()),
-        );
-
-        let owner = lock
-            .get_owner()?
-            .and_then(|p| system.process(sysinfo::Pid::from(p as usize)));
-
-        // if the pidfile is owned by the same pid as the one we found, kill it
-        match owner {
-            Some(owner) if pid == owner.pid() => {
+        // `get_owner` validates that the pid still names a running process and
+        // clears stale pidfiles, so only ownership needs to be compared here.
+        match lock.get_owner()? {
+            Some(owner) if owner == pid => {
                 debug!("killing dead server with pid: {}", pid);
-                owner.kill();
-
+                kill_process(pid);
                 Ok(())
             }
             Some(owner) => {
                 debug!("pidfile is owned by another process, ignoring");
-                Err(DaemonConnectorError::WrongPidProcess(pid, owner.pid()))
+                Err(DaemonConnectorError::WrongPidProcess(pid, owner))
             }
-            // pidfile has no owner and has been cleaned up so we're ok
             None => Ok(()),
         }
     }
 
     #[tracing::instrument(skip(self))]
     async fn wait_for_socket(&self) -> Result<(), DaemonConnectorError> {
-        // Note that we don't care if this is our daemon
-        // or not. We started a process, but someone else could beat
-        // use to listening. That's fine, we'll check the version
-        // later. However, we need to ensure that _some_ pid file
-        // exists to protect against stale .sock files
         timeout(
             Self::SOCKET_TIMEOUT,
             wait_for_file(&self.paths.pid_file, WaitAction::Exists),
@@ -352,6 +345,27 @@ impl DaemonConnector {
     fn pid_lock(&self) -> pidlock::Pidlock {
         pidlock::Pidlock::new(self.paths.pid_file.clone().into())
     }
+}
+
+fn kill_process(pid: u32) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::{
+            Foundation::CloseHandle,
+            System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess},
+        };
+        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if !handle.is_null() {
+            TerminateProcess(handle, 1);
+            CloseHandle(handle);
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = pid;
 }
 
 #[cfg(target_os = "windows")]
@@ -375,8 +389,12 @@ fn win(
 pub enum FileWaitError {
     #[error("failed to register notifier {0}")]
     Notify(#[from] notify::Error),
-    #[error("failed to wait for event {0}")]
-    Io(#[from] std::io::Error),
+    #[error("failed to wait for event {source}")]
+    Io {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("invalid path {0}")]
     InvalidPath(turbopath::AbsoluteSystemPathBuf),
 }
@@ -427,8 +445,6 @@ async fn wait_for_file(
             }) =>
             {
                 futures::executor::block_on(async {
-                    // if the receiver is dropped, it is because the future has
-                    // been cancelled, so we don't need to do anything
                     tx.send(()).await.ok();
                 })
             }
@@ -438,7 +454,12 @@ async fn wait_for_file(
     )?;
 
     debug!("creating {:?}", parent);
-    std::fs::create_dir_all(parent.as_path())?;
+    std::fs::create_dir_all(parent.as_path()).map_err(|source| {
+        crate::connector::FileWaitError::Io {
+            operation: "wait_for_file",
+            source,
+        }
+    })?;
 
     debug!("watching {:?}", parent);
     watcher.watch(parent.as_std_path(), notify::RecursiveMode::NonRecursive)?;
@@ -449,9 +470,6 @@ async fn wait_for_file(
         _ => return Ok(()),
     };
 
-    // this can only fail if the channel has been closed, which will
-    // always happen either after this call ends, or after this future
-    // is cancelled
     let _ = rx.recv().await;
 
     Ok(())
@@ -556,10 +574,7 @@ mod test {
         let repo_root = AbsoluteSystemPathBuf::try_from(tmp_dir.path()).unwrap();
         let connector = DaemonConnector::new(false, false, &repo_root, None).unwrap();
 
-        assert_matches!(
-            connector.kill_dead_server(Pid::from(usize::MAX)).await,
-            Ok(())
-        );
+        assert_matches!(connector.kill_dead_server(u32::MAX).await, Ok(()));
     }
 
     #[tokio::test]
@@ -577,10 +592,7 @@ mod test {
         connector.paths.sock_file.ensure_dir().unwrap();
         connector.paths.sock_file.create_with_contents("").unwrap();
 
-        assert_matches!(
-            connector.kill_dead_server(Pid::from(usize::MAX)).await,
-            Ok(())
-        );
+        assert_matches!(connector.kill_dead_server(u32::MAX).await, Ok(()));
 
         assert!(
             !connector.paths.pid_file.exists(),
@@ -612,8 +624,8 @@ mod test {
         connector.paths.sock_file.ensure_dir().unwrap();
         connector.paths.sock_file.create_with_contents("").unwrap();
 
-        let kill_pid = Pid::from(usize::MAX);
-        let proc_id = Pid::from(proc.id().unwrap() as usize);
+        let kill_pid = u32::MAX;
+        let proc_id = proc.id().unwrap();
 
         assert_matches!(
             connector.kill_dead_server(kill_pid).await,
@@ -650,12 +662,7 @@ mod test {
         connector.paths.sock_file.ensure_dir().unwrap();
         connector.paths.sock_file.create_with_contents("").unwrap();
 
-        assert_matches!(
-            connector
-                .kill_dead_server(Pid::from(proc.id().unwrap() as usize))
-                .await,
-            Ok(())
-        );
+        assert_matches!(connector.kill_dead_server(proc.id().unwrap()).await, Ok(()));
 
         assert!(
             connector.paths.pid_file.exists(),
@@ -716,7 +723,6 @@ mod test {
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
 
-        // set up the server
         let stream = async_stream::stream! {
             loop {
                 let Some(item) = rx.recv().await else { break };
@@ -741,12 +747,9 @@ mod test {
         let mut client = Endpoint::try_from("http://[::]:50051")
             .expect("this is a valid uri")
             .connect_with_connector(tower::service_fn(move |_| {
-                // when a connection is made, create a duplex stream and send it to the server
                 let tx = tx.clone();
                 async move {
                     let (client, server) = tokio::io::duplex(1024);
-                    // Server expects tokio::io::DuplexStream (implements Connected + AsyncRead +
-                    // AsyncWrite)
                     let server: Result<_, anyhow::Error> = Ok(server);
                     let client = hyper_util::rt::TokioIo::new(client);
                     tx.send(server).await.unwrap();
@@ -757,8 +760,6 @@ mod test {
             .map(TurbodClient::new)
             .unwrap();
 
-        // spawn the future for the server so that it responds to
-        // the hello request
         let server_fut = tokio::spawn(server_fut);
 
         let hello_resp: DaemonError = client
@@ -772,9 +773,8 @@ mod test {
         assert_matches!(hello_resp, DaemonError::VersionMismatch(_));
         let client = DaemonClient::new(client);
 
-        let shutdown_fut = connector.kill_live_server(client, Pid::from(1000));
+        let shutdown_fut = connector.kill_live_server(client, 1000);
 
-        // drive the futures to completion
         select! {
             _ = shutdown_fut => {}
             _ = server_fut => panic!("server should not have shut down first"),

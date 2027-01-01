@@ -1,5 +1,3 @@
-//! Package-layout helpers for JavaScript workspaces.
-
 use turborepo_repository::package_json::PackageJson;
 
 pub(crate) fn bin_paths(package_json: &PackageJson) -> Vec<&str> {

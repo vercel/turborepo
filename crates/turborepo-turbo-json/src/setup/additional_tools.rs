@@ -16,10 +16,13 @@ use biome_deserialize::{
 };
 use biome_deserialize_macros::Deserializable;
 use miette::{NamedSource, SourceSpan};
-use schemars::JsonSchema;
+use schemars::{
+    JsonSchema,
+    r#gen::SchemaGenerator,
+    schema::{InstanceType, ObjectValidation, Schema, SchemaObject},
+};
 use serde::Serialize;
-use ts_rs::TS;
-use turborepo_errors::{Spanned, WithMetadata};
+use turborepo_spanned::{Spanned, WithMetadata};
 
 use super::registries::{SetupRegistry, registry_package};
 use crate::error::Error;
@@ -31,11 +34,11 @@ const BUILTIN_EXECUTABLES: &str = "bun bunx cargo cargo-clippy cargo-fmt clippy-
                                    go gofmt node npm npx pip pip3 pnpm pnpx python python3 \
                                    rust-analyzer rust-gdb rust-gdbgui rust-lldb rustc rustdoc \
                                    rustfmt rustup turbo uv uvx yarn yarnpkg";
-const MAX_EXECUTABLES: usize = 64; // The lock's per-artifact bound.
+const MAX_EXECUTABLES: usize = 64;
 
 /// The OS, architecture, and Linux C library that an artifact runs on.
 #[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserializable, JsonSchema, TS,
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserializable, JsonSchema,
 )]
 pub enum ArtifactPlatform {
     #[serde(rename = "macos-x64")]
@@ -57,7 +60,7 @@ pub enum ArtifactPlatform {
 }
 
 /// How an artifact is packaged. `binary` is a single executable file.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserializable, JsonSchema, TS)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserializable, JsonSchema)]
 pub enum ArtifactFormat {
     #[default]
     #[serde(rename = "binary")]
@@ -139,7 +142,39 @@ pub struct RawAdditionalToolDeclaration {
     /// Platforms without an artifact are unsupported for this tool. Not
     /// allowed with `from`.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<PlatformArtifactsSchema>")]
     pub artifacts: Option<Artifacts>,
+}
+
+struct PlatformArtifactsSchema;
+
+impl JsonSchema for PlatformArtifactsSchema {
+    fn schema_name() -> String {
+        "PlatformArtifacts".to_string()
+    }
+
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("turborepo-turbo-json/setup/additional_tools/PlatformArtifacts")
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let platform = generator.subschema_for::<ArtifactPlatform>();
+        let artifact = generator.subschema_for::<RawAdditionalToolArtifact>();
+        SchemaObject {
+            instance_type: Some(InstanceType::Object.into()),
+            object: Some(Box::new(ObjectValidation {
+                property_names: Some(Box::new(platform)),
+                additional_properties: Some(Box::new(artifact)),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+        .into()
+    }
+
+    fn is_referenceable() -> bool {
+        false
+    }
 }
 
 impl Deserializable for RawAdditionalTool {
@@ -226,7 +261,6 @@ pub(super) fn validate(
     registries: &[SetupRegistry],
 ) -> Result<BTreeMap<String, AdditionalTool>, Error> {
     let mut tools = BTreeMap::new();
-    // Executables of every additional tool are active together on a platform.
     let mut owners: BTreeMap<(ArtifactPlatform, String), &str> = BTreeMap::new();
     for (id, raw_tool) in raw.into_iter().flatten() {
         let checked = validate_tool(id, raw_tool, registries, &mut owners);

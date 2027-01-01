@@ -1,8 +1,3 @@
-//! `affected` end to end for the package assumption of the names
-//! bound (`turborepo_trace_graph::names`): a read with a computed path is taken
-//! to read only files of the package it runs for, unless the code says where
-//! the path goes.
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{path::Path, process::Command};
@@ -32,7 +27,6 @@ fn run(root: &Path, args: &[&str], env: &[(&str, &str)]) -> String {
     String::from_utf8(o.stdout).unwrap()
 }
 
-/// The tests a change of `changed` selects.
 fn affected(root: &Path, changed: &str, more: &[&str], env: &[(&str, &str)]) -> Vec<String> {
     let mut args = vec!["--changed", changed];
     args.extend(more);
@@ -41,18 +35,6 @@ fn affected(root: &Path, changed: &str, more: &[&str], env: &[(&str, &str)]) -> 
 
 const OFF: &[(&str, &str)] = &[("TURBO_TRACE_DEBUG_NAMES_PACKAGE", "0")];
 
-/// A workspace of four packages and the root package's own files:
-///
-/// ```text
-/// packages/reader/index.js      readText(p): fs.readFileSync(p)          p is a parameter
-/// services/a/test/a.test.js     readText(join(base(), 'fixtures', name))  base() is text from outside
-/// services/b/test/b.test.js     the same, and a path written with parent steps: '../../shared/data'
-/// services/c/src/dir.js         exports.DIR = join(__dirname, '../../../shared/located')
-/// services/c/test/c.test.js     readText(join(DIR, name))
-/// ```
-///
-/// Every `fixtures` directory is named by the string `fixtures` of the tests of
-/// `a` and `b`; which of them a test can read is the question.
 fn repo() -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
@@ -113,9 +95,6 @@ fn repo() -> tempfile::TempDir {
          });\n",
     );
     write(r, "packages/reader/fixtures/x.json", "{}\n");
-    // A file of the reader's package that no test loads knows this fixture by its
-    // path, so the fixture is a file of the graph: a change to it is a
-    // modification, and only names can select the tests for it.
     write(
         r,
         "packages/reader/known.js",
@@ -137,10 +116,8 @@ const C: &str = "services/c/test/c.test.js";
 fn a_string_names_only_files_of_the_test_s_package_or_of_the_read_s() {
     let d = repo();
     let r = d.path();
-    // The test's own package.
     assert_eq!(affected(r, "services/a/fixtures/x.json", &[], &[]), [A]);
     assert_eq!(affected(r, "services/b/fixtures/x.json", &[], &[]), [B]);
-    // The package of the file with the read.
     let in_reader = "packages/reader/fixtures/x.json";
     assert_eq!(
         affected(r, in_reader, &[], &[]),
@@ -148,10 +125,8 @@ fn a_string_names_only_files_of_the_test_s_package_or_of_the_read_s() {
         "{}",
         run(r, &["--changed", in_reader, "--explain", C], &[])
     );
-    // Another package, the root package's files: assumed not to be read.
     assert!(affected(r, "services/c/fixtures/x.json", &[], &[]).is_empty());
     assert!(affected(r, "fixtures/x.json", &[], &[]).is_empty());
-    // Without the assumption the string names the shape anywhere.
     for path in [
         "services/a/fixtures/x.json",
         "services/c/fixtures/x.json",
@@ -159,8 +134,6 @@ fn a_string_names_only_files_of_the_test_s_package_or_of_the_read_s() {
     ] {
         assert_eq!(affected(r, path, &[], OFF), [A, B], "{path}");
     }
-    // `--strict` assumes nothing: the read is open, and every test that reaches it
-    // is selected.
     assert_eq!(
         affected(r, "services/c/fixtures/x.json", &["--strict"], &[]),
         [A, B, C]
@@ -171,12 +144,8 @@ fn a_string_names_only_files_of_the_test_s_package_or_of_the_read_s() {
 fn a_path_the_code_locates_is_named_in_any_package() {
     let d = repo();
     let r = d.path();
-    // A string written with parent steps says that it leaves.
     assert_eq!(affected(r, "shared/data/x.json", &[], &[]), [B]);
-    // A literal path from a file's location says where it goes, also for the module
-    // that receives the value.
     assert_eq!(affected(r, "shared/located/x.json", &[], &[]), [C]);
-    // Not what is beside them.
     assert!(affected(r, "shared/other/x.json", &[], &[]).is_empty());
 }
 
@@ -197,7 +166,6 @@ fn explain_states_the_assumption() {
         ),
         "{out}"
     );
-    // Selected inside the package: the cause names the string and the read.
     let out = run(
         r,
         &["--changed", "services/a/fixtures/x.json", "--explain", A],
@@ -207,7 +175,6 @@ fn explain_states_the_assumption() {
         out.contains("named by the string 'fixtures'") && out.contains("packages/reader/index.js"),
         "{out}"
     );
-    // Without the assumption nothing is said about it.
     let out = run(r, &["--changed", "docs/none.md", "--explain", A], OFF);
     assert!(!out.contains("assumed:"), "{out}");
 }

@@ -98,13 +98,11 @@ fn missing_stale_or_rewritten_locks_are_rejected_without_rewriting() {
     assert!(f.calls().is_empty());
     assert!(!f.root().join("uv.lock").exists());
 
-    // uv rejects a stale lock under --locked; an interrupted sync also fails.
     let f = Fixture::new("echo 'lockfile needs to be updated' >&2; exit 2");
     assert!(matches!(f.run(false), Err(Error::Failed(2))));
     f.mock("kill -INT $$");
     assert!(matches!(f.run(false), Err(Error::Failed(-1))));
     assert_eq!(f.lock(), LOCK);
-    // A later sync repairs the environment after either failure.
     f.mock("mkdir -p .venv");
     f.run(false).unwrap();
 

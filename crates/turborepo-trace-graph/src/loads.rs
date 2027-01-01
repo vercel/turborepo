@@ -136,6 +136,8 @@
 
 use std::collections::HashMap;
 
+use turborepo_trace_core::LangTraits;
+
 use crate::{
     change::{
         AffectedOptions, Change, ChangeSet, Disposition, EntryResult, Policy, UncertainSite,
@@ -276,20 +278,12 @@ impl LoadReach {
     }
 }
 
-/// Why a unit is affected.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Why {
-    /// A changed path (index into the paths) lies in it.
     Changed(u32),
-    /// A third-party package changed for it.
     Package,
-    /// A changed path (index into the paths) alters what it resolves: the
-    /// manifest of a package above it, whose declarations it resolves
-    /// through, or the install layout.
     Resolves(u32),
-    /// One of its files reaches a seed of the change.
     Reaches(u32),
-    /// One of its files (the first id) reaches a fired load (the second).
     Fired(u32, u32),
 }
 
@@ -402,9 +396,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
         out
     }
 
-    /// Reverse reachability from `starts` over the edges `filter` accepts: the
-    /// parent of every reached node (a start is its own parent), [`NONE`]
-    /// elsewhere, and the reached nodes in visit order.
     fn load_reach_up(&self, starts: &[NodeId], filter: EdgeFilter) -> (Vec<u32>, Vec<u32>) {
         let rev = self.reverse();
         let every = filter.is_all();
@@ -431,9 +422,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
         (parent, queue)
     }
 
-    /// The package of a changed path: of its node, or of the nearest
-    /// first-party package directory around it (`roots`: package root → id;
-    /// the root package is `""`).
     fn package_of_path(&self, roots: &HashMap<&str, u32>, path: &str) -> Option<u32> {
         let g = self.graph();
         if let Some(n) = g.node_by_path(path)
@@ -503,20 +491,12 @@ impl<'g, G: GraphView> Engine<'g, G> {
                 roots.entry(if r == "." { "" } else { r }).or_insert(p);
             }
         }
-        // What a load can target: a first-party file. A build task or a membership hub
-        // is a node of its package too, but no load brings it in; the walks
-        // still cross them (a file that imports what a task generates is
-        // affected through the task).
         let is_file =
             |n: NodeId| !g.is_external(n) && !g.lang(n).is_some_and(|l| l.starts_with("task"));
         let base = self.options().traversal;
         let runtime = base.without_flags(RefFlags::TYPE_ONLY);
         let empty = NodeSet::new(g.node_count());
         let rt = runtime_entries.unwrap_or(&empty);
-        // How an entry walks, as in the engine's passes: without type-only edges, with
-        // every edge, or as a build task (`crate::taskmode`: no byte reads, no
-        // listing-only links). What a change affects is taken with the wider
-        // filter for tasks.
         let mode_of = |n: NodeId| -> u8 {
             if crate::taskmode::is_task(g, n) {
                 2
@@ -538,7 +518,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
             {
                 continue;
             }
-            // Entries of this mode that reach a bounded load and that nothing selected.
             let (to_site, reached) = self.load_reach_up(&sites, walk.for_uncertainty());
             let candidates: Vec<NodeId> = reached
                 .iter()
@@ -549,7 +528,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
                 continue;
             }
             stats.candidates += candidates.len();
-            // Affected units.
             let mut why: Vec<Option<Why>> = vec![None; np];
             let every = !changes.packages.is_empty();
             for (i, c) in paths.iter().enumerate() {
@@ -565,7 +543,7 @@ impl<'g, G: GraphView> Engine<'g, G> {
                 }
             }
             for s in &changes.scoped {
-                for i in &s.importers {
+                for i in s.importers.iter() {
                     if let Some(w) = why.get_mut(i.0 as usize) {
                         w.get_or_insert(Why::Package);
                     }
@@ -580,7 +558,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
                     why[g.package(n).0 as usize].get_or_insert(Why::Reaches(n.0));
                 }
             }
-            // The loads that fire, to a fixpoint.
             let hit = |why: &[Option<Why>], p: PackageId| -> Option<u32> {
                 reach
                     .of(p)
@@ -589,7 +566,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
                     .chain(std::iter::once(p.0))
                     .find(|&q| why[q as usize].is_some())
             };
-            // Where each site's loads are resolved from (the step only).
             let loaders: Vec<Vec<NodeId>> = if opts.loads_step {
                 sites.iter().map(|&s| self.loading_files(s, opts)).collect()
             } else {
@@ -601,7 +577,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
             let rev = self.reverse();
             let unc = walk.for_uncertainty();
             let all_edges = unc.is_all();
-            // The packages that depend on an affected one, before any load fires: the rule.
             let affected: Vec<bool> = why.iter().map(Option::is_some).collect();
             let dependents = reach.dependents(&affected);
             loop {
@@ -627,7 +602,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
                 if new.is_empty() {
                     break;
                 }
-                // Files that reach a newly fired load, and their units.
                 let mut queue: Vec<u32> = Vec::new();
                 for &s in &new {
                     if to_fired[s as usize] == NONE {
@@ -705,7 +679,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
                 c.reverse();
                 c
             };
-            // Per entry package: its declared closure (what it depends on).
             let mut closures: HashMap<u32, Vec<bool>> = HashMap::new();
             for e in candidates {
                 let p = g.package(e);
@@ -719,8 +692,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
                 } else if g.is_external(e) {
                     continue;
                 } else if !opts.loads_step {
-                    // The declared closure: the entry's package depends on an affected
-                    // package.
                     if !dependents.get(p.0 as usize).copied().unwrap_or(false) {
                         continue;
                     }
@@ -739,8 +710,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
                         .get(&chain(&to_fired, e)[0].0)
                         .is_some_and(|&q| closure[q as usize])
                 {
-                    // A load that fires for a package the entry's package depends on (a
-                    // helper's own declarations do not widen what the entry may load).
                     stats.by_site += 1;
                     let witness = chain(&to_fired, e);
                     let q = fired_by.get(&witness[0].0).copied().unwrap_or(0);
@@ -751,8 +720,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
                     .copied()
                     .chain(std::iter::once(p.0))
                     .find(|&q| match why[q as usize] {
-                        // Affected through a load that fired: for a package the entry's
-                        // package depends on.
                         Some(Why::Fired(_, site)) => {
                             fired_by.get(&site).is_some_and(|&by| closure[by as usize])
                         }
@@ -865,7 +832,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
         for e in entries.iter() {
             has[mode_of(e)] = true;
         }
-        // One stamp array for every walk: a walk costs what it visits.
         let rev = self.reverse();
         let mut stamp = vec![0u32; g.node_count() as usize];
         let mut tick = 0u32;
@@ -906,7 +872,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
             floor.insert(e);
         });
         report.entries = floor.len();
-        // The floor without the bound: these entries and the ones on the open floor.
         let exempt = g.resolved_entries();
         let (mut open, mut per_entry): (Vec<NodeId>, Vec<NodeId>) = (Vec::new(), Vec::new());
         for &n in self.uncertain_nodes() {
@@ -989,8 +954,6 @@ impl<'g, G: GraphView> Engine<'g, G> {
                         )
                 })
                 .count();
-            // One step from where the loads are resolved: the loading files' packages
-            // first.
             let mut pkgs: Vec<PackageId> = Vec::new();
             for f in self.loading_files(s, opts) {
                 let own = g.package(f);
@@ -1132,7 +1095,11 @@ impl<'g, G: GraphView> Engine<'g, G> {
         let mut closures: HashMap<u32, Vec<bool>> = HashMap::new();
         for i in 0..g.node_count() {
             let n = NodeId(i);
-            if g.lang(n) != Some("js") || !is_file(n) {
+            if !g
+                .lang(n)
+                .is_some_and(|l| LangTraits::of(l).declared_packages)
+                || !is_file(n)
+            {
                 continue;
             }
             let p = g.package(n);

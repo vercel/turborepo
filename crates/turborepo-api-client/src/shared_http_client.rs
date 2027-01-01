@@ -50,7 +50,6 @@ impl SharedHttpClient {
             return;
         }
 
-        // Phase 1: build fast client in background (webpki-roots only, ~0ms).
         let fast = self.fast_client.clone();
         tokio::task::spawn_blocking(move || {
             let _span = tracing::info_span!("http_client_init_fast").entered();
@@ -66,7 +65,6 @@ impl SharedHttpClient {
             }
         });
 
-        // Phase 2: build full client in background (native-roots, ~200ms on macOS).
         let native = self.native_client.clone();
         let fast_fallback = self.fast_client.clone();
         let warming = self.warming.clone();
@@ -78,7 +76,6 @@ impl SharedHttpClient {
                 }
                 Err(e) => {
                     tracing::warn!("Native HTTP client init failed ({e}), using fast client");
-                    // Ensure the fast (webpki-only) client is available as fallback.
                     if fast_fallback.get().is_none()
                         && let Ok(client) = APIClient::build_http_client_webpki_only(None)
                     {
@@ -91,17 +88,14 @@ impl SharedHttpClient {
     }
 
     pub async fn get_or_init(&self) -> Result<crate::HttpClient, Error> {
-        // Prefer the full client (includes system CAs for corporate proxies)
         if let Some(client) = self.native_client.get() {
             return Ok(client.clone());
         }
 
-        // If the fast client is ready, use it while native is still building
         if let Some(client) = self.fast_client.get() {
             return Ok(client.clone());
         }
 
-        // Neither is ready — build the fast client synchronously as fallback
         let fast = self.fast_client.clone();
         tokio::task::spawn_blocking(move || {
             let _span = tracing::info_span!("http_client_init_fast").entered();

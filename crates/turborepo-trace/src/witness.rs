@@ -1,23 +1,3 @@
-//! `turbo trace why`: why a test is selected, as chains from the change to the
-//! test.
-//!
-//! The selection keeps one result per selected entry: the first of its
-//! mechanisms that selects it (a change that reaches it through the graph, a
-//! changed task, a name, a bounded load, an open uncertainty). `why` prints
-//! that result link by link: what changed, the construct that makes the change
-//! matter (with its source line), the kind of link, and every hop to the test.
-//!
-//! A test is often selected through more than one mechanism, and removing the
-//! construct of the first one then changes nothing. So every mechanism is also
-//! run by itself ([`Alone`]: the same code, into an empty report), and so is
-//! the selection without any change. What each of them selects is a witness of
-//! its own. One witness per mechanism is known, as in the selection itself:
-//! the list is a lower bound.
-//!
-//! The summary groups the selected tests by the construct of their first
-//! witness. For the constructs that `turbo trace lint` reports, the cost of
-//! the finding is shown as lint computes it.
-
 use std::{collections::HashMap, io::Write, path::Path};
 
 use anyhow::Result;
@@ -45,15 +25,10 @@ pub struct WhyOpts {
     pub top: usize,
 }
 
-/// What each mechanism of the selection selects by itself: one report per
-/// mechanism, filled by the same call that adds to the selection, and the
-/// selection without a change. Off (nothing is kept, nothing runs twice)
-/// unless `why` asked.
 #[derive(Default)]
 pub(crate) struct Alone {
     on: bool,
     layers: Vec<AffectedReport>,
-    /// Index into `layers` of the selection without a change.
     floor: Option<usize>,
 }
 
@@ -65,7 +40,6 @@ impl Alone {
         }
     }
 
-    /// An empty report for one mechanism to fill, shaped like `like`.
     pub(crate) fn layer(&mut self, like: &AffectedReport) -> Option<&mut AffectedReport> {
         if !self.on {
             return None;
@@ -81,7 +55,6 @@ impl Alone {
         self.layers.last_mut()
     }
 
-    /// The selection without a change, when `why` asked: `f` evaluates it.
     pub(crate) fn no_change(&mut self, f: impl FnOnce() -> AffectedReport) {
         if self.on {
             self.floor = Some(self.layers.len());
@@ -90,7 +63,6 @@ impl Alone {
     }
 }
 
-/// What `why` reads of an `affected` run.
 pub(crate) struct Input<'a> {
     pub root: &'a Path,
     pub g: &'a Graph,
@@ -108,7 +80,6 @@ pub(crate) struct Input<'a> {
     pub lint: &'a dyn Fn() -> HashMap<(String, u32), crate::lint::Cost>,
 }
 
-/// A line of source.
 #[derive(Serialize)]
 struct Code {
     file: String,
@@ -117,7 +88,6 @@ struct Code {
 }
 
 impl std::fmt::Display for Code {
-    /// `src/a.js:3: <text>`; without the line when there is none.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.line {
             0 => write!(
@@ -136,7 +106,6 @@ impl std::fmt::Display for Code {
     }
 }
 
-/// A file of a chain, and the reference that leads to the file before it.
 #[derive(Serialize)]
 struct Hop {
     file: String,
@@ -144,28 +113,19 @@ struct Hop {
     via: Option<String>,
 }
 
-/// One way a test is selected.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Witness {
-    /// As `turbo trace affected --json` gives it.
     reason: Reason,
-    /// The kind of link between the change and the code.
     link: &'static str,
-    /// It selects the test whatever changes, also when nothing does.
     no_change: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     changed: Option<String>,
-    /// The sentence `--explain` prints for it.
     description: String,
-    /// What makes the construct broad, where that is known.
     #[serde(skip_serializing_if = "Option::is_none")]
     class: Option<&'static str>,
     code: Vec<Code>,
-    /// From the change's side to the test.
     chain: Vec<Hop>,
-    /// The file to ask about next: the witness holds because this file
-    /// depends on the change.
     #[serde(skip_serializing_if = "Option::is_none")]
     next: Option<String>,
 }
@@ -177,8 +137,6 @@ const DECLARED: &str =
     "a load with a computed target, bounded only by the packages its package declares";
 const ENV: &str = "an environment variable chooses the path";
 
-/// What tells two witnesses of one entry apart: where the chain starts and by
-/// which kind of link.
 fn key(e: &EntryResult) -> (u32, u8, u32) {
     let first = e.witness.first().map_or(u32::MAX, |n| n.0);
     match (&e.cause, &e.uncertain) {
@@ -199,7 +157,6 @@ fn source_line(root: &Path, file: &str, line: u32) -> Option<Code> {
     })
 }
 
-/// `FileChanged docs/a.md`.
 fn reason_text(r: &Reason) -> String {
     let v = serde_json::to_value(r).unwrap_or_default();
     let name = v["__typename"].as_str().unwrap_or("Uncertain").to_owned();
@@ -219,8 +176,6 @@ impl Input<'_> {
         turborepo_trace_store::tasks::is_pseudo_lang(self.g.lang(n))
     }
 
-    /// The kind of link of `e`, what makes it broad, and the lines of its
-    /// construct (file and line; 0: no line).
     fn link(&self, e: &EntryResult) -> (&'static str, Option<&'static str>, Vec<(String, u32)>) {
         let g = self.dg;
         let first = e.witness.first().copied();
@@ -310,14 +265,11 @@ impl Input<'_> {
         }
     }
 
-    /// The reference from step `i` to the preceding file in the witness.
     fn edge(&self, result: &EntryResult, i: usize) -> Option<(&'static str, String)> {
         let &target = result.witness.get(i.checked_sub(1)?)?;
         let &reader = result.witness.get(i)?;
         let mut edges = self.dg.out_edges(reader).filter(|e| e.to == Some(target));
         let first = edges.next()?;
-        // Only a runtime read can bring a manifest's strings into the test.
-        // Resolution of an earlier import may also point at the same manifest.
         let e = if i == 1
             && matches!(result.cause, Some(Cause::Named { .. }))
             && !runtime_data_consumption(first.attr)
@@ -328,7 +280,7 @@ impl Input<'_> {
         } else {
             first
         };
-        let spec = e.specifier.filter(|s| !s.is_empty());
+        let spec = e.display_specifier().filter(|s| !s.is_empty());
         let spec = spec.map(|s| format!(" {s:?}")).unwrap_or_default();
         let line = match e.line {
             0 => String::new(),
@@ -344,7 +296,6 @@ impl Input<'_> {
         let g = self.dg;
         let (link, class, lines) = self.link(e);
         let description = match (&e.cause, &e.uncertain) {
-            // Each kind once, however many records the site has.
             (None, Some(u)) => {
                 let mut kinds: Vec<&str> = Vec::new();
                 for r in &u.reasons {
@@ -364,8 +315,6 @@ impl Input<'_> {
                 .trim_end_matches(':')
                 .to_owned(),
         };
-        // A bound that holds because another file depends on the change: that file
-        // is the next thing to ask about.
         let next = e
             .uncertain
             .as_ref()
@@ -392,8 +341,6 @@ impl Input<'_> {
                 via: self.edge(e, i).map(|x| x.1),
             });
         }
-        // A site without a line of code (a record of a runner's configuration, of a
-        // task): its detail is what there is to read.
         let mut code: Vec<Code> = Vec::new();
         for (i, (f, l)) in lines.iter().enumerate() {
             if !lines[..i].contains(&(f.clone(), *l)) {
@@ -420,8 +367,6 @@ impl Input<'_> {
         }
     }
 
-    /// Every known witness of the entry `n`, the selection's own first. The
-    /// flag: it needs no change.
     fn witnesses<'a>(
         &'a self,
         by: &[HashMap<u32, &'a EntryResult>],
@@ -441,7 +386,6 @@ impl Input<'_> {
         out
     }
 
-    /// The selection and each mechanism's own report, by entry.
     fn by_entry(&self) -> Vec<HashMap<u32, &EntryResult>> {
         std::iter::once(self.report)
             .chain(&self.alone.layers)
@@ -469,7 +413,6 @@ struct Explanation {
     selected: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<Reason>,
-    /// Selected whatever changes, also when nothing does.
     no_change: bool,
     witnesses: Vec<Witness>,
 }
@@ -477,7 +420,6 @@ struct Explanation {
 const UNKNOWN_TEST: &str =
     "it looks like a test file, and no configuration of the test frameworks asked for lists it";
 
-/// `why <test>`: exit code 1 when the change does not select the test.
 fn explain(i: &Input<'_>, rel: &str, json: bool, out: &mut dyn Write) -> Result<ExitCode> {
     let node = i.g.node_by_path(rel);
     let by = i.by_entry();
@@ -597,8 +539,6 @@ fn explain(i: &Input<'_>, rel: &str, json: bool, out: &mut dyn Write) -> Result<
     Ok(code)
 }
 
-/// Writes what `opts` asks for. `test`: the test's path relative to the
-/// repository root.
 pub(crate) fn write(
     i: &Input<'_>,
     opts: &WhyOpts,

@@ -35,7 +35,7 @@ const SUPPORTED_GRAPH_FILE_EXTENSIONS: [&str; 8] =
 )]
 #[usage(arg_required_else_help = true)]
 #[usage(name = "turbo")]
-pub struct Args {
+pub(crate) struct Args {
     #[usage(long, global = true)]
     pub version: bool,
     #[usage(long, global = true)]
@@ -178,7 +178,7 @@ impl From<CompletionShell> for usage::complete::Shell {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HookShell {
+pub(crate) enum HookShell {
     Bash,
     Zsh,
     Fish,
@@ -224,7 +224,7 @@ impl From<NonEmptyPath> for Utf8PathBuf {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GraphOutput(pub(crate) String);
+pub(crate) struct GraphOutput(pub(crate) String);
 impl FromStr for GraphOutput {
     type Err = String;
     fn from_str(value: &str) -> Result<Self, Self::Err> {
@@ -252,7 +252,7 @@ impl std::ops::Deref for GraphOutput {
 }
 
 #[derive(Subcommands, Copy, Clone, Debug, PartialEq)]
-pub enum DaemonCommand {
+pub(crate) enum DaemonCommand {
     /// Restarts the turbo daemon
     Restart,
     /// Ensures that the turbo daemon is running
@@ -278,7 +278,7 @@ pub enum DaemonCommand {
 
 #[derive(Copy, Clone, Debug, Default, ValueEnum, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
-pub enum OutputFormat {
+pub(crate) enum OutputFormat {
     /// Output in a human-readable format
     #[default]
     Pretty,
@@ -317,7 +317,7 @@ impl FromStr for BoundariesIgnore {
 }
 
 #[derive(Subcommands, Copy, Clone, Debug, PartialEq)]
-pub enum TelemetryCommand {
+pub(crate) enum TelemetryCommand {
     /// Enables anonymous telemetry
     Enable,
     /// Disables anonymous telemetry
@@ -374,9 +374,6 @@ pub(super) fn duplicate_argument(os_args: &[OsString], flag: &str) -> Option<Dup
     let mut snippet = String::new();
     let mut spans = Vec::new();
 
-    // The rendered snippet holds the duplicated flag names and nothing else.
-    // This error gets pasted into shared logs, so a `--token` or header value,
-    // or anything after `--`, must not appear in it.
     for arg in os_args.iter().skip(1).take_while(|arg| *arg != "--") {
         let arg = arg.to_string_lossy();
         let is_flag = arg == flag
@@ -440,7 +437,8 @@ pub(super) fn unwrap_flag_help(help: &str) -> String {
 }
 
 /// A parse outcome that leaves the process instead of running a command.
-enum ParseExit {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ParseExit {
     Help {
         text: String,
         stderr: bool,
@@ -463,9 +461,6 @@ impl ParseExit {
                 code
             }
             Self::Version => {
-                // We have to override the --version flag because we use
-                // `get_version` instead of a hard-coded version or the crate
-                // version.
                 turborepo_stdio::stdoutln!("{}", get_version());
                 0
             }
@@ -549,13 +544,10 @@ impl Args {
         false
     }
 
-    #[tracing::instrument(skip_all)]
-    pub fn new(os_args: Vec<OsString>) -> Self {
-        let os_args = Self::trace_is_a_task_without_the_gate(os_args);
-        let outcome: Result<Args, ParseExit> = if os_args.len() == 1 {
+    pub(super) fn parse_outcome(os_args: &[OsString]) -> Result<Args, ParseExit> {
+        if os_args.len() == 1 {
             let help_args = [OsString::from("--help")];
             match Args::embedded_outcome(&help_args) {
-                // `arg_required_else_help` prints help to stderr (clap parity).
                 usage::embedded::Outcome::Exit(exit) => Err(ParseExit::Help {
                     text: exit.text,
                     stderr: true,
@@ -569,7 +561,7 @@ impl Args {
                 .take_while(|arg| *arg != "--")
                 .any(|arg| matches!(arg.to_str(), Some("-h" | "--help")));
             if help_requested {
-                let (_, words) = Self::remove_single_package(os_args.clone());
+                let (_, words) = Self::remove_single_package(os_args.to_vec());
                 let mut words: Vec<_> = words.collect();
                 Self::normalize_leading_run_flags(&mut words);
                 let help_args: Vec<_> = words.into_iter().skip(1).collect();
@@ -582,14 +574,19 @@ impl Args {
                     _ => unreachable!("a help flag must produce an exit outcome"),
                 }
             } else {
-                match Args::parse_args(os_args.clone()) {
+                match Args::parse_args(os_args.to_vec()) {
                     Ok(args) if args.version => Err(ParseExit::Version),
                     Ok(args) => Ok(args),
                     Err(error) => Err(ParseExit::Error(error)),
                 }
             }
-        };
-        let parsed_args = match outcome {
+        }
+    }
+
+    #[tracing::instrument(skip_all)]
+    pub(crate) fn new(os_args: Vec<OsString>) -> Self {
+        let os_args = Self::trace_is_a_task_without_the_gate(os_args);
+        let parsed_args = match Self::parse_outcome(&os_args) {
             Ok(args) => args,
             Err(exit) => exit.print_and_exit(&os_args),
         };
@@ -678,12 +675,6 @@ impl Args {
         let (is_single_package, single_package_free) = Self::remove_single_package(os_args);
         let mut words: Vec<OsString> = single_package_free.collect();
         let command = Invocation::named_command(&words);
-        // `turbo --concurrency=5 config` asks for the configuration the run
-        // would use. The word `config` is set aside before the parse so a flag
-        // that reads a value cannot take it, and a flag that only selects tasks
-        // leaves the line a run of a task named `config`. A line whose only word
-        // is the program name has nothing to ask, and a program can be named
-        // `config`.
         let flags = words
             .get(1..words.len().saturating_sub(1))
             .unwrap_or_default();
@@ -716,8 +707,6 @@ impl Args {
             words,
         } = Self::normalized_words(os_args);
         Self::reject_duplicate_scalar_flags(&words)?;
-        // Arguments after `--` belong to the tasks, or to the program under
-        // `turbo exec`, even when they look like turbo switches.
         let turbo_words = words
             .iter()
             .position(|word| word == "--")
@@ -735,8 +724,6 @@ impl Args {
         let mut args = Args::try_parse_from(&refs)
             .map_err(|error| ParseError::Usage(Args::render_failure(&refs[1..], &error)))?;
         if matches!(args.command, Some(Command::Setup { .. })) {
-            // A setup control is a switch of its own command, not a global. The
-            // line above answers the global ones, which `turbo setup` also takes.
             let setup_switches =
                 flag_names::switches(<SetupArgs as usage::spec::CommandArgs>::META);
             for word in &words[..turbo_words] {
@@ -780,9 +767,6 @@ impl Args {
                 values.retain(|value| !value.is_empty());
             }
         }
-        // --single-package is stripped before usage-rs parsing, so we need to
-        // propagate it back. Preserve the optional global execution args;
-        // creating them here conflicts with explicit run/watch arguments.
         args.single_package = is_single_package;
         if let Some(Command::Run { execution_args, .. } | Command::Watch { execution_args, .. }) =
             args.command.as_mut()
@@ -822,8 +806,6 @@ impl Args {
                         .any(|run_flag| std::ptr::eq(*run_flag, flag));
                 }
                 Ok(usage::Event::Arg { .. }) => break,
-                // A named command (including an alias) must retain its own
-                // flag scope. Leave malformed argv to the normal parser too.
                 _ => return,
             }
         }
@@ -848,9 +830,6 @@ impl Args {
     fn reject_duplicate_scalar_flags(words: &[OsString]) -> Result<(), ParseError> {
         use std::collections::HashSet;
 
-        // A flag that collects values is meant to be given again, one value per
-        // occurrence, so the table that declares it is what says whether a
-        // repeat is a mistake.
         let repeatable = flag_names::collecting();
         let mut seen = HashSet::new();
         for word in words.iter().skip(1).take_while(|word| *word != "--") {
@@ -871,29 +850,16 @@ impl Args {
         Ok(())
     }
 
-    pub fn track(&self, tel: &GenericEventBuilder) {
-        // track usage only
+    pub(crate) fn track(&self, tel: &GenericEventBuilder) {
+        self.track_root_config_flags(tel);
+
         track_usage!(tel, self.skip_infer, |val| val);
-        track_usage!(tel, self.no_update_notifier, |val| val);
         track_usage!(tel, self.color, |val| val);
         track_usage!(tel, self.no_color, |val| val);
-        track_usage!(tel, self.preflight, |val| val);
-        track_usage!(tel, &self.login, Option::is_some);
         track_usage!(tel, &self.cwd, Option::is_some);
         track_usage!(tel, &self.heap, Option::is_some);
-        track_usage!(tel, &self.team, Option::is_some);
-        track_usage!(tel, &self.token, Option::is_some);
         track_usage!(tel, &self.trace, Option::is_some);
-        track_usage!(tel, &self.api, Option::is_some);
 
-        // track values
-        if let Some(remote_cache_timeout) = self.remote_cache_timeout {
-            tel.track_arg_value(
-                "remote-cache-timeout",
-                remote_cache_timeout,
-                turborepo_telemetry::events::EventType::NonSensitive,
-            );
-        }
         if self.verbosity.v > 0 {
             tel.track_arg_value(
                 "v",
@@ -965,7 +931,7 @@ impl Args {
     }
 
     /// Fetch the run args supplied to the command
-    pub fn run_args(&self) -> Option<&RunArgs> {
+    pub(crate) fn run_args(&self) -> Option<&RunArgs> {
         match &self.command {
             Some(Command::Run { run_args, .. }) => Some(run_args),
             Some(Command::Config) => self.config_run_args.as_ref(),
@@ -974,7 +940,7 @@ impl Args {
     }
 
     /// The arguments of `turbo trace affected`, if that is the command.
-    pub fn trace_affected_args(&self) -> Option<&TraceAffectedArgs> {
+    pub(crate) fn trace_affected_args(&self) -> Option<&TraceAffectedArgs> {
         match &self.command {
             Some(Command::Trace {
                 command: Some(TraceCommand::Affected(affected)),
@@ -984,7 +950,7 @@ impl Args {
     }
 
     /// Fetch the execution args supplied to the command
-    pub fn execution_args(&self) -> Option<&ExecutionArgs> {
+    pub(crate) fn execution_args(&self) -> Option<&ExecutionArgs> {
         match &self.command {
             Some(Command::Run { execution_args, .. }) => Some(execution_args),
             Some(Command::Watch { execution_args, .. }) => Some(execution_args),
@@ -996,8 +962,6 @@ impl Args {
     pub(crate) fn remove_single_package(
         args: Vec<OsString>,
     ) -> (bool, impl Iterator<Item = OsString>) {
-        // We always pass --single-package in from the shim.
-        // We need to omit it, and then add it in for run.
         let arg_separator_position = args.iter().position(|input_token| input_token == "--");
 
         let single_package_position = args
@@ -1012,8 +976,6 @@ impl Args {
             }
         };
 
-        // Clap supports arbitrary iterators as input.
-        // We can remove all instances of --single-package
         let single_package_free = args
             .into_iter()
             .enumerate()
@@ -1030,7 +992,7 @@ impl Args {
 
 /// Controls for repository provisioning, deliberately separate from task args.
 #[derive(UsageArgs, Clone, Debug, Default, PartialEq)]
-pub struct SetupArgs {
+pub(crate) struct SetupArgs {
     /// Report setup without changing the repository or installing tools
     #[usage(long, conflicts = "check")]
     pub plan: bool,
@@ -1067,7 +1029,7 @@ pub struct SetupArgs {
 
 /// Defines the subcommandsds for CLI
 #[derive(Subcommands, Clone, Debug, PartialEq)]
-pub enum Command {
+pub(crate) enum Command {
     /// Get the path to the Turbo binary
     Bin,
     /// Get the port assigned to the current microfrontend
@@ -1340,7 +1302,7 @@ pub enum Command {
 
 /// How `turbo exec --print-env` prints the managed environment.
 #[derive(Copy, Clone, Debug, ValueEnum, Serialize, Eq, PartialEq)]
-pub enum PrintEnv {
+pub(crate) enum PrintEnv {
     /// A stable path to the repository's managed bin directory, or the current
     /// environment's bin directory, which changes with the tools, where setup
     /// could not link it
@@ -1356,7 +1318,7 @@ pub enum PrintEnv {
 }
 
 #[derive(Copy, Clone, Debug, Default, ValueEnum, Serialize, Eq, PartialEq)]
-pub enum BoundariesIgnore {
+pub(crate) enum BoundariesIgnore {
     /// Adds a `@boundaries-ignore` comment everywhere possible
     All,
     /// Prompts user if they want to add `@boundaries-ignore` comment
@@ -1365,7 +1327,7 @@ pub enum BoundariesIgnore {
 }
 
 #[derive(UsageArgs, Clone, Debug, Default, Serialize, PartialEq)]
-pub struct GenerateWorkspaceArgs {
+pub(crate) struct GenerateWorkspaceArgs {
     /// Name for the new workspace
     #[usage(short = 'n', long)]
     pub name: Option<String>,
@@ -1398,7 +1360,7 @@ pub struct GenerateWorkspaceArgs {
 }
 
 #[derive(UsageArgs, Clone, Debug, Default, PartialEq, Serialize)]
-pub struct GeneratorCustomArgs {
+pub(crate) struct GeneratorCustomArgs {
     /// The name of the generator to run
     pub(super) generator_name: Option<String>,
     /// Generator configuration file
@@ -1414,7 +1376,7 @@ pub struct GeneratorCustomArgs {
 }
 
 #[derive(Subcommands, Clone, Debug, PartialEq)]
-pub enum GenerateCommand {
+pub(crate) enum GenerateCommand {
     /// Add a new package or app to your project
     #[usage(name = "workspace", alias = "w")]
     Workspace(GenerateWorkspaceArgs),
@@ -1423,7 +1385,7 @@ pub enum GenerateCommand {
 }
 
 #[derive(Subcommands, Clone, Debug, PartialEq)]
-pub enum QuerySubcommand {
+pub(crate) enum QuerySubcommand {
     /// Check which packages or tasks are affected by changes between two git
     /// refs
     Affected(AffectedArgs),
@@ -1432,7 +1394,7 @@ pub enum QuerySubcommand {
 }
 
 #[derive(UsageArgs, Clone, Debug, PartialEq)]
-pub struct LsArgs {
+pub(crate) struct LsArgs {
     /// Show only packages that are affected by changes between
     /// the current branch and `main`
     #[usage(long)]
@@ -1452,7 +1414,7 @@ pub struct LsArgs {
 }
 
 #[derive(Subcommands, Clone, Debug, PartialEq)]
-pub enum TraceCommand {
+pub(crate) enum TraceCommand {
     /// List the tests that the changes between two git refs, or the given
     /// files, can affect
     Affected(TraceAffectedArgs),
@@ -1469,7 +1431,7 @@ pub enum TraceCommand {
 }
 
 #[derive(UsageArgs, Clone, Debug, Default, PartialEq)]
-pub struct TraceWhyArgs {
+pub(crate) struct TraceWhyArgs {
     /// The test file
     pub test: Option<String>,
     /// A file to take as the only change (default: the changes that
@@ -1504,7 +1466,7 @@ pub struct TraceWhyArgs {
 }
 
 #[derive(UsageArgs, Clone, Debug, Default, PartialEq)]
-pub struct TraceAffectedArgs {
+pub(crate) struct TraceAffectedArgs {
     /// Base git ref for comparison (default: TURBO_SCM_BASE, else the merge
     /// base with `main`)
     #[usage(long, conflicts = "changed")]
@@ -1554,7 +1516,7 @@ pub struct TraceAffectedArgs {
 }
 
 #[derive(UsageArgs, Clone, Debug, PartialEq)]
-pub struct AffectedArgs {
+pub(crate) struct AffectedArgs {
     /// Return affected packages instead of tasks. Optionally filter by name.
     /// When combined with --tasks, returns affected tasks that match both
     /// the task name and package filters.
@@ -1690,7 +1652,7 @@ impl From<&ExecutionArgs> for RunInvocation {
 
 #[derive(UsageArgs, Clone, Debug, PartialEq)]
 #[usage(args_override_self = false, group("daemon-group"))]
-pub struct RunArgs {
+pub(crate) struct RunArgs {
     /// Set the cache behavior for this run. Pass a list of comma-separated key,
     /// value pairs to enable reading and writing to either the local or
     /// remote cache.
@@ -1725,9 +1687,6 @@ pub struct RunArgs {
     /// [DEPRECATED formats: .png, .jpg, .pdf, .json -- will be removed in 3.0]
     #[usage(long, num_args = 0..=1, default_missing = "")]
     pub graph: Option<GraphOutput>,
-    // Explicit negation flags such as --daemon and --no-daemon remain separate
-    // so we need to use a group to enforce that only one of them is set.
-    // -----------------------
     /// [DEPRECATED] The daemon is no longer used for `turbo run`.
     /// This flag will be removed in version 3.0.
     #[usage(long, group = "daemon-group")]
@@ -1779,53 +1738,27 @@ impl Default for RunArgs {
 }
 
 impl RunArgs {
-    pub fn remote_only(&self) -> Option<bool> {
-        let remote_only = self.remote_only?;
-        Some(remote_only.unwrap_or(true))
-    }
-
     /// Some(true) means force the daemon
     /// Some(false) means force no daemon
     /// None means use the default detection
-    pub fn daemon(&self) -> Option<bool> {
+    pub(crate) fn daemon(&self) -> Option<bool> {
         match (self.daemon, self.no_daemon) {
             (true, false) => Some(true),
             (false, true) => Some(false),
             (false, false) => None,
-            (true, true) => unreachable!(), // guaranteed by mutually exclusive `ArgGroup`
+            (true, true) => unreachable!(),
         }
     }
 
-    pub fn remote_cache_read_only(&self) -> Option<bool> {
-        let remote_cache_read_only = self.remote_cache_read_only?;
-        Some(remote_cache_read_only.unwrap_or(true))
-    }
-
-    pub fn summarize(&self) -> Option<bool> {
-        let summarize = self.summarize?;
-        Some(summarize.unwrap_or(true))
-    }
-
-    pub fn track(&self, telemetry: &CommandEventBuilder) {
-        // default to true
+    pub(crate) fn track(&self, telemetry: &CommandEventBuilder) {
         track_usage!(telemetry, self.no_cache, |val| val);
-        track_usage!(telemetry, self.remote_only().unwrap_or_default(), |val| val);
-        track_usage!(telemetry, &self.force, Option::is_some);
         track_usage!(telemetry, self.daemon, |val| val);
         track_usage!(telemetry, self.no_daemon, |val| val);
         track_usage!(telemetry, self.parallel, |val| val);
-        track_usage!(
-            telemetry,
-            self.remote_cache_read_only().unwrap_or_default(),
-            |val| val
-        );
 
-        // default to None
         track_usage!(telemetry, &self.profile, Option::is_some);
         track_usage!(telemetry, &self.anon_profile, Option::is_some);
-        track_usage!(telemetry, &self.summarize, Option::is_some);
 
-        // track values
         if let Some(dry_run) = &self.dry_run {
             telemetry.track_arg_value("dry-run", dry_run, EventType::NonSensitive);
         }
@@ -1835,7 +1768,6 @@ impl RunArgs {
         }
 
         if let Some(graph) = &self.graph {
-            // track the extension used only
             let extension = Utf8Path::new(graph).extension().unwrap_or("stdout");
             telemetry.track_arg_value("graph", extension, EventType::NonSensitive);
         }

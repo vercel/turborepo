@@ -2,14 +2,15 @@ import path from "node:path";
 import fs from "fs-extra";
 import type { PackageJson } from "@turbo/utils/types";
 import { resolveTurboConfigPath } from "@turbo/utils/get-turbo-configs";
+import { readTurboJson, type TurboJson } from "@turbo/utils/turbo-json";
+import { readRegularFile } from "@turbo/utils/regular-file";
 import type { Schema } from "@turbo/types";
 import type { TransformerResults } from "../../runner";
 import { getTransformerHelpers } from "../../utils/get-transformer-helpers";
-import { loadTurboJson } from "../../utils/load-turbo-json";
 import { assertWritablePath } from "../../utils/assert-writable-path";
+import { formatJson } from "../../utils/format-json";
 import type { Transformer, TransformerArgs } from "../../types";
 
-// transformer details
 const TRANSFORMER = "create-turbo-config";
 const DESCRIPTION =
   'Create the `turbo.json` file from an existing "turbo" key in `package.json`';
@@ -31,7 +32,6 @@ export function transformer({
   if (resolveError) {
     return runner.abortTransform({ reason: resolveError });
   }
-  // If no config exists yet, default to creating turbo.json
   const turboConfigPath = existingConfigPath ?? path.join(root, "turbo.json");
   const rootPackageJsonPath = path.join(root, "package.json");
   if (!fs.existsSync(rootPackageJsonPath)) {
@@ -40,15 +40,18 @@ export function transformer({
     });
   }
 
-  // read files
-  const rootPackageJson = fs.readJsonSync(rootPackageJsonPath) as PackageJson;
-  let rootTurboJson: Schema | null = null;
+  const rootPackageJsonText =
+    readRegularFile(rootPackageJsonPath).toString("utf8");
+  const rootPackageJson = JSON.parse(
+    rootPackageJsonText.startsWith("\uFEFF")
+      ? rootPackageJsonText.slice(1)
+      : rootPackageJsonText
+  ) as PackageJson;
+  let existingTurboJson: TurboJson<Schema> | null = null;
   if (existingConfigPath) {
     try {
-      rootTurboJson = loadTurboJson<Schema>(turboConfigPath);
+      existingTurboJson = readTurboJson<Schema>(turboConfigPath);
     } catch (err) {
-      // an existing config that cannot be read is not a missing config, and
-      // replacing it would discard whatever it holds
       const message = err instanceof Error ? err.message : String(err);
       return runner.abortTransform({
         reason: `Could not read the config at ${turboConfigPath}: ${message}`
@@ -56,10 +59,9 @@ export function transformer({
     }
   }
 
-  // modify files
-  let transformedPackageJson = rootPackageJson;
-  let transformedTurboConfig = rootTurboJson;
-  if (!rootTurboJson && rootPackageJson.turbo) {
+  let transformedPackageJsonText = rootPackageJsonText;
+  let transformedTurboJsonText: string | null = existingTurboJson?.text ?? null;
+  if (!existingTurboJson && rootPackageJson.turbo) {
     if (!isTurboConfig(rootPackageJson.turbo)) {
       return runner.abortTransform({
         reason: `The "turbo" key in ${rootPackageJsonPath} is not a configuration object. Fix or remove it, then run this transform again.`
@@ -76,17 +78,19 @@ export function transformer({
       }
     }
     const { turbo: turboConfig, ...remainingPkgJson } = rootPackageJson;
-    transformedTurboConfig = turboConfig;
-    transformedPackageJson = remainingPkgJson;
+    transformedTurboJsonText = formatJson(turboConfig);
+    transformedPackageJsonText = formatJson(remainingPkgJson);
   }
 
   runner.modifyFile({
     filePath: turboConfigPath,
-    after: transformedTurboConfig
+    before: existingTurboJson?.text,
+    after: transformedTurboJsonText
   });
   runner.modifyFile({
     filePath: rootPackageJsonPath,
-    after: transformedPackageJson
+    before: rootPackageJsonText,
+    after: transformedPackageJsonText
   });
 
   return runner.finish();

@@ -25,7 +25,6 @@ export interface BaseSchema {
    * @defaultValue `{}`
    */
 
-  // eslint-disable-next-line @typescript-eslint/consistent-indexed-object-style -- it's more readable to specify a name for the key
   tasks: {
     /**
      * The name of a task that can be executed by turbo. If turbo finds a workspace
@@ -649,7 +648,7 @@ export interface RemoteCache {
    * Set endpoint for API calls to the remote cache.
    * Documentation: https://turborepo.dev/docs/core-concepts/remote-caching#self-hosting
    *
-   * @defaultValue `"https://vercel.com/api"`
+   * @defaultValue `"https://api.vercel.com"`
    */
   apiUrl?: string;
   /**

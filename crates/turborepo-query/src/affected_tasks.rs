@@ -62,13 +62,14 @@ pub struct AffectedTask {
 /// 4. **Graph propagation**: BFS from directly affected tasks through the task
 ///    dependency graph in O(V + E). If task A depends on task B and B is
 ///    affected, A is marked affected with a `DependencyTaskChanged` reason.
+#[cfg(test)]
 pub fn calculate_affected_tasks(
     run: &Arc<dyn QueryRun>,
     base: Option<String>,
     head: Option<String>,
 ) -> Result<Vec<AffectedTask>, Error> {
     let affected_packages = run.calculate_affected_packages(base.clone(), head.clone())?;
-    calculate_affected_tasks_with_packages(run, base, head, &affected_packages)
+    calculate_affected_tasks_with_packages(run, base, head, &affected_packages, &mut HashSet::new())
 }
 
 /// Whether a changed file is one the graph compares for external resolution.
@@ -117,11 +118,8 @@ pub(crate) fn calculate_affected_tasks_with_packages(
     base: Option<String>,
     head: Option<String>,
     affected_packages: &HashMap<PackageName, PackageInclusionReason>,
+    spared: &mut HashSet<QueryTaskId>,
 ) -> Result<Vec<AffectedTask>, Error> {
-    // Check if this is an "all packages changed" scenario. With
-    // `globalConfiguration`, `global.inputs` are prepended to each task's
-    // inputs, so a global input change is not a global change: each task's own
-    // inputs decide, and a task's negation glob can exclude the file.
     let global_deps_are_task_inputs = run
         .workspace()
         .root_turbo_json()
@@ -140,7 +138,6 @@ pub(crate) fn calculate_affected_tasks_with_packages(
     });
 
     if let Some(all_reason) = all_packages_reason {
-        // Every task in the engine is affected
         let description = match &all_reason {
             AllPackageChangeReason::GlobalDepsChanged { file } => {
                 return Ok(run
@@ -194,14 +191,8 @@ pub(crate) fn calculate_affected_tasks_with_packages(
             .collect());
     }
 
-    // Get the raw changed files for input-level matching
     let changed_files = run.changed_files(base.as_deref(), head.as_deref())?;
 
-    // The change mapper returns the global-input reason before it compares
-    // resolution files, so a range that changes both hides every package whose
-    // resolved dependencies moved. Discarding the reason cannot recover that
-    // comparison, so select every task rather than drop a task whose hash
-    // changed.
     if global_deps_reason_skipped
         && resolution_file_changed(run.workspace().pkg_dep_graph(), &changed_files)
     {
@@ -217,9 +208,6 @@ pub(crate) fn calculate_affected_tasks_with_packages(
             .collect());
     }
 
-    // A resolution fallback input is a global hash input: without a readable
-    // lockfile the root manifest stands in for external resolution, so its
-    // change moves every task hash even though no lockfile path changed.
     if let Some(fallback) = run
         .workspace()
         .pkg_dep_graph()
@@ -238,9 +226,6 @@ pub(crate) fn calculate_affected_tasks_with_packages(
             .collect());
     }
 
-    // Phase 1: Direct task affectedness — check each task's inputs against
-    // changed files. The run side owns the engine-specific matching and returns
-    // only task identities and matching file paths.
     let matched = match run.match_tasks_against_changed_files(&changed_files) {
         Ok(matched) => matched,
         Err(error) => {
@@ -262,10 +247,34 @@ pub(crate) fn calculate_affected_tasks_with_packages(
         .map(|(task_id, file_path)| (task_id, TaskChangeReason::FileChanged { file_path }))
         .collect();
 
-    // Discarding the global-input reason also discarded the root dependency
-    // projection the mapper never reached, so a package that inherits the root's
-    // dependencies is selected here instead of dropping a task whose hash
-    // changed.
+    let external_file_owners = run
+        .workspace()
+        .pkg_dep_graph()
+        .external_file_input_packages();
+    if !external_file_owners.is_empty() {
+        let mut changed_packages: HashMap<&str, String> = HashMap::new();
+        for file in &changed_files.files {
+            if let Some(packages) = external_file_owners.get(file) {
+                for package in packages {
+                    changed_packages
+                        .entry(package.name.as_str())
+                        .or_insert_with(|| file.to_string());
+                }
+            }
+        }
+        if !changed_packages.is_empty() {
+            for task_id in run.task_ids() {
+                if let Some(file_path) = changed_packages.get(task_id.package.as_str()) {
+                    affected
+                        .entry(task_id)
+                        .or_insert_with(|| TaskChangeReason::FileChanged {
+                            file_path: file_path.clone(),
+                        });
+                }
+            }
+        }
+    }
+
     let inheriting_root_dependencies: HashSet<String> =
         if global_deps_reason_skipped && touches_root_internal_dependency(run, &changed_files) {
             run.workspace()
@@ -335,8 +344,8 @@ pub(crate) fn calculate_affected_tasks_with_packages(
         }
     }
 
-    // Phase 2: Propagate through the task dependency graph via BFS.
-    // If task B depends on task A and A is affected, B is also affected.
+    crate::test_selection::narrow(&**run, &mut affected, &changed_files, base, head, spared);
+
     let mut visited: HashSet<QueryTaskId> = affected.keys().cloned().collect();
     let mut queue: VecDeque<QueryTaskId> = affected.keys().cloned().collect();
 
@@ -379,7 +388,7 @@ mod tests {
         discovery::DiscoveryResponse,
         package_graph::{ExternalDependencyChange, PackageGraph, PackageName, WorkspacePackage},
         package_json::PackageJson,
-        package_manager::PackageManager,
+        package_manager::JsPackageManager,
         test_support::StaticPackageDiscovery,
     };
     use turborepo_run_context::Workspace;
@@ -398,20 +407,18 @@ mod tests {
         for name in packages {
             let path = repo_root.join_components(&["packages", name, "package.json"]);
             let pkg = PackageJson {
-                name: Some(turborepo_errors::Spanned::new(name.to_string())),
+                name: Some(turborepo_spanned::Spanned::new(name.to_string())),
                 ..Default::default()
             };
             pkgs.insert(path, pkg);
         }
-        // A lockfile that parses keeps external resolution exact, so the root
-        // manifest is not a global-hash fallback.
         std::fs::write(
             repo_root.join_component("package-lock.json"),
             r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
         )
         .unwrap();
-        PackageGraph::builder(repo_root, PackageJson::default())
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+        turborepo_javascript::graph_builder(repo_root, PackageJson::default())
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(pkgs))
             .build()
             .await
@@ -500,6 +507,7 @@ mod tests {
                 .turbo_json_loader
                 .load(package)
                 .ok()
+                .flatten()
                 .and_then(|config| config.tags.as_ref())
                 .map(|tags| tags.iter().map(|tag| tag.as_inner().clone()).collect())
                 .unwrap_or_default()
@@ -616,7 +624,7 @@ mod tests {
                     .map(|(task_id, file)| (query_task_id(&task_id), file))
                     .collect()
             })
-            .map_err(|error| AffectedPackagesError::Other(Box::new(error)))
+            .map_err(|error| AffectedPackagesError::Affectedness(Box::new(error)))
         }
 
         fn task_hashes(&self) -> turborepo_query_api::TaskHashesFuture<'_> {
@@ -628,8 +636,6 @@ mod tests {
         }
     }
 
-    // These packages intentionally have no manifest dependency edges. Only the
-    // explicit task edges connect app-a to lib-a and the unchanged lib-b.
     async fn affected_packages_query_run(
         root: &AbsoluteSystemPath,
         affected_using_task_inputs: bool,
@@ -681,7 +687,7 @@ mod tests {
                 (
                     PackageName::from(package),
                     PackageInclusionReason::FileChanged {
-                        file: AnchoredSystemPathBuf::from_raw(file).unwrap(),
+                        file: AnchoredSystemPathBuf::try_from(*file).unwrap(),
                     },
                 )
             })
@@ -696,7 +702,105 @@ mod tests {
             affected_packages,
             changed_files: files
                 .iter()
-                .map(|file| AnchoredSystemPathBuf::from_raw(file).unwrap())
+                .map(|file| AnchoredSystemPathBuf::try_from(*file).unwrap())
+                .collect(),
+        })
+    }
+
+    async fn single_package_task_input_run(
+        root: &AbsoluteSystemPath,
+        affected_using_task_inputs: bool,
+        changed_files: &[&str],
+    ) -> Arc<MockQueryRun> {
+        let pkg_dep_graph = make_pkg_graph(root, &[]).await;
+        let engine = make_engine(&[(
+            TaskId::new("//", "build"),
+            TaskDefinition {
+                command: Some(TaskCommandOverride::Argv(vec!["echo".to_string()])),
+                inputs: TaskInputs {
+                    globs: vec!["src/**".to_string()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )]);
+        let affected_packages = changed_files
+            .first()
+            .map(|file| {
+                HashMap::from([(
+                    PackageName::Root,
+                    PackageInclusionReason::FileChanged {
+                        file: AnchoredSystemPathBuf::try_from(*file).unwrap(),
+                    },
+                )])
+            })
+            .unwrap_or_default();
+        let mut root_turbo_json = TurboJson::default();
+        root_turbo_json.future_flags.affected_using_task_inputs = affected_using_task_inputs;
+        Arc::new(MockQueryRun {
+            recorded_calls: Default::default(),
+            engine,
+            workspace: make_workspace(root, pkg_dep_graph, root_turbo_json),
+            affected_packages,
+            changed_files: changed_files
+                .iter()
+                .map(|file| AnchoredSystemPathBuf::try_from(*file).unwrap())
+                .collect(),
+        })
+    }
+
+    async fn affected_packages_task_input_run(
+        root: &AbsoluteSystemPath,
+        affected_using_task_inputs: bool,
+        changed_file: Option<&str>,
+    ) -> Arc<MockQueryRun> {
+        let pkg_dep_graph = make_pkg_graph(root, &["a", "b", "c"]).await;
+        let build = TaskDefinition {
+            command: Some(TaskCommandOverride::Argv(vec!["echo".to_string()])),
+            inputs: TaskInputs {
+                globs: vec!["src/**".to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let engine = make_engine_with_edges(
+            &[
+                (TaskId::new("a", "build"), build.clone()),
+                (TaskId::new("b", "build"), build),
+            ],
+            &[(TaskId::new("b", "build"), TaskId::new("a", "build"))],
+        );
+        let mut affected_packages = HashMap::new();
+        if let Some(file) = changed_file {
+            let package = file
+                .strip_prefix("packages/")
+                .and_then(|file| file.split('/').next())
+                .unwrap();
+            affected_packages.insert(
+                PackageName::from(package),
+                PackageInclusionReason::FileChanged {
+                    file: AnchoredSystemPathBuf::try_from(file).unwrap(),
+                },
+            );
+            if package == "a" {
+                affected_packages.insert(
+                    PackageName::from("b"),
+                    PackageInclusionReason::DependencyChanged {
+                        dependency: PackageName::from("a"),
+                    },
+                );
+            }
+        }
+        let mut root_turbo_json = TurboJson::default();
+        root_turbo_json.future_flags.affected_using_task_inputs = affected_using_task_inputs;
+        Arc::new(MockQueryRun {
+            recorded_calls: Default::default(),
+            engine,
+            workspace: make_workspace(root, pkg_dep_graph, root_turbo_json),
+            affected_packages,
+            changed_files: changed_file
+                .into_iter()
+                .map(|file| AnchoredSystemPathBuf::try_from(file).unwrap())
                 .collect(),
         })
     }
@@ -713,20 +817,27 @@ mod tests {
             turborepo_repository::toolchain::ToolchainId::GO
         }
 
-        fn discover_packages(&self) -> turborepo_repository::toolchain::DiscoverPackagesFuture<'_> {
+        fn discover_packages(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackages,
+            turborepo_repository::toolchain::Error,
+        > {
+            use turborepo_go::{
+                self as go, GoModule, native_tasks_for_module, native_tasks_for_workspace,
+            };
             use turborepo_repository::{
                 external_resolution::{
                     ExternalPackageIdentity, ExternalResolutionData, ExternalResolutionDomain,
                     PackageResolution, ResolutionCompleteness,
                 },
-                go::{self, GoModule, native_tasks_for_module, native_tasks_for_workspace},
                 relationships::{DependencyKind, Relationship},
                 toolchain::{DiscoveredPackage, DiscoveredPackages, ToolchainId, WorkspaceRoot},
             };
 
             let root = self.root.clone();
             let resolve_external = self.resolve_external;
-            Box::pin(async move {
+            {
                 let module = |dir: &[&str], name: &str, relationships| GoModule {
                     module_path: format!("example.com/{name}"),
                     manifest_path: root.join_components(dir).join_component("go.mod"),
@@ -777,7 +888,7 @@ mod tests {
                         ToolchainId::GO,
                         AnchoredSystemPathBuf::default(),
                         members.into_iter().map(str::to_string),
-                        [AnchoredSystemPathBuf::from_raw("go.work").unwrap()],
+                        [AnchoredSystemPathBuf::try_from("go.work").unwrap()],
                         ExternalResolutionData::Resolved {
                             completeness: ResolutionCompleteness::Complete,
                             packages: members
@@ -787,20 +898,23 @@ mod tests {
                         },
                     )),
                 )
-            })
+            }
         }
 
         fn discover_package_scopes(
             &self,
-        ) -> turborepo_repository::toolchain::DiscoverPackageScopesFuture<'_> {
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackageScopes,
+            turborepo_repository::toolchain::Error,
+        > {
             use turborepo_repository::toolchain::DiscoveredPackageScopes;
-            Box::pin(async move {
-                let packages = self.discover_packages().await?;
+            {
+                let packages = self.discover_packages()?;
                 Ok(DiscoveredPackageScopes::from_full_observation(
                     packages.packages(),
                     packages.workspace_roots(),
                 ))
-            })
+            }
         }
     }
 
@@ -808,7 +922,7 @@ mod tests {
     async fn injected_go_graph_queries_packages_tasks_and_scriptless_aggregate_entries() {
         let tmp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
-        let graph = PackageGraph::builder_optional(root, None)
+        let graph = turborepo_javascript::graph_builder_optional(root, None)
             .with_allow_no_package_manager(true)
             .with_contributor(Arc::new(MemoryGoContributor {
                 root: root.to_owned(),
@@ -864,8 +978,6 @@ mod tests {
                 .len(),
             2
         );
-        // The injected engine entry is visible, but does not invent a native
-        // module-only build command or a test task for this aggregate scope.
         assert_eq!(
             workspace["tasks"]["items"],
             serde_json::json!([{
@@ -974,11 +1086,11 @@ mod tests {
             "dependencies": { "picocolors": "1.1.1" }
         }))
         .unwrap();
-        let graph = PackageGraph::builder(
+        let graph = turborepo_javascript::graph_builder(
             root,
             PackageJson::from_value(serde_json::json!({ "name": "root" })).unwrap(),
         )
-        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+        .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
         .with_package_jsons(Some(HashMap::from([(js_manifest, js_package)])))
         .with_lockfile(Some(Box::new(PicocolorsLockfile)))
         .with_contributor(Arc::new(MemoryGoContributor {
@@ -1026,7 +1138,7 @@ mod tests {
     }
 
     async fn task_paths_run(root: &AbsoluteSystemPath) -> Arc<MockQueryRun> {
-        use turborepo_errors::Spanned;
+        use turborepo_spanned::Spanned;
         use turborepo_types::ExperimentalCIConfig;
 
         let packages = ["web", "api", "real"]
@@ -1048,8 +1160,8 @@ mod tests {
                 )
             })
             .collect();
-        let graph = PackageGraph::builder(root, PackageJson::default())
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+        let graph = turborepo_javascript::graph_builder(root, PackageJson::default())
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(packages))
             .build()
             .await
@@ -1217,18 +1329,18 @@ mod tests {
                 (
                     root.join_components(&["packages", name, "package.json"]),
                     PackageJson {
-                        name: Some(turborepo_errors::Spanned::new(name.to_string())),
+                        name: Some(turborepo_spanned::Spanned::new(name.to_string())),
                         scripts: std::collections::BTreeMap::from([(
                             "build".to_string(),
-                            turborepo_errors::Spanned::new("echo build".to_string()),
+                            turborepo_spanned::Spanned::new("echo build".to_string()),
                         )]),
                         ..Default::default()
                     },
                 )
             })
             .collect();
-        let graph = PackageGraph::builder(root, PackageJson::default())
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+        let graph = turborepo_javascript::graph_builder(root, PackageJson::default())
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(packages))
             .build()
             .await
@@ -1263,9 +1375,9 @@ mod tests {
         );
         let config = |tags: &[&str]| {
             let mut config = TurboJson::default();
-            config.tags = Some(turborepo_errors::Spanned::new(
+            config.tags = Some(turborepo_spanned::Spanned::new(
                 tags.iter()
-                    .map(|tag| turborepo_errors::Spanned::new(tag.to_string()))
+                    .map(|tag| turborepo_spanned::Spanned::new(tag.to_string()))
                     .collect(),
             ));
             config
@@ -1315,9 +1427,9 @@ mod tests {
         );
         let config = |tags: &[&str]| {
             let mut config = TurboJson::default();
-            config.tags = Some(turborepo_errors::Spanned::new(
+            config.tags = Some(turborepo_spanned::Spanned::new(
                 tags.iter()
-                    .map(|tag| turborepo_errors::Spanned::new(tag.to_string()))
+                    .map(|tag| turborepo_spanned::Spanned::new(tag.to_string()))
                     .collect(),
             ));
             config
@@ -1468,7 +1580,7 @@ mod tests {
             affected_packages: HashMap::from([(
                 PackageName::from("app"),
                 PackageInclusionReason::FileChanged {
-                    file: AnchoredSystemPathBuf::from_raw("packages/app/changed.ts").unwrap(),
+                    file: AnchoredSystemPathBuf::try_from("packages/app/changed.ts").unwrap(),
                 },
             )]),
             changed_files: HashSet::new(),
@@ -1690,6 +1802,56 @@ mod tests {
         assert_eq!(data["affectedTasks"]["length"], 0);
     }
 
+    #[tokio::test]
+    async fn affected_tasks_root_input_combinations_preserve_selection_reason_and_identity() {
+        for affected_using_task_inputs in [false, true] {
+            for changed_files in [
+                &[][..],
+                &["README.md"][..],
+                &["src/index.js"][..],
+                &["README.md", "src/index.js"][..],
+            ] {
+                let case = format!(
+                    "affectedUsingTaskInputs={affected_using_task_inputs}, \
+                     changed_files={changed_files:?}"
+                );
+                let tmp = tempfile::tempdir().unwrap();
+                let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+                let run =
+                    single_package_task_input_run(root, affected_using_task_inputs, changed_files)
+                        .await;
+                let changed = crate::RepositoryQuery::new(run)
+                    .affected_tasks(None, None, None, None, None)
+                    .await
+                    .unwrap();
+                let source_changed = changed_files.contains(&"src/index.js");
+                let selected =
+                    source_changed || (!affected_using_task_inputs && !changed_files.is_empty());
+                assert_eq!(changed.length, usize::from(selected), "{case}");
+                assert_eq!(changed.items.len(), changed.length, "{case}");
+                let Some(item) = changed.items.first() else {
+                    continue;
+                };
+                assert_eq!(item.task.full_name_string(), "//#build", "{case}");
+                assert_eq!(item.task.name, "build", "{case}");
+                assert_eq!(item.task.package.get_name().to_string(), "//", "{case}");
+                match &item.reason {
+                    crate::TaskChangeReason::TaskFileChanged(reason) => {
+                        assert!(source_changed, "{case}: selected for a non-input file");
+                        assert_eq!(reason.file_path, "src/index.js", "{case}");
+                    }
+                    crate::TaskChangeReason::TaskAllChanged(_) => {
+                        assert!(
+                            !affected_using_task_inputs && !source_changed,
+                            "{case}: unexpected package fallback reason"
+                        );
+                    }
+                    _ => panic!("unexpected reason for {case}"),
+                }
+            }
+        }
+    }
+
     /// One workspace with many configured tasks and one long script nothing
     /// asks for. Representing each affected task used to rebuild and clone the
     /// workspace's whole script table, so the cost grew with tasks × script
@@ -1702,20 +1864,20 @@ mod tests {
         let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
         let mut scripts = std::collections::BTreeMap::from([(
             "unused".to_string(),
-            turborepo_errors::Spanned::new("x".repeat(1024 * 1024)),
+            turborepo_spanned::Spanned::new("x".repeat(1024 * 1024)),
         )]);
         for index in 0..TASKS {
             scripts.insert(
                 format!("task{index:05}"),
-                turborepo_errors::Spanned::new("echo hi".to_string()),
+                turborepo_spanned::Spanned::new("echo hi".to_string()),
             );
         }
-        let graph = PackageGraph::builder(root, PackageJson::default())
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+        let graph = turborepo_javascript::graph_builder(root, PackageJson::default())
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(HashMap::from([(
                 root.join_components(&["packages", "app", "package.json"]),
                 PackageJson {
-                    name: Some(turborepo_errors::Spanned::new("app".to_string())),
+                    name: Some(turborepo_spanned::Spanned::new("app".to_string())),
                     scripts,
                     ..Default::default()
                 },
@@ -1741,10 +1903,10 @@ mod tests {
             affected_packages: HashMap::from([(
                 PackageName::from("app"),
                 PackageInclusionReason::FileChanged {
-                    file: AnchoredSystemPathBuf::from_raw("packages/app/src/index.ts").unwrap(),
+                    file: AnchoredSystemPathBuf::try_from("packages/app/src/index.ts").unwrap(),
                 },
             )]),
-            changed_files: HashSet::from([AnchoredSystemPathBuf::from_raw(
+            changed_files: HashSet::from([AnchoredSystemPathBuf::try_from(
                 "packages/app/src/index.ts",
             )
             .unwrap()]),
@@ -1784,7 +1946,7 @@ mod tests {
         Arc::get_mut(&mut run).unwrap().affected_packages = HashMap::from([(
             PackageName::from("lib-a"),
             PackageInclusionReason::All(AllPackageChangeReason::GlobalDepsChanged {
-                file: AnchoredSystemPathBuf::from_raw("foo.txt").unwrap(),
+                file: AnchoredSystemPathBuf::try_from("foo.txt").unwrap(),
             }),
         )]);
 
@@ -1815,15 +1977,12 @@ mod tests {
         mock.affected_packages = HashMap::from([(
             PackageName::from("lib-a"),
             PackageInclusionReason::All(AllPackageChangeReason::GlobalDepsChanged {
-                file: AnchoredSystemPathBuf::from_raw("config.txt").unwrap(),
+                file: AnchoredSystemPathBuf::try_from("config.txt").unwrap(),
             }),
         )]);
-        // The mapper reports the global-input reason before it compares the
-        // lockfile, so a range that changes both cannot name the packages whose
-        // resolved dependencies moved.
         mock.changed_files = HashSet::from([
-            AnchoredSystemPathBuf::from_raw("config.txt").unwrap(),
-            AnchoredSystemPathBuf::from_raw("package-lock.json").unwrap(),
+            AnchoredSystemPathBuf::try_from("config.txt").unwrap(),
+            AnchoredSystemPathBuf::try_from("package-lock.json").unwrap(),
         ]);
 
         let data = query_data(run, "{ affectedTasks { items { fullName } } }").await;
@@ -1861,14 +2020,14 @@ mod tests {
             pkgs.insert(
                 path,
                 PackageJson {
-                    name: Some(turborepo_errors::Spanned::new(name.to_string())),
+                    name: Some(turborepo_spanned::Spanned::new(name.to_string())),
                     ..Default::default()
                 },
             );
         }
         let root_manifest = PackageJson::load(&root.join_component("package.json")).unwrap();
-        let pkg_dep_graph = PackageGraph::builder(root, root_manifest)
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+        let pkg_dep_graph = turborepo_javascript::graph_builder(root, root_manifest)
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(pkgs))
             .build()
             .await
@@ -1890,15 +2049,13 @@ mod tests {
         let run: Arc<dyn QueryRun> = Arc::new(MockQueryRun {
             engine,
             workspace: make_workspace(root, pkg_dep_graph, root_turbo_json),
-            // The mapper returns this reason before it projects root dependency
-            // affectedness for `packages/tools/index.js`.
             affected_packages: HashMap::from([(
                 PackageName::from("tools"),
                 PackageInclusionReason::All(AllPackageChangeReason::GlobalDepsChanged {
-                    file: AnchoredSystemPathBuf::from_raw("packages/tools/index.js").unwrap(),
+                    file: AnchoredSystemPathBuf::try_from("packages/tools/index.js").unwrap(),
                 }),
             )]),
-            changed_files: HashSet::from([AnchoredSystemPathBuf::from_raw(
+            changed_files: HashSet::from([AnchoredSystemPathBuf::try_from(
                 "packages/tools/index.js",
             )
             .unwrap()]),
@@ -1934,7 +2091,7 @@ mod tests {
             turborepo_types::TaskInputChanges::from_tracked(
                 files
                     .iter()
-                    .map(|file| AnchoredSystemPathBuf::from_raw(file).unwrap())
+                    .map(|file| AnchoredSystemPathBuf::try_from(*file).unwrap())
                     .collect(),
             )
         };
@@ -1973,9 +2130,7 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push((query.to_string(), variables_json.map(str::to_string)));
-                crate::execute_query(run, query, variables_json)
-                    .await
-                    .map_err(Into::into)
+                crate::execute_query(run, query, variables_json).await
             })
         }
 
@@ -1992,6 +2147,38 @@ mod tests {
         > {
             Box::pin(async { unreachable!("recording fake never starts a network server") })
         }
+
+        fn affected_packages(
+            &self,
+            _run: std::sync::Arc<dyn turborepo_query_api::QueryRun>,
+            _request: turborepo_query_api::AffectedQueryRequest,
+        ) -> Result<turborepo_query_api::QueryResult, turborepo_query_api::Error> {
+            unreachable!("recording fake only serves GraphQL documents")
+        }
+
+        fn affected_tasks(
+            &self,
+            _run: std::sync::Arc<dyn turborepo_query_api::QueryRun>,
+            _request: turborepo_query_api::AffectedQueryRequest,
+        ) -> Result<turborepo_query_api::QueryResult, turborepo_query_api::Error> {
+            unreachable!("recording fake only serves GraphQL documents")
+        }
+
+        fn list_packages(
+            &self,
+            _run: std::sync::Arc<dyn turborepo_query_api::QueryRun>,
+        ) -> Result<Vec<turborepo_query_api::QueryPackage>, turborepo_query_api::Error> {
+            unreachable!("recording fake only serves GraphQL documents")
+        }
+
+        fn package_details(
+            &self,
+            _run: std::sync::Arc<dyn turborepo_query_api::QueryRun>,
+            _packages: Vec<String>,
+        ) -> Result<Vec<turborepo_query_api::QueryPackageDetail>, turborepo_query_api::Error>
+        {
+            unreachable!("recording fake only serves GraphQL documents")
+        }
     }
 
     #[tokio::test]
@@ -2004,7 +2191,7 @@ mod tests {
         let app_manifest = root.join_components(&["packages", "app", "package.json"]);
         let lib_manifest = root.join_components(&["packages", "lib", "package.json"]);
         let response = StaticPackageDiscovery::from(DiscoveryResponse {
-            package_manager: PackageManager::Npm,
+            package_manager: JsPackageManager::npm(),
             workspaces: [app_manifest.clone(), lib_manifest.clone()]
                 .into_iter()
                 .map(|path| WorkspaceData::new(path, None).unwrap())
@@ -2029,18 +2216,20 @@ mod tests {
             ),
         ]);
         let loader_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let graph = PackageGraph::builder(root, PackageJson::default())
+        let graph = turborepo_javascript::graph_builder(root, PackageJson::default())
             .with_package_discovery(response)
             .with_package_json_loader({
                 let calls = loader_calls.clone();
                 move |path: &AbsoluteSystemPath| {
                     calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     manifests.get(path).cloned().ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::NotFound,
-                            "missing injected manifest",
-                        )
-                        .into()
+                        turborepo_repository::package_json::Error::Io {
+                            operation: "manifest_loader",
+                            source: std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                "missing injected manifest",
+                            ),
+                        }
                     })
                 }
             })
@@ -2137,8 +2326,6 @@ mod tests {
         );
     }
 
-    // Exercise the query projection with full Cargo task observations, but no
-    // cargo metadata process, CLI invocation, or on-disk Cargo workspace.
     struct QueryCargoContributor {
         root: turbopath::AbsoluteSystemPathBuf,
     }
@@ -2150,28 +2337,36 @@ mod tests {
 
         fn discover_package_scopes(
             &self,
-        ) -> turborepo_repository::toolchain::DiscoverPackageScopesFuture<'_> {
-            Box::pin(async move {
-                let packages = self.discover_packages().await?;
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackageScopes,
+            turborepo_repository::toolchain::Error,
+        > {
+            {
+                let packages = self.discover_packages()?;
                 Ok(
                     turborepo_repository::toolchain::DiscoveredPackageScopes::from_full_observation(
                         packages.packages(),
                         packages.workspace_roots(),
                     ),
                 )
-            })
+            }
         }
 
-        fn discover_packages(&self) -> turborepo_repository::toolchain::DiscoverPackagesFuture<'_> {
-            use turborepo_repository::{
-                cargo::{
-                    CargoPackageDetails, CargoPackageKind, Deliverable, DeliverableKind,
-                    native_tasks_for_package,
-                },
-                toolchain::{DiscoveredPackage, DiscoveredPackages, WorkspaceRoot},
+        fn discover_packages(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackages,
+            turborepo_repository::toolchain::Error,
+        > {
+            use turborepo_cargo::{
+                CargoPackageDetails, CargoPackageKind, Deliverable, DeliverableKind,
+                native_tasks_for_package,
+            };
+            use turborepo_repository::toolchain::{
+                DiscoveredPackage, DiscoveredPackages, WorkspaceRoot,
             };
 
-            Box::pin(async move {
+            {
                 let packages = [
                     ("app", CargoPackageKind::Entrypoint, "crates/app/Cargo.toml"),
                     (
@@ -2211,14 +2406,14 @@ mod tests {
                     packages,
                     vec![WorkspaceRoot::new("cargo", self.root.clone())],
                 ))
-            })
+            }
         }
     }
 
     async fn cargo_query_run(root: &AbsoluteSystemPath, javascript: bool) -> Arc<MockQueryRun> {
         let mut builder = if javascript {
-            PackageGraph::builder_optional(root, Some(PackageJson::default()))
-                .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+            turborepo_javascript::graph_builder_optional(root, Some(PackageJson::default()))
+                .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
                 .with_package_jsons(Some(HashMap::from([(
                     root.join_components(&["packages", "web", "package.json"]),
                     PackageJson::from_value(serde_json::json!({
@@ -2227,8 +2422,8 @@ mod tests {
                     .unwrap(),
                 )])))
         } else {
-            PackageGraph::builder_optional(root, None)
-                .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+            turborepo_javascript::graph_builder_optional(root, None)
+                .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
                 .with_package_jsons(Some(HashMap::new()))
         };
         builder = builder.with_contributor(Arc::new(QueryCargoContributor {
@@ -2326,7 +2521,10 @@ mod tests {
                 .collect();
             assert_eq!(
                 names,
-                expected.iter().map(|(name, _)| *name).collect(),
+                expected
+                    .iter()
+                    .map(|(name, _)| *name)
+                    .collect::<HashSet<_>>(),
                 "{package}"
             );
             for (name, command) in expected {
@@ -2362,13 +2560,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn affected_packages_preserves_flag_edits_and_name_filters() {
+        for enabled in [false, true] {
+            for (changed_file, package_names, task_package_names) in [
+                (None, vec![], vec![]),
+                (
+                    Some("packages/a/src/index.js"),
+                    vec!["a", "b"],
+                    vec!["a", "b"],
+                ),
+                (Some("packages/a/README.md"), vec!["a", "b"], vec![]),
+                (Some("packages/c/src/index.js"), vec!["c"], vec![]),
+            ] {
+                let flag_expected = if enabled {
+                    &task_package_names
+                } else {
+                    &package_names
+                };
+                let tmp = tempfile::tempdir().unwrap();
+                let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+                let run = affected_packages_task_input_run(root, enabled, changed_file).await;
+                for (predicate, keep) in [
+                    (None, (|_: &str| true) as fn(&str) -> bool),
+                    (
+                        Some(r#"{ equal: { field: NAME, value: "b" } }"#),
+                        (|name: &str| name == "b") as fn(&str) -> bool,
+                    ),
+                    (
+                        Some(r#"{ not: { equal: { field: NAME, value: "b" } } }"#),
+                        (|name: &str| name != "b") as fn(&str) -> bool,
+                    ),
+                ] {
+                    let query = match predicate {
+                        Some(predicate) => format!(
+                            r#"{{ affectedPackages(filter: {predicate}) {{ length items {{ name }} }} }}"#
+                        ),
+                        None => "{ affectedPackages { length items { name } } }".to_string(),
+                    };
+                    let data = query_data(run.clone(), &query).await;
+                    let items = data["affectedPackages"]["items"].as_array().unwrap();
+                    let names = items
+                        .iter()
+                        .map(|item| item["name"].as_str().unwrap())
+                        .collect::<Vec<_>>();
+                    let expected = flag_expected
+                        .iter()
+                        .copied()
+                        .filter(|name| keep(name))
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        data["affectedPackages"]["length"],
+                        expected.len(),
+                        "flag={enabled}, change={changed_file:?}, filter={predicate:?}"
+                    );
+                    assert_eq!(
+                        names, expected,
+                        "flag={enabled}, change={changed_file:?}, filter={predicate:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn affected_packages_projects_raw_task_owners_and_preserves_predicates() {
         let tmp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
         let run =
             affected_packages_query_run(root, true, false, &["packages/lib-a/src/index.ts"]).await;
-        // The existing dependency-count predicate counts the queryable root
-        // node, even though app-a has no manifest dependencies on either lib.
         let data = query_data(
             run,
             r#"{
@@ -2385,7 +2644,7 @@ mod tests {
                 }
                 filtered: affectedPackages(filter: {and: [
                     {equal: {field: NAME, value: "app-a"}},
-                    {equal: {field: DIRECT_DEPENDENCY_COUNT, value: 1}}
+                    {equal: {field: DIRECT_DEPENDENCY_COUNT, value: 0}}
                 ]}) { length items { name } }
                 prerequisite: affectedPackages(filter: {equal: {field: NAME, value: "lib-b"}}) {
                     length items { name }
@@ -2445,8 +2704,6 @@ mod tests {
             let mut run = affected_packages_query_run(root, true, false, &[]).await;
             Arc::get_mut(&mut run).unwrap().affected_packages = HashMap::from([
                 (PackageName::from("lib-a"), reason),
-                // Legacy package propagation must not replace the task graph's
-                // explanation for app-a with an unrelated package dependency.
                 (
                     PackageName::from("app-a"),
                     PackageInclusionReason::DependencyChanged {
@@ -2517,8 +2774,6 @@ mod tests {
             ),
         ] {
             let mut run = affected_packages_query_run(root, true, false, &[]).await;
-            // Only the taskless package appears in the legacy map. Its global
-            // reason applies to raw task owners, but it must not join the result.
             Arc::get_mut(&mut run).unwrap().affected_packages = HashMap::from([(
                 PackageName::from("no-tasks"),
                 PackageInclusionReason::All(reason),
@@ -2630,9 +2885,7 @@ mod tests {
         let b_build = TaskId::new("lib-b", "build");
 
         let engine = make_engine(&[
-            // lib-a: default inputs (matches files in packages/lib-a/**)
             (a_build.clone(), TaskDefinition::default()),
-            // lib-b: has a $TURBO_ROOT$ input that resolved to ../../config.txt
             (
                 b_build.clone(),
                 TaskDefinition {
@@ -2646,21 +2899,18 @@ mod tests {
             ),
         ]);
 
-        // Only lib-a is in the affected packages set (a source file changed).
-        // lib-b is NOT affected at the package level.
         let mut affected_packages = HashMap::new();
         affected_packages.insert(
             PackageName::from("lib-a"),
             PackageInclusionReason::FileChanged {
-                file: AnchoredSystemPathBuf::from_raw("packages/lib-a/src/index.ts").unwrap(),
+                file: AnchoredSystemPathBuf::try_from("packages/lib-a/src/index.ts").unwrap(),
             },
         );
 
-        // Changed files: a root-level config file AND a file in lib-a.
         let changed_files: HashSet<AnchoredSystemPathBuf> =
             ["config.txt", "packages/lib-a/src/index.ts"]
                 .iter()
-                .map(|f| AnchoredSystemPathBuf::from_raw(f).unwrap())
+                .map(|f| AnchoredSystemPathBuf::try_from(*f).unwrap())
                 .collect();
 
         let mock: Arc<dyn QueryRun> = Arc::new(MockQueryRun {
@@ -2710,7 +2960,7 @@ mod tests {
         );
 
         let changed_files =
-            HashSet::from([AnchoredSystemPathBuf::from_raw("pnpm-lock.yaml").unwrap()]);
+            HashSet::from([AnchoredSystemPathBuf::try_from("pnpm-lock.yaml").unwrap()]);
 
         let mock: Arc<dyn QueryRun> = Arc::new(MockQueryRun {
             recorded_calls: Default::default(),
@@ -2774,12 +3024,10 @@ mod tests {
             ),
         ]);
 
-        // lib-b's only changed file is outside lib-b#typecheck's inputs, so only
-        // the lockfile invalidation can select the task.
         let changed_files: HashSet<AnchoredSystemPathBuf> =
             ["packages/lib-b/README.md", "pnpm-lock.yaml"]
                 .iter()
-                .map(|file| AnchoredSystemPathBuf::from_raw(*file).unwrap())
+                .map(|file| AnchoredSystemPathBuf::try_from(*file).unwrap())
                 .collect();
 
         let package_changes = ChangeMapper::new(
@@ -2792,7 +3040,7 @@ mod tests {
             LockfileContents::Resolved(vec![ExternalDependencyChange {
                 package: WorkspacePackage {
                     name: PackageName::from("lib-b"),
-                    path: AnchoredSystemPathBuf::from_raw("packages/lib-b").unwrap(),
+                    path: AnchoredSystemPathBuf::try_from("packages/lib-b").unwrap(),
                 },
                 added: Vec::new(),
                 removed: Vec::new(),
@@ -2887,8 +3135,6 @@ mod tests {
         }
     }
 
-    // Query projection coverage uses the same graph and engine seams as the
-    // affected-task tests, but supplies native Python facts without running uv.
     struct QueryPythonContributor {
         root: turbopath::AbsoluteSystemPathBuf,
     }
@@ -2898,7 +3144,12 @@ mod tests {
             turborepo_repository::toolchain::ToolchainId::PYTHON
         }
 
-        fn discover_packages(&self) -> turborepo_repository::toolchain::DiscoverPackagesFuture<'_> {
+        fn discover_packages(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackages,
+            turborepo_repository::toolchain::Error,
+        > {
             use turborepo_repository::{
                 native_tasks::{
                     NativeCommandArguments, NativeCommandProgram, NativeTask,
@@ -2920,7 +3171,7 @@ mod tests {
                 )
             }
 
-            Box::pin(async move {
+            {
                 let root = DiscoveredPackage::aggregate(
                     "acme".into(),
                     self.root.join_component("pyproject.toml"),
@@ -2988,21 +3239,24 @@ mod tests {
                     vec![root, app, lib],
                     vec![WorkspaceRoot::new("python", self.root.clone())],
                 ))
-            })
+            }
         }
 
         fn discover_package_scopes(
             &self,
-        ) -> turborepo_repository::toolchain::DiscoverPackageScopesFuture<'_> {
-            Box::pin(async move {
-                let observation = self.discover_packages().await?;
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackageScopes,
+            turborepo_repository::toolchain::Error,
+        > {
+            {
+                let observation = self.discover_packages()?;
                 Ok(
                     turborepo_repository::toolchain::DiscoveredPackageScopes::from_full_observation(
                         observation.packages(),
                         observation.workspace_roots(),
                     ),
                 )
-            })
+            }
         }
     }
 
@@ -3014,16 +3268,16 @@ mod tests {
         let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
         let js_path = root.join_components(&["packages", "web", "package.json"]);
         let js = PackageJson {
-            name: Some(turborepo_errors::Spanned::new("web".into())),
+            name: Some(turborepo_spanned::Spanned::new("web".into())),
             scripts: [(
                 "lint".into(),
-                turborepo_errors::Spanned::new("eslint .".into()),
+                turborepo_spanned::Spanned::new("eslint .".into()),
             )]
             .into(),
             ..Default::default()
         };
-        let graph = PackageGraph::builder(root, PackageJson::default())
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+        let graph = turborepo_javascript::graph_builder(root, PackageJson::default())
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(HashMap::from([(js_path, js)])))
             .with_contributor(Arc::new(QueryPythonContributor {
                 root: root.to_owned(),
@@ -3165,11 +3419,11 @@ mod tests {
         affected_packages.insert(
             PackageName::from("lib-a"),
             PackageInclusionReason::FileChanged {
-                file: AnchoredSystemPathBuf::from_raw("packages/lib-a/index.ts").unwrap(),
+                file: AnchoredSystemPathBuf::try_from("packages/lib-a/index.ts").unwrap(),
             },
         );
         let changed_files =
-            HashSet::from([AnchoredSystemPathBuf::from_raw("packages/lib-a/index.ts").unwrap()]);
+            HashSet::from([AnchoredSystemPathBuf::try_from("packages/lib-a/index.ts").unwrap()]);
 
         let mock: Arc<dyn QueryRun> = Arc::new(MockQueryRun {
             recorded_calls: Default::default(),

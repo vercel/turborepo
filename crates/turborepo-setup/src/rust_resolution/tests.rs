@@ -32,13 +32,11 @@ fn stable_resolves_to_the_exact_release_with_default_profile_parts() {
     let Installation::Managed { artifacts } = &tool.installation else {
         unreachable!()
     };
-    // Only hosts the manifest publishes rustc for are recorded.
     assert_eq!(
         artifacts.keys().collect::<Vec<_>>(),
         [&Platform::MacosArm64, &Platform::LinuxX64Gnu]
     );
     let linux = parts(&tool, Platform::LinuxX64Gnu);
-    // rust-mingw is a profile member this host lacks, exactly as rustup skips it.
     assert_eq!(
         linux.keys().collect::<Vec<_>>(),
         ["cargo", "clippy-preview", "rust-std", "rustc"]
@@ -49,7 +47,6 @@ fn stable_resolves_to_the_exact_release_with_default_profile_parts() {
         Some("rust-std-1.99.0-x86_64-unknown-linux-gnu/rust-std-x86_64-unknown-linux-gnu")
     );
     assert!(std.executables.is_empty() && std.format == Format::TarGz);
-    // rustup downloads the xz copy, so the lock pins it beside the gzip one.
     let xz = &std.alternates[&AlternateFormat::TarXz];
     assert_eq!(
         (std.alternates.len(), xz.url.as_str()),
@@ -136,7 +133,6 @@ fn components_renames_and_targets_extend_every_recorded_host() {
         );
         assert!(parts.contains_key("clippy-preview"));
     }
-    // The macOS host also cross-targets Linux; Linux's own std is its host part.
     assert!(parts(&tool, Platform::MacosArm64).contains_key("rust-std-x86_64-unknown-linux-gnu"));
     assert_eq!(parts(&tool, Platform::LinuxX64Gnu).len(), 6);
 }
@@ -256,7 +252,6 @@ mod lock_updates {
         assert_eq!(created.tools()["rust"].version, "1.99.0");
         assert_eq!(created.tools()["rustup"].version, "1.29.1");
 
-        // A newer stable exists, but only the component edit re-resolves.
         let newer = upstream("1.100.0");
         let edited = "[toolchain]\nchannel = \"stable\"\nprofile = \"minimal\"\ncomponents = \
                       [\"rust-src\"]\n";
@@ -275,7 +270,6 @@ mod lock_updates {
                 .contains(&"/dist/channel-rust-stable.toml".to_owned())
         );
 
-        // Removing the file drops both selections without any resolution.
         fs::remove_file(&file).unwrap();
         let offline = LoopbackServer::new([], |_| {}).unwrap();
         assert!(
@@ -409,9 +403,6 @@ fn a_profile_listing_one_package_again_resolves_to_the_same_tool() {
 
 #[test]
 fn a_mirror_manifest_cannot_amplify_repeats_into_url_copies() {
-    // Every repeat of a profile member used to copy that package's tarball URLs
-    // for each host before the duplicate was replaced, so a manifest near the
-    // size limit reached terabytes of copying. Refused here, before resolution.
     let manifest = fixture("1.99.0", "2026-10-01")
         .replace(
             "minimal = [\"rustc\", \"cargo\", \"rust-std\", \"rust-mingw\"]",

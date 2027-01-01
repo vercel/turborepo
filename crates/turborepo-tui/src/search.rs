@@ -3,10 +3,6 @@ use std::{collections::HashSet, sync::Arc};
 #[derive(Debug, Clone)]
 pub struct SearchResults {
     query: String,
-    // We use Rc<str> instead of String here for two reasons:
-    // - Rc for cheap clones since elements in `matches` will always be in `tasks` as well
-    // - Rc<str> implements Borrow<str> meaning we can query a `HashSet<Rc<str>>` using a `&str`
-    // We do not modify the provided task names so we do not need the capabilities of String.
     tasks: Vec<Arc<str>>,
     matches: HashSet<Arc<str>>,
 }
@@ -49,6 +45,11 @@ impl SearchResults {
         tasks.find(|task| self.matches.contains(*task))
     }
 
+    /// Returns whether the task is in the search results
+    pub fn is_match(&self, task: &str) -> bool {
+        self.matches.contains(task)
+    }
+
     /// Returns if there are any matches for the query
     pub fn has_matches(&self) -> bool {
         !self.matches.is_empty()
@@ -76,6 +77,8 @@ mod test {
     fn test_matches_first_result() {
         let mut results = SearchResults::new(TASKS.into_iter());
         results.modify_query(|s| s.push_str("app"));
+        assert!(results.is_match("app-a"));
+        assert!(!results.is_match("pkg-a"));
         let result = results.first_match(TASKS.into_iter());
         assert_eq!(result, Some("app-a"));
         let result = results.first_match(TASKS.into_iter().skip(1));

@@ -11,7 +11,7 @@ const CALL_TREE_THRESHOLD_PERCENT: f64 = 0.4;
 /// Minimum self-time percentage to get a Function Details section.
 const DETAIL_THRESHOLD_PERCENT: f64 = 0.5;
 
-pub fn format_markdown(analysis: &ProfileAnalysis) -> String {
+pub(crate) fn format_markdown(analysis: &ProfileAnalysis) -> String {
     let mut out = String::with_capacity(8192);
 
     write_header(&mut out, analysis);
@@ -109,7 +109,6 @@ fn write_call_tree(out: &mut String, analysis: &ProfileAnalysis) {
         return;
     }
 
-    // Sort by total time descending for call tree view
     let mut by_total: Vec<_> = analysis.functions.iter().collect();
     by_total.sort_by(|a, b| {
         b.total_time_us
@@ -178,7 +177,6 @@ fn write_function_details(out: &mut String, analysis: &ProfileAnalysis) {
         );
         let _ = writeln!(out);
 
-        // Callers (who calls this function)
         let callers: Vec<(&FunctionId, u64)> = analysis
             .call_edges
             .iter()
@@ -194,7 +192,6 @@ fn write_function_details(out: &mut String, analysis: &ProfileAnalysis) {
             let _ = writeln!(out);
         }
 
-        // Callees (what this function calls)
         let callees: Vec<(&FunctionId, u64)> = analysis
             .call_edges
             .iter()

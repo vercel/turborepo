@@ -4,22 +4,30 @@ mod restore_directory;
 mod restore_manifest;
 mod restore_regular;
 mod restore_symlink;
+#[cfg(test)]
+mod roundtrip_tests;
 mod zstd_sink;
 
 use std::backtrace::Backtrace;
 
-pub use create::CacheWriter;
-pub use restore::CacheReader;
+pub(crate) use create::CacheWriter;
+pub(crate) use restore::CacheReader;
 pub(crate) use restore_directory::validate_restore_path;
-pub use restore_manifest::RestoreManifest;
+pub(crate) use restore_manifest::RestoreManifest;
 use thiserror::Error;
 
 /// Everything that can go wrong while reading or writing a cache archive: the
 /// zstd and tar layers, the paths an archive names, and the restore manifest.
 #[derive(Debug, Error)]
 pub enum Error {
-    #[error("IO error: {0}")]
-    IO(#[from] std::io::Error, #[backtrace] Backtrace),
+    #[error("IO error: {source}")]
+    IO {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+        #[backtrace]
+        backtrace: Backtrace,
+    },
     #[error("cannot untar file to {0}")]
     InvalidFilePath(String, #[backtrace] Backtrace),
     #[error("links in the cache are cyclic")]
@@ -30,8 +38,6 @@ pub enum Error {
     LinkTargetNotOnHeader(#[backtrace] Backtrace),
     #[error("attempted to restore unsupported file type: {0:?}")]
     RestoreUnsupportedFileType(tar::EntryType, #[backtrace] Backtrace),
-    // We don't pass the `FileType` because there's no simple
-    // way to display it nicely.
     #[error("attempted to create unsupported file type")]
     CreateUnsupportedFileType(#[backtrace] Backtrace),
     #[error("tar file is malformed")]

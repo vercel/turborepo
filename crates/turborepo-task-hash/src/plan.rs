@@ -115,9 +115,6 @@ impl<'a> HashPlan<'a> {
         // come first.
         sorted.reverse();
 
-        // Compute depth (topological level) for each node so we can process
-        // independent tasks in parallel within each wave. Dependencies
-        // (Outgoing neighbors) must have lower depth.
         let mut depth: HashMap<petgraph::graph::NodeIndex, usize> = HashMap::new();
         for &node_idx in &sorted {
             let max_dep_depth = graph
@@ -134,7 +131,6 @@ impl<'a> HashPlan<'a> {
 
         let max_depth = depth.values().max().copied().unwrap_or(0);
 
-        // Group task nodes by depth level.
         let mut waves: Vec<Vec<petgraph::graph::NodeIndex>> = vec![Vec::new(); max_depth + 1];
         for &node_idx in &sorted {
             let d = depth[&node_idx];
@@ -144,20 +140,8 @@ impl<'a> HashPlan<'a> {
         let mut results: HashMap<TaskId<'static>, PrecomputedTask> =
             HashMap::with_capacity(sorted.len());
         let mut order: Vec<TaskId<'static>> = Vec::with_capacity(sorted.len());
-        // Task IDs that resolved to `PrecomputedTask::Deferred` so far.
-        // Deferral is rare (JIT inputs or dependency-output inputs), so
-        // most runs never insert here and the per-task dependency scan
-        // below short-circuits on `is_empty`.
         let mut deferred: HashSet<TaskId<'static>> = HashSet::new();
 
-        // Process each wave in parallel. Within a wave, all dependencies
-        // have already been hashed in earlier waves, and `results` /
-        // `deferred` are only written between waves, so wave workers read
-        // them without locking.
-        //
-        // Deep dependency chains produce long tails of single-task waves;
-        // dispatching those through rayon costs more than the hashing
-        // itself, so small waves run inline.
         const PAR_WAVE_MIN_TASKS: usize = 4;
         type HashResult = Result<Option<(TaskId<'static>, PrecomputedTask)>, Error>;
         for wave in &waves {
@@ -259,7 +243,8 @@ impl<'a> HashPlan<'a> {
             .ok_or_else(|| Error::MissingPipelineEntry(task_id.clone()))?;
 
         let package_task_event =
-            PackageTaskEventBuilder::new(task_id.package(), task_id.task()).with_parent(telemetry);
+            PackageTaskEventBuilder::new(task_id.package(), task_id.task(), telemetry.telemetry())
+                .with_parent(telemetry);
         let task_hash_telemetry = package_task_event.child();
 
         let facts = if task_definition.inputs().has_deferred_inputs() {
@@ -274,9 +259,6 @@ impl<'a> HashPlan<'a> {
                 DeferredHashInputs {
                     scm: self.scm,
                     repo_root: self.hasher.repository_root(),
-                    // Deferred inputs are hashed after dependencies run. Read them
-                    // from disk instead of consulting the run-start repo index.
-                    repo_index: None,
                     dependency_output_hashes: hashes,
                     dependency_output_producers: &producers,
                 },
@@ -322,7 +304,8 @@ impl<'a> HashPlan<'a> {
             .ok_or_else(|| Error::MissingPipelineEntry(task_id.clone()))?;
 
         let package_task_event =
-            PackageTaskEventBuilder::new(task_id.package(), task_id.task()).with_parent(telemetry);
+            PackageTaskEventBuilder::new(task_id.package(), task_id.task(), telemetry.telemetry())
+                .with_parent(telemetry);
         package_task_event.track_env_mode(&task_env_mode.to_string());
 
         let task_hash_telemetry = package_task_event.child();
@@ -348,11 +331,6 @@ impl<'a> HashPlan<'a> {
     {
         use rayon::prelude::*;
 
-        // Build incremental readiness once: an unresolved-dependency count
-        // per deferred task and reverse edges from each unhashed dependency
-        // to the deferred tasks waiting on it. Hashing a task then touches
-        // only its dependents instead of rescanning every candidate each
-        // round.
         let task_hash_tracker = self.hasher.task_hash_tracker();
         let mut pending_deps: HashMap<TaskId<'static>, usize> = HashMap::new();
         let mut waiting_on: HashMap<TaskId<'static>, Vec<TaskId<'static>>> = HashMap::new();
@@ -410,8 +388,6 @@ impl<'a> HashPlan<'a> {
                 let (task_id, precomputed_task) = result?;
                 computed.tasks.insert(task_id.clone(), precomputed_task);
 
-                // Unblock the deferred tasks that were waiting only on this
-                // hash (among others they still wait for).
                 if let Some(waiters) = waiting_on.remove(&task_id) {
                     for waiter in waiters {
                         let Some(pending) = pending_deps.get_mut(&waiter) else {

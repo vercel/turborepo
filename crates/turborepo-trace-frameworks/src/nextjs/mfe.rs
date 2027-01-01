@@ -9,7 +9,6 @@
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use turborepo_trace_core::fsx::PathFsx;
 
 use super::p2r::PathPattern;
 
@@ -61,118 +60,42 @@ pub struct Microfrontends {
     pub errors: Vec<String>,
 }
 
-/// Strips `//` and `/* */` comments and trailing commas from JSONC.
-pub fn strip_jsonc(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < b.len() {
-        let c = b[i];
-        if c == b'"' {
-            let start = i;
-            i += 1;
-            while i < b.len() && b[i] != b'"' {
-                if b[i] == b'\\' {
-                    i += 1;
-                }
-                i += 1;
-            }
-            i = (i + 1).min(b.len());
-            out.push_str(&s[start..i]);
-            continue;
-        }
-        if c == b'/' && b.get(i + 1) == Some(&b'/') {
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if c == b'/' && b.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
-                i += 1;
-            }
-            i += 2;
-            continue;
-        }
-        if c == b',' {
-            let mut j = i + 1;
-            while j < b.len() && (b[j] as char).is_whitespace() {
-                j += 1;
-            }
-            if matches!(b.get(j), Some(b'}' | b']')) {
-                i += 1;
-                continue;
-            }
-        }
-        let ch = s[i..].chars().next().unwrap_or(' ');
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
 impl Microfrontends {
-    /// Loads the config next to the app (or in an ancestor up to `stop`), for
-    /// the app whose `package.json` name is `pkg_name`.
-    pub fn load(app_root: &Path, pkg_name: Option<&str>) -> Microfrontends {
-        let mut m = Microfrontends::default();
-        let Some(file) = turborepo_trace_core::fsx::first_existing(app_root, MFE_NAMES) else {
-            return m;
+    /// Builds the app's routing view from the host's loaded configuration.
+    pub fn from_config(
+        config: &turborepo_trace_core::repo::MicrofrontendsConfig,
+        pkg_name: Option<&str>,
+    ) -> Microfrontends {
+        let mut m = Microfrontends {
+            file: config.file.clone(),
+            errors: config.errors.clone(),
+            ..Default::default()
         };
-        m.file = Some(file.clone());
-        let text = match turborepo_trace_core::fsx::read_to_string(&file) {
-            Ok(t) => t,
-            Err(e) => {
-                m.errors.push(e.to_string());
-                return m;
-            }
-        };
-        let v: serde_json::Value = match serde_json::from_str(&strip_jsonc(&text)) {
-            Ok(v) => v,
-            Err(e) => {
-                m.errors.push(format!("parse error: {e}"));
-                return m;
-            }
-        };
-        let Some(apps) = v.get("applications").and_then(|a| a.as_object()) else {
-            return m;
-        };
-        // This app: by package name, else the default app (the one without routing).
-        let this = apps
+        let this = config
+            .applications
             .iter()
-            .find(|(k, d)| {
-                pkg_name.is_some_and(|n| {
-                    *k == n || d.get("packageName").and_then(|x| x.as_str()) == Some(n)
-                })
-            })
-            .or_else(|| apps.iter().find(|(_, d)| d.get("routing").is_none()))
-            .map(|(k, _)| k.clone());
+            .find(|app| pkg_name.is_some_and(|n| app.name == n || app.package_name == n))
+            .or_else(|| config.applications.iter().find(|app| app.routing.is_none()))
+            .map(|app| app.name.clone());
         m.this_app = this.clone();
-        for (name, def) in apps {
-            let Some(groups) = def.get("routing").and_then(|r| r.as_array()) else {
+        for app in &config.applications {
+            let Some(groups) = &app.routing else {
                 continue;
             };
-            for g in groups {
-                let flag = g.get("flag").and_then(|f| f.as_str()).map(String::from);
-                for p in g
-                    .get("paths")
-                    .and_then(|p| p.as_array())
-                    .into_iter()
-                    .flatten()
-                {
-                    let Some(src) = p.as_str() else { continue };
+            for group in groups {
+                let flag = group.flag.clone();
+                for src in &group.paths {
                     let pattern = PathPattern::new(src).ok();
                     if pattern.is_none() {
                         m.errors.push(format!("unsupported path pattern {src}"));
                     }
                     let mp = MfePath {
-                        app: name.clone(),
-                        source: src.to_string(),
+                        app: app.name.clone(),
+                        source: src.clone(),
                         flag: flag.clone(),
                         pattern,
                     };
-                    if Some(name) == this.as_ref() {
+                    if Some(&app.name) == this.as_ref() {
                         m.own.push(mp);
                     } else {
                         m.others.push(mp);
@@ -197,16 +120,16 @@ pub struct Middleware {
 
 impl Middleware {
     /// Finds the middleware of the app at `root`.
-    pub fn load(root: &Path) -> Middleware {
+    pub fn load(fs: &turborepo_trace_core::Fsx, root: &Path) -> Middleware {
         let files: Vec<PathBuf> = MIDDLEWARE_NAMES
             .iter()
             .map(|n| root.join(n))
-            .filter(|p| p.fx_is_file())
+            .filter(|p| fs.is_file(p))
             .collect();
         let mut matcher = None;
         if let Some(f) = files.first() {
             use turborepo_trace_lang_js::extract::config::{ConfigVal, NoLoad, eval_config};
-            let src = turborepo_trace_core::fsx::read(f).unwrap_or_default();
+            let src = fs.read(f).unwrap_or_default();
             let m = eval_config(
                 &src,
                 turborepo_trace_lang_js::Dialect::from_path(f),

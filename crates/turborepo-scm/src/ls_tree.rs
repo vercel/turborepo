@@ -12,10 +12,6 @@ use crate::{
     wait_for_success,
 };
 
-/// Sorted list of (path, hash) pairs from `git ls-tree`. Uses a `Vec` instead
-/// of `BTreeMap` because git output is already sorted by pathname, giving us
-/// free insertion order with better cache locality for the `partition_point`
-/// range lookups performed in `RepoGitIndex::get_package_hashes`.
 pub(crate) type SortedGitHashes = Vec<(RelativeUnixPathBuf, OidHash)>;
 
 pub(crate) struct GitPathList {
@@ -42,7 +38,12 @@ impl GitRepo {
             .args(["ls-tree", "-r", "-z", "HEAD"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()?;
+            .spawn()
+            .map_err(|source| crate::Error::Io {
+                operation: "git_ls_tree",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         let stdout = git
             .stdout
@@ -69,7 +70,12 @@ impl GitRepo {
             .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()?;
+            .spawn()
+            .map_err(|source| crate::Error::Io {
+                operation: "git_ls_files",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         let stdout = git
             .stdout
@@ -89,7 +95,15 @@ impl GitRepo {
 fn read_ls_tree<R: Read>(reader: R, hashes: &mut GitHashes) -> Result<(), Error> {
     let mut reader = BufReader::with_capacity(64 * 1024, reader);
     let mut buffer = Vec::new();
-    while reader.read_until(b'\0', &mut buffer)? != 0 {
+    while reader
+        .read_until(b'\0', &mut buffer)
+        .map_err(|source| crate::Error::Io {
+            operation: "read_ls_tree",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?
+        != 0
+    {
         let entry = parse_ls_tree(&buffer)?;
         let hash = std::str::from_utf8(entry.hash)
             .map_err(|e| Error::git_error(format!("invalid utf8 in ls-tree hash: {e}")))?;
@@ -106,8 +120,15 @@ fn read_null_terminated_paths_with_unsupported<R: Read>(
 ) -> Result<(), Error> {
     let mut reader = BufReader::with_capacity(64 * 1024, reader);
     let mut buffer = Vec::new();
-    while reader.read_until(b'\0', &mut buffer)? != 0 {
-        // Trim trailing null
+    while reader
+        .read_until(b'\0', &mut buffer)
+        .map_err(|source| crate::Error::Io {
+            operation: "read_null_terminated_paths_with_unsupported",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?
+        != 0
+    {
         if buffer.last() == Some(&b'\0') {
             buffer.pop();
         }
@@ -148,7 +169,6 @@ fn nom_parse_ls_tree(i: &[u8]) -> nom::IResult<&[u8], LsTreeEntry<'_>> {
     let (i, hash) = nom::bytes::complete::take(40usize)(i)?;
     let (i, _) = nom::bytes::complete::take(1usize)(i)?;
     let (i, filename) = nom::bytes::complete::is_not("\0")(i)?;
-    // We explicitly support a missing terminator
     let (i, _) = nom::combinator::opt(nom::bytes::complete::tag(b"\0"))(i)?;
     Ok((i, LsTreeEntry { filename, hash }))
 }
@@ -178,12 +198,10 @@ mod tests {
                 &[("package.json", "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391")],
             ),
             (
-                // missing nul byte
                 "100644 blob e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\tpackage.json",
                 &[("package.json", "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391")],
             ),
             (
-                // We aren't attempting to use octal escapes here, it just looks like it
                 #[allow(clippy::octal_escapes)]
                 "100644 blob e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\t\t\000100644 blob \
                  e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\t\"\000100644 blob \

@@ -3,11 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use turborepo_trace_core::{
-    UncertaintyKind,
-    eval::Value,
-    fsx::{self, PathFsx},
-};
+use turborepo_trace_core::{Fsx, UncertaintyKind, eval::Value, fsx};
 use turborepo_trace_lang_js::extract::config::ConfigVal;
 
 use crate::{
@@ -25,14 +21,14 @@ use crate::{
 pub trait ModuleResolver {
     /// The file `request` resolves to from `from_dir`, if any. Aliases have
     /// already been applied by the caller.
-    fn resolve(&self, request: &str, from_dir: &Path) -> Option<PathBuf>;
+    fn resolve(&self, fs: &Fsx, request: &str, from_dir: &Path) -> Option<PathBuf>;
 
     /// Every file the resolution of `request` stands for: the module, and with
     /// the tracer's resolver also the manifest that answers for a package
     /// that is not installed, or several files when the request has
     /// alternatives. Default: [`ModuleResolver::resolve`].
-    fn resolve_all(&self, request: &str, from_dir: &Path) -> Vec<PathBuf> {
-        self.resolve(request, from_dir).into_iter().collect()
+    fn resolve_all(&self, fs: &Fsx, request: &str, from_dir: &Path) -> Vec<PathBuf> {
+        self.resolve(fs, request, from_dir).into_iter().collect()
     }
 }
 
@@ -55,24 +51,24 @@ impl Default for SimpleResolver {
 }
 
 impl ModuleResolver for SimpleResolver {
-    fn resolve(&self, request: &str, from_dir: &Path) -> Option<PathBuf> {
+    fn resolve(&self, fs: &Fsx, request: &str, from_dir: &Path) -> Option<PathBuf> {
         if !is_path_request(request) {
             return None;
         }
         let base = fsx::join(from_dir, request);
-        if base.fx_is_file() {
+        if fs.is_file(&base) {
             return Some(base);
         }
         let s = base.to_string_lossy();
         for e in &self.extensions {
             let p = PathBuf::from(format!("{s}.{e}"));
-            if p.fx_is_file() {
+            if fs.is_file(&p) {
                 return Some(p);
             }
         }
         for e in &self.extensions {
             let p = base.join(format!("index.{e}"));
-            if p.fx_is_file() {
+            if fs.is_file(&p) {
                 return Some(p);
             }
         }
@@ -140,8 +136,6 @@ impl<'a> Reader<'a> {
 
     /// Records an uncertainty for `field`.
     pub fn report(&mut self, field: &str, kind: UncertaintyKind, detail: String) {
-        // One record per construct: an unknown spread makes every field unknown for the
-        // same reason; list the fields on one record.
         if let Some(u) = self
             .unc
             .iter_mut()
@@ -287,9 +281,6 @@ pub fn config_values(
         match v {
             ConfigVal::Str(Value::Str(s)) if s.starts_with('/') => {
                 out.push(fsx::normalize(Path::new(s)));
-                // A mapper or alias replacement with group references (`<dir>/$1`, written
-                // `${path.resolve(__dirname, 'services')}/$1`): the directory before the
-                // first reference is the path the config names.
                 if let Some(i) = s.find('$')
                     && let Some(j) = s[..i].rfind('/')
                     && j > 0
@@ -326,9 +317,6 @@ pub fn config_values(
         }
     }
     let mut consumed = Vec::new();
-    // Everything else the file exports: for an inline project this includes the
-    // project objects themselves (`projects` is not a modelled field of the
-    // file), so nothing qualifies there.
     let mut rest = loaded.value.clone().unwrap_or(ConfigVal::Null);
     for field in modelled {
         let parts: Vec<&str> = field.split('.').collect();
@@ -353,8 +341,6 @@ pub fn config_values(
     consumed.retain(|p| !other.contains(p));
     consumed.sort();
     consumed.dedup();
-    // Reporter references: the values of the reporter fields, and the imports whose
-    // bindings are used only there.
     let mut runner: Vec<(u32, u32)> = loaded
         .properties
         .iter()
@@ -371,9 +357,6 @@ pub fn config_values(
                     .all(|&u| runner.iter().any(|&(a, b)| a <= u && u < b))
         })
         .collect();
-    // Helper modules the evaluator loaded only for such an import (the specifier is
-    // written once in the file), with what they loaded in turn, unless another
-    // load reaches them.
     let quoted = |spec: &str| {
         ['\'', '"', '`']
             .iter()
@@ -435,6 +418,8 @@ pub struct MockCx<'a> {
     pub project: &'a Project,
     /// Resolver.
     pub resolver: &'a dyn ModuleResolver,
+    /// File access.
+    pub fs: &'a Fsx,
     /// The test file's directory.
     pub test_dir: &'a Path,
 }
@@ -445,6 +430,7 @@ impl MockCx<'_> {
         resolve_with_aliases(
             &self.project.resolution,
             self.resolver,
+            self.fs,
             request,
             self.test_dir,
         )
@@ -456,20 +442,19 @@ impl MockCx<'_> {
     pub fn mocked(&self, request: &str, why: &str, out: &mut TestInputs) {
         let pol: &MockPolicy = &self.project.mocks;
         let mut found = false;
-        // jest haste mocks: `__mocks__/<request>` anywhere in the roots.
         if let Some((_, p)) = pol.haste_mocks.iter().find(|(k, _)| k == request) {
             push_edge(out, EdgeKind::ManualMock, p.clone(), why);
             found = true;
         }
         let resolved = self.resolve(request);
-        let is_pkg =
-            !is_path_request(request) && resolved.as_ref().is_none_or(|p| fsx::in_node_modules(p));
+        let is_pkg = !is_path_request(request)
+            && resolved.as_ref().is_none_or(|p| self.fs.in_node_modules(p));
         if is_pkg {
             for d in &pol.root_mock_dirs {
                 let base = d.join("__mocks__").join(request);
                 for e in &pol.extensions {
                     let p = PathBuf::from(format!("{}.{e}", base.to_string_lossy()));
-                    if p.fx_is_file() {
+                    if self.fs.is_file(&p) {
                         push_edge(out, EdgeKind::ManualMock, p, why);
                         found = true;
                     } else {
@@ -478,10 +463,9 @@ impl MockCx<'_> {
                 }
             }
         } else if let Some(f) = &resolved {
-            // Adjacent `__mocks__/<basename>`.
             if let (Some(dir), Some(name)) = (f.parent(), f.file_name()) {
                 let p = dir.join("__mocks__").join(name);
-                if p.fx_is_file() {
+                if self.fs.is_file(&p) {
                     push_edge(out, EdgeKind::ManualMock, p, why);
                     found = true;
                 } else {
@@ -489,7 +473,6 @@ impl MockCx<'_> {
                 }
             }
         } else {
-            // Unresolved path request: every extension is a candidate.
             let base = fsx::join(self.test_dir, request);
             if let (Some(dir), Some(name)) = (base.parent(), base.file_name()) {
                 let name = name.to_string_lossy();
@@ -502,7 +485,7 @@ impl MockCx<'_> {
                     cands.push(dir.join("__mocks__").join(format!("{name}.{e}")));
                 }
                 for p in cands {
-                    if p.fx_is_file() {
+                    if self.fs.is_file(&p) {
                         push_edge(out, EdgeKind::ManualMock, p, why);
                         found = true;
                     } else {
@@ -529,18 +512,19 @@ impl MockCx<'_> {
 pub fn resolve_with_aliases(
     res: &ResolutionOverrides,
     resolver: &dyn ModuleResolver,
+    fs: &Fsx,
     request: &str,
     from: &Path,
 ) -> Option<PathBuf> {
     if let Some(hit) = res.apply(request) {
         for r in &hit.requests {
-            if let Some(p) = resolver.resolve(r, from) {
+            if let Some(p) = resolver.resolve(fs, r, from) {
                 return Some(p);
             }
         }
         return None;
     }
-    resolver.resolve(request, from)
+    resolver.resolve(fs, request, from)
 }
 
 pub(crate) fn push_edge(out: &mut TestInputs, kind: EdgeKind, to: PathBuf, why: &str) {
@@ -578,6 +562,7 @@ pub fn common_test_inputs(
     scanned: &Scanned,
     resolver: &dyn ModuleResolver,
     env_entry: &dyn Fn(&str) -> Option<String>,
+    fs: &Fsx,
 ) -> TestInputs {
     let mut out = TestInputs {
         test: test.to_path_buf(),
@@ -588,7 +573,6 @@ pub fn common_test_inputs(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    // Snapshots.
     match &project.snapshots {
         SnapshotPolicy::Default => {
             let snap_dir = dir.join("__snapshots__");
@@ -598,7 +582,7 @@ pub fn common_test_inputs(
                 pattern: format!("{name}.snap"),
                 reason: "default snapshot path".into(),
             });
-            if snap.fx_is_file() {
+            if fs.is_file(&snap) {
                 push_edge(&mut out, EdgeKind::Snapshot, snap, "default snapshot path");
             }
         }
@@ -619,7 +603,6 @@ pub fn common_test_inputs(
             });
         }
     }
-    // Environment pragma.
     if let Some(env) = &scanned.environment
         && let Some(req) = env_entry(env)
     {
@@ -635,6 +618,7 @@ pub fn common_test_inputs(
     let cx = MockCx {
         project,
         resolver,
+        fs,
         test_dir: dir,
     };
     for c in &scanned.calls {
@@ -687,7 +671,7 @@ pub fn common_test_inputs(
 
 /// A module item as an input target: `<rootDir>` substituted, relative requests
 /// made absolute against `base` when they name an existing file.
-pub fn module_target(item: &Item, base: &Path, root_dir: &Path) -> Option<Target> {
+pub fn module_target(fs: &Fsx, item: &Item, base: &Path, root_dir: &Path) -> Option<Target> {
     let (req, from) = match item {
         Item::Str(s) => (replace_root_dir(s, root_dir), base.to_path_buf()),
         Item::Resolve { spec, from_dir } => (spec.clone(), PathBuf::from(from_dir)),
@@ -699,10 +683,10 @@ pub fn module_target(item: &Item, base: &Path, root_dir: &Path) -> Option<Target
     };
     if is_path_request(&req) {
         let p = fsx::join(&from, &req);
-        if p.fx_is_file() {
+        if fs.is_file(&p) {
             return Some(Target::Path(p));
         }
-        if let Some(r) = crate::jsconfig::resolve_local(&p) {
+        if let Some(r) = crate::jsconfig::resolve_local(fs, &p) {
             return Some(Target::Path(r));
         }
         return Some(Target::Module {

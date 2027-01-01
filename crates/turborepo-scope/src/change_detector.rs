@@ -1,12 +1,8 @@
-//! Change detection for affected packages.
-//!
-//! This module contains logic for detecting which packages have changed
-//! based on git diffs.
-
 use std::collections::{HashMap, HashSet};
 
 use tracing::{debug, warn};
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
+use turborepo_javascript::JavaScriptLockfileSnapshots;
 use turborepo_repository::{
     change_mapper::{
         AllPackageChangeReason, ChangeMapper, ChangedResolutionFile, Error,
@@ -19,12 +15,6 @@ use turborepo_scm::{Error as ScmError, SCM, git::InvalidRange};
 
 use crate::{ResolutionError, target_selector::GitRange};
 
-/// Expands an all-packages change to the root Turbo task namespace and every
-/// authoritative non-root execution scope.
-///
-/// The root namespace exists even when a pure native repository has no root
-/// JavaScript package. Package and aggregate identities still come exclusively
-/// from repository knowledge.
 pub(crate) fn all_package_changes(
     pkg_graph: &PackageGraph,
     reason: AllPackageChangeReason,
@@ -129,8 +119,6 @@ impl ChangedFilesDetector for SCM {
             turbo_root,
             scm: self,
             pkg_graph,
-            // Reached through `&impl ChangedFilesDetector`, which carries no
-            // invocation cache: this comparison parses what it needs once.
             repo_files: RepoFiles::new(),
         }
         .lockfile_contents(
@@ -213,10 +201,6 @@ impl<'a> ScopeChangeDetector<'a> {
     }
 }
 
-/// Reads lockfile snapshots from SCM and describes how the lockfile changed
-/// between two refs. Shared by package-level (`ScopeChangeDetector`) and
-/// task-level (`ChangedFilesDetector::lockfile_contents`) affected detection
-/// so both scope lockfile changes identically.
 struct LockfileChangeReader<'a> {
     turbo_root: &'a AbsoluteSystemPath,
     scm: &'a SCM,
@@ -225,13 +209,6 @@ struct LockfileChangeReader<'a> {
 }
 
 impl LockfileChangeReader<'_> {
-    /// Gets the content of every changed resolution file from SCM.
-    /// Does *not* error if cannot get content.
-    ///
-    /// Resolution definition paths come from foundational change knowledge
-    /// rather than probing the package manager at classification time. Every
-    /// changed path is read: a semantically unchanged JavaScript lockfile must
-    /// not hide a native lockfile change.
     fn lockfile_contents(
         &self,
         from_ref: Option<&str>,
@@ -246,9 +223,6 @@ impl LockfileChangeReader<'_> {
                 continue;
             }
             let lockfile_path = self.turbo_root.resolve(file.path());
-            // Read the base lockfile at the same revision the changed files
-            // were diffed against; with a diverged base branch that is the
-            // merge base, not the branch tip.
             let Ok(previous_contents) =
                 self.scm
                     .previous_content_in_range(from_ref, to_ref, merge_base, &lockfile_path)
@@ -270,9 +244,6 @@ impl LockfileChangeReader<'_> {
             return LockfileContents::Unchanged;
         }
 
-        // The package graph is built from the working tree. When that tree is
-        // the head snapshot, comparing against it is exact and avoids reading
-        // every manifest from git.
         let Some(to_ref) = to_ref.filter(|to_ref| !self.checkout_matches(to_ref)) else {
             debug!("lockfile changed, have the previous content");
             return LockfileContents::Changed(changed.into_iter().map(|(_, file)| file).collect());
@@ -327,9 +298,6 @@ impl LockfileChangeReader<'_> {
             .inspect_err(|error| debug!(%error, "unable to resolve the head lockfile snapshot"))
             .ok()?;
         if include_uncommitted {
-            // File selection unions base..head with local changes relative to
-            // the checkout. Compare those lockfile changes separately, so later
-            // committed dependencies do not leak into base..head.
             let checkout = self
                 .scm
                 .previous_content(Some("HEAD"), lockfile_path)
@@ -348,7 +316,6 @@ impl LockfileChangeReader<'_> {
 }
 
 impl<'a> GitChangeDetector for ScopeChangeDetector<'a> {
-    /// get the actual changed packages between two git refs
     fn changed_packages(
         &self,
         range: &GitRange,

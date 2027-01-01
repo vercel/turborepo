@@ -71,7 +71,7 @@ impl Local {
                 let mut stream: Box<dyn Socket> = if let Some(acceptor) = &acceptor {
                     match acceptor.accept(stream).await {
                         Ok(stream) => Box::new(stream),
-                        Err(_) => continue, // Untrusted/expired/hostname-negative cases.
+                        Err(_) => continue,
                     }
                 } else {
                     Box::new(stream)
@@ -82,8 +82,6 @@ impl Local {
                     .map_err(|_| io::Error::other("poisoned fixture"))?
                     .push(request.clone());
                 if let Some(upstream) = tunnel {
-                    // Never resolve or connect to the request's authority: this
-                    // proxy can only tunnel to its preselected loopback fixture.
                     if !request.starts_with(&format!(
                         "CONNECT localhost:{} HTTP/1.1\r\n",
                         upstream.port()
@@ -116,6 +114,13 @@ impl Local {
         format!("https://localhost:{}", self.addr.port())
     }
 
+    fn https_client(&self) -> Result<DownloadClient, Error> {
+        DownloadClient::with_http_builder(
+            custom_root_builder()?,
+            [ApprovedOrigin::https(&self.https_origin())?],
+        )
+    }
+
     fn requests(&self) -> Result<Vec<String>, Box<dyn StdError>> {
         Ok(self
             .requests
@@ -144,88 +149,66 @@ async fn read_headers(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Strin
     String::from_utf8(bytes).map_err(io::Error::other)
 }
 
-fn assert_private(error: &Error) {
-    let diagnostic = format!("{error} {error:?}");
-    for private in [
-        "http://",
-        "https://",
-        "localhost",
-        "127.0.0.1",
-        "private-query",
-        "private-body",
-        "private-proxy-user",
-        "private-proxy-password",
-        "private-ca-path",
-        "private-certificate-host",
-        "Turborepo download test CA",
-    ] {
-        assert!(
-            !diagnostic.contains(private),
-            "diagnostic leaked private data"
-        );
-    }
-    assert!(StdError::source(error).is_none());
-}
-
-// Child-only entry point. The ordinary test run performs no work here.
 #[tokio::test]
 #[allow(clippy::disallowed_methods)]
 async fn environment_child() -> TestResult {
-    let Ok(url) = std::env::var("TURBO_DOWNLOAD_TEST_URL") else {
+    let Ok(raw_cases) = std::env::var("TURBO_DOWNLOAD_TEST_CASES") else {
         return Ok(());
     };
-    let parsed = Url::parse(&url)?;
-    if !matches!(parsed.host_str(), Some("127.0.0.1" | "localhost")) {
-        return Err("environment fixture must be loopback".into());
-    }
-    let origin = parsed.origin().ascii_serialization();
-    let approved = if parsed.scheme() == "http" {
-        ApprovedOrigin::loopback_http_for_tests(&origin)?
-    } else {
-        ApprovedOrigin::https(&origin)?
-    };
-    if std::env::var_os("TURBO_DOWNLOAD_TEST_BAD_NATIVE_ROOTS").is_some() {
-        // Prove this fixture triggers reqwest's native-root build failure even
-        // with webpki and an explicit valid custom CA. Injected trust must not
-        // be silently replaced by a fresh default builder on failure.
-        let builder = Client::builder()
-            .use_rustls_tls()
-            .tls_built_in_native_certs(true)
-            .tls_built_in_webpki_certs(true)
-            .add_root_certificate(reqwest::Certificate::from_pem(CA)?);
-        let error = DownloadClient::with_http_builder(builder, [approved.clone()])
-            .err()
-            .ok_or("expected native-root client build failure")?;
-        assert_eq!(error, Error::ClientBuild);
-        assert_private(&error);
-        let denied = DownloadClient::new([])?;
-        assert_eq!(
-            denied.read_metadata(&url, limits(3)?).await,
-            Err(Error::UnapprovedOrigin)
-        );
-    }
-    // This fresh subprocess has not constructed an API client or any rustls
-    // client. The default download bootstrap must install P-521 itself.
-    if std::env::var_os("TURBO_DOWNLOAD_TEST_P521").is_some() {
+    let check_bad_native_roots = std::env::var_os("TURBO_DOWNLOAD_TEST_BAD_NATIVE_ROOTS").is_some();
+    let check_p521 = std::env::var_os("TURBO_DOWNLOAD_TEST_P521").is_some();
+    let use_loopback = std::env::var_os("TURBO_DOWNLOAD_TEST_LOOPBACK_CLIENT").is_some();
+    if check_p521 {
         assert!(rustls::crypto::CryptoProvider::get_default().is_none());
     }
-    let client = if std::env::var_os("TURBO_DOWNLOAD_TEST_LOOPBACK_CLIENT").is_some() {
-        DownloadClient::loopback_http_for_tests(&origin)?
-    } else {
-        DownloadClient::new([approved])?
-    };
-    let result = client
-        .download_verified(&url, ExpectedSha256::from_hex(ABC_SHA256)?, limits(3)?)
-        .await;
-    let expected = std::env::var("TURBO_DOWNLOAD_TEST_EXPECTED")?;
-    match result {
-        Ok(artifact) => {
-            assert_eq!(expected, "success");
-            assert_eq!(artifact.as_bytes(), b"abc");
+    for line in raw_cases.lines() {
+        let (url, expected) = line
+            .split_once('\t')
+            .ok_or("environment fixture case must be <url>\\t<expected>")?;
+        let parsed = Url::parse(url)?;
+        if !matches!(parsed.host_str(), Some("127.0.0.1" | "localhost")) {
+            return Err("environment fixture must be loopback".into());
         }
-        Err(error) => {
-            assert_eq!(format!("{error:?}"), expected);
-            assert_private(&error);
+        let origin = parsed.origin().ascii_serialization();
+        let approved = if parsed.scheme() == "http" {
+            ApprovedOrigin::loopback_http_for_tests(&origin)?
+        } else {
+            ApprovedOrigin::https(&origin)?
+        };
+        if check_bad_native_roots {
+            let builder = Client::builder()
+                .use_rustls_tls()
+                .tls_built_in_native_certs(true)
+                .tls_built_in_webpki_certs(true)
+                .add_root_certificate(reqwest::Certificate::from_pem(CA)?);
+            let error = DownloadClient::with_http_builder(builder, [approved.clone()])
+                .err()
+                .ok_or("expected native-root client build failure")?;
+            assert_eq!(error, Error::ClientBuild);
+            assert_redacted(&error);
+            let denied = DownloadClient::new([])?;
+            assert_eq!(
+                denied.read_metadata(url, limits(3)?).await,
+                Err(Error::UnapprovedOrigin)
+            );
+        }
+        let client = if use_loopback {
+            DownloadClient::loopback_http_for_tests(&origin)?
+        } else {
+            DownloadClient::new([approved])?
+        };
+        let result = client
+            .download_verified(url, ExpectedSha256::from_hex(ABC_SHA256)?, limits(3)?)
+            .await;
+        match result {
+            Ok(artifact) => {
+                assert_eq!(expected, "success");
+                assert_eq!(artifact.as_bytes(), b"abc");
+            }
+            Err(error) => {
+                assert_eq!(format!("{error:?}"), expected);
+                assert_redacted(&error);
+            }
         }
     }
     Ok(())
@@ -249,6 +232,7 @@ async fn child(test: &str, vars: &[(&str, &str)]) -> TestResult {
         "REQUEST_METHOD",
         "SSL_CERT_FILE",
         "SSL_CERT_DIR",
+        "TURBO_DOWNLOAD_TEST_CASES",
         "TURBO_DOWNLOAD_TEST_BAD_NATIVE_ROOTS",
         "TURBO_DOWNLOAD_TEST_P521",
         "TURBO_DOWNLOAD_TEST_LOOPBACK_CLIENT",
@@ -266,18 +250,19 @@ async fn child(test: &str, vars: &[(&str, &str)]) -> TestResult {
     Ok(())
 }
 
+async fn environment_batch(cases: &[(&str, &str)], vars: &[(&str, &str)]) -> TestResult {
+    let encoded = cases
+        .iter()
+        .map(|(url, expected)| format!("{url}\t{expected}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut env = vec![("TURBO_DOWNLOAD_TEST_CASES", encoded.as_str())];
+    env.extend_from_slice(vars);
+    child("tests::transport::environment_child", &env).await
+}
+
 async fn environment(url: &str, vars: &[(&str, &str)], expected: &str) -> TestResult {
-    child(
-        "tests::transport::environment_child",
-        &[
-            ("TURBO_DOWNLOAD_TEST_URL", url),
-            ("TURBO_DOWNLOAD_TEST_EXPECTED", expected),
-        ]
-        .into_iter()
-        .chain(vars.iter().copied())
-        .collect::<Vec<_>>(),
-    )
-    .await
+    environment_batch(&[(url, expected)], vars).await
 }
 
 #[tokio::test]
@@ -313,11 +298,7 @@ async fn loopback_fixture_ignores_proxy_and_native_root_environment() -> TestRes
 #[tokio::test]
 async fn default_client_refuses_a_redirect_the_transport_would_follow() -> TestResult {
     let target = Local::listen(None, None, OK).await?;
-    let response = format!(
-        "HTTP/1.1 302 Redirect\r\nLocation: {}/artifact\r\nContent-Length: 0\r\nConnection: \
-         close\r\n\r\n",
-        target.http_origin()
-    );
+    let response = redirect_response(302, &format!("{}/artifact", target.http_origin()));
     let source = Local::listen(None, None, &response).await?;
     environment(
         &format!("{}/artifact", source.http_origin()),
@@ -350,17 +331,11 @@ async fn encoded_bodies_reach_the_caller_undecoded() -> TestResult {
     response.extend_from_slice(&ABC_GZIP);
     let origin = Local::listen(None, None, &response).await?;
     let url = format!("{}/artifact", origin.http_origin());
-    let client = DownloadClient::with_http_builder(
-        http_fixture_builder(),
-        [ApprovedOrigin::loopback_http_for_tests(
-            &origin.http_origin(),
-        )?],
-    )?;
+    let client = loopback_client(http_fixture_builder(), &[&origin.http_origin()])?;
     assert_eq!(
         client.read_metadata(&url, limits(ABC_GZIP.len())?).await?,
         ABC_GZIP
     );
-    // The download asks for the bytes it will digest, and asks once.
     let requests = origin.requests()?;
     assert_eq!(requests.len(), 1);
     assert!(
@@ -369,8 +344,6 @@ async fn encoded_bodies_reach_the_caller_undecoded() -> TestResult {
             .contains("accept-encoding: identity"),
         "the download asks for an undecoded body"
     );
-    // Control: the decoding feature is compiled into this test build, so a
-    // client left to decode gives back the artifact, not the wire bytes.
     let decoding = Client::builder().no_proxy().gzip(true).build()?;
     assert_eq!(
         decoding.get(&url).send().await?.bytes().await?.as_ref(),
@@ -383,7 +356,7 @@ async fn encoded_bodies_reach_the_caller_undecoded() -> TestResult {
 #[tokio::test]
 async fn pem_valid_der_invalid_default_fallback_keeps_verification() -> TestResult {
     let der = CertificateDer::from_pem_slice(INVALID_DER)?;
-    assert_eq!(der.as_ref(), &[0x30]); // Valid PEM, truncated DER SEQUENCE.
+    assert_eq!(der.as_ref(), &[0x30]);
     assert!(rustls::RootCertStore::empty().add(der).is_err());
     let http = Local::listen(None, None, OK).await?;
     let https = Local::listen(Some(SERVER), None, OK).await?;
@@ -396,18 +369,14 @@ async fn pem_valid_der_invalid_default_fallback_keeps_verification() -> TestResu
         ("NO_PROXY", "localhost"),
         ("TURBO_DOWNLOAD_TEST_BAD_NATIVE_ROOTS", "1"),
     ];
-    environment(
-        &format!("{}/artifact?token=private-query", http.http_origin()),
+    let http_url = format!("{}/artifact?token=private-query", http.http_origin());
+    let https_url = format!("{}/artifact?token=private-query", https.https_origin());
+    environment_batch(
+        &[
+            (http_url.as_str(), "success"),
+            (https_url.as_str(), "CertificateFailed"),
+        ],
         &vars,
-        "success",
-    )
-    .await?;
-    // The fallback still rejects a CA absent from the bundled trust store;
-    // neither invalid-certificate nor hostname verification may be bypassed.
-    environment(
-        &format!("{}/artifact?token=private-query", https.https_origin()),
-        &vars,
-        "CertificateFailed",
     )
     .await?;
     assert!(http.requests()?.is_empty());
@@ -421,7 +390,6 @@ async fn p521_issuer_default_bootstrap_trust_and_proxy() -> TestResult {
     let origin = Local::listen(Some(P521_SERVER), None, OK).await?;
     let proxy = Local::listen(None, Some(origin.addr), "").await?;
     let url = format!("{}/artifact", origin.https_origin());
-    // Negative control: trusting this CA with unaugmented ring is insufficient.
     let mut roots = rustls::RootCertStore::empty();
     roots.add(CertificateDer::from_pem_slice(include_bytes!(
         "fixtures/p521-ca.pem"
@@ -469,8 +437,6 @@ async fn injected_root_child() -> TestResult {
     let Ok(url) = std::env::var("TURBO_DOWNLOAD_TEST_INJECTED_ROOT_URL") else {
         return Ok(());
     };
-    // No other client has been built in this process, so an injected builder
-    // has to leave behind a provider that can verify the roots it brought.
     assert!(rustls::crypto::CryptoProvider::get_default().is_none());
     let builder = Client::builder()
         .use_rustls_tls()
@@ -558,19 +524,22 @@ async fn no_proxy_bypasses_http_and_https_proxies() -> TestResult {
     let http = Local::listen(None, None, OK).await?;
     let https = Local::listen(Some(SERVER), None, OK).await?;
     let proxy = Local::listen(None, None, PROXY_AUTH).await?;
-    for origin in [http.http_origin(), https.https_origin()] {
-        environment(
-            &format!("{origin}/artifact"),
-            &[
-                ("HTTP_PROXY", &proxy.http_origin()),
-                ("HTTPS_PROXY", &proxy.http_origin()),
-                ("NO_PROXY", "127.0.0.1,localhost"),
-                ("SSL_CERT_FILE", CA_PATH),
-            ],
-            "success",
-        )
-        .await?;
-    }
+    let http_url = format!("{}/artifact", http.http_origin());
+    let https_url = format!("{}/artifact", https.https_origin());
+    let proxy_url = proxy.http_origin();
+    environment_batch(
+        &[
+            (http_url.as_str(), "success"),
+            (https_url.as_str(), "success"),
+        ],
+        &[
+            ("HTTP_PROXY", proxy_url.as_str()),
+            ("HTTPS_PROXY", proxy_url.as_str()),
+            ("NO_PROXY", "127.0.0.1,localhost"),
+            ("SSL_CERT_FILE", CA_PATH),
+        ],
+    )
+    .await?;
     assert!(proxy.requests()?.is_empty());
     assert_eq!(http.requests()?.len(), 1);
     assert_eq!(https.requests()?.len(), 1);
@@ -583,8 +552,6 @@ async fn ca_environment_file_and_directory_and_untrusted_failure() -> TestResult
     let url = format!("{}/artifact?token=private-query", origin.https_origin());
     environment(&url, &[], "CertificateFailed").await?;
     environment(&url, &[("SSL_CERT_FILE", CA_PATH)], "success").await?;
-    // File and directory loading are separately exercised, not accidentally
-    // satisfied by the file setting or a machine's native trust store.
     let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
     std::fs::write(dir.path().join("root.pem"), CA)?;
     let path = dir.path().to_str().ok_or("non-UTF8 fixture path")?;
@@ -617,21 +584,20 @@ async fn proxy_failures_are_redacted_and_not_attributed_to_origin() -> TestResul
         "http://private-proxy-user:private-proxy-password@{}",
         proxy.addr
     );
-    for (origin, name, expected) in [
-        (
-            http.http_origin(),
-            "HTTP_PROXY",
-            "ProxyAuthenticationRequired",
-        ),
-        (https.https_origin(), "HTTPS_PROXY", "ConnectionFailed"),
-    ] {
-        environment(
-            &format!("{origin}/artifact?token=private-query"),
-            &[(name, &proxy_url), ("NO_PROXY", "")],
-            expected,
-        )
-        .await?;
-    }
+    let http_url = format!("{}/artifact?token=private-query", http.http_origin());
+    let https_url = format!("{}/artifact?token=private-query", https.https_origin());
+    environment_batch(
+        &[
+            (http_url.as_str(), "ProxyAuthenticationRequired"),
+            (https_url.as_str(), "ConnectionFailed"),
+        ],
+        &[
+            ("HTTP_PROXY", proxy_url.as_str()),
+            ("HTTPS_PROXY", proxy_url.as_str()),
+            ("NO_PROXY", ""),
+        ],
+    )
+    .await?;
     assert_eq!(proxy.requests()?.len(), 2);
     assert!(http.requests()?.is_empty());
     assert!(https.requests()?.is_empty());
@@ -651,10 +617,7 @@ fn custom_root_builder() -> Result<ClientBuilder, Error> {
 async fn injected_custom_root_keeps_digest_size_and_redirect_checks() -> TestResult {
     let origin = Local::listen(Some(SERVER), None, OK).await?;
     let url = format!("{}/artifact", origin.https_origin());
-    let client = DownloadClient::with_http_builder(
-        custom_root_builder()?,
-        [ApprovedOrigin::https(&origin.https_origin())?],
-    )?;
+    let client = origin.https_client()?;
     assert_eq!(
         client
             .download_verified(&url, ExpectedSha256::from_hex(ABC_SHA256)?, limits(3)?)
@@ -674,10 +637,7 @@ async fn injected_custom_root_keeps_digest_size_and_redirect_checks() -> TestRes
             .await,
         Err(Error::TooLarge)
     ));
-    let response = format!(
-        "HTTP/1.1 302 Redirect\r\nLocation: {url}\r\nContent-Length: 0\r\nConnection: \
-         close\r\n\r\n"
-    );
+    let response = redirect_response(302, &url);
     let redirect = Local::listen(Some(SERVER), None, &response).await?;
     let client = DownloadClient::with_http_builder(
         custom_root_builder()?.redirect(Policy::limited(10)),
@@ -730,14 +690,10 @@ async fn injected_builder_cannot_disable_certificate_or_hostname_verification() 
                 .err()
                 .ok_or("expected certificate failure")?;
             assert_eq!(error, Error::CertificateFailed);
-            assert_private(&error);
+            assert_redacted(&error);
         }
-        // Explicitly trust the issuer: the expired leaf must still be rejected.
         if certificate == EXPIRED {
-            let client = DownloadClient::with_http_builder(
-                custom_root_builder()?,
-                [ApprovedOrigin::https(&origin.https_origin())?],
-            )?;
+            let client = origin.https_client()?;
             assert_eq!(
                 client
                     .read_metadata(&origin.https_origin(), limits(3)?)

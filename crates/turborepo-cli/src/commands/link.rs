@@ -1,26 +1,26 @@
-use std::io;
+use std::{future::Future, io, sync::Arc};
 
-#[cfg(not(test))]
-use console::Style;
 use console::StyledObject;
-use dialoguer::Confirm;
-#[cfg(not(test))]
-use dialoguer::FuzzySelect;
 use dirs_next::home_dir;
 #[cfg(test)]
 use rand::Rng;
 use thiserror::Error;
 use tracing::warn;
-use turborepo_api_client::{CacheClient, Client};
+use turborepo_api_client::{APIAuth, ApiSession, Attempt, CacheClient, Client, SessionOutcome};
 use turborepo_gitignore::ensure_turbo_is_gitignored;
 use turborepo_json_rewrite::{RewriteError, set_path, unset_path};
 use turborepo_secret::Credential;
 #[cfg(not(test))]
 use turborepo_style::CYAN;
-use turborepo_style::{BOLD, DialoguerTheme, GREY};
+use turborepo_style::{BOLD, GREY};
+use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_vercel_api::{CachingStatus, Team};
 
-use crate::{commands::ConfigCtx, config};
+use crate::{
+    cli::{CliCommand, Error as CliError, prompt},
+    commands::ConfigCtx,
+    config,
+};
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -39,17 +39,14 @@ pub enum Error {
          {command} to create a Turborepo session."
     )]
     VercelDpopLogin { command: StyledObject<&'static str> },
-    // User decided to not link the remote cache
     #[error("Link cancelled.")]
     NotLinking,
     #[error("Canceled.")]
-    UserCanceled(#[source] dialoguer::Error),
+    UserCanceled(#[source] io::Error),
     #[error("Could not get user information: {0}")]
     UserNotFound(#[source] turborepo_api_client::Error),
-    // We failed to fetch the team for whatever reason
     #[error("Could not get information for team: {1}")]
     TeamRequest(#[source] turborepo_api_client::Error, String),
-    // We fetched the team, but it doesn't exist.
     #[error("Could not find team: {0}")]
     TeamNotFound(String),
     #[error("Could not get teams information.")]
@@ -82,30 +79,34 @@ pub(crate) const REMOTE_CACHING_INFO: &str =
 pub(crate) const REMOTE_CACHING_URL: &str =
     "https://turborepo.dev/docs/core-concepts/remote-caching";
 
-async fn retry_with_recovered_token<T, F, Fut>(
-    token: &mut Credential,
+async fn with_recovered_token<T, F, Fut>(
+    session: &ApiSession,
     operation: F,
 ) -> turborepo_api_client::Result<T>
 where
-    F: Fn(Credential) -> Fut,
-    Fut: std::future::Future<Output = turborepo_api_client::Result<T>>,
+    F: Fn(turborepo_secret::Credential) -> Fut,
+    Fut: Future<Output = turborepo_api_client::Result<T>>,
 {
-    match operation(token.clone()).await {
-        Ok(result) => Ok(result),
-        Err(err) if err.is_auth_rejection() => {
-            match turborepo_auth::recover_token_after_forbidden(token).await {
-                Ok(Some(recovered_token)) => {
-                    *token = recovered_token;
-                    operation(token.clone()).await
-                }
-                Ok(None) => Err(err),
-                Err(recovery_err) => {
-                    warn!("Failed to recover token for `turbo link`: {recovery_err}");
-                    Err(err)
+    let outcome = session
+        .run(|auth| {
+            let future = operation(auth.token);
+            async move {
+                match future.await {
+                    Ok(value) => Attempt::Done(value),
+                    Err(err) if err.is_auth_rejection() => Attempt::Rejected(err),
+                    Err(err) => Attempt::Failed(err),
                 }
             }
+        })
+        .await;
+
+    match outcome {
+        SessionOutcome::Done(value) | SessionOutcome::Recovered(value) => Ok(value),
+        SessionOutcome::Failed(err) | SessionOutcome::Rejected(err) => Err(err),
+        SessionOutcome::RecoveryFailed { rejected, error } => {
+            warn!("Failed to recover token for `turbo link`: {error}");
+            Err(rejected)
         }
-        Err(err) => Err(err),
     }
 }
 
@@ -168,7 +169,44 @@ pub(crate) async fn verify_caching_enabled<'a>(
     }
 }
 
-pub async fn link(
+/// Links the repository to a Vercel scope and enables Remote Caching.
+pub(crate) struct Link {
+    pub no_gitignore: bool,
+    pub scope: Option<String>,
+    pub yes: bool,
+}
+
+/// The test-run early return or the configuration the link command reads.
+pub(crate) enum LinkContext {
+    TestRun,
+    Config(Box<ConfigCtx>),
+}
+
+pub(crate) fn warn_on_team_flag(team_flag: bool) {
+    if team_flag {
+        warn!("team flag does not set the scope for linking. Use --scope instead.");
+    }
+}
+
+impl CliCommand for Link {
+    type Context = LinkContext;
+    const NAME: &'static str = "link";
+
+    async fn run(self, context: LinkContext, event: CommandEventBuilder) -> Result<i32, CliError> {
+        let base = match context {
+            LinkContext::TestRun => {
+                turborepo_stdio::stdoutln!("Link test run successful");
+                return Ok(0);
+            }
+            LinkContext::Config(base) => *base,
+        };
+        event.track_ui_mode(base.ui_mode());
+        link(&base, self.scope, !self.no_gitignore, self.yes).await?;
+        Ok(0)
+    }
+}
+
+pub(crate) async fn link(
     base: &ConfigCtx,
     scope: Option<String>,
     modify_gitignore: bool,
@@ -180,7 +218,7 @@ pub async fn link(
     let api_url = base.api_client_opts().api_url.clone();
     let api_client = base.api_client()?;
 
-    let mut token = base.api_client_opts().token.clone().ok_or_else(|| {
+    let token = base.api_client_opts().token.clone().ok_or_else(|| {
         let command = base.color_config.apply(BOLD.apply_to("`npx turbo login`"));
         if base.api_client_opts().vercel_dpop_login_detected {
             Error::VercelDpopLogin { command }
@@ -188,12 +226,15 @@ pub async fn link(
             Error::TokenNotFound { command }
         }
     })?;
-    if token.is_saved_vercel()
-        && let Ok(Some(refreshed)) = turborepo_auth::get_token_with_refresh().await
-        && refreshed.is_saved_vercel()
-    {
-        token = refreshed;
-    }
+    let session = ApiSession::new(
+        APIAuth {
+            team_id: None,
+            team_slug: None,
+            token,
+        },
+        Arc::new(turborepo_auth::AuthCredentialProvider),
+    );
+    let _ = session.refresh_expired().await;
 
     turborepo_stdio::stdoutln!(
         "\n{}\n\n{}\n\nFor more information, visit: {}\n",
@@ -206,14 +247,14 @@ pub async fn link(
         return Err(Error::NotLinking);
     }
 
-    retry_with_recovered_token(&mut token, |token| {
+    with_recovered_token(&session, |token| {
         let api_client = &api_client;
         async move { api_client.get_user(&token).await }
     })
     .await
     .map_err(Error::UserNotFound)?;
 
-    let teams_response = retry_with_recovered_token(&mut token, |token| {
+    let teams_response = with_recovered_token(&session, |token| {
         let api_client = &api_client;
         async move { api_client.get_teams(&token).await }
     })
@@ -236,6 +277,7 @@ pub async fn link(
         SelectedTeam::Team(team) => team.id.as_str(),
     };
 
+    let token = session.token();
     verify_caching_enabled(&api_client, team_id, &token, Some(selected_team.clone())).await?;
 
     let local_config_path = base.local_config_path();
@@ -293,16 +335,11 @@ pub async fn link(
 }
 
 fn should_enable_caching() -> Result<bool, Error> {
-    let theme = DialoguerTheme::default();
-
-    Confirm::with_theme(&theme)
-        .with_prompt(
-            "Remote Caching was previously disabled for this team. Would you like to enable it \
-             now?",
-        )
-        .default(true)
-        .interact()
-        .map_err(Error::UserCanceled)
+    prompt::confirm(
+        "Remote Caching was previously disabled for this team. Would you like to enable it now?",
+        Some(true),
+    )
+    .map_err(Error::UserCanceled)
 }
 
 #[cfg(test)]
@@ -319,14 +356,6 @@ fn select_team<'a>(base: &ConfigCtx, teams: &'a [Team]) -> Result<SelectedTeam<'
         .map(|team| team.name.as_str())
         .collect::<Vec<_>>();
 
-    let theme = DialoguerTheme {
-        active_item_style: Style::new().cyan().bold(),
-        active_item_prefix: Style::new().cyan().bold().apply_to(">".to_string()),
-        prompt_prefix: Style::new().dim().bold().apply_to("?".to_string()),
-        values_style: Style::new().cyan(),
-        ..DialoguerTheme::default()
-    };
-
     let prompt = format!(
         "{}\n  {}",
         base.color_config.apply(BOLD.apply_to(
@@ -336,12 +365,7 @@ fn select_team<'a>(base: &ConfigCtx, teams: &'a [Team]) -> Result<SelectedTeam<'
             .apply(CYAN.apply_to("[Use arrows to move, type to filter]"))
     );
 
-    let selection = FuzzySelect::with_theme(&theme)
-        .with_prompt(prompt)
-        .items(&team_names)
-        .default(0)
-        .interact()
-        .map_err(Error::UserCanceled)?;
+    let selection = prompt::fuzzy_select(&prompt, &team_names, 0).map_err(Error::UserCanceled)?;
 
     Ok(SelectedTeam::Team(&teams[selection]))
 }
@@ -363,10 +387,7 @@ fn should_link_remote_cache(base: &ConfigCtx, location: &str) -> Result<bool, Er
         base.color_config.apply(BOLD.apply_to(" ?"))
     );
 
-    Confirm::new()
-        .with_prompt(prompt)
-        .interact()
-        .map_err(Error::UserCanceled)
+    prompt::confirm(&prompt, None).map_err(Error::UserCanceled)
 }
 
 /// Explains a failed team lookup when the API isn't Vercel's, since a
@@ -384,7 +405,6 @@ fn enable_caching(url: &str) -> Result<(), Error> {
 
     turborepo_stdio::stdoutln!("Visit {url} in your browser to enable Remote Caching");
 
-    // We return an error no matter what
     Err(Error::EnableCaching)
 }
 
@@ -442,8 +462,6 @@ mod test {
 
         let result = link::link(&ctx, None, false, false).await;
 
-        // Linking is the only thing that writes the local team, so a cache that
-        // can't be linked must never leave one behind.
         assert!(
             !repo_root
                 .join_components(&[".turbo", "config.json"])
@@ -528,11 +546,14 @@ mod test {
     /// unchanged after a single attempt.
     #[tokio::test]
     async fn test_link_returns_a_rejected_token_unchanged_without_a_replacement() {
-        let mut token = turborepo_secret::Credential::from("expired-token");
+        let session = turborepo_api_client::ApiSession::from_token(
+            turborepo_secret::Credential::from("expired-token"),
+            std::sync::Arc::new(turborepo_auth::AuthCredentialProvider),
+        );
         let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let operation_attempts = attempts.clone();
 
-        let error = super::retry_with_recovered_token(&mut token, move |_| {
+        let error = super::with_recovered_token(&session, move |_| {
             let operation_attempts = operation_attempts.clone();
             async move {
                 operation_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -544,18 +565,21 @@ mod test {
 
         assert!(error.is_auth_rejection(), "{error}");
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(token.expose(), "expired-token");
+        assert_eq!(session.token().expose(), "expired-token");
     }
 
     /// A failing service is not a rejected credential, so `link` hands the
     /// failure back unchanged.
     #[tokio::test]
     async fn test_link_does_not_recover_after_an_unavailable_response() {
-        let mut token = turborepo_secret::Credential::from("expired-token");
+        let session = turborepo_api_client::ApiSession::from_token(
+            turborepo_secret::Credential::from("expired-token"),
+            std::sync::Arc::new(turborepo_auth::AuthCredentialProvider),
+        );
         let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let operation_attempts = attempts.clone();
 
-        let error = super::retry_with_recovered_token(&mut token, move |_| {
+        let error = super::with_recovered_token(&session, move |_| {
             let operation_attempts = operation_attempts.clone();
             async move {
                 operation_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -589,11 +613,9 @@ mod test {
 
     #[tokio::test]
     async fn test_link_remote_cache() -> Result<()> {
-        // user config
         let user_config_file = NamedTempFile::new().unwrap();
         fs::write(user_config_file.path(), r#"{ "token": "hello" }"#).unwrap();
 
-        // repo
         let repo_root_tmp_dir = TempDir::new().unwrap();
         let handle = repo_root_tmp_dir.path();
         let repo_root = AbsoluteSystemPathBuf::try_from(handle).unwrap();
@@ -616,7 +638,6 @@ mod test {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(start_test_server(port, Some(ready_tx)));
 
-        // Wait for server to be ready
         tokio::time::timeout(Duration::from_secs(5), ready_rx)
             .await
             .map_err(|_| anyhow::anyhow!("Test server failed to start"))??;
@@ -653,7 +674,6 @@ mod test {
         );
         handle.abort();
 
-        // read the config
         let updated_config = TurborepoConfigBuilder::new(&ctx.repo_root)
             .build_with_inputs(std::collections::HashMap::new(), file_inputs)?;
         let team_id = updated_config.team_id();

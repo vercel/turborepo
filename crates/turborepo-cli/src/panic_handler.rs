@@ -1,9 +1,8 @@
 use std::{backtrace::Backtrace, io::Write, path::PathBuf};
 
 use serde::Serialize;
-use sysinfo::{System, SystemExt};
 
-use crate::get_version;
+use crate::{get_version, host_info};
 
 const OPEN_ISSUE_MESSAGE: &str =
     "Please open an issue at https://github.com/vercel/turborepo/issues/new/choose";
@@ -43,9 +42,6 @@ fn persist_report(report: &str) -> std::io::Result<PathBuf> {
 /// The terminal restoration is critical - without it, panic messages would be
 /// invisible or corrupted when the TUI is active.
 pub fn panic_handler(panic_info: &std::panic::PanicHookInfo) {
-    // If the TUI was active, restore terminal to a sane state before printing
-    // anything. This function checks a global flag and only runs restoration
-    // if the TUI actually modified terminal state.
     turborepo_tui::restore_terminal_best_effort();
 
     let cause = panic_info.to_string();
@@ -55,9 +51,8 @@ pub fn panic_handler(panic_info: &std::panic::PanicHookInfo) {
         None => "unknown.".to_string(),
     };
 
-    let operating_system = System::new()
-        .long_os_version()
-        .unwrap_or_else(|| std::env::consts::OS.to_owned());
+    let operating_system =
+        host_info::long_os_version().unwrap_or_else(|| std::env::consts::OS.to_owned());
     let report = toml::to_string_pretty(&CrashReport {
         name: "turbo",
         operating_system,
@@ -67,8 +62,6 @@ pub fn panic_handler(panic_info: &std::panic::PanicHookInfo) {
         method: "Panic",
         backtrace: Backtrace::force_capture().to_string(),
     });
-    // If we're in CI we don't persist the backtrace to a temp file as this is hard
-    // to retrieve.
     let should_persist = !turborepo_ci::is_ci() && turborepo_ci::Vendor::infer().is_none();
 
     let report_message = if should_persist {
@@ -123,36 +116,30 @@ mod test {
     #[test]
     #[serial]
     fn test_panic_handler_terminal_restoration_flow() {
-        // Ensure we start in a clean state
         set_tui_inactive();
         assert!(!is_tui_active(), "TUI should start inactive");
 
-        // When TUI is inactive, restoration should be skipped
         let restored = turborepo_tui::restore_terminal_best_effort();
         assert!(
             !restored,
             "restore_terminal_best_effort should return false when TUI inactive"
         );
 
-        // Simulate TUI becoming active (as would happen in startup())
         set_tui_active();
         assert!(is_tui_active(), "TUI should be active after set_tui_active");
 
-        // When TUI is active, restoration should run
         let restored = turborepo_tui::restore_terminal_best_effort();
         assert!(
             restored,
             "restore_terminal_best_effort should return true when TUI active"
         );
 
-        // Clean up - simulate cleanup() completing
         set_tui_inactive();
         assert!(
             !is_tui_active(),
             "TUI should be inactive after set_tui_inactive"
         );
 
-        // After cleanup, restoration should be skipped again
         let restored = turborepo_tui::restore_terminal_best_effort();
         assert!(
             !restored,
@@ -171,12 +158,10 @@ mod test {
     fn test_tui_state_idempotency() {
         set_tui_inactive();
 
-        // Double activation should be safe
         set_tui_active();
         set_tui_active();
         assert!(is_tui_active(), "should still be active after double set");
 
-        // Double deactivation should be safe
         set_tui_inactive();
         set_tui_inactive();
         assert!(

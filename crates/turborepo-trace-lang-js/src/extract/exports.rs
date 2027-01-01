@@ -172,25 +172,6 @@ pub struct Shape<'s> {
     pub side_effect_free: bool,
 }
 
-/// Mock-like calls of jest (`jest.x`) and vitest (`vi.x`) whose first argument
-/// is a module.
-const MOCK_FNS: &[&str] = &[
-    "mock",
-    "doMock",
-    "setMock",
-    "unmock",
-    "dontMock",
-    "deepUnmock",
-    "unstable_mockModule",
-    "requireActual",
-    "requireMock",
-    "importActual",
-    "importMock",
-    "createMockFromModule",
-    "genMockFromModule",
-];
-
-/// Built-in constructors a side-effect-free class may extend.
 const SAFE_BASES: &[&str] = &[
     "Error",
     "TypeError",
@@ -212,7 +193,6 @@ const SAFE_BASES: &[&str] = &[
     "Date",
 ];
 
-/// Class member modifiers.
 const MODIFIERS: &[&str] = &[
     "static",
     "public",
@@ -275,8 +255,6 @@ pub fn scan_shape<'s>(path: &str, src: &'s str) -> Option<(Shape<'s>, Vec<String
     Some((shape, runtime.into_iter().map(str::to_owned).collect()))
 }
 
-/// A name or module specifier we can borrow directly from the source. Keep
-/// escaped forms opaque rather than comparing their raw spelling to a binding.
 fn plain(src: &str, span: Span) -> Option<&str> {
     let raw = span.source_text(src);
     if raw.contains('\\') {
@@ -289,9 +267,6 @@ fn plain(src: &str, span: Span) -> Option<&str> {
     }
 }
 
-/// Members of `Object.prototype` that a CommonJS-transpiled namespace object
-/// can inherit. Accessing one may run a getter or expose the namespace, so it
-/// observes every export.
 fn object_prototype_member(name: &str) -> bool {
     matches!(
         name,
@@ -310,10 +285,6 @@ fn object_prototype_member(name: &str) -> bool {
     )
 }
 
-/// Only static properties of the actual namespace binding narrow the import.
-/// Passing the namespace as a value, indexing it dynamically, accessing an
-/// inherited `Object.prototype` member, or using it as an implicit JSX factory
-/// can observe any export.
 fn namespace_members<'s>(
     src: &'s str,
     semantic: &Semantic<'_>,
@@ -515,7 +486,6 @@ impl<'s> Shape<'s> {
                 self.executes.push(spec);
             }
         }
-        // An import assignment has one edge at `import`, not also at `require`.
         if !equals.is_empty() {
             self.uses.retain(|u| !equals.contains(&u.start));
         }
@@ -523,8 +493,6 @@ impl<'s> Shape<'s> {
     }
 }
 
-/// Scan runtime calls and effects. Add module declarations from Oxc when
-/// available, then call `Shape::finish` to merge both sets of uses.
 pub(crate) fn scan_tokens(src: &[u8], dialect: Dialect) -> Shape<'_> {
     let mut lx = Lexer::new(src, dialect);
     let mut toks = lex_all(&mut lx);
@@ -563,9 +531,6 @@ pub(crate) fn scan_tokens(src: &[u8], dialect: Dialect) -> Shape<'_> {
     s.shape
 }
 
-/// Maximum nesting each walk over a file follows. The statement walk and the
-/// pure-expression walk each keep their own count, which bounds their recursion
-/// depth without one walk narrowing the other's budget.
 const MAX_NESTING: u32 = 256;
 
 fn lex_all(lx: &mut Lexer<'_>) -> Vec<Token> {
@@ -583,37 +548,14 @@ fn lex_all(lx: &mut Lexer<'_>) -> Vec<Token> {
     }
 }
 
-/// Matching delimiter indexes (`NONE` for other tokens), or `None` if
-/// unbalanced.
 fn mates(t: &[Token]) -> Option<Vec<u32>> {
-    let mut mate = vec![NONE; t.len()];
-    let mut stack: Vec<usize> = Vec::new();
-    for (i, tok) in t.iter().enumerate() {
-        let open = match tok.kind {
-            TokKind::LParen | TokKind::LBracket | TokKind::LBrace | TokKind::TemplateHead => {
-                stack.push(i);
-                continue;
-            }
-            TokKind::RParen => TokKind::LParen,
-            TokKind::RBracket => TokKind::LBracket,
-            TokKind::RBrace => TokKind::LBrace,
-            TokKind::TemplateTail => TokKind::TemplateHead,
-            TokKind::TemplateMiddle => {
-                if t[*stack.last()?].kind != TokKind::TemplateHead {
-                    return None;
-                }
-                continue;
-            }
-            _ => continue,
-        };
-        let o = stack.pop()?;
-        if t[o].kind != open {
-            return None;
-        }
-        mate[o] = i as u32;
-        mate[i] = o as u32;
-    }
-    stack.is_empty().then_some(mate)
+    crate::lexer::PAIRED_BRACKETS
+        .mates(t.len(), |i| t[i].kind)
+        .map(|m| {
+            m.into_iter()
+                .map(|m| m.map_or(NONE, |x| x as u32))
+                .collect()
+        })
 }
 
 struct Scanner<'s> {
@@ -622,24 +564,14 @@ struct Scanner<'s> {
     t: Vec<Token>,
     mate: Vec<u32>,
     shape: Shape<'s>,
-    // Side-effect pass state.
-    /// Top-level runtime bindings declared so far.
     locals: HashSet<&'s str>,
-    /// Locals bound to primitive values.
     prims: HashSet<&'s str>,
-    /// Top-level function declarations (hoisted).
     fns: HashSet<&'s str>,
-    /// Names referenced before their declaration: must turn out to be function
-    /// declarations.
     pending: Vec<&'s str>,
-    /// Current nesting of the statements the side-effect checker follows.
     stmt_nesting: u32,
-    /// Current nesting of the pure expressions it follows.
     nesting: u32,
 }
 
-/// Tokens that can continue an expression on the next line (no automatic
-/// semicolon).
 fn continues(t: &Token, text: &[u8]) -> bool {
     match t.kind {
         TokKind::LParen
@@ -663,8 +595,6 @@ fn continues(t: &Token, text: &[u8]) -> bool {
     }
 }
 
-/// Tokens that end an expression (for the newline rule of
-/// [`Scanner::skip_expr`]).
 fn ends_expr(t: &Token) -> bool {
     match t.kind {
         TokKind::Ident => !t.kw.expr_follows(),
@@ -686,7 +616,6 @@ fn ends_expr(t: &Token) -> bool {
 impl<'s> Scanner<'s> {
     #[inline]
     fn tok(&self, i: usize) -> Token {
-        // The last token is always Eof.
         self.t[i.min(self.t.len() - 1)]
     }
 
@@ -713,7 +642,6 @@ impl<'s> Scanner<'s> {
         self.tok(i).flags & NEWLINE_BEFORE != 0
     }
 
-    /// Index after the group opened at `i` (its closer + 1).
     #[inline]
     fn after_group(&self, i: usize) -> Option<usize> {
         let m = *self.mate.get(i)?;
@@ -727,7 +655,6 @@ impl<'s> Scanner<'s> {
         std::str::from_utf8(self.text(i)).ok()
     }
 
-    /// An escape-free string literal or substitution-free template.
     fn literal(&self, i: usize) -> Option<&'s str> {
         let t = self.tok(i);
         if t.flags & ESCAPES != 0 {
@@ -740,7 +667,6 @@ impl<'s> Scanner<'s> {
         matches!(self.kind(i), TokKind::Str | TokKind::Template)
     }
 
-    /// A CommonJS property name whose spelling matches its value.
     fn name(&self, i: usize) -> Option<&'s str> {
         match self.kind(i) {
             TokKind::Ident => self.ident_str(i).filter(|s| !s.contains('\\')),
@@ -748,10 +674,6 @@ impl<'s> Scanner<'s> {
             _ => None,
         }
     }
-
-    // ---------------------------------------------------------------------------------
-    // Pass 1: module syntax
-    // ---------------------------------------------------------------------------------
 
     fn module_pass(&mut self) {
         for i in 0..self.t.len() {
@@ -789,7 +711,7 @@ impl<'s> Scanner<'s> {
                 let w = self.text(i);
                 if w == b"exports" {
                     self.shape.exports_open = true;
-                } else if w == b"jest" || w == b"vi" || w == b"vitest" {
+                } else if crate::mocks::is_object(w) {
                     if self.kind(i + 1) == TokKind::Dot {
                         self.mock_call(i);
                     } else if self.kind(i + 1) == TokKind::LBracket {
@@ -800,7 +722,6 @@ impl<'s> Scanner<'s> {
         }
     }
 
-    /// `require('x')` at `i` (`(` literal `)` follow).
     fn require_call(&mut self, i: usize) {
         let Some(spec) = self.literal(i + 2) else {
             return;
@@ -839,8 +760,6 @@ impl<'s> Scanner<'s> {
         });
     }
 
-    /// Property names read by an object destructuring pattern `{ ... }`
-    /// (`open..close`).
     fn pattern_names(&self, open: usize, close: usize) -> Names<'s> {
         let mut out = Vec::new();
         let mut k = open + 1;
@@ -860,7 +779,6 @@ impl<'s> Scanner<'s> {
                 },
                 _ => return Names::All,
             }
-            // Skip `: value` / `= default` up to the next comma at this level.
             k += 1;
             while k < close && self.kind(k) != TokKind::Comma {
                 k = match self.kind(k) {
@@ -879,9 +797,6 @@ impl<'s> Scanner<'s> {
         Names::Some(out)
     }
 
-    /// `jest['requireActual'](` and other literal computed spellings of a mock
-    /// API. A computed key that is not a known method is a hazard: the file's
-    /// references use everything, so a replacement is not assumed to hold.
     fn mock_bracket(&mut self, i: usize) {
         let key = i + 2;
         if self.kind(i + 3) != TokKind::RBracket {
@@ -892,7 +807,7 @@ impl<'s> Scanner<'s> {
             self.shape.uses_all = true;
             return;
         };
-        if !MOCK_FNS.contains(&method) {
+        if !crate::mocks::takes_module(method.as_bytes()) {
             self.shape.uses_all = true;
             return;
         }
@@ -904,7 +819,6 @@ impl<'s> Scanner<'s> {
         self.record_mock_arg(call + 1);
     }
 
-    /// The first argument of a mock call whose `(` is just before `a`.
     fn record_mock_arg(&mut self, a: usize) {
         if self.is_literal_tok(a) && matches!(self.kind(a + 1), TokKind::Comma | TokKind::RParen) {
             match self.literal(a) {
@@ -925,12 +839,11 @@ impl<'s> Scanner<'s> {
         }
     }
 
-    /// `jest.x(` / `vi.x(` at `i`.
     fn mock_call(&mut self, i: usize) {
         let Some(f) = self.ident_str(i + 2) else {
             return;
         };
-        if !MOCK_FNS.contains(&f) || self.kind(i + 3) != TokKind::LParen {
+        if !crate::mocks::takes_module(f.as_bytes()) || self.kind(i + 3) != TokKind::LParen {
             return;
         }
         let a = i + 4;
@@ -944,7 +857,6 @@ impl<'s> Scanner<'s> {
             && self.is_literal_tok(a + 2)
             && self.kind(a + 3) == TokKind::RParen
         {
-            // `vi.mock(import('./a'))`.
             match self.literal(a + 2) {
                 Some(s) => self.shape.mocked.push(s),
                 None => self.shape.uses_all = true,
@@ -953,9 +865,6 @@ impl<'s> Scanner<'s> {
             self.shape.uses_all = true;
         }
     }
-
-    // Pass 2: side effects
-    // ---------------------------------------------------------------------------------
 
     fn sef_pass(&mut self) -> bool {
         let mut i = 0;
@@ -972,7 +881,6 @@ impl<'s> Scanner<'s> {
         ok
     }
 
-    /// End of a statement whose last token is before `j`.
     fn stmt_end(&self, j: usize) -> Option<usize> {
         match self.kind(j) {
             TokKind::Semi => Some(j + 1),
@@ -984,7 +892,7 @@ impl<'s> Scanner<'s> {
 
     fn declare_local(&mut self, name: &'s str, prim: bool) -> Option<()> {
         if !self.locals.insert(name) {
-            return None; // redeclaration
+            return None;
         }
         if prim {
             self.prims.insert(name);
@@ -994,8 +902,6 @@ impl<'s> Scanner<'s> {
 
     fn statement(&mut self, i: usize) -> Option<usize> {
         if self.stmt_nesting >= MAX_NESTING {
-            // `export` chains and other statement wrappers nest calls here. A
-            // file past the limit is not one the walk can answer for.
             self.shape.understood = false;
             return None;
         }
@@ -1009,7 +915,6 @@ impl<'s> Scanner<'s> {
         let t = self.tok(i);
         match t.kind {
             TokKind::Semi => Some(i + 1),
-            // Directives ('use strict', 'use client').
             TokKind::Str => self.stmt_end(i + 1),
             TokKind::Ident => match t.kw {
                 Kw::Import => self.import_stmt(i),
@@ -1050,7 +955,6 @@ impl<'s> Scanner<'s> {
         if matches!(self.kind(j), TokKind::LParen | TokKind::Dot) {
             return None;
         }
-        // TS `import x = require('y')` / `import type x = require('y')`.
         let eq = if self.is(j, b"type") { j + 2 } else { j + 1 };
         if self.kind(j) == TokKind::Ident && self.kind(eq) == TokKind::Assign {
             if self.tok(eq + 1).kw == Kw::Require
@@ -1075,7 +979,6 @@ impl<'s> Scanner<'s> {
         self.stmt_end(j)
     }
 
-    /// Skips import attributes (`with { type: 'json' }`, `assert {...}`).
     fn attributes(&self, j: usize) -> Option<usize> {
         if (self.is(j, b"with") || self.is(j, b"assert"))
             && !self.nl(j)
@@ -1123,13 +1026,11 @@ impl<'s> Scanner<'s> {
                     _ => {
                         let w = self.text(j);
                         if w == b"as" {
-                            // `export as namespace X;` (UMD declaration files).
                             if self.is(j + 1, b"namespace") && self.kind(j + 2) == TokKind::Ident {
                                 return self.stmt_end(j + 3);
                             }
                             return None;
                         }
-                        // A declaration.
                         match self.statement(j) {
                             Some(e) if e > j => Some(e),
                             _ => None,
@@ -1162,12 +1063,11 @@ impl<'s> Scanner<'s> {
         self.stmt_end(e)
     }
 
-    /// `const` / `let` / `var` at `i`.
     fn var_decl(&mut self, i: usize, runtime: bool) -> Option<usize> {
         let mut j = i + 1;
         loop {
             if self.kind(j) != TokKind::Ident {
-                return None; // destructuring
+                return None;
             }
             let name = self.ident_str(j)?;
             j += 1;
@@ -1194,8 +1094,6 @@ impl<'s> Scanner<'s> {
         }
     }
 
-    /// A function declaration or expression with the `function` keyword at `i`.
-    /// Returns the index after it.
     fn function(&mut self, i: usize, name_optional: bool, declaration: bool) -> Option<usize> {
         let mut j = i + 1;
         if self.kind(j) == TokKind::Star {
@@ -1203,8 +1101,6 @@ impl<'s> Scanner<'s> {
         }
         if self.kind(j) == TokKind::Ident {
             if declaration {
-                // Overload signatures repeat the name; duplicate bodies are syntax errors,
-                // which the parser validation callers run on candidates rejects.
                 let name = self.ident_str(j)?;
                 self.fns.insert(name);
                 self.locals.insert(name);
@@ -1227,13 +1123,11 @@ impl<'s> Scanner<'s> {
             return self.after_group(j);
         }
         if declaration {
-            // Overload signature or `declare function`.
             return self.stmt_end(j);
         }
         None
     }
 
-    /// A class declaration or expression with the `class` keyword at `i`.
     fn class(&mut self, i: usize, name_optional: bool, declaration: bool) -> Option<usize> {
         let mut j = i + 1;
         let mut name = None;
@@ -1298,7 +1192,6 @@ impl<'s> Scanner<'s> {
                 continue;
             }
             let mut is_static = false;
-            // Modifiers: a modifier word followed by another member token.
             while self.kind(k) == TokKind::Ident {
                 let w = self.text(k);
                 if !MODIFIERS.iter().any(|m| m.as_bytes() == w) {
@@ -1306,7 +1199,7 @@ impl<'s> Scanner<'s> {
                 }
                 let next = self.kind(k + 1);
                 if w == b"static" && next == TokKind::LBrace {
-                    return None; // static block
+                    return None;
                 }
                 if !matches!(
                     next,
@@ -1330,7 +1223,7 @@ impl<'s> Scanner<'s> {
             }
             match self.kind(k) {
                 TokKind::Ident | TokKind::PrivateName | TokKind::Str | TokKind::Number => k += 1,
-                _ => return None, // computed keys, index signatures, decorators
+                _ => return None,
             }
             if matches!(self.kind(k), TokKind::Question | TokKind::Bang) {
                 k += 1;
@@ -1365,7 +1258,6 @@ impl<'s> Scanner<'s> {
                     }
                 }
             }
-            // Member end.
             match self.kind(k) {
                 TokKind::Semi => k += 1,
                 _ if k == close => {}
@@ -1376,7 +1268,6 @@ impl<'s> Scanner<'s> {
         Some(())
     }
 
-    /// `enum Name { ... }` with the name at `i`.
     fn enum_decl(&mut self, i: usize, runtime: bool) -> Option<usize> {
         let name = self.ident_str(i)?;
         if self.kind(i + 1) != TokKind::LBrace {
@@ -1415,7 +1306,6 @@ impl<'s> Scanner<'s> {
         Some(end)
     }
 
-    /// `type Name<...> = <type>` at `i`.
     fn type_alias(&mut self, i: usize) -> Option<usize> {
         let mut j = i + 2;
         if self.kind(j) == TokKind::Lt {
@@ -1428,7 +1318,6 @@ impl<'s> Scanner<'s> {
         self.stmt_end(e)
     }
 
-    /// `interface Name ... { ... }` at `i`.
     fn interface(&mut self, i: usize) -> Option<usize> {
         let mut j = i + 2;
         let mut angle = 0u32;
@@ -1457,9 +1346,6 @@ impl<'s> Scanner<'s> {
         }
     }
 
-    /// `declare ...` with the declared construct at `j`. Ambient declarations
-    /// emit no code; global and module augmentations and namespaces are not
-    /// modelled.
     fn declare(&mut self, j: usize) -> Option<usize> {
         let t = self.tok(j);
         match t.kw {
@@ -1498,7 +1384,6 @@ impl<'s> Scanner<'s> {
     }
 
     fn declare_class(&mut self, j: usize) -> Option<usize> {
-        // Ambient classes: skip to the body and over it.
         let mut k = j + 1;
         let mut angle = 0u32;
         loop {
@@ -1519,12 +1404,6 @@ impl<'s> Scanner<'s> {
         }
     }
 
-    // ---------------------------------------------------------------------------------
-    // Types
-    // ---------------------------------------------------------------------------------
-
-    /// Skips `<...>` starting at the `<` at `j`; returns the index after the
-    /// `>`.
     fn skip_angle(&self, mut j: usize) -> Option<usize> {
         let mut angle = 0u32;
         loop {
@@ -1551,9 +1430,6 @@ impl<'s> Scanner<'s> {
         }
     }
 
-    /// Skips a TypeScript type starting at `j`; returns the index of the first
-    /// token after it. A `{` after a complete type ends it (a function
-    /// body).
     fn skip_type(&self, mut j: usize) -> Option<usize> {
         let mut expect = true;
         let mut angle = 0u32;
@@ -1616,14 +1492,12 @@ impl<'s> Scanner<'s> {
                         }
                         continue;
                     }
-                    // Type parameters of a function type: `<T>(x: T) => T`.
                     TokKind::Lt => j = self.skip_angle(j)?,
                     TokKind::Op if matches!(self.text(j), b"|" | b"&" | b"-") => j += 1,
                     _ => return None,
                 }
                 continue;
             }
-            // A complete type so far.
             let nl = t.flags & NEWLINE_BEFORE != 0;
             let w = self.text(j);
             let cont = match t.kind {
@@ -1685,12 +1559,6 @@ impl<'s> Scanner<'s> {
         }
     }
 
-    // ---------------------------------------------------------------------------------
-    // Expressions
-    // ---------------------------------------------------------------------------------
-
-    /// Skips an expression that is not evaluated now (arrow bodies, instance
-    /// field initializers); returns the index of the token after it.
     fn skip_expr(&self, mut k: usize) -> Option<usize> {
         let start = k;
         loop {
@@ -1721,8 +1589,6 @@ impl<'s> Scanner<'s> {
         (k > start).then_some(k)
     }
 
-    /// A pure expression at `j`: returns the index after it and whether its
-    /// value is a primitive.
     fn pure_expr(&mut self, j: usize) -> Option<(usize, bool)> {
         if self.nesting >= MAX_NESTING {
             return None;
@@ -1749,7 +1615,6 @@ impl<'s> Scanner<'s> {
                     prim = prim && p;
                 }
                 TokKind::Op | TokKind::Star | TokKind::Lt | TokKind::Gt => {
-                    // Operators on primitives run no user code (`valueOf`, `toString`).
                     if !prim {
                         return None;
                     }
@@ -1776,7 +1641,6 @@ impl<'s> Scanner<'s> {
                         return None;
                     }
                     let mut k = j + 1;
-                    // `>>`, `>>>`, `>=` are split into `>` and `=` tokens.
                     if t.kind == TokKind::Gt {
                         while matches!(self.kind(k), TokKind::Gt) && glued_prev(self, k) {
                             k += 1;
@@ -1889,7 +1753,6 @@ impl<'s> Scanner<'s> {
                 if self.locals.contains(name) {
                     return Some((j + 1, self.prims.contains(name)));
                 }
-                // Possibly a hoisted function declared later.
                 self.pending.push(name);
                 Some((j + 1, false))
             }
@@ -1902,7 +1765,6 @@ impl<'s> Scanner<'s> {
                 (k + 1 == end).then_some((end, p))
             }
             TokKind::Lt if self.ts => {
-                // `<T>(x: T) => x` or the type assertion `<T>expr`.
                 let k = self.skip_angle(j)?;
                 if self.kind(k) == TokKind::LParen
                     && matches!(
@@ -1937,7 +1799,6 @@ impl<'s> Scanner<'s> {
         }
     }
 
-    /// An arrow function whose parameter list starts at the `(` at `j`.
     fn paren_arrow(&mut self, j: usize) -> Option<(usize, bool)> {
         let mut k = self.after_group(j)?;
         if self.kind(k) == TokKind::Colon {
@@ -1950,15 +1811,12 @@ impl<'s> Scanner<'s> {
     }
 
     fn arrow_body(&self, k: usize) -> Option<(usize, bool)> {
-        // A block body opens at the arrow's depth; a JSX child container (`=>
-        // <a>{x}</a>`) is deeper.
         if self.kind(k) == TokKind::LBrace && self.tok(k).depth == self.tok(k - 1).depth {
             return Some((self.after_group(k)?, false));
         }
         Some((self.skip_expr(k)?, false))
     }
 
-    /// An object literal at the `{` at `j`; returns the index after it.
     fn object(&mut self, j: usize) -> Option<usize> {
         let end = self.after_group(j)?;
         let close = end - 1;
@@ -1982,7 +1840,7 @@ impl<'s> Scanner<'s> {
             let key = k;
             match self.kind(k) {
                 TokKind::Ident | TokKind::Str | TokKind::Number => k += 1,
-                _ => return None, // spreads, computed keys
+                _ => return None,
             }
             match self.kind(k) {
                 TokKind::Colon if !method_mods => {
@@ -2005,7 +1863,6 @@ impl<'s> Scanner<'s> {
                     k = self.after_group(k)?;
                 }
                 TokKind::Comma | TokKind::RBrace if !method_mods => {
-                    // Shorthand: a reference.
                     if self.kind(key) != TokKind::Ident {
                         return None;
                     }

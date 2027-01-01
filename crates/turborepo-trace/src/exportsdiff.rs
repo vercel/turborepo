@@ -1,56 +1,15 @@
-//! Entry-level differences of a `package.json`'s resolution fields (`exports`,
-//! `imports`, `main`, `module`, `browser`, `types`, `typings`,
-//! `typesVersions`).
-//!
-//! [`crate::configdiff`] asks, per request that an importer makes of the
-//! package (`.`, `./feature`, `#internal`), whether the manifest alone answers
-//! it differently at the two revisions ([`request_changed`]). The answer is
-//! computed by looking the request up in both versions the way Node does (exact
-//! subpath, else the best `*` pattern, with the match substituted) and
-//! comparing the two target trees as written: condition order, array
-//! order and `null` targets are part of the comparison, because each decides
-//! what a resolver picks. Nothing is resolved against the file system: a file
-//! that appears or disappears is a change of its own, matched by the probes of
-//! the resolutions that looked for it.
-//!
-//! Two views are compared separately:
-//!
-//! - **runtime**: the target tree without `types` conditions; for `.` also
-//!   `main`, `module` and a string `browser`;
-//! - **types**: the whole target tree; for `.` also `types`, `typings` and all
-//!   of `typesVersions`; for a subpath, what each `typesVersions` range maps it
-//!   to.
-//!
-//! A difference only in the types view matters to entries that type-check, not
-//! to tests whose runner transpiles file by file.
-//!
-//! Anything the model does not understand is an error ([`Shape`]), and the
-//! caller keeps the whole-file treatment: `exports` or `imports` present at one
-//! revision only (every deep import changes meaning), keys that mix subpaths
-//! and conditions, a `browser` object (file remapping), leaves that are neither
-//! strings, `null`, arrays nor condition objects, or wildcard expansions past
-//! the byte budget.
-
 use serde::{
     Deserialize, Deserializer,
     de::{MapAccess, SeqAccess, Visitor},
 };
 
-/// JSON with object keys in document order (condition order decides
-/// resolution).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Json {
-    /// `null`.
+pub(crate) enum Json {
     Null,
-    /// A boolean.
     Bool(bool),
-    /// A number, as text.
     Num(String),
-    /// A string.
     Str(String),
-    /// An array.
     Arr(Vec<Json>),
-    /// An object, in document order.
     Obj(Vec<(String, Json)>),
 }
 
@@ -103,24 +62,21 @@ impl<'de> Deserialize<'de> for Json {
 }
 
 impl Json {
-    /// Parses a document; `None` unless it is a JSON object.
-    pub fn parse_object(text: &str) -> Option<Json> {
+    pub(crate) fn parse_object(text: &str) -> Option<Json> {
         match serde_json::from_str::<Json>(text).ok()? {
             j @ Json::Obj(_) => Some(j),
             _ => None,
         }
     }
 
-    /// The value of `key` (the last one, as `JSON.parse` keeps it).
-    pub fn get(&self, key: &str) -> Option<&Json> {
+    pub(crate) fn get(&self, key: &str) -> Option<&Json> {
         match self {
             Json::Obj(m) => m.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v),
             _ => None,
         }
     }
 
-    /// The string, if it is one.
-    pub fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Json::Str(s) => Some(s),
             _ => None,
@@ -128,8 +84,7 @@ impl Json {
     }
 }
 
-/// The fields this module compares entry by entry.
-pub const FIELDS: &[&str] = &[
+pub(crate) const FIELDS: &[&str] = &[
     "exports",
     "imports",
     "main",
@@ -140,13 +95,11 @@ pub const FIELDS: &[&str] = &[
     "typesVersions",
 ];
 
-/// A shape the model does not understand, with the reason.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Shape(pub String);
+pub(crate) struct Shape(pub String);
 
-/// Whether the answer to one request differs between two manifests.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct Outcome {
+pub(crate) struct Outcome {
     /// What a runtime resolver gets differs.
     pub runtime: bool,
     /// What type resolution gets differs.
@@ -154,13 +107,11 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    /// Whether anything differs.
-    pub fn any(self) -> bool {
+    pub(crate) fn any(self) -> bool {
         self.runtime || self.types
     }
 }
 
-/// Checks a target tree: strings, `null`, arrays of targets, condition objects.
 fn check_target(t: &Json, field: &str) -> Result<(), Shape> {
     match t {
         Json::Str(_) | Json::Null => Ok(()),
@@ -177,8 +128,6 @@ fn check_target(t: &Json, field: &str) -> Result<(), Shape> {
     }
 }
 
-/// `exports` as a subpath map: sugar forms (`"./a.js"`, a condition object, an
-/// array) map `.`.
 fn subpath_map(exports: &Json) -> Result<Vec<(String, Json)>, Shape> {
     let map = match exports {
         Json::Obj(m) if m.iter().any(|(k, _)| k.starts_with('.')) => {
@@ -198,7 +147,6 @@ fn subpath_map(exports: &Json) -> Result<Vec<(String, Json)>, Shape> {
     Ok(map)
 }
 
-/// `imports` as a map of `#` specifiers.
 fn imports_map(imports: &Json) -> Result<Vec<(String, Json)>, Shape> {
     let Json::Obj(m) = imports else {
         return Err(Shape("`imports` is not an object".into()));
@@ -212,15 +160,11 @@ fn imports_map(imports: &Json) -> Result<Vec<(String, Json)>, Shape> {
     Ok(m.clone())
 }
 
-/// Node's `PATTERN_KEY_COMPARE`: whether pattern key `a` wins over `b`.
 fn pattern_wins(a: &str, b: &str) -> bool {
     let base = |k: &str| k.find('*').map_or(k.len(), |i| i + 1);
     (base(a), a.len()) > (base(b), b.len())
 }
 
-/// The key that answers `request` and the text its `*` matched: the exact key
-/// (with `None`: its targets are taken as written), else the best pattern (a
-/// legacy `./dir/` key counts as `./dir/*`).
 fn best_key<'a>(
     keys: impl Iterator<Item = &'a str>,
     request: &str,
@@ -254,12 +198,8 @@ fn best_key<'a>(
     best.map(|(k, m, _)| (k, Some(m)))
 }
 
-/// The most expanded target-string bytes one [`request_changed`] comparison may
-/// allocate across wildcard substitutions.
 const MAX_SUBSTITUTION_BYTES: usize = 256 * 1024;
 
-/// Cumulative byte budget for wildcard substitution across one
-/// [`request_changed`] call.
 struct SubstitutionBudget {
     remaining: usize,
 }
@@ -296,8 +236,6 @@ impl SubstitutionBudget {
     }
 }
 
-/// Substitutes `matched` for every `*` in `template`, charging the expanded
-/// byte length against `budget` before allocating.
 fn substitute_str(
     template: &str,
     matched: &str,
@@ -320,7 +258,6 @@ fn substitute_str(
     Ok(out)
 }
 
-/// `tree` with `*` replaced by `matched` in every target.
 fn substitute(tree: &Json, matched: &str, budget: &mut SubstitutionBudget) -> Result<Json, Shape> {
     match tree {
         Json::Str(s) => substitute_str(s, matched, budget).map(Json::Str),
@@ -338,7 +275,6 @@ fn substitute(tree: &Json, matched: &str, budget: &mut SubstitutionBudget) -> Re
     }
 }
 
-/// `tree` without `types` conditions: what a runtime resolver can reach.
 fn runtime_view(tree: &Json) -> Json {
     match tree {
         Json::Arr(a) => Json::Arr(a.iter().map(runtime_view).collect()),
@@ -352,8 +288,6 @@ fn runtime_view(tree: &Json) -> Json {
     }
 }
 
-/// The target tree a map gives `request`, with the pattern match substituted
-/// (an exact key's targets are taken as written: a literal `*` stays).
 fn lookup(
     map: &[(String, Json)],
     request: &str,
@@ -371,7 +305,6 @@ fn lookup(
     }))
 }
 
-/// What each `typesVersions` range maps `request` (a subpath without `./`) to.
 fn types_versions_lookup(
     tv: &Json,
     request: &str,
@@ -390,9 +323,6 @@ fn types_versions_lookup(
     Ok(out)
 }
 
-/// A field that has one of two forms on both sides, or is absent: `Ok(None)`
-/// when absent on both, an error when present on one side only and `one_sided`
-/// says so.
 fn both<'a, T>(
     old: &'a Json,
     new: &'a Json,
@@ -408,9 +338,7 @@ fn both<'a, T>(
     }
 }
 
-/// Whether the manifests `old` and `new` answer `request` differently.
-/// `request` is `.`, a subpath `./x`, or an `imports` specifier `#x`.
-pub fn request_changed(old: &Json, new: &Json, request: &str) -> Result<Outcome, Shape> {
+pub(crate) fn request_changed(old: &Json, new: &Json, request: &str) -> Result<Outcome, Shape> {
     let mut out = Outcome::default();
     let mut budget = SubstitutionBudget::new();
     if request.starts_with('#') {
@@ -434,7 +362,6 @@ pub fn request_changed(old: &Json, new: &Json, request: &str) -> Result<Outcome,
             if a == b {
                 continue;
             }
-            // A `browser` object remaps files: not an entry point.
             if !matches!(a, None | Some(Json::Str(_))) || !matches!(b, None | Some(Json::Str(_))) {
                 return Err(Shape(format!("`{f}` is not a path")));
             }
@@ -445,8 +372,6 @@ pub fn request_changed(old: &Json, new: &Json, request: &str) -> Result<Outcome,
             out.types |= old.get(f) != new.get(f);
         }
     } else {
-        // `main` and its relatives name the package root only. A `browser` object that
-        // changed remaps any file.
         let (a, b) = (old.get("browser"), new.get("browser"));
         if a != b && (matches!(a, Some(Json::Obj(_))) || matches!(b, Some(Json::Obj(_)))) {
             return Err(Shape("`browser` remaps files".into()));
@@ -463,12 +388,7 @@ pub fn request_changed(old: &Json, new: &Json, request: &str) -> Result<Outcome,
     Ok(out)
 }
 
-/// Whether the manifests `old` and `new` give a runtime resolver a different
-/// target for any request: the runtime views of `exports` and `imports` plus
-/// the runtime entry fields. Type-only fields and `types` conditions do not
-/// count. Shapes outside the model are reported as [`Shape`], so callers keep
-/// the whole-file treatment.
-pub fn runtime_changed(old: &Json, new: &Json) -> Result<bool, Shape> {
+pub(crate) fn runtime_changed(old: &Json, new: &Json) -> Result<bool, Shape> {
     match (old.get("exports"), new.get("exports")) {
         (None, None) => {}
         (Some(a), Some(b)) => {
@@ -510,14 +430,10 @@ pub fn runtime_changed(old: &Json, new: &Json) -> Result<bool, Shape> {
             return Ok(true);
         }
     }
-    // A string names the browser entry point; an object remaps files. Both
-    // decide what a runtime loader gets.
     Ok(old.get("browser") != new.get("browser"))
 }
 
-/// Whether any of [`FIELDS`] differs between the two manifests, as written (key
-/// order included).
-pub fn fields_differ(old: &Json, new: &Json) -> Vec<&'static str> {
+pub(crate) fn fields_differ(old: &Json, new: &Json) -> Vec<&'static str> {
     FIELDS
         .iter()
         .copied()
@@ -556,11 +472,9 @@ mod tests {
         let new = r#"{"exports":{".":"./src/index.js","./a":"./src/a2.js","./c":"./src/c.js"}}"#;
         assert_eq!(changed(old, new, "."), Ok(SAME));
         assert_eq!(changed(old, new, "./a"), Ok(BOTH));
-        // Removed and added entries.
         assert_eq!(changed(old, new, "./b"), Ok(BOTH));
         assert_eq!(changed(old, new, "./c"), Ok(BOTH));
         assert_eq!(changed(old, new, "./never"), Ok(SAME));
-        // Sugar forms are the `.` entry.
         assert_eq!(
             changed(
                 r#"{"exports":"./a.js"}"#,
@@ -581,22 +495,18 @@ mod tests {
 
     #[test]
     fn patterns_capture_and_rank() {
-        // An added pattern captures requests that nothing answered before.
         let old = r#"{"exports":{".":"./i.js","./x":"./x.js"}}"#;
         let new = r#"{"exports":{".":"./i.js","./x":"./x.js","./*":"./src/*.js"}}"#;
         assert_eq!(changed(old, new, "./x"), Ok(SAME));
         assert_eq!(changed(old, new, "./y"), Ok(BOTH));
         assert_eq!(changed(old, new, "./deep/z"), Ok(BOTH));
         assert_eq!(changed(old, new, "."), Ok(SAME));
-        // A more specific pattern takes over only what it matches.
         let old = r#"{"exports":{"./*":"./src/*.js"}}"#;
         let new = r#"{"exports":{"./*":"./src/*.js","./lib/*":"./lib/*.js"}}"#;
         assert_eq!(changed(old, new, "./a"), Ok(SAME));
         assert_eq!(changed(old, new, "./lib/a"), Ok(BOTH));
-        // A changed pattern target: every request it answers.
         let new = r#"{"exports":{"./*":"./dist/*.js"}}"#;
         assert_eq!(changed(old, new, "./a"), Ok(BOTH));
-        // Trailers and `null` exclusions.
         let old = r#"{"exports":{"./f/*.js":"./f/*.js"}}"#;
         let new = r#"{"exports":{"./f/*.js":"./f/*.js","./f/internal/*":null}}"#;
         assert_eq!(changed(old, new, "./f/a.js"), Ok(SAME));
@@ -621,8 +531,6 @@ mod tests {
 
     #[test]
     fn exact_key_targets_keep_literal_asterisks() {
-        // A `*` in the target of an exact key is part of the path, not a
-        // placeholder: adding one changes what the request resolves to.
         let old = r#"{"exports":{"./a":"./src/a.js"}}"#;
         let new = r#"{"exports":{"./a":"./src/a*.js"}}"#;
         assert_eq!(changed(old, new, "./a"), Ok(BOTH));
@@ -633,7 +541,6 @@ mod tests {
         assert_eq!(changed(old, new, "#a"), Ok(BOTH));
         assert_eq!(changed(new, old, "#a"), Ok(BOTH));
         assert_eq!(changed(new, new, "#a"), Ok(SAME));
-        // A pattern still substitutes the text it captured.
         let old = r#"{"exports":{"./a*":"./src/a*"}}"#;
         let new = r#"{"exports":{"./a*":"./src/a.js"}}"#;
         assert_eq!(changed(old, new, "./ab"), Ok(BOTH));
@@ -641,17 +548,14 @@ mod tests {
 
     #[test]
     fn conditions_order_and_types() {
-        // Condition order decides what matches first.
         let old = r#"{"exports":{".":{"import":"./a.mjs","default":"./a.js"}}}"#;
         let new = r#"{"exports":{".":{"default":"./a.js","import":"./a.mjs"}}}"#;
         assert_eq!(changed(old, new, "."), Ok(BOTH));
-        // Nested conditions, arrays.
         let old = r#"{"exports":{"./a":{"node":{"import":"./n.mjs","require":"./n.cjs"},"default":["./x.js","./y.js"]}}}"#;
         let new = r#"{"exports":{"./a":{"node":{"import":"./n.mjs","require":"./n2.cjs"},"default":["./x.js","./y.js"]}}}"#;
         assert_eq!(changed(old, new, "./a"), Ok(BOTH));
         let new = r#"{"exports":{"./a":{"node":{"import":"./n.mjs","require":"./n.cjs"},"default":["./y.js","./x.js"]}}}"#;
         assert_eq!(changed(old, new, "./a"), Ok(BOTH));
-        // Only a `types` condition: type resolution alone.
         let old = r#"{"exports":{"./a":{"types":"./a.d.ts","default":"./a.js"}}}"#;
         let new = r#"{"exports":{"./a":{"types":"./a2.d.ts","default":"./a.js"}}}"#;
         assert_eq!(changed(old, new, "./a"), Ok(TYPES));
@@ -698,7 +602,6 @@ mod tests {
             ),
             Ok(BOTH)
         );
-        // A `browser` object remaps files.
         assert!(
             changed(
                 old,
@@ -731,7 +634,6 @@ mod tests {
         assert_eq!(changed(old, new, "./a"), Ok(SAME));
         assert_eq!(changed(old, new, "./x/y"), Ok(SAME));
         assert_eq!(changed(old, new, "./b"), Ok(TYPES));
-        // The root request reads all of it.
         assert_eq!(changed(old, new, "."), Ok(TYPES));
         let new = r#"{"typesVersions":{">=5":{"a":["dist/a.d.ts"],"x/*":["dist/x/*"]}}}"#;
         assert_eq!(changed(old, new, "./a"), Ok(TYPES));
@@ -740,11 +642,9 @@ mod tests {
     #[test]
     fn shapes_outside_the_model() {
         let with = r#"{"exports":{".":"./a.js"}}"#;
-        // Present at one revision only.
         assert!(changed("{}", with, ".").is_err());
         assert!(changed(with, r#"{"main":"a.js"}"#, "./x").is_err());
         assert!(changed("{}", r##"{"imports":{"#a":"./a.js"}}"##, "#a").is_err());
-        // Mixed keys, leaves that are not paths, subpaths inside conditions.
         assert!(changed(with, r#"{"exports":{".":"./a.js","import":"./b.js"}}"#, ".").is_err());
         assert!(changed(with, r#"{"exports":{".":1}}"#, ".").is_err());
         assert!(
@@ -772,7 +672,6 @@ mod tests {
             )
             .is_err()
         );
-        // `null` exports: nothing is exported, at both revisions the same.
         assert_eq!(
             changed(r#"{"exports":null}"#, r#"{"exports":null}"#, "."),
             Ok(SAME)
@@ -822,21 +721,17 @@ mod tests {
     fn wildcard_substitution_rejects_oversized_expansion() {
         let capture = "a".repeat(100_000);
         let stars = "*".repeat(100_000);
-        // 100 KB capture * 100,000 asterisks (~10 GB) inside an inactive condition
-        // branch must fail before allocation.
         let old = r#"{"exports":{"./*":"./src/*.js"}}"#;
         let new =
             format!(r#"{{"exports":{{"./*":{{"inactive":"{stars}","default":"./src/*.js"}}}}}}"#);
         let req = format!("./{capture}");
         assert!(changed(old, &new, &req).is_err());
 
-        // Same limit applies to `#` imports.
         let old_imp = r##"{"imports":{"#*":"./src/*.js"}}"##;
         let new_imp = format!(r##"{{"imports":{{"#*":"{stars}"}}}}"##);
         let imp_req = format!("#{capture}");
         assert!(changed(old_imp, &new_imp, &imp_req).is_err());
 
-        // Checked arithmetic handles `usize` multiplication overflow without panicking.
         let mut budget = SubstitutionBudget::new();
         assert!(
             budget
@@ -847,8 +742,6 @@ mod tests {
 
     #[test]
     fn wildcard_substitution_bounds_aggregate_target_tree() {
-        // Individual strings are small, but the combined target tree across array
-        // entries, conditions, or `typesVersions` ranges exceeds the byte budget.
         let capture = "a".repeat(4096);
         let req = format!("./{capture}");
         let entries = vec!["\"*\""; 100].join(",");
@@ -864,8 +757,6 @@ mod tests {
         let new_tv = format!(r#"{{"typesVersions":{{{ranges}}}}}"#);
         assert!(changed(old_tv, &new_tv, &req).is_err());
 
-        // Exact boundary: both revisions combined equal `MAX_SUBSTITUTION_BYTES`
-        // succeeds, while one extra byte fails.
         let half = MAX_SUBSTITUTION_BYTES / 2;
         let exact_req = format!("./{}", "a".repeat(half));
         let exact_manifest = r#"{"exports":{"./*":"*"}}"#;

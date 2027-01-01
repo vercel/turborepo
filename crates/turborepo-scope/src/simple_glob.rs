@@ -8,7 +8,7 @@ use turborepo_repository::package_graph::{PackageGraph, PackageName};
 
 /// A simple glob-like pattern that supports a subset of
 /// glob syntax for the purposes of string matching.
-/// If you are matching paths, use `turborepo_wax::glob::Glob` instead.
+/// If you are matching paths, use `globwalk::Matcher` instead.
 pub enum SimpleGlob {
     Regex(Regex),
     String(String),

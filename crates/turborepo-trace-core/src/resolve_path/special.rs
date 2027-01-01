@@ -26,7 +26,7 @@ use std::path::Path;
 use crate::{
     ExtraEdge, RefKind, ResolveCx, Target,
     fs::normalize,
-    resolve_path::assets::{AssetRules, keep_all, pattern_parts, special_spec},
+    resolve_path::assets::{AssetRules, keep_all, pattern_parts},
 };
 
 /// No language-specific actions.
@@ -79,9 +79,9 @@ pub struct CaseConfig {
 }
 
 /// Runs a common action of package `pkg`'s case for the parsed file
-/// `cx.from_path`, pushing edges labelled `<pkg>: <path>` (with
-/// [`special_spec`]). Returns the payload of [`Action::Lang`] for the caller to
-/// handle, else `None`.
+/// `cx.from_path`, pushing special-case edges labelled `<pkg>: <path>`.
+/// Returns the payload of [`Action::Lang`] for the caller to handle, else
+/// `None`.
 pub fn apply<'a, X>(
     action: &'a Action<X>,
     pkg: &str,
@@ -107,10 +107,10 @@ pub fn apply<'a, X>(
                 } else {
                     RefKind::Asset
                 };
-                out.push(ExtraEdge::new(
+                out.push(ExtraEdge::special_case(
                     kind,
                     Target::File(cx.intern(&f)),
-                    special_spec(format!("{pkg}: {rel}")),
+                    format!("{pkg}: {rel}"),
                 ));
             }
         }
@@ -121,10 +121,10 @@ pub fn apply<'a, X>(
             if let Some(g) = config.rules.glob(&parts, Path::new("/"), cx, keep_all)
                 && !g.matches.is_empty()
             {
-                out.push(ExtraEdge::new(
+                out.push(ExtraEdge::special_case(
                     config.glob_kind,
                     g.into_target(cx),
-                    special_spec(format!("{pkg}: {rel}")),
+                    format!("{pkg}: {rel}"),
                 ));
             }
         }

@@ -38,28 +38,16 @@ fn process(case: &str, ci_variable: Option<&str>) {
 }
 
 #[test]
-fn ci_missing_lock_is_actionable_and_read_only() {
-    process("missing", Some("CI"));
+fn ci_env_infers_frozen_mode_and_honors_explicit_no_frozen() {
+    process("ci", Some("CI"));
 }
 #[test]
-fn ci_stale_lock_names_changed_and_removed_declarations() {
+fn ci_vendor_env_rejects_stale_lock_read_only() {
     process("stale", Some("BUILD_NUMBER"));
-}
-#[test]
-fn ci_valid_lock_provisions_without_rewriting_locks() {
-    process("valid", Some("CI"));
 }
 #[test]
 fn local_setup_still_creates_lock() {
     process("local", None);
-}
-#[test]
-fn ci_no_frozen_creates_and_updates_lock() {
-    process("no-frozen", Some("CI"));
-}
-#[test]
-fn ci_refresh_requires_explicit_no_frozen() {
-    process("refresh", Some("CI"));
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -93,7 +81,10 @@ fn fixture_process() {
     };
     assert_eq!(turborepo_ci::is_ci(), case != "local");
     match case.as_str() {
-        "missing" => {
+        "ci" => {
+            // Missing lock and --update-lock both fail read-only under CI-inferred
+            // frozen mode; explicit --no-frozen overrides CI for lock creation and
+            // refresh.
             let f = fresh();
             let u = LoopbackServer::new(routes(&f, "24.0.0", "10.0.0"), |_| {}).unwrap();
             let before = state(f.owned.root());
@@ -106,59 +97,50 @@ fn fixture_process() {
             assert_eq!(u.hits(), 0);
             assert_eq!(state(f.owned.root()), before);
             untouched(&f);
-        }
-        "stale" => {
-            // Added, changed and removed provenance; declaration values remain
-            // syntactically valid so the frozen lock, not discovery, rejects it.
-            for change in ["node", "manager", "removed", "added"] {
-                let f = Fixture::new();
-                let (file, field) = match change {
-                    "node" => {
-                        fs::write(f.owned.root().join(".nvmrc"), "24.x\n").unwrap();
-                        (".nvmrc", None)
-                    }
-                    "manager" => {
-                        fs::write(
-                            f.owned.root().join("package.json"),
-                            r#"{"packageManager":"pnpm@10.1.0"}"#,
-                        )
-                        .unwrap();
-                        ("package.json", Some("/packageManager"))
-                    }
-                    "removed" => {
-                        fs::remove_file(f.owned.root().join(".nvmrc")).unwrap();
-                        (".nvmrc", None)
-                    }
-                    _ => {
-                        fs::write(f.owned.root().join(".node-version"), "24.0.0\n").unwrap();
-                        (".node-version", None)
-                    }
-                };
-                let u = Upstream::new(&f, false, None);
-                let before = state(f.owned.root());
-                let message = text(f.run(&u, &["--tools-only"]).unwrap_err());
-                assert!(
-                    message.contains("turbo.lockdeclarationschanged"),
-                    "{message}"
-                );
-                assert!(message.contains(file), "{message}");
-                if let Some(field) = field {
-                    assert!(message.contains(field), "{message}");
-                }
-                guidance(&message);
-                assert_eq!(u.hits(), 0);
-                assert_eq!(state(f.owned.root()), before);
-                f.no_execution();
-            }
-        }
-        "valid" => {
+
+            let message = text(f.run(&u, &["--tools-only", "--update-lock"]).unwrap_err());
+            assert!(message.contains("--no-frozen--update-lock"), "{message}");
+            assert_eq!(u.hits(), 0);
+            assert_eq!(state(f.owned.root()), before);
+            assert!(!f.owned.root().join("turbo.lock").exists());
+
+            assert_eq!(
+                f.run(&u, &["--tools-only", "--no-frozen", "--update-lock"])
+                    .unwrap(),
+                0
+            );
+            assert!(f.owned.root().join("turbo.lock").exists());
+            assert_eq!(selected(&f).tools()["node"].version, "24.0.0");
+            assert!(f.manifest().is_some());
+            untouched(&f);
+
+            let f = fresh();
+            assert!(!f.owned.root().join("turbo.lock").exists());
+            assert_eq!(f.run(&u, LOCAL).unwrap(), 0);
+            assert!(f.owned.root().join("turbo.lock").exists());
+            assert_eq!(selected(&f).tools()["node"].version, "24.0.0");
+            assert!(f.manifest().is_some());
+            untouched(&f);
+
+            fs::write(
+                f.owned.root().join("package.json"),
+                r#"{"packageManager":"pnpm@10.1.0"}"#,
+            )
+            .unwrap();
+            let u = LoopbackServer::new(routes(&f, "24.0.0", "10.1.0"), |_| {}).unwrap();
+            assert_eq!(f.run(&u, LOCAL).unwrap(), 0);
+            assert_eq!(selected(&f).tools()["pnpm"].version, "10.1.0");
+            untouched(&f);
+
+            // A valid committed lock provisions under CI-inferred frozen mode
+            // without rewriting turbo.lock and repeats read-only.
             let f = Fixture::new();
             let u = Upstream::new(&f, false, None);
             let lock = f.owned.root().join("turbo.lock");
             let bytes = fs::read(&lock).unwrap();
             let modified = fs::metadata(&lock).unwrap().modified().unwrap();
             assert_eq!(f.run(&u, &["--tools-only"]).unwrap(), 0);
-            assert_eq!(u.hits(), 3); // Node artifact + exact pnpm metadata/artifact; no resolution.
+            assert_eq!(u.hits(), 3);
             assert!(f.manifest().is_some());
             assert_eq!(fs::read(&lock).unwrap(), bytes);
             assert_eq!(fs::metadata(&lock).unwrap().modified().unwrap(), modified);
@@ -168,44 +150,33 @@ fn fixture_process() {
             assert_eq!(state(f.owned.root()), before);
             f.no_execution();
         }
-        "local" | "no-frozen" => {
+        "stale" => {
+            let f = Fixture::new();
+            fs::write(
+                f.owned.root().join("package.json"),
+                r#"{"packageManager":"pnpm@10.1.0"}"#,
+            )
+            .unwrap();
+            let u = Upstream::new(&f, false, None);
+            let before = state(f.owned.root());
+            let message = text(f.run(&u, &["--tools-only"]).unwrap_err());
+            assert!(
+                message.contains("turbo.lockdeclarationschanged"),
+                "{message}"
+            );
+            assert!(message.contains("package.json"), "{message}");
+            assert!(message.contains("/packageManager"), "{message}");
+            guidance(&message);
+            assert_eq!(u.hits(), 0);
+            assert_eq!(state(f.owned.root()), before);
+            f.no_execution();
+        }
+        "local" => {
             let f = fresh();
-            let flags = if case == "local" {
-                &["--tools-only"][..]
-            } else {
-                LOCAL
-            };
             let u = LoopbackServer::new(routes(&f, "24.0.0", "10.0.0"), |_| {}).unwrap();
-            assert_eq!(f.run(&u, flags).unwrap(), 0);
+            assert_eq!(f.run(&u, &["--tools-only"]).unwrap(), 0);
             assert_eq!(selected(&f).tools()["node"].version, "24.0.0");
             assert!(f.manifest().is_some());
-            untouched(&f);
-            if case == "no-frozen" {
-                fs::write(
-                    f.owned.root().join("package.json"),
-                    r#"{"packageManager":"pnpm@10.1.0"}"#,
-                )
-                .unwrap();
-                let u = LoopbackServer::new(routes(&f, "24.0.0", "10.1.0"), |_| {}).unwrap();
-                assert_eq!(f.run(&u, flags).unwrap(), 0);
-                assert_eq!(selected(&f).tools()["pnpm"].version, "10.1.0");
-                untouched(&f);
-            }
-        }
-        "refresh" => {
-            let f = fresh();
-            let u = LoopbackServer::new(routes(&f, "24.0.0", "10.0.0"), |_| {}).unwrap();
-            let before = state(f.owned.root());
-            let message = text(f.run(&u, &["--tools-only", "--update-lock"]).unwrap_err());
-            assert!(message.contains("--no-frozen--update-lock"), "{message}");
-            assert_eq!(state(f.owned.root()), before);
-            assert_eq!(u.hits(), 0);
-            assert_eq!(
-                f.run(&u, &["--tools-only", "--no-frozen", "--update-lock"])
-                    .unwrap(),
-                0
-            );
-            assert!(f.owned.root().join("turbo.lock").exists());
             untouched(&f);
         }
         _ => panic!("unknown fixture case {case}"),

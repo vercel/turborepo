@@ -1,6 +1,6 @@
 {
   "name": "@turbo/repository",
-  "version": "0.0.1",
+  "version": "0.0.1-canary.32",
   "private": true,
   "description": "",
   "keywords": [],
@@ -8,7 +8,8 @@
   "bugs": "https://github.com/vercel/turborepo/issues",
   "license": "MIT",
   "author": "",
-  "main": "dist/index.js",
+  "main": "js/dist/index.js",
+  "types": "js/dist/index.d.ts",
   "scripts": {
     "build:release": "bash scripts/build.sh --release"
   },

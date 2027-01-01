@@ -1,5 +1,3 @@
-//! The typed API of `turbo trace`: a request in, a report out.
-
 use std::{collections::BTreeMap, fmt, io::Write, path::PathBuf, str::FromStr, sync::Arc};
 
 use serde::{Deserialize, Serialize};
@@ -13,9 +11,9 @@ use turborepo_trace_store::Graph;
 use crate::{
     Error,
     adapter::{Packages, ScmChanges, members, package_name},
-    affected::{AffectedCmd, AffectedFormat},
+    affected::{ProductInput, ProductMode, ProductOutput},
     graph::GraphLoc,
-    selection::{Document, Mode, Run},
+    selection::{Document, Run},
 };
 
 /// What turbo knows about the repository (from its `Run`, which the caller
@@ -45,9 +43,6 @@ pub struct Repo<'a> {
     pub cache_dir: &'a AbsoluteSystemPath,
 }
 
-/// Why the trace cannot read the repository's task configuration as turbo
-/// does, if it cannot: a root `turbo.json` other than `<root>/turbo.json` or
-/// `<root>/turbo.jsonc` (`--root-turbo-json`).
 fn unsupported_config(repo: &Repo<'_>) -> Option<String> {
     let default = ["turbo.json", "turbo.jsonc"].iter().any(|name| {
         repo.root.join_component(name).as_std_path() == repo.root_turbo_json.as_std_path()
@@ -124,9 +119,6 @@ impl Framework {
         }
     }
 
-    /// The concrete framework with this id, if `turbo trace` supports it
-    /// (`None` for `all`, and for a framework it does not cover, such as
-    /// `pytest`).
     pub(crate) fn from_id(id: &str) -> Option<Self> {
         match id {
             "jest" => Some(Self::Jest),
@@ -263,6 +255,10 @@ pub struct UncoveredTask {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AffectedTest {
+    /// Selected Rust test functions, when the harness could be narrowed.
+    /// Omitted for whole files, other frameworks and conservative fallbacks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub functions: Option<Vec<String>>,
     /// Relative to the repository root, `/`-separated.
     pub path: String,
     /// turbo's name of its package (`//`: the root).
@@ -333,7 +329,6 @@ pub enum Reason {
 }
 
 impl Reason {
-    /// The reason `e` is selected, built from the [`Cause`] that seeded it.
     pub(crate) fn from_cause(g: &Graph, e: &EntryResult) -> Self {
         let entry = g.path(e.entry);
         let site = || {
@@ -401,9 +396,6 @@ pub fn supported() -> Result<(), Error> {
     }
 }
 
-/// The per-machine directory of the graph caches ([`host_defaults`]): the
-/// user's cache directory's `turbo/trace`, else the temporary directory's
-/// `turbo-trace`. `TURBO_TRACE_DEBUG_MACHINE_CACHE` overrides it (tests).
 pub(crate) fn machine_cache_dir() -> PathBuf {
     if let Some(dir) =
         turborepo_trace_core::debug::var_os("MACHINE_CACHE").filter(|d| !d.is_empty())
@@ -416,16 +408,6 @@ pub(crate) fn machine_cache_dir() -> PathBuf {
     }
 }
 
-/// What every command of `turbo trace` sets first: the graph's caches in a
-/// per-machine directory, not below `.turbo/trace` (some are keyed by this
-/// machine's file stamps, and `.turbo` travels: CI caches it with
-/// `actions/cache`).
-pub(crate) fn host_defaults() {
-    turborepo_trace_store::set_machine_cache(Some(machine_cache_dir()));
-}
-
-/// `--base` and `--head` as turbo takes refs: one that git would read as an
-/// option (`-...`) is refused.
 fn check_refs(req: &AffectedRequest) -> Result<(), Error> {
     if let Changes::Scm { base, head } = &req.changes {
         for r in base.iter().chain(head) {
@@ -439,65 +421,86 @@ fn abs(repo: &Repo<'_>, p: &str) -> PathBuf {
     turborepo_trace_core::fs::normalize(&repo.cwd.as_std_path().join(p))
 }
 
-fn command(repo: &Repo<'_>, req: &AffectedRequest) -> AffectedCmd {
-    AffectedCmd {
-        tests: if req.tests.is_empty() {
-            vec![Framework::All.as_str().to_owned()]
-        } else {
-            req.tests.iter().map(|f| f.as_str().to_owned()).collect()
-        },
-        strict: req.strict,
-        ..repo_command(repo)
+fn request_tests(req: &AffectedRequest) -> Vec<String> {
+    if req.tests.is_empty() {
+        vec![Framework::All.as_str().to_owned()]
+    } else {
+        req.tests.iter().map(|f| f.as_str().to_owned()).collect()
     }
 }
 
-fn repo_command(repo: &Repo<'_>) -> AffectedCmd {
-    AffectedCmd {
+fn scm_source(
+    repo: &Repo<'_>,
+    base: Option<&str>,
+    head: Option<&str>,
+) -> Result<(Arc<dyn ChangeSource>, usize), String> {
+    let source = ScmChanges::new(repo.root, repo.scm, base, head);
+    let changed = source.changes()?.changes.len();
+    Ok((Arc::new(source), changed))
+}
+
+pub(crate) enum ChangeInput {
+    Files(Vec<String>),
+    Source(Arc<dyn ChangeSource>),
+}
+
+fn change_input(repo: &Repo<'_>, changes: &Changes) -> Result<ChangeInput, String> {
+    match changes {
+        Changes::Files(files) => Ok(ChangeInput::Files(
+            files
+                .iter()
+                .map(|f| abs(repo, f).to_string_lossy().into_owned())
+                .collect(),
+        )),
+        Changes::Scm { base, head } => Ok(ChangeInput::Source(
+            scm_source(repo, base.as_deref(), head.as_deref())?.0,
+        )),
+    }
+}
+
+fn product_input<'a>(
+    repo: &Repo<'_>,
+    changes: ChangeInput,
+    tests: Vec<String>,
+    strict: bool,
+    mode: ProductMode,
+    cargo: Option<&'a cargo::TestPlan>,
+) -> ProductInput<'a> {
+    let (changed, change_source) = match changes {
+        ChangeInput::Files(files) => (files, None),
+        ChangeInput::Source(source) => (Vec::new(), Some(source)),
+    };
+    ProductInput {
         loc: GraphLoc {
             root: Some(repo.root.as_std_path().to_path_buf()),
             graph: None,
             members: members(repo.packages),
+            cwd: Some(repo.cwd.as_std_path().to_path_buf()),
+            cache_base: Some(machine_cache_dir()),
         },
         cache_dirs: vec![repo.cache_dir.as_std_path().to_path_buf()],
-        ..AffectedCmd::default()
+        changed,
+        change_source,
+        tests,
+        strict,
+        mode,
+        cargo,
     }
 }
 
-/// The selection document of `cmd` (`--format selection --mode enforce`).
-/// The document is handed over in process, not written and parsed again.
-fn selection(mut cmd: AffectedCmd, cargo: Option<&cargo::TestPlan>) -> Result<Document, Error> {
-    cmd.format = AffectedFormat::Selection;
-    cmd.mode = Some(Mode::Enforce);
-    let sink = crate::affected::SelectionSink::default();
-    let host = crate::affected::Host {
-        sink: Some(sink.clone()),
-        cargo,
-    };
-    let mut out = std::io::sink();
-    crate::commands::finish(crate::affected::cmd_affected_for(
-        cmd,
-        &mut out,
-        Some(&host),
-    ))?;
-    let doc = sink.lock().unwrap_or_else(|e| e.into_inner()).take();
-    doc.ok_or_else(|| Error::Failed("the selection produced no document".to_owned()))
-}
-
-/// Points `cmd` at the changes from `base` (resolved by turbo's SCM layer)
-/// to `head`, or to the working tree: turbo's `SCM::changed_files_with_status`
-/// lists them (from the merge base to `head`, and from `head` to the working
-/// tree) with their status ([`ScmChanges`]). An error here, or later in the
-/// diff, selects every test. Returns the number of changed files.
-fn scm_changes(
+pub(crate) fn run_selection(
     repo: &Repo<'_>,
-    cmd: &mut AffectedCmd,
-    base: Option<&str>,
-    head: Option<&str>,
-) -> Result<usize, String> {
-    let source = ScmChanges::new(repo.root, repo.scm, base, head);
-    let changed = source.changes()?.changes.len();
-    cmd.change_source = Some(Arc::new(source));
-    Ok(changed)
+    changes: ChangeInput,
+    tests: Vec<String>,
+    strict: bool,
+    cargo: Option<&cargo::TestPlan>,
+) -> anyhow::Result<Document> {
+    let input = product_input(repo, changes, tests, strict, ProductMode::Selection, cargo);
+    let mut out = std::io::sink();
+    match crate::affected::product(input, &mut out)? {
+        ProductOutput::Selection(doc) => Ok(*doc),
+        ProductOutput::ExitCode(_) => anyhow::bail!("a selection run returned no document"),
+    }
 }
 
 /// The `SCM::changed_files_with_status` queries [`affected`] and [`explain`]
@@ -522,31 +525,26 @@ pub fn prefetch_requests(
 pub fn affected(repo: &Repo<'_>, req: &AffectedRequest) -> Result<AffectedTests, Error> {
     supported()?;
     check_refs(req)?;
-    host_defaults();
     if let Some(why) = unsupported_config(repo) {
         return everything(repo, req, &why);
     }
-    let mut cmd = command(repo, req);
-    match &req.changes {
-        Changes::Files(files) => {
-            cmd.changed = files
-                .iter()
-                .map(|f| abs(repo, f).to_string_lossy().into_owned())
-                .collect();
-        }
-        Changes::Scm { base, head } => {
-            if let Err(e) = scm_changes(repo, &mut cmd, base.as_deref(), head.as_deref()) {
-                return everything(repo, req, &format!("the changes cannot be read: {e}"));
+    let tests = request_tests(req);
+    let changes = match change_input(repo, &req.changes) {
+        Ok(changes) => changes,
+        Err(e) => return everything(repo, req, &format!("the changes cannot be read: {e}")),
+    };
+    let doc =
+        match crate::commands::finish_anyhow(run_selection(repo, changes, tests, req.strict, None))
+        {
+            Ok(doc) => doc,
+            Err(e)
+                if e.downcast_ref::<crate::affected::DiffUnreadable>()
+                    .is_some() =>
+            {
+                return everything(repo, req, &format!("{e:#}"));
             }
-        }
-    }
-    let doc = selection(cmd, None)?;
-    if doc.run == Run::All && doc.packages.is_empty() {
-        if doc.reason.code == "diff-unreadable" {
-            return everything(repo, req, &doc.reason.detail);
-        }
-        return Err(Error::Failed(doc.reason.detail));
-    }
+            Err(e) => return Err(Error::Failed(format!("{e:#}"))),
+        };
     let all = (doc.run == Run::All).then_some(doc.reason.detail.as_str());
     Ok(report(repo, req, &doc, all))
 }
@@ -554,29 +552,24 @@ pub fn affected(repo: &Repo<'_>, req: &AffectedRequest) -> Result<AffectedTests,
 pub(crate) mod cargo;
 pub use cargo::{CargoSelection, CargoTests, affected_cargo_packages};
 
-/// Every test, each with `AllTestsChanged { description }`.
 fn everything(
     repo: &Repo<'_>,
     req: &AffectedRequest,
     description: &str,
 ) -> Result<AffectedTests, Error> {
-    let mut cmd = command(repo, req);
-    cmd.change_source = Some(Arc::new(GivenChanges {
+    let changes = ChangeInput::Source(Arc::new(GivenChanges {
         base: None,
         list: ChangeList::default(),
     }) as Arc<dyn ChangeSource>);
-    let doc = selection(cmd, None)?;
-    if doc.run == Run::All && doc.packages.is_empty() {
-        return Err(Error::Failed(format!(
-            "{description}; the tests cannot be listed either: {}",
-            doc.reason.detail
-        )));
+    let tests = request_tests(req);
+    match crate::commands::finish_anyhow(run_selection(repo, changes, tests, req.strict, None)) {
+        Ok(doc) => Ok(report(repo, req, &doc, Some(description))),
+        Err(e) => Err(Error::Failed(format!(
+            "{description}; the tests cannot be listed either: {e:#}"
+        ))),
     }
-    Ok(report(repo, req, &doc, Some(description)))
 }
 
-/// The items of a selection document; with `all`, every known test, for that
-/// reason.
 fn report(
     repo: &Repo<'_>,
     req: &AffectedRequest,
@@ -587,7 +580,6 @@ fn report(
     let mut uncovered = Vec::new();
     let mut unselected = Vec::new();
     let mut run_whole = Vec::new();
-    // The scripts that start tests, by the directory of their package.
     let mut scripts: BTreeMap<&str, Vec<&crate::selection::Task>> = BTreeMap::new();
     for t in doc.packages.iter().flat_map(|pkg| &pkg.tasks) {
         if let Some((dir, _)) =
@@ -615,16 +607,8 @@ fn report(
             .is_none_or(|keep| keep.iter().any(|k| k == package))
     };
     for pkg in &doc.packages {
-        // The scripts of the graph's package of the tests below, as the selection
-        // lists them.
         let mut tasks: Vec<&crate::selection::Task> = pkg.tasks.iter().collect();
         tasks.sort_by(|a, b| a.id.cmp(&b.id));
-        // turbo's package of a test: the nearest one around the file. The graph's
-        // package of a file can be another (a Go module, a crate, a `package.json`
-        // that is no workspace member), below or above turbo's.
-        //
-        // One item per framework that takes the file, each with the task of that
-        // framework's run; one item without a framework for a file none lists.
         let mut push = |path: &str, frameworks: &[String], reason: Reason| {
             let (dir, package) = containing_package(repo.packages, path);
             if !kept(&package) {
@@ -638,16 +622,8 @@ fn report(
                             || crate::workflows::go_test_runs(&l.dir, path, &has_go_mod))
                 };
                 if dir == pkg.dir {
-                    // The graph's package is turbo's: one of its scripts, by what the
-                    // script and the scripts it runs start.
                     tasks.iter().find(|t| t.runs.iter().any(covers))
                 } else {
-                    // Another package of turbo's holds the file: one of that package's
-                    // scripts, by what it starts itself. What the scripts of other
-                    // packages start is not counted: the root's `turbo run test` runs
-                    // them all, and a launch that the text of one of them names
-                    // without a directory would make the root script the task of
-                    // every test.
                     scripts
                         .get(dir.as_str())
                         .into_iter()
@@ -662,6 +638,7 @@ fn report(
                     package: package.clone(),
                     task: task_of(&[]),
                     framework: None,
+                    functions: None,
                     reason,
                 });
                 return;
@@ -670,7 +647,6 @@ fn report(
                 let Some(framework) = Framework::from_id(framework) else {
                     continue;
                 };
-                // `--tests`: the items of the frameworks asked for.
                 if !asked(framework) {
                     continue;
                 }
@@ -679,6 +655,11 @@ fn report(
                     package: package.clone(),
                     task: task_of(std::slice::from_ref(&framework)),
                     framework: Some(framework),
+                    functions: if framework == Framework::CargoTest && all.is_none() {
+                        doc.functions.get(path).cloned()
+                    } else {
+                        None
+                    },
                     reason: reason.clone(),
                 });
             }
@@ -700,8 +681,6 @@ fn report(
                 for s in &pkg.selected {
                     push(&s.path, &s.frameworks, s.reason.clone());
                 }
-                // Files that look like tests and that the selection does not know: they
-                // always run (the selection document's `unknown`).
                 for p in &pkg.unknown {
                     push(p, &[], Reason::UnknownTest);
                 }
@@ -743,7 +722,6 @@ fn report(
     uncovered.dedup();
     run_whole.sort();
     run_whole.dedup();
-    // A file selected for one package and not for another is selected.
     unselected.retain(|p| items.binary_search_by(|i| i.path.as_str().cmp(p)).is_err());
     unselected.sort();
     unselected.dedup();
@@ -762,8 +740,6 @@ fn everything_reason(why: &str) -> Reason {
     }
 }
 
-/// turbo's package that holds the file at `path` (root-relative): its
-/// directory (`.`: the root) and its name (`//`: the root).
 fn containing_package(packages: &Packages, path: &str) -> (String, String) {
     let mut dir = path;
     while let Some((parent, _)) = dir.rsplit_once('/') {
@@ -786,45 +762,32 @@ pub fn explain(
 ) -> Result<(), Error> {
     supported()?;
     check_refs(req)?;
-    host_defaults();
     if let Some(why) = unsupported_config(repo) {
         return Err(Error::Failed(format!("{why} (every test is selected)")));
     }
-    let mut cmd = command(repo, req);
-    cmd.explain = tests
+    let changes = explained_changes(repo, &req.changes)?;
+    let explain = tests
         .iter()
         .map(|t| abs(repo, t).to_string_lossy().into_owned())
         .collect();
-    explained_changes(repo, &mut cmd, &req.changes)?;
-    let host = crate::affected::Host::default();
-    crate::commands::finish(crate::affected::cmd_affected_for(cmd, out, Some(&host)))?;
+    let input = product_input(
+        repo,
+        changes,
+        request_tests(req),
+        req.strict,
+        ProductMode::Explain(explain),
+        None,
+    );
+    crate::commands::finish_anyhow(crate::affected::product(input, out)).map_err(Error::from)?;
     Ok(())
 }
 
-/// Points `cmd` at `changes`, for a command that explains a selection: when
-/// they cannot be read, every test is selected and there is nothing to
-/// explain.
-fn explained_changes(
-    repo: &Repo<'_>,
-    cmd: &mut AffectedCmd,
-    changes: &Changes,
-) -> Result<(), Error> {
-    match changes {
-        Changes::Files(files) => {
-            cmd.changed = files
-                .iter()
-                .map(|f| abs(repo, f).to_string_lossy().into_owned())
-                .collect();
-            Ok(())
-        }
-        Changes::Scm { base, head } => scm_changes(repo, cmd, base.as_deref(), head.as_deref())
-            .map(|_| ())
-            .map_err(|e| {
-                Error::Failed(format!(
-                    "the changes cannot be read: {e} (every test is selected)"
-                ))
-            }),
-    }
+fn explained_changes(repo: &Repo<'_>, changes: &Changes) -> Result<ChangeInput, Error> {
+    change_input(repo, changes).map_err(|e| {
+        Error::Failed(format!(
+            "the changes cannot be read: {e} (every test is selected)"
+        ))
+    })
 }
 
 /// `turbo trace why`.
@@ -859,7 +822,6 @@ pub struct WhyRequest {
 pub fn why(repo: &Repo<'_>, req: &WhyRequest, out: &mut dyn Write) -> Result<i32, Error> {
     supported()?;
     check_refs(&req.affected)?;
-    host_defaults();
     if let Some(why) = unsupported_config(repo) {
         return Err(Error::Failed(why));
     }
@@ -870,8 +832,8 @@ pub fn why(repo: &Repo<'_>, req: &WhyRequest, out: &mut dyn Write) -> Result<i32
         ));
     }
     let run = |changes: &Changes, out: &mut dyn Write| -> Result<i32, Error> {
-        let mut cmd = command(repo, &req.affected);
-        cmd.why = Some(crate::witness::WhyOpts {
+        let changes = explained_changes(repo, changes)?;
+        let why = crate::witness::WhyOpts {
             test: req
                 .test
                 .as_ref()
@@ -879,12 +841,22 @@ pub fn why(repo: &Repo<'_>, req: &WhyRequest, out: &mut dyn Write) -> Result<i32
             summary: req.summary,
             json: req.json,
             top: req.top,
-        });
-        explained_changes(repo, &mut cmd, changes)?;
-        let host = crate::affected::Host::default();
-        let code =
-            crate::commands::finish(crate::affected::cmd_affected_for(cmd, out, Some(&host)))?;
-        Ok(i32::from(code.0))
+        };
+        let input = product_input(
+            repo,
+            changes,
+            request_tests(&req.affected),
+            req.affected.strict,
+            ProductMode::Why(why),
+            None,
+        );
+        match crate::commands::finish_anyhow(crate::affected::product(input, out)) {
+            Ok(ProductOutput::ExitCode(code)) => Ok(i32::from(code.0)),
+            Ok(ProductOutput::Selection(_)) => Err(Error::Failed(
+                "why returned a selection document".to_owned(),
+            )),
+            Err(e) => Err(Error::from(e)),
+        }
     };
     let given = &req.affected.changes;
     let Some(file) = &req.file else {
@@ -893,7 +865,6 @@ pub fn why(repo: &Repo<'_>, req: &WhyRequest, out: &mut dyn Write) -> Result<i32
     let mut first = Vec::new();
     let first_out: &mut dyn Write = if req.json { &mut first } else { &mut *out };
     let code = run(&Changes::Files(vec![file.clone()]), first_out)?;
-    // Not by this file: by what else of the change, if a change was given.
     let whole = !matches!(
         given,
         Changes::Scm {
@@ -903,15 +874,19 @@ pub fn why(repo: &Repo<'_>, req: &WhyRequest, out: &mut dyn Write) -> Result<i32
     );
     if code != 0 && whole {
         if req.json {
-            // One JSON document: the whole change is the explanation when the
-            // file alone does not select the test.
             return run(given, out);
         }
-        writeln!(out, "the whole change:").map_err(Error::Io)?;
+        writeln!(out, "the whole change:").map_err(|source| Error::Io {
+            operation: "why",
+            source,
+        })?;
         run(given, out)?;
     }
     if req.json {
-        out.write_all(&first).map_err(Error::Io)?;
+        out.write_all(&first).map_err(|source| Error::Io {
+            operation: "why",
+            source,
+        })?;
     }
     Ok(code)
 }
@@ -928,7 +903,6 @@ pub struct LintRequest {
 #[tracing::instrument(skip_all)]
 pub fn lint(repo: &Repo<'_>, req: &LintRequest, out: &mut dyn Write) -> Result<i32, Error> {
     supported()?;
-    host_defaults();
     if let Some(why) = unsupported_config(repo) {
         return Err(Error::Failed(why));
     }
@@ -942,9 +916,9 @@ pub fn lint(repo: &Repo<'_>, req: &LintRequest, out: &mut dyn Write) -> Result<i
             root: Some(repo.root.as_std_path().to_path_buf()),
             graph: None,
             members: members(repo.packages),
+            cwd: Some(repo.cwd.as_std_path().to_path_buf()),
+            cache_base: Some(machine_cache_dir()),
         },
-        // Options are flags only: no baseline or configuration file is read
-        // (every finding is new).
         no_baseline: true,
         no_config: true,
         ..Default::default()

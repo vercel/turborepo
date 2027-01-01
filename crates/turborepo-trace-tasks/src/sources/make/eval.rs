@@ -16,22 +16,17 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use turborepo_trace_core::{UncertaintyKind, fsx};
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 
 /// Start of an unknown marker.
 pub const UNK_OPEN: char = '\u{1}';
 /// End of an unknown marker.
 pub const UNK_CLOSE: char = '\u{2}';
 
-/// Maximum nesting of expansions (recursive variables, function arguments).
 const MAX_DEPTH: u32 = 48;
-/// Maximum length of one expansion result.
 const MAX_LEN: usize = 256 * 1024;
-/// Maximum total work (characters produced) per expander.
 const MAX_WORK: usize = 4 * 1024 * 1024;
-/// Directories a `$(wildcard)` walk may enter, independent of matches emitted.
 const MAX_GLOB_DIRS: usize = 2_048;
-/// Directory entries a `$(wildcard)` walk may consider.
 const MAX_GLOB_STEPS: usize = 20_000;
 
 /// An unknown value named `name` (sanitized to `[A-Za-z0-9_]`).
@@ -173,7 +168,6 @@ pub fn default_var(name: &str) -> Option<&'static str> {
         "LINK.o" => "$(CC) $(LDFLAGS) $(TARGET_ARCH)",
         "LINK.c" => "$(CC) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_ARCH)",
         "LINK.cc" | "LINK.cpp" => "$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_ARCH)",
-        // Undefined by default (empty); flags, not inputs.
         "CFLAGS" | "CXXFLAGS" | "CPPFLAGS" | "LDFLAGS" | "LDLIBS" | "LOADLIBES" | "ASFLAGS"
         | "LFLAGS" | "YFLAGS" | "FFLAGS" | "TARGET_ARCH" | "MAKEFLAGS" | "MFLAGS"
         | "GNUMAKEFLAGS" | "MAKEOVERRIDES" | "SUFFIXES" | "VPATH" => "",
@@ -183,7 +177,6 @@ pub fn default_var(name: &str) -> Option<&'static str> {
     })
 }
 
-/// Names of the make functions.
 const FUNCS: &[&str] = &[
     "subst",
     "patsubst",
@@ -230,6 +223,7 @@ const FUNCS: &[&str] = &[
 /// target variables, `call` arguments, `foreach` variables), and what was
 /// observed.
 pub struct Exp<'a> {
+    fs: &'a Fsx,
     vars: &'a Vars,
     dir: &'a Path,
     locals: Vec<Vars>,
@@ -239,14 +233,14 @@ pub struct Exp<'a> {
     pub globs: Vec<Glob>,
     depth: u32,
     work: usize,
-    /// Variable names being expanded (self-reference guard).
     active: Vec<String>,
 }
 
 impl<'a> Exp<'a> {
     /// An expander over `vars`, with the makefile directory `dir` (make's cwd).
-    pub fn new(vars: &'a Vars, dir: &'a Path) -> Exp<'a> {
+    pub fn new(fs: &'a Fsx, vars: &'a Vars, dir: &'a Path) -> Exp<'a> {
         Exp {
+            fs,
             vars,
             dir,
             locals: Vec::new(),
@@ -270,8 +264,6 @@ impl<'a> Exp<'a> {
         }
     }
 
-    /// Whether an expansion *result* of `n` bytes is allowed. Input text is not
-    /// a result: use [`charge`] for argument copies.
     fn room(&mut self, n: usize) -> bool {
         if n > MAX_LEN || self.work.saturating_add(n) > MAX_WORK {
             self.issue(UncertaintyKind::ParseIncomplete, "make expansion too long");
@@ -282,9 +274,6 @@ impl<'a> Exp<'a> {
         }
     }
 
-    /// Charges `n` bytes of argument or copied input text against the work
-    /// budget only. A long `$(words …)` list is input, not an output, so it is
-    /// not refused for exceeding [`MAX_LEN`].
     fn charge(&mut self, n: usize) -> bool {
         if self.work.saturating_add(n) > MAX_WORK {
             self.issue(UncertaintyKind::ParseIncomplete, "make expansion too long");
@@ -296,8 +285,6 @@ impl<'a> Exp<'a> {
         }
     }
 
-    /// Expands a function argument. A literal longer than one result is still
-    /// input: `$(words)` must count it. Nested `$` expansions stay results.
     fn expand_arg(&mut self, s: &str) -> String {
         if !s.contains('$') {
             if !self.charge(s.len()) {
@@ -308,7 +295,6 @@ impl<'a> Exp<'a> {
         self.expand(s)
     }
 
-    /// Copies `s` only when it fits. Literal text is charged before the copy.
     fn copy_bounded(&mut self, s: &str) -> String {
         if !self.room(s.len()) {
             return unknown("long");
@@ -389,9 +375,7 @@ impl<'a> Exp<'a> {
         out
     }
 
-    /// The contents of `$( … )`.
     fn reference(&mut self, inner: &str) -> String {
-        // Function call: `name args`.
         if let Some(ws) = inner.find([' ', '\t']) {
             let name = &inner[..ws];
             if FUNCS.contains(&name) {
@@ -399,7 +383,6 @@ impl<'a> Exp<'a> {
                 return self.function(name, args);
             }
         }
-        // Substitution reference: `var:a=b`.
         if let Some(colon) = find_top(inner, b':')
             && let Some(eq) = find_top(&inner[colon + 1..], b'=')
         {
@@ -424,7 +407,6 @@ impl<'a> Exp<'a> {
         if has_unknown(name) {
             return unknown("computed");
         }
-        // Locals, innermost first.
         let mut found: Option<Var> = None;
         for frame in self.locals.iter().rev() {
             if let Some(v) = frame.get(name) {
@@ -440,7 +422,6 @@ impl<'a> Exp<'a> {
         if let Some(v) = found {
             return self.value_of(name, &v);
         }
-        // `$(@D)`, `$(<F)`, …
         let b = name.as_bytes();
         if b.len() == 2 && b"@<^+*?|%".contains(&b[0]) && (b[1] == b'D' || b[1] == b'F') {
             let base = self.var(&name[..1]);
@@ -499,9 +480,6 @@ impl<'a> Exp<'a> {
     }
 
     fn function(&mut self, name: &str, args: &str) -> String {
-        // Every entry, including a direct built-in dispatch from `$(call)`, pays
-        // the shared depth and work budget. Argument text is charged before it
-        // is copied again.
         if self.depth >= MAX_DEPTH {
             self.issue(UncertaintyKind::ParseIncomplete, "make expansion too deep");
             return unknown("deep");
@@ -770,7 +748,6 @@ impl<'a> Exp<'a> {
                         },
                     );
                 }
-                // Unset higher-numbered parameters of an enclosing call.
                 for i in raw.len().max(1)..10 {
                     f.insert(
                         i.to_string(),
@@ -781,9 +758,6 @@ impl<'a> Exp<'a> {
                     );
                 }
                 if FUNCS.contains(&fname.as_str()) {
-                    // Already-expanded arguments. Do not join them back into one
-                    // string and split them again: a chain of `$(call call, …)`
-                    // would retain every trailing list on the stack.
                     let rest: Vec<String> = (1..raw.len())
                         .map(|i| {
                             f.get(&i.to_string())
@@ -853,8 +827,6 @@ impl<'a> Exp<'a> {
                 }
             }
             "shell" => {
-                // The marker makes every use unknown where it matters (prerequisites,
-                // conditionals, recipe words); no blanket issue.
                 let _ = arg(self, 0);
                 unknown("shell")
             }
@@ -863,15 +835,12 @@ impl<'a> Exp<'a> {
                 String::new()
             }
             _ => {
-                // file, guile, let, intcmp: not modelled.
                 self.issue(UncertaintyKind::UnsupportedSyntax, format!("$({name} …)"));
                 unknown(name)
             }
         }
     }
 
-    /// Direct built-in dispatch from `$(call)`. `args` are already expanded.
-    /// `call` keeps the tail as a slice instead of rebuilding it.
     fn call_builtin(&mut self, name: &str, args: &[String]) -> String {
         if self.depth >= MAX_DEPTH || self.work > MAX_WORK {
             self.issue(UncertaintyKind::ParseIncomplete, "make expansion too deep");
@@ -912,7 +881,7 @@ impl<'a> Exp<'a> {
                 out.push(w.to_string());
                 continue;
             }
-            let (results, glob, limited) = wildcard_word(self.dir, w);
+            let (results, glob, limited) = wildcard_word(self.fs, self.dir, w);
             if !self.globs.contains(&glob) {
                 self.globs.push(glob);
             }
@@ -930,12 +899,11 @@ impl<'a> Exp<'a> {
 
 /// Expands one wildcard word relative to `dir`: the matches (as written:
 /// relative words stay relative) and the glob to watch.
-pub fn wildcard_word(dir: &Path, w: &str) -> (Vec<String>, Glob, bool) {
+pub fn wildcard_word(fs: &Fsx, dir: &Path, w: &str) -> (Vec<String>, Glob, bool) {
     let abs = w.starts_with('/');
     let (prefix, rest) = crate::glob::split_static_prefix(w);
     let base = fsx::join(dir, if prefix.is_empty() { "." } else { prefix });
     if rest.is_empty() {
-        // A literal path: it exists or not.
         let p = fsx::join(dir, w);
         let parent = p
             .parent()
@@ -945,7 +913,7 @@ pub fn wildcard_word(dir: &Path, w: &str) -> (Vec<String>, Glob, bool) {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let r = if fsx::exists(&p) {
+        let r = if fs.exists(&p) {
             vec![w.to_string()]
         } else {
             Vec::new()
@@ -962,7 +930,7 @@ pub fn wildcard_word(dir: &Path, w: &str) -> (Vec<String>, Glob, bool) {
     let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
     let mut found = Vec::new();
     let mut walk = GlobWalk::default();
-    walk_glob(&base, &segs, &mut found, 0, &mut walk);
+    walk_glob(fs, &base, &segs, &mut found, 0, &mut walk);
     found.sort();
     let shown = found
         .into_iter()
@@ -970,7 +938,6 @@ pub fn wildcard_word(dir: &Path, w: &str) -> (Vec<String>, Glob, bool) {
             if abs {
                 return p.to_string_lossy().into_owned();
             }
-            // Keep a leading `./` or `../` as written.
             match p.strip_prefix(dir) {
                 Ok(r) if w.starts_with("./") => format!("./{}", r.to_string_lossy()),
                 Ok(r) => r.to_string_lossy().into_owned(),
@@ -992,8 +959,6 @@ pub fn wildcard_word(dir: &Path, w: &str) -> (Vec<String>, Glob, bool) {
 struct GlobWalk {
     dirs: usize,
     steps: usize,
-    /// Canonical directory plus the remaining pattern. An alias of a directory
-    /// already expanded for this pattern is not expanded again.
     seen: HashSet<(PathBuf, String)>,
     limited: bool,
 }
@@ -1012,7 +977,6 @@ fn escape_glob(s: &str) -> String {
     o
 }
 
-/// `p` relative to `base` with `..` segments.
 fn pathdiff(base: &Path, p: &Path) -> String {
     let b: Vec<_> = base.components().collect();
     let q: Vec<_> = p.components().collect();
@@ -1027,7 +991,14 @@ fn pathdiff(base: &Path, p: &Path) -> String {
     parts.join("/")
 }
 
-fn walk_glob(dir: &Path, segs: &[&str], out: &mut Vec<PathBuf>, depth: usize, walk: &mut GlobWalk) {
+fn walk_glob(
+    fs: &Fsx,
+    dir: &Path,
+    segs: &[&str],
+    out: &mut Vec<PathBuf>,
+    depth: usize,
+    walk: &mut GlobWalk,
+) {
     if walk.limited {
         return;
     }
@@ -1039,7 +1010,7 @@ fn walk_glob(dir: &Path, segs: &[&str], out: &mut Vec<PathBuf>, depth: usize, wa
         return;
     };
     let pattern = segs.join("/");
-    if !walk.seen.insert((fsx::dir_identity(dir), pattern)) {
+    if !walk.seen.insert((fs.dir_identity(dir), pattern)) {
         return;
     }
     walk.dirs += 1;
@@ -1051,15 +1022,15 @@ fn walk_glob(dir: &Path, segs: &[&str], out: &mut Vec<PathBuf>, depth: usize, wa
     if !crate::glob::is_glob(seg) {
         let p = dir.join(seg);
         if rest.is_empty() {
-            if fsx::exists(&p) {
+            if fs.exists(&p) {
                 out.push(p);
             }
-        } else if fsx::is_dir(&p) {
-            walk_glob(&p, rest, out, depth + 1, walk);
+        } else if fs.is_dir(&p) {
+            walk_glob(fs, &p, rest, out, depth + 1, walk);
         }
         return;
     }
-    let Some(entries) = fsx::read_dir(dir) else {
+    let Some(entries) = fs.read_dir(dir) else {
         return;
     };
     for (p, is_dir) in entries {
@@ -1078,12 +1049,11 @@ fn walk_glob(dir: &Path, segs: &[&str], out: &mut Vec<PathBuf>, depth: usize, wa
         if rest.is_empty() {
             out.push(p);
         } else if is_dir {
-            walk_glob(&p, rest, out, depth + 1, walk);
+            walk_glob(fs, &p, rest, out, depth + 1, walk);
         }
     }
 }
 
-/// `$(subst)` that refuses before allocating a multiplied result.
 fn subst_bounded(exp: &mut Exp<'_>, from: &str, to: &str, text: &str) -> String {
     if from.is_empty() {
         return if exp.room(text.len()) {
@@ -1236,7 +1206,7 @@ mod tests {
             );
         }
         let dir = PathBuf::from("/nonexistent-make-dir");
-        let mut e = Exp::new(&v, &dir);
+        let mut e = Exp::new(crate::test_fs(), &v, &dir);
         e.expand(s)
     }
 
@@ -1290,7 +1260,6 @@ mod tests {
             unknown_to_shell(&ex(&[], "go build $(GOFLAGS)")),
             "go build ${__make_GOFLAGS}"
         );
-        // Self-reference does not loop.
         assert!(has_unknown(&ex(&[("A", "$(A) x", true)], "$(A)")));
     }
 
@@ -1298,7 +1267,7 @@ mod tests {
     fn automatic_variables() {
         let v = Vars::new();
         let dir = PathBuf::from("/d");
-        let mut e = Exp::new(&v, &dir);
+        let mut e = Exp::new(crate::test_fs(), &v, &dir);
         let mut l = Vars::new();
         l.insert("@".into(), Var::simple("out/bin/app"));
         l.insert("<".into(), Var::simple("cmd/app/main.go"));
@@ -1324,7 +1293,7 @@ mod tests {
         let to = "b".repeat(2_000);
         let v = Vars::new();
         let dir = PathBuf::from("/nonexistent-make-dir");
-        let mut e = Exp::new(&v, &dir);
+        let mut e = Exp::new(crate::test_fs(), &v, &dir);
         let out = e.expand(&format!("$(subst a,{to},{text})"));
         assert!(has_unknown(&out));
         assert!(
@@ -1336,15 +1305,13 @@ mod tests {
 
     #[test]
     fn call_builtin_chain_stops() {
-        // A long chain of built-in `call` dispatches used to rebuild every
-        // trailing argument list and skip the depth budget.
         let mut expr = "x".to_string();
         for _ in 0..80 {
             expr = format!("$(call call,{expr})");
         }
         let v = Vars::new();
         let dir = PathBuf::from("/nonexistent-make-dir");
-        let mut e = Exp::new(&v, &dir);
+        let mut e = Exp::new(crate::test_fs(), &v, &dir);
         let out = e.expand(&expr);
         assert!(has_unknown(&out));
         assert!(
@@ -1364,7 +1331,7 @@ mod tests {
         std::os::unix::fs::symlink(root.join("real"), root.join("alias")).unwrap();
         // The temp directory itself may be reached through a link, as on macOS.
         std::os::unix::fs::symlink(&root, &linked).unwrap();
-        let (matches, glob, limited) = wildcard_word(&linked, "*/*.c");
+        let (matches, glob, limited) = wildcard_word(crate::test_fs(), &linked, "*/*.c");
         assert!(
             !limited,
             "one alias of a directory is within the walk budget"
@@ -1375,8 +1342,6 @@ mod tests {
 
     #[test]
     fn words_counts_argument_longer_than_one_result() {
-        // Argument text is work, not an output. `$(words)` of a string longer
-        // than one result must still count.
         let text = "a".repeat(MAX_LEN + 64);
         let out = ex(&[], &format!("$(words {text})"));
         assert_eq!(out, "1");
@@ -1387,7 +1352,7 @@ mod tests {
     fn literal_copy_is_charged() {
         let v = Vars::new();
         let dir = PathBuf::from("/nonexistent-make-dir");
-        let mut e = Exp::new(&v, &dir);
+        let mut e = Exp::new(crate::test_fs(), &v, &dir);
         let big = "z".repeat(MAX_LEN + 8);
         let out = e.expand(&big);
         assert!(has_unknown(&out));

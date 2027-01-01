@@ -1,30 +1,14 @@
-//! The adapters to Turborepo: the JavaScript workspace members come from
-//! turbo's package graph ([`Packages`]), and the changed files from turbo's
-//! SCM layer (`SCM::changed_files_with_status`: the same range arguments as
-//! `turbo run --affected`'s `SCM::changed_files`, with each path's status and
-//! whether it was a symbolic link at the base) ([`ScmChanges`]). The base ref
-//! is resolved and validated by turbo too (`GitRepo::resolve_base`).
-//!
-//! A rename is a deletion and an addition, as in the crate's own diff
-//! (`crate::lockdiff`). With `--head`, the changes from the base to `head` and
-//! from `head` to the working tree count together.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use turbopath::AbsoluteSystemPath;
 use turborepo_repository::package_graph::{PackageGraph, PackageGraphNodeKind, PackageName};
 use turborepo_scm::{
-    GitRepo, SCM,
+    GitBase, GitRepo, SCM,
     git::{ChangedFile, ChangedFileStatus, ChangedFilesRequest},
 };
 use turborepo_trace_graph::{Change, ChangeKind, ChangeList, ChangeSource};
 use turborepo_trace_store::workspace::{ListedMembers, Members};
 
-use crate::lockdiff::Git;
-
-/// The JavaScript workspace members of turbo's package graph: the directories
-/// of its `package.json` packages, relative to the repository root,
-/// `/`-separated.
 pub(crate) fn js_member_dirs(graph: &PackageGraph) -> Vec<String> {
     let mut dirs: Vec<String> = graph
         .package_scope_directories()
@@ -56,6 +40,7 @@ pub struct Packages {
     members: Vec<String>,
     cargo: BTreeSet<String>,
     names: BTreeMap<String, String>,
+    model: turborepo_trace_core::repo::Model,
 }
 
 impl Packages {
@@ -78,19 +63,19 @@ impl Packages {
             members: js_member_dirs(graph),
             cargo,
             names,
+            model: crate::DiskModel::from_graph(graph).model(),
         }
     }
 }
 
-/// Workspace membership supplied by the host, including Cargo when loaded.
 pub(crate) fn members(packages: &Packages) -> Members {
     Members(std::sync::Arc::new(ListedMembers {
         js: packages.members.clone(),
         cargo: (!packages.cargo.is_empty()).then(|| packages.cargo.clone()),
+        model: packages.model.clone(),
     }))
 }
 
-/// turbo's package name for a package directory (`.` or `""`: the root, `//`).
 pub(crate) fn package_name(packages: &Packages, dir: &str) -> Option<String> {
     if dir.is_empty() || dir == "." {
         return Some("//".to_owned());
@@ -98,21 +83,13 @@ pub(crate) fn package_name(packages: &Packages, dir: &str) -> Option<String> {
     packages.names.get(dir).cloned()
 }
 
-/// The changes of `turbo trace affected` from turbo's SCM layer, computed when
-/// the source is made (`SCM` stays with the caller).
 #[derive(Debug)]
 pub(crate) struct ScmChanges {
-    /// The base revision as resolved (`--base`, else the GitHub Actions base,
-    /// else `main` or `master`).
     base: Option<String>,
     changes: Result<ChangeList, String>,
 }
 
 impl ScmChanges {
-    /// The changes from `base` to `head` (default: the working tree, with
-    /// uncommitted and untracked files). With `head`, the files that differ
-    /// between `head` and the working tree count too: the graph is read
-    /// from the working tree.
     pub(crate) fn new(
         root: &AbsoluteSystemPath,
         scm: &SCM,
@@ -132,10 +109,8 @@ impl ScmChanges {
                 };
             }
         };
-        // The debug variable of the engine's tooling (`EXACT_BASE`): the base as
-        // given, for clones without history.
         let exact = crate::lockdiff::exact_base(false);
-        let git = match Git::new(root.as_std_path(), &resolved, exact) {
+        let git = match GitBase::new(root.as_std_path(), &resolved, exact) {
             Ok(g) => g,
             Err(e) => {
                 return ScmChanges {
@@ -155,10 +130,6 @@ impl ScmChanges {
                 }),
             _ => unreachable!("queries returns one or three queries"),
         };
-        // The changes are against the merge base, and so must be the base's
-        // contents: the merge base itself when there is one (`main` may have
-        // moved on since), the ref when there are several (a criss-cross
-        // history), which `affected` resolves to the same merge bases.
         let base = match git.bases.as_slice() {
             [one] => one.clone(),
             _ => resolved,
@@ -179,14 +150,10 @@ impl ChangeSource for ScmChanges {
     }
 }
 
-/// A ref git would read as an option is refused, as turbo refuses it.
 pub(crate) fn validate_ref(r: &str) -> Result<(), String> {
     GitRepo::validate_git_ref(r).map_err(|e| e.to_string())
 }
 
-/// The base ref as turbo's SCM layer resolves it (`GitRepo::resolve_base`):
-/// the given one (validated), else the GitHub Actions base, else `main`, else
-/// `master`.
 pub(crate) fn resolve_base(scm: &SCM, given: Option<&str>) -> Result<String, String> {
     match scm {
         SCM::Git(repo) => repo
@@ -205,9 +172,6 @@ pub(crate) fn resolve_base(scm: &SCM, given: Option<&str>) -> Result<String, Str
     }
 }
 
-/// One `SCM::changed_files_with_status` query: from `from` (`None`: the base
-/// turbo resolves) to `to` (`None`: HEAD, and with `uncommitted` the working
-/// tree).
 struct Query {
     from: Option<String>,
     to: Option<String>,
@@ -215,10 +179,6 @@ struct Query {
     merge_base: bool,
 }
 
-/// The queries of the changes from `base` to `head`: from the merge base of
-/// `base` and HEAD to the working tree; with `head`, that same query plus the
-/// changes from that merge base to `head`, and from `head` to the working
-/// tree. From `base` itself without `merge_base`.
 fn queries(base: Option<&str>, head: Option<&str>, merge_base: bool) -> Vec<Query> {
     let base = base.filter(|b| !b.is_empty()).map(str::to_owned);
     match head {
@@ -254,11 +214,7 @@ fn queries(base: Option<&str>, head: Option<&str>, merge_base: bool) -> Vec<Quer
     }
 }
 
-/// The `SCM::changed_files_with_status` queries [`ScmChanges`] will make for
-/// the changes from `base` to `head` at `root`, for `SCM::prefetch_changes`
-/// (through `RunBuilder::prefetch_changed_files`): started before turbo's
-/// package graph is built, they overlap it.
-pub fn prefetch_requests(
+pub(crate) fn prefetch_requests(
     root: &AbsoluteSystemPath,
     base: Option<&str>,
     head: Option<&str>,
@@ -277,7 +233,6 @@ pub fn prefetch_requests(
         .collect()
 }
 
-/// The changed files of one `SCM::changed_files_with_status` query.
 fn changed_paths_with_status(
     scm: &SCM,
     root: &AbsoluteSystemPath,
@@ -309,7 +264,6 @@ fn trace_kind(status: ChangedFileStatus) -> ChangeKind {
     }
 }
 
-/// The engine's change list of one query's changed files.
 fn change_list(files: Vec<ChangedFile>) -> ChangeList {
     let mut changes = Vec::new();
     let mut links = BTreeSet::new();
@@ -328,13 +282,6 @@ fn change_list(files: Vec<ChangedFile>) -> ChangeList {
     }
 }
 
-/// The changes of `--head`: the base-to-working-tree query is the final state
-/// of each path against every merge base. The committed and working-tree
-/// queries add paths that differ between `head` and the working tree but are
-/// unchanged between the base and the working tree. A path in both is judged
-/// by whether it exists at the base and in the working tree; a path deleted at
-/// `head` and present again in the working tree is modified, and one added at
-/// `head` and gone from the working tree is not a change.
 fn merge_head_changes(
     overall: Vec<ChangedFile>,
     committed: Vec<ChangedFile>,
@@ -389,15 +336,31 @@ mod tests {
     };
 
     use turbopath::AbsoluteSystemPathBuf;
-    use turborepo_repository::{package_graph::PackageGraph, package_json::PackageJson};
-    use turborepo_trace_store::{
-        smallfiles::SmallFiles,
-        workspace::{DeclaredMembers, WorkspaceMembers},
-    };
+    use turborepo_repository::package_json::PackageJson;
+    use turborepo_scm::GitBase;
+    use turborepo_trace_core::repo::RepoModel;
+    use turborepo_trace_store::workspace::{ListedMembers, Members};
 
-    /// The repositories of the fixture corpora: directories whose
-    /// `package.json` declares workspaces, or that have a
-    /// `pnpm-workspace.yaml`.
+    fn members(root: &Path) -> Members {
+        Members(std::sync::Arc::new(ListedMembers {
+            js: turborepo_trace_testkit::declared_workspace_dirs(root),
+            cargo: None,
+            model: turborepo_trace_testkit::repo_model(root),
+        }))
+    }
+
+    #[test]
+    fn nested_scm_changes_and_base_links_use_graph_paths() {
+        let path = Path::new("src").join("link");
+        let list = super::change_list(vec![super::ChangedFile {
+            path: turbopath::AnchoredSystemPathBuf::try_from(path.as_path()).unwrap(),
+            status: super::ChangedFileStatus::Deleted,
+            is_symlink_at_base: true,
+        }]);
+        assert_eq!(list.changes[0].path, "src/link");
+        assert_eq!(list.links_at_base, ["src/link"]);
+    }
+
     fn workspace_roots() -> Vec<PathBuf> {
         let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let corpora = [
@@ -434,8 +397,6 @@ mod tests {
         out
     }
 
-    /// The `package.json` files below `root`, root-relative, as the graph walk
-    /// lists them (no `node_modules`, no links followed).
     fn manifests(root: &Path) -> Vec<String> {
         let mut out = Vec::new();
         let mut stack = vec![root.to_path_buf()];
@@ -458,9 +419,30 @@ mod tests {
         out
     }
 
-    /// The JavaScript workspace members of turbo's package graph are the
-    /// packages the crate's own discovery finds, on every repository of the
-    /// fixtures.
+    #[test]
+    fn default_packages_keep_native_package_boundaries() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        write(r, "svc/go.mod", "module example.com/svc\n\ngo 1.22\n");
+        write(r, "svc/main.go", "package main\n");
+        let packages = crate::Packages::default();
+        let members = super::members(&packages);
+        let files = vec!["svc/go.mod".to_owned(), "svc/main.go".to_owned()];
+        let workspace = turborepo_trace_store::workspace::Workspace::discover_with(
+            r,
+            &files,
+            &turborepo_trace_store::smallfiles::SmallFiles::in_memory(),
+            &*members.0,
+        );
+        let svc = workspace
+            .packages
+            .iter()
+            .position(|package| package.root == "svc")
+            .expect("Go module package");
+        assert_eq!(workspace.packages[svc].name, "go:example.com/svc");
+        assert_eq!(workspace.owner("svc/main.go"), svc);
+    }
+
     #[tokio::test]
     async fn package_roots_match_turbo_package_graph() {
         let mut compared = 0;
@@ -469,8 +451,7 @@ mod tests {
         for root in workspace_roots() {
             let root = std::fs::canonicalize(&root).unwrap_or(root);
             let files = manifests(&root);
-            let ours: BTreeSet<String> = DeclaredMembers
-                .js_members(&root, &files, &SmallFiles::in_memory())
+            let ours: BTreeSet<String> = turborepo_trace_testkit::declared_workspace_dirs(&root)
                 .into_iter()
                 .collect();
             let Ok(abs) = AbsoluteSystemPathBuf::try_from(root.as_path()) else {
@@ -479,7 +460,7 @@ mod tests {
             };
             let graph = match PackageJson::load(&abs.join_component("package.json")) {
                 Ok(pj) => {
-                    PackageGraph::builder(&abs, pj)
+                    turborepo_javascript::graph_builder(&abs, pj)
                         .with_allow_no_package_manager(true)
                         .build()
                         .await
@@ -529,6 +510,105 @@ mod tests {
         );
     }
 
+    #[test]
+    fn task_definitions_match_turbo_loader() {
+        fn package_dirs(root: &Path) -> Vec<String> {
+            let mut out = Vec::new();
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                let Ok(rd) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for e in rd.flatten() {
+                    let p = e.path();
+                    let Ok(ft) = e.file_type() else { continue };
+                    if ft.is_dir() {
+                        if !matches!(
+                            e.file_name().to_str(),
+                            Some(".git" | "node_modules" | "target" | ".turbo" | ".turbotrace")
+                        ) {
+                            stack.push(p);
+                        }
+                    } else if e.file_name() == "package.json" {
+                        let rel = dir
+                            .strip_prefix(root)
+                            .ok()
+                            .map(|r| r.to_string_lossy().replace('\\', "/"))
+                            .unwrap_or_default();
+                        let rel = if rel.is_empty() { ".".to_owned() } else { rel };
+                        if !out.contains(&rel) {
+                            out.push(rel);
+                        }
+                    }
+                }
+            }
+            out.sort();
+            out
+        }
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut roots = Vec::new();
+        let tasks = crates.join("turborepo-trace-testkit/fixtures/tasks");
+        if let Ok(rd) = std::fs::read_dir(&tasks) {
+            for e in rd.flatten() {
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    roots.push(e.path());
+                }
+            }
+        }
+        roots.push(crates.join("turborepo-trace-testkit/fixtures/impact/tasks/repo"));
+        roots.sort();
+        let mut compared = 0;
+        let mut errors = Vec::new();
+        for root in roots {
+            if !root.is_dir() {
+                continue;
+            }
+            let product = crate::DiskModel::default();
+            let test = turborepo_trace_testkit::repo_model(&root);
+            for rel in package_dirs(&root) {
+                let dir = if rel == "." {
+                    root.clone()
+                } else {
+                    root.join(&rel)
+                };
+                let name = std::fs::read_to_string(dir.join("package.json"))
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                    .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(str::to_owned));
+                let query = turborepo_trace_core::repo::PackageQuery {
+                    dir: &dir,
+                    rel: &rel,
+                    name: name.as_deref(),
+                    native_name: None,
+                };
+                let ours = product.turbo_package(&root, &query);
+                let theirs = test.get().turbo_package(&root, &query);
+                compared += 1;
+                if ours.error.is_some() != theirs.error.is_some() {
+                    errors.push(format!(
+                        "{} {rel}: product error {:?}, test error {:?}",
+                        root.display(),
+                        ours.error,
+                        theirs.error
+                    ));
+                } else if ours.error.is_none() && ours.tasks != theirs.tasks {
+                    errors.push(format!(
+                        "{} {rel}: product {:?}, test {:?}",
+                        root.display(),
+                        ours.tasks,
+                        theirs.tasks
+                    ));
+                }
+            }
+        }
+        assert!(compared >= 10, "too few packages compared: {compared}");
+        assert!(
+            errors.is_empty(),
+            "definitions differ:\n{}",
+            errors.join("\n")
+        );
+    }
+
     fn git(dir: &Path, args: &[&str]) {
         let o = std::process::Command::new("git")
             .args(["-c", "user.email=t@t", "-c", "user.name=t"])
@@ -561,12 +641,12 @@ mod tests {
         String::from_utf8(o.stdout).unwrap().trim().to_owned()
     }
 
-    /// The crate's own changes for `--since <base>`: the diff against the
-    /// merge base and the untracked files.
     fn ours(root: &Path, base: &str) -> (BTreeSet<(String, String)>, Vec<String>) {
-        let g = crate::lockdiff::Git::new(root, base, false).unwrap();
-        let mut c = g.tracked_changes().unwrap();
-        c.extend(g.untracked_with(root, None, None, None).unwrap());
+        let g = GitBase::new(root, base, false).unwrap();
+        let mut c = crate::lockdiff::scm_changes(g.tracked_changes().unwrap());
+        c.extend(crate::lockdiff::scm_changes(
+            g.untracked_with(root, None, None, None).unwrap(),
+        ));
         let set = c
             .into_iter()
             .map(|c| (c.kind.as_str().to_owned(), c.path))
@@ -574,7 +654,6 @@ mod tests {
         (set, g.links_at_base())
     }
 
-    /// The changes through turbo's SCM layer, with status.
     fn theirs(
         root: &Path,
         base: &str,
@@ -592,9 +671,6 @@ mod tests {
         (set, list.links_at_base)
     }
 
-    /// A repository on `main` with files, directories and a link, and a branch
-    /// `work` that `main` gained a commit after (the merge base is the fork
-    /// point).
     fn repo() -> tempfile::TempDir {
         let d = tempfile::tempdir().unwrap();
         let r = std::fs::canonicalize(d.path()).unwrap();
@@ -616,8 +692,6 @@ mod tests {
         git(&r, &["add", "-A"]);
         git(&r, &["commit", "-qm", "base"]);
         git(&r, &["checkout", "-qb", "work"]);
-        // Committed on the branch: a modification, a deletion, a rename, a new
-        // directory, a removed directory, a link retargeted.
         write(&r, "packages/a/src/x.js", "module.exports = 10;\n");
         git(&r, &["rm", "-q", "packages/a/src/y.js"]);
         git(&r, &["mv", "packages/b/index.js", "packages/b/main.js"]);
@@ -631,13 +705,10 @@ mod tests {
         }
         git(&r, &["add", "-A"]);
         git(&r, &["commit", "-qm", "work"]);
-        // `main` moves on: its later changes are not the branch's.
         git(&r, &["checkout", "-q", "main"]);
         write(&r, "keep.txt", "changed on main\n");
         git(&r, &["commit", "-qam", "main moves"]);
         git(&r, &["checkout", "-q", "work"]);
-        // Uncommitted: a modification, a staged addition, an untracked file in a new
-        // directory, a deleted tracked file, a file replaced by a directory.
         write(&r, "packages/c/lib/n.js", "module.exports = 5;\n");
         write(&r, "packages/c/staged.js", "1;\n");
         git(&r, &["add", "packages/c/staged.js"]);
@@ -646,10 +717,6 @@ mod tests {
         d
     }
 
-    /// turbo's SCM query with status gives the changes the crate's own diff
-    /// gives: adds, deletes, renames (as a deletion and an
-    /// addition), directories made and removed, links at the base,
-    /// committed and uncommitted changes.
     #[test]
     fn changes_match_the_engine_diff() {
         let d = repo();
@@ -664,7 +731,6 @@ mod tests {
         assert!(!a.iter().any(|(_, p)| p == "keep.txt"), "main's own change");
     }
 
-    /// With the base at HEAD, only the working tree's changes.
     #[test]
     fn changes_match_the_engine_diff_from_head() {
         let d = repo();
@@ -672,7 +738,6 @@ mod tests {
         assert_eq!(ours(&r, "HEAD"), theirs(&r, "HEAD", None));
     }
 
-    /// A clean tree against its own commit: no change either way.
     #[test]
     fn no_changes_on_a_clean_tree() {
         let d = repo();
@@ -684,15 +749,13 @@ mod tests {
         assert_eq!(ours(&r, "HEAD").0, b);
     }
 
-    /// The engine's changes for `turbo trace affected` without `--head`: the
-    /// diff against the merge base, and as untracked files the files of the
-    /// graph build's walk that git does not track (`(kind, path)` pairs, the
-    /// graph directory left out, as `affected` leaves it out).
     fn walked(root: &Path, base: &str) -> BTreeSet<(String, String)> {
         let loc = crate::graph::GraphLoc {
             root: Some(root.to_path_buf()),
             graph: None,
-            members: Default::default(),
+            members: members(root),
+            cwd: None,
+            cache_base: None,
         };
         let report = crate::graph::open_graph(crate::graph::OpenGraph {
             loc: &loc,
@@ -702,9 +765,9 @@ mod tests {
         .unwrap()
         .report
         .unwrap();
-        let g = crate::lockdiff::Git::new(root, base, false).unwrap();
-        let mut c = g.tracked_changes().unwrap();
-        c.extend(
+        let g = GitBase::new(root, base, false).unwrap();
+        let mut c = crate::lockdiff::scm_changes(g.tracked_changes().unwrap());
+        c.extend(crate::lockdiff::scm_changes(
             g.untracked_with(
                 root,
                 Some((&report.walked, &report.walked_links)),
@@ -712,7 +775,7 @@ mod tests {
                 None,
             )
             .unwrap(),
-        );
+        ));
         let graph_dir = format!("{}/", turborepo_trace_store::DEFAULT_GRAPH_PATH);
         c.into_iter()
             .filter(|c| !c.path.starts_with(&graph_dir))
@@ -720,7 +783,6 @@ mod tests {
             .collect()
     }
 
-    /// turbo's SCM layer, with the graph directory left out.
     fn theirs_without_graph(root: &Path, base: &str) -> BTreeSet<(String, String)> {
         let graph_dir = format!("{}/", turborepo_trace_store::DEFAULT_GRAPH_PATH);
         theirs(root, base, None)
@@ -730,10 +792,6 @@ mod tests {
             .collect()
     }
 
-    /// Untracked files from the walk are the ones git lists: source files and
-    /// others, in new directories and in existing ones, at any depth; ignored
-    /// files are in neither; with the committed and uncommitted changes of
-    /// [`repo`] around them.
     #[test]
     fn untracked_files_from_the_walk_match_git() {
         let d = repo();
@@ -771,7 +829,6 @@ mod tests {
         );
     }
 
-    /// A clean tree: no change from the walk either.
     #[test]
     fn untracked_files_from_the_walk_on_a_clean_tree() {
         let d = repo();
@@ -784,9 +841,6 @@ mod tests {
         assert_eq!(a, theirs_without_graph(&r, "HEAD"));
     }
 
-    /// `--head`: the branch's commits from the base to `head`, and what differs
-    /// between `head` and the working tree (the graph is read from there):
-    /// the same set as against the base directly.
     #[test]
     fn head_and_working_tree() {
         let d = repo();
@@ -796,8 +850,6 @@ mod tests {
         assert_eq!(a, b);
     }
 
-    /// The changes compare against every merge base of a criss-cross history,
-    /// as the crate's own diff does.
     #[test]
     fn several_merge_bases_match_the_engine_diff() {
         let d = tempfile::tempdir().unwrap();
@@ -844,8 +896,6 @@ mod tests {
         }
     }
 
-    /// A file changed on the branch and changed back to the base's content in
-    /// the working tree is not a change, as the crate's own diff says.
     #[test]
     fn a_change_reverted_to_the_base_is_not_a_change() {
         let d = change_repo(&[("src/x.js", "module.exports = 1;\n")]);
@@ -862,8 +912,6 @@ mod tests {
         assert_eq!(la, lb, "links at the base");
     }
 
-    /// `--head HEAD`: a file added at head, then removed from the index while
-    /// still in the working tree, remains an addition.
     #[test]
     fn head_keeps_an_untracked_addition_after_staged_removal() {
         let d = change_repo(&[("src/keep.js", "module.exports = 1;\n")]);
@@ -887,8 +935,6 @@ mod tests {
         assert_eq!(la, lc, "links at the base");
     }
 
-    /// `--head HEAD`: with two merge bases, a path deleted in the working tree
-    /// stays deleted when head matches it in one merge base.
     #[test]
     fn head_keeps_a_deletion_from_an_unchanged_merge_base() {
         let d = tempfile::tempdir().unwrap();
@@ -931,7 +977,6 @@ mod tests {
         assert_eq!(la, lc, "links at the base");
     }
 
-    /// A small repository on `main`: one commit.
     fn change_repo(files: &[(&str, &str)]) -> tempfile::TempDir {
         let d = tempfile::tempdir().unwrap();
         let r = std::fs::canonicalize(d.path()).unwrap();
@@ -945,10 +990,6 @@ mod tests {
         d
     }
 
-    /// An untracked file that a `.ignore` file hides is a change: git does not
-    /// read `.ignore` files, and the changes are git's, as for `turbo run
-    /// --affected`. The graph's own walk does not read them either, so its
-    /// untracked files are the same.
     #[test]
     fn untracked_file_hidden_by_dot_ignore_is_changed() {
         let d = change_repo(&[(".ignore", "hidden/\n*.gen.js\n"), ("src/x.js", "1;\n")]);
@@ -969,8 +1010,6 @@ mod tests {
         );
     }
 
-    /// A file replaced by a directory of the same name. git says the file is
-    /// deleted, and so does the SCM query with status.
     #[test]
     fn file_replaced_by_a_directory_is_deleted() {
         let d = change_repo(&[("src/data", "module.exports = 1;\n")]);
@@ -983,8 +1022,6 @@ mod tests {
         assert_eq!(a, b, "own diff (left) vs turbo's SCM + status (right)");
     }
 
-    /// A link replaced by a directory. git says the link is deleted (and it
-    /// was a link at the base), and so does the SCM query with status.
     #[cfg(unix)]
     #[test]
     fn link_replaced_by_a_directory_is_deleted() {
@@ -1002,12 +1039,6 @@ mod tests {
         assert_eq!(la, lb, "links at the base");
     }
 
-    /// The base a change source names is the commit the changes
-    /// and their statuses were computed against. `affected` takes it as it is
-    /// (`Git::new(root, base, exact = true)`) and reads the base's files from
-    /// it. `ScmChanges::base` gives the ref (`main`), not the merge base: once
-    /// `main` has moved on, the statuses are those of the merge base and the
-    /// contents those of `main`'s tip.
     #[test]
     fn the_source_base_is_the_merge_base() {
         let d = change_repo(&[("src/x.js", "module.exports = 1;\n")]);
@@ -1023,9 +1054,8 @@ mod tests {
         let scm = turborepo_scm::SCM::new(&abs);
         let src = super::ScmChanges::new(&abs, &scm, Some("main"), None);
         let base = turborepo_trace_graph::ChangeSource::base(&src).unwrap();
-        // What `affected` does with it.
-        let read_from = crate::lockdiff::Git::new(&r, &base, true).unwrap().rev;
-        let merge_base = crate::lockdiff::Git::new(&r, "main", false).unwrap().rev;
+        let read_from = GitBase::new(&r, &base, true).unwrap().rev;
+        let merge_base = GitBase::new(&r, "main", false).unwrap().rev;
         assert_eq!(
             read_from, merge_base,
             "the base's files are read from {read_from} (main's tip), the changes are against \
@@ -1033,7 +1063,6 @@ mod tests {
         );
     }
 
-    /// An unknown base is an error (which selects every test), never a guess.
     #[test]
     fn unknown_base_is_an_error() {
         let d = repo();

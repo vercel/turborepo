@@ -26,7 +26,7 @@
 
 use std::path::{Path, PathBuf};
 
-use turborepo_trace_core::{UncertaintyKind, fsx};
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 use turborepo_trace_lang_js::extract::config::ConfigVal;
 
 use super::{
@@ -34,7 +34,7 @@ use super::{
     finish,
 };
 use crate::{
-    recognizers::util::{Args, flag, opt, positionals},
+    recognizers::util::{Args, DoubleDash, WordArg, flag, opt, positionals},
     registry::{Recognition, RecognizeCx, Recognizer},
     spec::{Command, Membership, OutputKind, TaskSpec},
 };
@@ -82,7 +82,6 @@ impl Recognizer for Buf {
         let pos = positionals(&args);
         let mut sub = pos.first().copied().unwrap_or("");
         let mut rest = &pos[pos.len().min(1)..];
-        // `buf beta …`, `buf alpha …`, `buf mod …`, `buf dep …`
         if matches!(
             sub,
             "beta" | "alpha" | "mod" | "dep" | "registry" | "config"
@@ -110,10 +109,13 @@ impl Recognizer for Buf {
                     }
                     Some(t) => {
                         let p = cmd.path(t);
-                        (config::load(&p, out), config::dir_of(&p))
+                        (config::load(cx.fs, &p, out), config::dir_of(&p))
                     }
-                    None => match fsx::first_existing(&cmd.cwd, &["buf.gen.yaml", "buf.gen.yml"]) {
-                        Some(p) => (config::load(&p, out), cmd.cwd.clone()),
+                    None => match cx
+                        .fs
+                        .first_existing(&cmd.cwd, &["buf.gen.yaml", "buf.gen.yml"])
+                    {
+                        Some(p) => (config::load(cx.fs, &p, out), cmd.cwd.clone()),
                         None => {
                             out.config(cmd.cwd.join("buf.gen.yaml"));
                             (None, cmd.cwd.clone())
@@ -130,17 +132,24 @@ impl Recognizer for Buf {
                     return finish(out, before);
                 };
                 let module_dirs = match input {
-                    Some(i) => buf_input(cmd, i, config_override, &tpl_dir, out),
+                    Some(i) => buf_input(cx.fs, cmd, i, config_override, &tpl_dir, out),
                     None => {
                         let mut dirs = Vec::new();
                         let tin = get(&tv, "inputs");
                         match tin {
                             Some(ConfigVal::Arr(items)) if !items.is_empty() => {
                                 for it in items {
-                                    dirs.extend(template_input(cmd, &it, &tpl_dir, out));
+                                    dirs.extend(template_input(cx.fs, cmd, &it, &tpl_dir, out));
                                 }
                             }
-                            _ => dirs.extend(buf_input(cmd, ".", config_override, &tpl_dir, out)),
+                            _ => dirs.extend(buf_input(
+                                cx.fs,
+                                cmd,
+                                ".",
+                                config_override,
+                                &tpl_dir,
+                                out,
+                            )),
                         }
                         dirs
                     }
@@ -149,7 +158,14 @@ impl Recognizer for Buf {
             }
             "build" | "lint" | "breaking" | "format" | "export" | "ls-files" | "convert"
             | "stats" => {
-                let dirs = buf_input(cmd, input.unwrap_or("."), config_override, &cmd.cwd, out);
+                let dirs = buf_input(
+                    cx.fs,
+                    cmd,
+                    input.unwrap_or("."),
+                    config_override,
+                    &cmd.cwd,
+                    out,
+                );
                 if sub == "breaking"
                     && let Some(a) = opt(&args, &["--against"])
                 {
@@ -159,7 +175,7 @@ impl Recognizer for Buf {
                             format!("buf breaking against `{a}`"),
                         );
                     } else {
-                        buf_input(cmd, a, None, &cmd.cwd, out);
+                        buf_input(cx.fs, cmd, a, None, &cmd.cwd, out);
                     }
                 }
                 if let Some(o) = opt(&args, &["-o", "--output"])
@@ -170,7 +186,6 @@ impl Recognizer for Buf {
                 if sub == "format" && (flag(&args, &["-w", "--write"])) {
                     for d in dirs {
                         output_pattern(out, d, "**/*.proto", &[]);
-                        // A formatter rewrites sources in place.
                         if let Some(o) = out.outputs.last_mut() {
                             o.kind = OutputKind::InPlace;
                         }
@@ -201,18 +216,18 @@ impl Recognizer for Buf {
     }
 }
 
-/// A v2 template `inputs` item.
 fn template_input(
+    fs: &Fsx,
     cmd: &Command,
     it: &ConfigVal,
     tpl_dir: &Path,
     out: &mut TaskSpec,
 ) -> Vec<PathBuf> {
     if let Some(d) = get(it, "directory").as_ref().and_then(as_str) {
-        return buf_input(cmd, &d, None, tpl_dir, out);
+        return buf_input(fs, cmd, &d, None, tpl_dir, out);
     }
     if let Some(f) = get(it, "proto_file").as_ref().and_then(as_str) {
-        return buf_input(cmd, &f, None, tpl_dir, out);
+        return buf_input(fs, cmd, &f, None, tpl_dir, out);
     }
     for k in [
         "module",
@@ -245,10 +260,8 @@ fn template_input(
     Vec::new()
 }
 
-/// A buf input: a local directory (module roots from
-/// `buf.yaml`/`buf.work.yaml`), a proto file, or a remote reference
-/// (uncertain). Returns the module roots.
 fn buf_input(
+    fs: &Fsx,
     cmd: &Command,
     input: &str,
     config_override: Option<&str>,
@@ -273,7 +286,7 @@ fn buf_input(
     let p = cmd.path(input);
     if input.ends_with(".proto") {
         let includes = vec![config::dir_of(&p)];
-        proto_closure(&[p], &includes, out);
+        proto_closure(fs, &[p], &includes, out);
         return Vec::new();
     }
     if input.ends_with(".binpb") || input.ends_with(".json") || input.ends_with(".bin") {
@@ -283,39 +296,42 @@ fn buf_input(
     let mut roots: Vec<Membership> = Vec::new();
     let buf_yaml = match config_override {
         Some(c) if !c.trim_start().starts_with('{') => Some(cmd.path(c)),
-        _ => fsx::first_existing(&p, &["buf.yaml", "buf.yml"]),
+        _ => fs.first_existing(&p, &["buf.yaml", "buf.yml"]),
     };
-    let work = fsx::first_existing(&p, &["buf.work.yaml", "buf.work.yml"]);
+    let work = fs.first_existing(&p, &["buf.work.yaml", "buf.work.yml"]);
     out.input(p.join("buf.lock"));
     if let Some(w) = &work
-        && let Some(v) = config::load(w, out)
+        && let Some(v) = config::load(fs, w, out)
         && let Some(ds) = get(&v, "directories")
     {
         for d in str_list(&ds).0 {
             let dir = p.join(&d);
-            let by = fsx::first_existing(&dir, &["buf.yaml", "buf.yml"]);
+            let by = fs.first_existing(&dir, &["buf.yaml", "buf.yml"]);
             if by.is_none() {
                 out.config(dir.join("buf.yaml"));
             }
-            roots.extend(module_roots(&dir, by, out));
+            roots.extend(module_roots(fs, &dir, by, out));
             out.input(dir.join("buf.lock"));
         }
     } else {
         if buf_yaml.is_none() {
             out.config(p.join("buf.yaml"));
         }
-        roots.extend(module_roots(&p, buf_yaml, out));
+        roots.extend(module_roots(fs, &p, buf_yaml, out));
     }
     let dirs = roots.iter().map(|m| m.dir.clone()).collect();
     out.memberships.extend(roots);
     dirs
 }
 
-/// Module roots of a directory from its `buf.yaml` (v2 `modules`, v1
-/// `build.roots`).
-fn module_roots(dir: &Path, buf_yaml: Option<PathBuf>, out: &mut TaskSpec) -> Vec<Membership> {
+fn module_roots(
+    fs: &Fsx,
+    dir: &Path,
+    buf_yaml: Option<PathBuf>,
+    out: &mut TaskSpec,
+) -> Vec<Membership> {
     let mut res = Vec::new();
-    let v = buf_yaml.as_ref().and_then(|b| config::load(b, out));
+    let v = buf_yaml.as_ref().and_then(|b| config::load(fs, b, out));
     let mk = |d: PathBuf, excl: Vec<String>, root: &Path| {
         let rel_ex: Vec<String> = excl
             .iter()
@@ -374,7 +390,6 @@ fn module_roots(dir: &Path, buf_yaml: Option<PathBuf>, out: &mut TaskSpec) -> Ve
     res
 }
 
-/// buf.gen.yaml `plugins`: tools and outputs.
 fn plugins(
     cmd: &Command,
     tv: &ConfigVal,
@@ -443,8 +458,6 @@ fn plugins(
     }
 }
 
-/// A local plugin binary: `node_modules/.bin/x` is an npm package, a path an
-/// input, a bare name a system tool.
 fn plugin_binary(cmd: &Command, bin: &str, out: &mut TaskSpec) {
     if let Some((_, b)) = bin.split_once("node_modules/.bin/") {
         out.tool("npm", npm_plugin_package(b));
@@ -461,7 +474,6 @@ fn plugin_binary(cmd: &Command, bin: &str, out: &mut TaskSpec) {
     }
 }
 
-/// The npm package that provides a protoc plugin binary.
 fn npm_plugin_package(bin: &str) -> &str {
     match bin {
         "protoc-gen-ts_proto" => "ts-proto",
@@ -473,7 +485,6 @@ fn npm_plugin_package(bin: &str) -> &str {
     }
 }
 
-/// Output file patterns of well-known plugins.
 fn plugin_pattern(name: &str) -> Option<&'static str> {
     Some(match name {
         "go" => "**/*.pb.go",
@@ -511,9 +522,6 @@ fn plugin_pattern(name: &str) -> Option<&'static str> {
     })
 }
 
-/// Adds a plugin's output directory: a known plugin's pattern, else files named
-/// after the inputs (`stems`), else the whole directory when it holds no
-/// inputs.
 fn add_plugin_output(
     cmd: &Command,
     plugin: &str,
@@ -562,7 +570,7 @@ impl Recognizer for Protoc {
             "grpc_tools_ruby_protoc",
         ]
     }
-    fn matches(&self, cmd: &Command) -> bool {
+    fn matches(&self, cmd: &Command, _fs: &Fsx) -> bool {
         cmd.program_name()
             .is_some_and(|p| self.programs().contains(&p) || p.starts_with("protoc-gen-"))
     }
@@ -575,7 +583,6 @@ impl Recognizer for Protoc {
             "grpc_tools_ruby_protoc" => out.tool("gem", "grpc-tools"),
             "protoc" => out.tool("system", "protoc"),
             p => {
-                // A plugin run directly reads a CodeGeneratorRequest from stdin.
                 plugin_binary(cmd, p, out);
                 unknown(
                     out,
@@ -590,74 +597,83 @@ impl Recognizer for Protoc {
         let mut files: Vec<PathBuf> = Vec::new();
         let mut broad = false;
         let mut outs: Vec<(String, String)> = Vec::new();
-        let words: Vec<&crate::spec::Word> = cmd.arg_words().iter().collect();
-        let mut i = 0;
-        while i < words.len() {
-            let w = &words[i].text;
-            i += 1;
-            let next = |i: &mut usize| -> Option<String> {
-                let v = words.get(*i).map(|w| w.text.clone());
-                *i += 1;
-                v
-            };
-            if let Some(v) = w.strip_prefix("--proto_path=") {
-                includes.push(cmd.path(v));
-            } else if w == "-I" || w == "--proto_path" {
-                if let Some(v) = next(&mut i) {
-                    includes.push(cmd.path(&v));
-                }
-            } else if let Some(v) = w.strip_prefix("-I") {
-                includes.push(cmd.path(v.trim_start_matches('=')));
-            } else if let Some(v) = w.strip_prefix("--plugin=") {
-                let (_, path) = v.split_once('=').unwrap_or(("", v));
-                plugin_binary(cmd, path, out);
-            } else if let Some(v) = w
-                .strip_prefix("--descriptor_set_out=")
-                .or_else(|| w.strip_prefix("--dependency_out="))
-                .or_else(|| w.strip_prefix("-o"))
-            {
-                if !v.is_empty() {
-                    out.output(cmd.path(v.trim_start_matches('=')));
-                }
-            } else if let Some(v) = w.strip_prefix("--descriptor_set_in=") {
-                for f in v.split(':') {
-                    out.input(cmd.path(f));
-                }
-            } else if let Some(v) = w.strip_prefix('@') {
-                out.input(cmd.path(v));
-                unknown(
-                    out,
-                    &cmd.cwd,
-                    UncertaintyKind::ShellUnsupported,
-                    format!("protoc arguments file `@{v}`"),
-                );
-            } else if w.starts_with("--") && w.contains("_out") {
-                let body = &w[2..];
-                let (k, v) = match body.split_once('=') {
-                    Some((k, v)) => (k.to_string(), v.to_string()),
-                    None => (body.to_string(), next(&mut i).unwrap_or_default()),
-                };
-                let plugin = k.trim_end_matches("_out").to_string();
-                // `--go_out=plugins=grpc:dir`: the directory is after the last `:`.
-                let dir = v.rsplit(':').next().unwrap_or(&v).to_string();
-                outs.push((plugin, dir));
-            } else if w.starts_with('-') {
-                // `--go_opt=…`, `--include_imports`,
-                // `--experimental_allow_proto3_optional`.
-            } else {
-                let word = words[i - 1];
-                if word.glob || crate::glob::is_glob(w) {
-                    broad = true;
-                    crate::recognizers::util::add_glob(&cmd.cwd, w, "protoc inputs", out);
-                } else {
-                    let p = cmd.path(w);
-                    if fsx::is_dir(&p) {
+        let mut args = Args::new(cmd, 0, &["-I", "--proto_path"])
+            .prefix_flags(&["-I", "-o"])
+            .double_dash(DoubleDash::Word);
+        while let Some(arg) = args.next_word_arg() {
+            let (name, value, word) = match arg {
+                WordArg::Opt {
+                    name, value, word, ..
+                } => (name, value, word),
+                WordArg::Pos { word, .. } => {
+                    let w = word.text.as_str();
+                    if let Some(v) = w.strip_prefix('@') {
+                        out.input(cmd.path(v));
+                        unknown(
+                            out,
+                            &cmd.cwd,
+                            UncertaintyKind::ShellUnsupported,
+                            format!("protoc arguments file `@{v}`"),
+                        );
+                    } else if w.starts_with('-') {
+                    } else if word.glob || crate::glob::is_glob(w) {
                         broad = true;
-                        out.membership(p, "**/*.proto", "protoc inputs");
+                        crate::recognizers::util::add_glob(
+                            cx.fs,
+                            &cmd.cwd,
+                            w,
+                            "protoc inputs",
+                            out,
+                        );
                     } else {
-                        files.push(p);
+                        let p = cmd.path(w);
+                        if cx.fs.is_dir(&p) {
+                            broad = true;
+                            out.membership(p, "**/*.proto", "protoc inputs");
+                        } else {
+                            files.push(p);
+                        }
+                    }
+                    continue;
+                }
+            };
+            match name {
+                "-I" | "--proto_path" => {
+                    if let Some(v) = value {
+                        includes.push(cmd.path(v));
                     }
                 }
+                "--plugin" if value.is_some() => {
+                    let v = value.unwrap_or_default();
+                    let (_, path) = v.split_once('=').unwrap_or(("", v));
+                    plugin_binary(cmd, path, out);
+                }
+                "--descriptor_set_out" | "--dependency_out" | "-o" if value.is_some() => {
+                    let v = value.unwrap_or_default();
+                    if !v.is_empty() {
+                        out.output(cmd.path(v.trim_start_matches('=')));
+                    }
+                }
+                "--descriptor_set_in" if value.is_some() => {
+                    let v = value.unwrap_or_default();
+                    for f in v.split(':') {
+                        out.input(cmd.path(f));
+                    }
+                }
+                _ if word.text.starts_with("--") && word.text.contains("_out") => {
+                    let body = &word.text[2..];
+                    let (k, v) = match body.split_once('=') {
+                        Some((k, v)) => (k.to_string(), v.to_string()),
+                        None => {
+                            let v = args.take_word().map(|w| w.text.clone()).unwrap_or_default();
+                            (body.to_string(), v)
+                        }
+                    };
+                    let plugin = k.trim_end_matches("_out").to_string();
+                    let dir = v.rsplit(':').next().unwrap_or(&v).to_string();
+                    outs.push((plugin, dir));
+                }
+                _ => {}
             }
         }
         if includes.is_empty() {
@@ -668,7 +684,7 @@ impl Recognizer for Protoc {
                 out.membership(d.clone(), "**/*.proto", "protoc include path");
             }
         }
-        proto_closure(&files, &includes, out);
+        proto_closure(cx.fs, &files, &includes, out);
         let stems: Vec<String> = files
             .iter()
             .filter_map(|f| f.file_stem().map(|s| s.to_string_lossy().into_owned()))
@@ -676,7 +692,6 @@ impl Recognizer for Protoc {
         let mut input_dirs: Vec<PathBuf> = files.iter().map(|f| config::dir_of(f)).collect();
         input_dirs.extend(includes.iter().cloned());
         if outs.is_empty() && files.is_empty() && !broad && out.uncertainties.len() == before {
-            // `protoc --version`, `protoc --help`.
             return Recognition::Ignored;
         }
         for (plugin, dir) in outs {
@@ -690,11 +705,6 @@ impl Recognizer for Protoc {
     }
 }
 
-/// The most include path candidates [`proto_closure`] looks up and records,
-/// resolution and unresolved probes together. Every import is looked up in
-/// every include path and every unresolved one probes all of them, so both are
-/// the include paths times the imports: a long `-I` list and one proto file of
-/// missing imports ask for a quadratic number of paths.
 const MAX_PROBES: usize = 4096;
 
 /// Adds `files` and every proto they import (transitively, through `includes`)
@@ -703,9 +713,7 @@ const MAX_PROBES: usize = 4096;
 /// Lookups and probes share [`MAX_PROBES`]; past it every file below an
 /// include path is recorded instead of the individual imports, with an
 /// uncertainty.
-pub fn proto_closure(files: &[PathBuf], includes: &[PathBuf], out: &mut TaskSpec) {
-    // A script may name the same include path again: it resolves and probes the
-    // same files.
+pub fn proto_closure(fs: &Fsx, files: &[PathBuf], includes: &[PathBuf], out: &mut TaskSpec) {
     let mut unique = std::collections::BTreeSet::new();
     let includes: Vec<&PathBuf> = includes.iter().filter(|d| unique.insert(*d)).collect();
     let mut todo: Vec<PathBuf> = files.to_vec();
@@ -717,12 +725,11 @@ pub fn proto_closure(files: &[PathBuf], includes: &[PathBuf], out: &mut TaskSpec
             continue;
         }
         out.input(f.clone());
-        let Ok(text) = fsx::read_to_string(&f) else {
+        let Ok(text) = fs.read_to_string(&f) else {
             continue;
         };
         let mut done = std::collections::BTreeSet::new();
         for imp in proto_imports(&text) {
-            // The same import resolves to the same file and probes the same paths.
             if !done.insert(imp.clone()) {
                 continue;
             }
@@ -734,7 +741,7 @@ pub fn proto_closure(files: &[PathBuf], includes: &[PathBuf], out: &mut TaskSpec
                 }
                 probes += 1;
                 let p = fsx::join(d.as_path(), &imp);
-                if fsx::is_file(&p) {
+                if fs.is_file(&p) {
                     found = Some(p);
                     break;
                 }
@@ -743,7 +750,6 @@ pub fn proto_closure(files: &[PathBuf], includes: &[PathBuf], out: &mut TaskSpec
                 Some(p) => todo.push(p),
                 None if imp.starts_with("google/protobuf/") => {}
                 None => {
-                    // Probes: the import resolves once one of these exists.
                     for d in &includes {
                         if probes == MAX_PROBES {
                             truncated = true;
@@ -757,10 +763,6 @@ pub fn proto_closure(files: &[PathBuf], includes: &[PathBuf], out: &mut TaskSpec
         }
     }
     if truncated {
-        // Every file the rest of the closure would add is below an include
-        // path: a resolved import is found there. An import names a path, not a
-        // `*.proto` one (`protoc` reads `descriptor.protodevel` too), so the
-        // whole directory is the membership that covers what was not probed.
         for d in &includes {
             out.membership(d.as_path(), "**", "protoc include path");
         }
@@ -855,10 +857,6 @@ mod tests {
         root.canonicalize().unwrap()
     }
 
-    /// Every unresolved import is probed on every include path, so a script of
-    /// `-I` flags and one proto file of missing imports asks for the product of
-    /// the two. Past the budget the include paths cover it instead, and the
-    /// spec says so.
     #[test]
     fn import_probes_are_bounded() {
         const DIRS: usize = 200;
@@ -876,7 +874,12 @@ mod tests {
             })
             .collect();
         let mut out = TaskSpec::default();
-        proto_closure(&[root.join("entry.proto")], &includes, &mut out);
+        proto_closure(
+            crate::test_fs(),
+            &[root.join("entry.proto")],
+            &includes,
+            &mut out,
+        );
 
         assert!(
             out.inputs.len() <= MAX_PROBES + 1,
@@ -895,9 +898,6 @@ mod tests {
         );
     }
 
-    /// An import names a path, not a `*.proto` one: `protoc` reads
-    /// `descriptor.protodevel` as well. A closure the budget cut short must
-    /// still cover a shared schema that other packages import.
     #[test]
     fn truncated_probes_cover_every_import_name() {
         const DIRS: usize = 100;
@@ -906,7 +906,6 @@ mod tests {
         for i in 0..IMPORTS {
             src.push_str(&format!("import \"m{i}.proto\";\n"));
         }
-        // Past the budget: the imports below are never looked up.
         src.push_str("import \"shared/descriptor.protodevel\";\n");
         let root = tree("protodevel", &[("entry.proto", &src)]);
         let includes: Vec<PathBuf> = (0..DIRS)
@@ -917,7 +916,12 @@ mod tests {
             })
             .collect();
         let mut out = TaskSpec::default();
-        proto_closure(&[root.join("entry.proto")], &includes, &mut out);
+        proto_closure(
+            crate::test_fs(),
+            &[root.join("entry.proto")],
+            &includes,
+            &mut out,
+        );
 
         assert_eq!(out.memberships.len(), DIRS);
         let covers = out
@@ -934,7 +938,6 @@ mod tests {
         );
     }
 
-    /// A script may repeat an include path: the probes below it are the same.
     #[test]
     fn repeated_include_paths_probe_once() {
         let root = tree("dedupe", &[("entry.proto", "import \"missing.proto\";\n")]);
@@ -942,6 +945,7 @@ mod tests {
         std::fs::create_dir_all(&inc).unwrap();
         let mut out = TaskSpec::default();
         proto_closure(
+            crate::test_fs(),
             &[root.join("entry.proto")],
             &[inc.clone(), inc.clone(), inc.clone()],
             &mut out,

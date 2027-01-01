@@ -1,30 +1,3 @@
-//! Registry-wide test kit for command recognizers, in the spirit
-//! of `turborepo-trace-testkit` for language plugins.
-//!
-//! - [`SyntheticRepo`]: a small throwaway repository (JS/TS workspace, Prisma,
-//!   GraphQL, protobuf, sqlc, OpenAPI, Python, Go, Cargo, Make, Docker) written
-//!   to a temporary directory and removed on drop.
-//! - [`Gen`]: a seeded generator of commands for any recognizer: its declared
-//!   programs with arbitrary flags, subcommands, paths, unicode, control
-//!   characters, empty and huge words.
-//! - [`check_case`]: runs one command through one recognizer (directly) and
-//!   through the whole [`registry`], and checks the invariants every recognizer
-//!   must keep (no panic, bounded time, deterministic, absolute in-repo paths,
-//!   `Full` never with an unknown-command uncertainty, only declared programs
-//!   claimed).
-//! - [`fixture_text`] and [`recognizer_fixture!`]: per-tool fixtures (commands
-//!   → recognized `TaskSpec`, snapshotted with insta), with the same invariants
-//!   checked on every command.
-//!
-//! Everything iterates [`registry`]`().recognizers()`, so a newly registered
-//! recognizer (hand written or spec based) is covered without editing this
-//! file.
-//!
-//! `TURBO_TRACE_DEBUG_TESTKIT_SEED` changes the seed,
-//! `TURBO_TRACE_DEBUG_TESTKIT_ITERS` the number of random commands per declared
-//! program, and `TURBO_TRACE_DEBUG_TESTKIT_MAX_MS` the per-call time budget.
-//! Every failure message includes the offending argv (escaped) so it can become
-//! a unit test.
 #![allow(dead_code)]
 #![allow(clippy::disallowed_methods)]
 
@@ -44,48 +17,34 @@ use turborepo_trace_tasks::{
     spec::{Command, Redirect, TaskSpec, Word},
 };
 
-// ---- Configuration
-// ---------------------------------------------------------------------------
-
 fn env_u64(name: &str) -> Option<u64> {
     std::env::var(name).ok().and_then(|v| v.trim().parse().ok())
 }
 
-/// The base seed (`TURBO_TRACE_DEBUG_TESTKIT_SEED`, default fixed).
-pub fn seed() -> u64 {
+pub(crate) fn seed() -> u64 {
     env_u64("TURBO_TRACE_DEBUG_TESTKIT_SEED").unwrap_or(0x7a5c_2026_1103_0001)
 }
 
-/// Random commands per declared program (`TURBO_TRACE_DEBUG_TESTKIT_ITERS`,
-/// default `default`).
-pub fn iters(default: usize) -> usize {
+pub(crate) fn iters(default: usize) -> usize {
     env_u64("TURBO_TRACE_DEBUG_TESTKIT_ITERS").map_or(default, |n| n as usize)
 }
 
-/// Time budget for one recognizer call (`TURBO_TRACE_DEBUG_TESTKIT_MAX_MS`,
-/// default 2 s: generous for debug builds and noisy CI machines; a hang or a
-/// quadratic blow-up on a huge argument still trips it).
-pub fn max_call_time() -> Duration {
+pub(crate) fn max_call_time() -> Duration {
     Duration::from_millis(env_u64("TURBO_TRACE_DEBUG_TESTKIT_MAX_MS").unwrap_or(2000))
 }
 
-// ---- RNG ---------------------------------------------------------------------------------------
-
-/// xorshift64* (deterministic, not cryptographic).
 #[derive(Clone, Debug)]
-pub struct Rng(u64);
+pub(crate) struct Rng(u64);
 
 impl Rng {
-    /// A generator for `seed` (zero is replaced by a constant).
-    pub fn new(seed: u64) -> Rng {
+    pub(crate) fn new(seed: u64) -> Rng {
         Rng(if seed == 0 {
             0x9E37_79B9_7F4A_7C15
         } else {
             seed
         })
     }
-    /// Next 64 bits.
-    pub fn next_u64(&mut self) -> u64 {
+    pub(crate) fn next_u64(&mut self) -> u64 {
         let mut x = self.0;
         x ^= x >> 12;
         x ^= x << 25;
@@ -93,26 +52,22 @@ impl Rng {
         self.0 = x;
         x.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
-    /// A value in `0..n` (0 for `n == 0`).
-    pub fn below(&mut self, n: usize) -> usize {
+    pub(crate) fn below(&mut self, n: usize) -> usize {
         if n == 0 {
             0
         } else {
             (self.next_u64() % n as u64) as usize
         }
     }
-    /// `true` with probability `1/n`.
-    pub fn one_in(&mut self, n: usize) -> bool {
+    pub(crate) fn one_in(&mut self, n: usize) -> bool {
         self.below(n) == 0
     }
-    /// A random element.
-    pub fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+    pub(crate) fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
         &items[self.below(items.len())]
     }
 }
 
-/// FNV-1a, for per-recognizer seeds.
-pub fn fnv1a(s: &str) -> u64 {
+pub(crate) fn fnv1a(s: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in s.bytes() {
         h ^= u64::from(b);
@@ -121,10 +76,6 @@ pub fn fnv1a(s: &str) -> u64 {
     h
 }
 
-// ---- Synthetic repository
-// ----------------------------------------------------------------------
-
-/// Files of the synthetic repository (path, contents).
 const REPO_FILES: &[(&str, &str)] = &[
     (
         "package.json",
@@ -279,8 +230,6 @@ const REPO_FILES: &[(&str, &str)] = &[
     ("packages/first-party/bin/fp.js", "#!/usr/bin/env node\n"),
 ];
 
-/// Config files written to the parent of the repository root (outside the
-/// repo).
 const DECOYS: &[(&str, &str)] = &[
     (
         "package.json",
@@ -315,12 +264,9 @@ const DECOYS: &[(&str, &str)] = &[
     ),
 ];
 
-/// Package roots of the synthetic repository, repo-relative.
-pub const PACKAGES: &[&str] = &["", "apps/web", "packages/first-party"];
+pub(crate) const PACKAGES: &[&str] = &["", "apps/web", "packages/first-party"];
 
-/// Command working directories, repo-relative (each inside one of
-/// [`PACKAGES`]).
-pub const CWDS: &[(&str, &str)] = &[
+pub(crate) const CWDS: &[(&str, &str)] = &[
     ("", ""),
     ("src", ""),
     ("prisma", ""),
@@ -329,18 +275,15 @@ pub const CWDS: &[(&str, &str)] = &[
     ("packages/first-party", "packages/first-party"),
 ];
 
-/// A throwaway repository on disk, removed on drop.
-pub struct SyntheticRepo {
-    /// The repository root (canonical, absolute).
+pub(crate) struct SyntheticRepo {
     pub root: PathBuf,
     tmp: PathBuf,
-    /// Script names of the root `package.json`.
     pub scripts: Vec<String>,
+    fs: Fsx,
 }
 
 impl SyntheticRepo {
-    /// Writes the repository to a fresh temporary directory.
-    pub fn new() -> SyntheticRepo {
+    pub(crate) fn new() -> SyntheticRepo {
         static N: AtomicU64 = AtomicU64::new(0);
         let tmp = std::env::temp_dir().join(format!(
             "turbotrace-tasks-testkit-{}-{}",
@@ -348,9 +291,6 @@ impl SyntheticRepo {
             N.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&tmp);
-        // Decoys above the repo root: a recognizer that searches upwards without
-        // stopping at the root picks them up, and the inside-repo check reports
-        // it.
         for (rel, contents) in DECOYS {
             let p = tmp.join(rel);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -369,6 +309,7 @@ impl SyntheticRepo {
             root,
             tmp,
             scripts: ["build", "test", "gen", "lint"].map(String::from).to_vec(),
+            fs: Fsx::default(),
         }
     }
 }
@@ -385,11 +326,7 @@ impl Drop for SyntheticRepo {
     }
 }
 
-// ---- Command generation
-// ------------------------------------------------------------------------
-
-/// Option-looking words recognizers commonly parse.
-pub const FLAGS: &[&str] = &[
+pub(crate) const FLAGS: &[&str] = &[
     "-p",
     "--project",
     "-c",
@@ -469,8 +406,7 @@ pub const FLAGS: &[&str] = &[
     "--dotenv",
 ];
 
-/// Subcommand-looking words.
-pub const SUBCOMMANDS: &[&str] = &[
+pub(crate) const SUBCOMMANDS: &[&str] = &[
     "run", "build", "generate", "test", "exec", "tool", "dev", "start", "serve", "preview",
     "watch", "migrate", "push", "pull", "install", "x", "dlx", "lint", "format", "check",
     "compile", "bundle", "codegen", "vet", "fmt", "mod", "init", "db", "deploy", "clean", "all",
@@ -478,8 +414,7 @@ pub const SUBCOMMANDS: &[&str] = &[
     "touch", "mkdir", "rm", "gen", "nextest", "bench", "xtask", "dev", "e2e",
 ];
 
-/// Relative paths (inside the repository; none climbs out).
-pub const PATHS: &[&str] = &[
+pub(crate) const PATHS: &[&str] = &[
     ".",
     "src",
     "src/index.ts",
@@ -529,8 +464,7 @@ pub const PATHS: &[&str] = &[
     "@scope/pkg",
 ];
 
-/// Paths that leave the repository (explicitly written by the command).
-pub const OUTSIDE_PATHS: &[&str] = &[
+pub(crate) const OUTSIDE_PATHS: &[&str] = &[
     "..",
     "../x",
     "../../etc/passwd",
@@ -545,11 +479,7 @@ pub const OUTSIDE_PATHS: &[&str] = &[
     "src/../../x",
 ];
 
-/// Single words that broke parsers before, or are likely to: empty and blank
-/// words, vertical tab, form feed, NBSP, U+2028/U+2029 line and paragraph
-/// separators, BOM, NUL, ANSI escapes, combining marks, bidi overrides, astral
-/// characters, shell metacharacters.
-pub const NASTY: &[&str] = &[
+pub(crate) const NASTY: &[&str] = &[
     "",
     " ",
     "\u{0B}",
@@ -609,8 +539,7 @@ pub const NASTY: &[&str] = &[
     "src/\u{2028}.ts",
 ];
 
-/// The regression characters every recognizer must survive anywhere in a word.
-pub const REGRESSION_CHARS: &[char] = &['\u{0B}', '\u{0C}', '\u{A0}', '\u{2028}'];
+pub(crate) const REGRESSION_CHARS: &[char] = &['\u{0B}', '\u{0C}', '\u{A0}', '\u{2028}'];
 
 const CHAR_POOL: &[char] = &[
     'a',
@@ -674,9 +603,6 @@ const CHAR_POOL: &[char] = &[
     ')',
 ];
 
-/// Whether `w` could name a path outside the repository: a `..` component, or
-/// an absolute or home-relative path, also after a flag prefix (`-I..`,
-/// `--out=/x`).
 fn may_escape(w: &str) -> bool {
     w.contains("..")
         || w.contains('~')
@@ -684,7 +610,6 @@ fn may_escape(w: &str) -> bool {
         || ["=/", ",/", ":/", "-/"].iter().any(|s| w.contains(s))
 }
 
-/// Makes a random word safe for the in-repo phase.
 fn confine(w: String) -> String {
     let mut w = w.replace('~', "_");
     while w.contains("..") {
@@ -696,36 +621,23 @@ fn confine(w: String) -> String {
     if may_escape(&w) { "x".to_string() } else { w }
 }
 
-/// How words are generated.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum Mode {
-    /// Every path-like word stays inside the repository: any emitted path
-    /// outside the root is a bug (unless flagged with an `outside_base`
-    /// uncertainty).
+pub(crate) enum Mode {
     Confined,
-    /// Words may name paths outside the repository; paths must still be
-    /// absolute and normalized.
     Outside,
-    /// Every word carries at least one of [`REGRESSION_CHARS`].
     Regression,
-    /// One huge word or very many words.
     Huge,
 }
 
-/// One generated command with its context.
 #[derive(Clone, Debug)]
-pub struct Case {
-    /// The command.
+pub(crate) struct Case {
     pub cmd: Command,
-    /// Package root (absolute).
     pub package_root: PathBuf,
-    /// Generation mode.
     pub mode: Mode,
 }
 
 impl Case {
-    /// The argv, escaped, for failure messages.
-    pub fn show(&self) -> String {
+    pub(crate) fn show(&self) -> String {
         let argv: Vec<String> = self
             .cmd
             .argv
@@ -779,18 +691,14 @@ impl Case {
     }
 }
 
-/// Seeded command generator over a [`SyntheticRepo`].
-pub struct Gen<'a> {
-    /// The repository.
+pub(crate) struct Gen<'a> {
     pub repo: &'a SyntheticRepo,
-    /// The RNG.
     pub rng: Rng,
     programs: Vec<&'static str>,
 }
 
 impl<'a> Gen<'a> {
-    /// A generator seeded with `seed`.
-    pub fn new(repo: &'a SyntheticRepo, seed: u64) -> Gen<'a> {
+    pub(crate) fn new(repo: &'a SyntheticRepo, seed: u64) -> Gen<'a> {
         let mut programs: Vec<&'static str> = registry()
             .recognizers()
             .iter()
@@ -822,8 +730,7 @@ impl<'a> Gen<'a> {
         (0..n).map(|_| *self.rng.pick(CHAR_POOL)).collect()
     }
 
-    /// One argument word's text.
-    pub fn word_text(&mut self, mode: Mode) -> String {
+    pub(crate) fn word_text(&mut self, mode: Mode) -> String {
         let w = match self.rng.below(16) {
             0..=2 => (*self.rng.pick(FLAGS)).to_string(),
             3 => format!("{}={}", self.rng.pick(FLAGS), self.rng.pick(PATHS)),
@@ -877,8 +784,7 @@ impl<'a> Gen<'a> {
         w
     }
 
-    /// A random command whose program is `program`.
-    pub fn case(&mut self, program: &str, mode: Mode) -> Case {
+    pub(crate) fn case(&mut self, program: &str, mode: Mode) -> Case {
         let (cwd, pkg) = *self.rng.pick(CWDS);
         let cwd = self.repo.root.join(cwd);
         let package_root = self.repo.root.join(pkg);
@@ -891,7 +797,6 @@ impl<'a> Gen<'a> {
         match mode {
             Mode::Huge => {
                 if self.rng.one_in(2) {
-                    // One huge argument.
                     let unit = self.word_text(Mode::Confined);
                     let unit = if unit.is_empty() {
                         "a".to_string()
@@ -907,14 +812,12 @@ impl<'a> Gen<'a> {
                     }
                     argv.push(Word::lit(big));
                 } else {
-                    // Very many arguments.
                     for _ in 0..3000 {
                         argv.push(self.word(Mode::Confined));
                     }
                 }
             }
             _ => {
-                // Often a subcommand first: many recognizers dispatch on it.
                 if self.rng.one_in(2) {
                     argv.push(Word::lit(self.rng.pick(SUBCOMMANDS).to_string()));
                 }
@@ -972,6 +875,7 @@ impl<'a> Gen<'a> {
                 shell_env: None,
                 shell_exports: None,
                 shell_unknown: Box::default(),
+                repo_root: None,
             },
             package_root,
             mode,
@@ -979,42 +883,25 @@ impl<'a> Gen<'a> {
     }
 }
 
-// ---- Invariants
-// --------------------------------------------------------------------------------
-
-/// Which invariant failed.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Prop {
-    /// A call panicked.
+pub(crate) enum Prop {
     NoPanic,
-    /// A call took longer than [`max_call_time`].
     BoundedTime,
-    /// Two identical calls produced different specs or reports.
     Deterministic,
-    /// A path is relative or not normalized (`.`/`..` components).
     AbsoluteNormalized,
-    /// A path is outside the repository root without an `outside_base`
-    /// uncertainty.
     InsideRepo,
-    /// `Full` with an `unknown_command` uncertainty.
     FullNotUnknown,
-    /// `matches` accepted a program the recognizer does not declare.
     DeclaredPrograms,
 }
 
-/// One invariant violation.
 #[derive(Clone, Debug)]
-pub struct Failure {
-    /// The invariant.
+pub(crate) struct Failure {
     pub prop: Prop,
-    /// The recognizer under test (or `registry`).
     pub recognizer: String,
-    /// Details including the escaped input.
     pub message: String,
 }
 
-/// Every path of `spec` with what it is.
-pub fn spec_paths(spec: &TaskSpec) -> Vec<(&'static str, &Path)> {
+pub(crate) fn spec_paths(spec: &TaskSpec) -> Vec<(&'static str, &Path)> {
     let mut v: Vec<(&'static str, &Path)> = Vec::new();
     v.extend(spec.inputs.iter().map(|p| ("input", p.as_path())));
     v.extend(spec.configs.iter().map(|p| ("config", p.as_path())));
@@ -1028,9 +915,7 @@ pub fn spec_paths(spec: &TaskSpec) -> Vec<(&'static str, &Path)> {
     v
 }
 
-/// Whether `p` is absolute with no `.` or `..` component (lexically
-/// normalized).
-pub fn is_normalized_absolute(p: &Path) -> bool {
+pub(crate) fn is_normalized_absolute(p: &Path) -> bool {
     if !p.is_absolute() {
         return false;
     }
@@ -1045,10 +930,7 @@ pub fn is_normalized_absolute(p: &Path) -> bool {
         })
 }
 
-/// Checks the path invariants of `spec` (normalized absolute paths; inside
-/// `root` unless `confined` is false or the spec flags an `outside_base`
-/// uncertainty).
-pub fn check_paths(spec: &TaskSpec, root: &Path, confined: bool) -> Vec<(Prop, String)> {
+pub(crate) fn check_paths(spec: &TaskSpec, root: &Path, confined: bool) -> Vec<(Prop, String)> {
     let mut out = Vec::new();
     let flagged = spec
         .uncertainties
@@ -1070,8 +952,7 @@ pub fn check_paths(spec: &TaskSpec, root: &Path, confined: bool) -> Vec<(Prop, S
     out
 }
 
-/// Checks `Recognition::Full` against the spec's uncertainties.
-pub fn check_full(rec: Recognition, spec: &TaskSpec) -> Option<String> {
+pub(crate) fn check_full(rec: Recognition, spec: &TaskSpec) -> Option<String> {
     (rec == Recognition::Full)
         .then(|| {
             spec.uncertainties
@@ -1093,11 +974,12 @@ fn timed<T>(f: impl FnOnce() -> T) -> (Result<T, String>, Duration) {
     (r, t.elapsed())
 }
 
-/// Runs `cmd` through `r` directly (when it matches) and through the registry,
-/// twice each, and returns every invariant violation.
-pub fn check_case(r: &dyn Recognizer, case: &Case, repo: &SyntheticRepo) -> Vec<Failure> {
+pub(crate) fn check_case(r: &dyn Recognizer, case: &Case, repo: &SyntheticRepo) -> Vec<Failure> {
     let env = BTreeMap::new();
+    let __ws_1099 =
+        turborepo_trace_tasks::sources::Workspace::from_roots(&repo.root, Vec::<String>::new());
     let cx = RecognizeCx {
+        workspace: &__ws_1099,
         repo_root: &repo.root,
         package_root: &case.package_root,
         env: &env,
@@ -1105,7 +987,7 @@ pub fn check_case(r: &dyn Recognizer, case: &Case, repo: &SyntheticRepo) -> Vec<
         scripts: &repo.scripts,
         depth: 0,
         budget: &Budget::default(),
-        fs: &Fsx,
+        fs: &repo.fs,
     };
     let confined = matches!(case.mode, Mode::Confined | Mode::Regression | Mode::Huge);
     let budget = max_call_time();
@@ -1118,7 +1000,6 @@ pub fn check_case(r: &dyn Recognizer, case: &Case, repo: &SyntheticRepo) -> Vec<
         });
     };
 
-    // Which recognizers claim the command: only for programs they declare.
     let prog = case.cmd.program_name().unwrap_or_default();
     let under_test = std::iter::once(r).chain(
         registry()
@@ -1128,7 +1009,7 @@ pub fn check_case(r: &dyn Recognizer, case: &Case, repo: &SyntheticRepo) -> Vec<
             .filter(|o| o.id() != r.id()),
     );
     for other in under_test {
-        if catch_unwind(AssertUnwindSafe(|| other.matches(&case.cmd))).unwrap_or(false)
+        if catch_unwind(AssertUnwindSafe(|| other.matches(&case.cmd, &repo.fs))).unwrap_or(false)
             && !other.programs().contains(&prog)
         {
             fail(
@@ -1143,14 +1024,13 @@ pub fn check_case(r: &dyn Recognizer, case: &Case, repo: &SyntheticRepo) -> Vec<
         }
     }
 
-    // Direct.
     let direct = |r: &dyn Recognizer| {
         let mut spec = TaskSpec::default();
         let rec = r.recognize(&case.cmd, &cx, &mut spec);
         spec.normalize();
         (rec, spec)
     };
-    let matched = catch_unwind(AssertUnwindSafe(|| r.matches(&case.cmd)));
+    let matched = catch_unwind(AssertUnwindSafe(|| r.matches(&case.cmd, &repo.fs)));
     match matched {
         Err(_) => fail(Prop::NoPanic, r.id(), "matches() panicked".into()),
         Ok(false) => {}
@@ -1191,8 +1071,6 @@ pub fn check_case(r: &dyn Recognizer, case: &Case, repo: &SyntheticRepo) -> Vec<
         }
     }
 
-    // Through the registry (wrapper stripping, dispatch, fallbacks, contract
-    // enforcement).
     let via = || {
         let mut spec = TaskSpec::default();
         let rep = registry().recognize(&case.cmd, &cx, &mut spec);
@@ -1243,8 +1121,7 @@ fn json(spec: &TaskSpec) -> String {
     serde_json::to_string(spec).unwrap_or_default()
 }
 
-/// A program name close to `p` that is (usually) not declared by anyone.
-pub fn near_miss(p: &str, rng: &mut Rng) -> String {
+pub(crate) fn near_miss(p: &str, rng: &mut Rng) -> String {
     match rng.below(9) {
         0 => format!("{p}3.11"),
         1 => format!("{p}.{}", rng.below(20)),
@@ -1261,10 +1138,7 @@ pub fn near_miss(p: &str, rng: &mut Rng) -> String {
     }
 }
 
-/// Generates `per_program` cases in `mode` for every declared program of every
-/// registered recognizer and checks them. Returns the violations (deduplicated
-/// per recognizer and property, first input kept) and the number of cases run.
-pub fn run_registry(mode: Mode, per_program: usize) -> (Vec<Failure>, usize) {
+pub(crate) fn run_registry(mode: Mode, per_program: usize) -> (Vec<Failure>, usize) {
     let repo = SyntheticRepo::new();
     let mut fails: Vec<Failure> = Vec::new();
     let mut n = 0;
@@ -1275,8 +1149,6 @@ pub fn run_registry(mode: Mode, per_program: usize) -> (Vec<Failure>, usize) {
         );
         for program in r.programs() {
             for i in 0..per_program {
-                // Every fourth command uses a near-miss of the program name (`python3.11`,
-                // `TSC`, `tsc-x`): no recognizer may claim a program it does not declare.
                 let program = if i % 4 == 3 {
                     near_miss(program, &mut g.rng)
                 } else {
@@ -1298,8 +1170,7 @@ pub fn run_registry(mode: Mode, per_program: usize) -> (Vec<Failure>, usize) {
     (fails, n)
 }
 
-/// Panics with a readable report when `fails` is not empty.
-pub fn assert_no_failures(what: &str, fails: &[Failure], cases: usize) {
+pub(crate) fn assert_no_failures(what: &str, fails: &[Failure], cases: usize) {
     if fails.is_empty() {
         return;
     }
@@ -1315,16 +1186,12 @@ pub fn assert_no_failures(what: &str, fails: &[Failure], cases: usize) {
     panic!("{s}");
 }
 
-// ---- Per-tool fixtures
-// -------------------------------------------------------------------------
-
 fn rel(s: String, root: &Path) -> String {
     s.replace(&format!("{}/", root.display()), "")
         .replace(&root.display().to_string(), ".")
 }
 
-/// Commands of `<dir>/commands.txt` (blank lines and `#` comments skipped).
-pub fn commands_file(dir: &str) -> Vec<String> {
+pub(crate) fn commands_file(dir: &str) -> Vec<String> {
     let p = Path::new(dir).join("commands.txt");
     std::fs::read_to_string(&p)
         .unwrap_or_else(|e| panic!("{}: {e}", p.display()))
@@ -1334,18 +1201,14 @@ pub fn commands_file(dir: &str) -> Vec<String> {
         .collect()
 }
 
-/// Recognizes each command line in the fixture directory `dir` (both repo
-/// and package root) and renders the recognized
-/// `TaskSpec`s with paths relative to the fixture. Checks the invariants
-/// (absolute normalized paths, `Full` without unknown commands, deterministic)
-/// on every line and panics on a violation.
-pub fn fixture_text<S: AsRef<str>>(dir: &str, commands: &[S]) -> String {
+pub(crate) fn fixture_text<S: AsRef<str>>(dir: &str, commands: &[S]) -> String {
     let root = Path::new(dir);
     let root = root
         .canonicalize()
         .unwrap_or_else(|e| panic!("fixture dir {}: {e}", root.display()));
+    let fs = Fsx::default();
     let scripts: Vec<String> =
-        turborepo_trace_tasks::sources::read_json(&root.join("package.json"))
+        turborepo_trace_tasks::sources::read_json(&fs, &root.join("package.json"))
             .and_then(|m| {
                 m.get("scripts")
                     .and_then(|s| s.as_object())
@@ -1357,7 +1220,10 @@ pub fn fixture_text<S: AsRef<str>>(dir: &str, commands: &[S]) -> String {
         let parsed = shell::parse(line, &root, &env);
         let mut spec = TaskSpec::default();
         spec.uncertainties.extend(parsed.uncertainties.clone());
+        let __ws_1358 =
+            turborepo_trace_tasks::sources::Workspace::from_roots(&root, Vec::<String>::new());
         let cx = RecognizeCx {
+            workspace: &__ws_1358,
             repo_root: &root,
             package_root: &root,
             env: &env,
@@ -1365,7 +1231,7 @@ pub fn fixture_text<S: AsRef<str>>(dir: &str, commands: &[S]) -> String {
             scripts: &scripts,
             depth: 0,
             budget: &Budget::default(),
-            fs: &Fsx,
+            fs: &fs,
         };
         let reps = parsed
             .commands
@@ -1388,8 +1254,6 @@ pub fn fixture_text<S: AsRef<str>>(dir: &str, commands: &[S]) -> String {
             panic!("`{line}`: [{p:?}] {m}");
         }
         for r in &reps {
-            // Per command: a Full command must not be the one that added an unknown
-            // command.
             if r.recognition == Recognition::Full
                 && let Some(p) = &r.program
                 && spec.uncertainties.iter().any(|u| {
@@ -1422,19 +1286,6 @@ pub fn fixture_text<S: AsRef<str>>(dir: &str, commands: &[S]) -> String {
     out
 }
 
-/// A per-tool recognizer fixture: recognizes commands in a fixture directory
-/// and snapshots the resulting `TaskSpec`s (insta, `tests/snapshots/<test
-/// file>__<name>.snap`).
-///
-/// ```ignore
-/// #[macro_use]
-/// mod testkit;
-///
-/// const TS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../turborepo-trace-testkit/fixtures/tasks/recognizers/ts");
-/// recognizer_fixture!(tsc_basic, TS, ["tsc -p tsconfig.build.json", "tsc --noEmit"]);
-/// // Or one command per line from `<dir>/commands.txt`.
-/// recognizer_fixture!(ts_family, TS);
-/// ```
 macro_rules! recognizer_fixture {
     ($name:ident, $dir:expr, [$($cmd:expr),* $(,)?]) => {
         #[test]

@@ -716,8 +716,6 @@ impl ResolutionOverrides {
     }
 }
 
-/// jest's mapper substitution: `$N` becomes group N (an unmatched group becomes
-/// empty).
 fn substitute_groups(repl: &str, caps: &[Option<String>]) -> String {
     let b = repl.as_bytes();
     let mut out = String::with_capacity(repl.len());
@@ -749,10 +747,7 @@ pub struct DiscoveryMatcher<'a> {
     d: &'a TestDiscovery,
     include: Vec<CompiledPattern>,
     exclude: Vec<CompiledPattern>,
-    /// Representative filenames that include patterns can match, for judging
-    /// whether a regex exclusion can reach files below a directory.
     probes: Vec<String>,
-    /// The repository root ([`DiscoveryMatcher::rooted`]).
     repo: Option<PathBuf>,
 }
 
@@ -770,8 +765,11 @@ impl TestDiscovery {
 
     /// Lists the tests under the roots (sorted, deduplicated). Skips
     /// `node_modules` and `.git`.
-    pub fn enumerate(&self) -> Vec<PathBuf> {
-        let m = self.matcher();
+    pub fn enumerate(&self, fs: &turborepo_trace_core::Fsx) -> Vec<PathBuf> {
+        let mut m = self.matcher();
+        if m.repo.is_none() {
+            m.repo = fs.base();
+        }
         let mut out = Vec::new();
         for r in &self.roots {
             let mut visit = |p: &Path| {
@@ -779,18 +777,14 @@ impl TestDiscovery {
                     out.push(p.to_path_buf());
                 }
             };
-            if !turborepo_trace_core::fsx::walk_files(r, &mut visit) {
+            if !fs.walk_files(r, &mut visit) {
                 let states = FilterStates::new(&m);
-                // One fallback per include alternative preserves distinct
-                // include states instead of collapsing them to a max rank.
                 for index in 0..self.include.len() {
                     let alternatives: Vec<Option<String>> = match &self.include[index] {
                         TestPattern::Glob(glob) => {
                             let (expanded, truncated) =
                                 crate::pattern::expand_braces_capped(glob.as_str());
                             if truncated {
-                                // Dropped alternatives can still match; use the raw
-                                // pattern's full automaton instead of only the kept ones.
                                 vec![None]
                             } else {
                                 expanded.into_iter().map(Some).collect()
@@ -799,7 +793,7 @@ impl TestDiscovery {
                         TestPattern::Regex(_) => vec![None],
                     };
                     for alt in alternatives {
-                        turborepo_trace_core::fsx::walk_files_dedup(
+                        fs.walk_files_dedup(
                             r,
                             &mut |d| m.excludes_below(d),
                             &mut |d| m.include_route_filter(index, alt.as_deref(), &states, d),
@@ -814,10 +808,11 @@ impl TestDiscovery {
         out
     }
 
-    /// Whether any file below the roots is a test, using the same bounded walk
-    /// and include-aware recovery as [`TestDiscovery::enumerate`].
-    pub(crate) fn any_test(&self) -> bool {
-        let m = self.matcher();
+    pub(crate) fn any_test(&self, fs: &turborepo_trace_core::Fsx) -> bool {
+        let mut m = self.matcher();
+        if m.repo.is_none() {
+            m.repo = fs.base();
+        }
         for r in &self.roots {
             let found = std::cell::Cell::new(false);
             let mut visit = |p: &Path| {
@@ -825,7 +820,7 @@ impl TestDiscovery {
                     found.set(true);
                 }
             };
-            if !turborepo_trace_core::fsx::walk_files(r, &mut visit) {
+            if !fs.walk_files(r, &mut visit) {
                 let states = FilterStates::new(&m);
                 for index in 0..self.include.len() {
                     let alternatives: Vec<Option<String>> = match &self.include[index] {
@@ -833,8 +828,6 @@ impl TestDiscovery {
                             let (expanded, truncated) =
                                 crate::pattern::expand_braces_capped(glob.as_str());
                             if truncated {
-                                // Dropped alternatives can still match; use the raw
-                                // pattern's full automaton instead of only the kept ones.
                                 vec![None]
                             } else {
                                 expanded.into_iter().map(Some).collect()
@@ -843,7 +836,7 @@ impl TestDiscovery {
                         TestPattern::Regex(_) => vec![None],
                     };
                     for alt in alternatives {
-                        turborepo_trace_core::fsx::walk_files_dedup(
+                        fs.walk_files_dedup(
                             r,
                             &mut |d| m.excludes_below(d),
                             &mut |d| m.include_route_filter(index, alt.as_deref(), &states, d),
@@ -922,8 +915,6 @@ fn glob_segment_sample(segment: &str) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-/// A pattern's full-matcher filter state for distinguishing and ranking
-/// recovery routes.
 enum FilterPattern {
     Glob(Box<GlobFilter>),
     Regex(Box<RegexFilterState>),
@@ -954,11 +945,6 @@ impl RegexFilterState {
         Self { dfa }
     }
 
-    /// The automaton state after reading `subject`, which determines how the
-    /// regex matches every descendant path. `[1]` means the regex already
-    /// matched a substring of `subject` (so every descendant matches); `[0,
-    /// id]` is a DFA state; a regex no automaton can build records the
-    /// subject itself so its routes are never merged.
     fn state(&self, subject: &str) -> Vec<u64> {
         use regex_automata::dfa::Automaton;
         let Some(dfa) = &self.dfa else {
@@ -1027,8 +1013,6 @@ impl FilterPattern {
         }
     }
 
-    /// Rank a glob filter with its full matcher semantics; regex filters are
-    /// ranked by the caller.
     fn rank(&self, alt: Option<&str>, subject: &str) -> Option<usize> {
         match self {
             FilterPattern::Glob(glob) => match alt {
@@ -1054,8 +1038,6 @@ impl FilterPattern {
     }
 }
 
-/// The per-pattern filter states of one discovery, built only for a recovery
-/// walk.
 struct FilterStates {
     include: Vec<FilterPattern>,
     exclude: Vec<FilterPattern>,
@@ -1070,8 +1052,6 @@ impl FilterStates {
     }
 }
 
-/// The spelling of `path` a compiled pattern matches: relative to the glob
-/// base for globs with a base, absolute otherwise.
 fn pattern_subject<'a>(p: &CompiledPattern, abs: &'a str, rel: &'a Option<String>) -> &'a str {
     match (p.is_glob(), rel) {
         (true, Some(r)) => r.as_str(),
@@ -1080,28 +1060,19 @@ fn pattern_subject<'a>(p: &CompiledPattern, abs: &'a str, rel: &'a Option<String
 }
 
 impl DiscoveryMatcher<'_> {
-    /// Names the repository root (absolute, real), for a matcher that is asked
-    /// outside [`turborepo_trace_core::fsx::with_fs`]: where the part of a path
+    /// Names the repository root (absolute, real): where the part of a path
     /// starts that is the repository's ([`DiscoveryMatcher::candidate`]).
     pub fn rooted(mut self, repo: &Path) -> Self {
         self.repo = Some(repo.to_path_buf());
         self
     }
 
-    /// Where the repository's part of `path` starts.
     fn local_offset(&self, path: &Path) -> usize {
-        match &self.repo {
-            Some(r) => turborepo_trace_core::fs::shared_prefix(r, path),
-            None => turborepo_trace_core::fsx::local_offset(path),
-        }
+        self.repo
+            .as_ref()
+            .map_or(0, |r| turborepo_trace_core::fs::shared_prefix(r, path))
     }
 
-    /// `path` (absolute) as text and the path from the glob base on, when the
-    /// file can be a test of this project at all: it is below a root, not
-    /// in an installed package, and has one of the extensions.
-    /// Whether a file below `dir` is excluded by a universal suffix pattern
-    /// (`.../**`) that rejects all of its descendants, so a fallback walk can
-    /// safely prune it.
     fn excludes_below(&self, dir: &Path) -> bool {
         let probe = dir.join(match self.d.extensions.first() {
             Some(ext) => format!("x.{ext}"),
@@ -1184,9 +1155,6 @@ impl DiscoveryMatcher<'_> {
         if !self.d.roots.iter().any(|r| path.starts_with(r)) {
             return None;
         }
-        // The path as text, cut where the repository's part starts. The offset is one
-        // of the path's bytes: a name that is not UTF-8 is replaced on each
-        // side of it.
         use turborepo_trace_core::os::OsStrExt;
         let raw = path.as_os_str().as_bytes();
         let cut = self.local_offset(path).min(raw.len());
@@ -1264,10 +1232,6 @@ impl DiscoveryMatcher<'_> {
     }
 }
 
-/// Longest literal path prefix of a regex, used to rank fallback directory
-/// routes when the include is a regex rather than a glob.
-/// Ranks a directory prefix using the regex's literal leading path segments;
-/// case-insensitive patterns compare lowercase segments.
 fn regex_prefix_rank(source: &str, flags: &str, subject: &str) -> Option<usize> {
     regex_alternatives(source)
         .into_iter()
@@ -1308,8 +1272,6 @@ fn regex_alternative_rank(source: &str, flags: &str, subject: &str) -> Option<us
     crate::pattern::prefix_rank(&pattern, subject).or_else(|| (!prefix.anchored).then_some(0))
 }
 
-/// Splits `source` at top-level `|` alternatives, keeping groups, character
-/// classes and escapes intact.
 fn regex_alternatives(source: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0;
@@ -1501,8 +1463,6 @@ fn regex_literal_segments(source: &str) -> RegexLiteralPrefix {
     }
 }
 
-/// Consumes the rest of a `\x`/`\u` escape: either a `{...}` group or up to
-/// `digits` hexadecimal digits, returning its code point when valid.
 fn consume_regex_escape_hex(
     chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
     digits: usize,
@@ -1554,8 +1514,6 @@ fn consume_until(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, close: ch
     }
 }
 
-/// Whether the characters after a separator quantifier make that separator
-/// optional (`?`, `*`, or `{0,...}`).
 fn separator_optional(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> bool {
     match chars.peek() {
         Some('?') | Some('*') => true,
@@ -1581,8 +1539,6 @@ fn separator_optional(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> b
     }
 }
 
-/// Appends a regex-literal character to a glob pattern with any glob syntax
-/// escaped, so the recovery matcher treats it literally.
 fn push_glob_literal(out: &mut String, c: char) {
     if matches!(
         c,
@@ -1596,6 +1552,12 @@ fn push_glob_literal(out: &mut String, c: char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn handle(
+        fs: &std::sync::Arc<turborepo_trace_core::fs::DirCache>,
+    ) -> turborepo_trace_core::Fsx {
+        turborepo_trace_core::Fsx::new(std::sync::Arc::clone(fs))
+    }
 
     #[test]
     fn mapper_groups_and_prefix_aliases() {
@@ -1623,10 +1585,6 @@ mod tests {
         assert!(r.apply("lodash").is_none());
     }
 
-    /// The offset of the repository's part is one of the path's bytes: a
-    /// directory name that is not UTF-8, above the root or inside, is
-    /// replaced on each side of it (the lossy text is longer than the path,
-    /// and the offset fell into one of its characters).
     #[test]
     fn enumerate_keeps_the_third_filtered_alias_route() {
         let t = tempfile::tempdir().unwrap();
@@ -1667,7 +1625,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
@@ -1706,7 +1664,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
@@ -1753,7 +1711,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
@@ -1794,7 +1752,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
@@ -1837,7 +1795,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
@@ -1885,7 +1843,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
@@ -1932,7 +1890,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
@@ -1973,7 +1931,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
@@ -2015,7 +1973,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
@@ -2058,7 +2016,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
@@ -2067,10 +2025,6 @@ mod tests {
         );
     }
 
-    /// A filename-specific regex exclusion can match one alias route's files
-    /// and not another's even when the directory rank is the same. Recovery
-    /// must not let the excluded route memoize the shared canonical directory
-    /// for the accepted route.
     #[test]
     fn enumerate_keeps_third_alias_with_filename_regex_exclusions() {
         let t = tempfile::tempdir().unwrap();
@@ -2105,7 +2059,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
@@ -2114,8 +2068,6 @@ mod tests {
         );
     }
 
-    /// An extglob whose alternatives span path segments must be matched with
-    /// the full glob semantics during recovery, not split at `/`.
     #[test]
     fn enumerate_keeps_extglob_include_alias_route() {
         let t = tempfile::tempdir().unwrap();
@@ -2149,7 +2101,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
@@ -2158,8 +2110,6 @@ mod tests {
         );
     }
 
-    /// A replay route stopped at a link cycle must be reported incomplete so
-    /// filter-aware recovery can walk deeper spellings through the loop.
     #[test]
     fn enumerate_and_any_test_recover_loop_spellings_after_cycle_pruned_replay() {
         let t = tempfile::tempdir().unwrap();
@@ -2176,19 +2126,16 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
                 .any(|p| p == &src.join("loop/loop/loop/loop/foo.test.ts")),
             "{tests:?}"
         );
-        assert!(turborepo_trace_core::fsx::with_fs(&fs, || d.any_test()));
+        assert!(d.any_test(&handle(&fs)));
     }
 
-    /// Recovery deduplication must preserve remaining depth: a deeper route
-    /// to the same real directory and filter state must not suppress a later
-    /// shallower route that can reach descendants beyond `MAX_DEPTH`.
     #[test]
     fn enumerate_and_any_test_preserve_remaining_depth_in_recovery() {
         let t = tempfile::tempdir().unwrap();
@@ -2218,18 +2165,16 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         let mut expected = src.join("loop/loop/loop/loop/z");
         for _ in 0..10 {
             expected = expected.join("d");
         }
         expected.push("foo.test.ts");
         assert!(tests.iter().any(|p| p == &expected), "{tests:?}");
-        assert!(turborepo_trace_core::fsx::with_fs(&fs, || d.any_test()));
+        assert!(d.any_test(&handle(&fs)));
     }
 
-    /// A hexadecimal regex escape must be consumed as one escape, not split
-    /// into `x` plus literal digits, when deriving a recovery prefix.
     #[test]
     fn enumerate_keeps_hex_escape_regex_alias_route() {
         let t = tempfile::tempdir().unwrap();
@@ -2252,7 +2197,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
@@ -2261,8 +2206,6 @@ mod tests {
         );
     }
 
-    /// Brace alternatives dropped by the expansion cap must remain eligible
-    /// during recovery by falling back to the raw pattern's full matcher.
     #[test]
     fn enumerate_and_any_test_keep_dropped_brace_alternatives_in_recovery() {
         let t = tempfile::tempdir().unwrap();
@@ -2281,18 +2224,16 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
                 .any(|p| p == &src.join("loop/loop/loop/loop/foo.test.ts")),
             "{tests:?}"
         );
-        assert!(turborepo_trace_core::fsx::with_fs(&fs, || d.any_test()));
+        assert!(d.any_test(&handle(&fs)));
     }
 
-    /// An optional escaped separator must not become a mandatory path segment
-    /// in the recovery prefix.
     #[test]
     fn enumerate_and_any_test_keep_optional_separator_in_regex_alias_route() {
         let t = tempfile::tempdir().unwrap();
@@ -2315,18 +2256,16 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
                 .any(|p| p == &src.join("loop/loop/loop/loop/loopthird/next/foo.test.ts")),
             "{tests:?}"
         );
-        assert!(turborepo_trace_core::fsx::with_fs(&fs, || d.any_test()));
+        assert!(d.any_test(&handle(&fs)));
     }
 
-    /// A hex escape encoding `/` must keep splitting recovery segments rather
-    /// than becoming a wildcard that prunes the real directory.
     #[test]
     fn enumerate_keeps_escaped_separator_regex_alias_route() {
         let t = tempfile::tempdir().unwrap();
@@ -2349,14 +2288,14 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
                 .any(|p| p == &src.join("loop/loop/loop/loop/third/next/foo.test.ts")),
             "{tests:?}"
         );
-        assert!(turborepo_trace_core::fsx::with_fs(&fs, || d.any_test()));
+        assert!(d.any_test(&handle(&fs)));
     }
 
     #[test]
@@ -2393,9 +2332,6 @@ mod tests {
         }
     }
 
-    /// A regex literal directory containing glob metacharacters must keep
-    /// being matched literally after recovery turns its literal segments into
-    /// a glob.
     #[test]
     fn enumerate_keeps_literal_bracket_regex_alias_route() {
         let t = tempfile::tempdir().unwrap();
@@ -2431,7 +2367,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
@@ -2472,7 +2408,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        assert!(turborepo_trace_core::fsx::with_fs(&fs, || d.any_test()));
+        assert!(d.any_test(&handle(&fs)));
     }
 
     fn regex_escape(s: &str) -> String {
@@ -2523,7 +2459,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
@@ -2567,7 +2503,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
@@ -2576,9 +2512,6 @@ mod tests {
         );
     }
 
-    /// An anchored regex include with top-level alternatives must not treat
-    /// only the first alternative's literal prefix as mandatory: the second
-    /// alternative can match the accepted route even when the first cannot.
     #[test]
     fn enumerate_keeps_anchored_regex_alternative_alias_route() {
         let t = tempfile::tempdir().unwrap();
@@ -2612,7 +2545,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
@@ -2655,7 +2588,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
@@ -2690,9 +2623,6 @@ mod tests {
         assert!(m.is_test(&inside));
     }
 
-    /// jest matches absolute paths: a pattern sees the directories the checkout
-    /// lies below, on the side that makes a file a test and on the side
-    /// that leaves it out.
     #[test]
     fn patterns_are_matched_against_the_absolute_path() {
         let at = |repo: &str| {
@@ -2715,16 +2645,11 @@ mod tests {
                 .map(|rel| m.is_test(&repo.join(rel)))
         };
         assert_eq!(at("/work/repo"), [true, true, false]);
-        // Elsewhere the patterns name nothing.
         assert_eq!(at("/work/other"), [false, false, false]);
-        // `cmp` above the root leaves every file out, as it does in jest.
         assert_eq!(at("/vercel/cmp/repo"), [false, false, false]);
-        // So does a checkout below `node_modules`, for jest.
         assert_eq!(at("/ci/node_modules/repo"), [false, false, false]);
     }
 
-    /// A runner that searches below its own root (vitest, Playwright) finds the
-    /// tests of a checkout below a `node_modules` directory.
     #[test]
     fn a_checkout_below_node_modules_has_tests_for_a_runner_that_matches_from_its_root() {
         let repo = Path::new("/ci/node_modules/x");
@@ -2739,9 +2664,6 @@ mod tests {
         assert!(!m.is_test(&repo.join("node_modules/p/a.test.js")));
     }
 
-    /// A vite regex alias replaces the matched part of the request
-    /// (`String.replace`), and a negative lookahead excludes requests
-    /// exactly.
     #[test]
     fn vite_regex_aliases_replace_the_match() {
         let alias = |re: &str, to: &str| Alias {
@@ -2758,14 +2680,12 @@ mod tests {
             ..ResolutionOverrides::default()
         };
         assert_eq!(r.apply("#/lib/util").unwrap().requests, ["/r/lib/util"]);
-        // Excluded by the lookahead: not aliased at all.
         assert!(r.apply("#/app/routes.mjs").is_none());
         assert_eq!(
             r.apply("next/font/google").unwrap().requests,
             ["/r/test/font-stub.ts"]
         );
         assert!(r.apply("next/font/other").is_none());
-        // An unanchored match keeps the rest of the request.
         assert_eq!(r.apply("~/a/b").unwrap().requests, ["/r/src/a/b"]);
     }
 }

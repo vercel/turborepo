@@ -9,8 +9,12 @@ use crate::CachingStatus;
 pub enum Error {
     #[error("Refusing to send saved Vercel credentials outside https://vercel.com:443 or https://api.vercel.com:443. Use --token or TURBO_TOKEN for a custom cache credential; --api does not authorize saved Vercel credentials.")]
     SavedVercelCredentialDestination,
-    #[error("Error reading from disk: {0}")]
-    ReadError(#[from] std::io::Error),
+    #[error("Error reading from disk: {source}")]
+    ReadError {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("Error making HTTP request: {0}")]
     ReqwestError(#[from] reqwest::Error),
     #[error("Skipping HTTP Request. Too many failures have occurred.\nLast error: {0}")]
@@ -55,6 +59,8 @@ pub enum Error {
     },
     #[error("[HTTP 403] token is forbidden from accessing {url}")]
     ForbiddenToken { url: String },
+    #[error("[HTTP {status}] {message}")]
+    HttpStatus { status: StatusCode, message: String },
 }
 
 /// What a failed request means for a caller deciding whether recovering a
@@ -88,6 +94,10 @@ impl Error {
             // code; `forbidden` is the code the API sends for a rejected
             // credential.
             Error::UnknownStatus { code, .. } if code == "forbidden" => Rejection::Auth,
+            Error::HttpStatus { status, .. } if is_auth_rejection_status(*status) => {
+                Rejection::Auth
+            }
+            Error::HttpStatus { status, .. } if status.is_server_error() => Rejection::Outage,
             Error::ReqwestError(err) => match err.status() {
                 Some(status) if is_auth_rejection_status(status) => Rejection::Auth,
                 Some(status) if status.is_server_error() => Rejection::Outage,
@@ -179,9 +189,6 @@ mod tests {
     #[test]
     fn failures_that_are_not_rejected_credentials_stay_out_of_auth() {
         let others = [
-            // A bare 401 means the request carried no usable credential. The
-            // cache and the login flows turn a rejection into permanent
-            // disablement, so 401 is left out on purpose.
             Error::ReqwestError(response_error(StatusCode::UNAUTHORIZED)),
             Error::ReqwestError(response_error(StatusCode::NOT_FOUND)),
             Error::ReqwestError(response_error(StatusCode::TOO_MANY_REQUESTS)),

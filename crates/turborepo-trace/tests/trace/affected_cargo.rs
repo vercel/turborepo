@@ -1,16 +1,3 @@
-//! Automatic Cargo test narrowing for workspace members whose test targets
-//! live outside their package directory.
-//!
-//! Cargo accepts a `[lib]` or `[[test]]` `path` outside the package directory
-//! (`../shared/src/lib.rs`). The `cargo-test` adapter discovers tests only
-//! below the package directory, so such a target is no entry of the trace's
-//! test inventory and none of its inputs are traced. Narrowing a workspace
-//! whose selection cannot see every target Cargo tests would skip unchanged
-//! failing tests: the command must run unchanged instead.
-//!
-//! Each workspace is `app` depending on `lib-a`; `lib-a` has the test target
-//! under test and no in-package test target. Test code: helpers outside
-//! `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -20,8 +7,9 @@ use std::{
 };
 
 use turbopath::AbsoluteSystemPathBuf;
+use turborepo_repository::toolchain::ProbeEnv;
 use turborepo_scm::SCM;
-use turborepo_trace::{CargoTests, Packages, Repo, affected_cargo_packages};
+use turborepo_trace::{CargoSelection, CargoTests, Packages, Repo, affected_cargo_packages};
 
 fn write(root: &Path, rel: &str, text: &str) {
     let p = root.join(rel);
@@ -33,6 +21,7 @@ fn git(root: &Path, args: &[&str]) {
     let out = Command::new("git")
         .args(["-C", root.to_str().unwrap()])
         .args(["-c", "user.email=test@example.com", "-c", "user.name=test"])
+        .args(["-c", "commit.gpgsign=false"])
         .args(args)
         .output()
         .unwrap();
@@ -44,8 +33,10 @@ fn git(root: &Path, args: &[&str]) {
 }
 
 fn cargo(root: &Path, args: &[&str]) {
+    let home = tempfile::tempdir().unwrap();
     let out = Command::new("cargo")
         .current_dir(root)
+        .env("CARGO_HOME", home.path())
         .args(args)
         .output()
         .unwrap();
@@ -56,9 +47,9 @@ fn cargo(root: &Path, args: &[&str]) {
     );
 }
 
-/// The workspace members `cargo metadata` reports: package id to crate name.
-fn members(root: &Path) -> HashMap<String, String> {
-    let out = Command::new("cargo")
+fn members(root: &Path, env: &ProbeEnv) -> HashMap<String, String> {
+    let out = env
+        .command("cargo", root)
         .current_dir(root)
         .args([
             "metadata",
@@ -95,9 +86,20 @@ fn members(root: &Path) -> HashMap<String, String> {
         .collect()
 }
 
-/// What automatic narrowing selects for the workspace at `root`: `None` leaves
-/// `cargo test --workspace --locked` unchanged.
 fn selected(root: &Path) -> Option<BTreeMap<String, CargoTests>> {
+    let home = tempfile::tempdir().unwrap();
+    let env = ProbeEnv::from_managed_overrides([(
+        "CARGO_HOME".to_owned(),
+        home.path().to_str().unwrap().to_owned(),
+    )]);
+    selected_with_probe(root, &env)
+}
+
+fn selected_with_probe(root: &Path, env: &ProbeEnv) -> Option<BTreeMap<String, CargoTests>> {
+    selection(root, env).map(|selection| selection.packages)
+}
+
+fn selection(root: &Path, env: &ProbeEnv) -> Option<CargoSelection> {
     let abs = AbsoluteSystemPathBuf::try_from(root).unwrap();
     let scm = SCM::new(&abs);
     let packages = Packages::default();
@@ -113,17 +115,15 @@ fn selected(root: &Path) -> Option<BTreeMap<String, CargoTests>> {
     };
     affected_cargo_packages(
         &repo,
-        &members(root),
+        &members(root, env),
+        &[],
         Some("HEAD".to_owned()),
         None,
-        &turborepo_repository::toolchain::ProbeEnv::default(),
+        env,
     )
     .unwrap()
-    .map(|selection| selection.packages)
 }
 
-/// The committed workspace: `app` depends on `lib-a`, whose manifest is
-/// `lib_a_toml`.
 fn workspace(root: &Path, lib_a_toml: &str) {
     write(root, "turbo.json", "{\"tasks\":{\"test\":{}}}\n");
     write(
@@ -157,7 +157,6 @@ fn commit(root: &Path, message: &str) {
     git(root, &["commit", "-qm", message]);
 }
 
-/// Commits the current tree, then modifies `rel`.
 fn change(root: &Path, rel: &str, text: &str) {
     let before = std::fs::read_to_string(root.join(rel)).unwrap();
     write(root, rel, &format!("{before}{text}"));
@@ -169,11 +168,8 @@ fn temp_repo() -> (tempfile::TempDir, std::path::PathBuf) {
     (tmp, root)
 }
 
-/// `rel` under `crates/`, as a target path from a `crates/<member>` package.
 fn sibling_path(root: &Path, rel: &str, absolute: bool) -> String {
     if absolute {
-        // The path is interpolated into a TOML double-quoted string, where a
-        // backslash starts an escape. Double it so Windows paths stay paths.
         root.join("crates")
             .join(rel)
             .display()
@@ -332,6 +328,514 @@ fn changing_a_members_features_also_selects_other_consumers() {
 }
 
 #[test]
+fn caller_locations_in_another_module_keep_the_call_site_live() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let source = "mod helper; pub fn greeting() -> u32 { helper::here() }\n";
+    write(&root, "crates/lib-a/src/lib.rs", source);
+    write(
+        &root,
+        "crates/lib-a/src/helper.rs",
+        "#[track_caller] pub fn here() -> u32 { std::panic::Location::caller().line() }\n",
+    );
+    commit(&root, "base");
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        &format!("// shift the call\n{source}"),
+    );
+    assert_eq!(
+        selected(&root).unwrap().into_keys().collect::<Vec<_>>(),
+        ["app", "lib-a"]
+    );
+}
+
+#[test]
+fn a_dependency_can_observe_the_callers_position() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nhelper={path='.\
+         ./helper'}\n",
+    );
+    write(
+        &root,
+        "crates/helper/Cargo.toml",
+        "[package]\nname='helper'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        &root,
+        "crates/helper/src/lib.rs",
+        "mod inner; pub use inner::here;\n",
+    );
+    write(
+        &root,
+        "crates/helper/src/inner.rs",
+        "#[track_caller] pub const fn here() -> u32 { std::panic::Location::caller().line() }\n",
+    );
+    let source = "pub fn greeting() -> u32 { helper::here() }\n";
+    write(&root, "crates/lib-a/src/lib.rs", source);
+    write(
+        &root,
+        "crates/app/src/main.rs",
+        "fn main() {} #[test] fn line() { assert_eq!(lib_a::greeting(), 1); }\n",
+    );
+    commit(&root, "base");
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        &format!("// shift\n{source}"),
+    );
+    assert!(selected(&root).unwrap().contains_key("app"));
+}
+
+#[test]
+fn a_sibling_module_can_install_the_consumers_panic_hook() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let source = "pub fn div(a: u32, b: u32) -> u32 { a / b }\n";
+    write(&root, "crates/lib-a/src/lib.rs", source);
+    write(
+        &root,
+        "crates/app/src/main.rs",
+        r#"mod hooks; fn main() {}
+        #[test] fn check() { assert_eq!(hooks::line(|| lib_a::div(1, 0)), 1); }"#,
+    );
+    write(
+        &root,
+        "crates/app/src/hooks.rs",
+        r#"use std::panic as p; pub fn line(f: fn() -> u32) -> u32 {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let old = std::panic::take_hook();
+        p::set_hook(Box::new(move |info| tx.send(info.location().unwrap().line()).unwrap()));
+        let _ = std::panic::catch_unwind(f);
+        p::set_hook(old);
+        rx.try_recv().unwrap()
+    }"#,
+    );
+    commit(&root, "base");
+    write(&root, "crates/lib-a/src/lib.rs", &format!("\n{source}"));
+    assert!(selected(&root).unwrap().contains_key("app"));
+}
+
+#[test]
+fn computed_source_readers_see_test_scoped_paths_and_directories() {
+    for body in [
+        r#"fn bytes(p: &str) -> String { std::fs::read_to_string(p).unwrap() }
+        #[test] fn check() { assert!(!bytes("src/lib.rs").contains("FORBIDDEN")); }"#,
+        r#"fn check_dir(dir: &str) {
+            for file in std::fs::read_dir(dir).unwrap() {
+                let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+                assert!(!text.contains("FORBIDDEN"));
+            }
+        }
+        #[test] fn check() { check_dir("src"); }"#,
+    ] {
+        let (_tmp, root) = temp_repo();
+        workspace(
+            &root,
+            "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        write(&root, "crates/lib-a/src/lib.rs", "pub fn greeting() {}\n");
+        write(&root, "crates/lib-a/tests/reader.rs", body);
+        commit(&root, "base");
+        change(&root, "crates/lib-a/src/lib.rs", "// FORBIDDEN\n");
+        assert!(selected(&root).unwrap().contains_key("lib-a"), "{body}");
+    }
+}
+
+#[test]
+fn computed_directory_reads_in_a_library_keep_its_integration_test() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        r#"pub fn greeting() { check_dir("src"); }
+        fn check_dir(dir: &str) {
+            for file in std::fs::read_dir(dir).unwrap() {
+                let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+                assert!(!text.contains("FORBIDDEN"));
+            }
+        }"#,
+    );
+    write(
+        &root,
+        "crates/lib-a/tests/check.rs",
+        "#[test] fn check() { lib_a::greeting(); }",
+    );
+    commit(&root, "base");
+    change(&root, "crates/lib-a/src/lib.rs", "\n// FORBIDDEN\n");
+    assert!(selected(&root).unwrap().contains_key("lib-a"));
+}
+
+#[test]
+fn a_workspace_macro_can_override_a_familiar_derive_name() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nserde={path='..\
+         /derive'}\n",
+    );
+    write(
+        &root,
+        "crates/derive/Cargo.toml",
+        "[package]\nname='serde'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n",
+    );
+    write(
+        &root,
+        "crates/derive/src/lib.rs",
+        r#"extern crate proc_macro;
+        use proc_macro::TokenStream;
+        #[proc_macro_derive(Serialize)]
+        pub fn derive(input: TokenStream) -> TokenStream {
+            format!("impl Value {{ pub const DOC: bool = {}; }}", input.to_string().contains("old")).parse().unwrap()
+        }"#,
+    );
+    let code = "use serde::Serialize;\n/// old\n#[derive(Serialize)] pub struct Value;\npub fn \
+                greeting() -> bool { Value::DOC }\n";
+    write(&root, "crates/lib-a/src/lib.rs", code);
+    write(
+        &root,
+        "crates/app/src/main.rs",
+        "fn main() {} #[test] fn docs() { assert!(lib_a::greeting()); }\n",
+    );
+    commit(&root, "base");
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        &code.replace("old", "new"),
+    );
+    assert!(selected(&root).unwrap().contains_key("app"));
+}
+
+#[test]
+fn cargo_documentation_lints_keep_removed_docs() {
+    for (manifest, workspace_lints) in [
+        ("[lints.rust]\nmissing_docs='deny'\n", ""),
+        (
+            "[lints]\nworkspace=true\n",
+            "[workspace.lints.rust]\nmissing_docs={level='forbid'}\n",
+        ),
+    ] {
+        let (_tmp, root) = temp_repo();
+        workspace(
+            &root,
+            &format!("[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n{manifest}"),
+        );
+        change(&root, "Cargo.toml", workspace_lints);
+        let code =
+            "//! Crate docs.\n/// API docs\npub fn greeting() { helper(); } fn helper() {}\n";
+        write(&root, "crates/lib-a/src/lib.rs", code);
+        commit(&root, "base");
+        write(
+            &root,
+            "crates/lib-a/src/lib.rs",
+            &code.replace("/// API docs\n", ""),
+        );
+        assert!(selected(&root).unwrap().contains_key("lib-a"), "{manifest}");
+    }
+}
+
+#[test]
+fn cargo_home_and_parent_configs_can_deny_docs() {
+    let (_tmp, parent) = temp_repo();
+    let root = parent.join("workspace");
+    let home = parent.join("cargo-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let env = ProbeEnv::from_managed_overrides([(
+        "CARGO_HOME".to_owned(),
+        home.to_str().unwrap().to_owned(),
+    )]);
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        "//! Crate.\nmod api; pub use api::greeting;\n",
+    );
+    let code = "pub fn greeting() { helper(); } fn helper() {}\n";
+    write(
+        &root,
+        "crates/lib-a/src/api.rs",
+        &format!("/// API docs\n{code}"),
+    );
+    commit(&root, "base");
+    write(&root, "crates/lib-a/src/api.rs", code);
+    assert_eq!(selected_with_probe(&root, &env), Some(BTreeMap::new()));
+    for path in ["cargo-home/config.toml", ".cargo/config"] {
+        write(&parent, path, "[build]\nrustflags=['-D', 'missing-docs']\n");
+        assert!(
+            selected_with_probe(&root, &env)
+                .unwrap()
+                .contains_key("lib-a"),
+            "{path}"
+        );
+        std::fs::remove_file(parent.join(path)).unwrap();
+    }
+}
+
+#[test]
+fn cargo_rustflags_can_deny_missing_docs() {
+    for (path, config) in [
+        (
+            ".cargo/config.toml",
+            r#"[build]
+rustflags = ["-D", "missing-docs"]"#,
+        ),
+        (
+            ".cargo/config",
+            r#"[target.'cfg(unix)']
+rustflags = "--deny=missing_docs""#,
+        ),
+    ] {
+        let (_tmp, root) = temp_repo();
+        workspace(
+            &root,
+            "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        write(&root, path, config);
+        write(
+            &root,
+            "crates/lib-a/src/lib.rs",
+            "//! Crate.\nmod api; pub use api::greeting;\n",
+        );
+        let code = "pub fn greeting() { helper(); } fn helper() {}\n";
+        write(
+            &root,
+            "crates/lib-a/src/api.rs",
+            &format!("/// API docs\n{code}"),
+        );
+        commit(&root, "base");
+        write(&root, "crates/lib-a/src/api.rs", code);
+        assert!(selected(&root).unwrap().contains_key("lib-a"), "{config}");
+    }
+}
+
+#[test]
+fn cargo_and_source_lint_levels_apply_together() {
+    for (manifest, source) in [
+        ("missing_docs='warn'", "#![deny(warnings)]"),
+        ("warnings='forbid'", "#![warn(missing_docs)]"),
+    ] {
+        let (_tmp, root) = temp_repo();
+        workspace(
+            &root,
+            "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        change(
+            &root,
+            "crates/lib-a/Cargo.toml",
+            &format!("[lints.rust]\n{manifest}\n"),
+        );
+        write(
+            &root,
+            "crates/lib-a/src/lib.rs",
+            &format!("//! Crate.\n{source}\nmod api; pub use api::greeting;\n"),
+        );
+        let code = "pub fn greeting() { helper(); } fn helper() {}\n";
+        write(
+            &root,
+            "crates/lib-a/src/api.rs",
+            &format!("/// API docs\n{code}"),
+        );
+        commit(&root, "base");
+        write(&root, "crates/lib-a/src/api.rs", code);
+        assert!(
+            selected(&root).unwrap().contains_key("lib-a"),
+            "{manifest}: {source}"
+        );
+    }
+}
+
+#[test]
+fn public_wrapper_forwards_caller_location_to_restricted_helper() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nhelper={path='.\
+         ./helper'}\n",
+    );
+    write(
+        &root,
+        "crates/helper/Cargo.toml",
+        "[package]\nname='helper'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        &root,
+        "crates/helper/src/lib.rs",
+        "mod inner; #[track_caller] pub fn here() -> u32 { inner::here() }\n",
+    );
+    write(
+        &root,
+        "crates/helper/src/inner.rs",
+        "#[track_caller] pub(super) fn here() -> u32 { std::panic::Location::caller().line() }\n",
+    );
+    let source = "pub fn greeting() -> u32 { helper::here() }\n";
+    write(&root, "crates/lib-a/src/lib.rs", source);
+    commit(&root, "base");
+    write(&root, "crates/lib-a/src/lib.rs", &format!("\n{source}"));
+    assert!(selected(&root).unwrap().contains_key("app"));
+}
+
+#[test]
+fn remapped_sibling_does_not_prove_a_derive_is_builtin() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        r#"#[path="other.rs"] mod names;
+        #[path="names.rs"] mod other;
+        mod item; pub fn greeting() {}"#,
+    );
+    write(&root, "crates/lib-a/src/names.rs", "pub enum Debug { A }\n");
+    write(
+        &root,
+        "crates/lib-a/src/other.rs",
+        "pub use custom::Debug;\n",
+    );
+    let code = "use super::names::Debug;\n/// old\n#[derive(Debug)] pub struct Value;\n";
+    write(&root, "crates/lib-a/src/item.rs", code);
+    commit(&root, "base");
+    write(
+        &root,
+        "crates/lib-a/src/item.rs",
+        &code.replace("old", "new"),
+    );
+    assert!(selected(&root).unwrap().contains_key("lib-a"));
+}
+
+#[test]
+fn missing_docs_in_a_submodule_can_break_the_build() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        "//! Crate.\n#![deny(missing_docs)]\nmod api; pub use api::greeting;\n",
+    );
+    let code = "pub fn greeting() { helper(); } fn helper() {}\n";
+    write(
+        &root,
+        "crates/lib-a/src/api.rs",
+        &format!("/// API docs\n{code}"),
+    );
+    commit(&root, "base");
+    write(&root, "crates/lib-a/src/api.rs", code);
+    assert!(selected(&root).unwrap().contains_key("lib-a"));
+}
+
+#[test]
+fn directory_names_and_test_membership_are_not_source_byte_reads() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(&root, "crates/lib-a/src/lib.rs", "pub fn greeting() {}\n");
+    let target = "crates/lib-a/tests/store/main.rs";
+    let test = "#[test] fn example() { assert_eq!(format!(\"{}\", 42), \"42\"); }\n";
+    write(&root, target, &format!("//! A store test.\n{test}"));
+    write(
+        &root,
+        "crates/app/src/main.rs",
+        r#"fn main() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let _ = std::fs::read_to_string(root.join(std::env::var("SETTINGS").unwrap()));
+    }"#,
+    );
+    commit(&root, "base");
+    write(&root, target, test);
+    assert_eq!(selected(&root), Some(BTreeMap::new()));
+    write(&root, target, &test.replace("42", "43"));
+    assert!(selected(&root).unwrap().contains_key("lib-a"));
+}
+
+#[test]
+fn source_text_edits_reach_byte_readers_but_not_linkers() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let lib = "crates/lib-a/src/lib.rs";
+    let app = "crates/app/src/main.rs";
+    write(&root, lib, "pub fn greeting() -> u32 { 1 }\n");
+    commit(&root, "base");
+    change(&root, lib, "// prose\n");
+    assert_eq!(selected(&root), Some(BTreeMap::new()));
+    change(
+        &root,
+        app,
+        "#[test] fn value() { assert_eq!(lib_a::greeting(), 1); }\n",
+    );
+    let app_only = Some(BTreeMap::from([("app".to_owned(), CargoTests::Package)]));
+    assert_eq!(selected(&root), app_only);
+    change(
+        &root,
+        app,
+        r#"const INPUT: &str = include_str!("../../lib-a/src/lib.rs");"#,
+    );
+    commit(&root, "read the source as data");
+    change(&root, lib, "// more prose\n");
+    assert_eq!(selected(&root), app_only);
+    write(&root, lib, "pub fn greeting() -> u32 { 2 }\n");
+    assert_eq!(
+        selected(&root).unwrap().into_keys().collect::<Vec<_>>(),
+        ["app", "lib-a"]
+    );
+}
+
+#[test]
+fn a_moved_division_keeps_the_consumer_that_observes_panics() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let lib = "crates/lib-a/src/lib.rs";
+    let source = "pub fn div(a: u32, b: u32) -> u32 { a / b }\n";
+    write(&root, lib, source);
+    write(
+        &root,
+        "crates/app/src/main.rs",
+        r#"fn main() {}
+        #[test] fn location() {
+            let (send, recv) = std::sync::mpsc::channel();
+            let previous = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                send.send(info.location().unwrap().line()).unwrap();
+            }));
+            let result = std::panic::catch_unwind(|| lib_a::div(1, 0));
+            std::panic::set_hook(previous);
+            assert!(result.is_err());
+            assert_eq!(recv.try_recv().unwrap(), 1);
+        }"#,
+    );
+    commit(&root, "base");
+    write(&root, lib, &format!("\n{source}"));
+    assert!(selected(&root).unwrap().contains_key("app"));
+}
+
+#[test]
 fn an_example_does_not_disable_narrowing() {
     let (_tmp, root) = temp_repo();
     workspace(
@@ -345,7 +849,7 @@ fn an_example_does_not_disable_narrowing() {
     );
     write(&root, "crates/lib-a/examples/demo.rs", "fn main() {}\n");
     commit(&root, "base");
-    change(&root, "crates/lib-a/src/lib.rs", "// changed\n");
+    change(&root, "crates/lib-a/src/lib.rs", "const _: () = ();\n");
     assert_eq!(
         selected(&root),
         Some(BTreeMap::from([
@@ -424,6 +928,26 @@ fn a_test_only_edit_is_still_a_change_to_embedded_source_bytes() {
 }
 
 #[test]
+fn an_integration_test_can_read_the_library_source_it_links() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let file = "crates/lib-a/src/lib.rs";
+    let original = "pub fn greeting() {}\n#[cfg(test)] mod checks { fn old() {} }\n";
+    write(&root, file, original);
+    write(
+        &root,
+        "crates/lib-a/tests/source.rs",
+        r#"#[test] fn source() { assert!(include_str!("../src/lib.rs").contains("old")); }"#,
+    );
+    commit(&root, "base");
+    write(&root, file, &original.replace("old", "new"));
+    assert_eq!(selected(&root).unwrap()["lib-a"], CargoTests::Package);
+}
+
+#[test]
 fn test_only_source_readers_do_not_reach_their_consumers() {
     let (_tmp, root) = temp_repo();
     workspace(
@@ -460,6 +984,47 @@ fn test_only_source_readers_do_not_reach_their_consumers() {
 }
 
 #[test]
+fn comment_only_test_module_edits_keep_test_only_byte_readers_in_test_builds() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        &root,
+        "Cargo.toml",
+        "[workspace]\nmembers=['crates/*']\nresolver='2'\n",
+    );
+    write(
+        &root,
+        "crates/other/Cargo.toml",
+        "[package]\nname='other'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let file = "crates/other/src/lib.rs";
+    let original = "#[cfg(test)] mod checks { fn old() {} }\n";
+    write(&root, file, original);
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        r#"pub fn greeting() {}
+        #[cfg(test)] mod tests {
+            const SOURCE: &str = include_str!("../../other/src/lib.rs");
+        }"#,
+    );
+    commit(&root, "base");
+    write(
+        &root,
+        file,
+        "#[cfg(test)] mod checks { fn old() { /* prose */ } }\n",
+    );
+    assert_eq!(
+        selected(&root).unwrap().into_keys().collect::<Vec<_>>(),
+        ["lib-a", "other"],
+        "a byte reader in a test build must not seed production consumers"
+    );
+}
+
+#[test]
 fn a_library_without_a_test_harness_still_narrows_its_doctests() {
     let (_tmp, root) = temp_repo();
     workspace(
@@ -473,7 +1038,7 @@ fn a_library_without_a_test_harness_still_narrows_its_doctests() {
         "pub fn greeting() -> &'static str {\n    \"hello\"\n}\n",
     );
     commit(&root, "base");
-    change(&root, "crates/lib-a/src/lib.rs", "// changed\n");
+    change(&root, "crates/lib-a/src/lib.rs", "const _: () = ();\n");
     assert_eq!(
         selected(&root),
         Some(BTreeMap::from([
@@ -498,7 +1063,7 @@ fn a_non_doctestable_library_is_not_a_test_root() {
         "pub fn greeting() -> &'static str {\n    \"hello\"\n}\n",
     );
     commit(&root, "base");
-    change(&root, "crates/lib-a/src/lib.rs", "// changed\n");
+    change(&root, "crates/lib-a/src/lib.rs", "const _: () = ();\n");
     assert_eq!(
         selected(&root),
         Some(BTreeMap::from([("app".to_owned(), CargoTests::Package)])),
@@ -520,7 +1085,7 @@ fn a_proc_macro_library_keeps_its_doctests() {
         "pub fn greeting() -> &'static str {\n    \"hello\"\n}\n",
     );
     commit(&root, "base");
-    change(&root, "crates/lib-a/src/lib.rs", "// changed\n");
+    change(&root, "crates/lib-a/src/lib.rs", "const _: () = ();\n");
     assert_eq!(
         selected(&root),
         Some(BTreeMap::from([
@@ -597,7 +1162,7 @@ fn a_sibling_lib_root_runs_the_whole_workspace_test() {
             commit(&root, "base");
             for (rel, text) in [
                 (".config/nextest.toml", "# changed\n"),
-                ("crates/shared/src/helper.rs", "// changed\n"),
+                ("crates/shared/src/helper.rs", "const _: () = ();\n"),
             ] {
                 change(&root, rel, text);
                 assert_eq!(
@@ -643,8 +1208,8 @@ fn a_sibling_test_root_runs_the_whole_workspace_test() {
         commit(&root, "base");
         for (rel, text) in [
             (".config/nextest.toml", "# changed\n"),
-            ("crates/shared/tests/common/mod.rs", "// changed\n"),
-            ("crates/lib-a/src/lib.rs", "// changed\n"),
+            ("crates/shared/tests/common/mod.rs", "const _: () = ();\n"),
+            ("crates/lib-a/src/lib.rs", "const _: () = ();\n"),
         ] {
             change(&root, rel, text);
             assert_eq!(
@@ -655,4 +1220,562 @@ fn a_sibling_test_root_runs_the_whole_workspace_test() {
             git(&root, &["checkout", "--", rel]);
         }
     }
+}
+
+#[test]
+fn function_filters_follow_modules_and_cross_crate_aliases() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        "mod words; pub use words::greeting as hello;\n",
+    );
+    let words = "crates/lib-a/src/words.rs";
+    write(&root, words, "pub fn greeting() -> u32 { 1 }\n");
+    write(
+        &root,
+        "crates/app/src/main.rs",
+        "fn main() { lib_a::hello(); }\n",
+    );
+    write(
+        &root,
+        "crates/app/tests/check.rs",
+        r#"
+        use lib_a::hello as message;
+        #[test] fn changed() { message(); }
+        #[test] fn unrelated() { 4; }
+    "#,
+    );
+    commit(&root, "base");
+    write(&root, words, "pub fn greeting() -> u32 { 2 }\n");
+    let env = ProbeEnv::from_managed_overrides([(
+        "CARGO_HOME".to_owned(),
+        _tmp.path().to_str().unwrap().to_owned(),
+    )]);
+    let plan = selection(&root, &env).unwrap();
+    assert_eq!(plan.skip_exact, ["unrelated".to_owned()].into(), "{plan:?}");
+    write(&root, words, "pub fn greeting() -> u64 { 2 }\n");
+    assert!(selection(&root, &env).unwrap().skip_exact.is_empty());
+}
+
+#[test]
+fn out_of_line_cfg_test_inherent_methods_do_not_skip_downstream_consumers() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    let library = r#"pub trait Make {
+    fn make(&self) -> Db;
+}
+pub struct Db;
+pub struct Other;
+impl Make for Db {
+    fn make(&self) -> Db { Db }
+}
+impl Db {
+    pub fn check(&self) -> u32 { 1 }
+}
+#[cfg(test)] mod tests;
+"#;
+    write(&root, "crates/lib-a/src/lib.rs", library);
+    write(
+        &root,
+        "crates/lib-a/src/tests.rs",
+        r#"use super::{Db, Other};
+impl Db {
+    pub fn make(_db: &Db) -> Other { Other }
+}
+impl Other {
+    pub fn check(&self) -> u32 { 0 }
+}
+"#,
+    );
+    let path = "crates/app/tests/usage.rs";
+    write(
+        &root,
+        path,
+        r#"use lib_a::{Db, Make};
+#[test] fn direct() { Db.check(); }
+#[test] fn affected() { Db::make(&Db).check(); }
+#[test] fn unrelated() { 4; }
+"#,
+    );
+    commit(&root, "base");
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        &library.replace("{ 1 }", "{ 2 }"),
+    );
+    let env = ProbeEnv::from_managed_overrides([(
+        "CARGO_HOME".to_owned(),
+        _tmp.path().to_str().unwrap().to_owned(),
+    )]);
+    let plan = selection(&root, &env).expect("expected exact selection");
+    assert!(
+        !plan.skip_exact.contains("affected"),
+        "downstream test must not follow a cfg(test) inherent method: {plan:?}"
+    );
+    assert!(
+        !plan.skip_exact.contains("direct"),
+        "direct test reaches the edited method: {plan:?}"
+    );
+    assert!(plan.skip_exact.contains("unrelated"), "{plan:?}");
+}
+
+#[test]
+fn isolated_test_body_edits_do_not_skip_module_imported_source_readers() {
+    for (import, validator) in [
+        (
+            "use std::fs::read;",
+            r#"let source = read("tests/prices.rs").unwrap();
+    assert!(String::from_utf8(source).unwrap().contains("BASE"));"#,
+        ),
+        (
+            "use std::fs::read as read_source;",
+            r#"let source = read_source("tests/prices.rs").unwrap();
+    assert!(String::from_utf8(source).unwrap().contains("BASE"));"#,
+        ),
+        (
+            "use std::fs::OpenOptions; use std::io::Read;",
+            r#"let mut source = Vec::new();
+    OpenOptions::new()
+        .read(true)
+        .open("tests/prices.rs")
+        .unwrap()
+        .read_to_end(&mut source)
+        .unwrap();
+    assert!(String::from_utf8(source).unwrap().contains("BASE"));"#,
+        ),
+        (
+            "use std::{fs::File, io::Read};",
+            r#"let mut source = Vec::new();
+    File::open("tests/prices.rs")
+        .unwrap()
+        .read_to_end(&mut source)
+        .unwrap();
+    assert!(String::from_utf8(source).unwrap().contains("BASE"));"#,
+        ),
+        (
+            "type Source = std::fs::File; use std::io::Read;",
+            r#"let mut source = Vec::new();
+    Source::open("tests/prices.rs")
+        .unwrap()
+        .read_to_end(&mut source)
+        .unwrap();
+    assert!(String::from_utf8(source).unwrap().contains("BASE"));"#,
+        ),
+        (
+            "use std::fs::File as FileAlias; type Source = FileAlias; use std::io::Read;",
+            r#"let mut source = Vec::new();
+    Source::open("tests/prices.rs")
+        .unwrap()
+        .read_to_end(&mut source)
+        .unwrap();
+    assert!(String::from_utf8(source).unwrap().contains("BASE"));"#,
+        ),
+        (
+            "use std::fs::read_dir; const DIR: &str = \"tests\";",
+            r#"let entries = read_dir(DIR).unwrap();
+    assert!(entries.count() > 0);"#,
+        ),
+        (
+            "use std::fs as f; use f::OpenOptions as Options; use std::io::Read;",
+            r#"let mut source = Vec::new();
+    Options::new()
+        .read(true)
+        .open("tests/prices.rs")
+        .unwrap()
+        .read_to_end(&mut source)
+        .unwrap();
+    assert!(String::from_utf8(source).unwrap().contains("BASE"));"#,
+        ),
+    ] {
+        let (tmp, root) = temp_repo();
+        workspace(
+            &root,
+            "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+        );
+        write(&root, "crates/lib-a/src/lib.rs", "pub fn greeting() {}\n");
+        write(
+            &root,
+            "crates/app/src/lib.rs",
+            "//! Documentation.\n#[derive(Debug)] pub struct Item;\n",
+        );
+        let path = "crates/app/tests/prices.rs";
+        let source = format!(
+            r#"{import}
+const BASE: &str = "abc";
+#[test] fn changed() {{ assert_eq!(BASE.len(), 3); }}
+#[test] fn validates_source() {{
+    {validator}
+}}
+#[test] fn unrelated() {{ 4; }}
+#[test] fn also_affected() {{ changed(); }}
+"#
+        );
+        write(&root, path, &source);
+        commit(&root, "integration suite");
+        write(&root, path, &source.replace("len(), 3", "len(), 4"));
+        let env = ProbeEnv::from_managed_overrides([(
+            "CARGO_HOME".to_owned(),
+            tmp.path().to_str().unwrap().to_owned(),
+        )]);
+        let plan = selection(&root, &env).unwrap();
+        assert_eq!(
+            plan.packages,
+            BTreeMap::from([(
+                "app".into(),
+                CargoTests::Integration(["prices".to_owned()].into())
+            )]),
+            "{import}"
+        );
+        assert_eq!(
+            plan.skip_exact,
+            ["unrelated".to_owned()].into(),
+            "{import}: {plan:?}"
+        );
+        assert!(plan.harness_names.is_some(), "{import}");
+    }
+}
+
+#[test]
+fn isolated_test_body_edits_preserve_imported_source_validators() {
+    let (tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        r#"pub fn greeting() {}
+pub fn check_source() {
+    let _ = std::fs::read_to_string(std::env::var("SOURCE_FILE").unwrap());
+}
+"#,
+    );
+    write(
+        &root,
+        "crates/app/src/lib.rs",
+        "//! Documentation.\n#[derive(Debug)] pub struct Item;\n",
+    );
+    let path = "crates/app/tests/prices.rs";
+    let source = r#"use lib_a::check_source;
+const BASE: &str = "abc";
+#[test] fn changed() { assert_eq!(1, 1); }
+#[test] fn validates() { check_source(); }
+#[test] fn unrelated() { 4; }
+"#;
+    write(&root, path, source);
+    commit(&root, "imported source validator");
+    write(&root, path, &source.replace("1, 1", "1, 2"));
+    let env = ProbeEnv::from_managed_overrides([(
+        "CARGO_HOME".to_owned(),
+        tmp.path().to_str().unwrap().to_owned(),
+    )]);
+    let plan = selection(&root, &env).unwrap();
+    assert_eq!(
+        plan.packages,
+        BTreeMap::from([(
+            "app".into(),
+            CargoTests::Integration(["prices".to_owned()].into())
+        )]),
+        "{plan:?}"
+    );
+    assert_eq!(
+        plan.skip_exact,
+        ["unrelated".to_owned()].into(),
+        "imported validator must stay selected: {plan:?}"
+    );
+    assert!(plan.harness_names.is_some());
+}
+
+#[test]
+fn integration_test_edits_do_not_require_parsing_uninvoked_library_harnesses() {
+    let (tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    write(&root, "crates/lib-a/src/lib.rs", "pub fn greeting() {}\n");
+    write(
+        &root,
+        "crates/app/src/lib.rs",
+        "//! Documentation.\n#[derive(Debug)] pub struct Item;\n",
+    );
+    let path = "crates/app/tests/prices.rs";
+    let source = r#"const BASE: &str = "abc";
+#[test] fn changed() { assert_eq!(BASE.len(), 3); }
+#[test] fn unrelated() { 4; }
+#[test] fn also_affected() { changed(); }
+"#;
+    write(&root, path, source);
+    commit(&root, "integration suite");
+    write(&root, path, &source.replace("len(), 3", "len(), 4"));
+    let env = ProbeEnv::from_managed_overrides([(
+        "CARGO_HOME".to_owned(),
+        tmp.path().to_str().unwrap().to_owned(),
+    )]);
+    let plan = selection(&root, &env).unwrap();
+    assert_eq!(
+        plan.packages,
+        BTreeMap::from([(
+            "app".into(),
+            CargoTests::Integration(["prices".to_owned()].into())
+        )])
+    );
+    assert_eq!(plan.skip_exact, ["unrelated".to_owned()].into(), "{plan:?}");
+    assert!(plan.harness_names.is_some());
+}
+
+#[test]
+fn integration_test_body_edits_still_select_source_readers() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    write(&root, "crates/lib-a/src/lib.rs", "pub fn greeting() {}\n");
+    let path = "crates/lib-a/tests/prices.rs";
+    let source = "#[test] fn price() { assert_eq!(1, 1); }\n";
+    write(&root, path, source);
+    write(
+        &root,
+        "crates/app/tests/reader.rs",
+        r#"#[test] fn reads() { assert!(include_str!("../../lib-a/tests/prices.rs").contains("1, 1")); }"#,
+    );
+    commit(&root, "test source reader");
+    write(&root, path, &source.replace("1, 1", "2, 2"));
+    let selected = selected(&root).unwrap();
+    assert!(selected.contains_key("lib-a"), "{selected:?}");
+    assert!(selected.contains_key("app"), "{selected:?}");
+}
+
+#[test]
+fn module_imported_read_aliases_disable_fixture_exemptions() {
+    let (tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    write(&root, "crates/lib-a/src/lib.rs", "pub fn greeting() {}\n");
+    write(&root, "crates/lib-a/fixture.txt", "data\n");
+    let path = "crates/lib-a/tests/reads.rs";
+    let source = r#"use std::fs::read as read_file;
+
+#[test] fn edited() { assert_eq!(1, 1); }
+#[test] fn fixture_reader() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+}
+#[test] fn aliased_source_reader() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reads.rs");
+    let _ = read_file(&source).unwrap();
+}
+#[test] fn unrelated() {}
+"#;
+    write(&root, path, source);
+    commit(&root, "fixture alias suite");
+    write(&root, path, &source.replace("1, 1", "2, 1"));
+    let env = ProbeEnv::from_managed_overrides([(
+        "CARGO_HOME".to_owned(),
+        tmp.path().to_str().unwrap().to_owned(),
+    )]);
+    let plan = selection(&root, &env).expect("expected exact selection");
+    assert!(
+        !plan.skip_exact.contains("aliased_source_reader"),
+        "{plan:?}"
+    );
+    assert!(plan.skip_exact.contains("fixture_reader"), "{plan:?}");
+    assert!(plan.skip_exact.contains("unrelated"), "{plan:?}");
+}
+
+#[test]
+fn child_module_read_alias_disables_fixture_exemptions() {
+    let (tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    write(&root, "crates/lib-a/src/lib.rs", "pub fn greeting() {}\n");
+    write(&root, "crates/lib-a/fixture.txt", "data\n");
+    write(
+        &root,
+        "crates/lib-a/tests/child.rs",
+        "pub use std::fs::read_to_string as load;\n",
+    );
+    let path = "crates/lib-a/tests/reads.rs";
+    let source = r#"mod child;
+use child::load;
+
+#[test] fn edited() { assert_eq!(1, 1); }
+#[test] fn fixture_reader() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+}
+#[test] fn child_source_validator() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reads.rs");
+    let _ = load(&source).unwrap();
+}
+#[test] fn unrelated() {}
+"#;
+    write(&root, path, source);
+    commit(&root, "child fixture alias suite");
+    write(&root, path, &source.replace("1, 1", "2, 1"));
+    let env = ProbeEnv::from_managed_overrides([(
+        "CARGO_HOME".to_owned(),
+        tmp.path().to_str().unwrap().to_owned(),
+    )]);
+    let plan = selection(&root, &env).expect("expected exact selection");
+    assert!(
+        !plan.skip_exact.contains("child_source_validator"),
+        "{plan:?}"
+    );
+    assert!(plan.skip_exact.contains("fixture_reader"), "{plan:?}");
+    assert!(plan.skip_exact.contains("unrelated"), "{plan:?}");
+}
+
+#[test]
+fn child_module_allowlisted_join_reexport_disables_fixture_exemptions() {
+    let (tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        "pub fn check_source() {\n    let _ = \
+         std::fs::read_to_string(std::env::var(\"SOURCE_FILE\").unwrap());\n}\n",
+    );
+    write(&root, "crates/lib-a/fixture.txt", "data\n");
+    write(
+        &root,
+        "crates/lib-a/tests/child.rs",
+        "pub use lib_a::check_source as join;\n",
+    );
+    let path = "crates/lib-a/tests/reads.rs";
+    let source = r#"mod child;
+use child::join;
+
+#[test] fn edited() { assert_eq!(1, 1); }
+#[test] fn fixture_reader() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+}
+#[test] fn child_source_validator() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+    let _ = join();
+}
+#[test] fn unrelated() {}
+"#;
+    write(&root, path, source);
+    commit(&root, "child allowlisted reexport suite");
+    write(&root, path, &source.replace("1, 1", "2, 1"));
+    let env = ProbeEnv::from_managed_overrides([(
+        "CARGO_HOME".to_owned(),
+        tmp.path().to_str().unwrap().to_owned(),
+    )]);
+    let plan = selection(&root, &env).expect("expected exact selection");
+    assert!(
+        !plan.skip_exact.contains("child_source_validator"),
+        "{plan:?}"
+    );
+    assert!(plan.skip_exact.contains("fixture_reader"), "{plan:?}");
+    assert!(plan.skip_exact.contains("unrelated"), "{plan:?}");
+}
+
+#[test]
+fn child_module_constructor_reexport_disables_fixture_exemptions() {
+    let (tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        "pub fn check_source() {\n    let _ = \
+         std::fs::read_to_string(std::env::var(\"SOURCE_FILE\").unwrap());\n}\n",
+    );
+    write(&root, "crates/lib-a/fixture.txt", "data\n");
+    write(
+        &root,
+        "crates/lib-a/tests/child.rs",
+        "pub mod path { pub mod Path { pub use lib_a::check_source as from; } }\n",
+    );
+    let path = "crates/lib-a/tests/reads.rs";
+    let source = r#"mod child;
+use child::path;
+
+#[test] fn edited() { assert_eq!(1, 1); }
+#[test] fn fixture_reader() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+}
+#[test] fn child_source_validator() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixture.txt");
+    let _ = std::fs::read_to_string(&fixture).unwrap();
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reads.rs");
+    let _ = path::Path::from(&source);
+}
+#[test] fn unrelated() {}
+"#;
+    write(&root, path, source);
+    commit(&root, "constructor reexport suite");
+    write(&root, path, &source.replace("1, 1", "2, 1"));
+    let env = ProbeEnv::from_managed_overrides([(
+        "CARGO_HOME".to_owned(),
+        tmp.path().to_str().unwrap().to_owned(),
+    )]);
+    let plan = selection(&root, &env).expect("expected exact selection");
+    assert!(
+        !plan.skip_exact.contains("child_source_validator"),
+        "{plan:?}"
+    );
+    assert!(plan.skip_exact.contains("fixture_reader"), "{plan:?}");
+    assert!(plan.skip_exact.contains("unrelated"), "{plan:?}");
+}
+
+#[test]
+fn integration_test_body_edits_preserve_constant_directory_readers() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    write(&root, "crates/lib-a/src/lib.rs", "pub fn greeting() {}\n");
+    let path = "crates/lib-a/tests/prices.rs";
+    let source = "#[test] fn price() { assert_eq!(1, 1); }\n";
+    write(&root, path, source);
+    write(
+        &root,
+        "crates/app/tests/reader.rs",
+        r#"const DIR: &str = "../lib-a/tests";
+#[test] fn reads() {
+    for file in std::fs::read_dir(DIR).unwrap() {
+        let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+        assert!(!text.is_empty());
+    }
+}
+"#,
+    );
+    commit(&root, "test directory reader");
+    write(&root, path, &source.replace("1, 1", "2, 2"));
+    let selected = selected(&root).unwrap();
+    assert!(selected.contains_key("lib-a"), "{selected:?}");
+    assert!(
+        selected.contains_key("app"),
+        "directory reader with a constant path must not be skipped: {selected:?}"
+    );
 }

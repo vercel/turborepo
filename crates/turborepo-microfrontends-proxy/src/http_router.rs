@@ -30,8 +30,8 @@ struct TrieNode {
     exact_children: HashMap<Arc<str>, TrieNode>,
     param_child: Option<Box<TrieNode>>,
     excluded_param_children: Vec<(Vec<Arc<str>>, TrieNode)>,
-    wildcard_match: Option<usize>,      // for * (zero or more)
-    wildcard_plus_match: Option<usize>, // for + (one or more)
+    wildcard_match: Option<usize>,
+    wildcard_plus_match: Option<usize>,
     terminal_match: Option<usize>,
 }
 
@@ -52,8 +52,8 @@ enum Segment {
     Exact(Arc<str>),
     Param,
     ParamExcluding(Vec<Arc<str>>),
-    Wildcard,     // matches zero or more segments (*)
-    WildcardPlus, // matches one or more segments (+)
+    Wildcard,
+    WildcardPlus,
 }
 
 impl Router {
@@ -71,7 +71,6 @@ impl Router {
                 )
             })?;
 
-            // Validate port for security (SSRF prevention)
             validate_port(port)
                 .map_err(|e| format!("Invalid port {port} for application '{app_name}': {e}"))?;
 
@@ -145,7 +144,6 @@ impl Router {
     }
 
     pub fn match_route(&self, path: &str) -> RouteMatch {
-        // Normalize path: strip leading and trailing slashes
         let mut path = path;
         while let Some(stripped) = path.strip_prefix('/') {
             path = stripped;
@@ -219,7 +217,6 @@ impl TrieNode {
 
     fn lookup(&self, segments: &[&str]) -> Option<usize> {
         if segments.is_empty() {
-            // Wildcard * matches zero segments, but + does not
             return self.terminal_match.or(self.wildcard_match);
         }
 
@@ -245,7 +242,6 @@ impl TrieNode {
             return Some(app_idx);
         }
 
-        // Both * and + match one or more segments
         if let Some(app_idx) = self.wildcard_match.or(self.wildcard_plus_match) {
             return Some(app_idx);
         }
@@ -256,13 +252,10 @@ impl TrieNode {
 
 /// Validates a path expression according to the rules from https://github.com/pillarjs/path-to-regexp
 fn validate_path_expression(path: &str) -> Result<(), String> {
-    // Check for optional paths syntax (not supported)
     if path.contains('{') && !path.contains("\\{") {
         return Err(format!("Optional paths are not supported: {path}"));
     }
 
-    // Check for unescaped ? (optional modifier, not supported)
-    // We need to detect ? that's not preceded by \ or (
     let mut prev_char: Option<char> = None;
     for ch in path.chars() {
         if ch == '?' {
@@ -275,14 +268,11 @@ fn validate_path_expression(path: &str) -> Result<(), String> {
         prev_char = Some(ch);
     }
 
-    // Check for multiple wildcards per path segment
-    // Split by / and check each segment for multiple unescaped :
     for segment in path.split('/') {
         let mut colon_count = 0;
         let mut prev_char: Option<char> = None;
         for ch in segment.chars() {
             if ch == ':' {
-                // Check if it's escaped
                 let escaped = prev_char == Some('\\');
                 if !escaped {
                     colon_count += 1;
@@ -301,8 +291,6 @@ fn validate_path_expression(path: &str) -> Result<(), String> {
 }
 
 fn unescape_regex_literal(literal: &str) -> String {
-    // Config strings retain the JSONC escape layer, while direct parser inputs only
-    // contain the regex escape layer. Unescape until both representations converge.
     let mut unescaped = literal.to_string();
     loop {
         let mut next = String::with_capacity(unescaped.len());
@@ -365,7 +353,6 @@ impl PathPattern {
             );
         }
 
-        // Validate the path expression
         validate_path_expression(pattern)?;
 
         let pattern = pattern.strip_prefix('/').unwrap_or(pattern);
@@ -393,10 +380,6 @@ impl PathPattern {
                     );
                 }
 
-                // Proxy supports a limited regex subset and compares negative-lookahead
-                // alternatives as exact path segments. Negative lookaheads are checked
-                // first so escaped parentheses inside exclusions are not mistaken for a
-                // plain parameter name.
                 if param_name.contains("((?!")
                     || (param_name.contains('(') && !param_name.contains("\\("))
                 {
@@ -416,7 +399,6 @@ impl PathPattern {
                     }
                 }
 
-                // Handle modifiers
                 if param_name.ends_with('*') {
                     if !is_last_segment {
                         let clean_name = param_name.trim_end_matches('*');
@@ -447,407 +429,779 @@ impl PathPattern {
 
         Ok(Self { segments })
     }
-
-    #[cfg(test)]
-    fn matches(&self, path: &str) -> bool {
-        let mut path = path;
-        while let Some(stripped) = path.strip_prefix('/') {
-            path = stripped;
-        }
-        while let Some(stripped) = path.strip_suffix('/') {
-            path = stripped;
-        }
-
-        if path.is_empty() && self.segments.is_empty() {
-            return true;
-        }
-
-        let path_segments: Vec<&str> = if path.is_empty() {
-            vec![]
-        } else {
-            path.split('/').collect()
-        };
-
-        self.matches_segments(&path_segments)
-    }
-
-    #[cfg(test)]
-    fn matches_segments(&self, path_segments: &[&str]) -> bool {
-        let mut pattern_idx = 0;
-        let mut path_idx = 0;
-
-        while pattern_idx < self.segments.len() && path_idx < path_segments.len() {
-            match &self.segments[pattern_idx] {
-                Segment::Exact(expected) => {
-                    if path_segments[path_idx] != expected.as_ref() {
-                        return false;
-                    }
-                    pattern_idx += 1;
-                    path_idx += 1;
-                }
-                Segment::Param => {
-                    pattern_idx += 1;
-                    path_idx += 1;
-                }
-                Segment::ParamExcluding(exclusions) => {
-                    if exclusions
-                        .iter()
-                        .any(|excluded| excluded.as_ref() == path_segments[path_idx])
-                    {
-                        return false;
-                    }
-                    pattern_idx += 1;
-                    path_idx += 1;
-                }
-                Segment::Wildcard => {
-                    // * matches zero or more segments
-                    return true;
-                }
-                Segment::WildcardPlus => {
-                    // + matches one or more segments
-                    // We already consumed at least one segment by being in this loop
-                    return true;
-                }
-            }
-        }
-
-        if pattern_idx < self.segments.len() {
-            // Only * can match zero remaining segments
-            matches!(self.segments[pattern_idx], Segment::Wildcard)
-        } else {
-            path_idx == path_segments.len()
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
+    use proptest::prelude::*;
+
     use super::*;
 
-    #[test]
-    fn test_exact_match() {
-        let pattern = PathPattern::parse("/blog").unwrap();
-        assert!(pattern.matches("/blog"));
-        assert!(!pattern.matches("/blog/post"));
-        assert!(!pattern.matches("/blogs"));
-        assert!(!pattern.matches("/"));
+    fn json_escape(s: &str) -> String {
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('"');
+        for ch in s.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                _ => out.push(ch),
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    struct AppSpec<'a> {
+        name: &'a str,
+        port: u16,
+        fallback: Option<&'a str>,
+        paths: Option<&'a [&'a str]>,
+    }
+
+    fn build_router(apps: &[AppSpec<'_>]) -> Result<Router, String> {
+        let mut entries = Vec::with_capacity(apps.len());
+        for app in apps {
+            let fallback_field = app
+                .fallback
+                .map(|f| format!(r#", "fallback": {}"#, json_escape(f)))
+                .unwrap_or_default();
+            let routing_field = match app.paths {
+                Some(paths) => {
+                    let rendered = paths
+                        .iter()
+                        .map(|p| json_escape(p))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(r#", "routing": [{{ "paths": [{rendered}] }}]"#)
+                }
+                None => String::new(),
+            };
+            entries.push(format!(
+                r#"{}: {{ "development": {{ "local": {{ "port": {} }}{fallback_field} }}{routing_field} }}"#,
+                json_escape(app.name),
+                app.port,
+            ));
+        }
+
+        let json = format!(r#"{{ "applications": {{ {} }} }}"#, entries.join(", "));
+        let config = Config::from_str(&json, "test.json")
+            .unwrap_or_else(|e| panic!("failed to parse synthetic config {json}: {e}"));
+        Router::new(&config)
+    }
+
+    fn router_for_pattern(pattern: &str) -> Router {
+        build_router(&[
+            AppSpec {
+                name: "default",
+                port: 3000,
+                fallback: None,
+                paths: None,
+            },
+            AppSpec {
+                name: "matched",
+                port: 3001,
+                fallback: None,
+                paths: Some(&[pattern]),
+            },
+        ])
+        .unwrap_or_else(|e| panic!("pattern {pattern:?} should build router: {e}"))
     }
 
     #[test]
-    fn test_param_match() {
-        let pattern = PathPattern::parse("/blog/:slug").unwrap();
-        assert!(pattern.matches("/blog/hello"));
-        assert!(pattern.matches("/blog/world"));
-        assert!(!pattern.matches("/blog"));
-        assert!(!pattern.matches("/blog/hello/world"));
+    fn test_router_matches_exact_param_wildcard_and_normalized_paths() {
+        let pattern_cases: &[(&str, &[&str], &[&str])] = &[
+            ("/", &["/", "///"], &["/blog", "/foo"]),
+            (
+                "/blog",
+                &["/blog", "/blog/", "//blog//"],
+                &["/", "/blog/post", "/blogs", "/Blog"],
+            ),
+            (
+                "/api/v1/users",
+                &["/api/v1/users", "/api/v1/users/"],
+                &[
+                    "/api/v1/posts",
+                    "/api/v1",
+                    "/api/v1/users/123",
+                    "/API/v1/users",
+                ],
+            ),
+            (
+                "/home/Foo",
+                &["/home/Foo", "/home/Foo/"],
+                &["/home/foo", "/Home/Foo"],
+            ),
+            ("/foo/bar$", &["/foo/bar$"], &["/foo/bar"]),
+            ("/foo/bar&", &["/foo/bar&"], &["/foo/bar"]),
+            ("/:path", &["/foo", "/bar", "/bar/"], &["/", "/bar/baz"]),
+            (
+                "/blog/:slug",
+                &["/blog/hello", "/blog/world", "/blog/post/", "/blog/:slug"],
+                &["/blog", "/blog/", "/blog/hello/world"],
+            ),
+            (
+                "/:path/foo",
+                &["/foo/foo", "/bar/foo"],
+                &["/bar/foo/bar", "/foo"],
+            ),
+            (
+                "/bar/:path/foo",
+                &["/bar/foo/foo"],
+                &["/bar/foo", "/bar/foo/bar", "/foo/foo/bar"],
+            ),
+            (
+                "/foo/:bar/baz",
+                &["/foo/bar/baz", "/foo/bar/baz/"],
+                &["/foo/bar", "/foo/bar/baz/qux"],
+            ),
+            (
+                "/api/:version/users/:id",
+                &["/api/v1/users/123", "/api/v2/users/456"],
+                &["/api/v1/users", "/api/v1/users/123/posts"],
+            ),
+            (
+                "/:path/:path/:path",
+                &["/foo/bar/foo"],
+                &["/foo/bar/foo/bar", "/foo/bar", "/foo/bar/"],
+            ),
+            (
+                "/foo/:path/:path/:path",
+                &["/foo/bar/foo/bar"],
+                &["/foo/bar/", "/foo/bar/foo/bar/foo"],
+            ),
+            ("/:path*", &["/", "/foo", "/foo/bar", "/foo/bar/foo"], &[]),
+            (
+                "/blog/:path*",
+                &[
+                    "/blog",
+                    "/blog/",
+                    "/blog/post",
+                    "/blog/post/123",
+                    "/blog/a/b/c/d",
+                ],
+                &["/", "/blogs", "/other"],
+            ),
+            ("/:path+", &["/foo", "/foo/bar", "/foo/bar/foo"], &["/"]),
+            (
+                "/api/:path+",
+                &["/api/users", "/api/users/", "/api/users/123", "/api/bar$"],
+                &["/api", "/api/", "/bar/users"],
+            ),
+            (
+                "/:path/foo/:path*",
+                &["/foo/foo/", "/foo/foo/bar/foo/bar"],
+                &["/foo/bar/bar/foo/bar"],
+            ),
+            (
+                "/:path/foo/:path+",
+                &["/foo/foo/bar/foo/bar"],
+                &["/foo/foo", "/foo/bar/bar/foo/bar"],
+            ),
+            (
+                "/:path/foo/:path",
+                &["/foo/foo/bar"],
+                &["/foo/bar/bar/foo/bar", "/foo/foo/bar/foo/bar"],
+            ),
+            (
+                "/foo/:path/:path/:path+",
+                &["/foo/bar/foo/bar", "/foo/bar/foo/bar/foo"],
+                &["/foo/bar/foo", "/foo/bar/foo/"],
+            ),
+        ];
+
+        for &(pattern, should_match, should_not_match) in pattern_cases {
+            let router = router_for_pattern(pattern);
+            for path in should_match {
+                let matched = router.match_route(path);
+                assert_eq!(
+                    matched.app_name.as_ref(),
+                    "matched",
+                    "pattern {pattern:?} should match {path:?}"
+                );
+                assert_eq!(matched.port, 3001);
+            }
+            for path in should_not_match {
+                let matched = router.match_route(path);
+                assert_eq!(
+                    matched.app_name.as_ref(),
+                    "default",
+                    "pattern {pattern:?} should not match {path:?}"
+                );
+                assert_eq!(matched.port, 3000);
+            }
+        }
+
+        // Literal ":bar" path must not match exact "/foo/bar".
+        let literal_router = router_for_pattern("/foo/bar");
+        assert_eq!(
+            literal_router.match_route("/foo/:bar").app_name.as_ref(),
+            "default"
+        );
+
+        // Multi-app router verifies app_name, port, and fallback propagation.
+        let multi = build_router(&[
+            AppSpec {
+                name: "main",
+                port: 3000,
+                fallback: Some("main.example.com"),
+                paths: None,
+            },
+            AppSpec {
+                name: "api",
+                port: 3001,
+                fallback: None,
+                paths: Some(&["/api/:path*", "/api/v1/:endpoint"]),
+            },
+            AppSpec {
+                name: "blog",
+                port: 3002,
+                fallback: Some("blog.example.com"),
+                paths: Some(&["/blog", "/blog/:path*"]),
+            },
+            AppSpec {
+                name: "docs",
+                port: 3003,
+                fallback: Some("https://docs.example.com"),
+                paths: Some(&["/docs", "/docs/:path*"]),
+            },
+        ])
+        .unwrap();
+
+        let multi_cases = [
+            ("/", "main", 3000, Some("main.example.com")),
+            ("/ws", "main", 3000, Some("main.example.com")),
+            ("/other", "main", 3000, Some("main.example.com")),
+            ("/api/ws", "api", 3001, None),
+            ("/api/v1/users", "api", 3001, None),
+            ("/blog", "blog", 3002, Some("blog.example.com")),
+            ("/blog/post", "blog", 3002, Some("blog.example.com")),
+            ("/docs", "docs", 3003, Some("https://docs.example.com")),
+            (
+                "/docs/api/reference",
+                "docs",
+                3003,
+                Some("https://docs.example.com"),
+            ),
+        ];
+        for (path, app, port, fallback) in multi_cases {
+            let route = multi.match_route(path);
+            assert_eq!(route.app_name.as_ref(), app, "path={path:?}");
+            assert_eq!(route.port, port, "path={path:?}");
+            assert_eq!(route.fallback.as_deref(), fallback, "path={path:?}");
+        }
     }
 
     #[test]
-    fn test_wildcard_match() {
-        let pattern = PathPattern::parse("/blog/:path*").unwrap();
-        assert!(pattern.matches("/blog"));
-        assert!(pattern.matches("/blog/"));
-        assert!(pattern.matches("/blog/post"));
-        assert!(pattern.matches("/blog/post/123"));
-        assert!(pattern.matches("/blog/a/b/c/d"));
-        assert!(!pattern.matches("/blogs"));
+    fn test_router_negative_lookahead_exclusions_and_escaped_literals() {
+        let single = build_router(&[
+            AppSpec {
+                name: "marketing",
+                port: 3000,
+                fallback: None,
+                paths: None,
+            },
+            AppSpec {
+                name: "landers",
+                port: 3001,
+                fallback: None,
+                paths: Some(&["/oss/:path((?!program-badge).*)/:path*"]),
+            },
+        ])
+        .unwrap();
+        assert_eq!(
+            single.match_route("/oss/program-badge").app_name.as_ref(),
+            "marketing"
+        );
+        for path in [
+            "/oss/program-badge.svg",
+            "/oss/program-badge-2026.svg",
+            "/oss/project/readme",
+        ] {
+            assert_eq!(
+                single.match_route(path).app_name.as_ref(),
+                "landers",
+                "path={path:?}"
+            );
+        }
+
+        // Production MFE negative lookahead regression (#13496)
+        let prod = build_router(&[
+            AppSpec {
+                name: "vercel-marketing",
+                port: 3000,
+                fallback: None,
+                paths: None,
+            },
+            AppSpec {
+                name: "vercel-landers",
+                port: 3001,
+                fallback: None,
+                paths: Some(&[r"/oss/:path((?!program-badge\.svg|program-badge-).*)/:path*"]),
+            },
+        ])
+        .unwrap();
+        for excluded in ["/oss/program-badge.svg", "/oss/program-badge-"] {
+            assert_eq!(
+                prod.match_route(excluded).app_name.as_ref(),
+                "vercel-marketing",
+                "excluded={excluded:?}"
+            );
+        }
+        for matched in [
+            "/oss/program-badge-2026.svg",
+            "/oss/project",
+            "/oss/project/readme",
+        ] {
+            assert_eq!(
+                prod.match_route(matched).app_name.as_ref(),
+                "vercel-landers",
+                "matched={matched:?}"
+            );
+        }
+
+        // Escaped parentheses inside negative lookahead
+        let escaped = router_for_pattern(r"/:path((?!hello-world|hello\(world\)).*)");
+        assert_eq!(
+            escaped.match_route("/hello-world").app_name.as_ref(),
+            "default"
+        );
+        assert_eq!(
+            escaped.match_route("/hello(world)").app_name.as_ref(),
+            "default"
+        );
+        assert_eq!(escaped.match_route("/hello").app_name.as_ref(), "matched");
+        assert_eq!(
+            escaped.match_route("/hello-world-2").app_name.as_ref(),
+            "matched"
+        );
     }
 
     #[test]
-    fn test_root_match() {
-        let pattern = PathPattern::parse("/").unwrap();
-        assert!(pattern.matches("/"));
-        assert!(!pattern.matches("/blog"));
+    fn test_router_matching_precedence_and_backtracking() {
+        // Exercises full precedence hierarchy and backtracking at a shared prefix:
+        // Exact > ParamExcluding > Param > Wildcard (*) > WildcardPlus (+) > default
+        let router = build_router(&[
+            AppSpec {
+                name: "default",
+                port: 3000,
+                fallback: None,
+                paths: None,
+            },
+            AppSpec {
+                name: "exact-leaf",
+                port: 3001,
+                fallback: None,
+                paths: Some(&["/items/special"]),
+            },
+            AppSpec {
+                name: "excluded-param",
+                port: 3002,
+                fallback: None,
+                paths: Some(&["/items/:slug((?!blocked).*)"]),
+            },
+            AppSpec {
+                name: "param-edit",
+                port: 3003,
+                fallback: None,
+                paths: Some(&["/items/:slug/edit"]),
+            },
+            AppSpec {
+                name: "param-single",
+                port: 3004,
+                fallback: None,
+                paths: Some(&["/items/:slug"]),
+            },
+            AppSpec {
+                name: "wildcard-star",
+                port: 3005,
+                fallback: None,
+                paths: Some(&["/items/:path*"]),
+            },
+            AppSpec {
+                name: "plus-only",
+                port: 3006,
+                fallback: None,
+                paths: Some(&["/plus/:path+"]),
+            },
+            AppSpec {
+                name: "both-star",
+                port: 3007,
+                fallback: None,
+                paths: Some(&["/both/:path*"]),
+            },
+            AppSpec {
+                name: "both-plus",
+                port: 3008,
+                fallback: None,
+                paths: Some(&["/both/:path+"]),
+            },
+            AppSpec {
+                name: "exact-root",
+                port: 3009,
+                fallback: None,
+                paths: Some(&["/both"]),
+            },
+        ])
+        .unwrap();
+
+        let cases = [
+            // Exact beats excluded-param, param, and wildcard.
+            ("/items/special", "exact-leaf"),
+            // Exact child "special" has no "/edit" child -> backtracks to param-edit.
+            ("/items/special/edit", "param-edit"),
+            // Exact child "special" and param-edit fail on "/other" -> backtracks to wildcard.
+            ("/items/special/other", "wildcard-star"),
+            // Non-excluded segment matches ParamExcluding over Param and Wildcard.
+            ("/items/normal", "excluded-param"),
+            // Excluded segment skips ParamExcluding and falls through to Param.
+            ("/items/blocked", "param-single"),
+            // Excluded segment with "/edit" falls through to param-edit.
+            ("/items/blocked/edit", "param-edit"),
+            // Zero segments after "/items" hits wildcard-star.
+            ("/items", "wildcard-star"),
+            // WildcardPlus requires at least one segment.
+            ("/plus", "default"),
+            ("/plus/one", "plus-only"),
+            ("/plus/one/two", "plus-only"),
+            // Exact terminal beats wildcard-star at zero trailing segments.
+            ("/both", "exact-root"),
+            // Wildcard (*) takes precedence over WildcardPlus (+) at the same node.
+            ("/both/sub", "both-star"),
+            // Unmatched prefix falls back to default.
+            ("/unmatched/path", "default"),
+        ];
+
+        for (path, expected_app) in cases {
+            assert_eq!(
+                router.match_route(path).app_name.as_ref(),
+                expected_app,
+                "path={path:?}"
+            );
+        }
     }
 
     #[test]
-    fn test_complex_pattern() {
-        let pattern = PathPattern::parse("/api/:version/users/:id").unwrap();
-        assert!(pattern.matches("/api/v1/users/123"));
-        assert!(pattern.matches("/api/v2/users/456"));
-        assert!(!pattern.matches("/api/v1/users"));
-        assert!(!pattern.matches("/api/v1/users/123/posts"));
+    fn test_router_rejects_invalid_patterns_ports_and_missing_default() {
+        let invalid_patterns = [
+            ("", "cannot be empty"),
+            ("/api/:", "Parameter name cannot be empty"),
+            ("/foo{bar}", "Optional paths are not supported"),
+            ("/api{test}", "Optional paths are not supported"),
+            ("/foo?", "Optional paths are not supported"),
+            ("/:path?", "not supported"),
+            ("/foo/:a:b", "Only one wildcard is allowed per path segment"),
+            ("/:lang(en|es|de)/blog", "regular expression"),
+            (
+                "/:path*/foo",
+                "Modifiers are only allowed in the last path component",
+            ),
+            (
+                "/:path+/foo",
+                "Modifiers are only allowed in the last path component",
+            ),
+            (
+                "/:((?!foo).*)",
+                "Parameter name cannot be empty in negative lookahead",
+            ),
+            ("/:path((?!foo))", "Unsupported regular expression wildcard"),
+            (
+                "/:path((?!).*)",
+                "Negative lookahead must contain at least one exclusion",
+            ),
+        ];
+
+        for (pattern, expected_err) in invalid_patterns {
+            let err = build_router(&[
+                AppSpec {
+                    name: "web",
+                    port: 3000,
+                    fallback: None,
+                    paths: None,
+                },
+                AppSpec {
+                    name: "api",
+                    port: 3001,
+                    fallback: None,
+                    paths: Some(&[pattern]),
+                },
+            ])
+            .err()
+            .unwrap_or_else(|| panic!("expected pattern {pattern:?} to fail"));
+            assert!(
+                err.contains(expected_err),
+                "pattern {pattern:?}: expected {expected_err:?} in {err:?}"
+            );
+        }
+
+        let invalid_ports = [
+            (22u16, "blocked for security reasons"),
+            (3306, "blocked for security reasons"),
+            (1000, "outside the allowed range"),
+            (10000, "outside the allowed range"),
+        ];
+        for (port, expected_err) in invalid_ports {
+            let err = build_router(&[AppSpec {
+                name: "web",
+                port,
+                fallback: None,
+                paths: None,
+            }])
+            .err()
+            .unwrap_or_else(|| panic!("expected port {port} to fail"));
+            assert!(
+                err.contains(expected_err) && err.contains(&format!("Invalid port {port}")),
+                "port {port}: expected {expected_err:?} in {err:?}"
+            );
+        }
+
+        let missing_default_err = build_router(&[AppSpec {
+            name: "web",
+            port: 3000,
+            fallback: None,
+            paths: Some(&["/web/:path*"]),
+        }])
+        .err()
+        .expect("missing default application must fail");
+        assert!(missing_default_err.contains("No default application found"));
     }
 
-    #[test]
-    fn test_wildcard_after_segments() {
-        let pattern = PathPattern::parse("/docs/:path*").unwrap();
-        assert!(pattern.matches("/docs"));
-        assert!(pattern.matches("/docs/getting-started"));
-        assert!(pattern.matches("/docs/api/reference"));
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    enum SpecSeg {
+        Exact(&'static str),
+        ParamExcluding(Vec<&'static str>),
+        Param,
+        Wildcard,
+        WildcardPlus,
     }
 
-    #[test]
-    fn test_pattern_parse_errors() {
-        let err = PathPattern::parse("").unwrap_err();
-        assert!(err.contains("cannot be empty"));
-
-        let err = PathPattern::parse("/api/:").unwrap_err();
-        assert!(err.contains("Parameter name cannot be empty"));
+    impl SpecSeg {
+        fn render(&self) -> String {
+            match self {
+                Self::Exact(s) => (*s).to_string(),
+                Self::ParamExcluding(excls) => format!(":p((?!{}).*)", excls.join("|")),
+                Self::Param => ":p".to_string(),
+                Self::Wildcard => ":path*".to_string(),
+                Self::WildcardPlus => ":path+".to_string(),
+            }
+        }
     }
 
-    #[test]
-    fn test_multiple_exact_segments() {
-        let pattern = PathPattern::parse("/api/v1/users").unwrap();
-        assert!(pattern.matches("/api/v1/users"));
-        assert!(!pattern.matches("/api/v1/posts"));
-        assert!(!pattern.matches("/api/v1"));
-        assert!(!pattern.matches("/api/v1/users/123"));
+    fn render_spec_pattern(segs: &[SpecSeg]) -> String {
+        if segs.is_empty() {
+            "/".to_string()
+        } else {
+            format!(
+                "/{}",
+                segs.iter()
+                    .map(SpecSeg::render)
+                    .collect::<Vec<_>>()
+                    .join("/")
+            )
+        }
     }
 
-    #[test]
-    fn test_exact_match_precedence_over_wildcard() {
-        let pattern_specific = PathPattern::parse("/blog").unwrap();
-        let pattern_wildcard = PathPattern::parse("/:path*").unwrap();
+    /// Independent precedence oracle for `Router::match_route`: computes each
+    /// matching pattern's lexicographical priority rank without using
+    /// `TrieNode`.
+    fn oracle_match<'a>(
+        patterns: &'a [(Vec<SpecSeg>, String)],
+        path_segments: &[&str],
+        default_app: &'a str,
+    ) -> &'a str {
+        // Record first-seen insertion order of exclusion lists per prefix so
+        // multiple ParamExcluding branches at the same depth match registration order.
+        let mut excl_order: HashMap<Vec<SpecSeg>, Vec<Vec<&'static str>>> = HashMap::new();
+        for (pat, _) in patterns {
+            for idx in 0..pat.len() {
+                if let SpecSeg::ParamExcluding(excls) = &pat[idx] {
+                    let list = excl_order.entry(pat[..idx].to_vec()).or_default();
+                    if !list.contains(excls) {
+                        list.push(excls.clone());
+                    }
+                }
+            }
+        }
 
-        assert!(pattern_specific.matches("/blog"));
-        assert!(pattern_wildcard.matches("/blog"));
-        assert!(!pattern_specific.matches("/other"));
-        assert!(pattern_wildcard.matches("/other"));
+        let mut best: Option<(Vec<usize>, usize, &str)> = None;
+
+        for (insert_idx, (pat, app)) in patterns.iter().enumerate() {
+            let mut ranks = Vec::with_capacity(path_segments.len() + 1);
+            let mut matched = true;
+            let mut p_idx = 0;
+
+            for &seg in path_segments {
+                let Some(p_seg) = pat.get(p_idx) else {
+                    matched = false;
+                    break;
+                };
+                match p_seg {
+                    SpecSeg::Exact(expected) if *expected == seg => {
+                        ranks.push(0);
+                        p_idx += 1;
+                    }
+                    SpecSeg::ParamExcluding(excls) if !excls.contains(&seg) => {
+                        let order = excl_order[&pat[..p_idx]]
+                            .iter()
+                            .position(|e| e == excls)
+                            .unwrap();
+                        ranks.push(1 + order);
+                        p_idx += 1;
+                    }
+                    SpecSeg::Param => {
+                        ranks.push(100);
+                        p_idx += 1;
+                    }
+                    SpecSeg::Wildcard => {
+                        ranks.push(200);
+                        p_idx = pat.len();
+                        break;
+                    }
+                    SpecSeg::WildcardPlus => {
+                        ranks.push(201);
+                        p_idx = pat.len();
+                        break;
+                    }
+                    _ => {
+                        matched = false;
+                        break;
+                    }
+                }
+            }
+
+            if !matched {
+                continue;
+            }
+
+            if p_idx == pat.len() {
+                // Terminal match (or already terminated by Wildcard/WildcardPlus).
+                if !matches!(ranks.last(), Some(&200 | &201)) {
+                    ranks.push(0);
+                }
+            } else if p_idx + 1 == pat.len() && pat[p_idx] == SpecSeg::Wildcard {
+                ranks.push(1);
+            } else {
+                continue;
+            }
+
+            let replace = match &best {
+                None => true,
+                Some((best_ranks, best_idx, _)) => {
+                    ranks < *best_ranks || (ranks == *best_ranks && insert_idx > *best_idx)
+                }
+            };
+            if replace {
+                best = Some((ranks, insert_idx, app.as_str()));
+            }
+        }
+
+        best.map(|(_, _, app)| app).unwrap_or(default_app)
     }
 
-    #[test]
-    fn test_param_match_precedence_over_wildcard() {
-        let pattern_param = PathPattern::parse("/user/:id").unwrap();
-        let pattern_wildcard = PathPattern::parse("/:path*").unwrap();
+    const TOKENS: &[&str] = &["a", "b", "c", "d"];
 
-        assert!(pattern_param.matches("/user/123"));
-        assert!(pattern_wildcard.matches("/user/123"));
-        assert!(!pattern_param.matches("/post/abc"));
-        assert!(pattern_wildcard.matches("/post/abc"));
+    fn arb_non_terminal_seg() -> impl Strategy<Value = SpecSeg> {
+        prop_oneof![
+            4 => proptest::sample::select(TOKENS).prop_map(SpecSeg::Exact),
+            2 => Just(SpecSeg::Param),
+            2 => prop::collection::btree_set(proptest::sample::select(TOKENS), 1..=2)
+                .prop_map(|set| SpecSeg::ParamExcluding(set.into_iter().collect())),
+        ]
     }
 
-    // Comprehensive test suite based on the provided test cases
-    #[test]
-    fn test_basic_routes() {
-        // Root path
-        let p = PathPattern::parse("/").unwrap();
-        assert!(p.matches("/"));
-        assert!(!p.matches("/foo"));
-
-        // Simple exact matches
-        let p = PathPattern::parse("/home").unwrap();
-        assert!(p.matches("/home"));
-        assert!(!p.matches("/"));
-        assert!(!p.matches("/home/bar"));
-
-        let p = PathPattern::parse("/home/foo").unwrap();
-        assert!(p.matches("/home/foo"));
-        assert!(!p.matches("/home/bar"));
+    fn arb_pattern() -> impl Strategy<Value = Vec<SpecSeg>> {
+        (
+            prop::collection::vec(arb_non_terminal_seg(), 0..=2),
+            prop_oneof![
+                3 => Just(None),
+                2 => Just(Some(SpecSeg::Wildcard)),
+                2 => Just(Some(SpecSeg::WildcardPlus)),
+                2 => arb_non_terminal_seg().prop_map(Some),
+            ],
+        )
+            .prop_map(|(mut prefix, tail)| {
+                if let Some(t) = tail {
+                    prefix.push(t);
+                }
+                prefix
+            })
     }
 
-    #[test]
-    fn test_trailing_slash() {
-        let p = PathPattern::parse("/home").unwrap();
-        assert!(p.matches("/home/"));
-
-        let p = PathPattern::parse("/home/foo").unwrap();
-        assert!(p.matches("/home/foo/"));
+    fn arb_path_segments() -> impl Strategy<Value = Vec<&'static str>> {
+        prop::collection::vec(proptest::sample::select(TOKENS), 0..=4)
     }
 
-    #[test]
-    fn test_single_path_segment() {
-        let p = PathPattern::parse("/:path").unwrap();
-        assert!(p.matches("/foo"));
-        assert!(!p.matches("/"));
-        assert!(p.matches("/bar"));
-        assert!(!p.matches("/bar/baz"));
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
 
-        let p = PathPattern::parse("/foo/:path").unwrap();
-        assert!(p.matches("/foo/bar"));
-        assert!(!p.matches("/foo"));
-        assert!(!p.matches("/foo/"));
-        assert!(!p.matches("/foo/bar/baz"));
+        #[test]
+        fn proptest_router_precedence_and_slash_normalization(
+            raw_patterns in prop::collection::vec(arb_pattern(), 1..=6),
+            queries in prop::collection::vec(
+                (arb_path_segments(), 0usize..=3, 0usize..=3, any::<bool>()),
+                1..=8
+            ),
+        ) {
+            // Assign each synthetic pattern to a distinct alphabetically ordered app
+            // so BTreeMap iteration order in Config matches our pattern slice order.
+            let mut apps = Vec::with_capacity(raw_patterns.len() + 1);
+            let mut rendered_patterns = Vec::with_capacity(raw_patterns.len());
+            let mut expected_patterns = Vec::with_capacity(raw_patterns.len());
+            let mut expected_ports: HashMap<String, u16> = HashMap::new();
 
-        let p = PathPattern::parse("/foo/bar/:path").unwrap();
-        assert!(p.matches("/foo/bar/baz"));
-        assert!(p.matches("/foo/bar/baz/"));
-    }
+            for (i, segs) in raw_patterns.into_iter().enumerate() {
+                let app_name = format!("app-{i:02}");
+                let port = 3001 + i as u16;
+                expected_ports.insert(app_name.clone(), port);
+                rendered_patterns.push((app_name.clone(), port, render_spec_pattern(&segs)));
+                expected_patterns.push((segs, app_name));
+            }
+            expected_ports.insert("zz-default".to_string(), 3000);
 
-    #[test]
-    fn test_param_with_suffix() {
-        let p = PathPattern::parse("/:path/foo").unwrap();
-        assert!(p.matches("/foo/foo"));
-        assert!(p.matches("/bar/foo"));
-        assert!(!p.matches("/bar/foo/bar"));
+            let path_refs: Vec<[&str; 1]> = rendered_patterns
+                .iter()
+                .map(|(_, _, p)| [p.as_str()])
+                .collect();
+            for ((name, port, _), paths) in rendered_patterns.iter().zip(path_refs.iter()) {
+                apps.push(AppSpec {
+                    name: name.as_str(),
+                    port: *port,
+                    fallback: None,
+                    paths: Some(paths.as_slice()),
+                });
+            }
+            apps.push(AppSpec {
+                name: "zz-default",
+                port: 3000,
+                fallback: Some("default.example.com"),
+                paths: None,
+            });
 
-        let p = PathPattern::parse("/bar/:path/foo").unwrap();
-        assert!(p.matches("/bar/foo/foo"));
-        assert!(!p.matches("/bar/foo"));
-        assert!(!p.matches("/bar/foo/bar"));
-        assert!(!p.matches("/foo/foo/bar"));
-    }
+            let router = build_router(&apps).expect("synthetic patterns are valid");
 
-    #[test]
-    fn test_multiple_params() {
-        let p = PathPattern::parse("/:path").unwrap();
-        assert!(!p.matches("/"));
+            for (segs, leading_slashes, trailing_slashes, double_internal) in queries {
+                let canonical = if segs.is_empty() {
+                    "/".to_string()
+                } else {
+                    format!("/{}", segs.join("/"))
+                };
+                let sep = if double_internal { "//" } else { "/" };
+                let noisy = format!(
+                    "{}{}{}",
+                    "/".repeat(leading_slashes),
+                    segs.join(sep),
+                    "/".repeat(trailing_slashes)
+                );
 
-        let p = PathPattern::parse("/foo/:bar").unwrap();
-        assert!(p.matches("/foo/bar"));
-        assert!(!p.matches("/foo/bar/baz"));
+                let expected_app = oracle_match(&expected_patterns, &segs, "zz-default");
+                let canonical_match = router.match_route(&canonical);
+                let noisy_match = router.match_route(&noisy);
 
-        let p = PathPattern::parse("/foo/bar").unwrap();
-        assert!(!p.matches("/foo/:bar"));
-
-        let p = PathPattern::parse("/foo/:bar/baz").unwrap();
-        assert!(p.matches("/foo/bar/baz"));
-        assert!(p.matches("/foo/bar/baz/"));
-        assert!(!p.matches("/foo/bar/baz/qux"));
-    }
-
-    #[test]
-    fn test_wildcard_star() {
-        let p = PathPattern::parse("/:path*").unwrap();
-        assert!(p.matches("/"));
-        assert!(p.matches("/foo/bar"));
-        assert!(p.matches("/foo/bar/foo"));
-
-        let p = PathPattern::parse("/foo/:path*").unwrap();
-        assert!(p.matches("/foo/bar"));
-        assert!(p.matches("/foo/bar/foo"));
-        assert!(p.matches("/foo"));
-        assert!(p.matches("/foo/"));
-        assert!(!p.matches("/bar/bar"));
-    }
-
-    #[test]
-    fn test_wildcard_plus() {
-        let p = PathPattern::parse("/:path+").unwrap();
-        assert!(!p.matches("/"));
-        assert!(p.matches("/foo"));
-        assert!(p.matches("/foo/bar"));
-        assert!(p.matches("/foo/bar/foo"));
-
-        let p = PathPattern::parse("/foo/:path+").unwrap();
-        assert!(p.matches("/foo/bar/foo"));
-        assert!(!p.matches("/bar/bar/foo"));
-        assert!(!p.matches("/foo"));
-        assert!(p.matches("/foo/bar"));
-        assert!(p.matches("/foo/bar/"));
-    }
-
-    #[test]
-    fn test_multiple_dynamic_segments() {
-        let p = PathPattern::parse("/:path/foo/:path*").unwrap();
-        assert!(p.matches("/foo/foo/"));
-        assert!(p.matches("/foo/foo/bar/foo/bar"));
-        assert!(!p.matches("/foo/bar/bar/foo/bar"));
-
-        let p = PathPattern::parse("/:path/foo/:path+").unwrap();
-        assert!(p.matches("/foo/foo/bar/foo/bar"));
-        assert!(!p.matches("/foo/bar/bar/foo/bar"));
-
-        let p = PathPattern::parse("/:path/foo/:path").unwrap();
-        assert!(p.matches("/foo/foo/bar"));
-        assert!(!p.matches("/foo/bar/bar/foo/bar"));
-        assert!(!p.matches("/foo/foo/bar/foo/bar"));
-
-        let p = PathPattern::parse("/:path/:path/:path").unwrap();
-        assert!(p.matches("/foo/bar/foo"));
-        assert!(!p.matches("/foo/bar/foo/bar"));
-        assert!(!p.matches("/foo/bar"));
-        assert!(!p.matches("/foo/bar/"));
-
-        let p = PathPattern::parse("/foo/:path/:path/:path").unwrap();
-        assert!(!p.matches("/foo/bar/"));
-        assert!(p.matches("/foo/bar/foo/bar"));
-        assert!(!p.matches("/foo/bar/foo/bar/foo"));
-
-        let p = PathPattern::parse("/foo/:path/:path/:path+").unwrap();
-        assert!(p.matches("/foo/bar/foo/bar/foo"));
-    }
-
-    #[test]
-    fn test_case_sensitive() {
-        let p = PathPattern::parse("/foo").unwrap();
-        assert!(!p.matches("/Foo"));
-
-        let p = PathPattern::parse("/FOO/bar").unwrap();
-        assert!(!p.matches("/foo/bar"));
-
-        let p = PathPattern::parse("/home/Foo").unwrap();
-        assert!(!p.matches("/home/foo"));
-    }
-
-    #[test]
-    fn test_special_chars_in_path() {
-        // Parameters should work with special characters
-        let p = PathPattern::parse("/foo/:foo").unwrap();
-        assert!(p.matches("/foo/:foo"));
-
-        let p = PathPattern::parse("/foo/bar$").unwrap();
-        assert!(p.matches("/foo/bar$"));
-        assert!(!p.matches("/foo/bar"));
-
-        let p = PathPattern::parse("/foo/bar&").unwrap();
-        assert!(p.matches("/foo/bar&"));
-
-        let p = PathPattern::parse("/foo/:path+").unwrap();
-        assert!(p.matches("/foo/bar$"));
-    }
-
-    // Validation error tests
-    #[test]
-    fn test_reject_optional_syntax() {
-        let err = PathPattern::parse("/foo{bar}").unwrap_err();
-        assert!(err.contains("Optional paths are not supported"));
-
-        let err = PathPattern::parse("/foo?").unwrap_err();
-        assert!(err.contains("Optional paths are not supported") || err.contains("not supported"));
-    }
-
-    #[test]
-    fn test_reject_multiple_wildcards_per_segment() {
-        let err = PathPattern::parse("/foo/:a:b").unwrap_err();
-        assert!(err.contains("Only one wildcard is allowed per path segment"));
-    }
-
-    #[test]
-    fn test_reject_regex_patterns() {
-        let err = PathPattern::parse("/:lang(en|es|de)/blog").unwrap_err();
-        assert!(err.contains("regular expression"));
-    }
-
-    #[test]
-    fn test_negative_lookahead_matches_proxy_exact_exclusions() {
-        let pattern = PathPattern::parse("/oss/:path((?!program-badge).*)/:path*").unwrap();
-        assert!(!pattern.matches("/oss/program-badge"));
-        assert!(pattern.matches("/oss/program-badge.svg"));
-        assert!(pattern.matches("/oss/program-badge-2026.svg"));
-        assert!(pattern.matches("/oss/project/readme"));
-
-        let pattern =
-            PathPattern::parse("/oss/:path((?!program-badge\\.svg|program-badge-).*)/:path*")
-                .unwrap();
-        assert!(!pattern.matches("/oss/program-badge.svg"));
-        assert!(!pattern.matches("/oss/program-badge-"));
-        assert!(pattern.matches("/oss/program-badge-2026.svg"));
-        assert!(pattern.matches("/oss/project/readme"));
-    }
-
-    #[test]
-    fn test_negative_lookahead_with_escaped_parens() {
-        let pattern = PathPattern::parse(r"/:path((?!hello-world|hello\(world\)).*)").unwrap();
-        assert!(!pattern.matches("/hello-world"));
-        assert!(!pattern.matches("/hello(world)"));
-        assert!(pattern.matches("/hello"));
-        assert!(pattern.matches("/hello-world-2"));
-    }
-
-    #[test]
-    fn test_reject_modifiers_in_non_terminal() {
-        let err = PathPattern::parse("/:path*/foo").unwrap_err();
-        assert!(err.contains("Modifiers are only allowed in the last path component"));
-
-        let err = PathPattern::parse("/:path+/foo").unwrap_err();
-        assert!(err.contains("Modifiers are only allowed in the last path component"));
-    }
-
-    #[test]
-    fn test_reject_optional_modifier() {
-        let err = PathPattern::parse("/:path?").unwrap_err();
-        // The ? will be caught by the validate_path_expression check for unescaped ?
-        assert!(err.contains("Optional") && err.contains("not supported"));
+                prop_assert_eq!(canonical_match.app_name.as_ref(), expected_app);
+                prop_assert_eq!(canonical_match.port, expected_ports[expected_app]);
+                prop_assert_eq!(noisy_match, canonical_match);
+            }
+        }
     }
 }

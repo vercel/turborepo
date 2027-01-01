@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use turborepo_repository::toolchain::{
-    DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
-    DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId, WorkspaceRoot,
+    DiscoveredPackage, DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor,
+    ToolchainId, WorkspaceRoot,
 };
 
 use super::*;
@@ -20,42 +20,45 @@ impl RepositoryContributor for Contributor {
         self.id.clone()
     }
 
-    fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-        Box::pin(async {
-            Ok(DiscoveredPackages::new(
-                vec![DiscoveredPackage::package(
-                    Some(self.name.to_string()),
-                    self.root
-                        .join_components(&["packages", self.directory, self.manifest]),
-                )],
-                vec![WorkspaceRoot::new(self.id.as_str(), self.root.clone())],
-            ))
-        })
+    fn discover_packages(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackages,
+        turborepo_repository::toolchain::Error,
+    > {
+        Ok(DiscoveredPackages::new(
+            vec![DiscoveredPackage::package(
+                Some(self.name.to_string()),
+                self.root
+                    .join_components(&["packages", self.directory, self.manifest]),
+            )],
+            vec![WorkspaceRoot::new(self.id.as_str(), self.root.clone())],
+        ))
     }
 
-    fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-        Box::pin(async {
-            let full = self.discover_packages().await?;
-            Ok(DiscoveredPackageScopes::from_full_observation(
-                full.packages(),
-                full.workspace_roots(),
-            ))
-        })
+    fn discover_package_scopes(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackageScopes,
+        turborepo_repository::toolchain::Error,
+    > {
+        let full = self.discover_packages()?;
+        Ok(DiscoveredPackageScopes::from_full_observation(
+            full.packages(),
+            full.workspace_roots(),
+        ))
     }
 }
 
 const NAMES: [&str; 3] = ["app", "example.com/go", "rust:*?[native]"];
 
 async fn graph(root: &AbsoluteSystemPathBuf) -> PackageGraph {
-    // Reuse the ordinary JavaScript fixture, then add two native scopes without
-    // invoking external toolchains. Keep the native names deliberately unsafe
-    // as literal filesystem components.
     javascript_graph(root, "packages").await;
     assemble_graph(root, "app").await
 }
 
 async fn assemble_graph(root: &AbsoluteSystemPathBuf, directory: &'static str) -> PackageGraph {
-    let builder = PackageGraph::builder(
+    let builder = turborepo_javascript::graph_builder(
         root,
         PackageJson::load(&root.join_component("package.json")).unwrap(),
     )
@@ -157,8 +160,6 @@ async fn concurrent_scoped_logs_save_restore_and_replay_independently() {
             })
             .collect();
 
-        // Open every file before writing anything: the old implementation would
-        // give three independent file offsets into the same truncated log.
         let writers: Vec<_> = tasks
             .iter()
             .map(|task| task.output_writer(std::io::sink()).unwrap())
@@ -184,19 +185,12 @@ async fn concurrent_scoped_logs_save_restore_and_replay_independently() {
         let notes = log_dir.join_component("notes.log");
         notes.ensure_dir().unwrap();
         notes.create_with_contents("user artifact\n").unwrap();
-        for (index, task) in tasks.iter_mut().enumerate() {
-            task.save_outputs(
-                Duration::from_millis(1),
-                &PackageTaskEventBuilder::new(NAMES[index], "build"),
-            )
-            .await
-            .unwrap();
+        for task in tasks.iter_mut() {
+            task.save_outputs(Duration::from_millis(1)).await.unwrap();
         }
         cache.cache.wait().await.unwrap();
         assert!(cache.warnings.lock().unwrap().is_empty());
 
-        // Restore each archive into an empty log directory. Restoring all entries
-        // together could hide an archive accidentally containing a peer's log.
         for (index, task) in tasks.iter_mut().enumerate() {
             if log_dir.exists() {
                 std::fs::remove_dir_all(log_dir.as_std_path()).unwrap();
@@ -205,15 +199,7 @@ async fn concurrent_scoped_logs_save_restore_and_replay_independently() {
                 std::fs::remove_dir_all(centralized_dir.as_std_path()).unwrap();
             }
             let (sink, mut handle) = recording_task_handle();
-            assert!(
-                task.restore_outputs(
-                    &mut handle,
-                    &PackageTaskEventBuilder::new(NAMES[index], "build")
-                )
-                .await
-                .unwrap()
-                .is_some()
-            );
+            assert!(task.restore_outputs(&mut handle).await.unwrap().is_some());
             assert_eq!(paths[index].read_to_string().unwrap(), contents[index]);
             assert!(sink.output_string().contains(&contents[index]));
             for (other, path) in paths.iter().enumerate() {
@@ -240,15 +226,7 @@ async fn concurrent_scoped_logs_save_restore_and_replay_independently() {
             let expected = contents[index].clone();
             restorations.spawn(async move {
                 let (sink, mut handle) = recording_task_handle();
-                assert!(
-                    task.restore_outputs(
-                        &mut handle,
-                        &PackageTaskEventBuilder::new(NAMES[index], "build")
-                    )
-                    .await
-                    .unwrap()
-                    .is_some()
-                );
+                assert!(task.restore_outputs(&mut handle).await.unwrap().is_some());
                 assert_eq!(task.log_file_path.read_to_string().unwrap(), expected);
                 assert!(sink.output_string().contains(&expected));
             });
@@ -271,7 +249,6 @@ async fn aliased_scope_directories_have_distinct_physical_logs() {
         .to_realpath()
         .unwrap();
     javascript_graph(&root, "packages").await;
-    // Do not discover the JavaScript manifest twice through packages/*.
     root.join_component("package.json")
         .create_with_contents(
             serde_json::to_string(&json!({
@@ -283,8 +260,6 @@ async fn aliased_scope_directories_have_distinct_physical_logs() {
         )
         .unwrap();
     std::os::unix::fs::symlink("app", root.join_components(&["packages", "alias"])).unwrap();
-    // This also asserts namespaces in the lazy inventory, before native scopes
-    // are loaded. Canonical directory grouping must apply at both stages.
     let graph = assemble_graph(&root, "alias").await;
     let cache = run_cache(&root);
     let definition = TaskDefinition::default();
@@ -303,8 +278,6 @@ async fn aliased_scope_directories_have_distinct_physical_logs() {
                 .unwrap()
         })
         .collect();
-    // Open all writers first so aliases of a shared file cannot pass by merely
-    // reading each log immediately after its write.
     let writers: Vec<_> = tasks
         .iter()
         .map(|task| task.output_writer(std::io::sink()).unwrap())
@@ -388,9 +361,6 @@ async fn symlinked_output_directory_does_not_archive_or_overwrite_peer_logs() {
             .map(|task| task.log_file_path.clone())
             .collect();
         if literal_outputs {
-            // Literal paths bypass manual expansion of symlinked output globs. Use
-            // an actual peer's digest so filtering must recognize its canonical
-            // managed-log path, not just the lexical logs/ alias.
             let peer_filename = paths[1]
                 .as_std_path()
                 .file_name()
@@ -426,30 +396,18 @@ async fn symlinked_output_directory_does_not_archive_or_overwrite_peer_logs() {
         }
         let app = root.join_components(&["packages", "app"]);
         std::os::unix::fs::symlink("../../.turbo", app.join_component("logs")).unwrap();
-        // For the glob variant, a non-managed file proves that the symlink's
-        // contents really are followed. The literal variant does not select it.
         let notes = root.join_components(&[".turbo", "notes.log"]);
         notes.create_with_contents("user artifact\n").unwrap();
         let task = &mut tasks[0];
-        let telemetry = PackageTaskEventBuilder::new(NAMES[0], "build");
-        task.save_outputs(Duration::from_millis(1), &telemetry)
-            .await
-            .unwrap();
+        task.save_outputs(Duration::from_millis(1)).await.unwrap();
         cache.cache.wait().await.unwrap();
 
-        // Restore without any logs present: peer bytes must not be in the archive,
-        // either under their managed paths or under the logs/ alias.
         for path in &paths {
             std::fs::remove_file(path).unwrap();
         }
         std::fs::remove_file(&notes).unwrap();
         let (sink, mut handle) = recording_task_handle();
-        assert!(
-            task.restore_outputs(&mut handle, &telemetry)
-                .await
-                .unwrap()
-                .is_some()
-        );
+        assert!(task.restore_outputs(&mut handle).await.unwrap().is_some());
         assert_eq!(paths[0].read_to_string().unwrap(), "original log 0\n");
         assert!(sink.output_string().contains("original log 0\n"));
         if literal_outputs {
@@ -464,20 +422,13 @@ async fn symlinked_output_directory_does_not_archive_or_overwrite_peer_logs() {
             );
         }
 
-        // Restore again with newer peer logs already in place. An archived alias
-        // must not overwrite the underlying peer file.
         for (index, path) in paths.iter().enumerate().skip(1) {
             path.create_with_contents(format!("newer peer {index}\n"))
                 .unwrap();
         }
         std::fs::remove_file(&paths[0]).unwrap();
         let (_, mut handle) = recording_task_handle();
-        assert!(
-            task.restore_outputs(&mut handle, &telemetry)
-                .await
-                .unwrap()
-                .is_some()
-        );
+        assert!(task.restore_outputs(&mut handle).await.unwrap().is_some());
         assert_eq!(paths[0].read_to_string().unwrap(), "original log 0\n");
         for (index, path) in paths.iter().enumerate().skip(1) {
             assert_eq!(
@@ -501,9 +452,6 @@ struct LogSnapshot {
     bytes: Option<Vec<u8>>,
 }
 
-// The primary registration models unchanged ordinary outputs with .turbo/**
-// excluded. Only the independent log registration can detect log changes. Byte
-// snapshots avoid sleeps, filesystem timestamp resolution, and daemon races.
 struct SnapshotOutputWatcher {
     root: AbsoluteSystemPathBuf,
     snapshots: Mutex<HashMap<String, LogSnapshot>>,
@@ -661,31 +609,19 @@ async fn watcher_tracks_excluded_scoped_log_deletion_and_hash_switches() {
         })
         .unwrap();
     assert_eq!(task_a.log_file_path, task_b.log_file_path);
-    let telemetry = PackageTaskEventBuilder::new(NAMES[0], "build");
 
     {
         let mut writer = task_a.output_writer(std::io::sink()).unwrap();
         writeln!(writer, "log for A").unwrap();
         writer.flush().unwrap();
     }
-    task_a
-        .save_outputs(Duration::from_millis(1), &telemetry)
-        .await
-        .unwrap();
+    task_a.save_outputs(Duration::from_millis(1)).await.unwrap();
     cache.cache.wait().await.unwrap();
     watcher.assert_registration_pair(&task_a);
 
-    // The primary watcher reports unchanged outputs, but deleting the excluded
-    // log must still fetch the archive and re-register both watches.
     std::fs::remove_file(&task_a.log_file_path).unwrap();
     let (sink, mut handle) = recording_task_handle();
-    assert!(
-        task_a
-            .restore_outputs(&mut handle, &telemetry)
-            .await
-            .unwrap()
-            .is_some()
-    );
+    assert!(task_a.restore_outputs(&mut handle).await.unwrap().is_some());
     assert_eq!(
         task_a.log_file_path.read_to_string().unwrap(),
         "log for A\n"
@@ -695,16 +631,8 @@ async fn watcher_tracks_excluded_scoped_log_deletion_and_hash_switches() {
     watcher.assert_check_pair("hash-A");
     watcher.assert_registration_pair(&task_a);
 
-    // A restored snapshot is now current: prove the mock is not simply forcing
-    // every restore, and that registration on restore captured the file bytes.
     let (sink, mut handle) = recording_task_handle();
-    assert!(
-        task_a
-            .restore_outputs(&mut handle, &telemetry)
-            .await
-            .unwrap()
-            .is_some()
-    );
+    assert!(task_a.restore_outputs(&mut handle).await.unwrap().is_some());
     assert!(sink.output_string().contains("outputs already on disk"));
     watcher.assert_check_pair("hash-A");
     assert!(watcher.registrations.lock().unwrap().is_empty());
@@ -714,10 +642,7 @@ async fn watcher_tracks_excluded_scoped_log_deletion_and_hash_switches() {
         writeln!(writer, "log for B").unwrap();
         writer.flush().unwrap();
     }
-    task_b
-        .save_outputs(Duration::from_millis(1), &telemetry)
-        .await
-        .unwrap();
+    task_b.save_outputs(Duration::from_millis(1)).await.unwrap();
     cache.cache.wait().await.unwrap();
     watcher.assert_registration_pair(&task_b);
     assert_eq!(
@@ -725,19 +650,12 @@ async fn watcher_tracks_excluded_scoped_log_deletion_and_hash_switches() {
         "log for B\n"
     );
 
-    // A -> B -> A uses the same physical log, but A's watcher snapshot must not
-    // be replaced by B's. Otherwise A would incorrectly replay B's bytes.
     for (task, expected, unexpected) in [
         (&mut task_a, "log for A\n", "log for B\n"),
         (&mut task_b, "log for B\n", "log for A\n"),
     ] {
         let (sink, mut handle) = recording_task_handle();
-        assert!(
-            task.restore_outputs(&mut handle, &telemetry)
-                .await
-                .unwrap()
-                .is_some()
-        );
+        assert!(task.restore_outputs(&mut handle).await.unwrap().is_some());
         assert_eq!(task.log_file_path.read_to_string().unwrap(), expected);
         assert!(sink.output_string().contains(expected));
         assert!(!sink.output_string().contains(unexpected));
@@ -806,9 +724,8 @@ async fn unshared_root_outputs_preserve_peer_logs_and_ordinary_lookalikes() {
     writeln!(writer, "root output").unwrap();
     writer.flush().unwrap();
     drop(writer);
-    let telemetry = PackageTaskEventBuilder::new("//", "build");
     root_task
-        .save_outputs(Duration::from_millis(1), &telemetry)
+        .save_outputs(Duration::from_millis(1))
         .await
         .unwrap();
     cache.cache.wait().await.unwrap();
@@ -831,7 +748,7 @@ async fn unshared_root_outputs_preserve_peer_logs_and_ordinary_lookalikes() {
     let (_, mut handle) = recording_task_handle();
     assert!(
         root_task
-            .restore_outputs(&mut handle, &telemetry)
+            .restore_outputs(&mut handle)
             .await
             .unwrap()
             .is_some()
@@ -859,24 +776,55 @@ async fn scoped_errors_only_logs_remain_isolated_without_caching() {
         output_logs: OutputLogsMode::ErrorsOnly,
         ..Default::default()
     };
-    for name in NAMES {
-        let task = cache
-            .task_cache(TaskCacheContext {
-                task_definition: &definition,
-                package_context: &graph
-                    .package_task_context(&PackageName::from(name))
-                    .unwrap(),
-                task_id: TaskId::new(name, "build").into_owned(),
-                hash: "uncached",
-            })
-            .unwrap();
-        let mut writer = task.output_writer(std::io::sink()).unwrap();
-        writeln!(writer, "error from {name}").unwrap();
-        writer.flush().unwrap();
-        drop(writer);
+    let mut tasks: Vec<_> = NAMES
+        .iter()
+        .map(|name| {
+            cache
+                .task_cache(TaskCacheContext {
+                    task_definition: &definition,
+                    package_context: &graph
+                        .package_task_context(&PackageName::from(*name))
+                        .unwrap(),
+                    task_id: TaskId::new(name, "build").into_owned(),
+                    hash: "uncached",
+                })
+                .unwrap()
+        })
+        .collect();
+    let unique_paths: HashSet<_> = tasks
+        .iter()
+        .map(|task| task.log_file_path.clone())
+        .collect();
+    assert_eq!(unique_paths.len(), NAMES.len());
+
+    for (name, task) in NAMES.iter().zip(&tasks) {
+        let mut live = Vec::new();
+        {
+            let mut writer = task.output_writer(&mut live).unwrap();
+            writeln!(writer, "error from {name}").unwrap();
+            writer.flush().unwrap();
+        }
+        assert!(
+            live.is_empty(),
+            "errors-only should suppress live bytes for {name}"
+        );
+    }
+
+    for (index, (name, task)) in NAMES.iter().zip(&mut tasks).enumerate() {
         let (sink, mut handle) = recording_task_handle();
         task.on_error(&mut handle).unwrap();
-        assert!(sink.output_string().contains(&format!("error from {name}")));
+        let output = sink.output_string();
+        assert!(output.contains(&format!("error from {name}\n")));
+        for (other_index, other_name) in NAMES.iter().enumerate() {
+            if other_index != index {
+                assert!(
+                    !output.contains(&format!("error from {other_name}")),
+                    "task {name} replayed peer log from {other_name}: {output}"
+                );
+            }
+        }
+        task.save_outputs(Duration::from_millis(1)).await.unwrap();
+        assert!(task.expanded_outputs().is_empty());
         assert!(task.exists().await.unwrap().is_none());
     }
 }

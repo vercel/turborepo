@@ -4,21 +4,18 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use turborepo_scm::SCM;
 
 #[derive(Debug, Clone)]
-pub struct SCMResource {
+pub(crate) struct SCMResource {
     scm: SCM,
     semaphore: Arc<Semaphore>,
 }
 
-pub struct SCMPermit<'a> {
+pub(crate) struct SCMPermit<'a> {
     scm: &'a SCM,
     _permit: SemaphorePermit<'a>,
 }
 
 impl SCMResource {
-    pub fn new(scm: SCM) -> Self {
-        // We want to only take at most NUM_CPUS - 3 for git processes.
-        // Accounting for the `turbo` process itself and the daemon this leaves one core
-        // available for the rest of the system.
+    pub(crate) fn new(scm: SCM) -> Self {
         let num_permits = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
@@ -32,7 +29,7 @@ impl SCMResource {
         Self { scm, semaphore }
     }
 
-    pub async fn acquire_scm(&self) -> SCMPermit<'_> {
+    pub(crate) async fn acquire_scm(&self) -> SCMPermit<'_> {
         let Ok(_permit) = self.semaphore.acquire().await else {
             unreachable!("semaphore should not be closed")
         };

@@ -1,20 +1,7 @@
-//! Helpers that operate on resolved task definitions.
-
 use turbopath::RelativeUnixPath;
 use turborepo_types::TaskInputs;
 
-/// Prepends global input globs to a task's `TaskInputs`.
-///
-/// When `futureFlags.globalConfiguration` is enabled, global input files
-/// are treated as implicit inputs for every task instead of being folded
-/// into the global hash. This lets tasks exclude specific global files
-/// via negation globs (e.g. `!$TURBO_ROOT$/config.txt`).
-///
-/// If the task had no explicit `inputs` key (i.e. it was using the
-/// default "hash everything in the package" behavior), `default` is set
-/// to `true` so that package files are still included alongside the
-/// global inputs.
-pub fn prepend_global_inputs(
+pub(crate) fn prepend_global_inputs(
     inputs: &mut TaskInputs,
     had_explicit_inputs: bool,
     global_deps: &[String],

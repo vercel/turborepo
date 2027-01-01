@@ -38,14 +38,18 @@ use tracing::{debug, trace};
 use self::process_scope::{TargetIdentity, process_group_matches_identity, signal_process_group};
 #[cfg(test)]
 use self::test_guard::PtyTestGuard;
-pub use self::{
-    child_io::ChildStdin,
-    shutdown::{ChildExit, ShutdownStyle},
-};
+pub use self::{child_io::ChildStdin, shutdown::ChildExit};
 use self::{
     child_io::{ChildIO, ChildInput, ChildOutput},
     handle::{ChildHandle, SpawnResult},
-    state::{ChildCommand, ChildCommandChannel, ChildStateManager},
+    state::{ChildCommandChannel, run_child_lifecycle, should_cleanup_process_scope_after_exit},
+};
+pub(crate) use self::{
+    child_io::{
+        ChildTransport, StdioSetup, TargetPlatform, closing_stdin_ends_process,
+        should_expose_pty_stdin, stdio_setup,
+    },
+    shutdown::ShutdownStyle,
 };
 use super::{Command, PtySize};
 
@@ -123,7 +127,7 @@ impl Child {
         #[cfg(test)]
         let pty_test_guard = pty_size.map(|_| Arc::new(PtyTestGuard::acquire()));
         let SpawnResult {
-            handle: mut child,
+            handle: child,
             io: ChildIO { stdin, output },
             controller,
             #[cfg(unix)]
@@ -145,80 +149,17 @@ impl Child {
 
         let pid = child.pid();
 
-        let (command_tx, mut command_rx) = ChildCommandChannel::new();
+        let (command_tx, command_rx) = ChildCommandChannel::new();
 
-        // we use a watch channel to communicate the exit code back to the
-        // caller. we are interested in three cases:
-        // - the child process exits
-        // - the child process is killed (and doesn't have an exit code)
-        // - the child process fails somehow (some syscall fails)
         let (exit_tx, exit_rx) = watch::channel(None);
 
-        let _task = tokio::spawn(async move {
-            // On Windows it is important that this gets dropped once the child process
-            // exits
-            let controller = controller;
-            debug!("waiting for task: {pid:?}");
-            let mut manager = ChildStateManager {
-                shutdown_style,
-                exit_tx,
-                shutdown_initiated: false,
-            };
-            loop {
-                tokio::select! {
-                    biased;
-                    command = command_rx.recv() => {
-                        match command {
-                            Some(ChildCommand::Resize(size)) => {
-                                if let Some(controller) = controller.as_ref()
-                                    && let Err(err) = controller.resize(size.into())
-                                {
-                                    debug!("failed to resize PTY for task {pid:?}: {err}");
-                                }
-                            }
-                            Some(ChildCommand::Shutdown(style)) => {
-                                manager.shutdown_initiated = true;
-                                manager
-                                    .handle_shutdown(style, &mut command_rx, &mut child, controller)
-                                    .await;
-                                break;
-                            }
-                            Some(ChildCommand::Kill) => {
-                                manager.shutdown_initiated = true;
-                                manager
-                                    .handle_shutdown(
-                                        ShutdownStyle::Kill,
-                                        &mut command_rx,
-                                        &mut child,
-                                        controller,
-                                    )
-                                    .await;
-                                break;
-                            }
-                            None => {
-                                manager.shutdown_initiated = true;
-                                manager
-                                    .handle_shutdown(
-                                        manager.shutdown_style,
-                                        &mut command_rx,
-                                        &mut child,
-                                        controller,
-                                    )
-                                    .await;
-                                break;
-                            }
-                        }
-                    }
-                    status = child.wait() => {
-                        drop(controller);
-                        manager.handle_child_exit(status).await;
-                        break;
-                    }
-                }
-            }
-
-            debug!("child process stopped");
-        });
+        let _task = tokio::spawn(run_child_lifecycle(
+            shutdown_style,
+            command_rx,
+            exit_tx,
+            child,
+            controller,
+        ));
 
         Ok(Self {
             pid,
@@ -241,7 +182,6 @@ impl Child {
     /// Wait for the `Child` to exit, returning the exit code.
     pub async fn wait(&mut self) -> Option<ChildExit> {
         trace!("watching exit channel of {}", self.label);
-        // If sending end of exit channel closed, then return last value in the channel
         match self.exit_channel.changed().await {
             Ok(()) => trace!("exit channel was updated"),
             Err(_) => trace!("exit channel sender was dropped"),
@@ -255,16 +195,12 @@ impl Child {
     }
 
     pub async fn shutdown(&mut self, shutdown_style: ShutdownStyle) -> Option<ChildExit> {
-        // if this fails, it's because the channel is dropped (toctou)
-        // we can just ignore it
         self.command_channel.shutdown(shutdown_style).ok();
         self.wait().await
     }
 
     /// Kill the `Child` process immediately.
     pub async fn kill(&mut self) -> Option<ChildExit> {
-        // if this fails, it's because the channel is dropped (toctou)
-        // we can just ignore it
         self.command_channel.kill().ok();
         self.wait().await
     }
@@ -315,7 +251,7 @@ impl Child {
     fn cleanup_process_scope_after_success(&self) {}
 
     fn cleanup_if_successful(&self, status: Option<ChildExit>) {
-        if status == Some(ChildExit::Finished(Some(0))) {
+        if should_cleanup_process_scope_after_exit(status) {
             self.cleanup_process_scope_after_success();
         }
     }
@@ -336,13 +272,5 @@ impl Child {
     /// Check if this child was stopped as part of a ProcessManager shutdown
     pub fn is_closing(&self) -> bool {
         self.closing.load(Ordering::Acquire)
-    }
-}
-
-#[cfg(test)]
-impl Child {
-    // Helper method for checking if child is running
-    fn is_running(&self) -> bool {
-        !self.command_channel.0.is_closed()
     }
 }

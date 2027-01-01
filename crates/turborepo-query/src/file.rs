@@ -1,21 +1,23 @@
 use std::sync::Arc;
 
-use async_graphql::{Enum, Object, SimpleObject};
 use camino::Utf8PathBuf;
 use miette::SourceSpan;
-use turbo_trace::Tracer;
 use turbopath::AbsoluteSystemPathBuf;
 
-use crate::{Array, Diagnostic, Error, QueryRun, confine_file_path};
+use crate::{
+    Array, Diagnostic, Error, QueryRun, confine_file_path,
+    file_trace::{ImportTraceType, TraceError, Tracer},
+};
 
-pub struct File {
+#[derive(Clone)]
+pub(crate) struct File {
     run: Arc<dyn QueryRun>,
     path: AbsoluteSystemPathBuf,
     ast: Option<serde_json::Value>,
 }
 
 impl File {
-    pub fn new(run: Arc<dyn QueryRun>, path: AbsoluteSystemPathBuf) -> Result<Self, Error> {
+    pub(crate) fn new(run: Arc<dyn QueryRun>, path: AbsoluteSystemPathBuf) -> Result<Self, Error> {
         let path = confine_file_path(&run.workspace().repo_root, path)?;
 
         Ok(Self {
@@ -25,21 +27,17 @@ impl File {
         })
     }
 
-    pub fn with_ast(mut self, ast: Option<serde_json::Value>) -> Self {
+    pub(crate) fn with_ast(mut self, ast: Option<serde_json::Value>) -> Self {
         self.ast = ast;
         self
     }
 
     fn parse_file(&self) -> Result<serde_json::Value, Error> {
-        let contents = self.path.read_to_string()?;
-        let (_, ast_json) = turbo_trace::parse_file(
-            &self.path,
-            &contents,
-            turbo_trace::ImportTraceType::All,
-            true,
-        )
-        .map_err(Error::Parse)?;
-        ast_json.ok_or_else(|| Error::Parse("AST serialization failed".to_string()))
+        let contents = self.path.read_to_string().map_err(|source| Error::Server {
+            operation: "parse_file",
+            source,
+        })?;
+        crate::file_trace::parse_ast(&self.path, &contents).map_err(Error::Parse)
     }
 }
 
@@ -55,42 +53,42 @@ fn span_snippet(text: &str, span: &SourceSpan) -> Option<String> {
         .map(str::to_string)
 }
 
-impl From<turbo_trace::TraceError> for Diagnostic {
-    fn from(error: turbo_trace::TraceError) -> Self {
+impl From<TraceError> for Diagnostic {
+    fn from(error: TraceError) -> Self {
         let message = error.to_string();
         match error {
-            turbo_trace::TraceError::FileNotFound(file) => Diagnostic {
+            TraceError::FileNotFound(file) => Diagnostic {
                 message,
                 path: Some(file.to_string()),
                 ..Default::default()
             },
-            turbo_trace::TraceError::PathError(_) => Diagnostic {
+            TraceError::PathError(_) => Diagnostic {
                 message,
                 ..Default::default()
             },
-            turbo_trace::TraceError::RootFile(path) => Diagnostic {
+            TraceError::RootFile(path) => Diagnostic {
                 message,
                 path: Some(path.to_string()),
                 ..Default::default()
             },
-            turbo_trace::TraceError::ParseError(path, msg) => Diagnostic {
+            TraceError::ParseError(path, msg) => Diagnostic {
                 message: format!("failed to parse file: {msg}"),
                 path: Some(path.to_string()),
                 ..Default::default()
             },
-            turbo_trace::TraceError::GlobError(err) => Diagnostic {
+            TraceError::GlobError(err) => Diagnostic {
                 message: format!("failed to glob files: {err}"),
                 ..Default::default()
             },
-            turbo_trace::TraceError::InvalidTraceGlob(_) => Diagnostic {
+            TraceError::InvalidTraceGlob(_) => Diagnostic {
                 message,
                 ..Default::default()
             },
-            turbo_trace::TraceError::TaskJoinError(_) => Diagnostic {
+            TraceError::TaskJoinError(_) => Diagnostic {
                 message,
                 ..Default::default()
             },
-            turbo_trace::TraceError::Resolve {
+            TraceError::Resolve {
                 span,
                 text,
                 file_path,
@@ -112,15 +110,14 @@ impl From<turbo_trace::TraceError> for Diagnostic {
     }
 }
 
-#[derive(SimpleObject)]
-struct TraceResult {
-    files: Array<File>,
-    errors: Array<Diagnostic>,
+pub(crate) struct TraceResult {
+    pub(crate) files: Array<File>,
+    pub(crate) errors: Array<Diagnostic>,
 }
 
 impl TraceResult {
     fn new(
-        result: turbo_trace::TraceResult,
+        result: crate::file_trace::TraceResult,
         run: Arc<dyn QueryRun>,
         include_errors: bool,
     ) -> Result<Self, Error> {
@@ -143,8 +140,8 @@ impl TraceResult {
 }
 
 /// The type of imports to trace.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Enum)]
-pub enum ImportType {
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ImportType {
     /// Trace all imports.
     All,
     /// Trace only `import type` imports
@@ -153,24 +150,26 @@ pub enum ImportType {
     Values,
 }
 
-impl From<ImportType> for turbo_trace::ImportTraceType {
+impl From<ImportType> for ImportTraceType {
     fn from(import_type: ImportType) -> Self {
         match import_type {
-            ImportType::All => turbo_trace::ImportTraceType::All,
-            ImportType::Types => turbo_trace::ImportTraceType::Types,
-            ImportType::Values => turbo_trace::ImportTraceType::Values,
+            ImportType::All => ImportTraceType::All,
+            ImportType::Types => ImportTraceType::Types,
+            ImportType::Values => ImportTraceType::Values,
         }
     }
 }
 
-#[Object]
 impl File {
-    async fn contents(&self) -> Result<String, Error> {
-        let contents = self.path.read_to_string()?;
+    pub(crate) async fn contents(&self) -> Result<String, Error> {
+        let contents = self.path.read_to_string().map_err(|source| Error::Server {
+            operation: "contents",
+            source,
+        })?;
         Ok(contents)
     }
 
-    async fn path(&self) -> Result<String, Error> {
+    pub(crate) async fn path(&self) -> Result<String, Error> {
         Ok(self
             .run
             .workspace()
@@ -179,13 +178,13 @@ impl File {
             .map(|path| path.to_string())?)
     }
 
-    async fn absolute_path(&self) -> Result<String, Error> {
+    pub(crate) async fn absolute_path(&self) -> Result<String, Error> {
         Ok(self.path.to_string())
     }
 
-    async fn dependencies(
+    pub(crate) async fn dependencies(
         &self,
-        ctx: &async_graphql::Context<'_>,
+        lookahead: &crate::graphql::Lookahead<'_>,
         depth: Option<usize>,
         ts_config: Option<String>,
         import_type: Option<ImportType>,
@@ -197,25 +196,13 @@ impl File {
             ts_config.map(Utf8PathBuf::from),
         );
 
-        // Only serialize every traced file's AST when the query actually
-        // selects it; path-only selections skip the most expensive part of
-        // tracing entirely.
-        tracer.set_include_ast(
-            ctx.look_ahead()
-                .field("files")
-                .field("items")
-                .field("ast")
-                .exists(),
-        );
+        tracer.set_include_ast(lookahead.has_path(&["files", "items", "ast"]));
 
         if let Some(import_type) = import_type {
             tracer.set_import_type(import_type.into());
         }
 
-        // A trace can report an error per unresolved import, and every error
-        // costs a diagnostic of its own; a selection that does not ask for
-        // them skips building them.
-        let include_errors = ctx.look_ahead().field("errors").exists();
+        let include_errors = lookahead.has_field("errors");
 
         let mut result = tracer.trace(depth).await;
         if emit_errors.unwrap_or(true) {
@@ -225,9 +212,9 @@ impl File {
         TraceResult::new(result, self.run.clone(), include_errors)
     }
 
-    async fn dependents(
+    pub(crate) async fn dependents(
         &self,
-        ctx: &async_graphql::Context<'_>,
+        lookahead: &crate::graphql::Lookahead<'_>,
         ts_config: Option<String>,
         import_type: Option<ImportType>,
     ) -> Result<TraceResult, Error> {
@@ -237,21 +224,13 @@ impl File {
             ts_config.map(Utf8PathBuf::from),
         );
 
-        // Reverse tracing parses every candidate file; only pay for AST
-        // serialization when the selection asks for it.
-        tracer.set_include_ast(
-            ctx.look_ahead()
-                .field("files")
-                .field("items")
-                .field("ast")
-                .exists(),
-        );
+        tracer.set_include_ast(lookahead.has_path(&["files", "items", "ast"]));
 
         if let Some(import_type) = import_type {
             tracer.set_import_type(import_type.into());
         }
 
-        let include_errors = ctx.look_ahead().field("errors").exists();
+        let include_errors = lookahead.has_field("errors");
 
         let mut result = tracer.reverse_trace().await;
         result.emit_errors();
@@ -259,7 +238,7 @@ impl File {
         TraceResult::new(result, self.run.clone(), include_errors)
     }
 
-    async fn ast(&self) -> Option<serde_json::Value> {
+    pub(crate) async fn ast(&self) -> Option<serde_json::Value> {
         if let Some(ast) = &self.ast {
             Some(ast.clone())
         } else {
@@ -270,10 +249,10 @@ impl File {
 
 #[cfg(test)]
 mod tests {
-    use turbo_trace::Tracer;
     use turbopath::AbsoluteSystemPath;
 
     use super::Diagnostic;
+    use crate::file_trace::Tracer;
 
     /// One line holding `imports` unresolved side-effect imports, and no other
     /// source.

@@ -9,11 +9,18 @@ concept = "The read view of a run that the query layer may use."
 
 [dependencies]
 miette = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 turbopath = { workspace = true }
+turborepo-boundaries = { workspace = true }
+turborepo-env = { workspace = true }
 turborepo-repository = { workspace = true }
 turborepo-run-context = { workspace = true }
+turborepo-scm = { workspace = true }
+turborepo-scope = { workspace = true }
 turborepo-signals = { workspace = true }
+turborepo-task-graph = { workspace = true }
+turborepo-task-hash = { workspace = true }
 turborepo-types = { workspace = true }
 
 [lints]
