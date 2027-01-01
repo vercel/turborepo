@@ -252,6 +252,25 @@ pub(super) enum ProposalDecision {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct SelectorInventory {
+    pub(super) targets: BTreeSet<TargetId>,
+    pub(super) tests: BTreeSet<TestKey>,
+    pub(super) gaps: Vec<EvidenceGap>,
+}
+
+impl SelectorInventory {
+    pub(super) fn drop_test(&mut self, key: &TestKey) -> bool {
+        self.tests.remove(key)
+    }
+
+    pub(super) fn drop_target(&mut self, target: &TargetId) -> bool {
+        let removed = self.targets.remove(target);
+        self.tests.retain(|k| &k.target != target);
+        removed
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct SelectorProposal {
     pub(super) targets: BTreeSet<TargetId>,
     pub(super) decisions: BTreeMap<TestKey, ProposalDecision>,
@@ -283,19 +302,19 @@ impl SelectorProposal {
     }
 
     /// Translate a `turborepo-trace` `CargoSelection` into per-test decisions
-    /// over the targets and test keys belonging to `analyzed_config`.
-    /// Any target or test under a different `TestConfig` is intentionally left
-    /// out of this proposal so differential verification flags it as missing
-    /// inventory rather than silently inheriting another config's decisions.
+    /// using selector-side inventory independent of `OracleRun`.
+    /// Any target or test under a different `TestConfig`, omitted from
+    /// `inventory`, or omitted from `selection.harness_names` is left out so
+    /// differential verification flags missing or stale inventory directly.
     pub(super) fn from_cargo_selection(
-        oracle: &OracleRun,
+        inventory: &SelectorInventory,
         analyzed_config: &TestConfig,
         selection: Option<&CargoSelection>,
         normal_skips: &NormalSkips,
     ) -> Self {
-        let targets: BTreeSet<TargetId> = oracle
+        let targets: BTreeSet<TargetId> = inventory
             .targets
-            .keys()
+            .iter()
             .filter(|t| &t.config == analyzed_config)
             .cloned()
             .collect();
@@ -306,13 +325,19 @@ impl SelectorProposal {
         };
 
         let mut decisions = BTreeMap::new();
-        for key in oracle
+        let mut gaps = inventory.gaps.clone();
+        let mut matched_harness_names = BTreeSet::new();
+        let mut first_selected_target: Option<TargetId> = None;
+
+        for key in inventory
             .tests
-            .keys()
+            .iter()
             .filter(|k| &k.target.config == analyzed_config)
         {
-            let decision = match selection {
-                None => ProposalDecision::Run,
+            match selection {
+                None => {
+                    decisions.insert(key.clone(), ProposalDecision::Run);
+                }
                 Some(sel) => {
                     let target_selected = match sel.packages.get(&key.target.package) {
                         None => false,
@@ -327,22 +352,54 @@ impl SelectorProposal {
                             _ => false,
                         },
                     };
-                    if !target_selected
+                    if target_selected {
+                        if first_selected_target.is_none() {
+                            first_selected_target = Some(key.target.clone());
+                        }
+                        if let Some(harness_names) = sel.harness_names.as_ref() {
+                            if !harness_names.contains(&key.name) {
+                                continue;
+                            }
+                            matched_harness_names.insert(key.name.clone());
+                        }
+                    }
+                    let decision = if !target_selected
                         || (can_apply_skip_exact && sel.skip_exact.contains(&key.name))
                     {
                         ProposalDecision::Skip
                     } else {
                         ProposalDecision::Run
+                    };
+                    decisions.insert(key.clone(), decision);
+                }
+            }
+        }
+
+        if let Some(sel) = selection
+            && let Some(harness_names) = sel.harness_names.as_ref()
+        {
+            for name in harness_names {
+                if !matched_harness_names.contains(name) {
+                    if let Some(target) = &first_selected_target {
+                        gaps.push(EvidenceGap::UnknownTestInProposal {
+                            key: TestKey::new(target.clone(), name.clone()),
+                        });
+                    } else {
+                        gaps.push(EvidenceGap::ProposalUnavailable {
+                            detail: format!(
+                                "selector harness_names references `{name}` without a matching \
+                                 selected target in selector inventory"
+                            ),
+                        });
                     }
                 }
-            };
-            decisions.insert(key.clone(), decision);
+            }
         }
 
         Self {
             targets,
             decisions,
-            gaps: Vec::new(),
+            gaps,
         }
     }
 
@@ -727,6 +784,87 @@ impl<'a> OracleRunner<'a> {
         Self { root, probe_env }
     }
 
+    pub(super) fn discover_inventory(&self, config: &TestConfig) -> SelectorInventory {
+        let mut inventory = SelectorInventory::default();
+
+        let metadata = match self.load_metadata() {
+            Ok(meta) => meta,
+            Err(stderr) => {
+                inventory.gaps.push(EvidenceGap::MetadataFailed { stderr });
+                return inventory;
+            }
+        };
+
+        let built = match self.build_config_targets(&metadata, config) {
+            Ok(built) => built,
+            Err(gap) => {
+                inventory.gaps.push(*gap);
+                return inventory;
+            }
+        };
+        inventory.gaps.extend(built.missing_artifacts);
+
+        for (target_id, (exe, manifest_dir)) in built.built_binaries {
+            match list_binary_tests(&exe, &manifest_dir, &[]) {
+                Ok(names) => {
+                    inventory.targets.insert(target_id.clone());
+                    for name in names {
+                        inventory
+                            .tests
+                            .insert(TestKey::new(target_id.clone(), name));
+                    }
+                }
+                Err(stderr) => {
+                    inventory.gaps.push(EvidenceGap::ListFailed {
+                        target: target_id,
+                        phase: "selector-inventory".to_owned(),
+                        stderr,
+                    });
+                }
+            }
+        }
+
+        if !built.doctest_targets.is_empty() {
+            let fallback_target = built.doctest_targets[0].1.clone();
+            match self.list_workspace_doctests(config, &[]) {
+                Ok(names) => {
+                    let mut by_prefix: Vec<(&str, &TargetId)> = built
+                        .doctest_targets
+                        .iter()
+                        .map(|(dir, target)| (dir.as_str(), target))
+                        .collect();
+                    by_prefix
+                        .sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+
+                    for (_, target) in &built.doctest_targets {
+                        inventory.targets.insert(target.clone());
+                    }
+                    for name in names {
+                        if let Some(target) = owner_for_doctest(&name, &by_prefix) {
+                            inventory.tests.insert(TestKey::new(target.clone(), name));
+                        } else {
+                            inventory.gaps.push(EvidenceGap::ExecutionIncomplete {
+                                target: fallback_target.clone(),
+                                detail: format!(
+                                    "could not map doctest `{name}` to a workspace library target"
+                                ),
+                            });
+                        }
+                    }
+                }
+                Err(stderr) => {
+                    inventory.gaps.push(EvidenceGap::ListFailed {
+                        target: fallback_target,
+                        phase: "selector-inventory-doctests".to_owned(),
+                        stderr,
+                    });
+                }
+            }
+        }
+
+        inventory
+    }
+
     pub(super) fn run(&self, config: TestConfig, normal_skips: NormalSkips) -> OracleRun {
         self.run_configs(&[config], normal_skips)
     }
@@ -819,13 +957,11 @@ impl<'a> OracleRunner<'a> {
         Ok(WorkspaceMetadata { packages_by_id })
     }
 
-    fn run_single_config(
+    fn build_config_targets(
         &self,
         metadata: &WorkspaceMetadata,
         config: &TestConfig,
-        normal_skips: &NormalSkips,
-        run: &mut OracleRun,
-    ) {
+    ) -> Result<BuiltConfigTargets, Box<EvidenceGap>> {
         let mut cmd = self.cargo_command();
         cmd.args([
             "test",
@@ -836,25 +972,20 @@ impl<'a> OracleRunner<'a> {
         ]);
         config.apply_cargo_args(&mut cmd);
 
-        let output = match cmd.output() {
-            Ok(out) => out,
-            Err(err) => {
-                run.evidence_gaps.push(EvidenceGap::BuildFailed {
-                    config: config.clone(),
-                    command: "cargo test --workspace --no-run".to_owned(),
-                    stderr: err.to_string(),
-                });
-                return;
-            }
-        };
+        let output = cmd.output().map_err(|err| {
+            Box::new(EvidenceGap::BuildFailed {
+                config: config.clone(),
+                command: "cargo test --workspace --no-run".to_owned(),
+                stderr: err.to_string(),
+            })
+        })?;
 
         if !output.status.success() {
-            run.evidence_gaps.push(EvidenceGap::BuildFailed {
+            return Err(Box::new(EvidenceGap::BuildFailed {
                 config: config.clone(),
                 command: "cargo test --workspace --no-run".to_owned(),
                 stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-            });
-            return;
+            }));
         }
 
         let mut built_binaries: BTreeMap<TargetId, (PathBuf, PathBuf)> = BTreeMap::new();
@@ -919,20 +1050,44 @@ impl<'a> OracleRunner<'a> {
             }
         }
 
+        let mut missing_artifacts = Vec::new();
         for expected in &expected_binary_targets {
             if !built_binaries.contains_key(expected) {
-                run.evidence_gaps.push(EvidenceGap::MissingTargetArtifact {
+                missing_artifacts.push(EvidenceGap::MissingTargetArtifact {
                     target: expected.clone(),
                 });
             }
         }
 
-        for (target_id, (exe, manifest_dir)) in built_binaries {
+        Ok(BuiltConfigTargets {
+            built_binaries,
+            doctest_targets,
+            missing_artifacts,
+        })
+    }
+
+    fn run_single_config(
+        &self,
+        metadata: &WorkspaceMetadata,
+        config: &TestConfig,
+        normal_skips: &NormalSkips,
+        run: &mut OracleRun,
+    ) {
+        let built = match self.build_config_targets(metadata, config) {
+            Ok(built) => built,
+            Err(gap) => {
+                run.evidence_gaps.push(*gap);
+                return;
+            }
+        };
+        run.evidence_gaps.extend(built.missing_artifacts);
+
+        for (target_id, (exe, manifest_dir)) in built.built_binaries {
             self.discover_and_run_binary(&target_id, &exe, &manifest_dir, normal_skips, run);
         }
 
-        if !doctest_targets.is_empty() {
-            self.discover_and_run_doctests(config, &doctest_targets, normal_skips, run);
+        if !built.doctest_targets.is_empty() {
+            self.discover_and_run_doctests(config, &built.doctest_targets, normal_skips, run);
         }
     }
 
@@ -1086,132 +1241,22 @@ impl<'a> OracleRunner<'a> {
             }
         };
 
-        let parsed = parse_libtest_output(&String::from_utf8_lossy(&output.stdout), &all_listed);
-
-        // Sort package directories longest-first so nested workspace members
-        // match before a root package.
-        let mut by_prefix: Vec<(&str, &TargetId)> = doctest_targets
-            .iter()
-            .map(|(dir, target)| (dir.as_str(), target))
-            .collect();
-        by_prefix.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-
-        let mut grouped_all: BTreeMap<TargetId, BTreeSet<String>> = doctest_targets
-            .iter()
-            .map(|(_, target)| (target.clone(), BTreeSet::new()))
-            .collect();
-        let mut grouped_ignored: BTreeMap<TargetId, BTreeSet<String>> = doctest_targets
-            .iter()
-            .map(|(_, target)| (target.clone(), BTreeSet::new()))
-            .collect();
-        let mut grouped_after_skip: BTreeMap<TargetId, BTreeSet<String>> = doctest_targets
-            .iter()
-            .map(|(_, target)| (target.clone(), BTreeSet::new()))
-            .collect();
-
-        for name in &all_listed {
-            if let Some(target) = owner_for_doctest(name, &by_prefix) {
-                grouped_all
-                    .entry(target.clone())
-                    .or_default()
-                    .insert(name.clone());
-                if ignored_listed.contains(name) {
-                    grouped_ignored
-                        .entry(target.clone())
-                        .or_default()
-                        .insert(name.clone());
-                }
-                if after_normal_skip.contains(name) {
-                    grouped_after_skip
-                        .entry(target.clone())
-                        .or_default()
-                        .insert(name.clone());
-                }
-            } else {
-                run.evidence_gaps.push(EvidenceGap::ExecutionIncomplete {
-                    target: fallback_target.clone(),
-                    detail: format!("could not map doctest `{name}` to a workspace library target"),
-                });
-            }
-        }
-
-        let mut total_expected_failures = 0usize;
-        for (_, target) in doctest_targets {
-            let empty = BTreeSet::new();
-            let target_all = grouped_all.get(target).unwrap_or(&empty);
-            let target_ignored = grouped_ignored.get(target).unwrap_or(&empty);
-            let target_after_skip = grouped_after_skip.get(target).unwrap_or(&empty);
-
-            let mut target_outcomes = BTreeMap::new();
-            for name in target_all {
-                if let Some(&outcome) = parsed.outcomes.get(name) {
-                    target_outcomes.insert(name.clone(), outcome);
-                }
-            }
-            let summary = summarize_and_insert_target(
-                target,
-                target_all,
-                target_ignored,
-                target_after_skip,
-                &target_outcomes,
-                run,
-            );
-            total_expected_failures += summary.failed;
-        }
-
-        if !parsed.unmatched.is_empty() {
-            run.evidence_gaps.push(EvidenceGap::ExecutionIncomplete {
-                target: fallback_target.clone(),
-                detail: format!("unmatched doctest output lines: {:?}", parsed.unmatched),
-            });
-        }
-        if !parsed.saw_summary {
-            run.evidence_gaps.push(EvidenceGap::ExecutionIncomplete {
-                target: fallback_target.clone(),
-                detail: "cargo test --doc produced no summary line".to_owned(),
-            });
-        } else {
-            let parsed_passed = parsed
-                .outcomes
-                .values()
-                .filter(|&&o| o == TestOutcome::Passed)
-                .count();
-            let parsed_failed = parsed
-                .outcomes
-                .values()
-                .filter(|&&o| o == TestOutcome::Failed)
-                .count();
-            let parsed_ignored = parsed
-                .outcomes
-                .values()
-                .filter(|&&o| o == TestOutcome::Ignored)
-                .count();
-            if parsed_passed != parsed.summary_passed
-                || parsed_failed != parsed.summary_failed
-                || parsed_ignored != parsed.summary_ignored
-            {
-                run.evidence_gaps.push(EvidenceGap::ExecutionIncomplete {
-                    target: fallback_target.clone(),
-                    detail: format!(
-                        "doctest summary mismatch: parsed ({parsed_passed} passed, \
-                         {parsed_failed} failed, {parsed_ignored} ignored) vs summary ({} passed, \
-                         {} failed, {} ignored)",
-                        parsed.summary_passed, parsed.summary_failed, parsed.summary_ignored
-                    ),
-                });
-            }
-        }
-        if (total_expected_failures == 0) != output.status.success() {
-            run.evidence_gaps.push(EvidenceGap::ExecutionIncomplete {
-                target: fallback_target,
-                detail: format!(
-                    "cargo test --doc exit status ({}) disagrees with observed failure count \
-                     ({total_expected_failures}): {}",
-                    output.status,
-                    String::from_utf8_lossy(&output.stderr).trim()
-                ),
-            });
-        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let exit_detail = format!(
+            "{}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        record_doctest_results(
+            doctest_targets,
+            &all_listed,
+            &ignored_listed,
+            &after_normal_skip,
+            &stdout,
+            output.status.success(),
+            &exit_detail,
+            run,
+        );
     }
 
     fn list_workspace_doctests(
@@ -1431,6 +1476,131 @@ fn record_target_results(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_doctest_results(
+    doctest_targets: &[(String, TargetId)],
+    all_listed: &BTreeSet<String>,
+    ignored_listed: &BTreeSet<String>,
+    after_normal_skip: &BTreeSet<String>,
+    stdout: &str,
+    exit_success: bool,
+    exit_detail: &str,
+    run: &mut OracleRun,
+) {
+    let fallback_target = doctest_targets[0].1.clone();
+    let parsed = parse_libtest_output(stdout, all_listed);
+
+    // Sort package directories longest-first so nested workspace members
+    // match before a root package.
+    let mut by_prefix: Vec<(&str, &TargetId)> = doctest_targets
+        .iter()
+        .map(|(dir, target)| (dir.as_str(), target))
+        .collect();
+    by_prefix.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+
+    let mut grouped_all: BTreeMap<TargetId, BTreeSet<String>> = doctest_targets
+        .iter()
+        .map(|(_, target)| (target.clone(), BTreeSet::new()))
+        .collect();
+    let mut grouped_ignored: BTreeMap<TargetId, BTreeSet<String>> = doctest_targets
+        .iter()
+        .map(|(_, target)| (target.clone(), BTreeSet::new()))
+        .collect();
+    let mut grouped_after_skip: BTreeMap<TargetId, BTreeSet<String>> = doctest_targets
+        .iter()
+        .map(|(_, target)| (target.clone(), BTreeSet::new()))
+        .collect();
+
+    for name in all_listed {
+        if let Some(target) = owner_for_doctest(name, &by_prefix) {
+            grouped_all
+                .entry(target.clone())
+                .or_default()
+                .insert(name.clone());
+            if ignored_listed.contains(name) {
+                grouped_ignored
+                    .entry(target.clone())
+                    .or_default()
+                    .insert(name.clone());
+            }
+            if after_normal_skip.contains(name) {
+                grouped_after_skip
+                    .entry(target.clone())
+                    .or_default()
+                    .insert(name.clone());
+            }
+        } else {
+            run.evidence_gaps.push(EvidenceGap::ExecutionIncomplete {
+                target: fallback_target.clone(),
+                detail: format!("could not map doctest `{name}` to a workspace library target"),
+            });
+        }
+    }
+
+    let mut total_recorded_passed = 0usize;
+    let mut total_recorded_failed = 0usize;
+    let mut total_recorded_ignored = 0usize;
+    for (_, target) in doctest_targets {
+        let empty = BTreeSet::new();
+        let target_all = grouped_all.get(target).unwrap_or(&empty);
+        let target_ignored = grouped_ignored.get(target).unwrap_or(&empty);
+        let target_after_skip = grouped_after_skip.get(target).unwrap_or(&empty);
+
+        let mut target_outcomes = BTreeMap::new();
+        for name in target_all {
+            if let Some(&outcome) = parsed.outcomes.get(name) {
+                target_outcomes.insert(name.clone(), outcome);
+            }
+        }
+        let summary = summarize_and_insert_target(
+            target,
+            target_all,
+            target_ignored,
+            target_after_skip,
+            &target_outcomes,
+            run,
+        );
+        total_recorded_passed += summary.passed;
+        total_recorded_failed += summary.failed;
+        total_recorded_ignored += summary.ignored;
+    }
+
+    if !parsed.unmatched.is_empty() {
+        run.evidence_gaps.push(EvidenceGap::ExecutionIncomplete {
+            target: fallback_target.clone(),
+            detail: format!("unmatched doctest output lines: {:?}", parsed.unmatched),
+        });
+    }
+    if !parsed.saw_summary {
+        run.evidence_gaps.push(EvidenceGap::ExecutionIncomplete {
+            target: fallback_target.clone(),
+            detail: "cargo test --doc produced no summary line".to_owned(),
+        });
+    } else if total_recorded_passed != parsed.summary_passed
+        || total_recorded_failed != parsed.summary_failed
+        || total_recorded_ignored != parsed.summary_ignored
+    {
+        run.evidence_gaps.push(EvidenceGap::ExecutionIncomplete {
+            target: fallback_target.clone(),
+            detail: format!(
+                "doctest summary mismatch: recorded ({total_recorded_passed} passed, \
+                 {total_recorded_failed} failed, {total_recorded_ignored} ignored) vs summary ({} \
+                 passed, {} failed, {} ignored)",
+                parsed.summary_passed, parsed.summary_failed, parsed.summary_ignored
+            ),
+        });
+    }
+    if (total_recorded_failed == 0) != exit_success {
+        run.evidence_gaps.push(EvidenceGap::ExecutionIncomplete {
+            target: fallback_target,
+            detail: format!(
+                "cargo test --doc exit status disagrees with observed failure count \
+                 ({total_recorded_failed}): {exit_detail}"
+            ),
+        });
+    }
+}
+
 fn summarize_and_insert_target(
     target: &TargetId,
     all_listed: &BTreeSet<String>,
@@ -1447,6 +1617,21 @@ fn summarize_and_insert_target(
     for name in all_listed {
         let key = TestKey::new(target.clone(), name.clone());
         if !after_normal_skip.contains(name) {
+            if let Some(&unexpected) = outcomes.get(name) {
+                run.evidence_gaps.push(EvidenceGap::ExecutionIncomplete {
+                    target: target.clone(),
+                    detail: format!(
+                        "normally skipped test `{name}` unexpectedly executed with outcome \
+                         {unexpected:?}"
+                    ),
+                });
+                if unexpected == TestOutcome::Failed {
+                    summary.runnable += 1;
+                    summary.failed += 1;
+                    run.tests.insert(key, TestOutcome::Failed);
+                    continue;
+                }
+            }
             summary.normal_skipped += 1;
             run.tests.insert(key, TestOutcome::NormalSkipped);
             continue;
@@ -1503,6 +1688,12 @@ fn normalize_rel_path(path: &Path) -> String {
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
         .collect::<Vec<_>>()
         .join("/")
+}
+
+struct BuiltConfigTargets {
+    built_binaries: BTreeMap<TargetId, (PathBuf, PathBuf)>,
+    doctest_targets: Vec<(String, TargetId)>,
+    missing_artifacts: Vec<EvidenceGap>,
 }
 
 struct WorkspaceMetadata {

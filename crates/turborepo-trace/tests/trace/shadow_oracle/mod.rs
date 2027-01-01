@@ -2,11 +2,16 @@
 
 mod oracle;
 
-use std::{collections::HashMap, path::PathBuf, process::Command};
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::PathBuf,
+    process::Command,
+};
 
 use oracle::{
-    EvidenceGap, MissedFailure, MissedFailureReason, NormalSkips, OracleRunner, ProposalDecision,
-    SelectorProposal, TargetId, TargetKind, TestConfig, TestKey, TestOutcome, compare,
+    EvidenceGap, MissedFailure, MissedFailureReason, NormalSkips, OracleRun, OracleRunner,
+    ProposalDecision, SelectorInventory, SelectorProposal, TargetId, TargetKind, TestConfig,
+    TestKey, TestOutcome, compare, record_doctest_results,
 };
 use turbopath::AbsoluteSystemPathBuf;
 use turborepo_repository::toolchain::ProbeEnv;
@@ -355,6 +360,10 @@ mod tests {
     fn oracle(&self) -> OracleRunner<'_> {
         OracleRunner::new(&self.root, &self.probe_env)
     }
+
+    fn selector_inventory(&self, config: &TestConfig) -> SelectorInventory {
+        self.oracle().discover_inventory(config)
+    }
 }
 
 #[test]
@@ -374,9 +383,10 @@ fn source_edit_compares_real_selector_against_unfiltered_suite_and_skips_unaffec
         "source edit to lib-a should produce a narrowed CargoSelection"
     );
 
+    let inventory = repo.selector_inventory(&config);
     let oracle_run = repo.oracle().run(config.clone(), normal_skips.clone());
     let proposal = SelectorProposal::from_cargo_selection(
-        &oracle_run,
+        &inventory,
         &config,
         selection.as_ref(),
         &normal_skips,
@@ -522,9 +532,10 @@ fn test_only_helper_edits_detect_dependent_failures_and_keep_unaffected_skips() 
     repo.replace("crates/test-support/src/lib.rs", "1", "777");
     let selection = repo.cargo_selection();
     assert!(selection.is_some());
+    let inventory = repo.selector_inventory(&config);
     let oracle_run = repo.oracle().run(config.clone(), normal_skips.clone());
     let proposal = SelectorProposal::from_cargo_selection(
-        &oracle_run,
+        &inventory,
         &config,
         selection.as_ref(),
         &normal_skips,
@@ -574,9 +585,10 @@ fn test_only_helper_edits_detect_dependent_failures_and_keep_unaffected_skips() 
     repo.replace("crates/lib-a/tests/common/mod.rs", "\"ok\"", "\"broken\"");
     let selection = repo.cargo_selection();
     assert!(selection.is_some());
+    let inventory = repo.selector_inventory(&config);
     let oracle_run = repo.oracle().run(config.clone(), normal_skips.clone());
     let proposal = SelectorProposal::from_cargo_selection(
-        &oracle_run,
+        &inventory,
         &config,
         selection.as_ref(),
         &normal_skips,
@@ -622,9 +634,10 @@ fn data_file_edit_detects_reader_failure_and_keeps_unrelated_tests_skipped() {
     let selection = repo.cargo_selection();
     assert!(selection.is_some());
 
+    let inventory = repo.selector_inventory(&config);
     let oracle_run = repo.oracle().run(config.clone(), normal_skips.clone());
     let proposal = SelectorProposal::from_cargo_selection(
-        &oracle_run,
+        &inventory,
         &config,
         selection.as_ref(),
         &normal_skips,
@@ -689,9 +702,10 @@ fn isolated_test_body_edit_validates_function_level_skip_exact() {
         "expected function-level skip_exact for beta_sibling: {selection:?}"
     );
 
+    let inventory = repo.selector_inventory(&config);
     let oracle_run = repo.oracle().run(config.clone(), normal_skips.clone());
     let proposal = SelectorProposal::from_cargo_selection(
-        &oracle_run,
+        &inventory,
         &config,
         selection.as_ref(),
         &normal_skips,
@@ -1058,8 +1072,13 @@ fn configuration_key_distinguishes_cargo_features_cfg_flags_and_unification() {
 
     // A proposal generated only for the default config must fail with missing
     // inventory + missed failures for the unanalyzed strict and cfg configs.
-    let default_only_proposal =
-        SelectorProposal::from_cargo_selection(&oracle_run, &default_cfg, None, &normal_skips);
+    let default_inventory = repo.selector_inventory(&default_cfg);
+    let default_only_proposal = SelectorProposal::from_cargo_selection(
+        &default_inventory,
+        &default_cfg,
+        None,
+        &normal_skips,
+    );
     let err = compare(&oracle_run, &default_only_proposal)
         .verify()
         .expect_err("default-only proposal must not silently satisfy non-default config runs");
@@ -1112,5 +1131,270 @@ fn configuration_key_distinguishes_cargo_features_cfg_flags_and_unification() {
             key: strict_key,
             reason: MissedFailureReason::ProposedSkip,
         }]
+    );
+}
+
+#[test]
+fn real_selector_adapter_detects_missing_and_stale_selector_inventory() {
+    let repo = FixtureRepo::new();
+    let config = TestConfig::default();
+    let normal_skips = NormalSkips::substring(["baseline_skip"]);
+
+    // Capture selector-side inventory before the edit introduces a new failing
+    // test.
+    let stale_inventory = repo.selector_inventory(&config);
+    repo.replace(
+        "crates/lib-a/tests/beta.rs",
+        "fn beta_sibling() {\n    sibling_noop();\n}\n",
+        "fn beta_sibling() {\n    sibling_noop();\n}\n\n#[test]\nfn added_failing_test() {\n    \
+         assert_eq!(1, 2);\n}\n",
+    );
+
+    let selection = repo.cargo_selection();
+    let oracle_run = repo.oracle().run(config.clone(), normal_skips.clone());
+    let added_key = oracle_run
+        .find_key(
+            "lib-a",
+            TargetKind::IntegrationTest,
+            "beta",
+            &config,
+            "added_failing_test",
+        )
+        .unwrap();
+
+    // 1. Stale selector inventory missing the newly added failing test.
+    let stale_proposal = SelectorProposal::from_cargo_selection(
+        &stale_inventory,
+        &config,
+        selection.as_ref(),
+        &normal_skips,
+    );
+    let err = compare(&oracle_run, &stale_proposal)
+        .verify()
+        .expect_err("real selector adapter must fail when selector inventory misses a new test");
+    assert!(
+        err.report
+            .evidence_gaps
+            .contains(&EvidenceGap::MissingTestInProposal {
+                key: added_key.clone(),
+            }),
+        "{:?}",
+        err.report.evidence_gaps
+    );
+    assert_eq!(
+        err.report.missed_failures,
+        vec![MissedFailure {
+            key: added_key,
+            reason: MissedFailureReason::MissingFromInventory,
+        }]
+    );
+
+    // 2. Omitting a test or target from the independent selector inventory input.
+    let mut partial_inventory = repo.selector_inventory(&config);
+    let unrelated_unit = oracle_run
+        .find_key(
+            "unrelated",
+            TargetKind::Lib,
+            "unrelated",
+            &config,
+            "tests::unaffected_unit",
+        )
+        .unwrap();
+    assert!(partial_inventory.drop_test(&unrelated_unit));
+    let alpha_target = TargetId::new(
+        "lib-a",
+        TargetKind::IntegrationTest,
+        "alpha",
+        config.clone(),
+    );
+    assert!(partial_inventory.drop_target(&alpha_target));
+
+    let partial_proposal = SelectorProposal::from_cargo_selection(
+        &partial_inventory,
+        &config,
+        selection.as_ref(),
+        &normal_skips,
+    );
+    let err = compare(&oracle_run, &partial_proposal)
+        .verify()
+        .expect_err("real selector adapter must report gaps omitted from selector inventory");
+    assert!(
+        err.report
+            .evidence_gaps
+            .contains(&EvidenceGap::MissingTestInProposal {
+                key: unrelated_unit,
+            }),
+        "{:?}",
+        err.report.evidence_gaps
+    );
+    assert!(
+        err.report
+            .evidence_gaps
+            .contains(&EvidenceGap::MissingTargetInProposal {
+                target: alpha_target,
+            }),
+        "{:?}",
+        err.report.evidence_gaps
+    );
+
+    // 3. Incomplete `harness_names` on a real CargoSelection omits the missing
+    //    test.
+    let repo_isolated = FixtureRepo::new();
+    repo_isolated.replace(
+        "crates/lib-a/tests/beta.rs",
+        "assert_eq!(6, 6);",
+        "assert_eq!(6, 7);",
+    );
+    let mut isolated_selection = repo_isolated
+        .cargo_selection()
+        .expect("isolated edit should produce a narrowed CargoSelection");
+    assert!(
+        isolated_selection
+            .harness_names
+            .as_mut()
+            .expect("expected harness_names on isolated test edit")
+            .remove("beta_independent")
+    );
+    let isolated_inventory = repo_isolated.selector_inventory(&config);
+    let isolated_run = repo_isolated
+        .oracle()
+        .run(config.clone(), normal_skips.clone());
+    let beta_independent = isolated_run
+        .find_key(
+            "lib-a",
+            TargetKind::IntegrationTest,
+            "beta",
+            &config,
+            "beta_independent",
+        )
+        .unwrap();
+
+    let incomplete_harness_proposal = SelectorProposal::from_cargo_selection(
+        &isolated_inventory,
+        &config,
+        Some(&isolated_selection),
+        &normal_skips,
+    );
+    let err = compare(&isolated_run, &incomplete_harness_proposal)
+        .verify()
+        .expect_err("omitting a failing test from harness_names must surface missing inventory");
+    assert!(
+        err.report
+            .evidence_gaps
+            .contains(&EvidenceGap::MissingTestInProposal {
+                key: beta_independent.clone(),
+            }),
+        "{:?}",
+        err.report.evidence_gaps
+    );
+    assert_eq!(
+        err.report.missed_failures,
+        vec![MissedFailure {
+            key: beta_independent,
+            reason: MissedFailureReason::MissingFromInventory,
+        }]
+    );
+}
+
+#[test]
+fn conflicting_doctest_normal_skip_listing_and_execution_fails_explicitly() {
+    let config = TestConfig::default();
+    let lib_doc_target = TargetId::new("lib-a", TargetKind::DocTest, "lib_a", config.clone());
+    let app_doc_target = TargetId::new("app", TargetKind::DocTest, "app", config);
+    let doctest_targets = vec![
+        ("crates/lib-a".to_owned(), lib_doc_target.clone()),
+        ("crates/app".to_owned(), app_doc_target),
+    ];
+
+    let doc_a = "crates/lib-a/src/lib.rs - value (line 1)".to_owned();
+    let doc_b = "crates/app/src/lib.rs - forwarded (line 1)".to_owned();
+    let all_listed: BTreeSet<String> = [doc_a.clone(), doc_b.clone()].into_iter().collect();
+    let ignored_listed = BTreeSet::new();
+    // Conflicting normal-skip listing omits `doc_a`, while execution actually
+    // runs and fails both `doc_a` and `doc_b`.
+    let after_normal_skip: BTreeSet<String> = [doc_b.clone()].into_iter().collect();
+    let stdout = format!(
+        "running 1 test\ntest {doc_a} ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed; 0 \
+         ignored; 0 measured; 0 filtered out\n\nrunning 1 test\ntest {doc_b} ... FAILED\n\ntest \
+         result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n"
+    );
+
+    let mut run = OracleRun::default();
+    record_doctest_results(
+        &doctest_targets,
+        &all_listed,
+        &ignored_listed,
+        &after_normal_skip,
+        &stdout,
+        false,
+        "exit status: 101",
+        &mut run,
+    );
+
+    let doc_a_key = TestKey::new(lib_doc_target.clone(), doc_a.clone());
+    let proposal = SelectorProposal::run_all(&run);
+    let err = compare(&run, &proposal)
+        .verify()
+        .expect_err("conflicting doctest normal-skip listing and execution must fail verification");
+
+    assert!(
+        err.report.failed_ids.contains(&doc_a_key),
+        "unexpected failure on normally skipped doctest must not be hidden: {:?}",
+        err.report.failed_ids
+    );
+    assert!(
+        err.report.evidence_gaps.iter().any(|gap| matches!(
+            gap,
+            EvidenceGap::ExecutionIncomplete { target, detail }
+                if target == &lib_doc_target
+                    && detail.contains(&doc_a)
+                    && detail.contains("normally skipped")
+                    && detail.contains("Failed")
+        )),
+        "expected ExecutionIncomplete for unexpectedly executed normally skipped doctest: {:?}",
+        err.report.evidence_gaps
+    );
+
+    // Also verify unexpected Passed outcome on a normally skipped doctest while
+    // a second doctest fails.
+    let stdout_passed = format!(
+        "running 1 test\ntest {doc_a} ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 \
+         measured; 0 filtered out\n\nrunning 1 test\ntest {doc_b} ... FAILED\n\ntest result: \
+         FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n"
+    );
+    let mut run_passed = OracleRun::default();
+    record_doctest_results(
+        &doctest_targets,
+        &all_listed,
+        &ignored_listed,
+        &after_normal_skip,
+        &stdout_passed,
+        false,
+        "exit status: 101",
+        &mut run_passed,
+    );
+    let err = compare(&run_passed, &SelectorProposal::run_all(&run_passed))
+        .verify()
+        .expect_err("unexpected Passed outcome on normally skipped doctest must fail verification");
+    assert!(
+        err.report.evidence_gaps.iter().any(|gap| matches!(
+            gap,
+            EvidenceGap::ExecutionIncomplete { target, detail }
+                if target == &lib_doc_target
+                    && detail.contains(&doc_a)
+                    && detail.contains("normally skipped")
+                    && detail.contains("Passed")
+        )),
+        "{:?}",
+        err.report.evidence_gaps
+    );
+    assert!(
+        err.report.evidence_gaps.iter().any(|gap| matches!(
+            gap,
+            EvidenceGap::ExecutionIncomplete { detail, .. }
+                if detail.contains("doctest summary mismatch")
+        )),
+        "{:?}",
+        err.report.evidence_gaps
     );
 }
