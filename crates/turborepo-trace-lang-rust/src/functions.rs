@@ -36,6 +36,17 @@ pub struct Selection {
     pub selected: BTreeMap<String, Vec<String>>,
 }
 
+/// Proven-complete function analysis outcome for a single Cargo test target.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct TargetOutcome {
+    /// All libtest function names proven to exist in this target's harness.
+    pub harness_names: BTreeSet<String>,
+    /// Tests in this target that must run, sorted and deduplicated.
+    pub selected: Vec<String>,
+    /// Tests in this target proven safe to skip within this target alone.
+    pub skip: BTreeSet<String>,
+}
+
 /// One invocation, including all harnesses that share its filter arguments.
 #[derive(Default)]
 pub struct Index {
@@ -47,6 +58,7 @@ pub struct Index {
     unresolved: HashSet<String>,
     changed: HashSet<String>,
     isolated_test: bool,
+    isolated_target: Option<String>,
     fixture_reads: BTreeSet<u32>,
     fixture_functions: HashSet<String>,
     fixture_references: HashMap<String, HashSet<String>>,
@@ -1548,6 +1560,17 @@ impl Index {
         }
     }
 
+    /// Variant of [`Self::isolated_test`] scoped to one harness root so
+    /// dependency crate roots never match its byte offsets.
+    pub fn isolated_test_target(target: &str, fixture_reads: BTreeSet<u32>) -> Self {
+        Self {
+            isolated_test: true,
+            isolated_target: Some(target.into()),
+            fixture_reads,
+            ..Self::default()
+        }
+    }
+
     /// Cargo's extern names are scoped to the importing target. Never
     /// infer a binding from a package or directory spelling.
     pub fn add_dependency(&mut self, target: &str, name: &str, library: &str) {
@@ -1677,9 +1700,14 @@ impl Index {
                 + file.tokens[start..].partition_point(|t| (t.start as usize) < function.body.end);
             let body = &file.tokens[start..end];
             start = end;
-            // Offsets belong to this harness root, never its submodules.
+            // Offsets belong to this harness root, never its submodules or
+            // dependency crates.
             let fixture = self.isolated_test
                 && module.is_empty()
+                && self
+                    .isolated_target
+                    .as_deref()
+                    .is_none_or(|isolated| isolated == target)
                 && !body.iter().any(|t| t.is_ident(bytes, "mut"))
                 && self
                     .fixture_reads
@@ -2072,9 +2100,55 @@ impl Index {
 
     /// Close the reverse call graph. A candidate exclusion is invalid if the
     /// same exact name must run in even one other harness.
-    pub fn finish(mut self, targets: &BTreeSet<&str>) -> Option<Selection> {
+    pub fn finish(self, targets: &BTreeSet<&str>) -> Option<Selection> {
+        self.finish_unbounded(targets)?.bounded()
+    }
+
+    /// Analyze a single proven-complete target closure without requiring the
+    /// target itself to exclude a test. A complete zero-test harness or a
+    /// target where every test is live still contributes its harness inventory
+    /// to shared-invocation safety checks.
+    pub fn finish_target(self, target: &str, is_selected: bool) -> Option<TargetOutcome> {
+        let target_tests = self.tests.get(target);
+        if target_tests.is_none_or(Vec::is_empty) {
+            if is_selected && self.changed.is_empty() {
+                return None;
+            }
+            return Some(TargetOutcome::default());
+        }
+        if !is_selected && self.changed.is_empty() {
+            let harness_names = target_tests
+                .into_iter()
+                .flatten()
+                .map(|(full, _)| full.clone())
+                .collect();
+            return Some(TargetOutcome {
+                harness_names,
+                selected: Vec::new(),
+                skip: BTreeSet::new(),
+            });
+        }
+        let targets = BTreeSet::from([target]);
+        let mut selection = self.finish_unbounded(&targets)?;
+        let selected = selection.selected.remove(target).unwrap_or_default();
+        let selected_set: HashSet<&str> = selected.iter().map(String::as_str).collect();
+        let mut skip = selection.skip;
+        skip.retain(|name| !selected_set.contains(name.as_str()));
+        let harness_names = selected
+            .iter()
+            .cloned()
+            .chain(skip.iter().cloned())
+            .collect();
+        Some(TargetOutcome {
+            harness_names,
+            selected,
+            skip,
+        })
+    }
+
+    fn finish_unbounded(mut self, targets: &BTreeSet<&str>) -> Option<Selection> {
         if self.dispatch.has_traits {
-            return self.dispatch.select(targets)?.bounded();
+            return self.dispatch.select(targets);
         }
         if self.changed.is_empty() {
             return None;
@@ -2194,21 +2268,23 @@ impl Index {
             names.sort();
             names.dedup();
         }
-        result.bounded()
+        Some(result)
     }
 }
 
 impl Selection {
-    fn bounded(self) -> Option<Self> {
-        let bytes = self
-            .skip
+    /// Whether `skip` is non-empty and fits within the libtest filter length
+    /// cap.
+    pub fn fits_skip_budget(skip: &BTreeSet<String>) -> bool {
+        let bytes = skip
             .iter()
             .map(|s| s.len() + " --skip=".len())
             .sum::<usize>();
-        if self.skip.is_empty() || bytes + " -- --exact".len() > 8192 {
-            return None;
-        }
-        Some(self)
+        !skip.is_empty() && bytes + " -- --exact".len() <= 8192
+    }
+
+    fn bounded(self) -> Option<Self> {
+        Self::fits_skip_budget(&self.skip).then_some(self)
     }
 }
 

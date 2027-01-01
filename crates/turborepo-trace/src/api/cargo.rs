@@ -257,8 +257,20 @@ pub(crate) struct TestPlan {
 
 impl TestPlan {
     #[cfg(feature = "rust")]
+    pub(crate) fn has_root(&self, target: &str) -> bool {
+        self.roots.contains_key(target)
+    }
+
+    #[cfg(feature = "rust")]
+    pub(crate) fn deps(&self, target: &str) -> Option<&BTreeSet<(String, bool)>> {
+        self.deps.get(target)
+    }
+
+    #[cfg(feature = "rust")]
     pub(crate) fn runs_doctests(&self, target: &str) -> bool {
-        self.roots[target].iter().any(|owner| owner.doctest)
+        self.roots
+            .get(target)
+            .is_some_and(|owners| owners.iter().any(|owner| owner.doctest))
     }
 
     /// All test binaries which can share a Cargo invocation with the selected

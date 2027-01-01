@@ -9,7 +9,10 @@ use std::{
 use turbopath::AbsoluteSystemPathBuf;
 use turborepo_repository::toolchain::ProbeEnv;
 use turborepo_scm::SCM;
-use turborepo_trace::{CargoSelection, CargoTests, Packages, Repo, affected_cargo_packages};
+use turborepo_trace::{
+    AffectedRequest, CargoSelection, CargoTests, Changes, Framework, Packages, Repo, affected,
+    affected_cargo_packages,
+};
 
 fn write(root: &Path, rel: &str, text: &str) {
     let p = root.join(rel);
@@ -1777,5 +1780,377 @@ fn integration_test_body_edits_preserve_constant_directory_readers() {
     assert!(
         selected.contains_key("app"),
         "directory reader with a constant path must not be skipped: {selected:?}"
+    );
+}
+
+fn affected_cargo_functions(root: &Path) -> BTreeMap<String, Option<Vec<String>>> {
+    let abs = AbsoluteSystemPathBuf::try_from(root).unwrap();
+    let scm = SCM::new(&abs);
+    let packages = Packages::default();
+    let turbo_json = abs.join_component("turbo.json");
+    let cache = abs.join_components(&[".turbo", "cache"]);
+    let repo = Repo {
+        root: &abs,
+        cwd: &abs,
+        packages: &packages,
+        scm: &scm,
+        root_turbo_json: &turbo_json,
+        cache_dir: &cache,
+    };
+    let result = affected(
+        &repo,
+        &AffectedRequest {
+            changes: Changes::Scm {
+                base: Some("HEAD".to_owned()),
+                head: None,
+            },
+            tests: vec![Framework::CargoTest],
+            strict: false,
+            packages: None,
+        },
+    )
+    .unwrap();
+    assert!(!result.run_all, "expected narrowed selection: {result:?}");
+    result
+        .items
+        .into_iter()
+        .map(|item| (item.path, item.functions))
+        .collect()
+}
+
+#[test]
+fn disjoint_opaque_target_does_not_force_workspace_wide_fallback() {
+    let (tmp, root) = temp_repo();
+    write(&root, "turbo.json", "{\"tasks\":{\"test\":{}}}\n");
+    write(
+        &root,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/clean\", \"crates/opaque\"]\nresolver = \"2\"\n",
+    );
+    write(
+        &root,
+        "crates/clean/Cargo.toml",
+        "[package]\nname = \"clean\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &root,
+        "crates/clean/src/lib.rs",
+        r#"pub fn helper() -> u32 { 1 }
+#[test] fn caller() { helper(); }
+#[test] fn unrelated() { 4; }
+"#,
+    );
+    write(
+        &root,
+        "crates/opaque/Cargo.toml",
+        "[package]\nname = \"opaque\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(&root, "crates/opaque/build.rs", "fn main() {}\n");
+    write(
+        &root,
+        "crates/opaque/src/lib.rs",
+        r#"pub fn value() -> u32 { 1 }
+#[test] fn opaque_caller() { value(); }
+#[test] fn unrelated() { value(); }
+"#,
+    );
+    git(&root, &["init", "-q"]);
+    commit(&root, "base");
+
+    write(
+        &root,
+        "crates/clean/src/lib.rs",
+        r#"pub fn helper() -> u32 { 2 }
+#[test] fn caller() { helper(); }
+#[test] fn unrelated() { 4; }
+"#,
+    );
+    write(
+        &root,
+        "crates/opaque/src/lib.rs",
+        r#"pub fn value() -> u32 { 2 }
+#[test] fn opaque_caller() { value(); }
+#[test] fn unrelated() { value(); }
+"#,
+    );
+
+    let per_target = affected_cargo_functions(&root);
+    assert_eq!(
+        per_target.get("crates/clean/src/lib.rs"),
+        Some(&Some(vec!["caller".to_owned()])),
+        "disjoint opaque crate must not force workspace-wide fallback: {per_target:?}"
+    );
+    assert_eq!(
+        per_target.get("crates/opaque/src/lib.rs"),
+        Some(&None),
+        "opaque target must preserve fallback: {per_target:?}"
+    );
+
+    let env = ProbeEnv::from_managed_overrides([(
+        "CARGO_HOME".to_owned(),
+        tmp.path().to_str().unwrap().to_owned(),
+    )]);
+    let cargo_plan = selection(&root, &env).expect("expected workspace cargo selection");
+    assert!(cargo_plan.packages.contains_key("clean"), "{cargo_plan:?}");
+    assert!(cargo_plan.packages.contains_key("opaque"), "{cargo_plan:?}");
+    assert!(
+        cargo_plan.skip_exact.is_empty(),
+        "shared Cargo invocation must not emit --skip while opaque target shares it: \
+         {cargo_plan:?}"
+    );
+    assert!(
+        cargo_plan.harness_names.is_none(),
+        "shared Cargo invocation must not claim complete harness names with an opaque target: \
+         {cargo_plan:?}"
+    );
+}
+
+#[test]
+fn shared_opaque_dependency_preserves_fallback_for_clean_dependent() {
+    for (label, with_build_rs, dep_before, dep_after) in [
+        (
+            "build.rs",
+            true,
+            "pub fn helper() -> u32 { 1 }\n",
+            "pub fn helper() -> u32 { 2 }\n",
+        ),
+        (
+            "opaque-ast",
+            false,
+            "pub fn r#gen() -> u32 { 1 }\n",
+            "pub fn r#gen() -> u32 { 2 }\n",
+        ),
+    ] {
+        let (tmp, root) = temp_repo();
+        write(&root, "turbo.json", "{\"tasks\":{\"test\":{}}}\n");
+        write(
+            &root,
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/clean\", \"crates/opaque-dep\"]\nresolver = \"2\"\n",
+        );
+        write(
+            &root,
+            "crates/opaque-dep/Cargo.toml",
+            "[package]\nname = \"opaque-dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        if with_build_rs {
+            write(&root, "crates/opaque-dep/build.rs", "fn main() {}\n");
+        }
+        write(&root, "crates/opaque-dep/src/lib.rs", dep_before);
+        write(
+            &root,
+            "crates/clean/Cargo.toml",
+            "[package]\nname = \"clean\"\nversion = \"0.1.0\"\nedition = \
+             \"2021\"\n\n[dependencies]\nopaque-dep = { path = \"../opaque-dep\" }\n",
+        );
+        let call = if with_build_rs {
+            "opaque_dep::helper()"
+        } else {
+            "opaque_dep::r#gen()"
+        };
+        write(
+            &root,
+            "crates/clean/src/lib.rs",
+            &format!("#[test] fn caller() {{ {call}; }}\n#[test] fn unrelated() {{ 4; }}\n"),
+        );
+        git(&root, &["init", "-q"]);
+        commit(&root, "base");
+
+        write(&root, "crates/opaque-dep/src/lib.rs", dep_after);
+
+        let per_target = affected_cargo_functions(&root);
+        assert_eq!(
+            per_target.get("crates/clean/src/lib.rs"),
+            Some(&None),
+            "{label}: reachable opacity in shared dependency must preserve fallback: \
+             {per_target:?}"
+        );
+
+        let env = ProbeEnv::from_managed_overrides([(
+            "CARGO_HOME".to_owned(),
+            tmp.path().to_str().unwrap().to_owned(),
+        )]);
+        let cargo_plan = selection(&root, &env).expect("expected workspace cargo selection");
+        assert!(
+            cargo_plan.packages.contains_key("clean"),
+            "{label}: {cargo_plan:?}"
+        );
+        assert!(
+            cargo_plan.skip_exact.is_empty(),
+            "{label}: reachable opacity must not emit skips: {cargo_plan:?}"
+        );
+        assert!(
+            cargo_plan.harness_names.is_none(),
+            "{label}: reachable opacity must not emit harness names: {cargo_plan:?}"
+        );
+    }
+}
+
+#[test]
+fn incomplete_dependency_graph_preserves_fallback_without_poisoning_disjoint_target() {
+    let (_tmp, root) = temp_repo();
+    write(&root, "turbo.json", "{\"tasks\":{\"test\":{}}}\n");
+    write(
+        &root,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/broken\", \"crates/clean\"]\nresolver = \"2\"\n",
+    );
+    write(
+        &root,
+        "crates/clean/Cargo.toml",
+        "[package]\nname = \"clean\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &root,
+        "crates/clean/src/lib.rs",
+        r#"pub fn helper() -> u32 { 1 }
+#[test] fn caller() { helper(); }
+#[test] fn unrelated() { 4; }
+"#,
+    );
+    write(
+        &root,
+        "crates/broken/Cargo.toml",
+        "[package]\nname = \"broken\"\nversion = \"0.1.0\"\nedition = \
+         \"2021\"\n\n[dependencies]\nmissing-dep = { path = \"../does-not-exist\" }\n",
+    );
+    write(
+        &root,
+        "crates/broken/src/lib.rs",
+        r#"pub fn broken_fn() -> u32 { 1 }
+#[test] fn broken_caller() { broken_fn(); }
+#[test] fn broken_unrelated() { 4; }
+"#,
+    );
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-qm", "base"]);
+
+    write(
+        &root,
+        "crates/clean/src/lib.rs",
+        r#"pub fn helper() -> u32 { 2 }
+#[test] fn caller() { helper(); }
+#[test] fn unrelated() { 4; }
+"#,
+    );
+    write(
+        &root,
+        "crates/broken/src/lib.rs",
+        r#"pub fn broken_fn() -> u32 { 2 }
+#[test] fn broken_caller() { broken_fn(); }
+#[test] fn broken_unrelated() { 4; }
+"#,
+    );
+
+    let per_target = affected_cargo_functions(&root);
+    assert_eq!(
+        per_target.get("crates/broken/src/lib.rs"),
+        Some(&None),
+        "target with unresolved dependency edge must preserve fallback: {per_target:?}"
+    );
+    assert_eq!(
+        per_target.get("crates/clean/src/lib.rs"),
+        Some(&Some(vec!["caller".to_owned()])),
+        "disjoint clean target must still refine when another target has an incomplete graph: \
+         {per_target:?}"
+    );
+}
+
+#[test]
+fn disjoint_clean_targets_refine_and_guard_shared_invocation_name_collisions() {
+    let (tmp, root) = temp_repo();
+    write(&root, "turbo.json", "{\"tasks\":{\"test\":{}}}\n");
+    write(
+        &root,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/clean-a\", \"crates/clean-b\"]\nresolver = \"2\"\n",
+    );
+    write(
+        &root,
+        "crates/clean-a/Cargo.toml",
+        "[package]\nname = \"clean-a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &root,
+        "crates/clean-a/src/lib.rs",
+        r#"pub fn a() -> u32 { 1 }
+#[test] fn hit_a() { a(); }
+#[test] fn shared_name() { a(); }
+#[test] fn only_a_unrelated() { 4; }
+"#,
+    );
+    write(
+        &root,
+        "crates/clean-b/Cargo.toml",
+        "[package]\nname = \"clean-b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &root,
+        "crates/clean-b/src/lib.rs",
+        r#"pub fn b() -> u32 { 1 }
+#[test] fn hit_b() { b(); }
+#[test] fn shared_name() { 4; }
+#[test] fn only_b_unrelated() { 4; }
+"#,
+    );
+    git(&root, &["init", "-q"]);
+    commit(&root, "base");
+
+    write(
+        &root,
+        "crates/clean-a/src/lib.rs",
+        r#"pub fn a() -> u32 { 2 }
+#[test] fn hit_a() { a(); }
+#[test] fn shared_name() { a(); }
+#[test] fn only_a_unrelated() { 4; }
+"#,
+    );
+    write(
+        &root,
+        "crates/clean-b/src/lib.rs",
+        r#"pub fn b() -> u32 { 2 }
+#[test] fn hit_b() { b(); }
+#[test] fn shared_name() { 4; }
+#[test] fn only_b_unrelated() { 4; }
+"#,
+    );
+
+    let per_target = affected_cargo_functions(&root);
+    assert_eq!(
+        per_target.get("crates/clean-a/src/lib.rs"),
+        Some(&Some(vec!["hit_a".to_owned(), "shared_name".to_owned()])),
+        "{per_target:?}"
+    );
+    assert_eq!(
+        per_target.get("crates/clean-b/src/lib.rs"),
+        Some(&Some(vec!["hit_b".to_owned()])),
+        "{per_target:?}"
+    );
+
+    let env = ProbeEnv::from_managed_overrides([(
+        "CARGO_HOME".to_owned(),
+        tmp.path().to_str().unwrap().to_owned(),
+    )]);
+    let cargo_plan = selection(&root, &env).expect("expected workspace cargo selection");
+    assert_eq!(
+        cargo_plan.skip_exact,
+        ["only_a_unrelated".to_owned(), "only_b_unrelated".to_owned(),].into(),
+        "shared_name is live in clean-a so it must not be skipped across the shared invocation: \
+         {cargo_plan:?}"
+    );
+    assert_eq!(
+        cargo_plan.harness_names,
+        Some(
+            [
+                "hit_a".to_owned(),
+                "hit_b".to_owned(),
+                "only_a_unrelated".to_owned(),
+                "only_b_unrelated".to_owned(),
+                "shared_name".to_owned(),
+            ]
+            .into()
+        ),
+        "{cargo_plan:?}"
     );
 }
