@@ -33,6 +33,19 @@ pub enum GateBlocker {
         verifier_duplicates: usize,
         oracle_duplicates: usize,
     },
+    InventoryCrateBlocked {
+        package: String,
+        stage: String,
+        cause: String,
+    },
+    InventoryIncomplete {
+        repo: String,
+        attempted_crates: usize,
+        total_workspace_crates: usize,
+        unattempted_crates: usize,
+        blocked_crates: usize,
+        mismatch_crates: usize,
+    },
     SelectionEvaluationMissing {
         reason: String,
     },
@@ -369,7 +382,7 @@ pub fn run_contract_self_check() -> Result<(), String> {
     // 5. Inventory mismatch must stay unscored.
     let mismatch_report = ReconciliationReport {
         status: ReconciliationStatus::Mismatch,
-        ..matched_report
+        ..matched_report.clone()
     };
     let mismatch_state = evaluate_contract(
         &complete_manifest,
@@ -381,7 +394,93 @@ pub fn run_contract_self_check() -> Result<(), String> {
         return Err("inventory mismatch was illegally scored".to_owned());
     }
 
+    // 6. Workspace inventory with blocked or unattempted crates must stay unscored.
+    let incomplete_ws = evaluate_workspace_inventory_contract(
+        &complete_manifest,
+        &[matched_report.clone()],
+        &[],
+        &[(
+            "broken-crate".to_owned(),
+            "compile".to_owned(),
+            "failed to compile target".to_owned(),
+        )],
+        1,
+        10,
+        "vercel/turborepo",
+        Some(&clean_eval),
+        &full_exec,
+    );
+    if incomplete_ws.is_scored() {
+        return Err("incomplete/blocked workspace inventory was illegally scored".to_owned());
+    }
+
     Ok(())
+}
+
+/// Evaluate the verification contract for a workspace-wide inventory run.
+///
+/// Any blocked crate, mismatched crate, unattempted crate, missing required
+/// repository, or all-empty workspace forces `ScoreState::Unscored`.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_workspace_inventory_contract(
+    manifest: &CorpusManifest,
+    matched_or_mismatch_reports: &[ReconciliationReport],
+    zero_test_packages: &[String],
+    blocked_packages: &[(String, String, String)],
+    unattempted_crates: usize,
+    total_workspace_crates: usize,
+    repo_slug: &str,
+    selection: Option<&SelectionEvaluation>,
+    execution: &ExecutionGates,
+) -> ScoreState {
+    let mut extra_blockers = Vec::new();
+    let attempted_crates =
+        matched_or_mismatch_reports.len() + zero_test_packages.len() + blocked_packages.len();
+    let mismatch_crates = matched_or_mismatch_reports
+        .iter()
+        .filter(|r| r.status != ReconciliationStatus::Matched)
+        .count();
+
+    if unattempted_crates > 0
+        || attempted_crates < total_workspace_crates
+        || !blocked_packages.is_empty()
+        || mismatch_crates > 0
+    {
+        extra_blockers.push(GateBlocker::InventoryIncomplete {
+            repo: repo_slug.to_owned(),
+            attempted_crates,
+            total_workspace_crates,
+            unattempted_crates,
+            blocked_crates: blocked_packages.len(),
+            mismatch_crates,
+        });
+    }
+
+    for (package, stage, cause) in blocked_packages {
+        extra_blockers.push(GateBlocker::InventoryCrateBlocked {
+            package: package.clone(),
+            stage: stage.clone(),
+            cause: cause.clone(),
+        });
+    }
+
+    let base_state = evaluate_contract(
+        manifest,
+        matched_or_mismatch_reports,
+        selection,
+        execution,
+    );
+
+    match base_state {
+        ScoreState::Scored(breakdown) if extra_blockers.is_empty() => ScoreState::Scored(breakdown),
+        ScoreState::Scored(_) => ScoreState::Unscored {
+            blockers: extra_blockers,
+        },
+        ScoreState::Unscored { mut blockers } => {
+            blockers.extend(extra_blockers);
+            ScoreState::Unscored { blockers }
+        }
+    }
 }
 
 #[cfg(test)]

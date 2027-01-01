@@ -6,6 +6,7 @@ pub mod oracle;
 pub mod reconcile;
 pub mod single_binary;
 pub mod toolchain_compare;
+pub mod workspace_inventory;
 
 use std::path::Path;
 

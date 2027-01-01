@@ -205,6 +205,8 @@ fn parse_stdout_sections(
             current_tests.push(name.to_owned());
         } else if line.ends_with(": benchmark") {
             current_benches += 1;
+        } else if is_merged_doctest_timing_line(line) {
+            continue;
         } else {
             return Err(OracleParseError::UnexpectedStdoutLine {
                 line: line.to_owned(),
@@ -217,6 +219,10 @@ fn parse_stdout_sections(
     }
 
     Ok(sections)
+}
+
+fn is_merged_doctest_timing_line(line: &str) -> bool {
+    line.starts_with("all doctests ran in ") && line.contains("; merged doctests compilation took ")
 }
 
 fn parse_summary_line(line: &str) -> Option<(usize, usize)> {
@@ -301,5 +307,30 @@ integration_one: test
                 sections: 1
             })
         );
+    }
+
+    #[test]
+    fn parses_edition_2024_merged_doctest_timing_footer() {
+        let stdout = "\
+tests::one: test
+
+1 test, 0 benchmarks
+crates/demo/src/lib.rs - Demo (line 10): test
+
+1 test, 0 benchmarks
+all doctests ran in 0.15s; merged doctests compilation took 0.15s
+";
+        let stderr = "\
+     Running unittests src/lib.rs (target/debug/deps/demo-111)
+   Doc-tests demo
+";
+        let parsed = match parse_cargo_test_list("vercel/turborepo", "demo", stdout, stderr) {
+            Ok(inv) => inv,
+            Err(err) => panic!("unexpected parse error: {err}"),
+        };
+        assert_eq!(parsed.test_ids.len(), 2);
+        assert_eq!(parsed.targets.len(), 2);
+        assert_eq!(parsed.targets[1].target_kind, TargetKind::Doctest);
+        assert_eq!(parsed.targets[1].test_count, 1);
     }
 }

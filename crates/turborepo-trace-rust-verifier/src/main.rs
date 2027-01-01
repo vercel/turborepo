@@ -14,6 +14,9 @@ use turborepo_trace_rust_verifier::{
     reconcile_workspace_package, run_verify,
     single_binary::run_turborepo_spanned_single_binary_replay,
     toolchain_compare::run_stable_vs_nightly_spanned_replay,
+    workspace_inventory::{
+        DEFAULT_BATCH_SIZE, WorkspaceInventoryConfig, run_workspace_inventory,
+    },
 };
 
 enum CommandMode {
@@ -24,6 +27,10 @@ enum CommandMode {
     Inventory {
         workspace_root: PathBuf,
         package: String,
+    },
+    WorkspaceInventory {
+        workspace_root: PathBuf,
+        config: WorkspaceInventoryConfig,
     },
     SingleBinary {
         workspace_root: PathBuf,
@@ -40,6 +47,13 @@ fn parse_args() -> Result<CommandMode> {
 
     let mut workspace_root: Option<PathBuf> = None;
     let mut package = DEFAULT_PINNED_CRATE.to_owned();
+    let mut package_filter: Vec<String> = Vec::new();
+    let mut repo_slug = RequiredRepo::Turborepo.slug().to_owned();
+    let mut batch_size = DEFAULT_BATCH_SIZE;
+    let mut max_batches: Option<usize> = None;
+    let mut max_crates: Option<usize> = None;
+    let mut time_budget_secs: Option<u64> = None;
+    let mut checkpoint_path: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -50,13 +64,61 @@ fn parse_args() -> Result<CommandMode> {
                 workspace_root = Some(PathBuf::from(value));
             }
             "--package" | "-p" => {
-                package = args
+                let value = args
                     .next()
                     .ok_or_else(|| anyhow!("missing value for `{arg}`"))?;
+                package = value.clone();
+                package_filter.push(value);
+            }
+            "--repo-slug" => {
+                repo_slug = args
+                    .next()
+                    .ok_or_else(|| anyhow!("missing value for `--repo-slug`"))?;
+            }
+            "--batch-size" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| anyhow!("missing value for `--batch-size`"))?;
+                batch_size = raw
+                    .parse()
+                    .with_context(|| format!("invalid `--batch-size`: {raw}"))?;
+            }
+            "--max-batches" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| anyhow!("missing value for `--max-batches`"))?;
+                max_batches = Some(
+                    raw.parse()
+                        .with_context(|| format!("invalid `--max-batches`: {raw}"))?,
+                );
+            }
+            "--max-crates" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| anyhow!("missing value for `--max-crates`"))?;
+                max_crates = Some(
+                    raw.parse()
+                        .with_context(|| format!("invalid `--max-crates`: {raw}"))?,
+                );
+            }
+            "--time-budget-secs" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| anyhow!("missing value for `--time-budget-secs`"))?;
+                time_budget_secs = Some(
+                    raw.parse()
+                        .with_context(|| format!("invalid `--time-budget-secs`: {raw}"))?,
+                );
+            }
+            "--checkpoint" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| anyhow!("missing value for `--checkpoint`"))?;
+                checkpoint_path = Some(PathBuf::from(raw));
             }
             other => {
                 return Err(anyhow!(
-                    "unknown argument `{other}` (expected `verify`, `inventory`, `single-binary`, `toolchain-compare`, or `contract`)"
+                    "unknown argument `{other}` (expected `verify`, `inventory`, `workspace-inventory`, `single-binary`, `toolchain-compare`, or `contract`)"
                 ));
             }
         }
@@ -76,6 +138,18 @@ fn parse_args() -> Result<CommandMode> {
             workspace_root: root,
             package,
         }),
+        "workspace-inventory" => Ok(CommandMode::WorkspaceInventory {
+            workspace_root: root,
+            config: WorkspaceInventoryConfig {
+                repo_slug,
+                batch_size,
+                max_batches,
+                max_crates,
+                time_budget_secs,
+                checkpoint_path,
+                package_filter,
+            },
+        }),
         "single-binary" => Ok(CommandMode::SingleBinary {
             workspace_root: root,
         }),
@@ -84,7 +158,7 @@ fn parse_args() -> Result<CommandMode> {
         }),
         "contract" => Ok(CommandMode::Contract),
         other => Err(anyhow!(
-            "unknown subcommand `{other}` (expected `verify`, `inventory`, `single-binary`, `toolchain-compare`, or `contract`)"
+            "unknown subcommand `{other}` (expected `verify`, `inventory`, `workspace-inventory`, `single-binary`, `toolchain-compare`, or `contract`)"
         )),
     }
 }
@@ -130,6 +204,19 @@ fn run() -> Result<ExitCode> {
             )?;
             write_json(&report)?;
             if report.is_clean() {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::from(2))
+            }
+        }
+        CommandMode::WorkspaceInventory {
+            workspace_root,
+            config,
+        } => {
+            let env = StableCargoEnv::default();
+            let report = run_workspace_inventory(&workspace_root, &config, &env)?;
+            write_json(&report)?;
+            if report.complete {
                 Ok(ExitCode::SUCCESS)
             } else {
                 Ok(ExitCode::from(2))
