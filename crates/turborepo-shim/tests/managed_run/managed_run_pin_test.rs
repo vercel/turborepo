@@ -209,7 +209,10 @@ impl Repo {
         )
         .unwrap();
         let pinned = package.join("bin").join(TurboState::binary_name());
-        fs::copy(binary, &pinned).unwrap();
+        let _ = fs::remove_file(&pinned);
+        if fs::hard_link(binary, &pinned).is_err() {
+            fs::copy(binary, &pinned).unwrap();
+        }
         pinned
     }
 }
@@ -257,16 +260,16 @@ fn managed_run_keeps_compatible_local_turbo_and_refuses_incompatible_pins() {
         r#"{{"abiVersion":1,"cliVersion":"9.9.9","managedRunSchemas":[],"experimentalSetup":{{"lockSchema":0,"target":"{}","features":["node"]}}}}"#,
         host_target()
     );
+    let pinned = repo.pin(
+        turborepo_testkit::echo_args_binary()
+            .expect("echo_args binary")
+            .as_path(),
+        "9.9.9",
+    );
     for (report, reason) in [
         ("stderr", "does not report managed-run support"),
         (lacking.as_str(), "lacks managed-run support for pnpm"),
     ] {
-        let pinned = repo.pin(
-            turborepo_testkit::echo_args_binary()
-                .expect("echo_args binary")
-                .as_path(),
-            "9.9.9",
-        );
         fs::write(pinned.with_file_name("capability-peer.txt"), report).unwrap();
         let (code, text) = repo.turbo(&build);
         assert_ne!(code, 0, "{text}");

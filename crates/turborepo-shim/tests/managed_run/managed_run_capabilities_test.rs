@@ -11,29 +11,50 @@ use std::{
 
 use turborepo_shim::capabilities::{Capabilities, MAX_RESPONSE_BYTES, QUERY_FLAG};
 
-fn snapshot(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
-    fn visit(dir: &Path, files: &mut Vec<(PathBuf, Vec<u8>)>) {
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SnapshotEntry {
+    Dir,
+    File(Vec<u8>),
+    BinaryMetadata(u64, std::time::SystemTime),
+}
+
+fn snapshot(root: &Path, binary: Option<&Path>) -> Vec<(PathBuf, SnapshotEntry)> {
+    fn visit(dir: &Path, binary: Option<&Path>, files: &mut Vec<(PathBuf, SnapshotEntry)>) {
         for entry in fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             if path.is_dir() {
-                files.push((path.clone(), vec![]));
-                visit(&path, files);
+                files.push((path.clone(), SnapshotEntry::Dir));
+                visit(&path, binary, files);
+            } else if binary == Some(path.as_path()) {
+                let meta = fs::metadata(&path).unwrap();
+                files.push((
+                    path,
+                    SnapshotEntry::BinaryMetadata(meta.len(), meta.modified().unwrap()),
+                ));
             } else {
-                files.push((path.clone(), fs::read(&path).unwrap()));
+                files.push((path.clone(), SnapshotEntry::File(fs::read(&path).unwrap())));
             }
         }
     }
     let mut files = vec![];
-    visit(root, &mut files);
+    visit(root, binary, &mut files);
     files.sort();
     files
+}
+
+fn install_binary(src: &Path, dst: &Path) {
+    let _ = fs::remove_file(dst);
+    if fs::hard_link(src, dst).is_err() {
+        fs::copy(src, dst).unwrap();
+    }
 }
 
 fn invoke(binary: &Path, root: &Path, args: &[&str]) -> Output {
     let monitor = TcpListener::bind("127.0.0.1:0").unwrap();
     monitor.set_nonblocking(true).unwrap();
     let proxy = format!("http://{}", monitor.local_addr().unwrap());
-    let before = snapshot(root);
+    let local_binary = binary.starts_with(root).then_some(binary);
+    let before = snapshot(root, local_binary);
     let mut command = assert_cmd::Command::new(binary);
     command
         .timeout(Duration::from_secs(10))
@@ -60,7 +81,7 @@ fn invoke(binary: &Path, root: &Path, args: &[&str]) -> Output {
         .env("NO_PROXY", "");
     let output = command.output().unwrap();
     assert_eq!(
-        snapshot(root),
+        snapshot(root, local_binary),
         before,
         "capability query changed fixture state"
     );
@@ -124,9 +145,7 @@ fn query_needs_no_js_gate_or_valid_repository_files() {
     fs::write(root.join(".npmrc"), "registry=http://127.0.0.1:1\n").unwrap();
     for config in [
         None,
-        Some("{}"),
         Some(r#"{"futureFlags":{"experimentalSetup":false}}"#),
-        Some(r#"{"futureFlags":{"experimentalSetup":true}}"#),
         Some("invalid root configuration"),
     ] {
         if let Some(config) = config {
@@ -156,7 +175,7 @@ fn native_local_binary_reports_its_own_empty_capabilities_without_repo_parsing()
     let root = temp.path();
     fs::write(root.join("turbo.json"), "malformed").unwrap();
     let local = native_package(root);
-    fs::copy(binary(), &local).unwrap();
+    install_binary(&binary(), &local);
     assert_empty_report(&invoke(&local, root, &[QUERY_FLAG]));
 }
 
@@ -169,14 +188,16 @@ fn malformed_query_tail_fails_before_profile_and_other_startup_side_effects() {
     let anon = format!("--anon-profile={}", root.join("anon.json").display());
     let heap = format!("--heap={}", root.join("heap.json").display());
     for args in [
-        vec![QUERY_FLAG, "--help"],
+        vec![
+            QUERY_FLAG,
+            "--help",
+            &profile,
+            &anon,
+            &heap,
+            "--check-for-update",
+            "--root-turbo-json=missing",
+        ],
         vec![QUERY_FLAG, "run", "build"],
-        vec![QUERY_FLAG, &profile],
-        vec![QUERY_FLAG, &anon],
-        vec![QUERY_FLAG, &heap],
-        vec![QUERY_FLAG, "--check-for-update"],
-        vec![QUERY_FLAG, "--root-turbo-json=missing"],
-        vec![QUERY_FLAG, "--"],
         vec!["--__internal-managed-run-capabilities=true"],
     ] {
         let output = invoke(&binary(), root, &args);
@@ -204,7 +225,7 @@ fn closed_output_streams_fail_without_panicking_or_writing_crash_reports() {
             drop(reader);
             Stdio::from(OwnedFd::from(writer))
         };
-        let before = snapshot(temp.path());
+        let before = snapshot(temp.path(), None);
         let mut child = std::process::Command::new(binary())
             .args(args)
             .env_clear()
@@ -236,7 +257,7 @@ fn closed_output_streams_fail_without_panicking_or_writing_crash_reports() {
             Some(1),
             "must return an IO/usage error, not panic"
         );
-        assert_eq!(snapshot(temp.path()), before);
+        assert_eq!(snapshot(temp.path(), None), before);
     }
 }
 

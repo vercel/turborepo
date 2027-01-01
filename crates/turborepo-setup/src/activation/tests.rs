@@ -1177,18 +1177,18 @@ fn go_selection_contributes_its_bin_and_locked_runtime_env() {
         for name in ["go", "gofmt"] {
             assert_runs_tree_trap(&installed.bin().join(name));
         }
+        if !js {
+            let relocated = tempfile::tempdir().unwrap();
+            let target = relocated.path().join("moved");
+            fs::rename(repo.path(), &target).unwrap();
+            let after = inspect_with(&target, context(), GO).unwrap();
+            assert_eq!(plan.selection().key(), after.selection().key());
+            assert_eq!(
+                plan.snapshot().fingerprint(),
+                after.snapshot().fingerprint()
+            );
+        }
     }
-    let (repo, _) = go_installed(false);
-    let before = inspect_with(repo.path(), context(), GO).unwrap();
-    let relocated = tempfile::tempdir().unwrap();
-    let target = relocated.path().join("moved");
-    fs::rename(repo.path(), &target).unwrap();
-    let after = inspect_with(&target, context(), GO).unwrap();
-    assert_eq!(before.selection().key(), after.selection().key());
-    assert_eq!(
-        before.snapshot().fingerprint(),
-        after.snapshot().fingerprint()
-    );
 }
 
 #[test]
@@ -1275,6 +1275,157 @@ fn clone_local_drift_and_invalid_selections_fail_closed() {
         Err(Error::InvalidSelection)
     ));
     assert!(!repo.path().join(".turbo").exists());
+}
+
+#[test]
+fn host_tool_substitution_and_managed_fallback_bind_active_ecosystems() {
+    use crate::{
+        execution_identity::SelectedInstallation,
+        host_tools::{HostKind, HostTool, HostToolRecord},
+    };
+
+    let host_record = |version: &str, execs: &[&str]| HostToolRecord {
+        kind: HostKind::Host,
+        executable: PathBuf::from(format!("/host/bin/{}", execs[0])),
+        version: version.into(),
+        bundled_npm_version: None,
+        executables: execs
+            .iter()
+            .map(|name| ((*name).into(), PathBuf::from(format!("/host/bin/{name}"))))
+            .collect(),
+    };
+
+    let node_host = HostTools::from_map(BTreeMap::from([(
+        "node".into(),
+        host_record("24.0.1", &["node"]),
+    )]))
+    .unwrap();
+    let repo = installed();
+    let sources = Snapshot::capture(repo.path()).unwrap();
+    let managed_plan = ActivationPlan::captured(&sources, context()).unwrap();
+    let host_plan = ActivationPlan::captured_with_host(&sources, context(), &node_host).unwrap();
+    assert!(host_plan.snapshot().has_host_tools());
+    assert_eq!(
+        host_plan.snapshot().tools()["node"].installation,
+        SelectedInstallation::Host
+    );
+    assert_eq!(host_plan.snapshot().tools()["node"].version, "24.0.1");
+    assert!(matches!(
+        host_plan.snapshot().tools()["pnpm"].installation,
+        SelectedInstallation::Managed { .. }
+    ));
+    assert_ne!(
+        host_plan.snapshot().fingerprint(),
+        managed_plan.snapshot().fingerprint()
+    );
+    assert_ne!(host_plan.selection().key(), managed_plan.selection().key());
+
+    let (clone_repo, recorded) = clone_local();
+    let clone_sources = Snapshot::capture(clone_repo.path()).unwrap();
+    let clone_host_plan =
+        ActivationPlan::clone_local_with_host(&clone_sources, context(), &recorded, &node_host)
+            .unwrap();
+    assert!(clone_host_plan.snapshot().clone_local());
+    assert!(clone_host_plan.snapshot().has_host_tools());
+    assert_eq!(
+        clone_host_plan.selection().key(),
+        host_plan.selection().key()
+    );
+    assert_ne!(
+        clone_host_plan.snapshot().fingerprint(),
+        host_plan.snapshot().fingerprint()
+    );
+
+    let incompatible_node = HostTools::from_map(BTreeMap::from([(
+        "node".into(),
+        host_record("22.0.0", &["node"]),
+    )]))
+    .unwrap();
+    assert!(matches!(
+        ActivationPlan::captured_with_host(&sources, context(), &incompatible_node),
+        Err(Error::HostTools(host_tools::Error::Incompatible {
+            tool: HostTool::Node,
+            ..
+        }))
+    ));
+    let inactive_go = HostTools::from_map(BTreeMap::from([(
+        "go".into(),
+        host_record("1.22.3", &["go", "gofmt"]),
+    )]))
+    .unwrap();
+    assert!(matches!(
+        ActivationPlan::captured_with_host(&sources, context(), &inactive_go),
+        Err(Error::HostTools(host_tools::Error::InactiveTool {
+            tool: HostTool::Go
+        }))
+    ));
+    fs::write(repo.path().join(".nvmrc"), "26.0.0\n").unwrap();
+    let drifted = Snapshot::capture(repo.path()).unwrap();
+    assert!(matches!(
+        ActivationPlan::captured_with_host(&drifted, context(), &node_host),
+        Err(Error::DeclarationDrift)
+    ));
+
+    let (cohort_repo, value) = python_installed(with_python(fixture(), true));
+    let mut value = with_rust(cohort_repo.path(), value);
+    value["tools"]["go"] = json!({"adapter":"go","version":"1.22.3",
+    "declarations":[{"file":"go.work","field":"go","request":"1.22"}],
+    "installation":{"kind":"managed","artifacts":{"macos-arm64":{"distribution":{
+        "url":"https://dl.google.com/go/go1.22.3.darwin-arm64.tar.gz",
+        "sha256":"33".repeat(32),"format":"tar-gz","rootPrefix":"go",
+        "executables":{"go":"bin/go","gofmt":"bin/gofmt"}
+    }}}}});
+    fs::write(cohort_repo.path().join("go.work"), "go 1.22\n").unwrap();
+    fs::write(cohort_repo.path().join("turbo.lock"), value.to_string()).unwrap();
+
+    let all_ecosystems = Ecosystems {
+        rust: true,
+        python: true,
+        go: true,
+    };
+    let cohort_sources = Snapshot::capture_with(cohort_repo.path(), all_ecosystems).unwrap();
+    let partial_hosts = HostTools::from_map(BTreeMap::from([
+        ("python".into(), host_record("3.12.13", &["python3"])),
+        ("rust".into(), host_record("1.99.0", &["rustc", "cargo"])),
+        ("go".into(), host_record("1.22.4", &["go", "gofmt"])),
+    ]))
+    .unwrap();
+    let mixed =
+        ActivationPlan::captured_with_host(&cohort_sources, context(), &partial_hosts).unwrap();
+    let ids: Vec<_> = mixed.tools().iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, ["go", "node", "pnpm", "python", "rust", "uv"]);
+    assert!(!mixed.snapshot().tools().contains_key("rustup"));
+    for id in ["go", "python", "rust"] {
+        assert_eq!(
+            mixed.snapshot().tools()[id].installation,
+            SelectedInstallation::Host,
+            "{id}"
+        );
+    }
+    for id in ["node", "pnpm", "uv"] {
+        assert!(
+            matches!(
+                mixed.snapshot().tools()[id].installation,
+                SelectedInstallation::Managed { .. }
+            ),
+            "{id}"
+        );
+    }
+    let go_tool = mixed.tools().iter().find(|t| t.id == "go").unwrap();
+    assert_eq!(
+        go_tool
+            .vars
+            .get(&turborepo_tool_install::ManagedVar::Gotoolchain),
+        Some(&turborepo_tool_install::VarValue::Word("local".into()))
+    );
+    assert!(
+        !go_tool
+            .vars
+            .contains_key(&turborepo_tool_install::ManagedVar::Goroot)
+    );
+
+    let managed_cohort = ActivationPlan::captured(&cohort_sources, context()).unwrap();
+    assert!(managed_cohort.snapshot().tools().contains_key("rustup"));
 }
 
 mod additional;
