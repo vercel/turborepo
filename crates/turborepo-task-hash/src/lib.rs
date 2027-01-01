@@ -1123,6 +1123,8 @@ mod test {
     mod dependency_outputs;
     #[path = "internal_deps_hash_test.rs"]
     mod internal_deps_hash;
+    #[path = "invariants_test.rs"]
+    mod invariants;
     #[path = "jit_inputs_test.rs"]
     mod jit_inputs;
     #[path = "structured_inputs_test.rs"]
