@@ -179,7 +179,28 @@ mod tests {
         time::{Duration, Instant},
     };
 
+    use proptest::{
+        prelude::*,
+        test_runner::{
+            Config as ProptestConfig, FileFailurePersistence, TestRunner, contextualize_config,
+        },
+    };
+
     use crate::debouncer::{Debouncer, PendingRefresh, RefreshCompletion, RefreshVersion};
+
+    const DEFAULT_REFRESH_CASES: u32 = 128;
+    const EXTENDED_REFRESH_CASES: u32 = 2048;
+
+    fn proptest_config(cases: u32) -> ProptestConfig {
+        contextualize_config(ProptestConfig {
+            cases,
+            source_file: Some(file!()),
+            failure_persistence: Some(Box::new(FileFailurePersistence::WithSource(
+                "proptest-regressions",
+            ))),
+            ..ProptestConfig::default()
+        })
+    }
 
     #[tokio::test]
     async fn test_debouncer() {
@@ -255,5 +276,252 @@ mod tests {
                 !matches!(phase, Phase::Debouncing)
             );
         }
+    }
+
+    #[derive(Debug, Clone)]
+    enum RefreshStep {
+        Invalidate,
+        AdvanceMs(u64),
+        CompleteCurrent,
+        CompleteStale(usize),
+        CompleteUnknownFuture,
+    }
+
+    fn refresh_step_strategy() -> impl Strategy<Value = RefreshStep> {
+        prop_oneof![
+            5 => Just(RefreshStep::Invalidate),
+            5 => prop_oneof![Just(3u64), Just(6u64), Just(10u64), Just(15u64)]
+                .prop_map(RefreshStep::AdvanceMs),
+            4 => Just(RefreshStep::CompleteCurrent),
+            3 => (0usize..8usize).prop_map(RefreshStep::CompleteStale),
+            1 => Just(RefreshStep::CompleteUnknownFuture),
+        ]
+    }
+
+    struct InFlightJob {
+        version: RefreshVersion,
+        debounce_done: Arc<std::sync::atomic::AtomicBool>,
+        started_epoch: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    fn spawn_debounced_job(
+        next_version: &mut usize,
+        invalidation_epoch: &Arc<std::sync::atomic::AtomicUsize>,
+    ) -> (PendingRefresh, InFlightJob) {
+        let version = RefreshVersion(*next_version);
+        *next_version += 1;
+        let debouncer = Arc::new(Debouncer::default());
+        let debouncer_copy = debouncer.clone();
+        let debounce_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let debounce_done_copy = debounce_done.clone();
+        let started_epoch = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let started_epoch_copy = started_epoch.clone();
+        let epoch_ref = invalidation_epoch.clone();
+        tokio::spawn(async move {
+            debouncer_copy.debounce().await;
+            started_epoch_copy.store(
+                epoch_ref.load(std::sync::atomic::Ordering::SeqCst),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            debounce_done_copy.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        (
+            PendingRefresh::new(version, debouncer),
+            InFlightJob {
+                version,
+                debounce_done,
+                started_epoch,
+            },
+        )
+    }
+
+    fn verify_pending_refresh_sequence(steps: Vec<RefreshStep>) -> Result<(), TestCaseError> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+
+        rt.block_on(async move {
+            let invalidation_epoch = Arc::new(AtomicUsize::new(1));
+            let mut next_version: usize = 0;
+            let (refresh, job) = spawn_debounced_job(&mut next_version, &invalidation_epoch);
+            let mut active: Option<(PendingRefresh, InFlightJob)> = Some((refresh, job));
+            let mut stale_versions: Vec<RefreshVersion> = Vec::new();
+            let mut published_epoch: usize = 0;
+
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+
+            for step in steps {
+                match step {
+                    RefreshStep::Invalidate => {
+                        invalidation_epoch.fetch_add(1, Ordering::SeqCst);
+                        match active.as_mut() {
+                            Some((refresh, job)) => {
+                                let was_in_flight = job.debounce_done.load(Ordering::SeqCst);
+                                refresh.invalidate();
+                                if was_in_flight {
+                                    prop_assert!(
+                                        refresh.is_rerun_scheduled(),
+                                        "invalidation after debounce elapsed must schedule rerun"
+                                    );
+                                }
+                                for _ in 0..4 {
+                                    tokio::task::yield_now().await;
+                                }
+                            }
+                            None => {
+                                let (refresh, job) =
+                                    spawn_debounced_job(&mut next_version, &invalidation_epoch);
+                                active = Some((refresh, job));
+                                for _ in 0..4 {
+                                    tokio::task::yield_now().await;
+                                }
+                            }
+                        }
+                    }
+                    RefreshStep::AdvanceMs(ms) => {
+                        tokio::time::advance(Duration::from_millis(ms)).await;
+                        for _ in 0..4 {
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                    RefreshStep::CompleteCurrent => {
+                        let ready_to_complete = active
+                            .as_ref()
+                            .is_some_and(|(_, job)| job.debounce_done.load(Ordering::SeqCst));
+                        if ready_to_complete {
+                            let (refresh, job) = active.take().unwrap();
+                            let latest_epoch = invalidation_epoch.load(Ordering::SeqCst);
+                            let job_epoch = job.started_epoch.load(Ordering::SeqCst);
+                            let completion = refresh.complete(job.version);
+                            stale_versions.push(job.version);
+
+                            if job_epoch < latest_epoch {
+                                prop_assert_eq!(
+                                    completion,
+                                    RefreshCompletion::Rerun,
+                                    "refresh started at epoch {} must rerun when latest epoch is \
+                                     {}",
+                                    job_epoch,
+                                    latest_epoch
+                                );
+                                let (next_refresh, next_job) =
+                                    spawn_debounced_job(&mut next_version, &invalidation_epoch);
+                                active = Some((next_refresh, next_job));
+                                for _ in 0..4 {
+                                    tokio::task::yield_now().await;
+                                }
+                            } else {
+                                prop_assert_eq!(
+                                    completion,
+                                    RefreshCompletion::Publish,
+                                    "un-invalidated refresh at epoch {} must publish",
+                                    job_epoch
+                                );
+                                prop_assert!(
+                                    job_epoch >= published_epoch,
+                                    "published epoch regressed from {} to {}",
+                                    published_epoch,
+                                    job_epoch
+                                );
+                                published_epoch = job_epoch;
+                            }
+                        }
+                    }
+                    RefreshStep::CompleteStale(idx) => {
+                        if let Some(&stale_version) =
+                            stale_versions.get(idx % stale_versions.len().max(1))
+                            && let Some((refresh, _)) = active.as_ref()
+                        {
+                            prop_assert_eq!(
+                                refresh.complete(stale_version),
+                                RefreshCompletion::IgnoreStale,
+                                "stale version {:?} must always be ignored",
+                                stale_version
+                            );
+                        }
+                    }
+                    RefreshStep::CompleteUnknownFuture => {
+                        if let Some((refresh, _)) = active.as_ref() {
+                            let unknown = RefreshVersion(next_version + 10);
+                            prop_assert_eq!(
+                                refresh.complete(unknown),
+                                RefreshCompletion::IgnoreStale
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Quiescent drain: complete pending refresh and any scheduled follow-up rerun.
+            for _ in 0..3 {
+                let Some((refresh, job)) = active.take() else {
+                    break;
+                };
+                if !job.debounce_done.load(Ordering::SeqCst) {
+                    tokio::time::advance(Duration::from_millis(20)).await;
+                    for _ in 0..4 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                prop_assert!(job.debounce_done.load(Ordering::SeqCst));
+                let job_epoch = job.started_epoch.load(Ordering::SeqCst);
+                let latest_epoch = invalidation_epoch.load(Ordering::SeqCst);
+                match refresh.complete(job.version) {
+                    RefreshCompletion::Rerun => {
+                        prop_assert!(job_epoch < latest_epoch);
+                        let (next_refresh, next_job) =
+                            spawn_debounced_job(&mut next_version, &invalidation_epoch);
+                        active = Some((next_refresh, next_job));
+                        for _ in 0..4 {
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                    RefreshCompletion::Publish => {
+                        prop_assert_eq!(job_epoch, latest_epoch);
+                        published_epoch = job_epoch;
+                    }
+                    RefreshCompletion::IgnoreStale => {
+                        prop_assert!(false, "current version must not be reported stale");
+                    }
+                }
+            }
+
+            prop_assert!(active.is_none());
+            prop_assert_eq!(
+                published_epoch,
+                invalidation_epoch.load(Ordering::SeqCst),
+                "final published refresh must cover the last invalidation"
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn pending_refresh_handles_repeated_invalidations_and_stale_completions() {
+        let mut runner = TestRunner::new(proptest_config(DEFAULT_REFRESH_CASES));
+        runner
+            .run(
+                &proptest::collection::vec(refresh_step_strategy(), 1..40),
+                verify_pending_refresh_sequence,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore = "extended pending refresh exploration"]
+    fn pending_refresh_extended_exploration() {
+        let mut runner = TestRunner::new(proptest_config(EXTENDED_REFRESH_CASES));
+        runner
+            .run(
+                &proptest::collection::vec(refresh_step_strategy(), 1..60),
+                verify_pending_refresh_sequence,
+            )
+            .unwrap();
     }
 }

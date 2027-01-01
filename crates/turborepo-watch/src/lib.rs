@@ -818,6 +818,8 @@ mod coordinator_tests;
 
 #[cfg(test)]
 mod impacted_selection_tests;
+#[cfg(test)]
+mod watch_events_tests;
 
 #[cfg(test)]
 mod test {

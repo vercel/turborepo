@@ -6,8 +6,8 @@ use turborepo_repository_watcher::PackageChangeEvent;
 use turborepo_task_graph::TaskNode;
 use turborepo_task_id::TaskId;
 
-const QUIET_WINDOW: Duration = Duration::from_millis(200);
-const MAX_COALESCE_WINDOW: Duration = Duration::from_secs(1);
+pub(crate) const QUIET_WINDOW: Duration = Duration::from_millis(200);
+pub(crate) const MAX_COALESCE_WINDOW: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 enum PendingChanges {
@@ -317,7 +317,12 @@ pub(crate) fn package_graph_invalidated(
 mod tests {
     use std::{collections::HashSet, sync::Arc, time::Duration};
 
-    use proptest::prelude::*;
+    use proptest::{
+        prelude::*,
+        test_runner::{
+            Config as ProptestConfig, FileFailurePersistence, TestRunner, contextualize_config,
+        },
+    };
     use turbopath::AnchoredSystemPathBuf;
     use turborepo_repository::package_graph::PackageName;
     use turborepo_repository_watcher::PackageChangeEvent;
@@ -326,6 +331,20 @@ mod tests {
         MAX_COALESCE_WINDOW, PendingChanges, QUIET_WINDOW, RunTrigger, ShutdownTrigger,
         WatchAction, WatchState,
     };
+
+    const DEFAULT_STATE_CASES: u32 = 128;
+    const EXTENDED_STATE_CASES: u32 = 2048;
+
+    fn proptest_config(cases: u32) -> ProptestConfig {
+        contextualize_config(ProptestConfig {
+            cases,
+            source_file: Some(file!()),
+            failure_persistence: Some(Box::new(FileFailurePersistence::WithSource(
+                "proptest-regressions",
+            ))),
+            ..ProptestConfig::default()
+        })
+    }
 
     fn files(paths: &[&str]) -> HashSet<AnchoredSystemPathBuf> {
         paths
@@ -603,152 +622,238 @@ mod tests {
         ]
     }
 
-    proptest! {
-        #![proptest_config(ProptestConfig {
-            cases: 128,
-            ..ProptestConfig::default()
-        })]
+    #[derive(Debug, Clone)]
+    enum RecordedInput {
+        Package {
+            at: Duration,
+            pkg: PackageName,
+            file: AnchoredSystemPathBuf,
+        },
+        Rediscover {
+            at: Duration,
+        },
+        Lagged {
+            at: Duration,
+        },
+    }
 
-        #[test]
-        fn watch_state_never_drops_edits_or_overlaps_runs(
-            steps in proptest::collection::vec(step_strategy(), 1..40)
-        ) {
-            const PKGS: [&str; 4] = ["web", "ui", "api", "docs"];
-            const FILES: [&str; 6] = [
-                "packages/web/a.ts",
-                "packages/web/b.ts",
-                "packages/ui/c.ts",
-                "packages/api/d.ts",
-                "packages/docs/e.md",
-                "package.json",
-            ];
-
-            let mut state = WatchState::new();
-            let mut now = Duration::ZERO;
-            let mut active = false;
-            let mut expected_shutdown: Option<ShutdownTrigger> = None;
-
-            let mut unserved_packages: HashSet<PackageName> = HashSet::new();
-            let mut unserved_files: HashSet<AnchoredSystemPathBuf> = HashSet::new();
-            let mut unserved_rediscover = false;
-            let mut first_unserved_at: Option<Duration> = None;
-            let mut last_unserved_at: Option<Duration> = None;
-
-            for step in steps {
-                match step {
-                    Step::Package { pkg_idx, file_idx } => {
-                        let pkg = PackageName::from(PKGS[pkg_idx]);
-                        let path = AnchoredSystemPathBuf::try_from(FILES[file_idx]).unwrap();
-                        state.on_event(
-                            PackageChangeEvent::Package {
-                                name: pkg.clone(),
-                                changed_files: Arc::new(HashSet::from([path.clone()])),
-                            },
-                            now,
-                        );
-                        if !unserved_rediscover {
-                            unserved_packages.insert(pkg);
-                            unserved_files.insert(path);
-                            first_unserved_at.get_or_insert(now);
-                            last_unserved_at = Some(now);
-                        }
-                    }
-                    Step::Rediscover => {
-                        state.on_event(PackageChangeEvent::Rediscover, now);
-                        unserved_rediscover = true;
-                        unserved_packages.clear();
-                        unserved_files.clear();
-                        first_unserved_at = None;
-                        last_unserved_at = None;
-                    }
-                    Step::Lagged => {
-                        state.on_lagged();
-                        unserved_rediscover = true;
-                        unserved_packages.clear();
-                        unserved_files.clear();
-                        first_unserved_at = None;
-                        last_unserved_at = None;
-                    }
-                    Step::AdvanceMs(ms) => {
-                        now += Duration::from_millis(ms);
-                    }
-                    Step::CompleteRun => {
-                        if active {
-                            state.on_run_completed();
-                            active = false;
-                        }
-                    }
-                    Step::Shutdown(trigger) => {
-                        state.on_shutdown(trigger);
-                        expected_shutdown.get_or_insert(trigger);
-                    }
-                }
-
-                let action = state.next_action(now);
-                match expected_shutdown {
-                    Some(trigger) => {
-                        prop_assert_eq!(action, WatchAction::Shutdown(trigger));
-                    }
-                    None if active => {
-                        prop_assert_eq!(action, WatchAction::WaitForRunOrEvent);
-                    }
-                    None => {
-                        if unserved_rediscover {
-                            prop_assert_eq!(
-                                action,
-                                WatchAction::StartRun(RunTrigger::Rediscover)
-                            );
-                            active = true;
-                            unserved_rediscover = false;
-                        } else if !unserved_packages.is_empty() {
-                            let expected_deadline = (last_unserved_at.unwrap() + QUIET_WINDOW)
-                                .min(first_unserved_at.unwrap() + MAX_COALESCE_WINDOW);
-                            if now >= expected_deadline {
-                                prop_assert_eq!(
-                                    action,
-                                    WatchAction::StartRun(RunTrigger::Partial {
-                                        packages: std::mem::take(&mut unserved_packages),
-                                        changed_files: std::mem::take(&mut unserved_files),
-                                    })
-                                );
-                                active = true;
-                                first_unserved_at = None;
-                                last_unserved_at = None;
-                            } else {
-                                prop_assert_eq!(action, WatchAction::WaitUntil(expected_deadline));
-                            }
-                        } else {
-                            prop_assert_eq!(action, WatchAction::WaitForEvent);
-                        }
-                    }
-                }
-
-                if let PendingChanges::Partial { packages, .. } = state.pending() {
-                    prop_assert!(!packages.is_empty());
-                }
-            }
-
-            if expected_shutdown.is_none() {
-                if active {
-                    state.on_run_completed();
-                }
-                now += MAX_COALESCE_WINDOW;
-                let final_action = state.next_action(now);
-                if unserved_rediscover {
-                    prop_assert_eq!(final_action, WatchAction::StartRun(RunTrigger::Rediscover));
-                } else if !unserved_packages.is_empty() {
-                    prop_assert_eq!(
-                        final_action,
-                        WatchAction::StartRun(RunTrigger::Partial {
-                            packages: unserved_packages,
-                            changed_files: unserved_files,
-                        })
-                    );
-                } else {
-                    prop_assert_eq!(final_action, WatchAction::WaitForEvent);
-                }
-                prop_assert!(state.pending().is_idle());
+    impl RecordedInput {
+        fn at(&self) -> Duration {
+            match self {
+                Self::Package { at, .. } | Self::Rediscover { at } | Self::Lagged { at } => *at,
             }
         }
+    }
+
+    #[derive(Debug, Clone)]
+    struct RecordedRun {
+        started_at: Duration,
+        trigger: RunTrigger,
+    }
+
+    fn verify_watch_state_sequence(steps: Vec<Step>) -> Result<(), TestCaseError> {
+        const PKGS: [&str; 4] = ["web", "ui", "api", "docs"];
+        const FILES: [&str; 6] = [
+            "packages/web/a.ts",
+            "packages/web/b.ts",
+            "packages/ui/c.ts",
+            "packages/api/d.ts",
+            "packages/docs/e.md",
+            "package.json",
+        ];
+
+        let mut state = WatchState::new();
+        let mut now = Duration::ZERO;
+        let mut active = false;
+        let mut first_shutdown: Option<ShutdownTrigger> = None;
+        let mut inputs: Vec<RecordedInput> = Vec::new();
+        let mut runs: Vec<RecordedRun> = Vec::new();
+        let mut batch_start_idx: usize = 0;
+
+        for step in steps {
+            match step {
+                Step::Package { pkg_idx, file_idx } => {
+                    let pkg = PackageName::from(PKGS[pkg_idx]);
+                    let file = AnchoredSystemPathBuf::try_from(FILES[file_idx]).unwrap();
+                    state.on_event(
+                        PackageChangeEvent::Package {
+                            name: pkg.clone(),
+                            changed_files: Arc::new(HashSet::from([file.clone()])),
+                        },
+                        now,
+                    );
+                    if first_shutdown.is_none() {
+                        inputs.push(RecordedInput::Package { at: now, pkg, file });
+                    }
+                }
+                Step::Rediscover => {
+                    state.on_event(PackageChangeEvent::Rediscover, now);
+                    if first_shutdown.is_none() {
+                        inputs.push(RecordedInput::Rediscover { at: now });
+                    }
+                }
+                Step::Lagged => {
+                    state.on_lagged();
+                    if first_shutdown.is_none() {
+                        inputs.push(RecordedInput::Lagged { at: now });
+                    }
+                }
+                Step::AdvanceMs(ms) => {
+                    now += Duration::from_millis(ms);
+                }
+                Step::CompleteRun => {
+                    if active {
+                        state.on_run_completed();
+                        active = false;
+                    }
+                }
+                Step::Shutdown(trigger) => {
+                    state.on_shutdown(trigger);
+                    first_shutdown.get_or_insert(trigger);
+                }
+            }
+
+            let action = state.next_action(now);
+            let unserved = &inputs[batch_start_idx..];
+
+            if let Some(expected_trigger) = first_shutdown {
+                prop_assert_eq!(action, WatchAction::Shutdown(expected_trigger));
+                continue;
+            }
+
+            if active {
+                prop_assert_eq!(action, WatchAction::WaitForRunOrEvent);
+            } else {
+                let has_rediscover = unserved.iter().any(|input| {
+                    matches!(
+                        input,
+                        RecordedInput::Rediscover { .. } | RecordedInput::Lagged { .. }
+                    )
+                });
+                if has_rediscover {
+                    prop_assert_eq!(action, WatchAction::StartRun(RunTrigger::Rediscover));
+                    runs.push(RecordedRun {
+                        started_at: now,
+                        trigger: RunTrigger::Rediscover,
+                    });
+                    batch_start_idx = inputs.len();
+                    active = true;
+                } else if unserved.is_empty() {
+                    prop_assert_eq!(action, WatchAction::WaitForEvent);
+                } else {
+                    let first_at = unserved.iter().map(RecordedInput::at).min().unwrap();
+                    let last_at = unserved.iter().map(RecordedInput::at).max().unwrap();
+                    let deadline = (last_at + QUIET_WINDOW).min(first_at + MAX_COALESCE_WINDOW);
+                    if now >= deadline {
+                        let expected_packages: HashSet<PackageName> = unserved
+                            .iter()
+                            .filter_map(|input| match input {
+                                RecordedInput::Package { pkg, .. } => Some(pkg.clone()),
+                                _ => None,
+                            })
+                            .collect();
+                        let expected_files: HashSet<AnchoredSystemPathBuf> = unserved
+                            .iter()
+                            .filter_map(|input| match input {
+                                RecordedInput::Package { file, .. } => Some(file.clone()),
+                                _ => None,
+                            })
+                            .collect();
+                        let expected_trigger = RunTrigger::Partial {
+                            packages: expected_packages,
+                            changed_files: expected_files,
+                        };
+                        prop_assert_eq!(action, WatchAction::StartRun(expected_trigger.clone()));
+                        runs.push(RecordedRun {
+                            started_at: now,
+                            trigger: expected_trigger,
+                        });
+                        batch_start_idx = inputs.len();
+                        active = true;
+                    } else {
+                        prop_assert_eq!(action, WatchAction::WaitUntil(deadline));
+                        prop_assert!(deadline > now);
+                    }
+                }
+            }
+
+            if let PendingChanges::Partial { packages, .. } = state.pending() {
+                prop_assert!(!packages.is_empty());
+            }
+        }
+
+        if first_shutdown.is_none() {
+            if active {
+                state.on_run_completed();
+            }
+            now += MAX_COALESCE_WINDOW;
+            let final_action = state.next_action(now);
+            match final_action {
+                WatchAction::StartRun(trigger) => {
+                    runs.push(RecordedRun {
+                        started_at: now,
+                        trigger,
+                    });
+                }
+                WatchAction::WaitForEvent => {
+                    prop_assert_eq!(batch_start_idx, inputs.len());
+                }
+                other => prop_assert!(false, "unexpected final action after drain: {other:?}"),
+            }
+            prop_assert!(state.pending().is_idle());
+
+            // Independent end-to-end coverage oracle over the raw input log:
+            // every pre-shutdown edit must be served by a run starting at or after it.
+            for input in &inputs {
+                match input {
+                    RecordedInput::Package { at, pkg, file } => {
+                        let covered = runs.iter().any(|run| {
+                            run.started_at >= *at
+                                && match &run.trigger {
+                                    RunTrigger::Rediscover => true,
+                                    RunTrigger::Partial {
+                                        packages,
+                                        changed_files,
+                                    } => packages.contains(pkg) && changed_files.contains(file),
+                                }
+                        });
+                        prop_assert!(
+                            covered,
+                            "package edit ({pkg}, {file}) at {at:?} was lost; runs={runs:?}"
+                        );
+                    }
+                    RecordedInput::Rediscover { at } | RecordedInput::Lagged { at } => {
+                        let covered = runs.iter().any(|run| {
+                            run.started_at >= *at && matches!(run.trigger, RunTrigger::Rediscover)
+                        });
+                        prop_assert!(covered, "rediscovery/lag at {at:?} was lost; runs={runs:?}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn watch_state_never_drops_edits_or_overlaps_runs() {
+        let mut runner = TestRunner::new(proptest_config(DEFAULT_STATE_CASES));
+        runner
+            .run(
+                &proptest::collection::vec(step_strategy(), 1..40),
+                verify_watch_state_sequence,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore = "extended watch state exploration"]
+    fn watch_state_extended_history_invariants() {
+        let mut runner = TestRunner::new(proptest_config(EXTENDED_STATE_CASES));
+        runner
+            .run(
+                &proptest::collection::vec(step_strategy(), 1..60),
+                verify_watch_state_sequence,
+            )
+            .unwrap();
     }
 }
