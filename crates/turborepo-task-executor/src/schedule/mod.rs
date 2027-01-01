@@ -1,5 +1,7 @@
 mod command;
 mod exec;
+#[cfg(test)]
+mod history_tests;
 mod recursive_invocation;
 mod runner;
 mod state;
