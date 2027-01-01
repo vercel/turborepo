@@ -4,14 +4,160 @@ use std::{
 };
 
 use anyhow::{Context, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use turborepo_repository::toolchain::ProbeEnv;
 use turborepo_trace_graph::{EdgeAttr, GraphView, NodeSet, Patch, Phase, RefFlags, RefKind};
 
 use super::{
     ChangeInput, Error, Framework, Repo, run_selection, scm_source, supported, unsupported_config,
 };
-use crate::{affected::Entries, selection::Run};
+use crate::{
+    affected::Entries,
+    selection::{GraphFreshness, Run},
+};
+
+const SELECTION_REPORT_ENV: &str = "TURBO_TRACE_CARGO_SELECTION_REPORT";
+const SELECTION_REPORT_SCHEMA: &str = "turbotrace-cargo-selection-report";
+const SELECTION_REPORT_VERSION: u32 = 1;
+
+#[derive(Debug, Serialize)]
+struct CargoSelectionReport {
+    schema: &'static str,
+    version: u32,
+    outcome: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fallback: Option<FallbackCause>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    head: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    changed_file_count: Option<usize>,
+    configured_exclusions: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    graph_freshness: Option<GraphFreshness>,
+    source_only: bool,
+    selected_roots: Vec<SelectedRootReport>,
+    unselected_roots: Vec<String>,
+    unmapped_packages: Vec<UnmappedPackageReport>,
+    selected_packages: BTreeMap<String, SelectedPackagePlan>,
+    features: Vec<String>,
+    skip_exact: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct FallbackCause {
+    kind: &'static str,
+    detail: String,
+}
+
+#[derive(Debug, Serialize)]
+struct SelectedRootReport {
+    path: String,
+    reason: super::Reason,
+    owners: Vec<RootOwnerReport>,
+}
+
+#[derive(Debug, Serialize)]
+struct RootOwnerReport {
+    package: String,
+    plan: SelectedPackagePlan,
+    doctest: bool,
+    requires_features: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct UnmappedPackageReport {
+    package: String,
+    dir: String,
+    tasks: Vec<UnmappedTaskReport>,
+}
+
+#[derive(Debug, Serialize)]
+struct UnmappedTaskReport {
+    name: String,
+    detail: String,
+}
+
+#[derive(Debug, Serialize)]
+struct SelectedPackagePlan {
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    targets: Vec<String>,
+    doctests: bool,
+}
+
+impl SelectedPackagePlan {
+    fn from_cargo_tests(tests: &CargoTests) -> Self {
+        match tests {
+            CargoTests::Package => Self {
+                kind: "package",
+                targets: Vec::new(),
+                doctests: false,
+            },
+            CargoTests::Integration(names) => Self {
+                kind: "integration",
+                targets: names.iter().cloned().collect(),
+                doctests: false,
+            },
+            CargoTests::Library { doctests } => Self {
+                kind: "library",
+                targets: Vec::new(),
+                doctests: *doctests,
+            },
+        }
+    }
+}
+
+fn selection_report_path(probe_env: &ProbeEnv) -> Option<PathBuf> {
+    probe_env
+        .var_os(SELECTION_REPORT_ENV)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+}
+
+fn write_selection_report(path: Option<&Path>, report: &CargoSelectionReport) -> Result<(), Error> {
+    let Some(path) = path else {
+        return Ok(());
+    };
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|source| Error::Io {
+            operation: "create cargo selection report directory",
+            source,
+        })?;
+    }
+    let body = serde_json::to_vec_pretty(report)
+        .map_err(|err| Error::Failed(format!("serialize cargo selection report: {err}")))?;
+    std::fs::write(path, body).map_err(|source| Error::Io {
+        operation: "write cargo selection report",
+        source,
+    })
+}
+
+fn base_report(
+    base: Option<&str>,
+    head: Option<&str>,
+    excluded: &[String],
+) -> CargoSelectionReport {
+    CargoSelectionReport {
+        schema: SELECTION_REPORT_SCHEMA,
+        version: SELECTION_REPORT_VERSION,
+        outcome: "fallback",
+        fallback: None,
+        base: base.map(str::to_owned),
+        head: head.map(str::to_owned),
+        changed_file_count: None,
+        configured_exclusions: excluded.to_vec(),
+        graph_freshness: None,
+        source_only: false,
+        selected_roots: Vec::new(),
+        unselected_roots: Vec::new(),
+        unmapped_packages: Vec::new(),
+        selected_packages: BTreeMap::new(),
+        features: Vec::new(),
+        skip_exact: Vec::new(),
+    }
+}
 
 /// The Cargo targets required by a selected package.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,45 +211,181 @@ pub fn affected_cargo_packages(
     head: Option<String>,
     probe_env: &ProbeEnv,
 ) -> Result<Option<CargoSelection>, Error> {
-    if !cfg!(windows) {
-        supported()?;
+    let report_path = selection_report_path(probe_env);
+    let mut report = report_path
+        .as_ref()
+        .map(|_| base_report(base.as_deref(), head.as_deref(), excluded));
+
+    if !cfg!(windows)
+        && let Err(err) = supported()
+    {
+        if let Some(report) = &mut report {
+            report.outcome = "error";
+            report.fallback = Some(FallbackCause {
+                kind: "unsupported_platform",
+                detail: err.to_string(),
+            });
+            let _ = write_selection_report(report_path.as_deref(), report);
+        }
+        return Err(err);
     }
-    if unsupported_config(repo).is_some() || members.is_empty() {
+    if let Some(reason) = unsupported_config(repo) {
+        if let Some(report) = &mut report {
+            report.fallback = Some(FallbackCause {
+                kind: "unsupported_config",
+                detail: reason,
+            });
+            write_selection_report(report_path.as_deref(), report)?;
+        }
         return Ok(None);
     }
-    let Ok((source, changed)) = scm_source(repo, base.as_deref(), head.as_deref()) else {
+    if members.is_empty() {
+        if let Some(report) = &mut report {
+            report.fallback = Some(FallbackCause {
+                kind: "empty_members",
+                detail: "no Cargo workspace members".to_owned(),
+            });
+            write_selection_report(report_path.as_deref(), report)?;
+        }
         return Ok(None);
+    }
+    let (source, changed) = match scm_source(repo, base.as_deref(), head.as_deref()) {
+        Ok(pair) => pair,
+        Err(err) => {
+            if let Some(report) = &mut report {
+                report.fallback = Some(FallbackCause {
+                    kind: "scm_unavailable",
+                    detail: err,
+                });
+                write_selection_report(report_path.as_deref(), report)?;
+            }
+            return Ok(None);
+        }
     };
+    if let Some(report) = &mut report {
+        report.changed_file_count = Some(changed);
+    }
     if changed == 0 {
+        if let Some(report) = &mut report {
+            report.fallback = Some(FallbackCause {
+                kind: "no_changes",
+                detail: "no changed files reported by SCM".to_owned(),
+            });
+            write_selection_report(report_path.as_deref(), report)?;
+        }
         return Ok(None);
     }
-    let plan = TestPlan::load(repo.root.as_std_path(), members, excluded, probe_env)?;
-    let Ok(mut doc) = crate::commands::finish_anyhow(run_selection(
+    let plan = match TestPlan::load(repo.root.as_std_path(), members, excluded, probe_env) {
+        Ok(plan) => plan,
+        Err(err) => {
+            if let Some(report) = &mut report {
+                report.outcome = "error";
+                report.fallback = Some(FallbackCause {
+                    kind: "test_plan_failed",
+                    detail: format!("{err:#}"),
+                });
+                let _ = write_selection_report(report_path.as_deref(), report);
+            }
+            return Err(err.into());
+        }
+    };
+    let mut doc = match crate::commands::finish_anyhow(run_selection(
         repo,
         ChangeInput::Source(source),
         vec![Framework::CargoTest.as_str().to_owned()],
         false,
         Some(&plan),
-    )) else {
-        return Ok(None);
+    )) {
+        Ok(doc) => doc,
+        Err(err) => {
+            if let Some(report) = &mut report {
+                report.fallback = Some(FallbackCause {
+                    kind: "selection_failed",
+                    detail: format!("{err:#}"),
+                });
+                write_selection_report(report_path.as_deref(), report)?;
+            }
+            return Ok(None);
+        }
     };
+    if let Some(report) = &mut report {
+        report.graph_freshness = doc.graph_freshness.clone();
+        report.source_only = doc.source_only;
+    }
     if doc.run == Run::All {
+        if let Some(report) = &mut report {
+            report.fallback = Some(FallbackCause {
+                kind: "run_all",
+                detail: format!("{}: {}", doc.reason.code, doc.reason.detail),
+            });
+            write_selection_report(report_path.as_deref(), report)?;
+        }
         return Ok(None);
     }
     let mut selected = BTreeMap::new();
+    let mut selected_roots = Vec::new();
+    let mut unselected_roots = Vec::new();
+    let mut unmapped_packages = Vec::new();
     for pkg in doc.packages {
+        if report.is_some() {
+            unselected_roots.extend(pkg.unselected);
+        }
         for test in pkg.selected {
             let Some(owners) = plan.roots.get(&test.path) else {
+                if let Some(report) = &mut report {
+                    report.selected_roots = selected_roots;
+                    report.unselected_roots = unselected_roots;
+                    report.fallback = Some(FallbackCause {
+                        kind: "unknown_root",
+                        detail: format!(
+                            "selected path missing from Cargo test plan: {}",
+                            test.path
+                        ),
+                    });
+                    write_selection_report(report_path.as_deref(), report)?;
+                }
                 return Ok(None);
             };
+            let mut owner_reports = Vec::new();
             for root in owners {
                 if root.requires_features {
+                    if let Some(report) = &mut report {
+                        report.selected_roots = selected_roots;
+                        report.unselected_roots = unselected_roots;
+                        report.fallback = Some(FallbackCause {
+                            kind: "requires_features",
+                            detail: format!(
+                                "target {} in {} declares required-features",
+                                test.path, root.package
+                            ),
+                        });
+                        write_selection_report(report_path.as_deref(), report)?;
+                    }
                     return Ok(None);
+                }
+                if report.is_some() {
+                    #[cfg(feature = "rust")]
+                    let doctest = root.doctest;
+                    #[cfg(not(feature = "rust"))]
+                    let doctest = false;
+                    owner_reports.push(RootOwnerReport {
+                        package: root.package.clone(),
+                        plan: SelectedPackagePlan::from_cargo_tests(&root.tests),
+                        doctest,
+                        requires_features: root.requires_features,
+                    });
                 }
                 selected
                     .entry(root.package.clone())
                     .and_modify(|tests: &mut CargoTests| tests.include(&root.tests))
                     .or_insert_with(|| root.tests.clone());
+            }
+            if report.is_some() {
+                selected_roots.push(SelectedRootReport {
+                    path: test.path,
+                    reason: test.reason,
+                    owners: owner_reports,
+                });
             }
         }
         if pkg.tasks.iter().any(|task| task.unmapped.is_some())
@@ -112,12 +394,29 @@ pub fn affected_cargo_packages(
         {
             // Only an unmapped task that actually adds a Cargo package can
             // introduce harnesses outside the analyzed set.
+            if report.is_some() {
+                let tasks = pkg
+                    .tasks
+                    .iter()
+                    .filter_map(|task| {
+                        task.unmapped.as_ref().map(|detail| UnmappedTaskReport {
+                            name: task.name.clone(),
+                            detail: detail.clone(),
+                        })
+                    })
+                    .collect();
+                unmapped_packages.push(UnmappedPackageReport {
+                    package: name.clone(),
+                    dir: pkg.dir,
+                    tasks,
+                });
+            }
             doc.skip_exact.clear();
             doc.harness_names = None;
             selected.insert(name, CargoTests::Package);
         }
     }
-    let features = plan
+    let features: BTreeSet<String> = plan
         .features
         .into_iter()
         .filter(|(package, _)| selected.contains_key(package))
@@ -128,6 +427,22 @@ pub fn affected_cargo_packages(
                 .map(move |feature| format!("{package}/{feature}"))
         })
         .collect();
+    if let Some(report) = &mut report {
+        selected_roots.sort_by(|a, b| a.path.cmp(&b.path));
+        unselected_roots.sort();
+        unselected_roots.dedup();
+        report.outcome = "selected";
+        report.selected_roots = selected_roots;
+        report.unselected_roots = unselected_roots;
+        report.unmapped_packages = unmapped_packages;
+        report.selected_packages = selected
+            .iter()
+            .map(|(pkg, plan)| (pkg.clone(), SelectedPackagePlan::from_cargo_tests(plan)))
+            .collect();
+        report.features = features.iter().cloned().collect();
+        report.skip_exact = doc.skip_exact.iter().cloned().collect();
+        write_selection_report(report_path.as_deref(), report)?;
+    }
     Ok(Some(CargoSelection {
         skip_exact: doc.skip_exact,
         harness_names: doc.harness_names,

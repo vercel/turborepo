@@ -1779,3 +1779,131 @@ fn integration_test_body_edits_preserve_constant_directory_readers() {
         "directory reader with a constant path must not be skipped: {selected:?}"
     );
 }
+
+#[test]
+fn selection_report_records_roots_reasons_exclusions_and_graph_freshness() {
+    let (tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        "pub fn greeting() -> &'static str { \"hi\" }\n#[test] fn unit() { assert_eq!(greeting(), \
+         \"hi\"); }\n",
+    );
+    write(
+        &root,
+        "crates/app/src/lib.rs",
+        "#[test] fn app_unit() { assert_eq!(lib_a::greeting(), \"hi\"); }\n",
+    );
+    commit(&root, "report fixture");
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        "pub fn greeting() -> &'static str { \"hello\" }\n#[test] fn unit() { \
+         assert_eq!(greeting(), \"hello\"); }\n",
+    );
+
+    let report_path = tmp.path().join("selection-report.json");
+    let env = ProbeEnv::from_managed_overrides([
+        (
+            "CARGO_HOME".to_owned(),
+            tmp.path().to_str().unwrap().to_owned(),
+        ),
+        (
+            "TURBO_TRACE_CARGO_SELECTION_REPORT".to_owned(),
+            report_path.to_str().unwrap().to_owned(),
+        ),
+    ]);
+    let abs = AbsoluteSystemPathBuf::try_from(root.as_path()).unwrap();
+    let scm = SCM::new(&abs);
+    let packages = Packages::default();
+    let turbo_json = abs.join_component("turbo.json");
+    let cache = abs.join_components(&[".turbo", "cache"]);
+    let repo = Repo {
+        root: &abs,
+        cwd: &abs,
+        packages: &packages,
+        scm: &scm,
+        root_turbo_json: &turbo_json,
+        cache_dir: &cache,
+    };
+    let ws_members = members(&root, &env);
+    let excluded = vec!["excluded-crate".to_owned()];
+
+    let first = affected_cargo_packages(
+        &repo,
+        &ws_members,
+        &excluded,
+        Some("HEAD".to_owned()),
+        None,
+        &env,
+    )
+    .unwrap()
+    .expect("expected narrowed selection");
+    let first_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&report_path).unwrap()).unwrap();
+    assert_eq!(first_json["schema"], "turbotrace-cargo-selection-report");
+    assert_eq!(first_json["outcome"], "selected");
+    assert!(first_json["fallback"].is_null());
+    assert_eq!(
+        first_json["configured_exclusions"],
+        serde_json::json!(["excluded-crate"])
+    );
+    assert_eq!(first_json["graph_freshness"]["mode"], "cold_build");
+    let roots = first_json["selected_roots"].as_array().unwrap();
+    assert!(
+        roots
+            .iter()
+            .any(|item| item["path"] == "crates/lib-a/src/lib.rs"
+                && item["reason"]["__typename"].is_string()),
+        "{first_json}"
+    );
+    assert!(first_json["selected_packages"]["lib-a"].is_object());
+
+    let second = affected_cargo_packages(
+        &repo,
+        &ws_members,
+        &excluded,
+        Some("HEAD".to_owned()),
+        None,
+        &env,
+    )
+    .unwrap()
+    .expect("expected repeat selection");
+    assert_eq!(first.packages, second.packages);
+    let second_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&report_path).unwrap()).unwrap();
+    assert_eq!(second_json["graph_freshness"]["mode"], "reused");
+}
+
+#[test]
+fn selection_report_records_fallback_cause_on_no_changes() {
+    let (tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    write(&root, "crates/lib-a/src/lib.rs", "pub fn ok() {}\n");
+    commit(&root, "clean fixture");
+
+    let report_path = tmp.path().join("fallback-report.json");
+    let env = ProbeEnv::from_managed_overrides([
+        (
+            "CARGO_HOME".to_owned(),
+            tmp.path().to_str().unwrap().to_owned(),
+        ),
+        (
+            "TURBO_TRACE_CARGO_SELECTION_REPORT".to_owned(),
+            report_path.to_str().unwrap().to_owned(),
+        ),
+    ]);
+    let plan = selection(&root, &env);
+    assert!(plan.is_none());
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&report_path).unwrap()).unwrap();
+    assert_eq!(json["outcome"], "fallback");
+    assert_eq!(json["fallback"]["kind"], "no_changes");
+}
