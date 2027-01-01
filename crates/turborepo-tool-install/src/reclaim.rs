@@ -55,32 +55,16 @@ pub(crate) struct ReclaimStagingEntry<P = PathBuf> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ReclaimPlan<P = PathBuf> {
+pub(crate) struct EnvReclaimPlan<P = PathBuf> {
+    pub(crate) keep_trees: BTreeSet<String>,
     pub(crate) remove_envs: Vec<P>,
-    pub(crate) remove_trees: Vec<P>,
-    pub(crate) remove_staging: Vec<P>,
 }
 
-impl<P> Default for ReclaimPlan<P> {
-    fn default() -> Self {
-        Self {
-            remove_envs: Vec::new(),
-            remove_trees: Vec::new(),
-            remove_staging: Vec::new(),
-        }
-    }
-}
-
-/// Computes which environments, trees, and staging entries may be removed for a
-/// reclaim round without touching the filesystem. Fails closed before returning
-/// any removal plan if a live or surviving environment's seal cannot be read.
-pub(crate) fn plan_reclaim<P>(
+pub(crate) fn plan_env_reclaim<P>(
     live: &BTreeSet<EnvKey>,
     envs: Vec<ReclaimEnvEntry<P>>,
-    trees: Vec<ReclaimTreeEntry<P>>,
-    staging: Vec<ReclaimStagingEntry<P>>,
     mut sealed_trees: impl FnMut(&EnvKey) -> Result<Option<BTreeSet<String>>, Error>,
-) -> Result<ReclaimPlan<P>, Error> {
+) -> Result<EnvReclaimPlan<P>, Error> {
     let mut unreferenced: Vec<_> = envs
         .into_iter()
         .filter(|entry| !live.contains(&entry.env))
@@ -92,10 +76,10 @@ pub(crate) fn plan_reclaim<P>(
     });
     let doomed = |index: usize, age: Duration| index >= GENERATIONS_KEPT && age >= MIN_AGE;
 
-    let mut keep = BTreeSet::new();
+    let mut keep_trees = BTreeSet::new();
     for env in live {
         if let Some(trees) = sealed_trees(env)? {
-            keep.extend(trees);
+            keep_trees.extend(trees);
         }
     }
     for (index, entry) in unreferenced.iter().enumerate() {
@@ -103,7 +87,7 @@ pub(crate) fn plan_reclaim<P>(
             continue;
         }
         if let Some(trees) = sealed_trees(&entry.env)? {
-            keep.extend(trees);
+            keep_trees.extend(trees);
         }
     }
 
@@ -113,22 +97,137 @@ pub(crate) fn plan_reclaim<P>(
         .filter(|(index, entry)| doomed(*index, entry.age))
         .map(|(_, entry)| entry.path)
         .collect();
-    let remove_trees = trees
+    Ok(EnvReclaimPlan {
+        keep_trees,
+        remove_envs,
+    })
+}
+
+pub(crate) fn select_trees_to_reclaim<P>(
+    keep_trees: &BTreeSet<String>,
+    trees: Vec<ReclaimTreeEntry<P>>,
+) -> Vec<P> {
+    trees
         .into_iter()
-        .filter(|entry| !keep.contains(&entry.key) && entry.age.is_some_and(|age| age >= MIN_AGE))
+        .filter(|entry| {
+            !keep_trees.contains(&entry.key) && entry.age.is_some_and(|age| age >= MIN_AGE)
+        })
         .map(|entry| entry.path)
-        .collect();
-    let remove_staging = staging
+        .collect()
+}
+
+pub(crate) fn select_staging_to_reclaim<P>(staging: Vec<ReclaimStagingEntry<P>>) -> Vec<P> {
+    staging
         .into_iter()
         .filter(|entry| entry.age.is_some_and(|age| age >= STAGING_MIN_AGE))
         .map(|entry| entry.path)
-        .collect();
+        .collect()
+}
 
-    Ok(ReclaimPlan {
-        remove_envs,
-        remove_trees,
-        remove_staging,
-    })
+pub(crate) trait ReclaimOps {
+    type EnvPath;
+    type TreePath;
+    type StagingPath;
+
+    fn list_envs(&mut self) -> Result<Vec<ReclaimEnvEntry<Self::EnvPath>>, Error>;
+    fn sealed_trees(&mut self, env: &EnvKey) -> Result<Option<BTreeSet<String>>, Error>;
+    fn remove_env(&mut self, path: &Self::EnvPath) -> bool;
+
+    fn list_trees(&mut self) -> Result<Vec<ReclaimTreeEntry<Self::TreePath>>, Error>;
+    fn remove_tree(&mut self, path: &Self::TreePath) -> bool;
+
+    fn list_staging(&mut self) -> Result<Vec<ReclaimStagingEntry<Self::StagingPath>>, Error>;
+    fn remove_staging(&mut self, path: &Self::StagingPath) -> bool;
+}
+
+pub(crate) fn reclaim_with<O: ReclaimOps>(
+    live: &BTreeSet<EnvKey>,
+    ops: &mut O,
+) -> Result<Reclaimed, Error> {
+    let envs = ops.list_envs()?;
+    let env_plan = plan_env_reclaim(live, envs, |env| ops.sealed_trees(env))?;
+
+    let mut reclaimed = Reclaimed::default();
+    for path in &env_plan.remove_envs {
+        if ops.remove_env(path) {
+            reclaimed.envs += 1;
+        }
+    }
+    let trees = ops.list_trees()?;
+    for path in select_trees_to_reclaim(&env_plan.keep_trees, trees) {
+        if ops.remove_tree(&path) {
+            reclaimed.trees += 1;
+        }
+    }
+    let staging = ops.list_staging()?;
+    for path in select_staging_to_reclaim(staging) {
+        if ops.remove_staging(&path) {
+            reclaimed.staging += 1;
+        }
+    }
+    Ok(reclaimed)
+}
+
+struct FsReclaimOps<'a> {
+    store: &'a UserStore,
+    now: SystemTime,
+}
+
+impl ReclaimOps for FsReclaimOps<'_> {
+    type EnvPath = PathBuf;
+    type TreePath = PathBuf;
+    type StagingPath = PathBuf;
+
+    fn list_envs(&mut self) -> Result<Vec<ReclaimEnvEntry<PathBuf>>, Error> {
+        Ok(entries(&self.store.root.join("envs"))?
+            .into_iter()
+            .filter_map(|(name, path)| {
+                let env = EnvKey::try_from(name).ok()?;
+                Some(ReclaimEnvEntry {
+                    age: age(&path, self.now).unwrap_or_default(),
+                    env,
+                    path,
+                })
+            })
+            .collect())
+    }
+
+    fn sealed_trees(&mut self, env: &EnvKey) -> Result<Option<BTreeSet<String>>, Error> {
+        self.store.sealed_trees(env)
+    }
+
+    fn remove_env(&mut self, path: &PathBuf) -> bool {
+        remove(path)
+    }
+
+    fn list_trees(&mut self) -> Result<Vec<ReclaimTreeEntry<PathBuf>>, Error> {
+        Ok(entries(&self.store.root.join("trees"))?
+            .into_iter()
+            .map(|(key, path)| ReclaimTreeEntry {
+                age: age(&path, self.now),
+                key,
+                path,
+            })
+            .collect())
+    }
+
+    fn remove_tree(&mut self, path: &PathBuf) -> bool {
+        remove(path)
+    }
+
+    fn list_staging(&mut self) -> Result<Vec<ReclaimStagingEntry<PathBuf>>, Error> {
+        Ok(staging_entries(&self.store.tmp())?
+            .into_iter()
+            .map(|path| ReclaimStagingEntry {
+                age: age(&path, self.now),
+                path,
+            })
+            .collect())
+    }
+
+    fn remove_staging(&mut self, path: &PathBuf) -> bool {
+        remove(path)
+    }
 }
 
 impl UserStore {
@@ -137,52 +236,8 @@ impl UserStore {
     /// An environment that cannot be read stops the round before the first
     /// removal, so it never acts on a partial view.
     pub fn reclaim(&self, live: &Live, now: SystemTime) -> Result<Reclaimed, Error> {
-        let envs = entries(&self.root.join("envs"))?
-            .into_iter()
-            .filter_map(|(name, path)| {
-                let env = EnvKey::try_from(name).ok()?;
-                Some(ReclaimEnvEntry {
-                    age: age(&path, now).unwrap_or_default(),
-                    env,
-                    path,
-                })
-            })
-            .collect();
-        let trees = entries(&self.root.join("trees"))?
-            .into_iter()
-            .map(|(key, path)| ReclaimTreeEntry {
-                age: age(&path, now),
-                key,
-                path,
-            })
-            .collect();
-        let staging = staging_entries(&self.tmp())?
-            .into_iter()
-            .map(|path| ReclaimStagingEntry {
-                age: age(&path, now),
-                path,
-            })
-            .collect();
-
-        let plan = plan_reclaim(&live.0, envs, trees, staging, |env| self.sealed_trees(env))?;
-
-        let mut reclaimed = Reclaimed::default();
-        for path in plan.remove_envs {
-            if remove(&path) {
-                reclaimed.envs += 1;
-            }
-        }
-        for path in plan.remove_trees {
-            if remove(&path) {
-                reclaimed.trees += 1;
-            }
-        }
-        for path in plan.remove_staging {
-            if remove(&path) {
-                reclaimed.staging += 1;
-            }
-        }
-        Ok(reclaimed)
+        let mut ops = FsReclaimOps { store: self, now };
+        reclaim_with(&live.0, &mut ops)
     }
 }
 

@@ -728,11 +728,11 @@ impl SetupSession<'_> {
         tool: &Tool,
         mut stage: impl FnMut(&Tool, &Path) -> Result<(), Error>,
     ) -> Result<PathBuf, Error> {
-        if let Some(root) = self.tree(tool)? {
-            return Ok(root);
+        let (id, outcome) = self.ensure_installed_tree(tool, &mut stage)?;
+        match outcome {
+            EnsureOutcome::Reused => Ok(self.store.tree_root(&id.key)),
+            EnsureOutcome::Published(_) => self.tree(tool)?.ok_or(Error::InvalidInventory),
         }
-        self.install_tree(tool, &mut stage)?;
-        self.tree(tool)?.ok_or(Error::InvalidInventory)
     }
 
     /// Converges this repository onto `selection`: stages each tree the store
@@ -754,8 +754,10 @@ impl SetupSession<'_> {
             if tool.is_host() {
                 continue;
             }
-            if self.tree(tool)?.is_none() {
-                self.install_tree(tool, &mut stage)?;
+            if matches!(
+                self.ensure_installed_tree(tool, &mut stage)?.1,
+                EnsureOutcome::Published(_)
+            ) {
                 installed.insert(tool.id.clone());
             }
         }
@@ -771,30 +773,29 @@ impl SetupSession<'_> {
         })
     }
 
-    fn install_tree(
+    fn ensure_installed_tree(
         &self,
         tool: &Tool,
         stage: &mut impl FnMut(&Tool, &Path) -> Result<(), Error>,
-    ) -> Result<(), Error> {
+    ) -> Result<(TreeId, EnsureOutcome), Error> {
         let id = TreeId::of(tool)?;
+        let cached = self.verified.borrow().get(&id.key).copied();
         let target = self.store.tree_dir(&id.key);
-        let mode = PublishMode::at_start(&target);
-        let staged = staging(&self.store.tmp(), "tree-")?;
-        let root = staged.path().join("root");
-        directory(&root)?;
-        stage(tool, &root)?;
-        make_read_only(&root)?;
-        let seal = TreeSeal {
-            schema: SEAL_SCHEMA,
-            spec: id.spec.clone(),
-            tree_sha256: tree_hash(&root)?,
+        let tmp = self.store.tmp();
+        let mut ops = FsTreeInstallOps {
+            session: self,
+            tool,
+            id: &id,
+            target: &target,
+            tmp: &tmp,
+            sealed_hash: None,
+            stage,
         };
-        let sealed = SealedEntry::prepare(staged, &seal)?;
-        publish(sealed, &target, &self.store.tmp(), mode, || {
-            Ok(self.store.tree_seal(&id)?.is_some())
-        })?;
-        self.verified.borrow_mut().insert(id.key, true);
-        Ok(())
+        let outcome = ensure_tree_with(self.reuse, cached, &mut ops)?;
+        if matches!(outcome, EnsureOutcome::Published(_)) {
+            self.verified.borrow_mut().insert(id.key.clone(), true);
+        }
+        Ok((id, outcome))
     }
 
     fn install_env(&self, selection: &Selection, target: &Path) -> Result<(), Error> {
@@ -1040,49 +1041,482 @@ pub(crate) fn decide_publish_outcome(rename: RenameOutcome, target_valid: bool) 
     }
 }
 
+/// Exclusive store publish lock serializing target identity verification,
+/// optional retirement of an observed entry, and atomic rename across
+/// concurrent publishers in the same process or separate processes.
+pub(crate) struct PublishLock(fs::File);
+
+#[cfg(unix)]
+fn open_publish_lock(path: &Path) -> Result<fs::File, Error> {
+    use std::os::unix::fs::MetadataExt;
+
+    use rustix::fs::{CWD, Mode, OFlags, openat};
+    let fd = openat(
+        CWD,
+        path,
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .map_err(|source| {
+        if matches!(source, rustix::io::Errno::LOOP | rustix::io::Errno::ISDIR) {
+            Error::UnsafePath
+        } else {
+            Error::Io {
+                operation: "publish_lock",
+                source: io::Error::from(source),
+            }
+        }
+    })?;
+    let file = fs::File::from(fd);
+    let metadata = file.metadata().map_err(|source| Error::Io {
+        operation: "publish_lock",
+        source,
+    })?;
+    if !metadata.is_file() || !crate::private_to_user(metadata.mode(), metadata.uid()) {
+        return Err(Error::UnsafePath);
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn open_publish_lock(path: &Path) -> Result<fs::File, Error> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const DIRECTORY: u32 = 0x10;
+    const REPARSE_POINT: u32 = 0x400;
+    // FILE_FLAG_OPEN_REPARSE_POINT avoids following symlinks or junctions.
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .custom_flags(0x0020_0000)
+        .open(path)
+        .map_err(|source| Error::Io {
+            operation: "publish_lock",
+            source,
+        })?;
+    let attributes = crate::dacl::information(&file)
+        .map_err(|source| Error::Io {
+            operation: "publish_lock",
+            source,
+        })?
+        .dwFileAttributes;
+    if attributes & (DIRECTORY | REPARSE_POINT) != 0 {
+        return Err(Error::UnsafePath);
+    }
+    crate::store_object(&file)?;
+    Ok(file)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_publish_lock(path: &Path) -> Result<fs::File, Error> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(path)
+        .map_err(|source| Error::Io {
+            operation: "publish_lock",
+            source,
+        })
+}
+
+impl PublishLock {
+    pub(crate) fn acquire(tmp: &Path) -> Result<Self, Error> {
+        let path = tmp.parent().ok_or(Error::UnsafePath)?.join(".publish-lock");
+        let file = open_publish_lock(&path)?;
+        file.lock().map_err(|source| Error::Io {
+            operation: "publish_lock",
+            source,
+        })?;
+        Ok(Self(file))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_acquire(tmp: &Path) -> Result<Option<Self>, Error> {
+        let path = tmp.parent().ok_or(Error::UnsafePath)?.join(".publish-lock");
+        let file = open_publish_lock(&path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self(file))),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(source)) => Err(Error::Io {
+                operation: "publish_lock",
+                source,
+            }),
+        }
+    }
+}
+
+impl Drop for PublishLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+pub(crate) struct PendingAttempt<S> {
+    pub(crate) mode: PublishMode,
+    pub(crate) staged: S,
+}
+
+pub(crate) struct SealedAttempt<E> {
+    pub(crate) mode: PublishMode,
+    pub(crate) sealed: E,
+}
+
+pub(crate) enum AcquireOutcome<S> {
+    Reused,
+    Staged(PendingAttempt<S>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EnsureOutcome {
+    Reused,
+    Published(PublishDecision),
+}
+
+pub(crate) trait AcquireOps {
+    type Staged;
+
+    fn tree_usable(&mut self) -> Result<bool, Error>;
+    fn verify_tree_hash(&mut self) -> Result<bool, Error>;
+    fn observed_target_id(&self) -> Option<EntryId>;
+    fn create_staging(&mut self) -> Result<Self::Staged, Error>;
+}
+
+pub(crate) trait StageOps {
+    type Staged;
+    type Sealed;
+
+    fn populate(&mut self, staged: &mut Self::Staged) -> Result<(), Error>;
+    fn seal(&mut self, staged: Self::Staged) -> Result<Self::Sealed, (Self::Staged, Error)>;
+    fn discard_staged(&mut self, staged: Self::Staged);
+}
+
+pub(crate) trait PublishOps {
+    type Sealed;
+    type LockGuard;
+
+    fn lock_publish(&mut self) -> Result<Self::LockGuard, Error>;
+    fn target_id(&mut self) -> Option<EntryId>;
+    fn retire_target(&mut self) -> Result<(), Error>;
+    fn rename_staged(&mut self, sealed: Self::Sealed) -> Result<(), (Self::Sealed, io::Error)>;
+    fn discard_sealed(&mut self, sealed: Self::Sealed);
+    fn target_valid(&mut self) -> Result<bool, Error>;
+    fn sync_parent(&mut self) -> Result<(), Error>;
+}
+
+pub(crate) fn acquire_tree_with<O: AcquireOps>(
+    reuse: Reuse,
+    cached_verified: Option<bool>,
+    ops: &mut O,
+) -> Result<AcquireOutcome<O::Staged>, Error> {
+    let usable = ops.tree_usable()?;
+    let reused = match ReuseDecision::for_tree(reuse, usable, cached_verified) {
+        ReuseDecision::Reuse => true,
+        ReuseDecision::Stage => false,
+        ReuseDecision::VerifyTreeHash => ops.verify_tree_hash()?,
+    };
+    if reused {
+        return Ok(AcquireOutcome::Reused);
+    }
+    let mode = PublishMode::from_observed(ops.observed_target_id());
+    let staged = ops.create_staging()?;
+    Ok(AcquireOutcome::Staged(PendingAttempt { mode, staged }))
+}
+
+impl<S> PendingAttempt<S> {
+    pub(crate) fn stage_and_seal_with<O: StageOps<Staged = S>>(
+        self,
+        ops: &mut O,
+    ) -> Result<SealedAttempt<O::Sealed>, Error> {
+        let Self { mode, mut staged } = self;
+        if let Err(err) = ops.populate(&mut staged) {
+            ops.discard_staged(staged);
+            return Err(err);
+        }
+        match ops.seal(staged) {
+            Ok(sealed) => Ok(SealedAttempt { mode, sealed }),
+            Err((staged, err)) => {
+                ops.discard_staged(staged);
+                Err(err)
+            }
+        }
+    }
+}
+
+impl<E> SealedAttempt<E> {
+    pub(crate) fn publish_with<O: PublishOps<Sealed = E>>(
+        self,
+        ops: &mut O,
+    ) -> Result<PublishDecision, Error> {
+        publish_with(self.sealed, self.mode, ops)
+    }
+}
+
+pub(crate) fn ensure_tree_with<O>(
+    reuse: Reuse,
+    cached_verified: Option<bool>,
+    ops: &mut O,
+) -> Result<EnsureOutcome, Error>
+where
+    O: AcquireOps
+        + StageOps<Staged = <O as AcquireOps>::Staged>
+        + PublishOps<Sealed = <O as StageOps>::Sealed>,
+{
+    match acquire_tree_with(reuse, cached_verified, ops)? {
+        AcquireOutcome::Reused => Ok(EnsureOutcome::Reused),
+        AcquireOutcome::Staged(attempt) => {
+            let sealed = attempt.stage_and_seal_with(ops)?;
+            let decision = sealed.publish_with(ops)?;
+            Ok(EnsureOutcome::Published(decision))
+        }
+    }
+}
+
+pub(crate) fn publish_with<O: PublishOps>(
+    sealed: O::Sealed,
+    mode: PublishMode,
+    ops: &mut O,
+) -> Result<PublishDecision, Error> {
+    let _lock = match ops.lock_publish() {
+        Ok(lock) => lock,
+        Err(err) => {
+            ops.discard_sealed(sealed);
+            return Err(err);
+        }
+    };
+    if mode.retire_decision(ops.target_id()) == RetireDecision::RetireObserved
+        && let Err(err) = ops.retire_target()
+    {
+        ops.discard_sealed(sealed);
+        return Err(err);
+    }
+    match ops.rename_staged(sealed) {
+        Ok(()) => {
+            let decision = decide_publish_outcome(RenameOutcome::Renamed, true);
+            ops.sync_parent()?;
+            Ok(decision)
+        }
+        Err((sealed, err)) => {
+            ops.discard_sealed(sealed);
+            let valid = ops.target_valid()?;
+            match decide_publish_outcome(RenameOutcome::TargetExists, valid) {
+                PublishDecision::AcceptedConcurrent => Ok(PublishDecision::AcceptedConcurrent),
+                PublishDecision::RetryRequired => Err(Error::Io {
+                    operation: "publish",
+                    source: err,
+                }),
+                PublishDecision::Published => unreachable!(),
+            }
+        }
+    }
+}
+
+struct FsTreeInstallOps<'a, 's, F> {
+    session: &'a SetupSession<'s>,
+    tool: &'a Tool,
+    id: &'a TreeId,
+    target: &'a Path,
+    tmp: &'a Path,
+    sealed_hash: Option<String>,
+    stage: &'a mut F,
+}
+
+impl<F> AcquireOps for FsTreeInstallOps<'_, '_, F> {
+    type Staged = tempfile::TempDir;
+
+    fn tree_usable(&mut self) -> Result<bool, Error> {
+        match self.session.store.tree_state(self.tool)?.1 {
+            TreeState::Usable(hash) => {
+                self.sealed_hash = Some(hash);
+                Ok(true)
+            }
+            TreeState::Missing | TreeState::Damaged => {
+                self.sealed_hash = None;
+                Ok(false)
+            }
+        }
+    }
+
+    fn verify_tree_hash(&mut self) -> Result<bool, Error> {
+        let sealed_hash = self.sealed_hash.as_deref().ok_or(Error::InvalidInventory)?;
+        let root = self.session.store.tree_root(&self.id.key);
+        let healthy = match tree_hash(&root) {
+            Ok(hash) => hash == sealed_hash,
+            Err(Error::UnsafePath) => false,
+            Err(e) => return Err(e),
+        };
+        self.session
+            .verified
+            .borrow_mut()
+            .insert(self.id.key.clone(), healthy);
+        Ok(healthy)
+    }
+
+    fn observed_target_id(&self) -> Option<EntryId> {
+        entry_identity(self.target)
+    }
+
+    fn create_staging(&mut self) -> Result<tempfile::TempDir, Error> {
+        staging(self.tmp, "tree-")
+    }
+}
+
+impl<F: FnMut(&Tool, &Path) -> Result<(), Error>> StageOps for FsTreeInstallOps<'_, '_, F> {
+    type Staged = tempfile::TempDir;
+    type Sealed = SealedEntry;
+
+    fn populate(&mut self, staged: &mut tempfile::TempDir) -> Result<(), Error> {
+        let root = staged.path().join("root");
+        directory(&root)?;
+        (self.stage)(self.tool, &root)?;
+        make_read_only(&root)
+    }
+
+    fn seal(
+        &mut self,
+        staged: tempfile::TempDir,
+    ) -> Result<SealedEntry, (tempfile::TempDir, Error)> {
+        let root = staged.path().join("root");
+        let tree_sha256 = match tree_hash(&root) {
+            Ok(hash) => hash,
+            Err(err) => return Err((staged, err)),
+        };
+        let seal = TreeSeal {
+            schema: SEAL_SCHEMA,
+            spec: self.id.spec.clone(),
+            tree_sha256,
+        };
+        let seal_bytes = match serde_json::to_vec(&seal) {
+            Ok(bytes) => bytes,
+            Err(err) => return Err((staged, err.into())),
+        };
+        if let Err(err) = write_private(&staged.path().join("seal.json"), &seal_bytes)
+            .and_then(|()| sync_tree(staged.path()))
+        {
+            return Err((staged, err));
+        }
+        Ok(SealedEntry(staged))
+    }
+
+    fn discard_staged(&mut self, staged: tempfile::TempDir) {
+        drop(staged);
+    }
+}
+
+impl<F> PublishOps for FsTreeInstallOps<'_, '_, F> {
+    type Sealed = SealedEntry;
+    type LockGuard = PublishLock;
+
+    fn lock_publish(&mut self) -> Result<PublishLock, Error> {
+        PublishLock::acquire(self.tmp)
+    }
+
+    fn target_id(&mut self) -> Option<EntryId> {
+        entry_identity(self.target)
+    }
+
+    fn retire_target(&mut self) -> Result<(), Error> {
+        FsPublishOps::new(self.target, self.tmp, || Ok(false)).retire_target()
+    }
+
+    fn rename_staged(&mut self, sealed: SealedEntry) -> Result<(), (SealedEntry, io::Error)> {
+        FsPublishOps::new(self.target, self.tmp, || Ok(false)).rename_staged(sealed)
+    }
+
+    fn discard_sealed(&mut self, sealed: SealedEntry) {
+        drop(sealed);
+    }
+
+    fn target_valid(&mut self) -> Result<bool, Error> {
+        Ok(self.session.store.tree_seal(self.id)?.is_some())
+    }
+
+    fn sync_parent(&mut self) -> Result<(), Error> {
+        FsPublishOps::new(self.target, self.tmp, || Ok(false)).sync_parent()
+    }
+}
+
+pub(crate) struct FsPublishOps<'a, F> {
+    target: &'a Path,
+    tmp: &'a Path,
+    published: F,
+}
+
+impl<'a, F> FsPublishOps<'a, F> {
+    pub(crate) fn new(target: &'a Path, tmp: &'a Path, published: F) -> Self {
+        Self {
+            target,
+            tmp,
+            published,
+        }
+    }
+}
+
+impl<F: Fn() -> Result<bool, Error>> PublishOps for FsPublishOps<'_, F> {
+    type Sealed = SealedEntry;
+    type LockGuard = PublishLock;
+
+    fn lock_publish(&mut self) -> Result<PublishLock, Error> {
+        PublishLock::acquire(self.tmp)
+    }
+
+    fn target_id(&mut self) -> Option<EntryId> {
+        entry_identity(self.target)
+    }
+
+    fn retire_target(&mut self) -> Result<(), Error> {
+        let trash = staging(self.tmp, "trash-")?;
+        match fs::rename(self.target, trash.path().join("entry")) {
+            Ok(()) => {
+                let trash = trash.keep();
+                let _ = fs::remove_dir_all(&trash);
+                Ok(())
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(crate::Error::Io {
+                operation: "publish",
+                source,
+            }),
+        }
+    }
+
+    fn rename_staged(
+        &mut self,
+        SealedEntry(staged): SealedEntry,
+    ) -> Result<(), (SealedEntry, io::Error)> {
+        match fs::rename(staged.path(), self.target) {
+            Ok(()) => {
+                let _ = staged.keep();
+                Ok(())
+            }
+            Err(err) => Err((SealedEntry(staged), err)),
+        }
+    }
+
+    fn discard_sealed(&mut self, sealed: SealedEntry) {
+        drop(sealed);
+    }
+
+    fn target_valid(&mut self) -> Result<bool, Error> {
+        (self.published)()
+    }
+
+    fn sync_parent(&mut self) -> Result<(), Error> {
+        sync_directory(self.target.parent().ok_or(Error::UnsafePath)?)
+    }
+}
+
 /// Publishes a sealed entry. If another setup wins the rename, accept its
 /// entry only if `published` verifies it.
 pub(crate) fn publish(
-    SealedEntry(staged): SealedEntry,
+    sealed: SealedEntry,
     target: &Path,
     tmp: &Path,
     mode: PublishMode,
     published: impl Fn() -> Result<bool, Error>,
 ) -> Result<(), Error> {
-    if mode.retire_decision(entry_identity(target)) == RetireDecision::RetireObserved {
-        let trash = staging(tmp, "trash-")?;
-        match fs::rename(target, trash.path().join("entry")) {
-            Ok(()) => {
-                let trash = trash.keep();
-                let _ = fs::remove_dir_all(&trash);
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(source) => {
-                return Err(crate::Error::Io {
-                    operation: "publish",
-                    source,
-                });
-            }
-        }
-    }
-    let (outcome, rename_error) = match fs::rename(staged.path(), target) {
-        Ok(()) => (decide_publish_outcome(RenameOutcome::Renamed, true), None),
-        Err(e) => (
-            decide_publish_outcome(RenameOutcome::TargetExists, published()?),
-            Some(e),
-        ),
-    };
-    match outcome {
-        PublishDecision::Published => {
-            let _ = staged.keep();
-            sync_directory(target.parent().ok_or(Error::UnsafePath)?)
-        }
-        PublishDecision::AcceptedConcurrent => Ok(()),
-        PublishDecision::RetryRequired => Err(crate::Error::Io {
-            operation: "publish",
-            source: rename_error.unwrap_or_else(|| io::Error::other("publish target unusable")),
-        }),
-    }
+    let mut ops = FsPublishOps::new(target, tmp, published);
+    publish_with(sealed, mode, &mut ops).map(|_| ())
 }
 
 pub(crate) fn staging(tmp: &Path, prefix: &str) -> Result<tempfile::TempDir, Error> {

@@ -329,6 +329,142 @@ fn stale_repair_owner_cannot_retire_a_tree_repaired_concurrently() {
 }
 
 #[test]
+fn concurrent_repair_is_serialized_between_identity_check_and_retirement() {
+    use std::sync::mpsc;
+
+    struct HookedPublishOps<'a, F, H> {
+        inner: store::FsPublishOps<'a, F>,
+        on_after_target_id: Option<H>,
+    }
+
+    impl<F, H> store::PublishOps for HookedPublishOps<'_, F, H>
+    where
+        F: Fn() -> Result<bool, Error>,
+        H: FnOnce(),
+    {
+        type Sealed = store::SealedEntry;
+        type LockGuard = store::PublishLock;
+
+        fn lock_publish(&mut self) -> Result<store::PublishLock, Error> {
+            self.inner.lock_publish()
+        }
+
+        fn target_id(&mut self) -> Option<store::EntryId> {
+            let id = self.inner.target_id();
+            if let Some(hook) = self.on_after_target_id.take() {
+                hook();
+            }
+            id
+        }
+
+        fn retire_target(&mut self) -> Result<(), Error> {
+            self.inner.retire_target()
+        }
+
+        fn rename_staged(
+            &mut self,
+            sealed: store::SealedEntry,
+        ) -> Result<(), (store::SealedEntry, std::io::Error)> {
+            self.inner.rename_staged(sealed)
+        }
+
+        fn discard_sealed(&mut self, sealed: store::SealedEntry) {
+            self.inner.discard_sealed(sealed);
+        }
+
+        fn target_valid(&mut self) -> Result<bool, Error> {
+            self.inner.target_valid()
+        }
+
+        fn sync_parent(&mut self) -> Result<(), Error> {
+            self.inner.sync_parent()
+        }
+    }
+
+    let f = fixture();
+    let repo = repo();
+    let node = tool("node");
+    let tools = [node.clone()];
+    let selection = Selection::new(tools.to_vec()).unwrap();
+    ensure(&f.store, repo.path(), &tools, &Cell::new(0));
+
+    let tree_root = f.store.sealed_tree(&node).unwrap().unwrap();
+    let target = tree_root.parent().unwrap().to_path_buf();
+    let valid_seal: serde_json::Value =
+        serde_json::from_slice(&fs::read(target.join("seal.json")).unwrap()).unwrap();
+    let resource = tree_root.join("resource");
+    fs::set_permissions(&resource, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&resource, "damaged").unwrap();
+    assert!(matches!(f.store.check(&selection), Err(Error::Damaged(_))));
+
+    let damaged_id = store::entry_identity(&target).unwrap();
+    let stale_mode = store::PublishMode::at_start(&target);
+    assert_eq!(stale_mode, store::PublishMode::ReplaceExisting(damaged_id));
+
+    let staged_a = store::staging(&f.store.tmp(), "tree-").unwrap();
+    let root_a = staged_a.path().join("root");
+    fs::create_dir(&root_a).unwrap();
+    populate(&node, &root_a).unwrap();
+    crate::make_read_only(&root_a).unwrap();
+    let sealed_a = store::SealedEntry::prepare(staged_a, &valid_seal).unwrap();
+
+    let staged_b = store::staging(&f.store.tmp(), "tree-").unwrap();
+    let root_b = staged_b.path().join("root");
+    fs::create_dir(&root_b).unwrap();
+    populate(&node, &root_b).unwrap();
+    fs::write(root_b.join("marker"), "owner-b").unwrap();
+    crate::make_read_only(&root_b).unwrap();
+    let sealed_b = store::SealedEntry::prepare(staged_b, &valid_seal).unwrap();
+
+    let (checked_tx, checked_rx) = mpsc::channel();
+    let (contended_tx, contended_rx) = mpsc::channel();
+
+    let (decision_a, decision_b) = std::thread::scope(|scope| {
+        let store_ref = &f.store;
+        let target_ref = &target;
+        let node_ref = &node;
+        let thread_b = scope.spawn(move || {
+            checked_rx.recv().unwrap();
+            assert!(
+                store::PublishLock::try_acquire(&store_ref.tmp())
+                    .unwrap()
+                    .is_none(),
+                "publish lock must block concurrent publishers between identity check and \
+                 retirement"
+            );
+            contended_tx.send(()).unwrap();
+            let tmp_b = store_ref.tmp();
+            let mut ops_b = store::FsPublishOps::new(target_ref, &tmp_b, || {
+                Ok(store_ref.sealed_tree(node_ref)?.is_some())
+            });
+            store::publish_with(sealed_b, stale_mode, &mut ops_b).unwrap()
+        });
+
+        let tmp = f.store.tmp();
+        let mut ops = HookedPublishOps {
+            inner: store::FsPublishOps::new(&target, &tmp, || {
+                Ok(f.store.sealed_tree(&node)?.is_some())
+            }),
+            on_after_target_id: Some(|| {
+                checked_tx.send(()).unwrap();
+                contended_rx.recv().unwrap();
+            }),
+        };
+        let decision_a = store::publish_with(sealed_a, stale_mode, &mut ops).unwrap();
+        let decision_b = thread_b.join().unwrap();
+        (decision_a, decision_b)
+    });
+
+    assert_eq!(decision_a, store::PublishDecision::Published);
+    assert_eq!(decision_b, store::PublishDecision::AcceptedConcurrent);
+    let winner_id = store::entry_identity(&target).unwrap();
+    assert_ne!(winner_id, damaged_id);
+    assert!(!target.join("root/marker").exists());
+    assert_eq!(count(&f.store, "tmp"), 0);
+    f.store.check(&selection).unwrap();
+}
+
+#[test]
 fn atomic_visibility_and_idempotent_retry_over_unsealed_target() {
     let f = fixture();
     let repo = repo();

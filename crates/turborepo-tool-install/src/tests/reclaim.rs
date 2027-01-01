@@ -144,3 +144,14 @@ fn an_unreadable_live_environment_seal_removes_nothing() {
     assert!(tree(&f.store, "node", "2.0.0").exists());
     assert!(env_dir(&f.store, &two.env).exists());
 }
+
+#[test]
+fn an_unreadable_replaced_environment_seal_removes_nothing() {
+    let f = fixture();
+    let staged = Cell::new(0);
+    let [one, two, three] = generations(&f.store, repo().path(), &staged);
+    fs::write(env_dir(&f.store, &two.env).join("seal.json"), b"{").unwrap();
+    assert!(f.store.reclaim(&Live::of([three.env]), later()).is_err());
+    assert!(tree(&f.store, "node", "1.0.0").exists());
+    assert!(env_dir(&f.store, &one.env).exists());
+}
