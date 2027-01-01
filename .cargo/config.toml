@@ -19,12 +19,37 @@ rustdocflags = ["-Znormalize-docs"]
 
 [target.x86_64-pc-windows-msvc]
 linker = "rust-lld"
+rustflags = [
+  "--cfg",
+  "tokio_unstable",
+  "-Zshare-generics=y",
+  "-Zthreads=8",
+  "-Csymbol-mangling-version=v0",
+  "-Cllvm-args=-addrsig"
+]
 
 [target.aarch64-pc-windows-msvc]
 linker = "rust-lld"
+rustflags = [
+  "--cfg",
+  "tokio_unstable",
+  "-Zshare-generics=y",
+  "-Zthreads=8",
+  "-Csymbol-mangling-version=v0",
+  "-Cllvm-args=-addrsig"
+]
 
 [target.'cfg(target_os = "macos")']
 linker = "rust-lld"
+rustflags = [
+  "--cfg",
+  "tokio_unstable",
+  "-Zshare-generics=y",
+  "-Zthreads=8",
+  "-Csymbol-mangling-version=v0",
+  "-Cllvm-args=-addrsig",
+  "-Clink-arg=--icf=safe"
+]
 
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))']
 rustflags = [
