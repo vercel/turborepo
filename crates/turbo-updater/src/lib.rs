@@ -161,15 +161,6 @@ fn should_skip_notification_in(
     !is_terminal()
 }
 
-#[allow(clippy::disallowed_methods)]
-fn should_skip_notification(config_no_update: bool) -> bool {
-    should_skip_notification_in(
-        config_no_update,
-        || turborepo_stdio::stdout().is_terminal(),
-        |var| std::env::var(var).ok(),
-    )
-}
-
 /// Configuration for the update check notification.
 #[derive(Debug)]
 pub struct UpdateCheckConfig<'a> {
@@ -197,12 +188,19 @@ fn update_command(package_manager: &JsPackageManager) -> String {
         .command_line("@turbo/codemod@latest update")
 }
 
-pub fn display_update_check(config: UpdateCheckConfig) -> Result<(), UpdateNotifierError> {
-    if should_skip_notification(config.config_no_update) {
+fn display_update_check_in<R: Registry>(
+    config: UpdateCheckConfig,
+    registry: R,
+    is_terminal: impl FnOnce() -> bool,
+    lookup: impl Fn(&str) -> Option<String>,
+    render: impl FnOnce(&str) -> Result<(), UpdateNotifierError>,
+) -> Result<(), UpdateNotifierError> {
+    if should_skip_notification_in(config.config_no_update, is_terminal, lookup) {
         return Ok(());
     }
 
-    let version = check_for_updates(
+    let version = check_for_updates_with_registry(
+        registry,
         config.package_name,
         config.current_version,
         config.timeout,
@@ -228,13 +226,24 @@ pub fn display_update_check(config: UpdateCheckConfig) -> Result<(), UpdateNotif
         );
 
         if let Some(footer) = config.footer {
-            return ui::message(&format!("{msg}\n{footer}"));
+            return render(&format!("{msg}\n{footer}"));
         }
 
-        return ui::message(&msg);
+        return render(&msg);
     }
 
     Ok(())
+}
+
+#[allow(clippy::disallowed_methods)]
+pub fn display_update_check(config: UpdateCheckConfig) -> Result<(), UpdateNotifierError> {
+    display_update_check_in(
+        config,
+        NPMRegistry,
+        || turborepo_stdio::stdout().is_terminal(),
+        |var| std::env::var(var).ok(),
+        ui::message,
+    )
 }
 
 pub fn check_for_updates(
@@ -328,7 +337,7 @@ mod tests {
     }
 
     use std::{
-        cell::RefCell,
+        cell::{Cell, RefCell},
         net::TcpListener,
         sync::{
             Arc,
@@ -345,6 +354,21 @@ mod tests {
 
     thread_local! {
         static TEST_ORIGIN: RefCell<Option<String>> = const { RefCell::new(None) };
+        static RECORDING_REGISTRY_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    struct RecordingRegistry;
+
+    impl Registry for RecordingRegistry {
+        const NAME: &'static str = "test-recording-registry";
+
+        fn get_latest_version<T: HttpClient>(
+            _http: GenericHttpClient<T>,
+            _pkg: &Package,
+        ) -> UpdateResult<Option<String>> {
+            RECORDING_REGISTRY_CALLS.with(|calls| calls.set(calls.get() + 1));
+            Ok(Some("2.1.0".to_owned()))
+        }
     }
 
     struct OriginGuard(Option<String>);
@@ -499,19 +523,82 @@ mod tests {
     }
 
     #[test]
-    fn display_update_check_short_circuits_offline_when_disabled_by_config() {
+    fn display_update_check_honors_suppression_guard() {
         let pm = JsPackageManager::npm();
-        let result = display_update_check(UpdateCheckConfig {
+        let make_config = |config_no_update| UpdateCheckConfig {
             package_name: "turbo",
             github_repo: "https://github.com/vercel/turborepo",
             footer: None,
-            current_version: "not-a-semver",
+            current_version: "2.0.0",
             timeout: Some(Duration::from_millis(1)),
             interval: Some(Duration::ZERO),
             package_manager: &pm,
-            config_no_update: true,
-        });
+            config_no_update,
+        };
+
+        let suppressed_cases: &[(bool, bool, EnvPairs<'_>)] = &[
+            (true, true, &[]),
+            (false, true, &[("NO_UPDATE_NOTIFIER", "1")]),
+            (false, true, &[("CI", "true")]),
+            (false, false, &[]),
+        ];
+
+        for &(config_no_update, is_terminal, vars) in suppressed_cases {
+            RECORDING_REGISTRY_CALLS.with(|calls| calls.set(0));
+            let mut rendered = None;
+            let result = display_update_check_in(
+                make_config(config_no_update),
+                RecordingRegistry,
+                || is_terminal,
+                |name| {
+                    vars.iter()
+                        .find(|(key, _)| *key == name)
+                        .map(|(_, value)| (*value).to_owned())
+                },
+                |msg| {
+                    rendered = Some(msg.to_owned());
+                    Ok(())
+                },
+            );
+            assert!(result.is_ok());
+            assert_eq!(
+                RECORDING_REGISTRY_CALLS.with(Cell::get),
+                0,
+                "suppressed call must not query registry: config_no_update={config_no_update}, \
+                 is_terminal={is_terminal}, vars={vars:?}"
+            );
+            assert!(
+                rendered.is_none(),
+                "suppressed call must not render notification: \
+                 config_no_update={config_no_update}, is_terminal={is_terminal}, vars={vars:?}"
+            );
+        }
+
+        RECORDING_REGISTRY_CALLS.with(|calls| calls.set(0));
+        let mut rendered = None;
+        let result = display_update_check_in(
+            make_config(false),
+            RecordingRegistry,
+            || true,
+            |_| None,
+            |msg| {
+                rendered = Some(msg.to_owned());
+                Ok(())
+            },
+        );
         assert!(result.is_ok());
+        assert_eq!(
+            RECORDING_REGISTRY_CALLS.with(Cell::get),
+            1,
+            "unsuppressed call must query registry"
+        );
+        let msg = rendered.expect("unsuppressed call with newer version must render notification");
+        assert!(msg.contains("2.0.0"), "rendered={msg:?}");
+        assert!(msg.contains("v2.1.0"), "rendered={msg:?}");
+        assert!(
+            msg.contains("npx --yes @turbo/codemod@latest update"),
+            "rendered={msg:?}"
+        );
     }
 
     #[test]
