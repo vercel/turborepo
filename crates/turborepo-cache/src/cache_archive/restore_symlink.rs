@@ -175,6 +175,12 @@ fn actually_restore_symlink<'a>(
             Backtrace::capture(),
         )
     })?;
+    // Windows stores relative symlink targets literally. A later link that
+    // follows this one cannot resolve the archive's `/` separators.
+    #[cfg(windows)]
+    let native_target = symlink_to.replace('/', "\\");
+    #[cfg(windows)]
+    let symlink_to = native_target.as_str();
     let anchored_target = anchor.anchor(processed_linkname)?;
     let physical_target =
         dir_cache.record_symlink(processed_name.to_owned(), anchored_target, symlink_to)?;
@@ -232,11 +238,9 @@ pub(crate) fn canonicalize_linkname(
     // should be treated as targets for that platform. The author may be
     // generating an artifact that should work on Windows on a Unix device.
     //
-    // Given all of that, our best option is to restore link targets _verbatim_.
-    // No modification, no slash conversion.
-    //
-    // In order to DAG sort them, however, we do need to canonicalize them.
-    // We canonicalize them as if we're restoring them verbatim.
+    // Resolve targets using the host's path rules for the DAG. On Unix a
+    // backslash is literal. On Windows both separators denote the same path,
+    // but the stored symlink needs native separators.
     //
     match turbopath::categorize(linkname) {
         // 1. Check to see if the link target is absolute _on the current platform_.
