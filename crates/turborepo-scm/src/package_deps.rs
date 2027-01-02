@@ -942,10 +942,6 @@ mod tests {
         let invalid_cases: &[(&[&str], &[&str])] = &[
             (&["dist/[unclosed"], &[]),
             (&["dist/**"], &["dist/[unclosed"]),
-            (&["dist/**"], &["/dist/foo.txt"]),
-            (&["dist/**"], &["dist//foo.txt"]),
-            (&["dist//"], &[]),
-            (&["dist/*//foo.txt"], &[]),
             (&["dist/a**/b**"], &[]),
             (&[oversized.as_str()], &[]),
         ];
@@ -967,6 +963,32 @@ mod tests {
                     .is_err(),
                 "expected invalid pattern error for inc={inc:?}, exc={exc:?}"
             );
+        }
+
+        // These leave an empty segment once joined to the package path.
+        // `globwalk` rejects that on Unix but collapses it on Windows.
+        let empty_segment_cases: &[(&[&str], &[&str])] = &[
+            (&["dist/**"], &["/dist/foo.txt"]),
+            (&["dist/**"], &["dist//foo.txt"]),
+            (&["dist//"], &[]),
+            (&["dist/*//foo.txt"], &[]),
+        ];
+        for &(inc, exc) in empty_segment_cases {
+            let inc: Vec<String> = inc.iter().map(|s| (*s).to_owned()).collect();
+            let exc: Vec<String> = exc.iter().map(|s| (*s).to_owned()).collect();
+            let expected = plain
+                .get_tracked_output_hashes(&root, other, &inc, &exc)
+                .ok();
+            let actual = indexed
+                .get_tracked_output_hashes(&root, other, &inc, &exc)
+                .ok();
+            assert_eq!(actual, expected, "inc={inc:?}, exc={exc:?}");
+            if cfg!(not(windows)) {
+                assert!(
+                    actual.is_none(),
+                    "expected invalid pattern error for inc={inc:?}, exc={exc:?}"
+                );
+            }
         }
     }
 
