@@ -234,6 +234,8 @@ const WORKSPACE_DIR: &str = "CARGO_WORKSPACE_DIR";
 const MAX_EXPANDED_PATHS: usize = 64;
 const MAX_EXPANDED_PATH_BYTES: usize = 4096;
 const MAX_EXPANDED_TOTAL_BYTES: usize = 64 * 1024;
+/// Cumulative bytes of paths and loop strings copied while following one file.
+const MAX_FOLLOWED_BYTES: usize = 8 << 20;
 
 const LOCATION_ONLY: &[&str] = &[
     "std",
@@ -494,6 +496,8 @@ pub(crate) struct Followed {
     pub(crate) functions: Vec<Function>,
     pub(crate) modules: Option<Modules>,
     pub(crate) overflow: Vec<usize>,
+    /// Following stopped at [`MAX_FOLLOWED_BYTES`]; later uses are unknown.
+    exhausted: bool,
     pub(crate) exported_helpers: Vec<ExportedHelper>,
 }
 
@@ -700,7 +704,8 @@ impl<'a> Scan<'a> {
             .find(|(at, _)| has(*at))
             .map(|(_, line)| *line)
             .or_else(|| tests.then_some(1));
-        names.overflow |= parts.followed.overflow.iter().any(|&at| has(at));
+        names.overflow |=
+            parts.followed.exhausted || parts.followed.overflow.iter().any(|&at| has(at));
         names
     }
 
@@ -1426,6 +1431,7 @@ impl<'a> Scan<'a> {
             functions: Vec::new(),
             modules: None,
             overflow: Vec::new(),
+            exhausted: false,
             exported_helpers: Vec::new(),
         };
         let has_anchor = ANCHORS
@@ -1445,7 +1451,11 @@ impl<'a> Scan<'a> {
             external,
             ..Bindings::default()
         };
+        let mut followed_bytes = 0usize;
         for i in 0..self.toks.len() {
+            if out.exhausted {
+                break;
+            }
             if matches!(self.ident(i), Some("const" | "static"))
                 && let Some((name, start)) = self.binding(i)
             {
@@ -1472,6 +1482,7 @@ impl<'a> Scan<'a> {
                     PathMatch::Paths(rels, true, end, from_ext)
                         if rels.len() == 1 && self.punct(end, b';') =>
                     {
+                        out.exhausted |= !charge_followed(&mut followed_bytes, &rels);
                         cx.items.insert(name, (rels[0].clone(), from_ext));
                     }
                     PathMatch::Overflow => out.overflow.push(start),
@@ -1492,8 +1503,10 @@ impl<'a> Scan<'a> {
         for f in &candidates {
             if f.returns
                 && !cx.returns.contains_key(&f.name)
+                && !out.exhausted
                 && let Some((rel, from_ext, anchor_tok)) = self.pure_location_helper(f, &cx)
             {
+                out.exhausted |= !charge_followed(&mut followed_bytes, std::slice::from_ref(&rel));
                 cx.returns.insert(f.name.clone(), (rel, from_ext));
                 return_toks.insert(f.name.clone(), anchor_tok);
                 spelled.insert(f.close, f);
@@ -1502,11 +1515,15 @@ impl<'a> Scan<'a> {
         for _ in 0..4 {
             let mut added = false;
             for f in &candidates {
+                if out.exhausted {
+                    break;
+                }
                 if !cx.returns.contains_key(&f.name) {
                     match self.path(f.open + 1, &cx, &mut Vec::new()) {
                         PathMatch::Paths(rels, true, end, from_ext)
                             if rels.len() == 1 && end == f.close =>
                         {
+                            out.exhausted |= !charge_followed(&mut followed_bytes, &rels);
                             cx.returns
                                 .insert(f.name.clone(), (rels[0].clone(), from_ext));
                             return_toks.insert(f.name.clone(), f.open + 1);
@@ -1544,7 +1561,7 @@ impl<'a> Scan<'a> {
         let bodies: HashMap<usize, &Function> = functions.iter().map(|f| (f.open, f)).collect();
         let mut ends: Vec<usize> = Vec::new();
         let mut i = 0;
-        while i < self.toks.len() {
+        while i < self.toks.len() && !out.exhausted {
             while let Some(&end) = ends.last()
                 && i > end
             {
@@ -1564,6 +1581,10 @@ impl<'a> Scan<'a> {
                     ends.push(close);
                 }
                 for (var, strings) in loop_bindings {
+                    if !charge_followed(&mut followed_bytes, &strings) {
+                        out.exhausted = true;
+                        break;
+                    }
                     if !self.assigned(&var, open, close) {
                         cx.loop_strings.retain(|l| !(l.0 == var && l.2 == close));
                         cx.loop_strings.push((var, strings, close));
@@ -1645,6 +1666,10 @@ impl<'a> Scan<'a> {
                     continue;
                 }
             };
+            if !charge_followed(&mut followed_bytes, &rels) {
+                out.exhausted = true;
+                break;
+            }
             for k in used {
                 if let Some(u) = out.used.get_mut(k) {
                     *u = true;
@@ -1699,6 +1724,10 @@ impl<'a> Scan<'a> {
         // Only export a helper for producer-side suppression if no other use in
         // this same file emits the same `rel` (since `Names` deduplicates
         // anchored directories per `(rel, pattern)` keeping only the first line).
+        if out.exhausted {
+            out.overflow.push(i.min(self.toks.len().saturating_sub(1)));
+            out.exported_helpers.clear();
+        }
         out.exported_helpers
             .retain(|h| !out.uses.iter().any(|u| u.tok != h.tok && u.rel == h.rel));
         drop(bodies);
@@ -1819,9 +1848,14 @@ impl<'a> Scan<'a> {
             return None;
         }
         let mut items = Vec::new();
+        let mut bytes = 0usize;
         let mut k = start + 1;
         while k < close {
             if !self.is_str(k) {
+                return None;
+            }
+            bytes = bytes.saturating_add(self.toks[k].bytes(self.src).len());
+            if bytes > MAX_EXPANDED_TOTAL_BYTES {
                 return None;
             }
             let text = self.text(k)?;
@@ -1855,6 +1889,7 @@ impl<'a> Scan<'a> {
             return None;
         }
         let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+        let mut bytes = 0usize;
         let mut k = start + 1;
         while k < close {
             if !self.punct(k, b'(') {
@@ -1878,7 +1913,14 @@ impl<'a> Scan<'a> {
                     }
                     next += 1;
                 }
+                if cols.len() >= MAX_EXPANDED_PATHS {
+                    return None;
+                }
                 let val = if next == slot + 1 && self.is_str(slot) {
+                    bytes = bytes.saturating_add(self.toks[slot].bytes(self.src).len());
+                    if bytes > MAX_EXPANDED_TOTAL_BYTES {
+                        return None;
+                    }
                     self.text(slot).filter(|s| !s.starts_with('/'))
                 } else {
                     None
@@ -1927,6 +1969,9 @@ impl<'a> Scan<'a> {
                     k += 1;
                 }
                 let name = self.ident(k)?;
+                if vars.len() >= MAX_EXPANDED_PATHS {
+                    return None;
+                }
                 vars.push((name != "_").then(|| name.to_owned()));
                 k += 1;
                 if k < pclose {
@@ -2833,6 +2878,15 @@ pub(crate) fn join(rel: &str, segment: &str) -> String {
     out.join("/")
 }
 
+fn charge_followed(total: &mut usize, strings: &[String]) -> bool {
+    for s in strings {
+        *total = total
+            .saturating_add(s.len())
+            .saturating_add(std::mem::size_of::<Use>());
+    }
+    *total <= MAX_FOLLOWED_BYTES
+}
+
 fn try_join_all(rels: &mut [String], segment: &str) -> bool {
     let mut total = 0usize;
     for rel in rels.iter() {
@@ -3693,5 +3747,26 @@ fn f() {
         );
         let n = names(src.as_bytes(), false);
         assert!(n.overflow);
+    }
+
+    #[test]
+    fn repeated_copies_of_expanded_paths_exhaust_the_file_budget() {
+        let seg = "a".repeat(4000);
+        let src = format!(
+            "const BIG: &str = \"{seg}\";\nfn root() -> PathBuf {{ \
+             std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(BIG) }}\nfn f() {{ {} }}\n",
+            "g(root());".repeat(4096)
+        );
+        let (always, tests) = names_by_build(src.as_bytes(), false);
+        assert!(always.overflow);
+        assert!(tests.overflow);
+
+        let list = format!("\"{seg}\",").repeat(8);
+        let src = format!(
+            "const L: &[&str] = &[{list}];\nconst _: &str = env!(\"CARGO_MANIFEST_DIR\");\nfn f() \
+             {{ {} }}\n",
+            "for x in L {}".repeat(512)
+        );
+        assert!(names(src.as_bytes(), false).overflow);
     }
 }

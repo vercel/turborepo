@@ -123,6 +123,10 @@ pub struct UseBindings {
 const MAX_USE_GROUP_DEPTH: usize = 64;
 const MAX_USE_BINDINGS: usize = 4096;
 const MAX_USE_PATH_SEGMENTS: usize = 16_384;
+/// Cumulative identifier bytes retained by one file's bindings. Grouped
+/// imports copy their shared prefix into every binding, so counts alone do not
+/// bound memory.
+const MAX_USE_BYTES: usize = 256 * 1024;
 
 /// Extract all `use` and `pub use` bindings from `src`.
 pub fn extract_use_bindings(src: &[u8]) -> UseBindings {
@@ -138,7 +142,7 @@ pub fn extract_use_bindings(src: &[u8]) -> UseBindings {
 
 fn extract_use_bindings_of(scan: &Scan<'_>) -> UseBindings {
     let mut out = UseBindings::default();
-    let mut total_segments = 0usize;
+    let mut budget = UseBudget::default();
     let mut i = 0;
     while i < scan.toks.len() {
         let mut is_pub = false;
@@ -172,29 +176,54 @@ fn extract_use_bindings_of(scan: &Scan<'_>) -> UseBindings {
                 end,
                 is_pub,
                 &mut out.bindings,
-                &mut total_segments,
+                &mut budget,
             )
         {
-            out.incomplete = true;
-            break;
+            return UseBindings {
+                bindings: Vec::new(),
+                incomplete: true,
+            };
         }
         i = end + 1;
     }
     out
 }
 
+#[derive(Default)]
+struct UseBudget {
+    segments: usize,
+    bytes: usize,
+}
+
+/// Retain one binding, charging its segments and bytes before copying them.
 fn push_use_binding(
     out: &mut Vec<UseBinding>,
-    total_segments: &mut usize,
-    binding: UseBinding,
+    budget: &mut UseBudget,
+    path: &[&str],
+    imported: &str,
+    local: &str,
+    is_pub: bool,
+    is_glob: bool,
 ) -> bool {
-    let added = binding.path.len().saturating_add(1);
-    if out.len() >= MAX_USE_BINDINGS || total_segments.saturating_add(added) > MAX_USE_PATH_SEGMENTS
-    {
+    let segments = budget.segments.saturating_add(path.len()).saturating_add(1);
+    let bytes = path
+        .iter()
+        .fold(imported.len().saturating_add(local.len()), |sum, seg| {
+            sum.saturating_add(seg.len())
+        })
+        .saturating_add(budget.bytes);
+    if out.len() >= MAX_USE_BINDINGS || segments > MAX_USE_PATH_SEGMENTS || bytes > MAX_USE_BYTES {
         return false;
     }
-    *total_segments += added;
-    out.push(binding);
+    budget.segments = segments;
+    budget.bytes = bytes;
+    out.push(UseBinding {
+        path: path.iter().map(|&seg| seg.to_owned()).collect(),
+        imported: imported.to_owned(),
+        local: local.to_owned(),
+        is_pub,
+        is_glob,
+    });
     true
 }
 
@@ -204,9 +233,9 @@ fn parse_use_tree(
     end: usize,
     is_pub: bool,
     out: &mut Vec<UseBinding>,
-    total_segments: &mut usize,
+    budget: &mut UseBudget,
 ) -> bool {
-    let mut prefix: Vec<String> = Vec::new();
+    let mut prefix: Vec<&str> = Vec::new();
     let mut group_lens: Vec<usize> = Vec::new();
     let mut at = start;
 
@@ -239,17 +268,7 @@ fn parse_use_tree(
             continue;
         }
         if scan.punct(at, b'*') {
-            if !push_use_binding(
-                out,
-                total_segments,
-                UseBinding {
-                    path: prefix.clone(),
-                    imported: "*".to_owned(),
-                    local: "*".to_owned(),
-                    is_pub,
-                    is_glob: true,
-                },
-            ) {
+            if !push_use_binding(out, budget, &prefix, "*", "*", is_pub, true) {
                 return false;
             }
             at += 1;
@@ -260,47 +279,27 @@ fn parse_use_tree(
                 if prefix.len() >= MAX_USE_GROUP_DEPTH {
                     return false;
                 }
-                prefix.push(seg.to_owned());
+                prefix.push(seg);
                 at += 3;
                 continue;
             }
             let (local, next_at) = if at + 2 < end && scan.ident(at + 1) == Some("as") {
                 if let Some(alias) = scan.ident(at + 2) {
-                    (alias.to_owned(), at + 3)
+                    (alias, at + 3)
                 } else {
-                    (seg.to_owned(), at + 2)
+                    (seg, at + 2)
                 }
             } else {
-                (seg.to_owned(), at + 1)
+                (seg, at + 1)
             };
             if seg == "self" {
-                if let Some((last, rest)) = prefix.split_last() {
-                    let local_name = if local == "self" { last.clone() } else { local };
-                    if !push_use_binding(
-                        out,
-                        total_segments,
-                        UseBinding {
-                            path: rest.to_vec(),
-                            imported: last.clone(),
-                            local: local_name,
-                            is_pub,
-                            is_glob: false,
-                        },
-                    ) {
+                if let Some((&last, rest)) = prefix.split_last() {
+                    let local_name = if local == "self" { last } else { local };
+                    if !push_use_binding(out, budget, rest, last, local_name, is_pub, false) {
                         return false;
                     }
                 }
-            } else if !push_use_binding(
-                out,
-                total_segments,
-                UseBinding {
-                    path: prefix.clone(),
-                    imported: seg.to_owned(),
-                    local,
-                    is_pub,
-                    is_glob: false,
-                },
-            ) {
+            } else if !push_use_binding(out, budget, &prefix, seg, local, is_pub, false) {
                 return false;
             }
             at = next_at;
@@ -385,11 +384,18 @@ pub fn trace_external_root_uses(
         }
     }
 
+    let mut cargo_commands = 0usize;
     for u in followed.uses.iter().filter(|u| u.from_external) {
         let line = scan.toks.get(u.tok).map_or(0, |t| scan.line(t.start));
         let test_only = in_tests(u.tok);
-        if let Some(cargo) = classify_spawned_cargo(&scan, u, &followed.functions, line, test_only)
-        {
+        if let Some(cargo) = classify_spawned_cargo(
+            &scan,
+            u,
+            &followed.functions,
+            line,
+            test_only,
+            &mut cargo_commands,
+        ) {
             out.uses.push(cargo);
             continue;
         }
@@ -537,6 +543,7 @@ fn classify_spawned_cargo(
     functions: &[Function],
     line: u32,
     test_only: bool,
+    classified: &mut usize,
 ) -> Option<RootUse> {
     if u.rel.starts_with("..") {
         return None;
@@ -557,6 +564,10 @@ fn classify_spawned_cargo(
         return None;
     }
     let cur_dir_dot = at - 3;
+    if *classified >= MAX_CARGO_COMMANDS {
+        return None;
+    }
+    *classified += 1;
 
     // Locate the enclosing function so we can resolve local `cargo` and `args`
     // variables soundly within the same function body.
@@ -597,7 +608,7 @@ fn classify_spawned_cargo(
         chain_end += 1;
     }
 
-    let mut args = Vec::new();
+    let mut args = CargoArgs::default();
     let mut k = cmd_close + 1;
     while k < chain_end {
         if scan.punct(k, b'.') && scan.punct(k + 2, b'(') {
@@ -606,11 +617,7 @@ fn classify_spawned_cargo(
             let close = scan.matching(open);
             match method {
                 "arg" => {
-                    if let Some(lit) = single_str_arg(scan, open + 1, close) {
-                        args.push(lit);
-                    } else {
-                        args.push(String::new());
-                    }
+                    args.push(single_str_arg(scan, open + 1, close).unwrap_or_default())?;
                 }
                 "args" => {
                     collect_args_expr(scan, open + 1, close, enclosing, &mut args)?;
@@ -623,6 +630,7 @@ fn classify_spawned_cargo(
         k += 1;
     }
 
+    let args = args.items;
     let subcommand = args.first()?.as_str();
     if !matches!(subcommand, "build" | "check" | "metadata") {
         return None;
@@ -765,20 +773,48 @@ fn single_str_arg(scan: &Scan<'_>, start: usize, end: usize) -> Option<String> {
     None
 }
 
+const MAX_CARGO_ARGS: usize = 256;
+const MAX_CARGO_ARG_BYTES: usize = 16 * 1024;
+/// Spawned Cargo commands classified per file; each one rescans its function.
+const MAX_CARGO_COMMANDS: usize = 256;
+
+/// Arguments collected for one spawned Cargo command. Repeated `.args(&v)`
+/// calls copy the same vector, so both count and bytes are bounded.
+#[derive(Default)]
+struct CargoArgs {
+    items: Vec<String>,
+    bytes: usize,
+    lists: usize,
+}
+
+impl CargoArgs {
+    fn push(&mut self, arg: String) -> Option<()> {
+        self.bytes = self.bytes.saturating_add(arg.len());
+        if self.items.len() >= MAX_CARGO_ARGS || self.bytes > MAX_CARGO_ARG_BYTES {
+            return None;
+        }
+        self.items.push(arg);
+        Some(())
+    }
+}
+
 fn collect_args_expr(
     scan: &Scan<'_>,
     mut start: usize,
     end: usize,
     enclosing: &Function,
-    out: &mut Vec<String>,
+    out: &mut CargoArgs,
 ) -> Option<()> {
+    out.lists += 1;
+    if out.lists > MAX_CARGO_ARGS {
+        return None;
+    }
     while start < end && scan.punct(start, b'&') {
         start += 1;
     }
     if scan.punct(start, b'[') {
         let close = scan.matching(start);
-        extract_vec_literals(scan, start + 1, close, out);
-        return Some(());
+        return extract_vec_literals(scan, start + 1, close, out);
     }
     let var = scan.ident(start)?;
     if start + 1 != end {
@@ -807,13 +843,13 @@ fn collect_args_expr(
                         && scan.punct(rhs + 2, b'[')
                     {
                         let close = scan.matching(rhs + 2);
-                        extract_vec_literals(scan, rhs + 3, close, out);
+                        extract_vec_literals(scan, rhs + 3, close, out)?;
                         found_init = true;
                         k = close + 1;
                         continue;
                     } else if scan.punct(rhs, b'[') {
                         let close = scan.matching(rhs);
-                        extract_vec_literals(scan, rhs + 1, close, out);
+                        extract_vec_literals(scan, rhs + 1, close, out)?;
                         found_init = true;
                         k = close + 1;
                         continue;
@@ -832,11 +868,7 @@ fn collect_args_expr(
                 match method {
                     "push" if scan.punct(k + 3, b'(') => {
                         let close = scan.matching(k + 3);
-                        if let Some(lit) = leading_str_expr(scan, k + 4, close) {
-                            out.push(lit);
-                        } else {
-                            out.push(String::new());
-                        }
+                        out.push(leading_str_expr(scan, k + 4, close).unwrap_or_default())?;
                     }
                     "extend" => {
                         // Extending appends additional flags (e.g. `--features ...`);
@@ -865,7 +897,12 @@ fn collect_args_expr(
     found_init.then_some(())
 }
 
-fn extract_vec_literals(scan: &Scan<'_>, start: usize, end: usize, out: &mut Vec<String>) {
+fn extract_vec_literals(
+    scan: &Scan<'_>,
+    start: usize,
+    end: usize,
+    out: &mut CargoArgs,
+) -> Option<()> {
     let mut item_start = start;
     let mut depth = 0usize;
     let mut k = start;
@@ -873,11 +910,7 @@ fn extract_vec_literals(scan: &Scan<'_>, start: usize, end: usize, out: &mut Vec
         let at_sep = k == end || (depth == 0 && scan.punct(k, b','));
         if at_sep {
             if item_start < k {
-                if let Some(lit) = leading_str_expr(scan, item_start, k) {
-                    out.push(lit);
-                } else {
-                    out.push(String::new());
-                }
+                out.push(leading_str_expr(scan, item_start, k).unwrap_or_default())?;
             }
             item_start = k + 1;
         } else {
@@ -889,6 +922,7 @@ fn extract_vec_literals(scan: &Scan<'_>, start: usize, end: usize, out: &mut Vec
         }
         k += 1;
     }
+    Some(())
 }
 
 /// Extract the string literal from `"foo"`, `"foo".to_owned()`,
@@ -1127,6 +1161,50 @@ mod tests {
         let src = format!("pub use a::{}b{};\n", "{".repeat(depth), "}".repeat(depth));
         let res = extract_use_bindings(src.as_bytes());
         assert!(res.incomplete);
+    }
+
+    #[test]
+    fn oversized_use_binding_bytes_are_bounded_and_marked_incomplete() {
+        let long = "a".repeat(16 * 1024);
+        // Shared prefix copied into plain, renamed, `self`, and glob bindings.
+        for item in ["b,", "b as c,", "self,", "self as c,", "*,"] {
+            let src = format!("use {long}::{{{}}};\n", item.repeat(64));
+            let res = extract_use_bindings(src.as_bytes());
+            assert!(res.incomplete, "{item}");
+            assert!(res.bindings.is_empty());
+        }
+        // The budget spans separate `use` items and counts imported and local
+        // names.
+        let src = format!("use a::b as {long};\n").repeat(32);
+        assert!(extract_use_bindings(src.as_bytes()).incomplete);
+        let src = format!("use a::{long} as b;\n").repeat(32);
+        assert!(extract_use_bindings(src.as_bytes()).incomplete);
+
+        let src = format!("use {}::{{{}}};\n", "a".repeat(64), "b,".repeat(256));
+        let res = extract_use_bindings(src.as_bytes());
+        assert!(!res.incomplete);
+        assert_eq!(res.bindings.len(), 256);
+    }
+
+    #[test]
+    fn repeated_cargo_arg_lists_stay_conservative() {
+        let big = "a".repeat(1024);
+        let src = format!(
+            "fn f() {{ let a = vec![\"build\", \"-p\", \"app\", \"{big}\"]; \
+             Command::new(\"cargo\").current_dir(workspace_root()){}.status(); }}\n",
+            ".args(&a)".repeat(64)
+        );
+        let res = trace_external_root_uses(
+            src.as_bytes(),
+            false,
+            &[ExternalHelper {
+                bare: Some("workspace_root"),
+                qualified_roots: &["crate"],
+                fn_name: "workspace_root",
+                rel: "",
+            }],
+        );
+        assert!(matches!(res.uses.as_slice(), [RootUse::Unbounded { .. }]));
     }
 
     #[test]

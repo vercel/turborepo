@@ -37,6 +37,11 @@ use crate::names::{FileNames, Keys, ancestor};
 const MAX_SOURCE_BYTES: u64 = 2 << 20;
 const MAX_WORKLIST: usize = 64;
 const MAX_SYMLINK_SCAN: usize = 20_000;
+/// Aliases of one helper (or of its module) followed inside one consumer.
+const MAX_ALIASES: usize = 64;
+/// Cumulative bytes of consumer attributions across the workspace. One use can
+/// fan out to every symlink in a directory or every input of a Cargo build.
+const MAX_ATTRIBUTION_BYTES: usize = 64 << 20;
 
 /// Shadow toggle for cross-file root-read narrowing
 /// (`TURBO_TRACE_DEBUG_ROOT_READS=0` disables it so before/after shadow
@@ -255,6 +260,7 @@ pub(crate) fn resolve<V: GraphView>(
         .collect();
 
     let trace = trace_enabled();
+    let mut attribution_bytes = 0usize;
     for (producer, helpers) in producer_facts {
         let Some(producer_crate_dir) = crate::rustnames::crate_dir(g, producer) else {
             if trace {
@@ -308,6 +314,9 @@ pub(crate) fn resolve<V: GraphView>(
                 from_node: producer,
             };
 
+            if attribution_bytes > MAX_ATTRIBUTION_BYTES {
+                return;
+            }
             let Some(attributions) = trace_helper_worklist(
                 g,
                 root,
@@ -318,6 +327,7 @@ pub(crate) fn resolve<V: GraphView>(
                 &mut use_cache,
                 &mut rename_cache,
                 &mut symlink_cache,
+                &mut attribution_bytes,
             ) else {
                 if trace {
                     turborepo_stdio::stderrln!(
@@ -466,6 +476,7 @@ fn trace_helper_worklist(
     use_cache: &mut HashMap<NodeId, UseBindings>,
     rename_cache: &mut HashMap<(PackageId, String), Vec<String>>,
     symlink_cache: &mut HashMap<String, SymlinkScan>,
+    attribution_bytes: &mut usize,
 ) -> Option<Vec<ConsumerAttribution>> {
     let mut visited: HashSet<WorkItem> = HashSet::new();
     let mut queue: VecDeque<WorkItem> = VecDeque::with_capacity(4);
@@ -473,6 +484,7 @@ fn trace_helper_worklist(
     queue.push_back(initial);
 
     let mut attributions: Vec<ConsumerAttribution> = Vec::new();
+    let mut charged = 0usize;
 
     while let Some(item) = queue.pop_front() {
         let origin_pkg_name = cargo_pkg_name(g.package_info(item.origin_pkg).name);
@@ -647,6 +659,9 @@ fn trace_helper_worklist(
                         )
                         && !bare_names.contains(&u.local)
                     {
+                        if bare_names.len() >= MAX_ALIASES {
+                            return None;
+                        }
                         bare_names.push(u.local.clone());
                     }
                     if let Some(m) = &item.mod_hint
@@ -654,12 +669,18 @@ fn trace_helper_worklist(
                         && use_targets_origin(&u.path, same_pkg, &crate_roots, None)
                         && !qual_roots.contains(&u.local)
                     {
+                        if qual_roots.len() >= MAX_ALIASES {
+                            return None;
+                        }
                         qual_roots.push(u.local.clone());
                     }
                     if u.path.is_empty()
                         && crate_roots.iter().any(|c| c == &u.imported)
                         && !qual_roots.contains(&u.local)
                     {
+                        if qual_roots.len() >= MAX_ALIASES {
+                            return None;
+                        }
                         qual_roots.push(u.local.clone());
                     }
                 }
@@ -709,6 +730,7 @@ fn trace_helper_worklist(
                 }
 
                 for u in traced.uses {
+                    charge_attributions(&attributions, &mut charged, attribution_bytes)?;
                     match u {
                         RootUse::Path {
                             rel,
@@ -791,11 +813,29 @@ fn trace_helper_worklist(
                         }
                     }
                 }
+                charge_attributions(&attributions, &mut charged, attribution_bytes)?;
             }
         }
     }
 
     Some(attributions)
+}
+
+/// Charge attributions not yet counted against [`MAX_ATTRIBUTION_BYTES`].
+fn charge_attributions(
+    attributions: &[ConsumerAttribution],
+    charged: &mut usize,
+    total: &mut usize,
+) -> Option<()> {
+    for attr in attributions.get(*charged..).unwrap_or_default() {
+        let (ResolvedTarget::File { path, .. } | ResolvedTarget::Subtree { dir: path, .. }) =
+            &attr.target;
+        *total = total
+            .saturating_add(path.len())
+            .saturating_add(std::mem::size_of::<ConsumerAttribution>());
+    }
+    *charged = attributions.len();
+    (*total <= MAX_ATTRIBUTION_BYTES).then_some(())
 }
 
 #[allow(clippy::too_many_arguments)]

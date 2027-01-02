@@ -736,6 +736,52 @@ fn smoke() {
 }
 
 #[test]
+fn oversized_use_prefix_retains_conservative_producer_fallback() {
+    let r = Repo::new();
+    r.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/rootkit\", \"crates/consumer\"]\nresolver = \"2\"\n",
+    );
+    r.write("LICENSE", "MIT\n");
+    r.write(
+        "crates/rootkit/Cargo.toml",
+        "[package]\nname = \"rootkit\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    r.write(
+        "crates/rootkit/src/lib.rs",
+        r#"use std::path::{Path, PathBuf};
+
+pub fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+"#,
+    );
+    r.write(
+        "crates/consumer/Cargo.toml",
+        "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \
+         \"2021\"\n\n[dev-dependencies]\nrootkit = { path = \"../rootkit\" }\n",
+    );
+    let items: String = (0..256).map(|i| format!("b as c{i},")).collect();
+    let wide_use = format!("use {}::{{{items}}};\n", "a".repeat(4096));
+    r.write("crates/consumer/src/lib.rs", &wide_use);
+    r.write(
+        "crates/consumer/tests/wide.rs",
+        r#"#[test]
+fn smoke() {
+    let _ = std::fs::read(rootkit::workspace_root().join("fixtures/alpha.json"));
+}
+"#,
+    );
+    r.build();
+
+    let on_license = r.affected("LICENSE");
+    assert!(
+        on_license.contains(&"crates/consumer/tests/wide.rs".to_string()),
+        "an exhausted use byte budget must preserve conservative root fallback: {on_license:?}"
+    );
+}
+
+#[test]
 fn oversized_constant_join_retains_conservative_fallback() {
     let r = Repo::new();
     r.write(
