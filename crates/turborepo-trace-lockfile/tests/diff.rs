@@ -131,3 +131,59 @@ fn bun_resolution_preserving_edit_vs_real_dependency_bump() {
     assert!(app.changed.is_empty());
     assert_eq!(app.affected, ["debug"]);
 }
+
+fn resolved_closure_pairs(lockfile: &Lockfile, importer_path: &str) -> Vec<(String, String)> {
+    let mut pairs: Vec<(String, String)> = lockfile
+        .importer_closure(importer_path, false)
+        .into_iter()
+        .map(|pkg| (pkg.id.clone(), pkg.version.clone()))
+        .collect();
+    pairs.sort();
+    pairs
+}
+
+#[test]
+fn shared_corpus_resolved_closure_pairs_survive_reformat_and_change_on_bump() {
+    let base = pnpm(BASE);
+    let reformatted = pnpm(BASE_REFORMATTED);
+    let bumped = pnpm(&edit(BASE, &[("2.1.2", "2.1.1"), ("ms212", "ms211")]));
+
+    let expected_root_base = vec![
+        ("debug@4.3.4".to_string(), "4.3.4".to_string()),
+        ("loose-envify@1.4.0".to_string(), "1.4.0".to_string()),
+        ("ms@2.1.2".to_string(), "2.1.2".to_string()),
+        (
+            "react-dom@18.3.1(react@18.3.1)".to_string(),
+            "18.3.1".to_string(),
+        ),
+        ("react@18.3.1".to_string(), "18.3.1".to_string()),
+    ];
+    let expected_root_bumped = vec![
+        ("debug@4.3.4".to_string(), "4.3.4".to_string()),
+        ("loose-envify@1.4.0".to_string(), "1.4.0".to_string()),
+        ("ms@2.1.1".to_string(), "2.1.1".to_string()),
+        (
+            "react-dom@18.3.1(react@18.3.1)".to_string(),
+            "18.3.1".to_string(),
+        ),
+        ("react@18.3.1".to_string(), "18.3.1".to_string()),
+    ];
+    let expected_lib = vec![("ms@2.1.3".to_string(), "2.1.3".to_string())];
+
+    assert_eq!(resolved_closure_pairs(&base, "."), expected_root_base);
+    assert_eq!(
+        resolved_closure_pairs(&reformatted, "."),
+        expected_root_base
+    );
+    assert_eq!(resolved_closure_pairs(&bumped, "."), expected_root_bumped);
+
+    assert_eq!(resolved_closure_pairs(&base, "packages/lib"), expected_lib);
+    assert_eq!(
+        resolved_closure_pairs(&reformatted, "packages/lib"),
+        expected_lib
+    );
+    assert_eq!(
+        resolved_closure_pairs(&bumped, "packages/lib"),
+        expected_lib
+    );
+}

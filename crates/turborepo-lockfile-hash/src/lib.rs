@@ -163,4 +163,52 @@ mod tests {
             .collect();
         assert_eq!(decoded, [("a", "1", true), ("b", "2", true)]);
     }
+
+    #[test]
+    fn shared_corpus_closure_fingerprint_survives_reformat_and_changes_on_bump() {
+        let root_base = [
+            ("debug@4.3.4", "4.3.4"),
+            ("loose-envify@1.4.0", "1.4.0"),
+            ("ms@2.1.2", "2.1.2"),
+            ("react-dom@18.3.1(react@18.3.1)", "18.3.1"),
+            ("react@18.3.1", "18.3.1"),
+        ];
+        let mut root_reformatted = [
+            ("react@18.3.1", "18.3.1"),
+            ("react-dom@18.3.1(react@18.3.1)", "18.3.1"),
+            ("ms@2.1.2", "2.1.2"),
+            ("loose-envify@1.4.0", "1.4.0"),
+            ("debug@4.3.4", "4.3.4"),
+        ];
+        root_reformatted.sort();
+
+        let root_bumped = [
+            ("debug@4.3.4", "4.3.4"),
+            ("loose-envify@1.4.0", "1.4.0"),
+            ("ms@2.1.1", "2.1.1"),
+            ("react-dom@18.3.1(react@18.3.1)", "18.3.1"),
+            ("react@18.3.1", "18.3.1"),
+        ];
+        let lib_closure = [("ms@2.1.3", "2.1.3")];
+
+        let base_hash = hash(root_base.into_iter()).unwrap();
+        let reformatted_hash = hash(root_reformatted.into_iter()).unwrap();
+        let bumped_hash = hash(root_bumped.into_iter()).unwrap();
+        let lib_hash = hash(lib_closure.into_iter()).unwrap();
+
+        assert_eq!(base_hash, "12598d6257e037f6");
+        assert_eq!(reformatted_hash, base_hash);
+        assert_eq!(
+            canonical_bytes(root_reformatted.into_iter()),
+            canonical_bytes(root_base.into_iter())
+        );
+
+        assert_ne!(bumped_hash, base_hash);
+        assert_ne!(
+            canonical_bytes(root_bumped.into_iter()),
+            canonical_bytes(root_base.into_iter())
+        );
+        assert_eq!(bumped_hash, "aebd200d94512aad");
+        assert_eq!(lib_hash, "c73d4cbd5c19cfb5");
+    }
 }
