@@ -106,7 +106,7 @@ describe("publishWithRetries", () => {
     });
 
     assert.deepEqual(
-      scopedTransport.views().map(({ args }) => args),
+      scopedTransport.calls.map(({ args }) => args),
       [
         [
           "view",
@@ -117,12 +117,7 @@ describe("publishWithRetries", () => {
           "--json",
           "--registry",
           EXPECTED_NPM_REGISTRY
-        ]
-      ]
-    );
-    assert.deepEqual(
-      scopedTransport.publishes().map(({ args }) => args),
-      [
+        ],
         [
           "publish",
           "-ddd",
@@ -155,8 +150,18 @@ describe("publishWithRetries", () => {
     });
 
     assert.deepEqual(
-      unscopedTransport.publishes().map(({ args }) => args),
+      unscopedTransport.calls.map(({ args }) => args),
       [
+        [
+          "view",
+          "turbo@1.0.0",
+          "dist.integrity",
+          "dist.attestations",
+          "dist-tags.latest",
+          "--json",
+          "--registry",
+          EXPECTED_NPM_REGISTRY
+        ],
         [
           "publish",
           "-ddd",
