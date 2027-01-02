@@ -144,7 +144,15 @@ impl LogSink for AnalyticsSink {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseOutcome {
+    Closed,
+    TimedOut,
+    WorkerFailed,
+}
+
 impl AnalyticsHandle {
+    #[cfg(test)]
     async fn close(self) -> Result<(), Error> {
         drop(self.exit_ch);
         self.handle.await?;
@@ -152,12 +160,27 @@ impl AnalyticsHandle {
         Ok(())
     }
 
+    async fn close_within(self, timeout: Duration) -> CloseOutcome {
+        drop(self.exit_ch);
+        match tokio::time::timeout(timeout, self.handle).await {
+            Ok(Ok(())) => CloseOutcome::Closed,
+            Ok(Err(_)) => CloseOutcome::WorkerFailed,
+            Err(_) => CloseOutcome::TimedOut,
+        }
+    }
+
     /// Closes the handle with an explicit timeout. If the handle fails to close
     /// within that timeout, it will log an error and drop the handle.
     #[tracing::instrument(skip_all)]
     pub async fn close_with_timeout(self) {
-        if let Err(err) = tokio::time::timeout(EVENT_TIMEOUT, self.close()).await {
-            debug!("failed to close analytics handle. error: {}", err)
+        match self.close_within(EVENT_TIMEOUT).await {
+            CloseOutcome::Closed => {}
+            CloseOutcome::TimedOut => {
+                debug!("failed to close analytics handle. error: timed out")
+            }
+            CloseOutcome::WorkerFailed => {
+                debug!("failed to close analytics handle. error: worker join failed")
+            }
         }
     }
 }
@@ -360,7 +383,7 @@ mod tests {
     use turborepo_vercel_api::{AnalyticsEvent, CacheEvent, CacheSource};
     use uuid::Uuid;
 
-    use crate::{AnalyticsSink, BUFFER_THRESHOLD, add_session_id, start_analytics};
+    use crate::{AnalyticsSink, BUFFER_THRESHOLD, CloseOutcome, add_session_id, start_analytics};
 
     #[derive(Clone)]
     struct DummyClient {
@@ -491,15 +514,20 @@ mod tests {
         assert_eq!(found[1].len(), 2);
     }
 
-    #[derive(Clone, Copy)]
-    struct SlowClient;
+    #[derive(Clone)]
+    struct SlowClient {
+        events: Arc<Mutex<Vec<Vec<AnalyticsEvent>>>>,
+        tx: mpsc::UnboundedSender<()>,
+    }
 
     impl AnalyticsClient for SlowClient {
         async fn record_analytics(
             &self,
             _api_auth: &APIAuth,
-            _events: Vec<AnalyticsEvent>,
+            events: Vec<AnalyticsEvent>,
         ) -> Result<(), turborepo_api_client::Error> {
+            self.events.lock().unwrap().push(events);
+            let _ = self.tx.send(());
             tokio::time::sleep(Duration::from_secs(5)).await;
             Ok(())
         }
@@ -507,34 +535,43 @@ mod tests {
 
     #[tokio::test]
     async fn test_close_does_not_block_on_slow_client() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let client = SlowClient {
+            events: Default::default(),
+            tx,
+        };
         let (analytics_sender, analytics_handle) = start_analytics(
             APIAuth {
                 token: Credential::from("foo".to_string()),
                 team_id: Some("bar".to_string()),
                 team_slug: None,
             },
-            SlowClient,
+            client.clone(),
         );
 
         for _ in 0..2 {
-            analytics_sender
-                .send(AnalyticsEvent {
-                    session_id: None,
-                    source: CacheSource::Local,
-                    event: CacheEvent::Hit,
-                    hash: "".to_string(),
-                    duration: 0,
-                })
-                .unwrap();
+            analytics_sender.send(analytics_event()).unwrap();
         }
         drop(analytics_sender);
 
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            analytics_handle.close_with_timeout(),
-        )
-        .await
-        .expect("bounded close blocked waiting for slow HTTP response");
+        assert_eq!(
+            analytics_handle
+                .close_within(Duration::from_millis(50))
+                .await,
+            CloseOutcome::TimedOut,
+            "bounded close should time out when request stalls"
+        );
+        tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let batches = client.events.lock().unwrap().clone();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].len(), 2);
+        assert!(
+            rx.try_recv().is_err(),
+            "no duplicate flush on timed out close"
+        );
     }
 
     #[derive(Clone)]
@@ -583,7 +620,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_closing() {
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
 
         let client = DummyClient {
             events: Default::default(),
@@ -600,29 +637,86 @@ mod tests {
         );
 
         for _ in 0..2 {
-            analytics_sender
-                .send(AnalyticsEvent {
-                    session_id: None,
-                    source: CacheSource::Local,
-                    event: CacheEvent::Hit,
-                    hash: "".to_string(),
-                    duration: 0,
-                })
-                .unwrap();
+            analytics_sender.send(analytics_event()).unwrap();
         }
         drop(analytics_sender);
 
         let found = client.events();
         assert!(found.is_empty());
 
-        tokio::time::timeout(Duration::from_secs(1), analytics_handle.close())
+        assert_eq!(
+            analytics_handle.close_within(Duration::from_secs(1)).await,
+            CloseOutcome::Closed
+        );
+        tokio::time::timeout(Duration::from_secs(1), rx.recv())
             .await
-            .expect("timeout before close")
-            .expect("analytics worker panicked");
+            .unwrap()
+            .unwrap();
         let found = client.events();
         assert_eq!(found.len(), 1);
         let payloads = &found[0];
         assert_eq!(payloads.len(), 2);
+        assert!(rx.try_recv().is_err(), "no duplicate flush on close");
+    }
+
+    #[tokio::test]
+    async fn test_early_return_drop_flushes_buffered_events_once() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let client = DummyClient {
+            events: Default::default(),
+            tx,
+        };
+        let (analytics_sender, analytics_handle) = start_analytics(
+            APIAuth {
+                token: Credential::from("foo".to_string()),
+                team_id: Some("bar".to_string()),
+                team_slug: None,
+            },
+            client.clone(),
+        );
+
+        analytics_sender.send(analytics_event()).unwrap();
+        analytics_sender.send(analytics_event()).unwrap();
+
+        // Simulate early return where the handle is dropped without close().
+        drop(analytics_handle);
+
+        tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let batches = client.events();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].len(), 2);
+        assert!(rx.try_recv().is_err(), "early drop must flush once");
+        assert!(
+            analytics_sender.send(analytics_event()).is_err(),
+            "worker channel closes after early drop drain"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_empty_close_emits_no_requests() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let client = DummyClient {
+            events: Default::default(),
+            tx,
+        };
+        let (_analytics_sender, analytics_handle) = start_analytics(
+            APIAuth {
+                token: Credential::from("foo".to_string()),
+                team_id: Some("bar".to_string()),
+                team_slug: None,
+            },
+            client.clone(),
+        );
+
+        assert_eq!(
+            analytics_handle.close_within(Duration::from_secs(1)).await,
+            CloseOutcome::Closed
+        );
+        assert!(client.events().is_empty());
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -679,7 +773,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_client_error_handling() {
-        let client = ErrorClient;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let client = ErrorClient {
+            events: Default::default(),
+            tx,
+        };
 
         let (analytics_sender, analytics_handle) = start_analytics(
             APIAuth {
@@ -687,25 +785,29 @@ mod tests {
                 team_id: Some("bar".to_string()),
                 team_slug: None,
             },
-            client,
+            client.clone(),
         );
 
         assert!(
-            analytics_sender
-                .send(AnalyticsEvent {
-                    session_id: None,
-                    source: CacheSource::Local,
-                    event: CacheEvent::Hit,
-                    hash: "".to_string(),
-                    duration: 0,
-                })
-                .is_ok(),
-            "sender should swallow client errors"
+            analytics_sender.send(analytics_event()).is_ok(),
+            "sender should accept events before close"
         );
 
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        analytics_handle.close_with_timeout().await;
+        assert_eq!(
+            analytics_handle.close_within(Duration::from_secs(1)).await,
+            CloseOutcome::Closed
+        );
+        tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let batches = client.events.lock().unwrap().clone();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].len(), 1);
+        assert!(
+            rx.try_recv().is_err(),
+            "client failure must not duplicate flush"
+        );
     }
 
     #[test]
@@ -901,15 +1003,20 @@ mod tests {
         assert_eq!(events[1].session_id, Some(session_id.to_string()));
     }
 
-    #[derive(Clone, Copy)]
-    struct ErrorClient;
+    #[derive(Clone)]
+    struct ErrorClient {
+        events: Arc<Mutex<Vec<Vec<AnalyticsEvent>>>>,
+        tx: mpsc::UnboundedSender<()>,
+    }
 
     impl AnalyticsClient for ErrorClient {
         async fn record_analytics(
             &self,
             _api_auth: &APIAuth,
-            _events: Vec<AnalyticsEvent>,
+            events: Vec<AnalyticsEvent>,
         ) -> Result<(), turborepo_api_client::Error> {
+            self.events.lock().unwrap().push(events);
+            let _ = self.tx.send(());
             Err(turborepo_api_client::Error::ReadError {
                 operation: "record_analytics",
                 source: std::io::Error::other("test error"),
