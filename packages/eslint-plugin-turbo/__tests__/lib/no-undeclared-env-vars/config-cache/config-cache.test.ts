@@ -1,5 +1,6 @@
 import path from "node:path";
 import fs from "node:fs";
+import os from "node:os";
 import { Linter } from "eslint";
 import {
   afterEach,
@@ -360,26 +361,38 @@ describe("Project.reload", () => {
   });
 
   it("handles invalid turbo.json without throwing and recovers on next valid reload", () => {
-    const { root: cwd } = useFixture({ fixture: FIXTURE });
-    const rootConfigPath = path.join(cwd, "turbo.json");
-    const original = fs.readFileSync(rootConfigPath, "utf8");
-    const project = new Project(cwd);
+    // Isolate outside the enclosing checkout so root discovery cannot walk up to the repo's turbo.json.
+    const cwd = fs.mkdtempSync(
+      path.join(os.tmpdir(), "eslint-plugin-turbo-invalid-root-")
+    );
+    try {
+      fs.cpSync(
+        path.join(__dirname, "../../../../__fixtures__", FIXTURE),
+        cwd,
+        { recursive: true }
+      );
+      const rootConfigPath = path.join(cwd, "turbo.json");
+      const original = fs.readFileSync(rootConfigPath, "utf8");
+      const project = new Project(cwd);
 
-    expect(project.test("web", "CI")).toBe(true);
-    expect(project.test("web", "ENV_2")).toBe(true);
+      expect(project.test("web", "CI")).toBe(true);
+      expect(project.test("web", "ENV_2")).toBe(true);
 
-    fs.writeFileSync(rootConfigPath, "invalid json");
-    expect(() => {
+      fs.writeFileSync(rootConfigPath, "invalid json");
+      expect(() => {
+        project.reload();
+      }).not.toThrow();
+
+      expect(project.test("web", "CI")).toBe(false);
+      expect(project.test("web", "ENV_2")).toBe(true);
+
+      fs.writeFileSync(rootConfigPath, original);
       project.reload();
-    }).not.toThrow();
-
-    expect(project.test("web", "CI")).toBe(false);
-    expect(project.test("web", "ENV_2")).toBe(false);
-
-    fs.writeFileSync(rootConfigPath, original);
-    project.reload();
-    expect(project.test("web", "CI")).toBe(true);
-    expect(project.test("web", "ENV_2")).toBe(true);
+      expect(project.test("web", "CI")).toBe(true);
+      expect(project.test("web", "ENV_2")).toBe(true);
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
   });
 
   it("keeps key() and test() stable across repeated reloads without file changes", () => {
