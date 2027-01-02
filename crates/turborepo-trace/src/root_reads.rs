@@ -261,6 +261,7 @@ pub(crate) fn resolve<V: GraphView>(
 
     let trace = trace_enabled();
     let mut attribution_bytes = 0usize;
+    let mut covered_all = false;
     for (producer, helpers) in producer_facts {
         let Some(producer_crate_dir) = crate::rustnames::crate_dir(g, producer) else {
             if trace {
@@ -314,34 +315,51 @@ pub(crate) fn resolve<V: GraphView>(
                 from_node: producer,
             };
 
-            if attribution_bytes > MAX_ATTRIBUTION_BYTES {
-                return;
-            }
-            let mut exhausted = Vec::new();
-            let traced = trace_helper_worklist(
-                g,
-                root,
-                canon_root.as_deref(),
-                &ws,
-                initial,
-                &mut source_cache,
-                &mut use_cache,
-                &mut rename_cache,
-                &mut symlink_cache,
-                &mut attribution_bytes,
-                &mut exhausted,
-            );
-            for attr in exhausted {
-                apply_attribution(
+            let mut exhausted = attribution_bytes > MAX_ATTRIBUTION_BYTES;
+            let traced = if exhausted {
+                None
+            } else {
+                trace_helper_worklist(
                     g,
-                    keys,
-                    attr,
-                    per_file,
-                    &mut per_file_index,
-                    tests,
-                    &mut tests_index,
-                    source_dirs,
-                );
+                    root,
+                    canon_root.as_deref(),
+                    &ws,
+                    initial,
+                    &mut source_cache,
+                    &mut use_cache,
+                    &mut rename_cache,
+                    &mut symlink_cache,
+                    &mut attribution_bytes,
+                    &mut exhausted,
+                )
+            };
+            // A budget cut tracing short. Any consumer, visited or not, may
+            // have inputs outside the producer's root (such as the path
+            // dependencies of a spawned Cargo build), so cover the whole
+            // repository for every Rust file.
+            if exhausted && !covered_all {
+                covered_all = true;
+                for &node in ws.pkg_rs_nodes.values().flatten() {
+                    for test_only in [false, true] {
+                        apply_attribution(
+                            g,
+                            keys,
+                            ConsumerAttribution {
+                                node,
+                                test_only,
+                                target: ResolvedTarget::Subtree {
+                                    dir: String::new(),
+                                    line: 1,
+                                },
+                            },
+                            per_file,
+                            &mut per_file_index,
+                            tests,
+                            &mut tests_index,
+                            source_dirs,
+                        );
+                    }
+                }
             }
             let Some(attributions) = traced else {
                 if trace {
@@ -492,7 +510,7 @@ fn trace_helper_worklist(
     rename_cache: &mut HashMap<(PackageId, String), Vec<String>>,
     symlink_cache: &mut HashMap<String, SymlinkScan>,
     attribution_bytes: &mut usize,
-    exhausted: &mut Vec<ConsumerAttribution>,
+    exhausted: &mut bool,
 ) -> Option<Vec<ConsumerAttribution>> {
     let mut visited: HashSet<WorkItem> = HashSet::new();
     let mut queue: VecDeque<WorkItem> = VecDeque::with_capacity(4);
@@ -676,6 +694,7 @@ fn trace_helper_worklist(
                         && !bare_names.contains(&u.local)
                     {
                         if bare_names.len() >= MAX_ALIASES {
+                            *exhausted = true;
                             return None;
                         }
                         bare_names.push(u.local.clone());
@@ -686,6 +705,7 @@ fn trace_helper_worklist(
                         && !qual_roots.contains(&u.local)
                     {
                         if qual_roots.len() >= MAX_ALIASES {
+                            *exhausted = true;
                             return None;
                         }
                         qual_roots.push(u.local.clone());
@@ -695,6 +715,7 @@ fn trace_helper_worklist(
                         && !qual_roots.contains(&u.local)
                     {
                         if qual_roots.len() >= MAX_ALIASES {
+                            *exhausted = true;
                             return None;
                         }
                         qual_roots.push(u.local.clone());
@@ -734,19 +755,8 @@ fn trace_helper_worklist(
                     );
                 }
 
-                // Inputs of an exhausted consumer may lie anywhere in the
-                // repository, even outside the producer's own root.
                 if traced.exhausted {
-                    for test_only in [consumer_is_test, true] {
-                        exhausted.push(ConsumerAttribution {
-                            node: consumer,
-                            test_only,
-                            target: ResolvedTarget::Subtree {
-                                dir: String::new(),
-                                line: 1,
-                            },
-                        });
-                    }
+                    *exhausted = true;
                     return None;
                 }
 
@@ -762,7 +772,7 @@ fn trace_helper_worklist(
                 }
 
                 for u in traced.uses {
-                    charge_attributions(&attributions, &mut charged, attribution_bytes)?;
+                    charge_attributions(&attributions, &mut charged, attribution_bytes, exhausted)?;
                     match u {
                         RootUse::Path {
                             rel,
@@ -845,7 +855,7 @@ fn trace_helper_worklist(
                         }
                     }
                 }
-                charge_attributions(&attributions, &mut charged, attribution_bytes)?;
+                charge_attributions(&attributions, &mut charged, attribution_bytes, exhausted)?;
             }
         }
     }
@@ -858,6 +868,7 @@ fn charge_attributions(
     attributions: &[ConsumerAttribution],
     charged: &mut usize,
     total: &mut usize,
+    exhausted: &mut bool,
 ) -> Option<()> {
     for attr in attributions.get(*charged..).unwrap_or_default() {
         let (ResolvedTarget::File { path, .. } | ResolvedTarget::Subtree { dir: path, .. }) =
@@ -867,7 +878,11 @@ fn charge_attributions(
             .saturating_add(std::mem::size_of::<ConsumerAttribution>());
     }
     *charged = attributions.len();
-    (*total <= MAX_ATTRIBUTION_BYTES).then_some(())
+    if *total > MAX_ATTRIBUTION_BYTES {
+        *exhausted = true;
+        return None;
+    }
+    Some(())
 }
 
 #[allow(clippy::too_many_arguments)]

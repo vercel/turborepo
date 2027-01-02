@@ -236,6 +236,8 @@ const MAX_EXPANDED_PATH_BYTES: usize = 4096;
 const MAX_EXPANDED_TOTAL_BYTES: usize = 64 * 1024;
 /// Cumulative bytes of paths and loop strings copied while following one file.
 const MAX_FOLLOWED_BYTES: usize = 8 << 20;
+/// Loop variables with known strings alive at once.
+const MAX_LOOP_BINDINGS: usize = 256;
 
 const LOCATION_ONLY: &[&str] = &[
     "std",
@@ -1596,15 +1598,32 @@ impl<'a> Scan<'a> {
                 None
             };
             if let Some((loop_bindings, open, close)) = for_loop {
+                if cx.loop_strings.len().saturating_add(loop_bindings.len()) > MAX_LOOP_BINDINGS {
+                    out.exhausted = true;
+                    break;
+                }
                 if ends.last().copied() != Some(close) {
                     ends.push(close);
                 }
-                for (var, strings) in loop_bindings {
-                    if !self.assigned(&var, open, close) {
-                        cx.loop_strings.retain(|l| !(l.0 == var && l.2 == close));
-                        cx.loop_strings.push((var, strings, close));
-                    }
+                // Linear in the number of bindings: a tuple pattern may be
+                // arbitrarily wide.
+                let assigned = self.assigned_in(open, close);
+                let mut seen = std::collections::HashSet::new();
+                let mut bound: Vec<_> = loop_bindings
+                    .into_iter()
+                    .rev()
+                    .filter(|(var, _)| !assigned.contains(var.as_str()) && seen.insert(var.clone()))
+                    .collect();
+                bound.reverse();
+                if !seen.is_empty() {
+                    cx.loop_strings
+                        .retain(|l| !(l.2 == close && seen.contains(&l.0)));
                 }
+                cx.loop_strings.extend(
+                    bound
+                        .into_iter()
+                        .map(|(var, strings)| (var, strings, close)),
+                );
                 i = open + 1;
                 continue;
             }
@@ -2110,6 +2129,20 @@ impl<'a> Scan<'a> {
             }
             _ => MovedMatch::None,
         }
+    }
+
+    /// Every name for which [`Self::assigned`] holds in `from..=to`.
+    fn assigned_in(&self, from: usize, to: usize) -> std::collections::HashSet<&str> {
+        (from..self.toks.len().min(to.saturating_add(1)))
+            .filter(|&k| {
+                self.punct(k + 1, b'=')
+                    && !self.punct(k + 2, b'=')
+                    && !self.punct(k + 2, b'>')
+                    && !self.qualified(k)
+                    && !self.declared(k)
+            })
+            .filter_map(|k| self.ident(k))
+            .collect()
     }
 
     fn assigned(&self, name: &str, from: usize, to: usize) -> bool {
@@ -3783,5 +3816,19 @@ fn f() {
             "for x in L {}".repeat(512)
         );
         assert!(names(src.as_bytes(), false).overflow);
+    }
+
+    #[test]
+    fn overly_wide_tuple_loops_exhaust_the_file_budget() {
+        let src = |width: usize| {
+            let vars: String = (0..width).map(|i| format!("v{i},")).collect();
+            format!(
+                "fn f() {{ let r = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")); for \
+                 ({vars}) in [({})] {{ g(r.join(v0)); }} }}\n",
+                "\"a\",".repeat(width)
+            )
+        };
+        assert!(!names(src(8).as_bytes(), false).overflow);
+        assert!(names(src(2000).as_bytes(), false).overflow);
     }
 }

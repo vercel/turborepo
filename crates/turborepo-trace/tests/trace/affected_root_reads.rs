@@ -811,26 +811,46 @@ fn exhausted_cargo_budget_keeps_sibling_build_inputs() {
         );
         r.write(&format!("crates/{dir}/src/lib.rs"), "");
     }
-    for (file, extra) in [("within", 1), ("build", 300)] {
+    // The helper's own root does not contain `crates/dep`.
+    r.write(
+        "crates/testkit/src/setup.rs",
+        r#"use std::path::{Path, PathBuf};
+
+pub fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../group")
+}
+
+pub fn read_fixture(name: &str) -> String {
+    std::fs::read_to_string(name).unwrap()
+}
+"#,
+    );
+    for (file, extra) in [("within", 1), ("build", 300), ("zz_after", 1)] {
         let test_src = format!(
             "use std::process::Command;\n#[test]\nfn builds() {{\n    let _ = \
-             Command::new(\"cargo\").current_dir(testkit::workspace_root().join(\"crates/group\"\
-             )).args([\"build\", \"-p\", \"app\"]){}.status();\n}}\n",
+             Command::new(\"cargo\").current_dir(testkit::workspace_root()).args([\"build\", \
+             \"-p\", \"app\"]){}.status();\n}}\n",
             ".arg(\"--locked\")".repeat(extra)
         );
         r.write(&format!("crates/runner/tests/{file}.rs"), &test_src);
     }
     r.build();
 
+    let baseline = r.affected_with_env(
+        "crates/dep/src/lib.rs",
+        &[("TURBO_TRACE_DEBUG_ROOT_READS", "0")],
+    );
+    assert!(
+        !baseline.contains(&"crates/runner/tests/within.rs".to_string()),
+        "the producer fallback alone must not cover the dependency: {baseline:?}"
+    );
     let on_dep = r.affected("crates/dep/src/lib.rs");
-    assert!(
-        on_dep.contains(&"crates/runner/tests/within.rs".to_string()),
-        "a classified Cargo build must include sibling build inputs: {on_dep:?}"
-    );
-    assert!(
-        on_dep.contains(&"crates/runner/tests/build.rs".to_string()),
-        "an exhausted Cargo budget must keep sibling build inputs: {on_dep:?}"
-    );
+    for file in ["within", "build", "zz_after"] {
+        assert!(
+            on_dep.contains(&format!("crates/runner/tests/{file}.rs")),
+            "an exhausted Cargo budget must keep sibling build inputs of {file}: {on_dep:?}"
+        );
+    }
 }
 
 #[test]
