@@ -1102,11 +1102,11 @@ mod tests {
     use std::{collections::HashSet, path::PathBuf};
 
     use build_fs_tree::{Build, FileSystemTree, dir, file};
-    use path_slash::PathBufExt;
+    use path_slash::{PathBufExt, PathExt as _};
     use tempfile::TempDir;
 
     use crate::{
-        Glob,
+        Glob, Program, any,
         walk::{
             Entry, EntryResidue, FileIterator, LinkBehavior, PathExt, WalkBehavior,
             filter::{HierarchicalIterator, Separation, TreeResidue},
@@ -1577,5 +1577,213 @@ mod tests {
             .collect();
         paths.sort_unstable();
         assert_eq!(paths, expected);
+    }
+
+    #[test]
+    fn matcher_and_walk_match_expected_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let tree: FileSystemTree<&str, &str> = dir! {
+            "doc" => dir! {
+                "guide.md" => file!(""),
+            },
+            "empty" => dir! {},
+            "routes" => dir! {
+                "[id]" => dir! {
+                    "page.tsx" => file!(""),
+                },
+                "i" => dir! {
+                    "page.tsx" => file!(""),
+                },
+                "a]b.txt" => file!(""),
+            },
+            "src" => dir! {
+                "glob.rs" => file!(""),
+                "lib.rs" => file!(""),
+            },
+            "tests" => dir! {
+                "harness" => dir! {
+                    "mod.rs" => file!(""),
+                },
+                "walk.rs" => file!(""),
+            },
+            "README.md" => file!(""),
+        };
+        let path = root.path().join("project");
+        tree.build(&path).unwrap();
+
+        let all_entries: Vec<String> = path
+            .walk()
+            .flatten()
+            .map(|entry| {
+                entry
+                    .root_relative_paths()
+                    .1
+                    .to_slash()
+                    .unwrap()
+                    .into_owned()
+            })
+            .collect();
+
+        let cases: &[(&str, &[&str], &[&str])] = &[
+            (
+                "**/*.{md,rs}",
+                &["tests/**"],
+                &["README.md", "doc/guide.md", "src/glob.rs", "src/lib.rs"],
+            ),
+            (
+                "**",
+                &["**/harness/**", "routes/**", "empty/**"],
+                &[
+                    "",
+                    "README.md",
+                    "doc",
+                    "doc/guide.md",
+                    "src",
+                    "src/glob.rs",
+                    "src/lib.rs",
+                    "tests",
+                    "tests/walk.rs",
+                ],
+            ),
+            ("src/lib.rs", &[], &["src/lib.rs"]),
+            ("tests/harness/*.rs", &[], &["tests/harness/mod.rs"]),
+            (
+                "routes/*/*.tsx",
+                &[],
+                &["routes/[id]/page.tsx", "routes/i/page.tsx"],
+            ),
+            (
+                "routes/**",
+                &[],
+                &[
+                    "routes",
+                    "routes/[id]",
+                    "routes/[id]/page.tsx",
+                    "routes/a]b.txt",
+                    "routes/i",
+                    "routes/i/page.tsx",
+                ],
+            ),
+            ("routes/[id]/*.tsx", &[], &["routes/i/page.tsx"]),
+            #[cfg(not(windows))]
+            (
+                r"routes/\[id\]/**",
+                &[],
+                &["routes/[id]", "routes/[id]/page.tsx"],
+            ),
+            #[cfg(not(windows))]
+            (
+                "routes/**",
+                &[r"routes/\[id\]/**"],
+                &["routes", "routes/a]b.txt", "routes/i", "routes/i/page.tsx"],
+            ),
+            #[cfg(not(windows))]
+            (r"routes/a\]b.txt", &[], &["routes/a]b.txt"]),
+            (
+                "routes/*",
+                &[],
+                &["routes/[id]", "routes/a]b.txt", "routes/i"],
+            ),
+            ("missing/**", &[], &[]),
+            ("**/*.txt", &["routes/**"], &[]),
+            ("**", &["**"], &[]),
+            (
+                "**",
+                &[""],
+                &[
+                    "README.md",
+                    "doc",
+                    "doc/guide.md",
+                    "empty",
+                    "routes",
+                    "routes/[id]",
+                    "routes/[id]/page.tsx",
+                    "routes/a]b.txt",
+                    "routes/i",
+                    "routes/i/page.tsx",
+                    "src",
+                    "src/glob.rs",
+                    "src/lib.rs",
+                    "tests",
+                    "tests/harness",
+                    "tests/harness/mod.rs",
+                    "tests/walk.rs",
+                ],
+            ),
+            ("**/src/**/*.rs", &[], &["src/glob.rs", "src/lib.rs"]),
+            (
+                "**/*.{md,rs}",
+                &["**/harness/**"],
+                &[
+                    "README.md",
+                    "doc/guide.md",
+                    "src/glob.rs",
+                    "src/lib.rs",
+                    "tests/walk.rs",
+                ],
+            ),
+            (
+                "{doc,src}/**",
+                &[],
+                &["doc", "doc/guide.md", "src", "src/glob.rs", "src/lib.rs"],
+            ),
+            (
+                "**/routes/**/*.tsx",
+                &[],
+                &["routes/[id]/page.tsx", "routes/i/page.tsx"],
+            ),
+        ];
+
+        for &(include, exclude, expected) in cases {
+            let glob = Glob::new(include).unwrap();
+            let excluded = (!exclude.is_empty()).then(|| any(exclude.iter().copied()).unwrap());
+            let expected: HashSet<String> = expected.iter().map(|s| (*s).to_owned()).collect();
+
+            let matched: HashSet<String> = all_entries
+                .iter()
+                .filter(|rel| {
+                    let os_rel = rel.replace('/', std::path::MAIN_SEPARATOR_STR);
+                    let os_path = std::path::Path::new(&os_rel);
+                    let str_match = glob.is_match(rel.as_str())
+                        && !excluded
+                            .as_ref()
+                            .is_some_and(|ex| ex.is_match(rel.as_str()));
+                    let path_match = glob.is_match(os_path)
+                        && !excluded.as_ref().is_some_and(|ex| ex.is_match(os_path));
+                    assert_eq!(
+                        str_match, path_match,
+                        "separator mismatch for include={include:?} exclude={exclude:?} \
+                         path={rel:?}"
+                    );
+                    str_match
+                })
+                .cloned()
+                .collect();
+
+            let walked: HashSet<String> = glob
+                .walk(&path)
+                .not(exclude.iter().copied())
+                .unwrap()
+                .flatten()
+                .map(|entry| {
+                    entry
+                        .path()
+                        .strip_prefix(&path)
+                        .unwrap()
+                        .to_slash()
+                        .unwrap()
+                        .into_owned()
+                })
+                .collect();
+
+            assert_eq!(
+                matched, expected,
+                "matcher mismatch for include={include:?} exclude={exclude:?}"
+            );
+            assert_eq!(
+                walked, expected,
+                "walk mismatch for include={include:?} exclude={exclude:?}"
+            );
+        }
     }
 }
