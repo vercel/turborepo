@@ -81,7 +81,14 @@ fn canonicalize<T: Owned>(
 
 #[cfg(test)]
 mod tests {
-    use super::hash;
+    use super::{canonical_builder, hash, proto_capnp};
+
+    fn canonical_bytes<'a>(packages: impl ExactSizeIterator<Item = (&'a str, &'a str)>) -> Vec<u8> {
+        let message = canonical_builder(packages).unwrap();
+        let segments = message.get_segments_for_output();
+        assert_eq!(segments.len(), 1);
+        segments[0].to_vec()
+    }
 
     #[test]
     fn preserves_byte_compatible_fingerprints() {
@@ -116,5 +123,108 @@ mod tests {
             .iter()
             .map(|(key, version)| (key.as_str(), version.as_str()));
         assert_eq!(hash(pairs).unwrap(), "4fd770c37194168e");
+    }
+
+    #[test]
+    fn resolution_preserving_closure_keeps_hash_while_real_dependency_changes_alter_it() {
+        let base = [
+            ("debug@4.3.4", "4.3.4"),
+            ("ms@2.1.2", "2.1.2"),
+            ("react@18.3.1", "18.3.1"),
+        ];
+        let base_hash = hash(base.into_iter()).unwrap();
+        let base_bytes = canonical_bytes(base.into_iter());
+        assert_eq!(base_hash.len(), 16);
+        assert!(
+            base_hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+
+        let reallocated: Vec<(String, String)> = base
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        let same_pairs = reallocated.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+        assert_eq!(hash(same_pairs.clone()).unwrap(), base_hash);
+        assert_eq!(canonical_bytes(same_pairs), base_bytes);
+
+        let version_bump = [
+            ("debug@4.3.4", "4.3.4"),
+            ("ms@2.1.2", "2.1.3"),
+            ("react@18.3.1", "18.3.1"),
+        ];
+        let key_change = [
+            ("debug@4.3.4", "4.3.4"),
+            ("ms@2.1.3", "2.1.2"),
+            ("react@18.3.1", "18.3.1"),
+        ];
+        let added_dep = [
+            ("debug@4.3.4", "4.3.4"),
+            ("left-pad@1.3.0", "1.3.0"),
+            ("ms@2.1.2", "2.1.2"),
+            ("react@18.3.1", "18.3.1"),
+        ];
+        let removed_dep = [("ms@2.1.2", "2.1.2"), ("react@18.3.1", "18.3.1")];
+        let reordered = [
+            ("ms@2.1.2", "2.1.2"),
+            ("debug@4.3.4", "4.3.4"),
+            ("react@18.3.1", "18.3.1"),
+        ];
+
+        for (label, changed) in [
+            ("version bump", version_bump.as_slice()),
+            ("key change", key_change.as_slice()),
+            ("added dependency", added_dep.as_slice()),
+            ("removed dependency", removed_dep.as_slice()),
+            ("order change", reordered.as_slice()),
+        ] {
+            let changed_hash = hash(changed.iter().copied()).unwrap();
+            let changed_bytes = canonical_bytes(changed.iter().copied());
+            assert_ne!(changed_hash, base_hash, "{label} must alter the hash");
+            assert_ne!(
+                changed_bytes, base_bytes,
+                "{label} must alter the canonical bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_layout_separates_key_and_version_boundaries() {
+        let ab_c = [("ab", "c")];
+        let a_bc = [("a", "bc")];
+        assert_ne!(
+            hash(ab_c.into_iter()).unwrap(),
+            hash(a_bc.into_iter()).unwrap()
+        );
+        assert_ne!(
+            canonical_bytes(ab_c.into_iter()),
+            canonical_bytes(a_bc.into_iter())
+        );
+
+        let two = [("a", "1"), ("b", "2")];
+        let joined = [("a", "1b2")];
+        assert_ne!(
+            hash(two.into_iter()).unwrap(),
+            hash(joined.into_iter()).unwrap()
+        );
+
+        let message = canonical_builder(two.into_iter()).unwrap();
+        let reader = message
+            .get_root_as_reader::<proto_capnp::lock_file_packages::Reader<'_>>()
+            .unwrap();
+        let decoded: Vec<(&str, &str, bool)> = reader
+            .get_packages()
+            .unwrap()
+            .iter()
+            .map(|pkg| {
+                (
+                    pkg.get_key().unwrap().to_str().unwrap(),
+                    pkg.get_version().unwrap().to_str().unwrap(),
+                    pkg.get_found(),
+                )
+            })
+            .collect();
+        assert_eq!(decoded, [("a", "1", true), ("b", "2", true)]);
     }
 }
