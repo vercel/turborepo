@@ -469,7 +469,8 @@ fn telemetry_disabled_emits_no_events() {
 fn pre_runtime_dispatch_skips_telemetry() {
     let dir = tempfile::tempdir().unwrap();
 
-    let hook = run_with_telemetry(dir.path(), &["--skip-infer", "hook", "bash"], &[]);
+    let shell = if cfg!(windows) { "powershell" } else { "bash" };
+    let hook = run_with_telemetry(dir.path(), &["--skip-infer", "hook", shell], &[]);
     assert_eq!(hook.status, Some(0), "{}", hook.stderr);
     assert!(hook.events.is_empty(), "{}", hook.stdout);
 
