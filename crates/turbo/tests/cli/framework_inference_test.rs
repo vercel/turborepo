@@ -1,5 +1,7 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
+use std::fs;
+
 use crate::common::{run_turbo_with_env, setup};
 
 #[test]
@@ -8,11 +10,28 @@ fn test_framework_inference_env_projection_smoke() {
     setup::setup_integration_test(tempdir.path(), "framework_inference", "npm@10.5.0", false)
         .unwrap();
 
+    fs::write(
+        tempdir.path().join("turbo.json"),
+        r#"{
+  "$schema": "https://turborepo.dev/schema.json",
+  "globalEnv": ["!NEXT_PUBLIC_GLOBAL_EXCLUDED"],
+  "globalPassThroughEnv": [],
+  "tasks": {
+    "build": {
+      "env": ["!NEXT_PUBLIC_TASK_EXCLUDED"]
+    }
+  }
+}"#,
+    )
+    .unwrap();
+
     let enabled = run_turbo_with_env(
         tempdir.path(),
-        &["run", "build", "--dry=json"],
+        &["run", "build", "--framework-inference=true", "--dry=json"],
         &[
             ("NEXT_PUBLIC_CHANGED", "true"),
+            ("NEXT_PUBLIC_TASK_EXCLUDED", "true"),
+            ("NEXT_PUBLIC_GLOBAL_EXCLUDED", "true"),
             ("NEXT_PUBLIC_IGNORED_VALUE", "true"),
             ("TURBO_CI_VENDOR_ENV_KEY", "NEXT_PUBLIC_IGNORED_"),
         ],
