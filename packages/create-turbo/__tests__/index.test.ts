@@ -474,6 +474,7 @@ describe("create-turbo", () => {
   it("reports download errors and exits without leaving workspace or temp files", async () => {
     const { root } = useFixture({ fixture: "create-turbo-download-error" });
 
+    const realNow = performance.now.bind(performance);
     jest.useFakeTimers({
       doNotFake: ["nextTick", "setImmediate", "queueMicrotask"]
     });
@@ -502,7 +503,10 @@ describe("create-turbo", () => {
         telemetry
       }).catch((err: unknown) => err);
 
-      for (let i = 0; i < 10; i++) {
+      // Real filesystem I/O runs before the first retry timer is scheduled,
+      // so keep advancing fake time until `create` settles.
+      const deadline = realNow() + 4_000;
+      while (realNow() < deadline) {
         // eslint-disable-next-line no-await-in-loop -- advance fake retry timers one turn at a time
         const result = await Promise.race([
           createPromise,
