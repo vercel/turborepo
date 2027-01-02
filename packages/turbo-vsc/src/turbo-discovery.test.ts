@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import test, { describe } from "node:test";
+import test, { after, describe } from "node:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -16,8 +16,8 @@ import {
   resolveWindowsTurboShim
 } from "./turbo-discovery";
 
-// These tests spawn real child processes as fake binaries, which requires a
-// POSIX shell. The path helpers are covered platform-agnostically.
+// These tests spawn real child processes as fake turbo binaries, which
+// requires a POSIX shell. The path helpers are covered platform-agnostically.
 const cannotSpawn = process.platform === "win32";
 const SLEEP_BIN = findExecutableOnPath("sleep") ?? "sleep";
 
@@ -26,31 +26,7 @@ interface RecordedInvocation {
   argv: string[];
 }
 
-interface CleanupContext {
-  after: (fn: () => void) => void;
-}
-
-function makeTempDir(t: CleanupContext): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "turbo-discovery-test-"));
-  t.after(() => {
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
-  return dir;
-}
-
-function withIsolatedPath(t: CleanupContext, entries: string[]) {
-  const previousPath = process.env.PATH;
-  process.env.PATH = entries.join(path.delimiter);
-  t.after(() => {
-    if (previousPath === undefined) {
-      delete process.env.PATH;
-    } else {
-      process.env.PATH = previousPath;
-    }
-  });
-}
-
-function makeFakeExecutable(
+function makeFakeTurbo(
   dir: string,
   behavior: {
     name?: string;
@@ -62,7 +38,7 @@ function makeFakeExecutable(
   }
 ): string {
   fs.mkdirSync(dir, { recursive: true });
-  const exePath = path.join(dir, behavior.name ?? "turbo");
+  const turboPath = path.join(dir, behavior.name ?? "turbo");
   const lines = ["#!/bin/sh"];
   if (behavior.logFile) {
     lines.push(
@@ -81,8 +57,8 @@ function makeFakeExecutable(
   if (behavior.exitCode !== undefined) {
     lines.push(`exit ${behavior.exitCode}`);
   }
-  fs.writeFileSync(exePath, `${lines.join("\n")}\n`, { mode: 0o755 });
-  return exePath;
+  fs.writeFileSync(turboPath, `${lines.join("\n")}\n`, { mode: 0o755 });
+  return turboPath;
 }
 
 function readInvocations(logFile: string): RecordedInvocation[] {
@@ -102,6 +78,34 @@ function readInvocations(logFile: string): RecordedInvocation[] {
     }
   }
   return records;
+}
+
+function withIsolatedPath(
+  t: { after: (fn: () => void) => void },
+  entries: string[]
+) {
+  const previousPath = process.env.PATH;
+  process.env.PATH = entries.join(path.delimiter);
+  t.after(() => {
+    if (previousPath === undefined) {
+      delete process.env.PATH;
+    } else {
+      process.env.PATH = previousPath;
+    }
+  });
+}
+
+const createdTempDirs: string[] = [];
+after(() => {
+  for (const dir of createdTempDirs) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function tmpdir() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "turbo-discovery-test-"));
+  createdTempDirs.push(dir);
+  return dir;
 }
 
 const noopLog = () => {};
@@ -127,20 +131,19 @@ function makeWindowsTurboInstall(
 const win32arm64 = { platform: "win32", arch: "arm64" } as const;
 const win32x64 = { platform: "win32", arch: "x64" } as const;
 
-test("findExecutableInDirectory finds plain executables only", (t) => {
-  const dir = makeTempDir(t);
+test("findExecutableInDirectory finds plain executables only", () => {
+  const dir = tmpdir();
   assert.equal(findExecutableInDirectory(dir, "turbo"), undefined);
   const turboPath = path.join(dir, "turbo");
   fs.writeFileSync(turboPath, "#!/bin/sh\n");
   assert.equal(findExecutableInDirectory(dir, "turbo"), turboPath);
-
-  const dirOnly = makeTempDir(t);
+  const dirOnly = tmpdir();
   fs.mkdirSync(path.join(dirOnly, "turbo"));
   assert.equal(findExecutableInDirectory(dirOnly, "turbo"), undefined);
 });
 
-test("resolveTurboPath resolves absolute, workspace-relative, directory, and missing paths", (t) => {
-  const workspace = makeTempDir(t);
+test("resolveTurboPath resolves absolute, workspace-relative, directory, and missing paths", () => {
+  const workspace = tmpdir();
   const toolsDir = path.join(workspace, "tools", "bin");
   const turboPath = writeFile(path.join(toolsDir, "turbo"), "#!/bin/sh\n");
   const messages: string[] = [];
@@ -161,8 +164,8 @@ test("resolveTurboPath resolves absolute, workspace-relative, directory, and mis
   assert.equal(resolveTurboPath(undefined, workspace, log), undefined);
 });
 
-test("resolveWindowsTurboShim maps node_modules/.bin shims to the native binary", (t) => {
-  const nodeModules = path.join(makeTempDir(t), "node_modules");
+test("resolveWindowsTurboShim maps node_modules/.bin shims to the native binary", () => {
+  const nodeModules = path.join(tmpdir(), "node_modules");
   const shim = makeWindowsTurboInstall(nodeModules, [
     "@turbo/windows-64",
     "@turbo/windows-arm64"
@@ -187,8 +190,8 @@ test("resolveWindowsTurboShim maps node_modules/.bin shims to the native binary"
   }
 });
 
-test("resolveWindowsTurboShim follows pnpm links, npm global installs, and legacy names", (t) => {
-  const workspace = makeTempDir(t);
+test("resolveWindowsTurboShim follows pnpm links, npm global installs, and legacy names", () => {
+  const workspace = tmpdir();
   const store = path.join(workspace, "node_modules", ".pnpm", "turbo@2.0.0");
   makeWindowsTurboInstall(path.join(store, "node_modules"), [
     "@turbo/windows-64"
@@ -215,7 +218,7 @@ test("resolveWindowsTurboShim follows pnpm links, npm global installs, and legac
     )
   );
 
-  const prefix = makeTempDir(t);
+  const prefix = tmpdir();
   const globalTurbo = path.join(prefix, "node_modules", "turbo");
   writeFile(path.join(globalTurbo, "package.json"), "{}");
   const nestedBinary = writeFile(
@@ -234,7 +237,7 @@ test("resolveWindowsTurboShim follows pnpm links, npm global installs, and legac
     fs.realpathSync(nestedBinary)
   );
 
-  const legacy = path.join(makeTempDir(t), "node_modules");
+  const legacy = path.join(tmpdir(), "node_modules");
   const legacyShim = makeWindowsTurboInstall(legacy, ["turbo-windows-64"]);
   assert.equal(
     resolveWindowsTurboShim(legacyShim, win32arm64),
@@ -242,8 +245,8 @@ test("resolveWindowsTurboShim follows pnpm links, npm global installs, and legac
   );
 });
 
-test("resolveWindowsTurboShim leaves other paths unchanged", (t) => {
-  const nodeModules = path.join(makeTempDir(t), "node_modules");
+test("resolveWindowsTurboShim leaves other paths unchanged", () => {
+  const nodeModules = path.join(tmpdir(), "node_modules");
   const shim = makeWindowsTurboInstall(nodeModules, ["@turbo/windows-64"]);
   assert.equal(
     resolveWindowsTurboShim(shim, { platform: "linux", arch: "x64" }),
@@ -261,18 +264,18 @@ test("resolveWindowsTurboShim leaves other paths unchanged", (t) => {
     resolveWindowsTurboShim(shim, { platform: "win32", arch: "ia32" }),
     shim
   );
-  const stray = writeFile(path.join(makeTempDir(t), "bin", "turbo.cmd"));
+  const stray = writeFile(path.join(tmpdir(), "bin", "turbo.cmd"));
   assert.equal(resolveWindowsTurboShim(stray, win32x64), stray);
 });
 
 test(
   "findInstalledTurboLsp probes the native binary behind a Windows .cmd shim",
   { skip: process.platform !== "win32" },
-  async (t) => {
+  async () => {
     // Node will not spawn the .cmd shim without a shell (spawn EINVAL), so
     // the probe must run the binary behind it. Stand in for turbo.exe with a
     // link to node.exe that runs `__internal_lsp` from the workspace root.
-    const workspace = makeTempDir(t);
+    const workspace = tmpdir();
     const nodeModules = path.join(workspace, "node_modules");
     const binaryPackage =
       process.arch === "arm64" ? "@turbo/windows-arm64" : "@turbo/windows-64";
@@ -300,11 +303,11 @@ test(
 test(
   "probeInternalLsp passes __internal_lsp --probe argv and workspace cwd",
   { skip: cannotSpawn },
-  async (t) => {
-    const dir = makeTempDir(t);
-    const workspace = makeTempDir(t);
+  async () => {
+    const dir = tmpdir();
+    const workspace = tmpdir();
     const logFile = path.join(dir, "probe.log");
-    const turboPath = makeFakeExecutable(dir, {
+    const turboPath = makeFakeTurbo(dir, {
       output: "turbo-lsp",
       logFile
     });
@@ -323,19 +326,19 @@ test(
 test(
   "probeInternalLsp rejects unexpected, empty, and failing probe outputs",
   { skip: cannotSpawn },
-  async (t) => {
-    const dir = makeTempDir(t);
-    const unexpected = makeFakeExecutable(path.join(dir, "unexpected"), {
+  async () => {
+    const dir = tmpdir();
+    const unexpected = makeFakeTurbo(path.join(dir, "unexpected"), {
       output: "turbo something-else"
     });
-    const empty = makeFakeExecutable(path.join(dir, "empty"), {
+    const empty = makeFakeTurbo(path.join(dir, "empty"), {
       output: ""
     });
-    const stderrFail = makeFakeExecutable(path.join(dir, "stderr-fail"), {
+    const stderrFail = makeFakeTurbo(path.join(dir, "stderr-fail"), {
       stderr: "unknown command __internal_lsp\n",
       exitCode: 2
     });
-    const stdoutFail = makeFakeExecutable(path.join(dir, "stdout-fail"), {
+    const stdoutFail = makeFakeTurbo(path.join(dir, "stdout-fail"), {
       output: "legacy turbo help\n",
       exitCode: 1
     });
@@ -363,22 +366,22 @@ test(
   "findInstalledTurboLsp prefers configured path and passes workspace cwd",
   { skip: cannotSpawn },
   async (t) => {
-    const dir = makeTempDir(t);
-    const workspace = makeTempDir(t);
+    const dir = tmpdir();
+    const workspace = tmpdir();
     const configuredLog = path.join(dir, "configured.log");
     const workspaceLog = path.join(dir, "workspace.log");
     const pathLog = path.join(dir, "path.log");
 
-    const configured = makeFakeExecutable(path.join(dir, "configured"), {
+    const configured = makeFakeTurbo(path.join(dir, "configured"), {
       output: "turbo-lsp",
       logFile: configuredLog
     });
-    makeFakeExecutable(path.join(workspace, "node_modules", ".bin"), {
+    makeFakeTurbo(path.join(workspace, "node_modules", ".bin"), {
       output: "turbo-lsp",
       logFile: workspaceLog
     });
     const pathBinDir = path.join(dir, "path-bin");
-    makeFakeExecutable(pathBinDir, {
+    makeFakeTurbo(pathBinDir, {
       output: "turbo-lsp",
       logFile: pathLog
     });
@@ -406,12 +409,12 @@ test(
   "findInstalledTurboLsp deduplicates rejected symlinked candidates and falls back to PATH",
   { skip: cannotSpawn },
   async (t) => {
-    const dir = makeTempDir(t);
-    const workspace = makeTempDir(t);
+    const dir = tmpdir();
+    const workspace = tmpdir();
     const rejectedLog = path.join(dir, "rejected.log");
     const pathLog = path.join(dir, "path.log");
 
-    const rejected = makeFakeExecutable(path.join(dir, "old-turbo"), {
+    const rejected = makeFakeTurbo(path.join(dir, "old-turbo"), {
       output: "legacy-turbo",
       logFile: rejectedLog
     });
@@ -420,7 +423,7 @@ test(
     fs.symlinkSync(rejected, path.join(workspaceBinDir, "turbo"));
 
     const pathBinDir = path.join(dir, "path-bin");
-    const pathTurbo = makeFakeExecutable(pathBinDir, {
+    const pathTurbo = makeFakeTurbo(pathBinDir, {
       output: "turbo-lsp",
       logFile: pathLog
     });
@@ -451,8 +454,8 @@ test(
   "findInstalledTurboLsp returns undefined and stops probing when aborted",
   { skip: cannotSpawn },
   async (t) => {
-    const dir = makeTempDir(t);
-    const hanging = makeFakeExecutable(path.join(dir, "hang"), {
+    const dir = tmpdir();
+    const hanging = makeFakeTurbo(path.join(dir, "hang"), {
       sleepSeconds: 30
     });
     withIsolatedPath(t, []);
@@ -477,14 +480,14 @@ test(
   "findLocalTurbo returns workspace node_modules/.bin/turbo without invoking package managers",
   { skip: cannotSpawn },
   async (t) => {
-    const workspace = makeTempDir(t);
-    const pmDir = makeTempDir(t);
+    const workspace = tmpdir();
+    const pmDir = tmpdir();
     const pmLog = path.join(pmDir, "npm.log");
-    const localTurbo = makeFakeExecutable(
+    const localTurbo = makeFakeTurbo(
       path.join(workspace, "node_modules", ".bin"),
       { output: "local" }
     );
-    makeFakeExecutable(pmDir, {
+    makeFakeTurbo(pmDir, {
       name: "npm",
       output: "{}",
       logFile: pmLog
@@ -563,11 +566,11 @@ test(
     ];
 
     for (const entry of cases) {
-      const workspace = makeTempDir(t);
-      const pmDir = makeTempDir(t);
+      const workspace = tmpdir();
+      const pmDir = tmpdir();
       const pmLog = path.join(pmDir, `${entry.manager}.log`);
       const { output, expectedPath } = entry.setup(workspace);
-      makeFakeExecutable(pmDir, {
+      makeFakeTurbo(pmDir, {
         name: entry.manager,
         output,
         logFile: pmLog
@@ -594,13 +597,13 @@ test(
   "findTurbo prefers PATH over workspace local turbo and falls back when PATH has none",
   { skip: cannotSpawn },
   async (t) => {
-    const workspace = makeTempDir(t);
-    const pathBinDir = makeTempDir(t);
-    const localTurbo = makeFakeExecutable(
+    const workspace = tmpdir();
+    const pathBinDir = tmpdir();
+    const localTurbo = makeFakeTurbo(
       path.join(workspace, "node_modules", ".bin"),
       { output: "local" }
     );
-    const globalTurbo = makeFakeExecutable(pathBinDir, { output: "global" });
+    const globalTurbo = makeFakeTurbo(pathBinDir, { output: "global" });
 
     withIsolatedPath(t, [pathBinDir]);
     assert.equal(
@@ -620,9 +623,9 @@ describe("probe timeouts", { concurrency: true }, () => {
   test(
     "probeInternalLsp times out on a hanging binary instead of blocking",
     { skip: cannotSpawn },
-    async (t) => {
-      const dir = makeTempDir(t);
-      const turboPath = makeFakeExecutable(dir, { sleepSeconds: 30 });
+    async () => {
+      const dir = tmpdir();
+      const turboPath = makeFakeTurbo(dir, { sleepSeconds: 30 });
       const start = Date.now();
       const probe = await probeInternalLsp(turboPath, {});
       const elapsed = Date.now() - start;
@@ -638,17 +641,17 @@ describe("probe timeouts", { concurrency: true }, () => {
   test(
     "findInstalledTurboLsp falls back to workspace binary after a configured binary times out",
     { skip: cannotSpawn },
-    async (t) => {
-      const dir = makeTempDir(t);
-      const workspace = makeTempDir(t);
+    async () => {
+      const dir = tmpdir();
+      const workspace = tmpdir();
       const logFile = path.join(dir, "probes.log");
-      const hanging = makeFakeExecutable(path.join(dir, "hang"), {
+      const hanging = makeFakeTurbo(path.join(dir, "hang"), {
         sleepSeconds: 30,
         logFile
       });
       const binDir = path.join(workspace, "node_modules", ".bin");
       fs.mkdirSync(binDir, { recursive: true });
-      const supported = makeFakeExecutable(path.join(dir, "supported"), {
+      const supported = makeFakeTurbo(path.join(dir, "supported"), {
         output: "turbo-lsp",
         logFile
       });

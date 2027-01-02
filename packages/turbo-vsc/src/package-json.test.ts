@@ -1,11 +1,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import path from "node:path";
 import test from "node:test";
 
-const packageJson = JSON.parse(
-  readFileSync(path.join(__dirname, "..", "package.json"), "utf8")
-);
+const packageJson = JSON.parse(readFileSync("package.json", "utf8"));
 
 test("keeps executable settings machine-scoped", () => {
   const properties = packageJson.contributes.configuration.properties;

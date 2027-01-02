@@ -250,216 +250,212 @@ describeIfBuilt("@turbo/gen CLI", () => {
     });
   });
 
-  describe("action reporting and bundle isolation", () => {
-    it.concurrent("reports when no actions were taken", async () => {
-      const projectDir = path.join(tmpDir, "no-actions");
-      createProject(projectDir, {
-        configFile: "config.ts",
-        configContent: TS_CONFIG_WITH_NO_ACTIONS
-      });
-
-      const output = await runAsync(
-        [
-          "raw",
-          "run",
-          "--json",
-          JSON.stringify({
-            root: projectDir,
-            generator_name: "no-actions"
-          })
-        ],
-        { cwd: projectDir }
-      );
-
-      expect(output).toContain("No actions were taken.");
-      expect(output).not.toContain("Actions completed:");
+  it.concurrent("reports when no actions were taken", async () => {
+    const projectDir = path.join(tmpDir, "no-actions");
+    createProject(projectDir, {
+      configFile: "config.ts",
+      configContent: TS_CONFIG_WITH_NO_ACTIONS
     });
 
-    // Regression test for https://github.com/vercel/turborepo/issues/13909
-    it.concurrent("does not report a no-op append as a change", async () => {
-      const projectDir = path.join(tmpDir, "no-op-append");
-      createProject(projectDir, {
-        configFile: "config.ts",
-        configContent: TS_CONFIG_WITH_NO_OP_APPEND
-      });
-      fs.writeFileSync(path.join(projectDir, "target.txt"), "unchanged\n");
-
-      const output = await runAsync(
-        [
-          "raw",
-          "run",
-          "--json",
-          JSON.stringify({
-            root: projectDir,
-            generator_name: "no-op-append"
-          })
-        ],
-        { cwd: projectDir }
-      );
-
-      expect(output).toContain("Actions completed:");
-      expect(output).not.toContain("Changes made:");
-      expect(fs.readFileSync(path.join(projectDir, "target.txt"), "utf8")).toBe(
-        "unchanged\n"
-      );
-    });
-
-    // Regression test for https://github.com/vercel/turborepo/issues/13735
-    it.concurrent("uses independent bundles for concurrent invocations", async () => {
-      const projectDir = path.join(tmpDir, "concurrent-invocations");
-      createProject(projectDir, {
-        configFile: "config.ts",
-        configContent: TS_CONFIG_RECORDING_FILENAME
-      });
-
-      const outputs = ["first.txt", "second.txt"].map((file) =>
-        path.join(projectDir, file)
-      );
-      const args = [
+    const output = await runAsync(
+      [
         "raw",
         "run",
         "--json",
-        JSON.stringify({ root: projectDir, generator_name: "race" })
-      ];
+        JSON.stringify({
+          root: projectDir,
+          generator_name: "no-actions"
+        })
+      ],
+      { cwd: projectDir }
+    );
 
-      await Promise.all(
-        outputs.map((output) =>
-          runAsync(args, {
-            cwd: projectDir,
-            env: { ...process.env, TURBO_GEN_OUTPUT: output }
-          })
-        )
-      );
-
-      const bundlePaths = outputs.map((output) =>
-        fs.readFileSync(output, "utf8")
-      );
-      expect(bundlePaths[0]).not.toBe(bundlePaths[1]);
-      expect(
-        bundlePaths.every((bundlePath) => !fs.existsSync(bundlePath))
-      ).toBe(true);
-    });
+    expect(output).toContain("No actions were taken.");
+    expect(output).not.toContain("Actions completed:");
   });
 
-  describe("config module formats", () => {
-    it.concurrent.each([
-      {
-        label: 'CJS project + .ts config ("type":"commonjs")',
-        type: "commonjs" as const,
-        configFile: "config.ts",
-        configContent: TS_CONFIG,
-        generatorPkgType: "commonjs"
-      },
-      {
-        label: 'ESM project + .ts config ("type":"module", gen has "commonjs")',
-        type: "module" as const,
-        configFile: "config.ts",
-        configContent: TS_CONFIG,
-        generatorPkgType: "commonjs"
-      },
-      {
-        label: "ESM project + .ts config (no generator package.json)",
-        type: "module" as const,
-        configFile: "config.ts",
-        configContent: TS_CONFIG,
-        generatorPkgType: undefined
-      },
-      {
-        label: "No type field + .js CJS config",
-        type: undefined,
-        configFile: "config.js",
-        configContent: JS_CJS_CONFIG,
-        generatorPkgType: undefined
-      },
-      {
-        label: "CJS project + .cjs config",
-        type: "commonjs" as const,
-        configFile: "config.cjs",
-        configContent: JS_CJS_CONFIG,
-        generatorPkgType: undefined
-      },
-      {
-        label: 'ESM project + .js CJS config (gen dir "commonjs")',
-        type: "module" as const,
-        configFile: "config.js",
-        configContent: JS_CJS_CONFIG,
-        generatorPkgType: "commonjs"
-      },
-      {
-        label: "ESM project + .cjs config",
-        type: "module" as const,
-        configFile: "config.cjs",
-        configContent: JS_CJS_CONFIG,
-        generatorPkgType: undefined
-      },
-      {
-        label: 'ESM project + .mjs config ("type":"module")',
-        type: "module" as const,
-        configFile: "config.mjs",
-        configContent: JS_ESM_CONFIG,
-        generatorPkgType: undefined
-      },
-      {
-        label: "No type field + .mjs config",
-        type: undefined,
-        configFile: "config.mjs",
-        configContent: JS_ESM_CONFIG,
-        generatorPkgType: undefined
-      },
-      {
-        label: 'CJS project + .mts config ("type":"commonjs")',
-        type: "commonjs" as const,
-        configFile: "config.mts",
-        configContent: TS_CONFIG,
-        generatorPkgType: undefined
-      },
-      {
-        label: 'ESM project + .mts config ("type":"module")',
-        type: "module" as const,
-        configFile: "config.mts",
-        configContent: TS_CONFIG,
-        generatorPkgType: undefined
-      },
-      {
-        label:
-          'ESM project + .js ESM config ("type":"module", no gen dir override)',
-        type: "module" as const,
-        configFile: "config.js",
-        configContent: JS_ESM_CONFIG,
-        generatorPkgType: undefined
-      }
-    ])(
-      "loads $label and writes generated output",
-      async ({ label, type, configFile, configContent, generatorPkgType }) => {
-        const genName = label
-          .replace(/[^a-zA-Z0-9]+/g, "-")
-          .toLowerCase()
-          .substring(0, 40);
-        const projectDir = path.join(tmpDir, genName);
+  // Regression test for https://github.com/vercel/turborepo/issues/13909
+  it.concurrent("does not report a no-op append as a change", async () => {
+    const projectDir = path.join(tmpDir, "no-op-append");
+    createProject(projectDir, {
+      configFile: "config.ts",
+      configContent: TS_CONFIG_WITH_NO_OP_APPEND
+    });
+    fs.writeFileSync(path.join(projectDir, "target.txt"), "unchanged\n");
 
-        createProject(projectDir, {
-          type,
-          configFile,
-          configContent: configContent(genName),
-          generatorPkgType
-        });
+    const output = await runAsync(
+      [
+        "raw",
+        "run",
+        "--json",
+        JSON.stringify({
+          root: projectDir,
+          generator_name: "no-op-append"
+        })
+      ],
+      { cwd: projectDir }
+    );
 
-        await runAsync(
-          [
-            "raw",
-            "run",
-            "--json",
-            JSON.stringify({ root: projectDir, generator_name: genName })
-          ],
-          { cwd: projectDir }
-        );
-
-        const outFile = path.join(projectDir, "out", `${genName}.md`);
-        expect(fs.existsSync(outFile)).toBe(true);
-        expect(fs.readFileSync(outFile, "utf-8")).toContain(`# ${genName}`);
-      }
+    expect(output).toContain("Actions completed:");
+    expect(output).not.toContain("Changes made:");
+    expect(fs.readFileSync(path.join(projectDir, "target.txt"), "utf8")).toBe(
+      "unchanged\n"
     );
   });
+
+  // Regression test for https://github.com/vercel/turborepo/issues/13735
+  it.concurrent("uses independent bundles for concurrent invocations", async () => {
+    const projectDir = path.join(tmpDir, "concurrent-invocations");
+    createProject(projectDir, {
+      configFile: "config.ts",
+      configContent: TS_CONFIG_RECORDING_FILENAME
+    });
+
+    const outputs = ["first.txt", "second.txt"].map((file) =>
+      path.join(projectDir, file)
+    );
+    const args = [
+      "raw",
+      "run",
+      "--json",
+      JSON.stringify({ root: projectDir, generator_name: "race" })
+    ];
+
+    await Promise.all(
+      outputs.map((output) =>
+        runAsync(args, {
+          cwd: projectDir,
+          env: { ...process.env, TURBO_GEN_OUTPUT: output }
+        })
+      )
+    );
+
+    const bundlePaths = outputs.map((output) =>
+      fs.readFileSync(output, "utf8")
+    );
+    expect(bundlePaths[0]).not.toBe(bundlePaths[1]);
+    expect(bundlePaths.every((bundlePath) => !fs.existsSync(bundlePath))).toBe(
+      true
+    );
+  });
+
+  it.concurrent.each([
+    {
+      label: 'CJS project + .ts config ("type":"commonjs")',
+      type: "commonjs" as const,
+      configFile: "config.ts",
+      configContent: TS_CONFIG,
+      generatorPkgType: "commonjs"
+    },
+    {
+      label: 'ESM project + .ts config ("type":"module", gen has "commonjs")',
+      type: "module" as const,
+      configFile: "config.ts",
+      configContent: TS_CONFIG,
+      generatorPkgType: "commonjs"
+    },
+    {
+      label: "ESM project + .ts config (no generator package.json)",
+      type: "module" as const,
+      configFile: "config.ts",
+      configContent: TS_CONFIG,
+      generatorPkgType: undefined
+    },
+    {
+      label: "No type field + .js CJS config",
+      type: undefined,
+      configFile: "config.js",
+      configContent: JS_CJS_CONFIG,
+      generatorPkgType: undefined
+    },
+    {
+      label: "CJS project + .cjs config",
+      type: "commonjs" as const,
+      configFile: "config.cjs",
+      configContent: JS_CJS_CONFIG,
+      generatorPkgType: undefined
+    },
+    {
+      label: 'ESM project + .js CJS config (gen dir "commonjs")',
+      type: "module" as const,
+      configFile: "config.js",
+      configContent: JS_CJS_CONFIG,
+      generatorPkgType: "commonjs"
+    },
+    {
+      label: "ESM project + .cjs config",
+      type: "module" as const,
+      configFile: "config.cjs",
+      configContent: JS_CJS_CONFIG,
+      generatorPkgType: undefined
+    },
+    {
+      label: 'ESM project + .mjs config ("type":"module")',
+      type: "module" as const,
+      configFile: "config.mjs",
+      configContent: JS_ESM_CONFIG,
+      generatorPkgType: undefined
+    },
+    {
+      label: "No type field + .mjs config",
+      type: undefined,
+      configFile: "config.mjs",
+      configContent: JS_ESM_CONFIG,
+      generatorPkgType: undefined
+    },
+    {
+      label: 'CJS project + .mts config ("type":"commonjs")',
+      type: "commonjs" as const,
+      configFile: "config.mts",
+      configContent: TS_CONFIG,
+      generatorPkgType: undefined
+    },
+    {
+      label: 'ESM project + .mts config ("type":"module")',
+      type: "module" as const,
+      configFile: "config.mts",
+      configContent: TS_CONFIG,
+      generatorPkgType: undefined
+    },
+    {
+      label:
+        'ESM project + .js ESM config ("type":"module", no gen dir override)',
+      type: "module" as const,
+      configFile: "config.js",
+      configContent: JS_ESM_CONFIG,
+      generatorPkgType: undefined
+    }
+  ])(
+    "$label loads the generator and runs actions",
+    async ({ label, type, configFile, configContent, generatorPkgType }) => {
+      const genName = label
+        .replace(/[^a-zA-Z0-9]+/g, "-")
+        .toLowerCase()
+        .substring(0, 40);
+      const projectDir = path.join(tmpDir, genName);
+
+      createProject(projectDir, {
+        type,
+        configFile,
+        configContent: configContent(genName),
+        generatorPkgType
+      });
+
+      await runAsync(
+        [
+          "raw",
+          "run",
+          "--json",
+          JSON.stringify({ root: projectDir, generator_name: genName })
+        ],
+        { cwd: projectDir }
+      );
+
+      const outFile = path.join(projectDir, "out", `${genName}.md`);
+      expect(fs.existsSync(outFile)).toBe(true);
+      expect(fs.readFileSync(outFile, "utf-8")).toContain(`# ${genName}`);
+    }
+  );
 
   describe("config module resolution", () => {
     // Regression test for https://github.com/vercel/turborepo/issues/11855
