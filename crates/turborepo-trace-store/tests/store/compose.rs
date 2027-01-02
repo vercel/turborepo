@@ -6,10 +6,23 @@ use std::{
     sync::Arc,
 };
 
-use proptest::prelude::*;
+use proptest::{prelude::*, test_runner::contextualize_config};
 use turborepo_trace_core::Language;
 use turborepo_trace_graph::{Engine, GraphView};
 use turborepo_trace_store::{Externals, Graph, GraphOptions, build};
+
+const DEFAULT_CASES: u32 = 8;
+const EXTENDED_CASES: u32 = 64;
+const DEFAULT_MIXED_CASES: u32 = 6;
+const EXTENDED_MIXED_CASES: u32 = 48;
+
+fn proptest_config(cases: u32) -> ProptestConfig {
+    contextualize_config(ProptestConfig {
+        cases,
+        source_file: Some(file!()),
+        ..ProptestConfig::default()
+    })
+}
 
 fn langs() -> Vec<Arc<dyn Language>> {
     vec![Arc::new(turborepo_trace_lang_js::JsLanguage)]
@@ -424,35 +437,50 @@ fn apply(r: &Path, e: &Edit) {
     }
 }
 
+fn check_composed_equals_fresh(edits: &[Edit]) -> Result<(), proptest::test_runner::TestCaseError> {
+    let t = fixture();
+    let r = canonical(t.path());
+    let out = r.join(".turbotrace");
+    build(&opts(&r, &out, Externals::Stop), &langs()).unwrap();
+    for e in edits {
+        apply(&r, e);
+        build(&opts(&r, &out, Externals::Stop), &langs()).unwrap();
+        let fresh = tempfile::tempdir().unwrap();
+        build(&opts(&r, fresh.path(), Externals::Stop), &langs()).unwrap();
+        let (inc_json, inc_keys) = export(&out);
+        let (fresh_json, fresh_keys) = export(fresh.path());
+        if inc_json != fresh_json {
+            let diff: Vec<String> = inc_json
+                .lines()
+                .zip(fresh_json.lines())
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .take(6)
+                .map(|(i, (a, b))| format!("{i}: incremental {a} | fresh {b}"))
+                .collect();
+            prop_assert!(false, "graph differs after {:?}:\n{}", e, diff.join("\n"));
+        }
+        prop_assert_eq!(inc_keys, fresh_keys, "after {:?}", e);
+    }
+    Ok(())
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 24, ..ProptestConfig::default() })]
+    #![proptest_config(proptest_config(DEFAULT_CASES))]
 
     #[test]
     fn composed_equals_fresh(edits in proptest::collection::vec(edit(), 1..5)) {
-        let t = fixture();
-        let r = canonical(t.path());
-        let out = r.join(".turbotrace");
-        build(&opts(&r, &out, Externals::Stop), &langs()).unwrap();
-        for e in &edits {
-            apply(&r, e);
-            build(&opts(&r, &out, Externals::Stop), &langs()).unwrap();
-            let fresh = tempfile::tempdir().unwrap();
-            build(&opts(&r, fresh.path(), Externals::Stop), &langs()).unwrap();
-            let (inc_json, inc_keys) = export(&out);
-            let (fresh_json, fresh_keys) = export(fresh.path());
-            if inc_json != fresh_json {
-                let diff: Vec<String> = inc_json
-                    .lines()
-                    .zip(fresh_json.lines())
-                    .enumerate()
-                    .filter(|(_, (a, b))| a != b)
-                    .take(6)
-                    .map(|(i, (a, b))| format!("{i}: incremental {a} | fresh {b}"))
-                    .collect();
-                prop_assert!(false, "graph differs after {:?}:\n{}", e, diff.join("\n"));
-            }
-            prop_assert_eq!(inc_keys, fresh_keys, "after {:?}", e);
-        }
+        check_composed_equals_fresh(&edits)?;
+    }
+}
+
+proptest! {
+    #![proptest_config(proptest_config(EXTENDED_CASES))]
+
+    #[test]
+    #[ignore = "extended trace-store sweep"]
+    fn composed_equals_fresh_extended(edits in proptest::collection::vec(edit(), 1..5)) {
+        check_composed_equals_fresh(&edits)?;
     }
 }
 
@@ -835,42 +863,54 @@ fn apply_mixed(m: &Mixed, e: &MixedEdit) {
     }
 }
 
-fn mixed_cases() -> u32 {
-    std::env::var("TURBO_TRACE_DEBUG_MIXED_CASES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(12)
+fn check_mixed_composed_equals_fresh(
+    edits: &[MixedEdit],
+) -> Result<(), proptest::test_runner::TestCaseError> {
+    let m = mixed();
+    let out = m.repo.join(".turbotrace");
+    let langs = m.langs();
+    build(&opts(&m.repo, &out, Externals::Stop), &langs).unwrap();
+    for e in edits {
+        apply_mixed(&m, e);
+        build(&opts(&m.repo, &out, Externals::Stop), &m.langs()).unwrap();
+        let fresh = tempfile::tempdir().unwrap();
+        build(&opts(&m.repo, fresh.path(), Externals::Stop), &m.langs()).unwrap();
+        let (inc_json, inc_keys) = export(&out);
+        let (fresh_json, fresh_keys) = export(fresh.path());
+        if inc_json != fresh_json {
+            let diff: Vec<String> = inc_json
+                .lines()
+                .zip(fresh_json.lines())
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .take(6)
+                .map(|(i, (a, b))| format!("{i}: incremental {a} | fresh {b}"))
+                .collect();
+            prop_assert!(false, "graph differs after {:?}:\n{}", e, diff.join("\n"));
+        }
+        prop_assert_eq!(inc_keys, fresh_keys, "after {:?}", e);
+    }
+    Ok(())
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: mixed_cases(), ..ProptestConfig::default() })]
+    #![proptest_config(proptest_config(DEFAULT_MIXED_CASES))]
 
     #[test]
     fn mixed_composed_equals_fresh(edits in proptest::collection::vec(mixed_edit(), 1..4)) {
-        let m = mixed();
-        let out = m.repo.join(".turbotrace");
-        let langs = m.langs();
-        build(&opts(&m.repo, &out, Externals::Stop), &langs).unwrap();
-        for e in &edits {
-            apply_mixed(&m, e);
-            build(&opts(&m.repo, &out, Externals::Stop), &m.langs()).unwrap();
-            let fresh = tempfile::tempdir().unwrap();
-            build(&opts(&m.repo, fresh.path(), Externals::Stop), &m.langs()).unwrap();
-            let (inc_json, inc_keys) = export(&out);
-            let (fresh_json, fresh_keys) = export(fresh.path());
-            if inc_json != fresh_json {
-                let diff: Vec<String> = inc_json
-                    .lines()
-                    .zip(fresh_json.lines())
-                    .enumerate()
-                    .filter(|(_, (a, b))| a != b)
-                    .take(6)
-                    .map(|(i, (a, b))| format!("{i}: incremental {a} | fresh {b}"))
-                    .collect();
-                prop_assert!(false, "graph differs after {:?}:\n{}", e, diff.join("\n"));
-            }
-            prop_assert_eq!(inc_keys, fresh_keys, "after {:?}", e);
-        }
+        check_mixed_composed_equals_fresh(&edits)?;
+    }
+}
+
+proptest! {
+    #![proptest_config(proptest_config(EXTENDED_MIXED_CASES))]
+
+    #[test]
+    #[ignore = "extended trace-store sweep"]
+    fn mixed_composed_equals_fresh_extended(
+        edits in proptest::collection::vec(mixed_edit(), 1..4),
+    ) {
+        check_mixed_composed_equals_fresh(&edits)?;
     }
 }
 
@@ -1295,23 +1335,42 @@ fn apply_step(r: &Path, s: &Step) {
     }
 }
 
+fn check_reused_composition_equals_fresh(
+    steps: &[Step],
+) -> Result<(), proptest::test_runner::TestCaseError> {
+    let t = mock_fixture();
+    let r = canonical(t.path());
+    let out = r.join(".turbotrace");
+    build(&opts(&r, &out, Externals::Stop), &langs()).unwrap();
+    open_warm(&out);
+    for (i, s) in steps.iter().enumerate() {
+        apply_step(&r, s);
+        build(&opts(&r, &out, Externals::Stop), &langs()).unwrap();
+        let reused = open_warm(&out);
+        if let Err(e) = same_as_fresh(&r, &out) {
+            prop_assert!(false, "step {i} {s:?} (reused: {reused}): {e}");
+        }
+    }
+    Ok(())
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
+    #![proptest_config(proptest_config(DEFAULT_CASES))]
 
     #[test]
     fn a_reused_composition_equals_a_fresh_one(steps in proptest::collection::vec(step(), 1..7)) {
-        let t = mock_fixture();
-        let r = canonical(t.path());
-        let out = r.join(".turbotrace");
-        build(&opts(&r, &out, Externals::Stop), &langs()).unwrap();
-        open_warm(&out);
-        for (i, s) in steps.iter().enumerate() {
-            apply_step(&r, s);
-            build(&opts(&r, &out, Externals::Stop), &langs()).unwrap();
-            let reused = open_warm(&out);
-            if let Err(e) = same_as_fresh(&r, &out) {
-                prop_assert!(false, "step {i} {s:?} (reused: {reused}): {e}");
-            }
-        }
+        check_reused_composition_equals_fresh(&steps)?;
+    }
+}
+
+proptest! {
+    #![proptest_config(proptest_config(EXTENDED_CASES))]
+
+    #[test]
+    #[ignore = "extended trace-store sweep"]
+    fn a_reused_composition_equals_a_fresh_one_extended(
+        steps in proptest::collection::vec(step(), 1..7),
+    ) {
+        check_reused_composition_equals_fresh(&steps)?;
     }
 }

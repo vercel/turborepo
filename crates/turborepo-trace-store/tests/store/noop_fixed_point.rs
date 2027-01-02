@@ -245,6 +245,10 @@ fn a_young_tree_converges_one_refresh_after_the_racy_window() {
         );
         let out = place.dir(&root);
         let first = rebuild(&root, &out);
+        // Real age boundary: production caches skip entries newer than
+        // `SystemTime::now() - RACY_WINDOW` without clock injection, and
+        // backdating disk mtimes would overwrite the fresh tree instead of
+        // testing natural aging past `RACY_WINDOW`.
         std::thread::sleep(
             turborepo_trace_store::hash::RACY_WINDOW + std::time::Duration::from_millis(200),
         );
