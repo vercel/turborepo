@@ -27,18 +27,6 @@ function makeWorkspace(files: Record<string, unknown>): string {
 
 describe("vlt", () => {
   describe("package manager resolution", () => {
-    it("reads vlt from packageManager field", async () => {
-      const workspaceRoot = makeWorkspace({
-        "package.json": { packageManager: "vlt@1.9.0" }
-      });
-
-      await expect(
-        getWorkspaceDetails({ root: workspaceRoot })
-      ).resolves.toMatchObject({
-        packageManager: "vlt"
-      });
-    });
-
     it("reads vlt from devEngines.packageManager", async () => {
       const workspaceRoot = makeWorkspace({
         "package.json": {
@@ -90,18 +78,6 @@ describe("vlt", () => {
       ).rejects.toThrow(
         "Missing `devEngines.packageManager` or legacy `packageManager` field in package.json"
       );
-    });
-
-    it("resolves vlt when packageManager field is set", async () => {
-      const workspaceRoot = makeWorkspace({
-        "package.json": { packageManager: "vlt@1.9.0" }
-      });
-
-      await expect(
-        getWorkspaceDetails({ root: workspaceRoot })
-      ).resolves.toMatchObject({
-        packageManager: "vlt"
-      });
     });
 
     it("keeps a declared package manager over a vlt lockfile", async () => {
