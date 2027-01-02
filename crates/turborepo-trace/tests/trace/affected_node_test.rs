@@ -88,7 +88,10 @@ fn run_harness(dir: &Path, args: &[&str]) -> String {
 }
 
 fn affected_lines(dir: &Path, args: &[&str]) -> BTreeSet<String> {
-    let mut words = vec!["affected", "--tests", "all"];
+    let mut words = vec!["affected"];
+    if !args.contains(&"--tests") {
+        words.extend_from_slice(&["--tests", "all"]);
+    }
     words.extend_from_slice(args);
     run_harness(dir, &words)
         .lines()
@@ -332,24 +335,10 @@ fn node_test_files_that_jest_also_claims_keep_the_task_of_their_run() {
         selected_with_frameworks(&doc, NODE_MUL).contains(&"jest".to_owned()),
         "{doc}"
     );
-    let math_pkg = doc["packages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["name"] == "math")
-        .unwrap();
+    let uncovered = uncovered_tasks(&doc);
     assert!(
-        math_pkg["tasks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|t| t["name"] == "test"
-                && t["runs"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|r| r["framework"] == "node-test")),
-        "{math_pkg}"
+        uncovered.contains_key("math#test"),
+        "expected math#test to be uncovered for --tests jest: {uncovered:?}"
     );
 }
 
