@@ -84,19 +84,24 @@ function readInvocations(logFile: string): RecordedInvocation[] {
   return records;
 }
 
+const restoredPathTests = new WeakSet<object>();
+
 function withIsolatedPath(
   t: { after: (fn: () => void) => void },
   entries: string[]
 ) {
-  const previousPath = process.env.PATH;
+  if (!restoredPathTests.has(t)) {
+    const originalPath = process.env.PATH;
+    restoredPathTests.add(t);
+    t.after(() => {
+      if (originalPath === undefined) {
+        delete process.env.PATH;
+      } else {
+        process.env.PATH = originalPath;
+      }
+    });
+  }
   process.env.PATH = entries.join(path.delimiter);
-  t.after(() => {
-    if (previousPath === undefined) {
-      delete process.env.PATH;
-    } else {
-      process.env.PATH = previousPath;
-    }
-  });
 }
 
 const createdTempDirs: string[] = [];

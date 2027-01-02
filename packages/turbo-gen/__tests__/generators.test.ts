@@ -121,7 +121,9 @@ describe("workspace generators", () => {
   let originalCwd: string;
 
   beforeAll(() => {
-    tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "turbo-gen-generators-"));
+    tmpRoot = fs.realpathSync(
+      fs.mkdtempSync(path.join(os.tmpdir(), "turbo-gen-generators-"))
+    );
   });
 
   beforeEach(() => {
