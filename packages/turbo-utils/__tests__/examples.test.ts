@@ -46,6 +46,44 @@ const actualFs = jest.requireActual<typeof import("node:fs")>("node:fs");
 const mockExecFileSync = jest.mocked(execFileSync);
 const mockRmSync = jest.mocked(rmSync);
 
+function createMockTarballBody(
+  sourceDir: string,
+  files: Array<{
+    path: string;
+    content?: string;
+    type?: "file" | "directory";
+  }>
+): ReadableStream<Uint8Array> {
+  const tarSourceDir = join(sourceDir, "tarroot");
+  mkdirSync(tarSourceDir, { recursive: true });
+
+  for (const file of files) {
+    const fullPath = join(tarSourceDir, file.path);
+    if (file.type === "directory") {
+      mkdirSync(fullPath, { recursive: true });
+    } else {
+      mkdirSync(join(fullPath, ".."), { recursive: true });
+      writeFileSync(fullPath, file.content ?? "");
+    }
+  }
+
+  const passThrough = new PassThrough();
+
+  tar
+    .create(
+      {
+        gzip: true,
+        cwd: sourceDir
+      },
+      ["tarroot"]
+    )
+    .pipe(passThrough);
+
+  return Readable.toWeb(
+    Readable.from(passThrough)
+  ) as ReadableStream<Uint8Array>;
+}
+
 describe("examples", () => {
   const originalFetch = global.fetch;
 
@@ -269,6 +307,18 @@ describe("examples", () => {
         "https://codeload.github.com/vercel/turborepo/tar.gz/main",
         expect.any(Object)
       );
+    });
+
+    it("rejects invalid example names without invoking Git or writing files", async () => {
+      for (const invalidName of ["", "../evil", "foo/bar", "bad name"]) {
+        await expect(
+          downloadAndExtractExample(root, invalidName)
+        ).rejects.toThrow("Invalid example name");
+      }
+
+      expect(mockExecFileSync).not.toHaveBeenCalled();
+      expect(global.fetch).not.toHaveBeenCalled();
+      expect(readdirSync(root)).toEqual([]);
     });
 
     it("falls back when the temporary directory cannot be removed", async () => {
@@ -713,47 +763,15 @@ describe("examples", () => {
       rmSync(baseDir, { recursive: true, force: true });
     });
 
-    async function createMockTarballBody(
-      files: Array<{
-        path: string;
-        content?: string;
-        type?: "file" | "directory";
-      }>
-    ): Promise<ReadableStream<Uint8Array>> {
-      const tarSourceDir = join(sourceDir, "tarroot");
-      mkdirSync(tarSourceDir, { recursive: true });
-
-      for (const file of files) {
-        const fullPath = join(tarSourceDir, file.path);
-        if (file.type === "directory") {
-          mkdirSync(fullPath, { recursive: true });
-        } else {
-          mkdirSync(join(fullPath, ".."), { recursive: true });
-          writeFileSync(fullPath, file.content ?? "");
-        }
-      }
-
-      const passThrough = new PassThrough();
-
-      tar
-        .create(
-          {
-            gzip: true,
-            cwd: sourceDir
-          },
-          ["tarroot"]
-        )
-        .pipe(passThrough);
-
-      const nodeReadable = Readable.from(passThrough);
-      return Readable.toWeb(nodeReadable) as ReadableStream<Uint8Array>;
-    }
-
-    it("extracts files from a tarball successfully", async () => {
-      const mockBody = await createMockTarballBody([
+    it("extracts files and nested directories from a tarball successfully", async () => {
+      const mockBody = createMockTarballBody(sourceDir, [
         { path: "file.txt", content: "Hello World" },
         { path: "subdir", type: "directory" },
-        { path: "subdir/nested.txt", content: "Nested content" }
+        { path: "subdir/nested.txt", content: "Nested content" },
+        { path: "a", type: "directory" },
+        { path: "a/b", type: "directory" },
+        { path: "a/b/c", type: "directory" },
+        { path: "a/b/c/deep.txt", content: "Deep file" }
       ]);
 
       global.fetch = jest.fn(() =>
@@ -778,6 +796,9 @@ describe("examples", () => {
       expect(readFileSync(join(testDir, "subdir", "nested.txt"), "utf-8")).toBe(
         "Nested content"
       );
+      expect(
+        readFileSync(join(testDir, "a", "b", "c", "deep.txt"), "utf-8")
+      ).toBe("Deep file");
     });
 
     it("throws error on failed download (non-ok response)", async () => {
@@ -818,7 +839,7 @@ describe("examples", () => {
     });
 
     it("respects filter function", async () => {
-      const mockBody = await createMockTarballBody([
+      const mockBody = createMockTarballBody(sourceDir, [
         { path: "include.txt", content: "Included" },
         { path: "exclude.txt", content: "Excluded" }
       ]);
@@ -857,7 +878,7 @@ describe("examples", () => {
     });
 
     it("strips correct number of path components", async () => {
-      const mockBody = await createMockTarballBody([
+      const mockBody = createMockTarballBody(sourceDir, [
         { path: "examples", type: "directory" },
         { path: "examples/basic", type: "directory" },
         { path: "examples/basic/package.json", content: "{}" }
@@ -880,40 +901,12 @@ describe("examples", () => {
       expect(existsSync(join(testDir, "package.json"))).toBe(true);
     });
 
-    it("extracts nested directory structures correctly", async () => {
-      const mockBody = await createMockTarballBody([
-        { path: "a", type: "directory" },
-        { path: "a/b", type: "directory" },
-        { path: "a/b/c", type: "directory" },
-        { path: "a/b/c/deep.txt", content: "Deep file" }
-      ]);
-
-      global.fetch = jest.fn(() =>
-        Promise.resolve({
-          ok: true,
-          body: mockBody
-        } as Response)
-      ) as typeof fetch;
-
-      await streamingExtract({
-        url: "https://example.com/tarball.tar.gz",
-        root: testDir,
-        strip: 1,
-        filter: () => true
-      });
-
-      expect(existsSync(join(testDir, "a", "b", "c", "deep.txt"))).toBe(true);
-      expect(
-        readFileSync(join(testDir, "a", "b", "c", "deep.txt"), "utf-8")
-      ).toBe("Deep file");
-    });
-
     it("uses proxy agent when HTTPS_PROXY is set", async () => {
       const originalEnv = process.env.HTTPS_PROXY;
       process.env.HTTPS_PROXY = "http://proxy.example.com:8080";
 
       try {
-        const mockBody = await createMockTarballBody([
+        const mockBody = createMockTarballBody(sourceDir, [
           { path: "file.txt", content: "Hello" }
         ]);
 
@@ -958,7 +951,7 @@ describe("examples", () => {
       delete process.env.http_proxy;
 
       try {
-        const mockBody = await createMockTarballBody([
+        const mockBody = createMockTarballBody(sourceDir, [
           { path: "file.txt", content: "Hello" }
         ]);
 
@@ -999,7 +992,7 @@ describe("examples", () => {
       process.env.GITHUB_TOKEN = "test_fake_token_streaming";
 
       try {
-        const mockBody = await createMockTarballBody([
+        const mockBody = createMockTarballBody(sourceDir, [
           { path: "file.txt", content: "Hello" }
         ]);
 
@@ -1063,45 +1056,8 @@ describe("examples", () => {
       );
     }
 
-    async function createMockTarballBody(
-      files: Array<{
-        path: string;
-        content?: string;
-        type?: "file" | "directory";
-      }>
-    ): Promise<ReadableStream<Uint8Array>> {
-      const tarSourceDir = join(sourceDir, "tarroot");
-      mkdirSync(tarSourceDir, { recursive: true });
-
-      for (const file of files) {
-        const fullPath = join(tarSourceDir, file.path);
-        if (file.type === "directory") {
-          mkdirSync(fullPath, { recursive: true });
-        } else {
-          mkdirSync(join(fullPath, ".."), { recursive: true });
-          writeFileSync(fullPath, file.content ?? "");
-        }
-      }
-
-      const passThrough = new PassThrough();
-
-      tar
-        .create(
-          {
-            gzip: true,
-            cwd: sourceDir
-          },
-          ["tarroot"]
-        )
-        .pipe(passThrough);
-
-      return Readable.toWeb(
-        Readable.from(passThrough)
-      ) as ReadableStream<Uint8Array>;
-    }
-
     it("streams the archive to disk and extracts the selected directory", async () => {
-      const mockBody = await createMockTarballBody([
+      const mockBody = createMockTarballBody(sourceDir, [
         { path: "examples/basic", type: "directory" },
         { path: "examples/basic/package.json", content: "{}" },
         { path: "examples/basic/README.md", content: "# Example" },
@@ -1132,7 +1088,7 @@ describe("examples", () => {
     });
 
     it("extracts the whole repository when no file path is selected", async () => {
-      const mockBody = await createMockTarballBody([
+      const mockBody = createMockTarballBody(sourceDir, [
         { path: "file.txt", content: "Hello World" },
         { path: "subdir", type: "directory" },
         { path: "subdir/nested.txt", content: "Nested content" }
