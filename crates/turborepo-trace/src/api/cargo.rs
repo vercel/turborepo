@@ -55,6 +55,51 @@ pub struct CargoSelection {
     pub features: BTreeSet<String>,
 }
 
+impl CargoSelection {
+    /// Cargo flags before `--` that narrow the workspace test invocation for
+    /// `crates`. Shared between same-revision parity verification and CLI
+    /// execution so both inspect the exact same Cargo command.
+    pub fn cargo_args(&self, crates: &BTreeSet<String>) -> Vec<String> {
+        if self.packages.is_empty() {
+            return Vec::new();
+        }
+        let mut args: Vec<_> = crates
+            .iter()
+            .filter(|name| !self.packages.contains_key(*name))
+            .flat_map(|name| ["--exclude".to_owned(), name.clone()])
+            .collect();
+        if !args.is_empty() {
+            for feature in &self.features {
+                args.push(format!("--features={feature}"));
+            }
+        }
+        if self
+            .packages
+            .values()
+            .all(|tests| matches!(tests, CargoTests::Integration(_)))
+        {
+            let names: BTreeSet<&String> = self
+                .packages
+                .values()
+                .flat_map(|tests| match tests {
+                    CargoTests::Integration(names) => names.iter(),
+                    _ => unreachable!(),
+                })
+                .collect();
+            for name in names {
+                args.extend(["--test".to_owned(), name.clone()]);
+            }
+        } else if self
+            .packages
+            .values()
+            .all(|tests| matches!(tests, CargoTests::Library { doctests: false }))
+        {
+            args.push("--lib".to_owned());
+        }
+        args
+    }
+}
+
 /// `None` leaves the inferred `cargo test --workspace --locked` unchanged.
 /// Join Cargo's opaque package IDs to the workspace's existing metadata.
 pub fn affected_cargo_packages(
@@ -117,6 +162,12 @@ pub fn affected_cargo_packages(
             selected.insert(name, CargoTests::Package);
         }
     }
+    let eligible: BTreeSet<String> = members
+        .values()
+        .filter(|name| !excluded.iter().any(|excluded| excluded == *name))
+        .cloned()
+        .collect();
+    selected.retain(|name, _| eligible.contains(name));
     let features = plan
         .features
         .into_iter()
@@ -128,13 +179,44 @@ pub fn affected_cargo_packages(
                 .map(move |feature| format!("{package}/{feature}"))
         })
         .collect();
-    Ok(Some(CargoSelection {
+    let selection = CargoSelection {
         skip_exact: doc.skip_exact,
         harness_names: doc.harness_names,
         source_only: doc.source_only,
         packages: selected,
         features,
-    }))
+    };
+    let proposed_args = selection.cargo_args(&eligible);
+    if !proposed_args.is_empty() {
+        let Ok(proposed) = UnitGraph::load_with_args(
+            &plan.cargo_root,
+            &plan.cargo_root.join("Cargo.toml"),
+            &plan.probe_env,
+            &plan.excluded,
+            &proposed_args,
+        ) else {
+            tracing::debug!(
+                args = ?proposed_args,
+                "same-revision Cargo unit-graph proof unavailable; keeping full build"
+            );
+            return Ok(None);
+        };
+        if let Err(mismatch) = parity::verify(
+            &plan.graph,
+            &proposed,
+            &plan.cargo_root,
+            members,
+            &selection,
+        ) {
+            tracing::debug!(
+                args = ?proposed_args,
+                reason = %mismatch,
+                "same-revision Cargo unit-graph parity mismatch; keeping full build"
+            );
+            return Ok(None);
+        }
+    }
+    Ok(Some(selection))
 }
 
 #[derive(Deserialize)]
@@ -148,6 +230,10 @@ struct UnitGraph {
 struct Unit {
     pkg_id: String,
     target: Target,
+    #[serde(default)]
+    profile: Option<serde_json::Value>,
+    #[serde(default)]
+    platform: Option<String>,
     mode: String,
     dependencies: Vec<Dependency>,
     features: BTreeSet<String>,
@@ -157,6 +243,16 @@ struct Unit {
 struct Target {
     name: String,
     kind: Vec<String>,
+    #[serde(default)]
+    crate_types: Vec<String>,
+    #[serde(default)]
+    edition: Option<String>,
+    #[serde(default)]
+    doc: Option<bool>,
+    #[serde(default)]
+    doctest: Option<bool>,
+    #[serde(default)]
+    test: Option<bool>,
     #[serde(default, rename = "required-features")]
     required_features: Vec<String>,
     src_path: String,
@@ -165,9 +261,14 @@ struct Target {
 #[derive(Deserialize)]
 struct Dependency {
     index: usize,
-    #[cfg(feature = "rust")]
     #[serde(default)]
     extern_crate_name: Option<String>,
+    #[serde(default)]
+    public: bool,
+    #[serde(default)]
+    noprelude: bool,
+    #[serde(default)]
+    nounused: bool,
 }
 
 struct TestRoot {
@@ -193,6 +294,7 @@ struct MetadataPackage {
 
 #[cfg(feature = "rust")]
 mod base;
+mod parity;
 
 fn cargo_relative<'a>(src: &'a Path, root: &Path) -> Option<&'a Path> {
     src.strip_prefix(root)
@@ -207,6 +309,16 @@ impl UnitGraph {
         probe_env: &ProbeEnv,
         excluded: &[String],
     ) -> anyhow::Result<Self> {
+        Self::load_with_args(root, manifest, probe_env, excluded, &[])
+    }
+
+    fn load_with_args(
+        root: &Path,
+        manifest: &Path,
+        probe_env: &ProbeEnv,
+        excluded: &[String],
+        extra_args: &[String],
+    ) -> anyhow::Result<Self> {
         let mut command = probe_env.command("cargo", root);
         command.current_dir(root).args([
             "test",
@@ -220,6 +332,7 @@ impl UnitGraph {
         for name in excluded {
             command.arg("--exclude").arg(name);
         }
+        command.args(extra_args);
         let output = command
             .arg("--manifest-path")
             .arg(manifest)
@@ -241,11 +354,8 @@ impl UnitGraph {
 }
 
 pub(crate) struct TestPlan {
-    #[cfg(feature = "rust")]
     cargo_root: PathBuf,
-    #[cfg(feature = "rust")]
     graph: UnitGraph,
-    #[cfg(feature = "rust")]
     pub(crate) probe_env: ProbeEnv,
     roots: HashMap<String, Vec<TestRoot>>,
     features: BTreeMap<String, BTreeSet<String>>,
@@ -430,11 +540,8 @@ impl TestPlan {
             }
         }
         Ok(Self {
-            #[cfg(feature = "rust")]
             cargo_root: root.to_owned(),
-            #[cfg(feature = "rust")]
             graph,
-            #[cfg(feature = "rust")]
             probe_env: probe_env.clone(),
             roots,
             deps,
