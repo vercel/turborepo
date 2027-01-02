@@ -1,13 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
-mod common;
-
-use common::graph;
 use turborepo_trace_graph::{
     Engine, GraphView, MemGraph,
     json::JsonError,
     output::{self, Format, OutputOptions},
 };
+
+use super::common::graph;
 
 fn render(g: &MemGraph, src: &str, format: Format, edges: bool) -> String {
     let e = Engine::new(g);

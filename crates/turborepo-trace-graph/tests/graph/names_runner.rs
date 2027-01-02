@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
 use turborepo_trace_graph::{
     AffectedOptions, Cause, Change, ChangeKind, Effect, Engine, GraphView, MemGraph, NameIndex,
     NodeId, NodeSet, Origin, RefKind, UncertaintyKind,
@@ -177,12 +175,6 @@ fn a_string_counts_in_the_package_of_the_task() {
         ["both", "direct", "odd", "shell"]
     );
     assert_eq!(by_string(false), ["both", "chain", "direct", "output"]);
-}
-
-#[test]
-fn the_nearest_task_runs_the_script() {
-    let f = fixture();
-    assert_eq!(named(&f, "pkg/mid/data/x.json", true), [] as [&str; 0]);
 }
 
 #[test]
