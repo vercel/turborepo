@@ -252,16 +252,6 @@ mod tests {
     }
 
     #[test]
-    fn bare_lf_is_normalized_by_caller_and_renders_on_new_line() {
-        let mut parser = Parser::try_new(5, 20, 0).expect("parser");
-        parser.process(b"hello\r\nworld");
-        let formatted = parser.format_screen_vt().expect("format screen");
-        let output = String::from_utf8_lossy(&formatted);
-        assert!(output.contains("hello"));
-        assert!(output.contains("world"));
-    }
-
-    #[test]
     fn zero_scrollback_disables_history() {
         let mut parser = Parser::try_new(2, 20, 0).expect("parser");
         assert_eq!(parser.size().expect("size"), (2, 20));
@@ -304,11 +294,38 @@ mod tests {
     }
 
     #[test]
-    fn resize_reflows_existing_output() {
-        let mut parser = Parser::try_new(5, 10, 0).expect("parser");
+    fn resize_reflows_wrapped_lines_and_reset_clears_history() {
+        let mut parser = Parser::try_new(5, 10, 16).expect("parser");
         parser.process(b"hello world");
-        parser.resize(5, 20).expect("resize");
+
+        let wrapped = format_plain(&parser);
+        assert_eq!(wrapped, "hello worl\nd");
+
+        parser.resize(5, 20).expect("widen");
         assert_eq!(parser.size().expect("size"), (5, 20));
+        assert_eq!(format_plain(&parser), "hello world");
+
+        parser.resize(5, 6).expect("narrow");
+        assert_eq!(parser.size().expect("size"), (5, 6));
+        assert_eq!(format_plain(&parser), "hello\nworld");
+
+        parser.process(b"\r\nl1\r\nl2\r\nl3\r\nl4\r\nl5");
+        assert!(parser.terminal.scrollback_rows().expect("scrollback") > 0);
+
+        parser.reset();
+        assert_eq!(parser.terminal.scrollback_rows().expect("scrollback"), 0);
+        assert_eq!(format_plain(&parser), "");
+    }
+
+    fn format_plain(parser: &Parser) -> String {
+        let mut formatter = Formatter::new(&parser.terminal).expect("formatter");
+        formatter
+            .set_format(Format::Plain)
+            .expect("plain")
+            .set_trim(true)
+            .expect("trim");
+        let bytes = formatter.format_alloc(None).expect("format");
+        String::from_utf8(bytes.to_vec()).expect("utf8")
     }
 }
 

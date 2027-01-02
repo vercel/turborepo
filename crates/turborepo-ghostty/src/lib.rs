@@ -8,6 +8,8 @@
 pub use libghostty_vt::{RenderState, Terminal};
 
 mod convert;
+#[cfg(test)]
+mod frame_tests;
 mod parser;
 mod widget;
 
