@@ -8,6 +8,7 @@
         "ENABLE_EXPERIMENTAL_COREPACK",
         "OG_IMAGE_SECRET"
       ],
+      "passThroughEnv": ["GITHUB_TOKEN", "GH_TOKEN"],
       "inputs": ["$TURBO_DEFAULT$", "content/**"],
       "outputs": [".next/**", "!.next/cache/**", "!.next/dev/**"],
       "dependsOn": ["^build", "schema", "collect-examples-data"]
