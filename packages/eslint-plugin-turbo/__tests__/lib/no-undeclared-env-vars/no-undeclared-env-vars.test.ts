@@ -136,6 +136,8 @@ const SUITES: ReadonlyArray<RuleSuite> = [
       },
       { code: "const getEnv = (key) => $ENV[key];", errors: [] },
       { code: "function getEnv(key) { return $ENV[key]; }", errors: [] },
+      { code: "const { TASK_ENV_KEY } = $ENV ?? {};", errors: [] },
+      { code: "const value = $ENV[`TASK_ENV_KEY`];", errors: [] },
       {
         code: "for (let x of ['ONE', 'TWO', 'THREE']) { console.log($ENV[x]); }",
         errors: []
@@ -156,6 +158,11 @@ const SUITES: ReadonlyArray<RuleSuite> = [
         errors: [undeclared("NODE_OPTIONS"), undeclared("DEFAULT_TZ")]
       },
       { code: "let { X } = $ENV;", errors: [undeclared("X")] },
+      {
+        code: "const { X, Y } = $ENV ?? {};",
+        errors: [undeclared("X"), undeclared("Y")]
+      },
+      { code: "const value = $ENV[`X`];", errors: [undeclared("X")] },
       {
         code: "const { X, Y, Z } = $ENV;",
         errors: [undeclared("X"), undeclared("Y"), undeclared("Z")]

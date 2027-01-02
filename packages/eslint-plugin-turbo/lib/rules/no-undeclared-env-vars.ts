@@ -407,6 +407,38 @@ function create(context: RuleContextWithOptions): Rule.RuleListener {
     );
   };
 
+  // Destructuring can wrap the env object, as in
+  // `const { FOO } = process.env ?? {}`. Walk through those wrappers to
+  // find the object pattern being destructured, if any.
+  const destructuredPattern = (
+    node: MemberExpression & Rule.NodeParentExtension
+  ) => {
+    let current: Rule.Node | undefined = node.parent;
+    while (
+      current &&
+      (current.type === "LogicalExpression" ||
+        current.type === "ConditionalExpression" ||
+        current.type === "TSAsExpression" ||
+        current.type === "TSSatisfiesExpression" ||
+        current.type === "TSNonNullExpression")
+    ) {
+      current = current.parent;
+    }
+    if (
+      current?.type === "VariableDeclarator" &&
+      current.id.type === "ObjectPattern"
+    ) {
+      return current.id;
+    }
+    if (
+      current?.type === "AssignmentExpression" &&
+      current.left.type === "ObjectPattern"
+    ) {
+      return current.left;
+    }
+    return undefined;
+  };
+
   return {
     MemberExpression(node) {
       if (
@@ -414,9 +446,9 @@ function create(context: RuleContextWithOptions): Rule.RuleListener {
         !isWrite(node.parent)
       ) {
         if (!isComputed(node)) {
-          if ("id" in node.parent && node.parent.id?.type === "ObjectPattern") {
-            const values = node.parent.id.properties.values();
-            for (const item of Array.from(values)) {
+          const pattern = destructuredPattern(node);
+          if (pattern) {
+            for (const item of pattern.properties) {
               if ("key" in item && "name" in item.key) {
                 checkKey(node.parent, item.key.name);
               }
@@ -427,12 +459,22 @@ function create(context: RuleContextWithOptions): Rule.RuleListener {
           ) {
             checkKey(node.parent, node.parent.property.name);
           }
-        } else if (
-          "property" in node.parent &&
-          node.parent.property.type === "Literal" &&
-          typeof node.parent.property.value === "string"
-        ) {
-          checkKey(node.parent, node.parent.property.value);
+        } else if ("property" in node.parent) {
+          const property = node.parent.property;
+          if (
+            property.type === "Literal" &&
+            typeof property.value === "string"
+          ) {
+            checkKey(node.parent, property.value);
+          } else if (
+            property.type === "TemplateLiteral" &&
+            property.expressions.length === 0
+          ) {
+            checkKey(
+              node.parent,
+              property.quasis[0]?.value.cooked ?? undefined
+            );
+          }
         }
       }
     }
