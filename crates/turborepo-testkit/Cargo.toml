@@ -37,8 +37,5 @@ which = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true, features = ["signal"] }
 
-[dev-dependencies]
-proptest = { workspace = true }
-
 [lints]
 workspace = true

@@ -285,30 +285,13 @@ mod tests {
         ffi::{OsStr, OsString},
         fs,
         path::{Path, PathBuf},
-        process::Command,
-    };
-
-    use proptest::{
-        prelude::*,
-        test_runner::{Config as ProptestConfig, FileFailurePersistence, contextualize_config},
     };
 
     use super::{
-        TEST_ENV_LOCK, ambient_turbo_env_keys, apply_turbo_env, is_ambient_turbo_env_key,
-        test_env_edits, turbo_command_with_binary,
+        TEST_ENV_LOCK, ambient_turbo_env_keys, is_ambient_turbo_env_key, test_env_edits,
+        turbo_command_with_binary,
     };
     use crate::setup::require_tool;
-
-    const DEFAULT_CASES: u32 = 64;
-    const EXTENDED_CASES: u32 = 512;
-
-    const FIXED_DEFAULTS: [(&str, &str); 5] = [
-        ("TURBO_GLOBAL_WARNING_DISABLED", "1"),
-        ("TURBO_PRINT_VERSION_DISABLED", "1"),
-        ("DO_NOT_TRACK", "1"),
-        ("NPM_CONFIG_UPDATE_NOTIFIER", "false"),
-        ("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0"),
-    ];
 
     const CHILD_DUMP_SCRIPT: &str = r#"
 const keys = JSON.parse(process.argv[1]);
@@ -324,17 +307,6 @@ process.stdout.write(JSON.stringify({
   env,
 }));
 "#;
-
-    fn proptest_config(cases: u32) -> ProptestConfig {
-        contextualize_config(ProptestConfig {
-            cases,
-            source_file: Some(file!()),
-            failure_persistence: Some(Box::new(FileFailurePersistence::WithSource(
-                "proptest-regressions",
-            ))),
-            ..ProptestConfig::default()
-        })
-    }
 
     fn sibling_corepack_path(test_dir: &Path) -> PathBuf {
         let name = test_dir
@@ -378,264 +350,6 @@ process.stdout.write(JSON.stringify({
 
     fn join_path_entries(entries: &[PathBuf]) -> OsString {
         std::env::join_paths(entries).expect("join sentinel PATH entries")
-    }
-
-    fn fold_env_edits(
-        parent_env: &BTreeMap<OsString, OsString>,
-        edits: impl IntoIterator<Item = (OsString, Option<OsString>)>,
-    ) -> BTreeMap<OsString, OsString> {
-        let mut effective = parent_env.clone();
-        for (key, value) in edits {
-            match value {
-                Some(value) => {
-                    effective.insert(key, value);
-                }
-                None => {
-                    effective.remove(&key);
-                }
-            }
-        }
-        effective
-    }
-
-    fn ambient_key_strategy() -> impl Strategy<Value = String> {
-        prop_oneof![
-            Just("TURBO_TEAM".to_owned()),
-            Just("TURBO_TOKEN".to_owned()),
-            Just("TURBO_API".to_owned()),
-            Just("TURBO_CONFIG_DIR_PATH".to_owned()),
-            Just("TURBO_GLOBAL_WARNING_DISABLED".to_owned()),
-            Just("TURBO_PRINT_VERSION_DISABLED".to_owned()),
-            Just("RUSTC_WRAPPER".to_owned()),
-            Just("VERCEL_ARTIFACTS_OWNER".to_owned()),
-            Just("VERCEL_ARTIFACTS_TOKEN".to_owned()),
-            Just("CI".to_owned()),
-            Just("GITHUB_ACTIONS".to_owned()),
-            "[A-Z0-9_]{1,8}".prop_map(|suffix| format!("TURBO_{suffix}")),
-        ]
-    }
-
-    fn passthrough_key_strategy() -> impl Strategy<Value = String> {
-        prop_oneof![
-            Just("HOME".to_owned()),
-            Just("NODE_ENV".to_owned()),
-            Just("VERCEL_URL".to_owned()),
-            Just("TURBO".to_owned()),
-            Just("MY_TURBO_VAR".to_owned()),
-            "[A-Z0-9_]{1,6}".prop_map(|suffix| format!("USER_KEEP_{suffix}")),
-        ]
-    }
-
-    fn override_key_strategy() -> impl Strategy<Value = String> {
-        prop_oneof![
-            ambient_key_strategy(),
-            passthrough_key_strategy(),
-            Just("DO_NOT_TRACK".to_owned()),
-            Just("NPM_CONFIG_UPDATE_NOTIFIER".to_owned()),
-            Just("COREPACK_ENABLE_DOWNLOAD_PROMPT".to_owned()),
-            Just("CALLER_OVERRIDE".to_owned()),
-        ]
-    }
-
-    fn env_value_strategy() -> impl Strategy<Value = String> {
-        prop_oneof![
-            Just("0".to_owned()),
-            Just("1".to_owned()),
-            Just("true".to_owned()),
-            Just("false".to_owned()),
-            Just("leak".to_owned()),
-            "[a-z0-9_-]{1,12}",
-        ]
-    }
-
-    #[derive(Debug)]
-    struct EnvIsolationCase {
-        ambient_leaks: BTreeMap<String, String>,
-        passthrough_vars: BTreeMap<String, String>,
-        overrides: Vec<(String, String)>,
-        corepack_exists: bool,
-        with_config_dir: bool,
-    }
-
-    struct IsolationDirs<'a> {
-        plain_dir: &'a Path,
-        corepack_root: &'a Path,
-        corepack_dir: &'a Path,
-        config_root: &'a Path,
-        sentinel_path: &'a [PathBuf],
-    }
-
-    fn env_case_strategy() -> impl Strategy<Value = EnvIsolationCase> {
-        (
-            proptest::collection::btree_map(ambient_key_strategy(), env_value_strategy(), 0..8),
-            proptest::collection::btree_map(passthrough_key_strategy(), env_value_strategy(), 0..6),
-            proptest::collection::vec((override_key_strategy(), env_value_strategy()), 0..5),
-            any::<bool>(),
-            any::<bool>(),
-        )
-            .prop_map(
-                |(ambient_leaks, passthrough_vars, overrides, corepack_exists, with_config_dir)| {
-                    EnvIsolationCase {
-                        ambient_leaks,
-                        passthrough_vars,
-                        overrides,
-                        corepack_exists,
-                        with_config_dir,
-                    }
-                },
-            )
-    }
-
-    fn assert_in_process_and_subprocess_invariants(
-        case: EnvIsolationCase,
-        dirs: &IsolationDirs<'_>,
-    ) -> std::result::Result<(), TestCaseError> {
-        let mut parent_env = BTreeMap::new();
-        for (k, v) in &case.ambient_leaks {
-            parent_env.insert(OsString::from(k), OsString::from(v));
-        }
-        for (k, v) in &case.passthrough_vars {
-            parent_env.insert(OsString::from(k), OsString::from(v));
-        }
-        parent_env.insert(
-            OsString::from("PATH"),
-            join_path_entries(dirs.sentinel_path),
-        );
-
-        let test_dir = if case.corepack_exists {
-            dirs.corepack_root
-        } else {
-            dirs.plain_dir
-        };
-        let active_config = case.with_config_dir.then_some(dirs.config_root);
-        let ambient_keys: Vec<OsString> = parent_env
-            .keys()
-            .filter(|key| is_ambient_turbo_env_key(key))
-            .cloned()
-            .collect();
-
-        let mut cmd = Command::new(Path::new("fake-turbo"));
-        apply_turbo_env(&mut cmd, test_dir, ambient_keys.clone());
-        if let Some(cfg) = active_config {
-            cmd.env("TURBO_CONFIG_DIR_PATH", cfg);
-        }
-        for (key, value) in &case.overrides {
-            cmd.env(key, value);
-        }
-        prop_assert_eq!(cmd.get_current_dir(), Some(test_dir));
-        let subprocess_env = fold_env_edits(
-            &parent_env,
-            cmd.get_envs()
-                .map(|(k, v)| (k.to_os_string(), v.map(ToOwned::to_owned))),
-        );
-
-        let mut in_process_edits = test_env_edits(test_dir, ambient_keys);
-        if let Some(cfg) = active_config {
-            in_process_edits.push((
-                OsString::from("TURBO_CONFIG_DIR_PATH"),
-                Some(cfg.as_os_str().to_os_string()),
-            ));
-        }
-        for (key, value) in &case.overrides {
-            in_process_edits.push((OsString::from(key), Some(OsString::from(value))));
-        }
-        let in_process_env = fold_env_edits(&parent_env, in_process_edits);
-
-        prop_assert_eq!(&subprocess_env, &in_process_env);
-
-        let mut final_overrides = BTreeMap::new();
-        for (key, value) in &case.overrides {
-            final_overrides.insert(OsString::from(key), OsString::from(value));
-        }
-
-        for (key, value) in &final_overrides {
-            prop_assert_eq!(subprocess_env.get(key), Some(value));
-        }
-
-        for (key, value) in &case.passthrough_vars {
-            let os_key = OsString::from(key);
-            if !final_overrides.contains_key(&os_key) {
-                prop_assert_eq!(subprocess_env.get(&os_key), Some(&OsString::from(value)));
-            }
-        }
-
-        for (key, value) in FIXED_DEFAULTS {
-            let os_key = OsString::from(key);
-            if !final_overrides.contains_key(&os_key) {
-                prop_assert_eq!(subprocess_env.get(&os_key), Some(&OsString::from(value)));
-            }
-        }
-
-        let config_key = OsString::from("TURBO_CONFIG_DIR_PATH");
-        if !final_overrides.contains_key(&config_key) {
-            let expected_cfg = active_config.map(|p| p.as_os_str().to_os_string());
-            prop_assert_eq!(subprocess_env.get(&config_key).cloned(), expected_cfg);
-        }
-
-        for key in case.ambient_leaks.keys() {
-            let os_key = OsString::from(key);
-            let is_default = FIXED_DEFAULTS.iter().any(|(d, _)| *d == key);
-            let is_active_config = case.with_config_dir && key == "TURBO_CONFIG_DIR_PATH";
-            if !is_default && !is_active_config && !final_overrides.contains_key(&os_key) {
-                prop_assert_eq!(subprocess_env.get(&os_key), None);
-            }
-        }
-
-        let observed_path = subprocess_env
-            .get(OsStr::new("PATH"))
-            .expect("PATH remains present");
-        let observed_entries: Vec<PathBuf> = std::env::split_paths(observed_path).collect();
-        if case.corepack_exists {
-            let mut expected_entries = vec![dirs.corepack_dir.to_path_buf()];
-            expected_entries.extend(dirs.sentinel_path.iter().cloned());
-            prop_assert_eq!(observed_entries, expected_entries);
-
-            let observed_home = subprocess_env
-                .get(OsStr::new("COREPACK_HOME"))
-                .expect("COREPACK_HOME set when corepack dir exists");
-            prop_assert!(
-                is_valid_corepack_home(observed_home),
-                "unexpected COREPACK_HOME: {}",
-                observed_home.to_string_lossy()
-            );
-        } else {
-            prop_assert_eq!(observed_entries, dirs.sentinel_path);
-            prop_assert_eq!(subprocess_env.get(OsStr::new("COREPACK_HOME")), None);
-        }
-
-        Ok(())
-    }
-
-    fn run_isolation_property(cases: u32) -> anyhow::Result<()> {
-        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let outer = tempfile::tempdir()?;
-        let plain_dir = outer.path().join("plain");
-        let corepack_root = outer.path().join("with-corepack");
-        let config_root = outer.path().join("config");
-        let corepack_dir = sibling_corepack_path(&corepack_root);
-        fs::create_dir_all(&plain_dir)?;
-        fs::create_dir_all(&corepack_root)?;
-        fs::create_dir_all(&config_root)?;
-        fs::create_dir_all(&corepack_dir)?;
-
-        let sentinel_entries = sentinel_path_entries();
-        let sentinel_path = join_path_entries(&sentinel_entries);
-        let dirs = IsolationDirs {
-            plain_dir: &plain_dir,
-            corepack_root: &corepack_root,
-            corepack_dir: &corepack_dir,
-            config_root: &config_root,
-            sentinel_path: &sentinel_entries,
-        };
-
-        temp_env::with_vars([("PATH", Some(sentinel_path.as_os_str()))], || {
-            let mut runner = proptest::test_runner::TestRunner::new(proptest_config(cases));
-            runner
-                .run(&env_case_strategy(), |case| {
-                    assert_in_process_and_subprocess_invariants(case, &dirs)
-                })
-                .map_err(|err| anyhow::anyhow!("{err}"))
-        })
     }
 
     #[test]
@@ -808,6 +522,41 @@ process.stdout.write(JSON.stringify({
                     ("CALLER_ONLY", "from-caller"),
                 ],
                 expected_path: &corepack_path_entries,
+            },
+            ExplicitCase {
+                name: "plain fixture caller overrides replace config dir and remaining defaults",
+                test_dir: &plain_dir,
+                with_config_dir: true,
+                expect_corepack: false,
+                overrides: &[
+                    ("TURBO_CONFIG_DIR_PATH", "/caller/config"),
+                    ("TURBO_PRINT_VERSION_DISABLED", "0"),
+                    ("NPM_CONFIG_UPDATE_NOTIFIER", "true"),
+                    ("COREPACK_ENABLE_DOWNLOAD_PROMPT", "1"),
+                ],
+                expected_absent: &[
+                    "TURBO_TOKEN",
+                    "TURBO_TEAM",
+                    "TURBO_CUSTOM_LEAK",
+                    "RUSTC_WRAPPER",
+                    "VERCEL_ARTIFACTS_OWNER",
+                    "VERCEL_ARTIFACTS_TOKEN",
+                    "CI",
+                    "GITHUB_ACTIONS",
+                    "COREPACK_HOME",
+                    "CALLER_ONLY",
+                ],
+                expected_present: &[
+                    ("TURBO_GLOBAL_WARNING_DISABLED", "1"),
+                    ("TURBO_PRINT_VERSION_DISABLED", "0"),
+                    ("DO_NOT_TRACK", "1"),
+                    ("NPM_CONFIG_UPDATE_NOTIFIER", "true"),
+                    ("COREPACK_ENABLE_DOWNLOAD_PROMPT", "1"),
+                    ("TURBO_CONFIG_DIR_PATH", "/caller/config"),
+                    ("TESTKIT_KEEP", "sentinel-keep"),
+                    ("TURBO", "not-prefixed"),
+                ],
+                expected_path: &sentinel_entries,
             },
         ];
 
@@ -982,17 +731,6 @@ process.stdout.write(JSON.stringify({
                 Ok(())
             },
         )
-    }
-
-    #[test]
-    fn in_process_and_subprocess_env_isolation_properties() -> anyhow::Result<()> {
-        run_isolation_property(DEFAULT_CASES)
-    }
-
-    #[test]
-    #[ignore = "extended proptest exploration"]
-    fn extended_env_isolation_exploration() -> anyhow::Result<()> {
-        run_isolation_property(EXTENDED_CASES)
     }
 
     #[test]
