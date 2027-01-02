@@ -30,6 +30,23 @@ fn serial_group_lock(group: &str) -> Arc<tokio::sync::Mutex<()>> {
     groups.entry(group.to_string()).or_default().clone()
 }
 
+struct SharedTaskWriter<'a>(&'a Mutex<&'a mut turborepo_log::grouping::TaskHandle>);
+
+impl Write for SharedTaskWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut handle = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        handle.task_output(turborepo_log::OutputChannel::Stdout, buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 const OUTPUT_WAIT_STATUS_DELAY: Duration = Duration::from_secs(5);
 
 pub(crate) async fn wait_for_output<T>(
@@ -394,11 +411,18 @@ impl TaskExecutor {
             match crate::cargo_test::prepare_filtered_execution(&cmd, filter, &self.task_id).await {
                 Ok(prepared) => {
                     let step_outcome = {
-                        let writer = task_handle.writer(turborepo_log::OutputChannel::Stdout);
+                        let shared_handle = Mutex::new(&mut *task_handle);
+                        let writer = SharedTaskWriter(&shared_handle);
                         let mut stdout_writer =
                             self.task_cache.output_writer(writer).inspect_err(|_| {
                                 self.record_error(TrackedErrors::FailedToCaptureOutputs);
                             })?;
+                        let offer_stdin = |stdin: Box<dyn Write + Send>| {
+                            let handle = shared_handle
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            handle.offer_stdin(stdin)
+                        };
                         let result = crate::cargo_test::execute_filtered(
                             prepared,
                             &cmd,
@@ -408,6 +432,7 @@ impl TaskExecutor {
                             &self.task_id,
                             &self.task_id_for_display,
                             self.takes_input,
+                            Some(&offer_stdin),
                             &mut stdout_writer,
                         )
                         .await?;
@@ -2092,6 +2117,122 @@ mod tests {
             !calls.iter().any(|c| {
                 matches!(c, RecordedCall::Output(_, text) if text.contains("early-eof"))
             })
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn execute_offers_pty_stdin_to_sink_for_interactive_filtered_cargo_test() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        use turborepo_types::CargoTestPackageSelection;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_root = turbopath::AbsoluteSystemPathBuf::try_from(tmp.path())
+            .unwrap()
+            .to_realpath()
+            .unwrap();
+        let root = repo_root.as_std_path();
+
+        std::fs::create_dir_all(root.join("crates/prompt/tests")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/prompt\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("crates/prompt/Cargo.toml"),
+            "[package]\nname = \"prompt\"\nversion = \"0.1.0\"\nedition = \
+             \"2021\"\n\n[[test]]\nname = \"ask\"\nharness = false\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("crates/prompt/tests/ask.rs"),
+            r#"use std::io::BufRead;
+
+fn main() {
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "go");
+    println!("filtered-got-input");
+}
+"#,
+        )
+        .unwrap();
+        let lock = std::process::Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(lock.status.success(), "lockfile generation failed");
+
+        let (_async_cache, task_cache) = build_task_cache(
+            &repo_root,
+            "test",
+            "hash-cargo-stdin-claim",
+            turborepo_types::OutputLogsMode::Full,
+        )
+        .await;
+
+        let sink = OrderedTestSink::new(StdinPolicy::ClaimAndWrite(b"go\n"));
+        let logger = Arc::new(turborepo_log::Logger::new(vec![Box::new(sink.clone())]));
+        let grouping = turborepo_log::grouping::GroupingLayer::new(
+            logger,
+            turborepo_log::grouping::GroupingMode::Passthrough,
+        );
+        let manager = ProcessManager::new(true, false);
+        manager.set_pty_size(24, 80);
+
+        let mut cmd = Command::new("cargo");
+        cmd.current_dir(repo_root.clone());
+        cmd.args(["test", "--workspace", "--locked", "--offline"]);
+        cmd.open_stdin();
+
+        let mut executor = make_executor(
+            "test",
+            "hash-cargo-stdin-claim",
+            cmd,
+            manager,
+            true,
+            task_cache,
+        );
+        executor.cargo_test_execution_filter = Some(CargoTestExecutionFilter {
+            packages: BTreeMap::from([(
+                "prompt".to_owned(),
+                CargoTestPackageSelection::Integration(BTreeSet::from(["ask".to_owned()])),
+            )]),
+            skip_exact: BTreeSet::new(),
+            total_crates: 1,
+            full_workspace_build: true,
+        });
+
+        let (cb_tx, cb_rx) = oneshot::channel();
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            executor.execute(
+                None,
+                TaskTracker::noop(TaskId::new("//", "test").into_owned()),
+                grouping.task_with_label("//#test", "test"),
+                stop_callback(cb_tx),
+            ),
+        )
+        .await
+        .expect("interactive filtered cargo test should read claimed stdin and exit")
+        .unwrap();
+        assert_eq!(cb_rx.await.unwrap(), Ok(()));
+
+        let calls = sink.snapshot();
+        assert!(
+            calls
+                .iter()
+                .any(|c| matches!(c, RecordedCall::StdinOffered(task) if task == "//#test")),
+            "expected offer_stdin for filtered cargo test task: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|c| {
+                matches!(c, RecordedCall::Output(task, text) if task == "//#test" && text.contains("filtered-got-input"))
+            }),
+            "expected filtered test binary to observe stdin input: {calls:?}"
         );
     }
 }

@@ -11,7 +11,7 @@
 //! IDs, and doctest phase.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ffi::{OsStr, OsString},
     io::{self, Write},
     path::{Path, PathBuf},
@@ -21,7 +21,7 @@ use std::{
 
 use serde::Deserialize;
 use turbopath::AbsoluteSystemPathBuf;
-use turborepo_process::{ChildExit, Command, ProcessManager};
+use turborepo_process::{ChildExit, ChildStdin, Command, ProcessManager};
 use turborepo_task_id::TaskId;
 use turborepo_types::{CargoTestExecutionFilter, CargoTestPackageSelection};
 
@@ -39,14 +39,31 @@ struct ParsedCargoTestCommand {
     harness_args: Vec<OsString>,
     /// Whether `--no-fail-fast` was present in `cargo_args`.
     no_fail_fast: bool,
+    /// Whether an explicit target selector (`--lib`, `--tests`, `--test`) was
+    /// present in `cargo_args`, which disables Cargo's doctest pass and cannot
+    /// be combined with `--doc`.
+    has_target_selector: bool,
     /// Workspace root cwd for the Cargo invocation.
     cwd: AbsoluteSystemPathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CargoConfigEnvEntry {
+    value: OsString,
+    force: bool,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct CargoConfig {
+    env: BTreeMap<String, CargoConfigEnvEntry>,
+    rustc: Option<OsString>,
 }
 
 #[derive(Debug, Deserialize)]
 struct CargoMetadata {
     packages: Vec<MetadataPackage>,
     target_directory: PathBuf,
+    workspace_root: PathBuf,
 }
 
 #[derive(Debug, Deserialize)]
@@ -296,7 +313,9 @@ struct BuildArtifacts {
 /// filter.
 pub(crate) struct PreparedCargoTestFilter {
     parsed: ParsedCargoTestCommand,
+    config: CargoConfig,
     target_directory: PathBuf,
+    workspace_root: PathBuf,
     packages_by_id: HashMap<String, MetadataPackage>,
     ids_by_name: HashMap<String, Vec<String>>,
 }
@@ -318,6 +337,18 @@ pub(crate) async fn prepare_filtered_execution(
             "cargo test execution filter skipped: unsupported command shape; running original command"
         );
         return Err("unsupported Cargo command configuration");
+    };
+
+    let config = match load_cargo_config(cmd, parsed.cwd.as_std_path()) {
+        Ok(config) => config,
+        Err(reason) => {
+            tracing::debug!(
+                task = %task_id,
+                reason,
+                "cargo test execution filter skipped: unsupported Cargo config; running original command"
+            );
+            return Err(reason);
+        }
     };
 
     let Some(metadata) = load_cargo_metadata(cmd, &parsed).await else {
@@ -352,11 +383,16 @@ pub(crate) async fn prepare_filtered_execution(
 
     Ok(PreparedCargoTestFilter {
         parsed,
+        config,
         target_directory: metadata.target_directory,
+        workspace_root: metadata.workspace_root,
         packages_by_id,
         ids_by_name,
     })
 }
+
+pub(crate) type StdinOffer<'a> =
+    &'a (dyn Fn(Box<dyn Write + Send>) -> Option<Box<dyn Write + Send>> + Sync);
 
 /// Executes separated build + filtered test execution for a prepared Cargo
 /// workspace test task.
@@ -370,11 +406,14 @@ pub(crate) async fn execute_filtered<W: Write>(
     task_id: &TaskId<'static>,
     task_id_for_display: &str,
     takes_input: bool,
+    offer_stdin: Option<StdinOffer<'_>>,
     stdout_writer: &mut W,
 ) -> Result<StepOutcome, InternalError> {
     let PreparedCargoTestFilter {
         parsed,
+        config,
         target_directory,
+        workspace_root,
         packages_by_id,
         ids_by_name,
     } = prepared;
@@ -395,7 +434,7 @@ pub(crate) async fn execute_filtered<W: Write>(
         );
     }
 
-    let rustc_sysroot_lib = resolve_rustc_sysroot_lib(cmd, &parsed.cwd).await;
+    let rustc_lib_dirs = resolve_rustc_lib_dirs(cmd, &parsed.cwd, &config).await;
 
     // Phase 1: Compile the workspace test targets preserving Cargo's full
     // compilation and discovery context.
@@ -498,13 +537,14 @@ pub(crate) async fn execute_filtered<W: Write>(
 
         let mut test_cmd = build_test_binary_command(
             cmd,
+            &config,
             pkg,
             manifest_abs,
             &target_directory,
             bin,
             &artifacts,
             &all_linked_paths,
-            rustc_sysroot_lib.as_deref(),
+            &rustc_lib_dirs,
         );
 
         let args = if !bin.harness || filter.skip_exact.is_empty() {
@@ -525,6 +565,7 @@ pub(crate) async fn execute_filtered<W: Write>(
             task_id,
             task_id_for_display,
             takes_input,
+            offer_stdin,
             stdout_writer,
         )
         .await?
@@ -554,50 +595,67 @@ pub(crate) async fn execute_filtered<W: Write>(
         }
     }
 
-    // Phase 3: Separate doctest phase (only when a selected package requires
-    // doctests and has a doctestable library target).
-    let needs_doctests = needs_doctest_phase(filter, &ids_by_name, &packages_by_id);
+    // Phase 3: Separate doctest phase (only when no explicit target selector
+    // was passed and a selected package requires doctests).
+    let selected_doc_pkgs =
+        selected_doctest_packages(filter, &parsed.cargo_args, &ids_by_name, &packages_by_id);
     let mut ran_doctests = false;
-    if needs_doctests && (first_failure.is_none() || parsed.no_fail_fast) {
-        ran_doctests = true;
-        let mut doc_cmd = clone_base_command(cmd, parsed.cwd.clone());
-        let mut doc_args = parsed.cargo_args.clone();
-        doc_args.push(OsString::from("--doc"));
-        if !parsed.harness_args.is_empty() {
-            doc_args.push(OsString::from("--"));
-            doc_args.extend(parsed.harness_args.iter().cloned());
-        }
-        doc_cmd.args(doc_args);
-
-        match run_streaming(
-            doc_cmd,
-            manager,
-            managed_environment,
-            task_id,
-            task_id_for_display,
-            takes_input,
-            stdout_writer,
-        )
-        .await?
+    if !parsed.has_target_selector
+        && !selected_doc_pkgs.is_empty()
+        && (first_failure.is_none() || parsed.no_fail_fast)
+    {
+        let workspace_doc_pkgs =
+            workspace_doctestable_packages(&parsed.cargo_args, &packages_by_id);
+        let listed_doctests = if selected_doc_pkgs == workspace_doc_pkgs {
+            None
+        } else {
+            list_doctests_async(cmd, &parsed).await
+        };
+        let doctest_plan = plan_doctest_invocation(
+            &parsed,
+            &workspace_root,
+            &selected_doc_pkgs,
+            &workspace_doc_pkgs,
+            &packages_by_id,
+            listed_doctests.as_deref(),
+        );
+        if let Some(doc_args) = build_doctest_command_args(&parsed, &doctest_plan, &packages_by_id)
         {
-            ProcessStep::Exited {
-                exit: ChildExit::Finished(Some(0)),
-                ..
-            } => {}
-            ProcessStep::Exited {
-                exit,
-                label,
-                is_closing,
-            } => {
-                if first_failure.is_none() {
-                    first_failure = Some((exit, label, is_closing));
+            ran_doctests = true;
+            let mut doc_cmd = clone_base_command(cmd, parsed.cwd.clone());
+            doc_cmd.args(doc_args);
+
+            match run_streaming(
+                doc_cmd,
+                manager,
+                managed_environment,
+                task_id,
+                task_id_for_display,
+                takes_input,
+                offer_stdin,
+                stdout_writer,
+            )
+            .await?
+            {
+                ProcessStep::Exited {
+                    exit: ChildExit::Finished(Some(0)),
+                    ..
+                } => {}
+                ProcessStep::Exited {
+                    exit,
+                    label,
+                    is_closing,
+                } => {
+                    if first_failure.is_none() {
+                        first_failure = Some((exit, label, is_closing));
+                    }
                 }
-            }
-            ProcessStep::SpawnError(err) => {
-                return Ok(StepOutcome::SpawnError(err));
-            }
-            ProcessStep::Canceled => {
-                return Ok(StepOutcome::Canceled);
+                ProcessStep::SpawnError(err) => {
+                    return Ok(StepOutcome::SpawnError(err));
+                }
+                ProcessStep::Canceled => {
+                    return Ok(StepOutcome::Canceled);
+                }
             }
         }
     }
@@ -691,6 +749,7 @@ async fn run_piped_split<W1: Write, W2: Write>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_streaming<W: Write>(
     cmd: Command,
     manager: &ProcessManager,
@@ -698,6 +757,7 @@ async fn run_streaming<W: Write>(
     task_id: &TaskId<'static>,
     task_id_for_display: &str,
     takes_input: bool,
+    offer_stdin: Option<StdinOffer<'_>>,
     stdout_writer: &mut W,
 ) -> Result<ProcessStep, InternalError> {
     if let Some(tools) = managed_environment {
@@ -707,6 +767,18 @@ async fn run_streaming<W: Write>(
         Some(Ok(child)) => child,
         Some(Err(err)) => return Ok(ProcessStep::SpawnError(err)),
         None => return Ok(ProcessStep::Canceled),
+    };
+    let _stdin_guard = if takes_input {
+        match process.take_stdin() {
+            Some(ChildStdin::Writable(stdin)) => match offer_stdin {
+                Some(offer) => offer(stdin).map(ChildStdin::Writable),
+                None => Some(ChildStdin::Writable(stdin)),
+            },
+            Some(stdin) => Some(stdin),
+            None => None,
+        }
+    } else {
+        None
     };
     let _non_interactive_stdin_guard = if !takes_input {
         if manager.use_pty() {
@@ -778,25 +850,263 @@ fn find_env_entry<'a>(cmd: &'a Command, name: &str) -> Option<(&'a OsStr, &'a Os
     }
 }
 
+// Only consulted when `!cmd.is_env_clear()`, i.e. the caller's Command
+// explicitly inherits the ambient process environment instead of carrying a
+// cleared captured env map.
+#[allow(clippy::disallowed_methods)]
+fn effective_env_value(cmd: &Command, name: &str) -> Option<OsString> {
+    if let Some((_, value)) = find_env_entry(cmd, name) {
+        return Some(value.to_os_string());
+    }
+    if cmd.is_env_clear() {
+        return None;
+    }
+    std::env::var_os(name)
+}
+
+fn is_cargo_runner_env_key(key: &str) -> bool {
+    if cfg!(windows) {
+        let upper = key.to_ascii_uppercase();
+        upper.starts_with("CARGO_TARGET_") && upper.ends_with("_RUNNER")
+    } else {
+        key.starts_with("CARGO_TARGET_") && key.ends_with("_RUNNER")
+    }
+}
+
+#[allow(clippy::disallowed_methods)]
 fn has_cargo_runner_env(cmd: &Command) -> bool {
-    cmd.get_env().iter().any(|(k, v)| {
+    if cmd
+        .get_env()
+        .iter()
+        .any(|(k, v)| !v.is_empty() && k.to_str().is_some_and(is_cargo_runner_env_key))
+    {
+        return true;
+    }
+    if cmd.is_env_clear() {
+        return false;
+    }
+    std::env::vars_os().any(|(k, v)| {
         !v.is_empty()
-            && k.to_str().is_some_and(|s| {
-                if cfg!(windows) {
-                    let upper = s.to_ascii_uppercase();
-                    upper.starts_with("CARGO_TARGET_") && upper.ends_with("_RUNNER")
-                } else {
-                    s.starts_with("CARGO_TARGET_") && s.ends_with("_RUNNER")
-                }
-            })
+            && k.to_str()
+                .is_some_and(|s| is_cargo_runner_env_key(s) && find_env_entry(cmd, s).is_none())
     })
+}
+
+fn has_cargo_build_target_env(cmd: &Command) -> bool {
+    effective_env_value(cmd, "CARGO_BUILD_TARGET").is_some_and(|v| !v.is_empty())
+}
+
+fn cargo_home_dirs(cmd: &Command, cwd: &Path) -> Vec<PathBuf> {
+    if let Some(cargo_home) = effective_env_value(cmd, "CARGO_HOME")
+        && !cargo_home.is_empty()
+    {
+        let path = PathBuf::from(cargo_home);
+        return vec![if path.is_absolute() {
+            path
+        } else {
+            cwd.join(path)
+        }];
+    }
+
+    let mut dirs = Vec::new();
+    if cfg!(windows)
+        && let Some(user_profile) = effective_env_value(cmd, "USERPROFILE")
+        && !user_profile.is_empty()
+    {
+        dirs.push(PathBuf::from(user_profile).join(".cargo"));
+    }
+    if let Some(home) = effective_env_value(cmd, "HOME")
+        && !home.is_empty()
+    {
+        let path = PathBuf::from(home).join(".cargo");
+        if !dirs.contains(&path) {
+            dirs.push(path);
+        }
+    }
+    dirs
+}
+
+fn cargo_config_file_in_dir(dir: &Path) -> Result<Option<PathBuf>, &'static str> {
+    for name in ["config.toml", "config"] {
+        let candidate = dir.join(name);
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(_) => return Ok(Some(candidate)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err("unsupported Cargo command configuration"),
+        }
+    }
+    Ok(None)
+}
+
+fn load_cargo_config(cmd: &Command, cwd: &Path) -> Result<CargoConfig, &'static str> {
+    let mut ancestor_dirs: Vec<PathBuf> = cwd.ancestors().map(|dir| dir.join(".cargo")).collect();
+    ancestor_dirs.reverse();
+
+    let mut ordered_dirs: Vec<PathBuf> = Vec::new();
+    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+
+    // Lower precedence: CARGO_HOME config (only when not already covered by
+    // the ancestor chain).
+    let ancestor_normalized: HashSet<PathBuf> = ancestor_dirs
+        .iter()
+        .map(|dir| normalize_path(dir))
+        .collect();
+    for home_dir in cargo_home_dirs(cmd, cwd) {
+        let norm = normalize_path(&home_dir);
+        if !ancestor_normalized.contains(&norm) && seen_dirs.insert(norm) {
+            ordered_dirs.push(home_dir);
+        }
+    }
+    for dir in ancestor_dirs {
+        let norm = normalize_path(&dir);
+        if seen_dirs.insert(norm) {
+            ordered_dirs.push(dir);
+        }
+    }
+
+    let mut config = CargoConfig::default();
+    let mut visited_files: HashSet<PathBuf> = HashSet::new();
+    for dir in ordered_dirs {
+        if let Some(file) = cargo_config_file_in_dir(&dir)? {
+            load_cargo_config_file(&file, &mut config, &mut visited_files)?;
+        }
+    }
+    Ok(config)
+}
+
+fn load_cargo_config_file(
+    path: &Path,
+    config: &mut CargoConfig,
+    visited: &mut HashSet<PathBuf>,
+) -> Result<(), &'static str> {
+    let canonical = normalize_path(path);
+    if !visited.insert(canonical.clone()) {
+        return Ok(());
+    }
+
+    let text =
+        std::fs::read_to_string(path).map_err(|_| "unsupported Cargo command configuration")?;
+    let table = text
+        .parse::<toml::Table>()
+        .map_err(|_| "unsupported Cargo command configuration")?;
+
+    // Cargo loads `include` entries before the current file's own keys so the
+    // including file overrides included values and later includes override
+    // earlier ones.
+    if let Some(include) = table.get("include") {
+        let include_dir = path.parent().unwrap_or_else(|| Path::new(""));
+        let items: &[toml::Value] = match include {
+            toml::Value::Array(items) => items,
+            _ => return Err("unsupported Cargo command configuration"),
+        };
+        for item in items {
+            let (rel_path, optional) = match item {
+                toml::Value::String(s) => (s.as_str(), false),
+                toml::Value::Table(entry) => {
+                    let Some(p) = entry.get("path").and_then(toml::Value::as_str) else {
+                        return Err("unsupported Cargo command configuration");
+                    };
+                    let optional = match entry.get("optional") {
+                        None => false,
+                        Some(toml::Value::Boolean(b)) => *b,
+                        Some(_) => return Err("unsupported Cargo command configuration"),
+                    };
+                    (p, optional)
+                }
+                _ => return Err("unsupported Cargo command configuration"),
+            };
+            let include_path = include_dir.join(rel_path);
+            match std::fs::symlink_metadata(&include_path) {
+                Ok(_) => load_cargo_config_file(&include_path, config, visited)?,
+                Err(err) if err.kind() == io::ErrorKind::NotFound && optional => {}
+                Err(_) => return Err("unsupported Cargo command configuration"),
+            }
+        }
+    }
+
+    // Any `target.<spec>.runner` requires Cargo's runner dispatch rather than
+    // executing test artifacts directly.
+    if let Some(targets) = table.get("target").and_then(toml::Value::as_table) {
+        for target_cfg in targets.values() {
+            if target_cfg
+                .as_table()
+                .is_some_and(|t| t.contains_key("runner"))
+            {
+                return Err("unsupported Cargo command configuration");
+            }
+        }
+    }
+
+    if let Some(build) = table.get("build").and_then(toml::Value::as_table) {
+        if build.contains_key("target") {
+            return Err("unsupported Cargo command configuration");
+        }
+        if let Some(rustc) = build.get("rustc") {
+            match rustc.as_str() {
+                Some(prog) if !prog.is_empty() => {
+                    config.rustc = Some(OsString::from(prog));
+                }
+                _ => return Err("unsupported Cargo command configuration"),
+            }
+        }
+    }
+
+    if let Some(env_val) = table.get("env") {
+        let Some(env_table) = env_val.as_table() else {
+            return Err("unsupported Cargo command configuration");
+        };
+        // Cargo resolves `[env]` `relative = true` paths against the parent of
+        // the directory containing the config file (for example `/repo` for
+        // `/repo/.cargo/config.toml`).
+        let rel_base = path
+            .parent()
+            .and_then(Path::parent)
+            .or_else(|| path.parent())
+            .unwrap_or_else(|| Path::new(""));
+        for (key, value) in env_table {
+            let entry = match value {
+                toml::Value::String(s) => CargoConfigEnvEntry {
+                    value: OsString::from(s),
+                    force: false,
+                },
+                toml::Value::Table(t) => {
+                    let Some(raw) = t.get("value").and_then(toml::Value::as_str) else {
+                        return Err("unsupported Cargo command configuration");
+                    };
+                    let relative = match t.get("relative") {
+                        None => false,
+                        Some(toml::Value::Boolean(b)) => *b,
+                        Some(_) => return Err("unsupported Cargo command configuration"),
+                    };
+                    let force = match t.get("force") {
+                        None => false,
+                        Some(toml::Value::Boolean(b)) => *b,
+                        Some(_) => return Err("unsupported Cargo command configuration"),
+                    };
+                    let resolved = if relative {
+                        rel_base.join(raw).into_os_string()
+                    } else {
+                        OsString::from(raw)
+                    };
+                    CargoConfigEnvEntry {
+                        value: resolved,
+                        force,
+                    }
+                }
+                _ => return Err("unsupported Cargo command configuration"),
+            };
+            config.env.insert(key.clone(), entry);
+        }
+    }
+
+    Ok(())
 }
 
 fn parse_cargo_workspace_test_command(cmd: &Command) -> Option<ParsedCargoTestCommand> {
     if !is_cargo_program(cmd.program()) {
         return None;
     }
-    if has_cargo_runner_env(cmd) {
+    if has_cargo_runner_env(cmd) || has_cargo_build_target_env(cmd) {
         return None;
     }
     let cwd = cmd.get_cwd()?.clone();
@@ -812,6 +1122,7 @@ fn parse_cargo_workspace_test_command(cmd: &Command) -> Option<ParsedCargoTestCo
 
     let mut has_workspace = false;
     let mut no_fail_fast = false;
+    let mut has_target_selector = false;
     let mut idx = 1;
     while idx < cargo_slice.len() {
         let s = cargo_slice[idx].to_str()?;
@@ -824,21 +1135,41 @@ fn parse_cargo_workspace_test_command(cmd: &Command) -> Option<ParsedCargoTestCo
                 no_fail_fast = true;
                 idx += 1;
             }
+            "--lib" | "--tests" => {
+                has_target_selector = true;
+                idx += 1;
+            }
+            "--test" => {
+                has_target_selector = true;
+                if idx + 1 >= cargo_slice.len()
+                    || cargo_slice[idx + 1]
+                        .to_str()
+                        .is_none_or(|val| val.starts_with('-'))
+                {
+                    return None;
+                }
+                idx += 2;
+            }
+            _ if s.starts_with("--test=") => {
+                has_target_selector = true;
+                idx += 1;
+            }
             "--no-run" | "--doc" | "--examples" | "--benches" | "--bins" | "--all-targets"
             | "--message-format" | "--package" | "-p" | "--target" | "--bin" | "--example"
-            | "--bench" | "-h" | "--help" => return None,
+            | "--bench" | "--config" | "-h" | "--help" => return None,
             _ if s.starts_with("--message-format=")
                 || s.starts_with("--package=")
                 || s.starts_with("-p=")
                 || s.starts_with("--target=")
                 || s.starts_with("--bin=")
                 || s.starts_with("--example=")
-                || s.starts_with("--bench=") =>
+                || s.starts_with("--bench=")
+                || s.starts_with("--config=") =>
             {
                 return None;
             }
-            "--exclude" | "--features" | "-F" | "--test" | "--manifest-path" | "--target-dir"
-            | "--profile" | "--jobs" | "-j" | "--color" | "--config" | "-Z" | "--timings" => {
+            "--exclude" | "--features" | "-F" | "--manifest-path" | "--target-dir"
+            | "--profile" | "--jobs" | "-j" | "--color" | "-Z" | "--timings" => {
                 // Value-taking Cargo flags: consume the following value.
                 if idx + 1 >= cargo_slice.len() {
                     return None;
@@ -864,6 +1195,7 @@ fn parse_cargo_workspace_test_command(cmd: &Command) -> Option<ParsedCargoTestCo
         cargo_args: cargo_slice.to_vec(),
         harness_args: harness_slice.to_vec(),
         no_fail_fast,
+        has_target_selector,
         cwd,
     })
 }
@@ -915,9 +1247,26 @@ async fn load_cargo_metadata(
     Some(metadata)
 }
 
-async fn resolve_rustc_sysroot_lib(cmd: &Command, cwd: &AbsoluteSystemPathBuf) -> Option<PathBuf> {
-    let rustc_prog = find_env_entry(cmd, "RUSTC")
-        .map(|(_, value)| value.to_os_string())
+async fn resolve_rustc_lib_dirs(
+    cmd: &Command,
+    cwd: &AbsoluteSystemPathBuf,
+    config: &CargoConfig,
+) -> Vec<PathBuf> {
+    let config_env_value = |name: &str| {
+        config.env.get(name).and_then(|entry| {
+            if entry.force || effective_env_value(cmd, name).is_none() {
+                Some(entry.value.clone())
+            } else {
+                None
+            }
+        })
+    };
+    let rustc_prog = config_env_value("RUSTC")
+        .filter(|v| !v.is_empty())
+        .or_else(|| effective_env_value(cmd, "RUSTC").filter(|v| !v.is_empty()))
+        .or_else(|| config_env_value("CARGO_BUILD_RUSTC").filter(|v| !v.is_empty()))
+        .or_else(|| effective_env_value(cmd, "CARGO_BUILD_RUSTC").filter(|v| !v.is_empty()))
+        .or_else(|| config.rustc.clone())
         .unwrap_or_else(|| OsString::from("rustc"));
     let mut rustc_cmd = std::process::Command::new(rustc_prog);
     rustc_cmd.current_dir(cwd.as_std_path());
@@ -925,21 +1274,45 @@ async fn resolve_rustc_sysroot_lib(cmd: &Command, cwd: &AbsoluteSystemPathBuf) -
         rustc_cmd.env_clear();
     }
     rustc_cmd.envs(cmd.get_env().iter());
-    rustc_cmd.args(["--print", "sysroot"]);
+    for (key, entry) in &config.env {
+        let existing = find_env_entry(cmd, key);
+        if entry.force || effective_env_value(cmd, key).is_none() {
+            let env_key = existing
+                .map(|(k, _)| k)
+                .unwrap_or_else(|| OsStr::new(key.as_str()));
+            rustc_cmd.env(env_key, &entry.value);
+        }
+    }
+    rustc_cmd.args(["--print", "target-libdir", "--print", "sysroot"]);
 
-    let output = tokio::task::spawn_blocking(move || rustc_cmd.output())
-        .await
-        .ok()?
-        .ok()?;
+    let Ok(Ok(output)) = tokio::task::spawn_blocking(move || rustc_cmd.output()).await else {
+        return Vec::new();
+    };
     if !output.status.success() {
-        return None;
+        return Vec::new();
     }
-    let sysroot = String::from_utf8(output.stdout).ok()?;
-    let trimmed = sysroot.trim();
-    if trimmed.is_empty() {
-        return None;
+    let Ok(stdout) = String::from_utf8(output.stdout) else {
+        return Vec::new();
+    };
+    parse_rustc_lib_dirs(&stdout)
+}
+
+fn parse_rustc_lib_dirs(stdout: &str) -> Vec<PathBuf> {
+    let mut lines = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let mut dirs = Vec::new();
+    if let Some(target_libdir) = lines.next() {
+        dirs.push(PathBuf::from(target_libdir));
     }
-    Some(PathBuf::from(trimmed).join("lib"))
+    if let Some(sysroot) = lines.next() {
+        let sysroot_lib = PathBuf::from(sysroot).join("lib");
+        if !dirs.contains(&sysroot_lib) {
+            dirs.push(sysroot_lib);
+        }
+    }
+    dirs
 }
 
 fn parse_build_messages(
@@ -1050,26 +1423,308 @@ fn selects_binary(filter: &CargoTestExecutionFilter, bin: &CompiledTestBinary) -
     }
 }
 
-fn needs_doctest_phase(
+fn selected_doctest_packages(
     filter: &CargoTestExecutionFilter,
+    cargo_args: &[OsString],
     ids_by_name: &HashMap<String, Vec<String>>,
     packages_by_id: &HashMap<String, MetadataPackage>,
-) -> bool {
-    filter.packages.iter().any(|(name, selection)| {
-        let wants_doctests = matches!(
-            selection,
-            CargoTestPackageSelection::All | CargoTestPackageSelection::Library { doctests: true }
-        );
-        if !wants_doctests {
-            return false;
+) -> BTreeSet<String> {
+    let excluded = excluded_packages_from_cargo_args(cargo_args);
+    filter
+        .packages
+        .iter()
+        .filter(|(name, selection)| {
+            let wants_doctests = matches!(
+                selection,
+                CargoTestPackageSelection::All
+                    | CargoTestPackageSelection::Library { doctests: true }
+            );
+            wants_doctests
+                && !excluded.contains(*name)
+                && ids_by_name
+                    .get(*name)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|id| packages_by_id.get(id))
+                    .any(MetadataPackage::has_doctests)
+        })
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+fn excluded_packages_from_cargo_args(cargo_args: &[OsString]) -> BTreeSet<String> {
+    let mut excluded = BTreeSet::new();
+    let mut iter = cargo_args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        let Some(s) = arg.to_str() else {
+            continue;
+        };
+        if s == "--exclude" {
+            if let Some(name) = iter.next().and_then(|v| v.to_str()) {
+                excluded.insert(name.to_owned());
+            }
+        } else if let Some(name) = s.strip_prefix("--exclude=") {
+            excluded.insert(name.to_owned());
         }
-        ids_by_name
-            .get(name)
-            .into_iter()
-            .flatten()
-            .filter_map(|id| packages_by_id.get(id))
-            .any(MetadataPackage::has_doctests)
-    })
+    }
+    excluded
+}
+
+fn workspace_doctestable_packages(
+    cargo_args: &[OsString],
+    packages_by_id: &HashMap<String, MetadataPackage>,
+) -> BTreeSet<String> {
+    let excluded = excluded_packages_from_cargo_args(cargo_args);
+    packages_by_id
+        .values()
+        .filter(|pkg| pkg.has_doctests() && !excluded.contains(&pkg.name))
+        .map(|pkg| pkg.name.clone())
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DoctestPlan {
+    Skip,
+    RunWorkspace { extra_skip_paths: Vec<String> },
+    RunScopedPackages(BTreeSet<String>),
+}
+
+async fn list_doctests_async(
+    cmd: &Command,
+    parsed: &ParsedCargoTestCommand,
+) -> Option<Vec<String>> {
+    let mut list_cmd = std::process::Command::new(cmd.program());
+    list_cmd.current_dir(parsed.cwd.as_std_path());
+    if cmd.is_env_clear() {
+        list_cmd.env_clear();
+    }
+    list_cmd.envs(cmd.get_env().iter());
+    list_cmd.args(&parsed.cargo_args);
+    list_cmd.args(["--doc", "--", "--list"]);
+
+    let output = tokio::task::spawn_blocking(move || list_cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8(output.stdout).ok()?;
+    Some(
+        stdout
+            .lines()
+            .filter_map(|line| line.strip_suffix(": test"))
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+fn owner_package_for_doctest<'a>(
+    file_path: &str,
+    cwd: &Path,
+    packages_by_id: &'a HashMap<String, MetadataPackage>,
+) -> Option<&'a str> {
+    let norm_cwd = normalize_path(cwd);
+    let abs_doc = normalize_path(&norm_cwd.join(file_path));
+    let mut best: Option<(usize, &'a str)> = None;
+    for pkg in packages_by_id.values() {
+        let Some(manifest_dir) = pkg.manifest_dir() else {
+            continue;
+        };
+        let norm_dir = normalize_path(manifest_dir);
+        if abs_doc.starts_with(&norm_dir) {
+            let depth = norm_dir.components().count();
+            if best.is_none_or(|(best_depth, _)| depth > best_depth) {
+                best = Some((depth, pkg.name.as_str()));
+            }
+        }
+    }
+    best.map(|(_, name)| name)
+}
+
+fn plan_doctest_invocation(
+    parsed: &ParsedCargoTestCommand,
+    workspace_root: &Path,
+    selected_pkgs: &BTreeSet<String>,
+    workspace_pkgs: &BTreeSet<String>,
+    packages_by_id: &HashMap<String, MetadataPackage>,
+    listed_doctests: Option<&[String]>,
+) -> DoctestPlan {
+    if parsed.has_target_selector || selected_pkgs.is_empty() {
+        return DoctestPlan::Skip;
+    }
+    if selected_pkgs == workspace_pkgs {
+        return DoctestPlan::RunWorkspace {
+            extra_skip_paths: Vec::new(),
+        };
+    }
+
+    let Some(listed) = listed_doctests else {
+        return DoctestPlan::RunScopedPackages(selected_pkgs.clone());
+    };
+
+    let mut selected_names: Vec<&str> = Vec::new();
+    let mut unselected_paths: BTreeSet<String> = BTreeSet::new();
+    for entry in listed {
+        let Some((file_path, _)) = entry.split_once(" - ") else {
+            return DoctestPlan::RunScopedPackages(selected_pkgs.clone());
+        };
+        let Some(owner) = owner_package_for_doctest(file_path, workspace_root, packages_by_id)
+        else {
+            return DoctestPlan::RunScopedPackages(selected_pkgs.clone());
+        };
+        if selected_pkgs.contains(owner) {
+            selected_names.push(entry.as_str());
+        } else {
+            unselected_paths.insert(file_path.to_owned());
+        }
+    }
+
+    if selected_names.is_empty() {
+        return DoctestPlan::Skip;
+    }
+    if unselected_paths.is_empty() {
+        return DoctestPlan::RunWorkspace {
+            extra_skip_paths: Vec::new(),
+        };
+    }
+
+    // Preserve full workspace feature unification via `--workspace --doc` by
+    // skipping only unselected source files whenever substring `--skip` is
+    // unambiguous and compatible with `harness_args`.
+    let harness_blocks_substring_skip = parsed
+        .harness_args
+        .iter()
+        .any(|arg| arg == "--exact" || arg == "--list");
+    let skip_arg_bytes: usize = unselected_paths
+        .iter()
+        .map(|path| "--skip ".len() + path.len() + 1)
+        .sum();
+    let paths_safe = !harness_blocks_substring_skip
+        && skip_arg_bytes <= 8192
+        && unselected_paths.iter().all(|path| {
+            !path.is_empty()
+                && !path.chars().any(char::is_whitespace)
+                && !selected_names
+                    .iter()
+                    .any(|name| name.contains(path.as_str()))
+        });
+
+    if paths_safe {
+        DoctestPlan::RunWorkspace {
+            extra_skip_paths: unselected_paths.into_iter().collect(),
+        }
+    } else {
+        DoctestPlan::RunScopedPackages(selected_pkgs.clone())
+    }
+}
+
+fn scope_doc_cargo_args(
+    cargo_args: &[OsString],
+    selected_pkgs: &BTreeSet<String>,
+    packages_by_id: &HashMap<String, MetadataPackage>,
+) -> Vec<OsString> {
+    let workspace_names: HashSet<&str> = packages_by_id
+        .values()
+        .map(|pkg| pkg.name.as_str())
+        .collect();
+    let mut out = Vec::with_capacity(cargo_args.len() + selected_pkgs.len() * 2);
+    let mut idx = 0;
+    while idx < cargo_args.len() {
+        let Some(s) = cargo_args[idx].to_str() else {
+            out.push(cargo_args[idx].clone());
+            idx += 1;
+            continue;
+        };
+        match s {
+            "--workspace" | "--all" => {
+                idx += 1;
+            }
+            "--exclude" => {
+                idx += 2;
+            }
+            _ if s.starts_with("--exclude=") => {
+                idx += 1;
+            }
+            "--features" | "-F" => {
+                if let Some(val) = cargo_args.get(idx + 1).and_then(|v| v.to_str()) {
+                    let kept: Vec<&str> = val
+                        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+                        .filter(|tok| !tok.is_empty())
+                        .filter(|tok| {
+                            tok.split_once('/').is_none_or(|(pkg, _)| {
+                                !workspace_names.contains(pkg) || selected_pkgs.contains(pkg)
+                            })
+                        })
+                        .collect();
+                    if !kept.is_empty() {
+                        out.push(cargo_args[idx].clone());
+                        out.push(OsString::from(kept.join(",")));
+                    }
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+            }
+            _ if s.starts_with("--features=") => {
+                let val = &s["--features=".len()..];
+                let kept: Vec<&str> = val
+                    .split(|c: char| c == ',' || c.is_ascii_whitespace())
+                    .filter(|tok| !tok.is_empty())
+                    .filter(|tok| {
+                        tok.split_once('/').is_none_or(|(pkg, _)| {
+                            !workspace_names.contains(pkg) || selected_pkgs.contains(pkg)
+                        })
+                    })
+                    .collect();
+                if !kept.is_empty() {
+                    out.push(OsString::from(format!("--features={}", kept.join(","))));
+                }
+                idx += 1;
+            }
+            _ => {
+                out.push(cargo_args[idx].clone());
+                idx += 1;
+            }
+        }
+    }
+    for pkg in selected_pkgs {
+        out.push(OsString::from("-p"));
+        out.push(OsString::from(pkg));
+    }
+    out
+}
+
+fn build_doctest_command_args(
+    parsed: &ParsedCargoTestCommand,
+    plan: &DoctestPlan,
+    packages_by_id: &HashMap<String, MetadataPackage>,
+) -> Option<Vec<OsString>> {
+    match plan {
+        DoctestPlan::Skip => None,
+        DoctestPlan::RunWorkspace { extra_skip_paths } => {
+            let mut doc_args = parsed.cargo_args.clone();
+            doc_args.push(OsString::from("--doc"));
+            if !extra_skip_paths.is_empty() || !parsed.harness_args.is_empty() {
+                doc_args.push(OsString::from("--"));
+                for path in extra_skip_paths {
+                    doc_args.push(OsString::from("--skip"));
+                    doc_args.push(OsString::from(path));
+                }
+                doc_args.extend(parsed.harness_args.iter().cloned());
+            }
+            Some(doc_args)
+        }
+        DoctestPlan::RunScopedPackages(pkgs) => {
+            let mut doc_args = scope_doc_cargo_args(&parsed.cargo_args, pkgs, packages_by_id);
+            doc_args.push(OsString::from("--doc"));
+            if !parsed.harness_args.is_empty() {
+                doc_args.push(OsString::from("--"));
+                doc_args.extend(parsed.harness_args.iter().cloned());
+            }
+            Some(doc_args)
+        }
+    }
 }
 
 fn split_semver(version: &str) -> (&str, &str, &str, &str) {
@@ -1108,7 +1763,7 @@ fn build_dylib_search_path(
     base_cmd: &Command,
     executable: &Path,
     linked_paths: &[PathBuf],
-    rustc_sysroot_lib: Option<&Path>,
+    rustc_lib_dirs: &[PathBuf],
 ) -> Option<(OsString, OsString)> {
     let default_key = dylib_path_env_var();
     let mut paths: Vec<PathBuf> = Vec::new();
@@ -1123,20 +1778,17 @@ fn build_dylib_search_path(
             paths.push(path.clone());
         }
     }
-    if let Some(sysroot_lib) = rustc_sysroot_lib
-        && !paths.iter().any(|p| p == sysroot_lib)
-    {
-        paths.push(sysroot_lib.to_path_buf());
+    for lib_dir in rustc_lib_dirs {
+        if !paths.contains(lib_dir) {
+            paths.push(lib_dir.clone());
+        }
     }
     let existing = find_env_entry(base_cmd, default_key);
-    if cfg!(windows) && !base_cmd.is_env_clear() && existing.is_none() {
-        return None;
-    }
     let env_key = existing
         .map(|(k, _)| k.to_os_string())
         .unwrap_or_else(|| OsString::from(default_key));
-    if let Some((_, existing_value)) = existing {
-        for path in std::env::split_paths(existing_value) {
+    if let Some(existing_value) = effective_env_value(base_cmd, default_key) {
+        for path in std::env::split_paths(&existing_value) {
             if !path.as_os_str().is_empty() && !paths.contains(&path) {
                 paths.push(path);
             }
@@ -1149,13 +1801,14 @@ fn build_dylib_search_path(
 #[allow(clippy::too_many_arguments)]
 fn build_test_binary_command(
     base_cmd: &Command,
+    config: &CargoConfig,
     pkg: &MetadataPackage,
     manifest_dir: AbsoluteSystemPathBuf,
     target_directory: &Path,
     bin: &CompiledTestBinary,
     artifacts: &BuildArtifacts,
     all_linked_paths: &[PathBuf],
-    rustc_sysroot_lib: Option<&Path>,
+    rustc_lib_dirs: &[PathBuf],
 ) -> Command {
     let mut test_cmd = Command::new(&bin.executable);
     test_cmd.current_dir(manifest_dir.clone());
@@ -1163,6 +1816,15 @@ fn build_test_binary_command(
         test_cmd.env_clear();
     }
     test_cmd.envs(base_cmd.get_env().iter());
+    for (key, entry) in &config.env {
+        let existing = find_env_entry(base_cmd, key);
+        if entry.force || effective_env_value(base_cmd, key).is_none() {
+            let env_key = existing
+                .map(|(k, _)| k)
+                .unwrap_or_else(|| OsStr::new(key.as_str()));
+            test_cmd.env(env_key, &entry.value);
+        }
+    }
     if base_cmd.will_open_stdin() {
         test_cmd.open_stdin();
     }
@@ -1236,12 +1898,9 @@ fn build_test_binary_command(
         }
     }
 
-    if let Some((dylib_key, dylib_path)) = build_dylib_search_path(
-        base_cmd,
-        &bin.executable,
-        all_linked_paths,
-        rustc_sysroot_lib,
-    ) {
+    if let Some((dylib_key, dylib_path)) =
+        build_dylib_search_path(&test_cmd, &bin.executable, all_linked_paths, rustc_lib_dirs)
+    {
         test_cmd.env(dylib_key, dylib_path);
     }
 
@@ -1772,18 +2431,30 @@ harness = false
             ("b".to_owned(), vec!["pkg-b".to_owned()]),
             ("c".to_owned(), vec!["pkg-c".to_owned()]),
         ]);
-        assert!(!needs_doctest_phase(&filter, &ids_by_name, &packages));
+        assert!(
+            selected_doctest_packages(
+                &filter,
+                &os_vec(&["test", "--workspace"]),
+                &ids_by_name,
+                &packages
+            )
+            .is_empty()
+        );
 
         let mut filter_with_doc = filter.clone();
         filter_with_doc.packages.insert(
             "a".to_owned(),
             CargoTestPackageSelection::Library { doctests: true },
         );
-        assert!(needs_doctest_phase(
-            &filter_with_doc,
-            &ids_by_name,
-            &packages
-        ));
+        assert_eq!(
+            selected_doctest_packages(
+                &filter_with_doc,
+                &os_vec(&["test", "--workspace"]),
+                &ids_by_name,
+                &packages
+            ),
+            set(&["a"])
+        );
         assert_eq!(split_semver("1.2.3-rc.1+build.9"), ("1", "2", "3", "rc.1"));
     }
 
@@ -1803,12 +2474,10 @@ harness = false
         cmd
     }
 
-    async fn run_filtered(
-        root: &Path,
-        args: &[&str],
+    async fn run_filtered_cmd(
+        cmd: Command,
         filter: &CargoTestExecutionFilter,
     ) -> (Option<StepOutcome>, String) {
-        let cmd = cargo_cmd(root, args);
         let manager = ProcessManager::new(false, false);
         let task_id = TaskId::new("workspace", "test").into_owned();
         let mut output = Vec::new();
@@ -1823,6 +2492,7 @@ harness = false
                     &task_id,
                     "workspace#test",
                     false,
+                    None,
                     &mut output,
                 )
                 .await
@@ -1832,6 +2502,14 @@ harness = false
         };
         let _ = manager.stop().await;
         (outcome, String::from_utf8_lossy(&output).into_owned())
+    }
+
+    async fn run_filtered(
+        root: &Path,
+        args: &[&str],
+        filter: &CargoTestExecutionFilter,
+    ) -> (Option<StepOutcome>, String) {
+        run_filtered_cmd(cargo_cmd(root, args), filter).await
     }
 
     #[tokio::test]
@@ -2223,6 +2901,434 @@ fn checks_bin_exe_and_tmpdir() {
         assert!(
             outcome.is_none(),
             "unsupported command shape must return None to keep original command"
+        );
+    }
+
+    #[test]
+    fn parses_explicit_target_selectors_and_rejects_cli_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+
+        for args in [
+            &["test", "--workspace", "--lib"][..],
+            &["test", "--workspace", "--tests"][..],
+            &["test", "--workspace", "--test", "smoke"][..],
+            &["test", "--workspace", "--test=smoke"][..],
+        ] {
+            let mut cmd = Command::new("cargo");
+            cmd.current_dir(cwd.clone());
+            cmd.args(args);
+            let parsed = parse_cargo_workspace_test_command(&cmd)
+                .unwrap_or_else(|| panic!("expected {args:?} to be parsed"));
+            assert!(
+                parsed.has_target_selector,
+                "expected has_target_selector for {args:?}"
+            );
+        }
+
+        for args in [
+            &["test", "--workspace", "--config", "env.FOO=\"bar\""][..],
+            &[
+                "test",
+                "--workspace",
+                "--config=target.x86_64-unknown-linux-gnu.runner=\"./r\"",
+            ][..],
+            &["test", "--workspace", "--test", "--locked"][..],
+        ] {
+            let mut cmd = Command::new("cargo");
+            cmd.current_dir(cwd.clone());
+            cmd.args(args);
+            assert!(
+                parse_cargo_workspace_test_command(&cmd).is_none(),
+                "expected {args:?} to fall back to original cargo command"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_rustc_lib_dirs_and_dylib_search_path_include_target_libdir() {
+        let parsed = parse_rustc_lib_dirs("/sysroot/lib/rustlib/x86_64/lib\n/sysroot\n");
+        assert_eq!(
+            parsed,
+            vec![
+                PathBuf::from("/sysroot/lib/rustlib/x86_64/lib"),
+                PathBuf::from("/sysroot/lib"),
+            ]
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        let mut cmd = Command::new("cargo");
+        cmd.current_dir(cwd);
+        cmd.env_clear();
+        cmd.env(dylib_path_env_var(), "/from/config/lib");
+
+        let exe = PathBuf::from("/target/debug/deps/app-123");
+        let (_, joined) =
+            build_dylib_search_path(&cmd, &exe, &[PathBuf::from("/native/lib")], &parsed).unwrap();
+        let entries: Vec<PathBuf> = std::env::split_paths(&joined).collect();
+        assert_eq!(
+            entries,
+            vec![
+                PathBuf::from("/target/debug/deps"),
+                PathBuf::from("/target/debug"),
+                PathBuf::from("/native/lib"),
+                PathBuf::from("/sysroot/lib/rustlib/x86_64/lib"),
+                PathBuf::from("/sysroot/lib"),
+                PathBuf::from("/from/config/lib"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn doctest_scoping_skips_unselected_and_non_doctest_packages_preserving_features() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        write_file(
+            root,
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/common\", \"crates/provider\", \"crates/client\", \
+             \"crates/lib_only\", \"crates/integ_only\"]\nresolver = \"2\"\n",
+        );
+
+        write_file(
+            root,
+            "crates/common/Cargo.toml",
+            "[package]\nname = \"common\"\nversion = \"0.1.0\"\nedition = \
+             \"2021\"\n\n[features]\nextra = []\n",
+        );
+        write_file(
+            root,
+            "crates/common/src/lib.rs",
+            "pub fn has_extra() -> bool { cfg!(feature = \"extra\") }\n",
+        );
+
+        write_file(
+            root,
+            "crates/provider/Cargo.toml",
+            "[package]\nname = \"provider\"\nversion = \"0.1.0\"\nedition = \
+             \"2021\"\n\n[dev-dependencies]\ncommon = { path = \"../common\", features = \
+             [\"extra\"] }\n",
+        );
+        write_file(
+            root,
+            "crates/provider/src/lib.rs",
+            "/// ```\n/// panic!(\"unselected provider doctest must not run\");\n/// ```\npub fn \
+             provider_fn() {}\n",
+        );
+
+        write_file(
+            root,
+            "crates/client/Cargo.toml",
+            "[package]\nname = \"client\"\nversion = \"0.1.0\"\nedition = \
+             \"2021\"\n\n[dependencies]\ncommon = { path = \"../common\" }\n",
+        );
+        write_file(
+            root,
+            "crates/client/src/lib.rs",
+            r#"/// ```
+/// assert!(client::extra_enabled(), "workspace feature unification must be preserved in doctests");
+/// std::fs::write(
+///     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("client_doctest.ran"),
+///     "ran",
+/// ).unwrap();
+/// ```
+pub fn extra_enabled() -> bool {
+    common::has_extra()
+}
+"#,
+        );
+
+        write_file(
+            root,
+            "crates/lib_only/Cargo.toml",
+            "[package]\nname = \"lib_only\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write_file(
+            root,
+            "crates/lib_only/src/lib.rs",
+            "/// ```\n/// panic!(\"lib_only doctest must not run when doctests=false\");\n/// \
+             ```\npub fn ok() -> bool { true }\n#[test]\nfn unit_ok() { assert!(ok()); }\n",
+        );
+
+        write_file(
+            root,
+            "crates/integ_only/Cargo.toml",
+            "[package]\nname = \"integ_only\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write_file(
+            root,
+            "crates/integ_only/src/lib.rs",
+            "/// ```\n/// panic!(\"integ_only doctest must not run for Integration \
+             selection\");\n/// ```\npub fn ok() -> bool { true }\n",
+        );
+        write_file(
+            root,
+            "crates/integ_only/tests/smoke.rs",
+            "#[test]\nfn smoke_ok() { assert!(integ_only::ok()); }\n",
+        );
+
+        let lock = std::process::Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(lock.status.success(), "lockfile generation failed");
+
+        let filter = CargoTestExecutionFilter {
+            packages: BTreeMap::from([
+                ("client".to_owned(), CargoTestPackageSelection::All),
+                (
+                    "lib_only".to_owned(),
+                    CargoTestPackageSelection::Library { doctests: false },
+                ),
+                (
+                    "integ_only".to_owned(),
+                    CargoTestPackageSelection::Integration(set(&["smoke"])),
+                ),
+            ]),
+            skip_exact: BTreeSet::new(),
+            total_crates: 5,
+            full_workspace_build: true,
+        };
+
+        let (outcome, log) = run_filtered(
+            root,
+            &["test", "--workspace", "--locked", "--offline"],
+            &filter,
+        )
+        .await;
+        assert!(
+            matches!(outcome, Some(StepOutcome::Success)),
+            "scoped doctest pass should run only client doctests with workspace features:\n{log}"
+        );
+        assert!(
+            log.contains("doctests: ran"),
+            "summary should report doctests ran:\n{log}"
+        );
+        assert!(
+            root.join("crates/client/client_doctest.ran").exists(),
+            "selected client doctest must execute"
+        );
+    }
+
+    #[tokio::test]
+    async fn cargo_config_runner_triggers_fallback_and_env_is_restored_with_relative_and_force() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outer = tmp.path();
+        let root = outer.join("ws");
+        let inc_dir = outer.join("shared/extra");
+        let cargo_home = outer.join("custom_cargo_home");
+
+        write_file(
+            &root,
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/app\"]\nresolver = \"2\"\n",
+        );
+        write_file(
+            &root,
+            "crates/app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write_file(
+            &root,
+            "crates/app/src/lib.rs",
+            r#"#[test]
+fn checks_cargo_config_env() {
+    assert_eq!(std::env::var("PLAIN_CFG").unwrap(), "from_ws");
+    assert_eq!(std::env::var("FORCE_CFG").unwrap(), "forced_value");
+    assert_eq!(std::env::var("NO_FORCE_CFG").unwrap(), "caller_wins");
+    assert_eq!(std::env::var("OVERRIDE_CFG").unwrap(), "ws_overrides_home");
+
+    let ws_root = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap())
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    assert_eq!(
+        std::path::PathBuf::from(std::env::var("REL_CFG").unwrap()),
+        ws_root.join("fixtures")
+    );
+    let expected_inc = ws_root.parent().unwrap().join("shared/inc_rel");
+    assert_eq!(
+        std::path::PathBuf::from(std::env::var("INC_REL_CFG").unwrap()),
+        expected_inc
+    );
+    let expected_home = ws_root.parent().unwrap().join("home_rel");
+    assert_eq!(
+        std::path::PathBuf::from(std::env::var("HOME_REL_CFG").unwrap()),
+        expected_home
+    );
+}
+"#,
+        );
+
+        write_file(
+            &inc_dir,
+            "inc.toml",
+            "[env]\nINC_REL_CFG = { value = \"inc_rel\", relative = true }\n",
+        );
+        write_file(
+            &cargo_home,
+            "config.toml",
+            "[env]\nOVERRIDE_CFG = \"from_home\"\nHOME_REL_CFG = { value = \"home_rel\", relative \
+             = true }\n",
+        );
+        write_file(
+            &root,
+            ".cargo/config.toml",
+            &format!(
+                "include = [\"{}\"]\n[env]\nPLAIN_CFG = \"from_ws\"\nREL_CFG = {{ value = \
+                 \"fixtures\", relative = true }}\nFORCE_CFG = {{ value = \"forced_value\", force \
+                 = true }}\nNO_FORCE_CFG = {{ value = \"config_loses\", force = false \
+                 }}\nOVERRIDE_CFG = \"ws_overrides_home\"\n",
+                inc_dir
+                    .join("inc.toml")
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            ),
+        );
+
+        let lock = std::process::Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(lock.status.success(), "lockfile generation failed");
+
+        let filter = CargoTestExecutionFilter {
+            packages: BTreeMap::from([(
+                "app".to_owned(),
+                CargoTestPackageSelection::Library { doctests: false },
+            )]),
+            skip_exact: BTreeSet::new(),
+            total_crates: 1,
+            full_workspace_build: true,
+        };
+
+        let mut cmd = cargo_cmd(&root, &["test", "--workspace", "--locked", "--offline"]);
+        cmd.env("CARGO_HOME", &cargo_home);
+        cmd.env("FORCE_CFG", "caller_overridden");
+        cmd.env("NO_FORCE_CFG", "caller_wins");
+
+        let (outcome, log) = run_filtered_cmd(cmd, &filter).await;
+        assert!(
+            matches!(outcome, Some(StepOutcome::Success)),
+            "direct test execution should restore Cargo [env]:\n{log}"
+        );
+
+        // Adding a configured Cargo runner must fall back to the original command.
+        write_file(
+            &root,
+            ".cargo/config.toml",
+            "[target.'cfg(all())']\nrunner = \"./custom-runner\"\n",
+        );
+        let mut runner_cmd = cargo_cmd(&root, &["test", "--workspace", "--locked", "--offline"]);
+        runner_cmd.env("CARGO_HOME", &cargo_home);
+        let (outcome, _log) = run_filtered_cmd(runner_cmd, &filter).await;
+        assert!(
+            outcome.is_none(),
+            "configured target runner in .cargo/config.toml must fall back to original cargo \
+             command"
+        );
+    }
+
+    #[tokio::test]
+    async fn prefer_dynamic_and_explicit_target_selectors_succeed_end_to_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        write_file(
+            root,
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/dynapp\"]\nresolver = \"2\"\n",
+        );
+        write_file(
+            root,
+            "crates/dynapp/Cargo.toml",
+            "[package]\nname = \"dynapp\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write_file(
+            root,
+            "crates/dynapp/src/lib.rs",
+            r#"/// ```
+/// std::fs::write(
+///     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("doctest.ran"),
+///     "ran",
+/// ).unwrap();
+/// ```
+pub fn value() -> i32 {
+    7
+}
+
+#[test]
+fn lib_test_runs() {
+    assert_eq!(value(), 7);
+}
+"#,
+        );
+        write_file(
+            root,
+            "crates/dynapp/tests/integ.rs",
+            "#[test]\nfn integ_test_runs() { assert_eq!(dynapp::value(), 7); }\n",
+        );
+
+        let lock = std::process::Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(lock.status.success(), "lockfile generation failed");
+
+        let filter = CargoTestExecutionFilter {
+            packages: BTreeMap::from([("dynapp".to_owned(), CargoTestPackageSelection::All)]),
+            skip_exact: BTreeSet::new(),
+            total_crates: 1,
+            full_workspace_build: true,
+        };
+
+        // Explicit target selectors (--lib, --tests, --test integ) must not invoke
+        // --doc.
+        for args in [
+            &["test", "--workspace", "--locked", "--offline", "--lib"][..],
+            &["test", "--workspace", "--locked", "--offline", "--tests"][..],
+            &[
+                "test",
+                "--workspace",
+                "--locked",
+                "--offline",
+                "--test",
+                "integ",
+            ][..],
+        ] {
+            let (outcome, log) = run_filtered(root, args, &filter).await;
+            assert!(
+                matches!(outcome, Some(StepOutcome::Success)),
+                "explicit target selector {args:?} should succeed without --doc:\n{log}"
+            );
+            assert!(
+                log.contains("doctests: skipped"),
+                "doctest phase must be skipped for {args:?}:\n{log}"
+            );
+            assert!(
+                !root.join("crates/dynapp/doctest.ran").exists(),
+                "doctests must not run for {args:?}"
+            );
+        }
+
+        // Dynamic std linking (`-C prefer-dynamic`) requires rustc's target-libdir
+        // on the loader search path.
+        let mut dyn_cmd = cargo_cmd(
+            root,
+            &["test", "--workspace", "--locked", "--offline", "--lib"],
+        );
+        dyn_cmd.env("RUSTFLAGS", "-C prefer-dynamic");
+        let (outcome, log) = run_filtered_cmd(dyn_cmd, &filter).await;
+        assert!(
+            matches!(outcome, Some(StepOutcome::Success)),
+            "RUSTFLAGS=-C prefer-dynamic test binary should find libstd in target-libdir:\n{log}"
         );
     }
 }
