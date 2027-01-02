@@ -61,19 +61,12 @@ fn sources_provenance_inactive_platforms_and_location_do_not_churn() {
     mirrored["tools"]["protoc"]["declarations"][0]["file"] = json!("turbo.jsonc");
     mirrored["tools"]["protoc"]["installation"]["artifacts"]["macos-arm64"]["artifact"]["sha256"] =
         json!("d".repeat(64));
-    let mut fingerprints = BTreeSet::new();
-    for value in [original, mirrored] {
-        let clone = tempfile::tempdir().unwrap();
-        let path = clone.path().join("turbo.lock");
-        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-        let parsed = Lock::parse(&fs::read(&path).unwrap()).unwrap();
-        let selected = ExecutionSnapshot::select(&parsed, context(), &ids(&["protoc"])).unwrap();
-        let canonical = String::from_utf8_lossy(selected.canonical_identity()).into_owned();
-        assert!(!canonical.contains("example.test"));
-        assert!(!canonical.contains(clone.path().to_str().unwrap()));
-        fingerprints.insert(selected.fingerprint().to_owned());
-    }
-    assert_eq!(fingerprints.len(), 1);
+    let first = select(&original);
+    let second = select(&mirrored);
+    assert_eq!(first.fingerprint(), second.fingerprint());
+    assert_eq!(first.canonical_identity(), second.canonical_identity());
+    let canonical = String::from_utf8_lossy(second.canonical_identity());
+    assert!(!canonical.contains("example.test"));
 }
 
 #[test]

@@ -183,16 +183,7 @@ fn narrow_cargo_test(crates: &BTreeSet<String>, selection: &CargoSelection) -> N
     if selected.is_empty() {
         return Narrowed::Skip;
     }
-    let mut args: Vec<_> = crates
-        .iter()
-        .filter(|name| !selected.contains_key(*name))
-        .flat_map(|name| ["--exclude".to_owned(), name.clone()])
-        .collect();
-    if !args.is_empty() {
-        for feature in &selection.features {
-            args.push(format!("--features={feature}"));
-        }
-    }
+    let mut args = selection.cargo_args(crates);
     let mut binaries = BTreeMap::new();
     let mut libraries = BTreeMap::new();
     for (package, tests) in selected {
@@ -210,15 +201,6 @@ fn narrow_cargo_test(crates: &BTreeSet<String>, selection: &CargoSelection) -> N
             }
             CargoTests::Package => {}
         }
-    }
-    if binaries.len() == selected.len() {
-        for name in binaries.values().flatten().collect::<BTreeSet<_>>() {
-            args.extend(["--test".to_owned(), name.clone()]);
-        }
-    }
-    // Cargo cannot combine --lib and --doc in a single invocation.
-    if libraries.len() == selected.len() && libraries.values().all(|lib| !lib.doctests) {
-        args.push("--lib".to_owned());
     }
     if !selection.skip_exact.is_empty() {
         args.extend(["--".to_owned(), "--exact".to_owned()]);

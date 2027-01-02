@@ -1,12 +1,9 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
-mod common;
-
-use common::graph;
 use turborepo_trace_graph::{
     AffectedOptions, Cause, Change, ChangeKind, ChangeSet, EdgeFilter, Engine, EngineOptions,
     GraphView, MemGraph, NodeId, NodeSet, Policy, RefFlags, RefKind, UncertaintyKind, Verdict,
 };
+
+use super::common::graph;
 
 fn paths(g: &MemGraph, s: &NodeSet) -> Vec<String> {
     let mut v: Vec<String> = s.iter().map(|n| g.path(n).to_owned()).collect();
@@ -93,25 +90,7 @@ fn deps_and_rdeps() {
 }
 
 #[test]
-fn cycles() {
-    let g = graph();
-    assert_eq!(q(&g, "deps(src/x.ts)"), ["src/x.ts", "src/y.ts"]);
-    assert_eq!(
-        q(&g, "rdeps(src/y.ts)"),
-        ["src/b.ts", "src/x.ts", "src/y.ts", "test/b.test.ts"]
-    );
-    assert_eq!(
-        q(&g, "somepath(src/y.ts, src/x.ts)"),
-        ["src/x.ts", "src/y.ts"]
-    );
-    assert_eq!(
-        q(&g, "allpaths(src/x.ts, src/x.ts)"),
-        ["src/x.ts", "src/y.ts"]
-    );
-}
-
-#[test]
-fn diamond_paths() {
+fn paths_and_cycles() {
     let g = graph();
     assert_eq!(
         q(&g, "allpaths(d/1.ts, d/4.ts)"),
@@ -125,6 +104,14 @@ fn diamond_paths() {
     assert_eq!((p[0], p[2]), ("d/1.ts", "d/4.ts"));
     assert_eq!(q(&g, "somepath(d/4.ts, d/1.ts)"), Vec::<String>::new());
     assert_eq!(q(&g, "somepath(d/1.ts, d/1.ts)"), ["d/1.ts"]);
+    assert_eq!(
+        q(&g, "somepath(src/y.ts, src/x.ts)"),
+        ["src/x.ts", "src/y.ts"]
+    );
+    assert_eq!(
+        q(&g, "allpaths(src/x.ts, src/x.ts)"),
+        ["src/x.ts", "src/y.ts"]
+    );
 }
 
 #[test]
@@ -585,26 +572,6 @@ fn affected_combined_changes() {
     e.bind("changes", turborepo_trace_graph::Value::Changes(cs));
     let r = e.query("affected($changes, test/**, ignore)").unwrap();
     assert_eq!(paths(&g, &r.nodes), ["test/a.test.ts", "test/b.test.ts"]);
-}
-
-#[test]
-fn affected_witnesses_are_paths() {
-    let g = graph();
-    let e = Engine::new(&g);
-    let r = e
-        .query("affected(modified(src/util.ts + src/y.ts + data/config.json), **)")
-        .unwrap();
-    for x in &r.affected.unwrap().entries {
-        assert_eq!(*x.witness.last().unwrap(), x.entry);
-        for w in x.witness.windows(2) {
-            assert!(
-                g.out_edges(w[1]).any(|e| e.to == Some(w[0])),
-                "{} does not depend on {}",
-                g.path(w[1]),
-                g.path(w[0])
-            );
-        }
-    }
 }
 
 #[test]

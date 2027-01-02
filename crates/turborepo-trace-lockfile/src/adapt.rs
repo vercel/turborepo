@@ -139,3 +139,100 @@ fn edge(edge: &turborepo_lockfiles::diff::ViewEdge) -> DepEdge {
         specifier: edge.specifier.clone(),
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::{LockfileKind, parse};
+
+    #[test]
+    fn map_parse_error_extracts_npm_version_and_falls_back_otherwise() {
+        for (src, expected) in [
+            (r#"{"lockfileVersion": 1}"#, "1"),
+            (r#"{"lockfileVersion": "1"}"#, "1"),
+            (r#"{"lockfileVersion": -1}"#, "-1"),
+        ] {
+            let err = map_parse_error(
+                LockfileFormat::Npm,
+                turborepo_lockfiles::Error::UnsupportedNpmVersion,
+                src,
+            );
+            assert!(
+                matches!(
+                    err,
+                    Error::UnsupportedVersion {
+                        format: LockfileFormat::Npm,
+                        ref version,
+                    } if version == expected
+                ),
+                "{src}: {err}"
+            );
+        }
+
+        for src in [
+            r#"{"lockfileVersion": true}"#,
+            r#"{"packages": {}}"#,
+            "not json",
+        ] {
+            let err = map_parse_error(
+                LockfileFormat::Npm,
+                turborepo_lockfiles::Error::UnsupportedNpmVersion,
+                src,
+            );
+            assert!(matches!(err, Error::Unsupported(_)), "{src}: {err}");
+        }
+
+        let err = map_parse_error(
+            LockfileFormat::Pnpm,
+            turborepo_lockfiles::Error::UnsupportedNpmVersion,
+            r#"{"lockfileVersion": 1}"#,
+        );
+        assert!(
+            matches!(err, Error::Unsupported(ref message) if message.starts_with("pnpm lockfile:")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn from_core_preserves_package_flags_and_platform_fields() {
+        let src = r#"{
+  "lockfileVersion": 3,
+  "packages": {
+    "": {
+      "name": "root",
+      "dependencies": { "native": "1.0.0" },
+      "devDependencies": { "dev-tool": "1.0.0" }
+    },
+    "node_modules/native": {
+      "version": "1.0.0",
+      "integrity": "sha512-native==",
+      "optional": true,
+      "peer": true,
+      "inBundle": true,
+      "os": ["linux"],
+      "cpu": ["x64", "arm64"],
+      "libc": ["glibc"]
+    },
+    "node_modules/dev-tool": {
+      "version": "1.0.0",
+      "integrity": "sha512-dev==",
+      "dev": true
+    }
+  }
+}"#;
+        let lock = parse(LockfileKind::Npm, src).unwrap();
+
+        let native = lock.package("node_modules/native").unwrap();
+        assert_eq!(
+            native.flags,
+            PackageFlags::OPTIONAL | PackageFlags::PEER | PackageFlags::BUNDLED
+        );
+        assert_eq!(native.platform.os, ["linux"]);
+        assert_eq!(native.platform.cpu, ["arm64", "x64"]);
+        assert_eq!(native.platform.libc, ["glibc"]);
+
+        let dev_tool = lock.package("node_modules/dev-tool").unwrap();
+        assert_eq!(dev_tool.flags, PackageFlags::DEV);
+    }
+}
