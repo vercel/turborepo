@@ -108,6 +108,9 @@ pub struct ExternalRootUses {
     /// True when the file mentions a helper in a form we could not soundly
     /// follow (function pointer, macro token, path depth overflow, etc.).
     pub has_unmatched_mention: bool,
+    /// True when tracing hit a work or size budget. The file's inputs are then
+    /// unknown and may lie anywhere in the repository; `uses` is empty.
+    pub exhausted: bool,
 }
 
 /// Result of extracting `use` and `pub use` bindings from a Rust source file.
@@ -351,9 +354,18 @@ pub fn trace_external_root_uses(
     let tests = scan.test_only(test_file);
     let in_tests = |k: usize| tests.get(k).copied().unwrap_or(false);
 
+    let exhausted = || ExternalRootUses {
+        uses: Vec::new(),
+        has_unmatched_mention: true,
+        exhausted: true,
+    };
+    if followed.exhausted {
+        return exhausted();
+    }
     let mut out = ExternalRootUses {
         uses: Vec::new(),
         has_unmatched_mention: !followed.overflow.is_empty(),
+        exhausted: false,
     };
 
     let Some(modules) = &followed.modules else {
@@ -384,18 +396,24 @@ pub fn trace_external_root_uses(
         }
     }
 
-    let mut cargo_commands = 0usize;
+    let mut cargo_budget = CargoBudget::default();
     for u in followed.uses.iter().filter(|u| u.from_external) {
         let line = scan.toks.get(u.tok).map_or(0, |t| scan.line(t.start));
         let test_only = in_tests(u.tok);
-        if let Some(cargo) = classify_spawned_cargo(
+        let cargo = classify_spawned_cargo(
             &scan,
             u,
             &followed.functions,
             line,
             test_only,
-            &mut cargo_commands,
-        ) {
+            &mut cargo_budget,
+        );
+        // A working directory does not bound what Cargo builds, so an
+        // unclassified command must not fall through to a bounded path.
+        if cargo_budget.exhausted {
+            return exhausted();
+        }
+        if let Some(cargo) = cargo {
             out.uses.push(cargo);
             continue;
         }
@@ -543,7 +561,7 @@ fn classify_spawned_cargo(
     functions: &[Function],
     line: u32,
     test_only: bool,
-    classified: &mut usize,
+    budget: &mut CargoBudget,
 ) -> Option<RootUse> {
     if u.rel.starts_with("..") {
         return None;
@@ -564,10 +582,11 @@ fn classify_spawned_cargo(
         return None;
     }
     let cur_dir_dot = at - 3;
-    if *classified >= MAX_CARGO_COMMANDS {
+    if budget.commands >= MAX_CARGO_COMMANDS {
+        budget.exhausted = true;
         return None;
     }
-    *classified += 1;
+    budget.commands += 1;
 
     // Locate the enclosing function so we can resolve local `cargo` and `args`
     // variables soundly within the same function body.
@@ -615,14 +634,14 @@ fn classify_spawned_cargo(
             let method = scan.ident(k + 1).unwrap_or("");
             let open = k + 2;
             let close = scan.matching(open);
-            match method {
-                "arg" => {
-                    args.push(single_str_arg(scan, open + 1, close).unwrap_or_default())?;
-                }
-                "args" => {
-                    collect_args_expr(scan, open + 1, close, enclosing, &mut args)?;
-                }
-                _ => {}
+            let collected = match method {
+                "arg" => args.push(single_str_arg(scan, open + 1, close).unwrap_or_default()),
+                "args" => collect_args_expr(scan, open + 1, close, enclosing, &mut args),
+                _ => Some(()),
+            };
+            if collected.is_none() {
+                budget.exhausted = args.exhausted;
+                return None;
             }
             k = close + 1;
             continue;
@@ -778,6 +797,13 @@ const MAX_CARGO_ARG_BYTES: usize = 16 * 1024;
 /// Spawned Cargo commands classified per file; each one rescans its function.
 const MAX_CARGO_COMMANDS: usize = 256;
 
+/// Per-file budget for classifying spawned Cargo commands.
+#[derive(Default)]
+struct CargoBudget {
+    commands: usize,
+    exhausted: bool,
+}
+
 /// Arguments collected for one spawned Cargo command. Repeated `.args(&v)`
 /// calls copy the same vector, so both count and bytes are bounded.
 #[derive(Default)]
@@ -785,12 +811,14 @@ struct CargoArgs {
     items: Vec<String>,
     bytes: usize,
     lists: usize,
+    exhausted: bool,
 }
 
 impl CargoArgs {
     fn push(&mut self, arg: String) -> Option<()> {
         self.bytes = self.bytes.saturating_add(arg.len());
         if self.items.len() >= MAX_CARGO_ARGS || self.bytes > MAX_CARGO_ARG_BYTES {
+            self.exhausted = true;
             return None;
         }
         self.items.push(arg);
@@ -807,6 +835,7 @@ fn collect_args_expr(
 ) -> Option<()> {
     out.lists += 1;
     if out.lists > MAX_CARGO_ARGS {
+        out.exhausted = true;
         return None;
     }
     while start < end && scan.punct(start, b'&') {
@@ -1187,24 +1216,40 @@ mod tests {
     }
 
     #[test]
-    fn repeated_cargo_arg_lists_stay_conservative() {
-        let big = "a".repeat(1024);
-        let src = format!(
-            "fn f() {{ let a = vec![\"build\", \"-p\", \"app\", \"{big}\"]; \
-             Command::new(\"cargo\").current_dir(workspace_root()){}.status(); }}\n",
-            ".args(&a)".repeat(64)
-        );
-        let res = trace_external_root_uses(
-            src.as_bytes(),
-            false,
-            &[ExternalHelper {
-                bare: Some("workspace_root"),
-                qualified_roots: &["crate"],
-                fn_name: "workspace_root",
-                rel: "",
-            }],
-        );
-        assert!(matches!(res.uses.as_slice(), [RootUse::Unbounded { .. }]));
+    fn exhausted_cargo_budgets_are_not_bounded_paths() {
+        let trace = |body: &str| {
+            let src = format!(
+                "fn f() {{ let d = workspace_root().join(\"crates/app\"); let a = vec![\"build\", \
+                 \"-p\", \"app\", \"{}\"]; let e = vec![]; {body} }}\n",
+                "a".repeat(1024)
+            );
+            trace_external_root_uses(
+                src.as_bytes(),
+                false,
+                &[ExternalHelper {
+                    bare: Some("workspace_root"),
+                    qualified_roots: &["crate"],
+                    fn_name: "workspace_root",
+                    rel: "",
+                }],
+            )
+        };
+        let cmd = "Command::new(\"cargo\").current_dir(&d)";
+        let ok = trace(&format!("{cmd}.args(&a).status();"));
+        assert!(!ok.exhausted);
+        assert!(matches!(ok.uses.as_slice(), [RootUse::SpawnedCargo { .. }]));
+
+        for body in [
+            // Argument bytes, argument count, list count, command count.
+            format!("{cmd}{}.status();", ".args(&a)".repeat(64)),
+            format!("{cmd}.args(&a){}.status();", ".arg(\"x\")".repeat(300)),
+            format!("{cmd}.args(&a){}.status();", ".args(&e)".repeat(300)),
+            format!("{cmd}.args(&a).status();").repeat(300),
+        ] {
+            let res = trace(&body);
+            assert!(res.exhausted);
+            assert!(res.uses.is_empty());
+        }
     }
 
     #[test]

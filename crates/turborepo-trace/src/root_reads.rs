@@ -317,7 +317,8 @@ pub(crate) fn resolve<V: GraphView>(
             if attribution_bytes > MAX_ATTRIBUTION_BYTES {
                 return;
             }
-            let Some(attributions) = trace_helper_worklist(
+            let mut exhausted = Vec::new();
+            let traced = trace_helper_worklist(
                 g,
                 root,
                 canon_root.as_deref(),
@@ -328,7 +329,21 @@ pub(crate) fn resolve<V: GraphView>(
                 &mut rename_cache,
                 &mut symlink_cache,
                 &mut attribution_bytes,
-            ) else {
+                &mut exhausted,
+            );
+            for attr in exhausted {
+                apply_attribution(
+                    g,
+                    keys,
+                    attr,
+                    per_file,
+                    &mut per_file_index,
+                    tests,
+                    &mut tests_index,
+                    source_dirs,
+                );
+            }
+            let Some(attributions) = traced else {
                 if trace {
                     turborepo_stdio::stderrln!(
                         "root-reads: conservative {}:{} {} (worklist incomplete)",
@@ -477,6 +492,7 @@ fn trace_helper_worklist(
     rename_cache: &mut HashMap<(PackageId, String), Vec<String>>,
     symlink_cache: &mut HashMap<String, SymlinkScan>,
     attribution_bytes: &mut usize,
+    exhausted: &mut Vec<ConsumerAttribution>,
 ) -> Option<Vec<ConsumerAttribution>> {
     let mut visited: HashSet<WorkItem> = HashSet::new();
     let mut queue: VecDeque<WorkItem> = VecDeque::with_capacity(4);
@@ -716,6 +732,22 @@ fn trace_helper_worklist(
                         traced.has_unmatched_mention,
                         traced.uses
                     );
+                }
+
+                // Inputs of an exhausted consumer may lie anywhere in the
+                // repository, even outside the producer's own root.
+                if traced.exhausted {
+                    for test_only in [consumer_is_test, true] {
+                        exhausted.push(ConsumerAttribution {
+                            node: consumer,
+                            test_only,
+                            target: ResolvedTarget::Subtree {
+                                dir: String::new(),
+                                line: 1,
+                            },
+                        });
+                    }
+                    return None;
                 }
 
                 if traced.has_unmatched_mention {

@@ -782,6 +782,58 @@ fn smoke() {
 }
 
 #[test]
+fn exhausted_cargo_budget_keeps_sibling_build_inputs() {
+    let r = Repo::new();
+    r.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/testkit\", \"crates/group/app\", \"crates/dep\", \
+         \"crates/runner\"]\nresolver = \"2\"\n",
+    );
+    write_testkit(&r);
+    for (dir, name, deps) in [
+        (
+            "group/app",
+            "app",
+            "[dependencies]\ndep = { path = \"../../dep\" }\n",
+        ),
+        ("dep", "dep", ""),
+        (
+            "runner",
+            "runner",
+            "[dev-dependencies]\ntestkit = { path = \"../testkit\" }\n",
+        ),
+    ] {
+        r.write(
+            &format!("crates/{dir}/Cargo.toml"),
+            &format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{deps}"
+            ),
+        );
+        r.write(&format!("crates/{dir}/src/lib.rs"), "");
+    }
+    for (file, extra) in [("within", 1), ("build", 300)] {
+        let test_src = format!(
+            "use std::process::Command;\n#[test]\nfn builds() {{\n    let _ = \
+             Command::new(\"cargo\").current_dir(testkit::workspace_root().join(\"crates/group\"\
+             )).args([\"build\", \"-p\", \"app\"]){}.status();\n}}\n",
+            ".arg(\"--locked\")".repeat(extra)
+        );
+        r.write(&format!("crates/runner/tests/{file}.rs"), &test_src);
+    }
+    r.build();
+
+    let on_dep = r.affected("crates/dep/src/lib.rs");
+    assert!(
+        on_dep.contains(&"crates/runner/tests/within.rs".to_string()),
+        "a classified Cargo build must include sibling build inputs: {on_dep:?}"
+    );
+    assert!(
+        on_dep.contains(&"crates/runner/tests/build.rs".to_string()),
+        "an exhausted Cargo budget must keep sibling build inputs: {on_dep:?}"
+    );
+}
+
+#[test]
 fn oversized_constant_join_retains_conservative_fallback() {
     let r = Repo::new();
     r.write(

@@ -497,7 +497,7 @@ pub(crate) struct Followed {
     pub(crate) modules: Option<Modules>,
     pub(crate) overflow: Vec<usize>,
     /// Following stopped at [`MAX_FOLLOWED_BYTES`]; later uses are unknown.
-    exhausted: bool,
+    pub(crate) exhausted: bool,
     pub(crate) exported_helpers: Vec<ExportedHelper>,
 }
 
@@ -568,9 +568,18 @@ struct Bindings<'e> {
     tuple_lists: Vec<(String, TupleRows, usize)>,
     loop_strings: Vec<(String, Vec<String>, usize)>,
     external: &'e [ExternalBinding<'e>],
+    followed_bytes: std::cell::Cell<usize>,
 }
 
 impl<'e> Bindings<'e> {
+    /// Charge copies of list entries against [`MAX_FOLLOWED_BYTES`].
+    fn charge(&self, lens: impl Iterator<Item = usize>) -> bool {
+        let mut total = self.followed_bytes.get();
+        let within = charge_bytes(&mut total, lens);
+        self.followed_bytes.set(total);
+        within
+    }
+
     fn get(&self, name: &str) -> Option<(Vec<String>, bool)> {
         if let Some(l) = self.locals.iter().rev().find(|l| l.0 == name) {
             return Some((l.1.clone(), l.2));
@@ -1574,17 +1583,23 @@ impl<'a> Scan<'a> {
             if let Some(f) = bodies.get(&i) {
                 ends.push(f.close);
             }
-            if self.ident(i) == Some("for")
-                && let Some((loop_bindings, open, close)) = self.parse_for_loop(i, &cx)
-            {
+            let for_loop = if self.ident(i) == Some("for") {
+                cx.followed_bytes.set(followed_bytes);
+                let parsed = self.parse_for_loop(i, &cx);
+                followed_bytes = cx.followed_bytes.get();
+                if followed_bytes > MAX_FOLLOWED_BYTES {
+                    out.exhausted = true;
+                    break;
+                }
+                parsed
+            } else {
+                None
+            };
+            if let Some((loop_bindings, open, close)) = for_loop {
                 if ends.last().copied() != Some(close) {
                     ends.push(close);
                 }
                 for (var, strings) in loop_bindings {
-                    if !charge_followed(&mut followed_bytes, &strings) {
-                        out.exhausted = true;
-                        break;
-                    }
                     if !self.assigned(&var, open, close) {
                         cx.loop_strings.retain(|l| !(l.0 == var && l.2 == close));
                         cx.loop_strings.push((var, strings, close));
@@ -1848,14 +1863,9 @@ impl<'a> Scan<'a> {
             return None;
         }
         let mut items = Vec::new();
-        let mut bytes = 0usize;
         let mut k = start + 1;
         while k < close {
             if !self.is_str(k) {
-                return None;
-            }
-            bytes = bytes.saturating_add(self.toks[k].bytes(self.src).len());
-            if bytes > MAX_EXPANDED_TOTAL_BYTES {
                 return None;
             }
             let text = self.text(k)?;
@@ -1889,7 +1899,6 @@ impl<'a> Scan<'a> {
             return None;
         }
         let mut rows: Vec<Vec<Option<String>>> = Vec::new();
-        let mut bytes = 0usize;
         let mut k = start + 1;
         while k < close {
             if !self.punct(k, b'(') {
@@ -1913,14 +1922,7 @@ impl<'a> Scan<'a> {
                     }
                     next += 1;
                 }
-                if cols.len() >= MAX_EXPANDED_PATHS {
-                    return None;
-                }
                 let val = if next == slot + 1 && self.is_str(slot) {
-                    bytes = bytes.saturating_add(self.toks[slot].bytes(self.src).len());
-                    if bytes > MAX_EXPANDED_TOTAL_BYTES {
-                        return None;
-                    }
                     self.text(slot).filter(|s| !s.starts_with('/'))
                 } else {
                     None
@@ -1969,9 +1971,6 @@ impl<'a> Scan<'a> {
                     k += 1;
                 }
                 let name = self.ident(k)?;
-                if vars.len() >= MAX_EXPANDED_PATHS {
-                    return None;
-                }
                 vars.push((name != "_").then(|| name.to_owned()));
                 k += 1;
                 if k < pclose {
@@ -2005,7 +2004,11 @@ impl<'a> Scan<'a> {
                     return Some((vec![(var, strings)], after_iter, close));
                 }
                 let (ident_name, open) = self.for_iter_ident(iter_start)?;
-                let strings = cx.get_string_list(ident_name)?.to_vec();
+                let strings = cx.get_string_list(ident_name)?;
+                if !cx.charge(strings.iter().map(String::len)) {
+                    return None;
+                }
+                let strings = strings.to_vec();
                 let close = self.matching(open);
                 Some((vec![(var, strings)], open, close))
             }
@@ -2017,7 +2020,15 @@ impl<'a> Scan<'a> {
                     (tuples, after_iter)
                 } else {
                     let (ident_name, open) = self.for_iter_ident(iter_start)?;
-                    (cx.get_tuple_list(ident_name)?.to_vec(), open)
+                    let tuples = cx.get_tuple_list(ident_name)?;
+                    let lens = tuples
+                        .iter()
+                        .flatten()
+                        .map(|s| s.as_ref().map_or(0, String::len));
+                    if !cx.charge(lens) {
+                        return None;
+                    }
+                    (tuples.to_vec(), open)
                 };
                 if tuples.first().map(Vec::len) != Some(vars.len()) {
                     return None;
@@ -2879,9 +2890,13 @@ pub(crate) fn join(rel: &str, segment: &str) -> String {
 }
 
 fn charge_followed(total: &mut usize, strings: &[String]) -> bool {
-    for s in strings {
+    charge_bytes(total, strings.iter().map(String::len))
+}
+
+fn charge_bytes(total: &mut usize, lens: impl Iterator<Item = usize>) -> bool {
+    for len in lens {
         *total = total
-            .saturating_add(s.len())
+            .saturating_add(len)
             .saturating_add(std::mem::size_of::<Use>());
     }
     *total <= MAX_FOLLOWED_BYTES
