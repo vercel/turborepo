@@ -398,6 +398,83 @@ fn external_nodes_are_not_sites_but_are_traversed() {
 }
 
 #[test]
+fn cycles() {
+    let mut b = MemGraph::builder();
+    let t1 = b.file("test/t1.test.ts");
+    let t2 = b.file("test/t2.test.ts");
+    let t3 = b.file("test/t3.test.ts");
+    let a = b.file("src/a.ts");
+    let bb = b.file("src/b.ts");
+    let c = b.file("src/c.ts");
+    let d = b.file("src/d.ts");
+    let s1 = b.file("src/s1.ts");
+    let s2 = b.file("src/s2.ts");
+    let s3 = b.file("src/s3.ts");
+    for (from, to) in [
+        (t1, a),
+        (a, bb),
+        (bb, a),
+        (bb, s1),
+        (s1, a),
+        (bb, s3),
+        (t2, c),
+        (c, t2),
+        (c, s2),
+        (s2, s2),
+        (t3, d),
+        (d, d),
+    ] {
+        b.edge(from, to, RefKind::Import);
+    }
+    for site in [s1, s2, s3] {
+        open(
+            &mut b,
+            site,
+            UncertaintyKind::ComputedSpecifier,
+            1,
+            "require(x)",
+        );
+    }
+    let g = b.build().unwrap();
+    let e = Engine::new(&g);
+    let opts = AffectedOptions::default();
+
+    let r = e.floor(&tests(&g), &opts, 25);
+    assert_eq!((r.entries, r.floor), (3, 2));
+    assert_eq!(
+        sites(&g, &r),
+        [
+            s("src/s1.ts", 1, 0),
+            s("src/s2.ts", 1, 1),
+            s("src/s3.ts", 1, 0)
+        ]
+    );
+    assert_eq!(
+        greedy(&g, &r),
+        [
+            s("src/s2.ts", 1, 1),
+            s("src/s1.ts", 0, 1),
+            s("src/s3.ts", 1, 0)
+        ]
+    );
+
+    let mut entries = NodeSet::new(g.node_count());
+    for n in [a, bb, s1, c] {
+        entries.insert(n);
+    }
+    let r = e.floor(&entries, &opts, 25);
+    assert_eq!((r.entries, r.floor), (4, 4));
+    assert_eq!(
+        sites(&g, &r),
+        [
+            s("src/s1.ts", 3, 0),
+            s("src/s3.ts", 3, 0),
+            s("src/s2.ts", 1, 1)
+        ]
+    );
+}
+
+#[test]
 fn greedy_ties_and_picks_that_free_nothing() {
     let mut b = MemGraph::builder();
     let t: Vec<NodeId> = (1..=4)
