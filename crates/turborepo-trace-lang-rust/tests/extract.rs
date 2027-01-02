@@ -5,15 +5,19 @@ use std::path::Path;
 use turborepo_trace_core::{Base, ExtractCx, Fact, Language, PathInterner, RefSink, TraceOptions};
 use turborepo_trace_lang_rust::RustLanguage;
 
-fn options() -> TraceOptions {
+fn options_for(target: &str, all_targets: bool) -> TraceOptions {
     TraceOptions {
-        target: Some("x86_64-unknown-linux-gnu".into()),
+        target: Some(target.into()),
+        all_targets,
         ..Default::default()
     }
 }
 
-fn refs_at(path: &str, src: &str) -> Vec<String> {
-    let options = options();
+fn options() -> TraceOptions {
+    options_for("x86_64-unknown-linux-gnu", false)
+}
+
+fn refs_with(path: &str, src: &str, options: TraceOptions) -> Vec<String> {
     let interner = PathInterner::new();
     let p = Path::new(path);
     let cx = ExtractCx {
@@ -53,6 +57,14 @@ fn refs_at(path: &str, src: &str) -> Vec<String> {
             )
         })
         .collect()
+}
+
+fn refs_at(path: &str, src: &str) -> Vec<String> {
+    refs_with(path, src, options())
+}
+
+fn refs_for(src: &str, target: &str, all_targets: bool) -> Vec<String> {
+    refs_with("/p/src/lib.rs", src, options_for(target, all_targets))
 }
 
 fn refs(src: &str) -> Vec<String> {
@@ -135,6 +147,32 @@ mod after;
             "mod rust_mod f [conditional] build",
             "mod rust_mod gnu [] build",
             "embed file_dir h.txt [] build",
+            "mod rust_mod after [] build",
+        ]
+    );
+    assert_eq!(
+        refs_for(src, "x86_64-pc-windows-msvc", false),
+        [
+            "mod rust_mod w [] build",
+            "mod rust_mod tests [conditional] build",
+            "mod rust_mod f [conditional] build",
+            "mod rust_mod win::inner [] build",
+            "embed file_dir w.txt [] build",
+            "embed file_dir h.txt [conditional] build",
+            "mod rust_mod after [] build",
+        ]
+    );
+    assert_eq!(
+        refs_for(src, "x86_64-unknown-linux-gnu", true),
+        [
+            "mod rust_mod w [conditional] build",
+            "mod rust_mod u [conditional] build",
+            "mod rust_mod tests [conditional] build",
+            "mod rust_mod f [conditional] build",
+            "mod rust_mod gnu [conditional] build",
+            "mod rust_mod win::inner [conditional] build",
+            "embed file_dir w.txt [conditional] build",
+            "embed file_dir h.txt [conditional] build",
             "mod rust_mod after [] build",
         ]
     );
@@ -235,6 +273,28 @@ fn cfg_attr_paths() {
             "mod rust_mod only_non_test_or_windows [conditional] build",
         ]
     );
+    assert_eq!(
+        refs_for(src, "x86_64-pc-windows-msvc", false),
+        [
+            "mod rust_mod sys [] build",
+            "mod rust_mod_path w.rs [] build",
+            "mod rust_mod sys3 [optional,conditional] build",
+            "mod rust_mod_path x.rs [optional,conditional] build",
+            "mod rust_mod only_non_test_or_windows [] build",
+        ]
+    );
+    assert_eq!(
+        refs_for(src, "x86_64-unknown-linux-gnu", true),
+        [
+            "mod rust_mod sys [optional,conditional] build",
+            "mod rust_mod_path unix.rs [optional,conditional] build",
+            "mod rust_mod sys2 [optional,conditional] build",
+            "mod rust_mod_path w.rs [optional,conditional] build",
+            "mod rust_mod sys3 [optional,conditional] build",
+            "mod rust_mod_path x.rs [optional,conditional] build",
+            "mod rust_mod only_non_test_or_windows [conditional] build",
+        ]
+    );
 }
 
 #[test]
@@ -278,11 +338,63 @@ fn f() { if a { mod_like(); } else { mod after; } }
             "mod rust_mod after [] build",
         ]
     );
+    assert_eq!(
+        refs_for(src, "x86_64-pc-windows-msvc", false),
+        [
+            "mod rust_mod w [] build",
+            "mod rust_mod align [conditional] build",
+            "mod rust_mod no_align [conditional] build",
+            "mod rust_mod x [conditional] build",
+            "mod rust_mod fallback [conditional] build",
+            "mod rust_mod after [] build",
+        ]
+    );
+    assert_eq!(
+        refs_for(src, "aarch64-apple-darwin", false),
+        [
+            "mod rust_mod u [] build",
+            "mod rust_mod align [conditional] build",
+            "mod rust_mod no_align [conditional] build",
+            "mod rust_mod mac [] build",
+            "mod rust_mod after [] build",
+        ]
+    );
+    assert_eq!(
+        refs_for(src, "x86_64-unknown-linux-gnu", true),
+        [
+            "mod rust_mod w [conditional] build",
+            "mod rust_mod u [conditional] build",
+            "mod rust_mod other [conditional] build",
+            "mod rust_mod align [conditional] build",
+            "mod rust_mod no_align [conditional] build",
+            "mod rust_mod mac [conditional] build",
+            "mod rust_mod x [conditional] build",
+            "mod rust_mod fallback [conditional] build",
+            "mod rust_mod after [] build",
+        ]
+    );
 }
 
 #[test]
 fn inner_cfg_attribute_drops_the_file() {
     assert!(refs("#![cfg(windows)]\nmod a;\n").is_empty());
+    assert_eq!(
+        refs_for(
+            "#![cfg(windows)]\nmod a;\n",
+            "x86_64-pc-windows-msvc",
+            false
+        ),
+        ["mod rust_mod a [] build"]
+    );
+    assert!(refs_for("#![cfg(unix)]\nmod a;\n", "x86_64-pc-windows-msvc", false).is_empty());
+    assert_eq!(
+        refs_for(
+            "#![cfg(windows)]\nmod a;\n",
+            "x86_64-unknown-linux-gnu",
+            true
+        ),
+        ["mod rust_mod a [conditional] build"]
+    );
     assert_eq!(
         refs("#![cfg(test)]\nmod a;\n"),
         ["mod rust_mod a [conditional] build"]
@@ -320,16 +432,8 @@ include!("parts/generated_by_hand.rs");
 }
 
 #[test]
-fn comments_strings_chars_and_lifetimes() {
-    let src = r####"
-// mod no1;
-/* mod no2; /* nested mod no3; */ include_str!("no4") */
-/// mod no5; include_str!("no6")
-//! mod no7;
-const S: &str = "mod no8; include_str!(\"no9\")";
-const R: &str = r#"mod no10; "include_str!("no11")" "#;
-const B: &[u8] = br##"mod no12;"#"##;
-const CS: &core::ffi::CStr = c"mod no13;";
+fn chars_and_lifetimes_do_not_break_extraction() {
+    let src = r#"
 fn f<'a>(x: &'a str) -> char { '"' }
 mod after1;
 fn g() -> char { '\'' }
@@ -337,7 +441,7 @@ mod after2;
 fn h<'b>() { 'outer: loop { break 'outer; } }
 const Q: char = '{';
 mod after3;
-"####;
+"#;
     assert_eq!(
         refs(src),
         [

@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
     process::Command,
 };
@@ -2423,5 +2423,452 @@ fn unavailable_proposed_unit_graph_proof_keeps_full_build() {
     assert!(
         selection(&root, &env).is_none(),
         "unavailable proposed unit-graph proof must keep the full build"
+    );
+}
+
+#[track_caller]
+fn selected_test_ids(plan: &CargoSelection) -> BTreeSet<String> {
+    plan.harness_names
+        .as_ref()
+        .unwrap_or_else(|| panic!("expected exact harness test IDs: {plan:?}"))
+        .difference(&plan.skip_exact)
+        .cloned()
+        .collect()
+}
+
+fn ids(names: &[&str]) -> BTreeSet<String> {
+    names.iter().map(|&name| name.to_owned()).collect()
+}
+
+fn isolated_cargo_env() -> (tempfile::TempDir, ProbeEnv) {
+    let home = tempfile::tempdir().unwrap();
+    let env = ProbeEnv::from_managed_overrides([(
+        "CARGO_HOME".to_owned(),
+        home.path().to_str().unwrap().to_owned(),
+    )]);
+    (home, env)
+}
+
+#[test]
+fn package_boundaries_narrow_packages_and_test_ids() {
+    let (_tmp, root) = temp_repo();
+    write(&root, ".gitignore", ".turbo/\n");
+    write(&root, "turbo.json", "{\"tasks\":{\"test\":{}}}\n");
+    write(
+        &root,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\n  \"crates/lib-a\",\n  \"crates/lib-b\",\n  \
+         \"crates/dev-only\",\n  \"crates/downstream\",\n  \"crates/unrelated\",\n]\nresolver = \
+         \"2\"\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/Cargo.toml",
+        "[package]\nname = \"lib-a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    let lib_a = r#"pub fn alpha() -> u32 { 1 }
+pub fn beta() -> u32 { 2 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn unit_alpha() { alpha(); }
+    #[test] fn unit_beta() { beta(); }
+}
+"#;
+    write(&root, "crates/lib-a/src/lib.rs", lib_a);
+
+    write(
+        &root,
+        "crates/lib-b/Cargo.toml",
+        "[package]\nname = \"lib-b\"\nversion = \"0.1.0\"\nedition = \
+         \"2021\"\n\n[dependencies]\nlib-a = { path = \"../lib-a\" }\n",
+    );
+    write(
+        &root,
+        "crates/lib-b/src/lib.rs",
+        "use lib_a::alpha;\npub fn wrap_alpha() -> u32 { alpha() }\n",
+    );
+    write(
+        &root,
+        "crates/lib-b/tests/boundary.rs",
+        r#"use lib_b::wrap_alpha;
+#[test] fn calls_alpha() { wrap_alpha(); }
+#[test] fn unrelated_b() { 4; }
+"#,
+    );
+
+    write(
+        &root,
+        "crates/dev-only/Cargo.toml",
+        "[package]\nname = \"dev-only\"\nversion = \"0.1.0\"\nedition = \
+         \"2021\"\n\n[dev-dependencies]\nlib-a = { path = \"../lib-a\" }\n",
+    );
+    write(
+        &root,
+        "crates/dev-only/src/lib.rs",
+        r#"pub fn runtime_api() -> u32 { 9 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lib_a::alpha;
+    #[test] fn dev_uses_alpha() { alpha(); }
+    #[test] fn dev_unrelated() { runtime_api(); }
+}
+"#,
+    );
+
+    write(
+        &root,
+        "crates/downstream/Cargo.toml",
+        "[package]\nname = \"downstream\"\nversion = \"0.1.0\"\nedition = \
+         \"2021\"\n\n[dependencies]\ndev-only = { path = \"../dev-only\" }\n",
+    );
+    write(
+        &root,
+        "crates/downstream/src/lib.rs",
+        "#[test] fn uses_dev_only() { assert_eq!(dev_only::runtime_api(), 9); }\n",
+    );
+
+    write(
+        &root,
+        "crates/unrelated/Cargo.toml",
+        "[package]\nname = \"unrelated\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    let unrelated = "pub fn value() -> u32 { 7 }\n#[test] fn stays_out() { value(); }\n#[test] fn \
+                     unrelated_other() { 4; }\n";
+    write(&root, "crates/unrelated/src/lib.rs", unrelated);
+
+    git(&root, &["init", "-q"]);
+    commit(&root, "base");
+
+    let (_home, env) = isolated_cargo_env();
+
+    // Editing a public function crosses normal and dev-dep boundaries, stops at
+    // dev-only's own downstream consumer, and excludes unrelated packages.
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        &lib_a.replace("alpha() -> u32 { 1 }", "alpha() -> u32 { 10 }"),
+    );
+    let plan = selection(&root, &env).expect("expected exact selection for alpha");
+    assert_eq!(
+        plan.packages.keys().cloned().collect::<Vec<_>>(),
+        ["dev-only", "lib-a", "lib-b"],
+        "{plan:?}"
+    );
+    assert_eq!(
+        selected_test_ids(&plan),
+        ids(&["calls_alpha", "tests::dev_uses_alpha", "tests::unit_alpha"]),
+        "{plan:?}"
+    );
+    assert_eq!(
+        plan.skip_exact,
+        ids(&["tests::dev_unrelated", "tests::unit_beta", "unrelated_b"]),
+        "{plan:?}"
+    );
+
+    // Editing only a #[cfg(test)] test body stays inside lib-a's package boundary.
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        &lib_a.replace("unit_alpha() { alpha(); }", "unit_alpha() { alpha(); 1; }"),
+    );
+    let plan = selection(&root, &env).expect("expected exact selection for unit_alpha");
+    assert_eq!(
+        plan.packages,
+        BTreeMap::from([("lib-a".to_owned(), CargoTests::Package)]),
+        "{plan:?}"
+    );
+    assert_eq!(
+        selected_test_ids(&plan),
+        ids(&["tests::unit_alpha"]),
+        "{plan:?}"
+    );
+    assert_eq!(plan.skip_exact, ids(&["tests::unit_beta"]), "{plan:?}");
+
+    // Editing an unrelated crate stays inside unrelated.
+    write(&root, "crates/lib-a/src/lib.rs", lib_a);
+    write(
+        &root,
+        "crates/unrelated/src/lib.rs",
+        &unrelated.replace("{ 7 }", "{ 8 }"),
+    );
+    let plan = selection(&root, &env).expect("expected exact selection for unrelated");
+    assert_eq!(
+        plan.packages,
+        BTreeMap::from([("unrelated".to_owned(), CargoTests::Package)]),
+        "{plan:?}"
+    );
+    assert_eq!(selected_test_ids(&plan), ids(&["stays_out"]), "{plan:?}");
+    assert_eq!(plan.skip_exact, ids(&["unrelated_other"]), "{plan:?}");
+}
+
+#[test]
+fn inherited_trait_methods_select_expected_test_ids() {
+    let (_tmp, root) = temp_repo();
+    write(&root, ".gitignore", ".turbo/\n");
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    let lib_source = r#"pub trait Base {
+    fn value(&self) -> u32;
+}
+pub trait Store: Base {
+    fn save(&self) -> u32 { 11 }
+    fn check(&self) -> u32 { self.save() }
+    fn load(&self) -> u32 { self.value() }
+}
+pub struct A;
+pub struct B;
+impl Base for A { fn value(&self) -> u32 { 21 } }
+impl Base for B { fn value(&self) -> u32 { 22 } }
+impl Store for A {}
+impl Store for B { fn save(&self) -> u32 { 12 } }
+pub fn persist<T: Store>(db: T) -> u32 { db.check() }
+
+#[test] fn inherited() { assert_eq!(A.save(), 11); }
+#[test] fn overridden() { assert_eq!(B.save(), 12); }
+#[test] fn through_a() { assert_eq!(persist(A), 11); }
+#[test] fn through_b() { assert_eq!(persist(B), 12); }
+#[test] fn parent_a() { assert_eq!(A.load(), 21); }
+#[test] fn parent_b() { assert_eq!(B.load(), 22); }
+#[test] fn explicit() { assert_eq!(Store::save(&A), 11); }
+#[test] fn qualified() { assert_eq!(<B as Store>::save(&B), 12); }
+#[test] fn unrelated() { 4; }
+"#;
+    write(&root, "crates/lib-a/src/lib.rs", lib_source);
+    write(
+        &root,
+        "crates/app/tests/dispatch.rs",
+        r#"use lib_a::{A, B, Store, persist};
+#[test] fn app_inherited() { assert_eq!(A.save(), 11); }
+#[test] fn app_overridden() { assert_eq!(B.save(), 12); }
+#[test] fn app_through_a() { assert_eq!(persist(A), 11); }
+#[test] fn app_parent_a() { assert_eq!(A.load(), 21); }
+#[test] fn app_unrelated() { 4; }
+"#,
+    );
+    commit(&root, "base");
+
+    let (_home, env) = isolated_cargo_env();
+
+    let cases: &[(u32, &[&str])] = &[
+        (
+            11,
+            &[
+                "app_inherited",
+                "app_through_a",
+                "explicit",
+                "inherited",
+                "through_a",
+            ],
+        ),
+        (
+            12,
+            &["app_overridden", "overridden", "qualified", "through_b"],
+        ),
+        (21, &["app_parent_a", "parent_a"]),
+        (22, &["parent_b"]),
+    ];
+
+    let all_ids = ids(&[
+        "app_inherited",
+        "app_overridden",
+        "app_parent_a",
+        "app_through_a",
+        "app_unrelated",
+        "explicit",
+        "inherited",
+        "overridden",
+        "parent_a",
+        "parent_b",
+        "qualified",
+        "through_a",
+        "through_b",
+        "unrelated",
+    ]);
+
+    for &(value, expected) in cases {
+        write(
+            &root,
+            "crates/lib-a/src/lib.rs",
+            &lib_source.replace(&format!("{{ {value} }}"), "{ 0 }"),
+        );
+        let plan = selection(&root, &env)
+            .unwrap_or_else(|| panic!("expected exact selection for edit {value}"));
+        assert_eq!(
+            plan.packages.keys().cloned().collect::<Vec<_>>(),
+            ["app", "lib-a"],
+            "edit {value}: {plan:?}"
+        );
+        let expected_set = ids(expected);
+        let expected_skip: BTreeSet<String> = all_ids.difference(&expected_set).cloned().collect();
+        assert!(
+            plan.harness_names.is_some(),
+            "edit {value} missing harness_names: {plan:?}"
+        );
+        assert_eq!(
+            selected_test_ids(&plan),
+            expected_set,
+            "edit {value}: {plan:?}"
+        );
+        assert_eq!(plan.skip_exact, expected_skip, "edit {value}: {plan:?}");
+    }
+
+    // Supertrait receiver-mutability collision retains every receiver shape and
+    // skips unrelated.
+    let (_tmp_col, root_col) = temp_repo();
+    write(&root_col, ".gitignore", ".turbo/\n");
+    workspace(
+        &root_col,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    let collision_source = r#"pub trait Parent { fn collide(&self) -> u32; }
+pub trait Child: Parent { fn collide(&mut self) -> u32; }
+pub struct C;
+impl Parent for C { fn collide(&self) -> u32 { 31 } }
+impl Child for C { fn collide(&mut self) -> u32 { 32 } }
+pub fn via_ref<T: Child>(x: &T) -> u32 { x.collide() }
+pub fn via_mut<T: Child>(x: &mut T) -> u32 { x.collide() }
+pub fn via_dyn(x: &dyn Child) -> u32 { x.collide() }
+
+#[test] fn collision_direct() { assert_eq!(Parent::collide(&C), 31); }
+#[test] fn collision_ref() { assert_eq!(via_ref(&C), 31); }
+#[test] fn collision_dyn() { assert_eq!(via_dyn(&C), 31); }
+#[test] fn collision_mut() { let mut c = C; assert_eq!(via_mut(&mut c), 32); }
+#[test] fn collision_unrelated() { 4; }
+"#;
+    write(&root_col, "crates/lib-a/src/lib.rs", collision_source);
+    write(
+        &root_col,
+        "crates/app/tests/dispatch.rs",
+        r#"use lib_a::{C, via_ref};
+#[test] fn app_collision_ref() { assert_eq!(via_ref(&C), 31); }
+#[test] fn app_collision_unrelated() { 4; }
+"#,
+    );
+    commit(&root_col, "base");
+    let (_home_col, env_col) = isolated_cargo_env();
+    write(
+        &root_col,
+        "crates/lib-a/src/lib.rs",
+        &collision_source.replace("{ 31 }", "{ 0 }"),
+    );
+    let plan =
+        selection(&root_col, &env_col).expect("expected exact selection for supertrait collision");
+    assert_eq!(
+        selected_test_ids(&plan),
+        ids(&[
+            "app_collision_ref",
+            "collision_direct",
+            "collision_dyn",
+            "collision_mut",
+            "collision_ref",
+        ]),
+        "{plan:?}"
+    );
+    assert_eq!(
+        plan.skip_exact,
+        ids(&["app_collision_unrelated", "collision_unrelated"]),
+        "{plan:?}"
+    );
+}
+
+#[test]
+fn cfg_gated_modules_and_tests_select_expected_packages() {
+    let (_tmp, root) = temp_repo();
+    write(&root, ".gitignore", ".turbo/\n");
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n\n[features]\nextra = \
+         []\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        r#"#[cfg(not(target_os = "none"))]
+mod active_mod;
+#[cfg(target_os = "none")]
+mod inactive_mod;
+#[cfg(feature = "extra")]
+pub mod feat_mod;
+
+pub fn active_api() -> u32 { active_mod::value() }
+pub fn other_api() -> u32 { 2 }
+"#,
+    );
+    write(
+        &root,
+        "crates/lib-a/src/active_mod.rs",
+        "pub fn value() -> u32 { 1 }\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/inactive_mod.rs",
+        "pub fn value() -> u32 { 99 }\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/feat_mod.rs",
+        "pub fn flag() -> u32 { 5 }\n",
+    );
+    write(
+        &root,
+        "crates/app/tests/cfg_ids.rs",
+        r#"#[test] fn calls_active() { assert_eq!(lib_a::active_api(), 1); }
+#[test] fn calls_other() { assert_eq!(lib_a::other_api(), 2); }
+#[test] fn unrelated() { 4; }
+"#,
+    );
+    commit(&root, "base");
+
+    let (_home, env) = isolated_cargo_env();
+
+    // Inactive target module is dropped by cfg evaluation and selects nothing.
+    write(
+        &root,
+        "crates/lib-a/src/inactive_mod.rs",
+        "pub fn value() -> u32 { 100 }\n",
+    );
+    assert_eq!(selected_with_probe(&root, &env), Some(BTreeMap::new()));
+    write(
+        &root,
+        "crates/lib-a/src/inactive_mod.rs",
+        "pub fn value() -> u32 { 99 }\n",
+    );
+
+    // Active target module selects lib-a and its consumer, while non-test #[cfg]
+    // attributes conservatively keep whole-package test execution.
+    write(
+        &root,
+        "crates/lib-a/src/active_mod.rs",
+        "pub fn value() -> u32 { 2 }\n",
+    );
+    let plan = selection(&root, &env).expect("expected selection for active_mod");
+    assert_eq!(
+        plan.packages.keys().cloned().collect::<Vec<_>>(),
+        ["app", "lib-a"],
+        "{plan:?}"
+    );
+    assert!(plan.skip_exact.is_empty(), "{plan:?}");
+    write(
+        &root,
+        "crates/lib-a/src/active_mod.rs",
+        "pub fn value() -> u32 { 1 }\n",
+    );
+
+    // Feature-gated module stays conditional and still selects lib-a and its
+    // consumer.
+    write(
+        &root,
+        "crates/lib-a/src/feat_mod.rs",
+        "pub fn flag() -> u32 { 6 }\n",
+    );
+    let selected_pkgs = selected_with_probe(&root, &env).expect("expected selection for feat_mod");
+    assert_eq!(
+        selected_pkgs.keys().cloned().collect::<Vec<_>>(),
+        ["app", "lib-a"],
+        "{selected_pkgs:?}"
     );
 }
