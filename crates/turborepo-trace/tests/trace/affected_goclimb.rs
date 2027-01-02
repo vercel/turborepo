@@ -4,10 +4,12 @@ use std::{
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 
-use crate::support;
+use turborepo_trace::{
+    ExitCode,
+    commands::{AffectedCmd, GraphLoc, LintCmd, affected, lint},
+};
 
 const CLIMB_CONFIG: &str = "services/billing/config/config_test.go";
 const CLIMB_STORE: &str = "services/billing/store/store_test.go";
@@ -46,40 +48,67 @@ fn climb_fixture_with(files: &[(&str, &str)]) -> Repo {
 }
 
 impl Repo {
-    fn run(&self, args: &[&str]) -> String {
-        let o = Command::new(support::harness())
-            .args(args)
-            .current_dir(&self.root)
-            .env("GOMODCACHE", self.root.join("../modcache"))
-            .env_remove("GOFLAGS")
-            .env_remove("GOWORK")
-            .env_remove("TURBO_TRACE_DEBUG_NAMES")
-            .output()
-            .expect("run the harness");
-        assert!(
-            o.status.success(),
-            "harness {args:?} failed: {}",
-            String::from_utf8_lossy(&o.stderr)
-        );
-        String::from_utf8(o.stdout).unwrap()
+    fn loc(&self) -> GraphLoc {
+        GraphLoc {
+            root: Some(self.root.clone()),
+            cwd: Some(self.root.clone()),
+            ..Default::default()
+        }
     }
 
-    fn affected(&self, extra: &[&str]) -> BTreeSet<String> {
-        let mut args = vec!["affected", "--tests", "gotest"];
-        args.extend_from_slice(extra);
-        self.run(&args).lines().map(str::to_owned).collect()
+    fn affected(&self, changed: &str, strict: bool) -> BTreeSet<String> {
+        let mut out = Vec::new();
+        let code = affected(
+            AffectedCmd {
+                tests: vec!["gotest".to_owned()],
+                strict,
+                changed: vec![changed.to_owned()],
+                loc: self.loc(),
+                ..Default::default()
+            },
+            &(),
+            &mut out,
+        )
+        .expect("run affected");
+        assert_eq!(code, ExitCode::SUCCESS);
+        String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
     }
 
     fn explain(&self, changed: &str, test: &str) -> String {
-        self.run(&[
-            "affected",
-            "--tests",
-            "gotest",
-            "--changed",
-            changed,
-            "--explain",
-            test,
-        ])
+        let mut out = Vec::new();
+        let code = affected(
+            AffectedCmd {
+                tests: vec!["gotest".to_owned()],
+                changed: vec![changed.to_owned()],
+                explain: vec![test.to_owned()],
+                loc: self.loc(),
+                ..Default::default()
+            },
+            &(),
+            &mut out,
+        )
+        .expect("run explain");
+        assert_eq!(code, ExitCode::SUCCESS);
+        String::from_utf8(out).unwrap()
+    }
+
+    fn lint(&self) -> String {
+        let mut out = Vec::new();
+        let code = lint(
+            LintCmd {
+                tests: vec!["gotest".to_owned()],
+                loc: self.loc(),
+                ..Default::default()
+            },
+            &mut out,
+        )
+        .expect("run lint");
+        assert_eq!(code, ExitCode::SUCCESS);
+        String::from_utf8(out).unwrap()
     }
 }
 
@@ -100,13 +129,13 @@ fn assert_selects(selected: &BTreeSet<String>, expected: &[&str], not_expected: 
 fn climbing_strings_bound_locations_explain_and_strict() {
     let r = climb_fixture_with(&[]);
 
-    let selected = r.affected(&["--changed", "apps/admin/package.json"]);
+    let selected = r.affected("apps/admin/package.json", false);
     assert_selects(&selected, &[CLIMB_HARNESS], &[CLIMB_CONFIG, CLIMB_STORE]);
 
-    let selected = r.affected(&["--changed", "package.json"]);
+    let selected = r.affected("package.json", false);
     assert_selects(&selected, &[CLIMB_CONFIG], &[]);
 
-    let selected = r.affected(&["--changed", "shared/defaults.json"]);
+    let selected = r.affected("shared/defaults.json", false);
     assert_selects(&selected, &[CLIMB_CONFIG, CLIMB_HARNESS], &[CLIMB_STORE]);
 
     let text = r.explain("shared/defaults.json", CLIMB_CONFIG);
@@ -118,21 +147,21 @@ fn climbing_strings_bound_locations_explain_and_strict() {
         "{text}"
     );
 
-    let selected = r.affected(&["--changed", "services/legacy/shared/defaults.json"]);
+    let selected = r.affected("services/legacy/shared/defaults.json", false);
     assert_selects(&selected, &[CLIMB_HARNESS], &[CLIMB_CONFIG, CLIMB_STORE]);
 
-    let selected = r.affected(&[
-        "--changed",
+    let selected = r.affected(
         "services/billing/config/testdata/shared/defaults.json",
-    ]);
+        false,
+    );
     assert_selects(&selected, &[CLIMB_CONFIG, CLIMB_HARNESS, CLIMB_STORE], &[]);
 
     // `filepath.Join("testdata/golden", "../../../../../apps/admin/settings.json")`
     // from `services/billing/store` reaches `apps/admin/settings.json`.
-    let selected = r.affected(&["--changed", "apps/admin/settings.json"]);
+    let selected = r.affected("apps/admin/settings.json", false);
     assert_selects(&selected, &[CLIMB_STORE, CLIMB_HARNESS], &[CLIMB_CONFIG]);
 
-    let selected = r.affected(&["--changed", "apps/web/settings.json"]);
+    let selected = r.affected("apps/web/settings.json", false);
     assert_selects(&selected, &[CLIMB_HARNESS], &[CLIMB_CONFIG, CLIMB_STORE]);
 
     let text = r.explain("apps/admin/settings.json", CLIMB_STORE);
@@ -145,7 +174,7 @@ fn climbing_strings_bound_locations_explain_and_strict() {
         "apps/admin/package.json",
         "services/legacy/shared/defaults.json",
     ] {
-        let strict = r.affected(&["--changed", path, "--strict"]);
+        let strict = r.affected(path, true);
         assert_selects(&strict, &[CLIMB_CONFIG, CLIMB_STORE, CLIMB_HARNESS], &[]);
     }
 }
@@ -522,9 +551,9 @@ func TestShared(t *testing.T) {
             ][..],
         ),
     ] {
-        let strict = r.affected(&["--changed", changed, "--strict"]);
+        let strict = r.affected(changed, true);
         assert_selects(&strict, expected, &[]);
-        let selected = r.affected(&["--changed", changed]);
+        let selected = r.affected(changed, false);
         assert_selects(&selected, expected, &[]);
     }
 }
@@ -559,9 +588,9 @@ func TestApps(t *testing.T) {
 "#,
         ),
     ]);
-    let strict = r.affected(&["--changed", "apps/web/settings.json", "--strict"]);
+    let strict = r.affected("apps/web/settings.json", true);
     assert_selects(&strict, &["apps_test.go"], &[]);
-    let selected = r.affected(&["--changed", "apps/web/settings.json"]);
+    let selected = r.affected("apps/web/settings.json", false);
     assert_selects(&selected, &["apps_test.go"], &[]);
 }
 
@@ -716,9 +745,9 @@ func TestTemp(t *testing.T) {
         ("services/billing/tmpwd/testdata/in.json", "{}\n"),
     ]);
 
-    let strict = r.affected(&["--changed", "shared/defaults.json", "--strict"]);
+    let strict = r.affected("shared/defaults.json", true);
     assert_selects(&strict, &[moved_load, moved_lit, tchdir], &[]);
-    let selected = r.affected(&["--changed", "shared/defaults.json"]);
+    let selected = r.affected("shared/defaults.json", false);
     assert_selects(&selected, &[moved_load, moved_lit, tchdir], &[]);
 
     let why = r.explain("shared/defaults.json", tchdir);
@@ -727,15 +756,15 @@ func TestTemp(t *testing.T) {
         "{why}"
     );
 
-    let strict_x = r.affected(&["--changed", "shared/x.json", "--strict"]);
+    let strict_x = r.affected("shared/x.json", true);
     assert_selects(&strict_x, &[rooted], &[tmpwd]);
-    let selected_x = r.affected(&["--changed", "shared/x.json"]);
+    let selected_x = r.affected("shared/x.json", false);
     assert_selects(&selected_x, &[rooted], &[tmpwd]);
 
-    let tmp_in = r.affected(&["--changed", "services/billing/tmpwd/testdata/in.json"]);
+    let tmp_in = r.affected("services/billing/tmpwd/testdata/in.json", false);
     assert_selects(&tmp_in, &[tmpwd], &[]);
 
-    let lint = r.run(&["lint", "--tests", "gotest"]);
+    let lint = r.lint();
     assert!(
         lint.contains("services/billing/moved/main_test.go:9")
             && lint.contains("go-working-directory")
@@ -825,10 +854,10 @@ func TestShared(t *testing.T) {
         ),
     ]);
 
-    let strict = r.affected(&["--changed", "shared/defaults.json", "--strict"]);
+    let strict = r.affected("shared/defaults.json", true);
     assert_selects(&strict, &[helper_test, init_test], &[]);
 
-    let selected = r.affected(&["--changed", "shared/defaults.json"]);
+    let selected = r.affected("shared/defaults.json", false);
     assert_selects(&selected, &[], &[helper_test, init_test]);
 
     for test in [helper_test, init_test] {
@@ -896,13 +925,13 @@ func TestShared(t *testing.T) {
     )
     .unwrap();
 
-    let strict = r.affected(&["--changed", "shared/defaults.json", "--strict"]);
+    let strict = r.affected("shared/defaults.json", true);
     assert_selects(&strict, &[linked], &[]);
-    let selected = r.affected(&["--changed", "shared/defaults.json"]);
+    let selected = r.affected("shared/defaults.json", false);
     assert_selects(&selected, &[linked], &[]);
 
-    let strict = r.affected(&["--changed", "vendor/shared/x.json", "--strict"]);
+    let strict = r.affected("vendor/shared/x.json", true);
     assert_selects(&strict, &[placed], &[]);
-    let selected = r.affected(&["--changed", "vendor/shared/x.json"]);
+    let selected = r.affected("vendor/shared/x.json", false);
     assert_selects(&selected, &[placed], &[]);
 }

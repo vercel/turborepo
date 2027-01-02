@@ -2,12 +2,23 @@
 
 use std::{
     fs,
-    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
 };
 
-use crate::support;
+use turborepo_trace::{
+    ExitCode,
+    commands::{
+        AffectedCmd, BuildCmd, BuildOpts, GraphLoc, HarnessOptions, LangArgs, affected, graph_build,
+    },
+};
+
+struct ChangedFrom([String; 1]);
+
+impl HarnessOptions for ChangedFrom {
+    fn changed_from(&self) -> &[String] {
+        &self.0
+    }
+}
 
 struct Repo {
     _tmp: tempfile::TempDir,
@@ -31,66 +42,82 @@ fn write(root: &Path, rel: &str, text: &str) {
 }
 
 impl Repo {
-    fn run_with_stdin(&self, args: &[&str], stdin_data: Option<&str>) -> String {
-        let mut cmd = Command::new(support::harness());
-        cmd.args(args)
-            .current_dir(&self.root)
-            .env("GOMODCACHE", self.root.join("../modcache"))
-            .env_remove("GOFLAGS")
-            .env_remove("GOWORK")
-            .env_remove("TURBO_TRACE_DEBUG_NAMES")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if stdin_data.is_some() {
-            cmd.stdin(Stdio::piped());
+    fn loc(&self) -> GraphLoc {
+        GraphLoc {
+            root: Some(self.root.clone()),
+            cwd: Some(self.root.clone()),
+            ..Default::default()
         }
-        let mut child = cmd.spawn().expect("spawn the harness");
-        if let Some(data) = stdin_data {
-            child
-                .stdin
-                .as_mut()
-                .unwrap()
-                .write_all(data.as_bytes())
-                .unwrap();
-        }
-        let o = child.wait_with_output().expect("wait for the harness");
-        assert!(
-            o.status.success(),
-            "harness {args:?} failed: {}",
-            String::from_utf8_lossy(&o.stderr)
-        );
-        String::from_utf8(o.stdout).unwrap()
-    }
-
-    fn run(&self, args: &[&str]) -> String {
-        self.run_with_stdin(args, None)
     }
 
     fn write(&self, rel: &str, text: &str) {
         write(&self.root, rel, text);
     }
 
-    fn build(&self, extra: &[&str]) {
-        let mut args = vec!["graph", "build"];
-        args.extend_from_slice(extra);
-        self.run(&args);
+    fn build(&self, target: &str, tags: &[&str], all_targets: bool) {
+        let mut out = Vec::new();
+        let code = graph_build(
+            BuildCmd {
+                loc: self.loc(),
+                opts: BuildOpts {
+                    target: Some(target.to_owned()),
+                    all_targets,
+                    lang: LangArgs {
+                        tags: tags.iter().map(|t| (*t).to_owned()).collect(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                json: false,
+            },
+            &mut out,
+        )
+        .expect("build graph");
+        assert_eq!(code, ExitCode::SUCCESS);
     }
 
     fn affected(&self, path: &str) -> Vec<String> {
-        self.run(&["affected", "--tests", "gotest", "--changed", path])
+        let mut out = Vec::new();
+        let code = affected(
+            AffectedCmd {
+                tests: vec!["gotest".to_owned()],
+                changed: vec![path.to_owned()],
+                loc: self.loc(),
+                ..Default::default()
+            },
+            &(),
+            &mut out,
+        )
+        .expect("run affected");
+        assert_eq!(code, ExitCode::SUCCESS);
+        String::from_utf8(out)
+            .unwrap()
             .lines()
             .map(str::to_owned)
             .collect()
     }
 
     fn affected_modified(&self, path: &str) -> Vec<String> {
-        self.run_with_stdin(
-            &["affected", "--tests", "gotest", "--changed-from", "-"],
-            Some(&format!("M\t{path}\n")),
+        let changes = self._tmp.path().join("changed.txt");
+        fs::write(&changes, format!("M\t{path}\n")).unwrap();
+        let harness = ChangedFrom([changes.to_str().unwrap().to_owned()]);
+        let mut out = Vec::new();
+        let code = affected(
+            AffectedCmd {
+                tests: vec!["gotest".to_owned()],
+                loc: self.loc(),
+                ..Default::default()
+            },
+            &harness,
+            &mut out,
         )
-        .lines()
-        .map(str::to_owned)
-        .collect()
+        .expect("run affected");
+        assert_eq!(code, ExitCode::SUCCESS);
+        String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
     }
 }
 
@@ -149,7 +176,7 @@ fn go_package_tests_cover_same_package_external_test_and_exclusions() {
              != 3 {\n\t\tt.Fatal()\n\t}\n}\n",
         ),
     ]);
-    r.build(&["--target", "linux/amd64"]);
+    r.build("linux/amd64", &[], false);
 
     let alpha_tests = [
         "alpha/alpha_ext_test.go",
@@ -241,7 +268,7 @@ func TestApp(t *testing.T) {
             "package other\n\nimport \"testing\"\n\nfunc TestOther(t *testing.T) {}\n",
         ),
     ]);
-    r.build(&["--target", "linux/amd64"]);
+    r.build("linux/amd64", &[], false);
 
     let both = ["app/app_test.go", "assets/assets_test.go"];
     assert_eq!(r.affected("assets/static/a.css"), both);
@@ -314,7 +341,7 @@ fn go_build_constraints_filter_imported_package_affected_sets() {
         ),
     ]);
 
-    r.build(&["--target", "linux/amd64"]);
+    r.build("linux/amd64", &[], false);
     assert_eq!(r.affected("plat/plat_linux.go"), ["app/app_test.go"]);
     assert_eq!(r.affected("legacyd/dep.go"), ["app/app_test.go"]);
     assert_eq!(r.affected("plat/plat_darwin.go"), [""; 0]);
@@ -324,15 +351,15 @@ fn go_build_constraints_filter_imported_package_affected_sets() {
     // their header can include them in the package.
     assert_eq!(r.affected("plat/tagged.go"), ["app/app_test.go"]);
 
-    r.build(&["--target", "darwin/arm64"]);
+    r.build("darwin/arm64", &[], false);
     assert_eq!(r.affected("plat/plat_darwin.go"), ["app/app_test.go"]);
     assert_eq!(r.affected("plat/plat_linux.go"), [""; 0]);
     assert_eq!(r.affected("legacyd/dep.go"), [""; 0]);
 
-    r.build(&["--target", "linux/amd64", "--tags", "integration"]);
+    r.build("linux/amd64", &["integration"], false);
     assert_eq!(r.affected("integ/dep.go"), ["app/app_test.go"]);
     assert_eq!(r.affected("ignoreddep/dep.go"), [""; 0]);
 
-    r.build(&["--target", "linux/amd64", "--all-targets"]);
+    r.build("linux/amd64", &[], true);
     assert_eq!(r.affected("plat/plat_darwin.go"), ["app/app_test.go"]);
 }
