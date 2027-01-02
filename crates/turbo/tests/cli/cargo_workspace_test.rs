@@ -4576,3 +4576,300 @@ fn test_inferred_workspace_test_and_query_prevent_silent_feature_loss() {
         "query must keep acme#test affected on control edit: {control_query:?}"
     );
 }
+
+#[test]
+fn test_separated_cargo_build_preserves_features_and_skips_unrelated_tests() {
+    let tempdir = cargo_tempdir();
+    let dir = tempdir.path();
+    fs::create_dir_all(dir.join("crates/common/src")).unwrap();
+    fs::create_dir_all(dir.join("crates/mid/src")).unwrap();
+    fs::create_dir_all(dir.join("crates/client/src")).unwrap();
+    fs::create_dir_all(dir.join("crates/provider/src")).unwrap();
+    fs::create_dir_all(dir.join("crates/unrelated/src")).unwrap();
+    fs::write(dir.join(".gitignore"), "/target\n.turbo\n.test-home\n").unwrap();
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/common\", \"crates/mid\", \"crates/client\", \
+         \"crates/provider\", \"crates/unrelated\"]\nresolver = \
+         \"2\"\n\n[workspace.metadata]\nname = \"acme\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("turbo.json"),
+        r#"{
+        "futureFlags":{"experimentalCargoWorkspaces":true,"affectedUsingTaskInputs":true},
+        "tasks":{"acme#test":{}}
+    }"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("crates/common/Cargo.toml"),
+        "[package]\nname = \"common\"\nversion = \"0.1.0\"\nedition = \
+         \"2021\"\n\n[features]\nextra = []\nplatform_extra = []\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("crates/common/src/lib.rs"),
+        "pub fn scale() -> i32 {\n    let base = if cfg!(feature = \"extra\") { 2 } else { 1 };\n    \
+         let bonus = if cfg!(feature = \"platform_extra\") { 10 } else { 0 };\n    base + bonus\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("crates/mid/Cargo.toml"),
+        "[package]\nname = \"mid\"\nversion = \"0.1.0\"\nedition = \
+         \"2021\"\n\n[dependencies]\ncommon = { path = \"../common\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("crates/mid/src/lib.rs"),
+        "pub fn factor() -> i32 { common::scale() }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("crates/client/Cargo.toml"),
+        "[package]\nname = \"client\"\nversion = \"0.1.0\"\nedition = \
+         \"2021\"\n\n[dependencies]\nmid = { path = \"../mid\" }\n",
+    )
+    .unwrap();
+    let good_client = "pub fn scaled(x: i32) -> i32 { x * mid::factor() }\n#[test] fn \
+                       double_scales() { assert_eq!(scaled(3), 3 * mid::factor()); }\n#[test] fn \
+                       client_untouched() { assert_eq!(1 + 1, 2); }\n";
+    let bad_client = "pub fn scaled(x: i32) -> i32 { x }\n#[test] fn double_scales() { \
+                      assert_eq!(scaled(3), 3 * mid::factor()); }\n#[test] fn client_untouched() \
+                      { assert_eq!(1 + 1, 2); }\n";
+    fs::write(dir.join("crates/client/src/lib.rs"), good_client).unwrap();
+    fs::write(
+        dir.join("crates/provider/Cargo.toml"),
+        "[package]\nname = \"provider\"\nversion = \"0.1.0\"\nedition = \
+         \"2021\"\n\n[dev-dependencies]\ncommon = { path = \"../common\", features = [\"extra\"] \
+         }\n\n[target.'cfg(any(unix, windows))'.dependencies]\ncommon = { path = \"../common\", \
+         features = [\"platform_extra\"] }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("crates/provider/src/lib.rs"),
+        "#[test] fn provider_ok() { assert_eq!(common::scale(), 12); }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("crates/unrelated/Cargo.toml"),
+        "[package]\nname = \"unrelated\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("crates/unrelated/src/lib.rs"),
+        "#[test] fn unrelated_sentinel() {\n    std::fs::write(\"unrelated.ran\", \
+         \"ran\").unwrap();\n    panic!(\"unrelated test must not execute when safely \
+         filtered\");\n}\n",
+    )
+    .unwrap();
+
+    let lock = std::process::Command::new("cargo")
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert_command_success(&lock, "generate separated canary lockfile");
+    setup::setup_git(dir).unwrap();
+
+    // 1. Failing canary edit in `client`: transitive `extra` + target-specific
+    //    `platform_extra` features must stay unified so `double_scales` FAILS,
+    //    while `unrelated` must NOT execute.
+    fs::write(dir.join("crates/client/src/lib.rs"), bad_client).unwrap();
+    let dry_filtered = workspace_test_task(dir);
+    let filtered_cmd = dry_filtered["command"].as_str().unwrap();
+    assert_eq!(
+        filtered_cmd, "cargo test --workspace --locked",
+        "full-workspace build plan must not emit --exclude: {filtered_cmd}"
+    );
+    let filtered_hash = dry_filtered["hash"].as_str().unwrap().to_owned();
+
+    let fail_run = inferred_test_run(dir, &["run", "acme#test"]);
+    let fail_stdout = String::from_utf8_lossy(&fail_run.stdout);
+    let fail_stderr = String::from_utf8_lossy(&fail_run.stderr);
+    assert!(
+        !fail_run.status.success(),
+        "canary test must fail under separated \
+         build\nstdout:\n{fail_stdout}\nstderr:\n{fail_stderr}"
+    );
+    assert!(
+        fail_stdout.contains("test double_scales ... FAILED"),
+        "failing canary diagnostic must appear in output\nstdout:\n{fail_stdout}"
+    );
+    assert!(
+        fail_stdout.contains("turbo: cargo test filter ran 1/5 test binaries (4 skipped"),
+        "must report filtered binary counts and build/test timing\nstdout:\n{fail_stdout}"
+    );
+    assert!(
+        !dir.join("crates/unrelated/unrelated.ran").exists(),
+        "unrelated test binary must NOT execute on canary edit"
+    );
+
+    // 2. Passing edit in `client`: `client` runs and passes, `unrelated` still does
+    //    NOT execute, and task cache stores the filtered result.
+    let fixed_client = good_client
+        .replace("scaled(3)", "scaled(4)")
+        .replace("3 * mid", "4 * mid");
+    fs::write(dir.join("crates/client/src/lib.rs"), &fixed_client).unwrap();
+    let pass_run = inferred_test_run(dir, &["run", "acme#test"]);
+    let pass_stdout = String::from_utf8_lossy(&pass_run.stdout);
+    let pass_stderr = String::from_utf8_lossy(&pass_run.stderr);
+    assert!(
+        pass_run.status.success(),
+        "fixed canary edit must pass while skipping \
+         unrelated\nstdout:\n{pass_stdout}\nstderr:\n{pass_stderr}"
+    );
+    assert!(
+        pass_stdout.contains("test double_scales ... ok"),
+        "client test must execute\nstdout:\n{pass_stdout}"
+    );
+    assert!(
+        pass_stdout.contains("turbo: cargo test filter ran 1/5 test binaries (4 skipped"),
+        "must report filtered counts and separate timing\nstdout:\n{pass_stdout}"
+    );
+    assert!(
+        !dir.join("crates/unrelated/unrelated.ran").exists(),
+        "unrelated test binary must NOT execute on passing edit"
+    );
+
+    // 3. Cache identity: unfiltered run must have a distinct hash and MUST NOT hit
+    //    the filtered cache entry (it runs `unrelated` and fails).
+    let unfiltered_dry = run_turbo(dir, &["run", "acme#test", "--dry=json"]);
+    assert_command_success(&unfiltered_dry, "unfiltered dry run");
+    let unfiltered_json: serde_json::Value =
+        serde_json::from_slice(&unfiltered_dry.stdout).unwrap();
+    let unfiltered_hash = unfiltered_json["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["taskId"] == "acme#test")
+        .unwrap()["hash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(
+        filtered_hash, unfiltered_hash,
+        "filtered and unfiltered runs must have distinct cache hashes"
+    );
+
+    let unfiltered_run = run_turbo(dir, &["run", "acme#test"]);
+    assert!(
+        !unfiltered_run.status.success(),
+        "unfiltered run must miss filtered cache and execute unrelated_sentinel"
+    );
+    assert!(
+        dir.join("crates/unrelated/unrelated.ran").exists(),
+        "unfiltered run must execute unrelated test binary"
+    );
+}
+
+#[test]
+fn test_separated_cargo_build_filters_mixed_lib_and_integration_targets() {
+    let tempdir = cargo_tempdir();
+    let dir = tempdir.path();
+    fs::create_dir_all(dir.join("crates/alpha/src")).unwrap();
+    fs::create_dir_all(dir.join("crates/alpha/tests")).unwrap();
+    fs::create_dir_all(dir.join("crates/beta/src")).unwrap();
+    fs::create_dir_all(dir.join("crates/beta/tests")).unwrap();
+    fs::create_dir_all(dir.join("crates/gamma/src")).unwrap();
+    fs::write(dir.join(".gitignore"), "/target\n.turbo\n.test-home\n").unwrap();
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/alpha\", \"crates/beta\", \"crates/gamma\"]\nresolver = \
+         \"2\"\n\n[workspace.metadata]\nname = \"acme\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("turbo.json"),
+        r#"{
+        "futureFlags":{"experimentalCargoWorkspaces":true,"affectedUsingTaskInputs":true},
+        "tasks":{"acme#test":{}}
+    }"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("crates/alpha/Cargo.toml"),
+        "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("crates/alpha/src/lib.rs"),
+        "pub fn one() -> u32 { 1 }\n#[cfg(test)] mod tests { #[test] fn alpha_unit() { \
+         assert_eq!(super::one(), 1); } }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("crates/alpha/tests/alpha_integ.rs"),
+        "#[test] fn alpha_integ() { panic!(\"alpha_integ must not execute\"); }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("crates/beta/Cargo.toml"),
+        "[package]\nname = \"beta\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("crates/beta/src/lib.rs"),
+        "#[test] fn beta_unit() { panic!(\"beta lib must not execute\"); }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("crates/beta/tests/beta_keep.rs"),
+        "#[test] fn beta_keep() { assert_eq!(2 + 2, 4); }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("crates/beta/tests/beta_skip.rs"),
+        "#[test] fn beta_skip() { panic!(\"beta_skip must not execute\"); }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("crates/gamma/Cargo.toml"),
+        "[package]\nname = \"gamma\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("crates/gamma/src/lib.rs"),
+        "#[test] fn gamma_unit() { panic!(\"gamma must not execute\"); }\n",
+    )
+    .unwrap();
+
+    let lock = std::process::Command::new("cargo")
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert_command_success(&lock, "generate mixed target lockfile");
+    setup::setup_git(dir).unwrap();
+
+    // Edit only alpha's library test body AND beta's `beta_keep` integration test.
+    fs::write(
+        dir.join("crates/alpha/src/lib.rs"),
+        "pub fn one() -> u32 { 1 }\n#[cfg(test)] mod tests { #[test] fn alpha_unit() { \
+         assert_eq!(super::one() + 0, 1); } }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("crates/beta/tests/beta_keep.rs"),
+        "#[test] fn beta_keep() { assert_eq!(2 + 3, 5); }\n",
+    )
+    .unwrap();
+
+    let run = inferred_test_run(dir, &["run", "acme#test"]);
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.success(),
+        "mixed lib + integration edit must execute only alpha lib and \
+         beta_keep\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("test tests::alpha_unit ... ok")
+            && stdout.contains("test beta_keep ... ok"),
+        "both selected targets must execute\nstdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("turbo: cargo test filter ran 2/"),
+        "only 2 test binaries should execute\nstdout:\n{stdout}"
+    );
+}

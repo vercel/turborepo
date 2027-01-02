@@ -641,6 +641,15 @@ impl<'a> TaskHasher<'a> {
         let package_dir = package_context.directory().to_unix();
         let optional_package_dir = (!package_dir.is_empty()).then_some(package_dir);
 
+        let added_args: std::borrow::Cow<'_, [String]> =
+            if let Some(filter) = task_definition.cargo_test_execution_filter() {
+                let mut combined = task_definition.added_args().to_vec();
+                combined.extend(filter.hash_tokens());
+                std::borrow::Cow::Owned(combined)
+            } else {
+                std::borrow::Cow::Borrowed(task_definition.added_args())
+            };
+
         let task_hashable = TaskHashable {
             global_hash: self.global_hashes.for_task(package_context),
             task_dependency_hashes,
@@ -664,7 +673,7 @@ impl<'a> TaskHasher<'a> {
                 Some(TaskCommandOverride::OptOut | TaskCommandOverride::Aggregate)
             ),
             experimental_ci: task_definition.experimental_ci(),
-            added_args: task_definition.added_args(),
+            added_args: &added_args,
         };
 
         let task_hash = task_hashable.calculate_task_hash()?;
@@ -1916,6 +1925,91 @@ mod test {
             context_hash(&unshared, PackageName::Root, true),
             legacy_hash
         );
+    }
+
+    #[tokio::test]
+    async fn cargo_test_execution_filter_changes_task_hash() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        use turborepo_types::{CargoTestExecutionFilter, CargoTestPackageSelection};
+
+        let tmp = tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        let graph = cargo_graph(&root).await;
+        let task_id = TaskId::new("cargo-app", "test").into_owned();
+        let context = graph
+            .package_task_context(&PackageName::from("cargo-app"))
+            .unwrap();
+        let env = EnvironmentVariableMap::default();
+        let hasher = task_hasher(&task_id, test_hash_config(true), &env, &root);
+
+        let hash_for = |filter: Option<CargoTestExecutionFilter>| {
+            let definition = TaskDefinition {
+                cargo_test_execution_filter: filter,
+                ..Default::default()
+            };
+            hasher
+                .calculate_task_hash(
+                    &task_id,
+                    &definition,
+                    &context,
+                    &[],
+                    PackageTaskEventBuilder::new(
+                        "cargo-app",
+                        "test",
+                        turborepo_telemetry::Telemetry::default(),
+                    ),
+                )
+                .unwrap()
+                .hash
+        };
+
+        let unfiltered = hash_for(None);
+        let pkg_a = hash_for(Some(CargoTestExecutionFilter {
+            packages: BTreeMap::from([("a".to_owned(), CargoTestPackageSelection::All)]),
+            skip_exact: BTreeSet::new(),
+        }));
+        let pkg_a_lib_no_doc = hash_for(Some(CargoTestExecutionFilter {
+            packages: BTreeMap::from([(
+                "a".to_owned(),
+                CargoTestPackageSelection::Library { doctests: false },
+            )]),
+            skip_exact: BTreeSet::new(),
+        }));
+        let pkg_a_lib_doc = hash_for(Some(CargoTestExecutionFilter {
+            packages: BTreeMap::from([(
+                "a".to_owned(),
+                CargoTestPackageSelection::Library { doctests: true },
+            )]),
+            skip_exact: BTreeSet::new(),
+        }));
+        let pkg_a_skip = hash_for(Some(CargoTestExecutionFilter {
+            packages: BTreeMap::from([("a".to_owned(), CargoTestPackageSelection::All)]),
+            skip_exact: BTreeSet::from(["unit_unrelated".to_owned()]),
+        }));
+        let pkg_a_integ = hash_for(Some(CargoTestExecutionFilter {
+            packages: BTreeMap::from([(
+                "a".to_owned(),
+                CargoTestPackageSelection::Integration(BTreeSet::from(["smoke".to_owned()])),
+            )]),
+            skip_exact: BTreeSet::new(),
+        }));
+
+        let all = [
+            &unfiltered,
+            &pkg_a,
+            &pkg_a_lib_no_doc,
+            &pkg_a_lib_doc,
+            &pkg_a_skip,
+            &pkg_a_integ,
+        ];
+        for (i, left) in all.iter().enumerate() {
+            for (j, right) in all.iter().enumerate() {
+                if i != j {
+                    assert_ne!(left, right, "hash {i} and hash {j} must differ");
+                }
+            }
+        }
     }
 
     #[tokio::test]

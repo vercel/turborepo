@@ -20,6 +20,7 @@
 //! which the caller collects for the run summary; this crate names no hash
 //! tracker.
 
+mod cargo_test;
 mod command;
 mod exec;
 mod exec_config;

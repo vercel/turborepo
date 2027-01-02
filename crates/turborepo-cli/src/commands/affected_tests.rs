@@ -14,7 +14,10 @@ use turborepo_run::affected_tests::{
     AffectedTests, AffectedTestsContext, InferredCommand, Narrowed,
 };
 use turborepo_task_id::TaskId;
-use turborepo_trace::{CargoSelection, CargoTests, Changes, Packages, Repo, Session};
+use turborepo_trace::{
+    CargoBuildPlan, CargoSelection, CargoTests, Changes, Packages, Repo, Session,
+};
+use turborepo_types::{CargoTestExecutionFilter, CargoTestPackageSelection};
 
 pub(crate) struct CargoAffectedTests;
 
@@ -102,7 +105,10 @@ impl AffectedTests for CargoAffectedTests {
                                     .split_once('/')
                                     .is_some_and(|(name, _)| contract.includes_tests(name))
                             });
-                            if cx.has_pass_through_args || !expand_skips(&task.argv, &mut selected)
+                            let use_execution_filter = needs_execution_filter(&crates, &selected);
+                            if cx.has_pass_through_args
+                                || (!use_execution_filter
+                                    && !expand_skips(&task.argv, &mut selected))
                             {
                                 selected.skip_exact.clear();
                             }
@@ -111,12 +117,30 @@ impl AffectedTests for CargoAffectedTests {
                                 continue;
                             }
                             match &result {
-                                Narrowed::Args(_) | Narrowed::Cargo { .. } => note(format!(
+                                Narrowed::Args(_) => note(format!(
                                     "affected tests: {} runs the tests of {} of {} crates",
                                     task.id,
                                     selected.packages.len(),
                                     crates.len()
                                 )),
+                                Narrowed::Cargo { filter, args, .. } => {
+                                    if filter.is_some() && args.is_empty() {
+                                        note(format!(
+                                            "affected tests: {} runs the tests of {} of {} crates \
+                                             (full workspace build preserved)",
+                                            task.id,
+                                            selected.packages.len(),
+                                            crates.len()
+                                        ));
+                                    } else {
+                                        note(format!(
+                                            "affected tests: {} runs the tests of {} of {} crates",
+                                            task.id,
+                                            selected.packages.len(),
+                                            crates.len()
+                                        ));
+                                    }
+                                }
                                 Narrowed::Skip => note(format!(
                                     "affected tests: no test of {} is selected; it does not run",
                                     task.id
@@ -176,8 +200,56 @@ fn expand_skips(argv: &[String], selection: &mut CargoSelection) -> bool {
             <= 8192
 }
 
+/// Whether this selection requires separated `--no-run` build + filtered test
+/// execution rather than a single Cargo CLI invocation.
+fn needs_execution_filter(crates: &BTreeSet<String>, selection: &CargoSelection) -> bool {
+    let selected = &selection.packages;
+    if selected.is_empty() {
+        return false;
+    }
+    let has_target_narrowing = selected
+        .values()
+        .any(|tests| !matches!(tests, CargoTests::Package));
+    let selects_fewer_crates = selected.len() < crates.len();
+
+    if selection.build_plan == CargoBuildPlan::FullWorkspace {
+        return selects_fewer_crates || has_target_narrowing || !selection.skip_exact.is_empty();
+    }
+
+    // Even when `--exclude` parity succeeded, a single `cargo test` invocation
+    // cannot represent mixed per-package target kinds (`--lib` + `--test`),
+    // library+doctests without integration tests, or per-package distinct
+    // integration target sets.
+    if selected
+        .values()
+        .all(|tests| matches!(tests, CargoTests::Package))
+    {
+        return false;
+    }
+    if selected
+        .values()
+        .all(|tests| matches!(tests, CargoTests::Library { doctests: false }))
+    {
+        return false;
+    }
+    if selected
+        .values()
+        .all(|tests| matches!(tests, CargoTests::Integration(_)))
+    {
+        let mut integration_sets = selected.values().map(|tests| match tests {
+            CargoTests::Integration(names) => names,
+            _ => unreachable!(),
+        });
+        let first = integration_sets.next();
+        return !integration_sets.all(|names| Some(names) == first);
+    }
+    true
+}
+
 /// Cargo applies `--test` to every package in one invocation. Keep the
-/// per-package names for CI even when the workspace needs a full crate.
+/// per-package names for CI even when the workspace needs a full crate, and
+/// attach a runtime execution filter whenever the Cargo build cannot be safely
+/// or faithfully narrowed through CLI flags alone.
 fn narrow_cargo_test(crates: &BTreeSet<String>, selection: &CargoSelection) -> Narrowed {
     let selected = &selection.packages;
     if selected.is_empty() {
@@ -202,6 +274,32 @@ fn narrow_cargo_test(crates: &BTreeSet<String>, selection: &CargoSelection) -> N
             CargoTests::Package => {}
         }
     }
+    if needs_execution_filter(crates, selection) {
+        let filter = CargoTestExecutionFilter {
+            packages: selected
+                .iter()
+                .map(|(package, tests)| {
+                    let pkg_selection = match tests {
+                        CargoTests::Package => CargoTestPackageSelection::All,
+                        CargoTests::Library { doctests } => CargoTestPackageSelection::Library {
+                            doctests: *doctests,
+                        },
+                        CargoTests::Integration(names) => {
+                            CargoTestPackageSelection::Integration(names.clone())
+                        }
+                    };
+                    (package.clone(), pkg_selection)
+                })
+                .collect(),
+            skip_exact: selection.skip_exact.clone(),
+        };
+        return Narrowed::Cargo {
+            args,
+            binaries,
+            libraries,
+            filter: Some(filter),
+        };
+    }
     if !selection.skip_exact.is_empty() {
         args.extend(["--".to_owned(), "--exact".to_owned()]);
         args.extend(
@@ -218,6 +316,7 @@ fn narrow_cargo_test(crates: &BTreeSet<String>, selection: &CargoSelection) -> N
         args,
         binaries,
         libraries,
+        filter: None,
     }
 }
 
@@ -259,6 +358,7 @@ mod tests {
                 .map(|name| ((*name).to_owned(), CargoTests::Package))
                 .collect(),
             features: BTreeSet::new(),
+            build_plan: CargoBuildPlan::Narrowed,
         }
     }
 
@@ -275,6 +375,16 @@ mod tests {
                 libraries: BTreeMap::new(),
                 args: vec![],
                 binaries: BTreeMap::from([("a".into(), argv("smoke"))]),
+                filter: Some(CargoTestExecutionFilter {
+                    packages: BTreeMap::from([
+                        (
+                            "a".into(),
+                            CargoTestPackageSelection::Integration(set(&["smoke"])),
+                        ),
+                        ("b".into(), CargoTestPackageSelection::All),
+                    ]),
+                    skip_exact: BTreeSet::new(),
+                }),
             }
         );
         selected.packages.insert(
@@ -290,7 +400,47 @@ mod tests {
                     ("a".into(), argv("smoke")),
                     ("b".into(), argv("other smoke"))
                 ]),
+                filter: Some(CargoTestExecutionFilter {
+                    packages: BTreeMap::from([
+                        (
+                            "a".into(),
+                            CargoTestPackageSelection::Integration(set(&["smoke"])),
+                        ),
+                        (
+                            "b".into(),
+                            CargoTestPackageSelection::Integration(set(&["other", "smoke"])),
+                        ),
+                    ]),
+                    skip_exact: BTreeSet::new(),
+                }),
             }
+        );
+    }
+
+    #[test]
+    fn full_workspace_build_plan_uses_execution_filter_without_exclude_args() {
+        let crates = set(&["client", "mid", "provider"]);
+        let mut selected = packages(&["client"]);
+        selected.build_plan = CargoBuildPlan::FullWorkspace;
+        selected.skip_exact.insert("unit_unrelated".into());
+        assert_eq!(
+            narrow_cargo_test(&crates, &selected),
+            Narrowed::Cargo {
+                args: vec![],
+                binaries: BTreeMap::new(),
+                libraries: BTreeMap::new(),
+                filter: Some(CargoTestExecutionFilter {
+                    packages: BTreeMap::from([("client".into(), CargoTestPackageSelection::All)]),
+                    skip_exact: set(&["unit_unrelated"]),
+                }),
+            }
+        );
+
+        let mut all_selected = packages(&["client", "mid", "provider"]);
+        all_selected.build_plan = CargoBuildPlan::FullWorkspace;
+        assert_eq!(
+            narrow_cargo_test(&crates, &all_selected),
+            Narrowed::Args(Vec::new())
         );
     }
 

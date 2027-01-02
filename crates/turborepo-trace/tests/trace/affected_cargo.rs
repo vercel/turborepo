@@ -9,7 +9,9 @@ use std::{
 use turbopath::AbsoluteSystemPathBuf;
 use turborepo_repository::toolchain::ProbeEnv;
 use turborepo_scm::SCM;
-use turborepo_trace::{CargoSelection, CargoTests, Packages, Repo, affected_cargo_packages};
+use turborepo_trace::{
+    CargoBuildPlan, CargoSelection, CargoTests, Packages, Repo, affected_cargo_packages,
+};
 
 fn write(root: &Path, rel: &str, text: &str) {
     let p = root.join(rel);
@@ -1898,20 +1900,23 @@ fn feature_canary_direct_dev_dependency_keeps_full_build_and_detects_failure() {
         "CARGO_HOME".to_owned(),
         cargo_home.to_str().unwrap().to_owned(),
     )]);
-    let narrowed = selection(&root, &env);
-    assert!(
-        narrowed.is_none(),
-        "parity mismatch must keep the full build instead of emitting unsafe exclusions: \
-         {narrowed:?}"
+    let narrowed = selection(&root, &env).expect(
+        "parity mismatch must retain the structured selection on a full-workspace build plan",
+    );
+    assert_eq!(narrowed.build_plan, CargoBuildPlan::FullWorkspace);
+    assert_eq!(
+        narrowed.packages.keys().cloned().collect::<Vec<_>>(),
+        vec!["client"]
     );
     let crates: std::collections::BTreeSet<String> = ["client", "provider"]
         .into_iter()
         .map(str::to_owned)
         .collect();
-    let extra = narrowed
-        .as_ref()
-        .map(|s| s.cargo_args(&crates))
-        .unwrap_or_default();
+    let extra = narrowed.cargo_args(&crates);
+    assert!(
+        extra.is_empty(),
+        "full-workspace build plan must not emit --exclude args: {extra:?}"
+    );
     let mut cmd = vec!["test", "--workspace", "--locked", "--offline"];
     cmd.extend(extra.iter().map(String::as_str));
     let (ok, stdout, stderr) = run_cargo_test(&root, &cargo_home, &cmd);
@@ -2001,9 +2006,24 @@ fn feature_canary_transitive_dependency_keeps_full_build_and_detects_failure() {
         "CARGO_HOME".to_owned(),
         cargo_home.to_str().unwrap().to_owned(),
     )]);
+    let narrowed = selection(&root, &env)
+        .expect("transitive dependency feature loss must retain execution selection");
+    assert_eq!(
+        narrowed.build_plan,
+        CargoBuildPlan::FullWorkspace,
+        "transitive dependency feature loss must keep the full workspace build"
+    );
+    assert_eq!(
+        narrowed.packages,
+        BTreeMap::from([("client".to_owned(), CargoTests::Package)])
+    );
+    let crates: std::collections::BTreeSet<String> = ["client", "mid", "provider"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
     assert!(
-        selection(&root, &env).is_none(),
-        "transitive dependency feature loss must reject narrowing"
+        narrowed.cargo_args(&crates).is_empty(),
+        "full workspace build plan must not emit --exclude args"
     );
 }
 
@@ -2074,9 +2094,24 @@ fn feature_canary_renamed_dependency_edge_keeps_full_build_and_detects_failure()
         "CARGO_HOME".to_owned(),
         cargo_home.to_str().unwrap().to_owned(),
     )]);
+    let narrowed = selection(&root, &env)
+        .expect("renamed dependency edge feature loss must retain execution selection");
+    assert_eq!(
+        narrowed.build_plan,
+        CargoBuildPlan::FullWorkspace,
+        "renamed dependency edge feature loss must keep the full workspace build"
+    );
+    assert_eq!(
+        narrowed.packages,
+        BTreeMap::from([("client".to_owned(), CargoTests::Package)])
+    );
+    let crates: std::collections::BTreeSet<String> = ["client", "provider"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
     assert!(
-        selection(&root, &env).is_none(),
-        "renamed dependency edge feature loss must reject narrowing"
+        narrowed.cargo_args(&crates).is_empty(),
+        "full workspace build plan must not emit --exclude args"
     );
 }
 
@@ -2204,8 +2239,23 @@ fn unavailable_proposed_unit_graph_proof_keeps_full_build() {
         ),
         ("PATH".to_owned(), path_env),
     ]);
-    assert!(
-        selection(&root, &env).is_none(),
+    let narrowed = selection(&root, &env)
+        .expect("unavailable proposed unit-graph proof must retain execution selection");
+    assert_eq!(
+        narrowed.build_plan,
+        CargoBuildPlan::FullWorkspace,
         "unavailable proposed unit-graph proof must keep the full build"
+    );
+    assert_eq!(
+        narrowed.packages,
+        BTreeMap::from([("client".to_owned(), CargoTests::Package)])
+    );
+    let crates: std::collections::BTreeSet<String> = ["client", "provider"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        narrowed.cargo_args(&crates).is_empty(),
+        "full workspace build plan must not emit --exclude args"
     );
 }

@@ -1317,6 +1317,60 @@ pub struct CargoLibraryTests {
     pub doctests: bool,
 }
 
+/// Targets selected for a single Cargo package during separated build and
+/// filtered test execution.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CargoTestPackageSelection {
+    /// Run every test target of this package (lib, bins, integration tests,
+    /// test examples, and doctests when present).
+    All,
+    /// Run only the library harness (and doctests when `doctests` is true).
+    Library { doctests: bool },
+    /// Run only the named integration test targets of this package.
+    Integration(std::collections::BTreeSet<String>),
+}
+
+/// Structured Cargo test execution filter applied after a workspace `--no-run`
+/// build. Preserves full compilation feature unification while narrowing which
+/// compiled test binaries, exact test IDs, and doctests execute.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CargoTestExecutionFilter {
+    /// Selected workspace packages and their retained test targets.
+    pub packages: std::collections::BTreeMap<String, CargoTestPackageSelection>,
+    /// Exact libtest IDs proven safe to skip across standard harnesses.
+    pub skip_exact: std::collections::BTreeSet<String>,
+}
+
+impl CargoTestExecutionFilter {
+    /// Deterministic, injective token sequence representing this execution
+    /// filter for task cache identity.
+    pub fn hash_tokens(&self) -> Vec<String> {
+        let mut tokens = Vec::with_capacity(3 + self.packages.len() * 3 + self.skip_exact.len());
+        tokens.push("turbo:cargo-test-filter:v1".to_owned());
+        tokens.push(format!("packages:{}", self.packages.len()));
+        for (package, selection) in &self.packages {
+            tokens.push(package.clone());
+            match selection {
+                CargoTestPackageSelection::All => tokens.push("all".to_owned()),
+                CargoTestPackageSelection::Library { doctests } => {
+                    tokens.push(if *doctests {
+                        "lib:doc".to_owned()
+                    } else {
+                        "lib:nodoc".to_owned()
+                    });
+                }
+                CargoTestPackageSelection::Integration(names) => {
+                    tokens.push(format!("integration:{}", names.len()));
+                    tokens.extend(names.iter().cloned());
+                }
+            }
+        }
+        tokens.push(format!("skip-exact:{}", self.skip_exact.len()));
+        tokens.extend(self.skip_exact.iter().cloned());
+        tokens
+    }
+}
+
 /// Constructed from a RawTaskDefinition, this represents the fully resolved
 /// configuration for a task.
 #[derive(Debug, PartialEq, Clone, Eq)]
@@ -1358,6 +1412,10 @@ pub struct TaskDefinition {
     /// targets. Only selectors in `added_args` change this task's execution.
     pub cargo_test_binaries: std::collections::BTreeMap<String, Vec<String>>,
     pub cargo_test_libraries: std::collections::BTreeMap<String, CargoLibraryTests>,
+    /// Runtime-only structured execution filter for separated workspace build +
+    /// filtered test execution. Participates in task cache identity without
+    /// altering the serialized run-summary schema.
+    pub cargo_test_execution_filter: Option<CargoTestExecutionFilter>,
 }
 
 /// A task's resolved `command` override.
@@ -1398,6 +1456,7 @@ impl Default for TaskDefinition {
             added_args: Default::default(),
             cargo_test_binaries: Default::default(),
             cargo_test_libraries: Default::default(),
+            cargo_test_execution_filter: None,
         }
     }
 }
@@ -1828,6 +1887,12 @@ pub trait TaskDefinitionHashInfo {
     fn added_args(&self) -> &[String] {
         &[]
     }
+    /// Returns the structured Cargo test execution filter, if any. Participates
+    /// in the task hash so filtered runs never collide with unfiltered or
+    /// differently filtered cache entries.
+    fn cargo_test_execution_filter(&self) -> Option<&CargoTestExecutionFilter> {
+        None
+    }
     /// Returns the resolved experimental CI configuration, if any.
     fn experimental_ci(&self) -> Option<&ExperimentalCIConfig>;
     /// Returns the pass-through environment variables
@@ -1855,6 +1920,10 @@ impl TaskDefinitionHashInfo for TaskDefinition {
 
     fn added_args(&self) -> &[String] {
         &self.added_args
+    }
+
+    fn cargo_test_execution_filter(&self) -> Option<&CargoTestExecutionFilter> {
+        self.cargo_test_execution_filter.as_ref()
     }
 
     fn experimental_ci(&self) -> Option<&ExperimentalCIConfig> {

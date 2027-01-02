@@ -402,6 +402,7 @@ impl From<TaskDefinition> for TaskSummaryTaskDefinition {
             added_args,
             cargo_test_binaries,
             cargo_test_libraries,
+            cargo_test_execution_filter,
         } = value;
 
         let mut outputs = inclusions;
@@ -424,8 +425,9 @@ impl From<TaskDefinition> for TaskSummaryTaskDefinition {
         let mut input_globs: Vec<_> = inputs.all_globs().map(str::to_owned).collect();
         input_globs.sort();
 
-        // Only the generated argv is authoritative. Never parse a displayed
-        // command or copy filters supplied by the user into a CI shard.
+        // Only the generated argv or structured execution filter is
+        // authoritative. Never parse a displayed command or copy filters
+        // supplied by the user into a CI shard.
         let cargo_test_skip_exact = added_args
             .iter()
             .position(|arg| arg == "--")
@@ -436,6 +438,11 @@ impl From<TaskDefinition> for TaskSummaryTaskDefinition {
                     .iter()
                     .map(|arg| arg.strip_prefix("--skip=").map(str::to_owned))
                     .collect::<Option<Vec<_>>>()
+            })
+            .or_else(|| {
+                cargo_test_execution_filter
+                    .filter(|filter| !filter.skip_exact.is_empty())
+                    .map(|filter| filter.skip_exact.into_iter().collect())
             })
             .unwrap_or_default();
         Self {
