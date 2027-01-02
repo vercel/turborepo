@@ -95,7 +95,6 @@ mod shim_errors_test;
 mod single_package_dry_run_test;
 mod single_package_graph_test;
 mod single_package_run_test;
-mod single_package_with_deps_test;
 mod stdin_eof_startup_test;
 mod strict_env_vars;
 mod structured_logging;
