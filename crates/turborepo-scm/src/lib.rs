@@ -39,6 +39,7 @@ pub mod input_matching;
 pub mod input_selection;
 mod ls_tree;
 pub mod manual;
+mod object_format;
 mod oid_hash;
 pub mod package_deps;
 pub mod parallel;
@@ -69,6 +70,7 @@ pub use git_cli::GitCli;
 pub use git_state::{GitState, LazyGitState};
 pub use ignore_snapshot::{IgnoreSnapshot, IgnoreWalk};
 pub use input_selection::{HashPolicy, InputSpec, SelectedFiles};
+use object_format::ObjectFormat;
 pub use oid_hash::OidHash;
 pub use package_deps::FileHashMethod;
 pub use repo_index::RepoGitIndex;
@@ -255,6 +257,7 @@ pub struct GitRepo {
     root: AbsoluteSystemPathBuf,
     cli: GitCli,
     attrs: OnceLock<Option<crlf::GitAttrs>>,
+    object_format: OnceLock<ObjectFormat>,
     github_actions_remote_base_ref_fallback: bool,
     file_hash_mode: FileHashMode,
     slowest_files: Option<std::sync::Arc<SlowestFiles>>,
@@ -269,6 +272,7 @@ impl GitRepo {
             root,
             cli,
             attrs: OnceLock::new(),
+            object_format: OnceLock::new(),
             github_actions_remote_base_ref_fallback: false,
             file_hash_mode: FileHashMode::ContentOnly,
             slowest_files: None,
@@ -301,6 +305,12 @@ impl GitRepo {
             .get_or_init(|| crlf::GitAttrs::load(self.root()))
             .as_ref()
     }
+
+    pub(crate) fn object_format(&self) -> ObjectFormat {
+        *self
+            .object_format
+            .get_or_init(|| ObjectFormat::detect(self.root()))
+    }
 }
 
 impl Clone for GitRepo {
@@ -309,6 +319,7 @@ impl Clone for GitRepo {
             root: self.root.clone(),
             cli: self.cli.clone(),
             attrs: OnceLock::new(),
+            object_format: OnceLock::new(),
             github_actions_remote_base_ref_fallback: self.github_actions_remote_base_ref_fallback,
             file_hash_mode: self.file_hash_mode,
             slowest_files: self.slowest_files.clone(),

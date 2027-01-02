@@ -643,13 +643,16 @@ fn worktree_root(git: &GitCli) -> Option<PathBuf> {
     resolve_path(git.root(), stdout.split(|byte| *byte == b'\n').next()?)
 }
 
-fn discover_git_dir(root: &Path) -> Option<(PathBuf, PathBuf)> {
+/// Finds the worktree that contains `root` and its common git directory.
+pub(crate) fn discover_git_dir(root: &Path) -> Option<(PathBuf, PathBuf)> {
     let mut current = Some(root);
     while let Some(directory) = current {
         let dot_git = directory.join(".git");
         match fs::metadata(&dot_git) {
             Ok(metadata) if metadata.is_dir() => {
-                return Some((normalize_path(directory), normalize_path(&dot_git)));
+                let git_dir = normalize_path(&dot_git);
+                let common_dir = read_common_dir(&git_dir).unwrap_or(git_dir);
+                return Some((normalize_path(directory), common_dir));
             }
             Ok(metadata) if metadata.is_file() => {
                 let contents = read_regular_file_bounded(&dot_git, MAX_CONFIG_FILE_BYTES).ok()?;
@@ -660,25 +663,7 @@ fn discover_git_dir(root: &Path) -> Option<(PathBuf, PathBuf)> {
                     directory.join(line)
                 };
                 let git_dir = normalize_path(&git_dir);
-                let common_dir =
-                    read_regular_file_bounded(git_dir.join("commondir"), MAX_CONFIG_FILE_BYTES)
-                        .ok()
-                        .and_then(|contents| {
-                            contents
-                                .lines()
-                                .next()
-                                .map(str::trim)
-                                .filter(|line| !line.is_empty())
-                                .map(|line| {
-                                    if Path::new(line).is_absolute() {
-                                        PathBuf::from(line)
-                                    } else {
-                                        git_dir.join(line)
-                                    }
-                                })
-                        })
-                        .map(|path| normalize_path(&path))
-                        .unwrap_or(git_dir);
+                let common_dir = read_common_dir(&git_dir).unwrap_or(git_dir);
                 return Some((normalize_path(directory), common_dir));
             }
             _ => {}
@@ -686,6 +671,14 @@ fn discover_git_dir(root: &Path) -> Option<(PathBuf, PathBuf)> {
         current = directory.parent();
     }
     None
+}
+
+fn read_common_dir(git_dir: &Path) -> Option<PathBuf> {
+    let contents =
+        read_regular_file_bounded(git_dir.join("commondir"), MAX_CONFIG_FILE_BYTES).ok()?;
+    let line = contents.lines().next()?.trim();
+    // `join` returns an absolute `line` as it is.
+    (!line.is_empty()).then(|| normalize_path(&git_dir.join(line)))
 }
 
 fn default_global_excludes_path(worktree_root: &Path) -> Option<PathBuf> {

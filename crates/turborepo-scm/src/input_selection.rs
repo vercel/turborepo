@@ -13,7 +13,7 @@ use turbopath::{
     RelativeUnixPathBuf,
 };
 
-use crate::{Error, GitHashes, SlowestFiles, source_view::SourceView};
+use crate::{Error, GitHashes, SlowestFiles, object_format::ObjectFormat, source_view::SourceView};
 
 #[derive(Clone, Debug)]
 pub(crate) struct ResolvedInput {
@@ -558,6 +558,7 @@ pub struct HashPolicy<'a> {
     attrs_root: &'a AbsoluteSystemPath,
     cached_attrs: Option<&'a crate::crlf::GitAttrs>,
     slowest_files: Option<&'a Arc<SlowestFiles>>,
+    object_format: ObjectFormat,
 }
 
 impl<'a> HashPolicy<'a> {
@@ -568,6 +569,7 @@ impl<'a> HashPolicy<'a> {
             attrs_root: root,
             cached_attrs: None,
             slowest_files: None,
+            object_format: ObjectFormat::default(),
         }
     }
 
@@ -582,7 +584,15 @@ impl<'a> HashPolicy<'a> {
             attrs_root,
             cached_attrs,
             slowest_files,
+            object_format: ObjectFormat::default(),
         }
+    }
+
+    /// Hash the files the view knows no hash for in the format of the hashes
+    /// it does know, so that committing a file does not change its hash.
+    pub(crate) fn with_object_format(mut self, object_format: ObjectFormat) -> Self {
+        self.object_format = object_format;
+        self
     }
 }
 
@@ -645,7 +655,12 @@ pub fn hash(
                     .map(|path| slowest.start(path.to_unix()))
             });
             let hash_result = crate::hash_object::with_emfile_retry(|| {
-                crate::crlf::hash_file_as_git_blob(policy.file_root, &file.absolute, text_attr)
+                crate::crlf::hash_file_as_git_blob(
+                    policy.file_root,
+                    &file.absolute,
+                    text_attr,
+                    policy.object_format,
+                )
             });
             drop(_guard);
 

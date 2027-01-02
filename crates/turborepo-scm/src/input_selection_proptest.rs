@@ -11,6 +11,7 @@ use crate::{
     crlf::{TextAttr, hash_file_as_git_blob},
     input_matching::{compile_globs, file_matches_compiled_inputs},
     input_selection::{HashPolicy, InputSpec, hash, select},
+    object_format::ObjectFormat,
     source_view::{DirectoryWalkView, InProcessDirectoryWalkView, SourceView},
     status::RepoStatusEntry,
     test_utils,
@@ -295,7 +296,7 @@ fn write_bytes(root: &AbsoluteSystemPath, rel: &str, content: &str) -> AbsoluteS
 }
 
 fn blob_oid(root: &AbsoluteSystemPath, abs: &AbsoluteSystemPath) -> OidHash {
-    hash_file_as_git_blob(root, abs, TextAttr::Unspecified)
+    hash_file_as_git_blob(root, abs, TextAttr::Unspecified, ObjectFormat::Sha1)
         .unwrap()
         .expect("regular file produces blob oid")
 }

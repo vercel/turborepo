@@ -14,6 +14,7 @@ use crate::{
     },
     hash_object::{hash_discovered_objects, hash_objects},
     manual::{get_package_file_hashes_without_git, hash_discovered_files, hash_files},
+    object_format::ObjectFormat,
     test_utils,
 };
 
@@ -127,6 +128,7 @@ fn content_corpus_matches_git_and_all_hashing_paths_without_attributes() {
         &pkg_abs,
         to_hash_unix,
         &mut git_object_hashes,
+        ObjectFormat::Sha1,
         None,
         None,
     )
@@ -266,7 +268,7 @@ packages/pkg/scoped.md text
         entries.iter().zip(&git_filtered).zip(&git_raw)
     {
         let full_path = repo_root.join_unix_path(RelativeUnixPath::new(repo_rel).unwrap());
-        let blob_hash = hash_file_as_git_blob(&repo_root, &full_path, *attr)
+        let blob_hash = hash_file_as_git_blob(&repo_root, &full_path, *attr, ObjectFormat::Sha1)
             .unwrap()
             .unwrap();
         let manual_hash = manual_hash_file_maybe_normalized(&full_path, *attr).unwrap();
@@ -440,9 +442,14 @@ packages/pkg/scoped.md text
     let env_abs = repo_root.join_unix_path(RelativeUnixPath::new(env_rel).unwrap());
     write_file(&repo_root, env_rel, b"VERCEL_OIDC_TOKEN=tok1\nKEEP=1\n");
     let git_env_oid = test_utils::git_hash_objects(&repo_root, &[env_rel], false)[0];
-    let env_cache_git = hash_file_as_git_blob(&repo_root, &env_abs, TextAttr::Unspecified)
-        .unwrap()
-        .unwrap();
+    let env_cache_git = hash_file_as_git_blob(
+        &repo_root,
+        &env_abs,
+        TextAttr::Unspecified,
+        ObjectFormat::Sha1,
+    )
+    .unwrap()
+    .unwrap();
     let env_cache_manual = hash_files(
         &repo_root,
         [AnchoredSystemPathBuf::try_from(env_rel).unwrap()].iter(),
@@ -531,6 +538,7 @@ fn symlink_content_hash_exceptions_match_contract() {
         &pkg_abs,
         vec![RelativeUnixPathBuf::new("packages/pkg/file-link.txt").unwrap()],
         &mut direct_file_link,
+        ObjectFormat::Sha1,
         None,
         None,
     )
@@ -603,6 +611,7 @@ fn symlink_content_hash_exceptions_match_contract() {
             RelativeUnixPathBuf::new("packages/pkg/git-meta-link").unwrap(),
         ],
         &mut link_text_hashes,
+        ObjectFormat::Sha1,
         None,
         None,
     )
@@ -634,6 +643,7 @@ fn symlink_content_hash_exceptions_match_contract() {
             &pkg_abs,
             vec![RelativeUnixPathBuf::new("packages/pkg/dangling-link.txt").unwrap()],
             &mut dangling_explicit,
+            ObjectFormat::Sha1,
             None,
             None,
         )
@@ -656,6 +666,7 @@ fn symlink_content_hash_exceptions_match_contract() {
         &pkg_abs,
         vec![RelativeUnixPathBuf::new("packages/pkg/dangling-link.txt").unwrap()],
         &mut dangling_discovered,
+        ObjectFormat::Sha1,
         None,
         None,
     )
