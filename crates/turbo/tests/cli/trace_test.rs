@@ -1017,6 +1017,31 @@ fn polyglot_unrelated_change_selects_nothing() {
 
 #[cfg(unix)]
 #[test]
+fn go_climbing_string_explain_reports_parent_steps_and_working_directory() {
+    let dir = fixture("trace_go_climb");
+    let output = trace(
+        dir.path(),
+        &[
+            "affected",
+            "--changed",
+            "shared/defaults.json",
+            "--explain",
+            "services/billing/config/config_test.go",
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(
+        text.contains(
+            "the string 'shared/defaults.json' with parent steps, 3 up from the working directory \
+             (services/billing/config/)"
+        ),
+        "{text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn a_base_that_moved_on_is_compared_at_the_merge_base() {
     let dir = fixture("trace_jest");
     let add = dir.path().join("packages/math/src/add.js");
