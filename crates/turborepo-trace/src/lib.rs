@@ -50,6 +50,8 @@ mod lockdiff;
 mod names;
 mod nextconfigdiff;
 #[cfg(feature = "rust")]
+mod root_reads;
+#[cfg(feature = "rust")]
 mod rust_functions;
 mod rustnames;
 mod selection;

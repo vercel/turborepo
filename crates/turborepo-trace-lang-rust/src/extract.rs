@@ -197,12 +197,16 @@ pub fn extract<'s>(src: &'s [u8], cx: &ExtractCx<'_>, out: &mut RefSink<'s>) {
             };
             rec.run(out);
         }
-        let (always, tests) = crate::names::names_by_build_of(src, toks, in_test_dir);
+        let (always, tests, helpers) =
+            crate::names::names_and_helpers_by_build_of(src, toks, in_test_dir);
         if !always.is_empty() {
             out.fact(&always);
         }
         if !tests.is_empty() {
             out.fact(&turborepo_trace_core::names::TestNames(tests));
+        }
+        if !helpers.helpers.is_empty() {
+            out.fact(&helpers);
         }
     });
 }

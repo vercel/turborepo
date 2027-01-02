@@ -895,6 +895,27 @@ enum EntryBase {
     TestDir,
 }
 
+struct Ancestors {
+    parent: Vec<u32>,
+    test_only: Vec<bool>,
+}
+
+fn split_roots(count: u32, a: &Ancestors, b: &Ancestors) -> (Vec<NodeId>, Vec<NodeId>) {
+    let mut normal = Vec::new();
+    let mut test_only = Vec::new();
+    for i in 0..count {
+        let k = i as usize;
+        if a.parent[k] != NONE && b.parent[k] != NONE {
+            if a.test_only[k] || b.test_only[k] {
+                test_only.push(NodeId(i));
+            } else {
+                normal.push(NodeId(i));
+            }
+        }
+    }
+    (normal, test_only)
+}
+
 impl<G: GraphView> Engine<'_, G> {
     fn code_files(&self) -> Vec<bool> {
         let g = self.graph();
@@ -908,10 +929,13 @@ impl<G: GraphView> Engine<'_, G> {
         code: &[bool],
         seeds: impl Iterator<Item = NodeId>,
         data: Option<&NameIndex>,
-    ) -> Vec<u32> {
+    ) -> Ancestors {
         let rev = self.reverse();
-        let mut parent = vec![NONE; self.graph().node_count() as usize];
+        let n_nodes = self.graph().node_count() as usize;
+        let mut parent = vec![NONE; n_nodes];
+        let mut test_only = vec![false; n_nodes];
         let mut queue: Vec<u32> = Vec::new();
+        let mut own: Vec<(u32, u32)> = Vec::new();
         for s in seeds {
             if parent[s.index()] == NONE {
                 parent[s.index()] = s.0;
@@ -934,21 +958,68 @@ impl<G: GraphView> Engine<'_, G> {
                     loads_code(a)
                 };
                 if parent[s as usize] == NONE && accepted && code[s as usize] {
+                    if a.is_test() {
+                        own.push((s, n.0));
+                        continue;
+                    }
                     parent[s as usize] = n.0;
                     queue.push(s);
                 }
             }
         }
-        parent
+        let mut head = queue.len();
+        for (s, n) in own {
+            if parent[s as usize] == NONE {
+                parent[s as usize] = n;
+                test_only[s as usize] = true;
+                queue.push(s);
+            }
+        }
+        while head < queue.len() {
+            let n = NodeId(queue[head]);
+            head += 1;
+            if !code[n.index()] {
+                continue;
+            }
+            let is_data = data.is_some_and(|d| d.is_data(n));
+            let (srcs, attrs) = rev.neighbors(n);
+            for (&s, &a) in srcs.iter().zip(attrs) {
+                let accepted = if is_data {
+                    reads_data(a)
+                } else {
+                    loads_code(a)
+                };
+                if parent[s as usize] == NONE
+                    && matches!(a.kind(), RefKind::Mod | RefKind::Embed)
+                    && accepted
+                    && code[s as usize]
+                {
+                    parent[s as usize] = n.0;
+                    test_only[s as usize] = true;
+                    queue.push(s);
+                }
+            }
+        }
+        Ancestors { parent, test_only }
     }
 
-    fn up_from(&self, roots: &[NodeId], filter: EdgeFilter) -> Vec<u32> {
+    fn up_from(
+        &self,
+        roots: &[NodeId],
+        test_roots: &[NodeId],
+        filter: EdgeFilter,
+        own_tests: bool,
+    ) -> Vec<u32> {
+        let g = self.graph();
         let rev = self.reverse();
-        let mut parent = vec![NONE; self.graph().node_count() as usize];
+        let mut parent = vec![NONE; g.node_count() as usize];
         let mut queue: Vec<u32> = Vec::new();
+        let mut own: Vec<(u32, u32)> = test_roots.iter().map(|r| (r.0, r.0)).collect();
         for r in roots {
-            parent[r.index()] = r.0;
-            queue.push(r.0);
+            if parent[r.index()] == NONE {
+                parent[r.index()] = r.0;
+                queue.push(r.0);
+            }
         }
         let every = filter.is_all();
         let mut head = 0;
@@ -958,6 +1029,30 @@ impl<G: GraphView> Engine<'_, G> {
             let (srcs, attrs) = rev.neighbors(n);
             for (&s, &a) in srcs.iter().zip(attrs) {
                 if parent[s as usize] == NONE && (every || filter.accepts(a)) {
+                    if own_tests && a.is_test() {
+                        own.push((s, n.0));
+                        continue;
+                    }
+                    parent[s as usize] = n.0;
+                    queue.push(s);
+                }
+            }
+        }
+        let mut head = queue.len();
+        for (s, n) in own {
+            if parent[s as usize] == NONE {
+                parent[s as usize] = n;
+                queue.push(s);
+            }
+        }
+        while head < queue.len() {
+            let n = NodeId(queue[head]);
+            head += 1;
+            let (srcs, attrs) = rev.neighbors(n);
+            for (&s, &a) in srcs.iter().zip(attrs) {
+                let allowed = matches!(a.kind(), RefKind::Mod | RefKind::Embed)
+                    || (!own_tests && crate::taskmode::is_task(g, NodeId(s)));
+                if parent[s as usize] == NONE && allowed && (every || filter.accepts(a)) {
                     parent[s as usize] = n.0;
                     queue.push(s);
                 }
@@ -966,19 +1061,26 @@ impl<G: GraphView> Engine<'_, G> {
         parent
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn up_from_by_runner(
         &self,
         roots: &[NodeId],
+        test_roots: &[NodeId],
         filter: EdgeFilter,
+        own_tests: bool,
         task: &[bool],
         known: &dyn Fn(NodeId) -> bool,
     ) -> (Vec<u32>, Vec<NodeId>) {
+        let g = self.graph();
         let rev = self.reverse();
-        let mut parent = vec![NONE; self.graph().node_count() as usize];
+        let mut parent = vec![NONE; g.node_count() as usize];
         let mut queue: Vec<u32> = Vec::new();
+        let mut own: Vec<(u32, u32)> = test_roots.iter().map(|r| (r.0, r.0)).collect();
         for r in roots {
-            parent[r.index()] = r.0;
-            queue.push(r.0);
+            if parent[r.index()] == NONE {
+                parent[r.index()] = r.0;
+                queue.push(r.0);
+            }
         }
         let every = filter.is_all();
         let mut stopped = vec![0u8; parent.len()];
@@ -995,6 +1097,35 @@ impl<G: GraphView> Engine<'_, G> {
             let (srcs, attrs) = rev.neighbors(n);
             for (&s, &a) in srcs.iter().zip(attrs) {
                 if parent[s as usize] == NONE && (every || filter.accepts(a)) {
+                    if own_tests && a.is_test() {
+                        own.push((s, n.0));
+                        continue;
+                    }
+                    parent[s as usize] = n.0;
+                    queue.push(s);
+                }
+            }
+        }
+        let mut head = queue.len();
+        for (s, n) in own {
+            if parent[s as usize] == NONE {
+                parent[s as usize] = n;
+                queue.push(s);
+            }
+        }
+        while head < queue.len() {
+            let n = NodeId(queue[head]);
+            head += 1;
+            if task[n.index()] {
+                stopped[n.index()] = if known(n) { 1 } else { 2 };
+                at.push(n.0);
+                continue;
+            }
+            let (srcs, attrs) = rev.neighbors(n);
+            for (&s, &a) in srcs.iter().zip(attrs) {
+                let allowed = matches!(a.kind(), RefKind::Mod | RefKind::Embed)
+                    || (!own_tests && crate::taskmode::is_task(g, NodeId(s)));
+                if parent[s as usize] == NONE && allowed && (every || filter.accepts(a)) {
                     parent[s as usize] = n.0;
                     queue.push(s);
                 }
@@ -1127,14 +1258,11 @@ impl<G: GraphView> Engine<'_, G> {
         let mut sets: Vec<Vec<u32>> = Vec::with_capacity(order.len());
         for (hi, &h) in order.iter().enumerate() {
             let to_name = self.code_ancestors(&code, std::iter::once(NodeId(h)), Some(index));
-            let roots: Vec<NodeId> = (0..g.node_count())
-                .filter(|&i| to_name[i as usize] != NONE && to_site[i as usize] != NONE)
-                .map(NodeId)
-                .collect();
+            let (roots, test_roots) = split_roots(g.node_count(), &to_name, &to_site);
             let mut selected: Vec<u32> = Vec::new();
-            if !roots.is_empty() {
-                let with_types = self.up_from(&roots, all);
-                let without = split.map(|_| self.up_from(&roots, runtime));
+            if !roots.is_empty() || !test_roots.is_empty() {
+                let with_types = self.up_from(&roots, &test_roots, all, true);
+                let without = split.map(|_| self.up_from(&roots, &test_roots, runtime, true));
                 for e in entries.iter() {
                     let parent = match (&without, split) {
                         (Some(w), Some(rt)) if rt.contains(e) => w,
@@ -1209,14 +1337,11 @@ impl<G: GraphView> Engine<'_, G> {
         let mut sets: Vec<Vec<u32>> = Vec::with_capacity(sites.len());
         for (si, &s) in sites.iter().enumerate() {
             let to_site = self.code_ancestors(&code, std::iter::once(s), None);
-            let roots: Vec<NodeId> = (0..g.node_count())
-                .filter(|&i| to_name[i as usize] != NONE && to_site[i as usize] != NONE)
-                .map(NodeId)
-                .collect();
+            let (roots, test_roots) = split_roots(g.node_count(), &to_name, &to_site);
             let mut selected: Vec<u32> = Vec::new();
-            if !roots.is_empty() {
-                let with_types = self.up_from(&roots, all);
-                let without = split.map(|_| self.up_from(&roots, runtime));
+            if !roots.is_empty() || !test_roots.is_empty() {
+                let with_types = self.up_from(&roots, &test_roots, all, true);
+                let without = split.map(|_| self.up_from(&roots, &test_roots, runtime, true));
                 for e in entries.iter() {
                     let parent = match (&without, split) {
                         (Some(w), Some(rt)) if rt.contains(e) => w,
@@ -1898,12 +2023,12 @@ struct Pairing<'a, 'g, G: GraphView> {
     runtime: Option<&'a NodeSet>,
     sites: Vec<NodeId>,
     code: Vec<bool>,
-    to_site: Vec<u32>,
+    to_site: Ancestors,
     passes: Vec<(EdgeFilter, u8)>,
     packages: Option<Packages>,
     by_package: HashMap<&'g str, Vec<NodeId>>,
     sites_by_package: HashMap<&'g str, Vec<NodeId>>,
-    site_scopes: Vec<(Vec<&'a str>, Vec<u32>)>,
+    site_scopes: Vec<(Vec<&'a str>, Ancestors)>,
     task: Vec<bool>,
     runners: HashMap<u32, Runner<'g>>,
     runner_at: Vec<u32>,
@@ -2011,12 +2136,21 @@ impl<'g, G: GraphView> Engine<'g, G> {
                 }
             }
             if !p.runners.is_empty() {
-                let modules: Vec<NodeId> = (0..g.node_count())
-                    .filter(|&i| p.to_site[i as usize] != NONE)
-                    .map(NodeId)
-                    .collect();
-                let (_, nearest) = self
-                    .up_from_by_runner(&modules, all, &p.task, &|t| p.runners.contains_key(&t.0));
+                let mut modules = Vec::new();
+                let mut test_modules = Vec::new();
+                for i in 0..g.node_count() {
+                    if p.to_site.parent[i as usize] != NONE {
+                        if p.to_site.test_only[i as usize] {
+                            test_modules.push(NodeId(i));
+                        } else {
+                            modules.push(NodeId(i));
+                        }
+                    }
+                }
+                let (_, nearest) =
+                    self.up_from_by_runner(&modules, &test_modules, all, false, &p.task, &|t| {
+                        p.runners.contains_key(&t.0)
+                    });
                 let nearest: HashSet<u32> = nearest.into_iter().map(|t| t.0).collect();
                 p.runners.retain(|t, _| nearest.contains(t));
             }
@@ -2102,12 +2236,12 @@ impl<'a, 'g, G: GraphView> Pairing<'a, 'g, G> {
             .collect()
     }
 
-    fn rounds(&self) -> Vec<(Option<&[&'a str]>, &[u32])> {
-        let mut out: Vec<(Option<&[&'a str]>, &[u32])> = vec![(None, self.to_site.as_slice())];
+    fn rounds(&self) -> Vec<(Option<&[&'a str]>, &Ancestors)> {
+        let mut out: Vec<(Option<&[&'a str]>, &Ancestors)> = vec![(None, &self.to_site)];
         out.extend(
             self.site_scopes
                 .iter()
-                .map(|(k, to)| (Some(k.as_slice()), to.as_slice())),
+                .map(|(k, to)| (Some(k.as_slice()), to)),
         );
         out
     }
@@ -2173,17 +2307,17 @@ impl<'a, 'g, G: GraphView> Pairing<'a, 'g, G> {
         hits
     }
 
-    fn to_names(&self, index: &NameIndex, files: impl Iterator<Item = u32>) -> Vec<u32> {
+    fn to_names(&self, index: &NameIndex, files: impl Iterator<Item = u32>) -> Ancestors {
         let mut naming: Vec<u32> = files.collect();
         naming.sort_unstable();
         self.engine
             .code_ancestors(&self.code, naming.iter().map(|&n| NodeId(n)), Some(index))
     }
 
-    fn site_node(&self, root: NodeId, to_site: &[u32]) -> NodeId {
+    fn site_node(&self, root: NodeId, to_site: &Ancestors) -> NodeId {
         let mut n = root;
-        while to_site[n.index()] != n.0 {
-            n = NodeId(to_site[n.index()]);
+        while to_site.parent[n.index()] != n.0 {
+            n = NodeId(to_site.parent[n.index()]);
         }
         n
     }
@@ -2196,7 +2330,12 @@ impl<'a, 'g, G: GraphView> Pairing<'a, 'g, G> {
             .map_or(0, |u| u.line)
     }
 
-    fn reach(&self, to_user: &[u32], to_site: &[u32], only: Option<&[&str]>) -> Vec<Reached> {
+    fn reach(
+        &self,
+        to_user: &Ancestors,
+        to_site: &Ancestors,
+        only: Option<&[&str]>,
+    ) -> Vec<Reached> {
         let wanted: Option<Vec<NodeId>> = only.map(|ks| {
             ks.iter()
                 .filter_map(|k| self.by_package.get(*k))
@@ -2210,18 +2349,17 @@ impl<'a, 'g, G: GraphView> Pairing<'a, 'g, G> {
         if wanted.is_some_and(|es| es.is_empty()) {
             return found;
         }
-        let roots: Vec<NodeId> = (0..g.node_count())
-            .filter(|&i| to_user[i as usize] != NONE && to_site[i as usize] != NONE)
-            .map(NodeId)
-            .collect();
-        if roots.is_empty() {
+        let (roots, test_roots) = split_roots(g.node_count(), to_user, to_site);
+        if roots.is_empty() && test_roots.is_empty() {
             return found;
         }
         for &(filter, pass) in &self.passes {
             if wanted.is_some_and(|es| !es.iter().any(|&e| self.class(e) == pass)) {
                 continue;
             }
-            let parent = self.engine.up_from(&roots, filter);
+            let parent = self
+                .engine
+                .up_from(&roots, &test_roots, filter, pass != TASK);
             let mut visit = |e: NodeId| {
                 if parent[e.index()] == NONE || self.class(e) != pass {
                     return;
@@ -2233,8 +2371,8 @@ impl<'a, 'g, G: GraphView> Pairing<'a, 'g, G> {
                     chain.push(n);
                 }
                 let root = n;
-                while to_user[n.index()] != n.0 {
-                    n = NodeId(to_user[n.index()]);
+                while to_user.parent[n.index()] != n.0 {
+                    n = NodeId(to_user.parent[n.index()]);
                     chain.push(n);
                 }
                 chain.reverse();
@@ -2251,8 +2389,8 @@ impl<'a, 'g, G: GraphView> Pairing<'a, 'g, G> {
     #[allow(clippy::too_many_arguments)]
     fn reach_by_runner<H: Clone>(
         &self,
-        to_user: &[u32],
-        to_site: &[u32],
+        to_user: &Ancestors,
+        to_site: &Ancestors,
         only: Option<&[&str]>,
         skip: &dyn Fn(NodeId) -> bool,
         near: &dyn Fn(&[String], &str) -> bool,
@@ -2261,11 +2399,8 @@ impl<'a, 'g, G: GraphView> Pairing<'a, 'g, G> {
     ) -> Vec<Selected<H>> {
         let g = self.engine.graph();
         let mut found: Vec<Selected<H>> = Vec::new();
-        let roots: Vec<NodeId> = (0..g.node_count())
-            .filter(|&i| to_user[i as usize] != NONE && to_site[i as usize] != NONE)
-            .map(NodeId)
-            .collect();
-        if roots.is_empty() {
+        let (roots, test_roots) = split_roots(g.node_count(), to_user, to_site);
+        if roots.is_empty() && test_roots.is_empty() {
             return found;
         }
         let mut selected = NodeSet::new(g.node_count());
@@ -2284,8 +2419,8 @@ impl<'a, 'g, G: GraphView> Pairing<'a, 'g, G> {
                 chain.push(n);
             }
             let root = n;
-            while to_user[n.index()] != n.0 {
-                n = NodeId(to_user[n.index()]);
+            while to_user.parent[n.index()] != n.0 {
+                n = NodeId(to_user.parent[n.index()]);
                 chain.push(n);
             }
             chain.reverse();
@@ -2298,13 +2433,21 @@ impl<'a, 'g, G: GraphView> Pairing<'a, 'g, G> {
         let mut near_class = vec![0u8; self.runner_classes as usize];
         for (pi, &(filter, pass)) in self.passes.iter().enumerate() {
             let t0 = std::time::Instant::now();
+            let own_tests = pass != TASK;
             let (parent, tasks) = if self.runners.is_empty() {
-                (self.engine.up_from(&roots, filter), Vec::new())
+                (
+                    self.engine.up_from(&roots, &test_roots, filter, own_tests),
+                    Vec::new(),
+                )
             } else {
-                self.engine
-                    .up_from_by_runner(&roots, filter, &self.task, &|t| {
-                        self.runner_at[t.index()] != NONE
-                    })
+                self.engine.up_from_by_runner(
+                    &roots,
+                    &test_roots,
+                    filter,
+                    own_tests,
+                    &self.task,
+                    &|t| self.runner_at[t.index()] != NONE,
+                )
             };
             let t1 = std::time::Instant::now();
             spent.walks += t1 - t0;
@@ -2356,8 +2499,8 @@ impl<'a, 'g, G: GraphView> Pairing<'a, 'g, G> {
                 }
                 let first = *naming.entry(module.0).or_insert_with(|| {
                     let mut n = module;
-                    while to_user[n.index()] != n.0 {
-                        n = NodeId(to_user[n.index()]);
+                    while to_user.parent[n.index()] != n.0 {
+                        n = NodeId(to_user.parent[n.index()]);
                     }
                     n.0
                 });
@@ -2411,7 +2554,7 @@ impl<'a, 'g, G: GraphView> Pairing<'a, 'g, G> {
             if from.is_empty() {
                 continue;
             }
-            let up = self.engine.up_from(&from, filter);
+            let up = self.engine.up_from(&from, &[], filter, pass != TASK);
             for e in self.entries.iter() {
                 if up[e.index()] == NONE || self.class(e) != pass || selected.contains(e) || skip(e)
                 {

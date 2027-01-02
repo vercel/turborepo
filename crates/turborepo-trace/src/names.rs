@@ -74,7 +74,7 @@ fn data_kind(path: &str) -> Option<bool> {
 
 const UNANALYZED: &str = "names-unanalyzed";
 
-fn ancestor(dir: &str, k: u32) -> &str {
+pub(crate) fn ancestor(dir: &str, k: u32) -> &str {
     let mut d = dir;
     for _ in 0..k {
         if d.is_empty() {
@@ -123,11 +123,11 @@ const KEY_HASH_BUDGET: usize = 128 << 20;
 
 const KEY_SEGMENT_BUDGET: usize = 4_096;
 
-struct Keys<'a> {
+pub(crate) struct Keys<'a> {
     shapes: HashSet<&'a str>,
     suffixes: Vec<&'a str>,
-    dirs: HashSet<&'a str>,
-    files: std::collections::HashMap<&'a str, Vec<(&'a str, &'a str)>>,
+    pub(crate) dirs: HashSet<&'a str>,
+    pub(crate) files: std::collections::HashMap<&'a str, Vec<(&'a str, &'a str)>>,
     exhausted: bool,
 }
 
@@ -233,13 +233,13 @@ pub(crate) struct ClosedSpan {
     pub end: u32,
 }
 
-struct FileNames {
-    node: NodeId,
+pub(crate) struct FileNames {
+    pub(crate) node: NodeId,
     seen: usize,
     shapes: Vec<(String, Option<String>, u32, bool)>,
     overflow: bool,
-    locations: Vec<(String, u32, bool)>,
-    paths: Vec<(String, u32, bool)>,
+    pub(crate) locations: Vec<(String, u32, bool)>,
+    pub(crate) paths: Vec<(String, u32, bool)>,
     cwd_dirs: Vec<(String, String, u32, bool)>,
     cwd_climbs: Vec<(String, u32)>,
     cwd_names: Vec<(String, u32, u32, Option<usize>)>,
@@ -248,7 +248,7 @@ struct FileNames {
     chdir: bool,
     cwd: Option<u32>,
     test_path: Option<u32>,
-    ups: u32,
+    pub(crate) ups: u32,
 }
 
 impl Layer {
@@ -283,6 +283,26 @@ impl Layer {
 }
 
 impl FileNames {
+    pub(crate) fn empty(node: NodeId) -> Self {
+        Self {
+            node,
+            seen: 0,
+            shapes: Vec::new(),
+            overflow: false,
+            locations: Vec::new(),
+            paths: Vec::new(),
+            cwd_dirs: Vec::new(),
+            cwd_climbs: Vec::new(),
+            cwd_names: Vec::new(),
+            prefixes: Vec::new(),
+            moves_base: false,
+            chdir: false,
+            cwd: None,
+            test_path: None,
+            ups: 0,
+        }
+    }
+
     fn names_something(&self) -> bool {
         self.overflow
             || !self.shapes.is_empty()
@@ -880,12 +900,40 @@ pub(crate) fn build<V: GraphView>(
         })
     });
     settle(g, root, &mut per_file);
+    let mut tests = g.map_facts(TestNames::TAG, &|n, fact| {
+        let d = TestNames::decode(fact)?;
+        let dir = crate::rustnames::crate_dir(g, n)?;
+        let mut f = file_names(
+            &keys,
+            n,
+            g.path(n),
+            &|| Some(dir.clone()),
+            &d,
+            false,
+            &[],
+            climb_cwd,
+        );
+        if !keys.dirs.contains(dir.as_str()) {
+            f.cwd = None;
+        }
+        Some((dir, f))
+    });
+    let mut source_dirs = HashSet::new();
+    #[cfg(feature = "rust")]
+    crate::root_reads::resolve(
+        g,
+        engine,
+        root,
+        &keys,
+        &mut per_file,
+        &mut tests,
+        &mut source_dirs,
+    );
     let files = per_file.len();
     let mut names = 0;
     let mut scoped: std::collections::BTreeMap<String, Vec<FileNames>> =
         std::collections::BTreeMap::new();
     let test_modules = crate::rustnames::test_modules(engine);
-    let mut source_dirs = HashSet::new();
     for mut f in per_file {
         names += f.seen;
         let node = f.node;
@@ -916,24 +964,6 @@ pub(crate) fn build<V: GraphView>(
                 .any(|u| u.line == line && !env_owned(&u))
         });
     }
-    let tests = g.map_facts(TestNames::TAG, &|n, fact| {
-        let d = TestNames::decode(fact)?;
-        let dir = crate::rustnames::crate_dir(g, n)?;
-        let mut f = file_names(
-            &keys,
-            n,
-            g.path(n),
-            &|| Some(dir.clone()),
-            &d,
-            false,
-            &[],
-            climb_cwd,
-        );
-        if !keys.dirs.contains(dir.as_str()) {
-            f.cwd = None;
-        }
-        Some((dir, f))
-    });
     for (dir, f) in tests {
         names += f.seen;
         if f.names_something() {

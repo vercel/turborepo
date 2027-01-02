@@ -61,6 +61,7 @@ pub mod manifest;
 pub mod names;
 pub mod project;
 pub mod resolve;
+pub mod root_reads;
 
 pub use project::{
     CargoProject, CrateIdentity, FeatureSelection, Package, ResolvedDep, default_cargo_home,
@@ -134,7 +135,7 @@ pub const ASSET_RULES: AssetRules = AssetRules {
     ..AssetRules::new(BOUNDARY)
 };
 
-const FACTS_VERSION: u32 = 23;
+const FACTS_VERSION: u32 = 24;
 
 /// Rust-specific options (cargo's flags). Including items and dependencies for
 /// every target is the shared [`TraceOptions::all_targets`] (`--all-targets`).

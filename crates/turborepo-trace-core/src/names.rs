@@ -113,6 +113,10 @@ pub const TAG: &str = "names:";
 /// without it. Same format ([`TestNames`], [`decode_as`]). A consumer counts
 /// these names for the entries of the file's package only.
 pub const TEST_TAG: &str = "names-test:";
+/// The tag of a fact recording exported zero-argument Rust location helpers
+/// whose conservative producer-side location can be replaced when every caller
+/// across the graph is resolved.
+pub const ROOT_HELPERS_TAG: &str = "rust-root-helpers:";
 /// Maximum length of a word considered.
 pub const MAX_LEN: usize = 300;
 /// Maximum length of a string or template piece considered.
@@ -484,6 +488,84 @@ impl Fact for TestNames {
 
     fn decode(fact: &str) -> Option<Encoded<'_>> {
         decode_as(fact, TEST_TAG)
+    }
+}
+
+/// One exported zero-argument helper whose body only computes and returns an
+/// anchored path relative to the crate directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootHelper {
+    /// Function identifier, e.g. `workspace_root`.
+    pub name: Box<str>,
+    /// Normalized path relative to `CARGO_MANIFEST_DIR`, e.g. `../..`.
+    pub rel: Box<str>,
+    /// 1-based line number of the conservative [`Anchored`] entry emitted by
+    /// this helper on the defining file.
+    pub line: u32,
+    /// Whether this helper lives in test-only code (`TestNames`).
+    pub test_only: bool,
+}
+
+/// Exported pure location helpers of one Rust file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RootHelpers {
+    /// Exported helpers defined in the file.
+    pub helpers: Vec<RootHelper>,
+}
+
+impl RootHelpers {
+    /// True when no helper is recorded.
+    pub fn is_empty(&self) -> bool {
+        self.helpers.is_empty()
+    }
+}
+
+impl Fact for RootHelpers {
+    const TAG: &'static str = ROOT_HELPERS_TAG;
+
+    type Decoded<'a> = RootHelpers;
+
+    fn encode(&self) -> String {
+        use std::fmt::Write;
+        let mut out = String::from(ROOT_HELPERS_TAG);
+        for (idx, h) in self.helpers.iter().enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            let scope = if h.test_only { 'T' } else { 'A' };
+            let _ = write!(out, "{scope}\t{}\t{}\t{}", h.line, h.name, h.rel);
+        }
+        out
+    }
+
+    fn decode(fact: &str) -> Option<Self::Decoded<'_>> {
+        let rest = fact.strip_prefix(ROOT_HELPERS_TAG)?;
+        let mut helpers = Vec::new();
+        for line in rest.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            let mut it = line.splitn(4, '\t');
+            let scope = it.next()?;
+            let test_only = match scope {
+                "A" => false,
+                "T" => true,
+                _ => return None,
+            };
+            let line_no: u32 = it.next()?.parse().ok()?;
+            let name = it.next()?;
+            let rel = it.next()?;
+            if name.is_empty() {
+                return None;
+            }
+            helpers.push(RootHelper {
+                name: name.into(),
+                rel: rel.into(),
+                line: line_no,
+                test_only,
+            });
+        }
+        Some(RootHelpers { helpers })
     }
 }
 

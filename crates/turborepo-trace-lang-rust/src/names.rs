@@ -118,7 +118,8 @@ use std::collections::HashMap;
 
 pub use turborepo_trace_core::names::HOLE;
 use turborepo_trace_core::names::{
-    Anchored, Collector, EVERYTHING_BELOW, MAX_STRING, MAX_UPS, Names, separates, ups_of, words,
+    Anchored, Collector, EVERYTHING_BELOW, MAX_STRING, MAX_UPS, Names, RootHelper, RootHelpers,
+    separates, ups_of, words,
 };
 
 pub use crate::equivalent::{Observer, runtime_equivalent, test_equivalent};
@@ -214,16 +215,42 @@ const SAME_PATH: &[&str] = &[
     "canonicalize",
 ];
 
+const ERROR_CONTEXT_METHODS: &[&str] = &["context", "with_context", "wrap_err", "with_wrap_err"];
+
+const TERMINAL_FS_SINKS: &[&str] = &[
+    "read",
+    "read_to_string",
+    "copy",
+    "open",
+    "metadata",
+    "symlink_metadata",
+    "read_link",
+];
+
+const DIR_READ_SINKS: &[&str] = &["read_dir"];
+
+const WORKSPACE_DIR: &str = "CARGO_WORKSPACE_DIR";
+
+const MAX_EXPANDED_PATHS: usize = 64;
+const MAX_EXPANDED_PATH_BYTES: usize = 4096;
+const MAX_EXPANDED_TOTAL_BYTES: usize = 64 * 1024;
+/// Cumulative bytes of paths and loop strings copied while following one file.
+const MAX_FOLLOWED_BYTES: usize = 8 << 20;
+/// Loop variables with known strings alive at once.
+const MAX_LOOP_BINDINGS: usize = 256;
+
 const LOCATION_ONLY: &[&str] = &[
     "std",
     "env",
     "var",
     "var_os",
+    "option_env",
     "path",
     "ffi",
     "Path",
     "PathBuf",
     "String",
+    "OsStr",
     "OsString",
     "new",
     "from",
@@ -234,12 +261,31 @@ const LOCATION_ONLY: &[&str] = &[
     "unwrap",
     "unwrap_or",
     "unwrap_or_else",
+    "expect",
     "to_path_buf",
     "to_owned",
     "to_string",
+    "canonicalize",
+    "join",
+    "join_component",
+    "join_unix_path",
+    "parent",
+    "and_then",
+    "filter",
+    "is_empty",
+    "context",
+    "with_context",
+    "wrap_err",
+    "with_wrap_err",
+    "format",
+    "display",
+    "as_path",
+    "as_ref",
+    "clone",
     "Ok",
     "Err",
     "Some",
+    "None",
 ];
 
 const TEXT_TESTS: &[&str] = &[
@@ -360,20 +406,31 @@ pub fn names_by_build(src: &[u8], test_file: bool) -> (Names, Names) {
     names_by_build_of(src, &toks, test_file)
 }
 
-pub(crate) fn names_by_build_of(src: &[u8], toks: &[Tok], test_file: bool) -> (Names, Names) {
+pub(crate) fn names_and_helpers_by_build_of(
+    src: &[u8],
+    toks: &[Tok],
+    test_file: bool,
+) -> (Names, Names, RootHelpers) {
     let scan = Scan::new(src, toks);
     let parts = scan.parts();
     let tests = scan.test_only(test_file);
     let in_tests = |k: usize| tests.get(k).copied().unwrap_or(false);
+    let helpers = scan.exported_helpers(&parts.followed, &parts.found, &in_tests);
     (
         scan.names_where(&parts, &|k| !in_tests(k), false),
         scan.names_where(&parts, &in_tests, test_file || has_tests(src)),
+        helpers,
     )
 }
 
-struct Parts {
-    found: Found,
-    followed: Followed,
+pub(crate) fn names_by_build_of(src: &[u8], toks: &[Tok], test_file: bool) -> (Names, Names) {
+    let (always, tests, _) = names_and_helpers_by_build_of(src, toks, test_file);
+    (always, tests)
+}
+
+pub(crate) struct Parts {
+    pub(crate) found: Found,
+    pub(crate) followed: Followed,
 }
 
 struct Literal {
@@ -387,7 +444,7 @@ struct Literal {
 }
 
 #[derive(Default)]
-struct Found {
+pub(crate) struct Found {
     directories: Vec<(usize, Anchored)>,
     literals: Vec<Literal>,
     steps: Vec<(usize, u32)>,
@@ -404,25 +461,57 @@ impl Found {
     }
 }
 
-struct Use {
-    tok: usize,
-    rel: String,
+pub(crate) struct Use {
+    pub(crate) tok: usize,
+    pub(crate) end: usize,
+    pub(crate) rel: String,
+    pub(crate) from_external: bool,
+    pub(crate) terminal_fs: bool,
+    pub(crate) dir_read: bool,
+}
+
+pub(crate) struct ExportedHelper {
+    pub(crate) name: String,
+    pub(crate) rel: String,
+    pub(crate) tok: usize,
+    pub(crate) from_external: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ExternalBinding<'a> {
+    /// Local bare identifier (if imported into scope, e.g. `workspace_root` or
+    /// an alias).
+    pub(crate) bare: Option<&'a str>,
+    /// Path prefix + function name matchers, e.g. `("crate", "workspace_root")`
+    /// or `("turborepo_testkit", "workspace_root")`.
+    pub(crate) qualified_roots: &'a [&'a str],
+    pub(crate) fn_name: &'a str,
+    pub(crate) rel: &'a str,
 }
 
 const MAX_PATH_DEPTH: usize = 16;
 
-struct Followed {
-    uses: Vec<Use>,
-    used: Vec<bool>,
-    sites: Vec<usize>,
-    functions: Vec<Function>,
-    modules: Option<Modules>,
-    overflow: Vec<usize>,
+pub(crate) struct Followed {
+    pub(crate) uses: Vec<Use>,
+    pub(crate) used: Vec<bool>,
+    pub(crate) sites: Vec<usize>,
+    pub(crate) functions: Vec<Function>,
+    pub(crate) modules: Option<Modules>,
+    pub(crate) overflow: Vec<usize>,
+    /// Following stopped at [`MAX_FOLLOWED_BYTES`]; later uses are unknown.
+    pub(crate) exhausted: bool,
+    pub(crate) exported_helpers: Vec<ExportedHelper>,
 }
 
 enum PathMatch {
     None,
-    Path(String, bool, usize),
+    Paths(Vec<String>, bool, usize, bool),
+    Overflow,
+}
+
+enum MovedMatch {
+    None,
+    Moved(Vec<String>, Option<usize>, usize),
     Overflow,
 }
 
@@ -431,19 +520,19 @@ enum PathFrame {
     Concat(usize),
 }
 
-const FILE: u32 = u32::MAX;
+pub(crate) const FILE: u32 = u32::MAX;
 
 const NEAR: usize = 1 << 14;
 
-struct Modules {
+pub(crate) struct Modules {
     ranges: Vec<(usize, usize)>,
-    of: Vec<u32>,
+    pub(crate) of: Vec<u32>,
     children_elsewhere: Vec<bool>,
     file_children_elsewhere: bool,
 }
 
 impl Modules {
-    fn range(&self, module: u32) -> (usize, usize) {
+    pub(crate) fn range(&self, module: u32) -> (usize, usize) {
         self.ranges
             .get(module as usize)
             .copied()
@@ -458,31 +547,72 @@ impl Modules {
     }
 }
 
-struct Function {
-    name: String,
-    at: usize,
-    parameters: usize,
-    open: usize,
-    close: usize,
-    no_parameters: bool,
-    returns: bool,
+pub(crate) struct Function {
+    pub(crate) name: String,
+    pub(crate) at: usize,
+    pub(crate) parameters: usize,
+    pub(crate) open: usize,
+    pub(crate) close: usize,
+    pub(crate) no_parameters: bool,
+    pub(crate) returns: bool,
 }
+
+type TupleRows = Vec<Vec<Option<String>>>;
+type ForLoopBindings = (Vec<(String, Vec<String>)>, usize, usize);
 
 #[derive(Default)]
-struct Bindings {
-    items: HashMap<String, String>,
-    locals: Vec<(String, String, usize)>,
-    returns: HashMap<String, String>,
+struct Bindings<'e> {
+    items: HashMap<String, (String, bool)>,
+    locals: Vec<(String, Vec<String>, bool, usize)>,
+    returns: HashMap<String, (String, bool)>,
+    const_strings: HashMap<String, String>,
+    string_lists: Vec<(String, Vec<String>, usize)>,
+    tuple_lists: Vec<(String, TupleRows, usize)>,
+    loop_strings: Vec<(String, Vec<String>, usize)>,
+    external: &'e [ExternalBinding<'e>],
+    followed_bytes: std::cell::Cell<usize>,
 }
 
-impl Bindings {
-    fn get(&self, name: &str) -> Option<&String> {
-        self.locals
+impl<'e> Bindings<'e> {
+    /// Charge copies of list entries against [`MAX_FOLLOWED_BYTES`].
+    fn charge(&self, lens: impl Iterator<Item = usize>) -> bool {
+        let mut total = self.followed_bytes.get();
+        let within = charge_bytes(&mut total, lens);
+        self.followed_bytes.set(total);
+        within
+    }
+
+    fn get(&self, name: &str) -> Option<(Vec<String>, bool)> {
+        if let Some(l) = self.locals.iter().rev().find(|l| l.0 == name) {
+            return Some((l.1.clone(), l.2));
+        }
+        self.items
+            .get(name)
+            .map(|(rel, ext)| (vec![rel.clone()], *ext))
+    }
+
+    fn get_loop_strings(&self, name: &str) -> Option<&[String]> {
+        self.loop_strings
             .iter()
             .rev()
             .find(|l| l.0 == name)
-            .map(|l| &l.1)
-            .or_else(|| self.items.get(name))
+            .map(|l| l.1.as_slice())
+    }
+
+    fn get_string_list(&self, name: &str) -> Option<&[String]> {
+        self.string_lists
+            .iter()
+            .rev()
+            .find(|l| l.0 == name)
+            .map(|l| l.1.as_slice())
+    }
+
+    fn get_tuple_list(&self, name: &str) -> Option<&[Vec<Option<String>>]> {
+        self.tuple_lists
+            .iter()
+            .rev()
+            .find(|l| l.0 == name)
+            .map(|l| l.1.as_slice())
     }
 }
 
@@ -500,15 +630,15 @@ struct Group {
     in_attribute: bool,
 }
 
-struct Scan<'a> {
-    src: &'a [u8],
-    toks: &'a [Tok],
+pub(crate) struct Scan<'a> {
+    pub(crate) src: &'a [u8],
+    pub(crate) toks: &'a [Tok],
     mates: Vec<Option<usize>>,
     lines: Vec<u32>,
 }
 
 impl<'a> Scan<'a> {
-    fn new(src: &'a [u8], toks: &'a [Tok]) -> Self {
+    pub(crate) fn new(src: &'a [u8], toks: &'a [Tok]) -> Self {
         let mates = crate::lexer::BRACKETS
             .mates(toks.len(), |i| toks[i].kind)
             .unwrap_or_else(|| vec![None; toks.len()]);
@@ -524,6 +654,35 @@ impl<'a> Scan<'a> {
         let followed = self.follow();
         let found = self.strings(&followed.used);
         Parts { found, followed }
+    }
+
+    pub(crate) fn parts_with_external(&self, external: &[ExternalBinding<'_>]) -> Parts {
+        let followed = self.follow_with_external(external);
+        let found = self.strings(&followed.used);
+        Parts { found, followed }
+    }
+
+    fn exported_helpers(
+        &self,
+        followed: &Followed,
+        _found: &Found,
+        in_tests: &dyn Fn(usize) -> bool,
+    ) -> RootHelpers {
+        let mut helpers = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for h in &followed.exported_helpers {
+            let test_only = in_tests(h.tok);
+            let line = self.toks.get(h.tok).map_or(0, |t| self.line(t.start));
+            if line > 0 && seen.insert((h.name.clone(), test_only)) {
+                helpers.push(RootHelper {
+                    name: h.name.as_str().into(),
+                    rel: h.rel.as_str().into(),
+                    line,
+                    test_only,
+                });
+            }
+        }
+        RootHelpers { helpers }
     }
 
     fn names_where(&self, parts: &Parts, has: &dyn Fn(usize) -> bool, tests: bool) -> Names {
@@ -556,11 +715,12 @@ impl<'a> Scan<'a> {
             .find(|(at, _)| has(*at))
             .map(|(_, line)| *line)
             .or_else(|| tests.then_some(1));
-        names.overflow |= parts.followed.overflow.iter().any(|&at| has(at));
+        names.overflow |=
+            parts.followed.exhausted || parts.followed.overflow.iter().any(|&at| has(at));
         names
     }
 
-    fn test_only(&self, all: bool) -> Vec<bool> {
+    pub(crate) fn test_only(&self, all: bool) -> Vec<bool> {
         let n = self.toks.len();
         let cfg_test = |open: usize| {
             self.ident(open + 1) == Some("cfg")
@@ -668,35 +828,35 @@ impl<'a> Scan<'a> {
         false
     }
 
-    fn line(&self, at: u32) -> u32 {
+    pub(crate) fn line(&self, at: u32) -> u32 {
         self.lines.partition_point(|&nl| nl < at) as u32 + 1
     }
 
-    fn punct(&self, i: usize, b: u8) -> bool {
+    pub(crate) fn punct(&self, i: usize, b: u8) -> bool {
         self.toks.get(i).is_some_and(|t| t.is_punct(b))
     }
 
-    fn ident(&self, i: usize) -> Option<&str> {
+    pub(crate) fn ident(&self, i: usize) -> Option<&str> {
         let t = self.toks.get(i)?;
         matches!(t.kind, TokKind::Ident | TokKind::RawIdent)
             .then(|| std::str::from_utf8(t.bytes(self.src)).ok())
             .flatten()
     }
 
-    fn is_str(&self, i: usize) -> bool {
+    pub(crate) fn is_str(&self, i: usize) -> bool {
         self.toks
             .get(i)
             .is_some_and(|t| matches!(t.kind, TokKind::Str(_)))
     }
 
-    fn text(&self, i: usize) -> Option<String> {
+    pub(crate) fn text(&self, i: usize) -> Option<String> {
         self.toks
             .get(i)
             .and_then(|t| t.text(self.src))
             .map(|s| s.into_owned())
     }
 
-    fn matching(&self, open: usize) -> usize {
+    pub(crate) fn matching(&self, open: usize) -> usize {
         self.mates
             .get(open)
             .copied()
@@ -1271,6 +1431,10 @@ impl<'a> Scan<'a> {
     }
 
     fn follow(&self) -> Followed {
+        self.follow_with_external(&[])
+    }
+
+    pub(crate) fn follow_with_external(&self, external: &[ExternalBinding<'_>]) -> Followed {
         let mut out = Followed {
             uses: Vec::new(),
             used: vec![false; self.toks.len()],
@@ -1278,23 +1442,59 @@ impl<'a> Scan<'a> {
             functions: Vec::new(),
             modules: None,
             overflow: Vec::new(),
+            exhausted: false,
+            exported_helpers: Vec::new(),
         };
-        if !ANCHORS
+        let has_anchor = ANCHORS
             .iter()
             .any(|a| memchr::memmem::find(self.src, a).is_some())
-        {
+            || external.iter().any(|e| {
+                memchr::memmem::find(self.src, e.fn_name.as_bytes()).is_some()
+                    || e.bare
+                        .is_some_and(|b| memchr::memmem::find(self.src, b.as_bytes()).is_some())
+            });
+        if !has_anchor {
             return out;
         }
         let functions = self.functions();
         let modules = self.modules();
-        let mut cx = Bindings::default();
+        let mut cx = Bindings {
+            external,
+            ..Bindings::default()
+        };
+        let mut followed_bytes = 0usize;
         for i in 0..self.toks.len() {
+            if out.exhausted {
+                break;
+            }
             if matches!(self.ident(i), Some("const" | "static"))
                 && let Some((name, start)) = self.binding(i)
             {
+                if self.is_str(start)
+                    && self.punct(start + 1, b';')
+                    && let Some(text) = self.text(start)
+                {
+                    cx.const_strings.insert(name, text);
+                    continue;
+                }
+                if let Some((strings, end)) = self.parse_string_list(start)
+                    && self.punct(end, b';')
+                {
+                    cx.string_lists.push((name, strings, usize::MAX));
+                    continue;
+                }
+                if let Some((tuples, end)) = self.parse_tuple_list(start)
+                    && self.punct(end, b';')
+                {
+                    cx.tuple_lists.push((name, tuples, usize::MAX));
+                    continue;
+                }
                 match self.path(start, &cx, &mut Vec::new()) {
-                    PathMatch::Path(rel, true, end) if self.punct(end, b';') => {
-                        cx.items.insert(name, rel);
+                    PathMatch::Paths(rels, true, end, from_ext)
+                        if rels.len() == 1 && self.punct(end, b';') =>
+                    {
+                        out.exhausted |= !charge_followed(&mut followed_bytes, &rels);
+                        cx.items.insert(name, (rels[0].clone(), from_ext));
                     }
                     PathMatch::Overflow => out.overflow.push(start),
                     _ => {}
@@ -1310,19 +1510,34 @@ impl<'a> Scan<'a> {
             .filter(|f| f.no_parameters && named.get(f.name.as_str()) == Some(&1))
             .collect();
         let mut spelled: HashMap<usize, &Function> = HashMap::new();
+        let mut return_toks: HashMap<String, usize> = HashMap::new();
         for f in &candidates {
-            if f.returns && !cx.returns.contains_key(&f.name) && self.only_the_location(f) {
-                cx.returns.insert(f.name.clone(), String::new());
+            if f.returns
+                && !cx.returns.contains_key(&f.name)
+                && !out.exhausted
+                && let Some((rel, from_ext, anchor_tok)) = self.pure_location_helper(f, &cx)
+            {
+                out.exhausted |= !charge_followed(&mut followed_bytes, std::slice::from_ref(&rel));
+                cx.returns.insert(f.name.clone(), (rel, from_ext));
+                return_toks.insert(f.name.clone(), anchor_tok);
                 spelled.insert(f.close, f);
             }
         }
         for _ in 0..4 {
             let mut added = false;
             for f in &candidates {
+                if out.exhausted {
+                    break;
+                }
                 if !cx.returns.contains_key(&f.name) {
                     match self.path(f.open + 1, &cx, &mut Vec::new()) {
-                        PathMatch::Path(rel, true, end) if end == f.close => {
-                            cx.returns.insert(f.name.clone(), rel);
+                        PathMatch::Paths(rels, true, end, from_ext)
+                            if rels.len() == 1 && end == f.close =>
+                        {
+                            out.exhausted |= !charge_followed(&mut followed_bytes, &rels);
+                            cx.returns
+                                .insert(f.name.clone(), (rels[0].clone(), from_ext));
+                            return_toks.insert(f.name.clone(), f.open + 1);
                             added = true;
                         }
                         PathMatch::Overflow => out.overflow.push(f.open + 1),
@@ -1342,50 +1557,139 @@ impl<'a> Scan<'a> {
                 }
             }
         }
+        for f in &candidates {
+            if let Some((rel, from_ext)) = cx.returns.get(&f.name)
+                && self.is_pub(f.at)
+            {
+                out.exported_helpers.push(ExportedHelper {
+                    name: f.name.clone(),
+                    rel: rel.clone(),
+                    tok: return_toks.get(&f.name).copied().unwrap_or(f.at),
+                    from_external: *from_ext,
+                });
+            }
+        }
         let bodies: HashMap<usize, &Function> = functions.iter().map(|f| (f.open, f)).collect();
         let mut ends: Vec<usize> = Vec::new();
         let mut i = 0;
-        while i < self.toks.len() {
+        while i < self.toks.len() && !out.exhausted {
             while let Some(&end) = ends.last()
                 && i > end
             {
                 ends.pop();
-                cx.locals.retain(|l| l.2 != end);
+                cx.locals.retain(|l| l.3 != end);
+                cx.string_lists.retain(|l| l.2 != end);
+                cx.tuple_lists.retain(|l| l.2 != end);
+                cx.loop_strings.retain(|l| l.2 != end);
             }
             if let Some(f) = bodies.get(&i) {
                 ends.push(f.close);
+            }
+            let for_loop = if self.ident(i) == Some("for") {
+                cx.followed_bytes.set(followed_bytes);
+                let parsed = self.parse_for_loop(i, &cx);
+                followed_bytes = cx.followed_bytes.get();
+                if followed_bytes > MAX_FOLLOWED_BYTES {
+                    out.exhausted = true;
+                    break;
+                }
+                parsed
+            } else {
+                None
+            };
+            if let Some((loop_bindings, open, close)) = for_loop {
+                if cx.loop_strings.len().saturating_add(loop_bindings.len()) > MAX_LOOP_BINDINGS {
+                    out.exhausted = true;
+                    break;
+                }
+                if ends.last().copied() != Some(close) {
+                    ends.push(close);
+                }
+                // Linear in the number of bindings: a tuple pattern may be
+                // arbitrarily wide.
+                let assigned = self.assigned_in(open, close);
+                let mut seen = std::collections::HashSet::new();
+                let mut bound: Vec<_> = loop_bindings
+                    .into_iter()
+                    .rev()
+                    .filter(|(var, _)| !assigned.contains(var.as_str()) && seen.insert(var.clone()))
+                    .collect();
+                bound.reverse();
+                if !seen.is_empty() {
+                    cx.loop_strings
+                        .retain(|l| !(l.2 == close && seen.contains(&l.0)));
+                }
+                cx.loop_strings.extend(
+                    bound
+                        .into_iter()
+                        .map(|(var, strings)| (var, strings, close)),
+                );
+                i = open + 1;
+                continue;
             }
             let binding = self.binding(i);
             let local = binding.is_some() && self.ident(i) == Some("let");
             let around = ends.last().copied().unwrap_or(usize::MAX);
             let start = binding.as_ref().map_or(i, |b| b.1);
-            if binding.is_none() && self.qualified(start) {
+            if binding.is_none()
+                && (self.qualified(start)
+                    || (self.punct(start, b'(')
+                        && start > 0
+                        && self.ident(start - 1).is_some_and(|w| {
+                            !matches!(w, "return" | "match" | "if" | "while" | "in" | "else")
+                        })))
+            {
                 i += 1;
                 continue;
             }
             if local && let Some((name, _)) = &binding {
-                cx.locals.retain(|l| !(l.0 == *name && l.2 == around));
-            }
-            if let Some(moved) = self.moved(i, &cx) {
-                let (rel, argument, end) = moved;
-                if let Some(l) = self
-                    .ident(i)
-                    .and_then(|name| cx.locals.iter_mut().rev().find(|l| l.0 == name))
-                {
-                    l.1 = rel;
-                }
-                for k in [Some(i + 2), argument].into_iter().flatten() {
-                    if let Some(u) = out.used.get_mut(k) {
-                        *u = true;
+                cx.locals.retain(|l| !(l.0 == *name && l.3 == around));
+                cx.string_lists.retain(|l| !(l.0 == *name && l.2 == around));
+                cx.tuple_lists.retain(|l| !(l.0 == *name && l.2 == around));
+                if around.saturating_sub(start) <= NEAR && !self.assigned(name, start, around) {
+                    if let Some((strings, end)) = self.parse_string_list(start)
+                        && self.punct(end, b';')
+                    {
+                        cx.string_lists.push((name.clone(), strings, around));
+                        i = end + 1;
+                        continue;
+                    }
+                    if let Some((tuples, end)) = self.parse_tuple_list(start)
+                        && self.punct(end, b';')
+                    {
+                        cx.tuple_lists.push((name.clone(), tuples, around));
+                        i = end + 1;
+                        continue;
                     }
                 }
-                out.sites.push(i);
-                i = end;
-                continue;
+            }
+            match self.moved(i, &cx) {
+                MovedMatch::Moved(rels, argument, end) => {
+                    if let Some(l) = self
+                        .ident(i)
+                        .and_then(|name| cx.locals.iter_mut().rev().find(|l| l.0 == name))
+                    {
+                        l.1 = rels;
+                    }
+                    for k in [Some(i + 2), argument].into_iter().flatten() {
+                        if let Some(u) = out.used.get_mut(k) {
+                            *u = true;
+                        }
+                    }
+                    out.sites.push(i);
+                    i = end;
+                    continue;
+                }
+                MovedMatch::Overflow => {
+                    out.overflow.push(i);
+                    i += 1;
+                    continue;
+                }
+                MovedMatch::None => {}
             }
             let mut used = Vec::new();
-            let (mut rel, exact, end) = match self.path(start, &cx, &mut used) {
-                PathMatch::Path(rel, exact, end) => (rel, exact, end),
+            let (mut rels, exact, end, from_ext) = match self.path(start, &cx, &mut used) {
+                PathMatch::Paths(rels, exact, end, from_ext) => (rels, exact, end, from_ext),
                 PathMatch::Overflow => {
                     out.overflow.push(start);
                     i += 1;
@@ -1396,6 +1700,10 @@ impl<'a> Scan<'a> {
                     continue;
                 }
             };
+            if !charge_followed(&mut followed_bytes, &rels) {
+                out.exhausted = true;
+                break;
+            }
             for k in used {
                 if let Some(u) = out.used.get_mut(k) {
                     *u = true;
@@ -1411,10 +1719,13 @@ impl<'a> Scan<'a> {
                 && !self.assigned(name, end, around)
             {
                 if self.popped_in_a_loop(name, end, around) {
-                    rel = join(&rel, &"../".repeat(MAX_UPS as usize));
+                    for rel in &mut rels {
+                        *rel = join(rel, &"../".repeat(MAX_UPS as usize));
+                    }
                 } else {
                     leaves = self.captured(name, end, around);
-                    cx.locals.push((name.clone(), rel.clone(), around));
+                    cx.locals
+                        .push((name.clone(), rels.clone(), from_ext, around));
                 }
             } else if let Some(f) = start.checked_sub(1).and_then(|open| bodies.get(&open))
                 && exact
@@ -1426,10 +1737,33 @@ impl<'a> Scan<'a> {
                 leaves = !self.private(f, &modules, occurrences.get(f.name.as_str()));
             }
             if leaves {
-                out.uses.push(Use { tok: start, rel });
+                let (terminal_fs, dir_read) = if exact {
+                    self.fs_sink_kind(start, end)
+                } else {
+                    (false, false)
+                };
+                for rel in rels {
+                    out.uses.push(Use {
+                        tok: start,
+                        end,
+                        rel,
+                        from_external: from_ext,
+                        terminal_fs,
+                        dir_read,
+                    });
+                }
             }
             i = end.max(i + 1);
         }
+        // Only export a helper for producer-side suppression if no other use in
+        // this same file emits the same `rel` (since `Names` deduplicates
+        // anchored directories per `(rel, pattern)` keeping only the first line).
+        if out.exhausted {
+            out.overflow.push(i.min(self.toks.len().saturating_sub(1)));
+            out.exported_helpers.clear();
+        }
+        out.exported_helpers
+            .retain(|h| !out.uses.iter().any(|u| u.tok != h.tok && u.rel == h.rel));
         drop(bodies);
         drop(occurrences);
         drop(spelled);
@@ -1439,51 +1773,376 @@ impl<'a> Scan<'a> {
         out
     }
 
-    fn only_the_location(&self, f: &Function) -> bool {
-        let mut located = false;
-        for k in f.open + 1..f.close {
+    fn pure_location_helper(
+        &self,
+        f: &Function,
+        cx: &Bindings<'_>,
+    ) -> Option<(String, bool, usize)> {
+        let mut found_path: Option<(String, bool, usize)> = None;
+        let mut k = f.open + 1;
+        while k < f.close {
             match self.toks[k].kind {
-                TokKind::Str(_) => {
-                    if self.text(k).as_deref() != Some(MANIFEST_DIR) {
-                        return false;
-                    }
-                    located = true;
-                }
                 TokKind::Ident => {
-                    let Some(word) = self.ident(k) else {
-                        return false;
-                    };
+                    let word = self.ident(k)?;
+                    if ERROR_CONTEXT_METHODS.contains(&word)
+                        && k > f.open + 1
+                        && self.punct(k - 1, b'.')
+                        && self.punct(k + 1, b'(')
+                    {
+                        k = self.matching(k + 1) + 1;
+                        continue;
+                    }
+                    if word == "expect"
+                        && k > f.open + 1
+                        && self.punct(k - 1, b'.')
+                        && self.punct(k + 1, b'(')
+                    {
+                        k = self.matching(k + 1) + 1;
+                        continue;
+                    }
+                    if let PathMatch::Paths(rels, true, end, from_ext) =
+                        self.path(k, cx, &mut Vec::new())
+                        && rels.len() == 1
+                    {
+                        if let Some((prev, prev_ext, _)) = &mut found_path {
+                            if prev != &rels[0] {
+                                return None;
+                            }
+                            *prev_ext |= from_ext;
+                        } else {
+                            found_path = Some((rels[0].clone(), from_ext, k));
+                        }
+                        k = end.max(k + 1);
+                        continue;
+                    }
                     let called = self.punct(k + 1, b'(')
                         || self.punct(k + 1, b'!')
                         || (self.punct(k + 1, b':') && self.punct(k + 2, b':'))
                         || (k > 0 && self.punct(k - 1, b'.'));
-                    if called && !LOCATION_ONLY.contains(&word) {
-                        return false;
+                    if called && !LOCATION_ONLY.contains(&word) && !cx.returns.contains_key(word) {
+                        return None;
+                    }
+                }
+                TokKind::Str(_) => {
+                    let text = self.text(k)?;
+                    if text != MANIFEST_DIR && text != WORKSPACE_DIR {
+                        return None;
                     }
                 }
                 _ => {}
             }
+            k += 1;
         }
-        located
+        found_path
     }
 
-    fn moved(&self, i: usize, cx: &Bindings) -> Option<(String, Option<usize>, usize)> {
-        if cx.locals.is_empty() {
+    fn fs_sink_kind(&self, start: usize, end: usize) -> (bool, bool) {
+        if !(self.punct(end, b')') || self.punct(end, b',')) {
+            return (false, false);
+        }
+        let mut at = start;
+        while at > 0 && self.punct(at - 1, b'&') {
+            at -= 1;
+        }
+        if at == 0 || !self.punct(at - 1, b'(') {
+            return (false, false);
+        }
+        let open = at - 1;
+        if open == 0 {
+            return (false, false);
+        }
+        let Some(callee) = self.ident(open - 1) else {
+            return (false, false);
+        };
+        let is_fs_or_file = open >= 4
+            && self.punct(open - 2, b':')
+            && self.punct(open - 3, b':')
+            && matches!(self.ident(open - 4), Some("fs" | "File"));
+        if !is_fs_or_file {
+            return (false, false);
+        }
+        if DIR_READ_SINKS.contains(&callee) {
+            (true, true)
+        } else if TERMINAL_FS_SINKS.contains(&callee) {
+            (true, false)
+        } else {
+            (false, false)
+        }
+    }
+
+    fn parse_string_list(&self, mut start: usize) -> Option<(Vec<String>, usize)> {
+        while self.punct(start, b'&') {
+            start += 1;
+        }
+        if !self.punct(start, b'[') {
             return None;
         }
-        let name = self.ident(i)?;
-        if self.qualified(i) || !self.punct(i + 1, b'.') || !self.punct(i + 3, b'(') {
+        let close = self.matching(start);
+        if close <= start + 1 {
             return None;
         }
-        let rel = cx.locals.iter().rev().find(|l| l.0 == name).map(|l| &l.1)?;
-        match self.ident(i + 2)? {
-            "pop" if self.punct(i + 4, b')') => Some((join(rel, ".."), None, i + 5)),
-            "push" if self.is_str(i + 4) && self.punct(i + 5, b')') => {
-                let segment = self.text(i + 4)?;
-                (!segment.starts_with('/')).then(|| (join(rel, &segment), Some(i + 4), i + 6))
+        let mut items = Vec::new();
+        let mut k = start + 1;
+        while k < close {
+            if !self.is_str(k) {
+                return None;
             }
-            _ => None,
+            let text = self.text(k)?;
+            if text.starts_with('/') {
+                return None;
+            }
+            items.push(text);
+            if items.len() > MAX_EXPANDED_PATHS {
+                return None;
+            }
+            k += 1;
+            if k < close {
+                if !self.punct(k, b',') {
+                    return None;
+                }
+                k += 1;
+            }
         }
+        (!items.is_empty()).then_some((items, close + 1))
+    }
+
+    fn parse_tuple_list(&self, mut start: usize) -> Option<(Vec<Vec<Option<String>>>, usize)> {
+        while self.punct(start, b'&') {
+            start += 1;
+        }
+        if !self.punct(start, b'[') {
+            return None;
+        }
+        let close = self.matching(start);
+        if close <= start + 1 {
+            return None;
+        }
+        let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+        let mut k = start + 1;
+        while k < close {
+            if !self.punct(k, b'(') {
+                return None;
+            }
+            let tclose = self.matching(k);
+            if tclose >= close {
+                return None;
+            }
+            let mut cols: Vec<Option<String>> = Vec::new();
+            let mut slot = k + 1;
+            while slot < tclose {
+                let mut depth = 0usize;
+                let mut next = slot;
+                while next < tclose {
+                    match self.toks[next].kind {
+                        TokKind::Punct(b'(' | b'[' | b'{') => depth += 1,
+                        TokKind::Punct(b')' | b']' | b'}') => depth = depth.saturating_sub(1),
+                        TokKind::Punct(b',') if depth == 0 => break,
+                        _ => {}
+                    }
+                    next += 1;
+                }
+                let val = if next == slot + 1 && self.is_str(slot) {
+                    self.text(slot).filter(|s| !s.starts_with('/'))
+                } else {
+                    None
+                };
+                cols.push(val);
+                slot = if next < tclose { next + 1 } else { tclose };
+            }
+            if cols.is_empty() {
+                return None;
+            }
+            if let Some(first) = rows.first()
+                && first.len() != cols.len()
+            {
+                return None;
+            }
+            rows.push(cols);
+            if rows.len() > MAX_EXPANDED_PATHS {
+                return None;
+            }
+            k = tclose + 1;
+            if k < close {
+                if !self.punct(k, b',') {
+                    return None;
+                }
+                k += 1;
+            }
+        }
+        (!rows.is_empty()).then_some((rows, close + 1))
+    }
+
+    fn parse_for_loop(&self, for_tok: usize, cx: &Bindings<'_>) -> Option<ForLoopBindings> {
+        let mut pat_start = for_tok + 1;
+        while self.punct(pat_start, b'&') {
+            pat_start += 1;
+        }
+        enum Pat {
+            Single(String),
+            Tuple(Vec<Option<String>>),
+        }
+        let (pat, after_pat) = if self.punct(pat_start, b'(') {
+            let pclose = self.matching(pat_start);
+            let mut vars = Vec::new();
+            let mut k = pat_start + 1;
+            while k < pclose {
+                while self.punct(k, b'&') || self.ident(k) == Some("mut") {
+                    k += 1;
+                }
+                let name = self.ident(k)?;
+                vars.push((name != "_").then(|| name.to_owned()));
+                k += 1;
+                if k < pclose {
+                    if !self.punct(k, b',') {
+                        return None;
+                    }
+                    k += 1;
+                }
+            }
+            (Pat::Tuple(vars), pclose + 1)
+        } else {
+            if self.ident(pat_start) == Some("mut") {
+                pat_start += 1;
+            }
+            let name = self.ident(pat_start)?;
+            if name == "_" {
+                return None;
+            }
+            (Pat::Single(name.to_owned()), pat_start + 1)
+        };
+        if self.ident(after_pat) != Some("in") {
+            return None;
+        }
+        let iter_start = after_pat + 1;
+        match pat {
+            Pat::Single(var) => {
+                if let Some((strings, after_iter)) = self.parse_string_list(iter_start)
+                    && self.punct(after_iter, b'{')
+                {
+                    let close = self.matching(after_iter);
+                    return Some((vec![(var, strings)], after_iter, close));
+                }
+                let (ident_name, open) = self.for_iter_ident(iter_start)?;
+                let strings = cx.get_string_list(ident_name)?;
+                if !cx.charge(strings.iter().map(String::len)) {
+                    return None;
+                }
+                let strings = strings.to_vec();
+                let close = self.matching(open);
+                Some((vec![(var, strings)], open, close))
+            }
+            Pat::Tuple(vars) => {
+                let (tuples, open) = if let Some((tuples, after_iter)) =
+                    self.parse_tuple_list(iter_start)
+                    && self.punct(after_iter, b'{')
+                {
+                    (tuples, after_iter)
+                } else {
+                    let (ident_name, open) = self.for_iter_ident(iter_start)?;
+                    let tuples = cx.get_tuple_list(ident_name)?;
+                    let lens = tuples
+                        .iter()
+                        .flatten()
+                        .map(|s| s.as_ref().map_or(0, String::len));
+                    if !cx.charge(lens) {
+                        return None;
+                    }
+                    (tuples.to_vec(), open)
+                };
+                if tuples.first().map(Vec::len) != Some(vars.len()) {
+                    return None;
+                }
+                let mut bound = Vec::new();
+                for (col, maybe_var) in vars.into_iter().enumerate() {
+                    let Some(var) = maybe_var else {
+                        continue;
+                    };
+                    let mut col_strings = Vec::with_capacity(tuples.len());
+                    let mut all_str = true;
+                    for row in &tuples {
+                        if let Some(s) = &row[col] {
+                            col_strings.push(s.clone());
+                        } else {
+                            all_str = false;
+                            break;
+                        }
+                    }
+                    if all_str && !col_strings.is_empty() {
+                        bound.push((var, col_strings));
+                    }
+                }
+                let close = self.matching(open);
+                (!bound.is_empty()).then_some((bound, open, close))
+            }
+        }
+    }
+
+    fn for_iter_ident(&self, mut at: usize) -> Option<(&str, usize)> {
+        while self.punct(at, b'&') {
+            at += 1;
+        }
+        let name = self.ident(at)?;
+        let mut next = at + 1;
+        if self.punct(next, b'.')
+            && matches!(self.ident(next + 1), Some("iter" | "into_iter"))
+            && self.punct(next + 2, b'(')
+            && self.punct(next + 3, b')')
+        {
+            next += 4;
+        }
+        self.punct(next, b'{').then_some((name, next))
+    }
+
+    fn moved(&self, i: usize, cx: &Bindings<'_>) -> MovedMatch {
+        if cx.locals.is_empty() {
+            return MovedMatch::None;
+        }
+        let Some(name) = self.ident(i) else {
+            return MovedMatch::None;
+        };
+        if self.qualified(i) || !self.punct(i + 1, b'.') || !self.punct(i + 3, b'(') {
+            return MovedMatch::None;
+        }
+        let Some(rels) = cx.locals.iter().rev().find(|l| l.0 == name).map(|l| &l.1) else {
+            return MovedMatch::None;
+        };
+        match self.ident(i + 2) {
+            Some("pop") if self.punct(i + 4, b')') => {
+                let mut next = rels.clone();
+                if !try_join_all(&mut next, "..") {
+                    return MovedMatch::Overflow;
+                }
+                MovedMatch::Moved(next, None, i + 5)
+            }
+            Some("push") if self.is_str(i + 4) && self.punct(i + 5, b')') => {
+                let Some(segment) = self.text(i + 4) else {
+                    return MovedMatch::None;
+                };
+                if segment.starts_with('/') {
+                    return MovedMatch::None;
+                }
+                let mut next = rels.clone();
+                if !try_join_all(&mut next, &segment) {
+                    return MovedMatch::Overflow;
+                }
+                MovedMatch::Moved(next, Some(i + 4), i + 6)
+            }
+            _ => MovedMatch::None,
+        }
+    }
+
+    /// Every name for which [`Self::assigned`] holds in `from..=to`.
+    fn assigned_in(&self, from: usize, to: usize) -> std::collections::HashSet<&str> {
+        (from..self.toks.len().min(to.saturating_add(1)))
+            .filter(|&k| {
+                self.punct(k + 1, b'=')
+                    && !self.punct(k + 2, b'=')
+                    && !self.punct(k + 2, b'>')
+                    && !self.qualified(k)
+                    && !self.declared(k)
+            })
+            .filter_map(|k| self.ident(k))
+            .collect()
     }
 
     fn assigned(&self, name: &str, from: usize, to: usize) -> bool {
@@ -1544,10 +2203,14 @@ impl<'a> Scan<'a> {
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
         for u in followed.uses.iter().filter(|u| has(u.tok)) {
-            let module = modules.of.get(u.tok).copied().unwrap_or(FILE);
-            let raise = *raises
-                .entry(module)
-                .or_insert_with(|| self.reach(modules.range(module), followed, found));
+            let raise = if u.terminal_fs {
+                0
+            } else {
+                let module = modules.of.get(u.tok).copied().unwrap_or(FILE);
+                *raises
+                    .entry(module)
+                    .or_insert_with(|| self.reach(modules.range(module), followed, found))
+            };
             let rel = join(&u.rel, &"../".repeat(raise as usize));
             if seen.insert(rel.clone()) {
                 out.push(Anchored {
@@ -1563,7 +2226,12 @@ impl<'a> Scan<'a> {
         out
     }
 
-    fn reach(&self, (from, to): (usize, usize), followed: &Followed, found: &Found) -> u32 {
+    pub(crate) fn reach(
+        &self,
+        (from, to): (usize, usize),
+        followed: &Followed,
+        found: &Found,
+    ) -> u32 {
         let lo = followed.functions.partition_point(|f| f.at < from);
         let hi = followed.functions.partition_point(|f| f.at <= to);
         let inside = &followed.functions[lo..hi];
@@ -1810,8 +2478,8 @@ impl<'a> Scan<'a> {
             })
     }
 
-    fn private(&self, f: &Function, modules: &Modules, occurrences: Option<&Vec<usize>>) -> bool {
-        let visible = (f.at.saturating_sub(8)..f.at)
+    fn is_pub(&self, fn_at: usize) -> bool {
+        (fn_at.saturating_sub(8)..fn_at)
             .rev()
             .take_while(|&k| {
                 !self.punct(k, b';')
@@ -1819,7 +2487,11 @@ impl<'a> Scan<'a> {
                     && !self.punct(k, b'}')
                     && !self.punct(k, b']')
             })
-            .any(|k| self.ident(k) == Some("pub"));
+            .any(|k| self.ident(k) == Some("pub"))
+    }
+
+    fn private(&self, f: &Function, modules: &Modules, occurrences: Option<&Vec<usize>>) -> bool {
+        let visible = self.is_pub(f.at);
         let module = modules.of.get(f.at).copied().unwrap_or(FILE);
         if visible || modules.has_children_elsewhere(module) {
             return false;
@@ -1861,10 +2533,10 @@ impl<'a> Scan<'a> {
         None
     }
 
-    fn path(&self, i: usize, cx: &Bindings, used: &mut Vec<usize>) -> PathMatch {
+    fn path(&self, i: usize, cx: &Bindings<'_>, used: &mut Vec<usize>) -> PathMatch {
         let mut frames: Vec<PathFrame> = Vec::new();
         let mut at = i;
-        let (mut rel, mut exact, mut end) = loop {
+        let (mut rels, mut exact, mut end, from_ext) = loop {
             while self.punct(at, b'&') {
                 at += 1;
             }
@@ -1894,17 +2566,17 @@ impl<'a> Scan<'a> {
                 let open = last + 2;
                 match name {
                     "env" if self.text(open + 1).as_deref() == Some(MANIFEST_DIR) => {
-                        break (String::new(), true, self.matching(open) + 1);
+                        break (vec![String::new()], true, self.matching(open) + 1, false);
                     }
                     "file" if self.punct(open + 1, b')') => {
-                        break (String::new(), false, open + 2);
+                        break (vec![String::new()], false, open + 2, false);
                     }
                     "format" => {
                         let Some((prefix, exact)) = self.manifest_format(open) else {
                             return PathMatch::None;
                         };
                         used.push(open + 1);
-                        break (prefix, exact, self.matching(open) + 1);
+                        break (vec![prefix], exact, self.matching(open) + 1, false);
                     }
                     "concat"
                         if matches!(
@@ -1928,7 +2600,7 @@ impl<'a> Scan<'a> {
                     // `std::env::var("CARGO_MANIFEST_DIR")`: what cargo sets when it runs
                     // the test.
                     "var" | "var_os" if self.text(open + 1).as_deref() == Some(MANIFEST_DIR) => {
-                        break (String::new(), true, self.matching(open) + 1);
+                        break (vec![String::new()], true, self.matching(open) + 1, false);
                     }
                     "new" | "from"
                         if qualifier.is_some_and(|q| {
@@ -1942,42 +2614,90 @@ impl<'a> Scan<'a> {
                         at = open + 1;
                         continue;
                     }
-                    _ if last == at && self.punct(open + 1, b')') && !self.declared(at) => {
-                        let Some(rel) = cx.returns.get(name) else {
-                            return PathMatch::None;
-                        };
-                        break (rel.clone(), true, open + 2);
+                    "Ok" | "Some" if last == at => {
+                        if frames.len() >= MAX_PATH_DEPTH {
+                            return PathMatch::Overflow;
+                        }
+                        frames.push(PathFrame::Group(open));
+                        at = open + 1;
+                        continue;
+                    }
+                    _ if self.punct(open + 1, b')') && !self.declared(at) => {
+                        if last == at
+                            && let Some((rel, ext)) = cx.returns.get(name)
+                        {
+                            break (vec![rel.clone()], true, open + 2, *ext);
+                        }
+                        if let Some(ext) = self.match_external_call(at, last, name, cx.external) {
+                            break (vec![ext.rel.to_owned()], true, open + 2, true);
+                        }
+                        return PathMatch::None;
                     }
                     _ => return PathMatch::None,
                 }
             }
             if last == at && !self.punct(at + 1, b':') && !self.declared(at) {
-                let Some(rel) = cx.get(name) else {
+                let Some((rels, ext)) = cx.get(name) else {
                     return PathMatch::None;
                 };
-                break (rel.clone(), true, at + 1);
+                break (rels, true, at + 1, ext);
             }
             return PathMatch::None;
         };
 
         loop {
-            self.methods(&mut rel, &mut exact, &mut end, used);
+            if !self.methods(&mut rels, &mut exact, &mut end, cx, used) {
+                return PathMatch::Overflow;
+            }
             match frames.pop() {
-                None => return PathMatch::Path(rel, exact, end),
+                None => return PathMatch::Paths(rels, exact, end, from_ext),
                 Some(PathFrame::Group(open)) => {
-                    (rel, exact, end) = self.closed(rel, exact, end, self.matching(open));
+                    (rels, exact, end) = self.closed(rels, exact, end, self.matching(open));
                 }
                 Some(PathFrame::Concat(open)) => {
-                    let Some(next) = self.concat_tail(rel, exact, end, open, used) else {
-                        return PathMatch::None;
-                    };
-                    (rel, exact, end) = next;
+                    match self.concat_tail(rels, exact, end, open, used) {
+                        PathMatch::Paths(next_rels, next_exact, next_end, _) => {
+                            (rels, exact, end) = (next_rels, next_exact, next_end);
+                        }
+                        PathMatch::Overflow => return PathMatch::Overflow,
+                        PathMatch::None => return PathMatch::None,
+                    }
                 }
             }
         }
     }
 
-    fn methods(&self, rel: &mut String, exact: &mut bool, at: &mut usize, used: &mut Vec<usize>) {
+    fn match_external_call<'e>(
+        &self,
+        at: usize,
+        last: usize,
+        name: &str,
+        external: &'e [ExternalBinding<'e>],
+    ) -> Option<&'e ExternalBinding<'e>> {
+        if external.is_empty() {
+            return None;
+        }
+        if last == at {
+            return external.iter().find(|e| e.bare == Some(name));
+        }
+        let first = self.ident(at)?;
+        let prev = self.ident(last - 3)?;
+        external.iter().find(|e| {
+            e.fn_name == name
+                && e.qualified_roots
+                    .iter()
+                    .any(|&root| root == first || root == prev)
+        })
+    }
+
+    fn methods(
+        &self,
+        rels: &mut Vec<String>,
+        exact: &mut bool,
+        at: &mut usize,
+        cx: &Bindings<'_>,
+        used: &mut Vec<usize>,
+    ) -> bool {
         while *exact {
             if self.punct(*at, b'?') {
                 *at += 1;
@@ -1999,11 +2719,15 @@ impl<'a> Scan<'a> {
                 .flatten();
             match (method, literal) {
                 (name, Some(segment)) if JOIN_FNS.contains(&name) && !segment.starts_with('/') => {
-                    *rel = join(rel, &segment);
+                    if !try_join_all(rels, &segment) {
+                        return false;
+                    }
                     used.push(argument);
                 }
                 ("parent", None) if close == argument => {
-                    *rel = join(rel, "..");
+                    if !try_join_all(rels, "..") {
+                        return false;
+                    }
                     used.push(*at + 1);
                 }
                 ("and_then" | "map", None)
@@ -2012,13 +2736,56 @@ impl<'a> Scan<'a> {
                         && self.punct(argument + 2, b':')
                         && self.ident(argument + 3) == Some("parent") =>
                 {
-                    *rel = join(rel, "..");
+                    if !try_join_all(rels, "..") {
+                        return false;
+                    }
                     used.push(argument + 3);
                 }
-                (name, _) if SAME_PATH.contains(&name) => {}
+                (name, _) if SAME_PATH.contains(&name) || ERROR_CONTEXT_METHODS.contains(&name) => {
+                }
                 (name, None) if JOIN_FNS.contains(&name) => {
-                    if let Some(prefix) = self.format_prefix(argument) {
-                        *rel = join(rel, &prefix);
+                    let arg_ident = (close == argument + 1)
+                        .then(|| self.ident(argument))
+                        .flatten();
+                    if let Some(var) = arg_ident
+                        && let Some(const_seg) = cx.const_strings.get(var)
+                        && !const_seg.starts_with('/')
+                    {
+                        if !try_join_all(rels, const_seg) {
+                            return false;
+                        }
+                        *at = close + 1;
+                        continue;
+                    }
+                    if let Some(var) = arg_ident
+                        && let Some(variants) = cx.get_loop_strings(var)
+                        && !variants.is_empty()
+                        && rels.len().saturating_mul(variants.len()) <= MAX_EXPANDED_PATHS
+                        && variants.iter().all(|v| !v.starts_with('/'))
+                    {
+                        let mut expanded = Vec::with_capacity(rels.len() * variants.len());
+                        let mut total = 0usize;
+                        for rel in rels.iter() {
+                            for v in variants {
+                                let bound = rel.len().saturating_add(v.len()).saturating_add(1);
+                                if bound > MAX_EXPANDED_PATH_BYTES {
+                                    return false;
+                                }
+                                total = total.saturating_add(bound);
+                                if total > MAX_EXPANDED_TOTAL_BYTES {
+                                    return false;
+                                }
+                                expanded.push(join(rel, v));
+                            }
+                        }
+                        *rels = expanded;
+                        *at = close + 1;
+                        continue;
+                    }
+                    if let Some(prefix) = self.format_prefix(argument)
+                        && !try_join_all(rels, &prefix)
+                    {
+                        return false;
                     }
                     *exact = false;
                     break;
@@ -2030,21 +2797,28 @@ impl<'a> Scan<'a> {
             }
             *at = close + 1;
         }
+        true
     }
 
     fn concat_tail(
         &self,
-        rel: String,
+        mut rels: Vec<String>,
         exact: bool,
         mut at: usize,
         open: usize,
         used: &mut Vec<usize>,
-    ) -> Option<(String, bool, usize)> {
+    ) -> PathMatch {
         let close = self.matching(open);
         let mut rest = String::new();
         let mut literals = Vec::new();
         while exact && self.punct(at, b',') && self.is_str(at + 1) {
-            rest.push_str(&self.text(at + 1)?);
+            let Some(piece) = self.text(at + 1) else {
+                return PathMatch::None;
+            };
+            if rest.len().saturating_add(piece.len()) > MAX_EXPANDED_PATH_BYTES {
+                return PathMatch::Overflow;
+            }
+            rest.push_str(&piece);
             literals.push(at + 1);
             at += 2;
         }
@@ -2052,15 +2826,17 @@ impl<'a> Scan<'a> {
             at += 1;
         }
         if at != close || !rest.starts_with('/') {
-            let around = if rest.is_empty() || rest.starts_with('/') {
-                rel
-            } else {
-                join(&rel, "..")
-            };
-            return Some((around, false, if at == close { close + 1 } else { at }));
+            if !rest.is_empty() && !rest.starts_with('/') && !try_join_all(&mut rels, "..") {
+                return PathMatch::Overflow;
+            }
+            return PathMatch::Paths(rels, false, if at == close { close + 1 } else { at }, false);
         }
         used.extend(literals);
-        Some((join(&rel, rest.trim_start_matches('/')), true, close + 1))
+        let trimmed = rest.trim_start_matches('/');
+        if !try_join_all(&mut rels, trimmed) {
+            return PathMatch::Overflow;
+        }
+        PathMatch::Paths(rels, true, close + 1, false)
     }
 
     fn manifest_format(&self, open: usize) -> Option<(String, bool)> {
@@ -2105,11 +2881,17 @@ impl<'a> Scan<'a> {
             .then(|| dirs.to_owned())
     }
 
-    fn closed(&self, rel: String, exact: bool, end: usize, close: usize) -> (String, bool, usize) {
+    fn closed(
+        &self,
+        rels: Vec<String>,
+        exact: bool,
+        end: usize,
+        close: usize,
+    ) -> (Vec<String>, bool, usize) {
         if end == close {
-            (rel, exact, close + 1)
+            (rels, exact, close + 1)
         } else {
-            (rel, false, end)
+            (rels, false, end)
         }
     }
 
@@ -2126,7 +2908,7 @@ const MANIFEST_DIR: &str = "CARGO_MANIFEST_DIR";
 
 const ANCHORS: &[&[u8]] = &[b"CARGO_MANIFEST_DIR", b"file!"];
 
-fn join(rel: &str, segment: &str) -> String {
+pub(crate) fn join(rel: &str, segment: &str) -> String {
     let mut out: Vec<&str> = Vec::new();
     for s in rel.split('/').chain(segment.split('/')) {
         match s {
@@ -2138,6 +2920,37 @@ fn join(rel: &str, segment: &str) -> String {
         }
     }
     out.join("/")
+}
+
+fn charge_followed(total: &mut usize, strings: &[String]) -> bool {
+    charge_bytes(total, strings.iter().map(String::len))
+}
+
+fn charge_bytes(total: &mut usize, lens: impl Iterator<Item = usize>) -> bool {
+    for len in lens {
+        *total = total
+            .saturating_add(len)
+            .saturating_add(std::mem::size_of::<Use>());
+    }
+    *total <= MAX_FOLLOWED_BYTES
+}
+
+fn try_join_all(rels: &mut [String], segment: &str) -> bool {
+    let mut total = 0usize;
+    for rel in rels.iter() {
+        let bound = rel.len().saturating_add(segment.len()).saturating_add(1);
+        if bound > MAX_EXPANDED_PATH_BYTES {
+            return false;
+        }
+        total = total.saturating_add(bound);
+        if total > MAX_EXPANDED_TOTAL_BYTES {
+            return false;
+        }
+    }
+    for rel in rels.iter_mut() {
+        *rel = join(rel, segment);
+    }
+    true
 }
 
 fn placeholders_to_holes(s: &str) -> String {
@@ -2970,5 +3783,52 @@ fn f() {
         let n = names(normal.as_bytes(), false);
         assert!(!n.overflow);
         assert_eq!(anchored(normal), ["fixtures/a"]);
+    }
+
+    #[test]
+    fn repeated_constant_joins_emit_overflow_without_unbounded_expansion() {
+        let seg = "a".repeat(512);
+        let joins = ".join(BIG)".repeat(32);
+        let src = format!(
+            "const BIG: &str = \"{seg}\";\nfn f() {{ let p = \
+             std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")){joins}; std::fs::read(p); }}\n"
+        );
+        let n = names(src.as_bytes(), false);
+        assert!(n.overflow);
+    }
+
+    #[test]
+    fn repeated_copies_of_expanded_paths_exhaust_the_file_budget() {
+        let seg = "a".repeat(4000);
+        let src = format!(
+            "const BIG: &str = \"{seg}\";\nfn root() -> PathBuf {{ \
+             std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(BIG) }}\nfn f() {{ {} }}\n",
+            "g(root());".repeat(4096)
+        );
+        let (always, tests) = names_by_build(src.as_bytes(), false);
+        assert!(always.overflow);
+        assert!(tests.overflow);
+
+        let list = format!("\"{seg}\",").repeat(8);
+        let src = format!(
+            "const L: &[&str] = &[{list}];\nconst _: &str = env!(\"CARGO_MANIFEST_DIR\");\nfn f() \
+             {{ {} }}\n",
+            "for x in L {}".repeat(512)
+        );
+        assert!(names(src.as_bytes(), false).overflow);
+    }
+
+    #[test]
+    fn overly_wide_tuple_loops_exhaust_the_file_budget() {
+        let src = |width: usize| {
+            let vars: String = (0..width).map(|i| format!("v{i},")).collect();
+            format!(
+                "fn f() {{ let r = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")); for \
+                 ({vars}) in [({})] {{ g(r.join(v0)); }} }}\n",
+                "\"a\",".repeat(width)
+            )
+        };
+        assert!(!names(src(8).as_bytes(), false).overflow);
+        assert!(names(src(2000).as_bytes(), false).overflow);
     }
 }
