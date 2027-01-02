@@ -20,6 +20,7 @@ use std::{
 #[cfg(windows)]
 pub mod dacl;
 mod launcher;
+mod publish_lock;
 mod reclaim;
 mod repo_turbo;
 mod selection;

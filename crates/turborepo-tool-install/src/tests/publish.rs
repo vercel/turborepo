@@ -343,9 +343,9 @@ fn concurrent_repair_is_serialized_between_identity_check_and_retirement() {
         H: FnOnce(),
     {
         type Sealed = store::SealedEntry;
-        type LockGuard = store::PublishLock;
+        type LockGuard = crate::publish_lock::PublishLock;
 
-        fn lock_publish(&mut self) -> Result<store::PublishLock, Error> {
+        fn lock_publish(&mut self) -> Result<crate::publish_lock::PublishLock, Error> {
             self.inner.lock_publish()
         }
 
@@ -426,7 +426,7 @@ fn concurrent_repair_is_serialized_between_identity_check_and_retirement() {
         let thread_b = scope.spawn(move || {
             checked_rx.recv().unwrap();
             assert!(
-                store::PublishLock::try_acquire(&store_ref.tmp())
+                crate::publish_lock::PublishLock::try_acquire(&store_ref.tmp())
                     .unwrap()
                     .is_none(),
                 "publish lock must block concurrent publishers between identity check and \
@@ -541,7 +541,7 @@ fn atomic_visibility_and_idempotent_retry_over_unsealed_target() {
 }
 
 #[test]
-fn publish_lock_leaves_store_root_and_tmp_clean() {
+fn publish_lock_adds_one_file_and_leaves_tmp_clean() {
     let f = fixture();
     let repo = repo();
     ensure(&f.store, repo.path(), &[tool("node")], &Cell::new(0));
@@ -551,6 +551,9 @@ fn publish_lock_leaves_store_root_and_tmp_clean() {
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     entries.sort();
-    assert_eq!(entries, ["cargo", "envs", "repos", "tmp", "trees"]);
+    assert_eq!(
+        entries,
+        [".publish-lock", "cargo", "envs", "repos", "tmp", "trees"]
+    );
     assert_eq!(count(&f.store, "tmp"), 0);
 }
