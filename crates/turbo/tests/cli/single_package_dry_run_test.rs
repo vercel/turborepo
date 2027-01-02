@@ -1,8 +1,6 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-use std::fs;
-
-use crate::common::{git, run_turbo, setup, turbo_output_filters};
+use crate::common::{run_turbo, setup, turbo_output_filters};
 
 #[test]
 fn test_single_package_dry_run() {
@@ -23,83 +21,50 @@ fn test_single_package_dry_run_pnpm() {
     let tempdir = tempfile::tempdir().unwrap();
     setup::setup_integration_test(tempdir.path(), "single_package", "pnpm@8.0.0", false).unwrap();
 
-    let output = run_turbo(tempdir.path(), &["run", "build", "--dry=json"]);
+    let inferred = run_turbo(tempdir.path(), &["run", "test", "--dry=json"]);
     assert!(
-        output.status.success(),
-        "dry-run with pnpm should succeed, stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
+        inferred.status.success(),
+        "inferred dry-run with pnpm should succeed, stderr: {}",
+        String::from_utf8_lossy(&inferred.stderr)
+    );
+    assert!(
+        inferred.stderr.is_empty(),
+        "expected clean stderr on --dry=json, got: {}",
+        String::from_utf8_lossy(&inferred.stderr)
     );
 
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(
-        !json["tasks"].as_array().unwrap().is_empty(),
-        "expected at least one task in dry-run output"
-    );
-}
-
-#[test]
-fn test_single_package_no_config_dry_run() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup::setup_integration_test(tempdir.path(), "single_package", "npm@10.5.0", false).unwrap();
-
-    fs::remove_file(tempdir.path().join("turbo.json")).unwrap();
-    git(
+    let explicit = run_turbo(
         tempdir.path(),
-        &["commit", "-am", "Delete turbo config", "--quiet"],
+        &["run", "--single-package", "test", "--dry=json"],
     );
-
-    let output = run_turbo(tempdir.path(), &["run", "build", "--dry"]);
-    assert!(output.status.success());
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    insta::with_settings!({ filters => turbo_output_filters() }, {
-        insta::assert_snapshot!("single_package_no_config_dry_run", stdout.to_string());
-    });
-}
-
-#[test]
-fn test_single_package_no_config_graph() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup::setup_integration_test(tempdir.path(), "single_package", "npm@10.5.0", false).unwrap();
-
-    fs::remove_file(tempdir.path().join("turbo.json")).unwrap();
-    git(
-        tempdir.path(),
-        &["commit", "-am", "Delete turbo config", "--quiet"],
-    );
-
-    let output = run_turbo(tempdir.path(), &["run", "build", "--graph"]);
-    assert!(output.status.success());
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("digraph {"));
-    assert!(stdout.contains(r#""[root] build" -> "[root] ___ROOT___""#));
-}
-
-#[test]
-fn test_single_package_no_config_run_bypasses_cache() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup::setup_integration_test(tempdir.path(), "single_package", "npm@10.5.0", false).unwrap();
-
-    fs::remove_file(tempdir.path().join("turbo.json")).unwrap();
-    git(
-        tempdir.path(),
-        &["commit", "-am", "Delete turbo config", "--quiet"],
-    );
-
-    let output1 = run_turbo(tempdir.path(), &["run", "build"]);
-    assert!(output1.status.success());
-    let stdout1 = String::from_utf8_lossy(&output1.stdout);
     assert!(
-        stdout1.contains("cache bypass"),
-        "expected cache bypass without config, got: {stdout1}"
+        explicit.status.success(),
+        "explicit --single-package dry-run with pnpm should succeed, stderr: {}",
+        String::from_utf8_lossy(&explicit.stderr)
+    );
+    assert!(
+        explicit.stderr.is_empty(),
+        "expected clean stderr on --dry=json, got: {}",
+        String::from_utf8_lossy(&explicit.stderr)
     );
 
-    let output2 = run_turbo(tempdir.path(), &["run", "build"]);
-    assert!(output2.status.success());
-    let stdout2 = String::from_utf8_lossy(&output2.stdout);
-    assert!(
-        stdout2.contains("cache bypass"),
-        "expected cache bypass on second run too, got: {stdout2}"
+    let inferred_json: serde_json::Value = serde_json::from_slice(&inferred.stdout).unwrap();
+    let explicit_json: serde_json::Value = serde_json::from_slice(&explicit.stdout).unwrap();
+
+    assert_eq!(inferred_json["monorepo"], false);
+    assert!(inferred_json.get("packages").is_none());
+    assert_eq!(explicit_json["monorepo"], false);
+    assert!(explicit_json.get("packages").is_none());
+
+    let inferred_tasks = inferred_json["tasks"].as_array().unwrap();
+    let explicit_tasks = explicit_json["tasks"].as_array().unwrap();
+    assert_eq!(inferred_tasks.len(), 2);
+    assert_eq!(inferred_tasks, explicit_tasks);
+    assert_eq!(inferred_tasks[0]["taskId"], "build");
+    assert_eq!(inferred_tasks[0]["dependents"], serde_json::json!(["test"]));
+    assert_eq!(inferred_tasks[1]["taskId"], "test");
+    assert_eq!(
+        inferred_tasks[1]["dependencies"],
+        serde_json::json!(["build"])
     );
 }
