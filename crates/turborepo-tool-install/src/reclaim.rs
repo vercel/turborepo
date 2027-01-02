@@ -44,13 +44,6 @@ pub(crate) struct ReclaimEnvEntry<P = PathBuf> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ReclaimTreeEntry<P = PathBuf> {
     pub(crate) key: String,
-    pub(crate) age: Option<Duration>,
-    pub(crate) path: P,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ReclaimStagingEntry<P = PathBuf> {
-    pub(crate) age: Option<Duration>,
     pub(crate) path: P,
 }
 
@@ -103,25 +96,8 @@ pub(crate) fn plan_env_reclaim<P>(
     })
 }
 
-pub(crate) fn select_trees_to_reclaim<P>(
-    keep_trees: &BTreeSet<String>,
-    trees: Vec<ReclaimTreeEntry<P>>,
-) -> Vec<P> {
-    trees
-        .into_iter()
-        .filter(|entry| {
-            !keep_trees.contains(&entry.key) && entry.age.is_some_and(|age| age >= MIN_AGE)
-        })
-        .map(|entry| entry.path)
-        .collect()
-}
-
-pub(crate) fn select_staging_to_reclaim<P>(staging: Vec<ReclaimStagingEntry<P>>) -> Vec<P> {
-    staging
-        .into_iter()
-        .filter(|entry| entry.age.is_some_and(|age| age >= STAGING_MIN_AGE))
-        .map(|entry| entry.path)
-        .collect()
+fn old_enough(age: Option<Duration>, min_age: Duration) -> bool {
+    age.is_some_and(|age| age >= min_age)
 }
 
 pub(crate) trait ReclaimOps {
@@ -134,9 +110,11 @@ pub(crate) trait ReclaimOps {
     fn remove_env(&mut self, path: &Self::EnvPath) -> bool;
 
     fn list_trees(&mut self) -> Result<Vec<ReclaimTreeEntry<Self::TreePath>>, Error>;
+    fn tree_age(&mut self, path: &Self::TreePath) -> Option<Duration>;
     fn remove_tree(&mut self, path: &Self::TreePath) -> bool;
 
-    fn list_staging(&mut self) -> Result<Vec<ReclaimStagingEntry<Self::StagingPath>>, Error>;
+    fn list_staging(&mut self) -> Result<Vec<Self::StagingPath>, Error>;
+    fn staging_age(&mut self, path: &Self::StagingPath) -> Option<Duration>;
     fn remove_staging(&mut self, path: &Self::StagingPath) -> bool;
 }
 
@@ -153,15 +131,18 @@ pub(crate) fn reclaim_with<O: ReclaimOps>(
             reclaimed.envs += 1;
         }
     }
-    let trees = ops.list_trees()?;
-    for path in select_trees_to_reclaim(&env_plan.keep_trees, trees) {
+    // Ages are read per entry, right before its removal: another setup may
+    // replace a later entry while an earlier one is being removed.
+    for ReclaimTreeEntry { key, path } in ops.list_trees()? {
+        if env_plan.keep_trees.contains(&key) || !old_enough(ops.tree_age(&path), MIN_AGE) {
+            continue;
+        }
         if ops.remove_tree(&path) {
             reclaimed.trees += 1;
         }
     }
-    let staging = ops.list_staging()?;
-    for path in select_staging_to_reclaim(staging) {
-        if ops.remove_staging(&path) {
+    for path in ops.list_staging()? {
+        if old_enough(ops.staging_age(&path), STAGING_MIN_AGE) && ops.remove_staging(&path) {
             reclaimed.staging += 1;
         }
     }
@@ -203,26 +184,24 @@ impl ReclaimOps for FsReclaimOps<'_> {
     fn list_trees(&mut self) -> Result<Vec<ReclaimTreeEntry<PathBuf>>, Error> {
         Ok(entries(&self.store.root.join("trees"))?
             .into_iter()
-            .map(|(key, path)| ReclaimTreeEntry {
-                age: age(&path, self.now),
-                key,
-                path,
-            })
+            .map(|(key, path)| ReclaimTreeEntry { key, path })
             .collect())
+    }
+
+    fn tree_age(&mut self, path: &PathBuf) -> Option<Duration> {
+        age(path, self.now)
     }
 
     fn remove_tree(&mut self, path: &PathBuf) -> bool {
         remove(path)
     }
 
-    fn list_staging(&mut self) -> Result<Vec<ReclaimStagingEntry<PathBuf>>, Error> {
-        Ok(staging_entries(&self.store.tmp())?
-            .into_iter()
-            .map(|path| ReclaimStagingEntry {
-                age: age(&path, self.now),
-                path,
-            })
-            .collect())
+    fn list_staging(&mut self) -> Result<Vec<PathBuf>, Error> {
+        staging_entries(&self.store.tmp())
+    }
+
+    fn staging_age(&mut self, path: &PathBuf) -> Option<Duration> {
+        age(path, self.now)
     }
 
     fn remove_staging(&mut self, path: &PathBuf) -> bool {

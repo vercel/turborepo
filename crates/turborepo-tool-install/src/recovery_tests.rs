@@ -16,9 +16,8 @@ use proptest::{
 use crate::{
     EnvKey, Error, Reclaimed, Reuse,
     reclaim::{
-        GENERATIONS_KEPT, MIN_AGE, ReclaimEnvEntry, ReclaimOps, ReclaimStagingEntry,
-        ReclaimTreeEntry, STAGING_MIN_AGE, plan_env_reclaim, reclaim_with,
-        select_staging_to_reclaim, select_trees_to_reclaim,
+        GENERATIONS_KEPT, MIN_AGE, ReclaimEnvEntry, ReclaimOps, ReclaimTreeEntry, STAGING_MIN_AGE,
+        plan_env_reclaim, reclaim_with,
     },
     store::{
         AcquireOps, AcquireOutcome, EnsureOutcome, EntryId, PendingAttempt, PublishDecision,
@@ -405,15 +404,17 @@ impl ReclaimOps for MemStore {
         Ok(self
             .target
             .iter()
-            .map(|entry| ReclaimTreeEntry {
+            .map(|_| ReclaimTreeEntry {
                 key: self.primary_tree_key.clone(),
-                age: self
-                    .now
-                    .checked_sub(entry.published_at)
-                    .map(Duration::from_secs),
                 path: self.primary_tree_key.clone(),
             })
             .collect())
+    }
+
+    fn tree_age(&mut self, _path: &String) -> Option<Duration> {
+        self.now
+            .checked_sub(self.target?.published_at)
+            .map(Duration::from_secs)
     }
 
     fn remove_tree(&mut self, path: &String) -> bool {
@@ -425,18 +426,14 @@ impl ReclaimOps for MemStore {
         }
     }
 
-    fn list_staging(&mut self) -> Result<Vec<ReclaimStagingEntry<u64>>, Error> {
-        Ok(self
-            .staging
-            .iter()
-            .map(|(id, slot)| ReclaimStagingEntry {
-                age: self
-                    .now
-                    .checked_sub(slot.created_at)
-                    .map(Duration::from_secs),
-                path: *id,
-            })
-            .collect())
+    fn list_staging(&mut self) -> Result<Vec<u64>, Error> {
+        Ok(self.staging.keys().copied().collect())
+    }
+
+    fn staging_age(&mut self, path: &u64) -> Option<Duration> {
+        self.now
+            .checked_sub(self.staging.get(path)?.created_at)
+            .map(Duration::from_secs)
     }
 
     fn remove_staging(&mut self, path: &u64) -> bool {
@@ -875,6 +872,7 @@ fn arb_reclaim_scenario(
         })
 }
 
+#[derive(Default)]
 struct MockReclaimStore {
     envs: BTreeMap<usize, (EnvKey, Duration, BTreeSet<String>, bool)>,
     trees: BTreeMap<usize, (String, Option<Duration>, bool)>,
@@ -885,6 +883,8 @@ struct MockReclaimStore {
     removed_envs: Vec<usize>,
     removed_trees: Vec<usize>,
     removed_staging: Vec<usize>,
+    /// Each removal refreshes the entry after it, as a concurrent setup would.
+    refresh_next_on_removal: bool,
 }
 
 impl ReclaimOps for MockReclaimStore {
@@ -933,40 +933,50 @@ impl ReclaimOps for MockReclaimStore {
         Ok(self
             .trees
             .iter()
-            .map(|(id, (key, age, _))| ReclaimTreeEntry {
+            .map(|(id, (key, _, _))| ReclaimTreeEntry {
                 key: key.clone(),
-                age: *age,
                 path: *id,
             })
             .collect())
+    }
+
+    fn tree_age(&mut self, path: &usize) -> Option<Duration> {
+        self.trees.get(path)?.1
     }
 
     fn remove_tree(&mut self, path: &usize) -> bool {
         if self.trees.get(path).is_some_and(|(_, _, ok)| *ok) {
             self.trees.remove(path);
             self.removed_trees.push(*path);
+            if self.refresh_next_on_removal
+                && let Some((_, age, _)) = self.trees.get_mut(&(path + 1))
+            {
+                *age = Some(Duration::ZERO);
+            }
             true
         } else {
             false
         }
     }
 
-    fn list_staging(&mut self) -> Result<Vec<ReclaimStagingEntry<usize>>, Error> {
+    fn list_staging(&mut self) -> Result<Vec<usize>, Error> {
         self.list_staging_called = true;
-        Ok(self
-            .staging
-            .iter()
-            .map(|(id, (age, _))| ReclaimStagingEntry {
-                age: *age,
-                path: *id,
-            })
-            .collect())
+        Ok(self.staging.keys().copied().collect())
+    }
+
+    fn staging_age(&mut self, path: &usize) -> Option<Duration> {
+        self.staging.get(path)?.0
     }
 
     fn remove_staging(&mut self, path: &usize) -> bool {
         if self.staging.get(path).is_some_and(|(_, ok)| *ok) {
             self.staging.remove(path);
             self.removed_staging.push(*path);
+            if self.refresh_next_on_removal
+                && let Some((age, _)) = self.staging.get_mut(&(path + 1))
+            {
+                *age = Some(Duration::ZERO);
+            }
             true
         } else {
             false
@@ -1038,11 +1048,7 @@ fn check_reclaim_scenario(scenario: ReclaimScenario) -> Result<(), TestCaseError
         trees: trees.clone(),
         staging: staging.clone(),
         corrupt_env: corrupt_key.clone(),
-        list_trees_called: false,
-        list_staging_called: false,
-        removed_envs: Vec::new(),
-        removed_trees: Vec::new(),
-        removed_staging: Vec::new(),
+        ..MockReclaimStore::default()
     };
 
     let result = reclaim_with(&live, &mut mock);
@@ -1183,51 +1189,18 @@ fn exhaustive_reclaim_boundary_and_phase_order_matrix() {
             path: "exact-min-env",
         },
     ];
-    let trees = vec![
-        ReclaimTreeEntry {
-            key: tree_key(1),
-            age: Some(MIN_AGE),
-            path: "live-tree",
-        },
-        ReclaimTreeEntry {
-            key: tree_key(2),
-            age: Some(MIN_AGE),
-            path: "kept-gen-tree",
-        },
-        ReclaimTreeEntry {
-            key: tree_key(3),
-            age: Some(MIN_AGE),
-            path: "young-env-tree",
-        },
-        ReclaimTreeEntry {
-            key: tree_key(4),
-            age: Some(MIN_AGE - Duration::from_secs(1)),
-            path: "orphan-young-tree",
-        },
-        ReclaimTreeEntry {
-            key: tree_key(5),
-            age: None,
-            path: "orphan-future-tree",
-        },
-        ReclaimTreeEntry {
-            key: tree_key(6),
-            age: Some(MIN_AGE),
-            path: "orphan-exact-min-tree",
-        },
+    let trees = [
+        (tree_key(1), Some(MIN_AGE)),                          // live
+        (tree_key(2), Some(MIN_AGE)),                          // kept generation
+        (tree_key(3), Some(MIN_AGE)),                          // young env
+        (tree_key(4), Some(MIN_AGE - Duration::from_secs(1))), // orphan, young
+        (tree_key(5), None),                                   // orphan, future
+        (tree_key(6), Some(MIN_AGE)),                          // orphan, exact min
     ];
-    let staging = vec![
-        ReclaimStagingEntry {
-            age: None,
-            path: "future-staging",
-        },
-        ReclaimStagingEntry {
-            age: Some(STAGING_MIN_AGE - Duration::from_secs(1)),
-            path: "young-staging",
-        },
-        ReclaimStagingEntry {
-            age: Some(STAGING_MIN_AGE),
-            path: "exact-min-staging",
-        },
+    let staging = [
+        None,
+        Some(STAGING_MIN_AGE - Duration::from_secs(1)),
+        Some(STAGING_MIN_AGE),
     ];
     let seals = BTreeMap::from([
         (live_env.clone(), BTreeSet::from([tree_key(1)])),
@@ -1236,16 +1209,34 @@ fn exhaustive_reclaim_boundary_and_phase_order_matrix() {
         (exact_min_env.clone(), BTreeSet::from([tree_key(6)])),
     ]);
 
+    let mut mock = MockReclaimStore {
+        envs: envs
+            .iter()
+            .enumerate()
+            .map(|(id, entry)| {
+                let sealed = seals[&entry.env].clone();
+                (id, (entry.env.clone(), entry.age, sealed, true))
+            })
+            .collect(),
+        trees: trees
+            .into_iter()
+            .enumerate()
+            .map(|(id, (key, age))| (id, (key, age, true)))
+            .collect(),
+        staging: staging
+            .into_iter()
+            .enumerate()
+            .map(|(id, age)| (id, (age, true)))
+            .collect(),
+        ..MockReclaimStore::default()
+    };
+
     let env_plan = plan_env_reclaim(&live, envs, |env| Ok(seals.get(env).cloned())).unwrap();
     assert_eq!(env_plan.remove_envs, vec!["kept-gen", "exact-min-env"]);
-    assert_eq!(
-        select_trees_to_reclaim(&env_plan.keep_trees, trees),
-        vec!["kept-gen-tree", "orphan-exact-min-tree"]
-    );
-    assert_eq!(
-        select_staging_to_reclaim(staging),
-        vec!["exact-min-staging"]
-    );
+
+    reclaim_with(&live, &mut mock).unwrap();
+    assert_eq!(mock.removed_trees, vec![1, 5]);
+    assert_eq!(mock.removed_staging, vec![2]);
 
     let old_role_envs = vec![
         ReclaimEnvEntry {
@@ -1389,9 +1380,13 @@ fn reclaim_preserves_phase_order_error_precedence_and_spares_tree_repaired_durin
             self.events.push("list_trees");
             Ok(vec![ReclaimTreeEntry {
                 key: tree_key(9),
-                age: Some(self.tree_age),
                 path: "orphan-tree",
             }])
+        }
+
+        fn tree_age(&mut self, _path: &&'static str) -> Option<Duration> {
+            self.events.push("tree_age");
+            Some(self.tree_age)
         }
 
         fn remove_tree(&mut self, _path: &&'static str) -> bool {
@@ -1399,7 +1394,7 @@ fn reclaim_preserves_phase_order_error_precedence_and_spares_tree_repaired_durin
             true
         }
 
-        fn list_staging(&mut self) -> Result<Vec<ReclaimStagingEntry<&'static str>>, Error> {
+        fn list_staging(&mut self) -> Result<Vec<&'static str>, Error> {
             self.events.push("list_staging");
             if self.staging_list_error {
                 return Err(Error::Io {
@@ -1407,10 +1402,11 @@ fn reclaim_preserves_phase_order_error_precedence_and_spares_tree_repaired_durin
                     source: io::Error::other("tmp unreadable"),
                 });
             }
-            Ok(vec![ReclaimStagingEntry {
-                age: Some(STAGING_MIN_AGE),
-                path: "old-staging",
-            }])
+            Ok(vec!["old-staging"])
+        }
+
+        fn staging_age(&mut self, _path: &&'static str) -> Option<Duration> {
+            Some(STAGING_MIN_AGE)
         }
 
         fn remove_staging(&mut self, _path: &&'static str) -> bool {
@@ -1464,6 +1460,7 @@ fn reclaim_preserves_phase_order_error_precedence_and_spares_tree_repaired_durin
             "sealed_trees",
             "remove_env",
             "list_trees",
+            "tree_age",
             "remove_tree",
             "list_staging",
         ]
@@ -1486,6 +1483,33 @@ fn reclaim_preserves_phase_order_error_precedence_and_spares_tree_repaired_durin
         }
     );
     assert!(!repaired_during_seal_ops.events.contains(&"remove_tree"));
+}
+
+#[test]
+fn regression_reclaim_spares_entries_replaced_during_an_earlier_removal() {
+    let mut mock = MockReclaimStore {
+        trees: (0..3)
+            .map(|id| (id, (tree_key(id), Some(MIN_AGE * 2), true)))
+            .collect(),
+        staging: (0..3)
+            .map(|id| (id, (Some(STAGING_MIN_AGE * 2), true)))
+            .collect(),
+        refresh_next_on_removal: true,
+        ..MockReclaimStore::default()
+    };
+
+    let reclaimed = reclaim_with(&BTreeSet::new(), &mut mock).unwrap();
+
+    assert_eq!(mock.removed_trees, vec![0, 2]);
+    assert_eq!(mock.removed_staging, vec![0, 2]);
+    assert_eq!(
+        reclaimed,
+        Reclaimed {
+            envs: 0,
+            trees: 2,
+            staging: 2,
+        }
+    );
 }
 
 #[test]
