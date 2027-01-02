@@ -3,19 +3,23 @@ use std::{
     ffi::{OsStr, OsString},
 };
 
+use turborepo_secret::{Credential, CredentialOrigin};
 use turborepo_types::UIMode;
 
-use crate::{ConfigurationOptions, Error, ResolvedConfigurationOptions, env::truth_env_var};
+use crate::{
+    ConfigLayer, ConfigLayerSource, Error, ResolvedConfig,
+    env::{EnvReader, truth_env_var},
+};
 
 /*
 Hi! If you're new here:
 1. The general pattern is that:
-  - ConfigurationOptions.token corresponds to TURBO_TOKEN or VERCEL_ARTIFACTS_TOKEN
-  - ConfigurationOptions.team_id corresponds to TURBO_TEAMID or VERCEL_ARTIFACTS_OWNER
-  - ConfigurationOptions.team_slug corresponds to TURBO_TEAM
+  - ConfigLayer.token corresponds to TURBO_TOKEN or VERCEL_ARTIFACTS_TOKEN
+  - ConfigLayer.team_id corresponds to TURBO_TEAMID or VERCEL_ARTIFACTS_OWNER
+  - ConfigLayer.team_slug corresponds to TURBO_TEAM
 1. We're ultimately poking around the env vars looking for _pairs_ that make sense.
    Since we presume that users are the only ones sending TURBO_* and Vercel is the only one sending VERCEL_*, we can make some assumptions.  Namely, we assume that if we have one of VERCEL_ARTIFACTS_OWNER or VERCEL_ARTIFACTS_TOKEN we will always have both.
-1. Watch out for mixing up `TURBO_TEAM` and `TURBO_TEAMID`.  Same for ConfigurationOptions.team_id and ConfigurationOptions.team_slug.
+1. Watch out for mixing up `TURBO_TEAM` and `TURBO_TEAMID`.  Same for ConfigLayer.team_id and ConfigLayer.team_slug.
 */
 
 /// these correspond directly to the environment variables that this module
@@ -30,61 +34,31 @@ struct Input {
     VERCEL_ARTIFACTS_TOKEN: Option<String>,
 }
 
-impl Input {
-    #[cfg(test)]
-    fn new() -> Self {
-        Self::default()
-    }
-}
-
 impl<'a> TryFrom<&'a HashMap<OsString, OsString>> for Input {
     type Error = Error;
 
     fn try_from(environment: &'a HashMap<OsString, OsString>) -> Result<Self, Self::Error> {
-        let get_value = |key: &str| -> Result<Option<String>, Error> {
-            let Some(value) = environment.get(OsStr::new(key)) else {
-                return Ok(None);
-            };
-            let value = value
-                .to_str()
-                .ok_or_else(|| Error::Encoding(key.to_ascii_uppercase()))?;
-            Ok(Some(value.to_string()))
-        };
+        let env = EnvReader::new(environment);
         Ok(Self {
-            TURBO_TEAM: get_value("turbo_team")?,
-            TURBO_TEAMID: get_value("turbo_teamid")?,
-            TURBO_TOKEN: get_value("turbo_token")?,
-            VERCEL_ARTIFACTS_OWNER: get_value("vercel_artifacts_owner")?,
-            VERCEL_ARTIFACTS_TOKEN: get_value("vercel_artifacts_token")?,
+            TURBO_TEAM: env.string("TURBO_TEAM")?,
+            TURBO_TEAMID: env.string("TURBO_TEAMID")?,
+            TURBO_TOKEN: env.string("TURBO_TOKEN")?,
+            VERCEL_ARTIFACTS_OWNER: env.string("VERCEL_ARTIFACTS_OWNER")?,
+            VERCEL_ARTIFACTS_TOKEN: env.string("VERCEL_ARTIFACTS_TOKEN")?,
         })
     }
 }
 
-// this is an internal structure (that's a partial of ConfigurationOptions) that
-// we use to store
 struct Output {
-    /// maps to ConfigurationOptions.team_id
+    /// maps to ConfigLayer.team_id
     team_id: Option<String>,
-    // maps to ConfigurationOptions.team_slug
     team_slug: Option<String>,
-    // maps to ConfigurationOptions.token
     token: Option<String>,
-}
-
-impl Output {
-    #[cfg(test)]
-    fn new() -> Self {
-        Self {
-            team_id: None,
-            team_slug: None,
-            token: None,
-        }
-    }
+    token_origin: Option<CredentialOrigin>,
 }
 
 impl From<Input> for Output {
     fn from(input: Input) -> Self {
-        // TURBO_TEAMID+TURBO_TOKEN or TURBO_TEAM+TURBO_TOKEN
         if input.TURBO_TOKEN.is_some()
             && (input.TURBO_TEAMID.is_some() || input.TURBO_TEAM.is_some())
         {
@@ -92,38 +66,36 @@ impl From<Input> for Output {
                 team_id: input.TURBO_TEAMID,
                 team_slug: input.TURBO_TEAM,
                 token: input.TURBO_TOKEN,
+                token_origin: Some(CredentialOrigin::EnvironmentVariable("TURBO_TOKEN")),
             }
-        }
-        // if there's both Vercel items, we use those next
-        else if input.VERCEL_ARTIFACTS_TOKEN.is_some() && input.VERCEL_ARTIFACTS_OWNER.is_some() {
+        } else if input.VERCEL_ARTIFACTS_TOKEN.is_some() && input.VERCEL_ARTIFACTS_OWNER.is_some() {
             Output {
                 team_id: input.VERCEL_ARTIFACTS_OWNER,
                 team_slug: input.TURBO_TEAM, /* this may or may not be Some, but if it is we can
                                               * pass it along too */
                 token: input.VERCEL_ARTIFACTS_TOKEN,
+                token_origin: Some(CredentialOrigin::EnvironmentVariable(
+                    "VERCEL_ARTIFACTS_TOKEN",
+                )),
             }
-        }
-        // from this point below, there's no token we can do anything with
-        // ------------------------------------------------
-        else {
+        } else {
             Output {
-                // prefer TURBO_TEAMID to VERCEL_ARTIFACTS_OWNER
                 team_id: input.TURBO_TEAMID.or(input.VERCEL_ARTIFACTS_OWNER),
-                // No alternative source for team_slug so always use TURBO_TEAM
                 team_slug: input.TURBO_TEAM,
                 token: None,
+                token_origin: None,
             }
         }
     }
 }
 
-pub struct OverrideEnvVars<'a> {
+pub(crate) struct OverrideEnvVars<'a> {
     environment: &'a HashMap<OsString, OsString>,
     output: Output,
 }
 
 impl<'a> OverrideEnvVars<'a> {
-    pub fn new(environment: &'a HashMap<OsString, OsString>) -> Result<Self, Error> {
+    pub(crate) fn new(environment: &'a HashMap<OsString, OsString>) -> Result<Self, Error> {
         let input = Input::try_from(environment)?;
         let output = Output::from(input);
 
@@ -144,14 +116,17 @@ impl<'a> OverrideEnvVars<'a> {
     }
 }
 
-impl<'a> ResolvedConfigurationOptions for OverrideEnvVars<'a> {
-    fn get_configuration_options(
-        &self,
-        _existing_config: &ConfigurationOptions,
-    ) -> Result<ConfigurationOptions, Error> {
-        let output = ConfigurationOptions {
+impl<'a> ConfigLayerSource for OverrideEnvVars<'a> {
+    fn layer(&self, _existing_config: &ResolvedConfig) -> Result<ConfigLayer, Error> {
+        let output = ConfigLayer {
             team_id: self.output.team_id.clone(),
-            token: self.output.token.clone().map(Into::into),
+            token: self.output.token.clone().map(|token| {
+                Credential::from(token).with_origin(
+                    self.output
+                        .token_origin
+                        .unwrap_or(CredentialOrigin::Unspecified),
+                )
+            }),
             team_slug: self.output.team_slug.clone(),
             ui: self.ui(),
             ..Default::default()
@@ -170,299 +145,129 @@ mod test {
     const TURBO_TEAM: &str = "valueof:TURBO_TEAM";
     const TURBO_TOKEN: &str = "valueof:TURBO_TOKEN";
 
-    struct TestCase {
-        input: Input,
-        output: Output,
-        reason: &'static str,
+    fn read_layer(vars: &[(&str, &str)]) -> ConfigLayer {
+        let env: HashMap<OsString, OsString> = vars
+            .iter()
+            .map(|(key, value)| ((*key).into(), (*value).into()))
+            .collect();
+        OverrideEnvVars::new(&env)
+            .unwrap()
+            .layer(&ResolvedConfig::default())
+            .unwrap()
     }
 
-    impl TestCase {
-        fn new() -> Self {
-            Self {
-                input: Input::new(),
-                output: Output::new(),
-                reason: "missing",
+    #[test]
+    fn exhaustive_artifact_and_turbo_env_combinations() {
+        for mask in 0u8..32 {
+            let has_turbo_team = (mask & 1) != 0;
+            let has_turbo_teamid = (mask & 2) != 0;
+            let has_turbo_token = (mask & 4) != 0;
+            let has_vercel_owner = (mask & 8) != 0;
+            let has_vercel_token = (mask & 16) != 0;
+
+            let mut vars = Vec::new();
+            if has_turbo_team {
+                vars.push(("turbo_team", TURBO_TEAM));
             }
-        }
+            if has_turbo_teamid {
+                vars.push(("turbo_teamid", TURBO_TEAMID));
+            }
+            if has_turbo_token {
+                vars.push(("turbo_token", TURBO_TOKEN));
+            }
+            if has_vercel_owner {
+                vars.push(("vercel_artifacts_owner", VERCEL_ARTIFACTS_OWNER));
+            }
+            if has_vercel_token {
+                vars.push(("vercel_artifacts_token", VERCEL_ARTIFACTS_TOKEN));
+            }
 
-        fn reason(mut self, reason: &'static str) -> Self {
-            self.reason = reason;
-            self
-        }
+            let layer = read_layer(&vars);
+            let ctx = format!(
+                "mask={mask:#07b} turbo=({has_turbo_team},{has_turbo_teamid},{has_turbo_token}) \
+                 vercel=({has_vercel_owner},{has_vercel_token})"
+            );
 
-        #[allow(non_snake_case)]
-        fn VERCEL_ARTIFACTS_OWNER(mut self) -> Self {
-            self.input.VERCEL_ARTIFACTS_OWNER = Some(VERCEL_ARTIFACTS_OWNER.into());
-            self
-        }
+            let turbo_complete = has_turbo_token && (has_turbo_team || has_turbo_teamid);
+            let vercel_complete = has_vercel_token && has_vercel_owner;
 
-        #[allow(non_snake_case)]
-        fn VERCEL_ARTIFACTS_TOKEN(mut self) -> Self {
-            self.input.VERCEL_ARTIFACTS_TOKEN = Some(VERCEL_ARTIFACTS_TOKEN.into());
-            self
-        }
+            assert_eq!(
+                layer.team_slug.as_deref(),
+                has_turbo_team.then_some(TURBO_TEAM),
+                "{ctx}"
+            );
 
-        #[allow(non_snake_case)]
-        fn TURBO_TEAMID(mut self) -> Self {
-            self.input.TURBO_TEAMID = Some(TURBO_TEAMID.into());
-            self
-        }
-
-        #[allow(non_snake_case)]
-        fn TURBO_TEAM(mut self) -> Self {
-            self.input.TURBO_TEAM = Some(TURBO_TEAM.into());
-            self
-        }
-
-        #[allow(non_snake_case)]
-        fn TURBO_TOKEN(mut self) -> Self {
-            self.input.TURBO_TOKEN = Some(TURBO_TOKEN.into());
-            self
-        }
-
-        fn team_id(mut self, value: &str) -> Self {
-            self.output.team_id = Some(value.into());
-            self
-        }
-
-        fn team_slug(mut self, value: &str) -> Self {
-            self.output.team_slug = Some(value.into());
-            self
-        }
-
-        fn token(mut self, value: &str) -> Self {
-            self.output.token = Some(value.into());
-            self
+            let token = layer
+                .token
+                .as_ref()
+                .map(|cred| (cred.expose(), cred.origin()));
+            match (turbo_complete, vercel_complete) {
+                (true, _) => {
+                    assert_eq!(
+                        token,
+                        Some((
+                            TURBO_TOKEN,
+                            CredentialOrigin::EnvironmentVariable("TURBO_TOKEN")
+                        )),
+                        "{ctx}"
+                    );
+                    assert_eq!(
+                        layer.team_id.as_deref(),
+                        has_turbo_teamid.then_some(TURBO_TEAMID),
+                        "{ctx}"
+                    );
+                }
+                (false, true) => {
+                    assert_eq!(
+                        token,
+                        Some((
+                            VERCEL_ARTIFACTS_TOKEN,
+                            CredentialOrigin::EnvironmentVariable("VERCEL_ARTIFACTS_TOKEN"),
+                        )),
+                        "{ctx}"
+                    );
+                    assert_eq!(
+                        layer.team_id.as_deref(),
+                        Some(VERCEL_ARTIFACTS_OWNER),
+                        "{ctx}"
+                    );
+                }
+                (false, false) => {
+                    assert_eq!(token, None, "{ctx}");
+                    let expected_team_id = if has_turbo_teamid {
+                        Some(TURBO_TEAMID)
+                    } else if has_vercel_owner {
+                        Some(VERCEL_ARTIFACTS_OWNER)
+                    } else {
+                        None
+                    };
+                    assert_eq!(layer.team_id.as_deref(), expected_team_id, "{ctx}");
+                }
+            }
         }
     }
 
     #[test]
-    fn test_all_the_combos() {
-        let cases: &[TestCase] = &[
-            //
-            // Get nothing back
-            // ------------------------------
-            TestCase::new().reason("no env vars set"),
-            TestCase::new()
-                .reason("just VERCEL_ARTIFACTS_TOKEN")
-                .VERCEL_ARTIFACTS_TOKEN(),
-            TestCase::new().reason("just TURBO_TOKEN").TURBO_TOKEN(),
-            //
-            // When 3rd Party Wins with all three
-            // ------------------------------
-            TestCase::new()
-                .reason("we can use all of TURBO_TEAM, TURBO_TEAMID, and TURBO_TOKEN")
-                .TURBO_TEAM()
-                .TURBO_TEAMID()
-                .TURBO_TOKEN()
-                .team_id(TURBO_TEAMID)
-                .team_slug(TURBO_TEAM)
-                .token(TURBO_TOKEN),
-            TestCase::new()
-                .reason("if we have a 3rd party trifecta, that wins, even against a Vercel Pair")
-                .TURBO_TEAM()
-                .TURBO_TEAMID()
-                .TURBO_TOKEN()
-                .VERCEL_ARTIFACTS_OWNER()
-                .VERCEL_ARTIFACTS_TOKEN()
-                .team_id(TURBO_TEAMID)
-                .team_slug(TURBO_TEAM)
-                .token(TURBO_TOKEN),
-            TestCase::new()
-                .reason("a 3rd party trifecta wins against a partial Vercel (just artifacts token)")
-                .TURBO_TEAM()
-                .TURBO_TEAMID()
-                .TURBO_TOKEN()
-                .VERCEL_ARTIFACTS_TOKEN()
-                .team_id(TURBO_TEAMID)
-                .team_slug(TURBO_TEAM)
-                .token(TURBO_TOKEN),
-            TestCase::new()
-                .reason("a 3rd party trifecta wins against a partial Vercel (just artifacts owner)")
-                .TURBO_TEAM()
-                .TURBO_TEAMID()
-                .TURBO_TOKEN()
-                .VERCEL_ARTIFACTS_OWNER()
-                .team_id(TURBO_TEAMID)
-                .team_slug(TURBO_TEAM)
-                .token(TURBO_TOKEN),
-            //
-            // When 3rd Party Wins with team_slug
-            // ------------------------------
-            TestCase::new()
-                .reason("golden path for 3rd party, not deployed on Vercel")
-                .TURBO_TEAM()
-                .TURBO_TOKEN()
-                .team_slug(TURBO_TEAM)
-                .token(TURBO_TOKEN),
-            TestCase::new()
-                .reason(
-                    "a TURBO_TEAM+TURBO_TOKEN pair wins against an incomplete Vercel (just \
-                     artifacts token)",
-                )
-                .TURBO_TEAM()
-                .TURBO_TOKEN()
-                .VERCEL_ARTIFACTS_TOKEN() // disregarded
-                .team_slug(TURBO_TEAM)
-                .token(TURBO_TOKEN),
-            TestCase::new()
-                .reason("golden path for 3rd party, deployed on Vercel")
-                .TURBO_TEAM()
-                .TURBO_TOKEN()
-                .VERCEL_ARTIFACTS_OWNER() // normally this would map to team_id, but not with a complete 3rd party pair
-                .VERCEL_ARTIFACTS_TOKEN()
-                .team_slug(TURBO_TEAM)
-                .token(TURBO_TOKEN),
-            //
-            // When 3rd Party Wins with team_id
-            // ------------------------------
-            TestCase::new()
-                .reason("if they pass a TURBO_TEAMID and a TURBO_TOKEN, we use them")
-                .TURBO_TEAMID()
-                .TURBO_TOKEN()
-                .team_id(TURBO_TEAMID)
-                .token(TURBO_TOKEN),
-            TestCase::new()
-                .reason("a TURBO_TEAMID+TURBO_TOKEN pair will also win against a Vercel pair")
-                .TURBO_TEAMID()
-                .TURBO_TOKEN()
-                .VERCEL_ARTIFACTS_OWNER()
-                .VERCEL_ARTIFACTS_TOKEN()
-                .team_id(TURBO_TEAMID)
-                .token(TURBO_TOKEN),
-            TestCase::new()
-                .reason(
-                    "a TURBO_TEAMID+TURBO_TOKEN pair wins against an incomplete Vercel (just \
-                     artifacts token)",
-                )
-                .TURBO_TEAMID()
-                .TURBO_TOKEN()
-                .VERCEL_ARTIFACTS_TOKEN()
-                .team_id(TURBO_TEAMID)
-                .token(TURBO_TOKEN),
-            //
-            // When Vercel Wins
-            // ------------------------------
-            TestCase::new()
-                .reason("golden path on Vercel zero config")
-                .VERCEL_ARTIFACTS_OWNER()
-                .VERCEL_ARTIFACTS_TOKEN()
-                .team_id(VERCEL_ARTIFACTS_OWNER)
-                .token(VERCEL_ARTIFACTS_TOKEN),
-            TestCase::new()
-                .reason("Vercel wins: disregard just TURBO_TOKEN")
-                .TURBO_TOKEN()
-                .VERCEL_ARTIFACTS_OWNER()
-                .VERCEL_ARTIFACTS_TOKEN()
-                .team_id(VERCEL_ARTIFACTS_OWNER)
-                .token(VERCEL_ARTIFACTS_TOKEN),
-            TestCase::new()
-                .reason("Vercel wins: TURBO_TEAM can join in the fun if it wants")
-                .TURBO_TEAM()
-                .VERCEL_ARTIFACTS_OWNER()
-                .VERCEL_ARTIFACTS_TOKEN()
-                .team_id(VERCEL_ARTIFACTS_OWNER)
-                .team_slug(TURBO_TEAM)
-                .token(VERCEL_ARTIFACTS_TOKEN),
-            TestCase::new()
-                .reason("Vercel wins: disregard just TURBO_TEAMID")
-                .TURBO_TEAMID()
-                .VERCEL_ARTIFACTS_OWNER()
-                .VERCEL_ARTIFACTS_TOKEN()
-                .team_id(VERCEL_ARTIFACTS_OWNER)
-                .token(VERCEL_ARTIFACTS_TOKEN),
-            TestCase::new()
-                .reason("Vercel wins if TURBO_TOKEN is missing")
-                .TURBO_TEAM()
-                .TURBO_TEAMID()
-                .VERCEL_ARTIFACTS_OWNER()
-                .VERCEL_ARTIFACTS_TOKEN()
-                .team_id(VERCEL_ARTIFACTS_OWNER)
-                .team_slug(TURBO_TEAM)
-                .token(VERCEL_ARTIFACTS_TOKEN),
-            //
-            // Just get a team_id
-            // ------------------------------
-            TestCase::new()
-                .reason("just VERCEL_ARTIFACTS_OWNER")
-                .VERCEL_ARTIFACTS_OWNER()
-                .team_id(VERCEL_ARTIFACTS_OWNER),
-            TestCase::new()
-                .reason("just TURBO_TEAMID")
-                .TURBO_TEAMID()
-                .team_id(TURBO_TEAMID),
-            //
-            // Just get a team_slug
-            // ------------------------------
-            TestCase::new()
-                .reason("just TURBO_TEAM")
-                .TURBO_TEAM()
-                .team_slug(TURBO_TEAM),
-            //
-            // just team_slug and team_id
-            // ------------------------------
-            TestCase::new()
-                .reason("if we just have TURBO_TEAM+TURBO_TEAMID, that's ok")
-                .TURBO_TEAM()
-                .TURBO_TEAMID()
-                .team_slug(TURBO_TEAM)
-                .team_id(TURBO_TEAMID),
-            //
-            // just set team_id and team_slug
-            // ------------------------------
-            TestCase::new()
-                .reason("if we just have a TURBO_TEAM and TURBO_TEAMID we can use them both")
-                .TURBO_TEAM()
-                .TURBO_TEAMID()
-                .team_id(TURBO_TEAMID)
-                .team_slug(TURBO_TEAM),
-        ];
-
-        for case in cases {
-            let mut env: HashMap<OsString, OsString> = HashMap::new();
-
-            if let Some(value) = &case.input.TURBO_TEAM {
-                env.insert("turbo_team".into(), value.into());
-            }
-            if let Some(value) = &case.input.TURBO_TEAMID {
-                env.insert("turbo_teamid".into(), value.into());
-            }
-            if let Some(value) = &case.input.TURBO_TOKEN {
-                env.insert("turbo_token".into(), value.into());
-            }
-            if let Some(value) = &case.input.VERCEL_ARTIFACTS_OWNER {
-                env.insert("vercel_artifacts_owner".into(), value.into());
-            }
-            if let Some(value) = &case.input.VERCEL_ARTIFACTS_TOKEN {
-                env.insert("vercel_artifacts_token".into(), value.into());
-            }
-
-            let actual_input = Input::try_from(&env).unwrap();
-            assert_eq!(case.input, actual_input);
-
-            let config = OverrideEnvVars::new(&env).unwrap();
-            let reason = case.reason;
-
-            assert_eq!(case.output.team_id, config.output.team_id, "{reason}");
-            assert_eq!(case.output.team_slug, config.output.team_slug, "{reason}");
-            assert_eq!(case.output.token, config.output.token, "{reason}");
+    fn ui_mode_respects_ci_precedence_and_no_color_fallback() {
+        for (vars, expected) in [
+            (&[][..], None),
+            (&[("no_color", "")][..], None),
+            (&[("no_color", "1")][..], Some(UIMode::Stream)),
+            (&[("no_color", "yes")][..], Some(UIMode::Stream)),
+            (&[("ci", "true")][..], Some(UIMode::Stream)),
+            (&[("ci", "1")][..], Some(UIMode::Stream)),
+            (&[("ci", "false")][..], None),
+            (&[("ci", "0")][..], None),
+            (&[("ci", "")][..], None),
+            (&[("ci", "maybe")][..], None),
+            (&[("ci", "false"), ("no_color", "1")][..], None),
+            (&[("ci", "0"), ("no_color", "1")][..], None),
+            (
+                &[("ci", "true"), ("no_color", "")][..],
+                Some(UIMode::Stream),
+            ),
+        ] {
+            assert_eq!(read_layer(vars).ui, expected, "vars={vars:?}");
         }
-    }
-
-    #[test]
-    fn test_ui_mode() {
-        let ui = |vars: &[(&str, &str)]| {
-            let env: HashMap<OsString, OsString> = vars
-                .iter()
-                .map(|(key, value)| ((*key).into(), (*value).into()))
-                .collect();
-            OverrideEnvVars::new(&env).unwrap().ui()
-        };
-
-        assert_eq!(ui(&[]), None);
-        assert_eq!(ui(&[("no_color", "1")]), Some(UIMode::Stream));
-        assert_eq!(ui(&[("no_color", "yes")]), Some(UIMode::Stream));
-        assert_eq!(ui(&[("no_color", "")]), None);
-        assert_eq!(ui(&[("ci", "true")]), Some(UIMode::Stream));
     }
 }

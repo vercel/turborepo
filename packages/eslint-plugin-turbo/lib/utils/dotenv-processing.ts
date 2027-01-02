@@ -1,5 +1,5 @@
 import path from "node:path";
-import { readRegularFile } from "@turbo/utils";
+import { readRegularFile } from "@turbo/utils/regular-file";
 import { parse } from "dotenv";
 
 interface DotEnvConfig {

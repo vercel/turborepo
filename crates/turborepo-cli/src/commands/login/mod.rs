@@ -7,14 +7,20 @@ use turborepo_auth::{
     sso_login as auth_sso_login,
 };
 use turborepo_secret::SecretString;
-use turborepo_telemetry::events::command::{CommandEventBuilder, LoginMethod};
+use turborepo_telemetry::events::{
+    EventBuilder,
+    command::{CommandEventBuilder, LoginMethod},
+};
 
-use crate::commands::CommandBase;
+use crate::{
+    cli::{CliCommand, Error as CliError},
+    commands::ConfigCtx,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("Failed to read user input. {0}")]
-    UserInput(#[from] dialoguer::Error),
+    UserInput(#[from] turbopath::IoError),
     #[error(transparent)]
     Config(#[from] crate::config::Error),
     #[error(transparent)]
@@ -24,15 +30,54 @@ pub enum Error {
     #[error("The provided credentials do not have cache access. Please double check them.")]
     NoCacheAccess,
     #[error(transparent)]
-    Io(#[from] std::io::Error),
+    Io(turbopath::IoError),
     #[error(transparent)]
     SerdeJson(#[from] serde_json::Error),
     #[error(transparent)]
     TurboJsonParse(#[from] turborepo_turbo_json::parser::BiomeParseError),
 }
 
-pub async fn login(
-    base: &mut CommandBase,
+/// Logs in to the current Turborepo session.
+pub(crate) struct Login {
+    pub sso_team: Option<String>,
+    pub force: bool,
+    pub manual: bool,
+}
+
+/// The test-run early return or the configuration the login command reads.
+pub(crate) enum LoginContext {
+    TestRun,
+    Config(Box<ConfigCtx>),
+}
+
+impl CliCommand for Login {
+    type Context = LoginContext;
+    const NAME: &'static str = "login";
+
+    async fn run(self, context: LoginContext, event: CommandEventBuilder) -> Result<i32, CliError> {
+        let base = match context {
+            LoginContext::TestRun => {
+                turborepo_stdio::stdoutln!("Login test run successful");
+                return Ok(0);
+            }
+            LoginContext::Config(base) => *base,
+        };
+        event.track_ui_mode(base.ui_mode());
+        let event_child = event.child();
+        login(
+            &base,
+            event_child,
+            self.sso_team.as_deref(),
+            self.force,
+            self.manual,
+        )
+        .await?;
+        Ok(0)
+    }
+}
+
+pub(crate) async fn login(
+    base: &ConfigCtx,
     telemetry: CommandEventBuilder,
     sso_team: Option<&str>,
     force: bool,
@@ -56,18 +101,18 @@ pub async fn login(
     }
 }
 
-async fn sso_login(base: &mut CommandBase, sso_team: &str, force: bool) -> Result<(), Error> {
+async fn sso_login(base: &ConfigCtx, sso_team: &str, force: bool) -> Result<(), Error> {
     let api_client: APIClient = base.api_client()?;
     let color_config = base.color_config;
-    let login_url_config = base.opts.api_client_opts.login_url.to_string();
-    let login_url_source = base.opts.api_client_opts.login_url_source;
-    let api_url_source = base.opts.api_client_opts.api_url_source;
-    let sso_login_callback_port = base.opts.api_client_opts.sso_login_callback_port;
+    let login_url_config = base.api_client_opts().login_url.to_string();
+    let login_url_source = base.api_client_opts().login_url_source;
+    let api_url_source = base.api_client_opts().api_url_source;
+    let sso_login_callback_port = base.api_client_opts().sso_login_callback_port;
     let options = LoginOptions {
-        existing_token: base.opts.api_client_opts.token.as_ref(),
+        existing_token: base.api_client_opts().token.as_ref(),
         sso_team: Some(sso_team),
-        linked_team_id: base.opts.api_client_opts.team_id.as_deref(),
-        linked_team_slug: base.opts.api_client_opts.team_slug.as_deref(),
+        linked_team_id: base.api_client_opts().team_id.as_deref(),
+        linked_team_slug: base.api_client_opts().team_slug.as_deref(),
         force,
         login_url_source,
         api_url_source,
@@ -84,15 +129,15 @@ async fn sso_login(base: &mut CommandBase, sso_team: &str, force: bool) -> Resul
     write_token(token, token_set.as_ref())
 }
 
-async fn login_no_sso(base: &mut CommandBase, force: bool) -> Result<(), Error> {
+async fn login_no_sso(base: &ConfigCtx, force: bool) -> Result<(), Error> {
     let api_client: APIClient = base.api_client()?;
     let color_config = base.color_config;
-    let login_url_config = base.opts.api_client_opts.login_url.to_string();
-    let login_url_source = base.opts.api_client_opts.login_url_source;
-    let api_url_source = base.opts.api_client_opts.api_url_source;
-    let existing_token = base.opts.api_client_opts.token.as_ref();
-    let linked_team_id = base.opts.api_client_opts.team_id.as_deref();
-    let linked_team_slug = base.opts.api_client_opts.team_slug.as_deref();
+    let login_url_config = base.api_client_opts().login_url.to_string();
+    let login_url_source = base.api_client_opts().login_url_source;
+    let api_url_source = base.api_client_opts().api_url_source;
+    let existing_token = base.api_client_opts().token.as_ref();
+    let linked_team_id = base.api_client_opts().team_id.as_deref();
+    let linked_team_slug = base.api_client_opts().team_slug.as_deref();
 
     let options = LoginOptions {
         existing_token,

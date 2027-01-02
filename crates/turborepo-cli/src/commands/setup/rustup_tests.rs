@@ -13,8 +13,6 @@ pub(super) const FLAGS: &str =
 const CHECK: &[&str] = &["--check", "--tools-only"];
 pub(super) const TOOLCHAIN: &str = "[toolchain]\nchannel = \"stable\"\nprofile = \"minimal\"\n";
 
-// Official-shaped channel manifest for this host's minimal profile, plus a
-// target-independent rust-src.
 fn manifest(version: &str) -> String {
     let mut text = format!(
         "manifest-version = \"2\"\ndate = \"2026-10-01\"\n[profiles]\nminimal = [\"rustc\", \
@@ -247,8 +245,6 @@ fn locked_rust_setup_is_private_atomic_repeatable_and_reinstallable() {
     let cargo = fs::read_to_string(current.bin.join("cargo")).unwrap();
     let toolchain = format!("toolchains/1.99.0-{}/bin/cargo", triple());
     assert!(cargo.contains(&format!("exec {}", current.launched("rust", &toolchain))));
-    // Never execute the installer or create a toolchain in the caller's home.
-    // Only the producer's private, external setup receipt may be written.
     assert!(!repo.owned.root().join("installer-ran").exists());
     assert!(!repo.owned.home().join(".cargo").exists());
     assert!(!repo.owned.home().join(".rustup").exists());
@@ -257,7 +253,10 @@ fn locked_rust_setup_is_private_atomic_repeatable_and_reinstallable() {
         .map(|entry| entry.unwrap().file_name())
         .collect();
     home_entries.sort();
-    assert_eq!(home_entries, ["cargo", "envs", "repos", "tmp", "trees"]);
+    assert_eq!(
+        home_entries,
+        [".publish-lock", "cargo", "envs", "repos", "tmp", "trees"]
+    );
     let repos: Vec<_> = fs::read_dir(repo.owned.home().join("repos"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -279,7 +278,6 @@ fn locked_rust_setup_is_private_atomic_repeatable_and_reinstallable() {
     );
     let env = current.bin.parent().unwrap().file_name().unwrap();
     assert_eq!(receipt["env"], env.to_str().unwrap());
-    // Exactly one private multicall rustup install, without a lock rewrite.
     let install = "rustup|toolchain install 1.99.0 --no-self-update --profile minimal";
     assert_eq!(repo.calls(), [install]);
     assert_eq!(
@@ -287,13 +285,10 @@ fn locked_rust_setup_is_private_atomic_repeatable_and_reinstallable() {
         lock
     );
 
-    // Force re-verifies a healthy tree without running rustup again.
     let manifest = repo.manifest().unwrap();
     let force = &["--frozen", "--tools-only", "--force"];
     assert_eq!(repo.run(&upstream, force).unwrap(), 0);
     assert_eq!(repo.calls(), [install]);
-    // Damaged trees need fresh rustup bytes and a fresh bootstrap; a failed
-    // one keeps the record.
     turborepo_setup::test_support::damage(&current.tree("rust").join(&toolchain), "damaged");
     let rustup = current
         .tools
@@ -313,7 +308,6 @@ fn locked_rust_setup_is_private_atomic_repeatable_and_reinstallable() {
     assert!(repo.run(&corrupt, force).is_err());
     assert_eq!(repo.manifest().unwrap(), manifest);
     assert_eq!(repo.calls().len(), 1);
-    // Clean repair: the same lock and environment, and a fresh rustup run.
     assert_eq!(repo.run(&upstream, force).unwrap(), 0);
     assert_eq!(repo.calls(), [install, install]);
     assert_eq!(repo.manifest().unwrap(), manifest);
@@ -331,8 +325,6 @@ fn managed_run_activates_locked_rust_in_cargo_repositories_by_policy() {
     assert!(home.join("toolchains").is_dir(), "{env:?}");
     let cargo_home = repo.cargo_home();
     assert_eq!(std::path::Path::new(&env["CARGO_HOME"]), cargo_home);
-    // Like setup, a Rust skip policy ignores rust-toolchain.toml, so the locked
-    // selection is drift rather than an activation.
     let skip = r#"{"futureFlags":{"experimentalSetup":true,"experimentalCargoWorkspaces":true},"setup":{"rust":{"tools":"skip"}}}"#;
     fs::write(repo.owned.root().join("turbo.json"), skip).unwrap();
     let error = run_overrides(&repo.owned).unwrap_err();
@@ -376,7 +368,6 @@ fn toolchain_files_need_the_cargo_flag() {
     let disabled = Repo::new(ENABLED);
     disabled.lock();
     let upstream = disabled.upstream(false);
-    // Ignored declarations make the committed Rust selections stale.
     assert!(disabled.run(&upstream, FROZEN).is_err());
     fs::remove_file(disabled.owned.root().join("turbo.lock")).unwrap();
     let error = disabled
@@ -384,7 +375,6 @@ fn toolchain_files_need_the_cargo_flag() {
         .unwrap_err();
     assert!(error.to_string().contains("a native Node declaration"));
     assert_eq!(upstream.hits(), 0);
-    // Check ignores them the same way, so a Rust lock is drift there too.
     disabled.lock();
     assert!(matches!(
         disabled.run(&upstream, CHECK),
@@ -407,12 +397,10 @@ fn rust_readiness_checks_are_read_only_and_detect_damage() {
     assert_eq!(repo.run(&upstream, FROZEN).unwrap(), 0);
     let manifest = repo.manifest();
     assert_eq!(repo.run(&upstream, CHECK).unwrap(), 0);
-    // No download, rustup run, Cargo home or inventory change.
     assert_eq!((upstream.hits(), repo.calls().len()), (4, 1));
     assert_eq!(repo.manifest(), manifest);
     assert!(!repo.cargo_home().exists());
 
-    // A damaged toolchain file is reported, never repaired.
     let current = Installed::open(&repo.owned).current().unwrap().unwrap();
     turborepo_setup::test_support::damage(&current.bin.join("rustdoc"), "exit 1\n");
     assert!(matches!(
@@ -427,7 +415,6 @@ fn local_setup_creates_targets_and_refreshes_rust_selections() {
     let repo = Repo::new(FLAGS);
     let file = repo.owned.root().join("rust-toolchain.toml");
     let local = &["--tools-only", "--no-frozen"];
-    // A Rust-only plan passes setup's own declaration gate and writes nothing.
     let plan = &["--plan", "--tools-only", "--no-frozen"];
     assert_eq!(repo.run(&repo.resolver("1.99.0"), plan).unwrap(), 0);
     assert!(!repo.owned.root().join("turbo.lock").exists());
@@ -437,7 +424,6 @@ fn local_setup_creates_targets_and_refreshes_rust_selections() {
     let rustup = repo.locked("rustup");
     assert_eq!(rustup.version, "1.29.1");
 
-    // A newer stable exists, but a component edit keeps the locked release.
     let newer = repo.resolver("1.100.0");
     let edited = TOOLCHAIN.replace("minimal\"", "minimal\"\ncomponents = [\"rust-src\"]");
     fs::write(&file, &edited).unwrap();
@@ -448,7 +434,6 @@ fn local_setup_creates_targets_and_refreshes_rust_selections() {
     assert_eq!(repo.locked("rust").options["components"], ["rust-src"]);
     assert_eq!(repo.locked("rustup"), rustup);
 
-    // Frozen setup rejects the stale declaration without writing or installing.
     let lock = fs::read(repo.owned.root().join("turbo.lock")).unwrap();
     fs::write(&file, TOOLCHAIN).unwrap();
     assert!(repo.run(&newer, FROZEN).is_err());
@@ -458,7 +443,6 @@ fn local_setup_creates_targets_and_refreshes_rust_selections() {
     );
     fs::write(&file, &edited).unwrap();
 
-    // Only an explicit refresh moves the floating channel.
     let refresh = &["--tools-only", "--no-frozen", "--update-lock"];
     assert_eq!(repo.run(&newer, refresh).unwrap(), 0);
     assert_eq!(repo.locked("rust").version, "1.100.0");
@@ -484,7 +468,6 @@ fn locked_cargo_dependencies_prefetch_with_the_managed_toolchain_and_home() {
     for flags in [&["--frozen"][..], &["--frozen"], FROZEN] {
         assert_eq!(repo.run(&upstream, flags).unwrap(), 0);
     }
-    // A failed locked fetch passes cargo's exit status through.
     fs::write(root.join("stale"), "").unwrap();
     assert_eq!(repo.run(&upstream, &["--frozen"]).unwrap(), 101);
     let args = fs::read_to_string(root.join("cargo-args")).unwrap();

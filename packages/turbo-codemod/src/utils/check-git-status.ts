@@ -1,6 +1,6 @@
 import picocolors from "picocolors";
 import isGitClean from "is-git-clean";
-import { logger } from "@turbo/utils";
+import * as logger from "@turbo/utils/logger";
 
 export function checkGitStatus({
   directory,

@@ -1,0 +1,122 @@
+#![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
+
+use std::{fs, path::Path};
+
+use crate::common::{git, run_turbo, setup};
+
+fn setup_root_task_fixture(dir: &Path) {
+    setup::setup_integration_test(dir, "basic_monorepo", "npm@10.5.0", false).unwrap();
+
+    let pkg_json = r#"{
+  "name": "monorepo",
+  "scripts": {
+    "something": "echo root-task-executed"
+  },
+  "packageManager": "npm@10.5.0",
+  "workspaces": [
+    "apps/**",
+    "packages/**"
+  ]
+}"#;
+    fs::write(dir.join("package.json"), pkg_json).unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-m", "fix root script", "--quiet"]);
+}
+
+#[test]
+fn test_filter_nonexistent_package_errors() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
+
+    let output = run_turbo(
+        tempdir.path(),
+        &["run", "build", "--filter=foo", "--output-logs", "none"],
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("No package found with name 'foo'"),
+        "expected package not found error: {stderr}"
+    );
+}
+
+#[test]
+fn test_no_filter_includes_root_tasks() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup_root_task_fixture(tempdir.path());
+
+    let output = run_turbo(tempdir.path(), &["run", "something", "--dry=json"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "dry run failed: stdout={stdout}, stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("//#something"),
+        "root task should be in scope without filter: {stdout}"
+    );
+}
+
+#[test]
+fn test_exclude_only_filter_includes_root_tasks() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup_root_task_fixture(tempdir.path());
+
+    let output = run_turbo(
+        tempdir.path(),
+        &["run", "something", "--filter=!my-app", "--dry=json"],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "dry run failed: stdout={stdout}, stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("//#something"),
+        "root task should be in scope with exclude-only filter: {stdout}"
+    );
+}
+
+#[test]
+fn test_exclude_root_filter_excludes_root_tasks() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup_root_task_fixture(tempdir.path());
+
+    let output = run_turbo(
+        tempdir.path(),
+        &["run", "something", "--filter=!//", "--dry=json"],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "dry run failed: stdout={stdout}, stderr={stderr}"
+    );
+    assert!(
+        !stdout.contains("//#something"),
+        "root task should NOT be in scope when root is explicitly excluded: {stdout}"
+    );
+}
+
+#[test]
+fn test_include_filter_excludes_root_tasks() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup_root_task_fixture(tempdir.path());
+
+    let output = run_turbo(
+        tempdir.path(),
+        &["run", "something", "--filter=my-app", "--dry=json"],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "dry run failed: stdout={stdout}, stderr={stderr}"
+    );
+    assert!(
+        !stdout.contains("//#something"),
+        "root task should NOT be in scope with include-only filter: {stdout}"
+    );
+}

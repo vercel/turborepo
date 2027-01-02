@@ -17,7 +17,6 @@ use std::{
 use dashmap::DashMap;
 pub use global_hash::*;
 pub use plan::*;
-use rayon::prelude::*;
 use serde::Serialize;
 use thiserror::Error;
 use tracing::debug;
@@ -26,12 +25,12 @@ use turbopath::{
     RelativeUnixPathBuf,
 };
 use turborepo_cache::CacheHitMetadata;
-use turborepo_engine::TaskNode;
 use turborepo_env::{BySource, DetailedMap, EnvironmentVariableMap, WildcardMapCache};
 use turborepo_frameworks::{Framework, Slug as FrameworkSlug, infer_framework};
 use turborepo_hash::{FileHashes, TaskHashable, TurboHash};
 use turborepo_repository::package_graph::{PackageGraph, PackageName, PackageTaskContext};
-use turborepo_scm::{OidHash, RepoGitIndex, SCM};
+use turborepo_scm::{OidHash, SCM};
+use turborepo_task_graph::TaskNode;
 use turborepo_task_id::TaskId;
 use turborepo_telemetry::events::task::PackageTaskEventBuilder;
 use turborepo_types::{
@@ -124,21 +123,13 @@ fn validate_task_context(
 }
 
 impl PackageInputsHashes {
-    #[tracing::instrument(skip(
-        all_tasks,
-        package_graph,
-        task_definitions,
-        repo_root,
-        scm,
-        pre_built_index
-    ))]
+    #[tracing::instrument(skip(all_tasks, package_graph, task_definitions, repo_root, scm))]
     pub fn calculate_file_hashes<'a, T>(
         scm: &SCM,
         all_tasks: impl Iterator<Item = &'a TaskNode>,
         package_graph: &PackageGraph,
         task_definitions: &HashMap<TaskId<'static>, T>,
         repo_root: &AbsoluteSystemPath,
-        pre_built_index: Option<&RepoGitIndex>,
         needs_expanded_hashes: bool,
     ) -> Result<PackageInputsHashes, Error>
     where
@@ -151,16 +142,6 @@ impl PackageInputsHashes {
             });
         }
         tracing::trace!(scm_manual=%scm.is_manual(), "scm running in {} mode", if scm.is_manual() { "manual" } else { "git" });
-
-        // Use the pre-built index if provided, otherwise build one on the spot.
-        let owned_index;
-        let repo_index = match pre_built_index {
-            Some(idx) => Some(idx),
-            None => {
-                owned_index = scm.build_repo_index(package_graph.len());
-                owned_index.as_ref()
-            }
-        };
 
         struct TaskInfo<'b> {
             task_id: TaskId<'static>,
@@ -218,68 +199,54 @@ impl PackageInputsHashes {
         );
         drop(collect_span);
 
-        // Phase 2: Compute file hashes in parallel across unique keys. The
-        // summary hash of each `FileHashes` is computed here too, once per
-        // unique key, so distribution below never re-hashes for the many
-        // tasks that share a key.
-        // EMFILE (too many open files) errors are handled via retry-with-backoff
-        // in the globwalk and hash_objects layers, so we can safely parallelize
-        // all keys on rayon without worrying about fd exhaustion.
         let hash_span = tracing::info_span!("hash_unique_inputs").entered();
-        // A task's file hashes paired with the key they hash to.
         type FileHashesAndKey = (Arc<FileHashes<OidHash>>, String);
-        let file_hash_results: Vec<Result<FileHashesAndKey, Error>> = unique_keys
-            .into_par_iter()
-            .map(|(package_path, effective_inputs)| {
-                let inputs = effective_inputs.declared;
-                let mut file_hashes = if !inputs.eager {
-                    Arc::new(FileHashes(Vec::new()))
-                } else {
-                    let all_globs: Vec<_> = inputs.all_globs().collect();
-                    let mut hashes = scm.get_package_file_hashes(
-                        repo_root,
-                        &package_path,
-                        &all_globs,
-                        inputs.default,
-                        None,
-                        repo_index,
-                    )?;
-                    if let Some(authored) = inputs.explicit_override_globs() {
-                        hashes.extend(scm.get_explicit_input_file_hashes(
+        let file_hash_results: Vec<FileHashesAndKey> =
+            turborepo_scm::parallel::flat_par_try_map_init(
+                &unique_keys,
+                || (),
+                |_, (package_path, effective_inputs)| {
+                    let inputs = effective_inputs.declared;
+                    let mut file_hashes = if !inputs.eager {
+                        Arc::new(FileHashes(Vec::new()))
+                    } else {
+                        let all_globs: Vec<_> = inputs.all_globs().collect();
+                        let mut hashes = scm.get_package_file_hashes(
                             repo_root,
-                            &package_path,
-                            authored,
-                            repo_index,
-                        )?);
+                            package_path,
+                            &all_globs,
+                            inputs.default,
+                            None,
+                        )?;
+                        if let Some(authored) = inputs.explicit_override_globs() {
+                            hashes.extend(scm.get_explicit_input_file_hashes(
+                                repo_root,
+                                package_path,
+                                authored,
+                            )?);
+                        }
+                        let mut hashes: Vec<_> = hashes.into_iter().collect();
+                        hashes.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+                        Arc::new(FileHashes(hashes))
+                    };
+                    let tracked_outputs = scm.get_tracked_output_hashes(
+                        repo_root,
+                        package_path,
+                        &effective_inputs.tracked_outputs.inclusions,
+                        &effective_inputs.tracked_outputs.exclusions,
+                    )?;
+                    if !tracked_outputs.is_empty() {
+                        file_hashes = combine_file_hashes(
+                            &file_hashes,
+                            &FileHashes(tracked_outputs.into_iter().collect()),
+                        );
                     }
-                    let mut hashes: Vec<_> = hashes.into_iter().collect();
-                    hashes.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-                    Arc::new(FileHashes(hashes))
-                };
-                let tracked_outputs = scm.get_tracked_output_hashes(
-                    repo_root,
-                    &package_path,
-                    &effective_inputs.tracked_outputs.inclusions,
-                    &effective_inputs.tracked_outputs.exclusions,
-                    repo_index,
-                )?;
-                if !tracked_outputs.is_empty() {
-                    file_hashes = combine_file_hashes(
-                        &file_hashes,
-                        &FileHashes(tracked_outputs.into_iter().collect()),
-                    );
-                }
-                let hash = file_hashes.as_ref().hash();
-                Ok((file_hashes, hash))
-            })
-            .collect();
-
-        let file_hash_results: Vec<FileHashesAndKey> = file_hash_results
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()?;
+                    let hash = file_hashes.as_ref().hash();
+                    Ok::<_, Error>((file_hashes, hash))
+                },
+            )?;
         drop(hash_span);
 
-        // Phase 3: Distribute shared results to individual tasks.
         let _span = tracing::info_span!("distribute_task_file_hashes").entered();
         let mut hashes = HashMap::with_capacity(task_infos.len());
         let mut expanded_hashes = if needs_expanded_hashes {
@@ -377,7 +344,6 @@ pub struct TaskHashRequest<'a, 'context, 'dep, T> {
 pub struct DeferredHashInputs<'a> {
     pub scm: &'a SCM,
     pub repo_root: &'a AbsoluteSystemPath,
-    pub repo_index: Option<&'a RepoGitIndex>,
     pub dependency_output_hashes: Option<Arc<FileHashes<OidHash>>>,
     pub dependency_output_producers: &'a HashSet<TaskId<'static>>,
 }
@@ -392,18 +358,9 @@ pub struct TaskHasher<'a> {
     global_hashes: &'a GlobalHashes,
     repository_root: &'a AbsoluteSystemPath,
     task_hash_tracker: TaskHashTracker,
-    /// Builtin pass-through env vars matched against the environment once at
-    /// construction; the set is invariant for the lifetime of the hasher.
     builtin_pass_through_env: EnvironmentVariableMap,
-    /// Memoized wildcard matches so tasks sharing the same `env` or
-    /// `passThroughEnv` patterns don't recompile regexes and rescan the
-    /// environment.
     wildcard_cache: WildcardMapCache,
     external_deps_hash_cache: HashMap<String, String>,
-    /// Memoized framework inference keyed by package name. Inference scans
-    /// every known framework's dependency matchers against the package's
-    /// external declarations, and the result is identical for every task in
-    /// the package, so compute it once per package instead of once per task.
     framework_cache: DashMap<String, Option<&'static Framework>>,
 }
 
@@ -535,7 +492,6 @@ impl<'a> TaskHasher<'a> {
         let DeferredHashInputs {
             scm,
             repo_root,
-            repo_index,
             dependency_output_hashes,
             dependency_output_producers,
         } = inputs;
@@ -558,7 +514,6 @@ impl<'a> TaskHasher<'a> {
                     package_path,
                     &task_definition.inputs().jit_globs,
                     task_definition.inputs().jit_default,
-                    repo_index,
                 )
             })
             .transpose()?;
@@ -598,9 +553,6 @@ impl<'a> TaskHasher<'a> {
         package_context: &PackageTaskContext<'_>,
     ) -> Result<(), Error> {
         self.validate_package_context(task_id, package_context)?;
-        // Report the same framework and inferred env vars that the hash will
-        // include once it is computed at execution time, so a dry run doesn't
-        // hide them.
         let framework = self.infer_framework(task_id, package_context);
         let env_vars = self.calculate_env_vars(task_id, task_definition, framework)?;
         self.task_hash_tracker.insert_hash(
@@ -612,11 +564,6 @@ impl<'a> TaskHasher<'a> {
         Ok(())
     }
 
-    /// Infers the framework of a task's package, if framework inference is
-    /// enabled. The result only depends on the package's external
-    /// declarations, so it's memoized per package and shared by all of the
-    /// package's tasks. A racing recompute between `get` and `insert`
-    /// produces the same value, so it's harmless.
     fn infer_framework(
         &self,
         task_id: &TaskId<'static>,
@@ -692,10 +639,6 @@ impl<'a> TaskHasher<'a> {
         let hashable_env_pairs = env_vars.all.to_hashable();
 
         let package_dir = package_context.directory().to_unix();
-        // We wrap in an Option to mimic Go's serialization of nullable values
-        // and retain the existing bytes for every context located at the
-        // repository directory, including aggregate Cargo task namespaces.
-        // Task identity was independently validated against the context.
         let optional_package_dir = (!package_dir.is_empty()).then_some(package_dir);
 
         let task_hashable = TaskHashable {
@@ -716,7 +659,10 @@ impl<'a> TaskHasher<'a> {
                 Some(TaskCommandOverride::Argv(argv)) => argv.as_slice(),
                 _ => &[],
             },
-            command_opt_out: matches!(task_definition.command(), Some(TaskCommandOverride::OptOut)),
+            command_opt_out: matches!(
+                task_definition.command(),
+                Some(TaskCommandOverride::OptOut | TaskCommandOverride::Aggregate)
+            ),
             experimental_ci: task_definition.experimental_ci(),
             added_args: task_definition.added_args(),
         };
@@ -762,10 +708,6 @@ impl<'a> TaskHasher<'a> {
                 }
             }
 
-            // `globalEnv` exclusions opt every package out of the inferred
-            // variables they match. They only filter inference: a variable the
-            // task lists in its own `env` stays in its hash, as it does in a
-            // package without a detected framework.
             computed_wildcards.extend(
                 self.global_env_patterns
                     .iter()
@@ -807,15 +749,6 @@ impl<'a> TaskHasher<'a> {
         }
     }
 
-    /// Gets the hashes of a task's dependencies. Because the visitor
-    /// receives the nodes in topological order, we know that all of
-    /// the dependencies have been processed before the current task.
-    ///
-    /// # Arguments
-    ///
-    /// * `dependency_set`: The dependencies of the current task
-    ///
-    /// returns: Result<Vec<String, Global>, Error>
     fn calculate_dependency_hashes(
         &self,
         dependency_set: &[&TaskNode],
@@ -904,37 +837,18 @@ pub fn get_internal_deps_hash(
     scm: &SCM,
     root: &AbsoluteSystemPath,
     package_dirs: Vec<&AnchoredSystemPath>,
-    pre_built_index: Option<&RepoGitIndex>,
 ) -> Result<String, Error> {
     if package_dirs.is_empty() {
         return Ok("".into());
     }
 
-    let owned_index;
-    let repo_index = match pre_built_index {
-        Some(idx) => Some(idx),
-        None => {
-            owned_index = scm.build_repo_index(package_dirs.len());
-            owned_index.as_ref()
-        }
-    };
-
-    let mut file_hashes = package_dirs
-        .into_par_iter()
-        .map(|package_dir| {
-            let hashes = scm.get_package_file_hashes::<&str>(
-                root,
-                package_dir,
-                &[],
-                false,
-                None,
-                repo_index,
-            )?;
+    let per_package = turborepo_scm::parallel::flat_par_try_map_init(
+        &package_dirs,
+        || (),
+        |_, &package_dir| {
+            let hashes =
+                scm.get_package_file_hashes::<&str>(root, package_dir, &[], false, None)?;
             let package_prefix = package_dir.to_unix();
-            // Package-relative paths repeat across root dependencies, so the key
-            // carries the package directory. Colliding keys would drop one
-            // dependency's files from the aggregate. The repository root has no
-            // directory, so its keys stay as they are.
             hashes
                 .into_iter()
                 .map(|(path, hash)| {
@@ -946,15 +860,14 @@ pub fn get_internal_deps_hash(
                     Ok((key, hash))
                 })
                 .collect::<Result<Vec<_>, Error>>()
-        })
-        .reduce(
-            || Ok(Vec::new()),
-            |acc, hashes| {
-                let mut acc = acc?;
-                acc.extend(hashes?);
-                Ok(acc)
-            },
-        )?;
+        },
+    )?;
+
+    let total_files: usize = per_package.iter().map(Vec::len).sum();
+    let mut file_hashes = Vec::with_capacity(total_files);
+    for hashes in per_package {
+        file_hashes.extend(hashes);
+    }
 
     file_hashes.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
     Ok(FileHashes(file_hashes).try_hash()?)
@@ -966,9 +879,8 @@ pub fn file_hashes_for_inputs<S: AsRef<str>>(
     package_path: &AnchoredSystemPath,
     globs: &[S],
     default: bool,
-    repo_index: Option<&RepoGitIndex>,
 ) -> Result<Arc<FileHashes<OidHash>>, Error> {
-    scm.get_package_file_hashes(repo_root, package_path, globs, default, None, repo_index)
+    scm.get_package_file_hashes(repo_root, package_path, globs, default, None)
         .map(|h| {
             let mut v: Vec<_> = h.into_iter().collect();
             v.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
@@ -1057,7 +969,6 @@ impl TaskHashTracker {
                 .package_task_env_vars
                 .insert(task_id.clone(), env_vars);
             if let Some(framework) = framework_slug {
-                // Only pay for one extra clone when framework inference is active.
                 state
                     .package_task_framework
                     .insert(task_id.clone(), framework);
@@ -1136,9 +1047,6 @@ impl TaskHashTracker {
     }
 }
 
-// Implement HashTrackerInfo for TaskHashTracker to allow use with
-// turborepo-run-summary. The trait is defined in turborepo-types to enable
-// proper dependency direction (task-hash doesn't depend on run-summary).
 impl HashTrackerInfo for TaskHashTracker {
     fn hash(&self, task_id: &TaskId) -> Option<Arc<str>> {
         TaskHashTracker::hash(self, task_id)
@@ -1193,8 +1101,8 @@ mod test {
     use serde_json::json;
     use tempfile::tempdir;
     use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
+    use turborepo_cargo as cargo;
     use turborepo_repository::{
-        cargo,
         external_resolution::{
             ExternalPackageIdentity, ExternalResolutionData, ExternalResolutionDomain,
             PackageResolution, ResolutionCompleteness,
@@ -1203,8 +1111,8 @@ mod test {
         package_json::PackageJson,
         relationships::{DependencyKind, Relationship},
         toolchain::{
-            DiscoverPackagesFuture, DiscoveredPackage, DiscoveredPackages, RepositoryContributor,
-            ToolchainId, WorkspaceRoot,
+            DiscoveredPackage, DiscoveredPackages, RepositoryContributor, ToolchainId,
+            WorkspaceRoot,
         },
     };
     use turborepo_types::TaskDefinition;
@@ -1215,6 +1123,8 @@ mod test {
     mod dependency_outputs;
     #[path = "internal_deps_hash_test.rs"]
     mod internal_deps_hash;
+    #[path = "invariants_test.rs"]
+    mod invariants;
     #[path = "jit_inputs_test.rs"]
     mod jit_inputs;
     #[path = "structured_inputs_test.rs"]
@@ -1257,42 +1167,22 @@ mod test {
             .create_with_contents(serde_json::to_string(&json!({ "name": "other" })).unwrap())
             .unwrap();
 
-        PackageGraph::builder(repo_root, PackageJson::from_value(root_json).unwrap())
+        turborepo_javascript::graph_builder(repo_root, PackageJson::from_value(root_json).unwrap())
             .build()
             .await
             .unwrap()
     }
 
-    /// A monorepo with a Next.js package `web` and a plain package `other`.
     async fn nextjs_graph_at(repo_root: &AbsoluteSystemPathBuf) -> PackageGraph {
         use turborepo_repository::{
-            discovery::{DiscoveryResponse, PackageDiscovery},
-            package_manager::PackageManager,
+            package_manager::JsPackageManager, test_support::StaticPackageDiscovery,
         };
 
-        struct InjectedDiscovery;
-        impl PackageDiscovery for InjectedDiscovery {
-            async fn discover_packages(
-                &self,
-            ) -> Result<DiscoveryResponse, turborepo_repository::discovery::Error> {
-                Ok(DiscoveryResponse {
-                    package_manager: PackageManager::Npm,
-                    workspaces: vec![],
-                })
-            }
-
-            async fn discover_packages_blocking(
-                &self,
-            ) -> Result<DiscoveryResponse, turborepo_repository::discovery::Error> {
-                self.discover_packages().await
-            }
-        }
-
-        PackageGraph::builder(
+        turborepo_javascript::graph_builder(
             repo_root,
             PackageJson::from_value(json!({ "name": "root" })).unwrap(),
         )
-        .with_package_discovery(InjectedDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
         .with_package_jsons(Some(HashMap::from([
             (
                 repo_root.join_components(&["apps", "web", "package.json"]),
@@ -1349,7 +1239,6 @@ mod test {
                 &[],
             );
             let mut facts = HashMap::new();
-            // The graph's own external fingerprints are used by final monorepo hashes.
             hasher.set_external_deps_hash_cache(external_hashes.clone());
             for (package, id) in [("web", &task_id), ("other", &other_task_id)] {
                 let task_facts = hasher
@@ -1360,7 +1249,11 @@ mod test {
                             .package_task_context(&PackageName::from(package))
                             .unwrap(),
                         &[],
-                        PackageTaskEventBuilder::new(package, "build"),
+                        PackageTaskEventBuilder::new(
+                            package,
+                            "build",
+                            turborepo_telemetry::Telemetry::default(),
+                        ),
                     )
                     .unwrap();
                 facts.insert(package, task_facts);
@@ -1420,8 +1313,6 @@ mod test {
         );
         assert!(strict_env.get("UNRELATED_VALUE").is_none());
         assert!(disabled_projection.all.is_empty());
-        // NEXT_* is built-in pass-through even without framework inference;
-        // unlike the tracked projection, pass-through does not enter the hash.
         assert_eq!(
             disabled_env.get("NEXT_PUBLIC_MESSAGE").map(String::as_str),
             Some("first")
@@ -1446,8 +1337,6 @@ mod test {
 
         let task_id = TaskId::new("web", "codegen").into_owned();
         let other_task_id = TaskId::new("other", "codegen").into_owned();
-        // Opting out of NEXT_PUBLIC_* does not opt out of the skew protection
-        // conditional, so VERCEL_DEPLOYMENT_ID stays in the hash.
         let definition = TaskDefinition {
             env: vec!["!NEXT_PUBLIC_*".to_string()],
             ..Default::default()
@@ -1497,7 +1386,11 @@ mod test {
                             &definition,
                             &context,
                             &[],
-                            PackageTaskEventBuilder::new(package, "codegen"),
+                            PackageTaskEventBuilder::new(
+                                package,
+                                "codegen",
+                                turborepo_telemetry::Telemetry::default(),
+                            ),
                         )
                         .unwrap();
                 }
@@ -1543,8 +1436,6 @@ mod test {
 
         let task_id = TaskId::new("web", "build").into_owned();
         let other_task_id = TaskId::new("other", "build").into_owned();
-        // Opt out of inferred NEXT_PUBLIC_* globally, but declare one of them
-        // explicitly on the task.
         let global_env_patterns = vec!["!NEXT_PUBLIC_*".to_string()];
         let definition = TaskDefinition {
             env: vec!["NEXT_PUBLIC_API_URL".to_string()],
@@ -1593,7 +1484,11 @@ mod test {
                             &definition,
                             &context,
                             &[],
-                            PackageTaskEventBuilder::new(package, "build"),
+                            PackageTaskEventBuilder::new(
+                                package,
+                                "build",
+                                turborepo_telemetry::Telemetry::default(),
+                            ),
                         )
                         .unwrap();
                     hashes.insert(package, facts.hash);
@@ -1613,10 +1508,7 @@ mod test {
         let (_, _, deferred_env_vars, _) = calculate("preview", true);
 
         assert_eq!(framework.unwrap().as_str(), "nextjs");
-        // The global exclusion still opts the package out of inference...
         assert!(env_vars.by_source.matching.is_empty());
-        // ...but the variable the task declares stays in its hash, exactly as
-        // it does in a package without a detected framework.
         for projection in [&env_vars, &other_env_vars, &deferred_env_vars] {
             assert_eq!(
                 projection.all.to_hashable(),
@@ -1648,66 +1540,70 @@ mod test {
             ToolchainId::RUST
         }
 
-        fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-            Box::pin(async move {
-                let crate_name = "cargo-app".to_string();
-                let workspace_name = "cargo-workspace".to_string();
-                let compiler = ExternalPackageIdentity::new("rustc", FIXTURE_RUSTC_VERSION);
-                let packages = vec![
-                    DiscoveredPackage::package(
-                        Some(crate_name.clone()),
-                        self.repo_root
-                            .join_components(&["crates", "app", "Cargo.toml"]),
-                    )
-                    .with_native_relationships(Vec::new()),
-                    DiscoveredPackage::aggregate(
-                        workspace_name.clone(),
-                        self.repo_root.join_component("Cargo.toml"),
-                    )
-                    .with_native_relationships(vec![Relationship::internal(
-                        crate_name.clone(),
-                        DependencyKind::Production,
-                    )]),
-                ];
-                let resolution = ExternalResolutionDomain::new(
-                    cargo::RESOLUTION_DOMAIN.clone(),
-                    ToolchainId::RUST,
-                    AnchoredSystemPathBuf::default(),
-                    [crate_name.clone(), workspace_name.clone()],
-                    [AnchoredSystemPathBuf::from_raw("Cargo.lock").unwrap()],
-                    ExternalResolutionData::Resolved {
-                        completeness: ResolutionCompleteness::Complete,
-                        packages: vec![
-                            PackageResolution::new(crate_name, [compiler.clone()]),
-                            PackageResolution::new(workspace_name, [compiler]),
-                        ],
-                    },
-                );
-                Ok(DiscoveredPackages::new(
-                    packages,
-                    vec![WorkspaceRoot::new("cargo", self.repo_root.clone())],
+        fn discover_packages(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackages,
+            turborepo_repository::toolchain::Error,
+        > {
+            let crate_name = "cargo-app".to_string();
+            let workspace_name = "cargo-workspace".to_string();
+            let compiler = ExternalPackageIdentity::new("rustc", FIXTURE_RUSTC_VERSION);
+            let packages = vec![
+                DiscoveredPackage::package(
+                    Some(crate_name.clone()),
+                    self.repo_root
+                        .join_components(&["crates", "app", "Cargo.toml"]),
                 )
-                .with_external_resolution(resolution))
-            })
+                .with_native_relationships(Vec::new()),
+                DiscoveredPackage::aggregate(
+                    workspace_name.clone(),
+                    self.repo_root.join_component("Cargo.toml"),
+                )
+                .with_native_relationships(vec![Relationship::internal(
+                    crate_name.clone(),
+                    DependencyKind::Production,
+                )]),
+            ];
+            let resolution = ExternalResolutionDomain::new(
+                cargo::RESOLUTION_DOMAIN.clone(),
+                ToolchainId::RUST,
+                AnchoredSystemPathBuf::default(),
+                [crate_name.clone(), workspace_name.clone()],
+                [AnchoredSystemPathBuf::try_from("Cargo.lock").unwrap()],
+                ExternalResolutionData::Resolved {
+                    completeness: ResolutionCompleteness::Complete,
+                    packages: vec![
+                        PackageResolution::new(crate_name, [compiler.clone()]),
+                        PackageResolution::new(workspace_name, [compiler]),
+                    ],
+                },
+            );
+            Ok(DiscoveredPackages::new(
+                packages,
+                vec![WorkspaceRoot::new("cargo", self.repo_root.clone())],
+            )
+            .with_external_resolution(resolution))
         }
 
         fn discover_package_scopes(
             &self,
-        ) -> turborepo_repository::toolchain::DiscoverPackageScopesFuture<'_> {
-            Box::pin(async move {
-                let output = self.discover_packages().await?;
-                Ok(
-                    turborepo_repository::toolchain::DiscoveredPackageScopes::from_full_observation(
-                        output.packages(),
-                        output.workspace_roots(),
-                    ),
-                )
-            })
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackageScopes,
+            turborepo_repository::toolchain::Error,
+        > {
+            let output = self.discover_packages()?;
+            Ok(
+                turborepo_repository::toolchain::DiscoveredPackageScopes::from_full_observation(
+                    output.packages(),
+                    output.workspace_roots(),
+                ),
+            )
         }
     }
 
     async fn cargo_graph(repo_root: &AbsoluteSystemPathBuf) -> PackageGraph {
-        PackageGraph::builder_optional(repo_root, None)
+        turborepo_javascript::graph_builder_optional(repo_root, None)
             .with_package_jsons(Some(HashMap::new()))
             .with_contributor(Arc::new(CargoFixtureContributor {
                 repo_root: repo_root.clone(),
@@ -1726,37 +1622,38 @@ mod test {
             ToolchainId::PYTHON
         }
 
-        fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-            Box::pin(async move {
-                Ok(DiscoveredPackages::new(
-                    vec![
-                        DiscoveredPackage::package(
-                            Some("py-app".to_string()),
-                            self.repo_root.join_components(&[
-                                "packages",
-                                "py-app",
-                                "pyproject.toml",
-                            ]),
-                        )
-                        .with_native_relationships(Vec::new()),
-                    ],
-                    vec![WorkspaceRoot::new("uv", self.repo_root.clone())],
-                ))
-            })
+        fn discover_packages(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackages,
+            turborepo_repository::toolchain::Error,
+        > {
+            Ok(DiscoveredPackages::new(
+                vec![
+                    DiscoveredPackage::package(
+                        Some("py-app".to_string()),
+                        self.repo_root
+                            .join_components(&["packages", "py-app", "pyproject.toml"]),
+                    )
+                    .with_native_relationships(Vec::new()),
+                ],
+                vec![WorkspaceRoot::new("uv", self.repo_root.clone())],
+            ))
         }
 
         fn discover_package_scopes(
             &self,
-        ) -> turborepo_repository::toolchain::DiscoverPackageScopesFuture<'_> {
-            Box::pin(async move {
-                let output = self.discover_packages().await?;
-                Ok(
-                    turborepo_repository::toolchain::DiscoveredPackageScopes::from_full_observation(
-                        output.packages(),
-                        output.workspace_roots(),
-                    ),
-                )
-            })
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackageScopes,
+            turborepo_repository::toolchain::Error,
+        > {
+            let output = self.discover_packages()?;
+            Ok(
+                turborepo_repository::toolchain::DiscoveredPackageScopes::from_full_observation(
+                    output.packages(),
+                    output.workspace_roots(),
+                ),
+            )
         }
     }
 
@@ -1801,7 +1698,11 @@ mod test {
                 &definition,
                 &graph.package_task_context(&package).unwrap(),
                 &[],
-                PackageTaskEventBuilder::new(package.as_str(), "build"),
+                PackageTaskEventBuilder::new(
+                    package.as_str(),
+                    "build",
+                    turborepo_telemetry::Telemetry::default(),
+                ),
             )
             .unwrap()
             .hash
@@ -1819,7 +1720,11 @@ mod test {
                 &definition,
                 &graph.package_task_context(&package).unwrap(),
                 &[],
-                PackageTaskEventBuilder::new(package.as_str(), "build"),
+                PackageTaskEventBuilder::new(
+                    package.as_str(),
+                    "build",
+                    turborepo_telemetry::Telemetry::default(),
+                ),
             )
             .unwrap()
             .hash
@@ -1829,7 +1734,7 @@ mod test {
     async fn uv_virtual_environment_hashes_but_python_selector_is_projected() {
         let tmp = tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
-        let graph = PackageGraph::builder_optional(&root, None)
+        let graph = turborepo_javascript::graph_builder_optional(&root, None)
             .with_package_jsons(Some(HashMap::new()))
             .with_contributor(Arc::new(UvFixtureContributor {
                 repo_root: root.clone(),
@@ -1842,7 +1747,7 @@ mod test {
             .package_task_context(&PackageName::from("py-app"))
             .unwrap();
         let definition = TaskDefinition {
-            env: turborepo_repository::uv::HASHED_ENV_VARS
+            env: turborepo_uv::HASHED_ENV_VARS
                 .iter()
                 .map(|name| (*name).to_string())
                 .collect(),
@@ -1866,7 +1771,11 @@ mod test {
                     &definition,
                     &package,
                     &[],
-                    PackageTaskEventBuilder::new("py-app", "build"),
+                    PackageTaskEventBuilder::new(
+                        "py-app",
+                        "build",
+                        turborepo_telemetry::Telemetry::default(),
+                    ),
                 )
                 .unwrap();
             (facts.hash, facts.env)
@@ -1906,7 +1815,7 @@ mod test {
             .package_task_context(&PackageName::from("cargo-app"))
             .unwrap();
         let definition = TaskDefinition {
-            env: turborepo_repository::cargo::HASHED_ENV_VARS
+            env: turborepo_cargo::HASHED_ENV_VARS
                 .iter()
                 .map(|name| (*name).to_string())
                 .collect(),
@@ -1926,7 +1835,11 @@ mod test {
                     &definition,
                     &context,
                     &[],
-                    PackageTaskEventBuilder::new("cargo-app", "build"),
+                    PackageTaskEventBuilder::new(
+                        "cargo-app",
+                        "build",
+                        turborepo_telemetry::Telemetry::default(),
+                    ),
                 )
                 .unwrap();
             (facts.hash, facts.env, env)
@@ -1972,7 +1885,11 @@ mod test {
                         &definition,
                         &context,
                         &[],
-                        PackageTaskEventBuilder::new("cargo-app", "build"),
+                        PackageTaskEventBuilder::new(
+                            "cargo-app",
+                            "build",
+                            turborepo_telemetry::Telemetry::default()
+                        ),
                     )
                     .unwrap()
                     .env
@@ -1990,9 +1907,6 @@ mod test {
         let unshared = javascript_graph(&root).await;
         let legacy_hash = context_hash(&unshared, PackageName::Root, true);
         let shared = cargo_graph(&root).await;
-        // Both contexts use the same directory, task name, empty file hash,
-        // definition, and global hash. Ignore external resolution here to prove
-        // that log identity alone distinguishes them.
         let root_hash = context_hash(&shared, PackageName::Root, true);
         let aggregate_hash = context_hash(&shared, PackageName::from("cargo-workspace"), true);
         assert_ne!(root_hash, aggregate_hash);
@@ -2024,7 +1938,11 @@ mod test {
                 &definition,
                 &package_context,
                 &[],
-                PackageTaskEventBuilder::new("app", "build"),
+                PackageTaskEventBuilder::new(
+                    "app",
+                    "build",
+                    turborepo_telemetry::Telemetry::default(),
+                ),
             )
             .unwrap();
         assert!(!package_facts.hash.is_empty());
@@ -2039,7 +1957,11 @@ mod test {
                 &definition,
                 &graph.package_task_context(&PackageName::Root).unwrap(),
                 &[],
-                PackageTaskEventBuilder::new("app", "build"),
+                PackageTaskEventBuilder::new(
+                    "app",
+                    "build",
+                    turborepo_telemetry::Telemetry::default(),
+                ),
             )
             .unwrap_err();
         assert!(matches!(mismatch, Error::TaskPackageMismatch { .. }));
@@ -2050,7 +1972,11 @@ mod test {
                 &definition,
                 &package_context,
                 &[],
-                PackageTaskEventBuilder::new("app", "build"),
+                PackageTaskEventBuilder::new(
+                    "app",
+                    "build",
+                    turborepo_telemetry::Telemetry::default(),
+                ),
             )
             .unwrap_err();
         assert!(
@@ -2079,7 +2005,11 @@ mod test {
                 &definition,
                 &context,
                 &[],
-                PackageTaskEventBuilder::new("app", "build"),
+                PackageTaskEventBuilder::new(
+                    "app",
+                    "build",
+                    turborepo_telemetry::Telemetry::default(),
+                ),
             )
             .unwrap();
 
@@ -2126,7 +2056,11 @@ mod test {
                 &definition,
                 &foreign_context,
                 &[],
-                PackageTaskEventBuilder::new("app", "build"),
+                PackageTaskEventBuilder::new(
+                    "app",
+                    "build",
+                    turborepo_telemetry::Telemetry::default(),
+                ),
             )
             .unwrap_err();
         assert!(matches!(
@@ -2141,12 +2075,15 @@ mod test {
                     task_definition: &definition,
                     package_context: &foreign_context,
                     dependency_set: &[],
-                    telemetry: PackageTaskEventBuilder::new("app", "build"),
+                    telemetry: PackageTaskEventBuilder::new(
+                        "app",
+                        "build",
+                        turborepo_telemetry::Telemetry::default(),
+                    ),
                 },
                 DeferredHashInputs {
                     scm: &SCM::new(&second_root),
                     repo_root: &second_root,
-                    repo_index: None,
                     dependency_output_hashes: None,
                     dependency_output_producers: &HashSet::new(),
                 },
@@ -2180,7 +2117,6 @@ mod test {
             &graph,
             &definitions,
             &repo_root,
-            None,
             true,
         )
         .unwrap();
@@ -2209,7 +2145,6 @@ mod test {
             &graph,
             &definitions,
             &other_root,
-            None,
             false,
         )
         .unwrap_err();
@@ -2234,6 +2169,7 @@ mod test {
             !graph
                 .package_task_context(&PackageName::Root)
                 .unwrap()
+                .task_contract()
                 .is_package_json_scope()
         );
         let task_id = TaskId::new("//", "build");
@@ -2246,7 +2182,6 @@ mod test {
             &graph,
             &definitions,
             &repo_root,
-            None,
             false,
         )
         .unwrap();
@@ -2344,8 +2279,6 @@ mod test {
         let cargo_cache = compute_external_deps_hashes(&cargo_graph).unwrap();
         let external_hash = "bef1fc07e0fccabe";
         let app_task_hash = "24cf5aae0bca8de3";
-        // The root and aggregate share a directory, so their log inclusions
-        // intentionally invalidate the old shared-path task hashes.
         let workspace_task_hash = "97ed96a33f7e0058";
         assert_eq!(
             cargo_cache,
@@ -2377,8 +2310,6 @@ mod test {
 
     #[test]
     fn test_hash_tracker_is_send_and_sync() {
-        // We need the tracker to implement these traits as multiple tasks will query
-        // and write to it
         fn assert_send<T: Send>() {}
         fn assert_sync<T: Sync>() {}
         assert_send::<TaskHashTracker>();
@@ -2415,7 +2346,6 @@ mod test {
             None,
         );
 
-        // Multiple concurrent reads should not deadlock or panic with RwLock
         std::thread::scope(|s| {
             for _ in 0..8 {
                 let tracker = &tracker;
@@ -2434,7 +2364,7 @@ mod test {
     fn a_finished_task_records_its_cache_hit_and_expanded_outputs() {
         let tracker = TaskHashTracker::default();
         let task_id: TaskId<'static> = TaskId::new("pkg", "build");
-        let outputs = vec![AnchoredSystemPathBuf::from_raw("dist").unwrap()];
+        let outputs = vec![AnchoredSystemPathBuf::try_from("dist").unwrap()];
 
         tracker.record_cache(
             task_id.clone(),
@@ -2490,13 +2420,10 @@ mod test {
     fn test_hash_tracker_concurrent_read_write() {
         let tracker = TaskHashTracker::new(HashMap::new());
 
-        // Pre-create owned task IDs to avoid lifetime issues with TaskId borrows
         let task_ids: Vec<TaskId<'static>> = (0..50)
             .map(|i| TaskId::new("pkg", &format!("task-{i}")).into_owned())
             .collect();
 
-        // One writer, many readers — verifies RwLock allows concurrent reads
-        // while writes are exclusive, without deadlock.
         std::thread::scope(|s| {
             let tracker = &tracker;
             let task_ids = &task_ids;
@@ -2515,8 +2442,6 @@ mod test {
             for _ in 0..4 {
                 s.spawn(move || {
                     for task_id in task_ids {
-                        // May or may not find the hash depending on timing — that's fine,
-                        // we're testing for absence of panics/deadlocks.
                         let _ = tracker.hash(task_id);
                         let _ = tracker.env_vars(task_id);
                         let _ = tracker.cache_status(task_id);
@@ -2531,7 +2456,6 @@ mod test {
         use turborepo_types::HashTrackerInfo;
 
         let task_id: TaskId<'static> = TaskId::new("pkg", "build");
-        // Sorted by key (the invariant FileHashes requires)
         let file_hashes = FileHashes(vec![
             (
                 RelativeUnixPathBuf::new("package.json").unwrap(),
@@ -2551,7 +2475,6 @@ mod test {
         input_hashes.insert(task_id.clone(), Arc::new(file_hashes));
         let tracker = TaskHashTracker::new(input_hashes);
 
-        // Via concrete method
         let arc_result = tracker.get_expanded_inputs(&task_id);
         assert!(arc_result.is_some());
         let arc_hashes = arc_result.unwrap();
@@ -2562,7 +2485,6 @@ mod test {
             "abc123abc123abc123abc123abc123abc123abc1"
         );
 
-        // Via trait method — returns sorted Vec of (path, String)
         let trait_result: Option<Vec<(RelativeUnixPathBuf, String)>> =
             HashTrackerInfo::expanded_inputs(&tracker, &task_id);
         assert!(trait_result.is_some());
@@ -2573,27 +2495,21 @@ mod test {
             trait_hashes[0].1,
             "def456def456def456def456def456def456def4"
         );
-        // Must be sorted by key
         assert!(
             trait_hashes.windows(2).all(|w| w[0].0 < w[1].0),
             "expanded_inputs should return sorted keys"
         );
 
-        // Missing task returns None
         let missing = TaskId::new("other", "test");
         assert!(tracker.get_expanded_inputs(&missing).is_none());
         assert!(HashTrackerInfo::expanded_inputs(&tracker, &missing).is_none());
     }
 
-    // Regression: expanded_inputs data must contain all entries and be sorted
-    // by key. This captures the invariant that must hold when switching the
-    // return type from BTreeMap to sorted Vec.
     #[test]
     fn test_expanded_inputs_sorted_and_complete() {
         use turborepo_types::HashTrackerInfo;
 
         let task_id: TaskId<'static> = TaskId::new("pkg", "build");
-        // Sorted by key (FileHashes invariant)
         let file_hashes = FileHashes(vec![
             (
                 RelativeUnixPathBuf::new("a/first.ts").unwrap(),
@@ -2620,22 +2536,16 @@ mod test {
         let result = HashTrackerInfo::expanded_inputs(&tracker, &task_id).unwrap();
         assert_eq!(result.len(), 4, "all entries must be present");
 
-        // Entries must be sorted by key
         assert!(
             result.windows(2).all(|w| w[0].0 < w[1].0),
             "expanded_inputs must return keys in sorted order"
         );
 
-        // Verify specific values
         assert_eq!(result[0].0.as_str(), "a/first.ts");
         assert_eq!(result[0].1, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
         assert_eq!(result[3].0.as_str(), "z/last.ts");
         assert_eq!(result[3].1, "dddddddddddddddddddddddddddddddddddddddd");
     }
-
-    /// The linear hash of a pre-sorted closure must be byte-identical to the
-    /// legacy path, which collected a `HashSet` and sorted by
-    /// `(key, version)` before hashing.
 
     #[test]
     fn test_tracker_pre_sized_hashmaps() {
@@ -2646,7 +2556,6 @@ mod test {
         }
         let tracker = TaskHashTracker::new(input_hashes);
 
-        // Insert hashes and verify pre-sizing didn't break anything
         for i in 0..100 {
             let task_id = TaskId::new("pkg", &format!("task-{i}")).into_owned();
             tracker.insert_hash(
@@ -2662,8 +2571,6 @@ mod test {
         }
     }
 
-    // Validates that sort+dedup produces the same result as the previous
-    // HashSet→Vec→sort approach for dependency hash deduplication.
     #[test]
     fn test_sort_dedup_matches_hashset_behavior() {
         let inputs: Vec<Vec<&str>> = vec![
@@ -2675,12 +2582,10 @@ mod test {
         ];
 
         for input in inputs {
-            // New approach: sort + dedup
             let mut sort_dedup: Vec<String> = input.iter().map(|s| s.to_string()).collect();
             sort_dedup.sort_unstable();
             sort_dedup.dedup();
 
-            // Old approach: HashSet → Vec → sort
             let hash_set: HashSet<String> = input.iter().map(|s| s.to_string()).collect();
             let mut hashset_sorted: Vec<String> = hash_set.into_iter().collect();
             hashset_sorted.sort();
@@ -2692,17 +2597,12 @@ mod test {
         }
     }
 
-    /// When `needs_expanded_hashes` is false, `calculate_file_hashes` returns
-    /// an empty `expanded_hashes` map. The tracker must gracefully return
-    /// `None` for any task — not panic — even though the task's collapsed
-    /// hash was computed.
     #[test]
     fn test_expanded_inputs_none_when_not_collected() {
         use turborepo_types::HashTrackerInfo;
 
         let task_id: TaskId<'static> = TaskId::new("pkg", "build");
 
-        // Simulate needs_expanded_hashes=false: tracker has no expanded hashes
         let tracker = TaskHashTracker::new(HashMap::new());
         tracker.insert_hash(
             task_id.clone(),
@@ -2711,9 +2611,7 @@ mod test {
             None,
         );
 
-        // The collapsed hash exists
         assert!(tracker.hash(&task_id).is_some());
-        // But expanded inputs must return None, not panic
         assert!(tracker.get_expanded_inputs(&task_id).is_none());
         assert!(HashTrackerInfo::expanded_inputs(&tracker, &task_id).is_none());
     }
@@ -2741,7 +2639,11 @@ mod test {
                     definition,
                     &context,
                     &[],
-                    PackageTaskEventBuilder::new("app", "build"),
+                    PackageTaskEventBuilder::new(
+                        "app",
+                        "build",
+                        turborepo_telemetry::Telemetry::default(),
+                    ),
                 )
                 .unwrap();
             (facts.hash, facts.env)
@@ -2879,7 +2781,11 @@ mod test {
                 &eager_def,
                 &web_context,
                 &[],
-                PackageTaskEventBuilder::new("web", "build"),
+                PackageTaskEventBuilder::new(
+                    "web",
+                    "build",
+                    turborepo_telemetry::Telemetry::default(),
+                ),
             )
             .unwrap();
         let strict_tracker = strict_hasher.task_hash_tracker();
@@ -2912,7 +2818,11 @@ mod test {
                 &eager_def,
                 &other_context,
                 &[],
-                PackageTaskEventBuilder::new("other", "build"),
+                PackageTaskEventBuilder::new(
+                    "other",
+                    "build",
+                    turborepo_telemetry::Telemetry::default(),
+                ),
             )
             .unwrap();
         assert!(plain_facts.framework.is_none());
@@ -2925,12 +2835,15 @@ mod test {
                     task_definition: &deferred_def,
                     package_context: &web_context,
                     dependency_set: &[],
-                    telemetry: PackageTaskEventBuilder::new("web", "codegen"),
+                    telemetry: PackageTaskEventBuilder::new(
+                        "web",
+                        "codegen",
+                        turborepo_telemetry::Telemetry::default(),
+                    ),
                 },
                 DeferredHashInputs {
                     scm: &SCM::new(&repo_root),
                     repo_root: &repo_root,
-                    repo_index: None,
                     dependency_output_hashes: None,
                     dependency_output_producers: &HashSet::new(),
                 },
@@ -2953,7 +2866,11 @@ mod test {
                 &eager_def,
                 &web_context,
                 &[],
-                PackageTaskEventBuilder::new("web", "build"),
+                PackageTaskEventBuilder::new(
+                    "web",
+                    "build",
+                    turborepo_telemetry::Telemetry::default(),
+                ),
             )
             .unwrap();
         assert_eq!(loose_facts.framework, strict_facts.framework);
@@ -2966,7 +2883,7 @@ mod test {
 
     #[tokio::test]
     async fn hash_plan_compute_and_resolve_surface_task_facts() {
-        use turborepo_engine::{Building, Engine};
+        use turborepo_task_graph::{Building, TaskGraph};
         use turborepo_telemetry::events::generic::GenericEventBuilder;
 
         let tmp = tempdir().unwrap();
@@ -2995,7 +2912,7 @@ mod test {
         };
         let dependent_def = TaskDefinition::default();
 
-        let mut engine: Engine<Building, TaskDefinition> = Engine::new();
+        let mut engine: TaskGraph<Building, TaskDefinition> = TaskGraph::new();
         engine.get_index(&eager_id);
         let deferred_idx = engine.get_index(&deferred_id);
         let dependent_idx = engine.get_index(&dependent_id);
@@ -3039,7 +2956,7 @@ mod test {
 
         let scm = SCM::new(&repo_root);
         let plan = HashPlan::new(hasher, &graph, &scm, EnvMode::Strict);
-        let telemetry = GenericEventBuilder::new();
+        let telemetry = GenericEventBuilder::new(turborepo_telemetry::Telemetry::default());
 
         let mut computed = plan.compute(&engine, &telemetry, false).unwrap();
 

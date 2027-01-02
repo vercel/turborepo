@@ -30,7 +30,6 @@ export function isFolderEmpty(root: string): {
   const conflicts = fs
     .readdirSync(root)
     .filter((file) => !VALID_FILES.includes(file))
-    // Support IntelliJ IDEA-based editors
     .filter((file) => !file.endsWith(".iml"));
 
   return { isEmpty: conflicts.length === 0, conflicts };

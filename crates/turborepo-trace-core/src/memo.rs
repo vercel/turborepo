@@ -143,7 +143,6 @@ mod tests {
         let second = f.finish();
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert_eq!(first, second);
-        // Stored deduplicated.
         assert_eq!(first.missing, [PathBuf::from("/a")]);
         assert_eq!(first.reads, [PathBuf::from("/b")]);
     }
@@ -171,9 +170,6 @@ mod tests {
         );
     }
 
-    /// What a memoized step reports does not depend on whether the caller that
-    /// computed it first had recording paused: every caller gets what its own
-    /// pauses let through.
     #[test]
     fn a_paused_first_caller_keeps_the_observations_for_the_others() {
         let fs = DirCache::with_recording();
@@ -183,8 +179,6 @@ mod tests {
             1
         };
         let listing = [(PathBuf::from("/d"), "**".to_string())];
-        // First asked with all recording paused: nothing reaches that caller, and a
-        // caller that records gets the step's observations.
         let memo: Memo<u32, u32> = Memo::new();
         let f = record::start();
         record::pause(|| memo.get(&fs, &1, compute));
@@ -194,8 +188,6 @@ mod tests {
         let got = f.finish();
         assert_eq!(got.missing, [PathBuf::from("/m")]);
         assert_eq!(got.listings, listing);
-        // First asked with listings paused: the same for the listing, and a later
-        // hit under a listings pause does not report it either.
         let memo: Memo<u32, u32> = Memo::new();
         let f = record::start();
         record::pause_listings(|| memo.get(&fs, &1, compute));

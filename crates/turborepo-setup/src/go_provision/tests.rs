@@ -20,7 +20,6 @@ fn add(builder: &mut tar::Builder<Vec<u8>>, path: &str, mode: u32, data: &[u8]) 
     builder.append(&header, data).unwrap();
 }
 
-// Mirrors the official layout, including a PAX-named non-ASCII test fixture.
 fn archive(gofmt: bool) -> Vec<u8> {
     let mut builder = tar::Builder::new(Vec::new());
     add(
@@ -119,7 +118,6 @@ async fn verified_archive_installs_go_and_gofmt_then_reuses_healthy_trees() {
     assert!(tree.join("src/fmt/print.go").is_file());
     assert!(!tree.join("test").exists());
     assert_eq!(server.requests(), [ROUTE]);
-    // Repeated setup reuses the healthy tree; fresh preparation re-verifies.
     let again = plan.prepare(&store, &desired, &transport, Preparation::IfNeeded);
     assert!(again.await.unwrap().is_none());
     assert_eq!(server.hits(), 1);
@@ -198,7 +196,6 @@ async fn one_mirror_base_serves_the_official_index_and_archive_paths() {
         schema_version: lock::SCHEMA_VERSION,
         tools: BTreeMap::from([("go".into(), tool.unwrap())]),
     });
-    // Planning accepts only the official dl.google.com URL.
     let plan = GoPlan::from_lock(&lock.unwrap(), Platform::LinuxX64Gnu).unwrap();
     let repo = tempfile::tempdir().unwrap();
     let store = TestStore::open(repo.path());
@@ -295,7 +292,6 @@ async fn locks_must_match_the_official_layout_for_qualified_targets() {
             Err(Error::InvalidLock)
         ));
     }
-    // Windows trees promote only on native Windows x64 (see `zip_tests`).
     let windows = plan(document(Platform::WindowsX64, &bytes), Platform::WindowsX64).unwrap();
     let transport = GoTransport::loopback_http_for_tests("http://127.0.0.1:9").unwrap();
     let repo = tempfile::tempdir().unwrap();

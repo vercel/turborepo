@@ -137,7 +137,6 @@ pub fn normalize(v: Value, anchored: bool) -> Value {
     }
 }
 
-/// The parts of one `/`-separated segment of a pattern.
 type Segment = Vec<PatPart>;
 
 fn is_lit(seg: &Segment, text: &str) -> bool {
@@ -151,15 +150,6 @@ fn wild_reason(seg: &Segment) -> Option<Box<str>> {
     })
 }
 
-/// Resolves the `..` segments that follow the first wildcard of a pattern.
-///
-/// A literal segment before the `..` is popped. A segment with a wildcard may
-/// be one segment or several, so after the pop anything from nothing to a path
-/// with a trailing `/` can remain of it: it becomes a wildcard glued to the
-/// next segment (`d/*/../x` is `d/*x`). A further `..` right after that pops
-/// the segment before the wildcard as well (the wildcard may be used up) and
-/// keeps the wildcard, which still covers the paths below the popped segment,
-/// since wildcards cross `/`.
 fn pop_after_wild(parts: Vec<PatPart>) -> Vec<PatPart> {
     let mut segs: Vec<Segment> = vec![Vec::new()];
     for p in &parts {
@@ -193,8 +183,6 @@ fn pop_after_wild(parts: Vec<PatPart>) -> Vec<PatPart> {
     let trailing = matches!(parts.last(), Some(PatPart::Lit(s)) if s.ends_with('/'));
     enum Entry {
         Seg(Segment),
-        /// What remains of a popped wildcard segment: nothing, or a path ending
-        /// in `/`.
         Rest(Box<str>),
     }
     let mut stack: Vec<Entry> = Vec::new();
@@ -242,8 +230,6 @@ fn pop_after_wild(parts: Vec<PatPart>) -> Vec<PatPart> {
     if absolute {
         out.push(PatPart::Lit("/".into()));
     }
-    // Whether the next entry follows without a `/` (the start, or after a glued
-    // wildcard).
     let mut glue = true;
     for e in stack {
         if !glue {
@@ -325,8 +311,6 @@ pub fn basename(v: &Value) -> Option<String> {
     }
 }
 
-/// The extension of one path segment, with the dot (`.json`); `""` for none or
-/// dotfiles.
 fn ext_of(seg: &str) -> String {
     match seg.rfind('.') {
         Some(i) if i > 0 => seg[i..].to_owned(),
@@ -380,7 +364,6 @@ mod tests {
     #[test]
     fn dotdot_after_a_wildcard() {
         let n = |parts: &[Option<&str>]| normalize(pat(parts), true).to_specifier().to_string();
-        // A literal segment after the wildcard is popped as usual.
         assert_eq!(
             n(&[
                 Some("fixtures/"),
@@ -389,7 +372,6 @@ mod tests {
             ]),
             "fixtures/*/.vercel/builders/x"
         );
-        // The wildcard segment itself: one segment or several.
         assert_eq!(
             n(&[Some("fx/"), None, Some("/../sib.json")]),
             "fx/*sib.json"
@@ -398,20 +380,16 @@ mod tests {
             n(&[Some("fx/pre-"), None, Some("/../sib.json")]),
             "fx/*sib.json"
         );
-        // Twice: the segment before the wildcard may go too.
         assert_eq!(n(&[Some("fx/"), None, Some("/../../up.json")]), "*up.json");
         assert_eq!(
             n(&[Some("a/fx/"), None, Some("/../../up.json")]),
             "a/*up.json"
         );
-        // Nothing to pop into: the parent of the anchor.
         assert_eq!(
             n(&[Some("fx/"), None, Some("/../../../up.json")]),
             "../*up.json"
         );
-        // A trailing `..` leaves the wildcard.
         assert_eq!(n(&[Some("fx/"), None, Some("/..")]), "fx/*");
-        // No `..` after the wildcard: unchanged.
         assert_eq!(n(&[Some("a/../fx/"), None, Some("/x.json")]), "fx/*/x.json");
     }
     fn pat(parts: &[Option<&str>]) -> Value {

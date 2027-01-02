@@ -20,8 +20,6 @@ pub fn rel_to(base: &Path, repo: &Path, path: &Path) -> String {
     #[cfg(not(windows))]
     {
         use turborepo_trace_core::os::OsStrExt;
-        // Normalized absolute paths: a component prefix is a byte prefix ending at a
-        // separator.
         let under = |p: &[u8], d: &[u8]| -> Option<usize> {
             if d == b"/" {
                 return p.starts_with(b"/").then_some(1);
@@ -39,8 +37,6 @@ pub fn rel_to(base: &Path, repo: &Path, path: &Path) -> String {
         }
         if let Some(i) = under(pb, base.as_os_str().as_bytes()) {
             let rest = &pb[i.min(pb.len())..];
-            // `components` would drop empty and `.` components: only a clean rest is taken
-            // as is.
             if rest.is_empty()
                 || !rest
                     .split(|&b| b == b'/')
@@ -86,7 +82,6 @@ pub fn without_repo<'a>(repo: &str, text: &'a str) -> std::borrow::Cow<'a, str> 
     }
     let name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '~' | '@');
     let mut out = String::with_capacity(text.len());
-    // Start of the text not yet copied.
     let mut at = 0;
     while let Some(off) = text[at..].find(repo) {
         let i = at + off;
@@ -101,18 +96,15 @@ pub fn without_repo<'a>(repo: &str, text: &'a str) -> std::borrow::Cow<'a, str> 
                 out.push_str(repo);
                 end
             }
-            // `<repo>/a`: the path below the root.
             (Some('/'), Some(c))
                 if !c.is_whitespace() && !matches!(c, '\'' | '"' | ')' | ',' | ';' | ':') =>
             {
                 end + 1
             }
-            // `<repo>2`: another directory.
             (Some(c), _) if name(c) => {
                 out.push_str(repo);
                 end
             }
-            // The root itself.
             _ => {
                 out.push('.');
                 end
@@ -192,7 +184,6 @@ mod tests {
         assert_eq!(abs(Path::new("/r/p"), "../x"), PathBuf::from("/r/x"));
         assert_eq!(join_simple("", "a"), "a");
         assert_eq!(join_simple("p", "a"), "p/a");
-        // The byte fast path agrees with the component walk.
         assert_eq!(rel_to(Path::new("/r"), repo, Path::new("/r/a/b")), "a/b");
         assert_eq!(
             rel_to(Path::new("/r/p"), repo, Path::new("/r/pq/a")),
@@ -234,8 +225,6 @@ mod tests {
             w("'/home/me/repo/a' and \"/home/me/repo/b\""),
             "'a' and \"b\""
         );
-        // Other paths stay: a sibling, a longer path that only contains the root, a
-        // URL.
         assert_eq!(w("/home/me/repo2/a"), "/home/me/repo2/a");
         assert_eq!(w("/x/home/me/repo/a"), "/x/home/me/repo/a");
         assert_eq!(w("file:///home/me/repo/a"), "file:///home/me/repo/a");

@@ -32,11 +32,7 @@ use crate::{
 pub struct RustResolver {
     project: Arc<CargoProject>,
     externals: Externals,
-    /// Files reached through `#[path]`: they own their directory like `mod.rs`
-    /// files.
     path_owned: Mutex<HashSet<PathBuf>>,
-    /// Crates reported as not downloaded (`name@version`), with the file that
-    /// pins each.
     not_downloaded: Mutex<HashMap<String, Vec<PathBuf>>>,
 }
 
@@ -89,7 +85,6 @@ impl RustResolver {
             .map(|s| s.to_os_string())
             .unwrap_or_default();
         let owned = self.is_mod_rs(file);
-        // Directory the declaration is relative to.
         let base_for = |mod_rs: bool| -> PathBuf {
             if by_path && inline.is_empty() {
                 return dir.to_path_buf();
@@ -119,8 +114,6 @@ impl RustResolver {
             let b = base.join(leaf).join("mod.rs");
             cx.fs.is_file(&b).then_some(b)
         };
-        // A file reached through `#[path]` from a file this resolver has not seen
-        // (graph mode) owns its directory too: fall back to the mod-rs rule.
         let found = attempt(owned).or_else(|| (!owned).then(|| attempt(true)).flatten());
         match found {
             Some(p) => {
@@ -152,9 +145,6 @@ impl RustResolver {
         }
     }
 
-    /// An embed, build input or runtime read relative to `base` (a language
-    /// anchor such as the crate root), through the shared asset rules with
-    /// an explicit base directory.
     fn resolve_file(&self, r: &RawRef<'_>, base: &Path, cx: &ResolveCx<'_>) -> Resolution {
         // A lexical normalization would turn `alias/../file` into `file`
         // beside the link instead of beside its destination.
@@ -174,8 +164,6 @@ impl RustResolver {
             let mut linked = false;
             for component in Path::new(s).components() {
                 if component == std::path::Component::ParentDir {
-                    // The parent step discards this path. Its destination is
-                    // still a cache input, even before it becomes a symlink.
                     turborepo_trace_core::record::link(&dir);
                     let real = cx.fs.canonicalize(&dir);
                     for (link, _) in &real.links {
@@ -221,7 +209,6 @@ impl RustResolver {
         cx: &ResolveCx<'_>,
     ) -> Resolution {
         if r.kind == RefKind::Asset {
-            // An anchored path value bound to a name (the shared anchored-asset policy).
             return ASSET_RULES.resolve_anchored_asset(r, spec, base, MissingAsset::Report, cx);
         }
         match spec {
@@ -297,8 +284,6 @@ impl RustResolver {
             .unwrap_or(&dirs[0])
             .clone();
         let mut res = self.resolve_file(r, &dir, cx);
-        // Templates include and extend each other by name: the whole directory is an
-        // input.
         if cx.fs.is_dir(&dir) {
             res.extra.push(ExtraEdge::new(
                 RefKind::Embed,
@@ -328,7 +313,6 @@ impl RustResolver {
 }
 
 impl RustResolver {
-    /// Resolution by base anchor (see [`Resolver::resolve`]).
     fn resolve_base(&self, r: &RawRef<'_>, _from: FileId, cx: &ResolveCx<'_>) -> Resolution {
         match &r.base {
             Base::Language(MOD) | Base::Language(MOD_PATH) => match r.spec.as_literal() {
@@ -343,8 +327,6 @@ impl RustResolver {
                 let Some(root) = self.crate_dir(cx) else {
                     return no_crate(r);
                 };
-                // Resolve the preferred path first so a new file there invalidates
-                // a cached lookup that previously used the legacy src/ fallback.
                 let primary = self.resolve_file(r, &root, cx);
                 if primary
                     .uncertainty
@@ -393,8 +375,6 @@ impl Resolver for RustResolver {
     fn resolve(&self, r: &RawRef<'_>, from: FileId, cx: &ResolveCx<'_>) -> Resolution {
         let res = self.resolve_base(r, from, cx);
         if r.kind == RefKind::SharedLib {
-            // `Library::new`: keep the extractor's cwd/loader-path record for a missing
-            // library.
             return explain_missing(r, res);
         }
         res
@@ -435,9 +415,6 @@ impl Resolver for RustResolver {
                         .with_phase(Phase::Build),
                 );
             }
-            // The toolchain file rustup takes for the package: the nearest at or
-            // above it. It pins the compiler every target of the package is built
-            // with.
             for dir in pkg.dir.ancestors() {
                 if !dir.starts_with(&cx.options.base) {
                     break;
@@ -459,8 +436,6 @@ impl Resolver for RustResolver {
                 }
             }
             for f in &ws.config.files {
-                // Ancestor configs above the trace base still drive source replacement,
-                // but only configs inside it are reported as inputs.
                 if f.starts_with(&cx.options.base) && !f.starts_with(self.project.cargo_home()) {
                     out.push(
                         ExtraEdge::new(
@@ -499,18 +474,12 @@ impl Resolver for RustResolver {
         for d in self.project.crate_deps(&pkg.dir, t.kind) {
             match &d.target {
                 Ok(p) => out.extend(self.dep_edge(&d.key, p, cx)),
-                // A crate that `Cargo.lock` pins but that is not downloaded: the graph store
-                // links the target to the crate's package (`external_identity`) and drops
-                // the record. What the dependency is is decided by `Cargo.toml` and
-                // `Cargo.lock`, which are inputs of the file.
                 Err(why) => out.push(
                     ExtraEdge::new(
                         RefKind::Package,
                         match &d.identity {
                             Some(id) => {
                                 let name = format!("{}@{}", id.name, id.version);
-                                // What pins it: the lockfile, else the manifest that
-                                // declares the requirement.
                                 let ws = self.project.workspace_of(&pkg);
                                 let pin = match (&ws.lock_path, id.version.as_str()) {
                                     (Some(l), v) if v != "*" => l.clone(),
@@ -550,10 +519,6 @@ impl Resolver for RustResolver {
             .clear();
     }
 
-    /// A crate that is locked or required but not downloaded (see
-    /// `file_edges`): the identity its sources would have in `$CARGO_HOME`,
-    /// pinned by `Cargo.lock` or, without a lock entry, by the manifest
-    /// that requires it.
     fn external_identity(&self, name: &str, _fs: &DirCache) -> Option<PackageIdentity> {
         let pins = self
             .not_downloaded
@@ -590,8 +555,6 @@ impl Resolver for RustResolver {
     }
 
     fn package_identity(&self, path: &Path, fs: &DirCache) -> Option<PackageIdentity> {
-        // In the part of the path that is the repository's: a checkout below a
-        // directory called `vendor` is no vendored crate.
         let vendored = fs
             .local(path)
             .components()
@@ -609,10 +572,6 @@ impl Resolver for RustResolver {
                 pins: vec![lock],
             });
         }
-        // No loaded workspace graph links this crate yet (for example when a cached
-        // result is validated before anything was traced): the crate's own
-        // manifest names it, and the caller fills the integrity from
-        // `Cargo.lock`.
         let dir = if fs.is_dir(path) {
             path
         } else {

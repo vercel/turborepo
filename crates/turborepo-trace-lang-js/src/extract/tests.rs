@@ -1,10 +1,7 @@
-//! Recognizer unit tests.
-
 use turborepo_trace_core::UncertaintyKind;
 
 use super::*;
 
-/// Renders refs as `kind spec [flags]`.
 fn refs_in(src: &str, dialect: Dialect) -> Vec<String> {
     let ex = scan(src.as_bytes(), dialect, ScanOptions::default());
     ex.refs
@@ -77,7 +74,6 @@ fn contextual_words_used_as_bindings_do_not_hide_a_load() {
         js("function g() { const yield = require; yield / require('./dep') / 1; }"),
         ["require ./dep"]
     );
-    // A real for-of regex is not a load; the load after it is.
     assert_eq!(
         js("for (const x of /require('nope')/) require('./dep');"),
         ["require ./dep"]
@@ -105,7 +101,6 @@ fn static_imports() {
         js("import a from 'a'\nimport b from 'b';import c from 'c'"),
         ["import a", "import b", "import c"]
     );
-    // Escapes are decoded.
     assert_eq!(js(r"import '\x61\u{62}'"), ["import ab"]);
 }
 
@@ -134,19 +129,14 @@ fn type_only_imports() {
     assert_eq!(ts("import type T from 'a'"), ["import a type_only"]);
     assert_eq!(ts("import type {A, B} from 'a'"), ["import a type_only"]);
     assert_eq!(ts("import type * as ns from 'a'"), ["import a type_only"]);
-    // `type` as a default import name.
     assert_eq!(ts("import type from 'a'"), ["import a"]);
     assert_eq!(ts("import type, {a} from 'a'"), ["import a"]);
     assert_eq!(ts("import type from from 'a'"), ["import a type_only"]);
-    // Inline `type` qualifiers never make the whole import type-only (a
-    // deliberate choice: see the module docs).
     assert_eq!(ts("import {type A} from 'a'"), ["import a"]);
     assert_eq!(ts("import {type A, b} from 'a'"), ["import a"]);
     assert_eq!(ts("import {type as} from 'a'"), ["import a"]);
     assert_eq!(ts("import {type as as as} from 'a'"), ["import a"]);
-    // Flow.
     assert_eq!(js("import typeof T from 'a'"), ["import a type_only"]);
-    // Phase modifiers.
     assert_eq!(js("import defer * as ns from 'a'"), ["import a"]);
     assert_eq!(js("import source x from 'a'"), ["import a"]);
     assert_eq!(js("import source from 'a'"), ["import a"]);
@@ -163,7 +153,6 @@ fn re_exports() {
     assert_eq!(ts("export type * from 'a'"), ["re_export a type_only"]);
     assert_eq!(ts("export type * as T from 'a'"), ["re_export a type_only"]);
     assert_eq!(ts("export {type A} from 'a'"), ["re_export a"]);
-    // Not re-exports.
     assert_eq!(
         js("export {a, b}; export default 'a'; export const x = 'a'"),
         none()
@@ -197,7 +186,6 @@ fn triple_slash_directives() {
     assert_eq!(js("/// just a comment with reference"), none());
     assert_eq!(js("/// <reference path=\"\" />"), none());
     assert_eq!(js("/// <reference path=\"unterminated />"), none());
-    // Span covers the quoted value.
     let src = "/// <reference path=\"./a\" />";
     let ex = scan(src.as_bytes(), Dialect::TS, ScanOptions::default());
     assert_eq!(&src[ex.refs[0].span.range()], "\"./a\"");
@@ -220,7 +208,6 @@ fn dynamic_imports() {
         ts("type T = typeof import('a')"),
         ["dynamic_import a lazy type_only"]
     );
-    // Not dynamic imports.
     assert_eq!(
         js("import.meta.url; x.import('a'); a?.import('b'); import()"),
         none()
@@ -249,7 +236,6 @@ fn requires() {
         js("var a = require('a'), b = require('b')"),
         ["require a", "require b"]
     );
-    // Not requires.
     for src in [
         "obj.require('a')",
         "obj?.require('a')",
@@ -287,7 +273,6 @@ fn optional_requires_in_try() {
         ["require a optional"]
     );
     assert_eq!(js("try {} catch {} require('a')"), ["require a"]);
-    // Only a handler that swallows the error makes the load optional.
     assert_eq!(js("try { require('a') } finally {}"), ["require a"]);
     assert_eq!(
         js("try { require('a') } catch (e) { throw new Error('install a') }"),
@@ -330,7 +315,6 @@ fn computed_specifiers() {
             (RefKind::Require, s("<unknown>"), C, s("...args")),
         ]
     );
-    // The uncertainty span is the argument.
     let src = "x = require( a.b + c )";
     let ex = scan(src.as_bytes(), Dialect::JS, ScanOptions::default());
     let u = ex.refs[0].uncertainty.as_ref().unwrap();
@@ -344,7 +328,6 @@ fn computed_argument_tokens_are_still_scanned() {
         js("require(cond ? require('a') : require('b'))"),
         ["require <unknown>", "require a", "require b"]
     );
-    // The load is the file `require.resolve` finds.
     assert_eq!(
         js("import(`${require.resolve('a')}`)"),
         ["dynamic_import require.resolve('a') lazy", "require a"]
@@ -416,8 +399,6 @@ fn jsx_containers_are_scanned() {
 
 #[test]
 fn js_jsx_heuristic_fallback() {
-    // Flow generic arrow: JSX reading fails, the re-run without JSX finds both
-    // refs.
     let src = "const f = <T>(x: T): T => x;\nimport a from 'a'\nconst b = require('b')";
     assert_eq!(js(src), ["import a", "require b"]);
     let ex = scan(src.as_bytes(), Dialect::JS, ScanOptions::default());
@@ -576,7 +557,6 @@ fn top_level_bindings() {
         bindings("import fs = require('fs')", Dialect::TS),
         ["fs = fs:* (Require)"]
     );
-    // Off by default.
     let ex = scan(b"import fs from 'fs'", Dialect::JS, ScanOptions::default());
     assert!(ex.bindings.is_empty());
 }
@@ -591,8 +571,6 @@ fn call_followed_by_block_is_not_a_method() {
 
 #[test]
 fn typescript_methods_named_require_with_a_return_type() {
-    // A method with a destructured default parameter and a return type is not a
-    // call.
     assert_eq!(
         ts(
             "const o = {\n  require({ enableFallback = true } = {}): Exports {\n    return \
@@ -611,7 +589,6 @@ fn typescript_methods_named_require_with_a_return_type() {
         ),
         none()
     );
-    // Calls followed by a colon stay calls: a ternary branch, a `case` label.
     assert_eq!(ts("const m = c ? require(x) : y;"), ["require <unknown>"]);
     assert_eq!(
         ts("const m = c ? require('./a') : { b: 1 };"),
@@ -620,9 +597,6 @@ fn typescript_methods_named_require_with_a_return_type() {
     assert_eq!(js("({ k: c ? require(x) : y })"), ["require <unknown>"]);
 }
 
-// ---- evaluator, APIs, loaders, type positions ----
-
-/// Renders refs as `kind spec [@cwd] [flags] [{uncertainty}]`.
 fn full(src: &str, dialect: Dialect) -> Vec<String> {
     let ex = scan_named(
         src.as_bytes(),
@@ -661,8 +635,6 @@ fn ft(src: &str) -> Vec<String> {
 
 #[test]
 fn repeated_array_predecessors_stay_bounded() {
-    // `with` makes the value-flow pass decline the file, so the token evaluator's
-    // result is what the scan keeps. A shared array join there is still `lib/x`.
     let small = fj(
         "with (0) {}\nconst a = ['lib', 'x'];\nconst b = a;\nconst c = a;\nrequire(b.join('/') + \
          ':' + c.join('/'));\n",
@@ -685,7 +657,6 @@ fn repeated_array_predecessors_stay_bounded() {
     src.push_str("require(a24.join('/'));\n");
     let got = fj(&src);
     assert_eq!(got.len(), 1, "{got:?}");
-    // The unchecked-flow note is short. An expanded copy of the chain is not.
     assert!(got[0].len() < 400, "{got:?}");
 }
 
@@ -763,22 +734,16 @@ module.exports = (l) => require(path.join(DIR, l + EXT));
             "require ./locales/*.json {partial_specifier: l}",
         ]
     );
-    // TS annotations and multiple declarators.
     assert_eq!(
         ft("const A: string = 'a', B = A + '/b';\nrequire(B)"),
         ["require a/b"]
     );
-    // Function-local constants are the value-flow pass's.
     assert_eq!(
         fj("function f() { const X = './x'; return require(X) }"),
         ["require ./x"]
     );
 }
 
-/// A malformed chain of declarators is walked again from every `const`/`let`/
-/// `var` in it. The file-wide lookahead budget stops the walking and reports
-/// the file as incompletely parsed; the references in the chain are still
-/// found, because the main loop visits every token.
 #[test]
 fn malformed_declaration_chain_spends_a_bounded_lookahead() {
     let mut src = String::from("const a = b,");
@@ -791,10 +756,6 @@ fn malformed_declaration_chain_spends_a_bounded_lookahead() {
     assert_eq!(ex.diagnostics[0].kind, UncertaintyKind::ParseIncomplete);
 }
 
-/// The lookahead charge can land exactly on zero, and every walk after that is
-/// refused. The declarations past that point are not tracked, so the file has
-/// to be reported as incompletely parsed instead of looking fully traced; the
-/// value of the declaration after the chain is the observable.
 #[test]
 fn declarations_past_an_exactly_spent_budget_are_reported() {
     for spacer in 0..8 {
@@ -802,8 +763,6 @@ fn declarations_past_an_exactly_spent_budget_are_reported() {
         for _ in 0..18 {
             src.push_str("x = y const z = w,");
         }
-        // The trailing bytes decide where the chain's walking lands, and one of
-        // these spacings lands it exactly on the budget.
         src.push_str(";\nconst TAIL = './tail';\nrequire(TAIL);\n//");
         src.push_str(&" ".repeat(spacer));
         let ex = scan(src.as_bytes(), Dialect::JS, ScanOptions::default());
@@ -824,7 +783,6 @@ fn declarations_past_an_exactly_spent_budget_are_reported() {
     }
 }
 
-/// The same chain, sized so that quadratic lookahead would take minutes.
 #[test]
 fn malformed_declaration_chain_stays_linear() {
     let mut src = String::from("require('p');\nconst a = b,");
@@ -837,8 +795,6 @@ fn malformed_declaration_chain_stays_linear() {
     assert_eq!(ex.refs.len(), 1);
 }
 
-/// A file that binds many `stat` results to the same kind-only name, sized so
-/// that scanning the whole file once per binding would take minutes.
 #[test]
 fn many_bound_stat_results_stay_linear() {
     let mut src = String::from("import fs from 'fs';\n");
@@ -860,8 +816,6 @@ fn many_bound_stat_results_stay_linear() {
     );
 }
 
-/// One file's answer covers every binding in it, and a binding read for its
-/// contents keeps that one a content read.
 #[test]
 fn each_bound_stat_result_is_classified_on_its_own() {
     let src = "
@@ -911,7 +865,6 @@ fs.writeFileSync('./nope');
             "fs_read ./config.json @cwd {cwd_dependent: './config.json'}",
             "fs_read a.txt",
             "fs_read_dir templates names",
-            // A `stat` whose result is dropped only tells whether the path is there.
             "fs_read /etc/hosts optional names",
         ]
     );
@@ -988,7 +941,6 @@ fork(require.resolve('./child2.js'), ['--x']);
             "require ./child2.js",
         ]
     );
-    // A global Worker (no import), and `new URL` assets anywhere.
     assert_eq!(
         fj(
             "const w = new Worker('./w.js'); const wasm = new URL('./a.wasm', import.meta.url); fetch(new URL(`./img/${n}.png`, import.meta.url)); new URL('https://x.dev', import.meta.url); new URL('./rel', base)"
@@ -1003,7 +955,6 @@ fork(require.resolve('./child2.js'), ['--x']);
 
 #[test]
 fn loaders_aliases_and_shadowing() {
-    // Aliased require: still evaluated, marked.
     assert_eq!(
         fj("const r = require; r('./a'); r('./b' + x)"),
         [
@@ -1011,7 +962,6 @@ fn loaders_aliases_and_shadowing() {
             "require ./b* {aliased_loader: `r` is an alias of `require`}",
         ]
     );
-    // createRequire: plain require semantics.
     assert_eq!(
         fj("import { createRequire } from 'node:module';\nconst req = \
             createRequire(import.meta.url);\nreq('./c');\nreq.resolve('./d')"),
@@ -1024,7 +974,6 @@ fn loaders_aliases_and_shadowing() {
         ),
         ["import module", "require ./e"]
     );
-    // A bundle wrapper shadows `require` for its body only.
     let src = "
 (function (modules) {})({
   1: [function (require, module, exports) { require('./inner'); }, {}],
@@ -1042,12 +991,10 @@ function own(require) { return require('./param') }
              (bundle wrapper?)}",
         ]
     );
-    // Passing `require` as an argument or testing it is not shadowing.
     assert_eq!(
         fj("factory(require, exports); if (require) { require('./x') }"),
         ["require ./x"]
     );
-    // `var require = ...` shadows the rest of the scope.
     assert_eq!(
         fj("function f() { var require = g(); require('./y') } require('./z')"),
         [
@@ -1058,10 +1005,6 @@ function own(require) { return require('./param') }
     );
 }
 
-/// `createRequire(a)` gives a `require` that resolves as a module at `a` would: the
-/// file's own for `import.meta.url` / `__filename` (and any file in its directory), another
-/// place for a known path, and unknown otherwise. Never a reference from the wrong place.
-// rustfmt's `format_strings` would change this item's string literals.
 #[rustfmt::skip]
 #[test]
 fn create_require_searches_from_its_argument() {
@@ -1074,8 +1017,6 @@ fn create_require_searches_from_its_argument() {
             .map(|r| r.replace("@Language(\"require.resolve\")", "@resolved"))
             .collect()
     };
-    // A sibling directory: relative requests are joined onto it, packages are searched
-    // from it. The argument itself is no asset.
     assert_eq!(
         refs(
             "const other = createRequire(path.join(__dirname, '../other/package.json'));\n\
@@ -1087,7 +1028,6 @@ fn create_require_searches_from_its_argument() {
             "require require.resolve('dep/package.json', from '../other') @resolved",
         ]
     );
-    // A file in the file's own directory: the file's own `require`.
     assert_eq!(
         refs(
             "const a = createRequire(path.join(__dirname, 'package.json'));\n\
@@ -1097,14 +1037,12 @@ fn create_require_searches_from_its_argument() {
         ),
         ["require ./x", "require dep", "require ./y"]
     );
-    // `createRequire(dir)` without a trailing `/` searches from the parent directory.
     assert_eq!(
         refs(
             "createRequire(__dirname)('./x'); createRequire(path.join(__dirname, 'sub/'))('./y');"
         ),
         ["require ../x", "require ./sub/y"]
     );
-    // Inline calls.
     assert_eq!(
         refs(
             "createRequire(path.join(__dirname, '..', 'package.json'))('./src/b.cjs');\n\
@@ -1121,7 +1059,6 @@ fn create_require_searches_from_its_argument() {
             "require eve/package.json",
         ]
     );
-    // Under the usual name.
     assert_eq!(
         refs(
             "function f() {\n  const require = createRequire(path.join(__dirname, '../other/noop.js'));\n  \
@@ -1133,7 +1070,6 @@ fn create_require_searches_from_its_argument() {
             "require ./own",
         ]
     );
-    // An argument that cannot be evaluated: unknown, with a record that shows the call.
     for (body, call) in [
         (
             "module.exports = (d) => createRequire(d)('dep');",
@@ -1167,7 +1103,6 @@ fn create_require_searches_from_its_argument() {
             "{body}: {out:?}"
         );
     }
-    // A builtin module under the usual name is the builtin, and its binding is tracked.
     assert_eq!(
         refs(
             "function f(d) {\n  const require = createRequire(d);\n  const fs = require('fs');\n  \
@@ -1175,7 +1110,6 @@ fn create_require_searches_from_its_argument() {
         ),
         ["require fs", "fs_read a.txt"]
     );
-    // An absolute path is the same file for every `require` function.
     assert_eq!(
         refs(
             "module.exports = (d) => {\n  const r = createRequire(d);\n  \
@@ -1183,7 +1117,6 @@ fn create_require_searches_from_its_argument() {
         ),
         ["require ./a.js", "require ./b.js"]
     );
-    // `node:` names a builtin module for every `require` function.
     assert_eq!(
         refs(
             "module.exports = (d) => [createRequire(d)('node:fs'), createRequire(d)(d ? 'node:os' : 'x')];"
@@ -1194,7 +1127,6 @@ fn create_require_searches_from_its_argument() {
             "require <unknown> conditional {computed_specifier: createRequire(d)(d ? 'node:os' : 'x'); parameter module.exports#0}",
         ]
     );
-    // A name bound twice, once to something unknown: the known place, and a record.
     assert_eq!(
         refs("let r = createRequire(__filename); r = createRequire(elsewhere()); r('dep');"),
         [
@@ -1202,7 +1134,6 @@ fn create_require_searches_from_its_argument() {
             "require <unknown> conditional {computed_specifier: r('dep')}",
         ]
     );
-    // A name bound twice: both places.
     assert_eq!(
         refs(
             "let r = createRequire(__filename);\n\
@@ -1211,7 +1142,6 @@ fn create_require_searches_from_its_argument() {
         ),
         ["require ./x.js | ../other/x.js conditional"]
     );
-    // An inner declaration of the name is its own `require`.
     assert_eq!(
         refs(
             "const r = createRequire(path.join(__dirname, '../other/a.js'));\n\
@@ -1222,8 +1152,6 @@ fn create_require_searches_from_its_argument() {
     );
 }
 
-/// `require.resolve(request, { paths })` searches from each entry instead of
-/// the file.
 #[test]
 fn require_resolve_with_options() {
     const M: &str = "const path = require('node:path');\n";
@@ -1242,7 +1170,6 @@ fn require_resolve_with_options() {
             "require eve/package.json",
         ]
     );
-    // One alternative per entry; an entry in the file's own directory is the file.
     assert_eq!(
         refs("require.resolve('dep', { paths: [__dirname, path.join(__dirname, '../other')] });"),
         [
@@ -1250,7 +1177,6 @@ fn require_resolve_with_options() {
              conditional",
         ]
     );
-    // A relative request is joined onto the entry.
     assert_eq!(
         refs(
             "require.resolve('./x.js', { paths: [path.join(__dirname, '../other')] \
@@ -1262,7 +1188,6 @@ fn require_resolve_with_options() {
             "require eve",
         ]
     );
-    // No options that matter: from the file.
     assert_eq!(
         refs(
             "require.resolve('a', undefined); require.resolve('b', {}); require.resolve('c', { \
@@ -1275,7 +1200,6 @@ fn require_resolve_with_options() {
             "require ./d",
         ]
     );
-    // Not understood: unknown, never the request from the file.
     for call in [
         "require.resolve('dep', { paths: [dir] })",
         "require.resolve('dep', opts)",
@@ -1288,7 +1212,6 @@ fn require_resolve_with_options() {
         let out = refs(&format!(
             "module.exports = (dir, opts, paths, rest) => {call};"
         ));
-        // The record shows the call (and, for a parameter, where the value comes from).
         let record = format!(
             "require <unknown> {{computed_specifier: {}",
             call.trim_end_matches(" || 0")
@@ -1302,7 +1225,6 @@ fn require_resolve_with_options() {
             "{call}: {out:?}"
         );
     }
-    // The same through a `require` made by `createRequire(import.meta.url)`.
     assert_eq!(
         ft("import { createRequire } from 'node:module';\nconst req = \
             createRequire(import.meta.url);\nreq.resolve('dep', { paths: \
@@ -1318,7 +1240,6 @@ fn require_resolve_with_options() {
     );
 }
 
-/// `import.meta.resolve(x)` finds what `import(x)` would load.
 #[test]
 fn import_meta_resolve() {
     let refs = |body: &str| -> Vec<String> {
@@ -1348,7 +1269,6 @@ fn import_meta_resolve() {
             "dynamic_import eve lazy",
         ]
     );
-    // A computed request is a site of its own; a parent URL is not followed.
     assert_eq!(
         refs("import.meta.resolve('./plugins/' + name);"),
         ["dynamic_import ./plugins/* lazy {partial_specifier: name}"]
@@ -1364,14 +1284,12 @@ fn import_meta_resolve() {
         refs("import.meta.resolve('eve', undefined);"),
         ["dynamic_import import.meta.resolve('eve') @resolved lazy"]
     );
-    // Not `import.meta` members that resolve nothing.
     assert_eq!(
         refs("const d = import.meta.dirname; import.meta.resolve;"),
         none()
     );
 }
 
-/// `vm` runs source text: code evaluation like `eval`, no file.
 #[test]
 fn vm_runs_code() {
     let diags = |src: &str| -> Vec<String> {
@@ -1406,7 +1324,6 @@ fn vm_runs_code() {
         diags("require('vm').runInNewContext(code, sandbox);"),
         ["eval_like: vm.runInNewContext(code)"]
     );
-    // Another object with the same method names.
     assert_eq!(
         diags("const vm = require('./my-vm'); vm.runInNewContext(code);"),
         none()
@@ -1438,13 +1355,8 @@ fn eval_like() {
     );
 }
 
-/// A `require` whose specifier cannot be said but ends with `.json` in every
-/// alternative reads a data file: its open record is that of a read
-/// (`fs_read`), not of a module load. What can be said stays a `require`
-/// reference.
 #[test]
 fn computed_require_of_a_json_file_is_a_read() {
-    // `kind spec {uncertainty kind}`.
     let k = |src: &str| -> Vec<String> {
         let ex = scan_named(
             src.as_bytes(),
@@ -1463,7 +1375,6 @@ fn computed_require_of_a_json_file_is_a_read() {
     };
     let read = ["fs_read <unknown> {computed_specifier}"];
     let load = ["require <unknown> {computed_specifier}"];
-    // A directory nothing in the file says, a literal file name.
     assert_eq!(
         k(
             "import { join } from 'node:path'; import { homedir } from 'node:os';\nconst dir = \
@@ -1479,8 +1390,6 @@ fn computed_require_of_a_json_file_is_a_read() {
         k("export function load(dir: string) { return require(`${dir}/config.json`) }"),
         read
     );
-    // Through a binding, and with a file name that is only partly literal: Node
-    // goes by the extension.
     assert_eq!(
         k(
             "export function load(dir: string, name: string) {\nconst file = \
@@ -1488,7 +1397,6 @@ fn computed_require_of_a_json_file_is_a_read() {
         ),
         read
     );
-    // Every alternative has to end with `.json`.
     assert_eq!(
         k(
             "export function load(dir: string, dev: boolean) {\nreturn require(dir + (dev ? \
@@ -1503,7 +1411,6 @@ fn computed_require_of_a_json_file_is_a_read() {
         ),
         load
     );
-    // Not a `.json` file name: a module load as before.
     for src in [
         "export function load(dir: string) { return require(dir + '/config.js') }",
         "export function load(dir: string) { return require(dir + '/config') }",
@@ -1514,8 +1421,6 @@ fn computed_require_of_a_json_file_is_a_read() {
     ] {
         assert_eq!(k(src), load, "{src}");
     }
-    // What can be said is a `require` reference as before: a literal, an evaluated
-    // literal, a known directory prefix (a membership).
     assert_eq!(k("require('./a.json')"), ["require ./a.json"]);
     assert_eq!(
         k("import { join } from 'node:path'; require(join(__dirname, 'data', 'a.json'))"),
@@ -1525,7 +1430,6 @@ fn computed_require_of_a_json_file_is_a_read() {
         k("export function load(lang: string) { return require(`./locales/${lang}.json`) }"),
         ["require ./locales/*.json {partial_specifier}"]
     );
-    // The other ways to call Node's `require`.
     assert_eq!(
         k("export function load(dir: string) { return module.require(dir + '/a.json') }"),
         read
@@ -1536,8 +1440,6 @@ fn computed_require_of_a_json_file_is_a_read() {
            '/a.json') }"),
         read
     );
-    // `require.resolve` finds a file and reads nothing: what is done with the path
-    // it returns is not known here.
     assert_eq!(
         k("export function dir(name: string) { return require.resolve(`${name}/package.json`) }"),
         load
@@ -1548,8 +1450,6 @@ fn computed_require_of_a_json_file_is_a_read() {
            req.resolve(name + '/package.json') }"),
         load
     );
-    // Other loaders are not concerned: `import()` evaluates under bundlers and
-    // loaders, an alias of `require` is not known to be Node's.
     assert_eq!(
         k("export function load(dir: string) { return import(dir + '/config.json') }"),
         ["dynamic_import <unknown> {computed_specifier}"]
@@ -1558,10 +1458,6 @@ fn computed_require_of_a_json_file_is_a_read() {
         k("const r = require; export function load(dir: string) { return r(dir + '/a.json') }"),
         ["require <unknown> {aliased_loader}"]
     );
-    // The value has to be the value-flow engine's. A parameter that shadows a
-    // constant is unknown to it; in a file it declines (`eval`), the token
-    // evaluator's reading of the name (the constant, which ends with `.json`)
-    // is a guess, and the record stays a load.
     let shadowed =
         "const p = base + '/a.json';\nexport function load(p: string) { return require(p) }";
     assert_eq!(k(shadowed), load);
@@ -1570,7 +1466,6 @@ fn computed_require_of_a_json_file_is_a_read() {
         k("eval('0');\nexport function load(dir: string) { return require(dir + '/a.json') }"),
         load
     );
-    // A generated file of the temporary directory keeps its record.
     assert_eq!(
         k(
             "import os from 'node:os'; import path from 'node:path';\nexport const out = () => \
@@ -1580,9 +1475,6 @@ fn computed_require_of_a_json_file_is_a_read() {
     );
 }
 
-/// `new Worker(code, { eval: true })` evaluates its first argument: code
-/// evaluation, not a load of an unknown file. Only a literal `eval: true` that
-/// nothing after it can replace says so.
 #[test]
 fn worker_with_eval_true_is_code_evaluation() {
     let scan_js = |src: &str| {
@@ -1609,7 +1501,6 @@ fn worker_with_eval_true_is_code_evaluation() {
     };
     let head = "import { Worker } from 'node:worker_threads';\nconst CODE = `postMessage(1)`;\n";
     let import = "import node:worker_threads";
-    // The code is evaluated: no reference, one `eval_like` diagnostic.
     for (call, detail) in [
         (
             "new Worker(CODE, { eval: true, workerData: { a: 1 } });",
@@ -1632,11 +1523,9 @@ fn worker_with_eval_true_is_code_evaluation() {
         assert_eq!(refs, [import], "{call}");
         assert_eq!(diags, [detail], "{call}");
     }
-    // A global `Worker` (no import) too.
     let (refs, diags) = scan_js("const CODE = 'x'; new Worker(CODE, { eval: true })");
     assert_eq!(refs, none());
     assert_eq!(diags, ["eval_like: new Worker(CODE, {eval: true})"]);
-    // Not known to evaluate: the site stays a load of a file.
     for call in [
         "new Worker(CODE);",
         "new Worker(CODE, opts);",
@@ -1654,7 +1543,6 @@ fn worker_with_eval_true_is_code_evaluation() {
         assert!(refs[1].starts_with("worker "), "{call}: {refs:?}");
         assert_eq!(diags, none(), "{call}");
     }
-    // A file path with other options is a load as before.
     let (refs, diags) =
         scan_js("new Worker(new URL('./w.js', import.meta.url), { eval: false, workerData: 1 })");
     assert_eq!(refs, ["worker w.js"]);
@@ -1700,7 +1588,6 @@ fn ts_import_types_are_type_only() {
             "dynamic_import ./t6 lazy type_only",
         ]
     );
-    // Runtime imports stay runtime.
     assert_eq!(
         ft(
             "const o = { a: import('./r1') };\nconst c = cond ? import('./r2') : \
@@ -1717,7 +1604,6 @@ fn ts_import_types_are_type_only() {
             "dynamic_import ./r7 lazy",
         ]
     );
-    // JS has no type positions.
     assert_eq!(
         fj("x = import('./a').b; y = { a: import('./c') }"),
         ["dynamic_import ./a lazy", "dynamic_import ./c lazy"]
@@ -1758,7 +1644,6 @@ readFileSync(fileURLToPath(`${import.meta.url}/../${x ? 'a.txt' : 'b.txt'}`))"
 
 #[test]
 fn deep_pass_assets() {
-    // Assigned, returned, passed to an untracked call, read through a global `fs`.
     let src = "
 const path = require('path');
 let p = path.join(__dirname, '.', 'a.txt');
@@ -1783,16 +1668,12 @@ x(cond ? path.join(__dirname, 'e.txt') : path.join(__dirname, 'f.txt'));
             "asset f.txt",
         ]
     );
-    // Never: the own directory, an ancestor, the file itself, a bare wildcard, or
-    // an expression the main pass already resolved.
     let src = "
 const path = require('path'); const fs = require('fs');
 console.log(__dirname, path.join(__dirname, '..'), __filename, path.join(__dirname, x));
 fs.readFileSync(path.join(__dirname, 'g.txt'));
 ";
     assert_eq!(fj(src), ["require path", "require fs", "fs_read g.txt"]);
-    // process.cwd(), and a webpack namespace object taken as `path` (with a
-    // record).
     let src = "
 const p = X.a.join(process.cwd(), 'assets', 'dict.json');
 o.resolve(__dirname, './h.txt');
@@ -1807,7 +1688,6 @@ o.resolve(__dirname, './h.txt');
              `path.resolve`}",
         ]
     );
-    // Top-level names holding paths are anchors too.
     let src = "
 var path = require('path');
 var dir = path.resolve(__dirname, '.', '.');
@@ -1845,16 +1725,12 @@ fn deep_pass_require_wrappers() {
         "const reaction = (a, name) => { return require(name); }; reaction(1, './dep');",
         "const reaction = name => require(name); reaction('./dep');",
     ] {
-        // Every call of the wrapper is in the file: the value-flow pass binds its
-        // parameter.
         assert_eq!(fj(src), ["require ./dep"], "{src}");
     }
     assert_eq!(
         fj("function f (a) { const b = a + 1; return require(b); } f('./x');"),
         ["require ./x1"]
     );
-    // An exported wrapper can be called from elsewhere: the call in the file is a
-    // reference, the site itself stays open (and the wrapper rule still applies).
     assert_eq!(
         fj("function load (name) { return require(name); } exports.load = load; load('./dep');"),
         [
@@ -1887,8 +1763,6 @@ return r({
 
 #[test]
 fn deep_pass_browserify_nested_tables() {
-    // `require` is a prefilter trigger: without it the file is not lexed, and the
-    // deep pass never runs.
     let src = r#"
 var n = new Error("x"); n.code = "MODULE_NOT_FOUND";
 var keep = typeof require;
@@ -1952,7 +1826,6 @@ pino.transport({ targets: [{ target: 'transport-a', level: 'error' }, { target: 
              a worker thread}",
         ]
     );
-    // Without pino or fastify, `target` is just a property.
     assert_eq!(
         fj("module.exports = { target: 'es2020' }"),
         Vec::<String>::new()
@@ -1990,10 +1863,6 @@ k(new URL('./top.wasm', Q));
     );
 }
 
-/// P11 precondition: a cwd-relative require keeps a literal tail with base
-/// `cwd` and only a `cwd_dependent` uncertainty (no `computed_specifier`), so a
-/// test context (jest's working directory, `Project::test_cwds`) can resolve
-/// it.
 #[test]
 fn cwd_relative_requires_keep_a_literal_tail() {
     for src in [
@@ -2019,7 +1888,6 @@ fn cwd_relative_requires_keep_a_literal_tail() {
 fn module_strings_in_registry_positions() {
     let ms =
         |spec: &str| format!("dynamic_import {spec} @Language(\"module_string\") optional lazy");
-    // Object property values and array elements that look like module paths.
     assert_eq!(
         full(
             "export const routes = [\n  { method: 'GET', path: '/v1/x', handler: \
@@ -2039,12 +1907,10 @@ fn module_strings_in_registry_positions() {
             ms("application/json")
         ]
     );
-    // Once per distinct string.
     assert_eq!(
         full("const t = { a: 'x/y', b: 'x/y' };", Dialect::JS),
         [ms("x/y")]
     );
-    // Not registry positions: call arguments, plain values, member accesses.
     for src in [
         "f('a/b'); g(1, 'a/b');",
         "const x = 'a/b'; let y = c ? 'a/b' : 'c/d';",
@@ -2054,20 +1920,16 @@ fn module_strings_in_registry_positions() {
     ] {
         assert_eq!(full(src, Dialect::TS), none(), "{src}");
     }
-    // Not module paths: absolute paths, URLs, package specifiers, one segment, no
-    // letter.
     for src in [
         "const t = { a: '/v1/teams', b: 'https://x.dev/y', c: '@scope/pkg/x', d: 'single' };",
         "const t = ['a//b', 'a/b/', '1/2', 'a b/c', 'a/./b', '../..'];",
     ] {
         assert_eq!(full(src, Dialect::JS), none(), "{src}");
     }
-    // Specifiers of real references are not repeated.
     assert_eq!(
         full("const m = { load: require('./a/b') };", Dialect::JS),
         ["require ./a/b"]
     );
-    // Declaration files have no runtime strings.
     assert_eq!(full("declare const t: { a: 'x/y' };", Dialect::DTS), none());
 }
 
@@ -2096,12 +1958,10 @@ fn glob_import_base() {
     assert_eq!(join_relative("../data", "./**/*.json"), "../data/**/*.json");
     assert_eq!(join_relative("./a", "../../b/*.ts"), "../b/*.ts");
     assert_eq!(join_relative("../../a", "../*.ts"), "../../*.ts");
-    // Relative to the base, not to the file.
     assert_eq!(
         ts("import.meta.glob('./*.ts', { eager: true, base: './pages' })")[0],
         "dynamic_import ./pages/*.ts lazy"
     );
-    // A property of a nested object is not the option.
     assert_eq!(
         ts("import.meta.glob('./*.ts', { query: { base: '../x' } })")[0],
         "dynamic_import ./*.ts lazy"

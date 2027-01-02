@@ -4,32 +4,29 @@ version = "0.1.0"
 edition = { workspace = true }
 license = "MIT"
 
+[package.metadata]
+concept = "WebSocket server that sends the package and task graphs to the devtools client."
+
 [lints]
 workspace = true
 
 [dependencies]
-# Async runtime
-futures = { workspace = true }
 tokio = { workspace = true, features = ["full", "sync"] }
 
-# Web server + WebSocket
-axum = { workspace = true, features = ["ws"] }
-
-# Serialization
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 
-# File watching
-
-# Utilities
+base64 = { workspace = true }
 rand = { workspace = true }
+sha1 = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
-# Internal crates
 turbopath = { workspace = true }
-turborepo-filewatch = { path = "../turborepo-filewatch" }
-turborepo-repository = { path = "../turborepo-repository" }
+turborepo-filewatch = { workspace = true }
+turborepo-repository = { workspace = true }
+turborepo-repository-watcher = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+turborepo-javascript = { workspace = true }

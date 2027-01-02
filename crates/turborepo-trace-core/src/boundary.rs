@@ -187,7 +187,6 @@ impl PackageBoundary {
         from: usize,
     ) -> Option<(PathBuf, String)> {
         let b = path.as_os_str().as_bytes();
-        // The last marker occurrence across all markers.
         let (start, m) = self
             .markers
             .iter()
@@ -251,13 +250,10 @@ impl PackageBoundary {
     }
 }
 
-/// Whether `dir` occurs at `b[i..]` as a whole `/<dir>/` segment run.
 fn is_segment(b: &[u8], i: usize, dir: &[u8]) -> bool {
     i > 0 && b[i - 1] == b'/' && b.get(i + dir.len()) == Some(&b'/')
 }
 
-/// End offset (just past the trailing `/`) of the first `/<dir>/` in
-/// `b[from..]`.
 fn first_marker(b: &[u8], dir: &str, from: usize) -> Option<usize> {
     let d = dir.as_bytes();
     let mut from = from.min(b.len());
@@ -271,20 +267,16 @@ fn first_marker(b: &[u8], dir: &str, from: usize) -> Option<usize> {
     None
 }
 
-/// End offset (just past the trailing `/`) of the last `/<dir>/` in
-/// `b[from..]`.
 fn last_marker(b: &[u8], dir: &str, from: usize) -> Option<usize> {
     let d = dir.as_bytes();
     let mut to = b.len();
     while let Some(i) = memmem::rfind(&b[..to], d) {
-        // The segment's leading `/` is at `i - 1`: before the part asked about.
         if i <= from {
             return None;
         }
         if is_segment(b, i, d) {
             return Some(i + d.len() + 1);
         }
-        // Next candidates end before this one does.
         to = i + d.len() - 1;
     }
     None
@@ -316,7 +308,6 @@ mod tests {
             Some("/a/node_modules/.pnpm/x@1/node_modules/foo")
         );
         assert_eq!(root(&nm, "/a/node_modules/foo"), None);
-        // nft quirk kept: a scoped path without a file below still yields a root.
         assert_eq!(
             root(&nm, "/a/node_modules/@s/foo").as_deref(),
             Some("/a/node_modules/@s/foo")

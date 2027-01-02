@@ -10,12 +10,6 @@ const __dirname = fileURLToPath(new URL(".", import.meta.url));
 const packageRoot = join(__dirname, "..", "src");
 const schemasDir = join(__dirname, "..", "schemas");
 
-/**
- * post-process the schema recursively to:
- * 1. replace any key named `defaultValue` with `default`
- * 1. remove any backticks from the value
- * 1. attempt to parsing the value as JSON (falling back, if not)
- */
 const postProcess = <T>(item: T): T => {
   if (typeof item !== "object" || item === null) {
     return item;
@@ -54,7 +48,6 @@ create("schema.v1.json", "SchemaV1");
 create("schema.v2.json", "Schema");
 create("schema.json", "Schema");
 
-// Format generated schemas with oxfmt
 execFileSync(
   "pnpm",
   [

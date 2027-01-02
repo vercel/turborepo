@@ -5,14 +5,23 @@ edition = { workspace = true }
 license = "MIT"
 description = "Shim for invoking the correct turbo binary version in Turborepo"
 
+[package.metadata]
+concept = "The choice of which `turbo` binary runs an invocation, and the hand-off."
+
+[features]
+default = ["rustls-tls"]
+native-tls = ["turborepo-testkit/native-tls"]
+rustls-tls = ["turborepo-testkit/rustls-tls"]
+
 [lints]
 workspace = true
 
 [dependencies]
+turborepo-ecosystems = { workspace = true }
 # Turbo workspace crates
-turbo-updater = { workspace = true }
 turbopath = { workspace = true }
-turborepo-dirs = { path = "../turborepo-dirs" }
+turborepo-build-info = { workspace = true }
+turborepo-dirs = { workspace = true }
 turborepo-platform = { workspace = true }
 turborepo-repository = { workspace = true }
 
@@ -30,7 +39,7 @@ serde_json = { workspace = true }
 serde_yaml_ng = { workspace = true }
 
 # Path utilities
-camino = { workspace = true }
+camino = { workspace = true, features = ["serde1"] }
 dunce = { workspace = true }
 
 # Process management
@@ -40,17 +49,23 @@ which = { workspace = true }
 itertools = { workspace = true }
 
 # Display
-const_format = "0.2.32"
 turborepo-style = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 crossterm = "0.27"
 turborepo-process = { workspace = true }
 
 [dev-dependencies]
+assert_cmd = { workspace = true }
+nix = { workspace = true, features = ["signal"] }
 pretty_assertions = { workspace = true }
+proptest = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
+turborepo-cli = { workspace = true, features = ["test-support"] }
+turborepo-setup = { workspace = true }
+turborepo-testkit = { workspace = true }
+turborepo-tool-install = { workspace = true }

@@ -1,12 +1,3 @@
-//! A file path handed to an imported function
-//! (`crates/turborepo-trace-lang-js/src/extract/patharg.rs`).
-//!
-//! The setup: a jest test loads the app's routing table through a helper of a
-//! third-party package, `readTable('./routes.jsonc')`, and checks every route
-//! against a list in code. A change that adds a route to the config fails the
-//! test; the read happens inside the package, so the path literal is the only
-//! link.
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{path::Path, process::Command};
@@ -57,7 +48,6 @@ fn repo() -> tempfile::TempDir {
         "import { other } from './other';\n\ntest('other', () => {\n  \
          expect(other).toBe(1);\n});\n",
     );
-    // A file of the same name in another app.
     write(
         r,
         "apps/docs/package.json",
@@ -101,13 +91,11 @@ fn the_config_handed_to_a_package_helper_selects_the_test() {
     let d = repo();
     let r = d.path();
     for policy in [&[][..], &["--on-uncertain", "ignore"][..]] {
-        // The file the test names, relative to the directory jest runs in.
         assert_eq!(
             selected(r, "apps/site/routes.jsonc", policy),
             [SLUGS_TEST],
             "{policy:?}"
         );
-        // A file of the same name elsewhere, and unrelated files of both apps.
         assert!(
             selected(r, "apps/docs/routes.jsonc", policy).is_empty(),
             "{policy:?}"
@@ -125,8 +113,6 @@ fn the_config_handed_to_a_package_helper_selects_the_test() {
     }
 }
 
-/// A loader that resolves against its caller: the same literal names a file
-/// next to the test. Creating it selects the test.
 #[test]
 fn a_file_added_next_to_the_caller_selects_the_test() {
     let d = repo();

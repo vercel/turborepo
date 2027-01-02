@@ -70,7 +70,6 @@ export class CreateTurboTelemetry extends TelemetryClient {
     }
   }
 
-  // only track that the argument was provided, not what it was
   trackArgumentDirectory(provided: boolean): Event | undefined {
     if (provided) {
       return this.trackCliArgument({

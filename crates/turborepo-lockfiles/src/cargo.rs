@@ -1,19 +1,3 @@
-//! Cargo.lock parsing for external-dependency hashing.
-//!
-//! Unlike the JS lockfile implementations, this module does not implement
-//! the [`crate::Lockfile`] trait: Cargo owns resolution, subgraph pruning,
-//! and installation, so Turborepo only needs one thing from Cargo.lock —
-//! the set of external packages in each workspace member's transitive
-//! dependency closure, so a crate task's hash changes exactly when a
-//! dependency in *its* closure changes (and not when an unrelated crate
-//! bumps a dependency).
-//!
-//! Cargo.lock is a flat list of `[[package]]` entries. Workspace members
-//! have no `source`; external packages (registry or git) do. A package's
-//! `dependencies` are strings of the form `"name"`, `"name version"`, or
-//! `"name version (source)"` — the longer forms appear only when the short
-//! form would be ambiguous.
-
 use std::collections::{HashMap, HashSet};
 
 use serde::Deserialize;
@@ -62,10 +46,6 @@ struct LockPackage {
 }
 
 impl LockPackage {
-    /// The hash identity of an external package: everything Cargo.lock pins
-    /// about it. Version alone is insufficient — a git dependency's rev
-    /// lives in `source`, and a registry package's content is pinned by
-    /// `checksum`.
     fn hash_identity(&self) -> Package {
         let mut version = self.version.clone();
         if let Some(source) = &self.source {
@@ -211,7 +191,6 @@ pub fn cargo_prune_lock(contents: &str, roots: &[String]) -> Result<PrunedCargoL
     Ok(PrunedCargoLock { members, lockfile })
 }
 
-/// Index over a parsed lockfile for name/version dependency resolution.
 struct LockIndex<'a> {
     lock: &'a CargoLock,
     by_name: HashMap<&'a str, Vec<usize>>,
@@ -348,7 +327,6 @@ impl<'a> LockIndex<'a> {
         }
     }
 
-    /// All package indices reachable from `start`, including itself.
     fn reachable(&self, start: usize) -> Result<HashSet<usize>, Error> {
         let mut visited = HashSet::new();
         let mut stack = vec![start];
@@ -363,10 +341,6 @@ impl<'a> LockIndex<'a> {
         Ok(visited)
     }
 
-    /// [`LockIndex::reachable`] with dependency resolution memoized in
-    /// `edges` across calls. Visits in the same order and fails on the same
-    /// dependency. `visited` must be all `false` on entry; the caller resets
-    /// the returned indices.
     fn reachable_memoized(
         &self,
         start: usize,
@@ -480,8 +454,6 @@ source = "git+https://example.com/dep#deadbeef"
         let members = vec!["app".to_string(), "lib-a".to_string(), "other".to_string()];
         let closures = cargo_external_closures(LOCK, &members).unwrap();
 
-        // app's closure flows through lib-a and serde to itoa 1.0.0; the
-        // identity captures version, source, and checksum.
         assert_eq!(
             names(&closures["app"]),
             vec![
@@ -489,8 +461,6 @@ source = "git+https://example.com/dep#deadbeef"
                 "serde@1.0.200 registry+https://github.com/rust-lang/crates.io-index abc123",
             ]
         );
-        // lib-a doesn't see serde; other pins the old itoa. A serde bump
-        // must not invalidate either of them.
         assert_eq!(
             names(&closures["lib-a"]),
             vec!["itoa@1.0.0 registry+https://github.com/rust-lang/crates.io-index def456"]
@@ -504,7 +474,6 @@ source = "git+https://example.com/dep#deadbeef"
     #[test]
     fn test_prune_lock_keeps_reachable_closure() {
         let pruned = cargo_prune_lock(LOCK, &["lib-a".to_string()]).unwrap();
-        // lib-a reaches only itoa 1.0.0; app/other/serde/git-dep are gone.
         assert_eq!(pruned.members, vec!["lib-a"]);
         assert!(pruned.lockfile.contains("name = \"lib-a\""));
         assert!(pruned.lockfile.contains("name = \"itoa\""));
@@ -512,7 +481,6 @@ source = "git+https://example.com/dep#deadbeef"
         assert!(!pruned.lockfile.contains("name = \"app\""));
         assert!(!pruned.lockfile.contains("name = \"serde\""));
         assert!(!pruned.lockfile.contains("0.4.8"));
-        // The lock version header survives, and the output re-parses.
         assert!(pruned.lockfile.contains("version = 4"));
         let closures = cargo_external_closures(&pruned.lockfile, &["lib-a".to_string()]).unwrap();
         assert_eq!(
@@ -523,8 +491,6 @@ source = "git+https://example.com/dep#deadbeef"
 
     #[test]
     fn test_prune_lock_retains_dev_reachable_members() {
-        // `app` depends on member `lib-a`; both stay members of the pruned
-        // workspace even though only `app` was requested.
         let pruned = cargo_prune_lock(LOCK, &["app".to_string()]).unwrap();
         assert_eq!(pruned.members, vec!["app", "lib-a"]);
     }
@@ -751,8 +717,6 @@ version = "0.2.0"
 source = "git+https://example.com/dep#deadbeef"
 "#;
         let closures = cargo_external_closures(lock, &["app".to_string()]).unwrap();
-        // A git rev bump changes `source` but not `version`; the identity
-        // must capture it.
         assert_eq!(
             names(&closures["app"]),
             vec!["git-dep@0.2.0 git+https://example.com/dep#deadbeef"]

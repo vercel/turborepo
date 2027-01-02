@@ -5,22 +5,25 @@ use std::{
 
 use console::{Key, Style, Term, measure_text_width, truncate_str};
 use turborepo_repository::package_graph::ROOT_PKG_NAME;
-use turborepo_run_opts::Opts;
+use turborepo_run::opts::Opts;
 use turborepo_signals::SignalHandler;
 use turborepo_style::ColorConfig;
 
 use crate::env::Env;
 
-pub(super) fn interactive(env: &Env) -> bool {
+pub(crate) fn interactive(env: &Env) -> bool {
     io::stdin().is_terminal()
         && turborepo_stdio::stdout().is_terminal()
         && turborepo_stdio::stderr().is_terminal()
         && !env.ci()
         && env.term() != Some("dumb")
-        && !(cfg!(windows) && env.var_os("__TURBO_WINDOWS_CTRL_C_FD").is_some())
+        && !(cfg!(windows)
+            && turborepo_signals::listeners::wrapper_ctrl_c_enabled(
+                env.var_os(turborepo_signals::listeners::WINDOWS_CTRL_C_FD_ENV),
+            ))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GroupBy {
     Task,
     Package,
@@ -37,10 +40,7 @@ struct Choice {
     label: String,
     detail: String,
     parent: Option<usize>,
-    // Whether selecting this group can collapse to its bare task name (`id`)
-    // without pulling in a root `//#<task>` that was not displayed.
     collapse: bool,
-    // Package-qualified task IDs stay the same when the rows move.
     targets: Vec<String>,
 }
 
@@ -60,8 +60,8 @@ impl Choice {
 
 /// Visibly escapes terminal control, line-separator, and bidi override
 /// characters in untrusted repository text so crafted task or package names
-/// cannot inject escape sequences or spoof picker labels and command previews.
-fn escape_terminal_controls(text: &str) -> String {
+/// cannot inject escape sequences or spoof listing labels and command previews.
+pub(crate) fn escape_terminal_controls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if is_unsafe_terminal_char(c) {
@@ -185,30 +185,159 @@ fn selected_tasks(task_rows: &[Choice], selected: &BTreeSet<String>) -> Vec<Stri
     out
 }
 
-struct Results<'a> {
-    rows: Vec<&'a Choice>,
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum KeyOutcome {
+    Continue,
+    Cancel,
+    Submit(Vec<String>),
+}
+
+pub(super) struct PickerState {
+    task_rows: Vec<Choice>,
+    package_rows: Vec<Choice>,
+    single_package: bool,
+    grouping: GroupBy,
+    selected: BTreeSet<String>,
+    query: String,
+    cursor: usize,
+    visible: Vec<usize>,
     column: usize,
 }
 
-impl<'a> Results<'a> {
-    fn new(choices: &'a [Choice], query: &str) -> Self {
-        let needle = query.to_lowercase();
-        let rows: Vec<_> = choices
+impl PickerState {
+    pub(super) fn new(
+        tasks: &BTreeMap<String, Vec<String>>,
+        root_tasks: &BTreeSet<String>,
+        single_package: bool,
+    ) -> Self {
+        let task_rows = choices(tasks, root_tasks, GroupBy::Task, single_package);
+        let package_rows = choices(tasks, root_tasks, GroupBy::Package, false);
+        let mut state = Self {
+            task_rows,
+            package_rows,
+            single_package,
+            grouping: GroupBy::Task,
+            selected: BTreeSet::new(),
+            query: String::new(),
+            cursor: 0,
+            visible: Vec::new(),
+            column: 12,
+        };
+        state.rebuild_results();
+        state
+    }
+
+    fn active_choices(&self) -> &[Choice] {
+        match self.grouping {
+            GroupBy::Task => &self.task_rows,
+            GroupBy::Package => &self.package_rows,
+        }
+    }
+
+    fn current(&self) -> Option<&Choice> {
+        let choices = self.active_choices();
+        self.visible.get(self.cursor).map(|&index| &choices[index])
+    }
+
+    pub(super) fn resolved_tasks(&self) -> Vec<String> {
+        if self.selected.is_empty() {
+            focused_tasks(self.current())
+        } else {
+            selected_tasks(&self.task_rows, &self.selected)
+        }
+    }
+
+    fn rebuild_results(&mut self) {
+        let needle = self.query.to_lowercase();
+        let choices = self.active_choices();
+        let visible: Vec<usize> = choices
             .iter()
-            .filter(|row| needle.is_empty() || row.search.contains(&needle))
+            .enumerate()
+            .filter(|(_, row)| needle.is_empty() || row.search.contains(&needle))
+            .map(|(index, _)| index)
             .collect();
-        let column = rows
+        let column = visible
             .iter()
+            .map(|&index| &choices[index])
             .filter(|row| row.parent.is_none())
             .map(|row| measure_text_width(&row.label))
             .max()
             .unwrap_or(0)
             .clamp(12, 28);
-        Self { rows, column }
+        self.visible = visible;
+        self.column = column;
+    }
+
+    pub(super) fn handle_key(&mut self, key: Key) -> KeyOutcome {
+        match key {
+            Key::Escape | Key::CtrlC => return KeyOutcome::Cancel,
+            Key::ArrowLeft | Key::ArrowRight if !self.single_package => {
+                let next = if key == Key::ArrowLeft {
+                    GroupBy::Task
+                } else {
+                    GroupBy::Package
+                };
+                if self.grouping != next {
+                    let focused_target = self
+                        .current()
+                        .filter(|row| row.targets.len() == 1)
+                        .map(|row| row.targets.clone());
+                    self.grouping = next;
+                    self.rebuild_results();
+                    let choices = self.active_choices();
+                    self.cursor = focused_target
+                        .and_then(|targets| {
+                            self.visible
+                                .iter()
+                                .position(|&index| choices[index].targets == targets)
+                        })
+                        .unwrap_or(0);
+                }
+            }
+            Key::ArrowDown => {
+                self.cursor = (self.cursor + 1).min(self.visible.len().saturating_sub(1));
+            }
+            Key::ArrowUp => {
+                self.cursor = self.cursor.saturating_sub(1);
+            }
+            Key::Char(' ') => {
+                if let Some(row) = self.current() {
+                    let targets = row.targets.clone();
+                    let checked = row.checked(&self.selected);
+                    if checked {
+                        for id in &targets {
+                            self.selected.remove(id);
+                        }
+                    } else {
+                        self.selected.extend(targets);
+                    }
+                }
+            }
+            Key::Enter => {
+                let tasks = self.resolved_tasks();
+                if !tasks.is_empty() {
+                    return KeyOutcome::Submit(tasks);
+                }
+            }
+            Key::Backspace | Key::Tab | Key::Char(_) => {
+                match key {
+                    Key::Backspace => {
+                        self.query.pop();
+                    }
+                    Key::Tab => self.query.clear(),
+                    Key::Char(c) if !is_unsafe_terminal_char(c) => self.query.push(c),
+                    _ => return KeyOutcome::Continue,
+                }
+                self.rebuild_results();
+                self.cursor = 0;
+            }
+            _ => {}
+        }
+        KeyOutcome::Continue
     }
 }
 
-pub(super) async fn pick(
+pub(crate) async fn pick(
     tasks: BTreeMap<String, Vec<String>>,
     root_tasks: BTreeSet<String>,
     opts: Opts,
@@ -242,14 +371,7 @@ fn pick_blocking(
     wake: &input::WakeReceiver,
     handler: &SignalHandler,
 ) -> io::Result<Option<Vec<String>>> {
-    let task_rows = choices(
-        &tasks,
-        &root_tasks,
-        GroupBy::Task,
-        opts.run_opts.single_package,
-    );
-    let package_rows = choices(&tasks, &root_tasks, GroupBy::Package, false);
-    let mut grouping = GroupBy::Task;
+    let mut state = PickerState::new(&tasks, &root_tasks, opts.run_opts.single_package);
     // Native Windows cursor operations bypass console's output buffer.
     let term = if cfg!(windows) {
         Term::stderr()
@@ -268,23 +390,14 @@ fn pick_blocking(
         (plain.clone().color256(33), plain.clone().color256(197))
     };
 
-    let mut selected = BTreeSet::new();
-    let mut query = String::new();
-    let mut cursor: usize = 0;
-    let mut choices = &task_rows;
-    let mut results = Results::new(choices, &query);
     loop {
-        let matches = &results.rows;
-        let current = matches.get(cursor).copied();
-        if selected.is_empty() {
-            opts.run_opts.tasks = focused_tasks(current);
-        }
+        opts.run_opts.tasks = state.resolved_tasks();
+        let choices = state.active_choices();
         let command = escape_terminal_controls(&opts.synthesize_command());
         let (height, width) = term.size();
         let width = usize::from(width.saturating_sub(1));
         let spacious = height >= 16;
         let separate = height >= 12;
-        // Header, search, preview, hints and one line for the terminal cursor.
         let overhead = 5 + 3 * u16::from(spacious) + 2 * u16::from(separate);
         let rows = usize::from(height.saturating_sub(overhead)).clamp(1, 14);
         let mut lines = 0;
@@ -307,51 +420,53 @@ fn pick_blocking(
         } else {
             format!(
                 "  {}  {}   {}",
-                tab("Tasks", grouping == GroupBy::Task),
-                tab("Packages", grouping == GroupBy::Package),
+                tab("Tasks", state.grouping == GroupBy::Task),
+                tab("Packages", state.grouping == GroupBy::Package),
                 muted.apply_to("← →")
             )
         };
-        if !selected.is_empty() {
+        if !state.selected.is_empty() {
             title.push_str(&format!(
                 "    {}",
-                blue.apply_to(format!("{} selected", selected.len()))
+                blue.apply_to(format!("{} selected", state.selected.len()))
             ));
         }
         line(&title)?;
         if spacious {
             line("")?;
         }
-        let search = if query.is_empty() {
+        let search = if state.query.is_empty() {
             muted.apply_to("Search tasks or packages").to_string()
         } else {
-            query.clone()
+            state.query.clone()
         };
         line(&format!("  {}  {search}", muted.apply_to("/")))?;
         if separate {
             line("")?;
         }
-        if matches.is_empty() {
+        if state.visible.is_empty() {
             line(&format!(
                 "     {}",
                 muted.apply_to("No matches. Tab to clear.")
             ))?;
         }
-        let start = cursor
+        let start = state
+            .cursor
             .saturating_sub(rows / 2)
-            .min(matches.len().saturating_sub(rows));
-        let column = results.column.min(width / 2);
+            .min(state.visible.len().saturating_sub(rows));
+        let column = state.column.min(width / 2);
         let mut visible_group = None;
-        for (index, row) in matches.iter().copied().enumerate().skip(start).take(rows) {
-            let focused = index == cursor;
+        for (index, &choice_index) in state.visible.iter().enumerate().skip(start).take(rows) {
+            let row = &choices[choice_index];
+            let focused = index == state.cursor;
             let pointer = if focused {
                 blue.apply_to("›").to_string()
             } else {
                 " ".to_owned()
             };
-            let mark = if row.checked(&selected) {
+            let mark = if row.checked(&state.selected) {
                 blue.apply_to("●")
-            } else if row.targets.iter().any(|id| selected.contains(id)) {
+            } else if row.targets.iter().any(|id| state.selected.contains(id)) {
                 blue.apply_to("−")
             } else {
                 muted.apply_to("○")
@@ -360,7 +475,6 @@ fn pick_blocking(
                 Some(parent) if visible_group == Some(&choices[parent].id) => {
                     ("    ", &row.label, &row.detail)
                 }
-                // Keep the group name when scrolling or filtering hides its parent.
                 Some(parent) => {
                     visible_group = Some(&choices[parent].id);
                     ("", &choices[parent].label, &row.label)
@@ -395,16 +509,15 @@ fn pick_blocking(
             "Space toggle  Enter run  Esc cancel"
         } else if width < 51 {
             "↑↓ move  Space toggle  Enter run  Esc cancel"
-        } else if query.is_empty() || width < 63 {
+        } else if state.query.is_empty() || width < 63 {
             "↑↓ move   Space toggle   Enter run   Esc cancel"
         } else {
             "↑↓ move   Space toggle   Tab clear   Enter run   Esc cancel"
         };
         line(&format!("  {}", muted.apply_to(help)))?;
-        // Park the terminal's own caret in the search field while reading input.
         let offset = lines - if spacious { 3 } else { 1 };
         term.move_cursor_up(offset)?;
-        term.move_cursor_right((5 + measure_text_width(&query)).min(width))?;
+        term.move_cursor_right((5 + measure_text_width(&state.query)).min(width))?;
         term.flush()?;
         let key = input::read_key(&term, wake, handler);
         term.move_cursor_down(offset)?;
@@ -419,68 +532,17 @@ fn pick_blocking(
                 return Ok(None);
             }
         };
-        match key {
-            Key::Escape | Key::CtrlC => {
+        match state.handle_key(key) {
+            KeyOutcome::Continue => {}
+            KeyOutcome::Cancel => {
                 term.flush()?;
                 return Ok(None);
             }
-            Key::ArrowLeft | Key::ArrowRight if !opts.run_opts.single_package => {
-                let next = if key == Key::ArrowLeft {
-                    GroupBy::Task
-                } else {
-                    GroupBy::Package
-                };
-                if grouping != next {
-                    grouping = next;
-                    choices = match grouping {
-                        GroupBy::Task => &task_rows,
-                        GroupBy::Package => &package_rows,
-                    };
-                    let next = Results::new(choices, &query);
-                    cursor = current
-                        .filter(|row| row.targets.len() == 1)
-                        .and_then(|row| {
-                            next.rows
-                                .iter()
-                                .position(|item| item.targets == row.targets)
-                        })
-                        .unwrap_or(0);
-                    results = next;
-                }
-            }
-            Key::ArrowDown => cursor = (cursor + 1).min(matches.len().saturating_sub(1)),
-            Key::ArrowUp => cursor = cursor.saturating_sub(1),
-            Key::Char(' ') => {
-                if let Some(row) = current {
-                    if row.checked(&selected) {
-                        for id in &row.targets {
-                            selected.remove(id);
-                        }
-                    } else {
-                        selected.extend(row.targets.iter().cloned());
-                    }
-                    // Only a selection change can alter a checked command.
-                    opts.run_opts.tasks = selected_tasks(&task_rows, &selected);
-                }
-            }
-            Key::Enter if !opts.run_opts.tasks.is_empty() => {
+            KeyOutcome::Submit(selected_tasks) => {
                 term.write_line(&command)?;
                 term.flush()?;
-                return Ok(Some(opts.run_opts.tasks));
+                return Ok(Some(selected_tasks));
             }
-            Key::Backspace | Key::Tab | Key::Char(_) => {
-                match key {
-                    Key::Backspace => {
-                        query.pop();
-                    }
-                    Key::Tab => query.clear(),
-                    Key::Char(c) if !is_unsafe_terminal_char(c) => query.push(c),
-                    _ => continue,
-                }
-                results = Results::new(choices, &query);
-                cursor = 0;
-            }
-            _ => {}
         }
     }
 }
@@ -641,7 +703,6 @@ mod input {
         }
         // SAFETY: `select` succeeded, so `readfds` is initialized.
         let readfds = unsafe { readfds.assume_init() };
-        // Check `wake_fd` first so a shutdown signal wins if both are ready.
         if unsafe { libc::FD_ISSET(wake_fd, &readfds) } {
             Ok(WaitReady::Wake)
         } else if unsafe { libc::FD_ISSET(stdin_fd, &readfds) } {
@@ -836,7 +897,18 @@ mod input {
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use super::{GroupBy, choices, escape_terminal_controls, focused_tasks, selected_tasks};
+    use console::Key;
+
+    use super::{
+        GroupBy, KeyOutcome, PickerState, choices, escape_terminal_controls, focused_tasks,
+        selected_tasks,
+    };
+
+    fn type_text(state: &mut PickerState, text: &str) {
+        for ch in text.chars() {
+            assert_eq!(state.handle_key(Key::Char(ch)), KeyOutcome::Continue);
+        }
+    }
 
     #[test]
     fn terminal_controls_are_visibly_escaped_while_preserving_execution_ids() {
@@ -889,8 +961,6 @@ mod tests {
         let dev_group = task_rows.iter().find(|row| row.id == "dev").unwrap();
         let lint_group = task_rows.iter().find(|row| row.id == "lint").unwrap();
 
-        // `dev` has no hidden `//#dev`, so focusing or selecting all packages
-        // collapses cleanly to bare `dev`.
         assert_eq!(focused_tasks(Some(dev_group)), vec!["dev"]);
         assert_eq!(
             selected_tasks(
@@ -900,8 +970,6 @@ mod tests {
             vec!["dev"]
         );
 
-        // `lint` has a hidden `//#lint`, so focusing the group or selecting
-        // both displayed packages must keep explicit package#task targets.
         assert_eq!(
             focused_tasks(Some(lint_group)),
             vec!["admin#lint", "web#lint"]
@@ -937,13 +1005,119 @@ mod tests {
     fn single_package_mode_always_uses_bare_task_names() {
         let tasks = BTreeMap::from([("lint".to_owned(), vec!["//".to_owned()])]);
         let root_tasks = BTreeSet::from(["lint".to_owned()]);
-        let task_rows = choices(&tasks, &root_tasks, GroupBy::Task, true);
+        let mut state = PickerState::new(&tasks, &root_tasks, true);
 
-        assert_eq!(focused_tasks(task_rows.first()), vec!["lint"]);
+        assert_eq!(state.handle_key(Key::ArrowRight), KeyOutcome::Continue);
+        assert_eq!(state.grouping, GroupBy::Task);
+        assert_eq!(state.resolved_tasks(), vec!["lint"]);
         assert_eq!(
-            selected_tasks(&task_rows, &BTreeSet::from(["lint".to_owned()])),
-            vec!["lint"]
+            state.handle_key(Key::Enter),
+            KeyOutcome::Submit(vec!["lint".to_owned()])
         );
+    }
+
+    #[test]
+    fn picker_filters_clears_with_tab_and_submits_focused_task() {
+        let tasks = BTreeMap::from([
+            (
+                "build".to_owned(),
+                vec!["my-app".to_owned(), "util".to_owned()],
+            ),
+            ("test".to_owned(), vec!["my-app".to_owned()]),
+        ]);
+        let mut state = PickerState::new(&tasks, &BTreeSet::new(), false);
+
+        type_text(&mut state, "dev");
+        assert!(state.visible.is_empty());
+        assert_eq!(state.resolved_tasks(), Vec::<String>::new());
+        assert_eq!(state.handle_key(Key::Enter), KeyOutcome::Continue);
+
+        assert_eq!(state.handle_key(Key::Tab), KeyOutcome::Continue);
+        assert!(state.query.is_empty());
+        assert!(!state.visible.is_empty());
+
+        type_text(&mut state, "my-app#builx");
+        assert!(state.visible.is_empty());
+        assert_eq!(state.handle_key(Key::Backspace), KeyOutcome::Continue);
+        assert_eq!(state.handle_key(Key::Char('\x1b')), KeyOutcome::Continue);
+        assert_eq!(state.query, "my-app#buil");
+        assert_eq!(state.visible.len(), 1);
+        assert_eq!(state.resolved_tasks(), vec!["my-app#build"]);
+        assert_eq!(
+            state.handle_key(Key::Enter),
+            KeyOutcome::Submit(vec!["my-app#build".to_owned()])
+        );
+    }
+
+    #[test]
+    fn picker_group_space_toggle_and_hidden_root_task_non_collapse() {
+        let tasks = BTreeMap::from([
+            (
+                "lint".to_owned(),
+                vec!["my-app".to_owned(), "util".to_owned()],
+            ),
+            (
+                "build".to_owned(),
+                vec!["my-app".to_owned(), "util".to_owned()],
+            ),
+        ]);
+        let root_tasks = BTreeSet::from(["lint".to_owned()]);
+        let mut state = PickerState::new(&tasks, &root_tasks, false);
+
+        type_text(&mut state, "lint");
+        assert_eq!(state.current().unwrap().detail, "All packages (2)");
+        assert_eq!(
+            state.resolved_tasks(),
+            vec!["my-app#lint".to_owned(), "util#lint".to_owned()]
+        );
+        assert_eq!(
+            state.handle_key(Key::Enter),
+            KeyOutcome::Submit(vec!["my-app#lint".to_owned(), "util#lint".to_owned()])
+        );
+
+        assert_eq!(state.handle_key(Key::Char(' ')), KeyOutcome::Continue);
+        assert_eq!(state.selected.len(), 2);
+        assert_eq!(
+            state.handle_key(Key::Enter),
+            KeyOutcome::Submit(vec!["my-app#lint".to_owned(), "util#lint".to_owned()])
+        );
+
+        assert_eq!(state.handle_key(Key::Char(' ')), KeyOutcome::Continue);
+        assert!(state.selected.is_empty());
+
+        assert_eq!(state.handle_key(Key::Tab), KeyOutcome::Continue);
+        type_text(&mut state, "build");
+        assert_eq!(state.handle_key(Key::Char(' ')), KeyOutcome::Continue);
+        assert_eq!(
+            state.handle_key(Key::Enter),
+            KeyOutcome::Submit(vec!["build".to_owned()])
+        );
+    }
+
+    #[test]
+    fn picker_switches_grouping_preserves_single_target_focus_and_cancels() {
+        let tasks = BTreeMap::from([
+            (
+                "build".to_owned(),
+                vec!["lib-a".to_owned(), "lib-b".to_owned()],
+            ),
+            ("test".to_owned(), vec!["lib-a".to_owned()]),
+        ]);
+        let mut state = PickerState::new(&tasks, &BTreeSet::new(), false);
+
+        assert_eq!(state.handle_key(Key::ArrowDown), KeyOutcome::Continue);
+        assert_eq!(state.current().unwrap().id, "lib-a#build");
+
+        assert_eq!(state.handle_key(Key::ArrowRight), KeyOutcome::Continue);
+        assert_eq!(state.grouping, GroupBy::Package);
+        assert_eq!(state.current().unwrap().id, "lib-a#build");
+
+        assert_eq!(state.handle_key(Key::ArrowLeft), KeyOutcome::Continue);
+        assert_eq!(state.grouping, GroupBy::Task);
+        assert_eq!(state.current().unwrap().id, "lib-a#build");
+
+        assert_eq!(state.handle_key(Key::Escape), KeyOutcome::Cancel);
+        assert_eq!(state.handle_key(Key::CtrlC), KeyOutcome::Cancel);
     }
 
     #[cfg(unix)]
@@ -961,7 +1135,6 @@ mod tests {
             Some(Signal::Terminate)
         }));
 
-        // Idle pipe pretending to be stdin with no keyboard input arriving.
         let (_idle_stdin_tx, idle_stdin_rx) = super::input::wake_channel().unwrap();
         let (wake_tx, wake_rx) = super::input::wake_channel().unwrap();
         let watcher = tokio::spawn({

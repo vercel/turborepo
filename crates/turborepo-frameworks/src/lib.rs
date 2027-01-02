@@ -87,7 +87,11 @@ fn get_frameworks() -> Result<&'static [Framework], &'static serde_json::Error> 
 }
 
 impl Matcher {
-    pub fn test(&self, declarations: PackageExternalDeclarations<'_>, is_monorepo: bool) -> bool {
+    pub(crate) fn test(
+        &self,
+        declarations: PackageExternalDeclarations<'_>,
+        is_monorepo: bool,
+    ) -> bool {
         let has_dep = |dep: &str| -> bool {
             declarations.iter().any(|declaration| {
                 let kind_matches = if is_monorepo {
@@ -147,12 +151,19 @@ pub fn infer_framework(
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use std::collections::{BTreeMap, HashMap};
+    use std::{
+        collections::{HashMap, HashSet},
+        future::Future,
+        path::Path,
+        task::{Context, Poll, Waker},
+    };
 
-    use test_case::test_case;
     use turborepo_repository::{
         external_resolution::{ExternalDeclaration, PackageExternalDeclarations},
+        package_graph::{PackageGraph, PackageName},
         package_json::PackageJson,
+        package_manager::JsPackageManager,
+        test_support::StaticPackageDiscovery,
     };
 
     use super::*;
@@ -165,374 +176,649 @@ mod tests {
             .expect("framework not found")
     }
 
-    fn deps(pairs: &[(&str, &str)]) -> Option<BTreeMap<String, String>> {
-        Some(
-            pairs
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect(),
-        )
+    fn parse_package_json(raw: &str) -> PackageJson {
+        PackageJson::from_value(serde_json::from_str(raw).expect("valid JSON"))
+            .expect("valid manifest")
     }
 
-    #[test_case(PackageJson::default(), None, true; "empty dependencies")]
-    #[test_case(
-        PackageJson {
-                dependencies: deps(&[("blitz", "*")]),
-                ..Default::default()
-        },
-        Some(get_framework_by_slug("blitzjs")),
-        true;
-        "blitz"
-    )]
-    #[test_case(
-        PackageJson {
-                dependencies: deps(&[("blitz", "*"), ("next", "*")]),
-                ..Default::default()
-        },
-        Some(get_framework_by_slug("blitzjs")),
-        true;
-        "Order is preserved (returns blitz, not next)"
-    )]
-    #[test_case(
-        PackageJson {
-                dependencies: deps(&[("next", "*")]),
-                ..Default::default()
-        },
-        Some(get_framework_by_slug("nextjs")),
-        true;
-        "Finds next without blitz"
-    )]
-    #[test_case(
-        PackageJson {
-                dependencies: deps(&[("solid-js", "*"), ("solid-start", "*")]),
-                ..Default::default()
-        },
-        Some(get_framework_by_slug("solidstart")),
-        true;
-        "match all strategy works (solid)"
-    )]
-    #[test_case(
-        PackageJson {
-                dependencies: deps(&[("nuxt", "*")]),
-                ..Default::default()
-        },
-        Some(get_framework_by_slug("nuxtjs")),
-        true;
-        "match some strategy works (nuxt)"
-    )]
-    #[test_case(
-        PackageJson {
-                dependencies: deps(&[("@remix-run/react", "*")]),
-                ..Default::default()
-        },
-        Some(get_framework_by_slug("remix")),
-        true;
-        "match some strategy works (remix)"
-    )]
-    #[test_case(
-        PackageJson {
-                dependencies: deps(&[("@remix-run/dev", "*")]),
-                ..Default::default()
-        },
-        Some(get_framework_by_slug("remix")),
-        true;
-        "match some strategy works (remix with @remix-run/dev)"
-    )]
-    #[test_case(
-        PackageJson {
-                dependencies: deps(&[("@remix-run/serve", "*")]),
-                ..Default::default()
-        },
-        Some(get_framework_by_slug("remix")),
-        true;
-        "match some strategy works (remix with @remix-run/serve)"
-    )]
-    #[test_case(
-        PackageJson {
-                dependencies: deps(&[("@remix-run/dev", "*"), ("@remix-run/react", "*")]),
-                ..Default::default()
-        },
-        Some(get_framework_by_slug("remix")),
-        true;
-        "match some strategy works (remix with @remix-run/dev and @remix-run/react)"
-    )]
-    #[test_case(
-        PackageJson {
-                dependencies: deps(&[("@react-router/dev", "*"), ("vite", "*")]),
-                ..Default::default()
-        },
-        Some(get_framework_by_slug("vite")),
-        true;
-        "react router with vite matches vite"
-    )]
-    #[test_case(
-        PackageJson {
-                dependencies: deps(&[("react-scripts", "*")]),
-                ..Default::default()
-        },
-        Some(get_framework_by_slug("create-react-app")),
-        true;
-        "match some strategy works (create-react-app)"
-    )]
-    #[test_case(
-        PackageJson {
-                            dependencies: Some(
-                vec![("next", "*")]
-                    .into_iter()
-                    .map(|(s1, s2)| (s1.to_string(), s2.to_string()))
-                    .collect()
-              ),
-                            ..Default::default()
-        },
-        Some(get_framework_by_slug("nextjs")),
-        false;
-        "Finds next in non-monorepo"
-    )]
-    #[test_case(
-        PackageJson {
-                            dev_dependencies: Some(
-                vec![("vite", "*")]
-                    .into_iter()
-                    .map(|(s1, s2)| (s1.to_string(), s2.to_string()))
-                    .collect()
-              ),
-                            ..Default::default()
-        },
-        Some(get_framework_by_slug("vite")),
-        false;
-        "Finds vite in devDependencies in non-monorepo"
-    )]
-    #[test_case(PackageJson::default(), None, false; "empty dependencies in non-monorepo")]
-    #[test_case(
-        PackageJson {
-                                dev_dependencies: deps(&[("vite", "*")]),
-                                ..Default::default()
-        },
-        None,
-        true;
-        "devDependencies in package_json ignored in monorepo mode"
-    )]
-    #[test_case(
-        PackageJson {
-                                dependencies: deps(&[("solid-js", "*")]),
-                dev_dependencies: deps(&[("solid-start", "*")]),
-                                ..Default::default()
-        },
-        Some(get_framework_by_slug("solidstart")),
-        false;
-        "Strategy::All matches deps split across dependencies and devDependencies"
-    )]
-    #[test_case(
-        PackageJson {
-                                dev_dependencies: deps(&[("react-scripts", "*")]),
-                                ..Default::default()
-        },
-        Some(get_framework_by_slug("create-react-app")),
-        false;
-        "Strategy::Some matches devDependency in non-monorepo"
-    )]
-    fn test_infer_framework(
-        workspace_info: PackageJson,
-        expected: Option<&Framework>,
+    fn build_monorepo_graph(root_manifest: &str, members: &[(&str, &str)]) -> PackageGraph {
+        let root = Path::new(if cfg!(windows) { r"C:\repo" } else { "/repo" });
+        let manifests = members
+            .iter()
+            .map(|(dir, manifest)| {
+                (
+                    root.join(dir)
+                        .join("package.json")
+                        .try_into()
+                        .expect("absolute path"),
+                    parse_package_json(manifest),
+                )
+            })
+            .collect();
+        let mut build = std::pin::pin!(
+            turborepo_javascript::graph_builder(
+                root.try_into().expect("absolute root"),
+                parse_package_json(root_manifest),
+            )
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
+            .with_package_jsons(Some(manifests))
+            .without_external_dependencies()
+            .build()
+        );
+        match build.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(result) => result.expect("monorepo package graph builds"),
+            Poll::Pending => panic!("injected package graph should not require async I/O"),
+        }
+    }
+
+    fn build_single_package_graph(root_manifest: &str) -> PackageGraph {
+        let root = Path::new(if cfg!(windows) { r"C:\repo" } else { "/repo" });
+        let mut build = std::pin::pin!(
+            turborepo_javascript::graph_builder(
+                root.try_into().expect("absolute root"),
+                parse_package_json(root_manifest),
+            )
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
+            .with_single_package_mode(true)
+            .without_external_dependencies()
+            .build()
+        );
+        match build.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(result) => result.expect("single-package graph builds"),
+            Poll::Pending => panic!("single-package graph should not require async I/O"),
+        }
+    }
+
+    type ExpectedFramework = (&'static str, &'static [&'static str]);
+
+    fn assert_inferred(
+        declarations: PackageExternalDeclarations<'_>,
         is_monorepo: bool,
+        expected: Option<ExpectedFramework>,
+        context: &str,
     ) {
-        let declarations =
-            if is_monorepo {
-                workspace_info
-                    .dependencies
+        let actual = infer_framework(declarations, is_monorepo);
+        match expected {
+            Some((expected_slug, expected_env)) => {
+                let framework = actual
+                    .unwrap_or_else(|| panic!("{context}: expected {expected_slug}, got None"));
+                assert_eq!(framework.slug().as_str(), expected_slug, "{context}");
+                let expected_env: Vec<String> =
+                    expected_env.iter().map(|s| (*s).to_string()).collect();
+                assert_eq!(framework.env(&HashMap::new()), expected_env, "{context}");
+            }
+            None => assert_eq!(actual, None, "{context}"),
+        }
+    }
+
+    #[test]
+    fn all_frameworks_match_expected_dependencies_and_env_prefixes() {
+        const NITRO_ENV: &[&str] = &[
+            "NITRO_*",
+            "SERVER_*",
+            "AWS_APP_ID",
+            "INPUT_AZURE_STATIC_WEB_APPS_API_TOKEN",
+            "CLEAVR",
+            "CF_PAGES",
+            "FIREBASE_APP_HOSTING",
+            "NETLIFY",
+            "STORMKIT",
+            "NOW_BUILDER",
+            "ZEABUR",
+            "RENDER",
+        ];
+        const NUXT_ENV: &[&str] = &[
+            "NUXT_*",
+            "NUXT_ENV_*",
+            "NITRO_*",
+            "SERVER_*",
+            "AWS_APP_ID",
+            "INPUT_AZURE_STATIC_WEB_APPS_API_TOKEN",
+            "CLEAVR",
+            "CF_PAGES",
+            "FIREBASE_APP_HOSTING",
+            "NETLIFY",
+            "STORMKIT",
+            "NOW_BUILDER",
+            "ZEABUR",
+            "RENDER",
+            "LAUNCH_EDITOR",
+        ];
+
+        struct Case {
+            slug: &'static str,
+            dep_sets: &'static [&'static [&'static str]],
+            expected_env: &'static [&'static str],
+        }
+
+        let cases = [
+            Case {
+                slug: "astro",
+                dep_sets: &[&["astro"]],
+                expected_env: &["PUBLIC_*"],
+            },
+            Case {
+                slug: "blitzjs",
+                dep_sets: &[&["blitz"]],
+                expected_env: &["NEXT_PUBLIC_*"],
+            },
+            Case {
+                slug: "create-react-app",
+                dep_sets: &[&["react-scripts"], &["react-dev-utils"]],
+                expected_env: &["REACT_APP_*"],
+            },
+            Case {
+                slug: "expo",
+                dep_sets: &[&["expo"]],
+                expected_env: &["EXPO_PUBLIC_*"],
+            },
+            Case {
+                slug: "gatsby",
+                dep_sets: &[&["gatsby"]],
+                expected_env: &["GATSBY_*"],
+            },
+            Case {
+                slug: "nextjs",
+                dep_sets: &[&["next"]],
+                expected_env: &["NEXT_PUBLIC_*", "NEXT_DEPLOYMENT_ID"],
+            },
+            Case {
+                slug: "nitro",
+                dep_sets: &[
+                    &["nitropack"],
+                    &["nitropack-nightly"],
+                    &["nitro"],
+                    &["nitro-nightly"],
+                ],
+                expected_env: NITRO_ENV,
+            },
+            Case {
+                slug: "nuxtjs",
+                dep_sets: &[&["nuxt"], &["nuxt-edge"], &["nuxt3"], &["nuxt3-edge"]],
+                expected_env: NUXT_ENV,
+            },
+            Case {
+                slug: "redwoodjs",
+                dep_sets: &[&["@redwoodjs/core"]],
+                expected_env: &["REDWOOD_ENV_*"],
+            },
+            Case {
+                slug: "remix",
+                dep_sets: &[
+                    &["@remix-run/dev"],
+                    &["@remix-run/react"],
+                    &["@remix-run/serve"],
+                    &["@remix-run/dev", "@remix-run/react"],
+                ],
+                expected_env: &["REMIX_*"],
+            },
+            Case {
+                slug: "sanity",
+                dep_sets: &[&["@sanity/cli"]],
+                expected_env: &["SANITY_STUDIO_*"],
+            },
+            Case {
+                slug: "solidstart",
+                dep_sets: &[&["solid-js", "solid-start"]],
+                expected_env: &["VITE_*"],
+            },
+            Case {
+                slug: "sveltekit",
+                dep_sets: &[&["@sveltejs/kit"]],
+                expected_env: &["VITE_*", "PUBLIC_*"],
+            },
+            Case {
+                slug: "vite",
+                dep_sets: &[&["vite"]],
+                expected_env: &["VITE_*"],
+            },
+            Case {
+                slug: "vue",
+                dep_sets: &[&["@vue/cli-service"]],
+                expected_env: &["VUE_APP_*", "LAUNCH_EDITOR"],
+            },
+        ];
+
+        let catalog_slugs: HashSet<&str> = get_frameworks()
+            .expect("framework JSON failed to parse")
+            .iter()
+            .map(|framework| framework.slug.as_str())
+            .collect();
+        let covered_slugs: HashSet<&str> = cases.iter().map(|case| case.slug).collect();
+        assert_eq!(
+            covered_slugs, catalog_slugs,
+            "every framework in frameworks.json must be exercised"
+        );
+
+        for case in &cases {
+            for dep_set in case.dep_sets {
+                let declarations: Vec<_> = dep_set
                     .iter()
-                    .flatten()
-                    .map(|(name, specifier)| {
+                    .map(|dep| {
                         ExternalDeclaration::new(
                             "workspace",
-                            name,
-                            name,
-                            specifier,
+                            *dep,
+                            *dep,
+                            "*",
                             DependencyKind::Production,
                         )
                     })
-                    .collect::<Vec<_>>()
-            } else {
-                workspace_info
-                    .dependencies
-                    .iter()
-                    .flatten()
-                    .map(|(name, specifier)| (name, specifier, DependencyKind::Production))
-                    .chain(
-                        workspace_info.dev_dependencies.iter().flatten().map(
-                            |(name, specifier)| (name, specifier, DependencyKind::Development),
+                    .collect();
+                let view = PackageExternalDeclarations::new(&declarations, "workspace");
+                for is_monorepo in [true, false] {
+                    assert_inferred(
+                        view,
+                        is_monorepo,
+                        Some((case.slug, case.expected_env)),
+                        &format!(
+                            "slug={} deps={dep_set:?} is_monorepo={is_monorepo}",
+                            case.slug
                         ),
-                    )
-                    .map(|(name, specifier, kind)| {
-                        ExternalDeclaration::new("workspace", name, name, specifier, kind)
-                    })
-                    .collect::<Vec<_>>()
-            };
-        let framework = infer_framework(
-            PackageExternalDeclarations::new(&declarations, "workspace"),
-            is_monorepo,
-        );
-        assert_eq!(framework, expected);
+                    );
+                }
+            }
+        }
     }
 
     #[test]
-    fn aliases_and_peer_declarations_preserve_framework_behavior() {
-        let declarations = vec![
-            ExternalDeclaration::new(
-                "workspace",
-                "next-alias",
-                "next",
-                "npm:next@latest",
-                DependencyKind::Production,
+    fn framework_inference_precedence_partial_matches_and_source_isolation() {
+        let cases: &[(&str, &[&str], Option<ExpectedFramework>)] = &[
+            ("empty declarations", &[], None),
+            ("non-framework dependency", &["react"], None),
+            ("Strategy::All missing second dep", &["solid-js"], None),
+            ("Strategy::All missing first dep", &["solid-start"], None),
+            (
+                "order preserved: blitz before next",
+                &["blitz", "next"],
+                Some(("blitzjs", &["NEXT_PUBLIC_*"])),
             ),
-            ExternalDeclaration::new(
-                "workspace",
-                "blitz",
-                "blitz",
-                "*",
-                DependencyKind::Peer { optional: false },
+            (
+                "order preserved: solidstart before vite",
+                &["solid-js", "solid-start", "vite"],
+                Some(("solidstart", &["VITE_*"])),
+            ),
+            (
+                "order preserved: sveltekit before vite",
+                &["@sveltejs/kit", "vite"],
+                Some(("sveltekit", &["VITE_*", "PUBLIC_*"])),
+            ),
+            (
+                "react router with vite matches vite",
+                &["@react-router/dev", "vite"],
+                Some(("vite", &["VITE_*"])),
             ),
         ];
-        let view = PackageExternalDeclarations::new(&declarations, "workspace");
 
-        assert_eq!(
-            infer_framework(view, true),
-            Some(get_framework_by_slug("nextjs"))
-        );
-        assert_eq!(infer_framework(view, false), None);
-    }
-
-    #[test]
-    fn optional_declarations_preserve_single_package_behavior() {
-        let declarations = vec![ExternalDeclaration::new(
-            "workspace",
-            "next",
-            "next",
-            "latest",
-            DependencyKind::Optional,
-        )];
-        let view = PackageExternalDeclarations::new(&declarations, "workspace");
-
-        assert_eq!(
-            infer_framework(view, true),
-            Some(get_framework_by_slug("nextjs"))
-        );
-        assert_eq!(infer_framework(view, false), None);
-    }
-
-    #[test]
-    fn discovered_packages_infer_nextjs_only_for_the_matching_app() {
-        use std::{
-            future::Future,
-            path::Path,
-            task::{Context, Poll, Waker},
-        };
-
-        use turborepo_repository::{
-            discovery::{DiscoveryResponse, PackageDiscovery},
-            package_graph::{PackageGraph, PackageName},
-            package_manager::PackageManager,
-        };
-
-        struct Discovery;
-        impl PackageDiscovery for Discovery {
-            async fn discover_packages(
-                &self,
-            ) -> Result<DiscoveryResponse, turborepo_repository::discovery::Error> {
-                Ok(DiscoveryResponse {
-                    package_manager: PackageManager::Npm,
-                    workspaces: vec![],
+        for (label, deps, expected) in cases {
+            let declarations: Vec<_> = deps
+                .iter()
+                .map(|dep| {
+                    ExternalDeclaration::new(
+                        "workspace",
+                        *dep,
+                        *dep,
+                        "*",
+                        DependencyKind::Production,
+                    )
                 })
-            }
-
-            async fn discover_packages_blocking(
-                &self,
-            ) -> Result<DiscoveryResponse, turborepo_repository::discovery::Error> {
-                self.discover_packages().await
+                .collect();
+            let view = PackageExternalDeclarations::new(&declarations, "workspace");
+            for is_monorepo in [true, false] {
+                assert_inferred(
+                    view,
+                    is_monorepo,
+                    *expected,
+                    &format!("{label} is_monorepo={is_monorepo}"),
+                );
             }
         }
 
-        let root = Path::new(if cfg!(windows) { r"C:\repo" } else { "/repo" });
-        let manifests = [
+        let foreign = vec![ExternalDeclaration::new(
+            "other-workspace",
+            "next",
+            "next",
+            "*",
+            DependencyKind::Production,
+        )];
+        for is_monorepo in [true, false] {
+            assert_inferred(
+                PackageExternalDeclarations::new(&foreign, "target-workspace"),
+                is_monorepo,
+                None,
+                &format!("source isolation is_monorepo={is_monorepo}"),
+            );
+        }
+    }
+
+    #[test]
+    fn declaration_kinds_and_aliases_match_mode_rules_and_env_prefixes() {
+        const NEXT_ENV: &[&str] = &["NEXT_PUBLIC_*", "NEXT_DEPLOYMENT_ID"];
+        const VITE_ENV: &[&str] = &["VITE_*"];
+        const ASTRO_ENV: &[&str] = &["PUBLIC_*"];
+
+        struct Case {
+            label: &'static str,
+            declarations: &'static [(&'static str, &'static str, &'static str, DependencyKind)],
+            monorepo: Option<(&'static str, &'static [&'static str])>,
+            single_package: Option<(&'static str, &'static [&'static str])>,
+        }
+
+        let cases = [
+            Case {
+                label: "production dependency",
+                declarations: &[("next", "next", "^15.0.0", DependencyKind::Production)],
+                monorepo: Some(("nextjs", NEXT_ENV)),
+                single_package: Some(("nextjs", NEXT_ENV)),
+            },
+            Case {
+                label: "dev dependency",
+                declarations: &[("vite", "vite", "^6.0.0", DependencyKind::Development)],
+                monorepo: Some(("vite", VITE_ENV)),
+                single_package: Some(("vite", VITE_ENV)),
+            },
+            Case {
+                label: "optional dependency",
+                declarations: &[("astro", "astro", "^5.0.0", DependencyKind::Optional)],
+                monorepo: Some(("astro", ASTRO_ENV)),
+                single_package: None,
+            },
+            Case {
+                label: "required peer dependency",
+                declarations: &[(
+                    "next",
+                    "next",
+                    "*",
+                    DependencyKind::Peer { optional: false },
+                )],
+                monorepo: None,
+                single_package: None,
+            },
+            Case {
+                label: "optional peer dependency",
+                declarations: &[("next", "next", "*", DependencyKind::Peer { optional: true })],
+                monorepo: None,
+                single_package: None,
+            },
+            Case {
+                label: "alias targeting framework package matches only in monorepo",
+                declarations: &[
+                    (
+                        "next-alias",
+                        "next",
+                        "npm:next@latest",
+                        DependencyKind::Production,
+                    ),
+                    (
+                        "blitz",
+                        "blitz",
+                        "*",
+                        DependencyKind::Peer { optional: false },
+                    ),
+                ],
+                monorepo: Some(("nextjs", NEXT_ENV)),
+                single_package: None,
+            },
+            Case {
+                label: "alias with framework declaration name matches only in single-package",
+                declarations: &[(
+                    "next",
+                    "custom-next",
+                    "npm:custom-next@latest",
+                    DependencyKind::Production,
+                )],
+                monorepo: None,
+                single_package: Some(("nextjs", NEXT_ENV)),
+            },
+            Case {
+                label: "optional alias targeting framework package",
+                declarations: &[(
+                    "astro-alias",
+                    "astro",
+                    "npm:astro@latest",
+                    DependencyKind::Optional,
+                )],
+                monorepo: Some(("astro", ASTRO_ENV)),
+                single_package: None,
+            },
+            Case {
+                label: "peer alias targeting framework package is ignored",
+                declarations: &[(
+                    "next-alias",
+                    "next",
+                    "npm:next@latest",
+                    DependencyKind::Peer { optional: false },
+                )],
+                monorepo: None,
+                single_package: None,
+            },
+            Case {
+                label: "Strategy::All split across production and dev",
+                declarations: &[
+                    ("solid-js", "solid-js", "*", DependencyKind::Production),
+                    (
+                        "solid-start",
+                        "solid-start",
+                        "*",
+                        DependencyKind::Development,
+                    ),
+                ],
+                monorepo: Some(("solidstart", VITE_ENV)),
+                single_package: Some(("solidstart", VITE_ENV)),
+            },
+            Case {
+                label: "Strategy::All split across production and optional",
+                declarations: &[
+                    ("solid-js", "solid-js", "*", DependencyKind::Production),
+                    ("solid-start", "solid-start", "*", DependencyKind::Optional),
+                ],
+                monorepo: Some(("solidstart", VITE_ENV)),
+                single_package: None,
+            },
+            Case {
+                label: "Strategy::All with peer dependency does not match",
+                declarations: &[
+                    ("solid-js", "solid-js", "*", DependencyKind::Production),
+                    (
+                        "solid-start",
+                        "solid-start",
+                        "*",
+                        DependencyKind::Peer { optional: false },
+                    ),
+                ],
+                monorepo: None,
+                single_package: None,
+            },
+        ];
+
+        for case in &cases {
+            let declarations: Vec<_> = case
+                .declarations
+                .iter()
+                .map(|(decl_name, pkg_name, specifier, kind)| {
+                    ExternalDeclaration::new("workspace", *decl_name, *pkg_name, *specifier, *kind)
+                })
+                .collect();
+            let view = PackageExternalDeclarations::new(&declarations, "workspace");
+            assert_inferred(
+                view,
+                true,
+                case.monorepo,
+                &format!("{} (monorepo)", case.label),
+            );
+            assert_inferred(
+                view,
+                false,
+                case.single_package,
+                &format!("{} (single-package)", case.label),
+            );
+        }
+    }
+
+    #[test]
+    fn package_graph_infers_frameworks_and_env_prefixes_for_root_and_members() {
+        const NEXT_ENV: &[&str] = &["NEXT_PUBLIC_*", "NEXT_DEPLOYMENT_ID"];
+        const VITE_ENV: &[&str] = &["VITE_*"];
+        const ASTRO_ENV: &[&str] = &["PUBLIC_*"];
+
+        let members = [
             (
                 "apps/web",
                 r#"{"name":"web","dependencies":{"next":"^15.0.0"}}"#,
             ),
             (
-                "packages/ui",
-                r#"{"name":"ui","dependencies":{"react":"^19.0.0"}}"#,
+                "apps/dev-vite",
+                r#"{"name":"dev-vite","devDependencies":{"vite":"^6.0.0"}}"#,
+            ),
+            (
+                "apps/opt-astro",
+                r#"{"name":"opt-astro","optionalDependencies":{"astro":"^5.0.0"}}"#,
+            ),
+            (
+                "apps/shadowed-opt",
+                r#"{"name":"shadowed-opt","dependencies":{"next":"^15.0.0"},"optionalDependencies":{"next":"^15.0.0"}}"#,
+            ),
+            (
+                "apps/peer-req",
+                r#"{"name":"peer-req","peerDependencies":{"next":"^15.0.0"}}"#,
+            ),
+            (
+                "apps/peer-opt",
+                r#"{"name":"peer-opt","peerDependencies":{"next":"^15.0.0"},"peerDependenciesMeta":{"next":{"optional":true}}}"#,
             ),
             (
                 "apps/alias",
                 r#"{"name":"alias","dependencies":{"next-alias":"npm:next@^15.0.0"}}"#,
             ),
             (
-                "apps/peer",
-                r#"{"name":"peer","peerDependencies":{"next":"^15.0.0"}}"#,
+                "packages/ui",
+                r#"{"name":"ui","dependencies":{"react":"^19.0.0"}}"#,
             ),
-        ]
-        .into_iter()
-        .map(|(dir, manifest)| {
-            (
-                root.join(dir)
-                    .join("package.json")
-                    .try_into()
-                    .expect("absolute path"),
-                PackageJson::from_value(serde_json::from_str(manifest).expect("valid JSON"))
-                    .expect("valid manifest"),
-            )
-        })
-        .collect();
-        let mut build = std::pin::pin!(
-            PackageGraph::builder(
-                root.try_into().expect("absolute root"),
-                PackageJson::default()
-            )
-            .with_package_discovery(Discovery)
-            .with_package_jsons(Some(manifests))
-            .without_external_dependencies()
-            .build()
-        );
-        let graph = match build.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-            Poll::Ready(result) => result.expect("package graph builds"),
-            Poll::Pending => panic!("injected package graph should not require async I/O"),
-        };
+        ];
 
-        let nextjs = get_framework_by_slug("nextjs");
-        let detected =
-            infer_framework(graph.external_declarations(&PackageName::from("web")), true)
-                .expect("web should infer Next.js");
-        assert_eq!(detected, nextjs);
-        assert_eq!(
-            infer_framework(graph.external_declarations(&PackageName::from("ui")), true),
-            None,
+        let graph = build_monorepo_graph(
+            r#"{"name":"root","dependencies":{"next":"^15.0.0"}}"#,
+            &members,
         );
-        let alias_name = PackageName::from("alias");
-        let alias = graph.external_declarations(&alias_name);
+
+        let monorepo_member_expectations: &[(&str, Option<ExpectedFramework>)] = &[
+            ("web", Some(("nextjs", NEXT_ENV))),
+            ("dev-vite", Some(("vite", VITE_ENV))),
+            ("opt-astro", Some(("astro", ASTRO_ENV))),
+            ("shadowed-opt", Some(("nextjs", NEXT_ENV))),
+            ("peer-req", None),
+            ("peer-opt", None),
+            ("alias", None),
+            ("ui", None),
+        ];
+        for (member, expected) in monorepo_member_expectations {
+            let pkg = PackageName::from(*member);
+            assert_inferred(
+                graph.external_declarations(&pkg),
+                true,
+                *expected,
+                &format!("monorepo member {member}"),
+            );
+        }
+
+        let alias_pkg = PackageName::from("alias");
         assert_eq!(
-            alias
+            graph
+                .external_declarations(&alias_pkg)
                 .iter()
                 .map(|d| (d.declaration_name(), d.package_name()))
                 .collect::<Vec<_>>(),
             vec![("next-alias", "next-alias")],
         );
-        assert_eq!(infer_framework(alias, true), None);
-        assert_eq!(
-            infer_framework(
-                graph.external_declarations(&PackageName::from("peer")),
-                true
-            ),
-            None,
-        );
 
-        let env = detected.env(&HashMap::new());
-        assert!(env.contains(&"NEXT_PUBLIC_*".to_string()));
-        assert!(!env.contains(&"VERCEL_DEPLOYMENT_ID".to_string()));
-        let env = detected.env(&HashMap::from([(
+        let detected_web =
+            infer_framework(graph.external_declarations(&PackageName::from("web")), true)
+                .expect("web should infer Next.js");
+        let conditional_env = detected_web.env(&HashMap::from([(
             "VERCEL_SKEW_PROTECTION_ENABLED".to_string(),
             "1".to_string(),
         )]));
-        assert!(env.contains(&"VERCEL_DEPLOYMENT_ID".to_string()));
+        assert_eq!(
+            conditional_env,
+            vec![
+                "NEXT_PUBLIC_*".to_string(),
+                "NEXT_DEPLOYMENT_ID".to_string(),
+                "VERCEL_DEPLOYMENT_ID".to_string(),
+            ]
+        );
+
+        let root_cases: &[(
+            &str,
+            &str,
+            Option<ExpectedFramework>,
+            Option<ExpectedFramework>,
+        )] = &[
+            (
+                "root prod next",
+                r#"{"name":"root","dependencies":{"next":"^15.0.0"}}"#,
+                Some(("nextjs", NEXT_ENV)),
+                Some(("nextjs", NEXT_ENV)),
+            ),
+            (
+                "root dev vite",
+                r#"{"name":"root","devDependencies":{"vite":"^6.0.0"}}"#,
+                Some(("vite", VITE_ENV)),
+                Some(("vite", VITE_ENV)),
+            ),
+            (
+                "root split solidstart",
+                r#"{"name":"root","dependencies":{"solid-js":"^1.9.0"},"devDependencies":{"solid-start":"^1.0.0"}}"#,
+                Some(("solidstart", VITE_ENV)),
+                Some(("solidstart", VITE_ENV)),
+            ),
+            (
+                "root optional astro",
+                r#"{"name":"root","optionalDependencies":{"astro":"^5.0.0"}}"#,
+                Some(("astro", ASTRO_ENV)),
+                None,
+            ),
+            (
+                "root optional shadows prod next",
+                r#"{"name":"root","dependencies":{"next":"^15.0.0"},"optionalDependencies":{"next":"^15.0.0"}}"#,
+                Some(("nextjs", NEXT_ENV)),
+                None,
+            ),
+            (
+                "root required peer next",
+                r#"{"name":"root","peerDependencies":{"next":"^15.0.0"}}"#,
+                None,
+                None,
+            ),
+            (
+                "root optional peer next",
+                r#"{"name":"root","peerDependencies":{"next":"^15.0.0"},"peerDependenciesMeta":{"next":{"optional":true}}}"#,
+                None,
+                None,
+            ),
+            (
+                "root npm alias next",
+                r#"{"name":"root","dependencies":{"next-alias":"npm:next@^15.0.0"}}"#,
+                None,
+                None,
+            ),
+        ];
+
+        for (label, root_manifest, monorepo_expected, single_expected) in root_cases {
+            let monorepo_graph = build_monorepo_graph(root_manifest, &[]);
+            assert_inferred(
+                monorepo_graph.external_declarations(&PackageName::Root),
+                true,
+                *monorepo_expected,
+                &format!("{label} (monorepo root)"),
+            );
+
+            let single_graph = build_single_package_graph(root_manifest);
+            assert_inferred(
+                single_graph.external_declarations(&PackageName::Root),
+                false,
+                *single_expected,
+                &format!("{label} (single-package root)"),
+            );
+        }
     }
 
     #[test]
@@ -544,8 +830,11 @@ mod tests {
 
         assert_eq!(
             env_vars,
-            framework.env_wildcards.clone(),
-            "Expected env_wildcards when no conditionals exist"
+            vec![
+                "NEXT_PUBLIC_*".to_string(),
+                "NEXT_DEPLOYMENT_ID".to_string(),
+            ],
+            "Expected base env wildcards when no conditional key is set"
         );
     }
 
@@ -561,11 +850,13 @@ mod tests {
 
         let env_vars = framework.env(&env_at_execution_start);
 
-        let mut expected_vars = framework.env_wildcards.clone();
-        expected_vars.push("VERCEL_DEPLOYMENT_ID".to_string());
-
         assert_eq!(
-            env_vars, expected_vars,
+            env_vars,
+            vec![
+                "NEXT_PUBLIC_*".to_string(),
+                "NEXT_DEPLOYMENT_ID".to_string(),
+                "VERCEL_DEPLOYMENT_ID".to_string(),
+            ],
             "Expected VERCEL_DEPLOYMENT_ID to be included when condition is met"
         );
     }
@@ -584,8 +875,11 @@ mod tests {
 
         assert_eq!(
             env_vars,
-            framework.env_wildcards.clone(),
-            "Expected only env_wildcards when condition is not met"
+            vec![
+                "NEXT_PUBLIC_*".to_string(),
+                "NEXT_DEPLOYMENT_ID".to_string(),
+            ],
+            "Expected only base env wildcards when condition is not met"
         );
     }
 
@@ -605,11 +899,13 @@ mod tests {
 
         let env_vars = framework.env(&env_at_execution_start);
 
-        let mut expected_vars = framework.env_wildcards.clone();
-        expected_vars.push("VERCEL_DEPLOYMENT_ID".to_string());
-
         assert_eq!(
-            env_vars, expected_vars,
+            env_vars,
+            vec![
+                "NEXT_PUBLIC_*".to_string(),
+                "NEXT_DEPLOYMENT_ID".to_string(),
+                "VERCEL_DEPLOYMENT_ID".to_string(),
+            ],
             "Expected VERCEL_DEPLOYMENT_ID to be included when condition key exists, regardless \
              of value"
         );
@@ -638,12 +934,14 @@ mod tests {
 
         let env_vars = framework.env(&env_at_execution_start);
 
-        let mut expected_vars = framework.env_wildcards.clone();
-        expected_vars.push("VERCEL_DEPLOYMENT_ID".to_string());
-        expected_vars.push("ADDITIONAL_ENV_VAR".to_string());
-
         assert_eq!(
-            env_vars, expected_vars,
+            env_vars,
+            vec![
+                "NEXT_PUBLIC_*".to_string(),
+                "NEXT_DEPLOYMENT_ID".to_string(),
+                "VERCEL_DEPLOYMENT_ID".to_string(),
+                "ADDITIONAL_ENV_VAR".to_string(),
+            ],
             "Expected both VERCEL_DEPLOYMENT_ID and ADDITIONAL_ENV_VAR when both conditions are \
              met"
         );
@@ -654,14 +952,6 @@ mod tests {
         for framework in get_frameworks().expect("framework JSON failed to parse") {
             assert_eq!(Some(framework), framework.slug().framework());
         }
-    }
-
-    #[test]
-    fn test_remix_and_react_router_env_wildcards() {
-        let remix = get_framework_by_slug("remix");
-        assert_eq!(remix.env(&HashMap::new()), vec!["REMIX_*".to_string()]);
-
-        let vite = get_framework_by_slug("vite");
-        assert_eq!(vite.env(&HashMap::new()), vec!["VITE_*".to_string()]);
+        assert_eq!(Slug("not-a-framework".to_string()).framework(), None);
     }
 }

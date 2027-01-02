@@ -5,6 +5,8 @@
 //! source would add its own plan type. No resolution, hooks, tool-provided
 //! scripts, privileged installers, source builds, or PATH changes.
 
+pub mod sccache;
+
 use std::{collections::BTreeSet, fs, io, path::Path, time::Duration};
 
 use serde::Serialize;
@@ -88,7 +90,6 @@ pub enum Error {
 
 pub struct ArtifactTransport {
     client: DownloadClient,
-    // Test transport changes only the origin; lock provenance is unchanged.
     loopback: Option<String>,
     /// Serves `<base>/<host>/<path>` for each locked URL.
     mirror: Option<String>,
@@ -304,7 +305,6 @@ impl ArtifactPlan {
         transport: &ArtifactTransport,
         preparation: Preparation,
     ) -> Result<Option<PreparedArtifact>, Error> {
-        // Windows arm64 is unqualified, as for every other setup adapter.
         let qualified = match self.platform {
             Platform::WindowsX64 | Platform::WindowsArm64 => {
                 self.platform == Platform::WindowsX64 && cfg!(windows)
@@ -317,7 +317,6 @@ impl ArtifactPlan {
         if !desired.contains(&self.tool) {
             return Err(Error::InventoryMismatch);
         }
-        // Validate the full cohort before any download.
         if store.reusable_tree(&self.tool, desired)?.is_some()
             && preparation == Preparation::IfNeeded
         {
@@ -422,7 +421,6 @@ pub fn check_exports<'a>(
     additional: impl IntoIterator<Item = &'a Tool>,
 ) -> Result<(), Error> {
     let mut owners = std::collections::BTreeMap::new();
-    // Built-in exports first, so a collision always names the additional tool.
     let builtin = builtin.into_iter().map(|tool| (tool, false));
     for (tool, extra) in builtin.chain(additional.into_iter().map(|tool| (tool, true))) {
         let windows = tool.platform.starts_with("windows-");
@@ -481,18 +479,42 @@ impl PreparedArtifact {
         destination: &Path,
     ) -> Result<(), turborepo_tool_install::Error> {
         if tool != &self.tool
-            || fs::read_dir(destination)?.next().is_some()
-            || fs::symlink_metadata(destination)?.file_type().is_symlink()
+            || fs::read_dir(destination)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                })?
+                .next()
+                .is_some()
+            || fs::symlink_metadata(destination)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                })?
+                .file_type()
+                .is_symlink()
         {
             return Err(turborepo_tool_install::Error::InvalidInventory);
         }
         match &self.payload {
-            Payload::Archive(tree) => move_tree(&tree.root_path(), destination)?,
+            Payload::Archive(tree) => {
+                move_tree(&tree.root_path(), destination).map_err(|source| {
+                    turborepo_tool_install::Error::Io {
+                        operation: "stage",
+                        source,
+                    }
+                })?
+            }
             Payload::Binary { bytes, path } => {
                 // Lock paths use `/`; never join them unsplit onto a Windows
                 // verbatim destination.
                 let path: std::path::PathBuf = path.split('/').collect();
-                write_executable(&destination.join(path), bytes.as_bytes())?;
+                write_executable(&destination.join(path), bytes.as_bytes()).map_err(|source| {
+                    turborepo_tool_install::Error::Io {
+                        operation: "stage",
+                        source,
+                    }
+                })?;
             }
         }
         Ok(())

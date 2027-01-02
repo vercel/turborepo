@@ -1,0 +1,268 @@
+#![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
+#![allow(clippy::disallowed_methods)]
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+use std::time::{Duration, Instant};
+use std::{fs, path::PathBuf};
+
+use turborepo_shim::{
+    capabilities::{self, Capabilities, Requirement},
+    managed_run::{Selection, select},
+};
+
+fn capable_global() -> Capabilities {
+    Capabilities::parse(
+        br#"{"abiVersion":1,"cliVersion":"synthetic-global","managedRunSchemas":[0]}"#,
+    )
+    .unwrap()
+}
+
+fn need() -> Requirement {
+    Requirement::new(0, ["node", "pnpm"])
+}
+
+/// A prelaunch report for `target` (this host's when `None`).
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn prelaunch(schema: u32, target: Option<&str>, features: &str) -> String {
+    let host = format!(
+        "{}-{}",
+        std::env::consts::OS,
+        match std::env::consts::ARCH {
+            "aarch64" => "arm64",
+            _ => "x64",
+        }
+    );
+    format!(
+        r#"{{"abiVersion":1,"cliVersion":"9999.0.0","managedRunSchemas":[],"experimentalSetup":{{"lockSchema":{schema},"target":"{}","features":[{features}]}}}}"#,
+        target.unwrap_or(&host)
+    )
+}
+
+fn install_binary(src: &std::path::Path, dst: &std::path::Path) {
+    let _ = fs::remove_file(dst);
+    // Windows cleanup tests assert process exit by deleting the peer binary;
+    // hard-linking shares one NTFS file identity across concurrent tests.
+    #[cfg(not(windows))]
+    if fs::hard_link(src, dst).is_ok() {
+        return;
+    }
+    fs::copy(src, dst).unwrap();
+}
+
+fn peer(report: &str) -> (tempfile::TempDir, PathBuf) {
+    let temp = tempfile::tempdir().unwrap();
+    let binary = temp
+        .path()
+        .join(if cfg!(windows) { "peer.exe" } else { "peer" });
+    install_binary(
+        &turborepo_testkit::echo_args_binary().expect("echo_args binary"),
+        &binary,
+    );
+    fs::write(temp.path().join("capability-peer.txt"), report).unwrap();
+    (temp, binary)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[test]
+fn compatible_installed_peer_is_preserved_even_when_global_is_incomplete() {
+    let (_temp, binary) = peer(&prelaunch(0, None, r#""future-adapter","node","pnpm""#));
+    assert_eq!(
+        select(
+            &need(),
+            &Capabilities::unsupported("9999.0.0"),
+            Some(&binary)
+        )
+        .unwrap(),
+        Selection::Local(fs::canonicalize(&binary).unwrap())
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[test]
+fn unsupported_malformed_noisy_nonzero_and_oversized_queries_fail_closed() {
+    let (temp, binary) = peer("not JSON");
+    let report_path = temp.path().join("capability-peer.txt");
+    let missing_feature = prelaunch(0, None, r#""node""#);
+    for (report, expected) in [
+        ("not JSON", "malformed"),
+        ("stderr", "unexpected stderr"),
+        ("nonzero", "exited unsuccessfully"),
+        ("oversize", "byte limit"),
+        (missing_feature.as_str(), "support for pnpm"),
+    ] {
+        fs::write(&report_path, report).unwrap();
+        let error = select(&need(), &capable_global(), Some(&binary))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("repository-local turbo")
+                && error.contains("schema 0")
+                && error.contains(expected),
+            "{report}: {error}"
+        );
+    }
+    for (report, expected) in [
+        ("{}", capabilities::Error::Json),
+        (
+            r#"{"abiVersion":2,"cliVersion":"peer","managedRunSchemas":[0]}"#,
+            capabilities::Error::Abi(2),
+        ),
+        (
+            r#"{"abiVersion":1,"abiVersion":1,"cliVersion":"peer","managedRunSchemas":[0]}"#,
+            capabilities::Error::Json,
+        ),
+    ] {
+        assert_eq!(
+            Capabilities::parse(report.as_bytes()),
+            Err(expected),
+            "{report}"
+        );
+    }
+    assert!(
+        select(
+            &need(),
+            &capable_global(),
+            Some(&temp.path().join("unresolvable-installed-pin"))
+        )
+        .is_err()
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[test]
+fn blocked_query_is_bounded_and_its_native_process_is_reaped() {
+    let (_temp, binary) = peer("hang");
+    let start = Instant::now();
+    let error = select(&need(), &capable_global(), Some(&binary))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("timed out"), "{error}");
+    assert!(start.elapsed() < Duration::from_secs(10));
+    #[cfg(unix)]
+    {
+        let pid: i32 = fs::read_to_string(binary.parent().unwrap().join("capability-peer.pid"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
+            Err(nix::errno::Errno::ESRCH)
+        );
+    }
+    // Windows refuses to remove an executable while it is running.
+    fs::remove_file(&binary).unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[test]
+fn probe_suppression_does_not_change_the_callers_environment() {
+    let (_temp, binary) = peer("environment");
+    let before: Vec<_> = std::env::vars_os().collect();
+    assert!(matches!(
+        select(
+            &need(),
+            &Capabilities::unsupported("partial"),
+            Some(&binary)
+        )
+        .unwrap(),
+        Selection::Local(_)
+    ));
+    assert_eq!(std::env::vars_os().collect::<Vec<_>>(), before);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn assert_gone(pid: i32) {
+    let gone =
+        turborepo_testkit::wait_until(Duration::from_secs(3), Duration::from_millis(10), || {
+            let signaled = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None)
+                == Err(nix::errno::Errno::ESRCH);
+            #[cfg(target_os = "linux")]
+            let zombie = fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
+                s.rsplit_once(") ")
+                    .is_some_and(|(_, fields)| fields.starts_with('Z'))
+            });
+            #[cfg(not(target_os = "linux"))]
+            let zombie = false;
+            (signaled || zombie).then_some(())
+        });
+    assert!(gone.is_some(), "fixture process {pid} survived cleanup");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[test]
+fn exited_parent_does_not_leak_same_group_descendants_with_or_without_pipes() {
+    for mode in ["held-pipes", "background"] {
+        let (_temp, binary) = peer(mode);
+        let start = Instant::now();
+        let result = select(&need(), &capable_global(), Some(&binary));
+        if mode == "held-pipes" {
+            // Unix waits for the pipes to close; Windows ends the job, and
+            // with it the pipes, once the root exits without a report.
+            let error = result.unwrap_err().to_string();
+            assert!(cfg!(windows) || error.contains("timed out"), "{error}");
+        } else {
+            assert!(matches!(result.unwrap(), Selection::Local(_)));
+        }
+        assert!(start.elapsed() < Duration::from_secs(10));
+        let pid =
+            fs::read_to_string(binary.parent().unwrap().join("capability-descendant.pid")).unwrap();
+        #[cfg(unix)]
+        assert_gone(pid.parse().unwrap());
+        // The descendant runs the same image, which Windows refuses to remove
+        // while any process runs it; the query's job must have ended it.
+        #[cfg(windows)]
+        {
+            let start = Instant::now();
+            while let Err(error) = fs::remove_file(&binary) {
+                assert!(
+                    start.elapsed() < Duration::from_secs(3),
+                    "fixture process {pid} survived cleanup: {error}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn escaped_descendant_cannot_block_the_deadline_or_reader_cleanup() {
+    struct FixtureOwner(i32);
+    impl Drop for FixtureOwner {
+        fn drop(&mut self) {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(self.0),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+    }
+    let (_temp, binary) = peer("escaped-pipes");
+    let start = Instant::now();
+    let result = select(&need(), &capable_global(), Some(&binary));
+    let pid = fs::read_to_string(binary.parent().unwrap().join("capability-descendant.pid"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let owner = FixtureOwner(pid);
+    assert!(result.unwrap_err().to_string().contains("timed out"));
+    assert!(start.elapsed() < Duration::from_secs(10));
+    drop(owner);
+    assert_gone(pid);
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[test]
+fn non_self_probe_fails_closed_until_platform_cleanup_is_qualified() {
+    let (_temp, binary) = peer("hang");
+    let error = select(&need(), &capable_global(), Some(&binary))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("not qualified") && error.contains("schema 0"));
+    assert!(
+        !binary
+            .parent()
+            .unwrap()
+            .join("capability-peer.pid")
+            .exists()
+    );
+}

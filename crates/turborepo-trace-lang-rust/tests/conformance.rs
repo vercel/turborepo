@@ -1,13 +1,8 @@
-//! The plugin-testkit conformance suite for Rust. Every language
-//! must pass it.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use turborepo_trace_lang_rust::RustLanguage;
 use turborepo_trace_testkit::{Config, Escape, Wrapper, conformance};
 
-/// Raw strings need no escaping as long as the content has no `"#`.
 fn raw_hash(s: &str) -> String {
     s.replace("\"#", "\" #")
 }
@@ -27,6 +22,9 @@ const CONFIG: Config = Config {
         "#[template(path = \"index.html\")] struct T;",
         "fn main() { println!(\"cargo:rerun-if-changed=build.rs\"); }",
         "static M: Migrator = sqlx::migrate!();",
+        "#[cfg(feature = \"x\")] mod cfg_mod;",
+        "#[cfg_attr(feature = \"x\", path = \"x.rs\")] mod cfg_path;",
+        "cfg_if::cfg_if! { if #[cfg(feature = \"x\")] { mod cfg_if_mod; } }",
     ],
     comments: &[
         Wrapper::new("// ", "\n"),

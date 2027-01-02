@@ -6,9 +6,8 @@
 #![allow(clippy::result_large_err)]
 
 use std::{
-    collections::{HashMap, HashSet},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -17,28 +16,21 @@ use std::{
 use futures::Future;
 use prost::UnknownEnumValue;
 use semver::Version;
-use thiserror::Error;
 use tokio::{
     select,
-    sync::{broadcast::error::RecvError, mpsc, oneshot},
+    sync::{mpsc, oneshot},
     task::JoinHandle,
 };
-use tokio_stream::wrappers::ReceiverStream;
 use tonic::{server::NamedService, transport::Server};
 use tower::ServiceBuilder;
-use tracing::{error, info, trace, warn};
-use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf, PathError};
-use turborepo_filewatch::{
-    FileSystemWatcher, WatchError, WatchScope,
-    cookies::CookieWriter,
-    globwatcher::{Error as GlobWatcherError, GlobError, GlobSet, GlobWatcher},
-    hash_watcher::{Error as HashWatcherError, HashSpec, HashWatcher, InputGlobs},
-    package_watcher::PackageWatcher,
-};
+use tracing::{info, trace, warn};
+use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
+use turborepo_filewatch::{FileSystemWatcher, WatchError, WatchScope};
 use turborepo_repository::package_manager;
-use turborepo_scm::SCM;
+use turborepo_repository_watcher::WatchStack;
+use turborepo_scm::{FileHashMode, ScmOptions};
 
-use super::{PackageChangeEvent, bump_timeout::BumpTimeout, endpoint::SocketOpenError, proto};
+use super::{bump_timeout::BumpTimeout, endpoint::SocketOpenError, proto};
 use crate::{
     PackageChangesWatcher, PackageChangesWatcherArgs, Paths, bump_timeout_layer::BumpTimeoutLayer,
     default_timeout_layer::DefaultTimeoutLayer, endpoint::listen_socket,
@@ -61,11 +53,8 @@ pub enum CloseReason {
 /// a general API and close this up.
 pub struct FileWatching<W: PackageChangesWatcher + 'static> {
     repo_root: AbsoluteSystemPathBuf,
-    watcher: Arc<FileSystemWatcher>,
-    pub glob_watcher: Arc<GlobWatcher>,
-    pub package_watcher: Arc<PackageWatcher>,
+    stack: WatchStack,
     pub package_changes_watcher: OnceLock<Arc<W>>,
-    pub hash_watcher: Arc<HashWatcher>,
     custom_turbo_json_path: Option<AbsoluteSystemPathBuf>,
     allow_no_package_manager: bool,
     package_changes_watcher_factory: Arc<dyn Fn(PackageChangesWatcherArgs) -> W + Send + Sync>,
@@ -73,62 +62,18 @@ pub struct FileWatching<W: PackageChangesWatcher + 'static> {
 
 impl<W: PackageChangesWatcher + 'static> Clone for FileWatching<W> {
     fn clone(&self) -> Self {
-        // Clone the OnceLock by getting its value (if set) and setting it on the new
-        // lock This preserves the original behavior where clones share the same
-        // watcher Arc
         let new_package_changes_watcher = OnceLock::new();
         if let Some(watcher) = self.package_changes_watcher.get() {
-            // The Arc is cloned, so both instances share the same underlying watcher
             let _ = new_package_changes_watcher.set(Arc::clone(watcher));
         }
 
         Self {
             repo_root: self.repo_root.clone(),
-            watcher: self.watcher.clone(),
-            glob_watcher: self.glob_watcher.clone(),
-            package_watcher: self.package_watcher.clone(),
+            stack: self.stack.clone(),
             package_changes_watcher: new_package_changes_watcher,
-            hash_watcher: self.hash_watcher.clone(),
             custom_turbo_json_path: self.custom_turbo_json_path.clone(),
             allow_no_package_manager: self.allow_no_package_manager,
             package_changes_watcher_factory: self.package_changes_watcher_factory.clone(),
-        }
-    }
-}
-
-#[derive(Debug, Error)]
-enum RpcError {
-    #[error("deadline exceeded")]
-    #[allow(dead_code)]
-    DeadlineExceeded,
-    #[error("invalid relative system path {0}: {1}")]
-    InvalidAnchoredPath(String, PathError),
-    #[error("invalid glob: {0}")]
-    InvalidGlob(#[from] GlobError),
-    #[error("globwatching failed: {0}")]
-    GlobWatching(#[from] GlobWatcherError),
-    #[error("filewatching unavailable")]
-    #[allow(dead_code)]
-    NoFileWatching,
-    #[error("file hashing failed: {0}")]
-    FileHashing(#[from] HashWatcherError),
-}
-
-impl From<RpcError> for tonic::Status {
-    fn from(value: RpcError) -> Self {
-        match value {
-            RpcError::DeadlineExceeded => {
-                tonic::Status::deadline_exceeded("failed to load filewatching in time")
-            }
-            RpcError::InvalidGlob(e) => tonic::Status::invalid_argument(e.to_string()),
-            RpcError::GlobWatching(e) => tonic::Status::unavailable(e.to_string()),
-            RpcError::NoFileWatching => tonic::Status::unavailable("filewatching unavailable"),
-            RpcError::FileHashing(e) => {
-                tonic::Status::failed_precondition(format!("File hashing not available: {e}",))
-            }
-            e @ RpcError::InvalidAnchoredPath(_, _) => {
-                tonic::Status::invalid_argument(e.to_string())
-            }
         }
     }
 }
@@ -149,43 +94,17 @@ impl<W: PackageChangesWatcher + 'static> FileWatching<W> {
     where
         F: Fn(PackageChangesWatcherArgs) -> W + Send + Sync + 'static,
     {
-        let watcher = Arc::new(FileSystemWatcher::new_with_default_cookie_dir(&repo_root)?);
-        let source = watcher.source();
-
-        let cookie_writer = CookieWriter::new(
-            watcher.cookie_dir(),
-            Duration::from_millis(100),
-            source.clone(),
-        );
-        let glob_watcher = Arc::new(GlobWatcher::new(
+        let stack = WatchStack::start(
             repo_root.clone(),
-            cookie_writer.clone(),
-            source.clone(),
-        ));
-        let package_watcher = Arc::new(
-            PackageWatcher::new(
-                repo_root.clone(),
-                source.clone(),
-                cookie_writer,
-                allow_no_package_manager,
-            )
-            .map_err(|e| WatchError::Setup(format!("{e:?}")))?,
-        );
-        let scm = SCM::new(&repo_root);
-        let hash_watcher = Arc::new(HashWatcher::new(
-            repo_root.clone(),
-            package_watcher.watch_discovery(),
-            source,
-            scm,
-        ));
+            allow_no_package_manager,
+            ScmOptions::new(FileHashMode::ContentOnly),
+            false,
+        )?;
 
         Ok(FileWatching {
             repo_root,
-            watcher,
-            glob_watcher,
-            package_watcher,
+            stack,
             package_changes_watcher: OnceLock::new(),
-            hash_watcher,
             custom_turbo_json_path,
             allow_no_package_manager,
             package_changes_watcher_factory: Arc::new(package_changes_watcher_factory),
@@ -197,9 +116,9 @@ impl<W: PackageChangesWatcher + 'static> FileWatching<W> {
             .get_or_init(|| {
                 let args = PackageChangesWatcherArgs {
                     repo_root: self.repo_root.clone(),
-                    file_events: self.watcher.source(),
-                    package_discovery: self.package_watcher.watch_discovery(),
-                    hash_watcher: self.hash_watcher.clone(),
+                    file_events: self.stack.source(),
+                    package_discovery: self.stack.package_watcher().watch_discovery(),
+                    hash_watcher: self.stack.hash_watcher().clone(),
                     custom_turbo_json_path: self.custom_turbo_json_path.clone(),
                     allow_no_package_manager: self.allow_no_package_manager,
                 };
@@ -210,7 +129,7 @@ impl<W: PackageChangesWatcher + 'static> FileWatching<W> {
 
     /// Get the file system watcher
     pub fn file_watcher(&self) -> &Arc<FileSystemWatcher> {
-        &self.watcher
+        self.stack.watcher()
     }
 }
 
@@ -253,9 +172,6 @@ where
     where
         F: Fn(PackageChangesWatcherArgs) -> W + Send + Sync + 'static,
     {
-        // Run the actual service. It takes ownership of the struct given to it,
-        // so we use a private struct with just the pieces of state needed to handle
-        // RPCs.
         TurboGrpcService {
             repo_root,
             paths,
@@ -278,9 +194,6 @@ where
             package_changes_watcher_factory,
         } = self;
 
-        // A channel to trigger the shutdown of the gRPC server. This is handed out
-        // to components internal to the server process such as root watching, as
-        // well as available to the gRPC server itself to handle the shutdown RPC.
         let (trigger_shutdown, mut shutdown_signal) = mpsc::channel::<()>(1);
 
         let factory = package_changes_watcher_factory.clone();
@@ -307,7 +220,6 @@ where
         let bump_timeout = Arc::new(BumpTimeout::new(timeout));
         let timeout_fut = bump_timeout.wait();
 
-        // when one of these futures complete, let the server gracefully shutdown
         let (grpc_shutdown_tx, shutdown_reason) = oneshot::channel();
         let shutdown_fut = async move {
             select! {
@@ -324,28 +236,15 @@ where
                 .service(proto::turbod_server::TurbodServer::new(service));
 
             Server::builder()
-                // we respect the timeout specified by the client if it is set, but
-                // have a default timeout for non-blocking calls of 100ms, courtesy of
-                // `DefaultTimeoutLayer`. the REQUEST_TIMEOUT, however, is the
-                // maximum time we will wait for a response, regardless of the client's
-                // preferences. it cannot be exceeded.
                 .timeout(REQUEST_TIMEOUT)
                 .add_service(service)
                 .serve_with_incoming_shutdown(stream, shutdown_fut)
         };
-        // Wait for the server to exit.
-        // This can be triggered by timeout, root watcher, or an RPC
         tracing::debug!("server started");
         let _ = server_fut.await;
         tracing::debug!("server exited");
-        // Ensure our timer will exit
         running.store(false, Ordering::SeqCst);
-        // We expect to have a signal from the grpc server on what triggered the exit
         let close_reason = shutdown_reason.await.unwrap_or(CloseReason::ServerClosed);
-        // Now that the server has exited, the TurboGrpcService instance should be
-        // dropped. The root watcher still has a reference to a receiver, keeping
-        // the filewatcher alive. Trigger the root watcher to exit. We don't care
-        // if we fail to send, root watching may have exited already
         let _ = exit_root_watch.send(());
         let _ = watch_root_handle.await;
         trace!("root watching exited");
@@ -356,7 +255,6 @@ where
 struct TurboGrpcServiceInner<W: PackageChangesWatcher + 'static> {
     shutdown: mpsc::Sender<()>,
     file_watching: FileWatching<W>,
-    times_saved: Arc<Mutex<HashMap<String, u64>>>,
     start_time: Instant,
     log_file: AbsoluteSystemPathBuf,
 }
@@ -370,11 +268,8 @@ type TurboGrpcServiceInnerInit<W> = Result<
     WatchError,
 >;
 
-// we have a grpc service that uses watching package discovery, and where the
-// watching package hasher also uses watching package discovery as well as
-// falling back to a local package hasher
 impl<W: PackageChangesWatcher + 'static> TurboGrpcServiceInner<W> {
-    pub fn new<F>(
+    pub(crate) fn new<F>(
         repo_root: AbsoluteSystemPathBuf,
         trigger_shutdown: mpsc::Sender<()>,
         log_file: AbsoluteSystemPathBuf,
@@ -394,9 +289,6 @@ impl<W: PackageChangesWatcher + 'static> TurboGrpcServiceInner<W> {
 
         tracing::debug!("initing package discovery");
 
-        // exit_root_watch delivers a signal to the root watch loop to exit.
-        // In the event that the server shuts down via some other mechanism, this
-        // cleans up root watching task.
         let (exit_root_watch, root_watch_exit_signal) = oneshot::channel();
         let watch_root_handle = tokio::task::spawn(watch_root(
             file_watching.clone(),
@@ -409,7 +301,6 @@ impl<W: PackageChangesWatcher + 'static> TurboGrpcServiceInner<W> {
             TurboGrpcServiceInner {
                 shutdown: trigger_shutdown,
                 file_watching,
-                times_saved: Arc::new(Mutex::new(HashMap::new())),
                 start_time: Instant::now(),
                 log_file,
             },
@@ -421,74 +312,6 @@ impl<W: PackageChangesWatcher + 'static> TurboGrpcServiceInner<W> {
     async fn trigger_shutdown(&self) {
         info!("triggering shutdown");
         let _ = self.shutdown.send(()).await;
-    }
-
-    async fn watch_globs(
-        &self,
-        hash: String,
-        output_globs: Vec<String>,
-        output_glob_exclusions: Vec<String>,
-        time_saved: u64,
-    ) -> Result<(), RpcError> {
-        let glob_set = GlobSet::from_raw(output_globs, output_glob_exclusions)?;
-        self.file_watching
-            .glob_watcher
-            .watch_globs(hash.clone(), glob_set, REQUEST_TIMEOUT)
-            .await?;
-        {
-            let mut times_saved = self
-                .times_saved
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            times_saved.insert(hash, time_saved);
-        }
-        Ok(())
-    }
-
-    async fn get_changed_outputs(
-        &self,
-        hash: String,
-        candidates: HashSet<String>,
-    ) -> Result<(HashSet<String>, u64), RpcError> {
-        let time_saved = {
-            let times_saved = self
-                .times_saved
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            times_saved.get(hash.as_str()).copied().unwrap_or_default()
-        };
-        let changed_globs = self
-            .file_watching
-            .glob_watcher
-            .get_changed_globs(hash, candidates, REQUEST_TIMEOUT)
-            .await?;
-        Ok((changed_globs, time_saved))
-    }
-
-    async fn get_file_hashes(
-        &self,
-        package_path: String,
-        inputs: Vec<String>,
-        include_default: bool,
-    ) -> Result<HashMap<String, String>, RpcError> {
-        let inputs = InputGlobs::from_raw(inputs, include_default)?;
-        let package_path = AnchoredSystemPathBuf::try_from(package_path.as_str())
-            .map_err(|e| RpcError::InvalidAnchoredPath(package_path, e))?;
-        let hash_spec = HashSpec {
-            package_path,
-            inputs,
-        };
-        self.file_watching
-            .hash_watcher
-            .get_file_hashes(hash_spec)
-            .await
-            .map_err(RpcError::FileHashing)
-            .map(|hashes| {
-                hashes
-                    .iter()
-                    .map(|(path, hash)| (path.to_string(), String::from(*hash)))
-                    .collect()
-            })
     }
 }
 
@@ -518,6 +341,21 @@ fn discovery_response(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RootWatchSignal {
+    RootPathChanged { root_exists: bool },
+    OtherPathChanged,
+    WatchError { is_invalidation: bool },
+}
+
+fn should_shutdown_on_root_signal(signal: RootWatchSignal) -> bool {
+    match signal {
+        RootWatchSignal::RootPathChanged { root_exists } => !root_exists,
+        RootWatchSignal::OtherPathChanged => false,
+        RootWatchSignal::WatchError { is_invalidation } => !is_invalidation,
+    }
+}
+
 async fn watch_root<W: PackageChangesWatcher + 'static>(
     filewatching_access: FileWatching<W>,
     root: AbsoluteSystemPathBuf,
@@ -526,20 +364,23 @@ async fn watch_root<W: PackageChangesWatcher + 'static>(
 ) -> Result<(), WatchError> {
     let watched_root = root.clone();
     let mut recv_events = filewatching_access
-        .watcher
+        .stack
         .source()
         .subscribe(WatchScope::predicate(move |path| {
             path == watched_root.as_std_path()
         }))
         .await
-        // we can only encounter an error here if the file watcher is closed (a recv error)
         .map_err(|_| WatchError::Setup("file watching shut down".to_string()))?;
 
     tracing::debug!("watching root: {:?}", root);
 
+    if !root.exists() {
+        warn!("Root directory missing after watcher subscription; triggering shutdown");
+        let _ = trigger_shutdown.send(()).await;
+        return Ok(());
+    }
+
     loop {
-        // Ignore the outer layer of Result, if the sender has closed, filewatching has
-        // gone away and we can return.
         select! {
             _ = &mut exit_signal => break,
             event = recv_events.recv() => {
@@ -547,17 +388,19 @@ async fn watch_root<W: PackageChangesWatcher + 'static>(
                     break;
                 };
                 tracing::debug!("root watcher received event: {:?}", event);
-                let should_trigger_shutdown = match event {
-                    // filewatching can throw some weird events, so check that the root is actually gone
-                    // before triggering a shutdown
-                    Ok(event) if event.paths.iter().any(|p| p == (&root as &AbsoluteSystemPath)) => !root.exists(),
-                    Ok(_) => false,
-                    Err(error) => !error.is_invalidation()
+                let signal = match event {
+                    Ok(event) if event.paths.iter().any(|p| p == (&root as &AbsoluteSystemPath)) => {
+                        RootWatchSignal::RootPathChanged {
+                            root_exists: root.exists(),
+                        }
+                    }
+                    Ok(_) => RootWatchSignal::OtherPathChanged,
+                    Err(error) => RootWatchSignal::WatchError {
+                        is_invalidation: error.is_invalidation(),
+                    },
                 };
-                if should_trigger_shutdown {
+                if should_shutdown_on_root_signal(signal) {
                     warn!("Root watcher triggering shutdown");
-                    // We don't care if a shutdown has already been triggered,
-                    // so we can ignore the error.
                     let _ = trigger_shutdown.send(()).await;
                     break;
                 }
@@ -586,7 +429,6 @@ impl<W: PackageChangesWatcher + 'static> proto::turbod_server::Turbod for TurboG
             Version::parse(&client_version),
             Version::parse(server_version),
         ) {
-            // if we fail to parse, or the constraint is invalid, we have a version mismatch
             (_, Err(_), _) | (_, _, Err(_)) | (Err(UnknownEnumValue(_)), _, _) => false,
             (Ok(range), Ok(client), Ok(server)) => compare_versions(client, server, range),
         };
@@ -606,9 +448,6 @@ impl<W: PackageChangesWatcher + 'static> proto::turbod_server::Turbod for TurboG
     ) -> Result<tonic::Response<proto::ShutdownResponse>, tonic::Status> {
         self.trigger_shutdown().await;
 
-        // if Some(Ok), then the server is shutting down now
-        // if Some(Err), then the server is already shutting down
-        // if None, then someone has already called shutdown
         Ok(tonic::Response::new(proto::ShutdownResponse {}))
     }
 
@@ -622,78 +461,6 @@ impl<W: PackageChangesWatcher + 'static> proto::turbod_server::Turbod for TurboG
                 log_file: self.log_file.to_string(),
             }),
         }))
-    }
-
-    async fn notify_outputs_written(
-        &self,
-        request: tonic::Request<proto::NotifyOutputsWrittenRequest>,
-    ) -> Result<tonic::Response<proto::NotifyOutputsWrittenResponse>, tonic::Status> {
-        let inner = request.into_inner();
-
-        self.watch_globs(
-            inner.hash,
-            inner.output_globs,
-            inner.output_exclusion_globs,
-            inner.time_saved,
-        )
-        .await?;
-        Ok(tonic::Response::new(proto::NotifyOutputsWrittenResponse {}))
-    }
-
-    async fn get_changed_outputs(
-        &self,
-        request: tonic::Request<proto::GetChangedOutputsRequest>,
-    ) -> Result<tonic::Response<proto::GetChangedOutputsResponse>, tonic::Status> {
-        let inner = request.into_inner();
-        let (changed, time_saved) = self
-            .get_changed_outputs(inner.hash, HashSet::from_iter(inner.output_globs))
-            .await?;
-        Ok(tonic::Response::new(proto::GetChangedOutputsResponse {
-            changed_output_globs: changed.into_iter().collect(),
-            time_saved,
-        }))
-    }
-
-    // Note that this is implemented as a blocking call. We expect the default
-    // server timeout to apply, as well as whatever timeout the client may have
-    // set.
-    async fn get_file_hashes(
-        &self,
-        request: tonic::Request<proto::GetFileHashesRequest>,
-    ) -> Result<tonic::Response<proto::GetFileHashesResponse>, tonic::Status> {
-        let inner = request.into_inner();
-        let file_hashes = self
-            .get_file_hashes(
-                inner.package_path,
-                inner.input_globs,
-                // If an old client attempts to talk to a new server, assume that we should watch
-                // default files
-                inner.include_default.unwrap_or(true),
-            )
-            .await?;
-        Ok(tonic::Response::new(proto::GetFileHashesResponse {
-            file_hashes,
-        }))
-    }
-
-    async fn discover_packages(
-        &self,
-        _request: tonic::Request<proto::DiscoverPackagesRequest>,
-    ) -> Result<tonic::Response<proto::DiscoverPackagesResponse>, tonic::Status> {
-        match self
-            .file_watching
-            .get_or_init_package_changes_watcher()
-            .repository_discovery()
-            .await
-        {
-            Some(Ok(snapshot)) => Ok(tonic::Response::new(discovery_response(&snapshot))),
-            None | Some(Err(crate::RepositoryDiscoveryError::Unavailable)) => Err(
-                tonic::Status::unavailable("repository discovery unavailable"),
-            ),
-            Some(Err(crate::RepositoryDiscoveryError::InvalidState(reason))) => {
-                Err(tonic::Status::failed_precondition(reason))
-            }
-        }
     }
 
     async fn discover_packages_blocking(
@@ -715,89 +482,6 @@ impl<W: PackageChangesWatcher + 'static> proto::turbod_server::Turbod for TurboG
             }
         }
     }
-
-    type PackageChangesStream = ReceiverStream<Result<proto::PackageChangeEvent, tonic::Status>>;
-
-    async fn package_changes(
-        &self,
-        _request: tonic::Request<proto::PackageChangesRequest>,
-    ) -> Result<tonic::Response<Self::PackageChangesStream>, tonic::Status> {
-        let mut package_changes_rx = self
-            .file_watching
-            .get_or_init_package_changes_watcher()
-            .package_changes()
-            .await;
-
-        let (tx, rx) = mpsc::channel(4096);
-
-        tx.send(Ok(proto::PackageChangeEvent {
-            event: Some(proto::package_change_event::Event::RediscoverPackages(
-                proto::RediscoverPackages {},
-            )),
-        }))
-        .await
-        .map_err(|e| tonic::Status::unavailable(format!("{e}")))?;
-
-        tokio::spawn(async move {
-            loop {
-                match package_changes_rx.recv().await {
-                    Err(RecvError::Lagged(_)) => {
-                        warn!("package changes stream lagged");
-                        let event = proto::PackageChangeEvent {
-                            event: Some(proto::package_change_event::Event::RediscoverPackages(
-                                proto::RediscoverPackages {},
-                            )),
-                        };
-                        if let Err(err) = tx.send(Ok(event)).await {
-                            error!("package changes stream closed: {}", err);
-                            break;
-                        }
-                    }
-                    Err(RecvError::Closed) => {
-                        warn!(
-                            "package changes channel closed, file watching may have failed to \
-                             initialize"
-                        );
-                        let event = proto::PackageChangeEvent {
-                            event: Some(proto::package_change_event::Event::Error(
-                                proto::PackageChangeError {
-                                    message: "file watching failed to initialize".to_string(),
-                                },
-                            )),
-                        };
-                        let _ = tx.send(Ok(event)).await;
-                        break;
-                    }
-                    Ok(PackageChangeEvent::Package { name, .. }) => {
-                        let event = proto::PackageChangeEvent {
-                            event: Some(proto::package_change_event::Event::PackageChanged(
-                                proto::PackageChanged {
-                                    package_name: name.to_string(),
-                                },
-                            )),
-                        };
-                        if let Err(err) = tx.send(Ok(event)).await {
-                            error!("package changes stream closed: {}", err);
-                            break;
-                        }
-                    }
-                    Ok(PackageChangeEvent::Rediscover) => {
-                        let event = proto::PackageChangeEvent {
-                            event: Some(proto::package_change_event::Event::RediscoverPackages(
-                                proto::RediscoverPackages {},
-                            )),
-                        };
-                        if let Err(err) = tx.send(Ok(event)).await {
-                            error!("package changes stream closed: {}", err);
-                            break;
-                        }
-                    }
-                };
-            }
-        });
-
-        Ok(tonic::Response::new(ReceiverStream::new(rx)))
-    }
 }
 
 /// Determine whether a server can serve a client's request based on its
@@ -818,7 +502,6 @@ fn compare_versions(client: Version, server: Version, constraint: proto::Version
                 && client.patch <= server.patch
         }
         proto::VersionRange::Minor => client.major == server.major && client.minor <= server.minor,
-        // changes to major version is always incompatible
         proto::VersionRange::Major => client.major == server.major,
     }
 }
@@ -839,18 +522,56 @@ mod test {
     use test_case::test_case;
     use tokio::sync::{broadcast, oneshot};
     use turbopath::AbsoluteSystemPathBuf;
-    use turborepo_repository::{
-        discovery::{DiscoveryResponse, PackageDiscovery},
-        package_manager::PackageManager,
-    };
 
-    use super::compare_versions;
+    use super::{RootWatchSignal, compare_versions, should_shutdown_on_root_signal};
     use crate::{
         CloseReason, PackageChangeEvent, PackageChangesWatcher, Paths, TurboGrpcService,
+        connector::{WaitAction, wait_for_file},
         proto::VersionRange,
     };
 
-    // A simple mock for PackageChangesWatcher for testing
+    async fn wait_for_server_ready(paths: &Paths) {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_file(&paths.pid_file, WaitAction::Exists),
+        )
+        .await
+        .expect("timed out waiting for daemon pid file")
+        .expect("watching daemon pid file failed");
+
+        #[cfg(not(target_os = "windows"))]
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_file(&paths.sock_file, WaitAction::Exists),
+        )
+        .await
+        .expect("timed out waiting for daemon socket file")
+        .expect("watching daemon socket file failed");
+    }
+
+    #[test]
+    fn root_watch_shutdown_decision_table() {
+        assert!(should_shutdown_on_root_signal(
+            RootWatchSignal::RootPathChanged { root_exists: false }
+        ));
+        assert!(!should_shutdown_on_root_signal(
+            RootWatchSignal::RootPathChanged { root_exists: true }
+        ));
+        assert!(!should_shutdown_on_root_signal(
+            RootWatchSignal::OtherPathChanged
+        ));
+        assert!(!should_shutdown_on_root_signal(
+            RootWatchSignal::WatchError {
+                is_invalidation: true,
+            }
+        ));
+        assert!(should_shutdown_on_root_signal(
+            RootWatchSignal::WatchError {
+                is_invalidation: false,
+            }
+        ));
+    }
+
     struct MockPackageChangesWatcher {
         tx: broadcast::Sender<PackageChangeEvent>,
     }
@@ -915,33 +636,6 @@ mod test {
         )
     }
 
-    #[allow(dead_code)]
-    struct MockDiscovery;
-    impl PackageDiscovery for MockDiscovery {
-        async fn discover_packages(
-            &self,
-        ) -> Result<
-            turborepo_repository::discovery::DiscoveryResponse,
-            turborepo_repository::discovery::Error,
-        > {
-            Ok(DiscoveryResponse {
-                package_manager: PackageManager::Yarn,
-                workspaces: vec![],
-            })
-        }
-
-        async fn discover_packages_blocking(
-            &self,
-        ) -> Result<
-            turborepo_repository::discovery::DiscoveryResponse,
-            turborepo_repository::discovery::Error,
-        > {
-            self.discover_packages().await
-        }
-    }
-
-    // the windows runner starts a new thread to accept uds requests,
-    // so we need a multi-threaded runtime
     #[tokio::test(flavor = "multi_thread")]
     #[tracing_test::traced_test]
     async fn lifecycle() {
@@ -968,8 +662,6 @@ mod test {
             MockPackageChangesWatcher::new,
         );
 
-        // the package watcher reads data from the package.json file
-        // so we need to create it
         repo_root.create_dir_all().unwrap();
         let package_json = repo_root.join_component("package.json");
         package_json
@@ -982,17 +674,16 @@ mod test {
 
         let handle = tokio::task::spawn(service.serve());
 
-        tokio::time::sleep(Duration::from_millis(2000)).await;
+        wait_for_server_ready(&paths).await;
         assert!(
             paths.pid_file.exists(),
             "pid file must be present at {:?}",
             paths.pid_file
         );
-        // signal server exit
         tx.send(CloseReason::Interrupt).unwrap();
-        handle.await.unwrap().unwrap();
+        let close_reason = handle.await.unwrap().unwrap();
+        assert_matches!(close_reason, CloseReason::Interrupt);
 
-        // The serve future should be dropped here, closing the server.
         tracing::info!("yay we are done");
 
         assert!(!paths.pid_file.exists(), "pid file must be deleted");
@@ -1000,8 +691,6 @@ mod test {
         tracing::info!("and files cleaned up");
     }
 
-    // the windows runner starts a new thread to accept uds requests,
-    // so we need a multi-threaded runtime
     #[tokio::test(flavor = "multi_thread")]
     #[tracing_test::traced_test]
     async fn timeout() {
@@ -1028,8 +717,6 @@ mod test {
             MockPackageChangesWatcher::new,
         );
 
-        // the package watcher reads data from the package.json file
-        // so we need to create it
         repo_root.create_dir_all().unwrap();
         let package_json = repo_root.join_component("package.json");
         package_json
@@ -1077,120 +764,283 @@ mod test {
 
         let (_tx, rx) = oneshot::channel::<CloseReason>();
         let exit_signal = rx.map(|_result| CloseReason::Interrupt);
+        let (watch_source_tx, watch_source_rx) =
+            oneshot::channel::<turborepo_filewatch::WatchSource>();
+        let watch_source_tx = std::sync::Mutex::new(Some(watch_source_tx));
 
         let server = TurboGrpcService::new(
             repo_root.clone(),
-            paths,
+            paths.clone(),
             Duration::from_secs(60 * 60),
             exit_signal,
             None,
             false,
-            MockPackageChangesWatcher::new,
+            move |args| {
+                if let Some(tx) = watch_source_tx.lock().unwrap().take() {
+                    let _ = tx.send(args.file_events.clone());
+                }
+                MockPackageChangesWatcher::new(args)
+            },
         );
 
         let handle = tokio::task::spawn(server.serve());
 
-        // give filewatching some time to bootstrap
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        // Remove the root
+        wait_for_server_ready(&paths).await;
+        let mut client = crate::DaemonConnector::new(false, false, &repo_root, None)
+            .unwrap()
+            .connect()
+            .await
+            .expect("client should connect to daemon server");
+        let _ = client.discover_packages_blocking().await;
+        let watch_source = tokio::time::timeout(Duration::from_secs(5), watch_source_rx)
+            .await
+            .expect("watcher factory should capture WatchSource")
+            .expect("WatchSource channel should stay open");
+        tokio::time::timeout(Duration::from_secs(5), watch_source.ready())
+            .await
+            .expect("file watcher should become ready")
+            .expect("file watcher startup failed");
+        drop(client);
+
         repo_root.remove_dir_all().unwrap();
 
-        let close_reason = tokio::time::timeout(Duration::from_secs(1), handle)
+        let close_reason = tokio::time::timeout(Duration::from_secs(5), handle)
             .await
             .expect("no timeout")
             .expect("server exited");
         assert_matches!(close_reason, Ok(CloseReason::Shutdown));
     }
 
-    /// Verifies that when the package changes broadcast sender is dropped
-    /// (e.g. because file watching failed to initialize), the gRPC stream
-    /// forwarding loop sends an error event and terminates instead of
-    /// spinning forever.
-    #[tokio::test]
-    async fn package_changes_stream_closes_on_sender_drop() {
-        let (package_tx, mut package_rx) = broadcast::channel::<PackageChangeEvent>(16);
+    fn create_temp_workspace() -> (tempfile::TempDir, AbsoluteSystemPathBuf) {
+        let tempdir = tempfile::tempdir().unwrap();
+        let path = AbsoluteSystemPathBuf::try_from(tempdir.path())
+            .unwrap()
+            .to_realpath()
+            .unwrap();
+        let repo_root = path.join_component("repo");
+        repo_root.create_dir_all().unwrap();
+        repo_root
+            .join_component("package.json")
+            .create_with_contents(
+                r#"{"name": "root", "workspaces": ["packages/*"], "packageManager": "npm@10.5.0"}"#,
+            )
+            .unwrap();
+        repo_root
+            .join_component("package-lock.json")
+            .create_with_contents("")
+            .unwrap();
+        let web_dir = repo_root.join_components(&["packages", "web"]);
+        web_dir.create_dir_all().unwrap();
+        web_dir
+            .join_component("package.json")
+            .create_with_contents(r#"{"name": "web", "scripts": {"build": "echo web"}}"#)
+            .unwrap();
+        (tempdir, repo_root)
+    }
 
-        // Simulate the forwarding loop from the package_changes handler
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<
-            Result<crate::proto::PackageChangeEvent, tonic::Status>,
-        >(16);
+    #[tokio::test(flavor = "multi_thread")]
+    async fn supported_rpcs_and_discovery_against_temp_tree() {
+        let (_tempdir, repo_root) = create_temp_workspace();
+        let paths = Paths::from_repo_root(&repo_root).unwrap();
 
-        let handle = tokio::spawn(async move {
-            loop {
-                match package_rx.recv().await {
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let event = crate::proto::PackageChangeEvent {
-                            event: Some(
-                                crate::proto::package_change_event::Event::RediscoverPackages(
-                                    crate::proto::RediscoverPackages {},
-                                ),
-                            ),
-                        };
-                        if tx.send(Ok(event)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Closed) => {
-                        let event = crate::proto::PackageChangeEvent {
-                            event: Some(crate::proto::package_change_event::Event::Error(
-                                crate::proto::PackageChangeError {
-                                    message: "file watching failed to initialize".to_string(),
-                                },
-                            )),
-                        };
-                        let _ = tx.send(Ok(event)).await;
-                        break;
-                    }
-                    Ok(PackageChangeEvent::Package { name, .. }) => {
-                        let event = crate::proto::PackageChangeEvent {
-                            event: Some(crate::proto::package_change_event::Event::PackageChanged(
-                                crate::proto::PackageChanged {
-                                    package_name: name.to_string(),
-                                },
-                            )),
-                        };
-                        if tx.send(Ok(event)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Ok(PackageChangeEvent::Rediscover) => {
-                        let event = crate::proto::PackageChangeEvent {
-                            event: Some(
-                                crate::proto::package_change_event::Event::RediscoverPackages(
-                                    crate::proto::RediscoverPackages {},
-                                ),
-                            ),
-                        };
-                        if tx.send(Ok(event)).await.is_err() {
-                            break;
-                        }
-                    }
-                };
-            }
-        });
+        let (_tx, rx) = oneshot::channel::<CloseReason>();
+        let exit_signal = rx.map(|_result| CloseReason::Interrupt);
 
-        // Drop the sender, simulating file watching failure
-        drop(package_tx);
-
-        // The loop should send an error event and terminate
-        let event = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-            .await
-            .expect("should not time out")
-            .expect("should receive an event");
-
-        let event = event.expect("should be Ok");
-        assert_matches!(
-            event.event,
-            Some(crate::proto::package_change_event::Event::Error(_))
+        let service = TurboGrpcService::new(
+            repo_root.clone(),
+            paths.clone(),
+            Duration::from_secs(60 * 60),
+            exit_signal,
+            None,
+            false,
+            crate::RediscoveringPackageChangesWatcher::new,
         );
 
-        // The loop task should complete (not hang)
-        tokio::time::timeout(Duration::from_secs(1), handle)
-            .await
-            .expect("loop should terminate")
-            .expect("loop should not panic");
+        let handle = tokio::task::spawn(service.serve());
 
-        // Channel should be closed after the loop exits
-        assert!(rx.recv().await.is_none());
+        wait_for_server_ready(&paths).await;
+        let connector = crate::DaemonConnector::new(false, false, &repo_root, None).unwrap();
+        let mut client = tokio::time::timeout(Duration::from_secs(5), connector.connect())
+            .await
+            .expect("timed out connecting to daemon server")
+            .expect("client should connect to daemon server");
+
+        let status = client.status().await.unwrap();
+        assert_eq!(status.log_file, paths.log_file.to_string());
+
+        let snapshot = client.discover_repository_blocking().await.unwrap();
+        let web = snapshot
+            .scopes
+            .iter()
+            .find(|scope| scope.name.as_str() == "web")
+            .expect("web workspace package should be discovered");
+        assert_eq!(
+            web.manifest_path,
+            repo_root.join_components(&["packages", "web", "package.json"])
+        );
+        assert!(web.tasks.iter().any(|task| task == "build"));
+
+        client.stop().await.unwrap();
+        let close_reason = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("server should shut down")
+            .expect("server task should not panic");
+        assert_matches!(close_reason, Ok(CloseReason::Shutdown));
+        assert!(!paths.pid_file.exists(), "pid file must be deleted");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn removed_rpcs_return_unimplemented_and_reject_old_protocol_version() {
+        let (_tempdir, repo_root) = create_temp_workspace();
+        let paths = Paths::from_repo_root(&repo_root).unwrap();
+        let (trigger_shutdown, mut shutdown_rx) = tokio::sync::mpsc::channel(1);
+        let (inner, exit_root_watch, watch_root_handle) = super::TurboGrpcServiceInner::new(
+            repo_root,
+            trigger_shutdown,
+            paths.log_file,
+            None,
+            false,
+            MockPackageChangesWatcher::new,
+        )
+        .unwrap();
+
+        let (conn_tx, mut conn_rx) = tokio::sync::mpsc::channel(8);
+        let incoming = async_stream::stream! {
+            while let Some(item) = conn_rx.recv().await {
+                yield item;
+            }
+        };
+
+        let server_handle = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(crate::proto::turbod_server::TurbodServer::new(inner))
+                .serve_with_incoming_shutdown(incoming, async move {
+                    let _ = shutdown_rx.recv().await;
+                }),
+        );
+
+        let channel = tonic::transport::Endpoint::try_from("http://[::]:50051")
+            .unwrap()
+            .connect_with_connector(tower::service_fn(move |_| {
+                let conn_tx = conn_tx.clone();
+                async move {
+                    let (client, server) = tokio::io::duplex(4096);
+                    let server: Result<_, std::io::Error> = Ok(server);
+                    conn_tx.send(server).await.unwrap();
+                    Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(client))
+                }
+            }))
+            .await
+            .unwrap();
+
+        let mut raw_client = crate::proto::turbod_client::TurbodClient::new(channel.clone());
+        let hello_err = raw_client
+            .hello(crate::proto::HelloRequest {
+                version: "3.1.0".to_string(),
+                supported_version_range: VersionRange::Minor.into(),
+                ..Default::default()
+            })
+            .await
+            .expect_err("pre-removal protocol version must fail handshake");
+        assert_eq!(hello_err.code(), tonic::Code::FailedPrecondition);
+
+        let mut grpc = tonic::client::Grpc::new(channel);
+        for removed_path in [
+            "/turbodprotocol.Turbod/NotifyOutputsWritten",
+            "/turbodprotocol.Turbod/GetChangedOutputs",
+            "/turbodprotocol.Turbod/GetFileHashes",
+            "/turbodprotocol.Turbod/PackageChanges",
+            "/turbodprotocol.Turbod/DiscoverPackages",
+        ] {
+            grpc.ready().await.unwrap();
+            let path = tonic::codegen::http::uri::PathAndQuery::from_static(removed_path);
+            let codec = tonic_prost::ProstCodec::<
+                crate::proto::DiscoverPackagesRequest,
+                crate::proto::DiscoverPackagesResponse,
+            >::default();
+            let status = grpc
+                .unary(
+                    tonic::Request::new(crate::proto::DiscoverPackagesRequest {}),
+                    path,
+                    codec,
+                )
+                .await
+                .expect_err("removed RPC must return Unimplemented");
+            assert_eq!(
+                status.code(),
+                tonic::Code::Unimplemented,
+                "expected Unimplemented for {removed_path}"
+            );
+        }
+
+        raw_client
+            .shutdown(crate::proto::ShutdownRequest {})
+            .await
+            .unwrap();
+        let _ = server_handle.await;
+        let _ = exit_root_watch.send(());
+        let _ = watch_root_handle.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn discovery_ignores_turbo_and_git_paths_and_refreshes_on_new_workspace() {
+        let (_tempdir, repo_root) = create_temp_workspace();
+        let turbo_dir = repo_root.join_components(&[".turbo", "daemon"]);
+        turbo_dir.create_dir_all().unwrap();
+        let git_dir = repo_root.join_component(".git");
+        git_dir.create_dir_all().unwrap();
+
+        let watching = super::FileWatching::new(
+            repo_root.clone(),
+            None,
+            false,
+            crate::RediscoveringPackageChangesWatcher::new,
+        )
+        .unwrap();
+        let watcher = watching.get_or_init_package_changes_watcher();
+        let initial = watcher.repository_discovery_blocking().await.unwrap();
+        assert!(initial.scopes.iter().any(|s| s.name.as_str() == "web"));
+        assert!(!initial.scopes.iter().any(|s| s.name.as_str() == "api"));
+
+        let mut changes = watcher.package_changes().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        while changes.try_recv().is_ok() {}
+
+        turbo_dir
+            .join_component("ignored.log")
+            .create_with_contents("daemon log")
+            .unwrap();
+        git_dir
+            .join_component("index")
+            .create_with_contents("git index")
+            .unwrap();
+
+        let ignored = tokio::time::timeout(Duration::from_millis(300), changes.recv()).await;
+        assert!(
+            ignored.is_err(),
+            "writes under .turbo and .git must not trigger package rediscovery"
+        );
+
+        let api_dir = repo_root.join_components(&["packages", "api"]);
+        api_dir.create_dir_all().unwrap();
+        api_dir
+            .join_component("package.json")
+            .create_with_contents(r#"{"name": "api", "scripts": {"test": "echo api"}}"#)
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                changes
+                    .recv()
+                    .await
+                    .expect("package changes channel should stay open");
+                let refreshed = watcher.repository_discovery_blocking().await.unwrap();
+                if refreshed.scopes.iter().any(|s| s.name.as_str() == "api") {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("adding a workspace package should refresh discovery with api");
     }
 }

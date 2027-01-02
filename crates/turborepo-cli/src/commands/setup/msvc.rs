@@ -51,7 +51,6 @@ mod tests {
         let missing = notice(None);
         assert!(missing.contains("does not install, and none was found"));
         assert!(missing.contains("\"Desktop development with C++\" workload"));
-        // Detection never panics or fails setup, with or without Build Tools.
         let _ = linker();
     }
 }

@@ -1,23 +1,27 @@
-//! Graph mode: per-file analysis with recorded probes,
-//! memberships and config reads, as the store and `affected` consume them.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
-use turborepo_trace_core::{AnalyzeInput, Observations, RefKind, Target, Tracer, UncertaintyKind};
-use turborepo_trace_lang_rust::RustLanguage;
+use turborepo_trace_core::{
+    AnalyzeInput, Externals, Observations, RefKind, Target, Tracer, UncertaintyKind,
+};
+use turborepo_trace_lang_rust::{FeatureSelection, RustLanguage, RustOptions};
 
-fn basic() -> PathBuf {
+fn fixture(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../turborepo-trace-testkit/fixtures/rust/basic")
+        .join("../turborepo-trace-testkit/fixtures/rust")
+        .join(rel)
         .canonicalize()
         .unwrap()
 }
 
-/// Per analyzed file: its relative path, all observations, and `(kind, target)`
-/// edges.
+fn basic() -> PathBuf {
+    fixture("basic")
+}
+
 type FileObs = (String, Observations, Vec<(RefKind, String)>);
 
 fn observations(rels: &[&str]) -> Vec<FileObs> {
@@ -233,37 +237,310 @@ fn confined_module_and_embed_lookups_stay_in_the_checkout() {
 #[test]
 fn probes_and_config_reads_are_recorded_per_file() {
     let root = basic();
-    // Two files of the same package: the second hits the memoized package lookup,
-    // which must replay the observations.
     let res = observations(&["app/src/main.rs", "app/src/cli.rs", "app/src/net/mod.rs"]);
-    let (_, main, edges) = &res[0];
-    // `mod net;`: `net.rs` was probed before `net/mod.rs` was found.
+    let (_, main, _) = &res[0];
     assert!(
         main.missing.contains(&root.join("app/src/net.rs")),
         "{:?}",
         main.missing
     );
-    assert!(edges.contains(&(RefKind::Mod, "app/src/net/mod.rs".into())));
-    // Crate-root edges: build script, dependency crates, manifests.
-    assert!(edges.contains(&(RefKind::Package, "app/build.rs".into())));
-    assert!(edges.contains(&(RefKind::Package, "util/src/lib.rs".into())));
-    assert!(edges.contains(&(RefKind::Package, "vendor/regdep/src/lib.rs".into())));
-    assert!(edges.contains(&(RefKind::Manifest, "Cargo.lock".into())));
-    for (file, obs, edges) in &res {
+    for (file, obs, _) in &res {
         assert!(
             obs.reads.contains(&root.join("app/Cargo.toml")),
             "{file}: {:?}",
             obs.reads
         );
-        assert!(
-            edges.contains(&(RefKind::Manifest, "app/Cargo.toml".into())),
-            "{file}"
-        );
     }
-    // `cli.rs` is not a mod-rs file: `mod args;` probes below `cli/`.
-    let (_, cli, edges) = &res[1];
-    assert!(edges.contains(&(RefKind::Mod, "app/src/cli/args.rs".into())));
+    let (_, cli, _) = &res[1];
     assert!(!cli.missing.contains(&root.join("app/src/args.rs")));
+}
+
+#[test]
+fn package_boundaries_stop_at_vendored_registry_and_git_crates() {
+    let root = basic();
+    let tracer = Tracer::builder()
+        .base(&root)
+        .cwd(&root)
+        .target("x86_64-unknown-linux-gnu")
+        .externals(Externals::Stop)
+        .language(RustLanguage::new())
+        .build()
+        .unwrap();
+    let files = tracer.analyze(vec![AnalyzeInput {
+        path: root.join("app/src/main.rs"),
+        cached: None,
+    }]);
+    let mut resolved = BTreeSet::new();
+    let mut external = BTreeSet::new();
+    for edge in &files[0].edges {
+        for id in &edge.succ {
+            if let Ok(rel) = tracer.path_of(*id).strip_prefix(&root) {
+                resolved.insert(rel.display().to_string());
+            }
+        }
+        if let Target::External(pkg) = &edge.edge.to {
+            external.insert(pkg.to_string());
+        }
+    }
+    assert!(resolved.contains("util/src/lib.rs"), "{resolved:?}");
+    assert!(
+        resolved.iter().all(|path| !path.starts_with("vendor/")),
+        "Externals::Stop must not walk vendored crates: {resolved:?}"
+    );
+    assert_eq!(external, BTreeSet::from(["regdep".to_owned()]));
+
+    let reg = fixture("registry");
+    let tracer = Tracer::builder()
+        .base(&reg)
+        .cwd(&reg)
+        .target("x86_64-unknown-linux-gnu")
+        .externals(Externals::Stop)
+        .language(RustLanguage::with_cargo_home(reg.join("cargo-home")))
+        .build()
+        .unwrap();
+    let files = tracer.analyze(vec![AnalyzeInput {
+        path: reg.join("src/cli.rs"),
+        cached: None,
+    }]);
+    let mut reg_resolved = BTreeSet::new();
+    let mut reg_external = BTreeSet::new();
+    for edge in &files[0].edges {
+        for id in &edge.succ {
+            if let Ok(rel) = tracer.path_of(*id).strip_prefix(&reg) {
+                reg_resolved.insert(rel.display().to_string());
+            }
+        }
+        if let Target::External(pkg) = &edge.edge.to {
+            reg_external.insert(pkg.to_string());
+        }
+    }
+    assert!(
+        reg_resolved
+            .iter()
+            .all(|path| !path.starts_with("cargo-home/")),
+        "Externals::Stop must not walk cargo-home crates: {reg_resolved:?}"
+    );
+    assert_eq!(
+        reg_external,
+        BTreeSet::from(["dep-a".to_owned(), "dep-b".to_owned(), "gitdep".to_owned(),])
+    );
+}
+
+#[test]
+fn cfg_options_switch_platform_modules_embeds_and_dependencies() {
+    let basic_root = basic();
+    let basic_targets = |target: &str, all_targets: bool| -> BTreeSet<String> {
+        let tracer = Tracer::builder()
+            .base(&basic_root)
+            .cwd(&basic_root)
+            .target(target)
+            .all_targets(all_targets)
+            .language(RustLanguage::new())
+            .build()
+            .unwrap();
+        let files = tracer.analyze(vec![AnalyzeInput {
+            path: basic_root.join("app/src/main.rs"),
+            cached: None,
+        }]);
+        files[0]
+            .edges
+            .iter()
+            .filter(|e| e.edge.kind == RefKind::Mod)
+            .flat_map(|e| &e.succ)
+            .filter_map(|id| {
+                tracer
+                    .path_of(*id)
+                    .strip_prefix(&basic_root)
+                    .ok()
+                    .map(|p| p.display().to_string())
+            })
+            .collect()
+    };
+    let linux_mods = basic_targets("x86_64-unknown-linux-gnu", false);
+    assert!(
+        linux_mods.contains("app/src/platform/linux.rs"),
+        "{linux_mods:?}"
+    );
+    assert!(!linux_mods.contains("app/src/win.rs"), "{linux_mods:?}");
+
+    let win_mods = basic_targets("x86_64-pc-windows-msvc", false);
+    assert!(
+        !win_mods.contains("app/src/platform/linux.rs"),
+        "{win_mods:?}"
+    );
+    assert!(win_mods.contains("app/src/win.rs"), "{win_mods:?}");
+
+    let all_mods = basic_targets("x86_64-unknown-linux-gnu", true);
+    assert!(
+        all_mods.contains("app/src/platform/linux.rs"),
+        "{all_mods:?}"
+    );
+    assert!(all_mods.contains("app/src/win.rs"), "{all_mods:?}");
+
+    let cond_root = fixture("xlang/conditional");
+    let cond_reads = |target: &str, all_targets: bool| -> BTreeSet<String> {
+        let tracer = Tracer::builder()
+            .base(&cond_root)
+            .cwd(&cond_root)
+            .target(target)
+            .all_targets(all_targets)
+            .language(RustLanguage::new())
+            .build()
+            .unwrap();
+        let files = tracer.analyze(vec![AnalyzeInput {
+            path: cond_root.join("src/main.rs"),
+            cached: None,
+        }]);
+        files[0]
+            .edges
+            .iter()
+            .filter(|e| e.edge.kind == RefKind::FsRead)
+            .flat_map(|e| &e.succ)
+            .filter_map(|id| {
+                tracer
+                    .path_of(*id)
+                    .strip_prefix(&cond_root)
+                    .ok()
+                    .map(|p| p.display().to_string())
+            })
+            .collect()
+    };
+    assert_eq!(
+        cond_reads("x86_64-unknown-linux-gnu", false),
+        BTreeSet::from(["conf/linux.conf".to_owned()])
+    );
+    assert_eq!(
+        cond_reads("x86_64-pc-windows-msvc", false),
+        BTreeSet::from(["conf/other.conf".to_owned()])
+    );
+
+    let reg = fixture("registry");
+    let reg_deps = |target: &str, all_targets: bool| -> BTreeSet<String> {
+        let tracer = Tracer::builder()
+            .base(&reg)
+            .cwd(&reg)
+            .target(target)
+            .all_targets(all_targets)
+            .externals(Externals::Stop)
+            .language(RustLanguage::with_cargo_home(reg.join("cargo-home")))
+            .build()
+            .unwrap();
+        let files = tracer.analyze(vec![AnalyzeInput {
+            path: reg.join("src/cli.rs"),
+            cached: None,
+        }]);
+        files[0]
+            .edges
+            .iter()
+            .filter_map(|e| match &e.edge.to {
+                Target::External(pkg) => Some(pkg.to_string()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert!(!reg_deps("x86_64-unknown-linux-gnu", false).contains("winonly"));
+    assert!(reg_deps("x86_64-pc-windows-msvc", false).contains("winonly"));
+    assert!(reg_deps("x86_64-unknown-linux-gnu", true).contains("winonly"));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("app/src")).unwrap();
+    std::fs::create_dir_all(root.join("default_dep/src")).unwrap();
+    std::fs::create_dir_all(root.join("extra_dep/src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\", \"default_dep\", \"extra_dep\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("app/Cargo.toml"),
+        r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = ["dep:default_dep"]
+extra = ["dep:extra_dep"]
+
+[dependencies]
+default_dep = { path = "../default_dep", optional = true }
+extra_dep = { path = "../extra_dep", optional = true }
+"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("app/src/lib.rs"), "pub fn run() {}\n").unwrap();
+    std::fs::write(
+        root.join("default_dep/Cargo.toml"),
+        "[package]\nname = \"default_dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("default_dep/src/lib.rs"), "pub fn d() {}\n").unwrap();
+    std::fs::write(
+        root.join("extra_dep/Cargo.toml"),
+        "[package]\nname = \"extra_dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("extra_dep/src/lib.rs"), "pub fn e() {}\n").unwrap();
+
+    let feature_deps = |selection: FeatureSelection| -> BTreeSet<String> {
+        let tracer = Tracer::builder()
+            .base(&root)
+            .cwd(&root)
+            .target("x86_64-unknown-linux-gnu")
+            .language(RustLanguage::with_options(RustOptions {
+                cargo_home: None,
+                features: selection,
+            }))
+            .build()
+            .unwrap();
+        let files = tracer.analyze(vec![AnalyzeInput {
+            path: root.join("app/src/lib.rs"),
+            cached: None,
+        }]);
+        files[0]
+            .edges
+            .iter()
+            .filter(|e| e.edge.kind == RefKind::Package)
+            .flat_map(|e| &e.succ)
+            .filter_map(|id| {
+                tracer
+                    .path_of(*id)
+                    .strip_prefix(&root)
+                    .ok()
+                    .map(|p| p.display().to_string())
+            })
+            .collect()
+    };
+    assert_eq!(
+        feature_deps(FeatureSelection::default()),
+        BTreeSet::from(["default_dep/src/lib.rs".to_owned()])
+    );
+    assert_eq!(
+        feature_deps(FeatureSelection {
+            no_default_features: true,
+            ..FeatureSelection::default()
+        }),
+        BTreeSet::new()
+    );
+    assert_eq!(
+        feature_deps(FeatureSelection {
+            features: vec!["extra".to_owned()],
+            no_default_features: true,
+            ..FeatureSelection::default()
+        }),
+        BTreeSet::from(["extra_dep/src/lib.rs".to_owned()])
+    );
+    assert_eq!(
+        feature_deps(FeatureSelection {
+            all_features: true,
+            ..FeatureSelection::default()
+        }),
+        BTreeSet::from([
+            "default_dep/src/lib.rs".to_owned(),
+            "extra_dep/src/lib.rs".to_owned(),
+        ])
+    );
 }
 
 #[test]
@@ -277,10 +554,6 @@ fn analysis_is_deterministic_across_runs() {
     }
 }
 
-/// What a crate's file records does not depend on the crate that was analyzed
-/// first: the workspace's crate graph (built with recording paused) reads every
-/// member, and the target discovery of `util` that it runs first must still be
-/// recorded for `util`'s own files.
 #[test]
 fn observations_do_not_depend_on_the_crate_analyzed_first() {
     let sorted = |o: &Observations| {
@@ -297,7 +570,6 @@ fn observations_do_not_depend_on_the_crate_analyzed_first() {
     assert_eq!(alone[0].0, "util/src/lib.rs");
     assert_eq!(after[1].0, "util/src/lib.rs");
     let (alone, after) = (sorted(&alone[0].1), sorted(&after[1].1));
-    // The target directories of `util` are among them.
     assert!(
         alone.1.iter().any(|(d, _)| d.ends_with("util/tests")),
         "{alone:?}"

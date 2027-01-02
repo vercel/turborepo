@@ -158,13 +158,17 @@ pub fn create_directory(path: &Path) -> io::Result<()> {
 /// Creates a new private file. Delete sharing permits atomic replacement
 /// while open.
 pub fn create_file(path: &Path) -> io::Result<File> {
+    create_shared_file(path, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+}
+
+fn create_shared_file(path: &Path, share: u32) -> io::Result<File> {
     let descriptor = User::current()?.descriptor("")?;
     // SAFETY: as above. CREATE_NEW never opens an existing file or link.
     let handle = unsafe {
         CreateFileW(
             wide(path).as_ptr(),
             GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            share,
             &attributes(&descriptor),
             CREATE_NEW,
             FILE_ATTRIBUTE_NORMAL,
@@ -176,6 +180,36 @@ pub fn create_file(path: &Path) -> io::Result<File> {
     }
     // SAFETY: a valid handle exclusively owned by the returned File.
     Ok(unsafe { File::from_raw_handle(handle) })
+}
+
+/// Opens a persistent lock file, creating it private when missing. Nobody
+/// can delete or replace it while it is open, so every holder locks the same
+/// file. An existing file is opened, never followed, and must be a single
+/// link that passes [`check_store`].
+pub(crate) fn open_lock_file(path: &Path) -> io::Result<File> {
+    const SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    let existing = || {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(SHARE)
+            // FILE_FLAG_OPEN_REPARSE_POINT
+            .custom_flags(0x0020_0000)
+            .open(path)
+    };
+    let file = match existing() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match create_shared_file(path, SHARE) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => existing()?,
+            created => created?,
+        },
+        opened => opened?,
+    };
+    let info = information(&file)?;
+    if info.dwFileAttributes & (DIRECTORY | REPARSE_POINT) != 0 || info.nNumberOfLinks != 1 {
+        return Err(unsafe_descriptor());
+    }
+    check_store(&file)?;
+    Ok(file)
 }
 
 /// Opens the object itself, never a reparse target, and requires the
@@ -294,8 +328,6 @@ fn check_owners(file: &File, trusted: &[Sid]) -> io::Result<()> {
         let allowed_grant = header.AceType == 0
             && header.AceSize >= 16
             && allowed(unsafe { ace.cast::<u8>().add(8).cast() });
-        // Deny entries (type 1) only remove access. Reject every other grant
-        // and ACE type, regardless of inheritance flags or another deny.
         if header.AceType != 1 && !allowed_grant {
             return Err(unsafe_descriptor());
         }
@@ -368,7 +400,6 @@ mod tests {
         assert!(icacls(&parent, &["/grant", "*S-1-1-0:(OI)(CI)(IO)(R)"]));
         assert!(!private(&parent, true));
         assert!(private(&child, true));
-        // The owner is unchanged; only the inherited grant differs.
         assert!(icacls(&child, &["/inheritance:e"]));
         assert!(!private(&child, true));
         // Changing the owner needs elevation, which CI runners have.

@@ -1,24 +1,12 @@
-//! Regression tests of the soundness review of the value-flow engine.
-//!
-//! Every case is a program whose runtime values were observed with the flow
-//! oracle (`crates/turborepo-trace-lang-js/tests/flow_oracle`): the
-//! engine claimed a value set that did not contain what the program reads. The
-//! expectation is always that the references cover the runtime values, or that
-//! the site keeps a record.
-
 use super::tests::{show, show_as};
 use crate::lexer::Dialect;
 
-// ---- numbers and booleans ----
-
 #[test]
 fn arithmetic_on_numbers_is_not_concatenation() {
-    // `n + 1` is 2, not "11".
     assert_eq!(
         show("const n = 1;\nreadFileSync(join(__dirname, 'f' + (n + 1) + '.json'));\n"),
         "fs_read dir:f*.json !partial_specifier/unknown"
     );
-    // A loop counter plus one.
     assert_eq!(
         show(
             "for (let i = 0; i < 3; i++) {\n  \
@@ -26,7 +14,6 @@ fn arithmetic_on_numbers_is_not_concatenation() {
         ),
         "fs_read dir:chunk-*.json !partial_specifier/unknown"
     );
-    // `+=` on a number adds.
     assert_eq!(
         show(
             "let c = 0;\nc += 1;\nconst p = join(__dirname, \
@@ -34,7 +21,6 @@ fn arithmetic_on_numbers_is_not_concatenation() {
         ),
         "fs_read dir:count-0.json | count-*.json !partial_specifier/unknown"
     );
-    // An index computed from numbers selects any element.
     assert_eq!(
         show(
             "const table = ['zero.json', 'one.json', 'two.json'];\nconst one = 1;\nconst p = \
@@ -42,7 +28,6 @@ fn arithmetic_on_numbers_is_not_concatenation() {
         ),
         "fs_read dir:zero.json | one.json | two.json"
     );
-    // Digits next to text are still text.
     assert_eq!(
         show("const v = 2;\nconst p = join(__dirname, 'v' + v, 'x' + 1 + 2);\nreadFileSync(p);\n"),
         "fs_read dir:v2/x12"
@@ -63,7 +48,6 @@ fn lengths_indexes_and_counters_are_some_number() {
          !partial_specifier/unknown\nfs_read dir:len-* !partial_specifier/unknown\nfs_read \
          dir:size* !partial_specifier/unknown"
     );
-    // `x.n++` changes the property.
     assert_eq!(
         show(
             "const counters = { n: 0 };\ncounters.n++;\nconst p = join(__dirname, \
@@ -71,7 +55,6 @@ fn lengths_indexes_and_counters_are_some_number() {
         ),
         "fs_read dir:o-0.json | o-*.json !partial_specifier/unknown"
     );
-    // Also in a function the object is passed to.
     assert_eq!(
         show(
             "const counted = { n: 0 };\nfunction bump(o: { n: number }) { o.n++; \
@@ -84,7 +67,6 @@ fn lengths_indexes_and_counters_are_some_number() {
 
 #[test]
 fn booleans_are_text_in_a_name_and_keys_of_a_table() {
-    // A table of booleans.
     assert_eq!(
         show(
             "describe.each([true, false])('minify %s', (minify) => {\n  const p = join(__dirname, \
@@ -92,7 +74,6 @@ fn booleans_are_text_in_a_name_and_keys_of_a_table() {
         ),
         "fs_read dir:out-*.js !partial_specifier/unknown"
     );
-    // A comparison as a key.
     assert_eq!(
         show(
             "const t = { true: 'yes.json', false: 'no.json' };\nexport function f(a: string) {\n  \
@@ -101,7 +82,6 @@ fn booleans_are_text_in_a_name_and_keys_of_a_table() {
         ),
         "fs_read dir:yes.json | no.json\nfs_read dir:yes.json | no.json"
     );
-    // `String(flag)`, `!flag`, `flag.toString()` inside a name.
     assert_eq!(
         show(
             "export function f(a: string) {\n  const flag = a === 'x';\n  const p = \
@@ -111,7 +91,6 @@ fn booleans_are_text_in_a_name_and_keys_of_a_table() {
         "fs_read dir:./*.json !partial_specifier/unknown\nfs_read dir:./*.txt \
          !partial_specifier/unknown"
     );
-    // By itself a boolean is still no path: no reference and no record.
     assert_eq!(
         show(
             "export function f(a: string) {\n  const p = a === 'x' ? join(__dirname, 'a.json') : \
@@ -130,7 +109,6 @@ fn undefined_and_null_as_keys_and_in_a_joined_array() {
         ),
         "fs_read dir:u.json | n.json"
     );
-    // `[a, undefined, b].join('/')` is `a//b`.
     assert_eq!(
         show(
             "export function f(deep: boolean) {\n  const p = [__dirname, 'fx', deep ? 'sub' : \
@@ -142,7 +120,6 @@ fn undefined_and_null_as_keys_and_in_a_joined_array() {
 
 #[test]
 fn a_falsy_left_operand_of_and_is_a_value() {
-    // `(cond && a) || b` is `b` when `cond` is false.
     assert_eq!(
         show(
             "export function f(dev: boolean) {\n  const name = (dev && 'dev.json') || \
@@ -150,7 +127,6 @@ fn a_falsy_left_operand_of_and_is_a_value() {
         ),
         "fs_read dir:dev.json | prod.json"
     );
-    // The number 0 is falsy.
     assert_eq!(
         show(
             "const retries = 0;\nconst p = join(__dirname, 'fx', 'r' + (retries || \
@@ -158,18 +134,14 @@ fn a_falsy_left_operand_of_and_is_a_value() {
         ),
         "fs_read dir:fx/r0 | fx/rnone"
     );
-    // An empty string on the left is the result.
     assert_eq!(
         show("const sub = '';\nconst p = join(__dirname, 'fx', sub && 'nope');\nreaddirSync(p);\n"),
         "fs_read_dir dir:fx/nope | fx"
     );
 }
 
-// ---- containers ----
-
 #[test]
 fn a_call_that_returns_its_receiver_is_the_container() {
-    // `s.add(a).add(b)`: both elements.
     assert_eq!(
         show(
             "const s = new Set<string>();\ns.add('s-1.json').add('s-2.json');\nfor (const f of s) \
@@ -177,7 +149,6 @@ fn a_call_that_returns_its_receiver_is_the_container() {
         ),
         "fs_read dir:s-2.json | s-1.json"
     );
-    // `sort()` returns the array itself: a push through the result changes it.
     assert_eq!(
         show(
             "const files = ['z.json', 'y.json'];\nconst sorted = \
@@ -186,7 +157,6 @@ fn a_call_that_returns_its_receiver_is_the_container() {
         ),
         "fs_read dir:./* | z.json | y.json !partial_specifier/unknown"
     );
-    // A dropped result is no alias.
     assert_eq!(
         show(
             "const s = new Set<string>();\n['a.json', 'b.json'].forEach((x) => s.add(x));\nconst \
@@ -200,7 +170,6 @@ fn a_call_that_returns_its_receiver_is_the_container() {
 
 #[test]
 fn methods_of_an_object_literal_named_like_builtins() {
-    // `set` and `add` of the literal write another property through `this`.
     assert_eq!(
         show(
             "const reg = { dir: 'd1', set(k: string, v: string) { this.dir = v; } \
@@ -211,7 +180,6 @@ fn methods_of_an_object_literal_named_like_builtins() {
         "fs_read dir:d1/f.json | ./*/f.json !partial_specifier/unknown\nfs_read dir:e1/f.json | \
          ./*/f.json !partial_specifier/unknown"
     );
-    // A setter that uses `this`, an inherited property.
     assert_eq!(
         show(
             "const c = { k1: 'a.json', set sk(v: string) { this.k1 = v; } };\nc.sk = \
@@ -226,8 +194,6 @@ fn methods_of_an_object_literal_named_like_builtins() {
 
 #[test]
 fn a_local_value_named_like_a_builtin_is_not_one() {
-    // `util.fill(t)` of the file's own `util`, a promise's `resolve`, a tag
-    // function.
     assert_eq!(
         show(
             "const util = { fill(t: string[]) { t.push('filled.json'); } };\nconst t2 = \
@@ -241,7 +207,6 @@ fn a_local_value_named_like_a_builtin_is_not_one() {
         "fs_read dir:a/t2.json | a/* !partial_specifier/unknown\nfs_read dir:b/q-1.json | b/* \
          !partial_specifier/unknown\nfs_read dir:c/g-1.json | c/* !partial_specifier/unknown"
     );
-    // The real ones are still pure.
     assert_eq!(
         show(
             "const t = ['a.json'];\nconsole.log(t);\nexpect(t).toHaveLength(1);\nJSON.\
@@ -261,7 +226,6 @@ fn copies_with_new_elements_and_shallow_freezes() {
         ),
         "fs_read dir:w-1.json | w-2.json\nfs_read dir:w-1.json | w-3.json"
     );
-    // `Object.freeze` does not freeze a nested array: importers can push to it.
     assert_eq!(
         show(
             "export const cfg = Object.freeze({ list: ['a.json'] });\nfor (const f of cfg.list) \
@@ -273,11 +237,8 @@ fn copies_with_new_elements_and_shallow_freezes() {
     );
 }
 
-// ---- class fields ----
-
 #[test]
 fn a_private_field_written_through_another_reference() {
-    // Another instance, written inside the class.
     assert_eq!(
         show(
             "class A {\n  private dir = 'a-dir';\n  static make() { const a = new A(); a.dir = \
@@ -286,7 +247,6 @@ fn a_private_field_written_through_another_reference() {
         ),
         "fs_read dir:fx/*/f.json !partial_specifier/unknown"
     );
-    // `#x` of another instance, an alias of `this`.
     assert_eq!(
         show(
             "class P {\n  #file = 'pr-1.json';\n  \
@@ -298,7 +258,6 @@ fn a_private_field_written_through_another_reference() {
         ),
         "fs_read dir:a/* !partial_specifier/unknown\nfs_read dir:b/* !partial_specifier/unknown"
     );
-    // `this.n++`.
     assert_eq!(
         show(
             "class Counter {\n  private n = 0;\n  next() { this.n++; return \
@@ -306,7 +265,6 @@ fn a_private_field_written_through_another_reference() {
         ),
         "fs_read dir:c*.json !partial_specifier/unknown"
     );
-    // Only written through `this`: still the join of the writes.
     assert_eq!(
         show(
             "class K {\n  private dir = 'one';\n  set() { this.dir = 'two'; }\n  read() { return \
@@ -326,7 +284,6 @@ fn a_readonly_field_can_be_redeclared_by_a_subclass() {
         ),
         "fs_read dir:fx/*.json !partial_specifier/unknown"
     );
-    // `private readonly` cannot be redeclared.
     assert_eq!(
         show(
             "export class Base {\n  private readonly name: string = 'base';\n  load() { return \
@@ -336,11 +293,8 @@ fn a_readonly_field_can_be_redeclared_by_a_subclass() {
     );
 }
 
-// ---- bindings ----
-
 #[test]
 fn redeclarations_recursion_and_block_functions() {
-    // More redeclarations than the engine joins: one of them is unknown.
     assert_eq!(
         show_as(
             "var v = 'v0';\nvar v = 'v1';\nvar v = 'v2';\nvar v = 'v3';\nvar v = 'v4';\nvar v = \
@@ -352,7 +306,6 @@ fn redeclarations_recursion_and_block_functions() {
         "fs_read dir:fx/* | fx/v0 | fx/v1 | fx/v2 | fx/v3 | fx/v4 | fx/v5 | fx/v6 | fx/v7 \
          !partial_specifier/unknown"
     );
-    // A named function expression that is called at once and calls itself.
     assert_eq!(
         show(
             "(function rec(p: string) {\n  readFileSync(join(__dirname, 'fx', p));\n  if (p === \
@@ -360,7 +313,6 @@ fn redeclarations_recursion_and_block_functions() {
         ),
         "fs_read dir:fx/first.json | fx/* !partial_specifier/unknown"
     );
-    // Sloppy code (a script without `import`): functions of one name in two blocks.
     let src = "var fs = require('fs');\nvar path = require('path');\nif (process.env.X) { \
                function pick() { return 'a.json'; } }\nelse { function pick() { return 'b.json'; \
                } }\nfs.readFileSync(path.join(__dirname, 'fx', pick()));\n";
@@ -379,11 +331,8 @@ fn redeclarations_recursion_and_block_functions() {
     assert_eq!(read, ["fx/a.json | fx/*"]);
 }
 
-// ---- strings, promises, enums ----
-
 #[test]
 fn replacement_patterns_and_trimmed_characters() {
-    // `$&` in a replacement is the match, `$$` a dollar.
     assert_eq!(
         show(
             "const name = 'x.ts';\nreadFileSync(join(__dirname, 'a', name.replace('.ts', \
@@ -391,7 +340,6 @@ fn replacement_patterns_and_trimmed_characters() {
         ),
         "fs_read dir:a/* !partial_specifier/unknown\nfs_read dir:b/x.js"
     );
-    // `trim` removes a byte-order mark.
     assert_eq!(
         show("readFileSync(join(__dirname, '\\u{FEFF}bom.json '.trim()));\n"),
         "fs_read dir:bom.json"
@@ -416,11 +364,8 @@ fn the_second_callback_of_then_and_enum_reverse_mappings() {
     );
 }
 
-// ---- inlined calls ----
-
 #[test]
 fn arguments_alias_the_parameters_of_an_inlined_call() {
-    // Sloppy code: `arguments[0] = arguments[1]` changes `p`.
     let src = "var fs = require('fs');\nvar path = require('path');\nfunction pick(p, q) { \
                arguments[0] = arguments[1]; return p; }\nfs.readFileSync(path.join(__dirname, \
                'fx', pick('a.json', 'b.json')));\n";
@@ -448,7 +393,6 @@ fn an_iteration_callback_gets_the_container_itself() {
         ),
         "fs_read dir:fx/a.json | fx/b.json | fx/* !partial_specifier/unknown"
     );
-    // Reading through it is fine.
     assert_eq!(
         show(
             "const c = ['a.json', 'b.json'];\nc.forEach((x, i, all) => { console.log(all.length, \
@@ -460,7 +404,6 @@ fn an_iteration_callback_gets_the_container_itself() {
 
 #[test]
 fn reordered_arrays_have_no_positions() {
-    // `reverse()` in place: index 0 is the old last element.
     assert_eq!(
         show(
             "const c = ['a.json', 'b.json'];\nc.reverse();\nreadFileSync(join(__dirname, 'fx', \
@@ -468,7 +411,6 @@ fn reordered_arrays_have_no_positions() {
         ),
         "fs_read dir:fx/a.json | fx/b.json"
     );
-    // Through a parameter.
     assert_eq!(
         show(
             "const c = ['a.json', 'b.json'];\nfunction rev(t: string[]) { t.sort(); \
@@ -476,7 +418,6 @@ fn reordered_arrays_have_no_positions() {
         ),
         "fs_read dir:fx/a.json | fx/* !partial_specifier/unknown"
     );
-    // A sorted copy changes nothing.
     assert_eq!(
         show(
             "const c = ['b.json', 'a.json'];\nconst sorted = \
@@ -488,7 +429,6 @@ fn reordered_arrays_have_no_positions() {
 
 #[test]
 fn a_key_of_an_open_map_may_be_missing() {
-    // `m.set(k, v)` with an unknown key: `m.get('k3')` is `v` or undefined.
     assert_eq!(
         show(
             "const m = new Map([['k1', 'a.json'], ['k2', 'b.json']]);\nexport function put(k: \
@@ -499,12 +439,8 @@ fn a_key_of_an_open_map_may_be_missing() {
     );
 }
 
-// ---- temporary directory, URLs, patterns ----
-
 #[test]
 fn a_module_loaded_from_the_temporary_directory_keeps_a_record() {
-    // The bundle is generated at runtime from files this site cannot name; the data
-    // file next to it is the program's own.
     assert_eq!(
         show(
             "export async function analyze(build: (out: string) => void) {\n  const dir = await \
@@ -529,7 +465,6 @@ fn url_queries_fragments_and_escapes_are_not_part_of_the_path() {
 
 #[test]
 fn dotdot_after_an_unknown_segment() {
-    // `name` can be one segment (`fx/sib.json`) or several (`fx/a/sib.json`).
     assert_eq!(
         show(
             "export function f(name: string) {\n  return readFileSync(join(__dirname, 'fx', name, \
@@ -539,11 +474,8 @@ fn dotdot_after_an_unknown_segment() {
     );
 }
 
-// ---- values that were "never a path" (the Void audit) ----
-
 #[test]
 fn rows_of_an_imported_table_are_not_undefined() {
-    // The second parameter of an `each` callback over a table from another module.
     assert_eq!(
         show(
             "import { cases } from './cases';\nit.each(cases)('%s', (name, file) => {\n  \
@@ -551,7 +483,6 @@ fn rows_of_an_imported_table_are_not_undefined() {
         ),
         "fs_read dir:fx/* !partial_specifier/unknown"
     );
-    // A row of a literal table that is not an array is the only argument.
     assert_eq!(
         show(
             "it.each(['a.json', 'b.json'])('%s', (file, missing) => {\n  \
@@ -563,7 +494,6 @@ fn rows_of_an_imported_table_are_not_undefined() {
 
 #[test]
 fn an_undefined_extension_and_a_colon_in_a_file_name() {
-    // `path.basename(p, undefined)` is `path.basename(p)`.
     assert_eq!(
         show(
             "let ext;\nconst p = join(__dirname, 'fx', path.basename('/x/a.json', \
@@ -571,7 +501,6 @@ fn an_undefined_extension_and_a_colon_in_a_file_name() {
         ),
         "fs_read dir:fx/a.json"
     );
-    // A `:` after the first segment is no URL scheme.
     assert_eq!(
         show("readFileSync(new URL('./logs/10:30.txt', import.meta.url));\n"),
         "fs_read dir:logs/10:30.txt"
@@ -582,11 +511,8 @@ fn an_undefined_extension_and_a_colon_in_a_file_name() {
     );
 }
 
-// ---- nested containers ----
-
 #[test]
 fn a_nested_container_handed_to_code_outside_the_file() {
-    // `fill` is imported: it can push to the array it is given.
     assert_eq!(
         show(
             "import { fill } from './fill';\nconst cfg = { list: ['a.json'], name: 'x' \
@@ -595,7 +521,6 @@ fn a_nested_container_handed_to_code_outside_the_file() {
         ),
         "fs_read dir:fx/a.json | fx/* !partial_specifier/unknown"
     );
-    // Returned from an exported function.
     assert_eq!(
         show(
             "const cfg = { list: ['a.json'] };\nexport function files() { return cfg.list; }\nfor \
@@ -603,7 +528,6 @@ fn a_nested_container_handed_to_code_outside_the_file() {
         ),
         "fs_read dir:fx/a.json | fx/* !partial_specifier/unknown"
     );
-    // The container is assigned to the property after the literal.
     assert_eq!(
         show(
             "import { fill } from './fill';\nconst cfg: Record<string, string[]> = {};\ncfg.list \
@@ -612,7 +536,6 @@ fn a_nested_container_handed_to_code_outside_the_file() {
         ),
         "fs_read dir:fx/a.json | fx/* !partial_specifier/unknown"
     );
-    // A string property handed out changes nothing; nor does a pure reader.
     assert_eq!(
         show(
             "import { log } from './log';\nconst cfg = { list: ['a.json'], name: 'x' \
@@ -623,13 +546,8 @@ fn a_nested_container_handed_to_code_outside_the_file() {
     );
 }
 
-// ---- the token evaluator alone ----
-
 #[test]
 fn a_site_the_engine_does_not_answer_keeps_a_record() {
-    // `eval` makes the engine decline the file. The token evaluator reads the
-    // top-level `dir` although the parameter shadows it: the reference stays,
-    // with an open record.
     assert_eq!(
         show_as(
             "eval(code);\nconst dir = 'top';\nfunction f(dir) { return \
@@ -639,7 +557,6 @@ fn a_site_the_engine_does_not_answer_keeps_a_record() {
         ),
         "fs_read dir:fx/top !computed_specifier/unknown"
     );
-    // A top-level `let` read by its initial value.
     assert_eq!(
         show_as(
             "eval(code);\nlet mode = 'm1';\nmode = 'm2';\nreadFileSync(join(__dirname, 'fx', \
@@ -649,12 +566,10 @@ fn a_site_the_engine_does_not_answer_keeps_a_record() {
         ),
         "fs_read dir:fx/m1 !computed_specifier/unknown"
     );
-    // One string literal needs no check.
     assert_eq!(
         show_as("eval(code);\nrequire('./x');\n", Dialect::JS, "main.js"),
         "require dir:./x"
     );
-    // With the engine, the parameter is what the site reads.
     assert_eq!(
         show(
             "const dir = 'top';\nexport function f(dir: string) { return \
@@ -666,7 +581,6 @@ fn a_site_the_engine_does_not_answer_keeps_a_record() {
 
 #[test]
 fn a_complete_token_result_is_checked_too() {
-    // A parameter named like the module: the token evaluator sees `path.join`.
     assert_eq!(
         show(
             "function f(path: { join(...p: string[]): string }) {\n  return \
@@ -675,7 +589,6 @@ fn a_complete_token_result_is_checked_too() {
         ),
         "fs_read dir:elsewhere/n.json"
     );
-    // `flag && '-on'` reads no constant, and is still not always `-on`.
     assert_eq!(
         show(
             "export function f(flag: boolean) {\n  return readFileSync(join(__dirname, 'fx', 'x' \
@@ -683,7 +596,6 @@ fn a_complete_token_result_is_checked_too() {
         ),
         "fs_read dir:fx/x-on.json | fx/x*.json !partial_specifier/unknown"
     );
-    // `new URL(a, base).href` as an argument: the site is the `new` expression.
     assert_eq!(
         show(
             "const root = new URL('../', import.meta.url);\nexport const load = (next: (u: \
@@ -695,9 +607,6 @@ fn a_complete_token_result_is_checked_too() {
 
 #[test]
 fn chains_nested_in_brackets_are_not_parsed() {
-    // 40 bracket levels of 100 curried arrows each: every level is short, the tree
-    // is 4,000 functions deep. The engine declines (and the stack survives);
-    // the site keeps the token result with a record.
     let mut deep = String::from("1");
     for _ in 0..40 {
         deep = format!("{}({deep})", "a => ".repeat(100));
@@ -711,17 +620,12 @@ fn chains_nested_in_brackets_are_not_parsed() {
         Dialect::TS
     ));
     assert_eq!(show(&body), "fs_read dir:./* !computed_specifier/unknown");
-    // One long chain alone is fine.
     let flat = format!("const f = {}1;\n", "a => ".repeat(1000));
     assert!(super::shallow_enough(flat.as_bytes(), Dialect::TS));
 }
 
-// ---- bounds ----
-
 #[test]
 fn a_container_whose_uses_are_not_checked_is_open() {
-    // Five containers, each filled from the next: the innermost is past the nesting
-    // bound.
     assert_eq!(
         show(
             "const a: string[] = [];\nconst b: string[] = [];\nconst c: string[] = [];\nconst d: \
@@ -732,7 +636,6 @@ fn a_container_whose_uses_are_not_checked_is_open() {
         ),
         "fs_read dir:fx/* !partial_specifier/unknown\nfs_read dir:gx/deep.json"
     );
-    // A push computed from the container itself.
     assert_eq!(
         show(
             "const a = ['a'];\na.push('b');\na.push(a[1] + '2');\nfor (const x of a) \
@@ -744,7 +647,6 @@ fn a_container_whose_uses_are_not_checked_is_open() {
 
 #[test]
 fn bounds_degrade_to_unknown() {
-    // More alternatives than a value keeps.
     let names: Vec<String> = (0..70).map(|i| format!("'m{i}.json'")).collect();
     assert_eq!(
         show(&format!(
@@ -754,7 +656,6 @@ fn bounds_degrade_to_unknown() {
         )),
         "fs_read dir:fx/* !partial_specifier/unknown"
     );
-    // More call sites than are joined for a parameter.
     let calls: String = (0..70).map(|i| format!("load('c{i}.json');\n")).collect();
     assert_eq!(
         show(&format!(
@@ -763,7 +664,6 @@ fn bounds_degrade_to_unknown() {
         )),
         "fs_read dir:fx/* !partial_specifier/unknown"
     );
-    // Inlining deeper than the bound.
     let mut chain = String::from("function f0(p: string) { return p; }\n");
     for i in 1..12 {
         chain.push_str(&format!(

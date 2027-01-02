@@ -1,7 +1,3 @@
-//! Symlinked path components through the whole tracer: pnpm
-//! layouts, file links, entries given through links, and nft output.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -17,9 +13,6 @@ use turborepo_trace_core::{
     output::{self, OutputOptions},
 };
 
-/// `.t` files: each line `<path>` is an import relative to the file (or, for
-/// `@name`, of `node_modules/name/index.t` found by walking up). Lines starting
-/// with `=` are manifests.
 struct Lines;
 
 impl Language for Lines {
@@ -87,17 +80,6 @@ impl Resolver for LinesResolver {
     }
 }
 
-/// ```text
-/// app/main.t                     -> @foo, ./link.t
-/// app/real.t
-/// app/link.t -> real.t
-/// app/entry-link.t -> main.t
-/// app/node_modules/foo -> .pnpm/foo@1.0.0/node_modules/foo
-/// app/node_modules/.pnpm/foo@1.0.0/node_modules/foo/index.t   -> @bar, =./package.json
-/// app/node_modules/.pnpm/foo@1.0.0/node_modules/foo/package.json
-/// app/node_modules/.pnpm/foo@1.0.0/node_modules/bar -> ../../bar@2.0.0/node_modules/bar
-/// app/node_modules/.pnpm/bar@2.0.0/node_modules/bar/index.t
-/// ```
 fn pnpm_app() -> (tempfile::TempDir, PathBuf) {
     let t = tempfile::tempdir().unwrap();
     let app = normalize(t.path()).join("app");
@@ -178,13 +160,11 @@ fn pnpm_layout_files_symlinks_and_reasons() {
         ]
     );
 
-    // Real files are parsed; links are not.
     let id = |p: &str| t.file_id(&app.join(p)).unwrap();
     assert!(t.is_parsed(id("node_modules/.pnpm/foo@1.0.0/node_modules/foo/index.t")));
     assert!(t.is_parsed(id("node_modules/.pnpm/bar@2.0.0/node_modules/bar/index.t")));
     assert!(!t.is_parsed(id("node_modules/foo")));
 
-    // Links carry `resolve` with the referencing file as parent.
     let r = t.reason(id("node_modules/foo")).unwrap();
     assert_eq!(r.kinds, ReasonKinds::RESOLVE);
     assert_eq!(r.parents, [id("main.t")]);
@@ -192,7 +172,6 @@ fn pnpm_layout_files_symlinks_and_reasons() {
         .reason(id("node_modules/.pnpm/foo@1.0.0/node_modules/foo/index.t"))
         .unwrap();
     assert_eq!(r.kinds, ReasonKinds::DEPENDENCY);
-    // Manifest reached through the package's real location.
     let r = t
         .reason(id(
             "node_modules/.pnpm/foo@1.0.0/node_modules/foo/package.json"
@@ -200,7 +179,6 @@ fn pnpm_layout_files_symlinks_and_reasons() {
         .unwrap();
     assert_eq!(r.kinds, ReasonKinds::MANIFEST);
 
-    // Edges point at real paths.
     let to_foo = t.edges().iter().find(|e| &*e.spec == "@foo").unwrap();
     assert_eq!(
         to_foo.to,
@@ -209,7 +187,6 @@ fn pnpm_layout_files_symlinks_and_reasons() {
         ))
     );
 
-    // nft: link paths are files, and `symlinks` maps their indexes to targets.
     let mut out = Vec::new();
     output::write_nft(&t, &OutputOptions::default(), &mut out).unwrap();
     let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
@@ -224,7 +201,6 @@ fn pnpm_layout_files_symlinks_and_reasons() {
         "node_modules/.pnpm/foo@1.0.0/node_modules/foo"
     );
 
-    // `why` through a file link shows the link hop.
     let chain = t.why(&app.join("main.t"), &app.join("real.t")).unwrap();
     assert_eq!(chain.len(), 2);
     assert_eq!(rel(&t, chain[0].to), "link.t");

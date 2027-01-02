@@ -1,30 +1,11 @@
-//! zstd output stage for cache archives.
-//!
-//! Compressing an archive with large outputs on one thread is the longest
-//! part of a cache write, and it can't start on a chunk until the files in
-//! it have been read. [`ZstdSink`] writes small archives straight into
-//! the encoder. Once an archive has grown past [`PIPELINE_THRESHOLD`], it
-//! moves the encoder to a dedicated thread and feeds it 1 MiB chunks, so
-//! reading files and building tar entries overlaps with compression.
-//!
-//! The compressed bytes are identical to writing the same stream into a
-//! single encoder. zstd's streaming output depends only on the input bytes,
-//! not on how they are split across `write` calls, as long as the encoder
-//! is never flushed before it is finished.
-
 use std::{
     io::{self, Write},
     sync::mpsc::{self, Receiver, Sender, SyncSender},
     thread::JoinHandle,
 };
 
-/// Size of the pieces handed to the compression thread.
 const CHUNK_SIZE: usize = 1 << 20;
-/// Uncompressed bytes written inline before moving compression to a thread.
-/// Smaller archives take exactly the single-threaded path.
 pub(crate) const PIPELINE_THRESHOLD: usize = 4 << 20;
-/// Chunks that may wait for the compression thread. Reading is faster than
-/// compressing, so a short queue keeps the thread busy while bounding memory.
 const PIPELINE_DEPTH: usize = 2;
 
 type Encoder<W> = zstd::Encoder<'static, W>;
@@ -49,7 +30,6 @@ enum State<W: Write> {
     Done,
 }
 
-/// Compresses a tar stream into `W`. See the module documentation.
 pub(crate) struct ZstdSink<W: Write + Send + 'static> {
     state: State<W>,
     threshold: usize,
@@ -70,9 +50,6 @@ impl<W: Write + Send + 'static> ZstdSink<W> {
         }
     }
 
-    /// Compresses everything written so far, ends the zstd frame, and flushes
-    /// and returns the destination. The archive is complete in it when this
-    /// returns `Ok`.
     pub(crate) fn finish(&mut self) -> io::Result<W> {
         match std::mem::replace(&mut self.state, State::Done) {
             State::Inline { encoder, .. } => {
@@ -98,7 +75,6 @@ impl<W: Write + Send + 'static> ZstdSink<W> {
         }
     }
 
-    /// Hands the full staged chunk to the compression thread.
     fn send_staged(&mut self) -> io::Result<()> {
         let State::Threaded {
             staged,
@@ -116,7 +92,6 @@ impl<W: Write + Send + 'static> ZstdSink<W> {
         if messages.send(Message::Data(chunk)).is_ok() {
             return Ok(());
         }
-        // The worker only hangs up after a write error.
         let State::Threaded { worker, .. } = std::mem::replace(&mut self.state, State::Done) else {
             unreachable!("state was just matched as threaded");
         };
@@ -124,8 +99,6 @@ impl<W: Write + Send + 'static> ZstdSink<W> {
         Err(io::Error::other("cache compression thread stopped early"))
     }
 
-    /// Moves the encoder to a compression thread. If the thread can't be
-    /// spawned, compression stays inline.
     fn start_worker(&mut self) {
         let (messages, receiver) = mpsc::sync_channel(PIPELINE_DEPTH);
         let (recycle, recycled) = mpsc::channel();
@@ -138,7 +111,6 @@ impl<W: Write + Send + 'static> ZstdSink<W> {
         let State::Inline { encoder, .. } = std::mem::replace(&mut self.state, State::Done) else {
             unreachable!("only an inline sink starts a worker");
         };
-        // The worker is blocked waiting for this message, so it can't fail.
         let _ = messages.send(Message::Start(encoder));
         self.state = State::Threaded {
             staged: Vec::with_capacity(CHUNK_SIZE),
@@ -161,7 +133,6 @@ impl<W: Write + Send + 'static> Write for ZstdSink<W> {
                 Ok(len)
             }
             State::Threaded { staged, .. } => {
-                // Fill the chunk exactly so its buffer never reallocates.
                 let len = buf.len().min(CHUNK_SIZE - staged.len());
                 staged.extend_from_slice(&buf[..len]);
                 if staged.len() == CHUNK_SIZE {
@@ -183,8 +154,6 @@ impl<W: Write + Send + 'static> Write for ZstdSink<W> {
 
 impl<W: Write + Send + 'static> Drop for ZstdSink<W> {
     fn drop(&mut self) {
-        // Abandoned without `finish` (an error path): stop the worker without
-        // completing the archive, and wait so it doesn't outlive the writer.
         if let State::Threaded {
             messages, worker, ..
         } = std::mem::replace(&mut self.state, State::Done)
@@ -195,8 +164,6 @@ impl<W: Write + Send + 'static> Drop for ZstdSink<W> {
     }
 }
 
-/// The compression thread. Returns the destination once the archive is
-/// finished, or `None` if the writer abandoned it.
 fn compress<W: Write>(
     messages: Receiver<Message<W>>,
     recycle: Sender<Vec<u8>>,
@@ -216,7 +183,6 @@ fn compress<W: Write>(
                 writer.flush()?;
                 return Ok(Some(writer));
             }
-            // The writer was dropped without finishing: abandon the archive.
             Ok(Message::Start(_)) | Err(_) => return Ok(None),
         }
     }
@@ -239,7 +205,6 @@ mod tests {
 
     use super::*;
 
-    /// Deterministic, compressible text.
     fn sample(len: usize) -> Vec<u8> {
         let words = [
             "const ", "return ", "value ", "props", "; ", "\n", "=> ", "items ",
@@ -262,7 +227,6 @@ mod tests {
         let path = dir.path().join("out.tar.zst");
         let file = BufWriter::new(File::create(&path)?);
         let mut sink = ZstdSink::with_threshold(zstd::Encoder::new(file, 0)?, threshold);
-        // Write in tar-like pieces that don't line up with chunk boundaries.
         for piece in data.chunks(8 * 1024 + 17) {
             sink.write_all(piece)?;
         }
@@ -277,7 +241,6 @@ mod tests {
         reference.write_all(&data)?;
         let reference = reference.finish()?;
 
-        // Inline only, inline then threaded, and threaded after the first write.
         for threshold in [usize::MAX, 2 * CHUNK_SIZE, 0] {
             assert!(
                 compress_with(&data, threshold)? == reference,
@@ -307,7 +270,6 @@ mod tests {
         let mut sink = ZstdSink::with_threshold(zstd::Encoder::new(file, 0)?, 0);
         sink.write_all(&sample(3 * CHUNK_SIZE))?;
         assert!(matches!(sink.state, State::Threaded { .. }));
-        // Dropping without `finish` must not hang or panic.
         drop(sink);
         Ok(())
     }

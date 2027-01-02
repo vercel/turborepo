@@ -4,42 +4,67 @@
 // miette's derive macro causes false positives for this lint
 #![allow(unused_assignments)]
 #![deny(clippy::all)]
+#![allow(clippy::disallowed_macros)]
 // Clippy's needless mut lint is buggy: https://github.com/rust-lang/rust-clippy/issues/11299
 #![allow(clippy::needless_pass_by_ref_mut)]
-// Command dispatch returns shared structured errors through 63 production
-// functions; keep error layouts stable until a separate API/performance review.
 #![allow(clippy::result_large_err)]
 
 mod capabilities;
 mod cli;
 mod commands;
 mod config;
-pub mod devtools;
+mod devtools;
 mod env;
 #[cfg(feature = "heap-dhat")]
 mod heap_profile;
+mod host_info;
 mod invocation;
 
 mod panic_handler;
 pub mod process_exit;
 mod shim;
 /// Cross-crate fixtures only; never reachable from a CLI flag or environment.
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
+    pub use crate::commands::setup::{RecordedInstallation, recorded_installation_for_tests};
+    #[cfg(feature = "test-support")]
     pub use crate::commands::setup::{
-        RecordedInstallation, frozen_tools_for_tests, install_tools_for_tests,
-        recorded_installation_for_tests, setup_for_tests,
+        frozen_tools_for_tests, install_tools_for_tests, setup_for_tests,
     };
+
+    /// Resolves a `turbo run` invocation the way the CLI does and returns the
+    /// input a [`turborepo_run::builder::RunBuilder`] takes, including the
+    /// managed tool selection the run command applies.
+    ///
+    /// `args` is a full argument line, program name first, as
+    /// `Args::parse_args` takes it. The run reads `repo_root` as its
+    /// repository root.
+    pub fn run_builder_input_for_tests(
+        args: &[std::ffi::OsString],
+        repo_root: &std::path::Path,
+        color: bool,
+        env: &crate::Env,
+    ) -> Result<turborepo_run::RunBuilderInput, String> {
+        let args =
+            crate::cli::Args::parse_args(args.to_vec()).map_err(|error| error.to_string())?;
+        let repo_root = turbopath::AbsoluteSystemPathBuf::try_from(repo_root)
+            .map_err(|error| error.to_string())?;
+        let ctx = crate::commands::RunCtx::new(
+            &args,
+            repo_root,
+            crate::get_version(),
+            turborepo_style::ColorConfig::new(color),
+            env,
+        )
+        .map_err(|error| error.to_string())?;
+        ctx.managed_builder_input()
+            .map_err(|error| error.to_string())
+    }
 }
 
-// Re-export daemon types from the new crate location
-pub use turborepo_daemon::{
-    DaemonClient, DaemonConnector, DaemonConnectorError, DaemonError, DaemonPackageDiscovery,
-    Paths as DaemonPaths,
-};
 pub use turborepo_query_api::QueryServer;
 
-pub use crate::{cli::Args, env::Env, panic_handler::panic_handler};
+pub use crate::{env::Env, invocation::Invocation, panic_handler::panic_handler};
 
 #[cfg(feature = "heap-dhat")]
 pub fn finish_heap_profile() {
@@ -50,11 +75,7 @@ pub fn finish_heap_profile() {
 pub fn finish_heap_profile() {}
 
 pub fn get_version() -> &'static str {
-    include_str!("../../../version.txt")
-        .split_once('\n')
-        .map_or(include_str!("../../../version.txt"), |(version, _)| version)
-        // On windows we still have a trailing \r
-        .trim_end()
+    turborepo_build_info::TurboState::version()
 }
 
 /// Main entry point for the turborepo CLI.
@@ -62,33 +83,29 @@ pub fn get_version() -> &'static str {
 /// `query_server` provides the GraphQL query execution layer. When `None`,
 /// the `turbo query` command returns an error. Pass `Some(...)` with a
 /// [`QueryServer`] implementation to enable the full query subsystem.
+///
+/// `invocation` is the one scan of the command line the binary made before
+/// calling this function.
 pub fn main(
     query_server: Option<std::sync::Arc<dyn turborepo_query_api::QueryServer>>,
+    invocation: Invocation<'_>,
 ) -> Result<i32, shim::Error> {
-    // The command line is read here once: every step below reads these words or
-    // the scan of them, never the process arguments again.
-    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    if let Some(code) = capabilities::run_query(&args) {
+    let args = invocation.args();
+    if let Some(code) = capabilities::run_query(args) {
         return Ok(code);
     }
-    // Generated shell scripts ask for candidates before normal CLI/shim parsing.
     let words = args.get(1..).unwrap_or_default();
-    // The global shim prefixes requests handed to a repository-local binary.
     let completion_words = match words {
         [flag, rest @ ..] if flag == "--skip-infer" => rest,
         _ => words,
     };
-    if let Some(answer) = Args::completion_request(completion_words) {
+    if let Some(answer) = crate::cli::Args::completion_request(completion_words) {
         return Ok(i32::from(
             turborepo_stdio::deliver(answer.as_bytes()).is_err(),
         ));
     }
     raise_open_file_limit();
-    shim::run(
-        query_server,
-        &Env::capture(),
-        invocation::Invocation::scan(&args),
-    )
+    shim::run(query_server, &Env::capture(), invocation)
 }
 
 /// Raise the process's soft `RLIMIT_NOFILE` to its hard limit.

@@ -1,11 +1,8 @@
-//! Wrappers, tokens and corpus shared by the conformance suites of every
-//! dialect.
 #![allow(dead_code)]
 
 use turborepo_trace_testkit::{Escape, Wrapper};
 
-/// One statement per reference form.
-pub const SAMPLES: &[&str] = &[
+pub(crate) const SAMPLES: &[&str] = &[
     "import x from './a'",
     "import {a as b, c} from \"./a\"",
     "import * as ns from './a'",
@@ -22,7 +19,6 @@ pub const SAMPLES: &[&str] = &[
     "try { require('./a') } catch (e) {}",
 ];
 
-/// JSX text cannot contain `{`, `}`, `<`, `>` unescaped.
 fn jsx_text(s: &str) -> String {
     s.replace('{', "&#123;")
         .replace('}', "&#125;")
@@ -30,21 +26,18 @@ fn jsx_text(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// A JSX attribute string cannot contain its quote (no escapes in JSX strings).
 fn jsx_attr(s: &str) -> String {
     s.replace('"', "&quot;")
 }
 
-/// Comment forms.
-pub const COMMENTS: &[Wrapper] = &[
+pub(crate) const COMMENTS: &[Wrapper] = &[
     Wrapper::new("// ", "\n"),
     Wrapper::new("/* ", " */"),
     Wrapper::new("/**\n * ", "\n */\n"),
     Wrapper::new("x = 1 // ", "\r\ny = 2\n"),
 ];
 
-/// String, template and regex forms shared by every dialect.
-pub const STRINGS: &[Wrapper] = &[
+pub(crate) const STRINGS: &[Wrapper] = &[
     Wrapper::new("x = \"", "\"\n").escape(Escape::Backslash(b"\"")),
     Wrapper::new("x = '", "'\n").escape(Escape::Backslash(b"'")),
     Wrapper::new("x = `", "`\n").escape(Escape::Backslash(b"`$")),
@@ -59,8 +52,7 @@ pub const STRINGS: &[Wrapper] = &[
     Wrapper::new("{}\n/", "/.test(b)\n").escape(Escape::Backslash(b"/")),
 ];
 
-/// JSX forms (`.js` heuristic, `.jsx`, `.tsx`).
-pub const JSX_STRINGS: &[Wrapper] = &[
+pub(crate) const JSX_STRINGS: &[Wrapper] = &[
     Wrapper::new("x = <div>", "</div>\n").escape(Escape::Custom(jsx_text)),
     Wrapper::new("x = <>", "</>\n").escape(Escape::Custom(jsx_text)),
     Wrapper::new("x = <a b=\"", "\" />\n").escape(Escape::Custom(jsx_attr)),
@@ -69,14 +61,12 @@ pub const JSX_STRINGS: &[Wrapper] = &[
     Wrapper::new("x = <div>{'", "'}</div>\n").escape(Escape::Backslash(b"'")),
 ];
 
-/// Mutation tokens.
-pub const TOKENS: &[&[u8]] = &[
+pub(crate) const TOKENS: &[&[u8]] = &[
     b"import", b"export", b"require", b"module.", b"from", b"type", b"\"", b"'", b"`", b"${", b"}",
     b"//", b"/*", b"*/", b"/", b"<div>", b"</div>", b"<", b"(", b")", b"\\", b"try {", b"\n",
 ];
 
-/// Corpus seeds.
-pub const CORPUS: &[&[u8]] = &[
+pub(crate) const CORPUS: &[&[u8]] = &[
     include_bytes!("../../../turborepo-trace-testkit/fixtures/js/basic/main.js"),
     include_bytes!("../../../turborepo-trace-testkit/fixtures/js/basic/lib.js"),
     include_bytes!("../../../turborepo-trace-testkit/fixtures/js/extract/esm.mjs"),
@@ -92,7 +82,7 @@ pub const CORPUS: &[&[u8]] = &[
     include_bytes!("../../../turborepo-trace-testkit/fixtures/js/extract/malformed.js"),
 ];
 
-pub const fn strings_with_jsx() -> [Wrapper; STRINGS.len() + JSX_STRINGS.len()] {
+pub(crate) const fn strings_with_jsx() -> [Wrapper; STRINGS.len() + JSX_STRINGS.len()] {
     let mut out = [STRINGS[0]; STRINGS.len() + JSX_STRINGS.len()];
     let mut i = 0;
     while i < STRINGS.len() {
@@ -106,5 +96,4 @@ pub const fn strings_with_jsx() -> [Wrapper; STRINGS.len() + JSX_STRINGS.len()] 
     out
 }
 
-/// Strings plus JSX forms.
-pub const ALL_STRINGS: [Wrapper; STRINGS.len() + JSX_STRINGS.len()] = strings_with_jsx();
+pub(crate) const ALL_STRINGS: [Wrapper; STRINGS.len() + JSX_STRINGS.len()] = strings_with_jsx();

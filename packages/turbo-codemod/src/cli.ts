@@ -1,11 +1,9 @@
 #!/usr/bin/env node
 
 import picocolors from "picocolors";
-import {
-  logger,
-  createNotifyUpdate,
-  getAvailablePackageManagers
-} from "@turbo/utils";
+import * as logger from "@turbo/utils/logger";
+import { createNotifyUpdate } from "@turbo/utils/notify-update";
+import { getAvailablePackageManagers } from "@turbo/utils/managers";
 import { getWorkspaceDetails } from "@turbo/workspaces";
 import { gte } from "semver";
 import { Command } from "commander";
@@ -53,7 +51,6 @@ codemodCli
   )
   .version(cliPkg.version, "-v, --version", "output the current version");
 
-// migrate
 codemodCli
   .command("migrate")
   .aliases(["update", "upgrade"])
@@ -81,7 +78,6 @@ codemodCli
   .option("--print", "Print transformed files to your terminal", false)
   .action(migrate);
 
-// transform
 codemodCli
   .command("transform", { isDefault: true })
   .description("Apply a single code transformation to a project")

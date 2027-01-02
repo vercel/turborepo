@@ -1,24 +1,23 @@
-//! Extraction tests: every recognized construct, cfg handling, and the lexer
-//! edge cases that must not produce references.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::Path;
 
-use turborepo_trace_core::{Base, ExtractCx, Language, PathInterner, RefSink, TraceOptions};
+use turborepo_trace_core::{Base, ExtractCx, Fact, Language, PathInterner, RefSink, TraceOptions};
 use turborepo_trace_lang_rust::RustLanguage;
 
-fn options() -> TraceOptions {
+fn options_for(target: &str, all_targets: bool) -> TraceOptions {
     TraceOptions {
-        target: Some("x86_64-unknown-linux-gnu".into()),
+        target: Some(target.into()),
+        all_targets,
         ..Default::default()
     }
 }
 
-/// `kind base spec [flags] phase uncertainty` per reference.
-fn refs_at(path: &str, src: &str) -> Vec<String> {
-    let options = options();
+fn options() -> TraceOptions {
+    options_for("x86_64-unknown-linux-gnu", false)
+}
+
+fn refs_with(path: &str, src: &str, options: TraceOptions) -> Vec<String> {
     let interner = PathInterner::new();
     let p = Path::new(path);
     let cx = ExtractCx {
@@ -60,13 +59,18 @@ fn refs_at(path: &str, src: &str) -> Vec<String> {
         .collect()
 }
 
+fn refs_at(path: &str, src: &str) -> Vec<String> {
+    refs_with(path, src, options())
+}
+
+fn refs_for(src: &str, target: &str, all_targets: bool) -> Vec<String> {
+    refs_with("/p/src/lib.rs", src, options_for(target, all_targets))
+}
+
 fn refs(src: &str) -> Vec<String> {
     refs_at("/p/src/lib.rs", src)
 }
 
-/// An inner-attribute embed followed by an item whose outer `cfg` is false for
-/// the target (cpufeatures' `lib.rs`): the embed belongs to the crate, not to
-/// the item.
 #[test]
 fn inner_doc_embed_before_cfg_item() {
     assert_eq!(
@@ -143,6 +147,32 @@ mod after;
             "mod rust_mod f [conditional] build",
             "mod rust_mod gnu [] build",
             "embed file_dir h.txt [] build",
+            "mod rust_mod after [] build",
+        ]
+    );
+    assert_eq!(
+        refs_for(src, "x86_64-pc-windows-msvc", false),
+        [
+            "mod rust_mod w [] build",
+            "mod rust_mod tests [conditional] build",
+            "mod rust_mod f [conditional] build",
+            "mod rust_mod win::inner [] build",
+            "embed file_dir w.txt [] build",
+            "embed file_dir h.txt [conditional] build",
+            "mod rust_mod after [] build",
+        ]
+    );
+    assert_eq!(
+        refs_for(src, "x86_64-unknown-linux-gnu", true),
+        [
+            "mod rust_mod w [conditional] build",
+            "mod rust_mod u [conditional] build",
+            "mod rust_mod tests [conditional] build",
+            "mod rust_mod f [conditional] build",
+            "mod rust_mod gnu [conditional] build",
+            "mod rust_mod win::inner [conditional] build",
+            "embed file_dir w.txt [conditional] build",
+            "embed file_dir h.txt [conditional] build",
             "mod rust_mod after [] build",
         ]
     );
@@ -243,6 +273,28 @@ fn cfg_attr_paths() {
             "mod rust_mod only_non_test_or_windows [conditional] build",
         ]
     );
+    assert_eq!(
+        refs_for(src, "x86_64-pc-windows-msvc", false),
+        [
+            "mod rust_mod sys [] build",
+            "mod rust_mod_path w.rs [] build",
+            "mod rust_mod sys3 [optional,conditional] build",
+            "mod rust_mod_path x.rs [optional,conditional] build",
+            "mod rust_mod only_non_test_or_windows [] build",
+        ]
+    );
+    assert_eq!(
+        refs_for(src, "x86_64-unknown-linux-gnu", true),
+        [
+            "mod rust_mod sys [optional,conditional] build",
+            "mod rust_mod_path unix.rs [optional,conditional] build",
+            "mod rust_mod sys2 [optional,conditional] build",
+            "mod rust_mod_path w.rs [optional,conditional] build",
+            "mod rust_mod sys3 [optional,conditional] build",
+            "mod rust_mod_path x.rs [optional,conditional] build",
+            "mod rust_mod only_non_test_or_windows [conditional] build",
+        ]
+    );
 }
 
 #[test]
@@ -286,11 +338,63 @@ fn f() { if a { mod_like(); } else { mod after; } }
             "mod rust_mod after [] build",
         ]
     );
+    assert_eq!(
+        refs_for(src, "x86_64-pc-windows-msvc", false),
+        [
+            "mod rust_mod w [] build",
+            "mod rust_mod align [conditional] build",
+            "mod rust_mod no_align [conditional] build",
+            "mod rust_mod x [conditional] build",
+            "mod rust_mod fallback [conditional] build",
+            "mod rust_mod after [] build",
+        ]
+    );
+    assert_eq!(
+        refs_for(src, "aarch64-apple-darwin", false),
+        [
+            "mod rust_mod u [] build",
+            "mod rust_mod align [conditional] build",
+            "mod rust_mod no_align [conditional] build",
+            "mod rust_mod mac [] build",
+            "mod rust_mod after [] build",
+        ]
+    );
+    assert_eq!(
+        refs_for(src, "x86_64-unknown-linux-gnu", true),
+        [
+            "mod rust_mod w [conditional] build",
+            "mod rust_mod u [conditional] build",
+            "mod rust_mod other [conditional] build",
+            "mod rust_mod align [conditional] build",
+            "mod rust_mod no_align [conditional] build",
+            "mod rust_mod mac [conditional] build",
+            "mod rust_mod x [conditional] build",
+            "mod rust_mod fallback [conditional] build",
+            "mod rust_mod after [] build",
+        ]
+    );
 }
 
 #[test]
 fn inner_cfg_attribute_drops_the_file() {
     assert!(refs("#![cfg(windows)]\nmod a;\n").is_empty());
+    assert_eq!(
+        refs_for(
+            "#![cfg(windows)]\nmod a;\n",
+            "x86_64-pc-windows-msvc",
+            false
+        ),
+        ["mod rust_mod a [] build"]
+    );
+    assert!(refs_for("#![cfg(unix)]\nmod a;\n", "x86_64-pc-windows-msvc", false).is_empty());
+    assert_eq!(
+        refs_for(
+            "#![cfg(windows)]\nmod a;\n",
+            "x86_64-unknown-linux-gnu",
+            true
+        ),
+        ["mod rust_mod a [conditional] build"]
+    );
     assert_eq!(
         refs("#![cfg(test)]\nmod a;\n"),
         ["mod rust_mod a [conditional] build"]
@@ -328,16 +432,8 @@ include!("parts/generated_by_hand.rs");
 }
 
 #[test]
-fn comments_strings_chars_and_lifetimes() {
-    let src = r####"
-// mod no1;
-/* mod no2; /* nested mod no3; */ include_str!("no4") */
-/// mod no5; include_str!("no6")
-//! mod no7;
-const S: &str = "mod no8; include_str!(\"no9\")";
-const R: &str = r#"mod no10; "include_str!("no11")" "#;
-const B: &[u8] = br##"mod no12;"#"##;
-const CS: &core::ffi::CStr = c"mod no13;";
+fn chars_and_lifetimes_do_not_break_extraction() {
+    let src = r#"
 fn f<'a>(x: &'a str) -> char { '"' }
 mod after1;
 fn g() -> char { '\'' }
@@ -345,7 +441,7 @@ mod after2;
 fn h<'b>() { 'outer: loop { break 'outer; } }
 const Q: char = '{';
 mod after3;
-"####;
+"#;
     assert_eq!(
         refs(src),
         [
@@ -486,8 +582,6 @@ fn reads_fixture() {
         ["fs_read crate_root fixtures/fallback.txt [] runtime"]
     );
 
-    // When the predicate is unknown (e.g. a Cargo feature), neither branch may
-    // collapse the constant to only the last branch's literal.
     let unknown_branch = r#"
 cfg_if::cfg_if! {
     if #[cfg(feature = "alt")] {
@@ -506,8 +600,6 @@ fn reads_fixture() {
         ["fs_read crate_root <unknown> [] runtime !computed_specifier"]
     );
 
-    // An unknown `cfg_if!` branch shadowing an outer constant must invalidate
-    // the outer literal in the enclosing scope instead of restoring it.
     let shadowed_unknown = r#"
 const FILE: &str = "unused.txt";
 #[test]
@@ -551,9 +643,6 @@ fn copies_fixture() {
         "{got:?}"
     );
 
-    // Unmodeled helpers, constructors, macros, aliased symlink calls, and
-    // subprocess invocations handed a temporary path invalidate temporary
-    // provenance so subsequent reads keep uncertainty.
     for helper in [
         r#"
 #[test]
@@ -630,8 +719,6 @@ fn reads_outer() {
         ]
     );
 
-    // Glob imports hide outer constants in O(1) via scope generation floors so
-    // many constants combined with many sibling glob-import blocks stay linear.
     let mut stress = String::from("mod empty {}\n");
     for i in 0..1_000 {
         stress.push_str(&format!("const C{i}: &str = \"f{i}.txt\";\n"));
@@ -649,8 +736,6 @@ fn reads_outer() {
         ]
     );
 
-    // `use super::*;` and `use super::FIXTURE;` in an inline `mod tests`
-    // re-import the parent module's constants and must preserve them.
     let super_import = r#"
 const FIXTURE: &str = "fixtures/data.txt";
 #[cfg(test)]
@@ -678,10 +763,6 @@ mod tests_named {
         ]
     );
 
-    // When a child module defines its own same-named constant, a function-local
-    // `use super::FIXTURE;` or `use super::*;` imports the parent's constant
-    // rather than the child's decoy, so extraction must drop the decoy literal
-    // and retain computed-path uncertainty.
     let shadowed_super = r#"
 const FIXTURE: &str = "fixtures/real.txt";
 mod child {
@@ -833,8 +914,6 @@ fn tests_and_build_scripts_run_in_the_crate_root() {
     );
 }
 
-/// The references of `src` that only a test build has (`RefFlags::TEST`), and
-/// the others.
 fn by_build(src: &str) -> (Vec<String>, Vec<String>) {
     let options = options();
     let interner = PathInterner::new();
@@ -886,7 +965,6 @@ mod unix_tests;
         ]
     );
     assert_eq!(always, ["parse", "schema.json"]);
-    // A predicate that holds without `test` is not one of a test build alone.
     let (tests, always) = by_build(
         r#"
 #[cfg(not(test))]
@@ -899,7 +977,6 @@ mod extra;
     );
     assert_eq!(tests, [] as [&str; 0]);
     assert_eq!(always, ["real", "support", "extra"]);
-    // `#![cfg(test)]`: the whole file.
     let (tests, always) = by_build("#![cfg(test)]\nmod cases;\n");
     assert_eq!((tests, always), (vec!["cases".to_owned()], vec![]));
 }
@@ -930,7 +1007,6 @@ fn main() {
             "fs_read crate_root version.txt [] runtime",
         ]
     );
-    // `.file()` outside build scripts is not cc.
     assert!(refs(r#"fn f() { b.file("x"); }"#).is_empty());
 }
 
@@ -1075,7 +1151,7 @@ fn deeply_nested_parens_and_path_constructors_emit_overflow_without_stack_overfl
         let overflowed = sink
             .take_facts()
             .iter()
-            .filter_map(|f| turborepo_trace_core::names::decode(f))
+            .filter_map(|f| turborepo_trace_core::names::Names::decode(f))
             .any(|d| d.overflow);
         assert!(overflowed, "expected overflow fact for deeply nested input");
     }

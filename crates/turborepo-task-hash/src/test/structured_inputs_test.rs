@@ -21,7 +21,6 @@ fn package_inputs_hashes(
         graph,
         &definitions,
         repo_root,
-        None,
         true,
     )
     .unwrap()
@@ -64,7 +63,11 @@ fn eager_task_hash(
             definition,
             &graph.package_task_context(&package).unwrap(),
             &[],
-            PackageTaskEventBuilder::new(task_id.package(), task_id.task()),
+            PackageTaskEventBuilder::new(
+                task_id.package(),
+                task_id.task(),
+                turborepo_telemetry::Telemetry::default(),
+            ),
         )
         .unwrap()
         .hash
@@ -91,12 +94,15 @@ fn deferred_task_hash(
                 task_definition: definition,
                 package_context: &graph.package_task_context(&package).unwrap(),
                 dependency_set: &[],
-                telemetry: PackageTaskEventBuilder::new(task_id.package(), task_id.task()),
+                telemetry: PackageTaskEventBuilder::new(
+                    task_id.package(),
+                    task_id.task(),
+                    turborepo_telemetry::Telemetry::default(),
+                ),
             },
             DeferredHashInputs {
                 scm: &SCM::new(repo_root),
                 repo_root,
-                repo_index: None,
                 dependency_output_hashes: None,
                 dependency_output_producers: &HashSet::new(),
             },
@@ -229,6 +235,73 @@ async fn jit_inputs_hash_turbo_root_globs_after_dependencies_complete() {
 }
 
 #[tokio::test]
+async fn root_file_inclusions_can_be_excluded_in_default_and_jit_modes() {
+    let tmp = tempdir().unwrap();
+    let repo_root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+    let graph = javascript_graph(&repo_root).await;
+    let task_id = TaskId::new("app", "build").into_owned();
+    write_root_file(&repo_root, "config.txt", "config-v1\n");
+    write_app_file(&repo_root, "local.txt", "local-v1\n");
+
+    let included_eager = task_definition_with_inputs(TaskInputs {
+        globs: vec!["../../config.txt".to_string()],
+        default: true,
+        ..TaskInputs::default()
+    });
+    let excluded_eager = task_definition_with_inputs(TaskInputs {
+        globs: vec![
+            "../../config.txt".to_string(),
+            "!../../config.txt".to_string(),
+        ],
+        default: true,
+        ..TaskInputs::default()
+    });
+    let included_jit = task_definition_with_inputs(TaskInputs {
+        jit_globs: vec!["../../config.txt".to_string()],
+        jit_default: true,
+        eager: false,
+        ..TaskInputs::default()
+    });
+    let excluded_jit = task_definition_with_inputs(TaskInputs {
+        jit_globs: vec![
+            "../../config.txt".to_string(),
+            "!../../config.txt".to_string(),
+        ],
+        jit_default: true,
+        eager: false,
+        ..TaskInputs::default()
+    });
+
+    let eager_inc_v1 = eager_task_hash(&repo_root, &graph, &task_id, &included_eager);
+    let eager_exc_v1 = eager_task_hash(&repo_root, &graph, &task_id, &excluded_eager);
+    let jit_inc_v1 = deferred_task_hash(&repo_root, &graph, &task_id, &included_jit);
+    let jit_exc_v1 = deferred_task_hash(&repo_root, &graph, &task_id, &excluded_jit);
+
+    write_root_file(&repo_root, "config.txt", "config-v2\n");
+
+    assert_ne!(
+        eager_inc_v1,
+        eager_task_hash(&repo_root, &graph, &task_id, &included_eager),
+        "included root file must invalidate eager default task hash"
+    );
+    assert_eq!(
+        eager_exc_v1,
+        eager_task_hash(&repo_root, &graph, &task_id, &excluded_eager),
+        "excluded root file must not invalidate eager default task hash"
+    );
+    assert_ne!(
+        jit_inc_v1,
+        deferred_task_hash(&repo_root, &graph, &task_id, &included_jit),
+        "included root file must invalidate deferred JIT default task hash"
+    );
+    assert_eq!(
+        jit_exc_v1,
+        deferred_task_hash(&repo_root, &graph, &task_id, &excluded_jit),
+        "excluded root file must not invalidate deferred JIT default task hash"
+    );
+}
+
+#[tokio::test]
 async fn eager_hash_dedup_preserves_input_provenance() {
     let tmp = tempdir().unwrap();
     let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
@@ -276,7 +349,6 @@ async fn eager_hash_dedup_preserves_input_provenance() {
             &graph,
             &definitions,
             &root,
-            None,
             true,
         )
         .unwrap()

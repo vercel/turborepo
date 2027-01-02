@@ -1,11 +1,15 @@
-import { getAvailablePackageManagers } from "@turbo/utils";
+import { getAvailablePackageManagers } from "@turbo/utils/managers";
 import type { PackageManager } from "./types";
 import { getWorkspaceDetails } from "./get-workspace-details";
 import { convertProject } from "./convert";
 import { Logger } from "./logger";
 import { install, getPackageManagerMeta } from "./install";
 import { ConvertError } from "./errors";
-import { MANAGERS } from "./managers";
+import {
+  getProjectFromDescription,
+  projectFromRepoDescription
+} from "./project-from-description";
+import { MANAGERS, MANAGER_SPECS } from "./managers";
 import type { Options, InstallArgs, Workspace, Project } from "./types";
 import type { ConvertErrorType } from "./errors";
 
@@ -40,6 +44,9 @@ export {
   getWorkspaceDetails,
   install,
   MANAGERS,
+  MANAGER_SPECS,
   getPackageManagerMeta,
-  ConvertError
+  ConvertError,
+  projectFromRepoDescription,
+  getProjectFromDescription
 };

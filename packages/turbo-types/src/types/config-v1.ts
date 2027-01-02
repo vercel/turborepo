@@ -159,7 +159,6 @@ export interface BaseSchemaV1 {
    *
    * @defaultValue `{}`
    */
-  // eslint-disable-next-line @typescript-eslint/consistent-indexed-object-style -- it's more readable to specify a name for the key
   pipeline: {
     /**
      * The name of a task that can be executed by turbo. If turbo finds a workspace

@@ -1,19 +1,15 @@
-//! Parser-neutral native task and command knowledge.
-//!
-//! Ecosystems contribute observations once; core consumes an immutable catalog.
-
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ffi::OsString,
 };
 
-use turborepo_errors::Spanned;
+use turborepo_spanned::Spanned;
 
 use crate::{
     knowledge::RepositoryKnowledge,
     package_graph::PackageTaskContext,
     package_json::PackageJson,
-    package_manager::PackageManager,
+    package_manager::JsPackageManager,
     toolchain::{TaskCommand, TaskDefaults, override_task_command, package_manager_command},
 };
 
@@ -115,12 +111,39 @@ pub struct NativeCommandTemplate {
     pub program: NativeCommandProgram,
     pub arguments: NativeCommandArguments,
     pub serial_group: Option<String>,
+    prerequisites: Box<[String]>,
+    expansion: Box<[String]>,
+    batch_members: Box<[String]>,
+    batch_parent: Option<String>,
+    pub expansion_parent: Option<String>,
+    harness_start: Option<(usize, usize)>,
+}
+
+impl NativeCommandTemplate {
+    pub fn prerequisites(&self) -> &[String] {
+        &self.prerequisites
+    }
+
+    /// A single variant is still addressable, but needs no aggregate node.
+    pub fn expansion(&self) -> Option<&[String]> {
+        (!self.expansion.is_empty()).then_some(&self.expansion)
+    }
+
+    /// The named variants combined into this batch command.
+    pub fn batch_members(&self) -> &[String] {
+        &self.batch_members
+    }
+
+    /// The batch task a named variant inherits settings from.
+    pub fn batch_parent(&self) -> Option<&str> {
+        self.batch_parent.as_deref()
+    }
 }
 
 /// What a native task does when selected.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum NativeTaskExecution {
-    Command(NativeCommandTemplate),
+    Command(Box<NativeCommandTemplate>),
     /// Same-scope tasks that this task aggregates.
     Aggregate(Box<[String]>),
     None,
@@ -130,13 +153,10 @@ pub enum NativeTaskExecution {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeTask {
     name: String,
-    /// Package-authored definition (e.g. package.json script).
     authored: bool,
-    /// Appears in toolchain registered-task tables without turbo.json.
     registered: bool,
     execution: NativeTaskExecution,
     display: Option<String>,
-    /// Source span for authored script text when available.
     script: Option<Spanned<String>>,
     cwd_policy: WorkingDirectoryPolicy,
     contract: NativeTaskContract,
@@ -206,11 +226,53 @@ impl NativeTask {
         let NativeTaskExecution::Command(template) = &mut self.execution else {
             return self;
         };
-        template.arguments.suffix.extend_from_slice(arguments);
-        if let Some(display) = &mut self.display {
-            for argument in arguments {
-                display.push(' ');
-                display.push_str(argument);
+        let suffix = &mut template.arguments.suffix;
+        let extra = format!(" {}", arguments.join(" "));
+        if let Some((arg, byte)) = &mut template.harness_start {
+            // An explicit harness section replaces the fixed one. Inferred
+            // Cargo tests use it to translate configured skips to exact names.
+            if let Some(i) = arguments.iter().position(|a| a == &suffix[*arg]) {
+                suffix.truncate(*arg);
+                suffix.extend_from_slice(arguments);
+                *arg += i;
+                if let Some(display) = &mut self.display {
+                    display.truncate(*byte);
+                    display.push_str(&extra);
+                    *byte += arguments[..i].iter().map(|a| a.len() + 1).sum::<usize>();
+                }
+                return self;
+            }
+            suffix.splice(*arg..*arg, arguments.iter().cloned());
+            *arg += arguments.len();
+            if let Some(display) = &mut self.display {
+                display.insert_str(*byte, &extra);
+                *byte += extra.len();
+            }
+        } else {
+            suffix.extend_from_slice(arguments);
+            if let Some(display) = &mut self.display {
+                display.push_str(&extra);
+            }
+        }
+        self
+    }
+
+    /// Append fixed arguments for the harness, sharing its separator with
+    /// any additional arguments supplied on the command line.
+    pub fn with_harness_arguments(mut self, arguments: &[String]) -> Self {
+        if !arguments.is_empty()
+            && let NativeTaskExecution::Command(template) = &mut self.execution
+            && let Some(PassThroughSeparator::Fixed(separator)) =
+                template.arguments.pass_through_separator.take()
+        {
+            template.harness_start = Some((
+                template.arguments.suffix.len(),
+                self.display.as_ref().map_or(0, String::len),
+            ));
+            template.arguments.suffix.push(separator.clone());
+            template.arguments.suffix.extend_from_slice(arguments);
+            if let Some(display) = &mut self.display {
+                display.push_str(&format!(" {separator} {}", arguments.join(" ")));
             }
         }
         self
@@ -230,15 +292,80 @@ impl NativeTask {
             name: name.clone(),
             authored: false,
             registered: true,
-            execution: NativeTaskExecution::Command(NativeCommandTemplate {
+            execution: NativeTaskExecution::Command(Box::new(NativeCommandTemplate {
                 program,
                 arguments,
                 serial_group,
-            }),
+                prerequisites: Box::default(),
+                expansion: Box::default(),
+                batch_members: Box::default(),
+                batch_parent: None,
+                expansion_parent: None,
+                harness_start: None,
+            })),
             display: Some(display),
             script: None,
             cwd_policy,
             contract: NativeTaskContract::default(),
+        }
+    }
+
+    /// An independently addressable variant, retaining the command's contract.
+    pub fn command_variant(&self, name: String, args: &[String]) -> Self {
+        let mut child = self.clone().with_added_arguments(args);
+        child.name = name;
+        child
+    }
+
+    /// Require these same-scope tasks when this native command executes.
+    pub fn set_prerequisites(&mut self, tasks: impl IntoIterator<Item = String>) {
+        if let NativeTaskExecution::Command(command) = &mut self.execution {
+            command.prerequisites = tasks.into_iter().collect();
+        }
+    }
+
+    /// Record the named variants whose commands this batch combines.
+    pub fn set_batch_members(&mut self, members: impl IntoIterator<Item = String>) {
+        if let NativeTaskExecution::Command(command) = &mut self.execution {
+            command.batch_members = members.into_iter().collect();
+        }
+    }
+
+    /// Mark this named variant as expanding from `parent` so a direct run
+    /// resolves the parent's defaults.
+    pub fn set_expansion_parent(&mut self, parent: impl Into<String>) {
+        if let NativeTaskExecution::Command(command) = &mut self.execution {
+            command.expansion_parent = Some(parent.into());
+        }
+    }
+
+    /// Mark this named variant as belonging to a batch task whose settings it
+    /// inherits when the batch falls back to named execution.
+    pub fn set_batch_parent(&mut self, parent: impl Into<String>) {
+        if let NativeTaskExecution::Command(command) = &mut self.execution {
+            command.batch_parent = Some(parent.into());
+        }
+    }
+
+    /// Register both directions so a direct invocation can resolve its
+    /// parent's settings without scanning every task in the scope.
+    pub fn set_expansion(&mut self, children: &mut [Self]) {
+        let batch_single = children.len() == 1
+            && matches!(
+                &children[0].execution,
+                NativeTaskExecution::Command(command) if !command.batch_members().is_empty()
+            );
+        if children.len() < 2 && !batch_single {
+            return;
+        }
+        let parent = self.name.clone();
+        for child in children.iter_mut() {
+            if let NativeTaskExecution::Command(variant) = &mut child.execution {
+                variant.expansion_parent = Some(parent.clone());
+            }
+        }
+        if let NativeTaskExecution::Command(command) = &mut self.execution {
+            command.expansion = children.iter().map(|child| child.name.clone()).collect();
         }
     }
 
@@ -415,47 +542,58 @@ impl NativeTaskKnowledge {
                 .map(|task| (task.name.clone(), task.participates()))
                 .collect();
             for task in &mut tasks {
-                let NativeTaskExecution::Aggregate(dependencies) = &mut task.execution else {
-                    continue;
+                let normalize = |dependencies: &mut Box<[String]>| -> Result<(), NativeTaskError> {
+                    if dependencies.is_empty() {
+                        return Ok(());
+                    }
+                    let mut seen = HashSet::new();
+                    let mut normalized = Vec::with_capacity(dependencies.len());
+                    for dependency in dependencies.iter() {
+                        if dependency.contains('#') {
+                            return Err(NativeTaskError::QualifiedAggregateChild {
+                                scope: observation.scope.clone(),
+                                task: task.name.clone(),
+                                dependency: dependency.clone(),
+                            });
+                        }
+                        if dependency == &task.name {
+                            return Err(NativeTaskError::SelfAggregateChild {
+                                scope: observation.scope.clone(),
+                                task: task.name.clone(),
+                            });
+                        }
+                        match participating.get(dependency) {
+                            None => {
+                                return Err(NativeTaskError::UnknownAggregateChild {
+                                    scope: observation.scope.clone(),
+                                    task: task.name.clone(),
+                                    dependency: dependency.clone(),
+                                });
+                            }
+                            Some(false) => {
+                                return Err(NativeTaskError::NonParticipatingAggregateChild {
+                                    scope: observation.scope.clone(),
+                                    task: task.name.clone(),
+                                    dependency: dependency.clone(),
+                                });
+                            }
+                            Some(true) => {}
+                        }
+                        if seen.insert(dependency.clone()) {
+                            normalized.push(dependency.clone());
+                        }
+                    }
+                    *dependencies = normalized.into_boxed_slice();
+                    Ok(())
                 };
-                let mut seen = HashSet::new();
-                let mut normalized = Vec::with_capacity(dependencies.len());
-                for dependency in dependencies.iter() {
-                    if dependency.contains('#') {
-                        return Err(NativeTaskError::QualifiedAggregateChild {
-                            scope: observation.scope,
-                            task: task.name.clone(),
-                            dependency: dependency.clone(),
-                        });
+                match &mut task.execution {
+                    NativeTaskExecution::Aggregate(children) => normalize(children)?,
+                    NativeTaskExecution::Command(command) => {
+                        normalize(&mut command.expansion)?;
+                        normalize(&mut command.prerequisites)?;
                     }
-                    if dependency == &task.name {
-                        return Err(NativeTaskError::SelfAggregateChild {
-                            scope: observation.scope,
-                            task: task.name.clone(),
-                        });
-                    }
-                    match participating.get(dependency) {
-                        None => {
-                            return Err(NativeTaskError::UnknownAggregateChild {
-                                scope: observation.scope,
-                                task: task.name.clone(),
-                                dependency: dependency.clone(),
-                            });
-                        }
-                        Some(false) => {
-                            return Err(NativeTaskError::NonParticipatingAggregateChild {
-                                scope: observation.scope,
-                                task: task.name.clone(),
-                                dependency: dependency.clone(),
-                            });
-                        }
-                        Some(true) => {}
-                    }
-                    if seen.insert(dependency.clone()) {
-                        normalized.push(dependency.clone());
-                    }
+                    NativeTaskExecution::None => {}
                 }
-                *dependencies = normalized.into_boxed_slice();
             }
 
             let state = if tasks.is_empty() {
@@ -481,21 +619,21 @@ pub enum NativeTaskError {
     UnknownScope { identity: String },
     #[error("scope {scope} contributed duplicate native task {task}")]
     DuplicateTask { scope: String, task: String },
-    #[error("aggregate native task {scope}#{task} has qualified child {dependency}")]
+    #[error("native task {scope}#{task} has qualified dependency {dependency}")]
     QualifiedAggregateChild {
         scope: String,
         task: String,
         dependency: String,
     },
-    #[error("aggregate native task {scope}#{task} cannot depend on itself")]
+    #[error("native task {scope}#{task} cannot depend on itself")]
     SelfAggregateChild { scope: String, task: String },
-    #[error("aggregate native task {scope}#{task} has unknown child {dependency}")]
+    #[error("native task {scope}#{task} has unknown dependency {dependency}")]
     UnknownAggregateChild {
         scope: String,
         task: String,
         dependency: String,
     },
-    #[error("aggregate native task {scope}#{task} has non-participating child {dependency}")]
+    #[error("native task {scope}#{task} has non-participating dependency {dependency}")]
     NonParticipatingAggregateChild {
         scope: String,
         task: String,
@@ -517,7 +655,7 @@ pub fn observation_from_scripts(
             authored: executable,
             registered: false,
             execution: if executable {
-                NativeTaskExecution::Command(NativeCommandTemplate {
+                NativeTaskExecution::Command(Box::new(NativeCommandTemplate {
                     program: NativeCommandProgram::PackageManager,
                     arguments: NativeCommandArguments {
                         prefix: vec!["run".to_string(), name.clone()],
@@ -526,7 +664,13 @@ pub fn observation_from_scripts(
                         suffix: Vec::new(),
                     },
                     serial_group: None,
-                })
+                    prerequisites: Box::default(),
+                    expansion: Box::default(),
+                    batch_members: Box::default(),
+                    batch_parent: None,
+                    expansion_parent: None,
+                    harness_start: None,
+                }))
             } else {
                 NativeTaskExecution::None
             },
@@ -555,7 +699,7 @@ pub fn observation_from_package_json(
 pub fn resolve_task_command(
     context: &PackageTaskContext<'_>,
     task: &NativeTask,
-    package_manager: Option<&PackageManager>,
+    package_manager: Option<&JsPackageManager>,
     package_manager_binary: Option<&std::path::Path>,
     tool_binary: Option<&std::path::Path>,
     pass_through_args: Option<&[String]>,
@@ -632,7 +776,7 @@ fn append_pass_through(
     args: &mut Vec<OsString>,
     layout: &NativeCommandArguments,
     pass_through_args: Option<&[String]>,
-    package_manager: Option<&PackageManager>,
+    package_manager: Option<&JsPackageManager>,
 ) {
     let Some(pass_through_args) = pass_through_args else {
         return;
@@ -685,6 +829,7 @@ mod tests {
                 definition_path: root.join_components(&["apps", "web", "package.json"]),
                 toolchain: ToolchainId::JAVASCRIPT,
                 scope_kind: ScopeKind::Package,
+                task_contract: crate::task_contracts::ScopeTaskContract::javascript(),
             }],
             &[WorkspaceRootObservation::new(
                 WorkspaceRoot::new("npm", root.clone()),
@@ -769,6 +914,22 @@ mod tests {
             scope: "web".into(),
             tasks,
             task_contract: crate::task_contracts::ScopeTaskContract::javascript(),
+        }
+    }
+
+    #[test]
+    fn command_prerequisites_must_be_participating_siblings() {
+        for invalid in ["test", "missing", "other#compile", "placeholder"] {
+            let mut test = test_command("test");
+            test.set_prerequisites([invalid.to_owned()]);
+            let observed = test_observation(vec![
+                test,
+                NativeTask::contract_task("placeholder", NativeTaskContract::default()),
+            ]);
+            assert!(
+                NativeTaskKnowledge::build(&repository(), vec![observed]).is_err(),
+                "{invalid}"
+            );
         }
     }
 

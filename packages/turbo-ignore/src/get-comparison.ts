@@ -3,9 +3,7 @@ import { info } from "./logger";
 import type { TurboIgnoreOptions } from "./types";
 
 export interface GetComparisonArgs extends TurboIgnoreOptions {
-  // the workspace to check for changes
   workspace: string;
-  // A ref/head to compare against if no previously deployed SHA is available
   fallback?: string;
 }
 
@@ -37,7 +35,6 @@ export function getComparison(args: GetComparisonArgs): {
   if (process.env.VERCEL === "1") {
     if (process.env.VERCEL_GIT_PREVIOUS_SHA) {
       if (validateSHAExists(process.env.VERCEL_GIT_PREVIOUS_SHA)) {
-        // use the commit SHA of the last successful deployment for this project / branch
         info(
           `Found previous deployment ("${
             process.env.VERCEL_GIT_PREVIOUS_SHA

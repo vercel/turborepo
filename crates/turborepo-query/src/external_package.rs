@@ -1,20 +1,19 @@
 use std::sync::Arc;
 
-use async_graphql::Object;
 use turborepo_repository::external_resolution::ExternalPackageIdentity;
 
 use crate::{Array, Error, QueryRun, package::Package};
 
 #[derive(Clone)]
-pub struct ExternalPackage {
+pub(crate) struct ExternalPackage {
     run: Arc<dyn QueryRun>,
     identity: ExternalPackageIdentity,
 }
 
 impl ExternalPackage {
-    pub fn new(run: Arc<dyn QueryRun>, package: turborepo_lockfiles::Package) -> Self {
+    pub(crate) fn new(run: Arc<dyn QueryRun>, package: turborepo_lockfiles::Package) -> Self {
         let identity = run
-            .repo_context()
+            .workspace()
             .pkg_dep_graph()
             .resolve_external_package_identity(&package)
             .cloned()
@@ -24,25 +23,20 @@ impl ExternalPackage {
         Self { run, identity }
     }
 
-    pub fn from_identity(run: Arc<dyn QueryRun>, identity: ExternalPackageIdentity) -> Self {
+    pub(crate) fn from_identity(run: Arc<dyn QueryRun>, identity: ExternalPackageIdentity) -> Self {
         Self { run, identity }
     }
 
-    pub fn human_name(&self) -> String {
+    pub(crate) fn human_name(&self) -> String {
         self.identity.display_name().to_string()
     }
 }
 
-#[Object]
 impl ExternalPackage {
-    async fn name(&self) -> String {
-        self.human_name()
-    }
-
-    async fn internal_dependents(&self) -> Result<Array<Package>, Error> {
+    pub(crate) async fn internal_dependents(&self) -> Result<Array<Package>, Error> {
         let Some(names) = self
             .run
-            .repo_context()
+            .workspace()
             .pkg_dep_graph()
             .internal_dependencies_for_external_identity(&self.identity)
         else {

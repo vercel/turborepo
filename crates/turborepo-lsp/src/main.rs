@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_macros)]
 use std::{ffi::OsString, time::Duration};
 
 use tokio::signal::ctrl_c;
@@ -7,7 +8,7 @@ use turborepo_daemon::{
     RediscoveringPackageChangesWatcher, clean_daemon, follow_daemon_logs, run_lifecycle_command,
     serve,
 };
-use turborepo_repository::inference::RepoState;
+use turborepo_ecosystems::inference::RepoState;
 use usage::{Cli, Subcommands};
 
 const DAEMON_NOT_RUNNING_MESSAGE: &str =
@@ -89,9 +90,8 @@ async fn execute_daemon_command(args: DaemonCli) -> Result<(), turborepo_daemon:
             print_lifecycle_output(output, json)?;
         }
         None => {
-            let timeout = go_parse_duration::parse_duration(&idle_time)
-                .map_err(|_| turborepo_daemon::DaemonError::InvalidTimeout(idle_time.clone()))?;
-            let timeout = Duration::from_nanos(timeout as u64);
+            let timeout = turborepo_daemon::parse_duration(&idle_time)
+                .ok_or_else(|| turborepo_daemon::DaemonError::InvalidTimeout(idle_time.clone()))?;
             let paths = Paths::from_repo_root(&repo_root)?;
             let appender = tracing_appender::rolling::daily(&paths.log_folder, &paths.log_file);
             let level = match verbosity {
@@ -151,7 +151,7 @@ fn print_lifecycle_output(
             turborepo_stdio::stdoutln!("log file: {}", status.log_file);
             turborepo_stdio::stdoutln!(
                 "uptime: {}s",
-                humantime::format_duration(Duration::from_millis(status.uptime_ms))
+                turborepo_daemon::format_duration(Duration::from_millis(status.uptime_ms))
             );
             turborepo_stdio::stdoutln!("pid file: {}", status.pid_file);
             turborepo_stdio::stdoutln!("socket file: {}", status.sock_file);

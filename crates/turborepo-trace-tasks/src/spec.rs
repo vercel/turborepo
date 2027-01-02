@@ -1,8 +1,7 @@
-// API-READY
 //! The task data model: [`TaskId`], [`TaskSpec`] and [`Command`].
 //!
 //! Every path in a [`TaskSpec`] is absolute (lexically normalized, see
-//! [`turborepo_trace_frameworks::fsx::normalize`]); the graph store turns them
+//! [`turborepo_trace_core::fsx::normalize`]); the graph store turns them
 //! into repo-relative paths. A path need not exist: a missing input is a probe
 //! (creating it changes the task), a missing output is simply not produced yet.
 //!
@@ -18,7 +17,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use turborepo_trace_core::UncertaintyKind;
+use turborepo_trace_core::{Fsx, UncertaintyKind};
 
 /// Identifies a task across the repo.
 ///
@@ -424,12 +423,12 @@ pub const OUTPUT_DIRS: &[&str] = &[
 /// else [`OutputKind::Artifact`].
 ///
 /// This approximates "tracked and not gitignored": no gitignore matcher is
-/// reachable from this crate through [`turborepo_trace_frameworks::fsx`] (the
+/// reachable from this crate through [`turborepo_trace_core::fsx`] (the
 /// store's walk has one, but the store depends on this crate), and reading
 /// `.gitignore` files directly would bypass the recorded filesystem. The
 /// existence check goes through `fsx`, so it is recorded as a probe of the
 /// task: creating or deleting the file re-analyzes the task.
-pub fn write_kind(path: &Path, repo_root: &Path) -> OutputKind {
+pub fn write_kind(fs: &Fsx, path: &Path, repo_root: &Path) -> OutputKind {
     let Ok(rel) = path.strip_prefix(repo_root) else {
         return OutputKind::Artifact;
     };
@@ -438,7 +437,7 @@ pub fn write_kind(path: &Path, repo_root: &Path) -> OutputKind {
         .into_iter()
         .flat_map(|p| p.components())
         .any(|c| OUTPUT_DIRS.iter().any(|d| c.as_os_str() == *d));
-    if !in_output_dir && turborepo_trace_frameworks::fsx::is_file(path) {
+    if !in_output_dir && fs.is_file(path) {
         OutputKind::InPlace
     } else {
         OutputKind::Artifact
@@ -817,8 +816,6 @@ fn is_url_scheme(scheme: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
 }
 
-/// Scheme, host, and path of a remote location. Userinfo, query, and fragment
-/// are omitted. Text that is not a remote location becomes `remote location`.
 pub(crate) fn redact_location(raw: &str) -> String {
     let s = raw.trim();
     if let Some(rest) = s.strip_prefix("git@") {
@@ -853,7 +850,6 @@ fn needs_secret_redact(detail: &str) -> bool {
     (detail.contains("://") || detail.contains("git@")) && detail.contains(['@', '?', '#'])
 }
 
-/// Rewrites remote locations in `detail` with [`redact_location`].
 pub(crate) fn redact_diagnostics(detail: &str) -> String {
     if !needs_secret_redact(detail) {
         return detail.to_string();
@@ -932,11 +928,13 @@ mod kind_serde {
     use serde::{Deserialize, Deserializer, Serializer};
     use turborepo_trace_core::UncertaintyKind;
 
-    pub fn serialize<S: Serializer>(k: &UncertaintyKind, s: S) -> Result<S::Ok, S::Error> {
+    pub(crate) fn serialize<S: Serializer>(k: &UncertaintyKind, s: S) -> Result<S::Ok, S::Error> {
         s.serialize_str(k.as_str())
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<UncertaintyKind, D::Error> {
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<UncertaintyKind, D::Error> {
         let s = String::deserialize(d)?;
         crate::spec::parse_kind(&s)
             .ok_or_else(|| serde::de::Error::custom(format!("unknown kind {s}")))
@@ -1105,9 +1103,9 @@ impl TaskSpec {
     /// Adds a write by a generic command (`cp`/`mv` destination, `>`
     /// redirection, `touch`), classified by [`write_kind`]: an in-place
     /// edit of an existing source file, or an artifact.
-    pub fn write(&mut self, p: impl Into<PathBuf>, repo_root: &Path) {
+    pub fn write(&mut self, fs: &Fsx, p: impl Into<PathBuf>, repo_root: &Path) {
         let p = p.into();
-        let kind = write_kind(&p, repo_root);
+        let kind = write_kind(fs, &p, repo_root);
         self.outputs.push(Output::of_kind(p, kind));
     }
 
@@ -1275,10 +1273,6 @@ impl TaskSpec {
         }
         sd(&mut self.inputs);
         sd(&mut self.data_inputs);
-        // The same output recorded with several kinds keeps the one that links most
-        // (the union is never less sound): kinds sort from most to least linking.
-        // (A part's output and the same path written by the task as a whole are both
-        // kept.)
         self.outputs.sort_by(|a, b| {
             (&a.path, &a.pattern, &a.exclude, &a.part, a.kind)
                 .cmp(&(&b.path, &b.pattern, &b.exclude, &b.part, b.kind))
@@ -1286,7 +1280,6 @@ impl TaskSpec {
         self.outputs.dedup_by(|b, a| {
             a.path == b.path && a.pattern == b.pattern && a.exclude == b.exclude && a.part == b.part
         });
-        // One part per path: the same project read twice gives the same part.
         self.parts
             .sort_by(|a, b| (&a.kind, &a.path).cmp(&(&b.kind, &b.path)));
         self.parts
@@ -1375,10 +1368,6 @@ impl PartialEq for Word {
         {
             return false;
         }
-        // An array element's recovery reads the assignment environment only for
-        // variables its dynamic source still references. Bindings it never
-        // reads (a loop counter, an unrelated command) do not make otherwise
-        // identical literals distinct.
         let ea = self.assignment_env.as_deref();
         let eb = other.assignment_env.as_deref();
         let ua = self.assignment_unknown.as_deref();
@@ -1526,6 +1515,10 @@ pub struct Command {
     /// so recovery does not treat their absence from `shell_env` as unset.
     #[serde(skip)]
     pub shell_unknown: Box<BTreeSet<String>>,
+    /// The repository root, for resolving paths written from its name
+    /// ([`turborepo_trace_core::fsx::join_written_at`]).
+    #[serde(skip)]
+    pub repo_root: Option<PathBuf>,
 }
 
 impl Command {
@@ -1559,9 +1552,9 @@ impl Command {
 
     /// Resolves `p` against the command's cwd. A relative path that leaves the
     /// repository and comes back in names what it names inside, wherever
-    /// the checkout is ([`turborepo_trace_frameworks::fsx::join_written`]).
+    /// the checkout is ([`turborepo_trace_core::fsx::join_written`]).
     pub fn path(&self, p: &str) -> PathBuf {
-        turborepo_trace_frameworks::fsx::join_written(&self.cwd, p)
+        turborepo_trace_core::fsx::join_written_at(self.repo_root.as_deref(), &self.cwd, p)
     }
 }
 
@@ -1608,23 +1601,25 @@ mod output_kind_tests {
         std::fs::write(root.join("package.json"), "{}").unwrap();
         std::fs::write(root.join("src/a.ts"), "").unwrap();
         std::fs::write(root.join("dist/a.js"), "").unwrap();
-        let k = |p: &str| write_kind(&root.join(p), &root);
+        let k = |p: &str| write_kind(crate::test_fs(), &root.join(p), &root);
         assert_eq!(k("package.json"), OutputKind::InPlace);
         assert_eq!(k("src/a.ts"), OutputKind::InPlace);
-        // Missing, below a build dir, a directory, or outside the repo: an artifact.
         assert_eq!(k("package.json.tmp"), OutputKind::Artifact);
         assert_eq!(k("dist/a.js"), OutputKind::Artifact);
         assert_eq!(k("src"), OutputKind::Artifact);
         assert_eq!(
-            write_kind(&root.join("package.json"), Path::new("/elsewhere")),
+            write_kind(
+                crate::test_fs(),
+                &root.join("package.json"),
+                Path::new("/elsewhere")
+            ),
             OutputKind::Artifact
         );
-        // The repo itself may live below a directory named like an output dir.
         let nested = root.join("build/repo");
         std::fs::create_dir_all(&nested).unwrap();
         std::fs::write(nested.join("package.json"), "{}").unwrap();
         assert_eq!(
-            write_kind(&nested.join("package.json"), &nested),
+            write_kind(crate::test_fs(), &nested.join("package.json"), &nested),
             OutputKind::InPlace
         );
         let _ = std::fs::remove_dir_all(&root);

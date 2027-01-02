@@ -1,0 +1,23 @@
+{
+  // Root schema comment
+  "$schema": "https://turborepo.dev/schema.json",
+  "pipeline": {
+    // Build task comment
+    "build": {
+      "inputs": [
+        // Keep build note
+        "../../app-store/**/**",
+        "**/**/result.json"
+      ],
+      "outputs": [
+        "cypress/integration/**.test.ts", // keep inline note
+        "!**/dist"
+      ]
+    },
+    // Lint task comment
+    "lint": {
+      "inputs": ["src/**/*.ts"],
+      "outputs": []
+    }
+  }
+}

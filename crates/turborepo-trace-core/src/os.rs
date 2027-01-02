@@ -32,9 +32,7 @@ mod fallback {
 
     /// Bytes of an OS string (`crate::os::OsStrExt`).
     pub trait OsStrExt {
-        /// The string for `bytes`; bytes that are not UTF-8 become U+FFFD.
         fn from_bytes(bytes: &[u8]) -> &Self;
-        /// The string's bytes (its platform encoding).
         fn as_bytes(&self) -> &[u8];
     }
 
@@ -50,9 +48,7 @@ mod fallback {
 
     /// Owned OS strings as bytes (`crate::os::OsStringExt`).
     pub trait OsStringExt {
-        /// The string for `vec`, lossily decoded as UTF-8.
         fn from_vec(vec: Vec<u8>) -> Self;
-        /// The string's bytes (its platform encoding).
         fn into_vec(self) -> Vec<u8>;
     }
 
@@ -70,15 +66,10 @@ mod fallback {
     /// Without device and inode numbers both are 0, so only size and
     /// modification time tell files apart.
     pub trait MetadataExt {
-        /// Device number (always 0).
         fn dev(&self) -> u64;
-        /// Inode number (always 0).
         fn ino(&self) -> u64;
-        /// Size in bytes.
         fn size(&self) -> u64;
-        /// Modification time, whole seconds since the epoch.
         fn mtime(&self) -> i64;
-        /// Nanoseconds of the modification time.
         fn mtime_nsec(&self) -> i64;
     }
 
@@ -112,9 +103,7 @@ mod fallback {
 
     /// Positioned reads and writes (`crate::os::FileExt`): unsupported.
     pub trait FileExt {
-        /// Reads exactly `buf.len()` bytes at `offset`.
         fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()>;
-        /// Writes all of `buf` at `offset`.
         fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()>;
     }
 

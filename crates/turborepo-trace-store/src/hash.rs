@@ -39,8 +39,6 @@ struct Table {
     entries: Vec<(String, Stamp, [u64; 2])>,
 }
 
-/// A cached hash: the stat it was computed for, whether it is persisted (not
-/// racy), and whether this build already verified it against the file.
 #[derive(Clone, Copy, Debug)]
 struct Entry {
     stamp: Stamp,
@@ -51,8 +49,6 @@ struct Entry {
 
 const SHARDS: usize = 16;
 
-/// One lock shard. The keys are paths of the user's own repository and the
-/// table is rebuilt by every process: a fast hash, no need for a keyed one.
 type Map = HashMap<PathBuf, Entry, std::hash::BuildHasherDefault<rustc_hash::FxHasher>>;
 
 /// The hash cache.
@@ -61,8 +57,6 @@ pub struct HashCache {
     shards: Box<[RwLock<Map>]>,
     start_ns: i128,
     path: Option<PathBuf>,
-    /// Whether an entry was added or replaced since the cache was loaded
-    /// ([`HashCache::save`] skips an unchanged cache).
     dirty: std::sync::atomic::AtomicBool,
 }
 
@@ -245,14 +239,12 @@ impl HashCache {
                 verified: true,
             },
         );
-        // The persisted table changes with a persisted entry or a dropped one.
         let same = old.is_some_and(|e| e.persist == persist && e.stamp == st && e.hash == hash);
         if !same && (persist || old.is_some_and(|e| e.persist)) {
             self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
-    /// The persisted entries.
     fn entries(&self) -> Vec<(PathBuf, Stamp, u128)> {
         self.shards
             .iter()
@@ -295,9 +287,6 @@ impl HashCache {
     }
 }
 
-/// The lock shard of a path (a fixed-key hasher: it must not change between
-/// calls). The high bits: the shard's own table hashes the path the same way
-/// and uses the low ones.
 fn shard_of(path: &Path) -> usize {
     let mut h = rustc_hash::FxHasher::default();
     path.hash(&mut h);
@@ -332,7 +321,6 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let f = t.path().join("a");
         std::fs::write(&f, "x").unwrap();
-        // Make the file old enough to be cached.
         let old = SystemTime::now() - Duration::from_secs(60);
         std::fs::File::options()
             .write(true)
@@ -347,11 +335,9 @@ mod tests {
         c.save(None).unwrap();
         let c2 = HashCache::open(&db);
         assert_eq!(c2.entries().len(), 1);
-        // A fresh write is hashed again (stat changed) and not persisted (racy window).
         std::fs::write(&f, "yy").unwrap();
         assert_eq!(c2.hash(&f).unwrap(), xxhash_rust::xxh3::xxh3_128(b"yy"));
         assert!(c2.entries().is_empty());
-        // Within one build, a verified path is answered without a stat.
         assert_eq!(c.hash(&f).unwrap(), xxhash_rust::xxh3::xxh3_128(b"x"));
     }
 }

@@ -4,6 +4,9 @@ version = "0.1.0"
 edition.workspace = true
 license = "MIT"
 
+[package.metadata]
+concept = "Package selection: resolve `--filter` and `--affected` to a set of packages."
+
 [lints]
 workspace = true
 
@@ -14,16 +17,22 @@ regex = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-wax = { workspace = true }
+
+globwalk = { workspace = true }
 
 turbopath = { workspace = true }
+turborepo-javascript = { workspace = true }
 turborepo-repository = { workspace = true }
 turborepo-scm = { workspace = true }
 turborepo-types = { workspace = true }
 
 [dev-dependencies]
 pretty_assertions = { workspace = true }
+proptest = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }
-turborepo-errors = { workspace = true }
+turborepo-ecosystems = { workspace = true }
+turborepo-go = { workspace = true }
+turborepo-repository = { workspace = true, features = ["test-support"] }
+turborepo-spanned = { workspace = true }

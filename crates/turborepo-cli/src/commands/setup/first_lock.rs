@@ -75,7 +75,7 @@ fn actual_local_workspace_and_git_indirection_repros_cannot_publish() {
             }
         });
         assert!(result.is_err());
-        assert_eq!(fired.get(), git); // Unsupported workspace link rejects BEFORE staging.
+        assert_eq!(fired.get(), git);
         assert_eq!(u.hits(), if git { 4 } else { 0 });
         assert!(!root.join("turbo.lock").exists());
         assert!(f.manifest().is_none());
@@ -292,7 +292,7 @@ fn local_create_repeat_targeted_update_removal_and_frozen_drift() {
     fs::write(f.owned.root().join(".nvmrc"), "24.x").unwrap();
     let u = LoopbackServer::new(routes(&f, "24.0.0", "10.0.0"), |_| {}).unwrap();
     assert_eq!(f.run(&u, LOCAL).unwrap(), 0);
-    assert_eq!(u.hits(), 7); // Four resolution requests, then exact frozen provisioning.
+    assert_eq!(u.hits(), 7);
     let initial = selected(&f);
     let manifest = f.manifest().unwrap();
     let lock = fs::read(f.owned.root().join("turbo.lock")).unwrap();
@@ -300,7 +300,7 @@ fn local_create_repeat_targeted_update_removal_and_frozen_drift() {
     assert!(lock.ends_with(b"\n  }\n}\n"));
     let empty = LoopbackServer::new([], |_| {}).unwrap();
     assert_eq!(f.run(&empty, LOCAL).unwrap(), 0);
-    assert_eq!(empty.hits(), 0); // Unchanged floating Node never refreshes.
+    assert_eq!(empty.hits(), 0);
     assert_eq!(f.manifest().unwrap(), manifest);
     assert_eq!(fs::read(f.owned.root().join("turbo.lock")).unwrap(), lock);
     fs::write(
@@ -321,12 +321,12 @@ fn local_create_repeat_targeted_update_removal_and_frozen_drift() {
     let node = LoopbackServer::new(routes(&f, "24.1.0", "10.1.0"), |_| {}).unwrap();
     let prior_manager = selected(&f).tools()["pnpm"].clone();
     assert_eq!(f.run(&node, LOCAL).unwrap(), 0);
-    assert_eq!(node.hits(), 3); // Two Node metadata reads; pnpm's tree is reused beside any Node.
+    assert_eq!(node.hits(), 3);
     assert_eq!(selected(&f).tools()["pnpm"], prior_manager);
     fs::write(f.owned.root().join(".node-version"), "24.1.x").unwrap();
     f.run(&node, LOCAL).unwrap();
     fs::remove_file(f.owned.root().join(".nvmrc")).unwrap();
-    f.run(&node, LOCAL).unwrap(); // Removal of a Node constraint retains the other source.
+    f.run(&node, LOCAL).unwrap();
     fs::write(f.owned.root().join("package.json"), "{}").unwrap();
     f.run(&empty, LOCAL).unwrap();
     assert_eq!(selected(&f).tools().len(), 1);
@@ -347,12 +347,10 @@ fn plain_setup_locks_and_provisions_exactly_like_tools_only() {
     for flags in [LOCAL, &["--no-frozen"]] {
         let f = fresh();
         fs::write(f.owned.root().join(".nvmrc"), "24.x").unwrap();
-        // Plain setup would also run pnpm, which this fixture's Node cannot.
         fs::write(f.owned.root().join("turbo.json"), SKIP_DEPENDENCIES).unwrap();
         let u = LoopbackServer::new(routes(&f, "24.0.0", "10.0.0"), |_| {}).unwrap();
         assert_eq!(f.run(&u, flags).unwrap(), 0);
         assert_eq!(u.hits(), 7);
-        // Repeats, including frozen plain setup, are traffic-free no-ops.
         let manifest = f.manifest().unwrap();
         let empty = LoopbackServer::new([], |_| {}).unwrap();
         for flags in [flags, &["--frozen"]] {
@@ -389,7 +387,7 @@ fn local_and_no_lock_setup_ignore_ambient_npmrc_drift_during_resolution() {
         })
         .unwrap();
         assert_eq!(f.run(&u, flags).unwrap(), 0, "{flags:?}");
-        assert_eq!(u.hits(), 7); // Resolution followed by exact provisioning in both modes.
+        assert_eq!(u.hits(), 7);
         assert!(f.manifest().is_some());
         assert_eq!(f.owned.root().join("turbo.lock").exists(), flags == LOCAL);
         for path in &paths {

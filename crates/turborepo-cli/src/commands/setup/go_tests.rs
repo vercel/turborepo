@@ -6,7 +6,6 @@ const GO: &str = r#"{"futureFlags":{"experimentalSetup":true,"experimentalGoWork
 const REFRESH: &[&str] = &["--no-frozen", "--update-lock", "--tools-only"];
 
 fn go_routes(versions: &[&str]) -> Vec<(String, Vec<u8>)> {
-    // Would visibly fail if any probe ran the managed toolchain.
     go_routes_with(versions, "#!/bin/sh\ntouch probe-ran\nexit 91\n")
 }
 fn go_routes_with(versions: &[&str], go: &str) -> Vec<(String, Vec<u8>)> {
@@ -71,14 +70,12 @@ fn go_lock_create_repeat_refresh_update_and_frozen_drift() {
     let root = f.owned.root();
     let u = LoopbackServer::new(go_routes(&["1.22.12", "1.23.4"]), |_| {}).unwrap();
     assert_eq!(f.run(&u, LOCAL).unwrap(), 0);
-    assert_eq!(u.hits(), 2); // The release index, then the locked host archive.
+    assert_eq!(u.hits(), 2);
     assert_eq!(selected(&f).tools().keys().collect::<Vec<_>>(), ["go"]);
-    // The oldest supported release that satisfies the `go 1.22` minimum.
     assert_eq!(go_version(&f), "1.22.12");
     assert!(current(&f).bin.join("go").exists() && current(&f).bin.join("gofmt").exists());
     let lock = fs::read(root.join("turbo.lock")).unwrap();
     let manifest = f.manifest().unwrap();
-    // Repeat and frozen setup are no-ops; an unchanged minimum never refreshes.
     let newer = LoopbackServer::new(go_routes(&["1.22.12", "1.23.4", "1.24.1"]), |_| {}).unwrap();
     for flags in [LOCAL, FROZEN] {
         assert_eq!(f.run(&newer, flags).unwrap(), 0);
@@ -88,7 +85,6 @@ fn go_lock_create_repeat_refresh_update_and_frozen_drift() {
     assert_eq!(f.manifest().unwrap(), manifest);
     assert_eq!(f.run(&newer, REFRESH).unwrap(), 0);
     assert_eq!(go_version(&f), "1.23.4");
-    // A changed declaration is stale in frozen mode and re-resolved locally.
     fs::write(root.join("go.work"), "go 1.22\ntoolchain go1.24.1\n").unwrap();
     let refreshed = fs::read(root.join("turbo.lock")).unwrap();
     let error = f.run(&newer, FROZEN).unwrap_err().to_string();
@@ -127,7 +123,6 @@ fn go_needs_its_workspace_flag_and_preserves_unaffected_node_selections() {
         assert_eq!(mixed.tools()[id], js.tools()[id]);
     }
     assert_eq!(current(&f).tools.len(), 3);
-    // Removing the declaration removes only the Go selection and installation.
     fs::remove_file(root.join("go.work")).unwrap();
     assert_eq!(f.run(&u, LOCAL).unwrap(), 0);
     assert_eq!(selected(&f).tools(), js.tools());
@@ -139,9 +134,11 @@ fn proposed(f: &Fixture, upstream: &LoopbackServer, flags: &[&str]) -> Result<St
     let root = f.owned.root();
     let mut report = None;
     crate::cli::dispatch_setup(&f.args(flags), |args, setup_args| {
-        let request = SetupRequest::new(setup_args, turborepo_ci::is_ci())?;
-        validate_request(&request)?;
-        let discovery = root::Discovery::capture(args, f.git.clone())?;
+        let request = setup_request(setup_args, turborepo_ci::is_ci())?;
+        let ValidatedRequest::Plan(plan_request) = validate_request(&request)? else {
+            panic!("expected plan request for {flags:?}");
+        };
+        let discovery = discovery(args, f.git.clone())?;
         let eligible = discovery.source_eligibility();
         let snapshot = turborepo_setup::lock::Snapshot::capture_with(
             discovery.snapshot_root()?.as_std_path(),
@@ -151,10 +148,11 @@ fn proposed(f: &Fixture, upstream: &LoopbackServer, flags: &[&str]) -> Result<St
                 rust: eligible.cargo(),
             },
         )?;
+        let session = turborepo_setup::SetupSession::new();
         report = Some(plan::report(
             &discovery,
             snapshot,
-            &request,
+            plan_request,
             &dependencies::Dependencies::tools_only(),
             Some(provision::Transports {
                 bun: turborepo_setup::bun_provision::BunTransport::loopback_http_for_tests(upstream.origin()).unwrap(),
@@ -169,8 +167,10 @@ fn proposed(f: &Fixture, upstream: &LoopbackServer, flags: &[&str]) -> Result<St
                 catalog: None,
                 artifact: None,
             }),
+            &catalog::Resolver,
             || Ok(f.owned.policy_at(&root.join("apps/web/src"))?),
             &|_| {},
+            &session,
         )?);
         Ok(0)
     })
@@ -307,7 +307,6 @@ fn check_reports_go_readiness_and_fails_closed_without_the_flag_or_on_damage() {
     for flags in [CHECK, &["--check", "--tools-only", "--offline"]] {
         assert_eq!(f.check(flags).unwrap(), 0);
     }
-    // With the workspace flag off, go.work is unread and the selection drifts.
     fs::write(root.join("turbo.json"), ENABLED).unwrap();
     let result = f.check(CHECK);
     assert!(matches!(
@@ -337,7 +336,6 @@ fn managed_run_pins_the_locked_go_toolchain_and_follows_the_workspace_flag() {
         std::path::Path::new(&env["GOROOT"]).join("bin/go").exists(),
         "{env:?}"
     );
-    // Setup ignores go.work without the flag, so run reads the selection as drift.
     fs::write(f.owned.root().join("turbo.json"), ENABLED).unwrap();
     let error = run_overrides(&f.owned).unwrap_err();
     assert!(error.contains("no longer match turbo.lock"), "{error}");
@@ -361,17 +359,13 @@ fn locked_go_modules_prefetch_with_the_managed_goroot_and_read_only_sums() {
     let f = go_only();
     let root = f.owned.root();
     fs::write(root.join("go.mod"), "module example.com/app\n\ngo 1.22\n").unwrap();
-    // Records each command with the activation's GOROOT (whose standard
-    // library it checks) and GOTOOLCHAIN, then lists or downloads modules.
     let go = "#!/bin/sh\n[ -f \"$GOROOT/src/go.mod\" ] && goroot=goroot\necho \"$1 $goroot \
               $GOTOOLCHAIN\" >> go-args\ncase \"$1\" in list) echo \"$PWD/go.mod\";; *) [ -f \
               stale ] && { echo 'missing module' >&2; exit 3; };; esac\nexit 0\n";
     let u = LoopbackServer::new(go_routes_with(&["1.22.12"], go), |_| {}).unwrap();
     assert_eq!(f.run(&u, &["--no-frozen"]).unwrap(), 0);
-    // Go module setup runs no package code; tools-only setup never prefetches.
     assert_eq!(f.run(&u, &["--frozen"]).unwrap(), 0);
     assert_eq!(f.run(&u, FROZEN).unwrap(), 0);
-    // A failed download passes go's exit status through.
     fs::write(root.join("stale"), "").unwrap();
     assert_eq!(f.run(&u, &["--frozen"]).unwrap(), 3);
     let args = fs::read_to_string(root.join("go-args")).unwrap();

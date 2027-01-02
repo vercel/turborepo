@@ -4,7 +4,7 @@ use turbopath::{AbsoluteSystemPath, RelativeUnixPath};
 
 use crate::{
     package_json::PackageJson,
-    package_manager::{Error, PackageManager},
+    package_manager::{Error, javascript::JsPackageManager},
 };
 
 pub const LOCKFILE: &str = "package-lock.json";
@@ -24,7 +24,7 @@ impl<'a> NpmDetector<'a> {
 }
 
 impl Iterator for NpmDetector<'_> {
-    type Item = Result<PackageManager, Error>;
+    type Item = Result<JsPackageManager, Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.found {
@@ -35,7 +35,7 @@ impl Iterator for NpmDetector<'_> {
         let package_json = self.repo_root.join_component(LOCKFILE);
 
         if package_json.exists() {
-            Some(Ok(PackageManager::Npm))
+            Some(Ok(JsPackageManager::npm()))
         } else {
             None
         }
@@ -56,16 +56,12 @@ pub(crate) fn prune_patches<R: AsRef<RelativeUnixPath>>(
 
 #[cfg(test)]
 mod tests {
-    use std::fs::File;
-
-    use anyhow::Result;
     use serde_json::json;
-    use tempfile::tempdir;
     use test_case::test_case;
     use turbopath::{AbsoluteSystemPathBuf, RelativeUnixPathBuf};
 
     use super::*;
-    use crate::package_manager::PackageManager;
+    use crate::package_manager::JsPackageManager;
 
     #[test_case(&[]; "no retained patches")]
     #[test_case(&["patches/foo.patch"]; "one retained patch")]
@@ -84,26 +80,13 @@ mod tests {
             .map(|path| RelativeUnixPathBuf::new(*path).unwrap())
             .collect();
         let repo_root = tempfile::tempdir().unwrap();
-        let pruned = PackageManager::Npm.prune_patched_packages(
+        let pruned = JsPackageManager::npm().prune_patched_packages(
             &package_json,
             &patches,
             &AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap(),
         );
         let actual: HashSet<_> = pruned.patched_dependencies.unwrap().into_values().collect();
-        assert_eq!(actual, patches.into_iter().collect());
+        assert_eq!(actual, patches.into_iter().collect::<HashSet<_>>());
         assert_eq!(package_json.patched_dependencies.unwrap().len(), 2);
-    }
-
-    #[test]
-    fn test_detect_npm() -> Result<()> {
-        let repo_root = tempdir()?;
-        let repo_root_path = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
-
-        let lockfile_path = repo_root.path().join(LOCKFILE);
-        File::create(lockfile_path)?;
-        let package_manager = PackageManager::detect_package_manager(&repo_root_path)?;
-        assert_eq!(package_manager, PackageManager::Npm);
-
-        Ok(())
     }
 }

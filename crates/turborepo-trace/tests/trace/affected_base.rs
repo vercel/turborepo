@@ -1,10 +1,3 @@
-//! `affected --since <rev>`: the base is the merge base of `<rev>` and `HEAD`,
-//! so the changes are the branch's own
-//! (`crates/turborepo-trace/src/lockdiff.rs`, `Git`). Each test builds a small
-//! git history: a branch that merged main into itself, a rebased branch, a
-//! branch behind main, a pull request's merge ref, a shallow checkout, a
-//! criss-cross history, and a revision that is an ancestor of `HEAD`.
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -60,8 +53,6 @@ fn harness(root: &Path, args: &[&str]) -> Output {
         .expect("run the harness")
 }
 
-/// The selected jest tests since `rev`, as the module names they test (`a`,
-/// `b`, ...), and what the command printed on stderr.
 fn selected(root: &Path, rev: &str, extra: &[&str]) -> (Vec<String>, String) {
     let mut args = vec!["affected", "--tests", "jest", "--since", rev];
     args.extend_from_slice(extra);
@@ -83,8 +74,6 @@ fn selected(root: &Path, rev: &str, extra: &[&str]) -> (Vec<String>, String) {
 
 const MODULES: [&str; 5] = ["a", "b", "c", "d", "m"];
 
-/// Rewrites a module: a change of `src/<name>.js`, which selects
-/// `src/<name>.test.js`.
 fn edit(root: &Path, name: &str, value: &str) {
     write(
         root,
@@ -99,8 +88,6 @@ fn commit(root: &Path, message: &str) -> String {
     git(root, &["rev-parse", "HEAD"])
 }
 
-/// One package with five modules, each with a jest test of its own, committed
-/// on `main`.
 fn repo() -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
@@ -135,7 +122,6 @@ fn repo() -> tempfile::TempDir {
 fn a_branch_that_merged_main_into_itself() {
     let d = repo();
     let r = d.path();
-    // The branch changes `a` and `b`; main changes `m` and, differently, `b`.
     git(r, &["checkout", "-q", "-b", "feature"]);
     edit(r, "a", "feature");
     edit(r, "b", "feature");
@@ -144,19 +130,15 @@ fn a_branch_that_merged_main_into_itself() {
     edit(r, "m", "main");
     edit(r, "b", "main");
     let merged_in = commit(r, "main: m, b");
-    // The branch merges main: a conflict in `b`, resolved with content of its own.
     git(r, &["checkout", "-q", "feature"]);
     assert!(!git_out(r, &["merge", "main"]).status.success());
     edit(r, "b", "resolved");
     commit(r, "merge main into feature");
-    // Main moves on after the merge.
     git(r, &["checkout", "-q", "main"]);
     edit(r, "c", "main later");
     commit(r, "main: c");
     git(r, &["checkout", "-q", "feature"]);
 
-    // The branch's own commit and its conflict resolution: not `m`, which the merge
-    // commit brought in, and not `c`, which main gained afterwards.
     let (tests, err) = selected(r, "main", &[]);
     assert_eq!(tests, ["a", "b"]);
     assert!(
@@ -166,7 +148,6 @@ fn a_branch_that_merged_main_into_itself() {
         )),
         "{err}"
     );
-    // The base is in the JSON output, and it is what every consumer compared with.
     let o = harness(
         r,
         &[
@@ -200,9 +181,6 @@ fn a_branch_that_merged_main_into_itself() {
     assert_eq!(v["base"], "main");
     assert_eq!(v["base_commit"], merged_in.as_str());
 
-    // Exactly the revision, for a caller that resolved the base itself: the two
-    // trees, so what main gained since counts too. The flag and the variable do
-    // the same.
     let (tests, err) = selected(r, "main", &["--exact-base"]);
     assert_eq!(tests, ["a", "b", "c"]);
     assert!(!err.contains("merge base"), "{err}");
@@ -213,7 +191,6 @@ fn a_branch_that_merged_main_into_itself() {
         .output()
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&o.stdout).lines().count(), 3);
-    // With the merge base passed exactly, the answer is the first one.
     let (tests, _) = selected(r, &merged_in, &["--exact-base"]);
     assert_eq!(tests, ["a", "b"]);
 }
@@ -226,7 +203,6 @@ fn a_rebased_branch_a_branch_behind_main_and_an_ancestor() {
     git(r, &["checkout", "-q", "-b", "feature"]);
     edit(r, "a", "feature");
     commit(r, "feature: a");
-    // A change that is taken back is no change: no commit is walked.
     edit(r, "d", "tried");
     commit(r, "feature: d");
     edit(r, "d", "0");
@@ -236,14 +212,11 @@ fn a_rebased_branch_a_branch_behind_main_and_an_ancestor() {
     let main_tip = commit(r, "main: m");
     git(r, &["checkout", "-q", "feature"]);
 
-    // Behind main: what main gained since the fork is not a change of the branch.
     let (tests, err) = selected(r, "main", &[]);
     assert_eq!(tests, ["a"]);
     assert!(err.contains(&format!("base {}", &fork[..12])), "{err}");
-    // A revision that is an ancestor of HEAD is its own merge base.
     assert_eq!(selected(r, &fork, &[]).0, ["a"]);
     assert_eq!(selected(r, &fork, &["--exact-base"]).0, ["a"]);
-    // Uncommitted and untracked changes count, as before.
     edit(r, "c", "not committed");
     write(
         r,
@@ -254,7 +227,6 @@ fn a_rebased_branch_a_branch_behind_main_and_an_ancestor() {
     git(r, &["checkout", "-q", "--", "src/c.js"]);
     std::fs::remove_file(r.join("src/new.test.js")).unwrap();
 
-    // Rebased onto the newer main: only its own commits.
     git(r, &["rebase", "-q", "main"]);
     let (tests, err) = selected(r, "main", &[]);
     assert_eq!(tests, ["a"]);
@@ -271,8 +243,6 @@ fn the_merge_ref_of_a_pull_request() {
     git(r, &["checkout", "-q", "main"]);
     edit(r, "m", "main");
     let main_tip = commit(r, "main: m");
-    // What a CI system checks out: a merge of the pull request into the current
-    // main, with main as the first parent.
     git(r, &["checkout", "-q", "--detach", "main"]);
     git(
         r,
@@ -287,18 +257,13 @@ fn the_merge_ref_of_a_pull_request() {
     );
     assert_eq!(git(r, &["rev-parse", "HEAD^1"]), main_tip);
 
-    // The pull request's changes, as applied on top of the latest main.
     for rev in ["main", "HEAD^1"] {
         let (tests, err) = selected(r, rev, &[]);
         assert_eq!(tests, ["a"], "{rev}");
         assert!(err.contains(&format!("base {}", &main_tip[..12])), "{err}");
     }
-    // The pull request's own head would compare the wrong way round: main's change.
     assert_eq!(selected(r, "HEAD^2", &[]).0, ["m"]);
 
-    // As a CI system fetches it, with depth 2: the merge commit and its two
-    // parents, each a cut. The first parent is an ancestor of HEAD, so it is
-    // the base whatever is cut.
     git(r, &["branch", "pr-merge"]);
     let shallow = tempfile::tempdir().unwrap();
     let s = shallow.path();
@@ -313,7 +278,6 @@ fn the_merge_ref_of_a_pull_request() {
     let (tests, err) = selected(s, "HEAD^1", &[]);
     assert_eq!(tests, ["a"]);
     assert!(err.contains(&format!("base {}", &main_tip[..12])), "{err}");
-    // With depth 1 the parents are not there, and the message says what to fetch.
     let one = tempfile::tempdir().unwrap();
     git(
         one.path(),
@@ -336,8 +300,6 @@ fn the_merge_ref_of_a_pull_request() {
 fn several_merge_bases_count_together() {
     let d = repo();
     let r = d.path();
-    // Two lines that each merge the other: `main` and `feature` then have two merge
-    // bases.
     git(r, &["checkout", "-q", "-b", "feature"]);
     edit(r, "a", "feature");
     let f1 = commit(r, "feature: a");
@@ -362,9 +324,6 @@ fn several_merge_bases_count_together() {
     bases.sort();
     assert_eq!(bases.len(), 2);
 
-    // The union of the changes against each base: against `f1` the branch gained
-    // `m` and `c`, against `m1` it gained `a` and `c`. Never less than against
-    // any one of them.
     let (tests, err) = selected(r, "main", &[]);
     assert_eq!(tests, ["a", "c", "m"]);
     assert!(err.contains("2 merge bases of main and HEAD"), "{err}");
@@ -401,8 +360,6 @@ fn several_merge_bases_count_together() {
 
 #[test]
 fn a_shallow_checkout_never_guesses_a_base() {
-    // The repository a CI system clones from: main moved on after the branch
-    // forked, and the branch merged main once.
     let origin = repo();
     let o = origin.path();
     git(o, &["checkout", "-q", "-b", "feature"]);
@@ -430,7 +387,6 @@ fn a_shallow_checkout_never_guesses_a_base() {
     commit(o, "main: c");
     let url = format!("file://{}", o.display());
 
-    // Depth 1 of the branch and of main: no history that connects them.
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
     git(
@@ -463,7 +419,6 @@ fn a_shallow_checkout_never_guesses_a_base() {
             && err.contains("1 commit(s) of HEAD's history"),
         "{err}"
     );
-    // The selection document: everything runs, and it says why. Exit code 0.
     let out = harness(
         r,
         &[
@@ -491,7 +446,6 @@ fn a_shallow_checkout_never_guesses_a_base() {
             .contains("shallow checkout")
     );
     assert!(v.get("base_commit").is_none());
-    // A revision that is not there at all.
     let out = harness(r, &["affected", "--tests", "jest", "--since", "HEAD~1"]);
     let err = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(
@@ -499,8 +453,6 @@ fn a_shallow_checkout_never_guesses_a_base() {
         "{err}"
     );
 
-    // Deeper, but still cut off between the branch and the merge base: a common
-    // commit is found, and a later one could lie behind the cut. Not trusted.
     git(r, &["fetch", "-q", "--depth", "3", "origin", "feature"]);
     git(
         r,
@@ -524,10 +476,8 @@ fn a_shallow_checkout_never_guesses_a_base() {
         err.contains("history is cut off at") && err.contains("--exact-base"),
         "{err}"
     );
-    // The caller knows the base: no history is needed for the comparison itself.
     assert_eq!(selected(r, &m1, &["--exact-base"]).0, ["a", "b"]);
 
-    // With the history: the branch's own changes.
     git(r, &["fetch", "-q", "--unshallow", "origin"]);
     git(
         r,

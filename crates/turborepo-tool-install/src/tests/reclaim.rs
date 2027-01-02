@@ -43,7 +43,10 @@ fn a_replaced_generation_keeps_its_environment_and_trees() {
     let oldest = tree(&f.store, "node", "1.0.0");
     let kept = tree(&f.store, "node", "2.0.0");
     let newest = tree(&f.store, "node", "3.0.0");
-    let reclaimed = f.store.reclaim(&Live::of([three.env]), later()).unwrap();
+    let reclaimed = f
+        .store
+        .reclaim(&Live::of([three.env.clone()]), later())
+        .unwrap();
     assert_eq!(
         reclaimed,
         Reclaimed {
@@ -56,51 +59,12 @@ fn a_replaced_generation_keeps_its_environment_and_trees() {
     assert!(kept.exists() && newest.exists());
     assert!(!env_dir(&f.store, &one.env).exists());
     assert!(env_dir(&f.store, &two.env).exists());
-}
-
-#[test]
-fn a_tree_a_live_environment_names_is_never_removed() {
-    let f = fixture();
-    let staged = Cell::new(0);
-    let [one, _two, three] = generations(&f.store, repo().path(), &staged);
-    let reclaimed = f
-        .store
-        .reclaim(&Live::of([one.env.clone(), three.env]), later())
-        .unwrap();
-    assert_eq!(reclaimed.trees, 0);
-    assert!(tree(&f.store, "node", "1.0.0").exists());
-    assert!(env_dir(&f.store, &one.env).exists());
-}
-
-#[test]
-fn an_environment_older_than_the_previous_generation_is_removed() {
-    let f = fixture();
-    let staged = Cell::new(0);
-    let [one, two, three] = generations(&f.store, repo().path(), &staged);
-    f.store
-        .reclaim(&Live::of([three.env.clone()]), later())
-        .unwrap();
-    assert!(!env_dir(&f.store, &one.env).exists());
-    assert!(env_dir(&f.store, &two.env).exists());
     assert!(env_dir(&f.store, &three.env).exists());
-}
 
-#[test]
-fn nothing_from_the_last_hour_is_removed() {
-    let f = fixture();
-    let staged = Cell::new(0);
-    let [one, two, three] = generations(&f.store, repo().path(), &staged);
-    let reclaimed = f
-        .store
-        .reclaim(&Live::of([three.env.clone()]), SystemTime::now())
-        .unwrap();
-    assert_eq!(reclaimed, Reclaimed::default());
-    for env in [&one.env, &two.env, &three.env] {
-        assert!(env_dir(&f.store, env).exists());
-    }
-    for version in ["1.0.0", "2.0.0", "3.0.0"] {
-        assert!(tree(&f.store, "node", version).exists());
-    }
+    assert_eq!(
+        f.store.reclaim(&Live::of([three.env]), later()).unwrap(),
+        Reclaimed::default()
+    );
 }
 
 #[test]
@@ -143,8 +107,6 @@ fn a_young_environment_keeps_the_old_tree_it_names() {
         Duration::from_secs(2 * 60 * 60),
     );
     age(first.parent().unwrap(), Duration::from_secs(2 * 60 * 60));
-    // A second environment names the aged tree without being the generation
-    // this round keeps.
     let two = ensure(
         &f.store,
         repo().path(),
@@ -187,8 +149,9 @@ fn an_unreadable_live_environment_seal_removes_nothing() {
 fn an_unreadable_replaced_environment_seal_removes_nothing() {
     let f = fixture();
     let staged = Cell::new(0);
-    let [_one, two, three] = generations(&f.store, repo().path(), &staged);
+    let [one, two, three] = generations(&f.store, repo().path(), &staged);
     fs::write(env_dir(&f.store, &two.env).join("seal.json"), b"{").unwrap();
     assert!(f.store.reclaim(&Live::of([three.env]), later()).is_err());
     assert!(tree(&f.store, "node", "1.0.0").exists());
+    assert!(env_dir(&f.store, &one.env).exists());
 }

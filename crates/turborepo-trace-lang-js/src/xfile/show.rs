@@ -170,7 +170,6 @@ pub fn x(e: &X, facts: &FileFacts) -> String {
     }
 }
 
-/// Callees with the position of what they are handed.
 fn handed(by: &[(X, u32)], facts: &FileFacts) -> String {
     by.iter()
         .map(|(c, pos)| {

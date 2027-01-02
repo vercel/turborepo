@@ -1,4 +1,4 @@
-import { logger } from "@turbo/utils";
+import * as logger from "@turbo/utils/logger";
 import { getCustomGenerators, runCustomGenerator } from "../utils/plop";
 import * as prompts from "../commands/run/prompts";
 import { GeneratorError } from "../utils/error";
@@ -36,19 +36,16 @@ export async function generate({
         throw err;
       }
 
-      // make it obvious that we're done creating a generator, and now we're running it
       logger.log();
       logger.info(`Generator config successfully created!`);
       logger.info(`Loading generator config...`);
       logger.log();
 
-      // fetch generators again, and continue to selection prompt
       generators = await getCustomGenerators({
         project,
         configPath: opts.config
       });
 
-      // something went wrong and we weren't able to find our new custom generator
       if (!generators.length) {
         logger.error(`Error loading generator`);
         return;
@@ -74,12 +71,10 @@ export async function generate({
       configPath: opts.config
     });
   } catch (err) {
-    // pass any GeneratorErrors through to root
     if (err instanceof GeneratorError) {
       throw err;
     }
 
-    // capture any other errors and throw as GeneratorErrors
     let message = "Failed to run generator";
     if (err instanceof Error) {
       message = err.message;

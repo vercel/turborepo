@@ -11,11 +11,10 @@
 
 use std::path::Path;
 
-use turborepo_trace_core::UncertaintyKind;
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 
 use crate::{
-    recognizers::util::{Args, add_glob, find_up, opt, positionals},
+    recognizers::util::{Arg, Args, DoubleDash, add_glob, find_up, opt, positionals},
     registry::{Recognition, RecognizeCx, Recognizer},
     spec::{Command, EntryLang, TaskRef, TaskSpec},
 };
@@ -121,45 +120,28 @@ pub fn node_like(
     if !matches!(prog.as_str(), "node" | "nodejs" | "bun") {
         out.tool("npm", npm_package_of(&prog));
     }
-    let mut words: Vec<&str> = cmd.args().skip(skip).collect();
-    // `tsx watch x`, `nodemon --exec`, `vite-node --watch`
-    if matches!(words.first(), Some(&"watch")) && prog == "tsx" {
-        words.remove(0);
-    }
+    let skip = match cmd.args().nth(skip) {
+        Some("watch") if prog == "tsx" => skip + 1,
+        _ => skip,
+    };
+    let mut args = Args::new(cmd, skip, NODE_VALUE_OPTS).double_dash(DoubleDash::Word);
     let mut result = Recognition::Full;
-    let mut i = 0;
     let mut test_mode = false;
     let mut script: Option<&str> = None;
-    while i < words.len() {
-        let w = words[i];
-        i += 1;
-        if w == "--" {
-            continue;
-        }
-        if !w.starts_with('-') || w == "-" {
-            script = Some(w);
-            break;
-        }
-        let (name, inline) = match w.split_once('=') {
-            Some((n, v)) => (n, Some(v)),
-            None => (w, None),
+    while let Some(arg) = args.next_arg() {
+        let (name, value) = match arg {
+            Arg::Pos(w) => {
+                script = Some(w);
+                break;
+            }
+            Arg::Opt(name, value) => (name, value),
         };
-        let value = if inline.is_some() {
-            inline
-        } else if NODE_VALUE_OPTS.contains(&name) {
-            let Some(v) = words.get(i).copied() else {
-                // The value is not there: the invocation is malformed, so what it
-                // runs is unknown. The scan stays inside the argument vector.
-                let why = format!("`{prog} {name}` without a value");
-                out.uncertain(UncertaintyKind::UnknownCommand, why.clone());
-                cx.whole_package(out, &why);
-                return Recognition::Partial;
-            };
-            i += 1;
-            Some(v)
-        } else {
-            None
-        };
+        if NODE_VALUE_OPTS.contains(&name) && value.is_none() {
+            let why = format!("`{prog} {name}` without a value");
+            out.uncertain(UncertaintyKind::UnknownCommand, why.clone());
+            cx.whole_package(out, &why);
+            return Recognition::Partial;
+        }
         match name {
             "--test" => test_mode = true,
             "-e" | "--eval" | "-p" | "--print" => {
@@ -168,13 +150,12 @@ pub fn node_like(
                     format!("`{prog} {name}` inline code"),
                 );
                 result = Recognition::Partial;
-                // Inline code reads anything: depend on the package.
                 cx.whole_package(out, &format!("`{prog} {name}` inline code"));
                 return result;
             }
             "-r" | "--require" | "--import" | "--loader" | "--experimental-loader" => {
                 if let Some(v) = value {
-                    module_entry(cmd, v, out);
+                    module_entry(cx.fs, cmd, v, out);
                 }
             }
             "--env-file" | "--env-file-if-exists" => {
@@ -190,27 +171,30 @@ pub fn node_like(
             _ => {}
         }
     }
+    let tail: Vec<&str> = args
+        .remaining_words()
+        .iter()
+        .map(|w| w.text.as_str())
+        .collect();
     if matches!(
         prog.as_str(),
         "ts-node" | "ts-node-esm" | "ts-node-dev" | "tsnd" | "tsx"
-    ) && let Some(t) = find_up(&cmd.cwd, "tsconfig.json", Some(cx.repo_root))
+    ) && let Some(t) = find_up(cx.fs, &cmd.cwd, "tsconfig.json", Some(cx.repo_root))
     {
         out.config(t);
     }
     if test_mode {
-        // node --test [files|globs]; default: test files under the cwd.
-        let rest: Vec<&str> = script
-            .into_iter()
-            .chain(words[i..].iter().copied())
-            .collect();
+        let rest: Vec<&str> = script.into_iter().chain(tail.iter().copied()).collect();
         if rest.is_empty() {
             add_glob(
+                cx.fs,
                 &cmd.cwd,
                 "**/{test,test-*,*.test,*-test,*_test}.{js,mjs,cjs,ts,mts,cts}",
                 "node --test default pattern",
                 out,
             );
             add_glob(
+                cx.fs,
                 &cmd.cwd,
                 "**/test/**/*.{js,mjs,cjs,ts,mts,cts}",
                 "node --test default pattern",
@@ -219,13 +203,12 @@ pub fn node_like(
         }
         for r in rest {
             if !r.starts_with('-') {
-                entry_or_glob(cmd, r, out);
+                entry_or_glob(cx.fs, cmd, r, out);
             }
         }
         return result;
     }
     let Some(script) = script else {
-        // REPL or stdin.
         out.uncertain(
             UncertaintyKind::UnknownCommand,
             format!("`{prog}` without a script"),
@@ -241,11 +224,9 @@ pub fn node_like(
         cx.whole_package(out, "computed script");
         return Recognition::Partial;
     }
-    let p = crate::recognizers::util::resolve_js_file(&cmd.cwd, script);
+    let p = crate::recognizers::util::resolve_js_file(cx.fs, &cmd.cwd, script);
     out.entry(p, EntryLang::Js);
-    // Arguments of the script that name files: inputs (a generator's schema
-    // argument).
-    crate::recognizers::util::add_existing_files(cmd, &words[i..], out);
+    crate::recognizers::util::add_existing_files(cx.fs, cmd, &tail, out);
     result
 }
 
@@ -266,12 +247,10 @@ pub fn npm_package_of(bin: &str) -> &str {
     }
 }
 
-/// `-r x` / `--import x`: a local file is an entry, a package is a toolchain
-/// package.
-fn module_entry(cmd: &Command, v: &str, out: &mut TaskSpec) {
+fn module_entry(fs: &Fsx, cmd: &Command, v: &str, out: &mut TaskSpec) {
     if v.starts_with('.') || v.starts_with('/') {
         out.entry(
-            crate::recognizers::util::resolve_js_file(&cmd.cwd, v),
+            crate::recognizers::util::resolve_js_file(fs, &cmd.cwd, v),
             EntryLang::Js,
         );
     } else {
@@ -291,12 +270,12 @@ pub fn package_name(spec: &str) -> &str {
     cut.map_or(spec, |i| &spec[..i])
 }
 
-fn entry_or_glob(cmd: &Command, a: &str, out: &mut TaskSpec) {
+fn entry_or_glob(fs: &Fsx, cmd: &Command, a: &str, out: &mut TaskSpec) {
     if crate::glob::is_glob(a) {
-        add_glob(&cmd.cwd, a, "test files", out);
+        add_glob(fs, &cmd.cwd, a, "test files", out);
     } else {
         let p = cmd.path(a);
-        if fsx::is_dir(&p) {
+        if fs.is_dir(&p) {
             out.membership(p, "**", "test files");
         } else {
             out.entry(p.clone(), EntryLang::of(&p));
@@ -317,7 +296,7 @@ impl Recognizer for Deno {
     fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
         out.tool("system", "deno");
         for n in ["deno.json", "deno.jsonc"] {
-            if let Some(p) = find_up(&cmd.cwd, n, Some(cx.repo_root)) {
+            if let Some(p) = find_up(cx.fs, &cmd.cwd, n, Some(cx.repo_root)) {
                 out.config(p);
             }
         }
@@ -378,24 +357,21 @@ impl Recognizer for Deno {
                     );
                 }
                 for p in pos {
-                    entry_or_glob(cmd, p, out);
+                    entry_or_glob(cx.fs, cmd, p, out);
                 }
                 Recognition::Full
             }
-            _ => {
-                // `deno file.ts` (implicit run)
-                match cmd.args().next() {
-                    Some(f) if crate::recognizers::util::is_pathish(f) => {
-                        out.entry(cmd.path(f), EntryLang::Js);
-                        Recognition::Full
-                    }
-                    _ => {
-                        out.uncertain(UncertaintyKind::UnknownCommand, "deno subcommand");
-                        cx.whole_package(out, "deno subcommand");
-                        Recognition::Partial
-                    }
+            _ => match cmd.args().next() {
+                Some(f) if crate::recognizers::util::is_pathish(f) => {
+                    out.entry(cmd.path(f), EntryLang::Js);
+                    Recognition::Full
                 }
-            }
+                _ => {
+                    out.uncertain(UncertaintyKind::UnknownCommand, "deno subcommand");
+                    cx.whole_package(out, "deno subcommand");
+                    Recognition::Partial
+                }
+            },
         }
     }
 }
@@ -407,9 +383,6 @@ impl Recognizer for Python {
     fn id(&self) -> &'static str {
         "python"
     }
-    // Versioned interpreters are listed explicitly (the default `matches` and
-    // dispatch indexing use this list); an unlisted `python3.N` falls back
-    // soundly as an unknown command.
     fn programs(&self) -> &'static [&'static str] {
         &[
             "python",
@@ -431,27 +404,11 @@ impl Recognizer for Python {
     }
     fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
         out.tool("system", "python");
-        let words: Vec<&str> = cmd.args().collect();
-        let mut i = 0;
-        while i < words.len() {
-            let w = words[i];
-            i += 1;
-            match w {
-                "-c" => {
-                    out.uncertain(UncertaintyKind::EvalLike, "`python -c` inline code");
-                    cx.whole_package(out, "`python -c` inline code");
-                    return Recognition::Partial;
-                }
-                "-m" => {
-                    let Some(m) = words.get(i) else {
-                        return Recognition::Partial;
-                    };
-                    let rest = cmd.shifted(i + 2);
-                    return python_module(cmd, m, &rest, cx, out);
-                }
-                // `python - args <<'EOF'`: the program is read from standard input; the words
-                // after `-` are its arguments, not a script.
-                "-" => {
+        let mut args = Args::new(cmd, 0, &["-W", "-X", "--check-hash-based-pycs"])
+            .double_dash(DoubleDash::Word);
+        while let Some(arg) = args.next_arg() {
+            match arg {
+                Arg::Pos("-") => {
                     out.uncertain(
                         UncertaintyKind::EvalLike,
                         "`python -` program from standard input",
@@ -459,14 +416,31 @@ impl Recognizer for Python {
                     cx.whole_package(out, "`python -` program from standard input");
                     return Recognition::Partial;
                 }
-                "-W" | "-X" | "--check-hash-based-pycs" => i += 1,
-                w if w.starts_with('-') => {}
-                f => {
+                Arg::Pos(f) => {
                     let p = cmd.path(f);
                     out.entry(p, EntryLang::Python);
-                    crate::recognizers::util::add_existing_files(cmd, &words[i..], out);
+                    let tail: Vec<&str> = args
+                        .remaining_words()
+                        .iter()
+                        .map(|w| w.text.as_str())
+                        .collect();
+                    crate::recognizers::util::add_existing_files(cx.fs, cmd, &tail, out);
                     return Recognition::Full;
                 }
+                Arg::Opt("-c", None) => {
+                    out.uncertain(UncertaintyKind::EvalLike, "`python -c` inline code");
+                    cx.whole_package(out, "`python -c` inline code");
+                    return Recognition::Partial;
+                }
+                Arg::Opt("-m", None) => {
+                    let at = args.last_at();
+                    let Some(m) = args.take_word().map(|w| w.text.as_str()) else {
+                        return Recognition::Partial;
+                    };
+                    let rest = cmd.shifted(at + 2);
+                    return python_module(cmd, m, &rest, cx, out);
+                }
+                _ => {}
             }
         }
         out.uncertain(UncertaintyKind::UnknownCommand, "`python` without a script");
@@ -475,7 +449,6 @@ impl Recognizer for Python {
     }
 }
 
-/// `python -m <module> …`: a local module is an entry; known tools delegate.
 fn python_module(
     cmd: &Command,
     m: &str,
@@ -483,10 +456,9 @@ fn python_module(
     cx: &RecognizeCx<'_>,
     out: &mut TaskSpec,
 ) -> Recognition {
-    // Delegate known tool modules to their recognizers: `python -m pytest`.
     let mut as_cmd = rest.clone();
     as_cmd.argv.insert(0, crate::spec::Word::lit(m));
-    if let Some(r) = crate::registry::registry().find(&as_cmd)
+    if let Some(r) = crate::registry::registry().find_with(cx.fs, &as_cmd)
         && r.id() != "python"
     {
         return r.recognize(&as_cmd, cx, out);
@@ -494,15 +466,14 @@ fn python_module(
     let rel = m.replace('.', "/");
     for cand in [format!("{rel}.py"), format!("{rel}/__main__.py")] {
         let p = cmd.path(&cand);
-        if fsx::is_file(&p) {
+        if cx.fs.is_file(&p) {
             out.entry(p, EntryLang::Python);
             return Recognition::Full;
         }
     }
-    // Also look under src/ layouts.
     for cand in [format!("src/{rel}.py"), format!("src/{rel}/__main__.py")] {
         let p = cx.package_root.join(&cand);
-        if fsx::is_file(&p) {
+        if cx.fs.is_file(&p) {
             out.entry(p, EntryLang::Python);
             return Recognition::Full;
         }
@@ -535,7 +506,7 @@ impl Recognizer for GoRun {
     fn programs(&self) -> &'static [&'static str] {
         &["go"]
     }
-    fn matches(&self, cmd: &Command) -> bool {
+    fn matches(&self, cmd: &Command, _fs: &Fsx) -> bool {
         cmd.program_name() == Some("go")
             && matches!(
                 cmd.args().next(),
@@ -558,7 +529,7 @@ impl Recognizer for GoRun {
     fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
         out.tool("system", "go");
         let sub = cmd.args().next().unwrap_or("");
-        go_module_configs(&cmd.cwd, cx.repo_root, out);
+        go_module_configs(cx.fs, &cmd.cwd, cx.repo_root, out);
         match sub {
             "run" | "build" | "install" | "vet" | "fmt" | "list" => {
                 let args = Args::new(
@@ -582,7 +553,6 @@ impl Recognizer for GoRun {
                 }
                 let mut pos = positionals(&args);
                 if sub == "run" {
-                    // Only the package/files before the program's own arguments.
                     let n = pos.iter().take_while(|p| p.ends_with(".go")).count().max(1);
                     pos.truncate(n);
                 }
@@ -606,13 +576,13 @@ impl Recognizer for GoRun {
 }
 
 /// `go.mod`, `go.sum`, `go.work` above `dir`.
-pub fn go_module_configs(dir: &Path, repo_root: &Path, out: &mut TaskSpec) {
-    if let Some(m) = find_up(dir, "go.mod", Some(repo_root)) {
+pub fn go_module_configs(fs: &Fsx, dir: &Path, repo_root: &Path, out: &mut TaskSpec) {
+    if let Some(m) = find_up(fs, dir, "go.mod", Some(repo_root)) {
         let d = m.parent().unwrap_or(dir).to_path_buf();
         out.config(m);
         out.config(d.join("go.sum"));
     }
-    if let Some(w) = find_up(dir, "go.work", Some(repo_root)) {
+    if let Some(w) = find_up(fs, dir, "go.work", Some(repo_root)) {
         out.config(w);
     }
 }
@@ -639,8 +609,6 @@ pub fn go_package_arg(base: &Path, p: &str, out: &mut TaskSpec) -> bool {
         out.membership(d, "*.go", "go package directory");
         false
     } else {
-        // An import path: local module packages are handled by the Go plugin when
-        // traced as a dependency; remote ones are toolchain.
         out.tool("go", p.split('@').next().unwrap_or(p));
         p.contains('@')
     }
@@ -656,15 +624,14 @@ mod tests {
         shell::{self, Env},
     };
 
-    /// A script the repository never runs is still analysed, so a `node --test`
-    /// invocation ending on an option whose value is missing must fall back to
-    /// the package instead of stepping the scan past the argument vector.
     #[test]
     fn truncated_value_option_in_test_mode_falls_back_to_the_package() {
         let root = Path::new("/r/pkg");
         let env = Env::new();
         let scripts: Vec<String> = Vec::new();
+        let __ws_665 = crate::sources::Workspace::from_roots(root, Vec::<String>::new());
         let cx = RecognizeCx {
+            workspace: &__ws_665,
             repo_root: root,
             package_root: root,
             env: &env,
@@ -672,6 +639,7 @@ mod tests {
             scripts: &scripts,
             depth: 0,
             budget: &Budget::default(),
+            fs: crate::test_fs(),
         };
         for opt in NODE_VALUE_OPTS {
             let line = format!("node --test {opt}");

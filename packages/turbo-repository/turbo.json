@@ -18,18 +18,12 @@
     },
     "test": {
       "dependsOn": ["build"],
-      "command": [
-        "node",
-        "--import",
-        "tsx",
-        "--test",
-        "__tests__/affected-packages.test.ts",
-        "__tests__/exports.test.ts",
-        "__tests__/find-packages.test.ts",
-        "__tests__/lockfile-packages.test.ts",
-        "__tests__/static-discovery.test.ts",
-        "__tests__/workspace.test.ts"
-      ]
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/crates/turborepo-repository/tests/fixtures/repository-conformance/**",
+        "$TURBO_ROOT$/packages/turbo-workspaces/__fixtures__/**"
+      ],
+      "command": ["node", "--import", "tsx", "--test", "__tests__/**/*.test.ts"]
     },
     "package": {
       "cache": false,

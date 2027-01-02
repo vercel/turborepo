@@ -1,34 +1,3 @@
-//! Bounded loads (`turborepo_trace_graph::loads`): which packages a load with
-//! an unknown target can reach, from the repository's manifests, and the layer
-//! that `affected` applies.
-//!
-//! A module load whose target cannot be evaluated is resolved by the module
-//! system from the package of the loading file, so it can only bring in a file
-//! of that package or of a package it declares. `reach` reads what every
-//! first-party package declares (`dependencies`, `devDependencies`,
-//! `optionalDependencies`, `peerDependencies`: every kind that an install
-//! links) and builds, per package, what one load can reach:
-//!
-//! - the package itself and the packages nested in it (their files lie below
-//!   its directory). Not the packages around it: a package in whose directory
-//!   other packages live (a Go module at `scripts/` above twenty JavaScript
-//!   packages) is no dependency of theirs, and counting it as one chains them
-//!   all together;
-//! - the first-party packages it declares, and those that a package around it
-//!   declares, the root included (resolution walks up the directories, so the
-//!   root's dependencies resolve from every package), each with what is nested
-//!   in it.
-//!
-//! The root package is the exception: its directory is the repository, so a
-//! load from one of its own files (the root minus the other packages) reaches
-//! every package. Other packages do not reach the root package's files unless
-//! they are nested in nothing else: the root is never declared.
-//!
-//! `TURBO_TRACE_DEBUG_LOADS_PACKAGE=0` turns the bound off for A/B measurements
-//! (the loads are open again, as with `--strict`).
-//! `TURBO_TRACE_DEBUG_LOADS_STEP=0` holds a load only to the declared closure
-//! of the entry's package instead of to one step ([`step`]).
-
 use std::{
     collections::{BTreeSet, HashMap},
     path::Path,
@@ -40,34 +9,16 @@ use turborepo_trace_graph::{
     NodeSet, PackageId, PackageVersion,
 };
 
-/// Whether a load is held to what one resolution step reaches from the loading
-/// file's package or from the entry's package: the rule in its direct form ("a
-/// file loads only files of its own package and of the packages that package
-/// declares", `turborepo_trace_graph::loads`). On by default.
-/// `TURBO_TRACE_DEBUG_LOADS_STEP=0` turns it off for A/B measurements: a load
-/// is then held only to the declared closure of the entry's package.
 pub(crate) fn step() -> bool {
     turborepo_trace_core::debug::var_os("LOADS_STEP").is_none_or(|v| v != "0")
 }
 
-/// How the repository's packages are installed, as far as resolution between
-/// first-party packages is concerned.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Layout {
-    /// One directory of links per package: a package resolves what it declares
-    /// (pnpm's default, Yarn Plug'n'Play). `public`: name patterns that are
-    /// also linked into the root `node_modules` (`public-hoist-pattern`),
-    /// so every package resolves them.
     Strict { public: Vec<String> },
-    /// Every workspace package is linked where every other one finds it (npm,
-    /// Yarn classic and bun workspaces, `node-linker=hoisted`,
-    /// `shamefully-hoist`), or the repository is one package: the declared
-    /// packages bound nothing. The text says why.
     Hoisted(&'static str),
 }
 
-/// The value of `key` in npmrc-style text (`key=value` lines), and every value
-/// of the list form `key[]=value`.
 fn npmrc_values(text: &str, key: &str) -> Vec<String> {
     let list = format!("{key}[]");
     text.lines()
@@ -79,7 +30,6 @@ fn npmrc_values(text: &str, key: &str) -> Vec<String> {
         .collect()
 }
 
-/// A scalar YAML value as text. Nested maps and other shapes are unsupported.
 fn yaml_scalar(v: &serde_yaml_ng::Value) -> Result<String, ()> {
     match v {
         serde_yaml_ng::Value::String(s) => Ok(s.clone()),
@@ -90,9 +40,6 @@ fn yaml_scalar(v: &serde_yaml_ng::Value) -> Result<String, ()> {
     }
 }
 
-/// The scalar `key` of a YAML document, or each element of its sequence (block
-/// or flow). `Err` when the document or that value is not a shape this reader
-/// understands.
 fn yaml_values(text: &str, key: &str) -> Result<Vec<String>, ()> {
     let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(text).map_err(|_| ())?;
     let Some(v) = doc.get(key) else {
@@ -108,24 +55,17 @@ fn yaml_values(text: &str, key: &str) -> Result<Vec<String>, ()> {
     }
 }
 
-/// The files at the repository root that decide the install layout
-/// ([`layout`]).
 pub(crate) const LAYOUT_FILES: [&str; 3] = [".npmrc", "pnpm-workspace.yaml", ".yarnrc.yml"];
 
-/// The install layout of the repository at `root`, from its configuration (no
-/// `node_modules` is needed).
 pub(crate) fn layout(root: &Path) -> Layout {
     let read = |name: &str| std::fs::read_to_string(root.join(name)).ok();
     let [npmrc, pnpm, yarnrc] = LAYOUT_FILES.map(read);
     layout_of(npmrc.as_deref(), pnpm.as_deref(), yarnrc.as_deref())
 }
 
-/// [`layout`] from the texts of [`LAYOUT_FILES`] (`None`: the file does not
-/// exist).
 pub(crate) fn layout_of(npmrc: Option<&str>, pnpm: Option<&str>, yarnrc: Option<&str>) -> Layout {
     let npmrc = npmrc.unwrap_or_default();
     if let Some(pnpm) = pnpm {
-        // An unreadable or unsupported document does not prove a strict layout.
         let setting = |npm: &str, yaml: &str| -> Result<Vec<String>, ()> {
             let mut v = npmrc_values(npmrc, npm);
             v.extend(yaml_values(pnpm, yaml)?);
@@ -167,7 +107,6 @@ pub(crate) fn layout_of(npmrc: Option<&str>, pnpm: Option<&str>, yarnrc: Option<
     Layout::Hoisted("no pnpm workspace and no Yarn Plug'n'Play: workspace packages are hoisted")
 }
 
-/// Whether `name` matches `pattern` (`*` stands for any text).
 fn name_matches(pattern: &str, name: &str) -> bool {
     let mut parts = pattern.split('*');
     let first = parts.next().unwrap_or("");
@@ -187,9 +126,6 @@ fn name_matches(pattern: &str, name: &str) -> bool {
     rest.ends_with(last)
 }
 
-/// Whether loads with an unknown target are bounded by the declared packages:
-/// the switch (`TURBO_TRACE_DEBUG_LOADS_PACKAGE=0` turns it off) and a layout
-/// in which a package resolves only what it declares.
 pub(crate) fn enabled(root: &Path) -> bool {
     turborepo_trace_core::debug::var_os("LOADS_PACKAGE").is_none_or(|v| v != "0")
         && matches!(layout(root), Layout::Strict { .. })
@@ -202,19 +138,13 @@ const KINDS: [&str; 4] = [
     "peerDependencies",
 ];
 
-/// The names a manifest declares: the keys of its dependency maps, and for a
-/// `workspace:` alias (`"a": "workspace:@scope/b@*"`) the package it points to.
 fn declared_names(manifest: &Path) -> Vec<String> {
-    // The file itself, with its dependency lists: not the view of it that module
-    // resolution gets (`turborepo_trace_core::manifest`), which leaves them
-    // out.
     match std::fs::read(manifest) {
         Ok(bytes) => declared_in(&bytes),
         Err(_) => Vec::new(),
     }
 }
 
-/// [`declared_names`] of a manifest's text.
 fn declared_in(bytes: &[u8]) -> Vec<String> {
     let Ok(serde_json::Value::Object(m)) = serde_json::from_slice::<serde_json::Value>(bytes)
     else {
@@ -237,11 +167,8 @@ fn declared_in(bytes: &[u8]) -> Vec<String> {
     out
 }
 
-/// What a load from a file of each first-party package of `g` can reach in one
-/// step (see the module documentation), with the number of manifests read.
 pub(crate) fn reach<G: GraphView>(g: &G, root: &Path) -> (LoadReach, usize) {
     let np = g.package_count();
-    // First-party packages: id, root directory.
     let mut first: Vec<(u32, String)> = Vec::new();
     let mut by_name: HashMap<&str, u32> = HashMap::new();
     let mut by_root: HashMap<String, u32> = HashMap::new();
@@ -256,8 +183,6 @@ pub(crate) fn reach<G: GraphView>(g: &G, root: &Path) -> (LoadReach, usize) {
         by_name.entry(info.name).or_insert(p);
         by_root.entry(r.to_owned()).or_insert(p);
     }
-    // What each one declares, read in parallel (thousands of small files in a
-    // monorepo).
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
     let chunk = first.len().div_ceil(threads).max(1);
     let declared: Vec<Vec<String>> = std::thread::scope(|s| {
@@ -288,7 +213,6 @@ pub(crate) fn reach<G: GraphView>(g: &G, root: &Path) -> (LoadReach, usize) {
             decl.insert(*p, ids);
         }
     }
-    // The packages around each one, nearest first; the root package (`""`) last.
     let around = |r: &str| -> Vec<u32> {
         let mut out = Vec::new();
         let mut d = r;
@@ -301,8 +225,6 @@ pub(crate) fn reach<G: GraphView>(g: &G, root: &Path) -> (LoadReach, usize) {
         out
     };
     let root_id = by_root.get("").copied();
-    // Packages linked into the root `node_modules` whatever declares them: every
-    // package resolves them. In a hoisted layout that is every package.
     let public = match layout(root) {
         Layout::Strict { public } => public,
         Layout::Hoisted(_) => vec!["*".to_owned()],
@@ -315,9 +237,6 @@ pub(crate) fn reach<G: GraphView>(g: &G, root: &Path) -> (LoadReach, usize) {
             Some(p) != root_id && public.iter().any(|pat| name_matches(pat, name))
         })
         .collect();
-    // Nested packages: for every package, the ones at or below its directory. The
-    // root package holds only its own files (the root minus the other
-    // packages).
     let mut below: HashMap<u32, Vec<u32>> = HashMap::new();
     for (p, r) in &first {
         below.entry(*p).or_default().push(*p);
@@ -330,9 +249,6 @@ pub(crate) fn reach<G: GraphView>(g: &G, root: &Path) -> (LoadReach, usize) {
     let mut out = LoadReach::new(np);
     for (p, r) in &first {
         if Some(*p) == root_id {
-            // The directory of the root package is the repository: a load from one of its
-            // files reaches every package below it (a relative specifier, a runner that
-            // looks packages up below its root directory).
             for (q, _) in &first {
                 out.add(PackageId(*p), PackageId(*q));
             }
@@ -340,9 +256,6 @@ pub(crate) fn reach<G: GraphView>(g: &G, root: &Path) -> (LoadReach, usize) {
         }
         let mut set: BTreeSet<u32> = BTreeSet::new();
         set.extend(below.get(p).into_iter().flatten().copied());
-        // The packages around it lend what they declare (resolution walks up), not
-        // themselves: a Go module in `scripts/` is around every package below
-        // `scripts/`, and counting it as part of each would make them all one.
         let up = around(r);
         for q in std::iter::once(*p).chain(up.iter().copied()) {
             for d in decl.get(&q).into_iter().flatten() {
@@ -360,26 +273,6 @@ pub(crate) fn reach<G: GraphView>(g: &G, root: &Path) -> (LoadReach, usize) {
     (out, manifests)
 }
 
-/// The changed paths that alter what a package can resolve without lying in a
-/// package it depends on (`turborepo_trace_graph::loads`, "A change of the
-/// bound itself"), as `(index into paths, package)`:
-///
-/// - the manifest of a package in whose directory other packages live, the root
-///   above all: its declarations resolve from every package below it. When the
-///   first-party packages it declares differ between the base and the tree,
-///   every package below it resolves something else;
-/// - a file that decides the install layout ([`LAYOUT_FILES`]): when the layout
-///   differs, every package does;
-/// - the manifest of a package that the change removes: the package's files are
-///   in no package of the tree (they count for the nearest one that is left)
-///   and no manifest of the tree can name it, so the packages that could
-///   resolve it are affected by its removal: the ones that still declare its
-///   name, the ones below them, and every package when the layout links the
-///   name for all or the name is not known.
-///
-/// `base`: the text of a path at the revision the change is measured from
-/// (`None`: not known, or the path did not exist). Without a known base a
-/// change of such a file counts as a change of what it decides.
 pub(crate) fn lent<G: GraphView>(
     g: &G,
     root: &Path,
@@ -393,7 +286,6 @@ pub(crate) fn lent<G: GraphView>(
     if !paths.iter().any(|c| manifest(c) || layout_file(c)) {
         return out;
     }
-    // First-party packages by root directory and by name.
     let mut first: Vec<(u32, String)> = Vec::new();
     let mut names: BTreeSet<&str> = BTreeSet::new();
     for p in 0..g.package_count() {
@@ -405,8 +297,6 @@ pub(crate) fn lent<G: GraphView>(
         first.push((p, if r == "." { "" } else { r }.to_owned()));
         names.insert(info.name);
     }
-    // The text of a path before the change: `Ok(None)` if it did not exist, `Err`
-    // if that is not known.
     let before = |c: &Change| -> Result<Option<String>, ()> {
         match (c.kind, base(&c.path)) {
             (ChangeKind::Added, _) => Ok(None),
@@ -415,10 +305,6 @@ pub(crate) fn lent<G: GraphView>(
         }
     };
     let mut everything: Option<u32> = None;
-    // Packages that the change removes: a manifest below the root that is gone,
-    // with the name it had. The tree has neither the package nor a way to name
-    // it, so what could resolve it is read from before the change. Without the
-    // name every package counts.
     let mut removed: Vec<(u32, String)> = Vec::new();
     for (i, c) in paths.iter().enumerate() {
         if !manifest(c)
@@ -436,7 +322,6 @@ pub(crate) fn lent<G: GraphView>(
             None => everything = everything.or(Some(i as u32)),
         }
     }
-    // The install layout, before and after.
     if let Some(i) = paths.iter().position(layout_file) {
         let head = layout(root);
         let texts: Vec<Result<Option<String>, ()>> = LAYOUT_FILES
@@ -465,7 +350,6 @@ pub(crate) fn lent<G: GraphView>(
         }
         let dir = c.path.strip_suffix("package.json").unwrap_or("");
         let dir = dir.trim_end_matches('/');
-        // The packages below this manifest's directory (every package for the root's).
         let below: Vec<u32> = first
             .iter()
             .filter(|(_, r)| {
@@ -479,7 +363,6 @@ pub(crate) fn lent<G: GraphView>(
         if below.is_empty() {
             continue;
         }
-        // A declaration of a removed package was one of a first-party package.
         let declared = |bytes: &[u8]| -> BTreeSet<String> {
             declared_in(bytes)
                 .into_iter()
@@ -503,11 +386,6 @@ pub(crate) fn lent<G: GraphView>(
             out.extend(below.into_iter().map(|p| (i as u32, PackageId(p))));
         }
     }
-    // A removed package could be resolved by every package when the layout links
-    // its name for all, and by the packages whose manifest still declares it (a
-    // declaration that went with the package is a changed manifest: its package
-    // is affected, and what it lent is compared above) with the packages below
-    // them.
     if everything.is_none()
         && !removed.is_empty()
         && let Layout::Strict { public } = layout(root)
@@ -551,7 +429,6 @@ pub(crate) fn lent<G: GraphView>(
     out
 }
 
-/// What the layer did, for `--stats`.
 pub(crate) struct Applied {
     pub stats: LoadStats,
     pub manifests: usize,
@@ -585,11 +462,6 @@ impl Applied {
     }
 }
 
-/// Adds to `report` the entries that the change selects through loads with an
-/// unknown target (`Engine::bounded_loads`). `paths`: the changed paths that
-/// count (all of them except repo steering files). `base`: the text of a path
-/// before the change, for the paths that change the bound itself ([`lent`]).
-/// Returns `None` when the graph has no such load.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply<V: GraphView>(
     engine: &Engine<'_, V>,
@@ -686,7 +558,6 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let r = d.path();
         let hoisted = |r: &Path| matches!(layout(r), Layout::Hoisted(_));
-        // No workspace file: npm, Yarn classic, bun, or a single package.
         assert!(hoisted(r));
         std::fs::write(r.join("pnpm-workspace.yaml"), "packages:\n  - 'p/*'\n").unwrap();
         let Layout::Strict { public } = layout(r) else {
@@ -706,14 +577,11 @@ mod tests {
         )
         .unwrap();
         assert!(hoisted(r));
-        // Yarn: Plug'n'Play (the default with a .yarnrc.yml) and the pnpm linker are
-        // strict.
         std::fs::remove_file(r.join("pnpm-workspace.yaml")).unwrap();
         std::fs::write(r.join(".yarnrc.yml"), "yarnPath: .yarn/releases/yarn.cjs\n").unwrap();
         assert!(!hoisted(r));
         std::fs::write(r.join(".yarnrc.yml"), "nodeLinker: node-modules\n").unwrap();
         assert!(hoisted(r));
-        // A flow-style public hoist list is the same setting as a block list.
         std::fs::write(r.join(".yarnrc.yml"), "").unwrap();
         std::fs::write(
             r.join("pnpm-workspace.yaml"),

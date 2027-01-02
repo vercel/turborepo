@@ -1,9 +1,3 @@
-//! Copying repository files and directories into a pruned workspace.
-//!
-//! Copies honor the repository's ignore files and preserve file metadata. A
-//! [`CopyPlan`] copies every selected package from one walk of the repository
-//! instead of one walk per package.
-
 use std::{
     collections::{HashMap, HashSet},
     fs::{DirBuilder, FileType, Permissions},
@@ -14,64 +8,61 @@ use std::{
 
 // `fs_err` preserves paths in the error messages unlike `std::fs`
 use fs_err as fs;
-use ignore::WalkBuilder;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
+use turborepo_scm::{GitCli, IgnoreSnapshot};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
     Path(#[from] turbopath::PathError),
     #[error(transparent)]
-    Io(#[from] io::Error),
+    Io(turbopath::IoError),
     #[error("Error walking directory during recursive copy: {0}")]
     Walk(#[from] ignore::Error),
 }
 
-/// One path found beneath a source directory during a walk.
 struct PlannedEntry {
-    /// Path of the entry relative to the source directory.
     suffix: AnchoredSystemPathBuf,
     kind: PlannedEntryKind,
 }
 
 #[derive(Clone)]
 enum PlannedEntryKind {
-    /// Permissions are captured during the walk so the copy can recreate the
-    /// directory without a second `stat`.
     Directory(Permissions),
     File(FileType),
 }
 
-/// Copies of directories out of one repository, sharing a single walk.
-///
-/// Honoring the ignore files that live *above* a source directory means
-/// anchoring the walk at the repository root. Walking from the root once per
-/// source re-reads every directory on the way down and recompiles every ignore
-/// file above it, so the cost of copying `n` packages grows with
-/// `n * repository fan-out`. Planning the copies together walks the repository
-/// once and hands each source the entries that belong to it.
-///
-/// Sources that were not planned, or that do not resolve their ignore rules
-/// from a shared root, are walked on demand by [`CopyPlan::copy`].
-pub struct CopyPlan {
+pub(crate) struct CopyPlan {
     use_gitignore: bool,
     gitignore_root: Option<AbsoluteSystemPathBuf>,
+    ignore: Option<Arc<IgnoreSnapshot>>,
     planned: HashMap<AbsoluteSystemPathBuf, Vec<PlannedEntry>>,
 }
 
+fn load_ignore_snapshot(root: &AbsoluteSystemPath) -> Arc<IgnoreSnapshot> {
+    let git = GitCli::new(root.as_std_path()).ok();
+    Arc::new(IgnoreSnapshot::load(git.as_ref(), root.as_std_path()))
+}
+
 impl CopyPlan {
-    /// A plan that walks every source on demand.
-    pub fn unplanned(use_gitignore: bool, gitignore_root: Option<&AbsoluteSystemPath>) -> Self {
+    pub(crate) fn unplanned(
+        use_gitignore: bool,
+        gitignore_root: Option<&AbsoluteSystemPath>,
+    ) -> Self {
+        let ignore = if use_gitignore {
+            gitignore_root.map(load_ignore_snapshot)
+        } else {
+            None
+        };
         Self {
             use_gitignore,
             gitignore_root: gitignore_root.map(|root| root.to_owned()),
+            ignore,
             planned: HashMap::new(),
         }
     }
 
-    /// Resolve the contents of every source directory that shares a walk root
-    /// with the others, so that copying them performs one walk in total.
-    pub fn new<'a>(
+    pub(crate) fn new<'a>(
         srcs: impl IntoIterator<Item = &'a AbsoluteSystemPath>,
         use_gitignore: bool,
         gitignore_root: Option<&AbsoluteSystemPath>,
@@ -81,9 +72,6 @@ impl CopyPlan {
             return Ok(plan);
         };
 
-        // Only sources that resolve their ignore rules from the shared root
-        // benefit from a shared walk. Anything else keeps walking itself,
-        // which is what it would have done on its own anyway.
         let shared: Vec<&AbsoluteSystemPath> = srcs
             .into_iter()
             .filter(|src| walk_root_for(src, use_gitignore, Some(root)) == root)
@@ -94,14 +82,28 @@ impl CopyPlan {
             .collect();
 
         if !shared.is_empty() {
-            collect_entries(root, &shared, use_gitignore, true, &mut plan.planned)?;
+            let empty;
+            let snapshot = match plan.ignore.as_deref() {
+                Some(snapshot) => snapshot,
+                None => {
+                    empty = IgnoreSnapshot::empty(root.as_std_path());
+                    &empty
+                }
+            };
+            collect_entries(
+                root,
+                &shared,
+                use_gitignore,
+                true,
+                snapshot,
+                &mut plan.planned,
+            )?;
         }
 
         Ok(plan)
     }
 
-    /// Copy `src` into `dst`, reusing the planned walk when there is one.
-    pub fn copy(
+    pub(crate) fn copy(
         &self,
         src: impl AsRef<AbsoluteSystemPath>,
         dst: impl AsRef<AbsoluteSystemPath>,
@@ -119,8 +121,20 @@ impl CopyPlan {
         }
 
         let walk_root = walk_root_for(src, self.use_gitignore, self.gitignore_root.as_deref());
+        let snapshot = match (&self.ignore, self.use_gitignore) {
+            (Some(snapshot), true) => snapshot.clone(),
+            (None, true) => load_ignore_snapshot(walk_root),
+            _ => Arc::new(IgnoreSnapshot::empty(walk_root.as_std_path())),
+        };
         let mut entries = HashMap::new();
-        collect_entries(walk_root, &[src], self.use_gitignore, false, &mut entries)?;
+        collect_entries(
+            walk_root,
+            &[src],
+            self.use_gitignore,
+            false,
+            snapshot.as_ref(),
+            &mut entries,
+        )?;
         match entries.get(src) {
             Some(entries) => copy_entries(src, dst, entries),
             None => Ok(()),
@@ -128,9 +142,6 @@ impl CopyPlan {
     }
 }
 
-/// Where a copy of `src` has to start walking for its ignore rules to match
-/// what git would do. Parent `.gitignore` files need to be evaluated from
-/// their own directory so rooted patterns keep the same meaning.
 fn walk_root_for<'a>(
     src: &'a AbsoluteSystemPath,
     use_gitignore: bool,
@@ -148,30 +159,19 @@ fn walk_root_for<'a>(
     }
 }
 
-/// Walk `walk_root` once and record the entries belonging to each source in
-/// `srcs`. Every source must be `walk_root` or live beneath it.
-///
-/// Each source's entries are recorded so that a directory comes before
-/// anything inside it. A `parallel` walk reads directories and records entries
-/// on several threads, then orders each source's entries by depth, which keeps
-/// that guarantee.
 fn collect_entries(
     walk_root: &AbsoluteSystemPath,
     srcs: &[&AbsoluteSystemPath],
     use_gitignore: bool,
     parallel: bool,
+    snapshot: &IgnoreSnapshot,
     out: &mut HashMap<AbsoluteSystemPathBuf, Vec<PlannedEntry>>,
 ) -> Result<(), Error> {
     let walk_from_root = !(srcs.len() == 1 && srcs[0] == walk_root);
 
-    let mut builder = WalkBuilder::new(walk_root.as_path());
-    builder
-        .hidden(false)
-        .parents(false)
-        .require_git(false)
-        .git_ignore(use_gitignore)
-        .git_global(false)
-        .git_exclude(use_gitignore);
+    let mut walk = snapshot
+        .walk(walk_root.as_path())
+        .ignore_rules(use_gitignore);
 
     let sources: Arc<HashSet<PathBuf>> = Arc::new(
         srcs.iter()
@@ -180,7 +180,6 @@ fn collect_entries(
     );
 
     if walk_from_root {
-        // Directories that have to be descended into to reach a source.
         let mut approaches: HashSet<PathBuf> = HashSet::new();
         for src in srcs {
             for ancestor in src.as_std_path().ancestors().skip(1) {
@@ -192,7 +191,7 @@ fn collect_entries(
         }
 
         let filter_sources = sources.clone();
-        builder.filter_entry(move |entry| {
+        walk = walk.filter_entry(move |entry| {
             let path = entry.path();
             if owning_sources(&filter_sources, path).next().is_some() {
                 return true;
@@ -205,7 +204,7 @@ fn collect_entries(
     }
 
     if !parallel {
-        for entry in builder.build() {
+        for entry in walk.build() {
             if let Some((path, kind)) = classify_entry(&sources, entry)? {
                 record_entry(&sources, &path, kind, out)?;
             }
@@ -215,7 +214,7 @@ fn collect_entries(
 
     let found = Mutex::new(HashMap::new());
     let first_error = Mutex::new(None);
-    builder.build_parallel().visit(&mut CollectVisitorBuilder {
+    walk.build_parallel().visit(&mut CollectVisitorBuilder {
         sources: &sources,
         found: &found,
         first_error: &first_error,
@@ -228,8 +227,6 @@ fn collect_entries(
     }
 
     for (owner, mut entries) in found.into_inner().unwrap_or_else(PoisonError::into_inner) {
-        // A directory is shallower than everything beneath it, so ordering by
-        // depth creates each directory before anything is copied into it.
         entries.sort_unstable_by_key(|(depth, _)| *depth);
         let recorded = out
             .entry(AbsoluteSystemPath::from_std_path(&owner)?.to_owned())
@@ -245,10 +242,6 @@ fn collect_entries(
     Ok(())
 }
 
-/// Decide whether a walked entry is copied, and how.
-///
-/// Returns `None` for entries that belong to no source, broken symlinks,
-/// special files, and I/O errors, which skip the path being walked.
 fn classify_entry(
     sources: &HashSet<PathBuf>,
     entry: Result<ignore::DirEntry, ignore::Error>,
@@ -256,8 +249,6 @@ fn classify_entry(
     let entry = match entry {
         Err(e) => {
             if e.io_error().is_some() {
-                // Matches go behavior where we translate path errors
-                // into skipping the path we're currently walking
                 return Ok(None);
             } else {
                 return Err(e.into());
@@ -275,13 +266,11 @@ fn classify_entry(
         None => entry.metadata()?.file_type(),
     };
 
-    // Note that we also don't currently copy broken symlinks
     if file_type.is_symlink()
         && AbsoluteSystemPath::from_std_path(entry.path())?
             .stat()
             .is_err()
     {
-        // If we have a broken link, skip this entry
         return Ok(None);
     }
 
@@ -290,14 +279,12 @@ fn classify_entry(
     } else if file_type.is_file() || file_type.is_symlink() {
         PlannedEntryKind::File(file_type)
     } else {
-        // Skip special files (sockets, FIFOs, device nodes)
         return Ok(None);
     };
 
     Ok(Some((entry.into_path(), kind)))
 }
 
-/// Record `path` for every source that contains it.
 fn record_entry(
     sources: &HashSet<PathBuf>,
     path: &Path,
@@ -316,7 +303,6 @@ fn record_entry(
     Ok(())
 }
 
-/// Planned entries of one source, each with its depth below the source.
 type DepthEntries = Vec<(usize, PlannedEntry)>;
 
 struct CollectVisitorBuilder<'s> {
@@ -336,8 +322,6 @@ impl<'s> ignore::ParallelVisitorBuilder<'s> for CollectVisitorBuilder<'s> {
     }
 }
 
-/// Records one walker thread's entries per source and hands them over when the
-/// thread finishes, so threads do not contend on every entry.
 struct CollectVisitor<'s> {
     sources: &'s HashSet<PathBuf>,
     local: HashMap<PathBuf, DepthEntries>,
@@ -396,7 +380,6 @@ impl Drop for CollectVisitor<'_> {
     }
 }
 
-/// The sources that contain `path`, nearest first. A source contains itself.
 fn owning_sources<'a>(
     sources: &'a HashSet<PathBuf>,
     path: &'a Path,
@@ -405,8 +388,6 @@ fn owning_sources<'a>(
         .filter(move |ancestor| sources.contains(*ancestor))
 }
 
-/// Below this many files a source is copied on the calling thread; handing a
-/// handful of copies to the thread pool costs more than it saves.
 const PARALLEL_COPY_MIN_FILES: usize = 16;
 
 fn copy_entries(
@@ -431,10 +412,6 @@ fn copy_entries(
         return Ok(());
     }
 
-    // Copying a file is dominated by per-file system calls rather than by
-    // bytes moved, and every copy is independent of the others. Directories
-    // are created in walk order, which visits a directory before anything
-    // inside it, so each file's parent exists by the time its copy is spawned.
     let first_error: Mutex<Option<Error>> = Mutex::new(None);
     rayon::scope(|scope| {
         for entry in entries {
@@ -477,10 +454,6 @@ fn record_first_error(slot: &Mutex<Option<Error>>, error: Error) {
     }
 }
 
-/// Copy a file whose parent directory was already created from the plan.
-///
-/// The parent is only created here if the copy reports it missing, which
-/// saves the two `ensure_dir` system calls per file on the common path.
 fn copy_planned_file(
     from: &AbsoluteSystemPath,
     from_type: FileType,
@@ -494,7 +467,10 @@ fn copy_planned_file(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             copy_file_with_type(from, from_type, to)
         }
-        Err(error) => Err(error.into()),
+        Err(error) => Err(crate::copy::Error::Io(turbopath::IoError::new(
+            "copy_planned_file",
+            error,
+        ))),
     }
 }
 
@@ -510,11 +486,13 @@ fn make_dir_copy(
         builder.mode(src_permissions.mode());
     }
     builder.recursive(true);
-    builder.create(dir.as_path())?;
+    builder.create(dir.as_path()).map_err(|source| {
+        crate::copy::Error::Io(turbopath::IoError::new("make_dir_copy", source))
+    })?;
     Ok(())
 }
 
-pub fn copy_file(
+pub(crate) fn copy_file(
     from: impl AsRef<AbsoluteSystemPath>,
     to: impl AsRef<AbsoluteSystemPath>,
 ) -> Result<(), Error> {
@@ -531,23 +509,33 @@ fn copy_file_with_type(
     let from = from.as_ref();
     let to = to.as_ref();
     if from_type.is_symlink() {
-        let target = from.read_link()?;
-        to.ensure_dir()?;
+        let target = from.read_link().map_err(|source| {
+            crate::copy::Error::Io(turbopath::IoError::new("copy_file_with_type", source))
+        })?;
+        to.ensure_dir().map_err(|source| {
+            crate::copy::Error::Io(turbopath::IoError::new("copy_file_with_type", source))
+        })?;
         if to.symlink_metadata().is_ok() {
-            to.remove_file()?;
+            to.remove_file().map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new("copy_file_with_type", source))
+            })?;
         }
         to.symlink_to_file(target)?;
         Ok(())
     } else {
-        to.ensure_dir()?;
-        fs::copy(from.as_path(), to.as_path())?;
+        to.ensure_dir().map_err(|source| {
+            crate::copy::Error::Io(turbopath::IoError::new("copy_file_with_type", source))
+        })?;
+        fs::copy(from.as_path(), to.as_path()).map_err(|source| {
+            crate::copy::Error::Io(turbopath::IoError::new("copy_file_with_type", source))
+        })?;
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::{path::Path, process::Command};
 
     use test_case::test_case;
     use turbopath::AbsoluteSystemPathBuf;
@@ -555,7 +543,8 @@ mod tests {
     use super::*;
 
     fn tmp_dir() -> Result<(tempfile::TempDir, AbsoluteSystemPathBuf), Error> {
-        let tmp_dir = tempfile::tempdir()?;
+        let tmp_dir = tempfile::tempdir()
+            .map_err(|source| crate::copy::Error::Io(turbopath::IoError::new("tmp_dir", source)))?;
         let dir = AbsoluteSystemPathBuf::try_from(tmp_dir.path())?;
         Ok((tmp_dir, dir))
     }
@@ -585,8 +574,9 @@ mod tests {
         let (_dst_tmp, dst_dir) = tmp_dir()?;
         let dst_file = dst_dir.join_component("dest");
 
-        // src exists, dst doesn't
-        src_file.create_with_contents("src")?;
+        src_file.create_with_contents("src").map_err(|source| {
+            crate::copy::Error::Io(turbopath::IoError::new("test_basic_copy_file", source))
+        })?;
 
         copy_file(&src_file, &dst_file)?;
         assert_file_matches(&src_file, &dst_file)?;
@@ -604,8 +594,11 @@ mod tests {
         let (_dst_tmp, dst_dir) = tmp_dir()?;
         let dst_file = dst_dir.join_component("dest");
 
-        // create symlink target
-        src_target.create_with_contents("target")?;
+        src_target
+            .create_with_contents("target")
+            .map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new("test_symlinks", source))
+            })?;
         src_symlink.symlink_to_file(src_target.as_path())?;
 
         copy_file(&src_symlink, &dst_file)?;
@@ -622,20 +615,34 @@ mod tests {
         let src_target = target_dir.join_component("target");
 
         let target_a = src_target.join_component("a");
-        target_a.ensure_dir()?;
-        target_a.create_with_contents("solid")?;
+        target_a.ensure_dir().map_err(|source| {
+            crate::copy::Error::Io(turbopath::IoError::new("test_symlink_to_dir", source))
+        })?;
+        target_a.create_with_contents("solid").map_err(|source| {
+            crate::copy::Error::Io(turbopath::IoError::new("test_symlink_to_dir", source))
+        })?;
 
         let (_dst_tmp, dst_dir) = tmp_dir()?;
         let dst_file = dst_dir.join_component("dest");
 
-        // create symlink target
         src_symlink.symlink_to_dir(src_target.as_path())?;
 
         copy_file(&src_symlink, &dst_file)?;
         assert_target_matches(&dst_file, &src_target)?;
 
-        let target = dst_file.read_link()?;
-        assert_eq!(target.read_dir()?.count(), 1);
+        let target = dst_file.read_link().map_err(|source| {
+            crate::copy::Error::Io(turbopath::IoError::new("test_symlink_to_dir", source))
+        })?;
+        assert_eq!(
+            target
+                .read_dir()
+                .map_err(|source| crate::copy::Error::Io(turbopath::IoError::new(
+                    "test_symlink_to_dir",
+                    source
+                )))?
+                .count(),
+            1
+        );
 
         Ok(())
     }
@@ -648,8 +655,9 @@ mod tests {
         let (_dst_tmp, dst_dir) = tmp_dir()?;
         let dst_file = dst_dir.join_component("dest");
 
-        // src exists, dst doesn't
-        src_file.create_with_contents("src")?;
+        src_file.create_with_contents("src").map_err(|source| {
+            crate::copy::Error::Io(turbopath::IoError::new("test_copy_file_with_perms", source))
+        })?;
         src_file.set_readonly()?;
 
         copy_file(&src_file, &dst_file)?;
@@ -660,32 +668,32 @@ mod tests {
 
     #[test]
     fn test_recursive_copy() -> Result<(), Error> {
-        // Directory layout:
-        //
-        // <src>/
-        //   b
-        //   child/
-        //     a
-        //     link -> ../b
-        //     broken -> missing
-        //     circle -> ../child
-        //     other -> ../sibling
-        //   sibling/
-        //     c
         let (_src_tmp, src_dir) = tmp_dir()?;
 
         let sibling_dir = src_dir.join_component("sibling");
         let c_path = sibling_dir.join_component("c");
-        c_path.ensure_dir()?;
-        c_path.create_with_contents("right here")?;
+        c_path.ensure_dir().map_err(|source| {
+            crate::copy::Error::Io(turbopath::IoError::new("test_recursive_copy", source))
+        })?;
+        c_path
+            .create_with_contents("right here")
+            .map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new("test_recursive_copy", source))
+            })?;
 
         let child_dir = src_dir.join_component("child");
         let a_path = child_dir.join_component("a");
-        a_path.ensure_dir()?;
-        a_path.create_with_contents("hello")?;
+        a_path.ensure_dir().map_err(|source| {
+            crate::copy::Error::Io(turbopath::IoError::new("test_recursive_copy", source))
+        })?;
+        a_path.create_with_contents("hello").map_err(|source| {
+            crate::copy::Error::Io(turbopath::IoError::new("test_recursive_copy", source))
+        })?;
 
         let b_path = src_dir.join_component("b");
-        b_path.create_with_contents("bFile")?;
+        b_path.create_with_contents("bFile").map_err(|source| {
+            crate::copy::Error::Io(turbopath::IoError::new("test_recursive_copy", source))
+        })?;
 
         let link_path = child_dir.join_component("link");
         link_path.symlink_to_file(["..", "b"].join(std::path::MAIN_SEPARATOR_STR))?;
@@ -703,7 +711,6 @@ mod tests {
 
         CopyPlan::unplanned(true, None).copy(&src_dir, &dst_dir)?;
 
-        // Ensure double copy doesn't error
         CopyPlan::unplanned(true, None).copy(&src_dir, &dst_dir)?;
 
         let dst_child_path = dst_dir.join_component("child");
@@ -723,16 +730,24 @@ mod tests {
         assert!(!dst_broken_path.as_path().exists());
 
         let dst_circle_path = dst_child_path.join_component("circle");
-        let dst_circle_metadata = fs::symlink_metadata(dst_circle_path)?;
+        let dst_circle_metadata = fs::symlink_metadata(dst_circle_path).map_err(|source| {
+            crate::copy::Error::Io(turbopath::IoError::new("test_recursive_copy", source))
+        })?;
         assert!(dst_circle_metadata.is_symlink());
 
-        let num_files = fs::read_dir(dst_child_path.as_path())?.count();
-        // We don't copy the broken symlink so there are only 4 entries
+        let num_files = fs::read_dir(dst_child_path.as_path())
+            .map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new("test_recursive_copy", source))
+            })?
+            .count();
         assert_eq!(num_files, 4);
 
         let dst_other_path = dst_child_path.join_component("other");
 
-        let dst_other_metadata = fs::symlink_metadata(dst_other_path.as_path())?;
+        let dst_other_metadata =
+            fs::symlink_metadata(dst_other_path.as_path()).map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new("test_recursive_copy", source))
+            })?;
         assert!(dst_other_metadata.is_symlink());
 
         let dst_c_path = dst_other_path.join_component("c");
@@ -745,35 +760,70 @@ mod tests {
     #[test_case(true)]
     #[test_case(false)]
     fn test_recursive_copy_gitignore(use_gitignore: bool) -> Result<(), Error> {
-        // Directory layout:
-        //
-        // <src>/
-        //   .gitignore
-        //   invisible.txt <- ignored
-        //   dist/ <- ignored
-        //     output.txt
-        //   child/
-        //     seen.txt
-        //     .hidden
         let (_src_tmp, src_dir) = tmp_dir()?;
         // Need to create this for `.gitignore` to be respected
-        src_dir.join_component(".git").create_dir_all()?;
+        src_dir
+            .join_component(".git")
+            .create_dir_all()
+            .map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new(
+                    "test_recursive_copy_gitignore",
+                    source,
+                ))
+            })?;
         src_dir
             .join_component(".gitignore")
-            .create_with_contents("invisible.txt\ndist/\n")?;
+            .create_with_contents("invisible.txt\ndist/\n")
+            .map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new(
+                    "test_recursive_copy_gitignore",
+                    source,
+                ))
+            })?;
         src_dir
             .join_component("invisible.txt")
-            .create_with_contents("not here")?;
+            .create_with_contents("not here")
+            .map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new(
+                    "test_recursive_copy_gitignore",
+                    source,
+                ))
+            })?;
         let output = src_dir.join_components(&["dist", "output.txt"]);
-        output.ensure_dir()?;
-        output.create_with_contents("hi!")?;
+        output.ensure_dir().map_err(|source| {
+            crate::copy::Error::Io(turbopath::IoError::new(
+                "test_recursive_copy_gitignore",
+                source,
+            ))
+        })?;
+        output.create_with_contents("hi!").map_err(|source| {
+            crate::copy::Error::Io(turbopath::IoError::new(
+                "test_recursive_copy_gitignore",
+                source,
+            ))
+        })?;
 
         let child = src_dir.join_component("child");
         let seen = child.join_component("seen.txt");
-        seen.ensure_dir()?;
-        seen.create_with_contents("here")?;
+        seen.ensure_dir().map_err(|source| {
+            crate::copy::Error::Io(turbopath::IoError::new(
+                "test_recursive_copy_gitignore",
+                source,
+            ))
+        })?;
+        seen.create_with_contents("here").map_err(|source| {
+            crate::copy::Error::Io(turbopath::IoError::new(
+                "test_recursive_copy_gitignore",
+                source,
+            ))
+        })?;
         let hidden = child.join_component(".hidden");
-        hidden.create_with_contents("polo")?;
+        hidden.create_with_contents("polo").map_err(|source| {
+            crate::copy::Error::Io(turbopath::IoError::new(
+                "test_recursive_copy_gitignore",
+                source,
+            ))
+        })?;
 
         let (_dst_tmp, dst_dir) = tmp_dir()?;
         CopyPlan::unplanned(use_gitignore, None).copy(&src_dir, &dst_dir)?;
@@ -795,39 +845,129 @@ mod tests {
     #[test_case(false)]
     fn test_recursive_copy_respects_repo_gitignore(use_gitignore: bool) -> Result<(), Error> {
         let (_root_tmp, root) = tmp_dir()?;
-        root.join_component(".git").create_dir_all()?;
+        root.join_component(".git")
+            .create_dir_all()
+            .map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new(
+                    "test_recursive_copy_respects_repo_gitignore",
+                    source,
+                ))
+            })?;
         root.join_component(".gitignore")
-            .create_with_contents("node_modules\n/apps/web/coverage\n*.log\n")?;
+            .create_with_contents("node_modules\n/apps/web/coverage\n*.log\n")
+            .map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new(
+                    "test_recursive_copy_respects_repo_gitignore",
+                    source,
+                ))
+            })?;
 
         let web = root.join_components(&["apps", "web"]);
-        web.create_dir_all()?;
+        web.create_dir_all().map_err(|source| {
+            crate::copy::Error::Io(turbopath::IoError::new(
+                "test_recursive_copy_respects_repo_gitignore",
+                source,
+            ))
+        })?;
         web.join_component("package.json")
-            .create_with_contents("{}")?;
+            .create_with_contents("{}")
+            .map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new(
+                    "test_recursive_copy_respects_repo_gitignore",
+                    source,
+                ))
+            })?;
 
         let node_modules = web.join_components(&["node_modules", "dep", "index.js"]);
-        node_modules.ensure_dir()?;
-        node_modules.create_with_contents("dep")?;
+        node_modules.ensure_dir().map_err(|source| {
+            crate::copy::Error::Io(turbopath::IoError::new(
+                "test_recursive_copy_respects_repo_gitignore",
+                source,
+            ))
+        })?;
+        node_modules.create_with_contents("dep").map_err(|source| {
+            crate::copy::Error::Io(turbopath::IoError::new(
+                "test_recursive_copy_respects_repo_gitignore",
+                source,
+            ))
+        })?;
 
         let coverage = web.join_components(&["coverage", "report.txt"]);
-        coverage.ensure_dir()?;
-        coverage.create_with_contents("report")?;
+        coverage.ensure_dir().map_err(|source| {
+            crate::copy::Error::Io(turbopath::IoError::new(
+                "test_recursive_copy_respects_repo_gitignore",
+                source,
+            ))
+        })?;
+        coverage.create_with_contents("report").map_err(|source| {
+            crate::copy::Error::Io(turbopath::IoError::new(
+                "test_recursive_copy_respects_repo_gitignore",
+                source,
+            ))
+        })?;
 
         let nested_coverage = web.join_components(&["src", "api", "coverage", "keep.js"]);
-        nested_coverage.ensure_dir()?;
-        nested_coverage.create_with_contents("keep")?;
+        nested_coverage.ensure_dir().map_err(|source| {
+            crate::copy::Error::Io(turbopath::IoError::new(
+                "test_recursive_copy_respects_repo_gitignore",
+                source,
+            ))
+        })?;
+        nested_coverage
+            .create_with_contents("keep")
+            .map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new(
+                    "test_recursive_copy_respects_repo_gitignore",
+                    source,
+                ))
+            })?;
 
         web.join_components(&["src", "api", ".gitignore"])
-            .create_with_contents("ignored.js\n")?;
+            .create_with_contents("ignored.js\n")
+            .map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new(
+                    "test_recursive_copy_respects_repo_gitignore",
+                    source,
+                ))
+            })?;
         web.join_components(&["src", "api", "ignored.js"])
-            .create_with_contents("ignored")?;
+            .create_with_contents("ignored")
+            .map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new(
+                    "test_recursive_copy_respects_repo_gitignore",
+                    source,
+                ))
+            })?;
 
         let keep_log = web.join_components(&["logs", "keep.log"]);
-        keep_log.ensure_dir()?;
+        keep_log.ensure_dir().map_err(|source| {
+            crate::copy::Error::Io(turbopath::IoError::new(
+                "test_recursive_copy_respects_repo_gitignore",
+                source,
+            ))
+        })?;
         web.join_components(&["logs", ".gitignore"])
-            .create_with_contents("!keep.log\n")?;
-        keep_log.create_with_contents("keep")?;
+            .create_with_contents("!keep.log\n")
+            .map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new(
+                    "test_recursive_copy_respects_repo_gitignore",
+                    source,
+                ))
+            })?;
+        keep_log.create_with_contents("keep").map_err(|source| {
+            crate::copy::Error::Io(turbopath::IoError::new(
+                "test_recursive_copy_respects_repo_gitignore",
+                source,
+            ))
+        })?;
         web.join_components(&["logs", "drop.log"])
-            .create_with_contents("drop")?;
+            .create_with_contents("drop")
+            .map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new(
+                    "test_recursive_copy_respects_repo_gitignore",
+                    source,
+                ))
+            })?;
 
         let (_dst_tmp, dst_dir) = tmp_dir()?;
         CopyPlan::unplanned(use_gitignore, Some(&root)).copy(&web, &dst_dir)?;
@@ -866,37 +1006,67 @@ mod tests {
         Ok(())
     }
 
-    /// A repository whose ignore rules exercise every place the walk root
-    /// matters: a root ignore file, a package-level ignore file, a negation
-    /// that only the nearest ignore file can express, and an anchored root
-    /// pattern that must not match the same relative path in another package.
     fn ignore_fixture() -> Result<(tempfile::TempDir, AbsoluteSystemPathBuf), Error> {
         let (tmp, root) = tmp_dir()?;
-        root.join_component(".git").create_dir_all()?;
+        root.join_component(".git")
+            .create_dir_all()
+            .map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new("ignore_fixture", source))
+            })?;
         root.join_component(".gitignore")
-            .create_with_contents("node_modules\n/apps/web/coverage\n*.log\n")?;
+            .create_with_contents("node_modules\n/apps/web/coverage\n*.log\n")
+            .map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new("ignore_fixture", source))
+            })?;
 
         for package in fixture_packages() {
             let dir = root.join_components(&package);
-            dir.create_dir_all()?;
+            dir.create_dir_all().map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new("ignore_fixture", source))
+            })?;
             dir.join_component("package.json")
-                .create_with_contents("{}")?;
+                .create_with_contents("{}")
+                .map_err(|source| {
+                    crate::copy::Error::Io(turbopath::IoError::new("ignore_fixture", source))
+                })?;
             let source = dir.join_components(&["src", "index.ts"]);
-            source.ensure_dir()?;
-            source.create_with_contents("export {}")?;
+            source.ensure_dir().map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new("ignore_fixture", source))
+            })?;
+            source.create_with_contents("export {}").map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new("ignore_fixture", source))
+            })?;
             let dep = dir.join_components(&["node_modules", "dep", "index.js"]);
-            dep.ensure_dir()?;
-            dep.create_with_contents("dep")?;
+            dep.ensure_dir().map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new("ignore_fixture", source))
+            })?;
+            dep.create_with_contents("dep").map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new("ignore_fixture", source))
+            })?;
             let coverage = dir.join_components(&["coverage", "report.txt"]);
-            coverage.ensure_dir()?;
-            coverage.create_with_contents("report")?;
+            coverage.ensure_dir().map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new("ignore_fixture", source))
+            })?;
+            coverage.create_with_contents("report").map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new("ignore_fixture", source))
+            })?;
             let keep = dir.join_components(&["logs", "keep.log"]);
-            keep.ensure_dir()?;
-            keep.create_with_contents("keep")?;
+            keep.ensure_dir().map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new("ignore_fixture", source))
+            })?;
+            keep.create_with_contents("keep").map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new("ignore_fixture", source))
+            })?;
             dir.join_components(&["logs", ".gitignore"])
-                .create_with_contents("!keep.log\n")?;
+                .create_with_contents("!keep.log\n")
+                .map_err(|source| {
+                    crate::copy::Error::Io(turbopath::IoError::new("ignore_fixture", source))
+                })?;
             dir.join_components(&["logs", "drop.log"])
-                .create_with_contents("drop")?;
+                .create_with_contents("drop")
+                .map_err(|source| {
+                    crate::copy::Error::Io(turbopath::IoError::new("ignore_fixture", source))
+                })?;
         }
 
         Ok((tmp, root))
@@ -906,18 +1076,27 @@ mod tests {
         [["apps", "web"], ["apps", "docs"], ["packages", "ui"]]
     }
 
-    /// Every path under `dir`, relative to it, sorted.
     fn listing(dir: &AbsoluteSystemPath) -> Result<Vec<String>, Error> {
         fn collect(
             base: &AbsoluteSystemPath,
             dir: &AbsoluteSystemPath,
             paths: &mut Vec<String>,
         ) -> Result<(), Error> {
-            for entry in fs::read_dir(dir.as_path())? {
-                let entry = entry?;
+            for entry in fs::read_dir(dir.as_path()).map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new("collect", source))
+            })? {
+                let entry = entry.map_err(|source| {
+                    crate::copy::Error::Io(turbopath::IoError::new("collect", source))
+                })?;
                 let path = AbsoluteSystemPathBuf::try_from(entry.path().as_path())?;
                 paths.push(AnchoredSystemPathBuf::new(base, &path)?.to_string());
-                if entry.file_type()?.is_dir() {
+                if entry
+                    .file_type()
+                    .map_err(|source| {
+                        crate::copy::Error::Io(turbopath::IoError::new("collect", source))
+                    })?
+                    .is_dir()
+                {
                     collect(base, &path, paths)?;
                 }
             }
@@ -977,15 +1156,11 @@ mod tests {
 
         for dst in [&web_dst, &docs_dst] {
             assert!(dst.join_components(&["src", "index.ts"]).exists());
-            // `node_modules` from the root ignore file
             assert!(!dst.join_component("node_modules").exists());
-            // `*.log` from the root ignore file, and the nearer negation of it
             assert!(dst.join_components(&["logs", "keep.log"]).exists());
             assert!(!dst.join_components(&["logs", "drop.log"]).exists());
         }
 
-        // `/apps/web/coverage` is anchored at the root, so it must not take
-        // the identically named directory in another package with it.
         assert!(
             !web_dst
                 .join_components(&["coverage", "report.txt"])
@@ -1003,7 +1178,14 @@ mod tests {
     #[test]
     fn test_copy_plan_honors_ignore_files_without_git_metadata() -> Result<(), Error> {
         let (_root_tmp, root) = ignore_fixture()?;
-        root.join_component(".git").remove_dir_all()?;
+        root.join_component(".git")
+            .remove_dir_all()
+            .map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new(
+                    "test_copy_plan_honors_ignore_files_without_git_metadata",
+                    source,
+                ))
+            })?;
         let web = root.join_components(&["apps", "web"]);
 
         let plan = CopyPlan::new([web.as_ref()], true, Some(&root))?;
@@ -1022,7 +1204,6 @@ mod tests {
         let web = root.join_components(&["apps", "web"]);
         let ui = root.join_components(&["packages", "ui"]);
 
-        // Only `web` is planned; `ui` has to fall back to its own walk.
         let plan = CopyPlan::new([web.as_ref()], true, Some(&root))?;
 
         let (_ui_tmp, planned_dst) = tmp_dir()?;
@@ -1041,10 +1222,21 @@ mod tests {
         let (_root_tmp, root) = ignore_fixture()?;
         let web = root.join_components(&["apps", "web"]);
         let nested = web.join_components(&["nested", "pkg"]);
-        nested.create_dir_all()?;
+        nested.create_dir_all().map_err(|source| {
+            crate::copy::Error::Io(turbopath::IoError::new(
+                "test_copy_plan_copies_nested_packages_into_both_sources",
+                source,
+            ))
+        })?;
         nested
             .join_component("package.json")
-            .create_with_contents("{}")?;
+            .create_with_contents("{}")
+            .map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new(
+                    "test_copy_plan_copies_nested_packages_into_both_sources",
+                    source,
+                ))
+            })?;
 
         let plan = CopyPlan::new([web.as_ref(), nested.as_ref()], true, Some(&root))?;
 
@@ -1063,14 +1255,128 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn test_copy_plan_uses_shared_git_ignore_rules() -> Result<(), Error> {
+        let (_root_tmp, root) = tmp_dir()?;
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(root.as_std_path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+
+        let excludes = root.join_component("global-excludes");
+        excludes
+            .create_with_contents("global-excluded.txt\n")
+            .map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new(
+                    "test_copy_plan_uses_shared_git_ignore_rules",
+                    source,
+                ))
+            })?;
+        git(&[
+            "config",
+            "core.excludesFile",
+            excludes.as_std_path().to_str().unwrap(),
+        ]);
+        root.join_components(&[".git", "info", "exclude"])
+            .create_with_contents("info-excluded.txt\n")
+            .map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new(
+                    "test_copy_plan_uses_shared_git_ignore_rules",
+                    source,
+                ))
+            })?;
+        root.join_component(".gitignore")
+            .create_with_contents("gitignored.txt\n")
+            .map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new(
+                    "test_copy_plan_uses_shared_git_ignore_rules",
+                    source,
+                ))
+            })?;
+
+        let web = root.join_components(&["apps", "web"]);
+        web.create_dir_all().map_err(|source| {
+            crate::copy::Error::Io(turbopath::IoError::new(
+                "test_copy_plan_uses_shared_git_ignore_rules",
+                source,
+            ))
+        })?;
+        web.join_component("package.json")
+            .create_with_contents("{}")
+            .map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new(
+                    "test_copy_plan_uses_shared_git_ignore_rules",
+                    source,
+                ))
+            })?;
+        web.join_component("keep.txt")
+            .create_with_contents("keep")
+            .map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new(
+                    "test_copy_plan_uses_shared_git_ignore_rules",
+                    source,
+                ))
+            })?;
+        web.join_component(".ignore")
+            .create_with_contents("keep.txt\nignore-only.txt\n")
+            .map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new(
+                    "test_copy_plan_uses_shared_git_ignore_rules",
+                    source,
+                ))
+            })?;
+        web.join_component("ignore-only.txt")
+            .create_with_contents("keep")
+            .map_err(|source| {
+                crate::copy::Error::Io(turbopath::IoError::new(
+                    "test_copy_plan_uses_shared_git_ignore_rules",
+                    source,
+                ))
+            })?;
+        for ignored in ["gitignored.txt", "info-excluded.txt", "global-excluded.txt"] {
+            web.join_component(ignored)
+                .create_with_contents("drop")
+                .map_err(|source| {
+                    crate::copy::Error::Io(turbopath::IoError::new(
+                        "test_copy_plan_uses_shared_git_ignore_rules",
+                        source,
+                    ))
+                })?;
+        }
+
+        let (_dst_tmp, dst_dir) = tmp_dir()?;
+        CopyPlan::unplanned(true, Some(&root)).copy(&web, &dst_dir)?;
+
+        assert!(dst_dir.join_component("keep.txt").exists());
+        assert!(dst_dir.join_component("ignore-only.txt").exists());
+        for ignored in ["gitignored.txt", "info-excluded.txt", "global-excluded.txt"] {
+            assert!(
+                !dst_dir.join_component(ignored).exists(),
+                "{ignored} should be ignored"
+            );
+        }
+
+        Ok(())
+    }
+
     fn assert_file_matches(
         a: impl AsRef<AbsoluteSystemPath>,
         b: impl AsRef<AbsoluteSystemPath>,
     ) -> Result<(), Error> {
         let a = a.as_ref();
         let b = b.as_ref();
-        let a_contents = fs::read_to_string(a.as_path())?;
-        let b_contents = fs::read_to_string(b.as_path())?;
+        let a_contents = fs::read_to_string(a.as_path()).map_err(|source| {
+            crate::copy::Error::Io(turbopath::IoError::new("assert_file_matches", source))
+        })?;
+        let b_contents = fs::read_to_string(b.as_path()).map_err(|source| {
+            crate::copy::Error::Io(turbopath::IoError::new("assert_file_matches", source))
+        })?;
         assert_eq!(a_contents, b_contents);
         Ok(())
     }
@@ -1080,7 +1386,9 @@ mod tests {
         expected: impl AsRef<Path>,
     ) -> Result<(), Error> {
         let link = link.as_ref();
-        let path = link.read_link()?;
+        let path = link.read_link().map_err(|source| {
+            crate::copy::Error::Io(turbopath::IoError::new("assert_target_matches", source))
+        })?;
         assert_eq!(path.as_path(), expected.as_ref());
         Ok(())
     }

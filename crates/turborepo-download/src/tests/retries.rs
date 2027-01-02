@@ -1,4 +1,4 @@
-use super::{redirects::redirect, *};
+use super::*;
 
 fn status(code: u16) -> String {
     format!("HTTP/1.1 {code} Status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -15,7 +15,7 @@ async fn an_expired_redirect_is_asked_for_again_at_the_first_url() -> TestResult
     // What a GitHub release download does when `github.com` hands out a
     // redirect that its CDN no longer accepts, and then a fresh one.
     let target = Fixture::sequence(&[&status(618), OK]).await?;
-    let source = Fixture::new(&redirect(302, &target.url()), "", Duration::ZERO).await?;
+    let source = Fixture::new(&redirect_response(302, &target.url()), "", Duration::ZERO).await?;
     let artifact = source
         .client()?
         .with_https_redirects()
@@ -26,7 +26,6 @@ async fn an_expired_redirect_is_asked_for_again_at_the_first_url() -> TestResult
         )
         .await?;
     assert_eq!(artifact.as_bytes(), b"abc");
-    // Asking the target again would only repeat the redirect that expired.
     assert_eq!((source.hits(), target.hits()), (2, 2));
     Ok(())
 }
@@ -34,18 +33,33 @@ async fn an_expired_redirect_is_asked_for_again_at_the_first_url() -> TestResult
 #[tokio::test]
 async fn only_a_status_that_a_new_request_can_clear_is_retried() -> TestResult {
     for code in [408, 500, 502, 503, 504, 618] {
-        let fixture = Fixture::sequence(&[&status(code), OK]).await?;
-        let result = fixture
-            .client()?
-            .read_metadata(&fixture.url(), roomy(3)?)
-            .await;
-        assert_eq!(result, Ok(b"abc".to_vec()), "status {code}");
-        assert_eq!(fixture.hits(), 2, "status {code}");
+        assert!(transient(StatusCode::from_u16(code)?), "status {code}");
+    }
+    for code in [200, 302, 400, 403, 404, 407, 429] {
+        assert!(!transient(StatusCode::from_u16(code)?), "status {code}");
+    }
+    let mut handles = Vec::new();
+    for code in [408, 500, 502, 503, 504, 618] {
+        handles.push(tokio::spawn(async move {
+            let fixture = Fixture::sequence(&[&status(code), OK])
+                .await
+                .map_err(|e| e.to_string())?;
+            let result = fixture
+                .client()
+                .map_err(|e| e.to_string())?
+                .read_metadata(&fixture.url(), roomy(3).map_err(|e| e.to_string())?)
+                .await;
+            assert_eq!(result, Ok(b"abc".to_vec()), "status {code}");
+            assert_eq!(fixture.hits(), 2, "status {code}");
+            Ok::<_, String>(())
+        }));
+    }
+    for handle in handles {
+        handle.await??;
     }
     let final_statuses = [
         (400, Error::HttpStatus(400)),
         (403, Error::HttpStatus(403)),
-        // `download_unpinned` callers read this one as "no such artifact".
         (404, Error::HttpStatus(404)),
         (407, Error::ProxyAuthenticationRequired),
         (429, Error::HttpStatus(429)),
@@ -77,13 +91,11 @@ async fn a_status_that_does_not_clear_is_reported_after_the_last_attempt() -> Te
 #[tokio::test]
 async fn a_retry_that_cannot_start_inside_the_time_limit_is_not_made() -> TestResult {
     let fixture = Fixture::sequence(&[&status(503), OK]).await?;
-    // Shorter than the first pause, so the retry would begin after the limit.
     let limits = Limits::new(3, Duration::from_millis(100))?;
     let result = fixture
         .client()?
         .read_metadata(&fixture.url(), limits)
         .await;
-    // The status, and not a timeout: the status is why the download failed.
     assert_eq!(result, Err(Error::HttpStatus(503)));
     assert_eq!(fixture.hits(), 1);
     Ok(())

@@ -3,36 +3,36 @@
 //! The command is gated by `TURBO_EXPERIMENTAL_TRACE`, read here, directly
 //! from the environment. Without it, `turbo trace ...` is parsed as `turbo run
 //! trace ...` (`Args::new`), as before the command existed, so a task named
-//! `trace` still runs. It is not a configuration key, not in `TURBO_MAPPING`
-//! and not a task-hash input.
+//! `trace` still runs. It is not a configuration key, not a configuration
+//! environment variable, and not a task-hash input.
 #![allow(clippy::disallowed_methods)]
 
-use std::{env, io::Write, time::Instant};
+use std::{env, io::Write};
 
 use serde::Serialize;
 use turbopath::AbsoluteSystemPathBuf;
 use turborepo_run::builder::RunBuilder;
-use turborepo_signals::{SignalHandler, listeners::get_signal};
 use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_trace::{
-    AffectedRequest, AffectedTest, AffectedTests, Changes, LintRequest, Packages, Repo,
-    UncoveredTask, WhyRequest, transport,
+    AffectedRequest, AffectedTest, AffectedTests, Changes, Framework, LintRequest, Packages, Repo,
+    Session, UncoveredTask, WhyRequest,
 };
 
 use crate::{
-    cli::{self, Args, TraceAffectedArgs, TraceCommand, TraceWhyArgs},
-    commands::{CommandBase, exec},
+    cli::{self, Args, CliCommand, TraceAffectedArgs, TraceCommand, TraceWhyArgs},
+    commands::{RunCtx, exec},
 };
 
 /// The environment variable that enables `turbo trace`.
-pub const GATE_ENV_VAR: &str = "TURBO_EXPERIMENTAL_TRACE";
+pub(crate) const GATE_ENV_VAR: &str = "TURBO_EXPERIMENTAL_TRACE";
 
 /// What the command prints, to stderr, when the gate is off.
-pub const GATE_MESSAGE: &str = "`turbo trace` is experimental: set TURBO_EXPERIMENTAL_TRACE=1";
+pub(crate) const GATE_MESSAGE: &str =
+    "`turbo trace` is experimental: set TURBO_EXPERIMENTAL_TRACE=1";
 
 /// Whether `turbo trace` is enabled: `TURBO_EXPERIMENTAL_TRACE` is `1` or
 /// `true` (any case). Every other value, the empty one included, is off.
-pub fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     env::var(GATE_ENV_VAR).is_ok_and(|value| gate_value_enables(&value))
 }
 
@@ -42,7 +42,7 @@ fn gate_value_enables(value: &str) -> bool {
 
 /// The gate check `cli::run` performs first: `Some(exit code)` when the gate
 /// is off and the command must stop.
-pub fn refuse_unless_enabled() -> Option<i32> {
+pub(crate) fn refuse_unless_enabled() -> Option<i32> {
     if enabled() {
         None
     } else {
@@ -144,7 +144,7 @@ fn affected_request(
     packages: Option<Vec<String>>,
     scm_base: Option<&str>,
     scm_head: Option<&str>,
-) -> AffectedRequest {
+) -> Result<AffectedRequest, turborepo_trace::Error> {
     let changes = if args.changed.is_empty() {
         Changes::Scm {
             base: args.base.clone().or_else(|| scm_base.map(str::to_owned)),
@@ -153,17 +153,27 @@ fn affected_request(
     } else {
         Changes::Files(args.changed.clone())
     };
-    AffectedRequest {
+    let tests = args
+        .tests
+        .iter()
+        .map(|t| t.parse::<Framework>())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(turborepo_trace::Error::InvalidRequest)?;
+    Ok(AffectedRequest {
         changes,
-        tests: args.tests.clone(),
+        tests,
         strict: args.strict,
         packages,
-    }
+    })
 }
 
 /// The request of `turbo trace why`: its changes are read as those of
 /// `affected` (`--base`, `--head`, `--changed`, the same configuration).
-fn why_request(args: &TraceWhyArgs, scm_base: Option<&str>, scm_head: Option<&str>) -> WhyRequest {
+fn why_request(
+    args: &TraceWhyArgs,
+    scm_base: Option<&str>,
+    scm_head: Option<&str>,
+) -> Result<WhyRequest, turborepo_trace::Error> {
     let changes = TraceAffectedArgs {
         base: args.base.clone(),
         head: args.head.clone(),
@@ -172,42 +182,48 @@ fn why_request(args: &TraceWhyArgs, scm_base: Option<&str>, scm_head: Option<&st
         strict: args.strict,
         ..Default::default()
     };
-    WhyRequest {
+    Ok(WhyRequest {
         test: args.test.clone(),
         file: args.file.clone(),
-        affected: affected_request(&changes, None, scm_base, scm_head),
+        affected: affected_request(&changes, None, scm_base, scm_head)?,
         summary: args.summary,
         top: args.top,
         json: args.json,
-    }
+    })
 }
 
 /// Runs `turbo trace <command>` after the gate. With `affected --exit-code`
 /// every error becomes exit code 2 (turbo's `--exit-code` contract).
-pub async fn run(
-    base: CommandBase,
-    args: &Args,
-    telemetry: CommandEventBuilder,
-    command: Option<TraceCommand>,
-) -> Result<i32, cli::Error> {
-    let exit_code_contract = matches!(
-        &command,
-        Some(TraceCommand::Affected(TraceAffectedArgs {
-            exit_code: true,
-            ..
-        }))
-    );
-    match run_inner(base, args, telemetry, command).await {
-        Err(error) if exit_code_contract => {
-            turborepo_stdio::stderrln!("{:?}", miette::Report::new(error));
-            Ok(2)
+pub(crate) struct Trace<'a> {
+    pub command: Option<TraceCommand>,
+    pub args: &'a Args,
+}
+
+impl CliCommand for Trace<'_> {
+    type Context = RunCtx;
+    const NAME: &'static str = "trace";
+
+    async fn run(self, base: RunCtx, telemetry: CommandEventBuilder) -> Result<i32, cli::Error> {
+        let Trace { command, args } = self;
+        let exit_code_contract = matches!(
+            &command,
+            Some(TraceCommand::Affected(TraceAffectedArgs {
+                exit_code: true,
+                ..
+            }))
+        );
+        match run_inner(base, args, telemetry, command).await {
+            Err(error) if exit_code_contract => {
+                turborepo_stdio::stderrln!("{:?}", miette::Report::new(error));
+                Ok(2)
+            }
+            result => result,
         }
-        result => result,
     }
 }
 
 async fn run_inner(
-    base: CommandBase,
+    base: RunCtx,
     args: &Args,
     telemetry: CommandEventBuilder,
     command: Option<TraceCommand>,
@@ -221,35 +237,25 @@ async fn run_inner(
         )
         .into());
     };
-    // Relative paths in the arguments are relative to where the user invoked
-    // turbo (or `--cwd`), as for `turbo exec`.
     let cwd: AbsoluteSystemPathBuf = exec::invocation_cwd(args, |key| env::var_os(key))?;
 
-    let signal = get_signal()?;
-    let handler = SignalHandler::new(signal);
     let filtered = matches!(&command, TraceCommand::Affected(a) if !a.filter.is_empty());
     let scm_base = base.opts.scm_base().map(str::to_owned);
     let scm_head = base.opts.scm_head().map(str::to_owned);
 
-    // `affected` reads its changes through turbo's SCM layer once the run is
-    // built: the same queries start now, while turbo builds its package graph.
     let prefetch = match &command {
         TraceCommand::Affected(args) => turborepo_trace::prefetch_requests(
             &base.repo_root,
-            &affected_request(args, None, scm_base.as_deref(), scm_head.as_deref()).changes,
+            &affected_request(args, None, scm_base.as_deref(), scm_head.as_deref())?.changes,
         ),
         TraceCommand::Why(args) if args.file.is_none() => turborepo_trace::prefetch_requests(
             &base.repo_root,
-            &why_request(args, scm_base.as_deref(), scm_head.as_deref())
+            &why_request(args, scm_base.as_deref(), scm_head.as_deref())?
                 .affected
                 .changes,
         ),
         _ => Vec::new(),
     };
-    // The trace needs turbo's package graph, SCM and cache, not its task graph
-    // and not the file hashes: no task is run or hashed. A `--filter` that
-    // selects by task (a tag, `filterUsingTasks`) is the exception: its
-    // packages come from the task graph, as for `turbo ls`.
     let builder = RunBuilder::new(base.discovery_builder_input()?, None)?
         .skip_repo_index_and_scm_state()
         .do_not_validate_engine()
@@ -259,23 +265,14 @@ async fn run_inner(
     } else {
         builder
     };
-    let (run, _analytics) = builder.build(&handler, telemetry).await?;
+    let (run, cache_handle) = builder.plan_with_cache(telemetry).await?;
 
-    // What the library needs of the run. The run itself (the package graph,
-    // the lockfile, the task graph) is dropped before the trace's heavy phase;
-    // the cache stays for the graph's transport.
     let root = run.repo_root().to_owned();
     let packages = Packages::new(run.pkg_dep_graph());
     let scm = run.scm().clone();
-    let run_cache = run.run_cache().clone();
-    let cache_config = run.opts().cache_opts.cache;
-    let cache_dir =
-        AbsoluteSystemPathBuf::from_unknown(&root, run.opts().cache_opts.cache_dir.clone());
-    let cache_max_age = run.opts().cache_opts.cache_max_age;
-    let cache_max_size = run.opts().cache_opts.cache_max_size;
+    let cache_opts = run.opts().cache_opts.clone();
+    let cache_dir = AbsoluteSystemPathBuf::from_unknown(&root, cache_opts.cache_dir.clone());
     let root_turbo_json = run.opts().repo_opts.root_turbo_json_path.clone();
-    // `--filter` narrows the output only: selection always sees the whole
-    // repository.
     let filtered_packages = filtered.then(|| {
         let mut names: Vec<String> = run
             .filtered_pkgs()
@@ -295,98 +292,75 @@ async fn run_inner(
         cache_dir: &cache_dir,
     };
 
-    // `affected` starts from the graph of a nearby commit in turbo's cache when
-    // the repository has none, and CI puts the graph it built back
-    // (`turborepo_trace::transport`). Neither can fail the command.
-    let cache = run_cache.async_cache();
-    let transport = match &command {
+    let session = Session::new(repo).with_cache(cache_handle.async_cache(), &cache_opts);
+    let changes = match &command {
         TraceCommand::Affected(args) => {
-            Some(affected_request(args, None, scm_base.as_deref(), scm_head.as_deref()).changes)
+            Some(affected_request(args, None, scm_base.as_deref(), scm_head.as_deref())?.changes)
         }
         _ => None,
     };
-    if let Some(changes) = &transport
-        && (cache_config.local.read || cache_config.remote.read)
-    {
-        let candidates = transport::candidates(&root, &scm, changes);
-        match transport::restore(&root, cache, &candidates).await {
-            Ok(Some(restored)) => turborepo_stdio::stderrln!("turbo trace: {restored}"),
-            Ok(None) => {}
-            Err(error) => {
-                turborepo_stdio::stderrln!("turbo trace: {error}; building the graph from scratch")
-            }
-        }
-    }
-    let started = Instant::now();
 
     // The library is synchronous and CPU-bound (rayon inside). It borrows what
     // was taken from the run, so it runs in place on this worker, which tokio
     // replaces meanwhile.
-    let code = turborepo_rayon_compat::block_in_place(|| -> Result<i32, cli::Error> {
-        let mut out = turborepo_stdio::stdout().lock();
-        match command {
-            TraceCommand::Affected(args) => {
-                let request = affected_request(
-                    &args,
-                    filtered_packages,
-                    scm_base.as_deref(),
-                    scm_head.as_deref(),
-                );
-                if !args.explain.is_empty() {
-                    turborepo_trace::explain(&repo, &request, &args.explain, &mut out)?;
-                    out.flush().map_err(turborepo_trace::Error::Io)?;
-                    return Ok(0);
+    let code = session
+        .select(changes.as_ref(), |session| -> Result<i32, cli::Error> {
+            let mut out = turborepo_stdio::stdout().lock();
+            match command {
+                TraceCommand::Affected(args) => {
+                    let request = affected_request(
+                        &args,
+                        filtered_packages,
+                        scm_base.as_deref(),
+                        scm_head.as_deref(),
+                    )?;
+                    if !args.explain.is_empty() {
+                        session.explain(&request, &args.explain, &mut out)?;
+                        out.flush().map_err(|source| turborepo_trace::Error::Io {
+                            operation: "trace_command",
+                            source,
+                        })?;
+                        return Ok(0);
+                    }
+                    let tests = session.affected(&request)?;
+                    let rendered = if args.json {
+                        affected_json(&tests)?
+                    } else if args.for_runners {
+                        runners_json(&tests)?
+                    } else {
+                        turborepo_stdio::stderr!("{}", uncovered_text(&tests));
+                        affected_text(&tests)
+                    };
+                    out.write_all(rendered.as_bytes())
+                        .and_then(|()| out.flush())
+                        .map_err(|source| turborepo_trace::Error::Io {
+                            operation: "trace_command",
+                            source,
+                        })?;
+                    Ok(if args.exit_code { tests.exit_code() } else { 0 })
                 }
-                let tests = turborepo_trace::affected(&repo, &request)?;
-                let rendered = if args.json {
-                    affected_json(&tests)?
-                } else if args.for_runners {
-                    runners_json(&tests)?
-                } else {
-                    turborepo_stdio::stderr!("{}", uncovered_text(&tests));
-                    affected_text(&tests)
-                };
-                out.write_all(rendered.as_bytes())
-                    .and_then(|()| out.flush())
-                    .map_err(turborepo_trace::Error::Io)?;
-                Ok(if args.exit_code { tests.exit_code() } else { 0 })
+                TraceCommand::Why(args) => {
+                    let code = session.why(
+                        &why_request(&args, scm_base.as_deref(), scm_head.as_deref())?,
+                        &mut out,
+                    )?;
+                    out.flush().map_err(|source| turborepo_trace::Error::Io {
+                        operation: "trace_command",
+                        source,
+                    })?;
+                    Ok(code)
+                }
+                TraceCommand::Lint { json } => {
+                    let code = session.lint(&LintRequest { json }, &mut out)?;
+                    out.flush().map_err(|source| turborepo_trace::Error::Io {
+                        operation: "trace_command",
+                        source,
+                    })?;
+                    Ok(code)
+                }
             }
-            TraceCommand::Why(args) => {
-                let code = turborepo_trace::why(
-                    &repo,
-                    &why_request(&args, scm_base.as_deref(), scm_head.as_deref()),
-                    &mut out,
-                )?;
-                out.flush().map_err(turborepo_trace::Error::Io)?;
-                Ok(code)
-            }
-            TraceCommand::Lint { json } => {
-                let code = turborepo_trace::lint(&repo, &LintRequest { json }, &mut out)?;
-                out.flush().map_err(turborepo_trace::Error::Io)?;
-                Ok(code)
-            }
-        }
-    })?;
-    if transport.is_some()
-        && (cache_config.local.write || cache_config.remote.write)
-        && transport::should_save()
-        && let Some(sha) = transport::head(&root)
-    {
-        let duration = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        match transport::save(&root, cache, &sha, duration).await {
-            Ok(true) => {
-                turborepo_stdio::stderrln!("turbo trace: put the graph of {sha} into the cache")
-            }
-            Ok(false) => {}
-            Err(error) => turborepo_stdio::stderrln!("turbo trace: {error}"),
-        }
-    }
-    // The graph directory follows `cacheMaxAge` and `cacheMaxSize` as the task
-    // cache does: the store is cleaned (`gc`) and the limits are applied to the
-    // rest. A store that holds exactly the snapshot costs nothing.
-    if cache_max_age.is_some() || cache_max_size.is_some() {
-        turborepo_trace::evict_graph(root.as_std_path(), cache_max_age, cache_max_size);
-    }
+        })
+        .await?;
     Ok(code)
 }
 
@@ -399,8 +373,9 @@ mod tests {
     #[test]
     fn affected_request_takes_resolved_refs_and_flags_override() {
         let args = TraceAffectedArgs::default();
-        let Changes::Scm { base, head } =
-            affected_request(&args, None, Some("main"), Some("HEAD")).changes
+        let Changes::Scm { base, head } = affected_request(&args, None, Some("main"), Some("HEAD"))
+            .unwrap()
+            .changes
         else {
             panic!("expected the repository refs to select by SCM changes");
         };
@@ -412,13 +387,34 @@ mod tests {
             head: Some("feature".into()),
             ..Default::default()
         };
-        let Changes::Scm { base, head } =
-            affected_request(&args, None, Some("main"), Some("HEAD")).changes
+        let Changes::Scm { base, head } = affected_request(&args, None, Some("main"), Some("HEAD"))
+            .unwrap()
+            .changes
         else {
             panic!("expected the flags to select by SCM changes");
         };
         assert_eq!(base.as_deref(), Some("origin/main"));
         assert_eq!(head.as_deref(), Some("feature"));
+    }
+
+    #[test]
+    fn affected_request_parses_frameworks() {
+        let args = TraceAffectedArgs {
+            tests: vec!["jest".into(), "all".into()],
+            ..Default::default()
+        };
+        let request = affected_request(&args, None, None, None).unwrap();
+        assert_eq!(request.tests, [Framework::Jest, Framework::All]);
+
+        let args = TraceAffectedArgs {
+            tests: vec!["pytest".into()],
+            ..Default::default()
+        };
+        let error = affected_request(&args, None, None, None).unwrap_err();
+        assert!(
+            error.to_string().contains("unknown test framework"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -458,13 +454,15 @@ mod tests {
             unselected: vec!["packages/a/other.test.ts".into()],
             items: vec![
                 AffectedTest {
+                    functions: None,
                     path: "packages/a/a.test.ts".into(),
                     package: "a".into(),
                     task: Some("a#test".into()),
-                    framework: Some("vitest".into()),
+                    framework: Some(Framework::Vitest),
                     reason: Reason::TestChanged,
                 },
                 AffectedTest {
+                    functions: None,
                     path: "packages/b/b.test.ts".into(),
                     package: "b".into(),
                     task: None,

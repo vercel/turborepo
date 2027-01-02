@@ -236,7 +236,6 @@ pub fn quoted(c: &mut Cursor<'_>, opts: QuoteOpts) -> Option<Result<StrLit, LexE
                 }
             }
             _ => {
-                // A raw newline in a single-line string.
                 return Some(Err(LexError {
                     kind: LexErrorKind::UnterminatedString,
                     span: c.span_from(start),
@@ -295,7 +294,6 @@ mod tests {
         assert_eq!(text(src, span), "/* a * / b */");
         assert_eq!(c.rest(), b"rest");
 
-        // Not nesting: the first `*/` ends the comment.
         let mut c = Cursor::new(b"/* /* */ x */");
         block_comment(&mut c).unwrap().unwrap();
         assert_eq!(c.rest(), b" x */");
@@ -329,7 +327,6 @@ mod tests {
         assert!(nested_block_comment(&mut c).unwrap().is_err());
         assert!(c.is_eof());
 
-        // `/*/` does not close and `*/*` handles overlap correctly.
         let mut c = Cursor::new(b"/*/ x */y");
         nested_block_comment(&mut c).unwrap().unwrap();
         assert_eq!(c.rest(), b"y");
@@ -373,7 +370,6 @@ mod tests {
         assert!(s.has_escapes);
         assert_eq!(c.rest(), b" tail");
 
-        // The other quote kind needs no escaping.
         let src = br#"'say "hi"'"#;
         let mut c = Cursor::new(src);
         let s = string(&mut c).unwrap().unwrap();
@@ -405,7 +401,6 @@ mod tests {
         assert!(string(&mut c).unwrap().is_err());
         assert!(c.is_eof());
 
-        // Trailing backslash at EOF.
         let mut c = Cursor::new(b"\"abc\\");
         assert!(string(&mut c).unwrap().is_err());
         assert!(c.is_eof());

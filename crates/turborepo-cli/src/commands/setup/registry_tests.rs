@@ -72,7 +72,6 @@ fn a_repository_registry_resolves_and_locks_its_tool_and_is_not_read_again() {
     assert_eq!(u.hits(), hits);
     assert_eq!(lock(&f), bytes);
 
-    // Nothing is left to resolve, so the registry file is not needed.
     for contents in [Some(&b"packages: {{\xff"[..]), None] {
         match contents {
             Some(contents) => registry_file(&f, contents),
@@ -119,7 +118,6 @@ fn a_tool_found_through_an_alias_is_reused_when_from_names_its_package() {
         assert_eq!(lock(&f), bytes, "{flags:?}");
     }
 
-    // The alias is another entry, so naming it resolves again.
     let alias = json!({"fixture": {"version": "1.2.3", "from": "acme:fixture"}});
     configure(&f, json!([acme(), "aqua"]), alias);
     let error = run(&f, &u, FROZEN).unwrap_err();
@@ -150,7 +148,11 @@ fn removing_a_registry_is_drift_when_frozen_and_unresolved_locally() {
         assert!(
             matches!(
                 &error,
-                Error::Catalog(turborepo_setup_catalog::Error::UnknownName { .. })
+                Error::Catalog(error)
+                    if matches!(
+                        error.downcast_ref::<turborepo_setup_catalog::Error>(),
+                        Some(turborepo_setup_catalog::Error::UnknownName { .. })
+                    )
             ) && message.contains("\"acme-fixture\""),
             "{registries}: {message}"
         );
@@ -171,9 +173,12 @@ fn registry_problem(error: &Error) -> &Problem {
         "{message}"
     );
     match error {
-        Error::Catalog(turborepo_setup_catalog::Error::Registry {
-            registry, problem, ..
-        }) if registry == "acme" => problem,
+        Error::Catalog(error) => match error.downcast_ref::<turborepo_setup_catalog::Error>() {
+            Some(turborepo_setup_catalog::Error::Registry {
+                registry, problem, ..
+            }) if registry == "acme" => problem,
+            _ => panic!("{error:?}"),
+        },
         error => panic!("{error:?}"),
     }
 }

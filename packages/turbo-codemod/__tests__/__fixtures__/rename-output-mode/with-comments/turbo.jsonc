@@ -1,0 +1,16 @@
+{
+  // Root schema comment
+  "$schema": "https://turborepo.dev/schema.json",
+  "pipeline": {
+    "build": {
+      // Task output mode comment
+      "outputMode": "hash-only", // build output mode
+      "outputs": ["dist/**"]
+    },
+    "lint": {
+      "outputMode": "errors-only"
+    },
+    "dev": {}
+  },
+  "ui": "tui"
+}

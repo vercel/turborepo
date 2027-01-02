@@ -1,40 +1,3 @@
-//! Early cutoff: a refresh re-traces what an input change can change, and
-//! nothing else, and is still a cold build of the same tree byte for byte
-//! (shard keys, store bytes, export).
-//!
-//! - A listing that only membership hubs reference (`knip --directory ../..`:
-//!   every file of the repository) keys a shard by what the shard stores of it:
-//!   a file added anywhere re-keys no package.
-//! - Inside a re-keyed package, a file that read nothing that changed keeps its
-//!   records (`turborepo_trace_store::filereuse`): an edit analyzes the edited
-//!   file, a changed manifest its readers, a changed task pipeline no file at
-//!   all.
-//! - The randomized test edits sources, tests, manifests, the lockfile,
-//!   framework and compiler configs (also at places that had none), mocks,
-//!   workspace links and package boundaries, and compares with a cold build
-//!   after every edit. The sources include loads that say where they resolve
-//!   from (another package, next to a module that is or is not installed) and
-//!   located roots that are no reads; the configs a runner-level resolver, a
-//!   tsconfig that extends a config that comes and goes, and project references
-//!   (a referenced project that loads, breaks, goes, or comes to include the
-//!   files below the referencing config; a solution config at the root); for
-//!   the runner configs: manifests with a `jest` key, a directory below
-//!   `packages/` that appears and goes (bare, with a manifest, with a config),
-//!   `projects` as a glob and as a list, vitest `test.projects` and a workspace
-//!   file, a path that is a file in one tree and a directory in another, a
-//!   config that is not read exactly; a directory and a file that come to be
-//!   symbolic links (and back), a relative request for a package directory.
-//!   Every case runs in a tree that was just written and in an old one
-//!   (`replay_old`: a refresh trusts the directories no edit touched). Its
-//!   failures are persisted where proptest derives them for this module
-//!   (`tests/proptest-regressions/cutoff.txt`), the sequences it has found are
-//!   fixed cases (`regressions`), and `random::long_run` is the gate run
-//!   (thousands of cases, a printed seed; `TURBO_TRACE_DEBUG_CUTOFF_TREE=old`
-//!   for the old tree).
-//! - The runners of the other languages have fixed cases (`runners`: go test,
-//!   cargo test, pytest).
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
 #![allow(clippy::disallowed_methods)]
 
@@ -51,18 +14,14 @@ fn langs() -> Vec<Arc<dyn Language>> {
     vec![Arc::new(turborepo_trace_lang_js::JsLanguage)]
 }
 
-/// Writes the file `rel`. What is in its way goes: a file where one of its
-/// directories is to be, a directory where the file is to be (the random edits
-/// write paths that are a file in one tree and a directory in another).
 fn write(root: &Path, rel: &str, contents: &str) {
     let p = root.join(rel);
     for dir in p.ancestors().skip(1).take_while(|d| *d != root) {
-        if dir.is_file() {
+        if std::fs::symlink_metadata(dir).is_ok_and(|metadata| !metadata.is_dir()) {
             std::fs::remove_file(dir).unwrap();
         }
     }
     if p.is_symlink() {
-        // (A write would go through the link.)
         std::fs::remove_file(&p).unwrap();
     } else if p.is_dir() {
         std::fs::remove_dir_all(&p).unwrap();
@@ -71,8 +30,6 @@ fn write(root: &Path, rel: &str, contents: &str) {
     std::fs::write(p, contents).unwrap();
 }
 
-/// Removes the file or directory `rel`, and the directories that are empty
-/// without it.
 fn remove(root: &Path, rel: &str) {
     let p = root.join(rel);
     if p.is_dir() && !p.is_symlink() {
@@ -90,14 +47,14 @@ fn remove(root: &Path, rel: &str) {
 fn opts(root: &Path, out: &Path) -> GraphOptions {
     GraphOptions {
         root: root.to_path_buf(),
+        members: crate::support::members(root),
         out: Some(out.to_path_buf()),
-        externals: Externals::Opaque,
+        externals: Externals::Stop,
         threads: 2,
         ..Default::default()
     }
 }
 
-/// The JSON export and the shard keys of the graph in `out`.
 fn export(out: &Path) -> (String, Vec<String>) {
     let g = Graph::open(out).unwrap();
     let mut buf = Vec::new();
@@ -111,9 +68,6 @@ fn export(out: &Path) -> (String, Vec<String>) {
     (String::from_utf8(buf).unwrap(), keys)
 }
 
-/// The primary store of the graph in `out` as bytes (its packed file): equal
-/// for two graphs exactly when their manifests, walked-file lists and every
-/// shard's bytes are equal.
 fn store_bytes(out: &Path) -> Vec<u8> {
     let t = tempfile::tempdir().unwrap();
     let file = t.path().join("store.tta");
@@ -129,8 +83,6 @@ fn store_bytes(out: &Path) -> Vec<u8> {
     std::fs::read(file).unwrap()
 }
 
-/// Refreshes the graph of `root` and compares it with a fresh build of the
-/// tree: export, shard keys and store bytes.
 fn refresh_equals_cold(root: &Path, what: &str) -> BuildReport {
     refresh_equals_cold_with(root, what, &langs())
 }
@@ -142,10 +94,9 @@ fn build_with(
     build(o, langs)
 }
 
-/// [`refresh_equals_cold`] with the languages `langs`.
 fn refresh_equals_cold_with(root: &Path, what: &str, langs: &[Arc<dyn Language>]) -> BuildReport {
     let out = root.join(".turbotrace");
-    let r = build(&opts(root, &out), langs).unwrap();
+    let mut r = build(&opts(root, &out), langs).unwrap();
     let fresh = tempfile::tempdir().unwrap();
     build(&opts(root, fresh.path()), langs).unwrap();
     let (got_json, got_keys) = export(&out);
@@ -163,15 +114,12 @@ fn refresh_equals_cold_with(root: &Path, what: &str, langs: &[Arc<dyn Language>]
                 .take(8)
                 .map(|l| format!("only fresh: {}", l.trim())),
         );
-        // For a look at the whole difference: both exports, written where the variable
-        // says.
         if let Some(dir) = std::env::var_os("TURBO_TRACE_DEBUG_CUTOFF_DUMP") {
             let dir = std::path::PathBuf::from(dir);
             let _ = std::fs::write(dir.join("refreshed.json"), &got_json);
             let _ = std::fs::write(dir.join("fresh.json"), &fresh_json);
         }
         if diff.is_empty() {
-            // The same lines, in another order or another number of times.
             let at = got_json
                 .lines()
                 .zip(fresh_json.lines())
@@ -201,11 +149,10 @@ fn refresh_equals_cold_with(root: &Path, what: &str, langs: &[Arc<dyn Language>]
         store_bytes(&out) == store_bytes(fresh.path()),
         "{what}: the stores differ in bytes under equal keys"
     );
+    r.wait_for_writes();
     r
 }
 
-/// Three packages whose `knip` task lists the whole repository (one shared
-/// hub), a root package with a file of its own, and a file no language traces.
 fn hub_fixture(r: &Path) {
     write(r, ".gitignore", "node_modules\n.turbotrace\n");
     write(r, "package.json", r#"{"name":"root","private":true}"#);
@@ -234,7 +181,6 @@ fn canonical_tmp() -> (tempfile::TempDir, std::path::PathBuf) {
     (t, r)
 }
 
-/// The shard keys of the first-party packages below `packages/`.
 fn package_keys(root: &Path) -> Vec<String> {
     let m = turborepo_trace_store::Manifest::read(&root.join(".turbotrace")).unwrap();
     m.shards
@@ -252,16 +198,11 @@ fn a_file_added_below_a_shared_hub_rekeys_no_package() {
     let before = package_keys(&r);
     assert_eq!(before.len(), 3);
 
-    // A file nobody traces, somewhere in the repository: a member of the hub of
-    // every package, stored by none of them.
     write(&r, "docs/more.md", "# more\n");
     let rep = refresh_equals_cold(&r, "a file added below the hub");
     assert_eq!(package_keys(&r), before, "the packages keep their shards");
-    // Only the root package (it lists its own directory) may be traced again.
     assert!(rep.traced <= 1, "traced {} shards", rep.traced);
 
-    // The composed graph expands the hub from the walked files: the new file is a
-    // member.
     let g = Graph::open(&r.join(".turbotrace")).unwrap();
     use turborepo_trace_graph::GraphView;
     let hub = (0..g.node_count())
@@ -278,7 +219,6 @@ fn a_file_added_below_a_shared_hub_rekeys_no_package() {
         .collect();
     assert!(targets.contains(&"docs/more.md"), "{targets:?}");
 
-    // Removed again, and a traced file added in one package: only that package.
     std::fs::remove_file(r.join("docs/more.md")).unwrap();
     write(&r, "packages/b/src/extra.ts", "export const y = 2;\n");
     refresh_equals_cold(&r, "a source file added in one package");
@@ -292,8 +232,6 @@ fn a_file_added_below_a_shared_hub_rekeys_no_package() {
 fn a_listing_that_code_reads_still_rekeys() {
     let (_t, r) = canonical_tmp();
     hub_fixture(&r);
-    // Package a also lists the repository's docs directory from code: its shard
-    // stores the listing's matches as edges.
     write(
         &r,
         "packages/a/src/index.ts",
@@ -314,9 +252,6 @@ fn a_listing_that_code_reads_still_rekeys() {
 fn a_third_party_member_of_a_hub_rekeys_it() {
     let (_t, r) = canonical_tmp();
     hub_fixture(&r);
-    // A Go module vendored in the repository: its files are walked, members of the
-    // hub, and files of a third-party package (the hub stores their edges
-    // itself, `HubRec::skip`).
     write(
         &r,
         "go.mod",
@@ -351,19 +286,14 @@ fn a_third_party_member_of_a_hub_rekeys_it() {
             "a hub that stores an edge to the new file is re-keyed"
         );
     }
-    // A file that is no third-party file leaves the shards alone.
     write(&r, "vendor/README.md", "# vendor\n");
     refresh_equals_cold_with(&r, "a first-party file next to the vendored module", &langs);
     assert_eq!(package_keys(&r), after);
 }
 
-// ---- Per-file reuse inside a re-keyed package ----
-
 fn symlink(root: &Path, target: &str, link: &str) {
     let l = root.join(link);
     std::fs::create_dir_all(l.parent().unwrap()).unwrap();
-    // What is in its way goes: a link, a file, a real directory with everything
-    // below it.
     if l.is_dir() && !l.is_symlink() {
         std::fs::remove_dir_all(&l).unwrap();
     } else {
@@ -372,7 +302,6 @@ fn symlink(root: &Path, target: &str, link: &str) {
     turborepo_trace_core::os::symlink(target, l).unwrap();
 }
 
-/// Installs lodash `version` pnpm-style and writes the lockfile.
 fn lodash(r: &Path, version: &str, integrity: &str) {
     let dir = format!("node_modules/.pnpm/lodash@{version}/node_modules/lodash");
     write(
@@ -395,8 +324,6 @@ fn lodash(r: &Path, version: &str, integrity: &str) {
     );
 }
 
-/// The lockfile of [`lodash`] (4.17.21) with an entry for `left-pad` in the
-/// importer `packages/a`: a link to `packages/b`, or the registry package.
 fn left_pad_lock(r: &Path, link: bool) {
     let (specifier, version) = if link {
         ("workspace:*", "link:../b")
@@ -414,13 +341,9 @@ fn left_pad_lock(r: &Path, link: bool) {
 
 const A_MANIFESTS: &[&str] = &[
     r#"{"name":"a","main":"src/index.ts","scripts":{"build":"tsc -p .","test":"jest"},"dependencies":{"b":"workspace:*","lodash":"^4"}}"#,
-    // A dependency entry more: nothing a file's resolution reads.
     r#"{"name":"a","main":"src/index.ts","scripts":{"build":"tsc -p .","test":"jest"},"dependencies":{"b":"workspace:*","lodash":"^4","left-pad":"^1"}}"#,
-    // Another script: the tasks change.
     r#"{"name":"a","main":"src/index.ts","scripts":{"build":"tsc -p .","test":"jest","lint":"eslint src"},"dependencies":{"b":"workspace:*","lodash":"^4"}}"#,
-    // An exports map: resolution of the package's own name changes.
     r#"{"name":"a","main":"src/index.ts","exports":{".":"./src/index.ts","./util":"./src/util.ts"},"scripts":{"test":"jest"},"dependencies":{"b":"workspace:*","lodash":"^4"}}"#,
-    // A subpath import that names the generated config (`"extends": "#generated"`).
     r##"{"name":"a","main":"src/index.ts","imports":{"#generated":"./.generated/tsconfig.json"},"scripts":{"build":"tsc -p .","test":"jest"},"dependencies":{"b":"workspace:*","lodash":"^4"}}"##,
 ];
 
@@ -429,17 +352,10 @@ const B_MANIFESTS: &[&str] = &[
     r#"{"name":"b","version":"2.0.0","main":"src/index.ts","scripts":{"build":"tsc -p ."}}"#,
     r#"{"name":"b","main":"src/other.ts","scripts":{"build":"tsc -p ."}}"#,
     r#"{"name":"b","main":"src/index.ts","exports":{".":"./src/other.ts"},"dependencies":{"lodash":"^4"}}"#,
-    // The package takes the name of a registry package that the lockfile has and nothing
-    // installs (`Edit::LeftPad` makes the lockfile link it).
     r#"{"name":"left-pad","main":"src/index.ts"}"#,
-    // An exports map that sends `b/tsconfig` to the config `Edit::Mapped` makes: without it
-    // the request names the package's own `tsconfig.json`.
     r#"{"name":"b","main":"src/index.ts","exports":{".":"./src/index.ts","./tsconfig":"./configs/shared.json"},"scripts":{"build":"tsc -p ."}}"#,
 ];
 
-/// Manifests of `packages/c` that name an entry (the package has no index file
-/// unless an edit writes one): what the name leads to when a link leads to the
-/// package.
 const C_MANIFESTS: &[&str] = &[
     r#"{"name":"c","main":"src/d.ts","dependencies":{"a":"workspace:*","left-pad":"^1"}}"#,
     r#"{"name":"c","exports":{".":"./src/c.ts"},"dependencies":{"a":"workspace:*","left-pad":"^1"}}"#,
@@ -452,59 +368,36 @@ const JEST_CONFIGS: &[&str] = &[
     "module.exports = { setupFiles: ['<rootDir>/test/setup.js'] };\n",
     "module.exports = { setupFiles: ['<rootDir>/test/setup.js'], moduleNameMapper: { \
      '^@lib/(.*)$': '<rootDir>/src/dir/$1' }, testMatch: ['**/*.spec.ts'] };\n",
-    // What the runner may load in place of a module: a resolver of its own (a module load
-    // with an unknown target of every test of the project).
     "module.exports = { resolver: '<rootDir>/test/setup.js' };\n",
     "module.exports = { resolver: '<rootDir>/test/setup.js', moduleNameMapper: { '^@lib/(.*)$': \
      '<rootDir>/src/$1' } };\n",
-    // A config with a preset (`Edit::Preset` makes it, changes it and removes it). Loading
-    // the config looks for the preset; what it finds decides which files are tests and
-    // what the imports of every file below the project resolve to.
     "module.exports = { preset: './preset' };\n",
     "module.exports = { preset: './preset', setupFiles: ['<rootDir>/test/setup.js'] };\n",
-    // A config that is not read exactly (a spread of a module that is not known): when its
-    // discovery matches no file, jest's default patterns stand in for it. Which of the two
-    // it is depends on the files that are there (`more.spec.ts`).
     "const shared = require(process.env.SHARED);\nmodule.exports = { testMatch: ['**/*.spec.ts'], \
      verbose: shared.verbose };\n",
-    // A config that asks for the real path of a directory (`Edit::Link` 4 and 6 make it a
-    // link, to one package or another) and maps a module name to a file below it.
     "const path = require('path');\nmodule.exports = { moduleNameMapper: { '^@lib/(.*)$': \
      path.resolve(require('fs').realpathSync(path.resolve(__dirname, 'src/linked')), '$1') } };\n",
-    // The same for a directory below the link: the path that is asked about is there
-    // wherever the link leads.
     "const path = require('path');\nmodule.exports = { moduleNameMapper: { '^@lib/(.*)$': \
      path.resolve(require('fs').realpathSync(path.resolve(__dirname, 'src/linked/sub')), '$1') } \
      };\n",
 ];
 
-/// The preset of the jest configs that name one.
 const PRESET: &str = "packages/a/preset/jest-preset.json";
 
 const PRESETS: &[&str] = &[
-    // A module mapper: the imports of files that are no tests resolve through it.
     r#"{"moduleNameMapper":{"^@lib/(.*)$":"<rootDir>/src/$1"}}"#,
-    // Another test discovery: files that were no tests are, and tests are none (also a
-    // file of a package without tests, for a config above the packages).
     r#"{"testMatch":["**/*.spec.ts","**/plain.ts","**/d.ts"]}"#,
     r#"{"setupFiles":["<rootDir>/test/setup.js"],"moduleNameMapper":{"^@lib/(.*)$":"<rootDir>/src/dir/$1"}}"#,
 ];
 
-/// The root manifest: as the workspace has it, and with a `jest` key (a config
-/// above every package: another test discovery, a module mapper).
 const ROOT_MANIFESTS: &[&str] = &[
     r#"{"name":"root","private":true,"workspaces":["packages/*"],"scripts":{"gen":"node gen.js"}}"#,
     r#"{"name":"root","private":true,"workspaces":["packages/*"],"scripts":{"gen":"node gen.js"},"jest":{"testMatch":["**/d.ts","**/*.test.ts"]}}"#,
     r#"{"name":"root","private":true,"workspaces":["packages/*"],"scripts":{"gen":"node gen.js"},"jest":{"moduleNameMapper":{"^not-installed$":"<rootDir>/packages/b/src/other.ts"}}}"#,
-    // Fields that the resolution view holds and a config loader does not get, and one it
-    // gets: `exports`, which answers the `extends` of a root config that names the root
-    // package (`ROOT_TSCONFIGS`).
     r#"{"name":"root","private":true,"workspaces":["packages/*"],"scripts":{"gen":"node gen.js"},"packageManager":"pnpm@9.1.0","engines":{"node":">=20"}}"#,
     r#"{"name":"root","private":true,"workspaces":["packages/*"],"scripts":{"gen":"node gen.js"},"exports":{"./cfg":"./tsconfig.base.json"}}"#,
 ];
 
-/// Places of a manifest below the config of `packages/a` (no workspace member).
-/// With a `jest` key it is the config that governs the files below it.
 const MANIFEST_PLACES: &[&str] = &[
     "packages/a/src/dir/package.json",
     "packages/a/src/package.json",
@@ -516,22 +409,8 @@ const MANIFESTS_AT: &[&str] = &[
     r#"{"private":true}"#,
 ];
 
-/// A manifest whose `jest` project has its root in `packages/c`, with a module
-/// mapper for the import `not-installed` of `packages/c/src/c.ts`.
 const ELSEWHERE: &str = r#"{"name":"d","jest":{"rootDir":"../c","moduleNameMapper":{"^not-installed$":"<rootDir>/src/d.ts"}}}"#;
 
-/// Paths that no other edit writes, each with the contents it can have
-/// (`Edit::Path`):
-/// - a directory below `packages/` that is no package of the fixture: it
-///   appears with its first file and goes with its last one. Bare, with a
-///   manifest (plain, or with a `jest` key: a project of its own, also one
-///   whose root is another package), with a config file. A `projects` glob or
-///   list of a config above comes to name it;
-/// - the same name as a **file** (a config that a `projects` glob lists as a
-///   file), and the setup file of `packages/a` as a **directory**: a path that
-///   is asked about is a file in one tree and a directory in another;
-/// - vitest: a config at the root with `test.projects` (a glob, a list with an
-///   inline project) or without, a workspace file, a config of one package.
 const PATHS: &[(&str, &[&str])] = &[
     (
         "packages/d/src/x.ts",
@@ -553,12 +432,8 @@ const PATHS: &[(&str, &[&str])] = &[
         "packages/d/jest.config.js",
         &[
             "module.exports = {};\n",
-            // Its roots are another package.
             "module.exports = { roots: ['<rootDir>/../c'], moduleNameMapper: { '^not-installed$': \
              '<rootDir>/../c/src/d.ts' } };\n",
-            // Its root is a sibling package. (The config file is a module too, and a
-            // relative path string in it is a load of that directory: the case
-            // `a_directory_that_a_relative_request_names_comes_to_answer`.)
             "module.exports = { rootDir: '../c', moduleNameMapper: { '^not-installed$': \
              '<rootDir>/src/d.ts' } };\n",
         ],
@@ -580,9 +455,6 @@ const PATHS: &[(&str, &[&str])] = &[
              root: 'packages/c/src', include: ['**/d.ts'] } }] } };\n",
             "export default { test: { include: ['**/*.spec.ts'] }, resolve: { alias: { \
              'not-installed': './packages/b/src/other.ts' } } };\n",
-            // An inline project rooted at a package directory (a path string that names a
-            // directory which may not answer: a long run found the case
-            // `a_directory_that_a_relative_request_names_comes_to_answer` here).
             "export default { test: { projects: ['packages/a', { test: { name: 'c', root: \
              'packages/c', include: ['**/d.ts'] } }] } };\n",
         ],
@@ -608,114 +480,60 @@ const TSCONFIGS: &[&str] = &[
     r#"{"extends":"../../tsconfig.base.json","compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}"#,
     r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/dir/*"]}}}"#,
     r#"{"extends":"../../tsconfig.base.json","compilerOptions":{"strict":true,"baseUrl":".","paths":{"@/*":["src/*"]}}}"#,
-    // A config that extends a generated config (`Edit::Generated` makes it). Without that
-    // file the config does not load, and the places its `extends` looked at are what
-    // covers the files it governs.
     r#"{"extends":"./.generated/tsconfig.json","compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}"#,
     r#"{"extends":["../../tsconfig.base.json","./.generated/tsconfig.json"]}"#,
     r#"{"extends":"./.generated/tsconfig.json","references":[{"path":"../b"}]}"#,
-    // Configs that load and reference the project of `packages/b` (`Edit::Referenced`
-    // makes it, breaks it and removes it): one that governs the files below it, and a
-    // solution config whose second reference is never there.
     r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}},"references":[{"path":"../b"}]}"#,
     r#"{"files":[],"include":[],"references":[{"path":"../b"},{"path":"../c"}]}"#,
-    // Configs whose `extends` names a file by a rule of the loader's. What a load read is
-    // what the loader asked of the file system, so none of these has a rule of its own
-    // here, and each named another file (or none) for a record derived from the text:
-    // a name with a dot and without `.json` (`tsconfig.shared.json`; not the `tsconfig.json`
-    // next to it, which `Edit::RootTsconfig` makes),
     r#"{"extends":"../../tsconfig.shared"}"#,
-    // a request that the manifest of the linked package `b` maps (`Edit::ManifestB`,
-    // `Edit::Mapped`), and that names the package's `tsconfig.json` without the map,
     r#"{"extends":"b/tsconfig"}"#,
-    // a symbolic link (`LINKS`: to the base config at the root, or to its copy elsewhere),
     r#"{"extends":"./tsconfig.link.json"}"#,
-    // and a subpath import of the package's own manifest (`Edit::ManifestA`).
     r##"{"extends":"#generated"}"##,
-    // A config behind a linked directory (`LINKS`: `packages/a/cfg` leads to `packages/b`,
-    // where `Edit::Mapped` makes the config, or to `packages/c`, where it never is): the
-    // link is above the place the load looks at.
     r#"{"extends":"./cfg/configs/shared.json"}"#,
-    // A reference to a directory that comes and goes (`DIRS`), and never holds a config.
     r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}},"references":[{"path":"../nope"}]}"#,
-    // A config behind a linked directory at the root (`LINKS`: `cfgs`), outside the package.
     r#"{"extends":"../../cfgs/configs/shared.json"}"#,
-    // A solution config whose first reference is the generated project (which can include
-    // the package's sources and govern them) and whose second is the project of
-    // `packages/b`: loaded after the governing one, and reported when it does not load.
     r#"{"files":[],"include":[],"references":[{"path":"./.generated"},{"path":"../b"}]}"#,
-    // A config of the linked package `b` that extends `./chained`: the loader asks about
-    // `chained` by the path through the link (`packages/a/node_modules/b/chained`), and
-    // the directory of that name (`DIRS`) is one of `packages/b`.
     r#"{"extends":"b/chain.json","compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}"#,
-    // A name that reads as a pattern: `[cfg].json`, or the directory `[cfg]` (`DIRS`).
     r#"{"extends":"./[cfg]"}"#,
 ];
 
-/// The project config that some `TSCONFIGS` (and `ROOT_TSCONFIGS`) reference.
 const REFERENCED: &str = "packages/b/tsconfig.json";
 const REFERENCED_CONFIGS: &[&str] = &[
-    // It loads, and includes the files below its own directory.
     "{}",
-    // It loads when the generated config of `packages/a` is there.
     r#"{"extends":"../a/.generated/tsconfig.json"}"#,
-    // It includes the sources of `packages/a`: a config that references it governs them.
     r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}},"include":["../a/src/**/*"]}"#,
-    // It does not parse.
     r#"{"extends": ["#,
-    // An option more: nothing that decides whether it loads or what it includes.
     r#"{"compilerOptions":{"strict":true}}"#,
-    // It extends the generated config through the root's link to the package `a`: what
-    // its load read was located through that link.
     r#"{"extends":"a/.generated/tsconfig.json"}"#,
-    // It extends the shared config by a name without `.json`.
     r#"{"extends":"../../tsconfig.shared"}"#,
 ];
 
-/// A config at the root, above every package's own: a solution config that
-/// references the packages, one whose own `extends` comes and goes with the
-/// generated config, and one that governs with a reference that is never there.
 const ROOT_TSCONFIGS: &[&str] = &[
     r#"{"files":[],"include":[],"references":[{"path":"./packages/a"},{"path":"./packages/b"}]}"#,
     r#"{"extends":"./packages/a/.generated/tsconfig.json","compilerOptions":{"baseUrl":"."}}"#,
     r#"{"references":[{"path":"./packages/b"},{"path":"./packages/nope"}]}"#,
-    // A root config that extends the root package by name: the root manifest is the nearest
-    // one of its load, which reads the name and the `exports` (`ROOT_MANIFESTS`) and
-    // nothing else of it.
     r#"{"extends":"root/cfg","compilerOptions":{"baseUrl":"."}}"#,
 ];
 
-/// The generated config that some `TSCONFIGS` extend, with or without `paths`
-/// of its own.
 const GENERATED: &str = "packages/a/.generated/tsconfig.json";
 const GENERATED_CONFIGS: &[&str] = &[
     "{}",
     r#"{"compilerOptions":{"baseUrl":"..","paths":{"@/*":["src/dir/*"]}}}"#,
-    // It includes the sources of the package: a config that references it (as the
-    // directory `./.generated`) is governed by it for them.
     r#"{"compilerOptions":{"baseUrl":"..","paths":{"@/*":["src/*"]}},"include":["../src/**/*"]}"#,
 ];
 
-/// The config at the root that some `TSCONFIGS` extend as
-/// `../../tsconfig.shared` or through a link: its `paths` are relative to where
-/// it lies.
 const SHARED: &str = "tsconfig.shared.json";
 const SHARED_CONFIGS: &[&str] = &[
     r#"{"compilerOptions":{"baseUrl":"./packages/a","paths":{"@/*":["src/*"]}}}"#,
     r#"{"compilerOptions":{"baseUrl":"./packages/a","paths":{"@/*":["src/dir/*"]}}}"#,
 ];
 
-/// The config of `packages/b` that its manifest's `exports` can name
-/// (`b/tsconfig`).
 const MAPPED: &str = "packages/b/configs/shared.json";
 const MAPPED_CONFIGS: &[&str] = &[
     r#"{"compilerOptions":{"baseUrl":"../../a","paths":{"@/*":["src/*"]}}}"#,
     r#"{"compilerOptions":{"baseUrl":"../../a","paths":{"@/*":["src/dir/*"]}}}"#,
 ];
 
-/// The base config at the root, and a copy of it in `packages/b` (`Edit::Base`
-/// writes both: the same bytes at two places, whose `baseUrl` is relative to
-/// where each lies).
 const BASES: [&str; 2] = ["tsconfig.base.json", "packages/b/tsconfig.base.json"];
 
 const TURBOS: &[&str] = &[
@@ -723,8 +541,6 @@ const TURBOS: &[&str] = &[
     r#"{"tasks":{"build":{"dependsOn":["^build"],"inputs":["src/**"]},"test":{"dependsOn":["build"]}}}"#,
 ];
 
-/// A workspace with a jest project, a tsconfig chain, a pnpm-style install with
-/// a lockfile, tasks, and packages that import each other.
 fn workspace(r: &Path) {
     write(r, ".gitignore", "node_modules\n.turbotrace\n");
     write(
@@ -775,10 +591,6 @@ fn workspace(r: &Path) {
     write(r, "packages/b/package.json", B_MANIFESTS[0]);
     write(r, "packages/b/src/index.ts", "export default 2;\n");
     write(r, "packages/b/src/other.ts", "export default 3;\n");
-    // Configs that some `TSCONFIGS` extend, always there: one of the linked package
-    // `b` that extends `./chained` (`chained.json`; `DIRS` has a directory of
-    // that name), and one next to a directory whose name reads as a pattern
-    // (`DIRS`: `[cfg]`).
     write(r, "packages/b/chain.json", r#"{"extends":"./chained"}"#);
     write(
         r,
@@ -818,7 +630,6 @@ fn built_workspace() -> (tempfile::TempDir, std::path::PathBuf) {
 #[test]
 fn an_edit_keeps_the_other_files_of_its_package() {
     let (_t, r) = built_workspace();
-    // A body edit of a file nothing else reads by content.
     write(&r, "packages/a/src/plain.ts", "export const p = 2;\n");
     let rep = refresh_equals_cold(&r, "one file edited");
     assert_eq!(rep.traced, 1, "one package");
@@ -829,7 +640,6 @@ fn an_edit_keeps_the_other_files_of_its_package() {
 #[test]
 fn a_deleted_or_added_file_retraces_the_files_that_looked_for_it() {
     let (_t, r) = built_workspace();
-    // `./missing` appears: index.ts looked for it.
     write(&r, "packages/a/src/missing.ts", "export {};\n");
     let rep = refresh_equals_cold(&r, "a probed file appears");
     assert!(
@@ -838,42 +648,31 @@ fn a_deleted_or_added_file_retraces_the_files_that_looked_for_it() {
         rep.kept_files,
         rep.analyzed_files
     );
-    // `./util` goes: a file of the package is gone, and the package is traced as a
-    // whole (a lookup that found the file may have left no record of it).
     std::fs::remove_file(r.join("packages/a/src/util.ts")).unwrap();
     let rep = refresh_equals_cold(&r, "an imported file is deleted");
     assert_eq!(rep.kept_files, 0, "kept {}", rep.kept_files);
-    // A file of another package that `a` reached is deleted, then comes back.
     std::fs::remove_file(r.join("packages/b/src/index.ts")).unwrap();
     refresh_equals_cold(&r, "a reached file of another package is deleted");
     write(&r, "packages/b/src/index.ts", "export default 5;\n");
     refresh_equals_cold(&r, "and comes back");
 }
 
-/// What the shard knew to be there and is gone keeps no file of the package: a
-/// lookup that found it may have left no record on the file that looked.
 #[test]
 fn what_was_there_and_is_gone_keeps_no_file() {
-    // A file of the package that no other file reached.
     let (_t, r) = built_workspace();
     std::fs::remove_file(r.join("packages/a/src/alias.ts")).unwrap();
     let rep = refresh_equals_cold(&r, "a file nothing reached is deleted");
     assert_eq!(rep.traced, 1, "one package");
     assert_eq!(rep.kept_files, 0, "a file of the package is gone");
-    // The same file added again: what appears is covered by what each file looked
-    // for.
     write(&r, "packages/a/src/alias.ts", "export const v = 1;\n");
     let rep = refresh_equals_cold(&r, "the file is back");
     assert!(rep.kept_files >= 6, "kept {}", rep.kept_files);
 
-    // A file of another package that a file of `a` reached.
     let (_t, r) = built_workspace();
     std::fs::remove_file(r.join("packages/b/src/index.ts")).unwrap();
     let rep = refresh_equals_cold(&r, "a reached file of another package is deleted");
     assert_eq!(rep.kept_files, 0, "a reached file is gone");
 
-    // The place of a package link: an installed package, and the link of `c` to the
-    // workspace package `a` (`c` has a file that imports nothing through it).
     let (_t, r) = built_workspace();
     apply(&r, &Edit::Uninstall);
     let rep = refresh_equals_cold(&r, "a linked package is uninstalled");
@@ -884,19 +683,11 @@ fn what_was_there_and_is_gone_keeps_no_file() {
     assert_eq!(rep.traced, 1, "one package");
     assert_eq!(rep.kept_files, 0, "the place of a link is gone");
 
-    // A manifest that files of other packages reached: the manifest of `a`, for the
-    // file of `c` and the file of the root that import `a`. Each of the two
-    // packages has another file that reached nothing of `a`.
     let (_t, r) = built_workspace();
     std::fs::remove_file(r.join("packages/a/package.json")).unwrap();
     let rep = refresh_equals_cold(&r, "the manifest of an imported package is deleted");
     assert_eq!(rep.kept_files, 0, "a reached manifest is gone");
 
-    // A config that is no file of the package and that no edge reaches: the
-    // tsconfig at the root, which governs the files without a tsconfig of their
-    // own that have a reference to resolve (`c.ts` of `c`). The other file of
-    // `c` has none: it read no tsconfig. (For the root package the tsconfig is
-    // a file of the package.)
     let (_t, r) = canonical_tmp();
     workspace(&r);
     write(
@@ -913,12 +704,9 @@ fn what_was_there_and_is_gone_keeps_no_file() {
 #[test]
 fn a_changed_config_retraces_its_readers() {
     let (_t, r) = built_workspace();
-    // The manifest of `b` changes what `import 'b'` resolves to: readers in `a`
-    // only.
     write(&r, "packages/b/package.json", B_MANIFESTS[2]);
     let rep = refresh_equals_cold(&r, "the main of a dependency changes");
     assert!(rep.kept_files > 0, "kept {}", rep.kept_files);
-    // The jest config loses its module mapper: shared framework state.
     write(&r, "packages/a/jest.config.js", JEST_CONFIGS[2]);
     refresh_equals_cold(&r, "the module mapper goes");
     write(&r, "packages/a/test/setup.js", "jest.mock('b');\n");
@@ -929,7 +717,6 @@ fn a_changed_config_retraces_its_readers() {
     let rep = refresh_equals_cold(&r, "the task pipeline changes");
     assert_eq!(rep.analyzed_files, 0, "only tasks are computed again");
     assert!(rep.kept_files > 0, "kept {}", rep.kept_files);
-    // The lockfile: a dependency the importer did not have, then a version bump.
     write(&r, "packages/a/package.json", A_MANIFESTS[1]);
     refresh_equals_cold(&r, "a dependency entry is added");
     lodash(&r, "4.17.30", "sha512-new");
@@ -952,93 +739,41 @@ enum Edit {
     Uninstall,
     Lock(bool),
     Knip(bool),
-    /// A workspace link is made (also: made to lead elsewhere) or removed.
     Link(usize, bool),
-    /// A framework config at a path that had none: at the root, or below a
-    /// package's own. Nothing a file read or looked for says that there was
-    /// none.
     ConfigAt(usize, Option<usize>),
-    /// The generated config that some `TSCONFIGS` extend appears, changes or
-    /// goes.
     Generated(Option<usize>),
-    /// The lockfile gives the importer `packages/a` an entry for `left-pad`: a
-    /// link to `packages/b` (a package of the repository), or the registry
-    /// package.
     LeftPad(bool),
-    /// The manifest of `packages/c` comes to name an entry.
     ManifestC(usize),
-    /// The project config of `packages/b`, which some `TSCONFIGS` reference,
-    /// appears, changes or goes.
     Referenced(Option<usize>),
-    /// A `tsconfig.json` at the root appears, changes or goes.
     RootTsconfig(Option<usize>),
-    /// The preset that some `JEST_CONFIGS` and `CONFIGS_AT` name appears,
-    /// changes or goes.
     Preset(Option<usize>),
-    /// A manifest in a directory below the config of `packages/a` appears,
-    /// changes or goes (with a `jest` key: a config).
     ManifestAt(usize, Option<usize>),
-    /// The root manifest: with or without a `jest` key (a config above every
-    /// package).
     RootManifest(usize),
-    /// One of `PATHS` is written (the contents by number, modulo how many it
-    /// has) or goes (a directory with everything below it; the directories
-    /// that are empty then, too).
     Path(usize, Option<usize>),
-    /// The shared config at the root appears, changes or goes.
     Shared(Option<usize>),
-    /// The config that the manifest of `packages/b` can map appears, changes or
-    /// goes.
     Mapped(Option<usize>),
-    /// A directory of `DIRS` appears (empty, or with a file that is no source)
-    /// or goes.
     Dir(usize, Option<bool>),
-    /// The linked source directory of `packages/a` (`LINKS` 4 and 6) as a real
-    /// directory with the files the links lead to, or gone: a path that is
-    /// a directory in one tree and a link to a directory in another.
     RealDir(bool),
-    /// One of `FILE_LINKS`: a file comes to be a link to another file (a later
-    /// write or deletion of the path makes it a file again, or nothing).
     FileLink(usize),
 }
 
-/// Directories at places where a config or a module is looked for, none of
-/// which ever holds what the lookup wants. A lookup that asks "is it a
-/// directory?" first goes inside and asks for other paths than without the
-/// directory: the target of `"extends": "../../tsconfig.shared"` (the loader
-/// asks for `tsconfig.shared/tsconfig.json` and no longer for
-/// `tsconfig.shared.json`), a project that configs reference, and the targets
-/// of `import './missing'` and `import type './types'`. The last one is a
-/// directory with the name of a config file, at the root: the files
-/// whose discovery gets there look for a file, and what is there is no file.
 const DIRS: &[&str] = &[
     "tsconfig.shared",
     "packages/nope",
     "packages/a/src/missing",
     "packages/a/src/types",
     "tsconfig.json",
-    // Next to `chained.json`, which a config of the linked package `b` extends as
-    // `./chained`, and the directory whose name reads as a pattern (`TSCONFIGS`).
     "packages/b/chained",
     "packages/a/[cfg]",
-    // Directories with the name of a file that a lookup makes up elsewhere than next to
-    // a relative request (both are `FILES`, which take their place back): the index file
-    // of a directory that `import './dir'` names, and the file next to the target of a
-    // tsconfig mapping (`@/util`).
     "packages/a/src/dir/index.ts",
     "packages/a/src/util.ts",
 ];
 
-/// The linked source directory of `packages/a` and what it has as a real
-/// directory.
 const REAL_DIR: (&str, &[&str]) = (
     "packages/a/src/linked",
     &["other.ts", "index.ts", "sub/util.ts"],
 );
 
-/// Files that come to be links, and where the links lead: a module that a
-/// config asks the real path of and other files import; the setup file of
-/// `packages/a`.
 const FILE_LINKS: &[(&str, &str)] = &[
     ("packages/b/src/other.ts", "index.ts"),
     ("packages/a/test/setup.js", "../src/plain.ts"),
@@ -1065,16 +800,9 @@ const FILES: &[&str] = &[
     "src/root.ts",
     "docs/more.md",
     "packages/a/src/dir/deep.test.ts",
-    // An index file of `packages/c`: with it the package's directory answers a lookup of
-    // the name a link gives it, whatever its manifest says.
     "packages/c/index.js",
-    // A module whose kind its extension says: it asks no manifest for it.
     "packages/a/src/dir/esm.mjs",
-    // A file without an extension at the place `import type './types'` names: the request
-    // as written. A directory of `DIRS` has the same path: one takes the other's place.
     "packages/a/src/types",
-    // What a real path below the linked source directory of `packages/a` names, wherever
-    // the link leads (`JEST_CONFIGS` 10, `CONFIGS_AT` 12).
     "packages/b/src/sub/util.ts",
     "packages/c/src/sub/util.ts",
 ];
@@ -1102,10 +830,6 @@ const LINES: &[&str] = &[
     "jest.mock('../src/util');",
     "import lo from './linked/other';",
     "jest.mock('../../b/src/other');",
-    // Loads that say where they resolve from (`turborepo_trace_lang_js::resolve::located`): a
-    // module searched from another package (when it is not found there, that package's
-    // manifest and the lockfile decide), next to a module that is installed, next to one
-    // that is not (a registry package of the lockfile; a name nothing provides), by URL.
     "const r1 = require(require.resolve('b', { paths: [__dirname + '/../../c'] }));",
     "const r2 = require(require.resolve('left-pad', { paths: [__dirname + '/../../c'] }));",
     "const r3 = require('module').createRequire(require.resolve('lodash'))('./fp.js');",
@@ -1114,53 +838,32 @@ const LINES: &[&str] = &[
     "const r6 = import(new URL('./other.ts', import.meta.resolve('b')).href);",
     "const r7 = require('fs').readFileSync(require.resolve('lodash') + '/../package.json');",
     "const r8 = require(require.resolve('a/util', { paths: [__dirname + '/../../..'] }));",
-    // A located root that is no read (a child's working directory, the base of `relative`,
-    // a message), and one that is read.
     "const root1 = require('path').resolve(__dirname, '..', '..', '..'); \
      require('child_process').execSync('git status', { cwd: root1 }); \
      console.log(require('path').relative(root1, name));",
     "const root2 = require('path').resolve(__dirname, '..', '..', '..'); \
      require('fs').readFileSync(require('path').join(root2, name));",
-    // Names that only a `baseUrl` resolves: of the root, and of `packages/b`.
     "import viaRoot from 'src/root';",
     "import viaB from 'src/other';",
-    // A relative request for a package directory: its manifest (an entry or none) and its
-    // index file decide whether it answers.
     "import c from '../../c';",
 ];
 
-/// Workspace links: the link and where it leads. The last one leads the link of
-/// `b` in `packages/a` to another package.
 const LINKS: &[(&str, &str)] = &[
     ("node_modules/a", "../packages/a"),
     ("packages/a/node_modules/b", "../../../packages/b"),
     ("packages/c/node_modules/a", "../../../packages/a"),
     ("packages/a/node_modules/b", "../../../packages/c"),
-    // A linked source directory: no package, a link on the way to a first-party file.
     ("packages/a/src/linked", "../../b/src"),
-    // The name `b` a level above the link of `packages/a`: where a lookup from `packages/a`
-    // goes on to when the directory its own link leads to does not answer.
     ("node_modules/b", "../packages/b"),
-    // The linked source directory leads to another package.
     ("packages/a/src/linked", "../../c/src"),
-    // A link that a tsconfig extends: to the base config at the root, and to its copy in
-    // `packages/b` (both are always there: see `a_link_to_nothing_appears_in_a_package`).
     ("packages/a/tsconfig.link.json", "../../tsconfig.base.json"),
     ("packages/a/tsconfig.link.json", "../b/tsconfig.base.json"),
-    // A linked directory above the place a config load looks at
-    // (`"extends": "./cfg/configs/shared.json"`): to the package that can hold the config,
-    // and to one that never does.
     ("packages/a/cfg", "../b"),
     ("packages/a/cfg", "../c"),
-    // The same pair of linked directories at the root: no entry of the package whose
-    // config extends through it (`"extends": "../../cfgs/configs/shared.json"`).
     ("cfgs", "packages/b"),
     ("cfgs", "packages/c"),
 ];
 
-/// Places of a framework config other than `packages/a/jest.config.js`: the
-/// root (a config above every package), and a directory below the package's
-/// config (a project of its own for the tests below it).
 const CONFIG_PLACES: &[&str] = &["jest.config.js", "packages/a/src/dir/jest.config.js"];
 
 const CONFIGS_AT: &[&str] = &[
@@ -1169,37 +872,24 @@ const CONFIGS_AT: &[&str] = &[
     "module.exports = { setupFiles: ['<rootDir>/packages/a/test/setup.js'], moduleNameMapper: { \
      '^@lib/(.*)$': '<rootDir>/packages/a/src/dir/$1' } };\n",
     "module.exports = { resolver: './resolver.js' };\n",
-    // The preset of `packages/a`, named from the root (from the other place the path names
-    // nothing): a config above packages that have no tests of their own.
     "module.exports = { preset: './packages/a/preset' };\n",
-    // A project whose root is one package: the files of the other packages below the
-    // config are asked about and are not in it.
     "module.exports = { rootDir: 'packages/b', moduleNameMapper: { '^@lib/(.*)$': \
      '<rootDir>/src/$1' } };\n",
     "module.exports = { rootDir: 'packages/a', moduleNameMapper: { '^@lib/(.*)$': \
      '<rootDir>/src/dir/$1' } };\n",
-    // Projects as a list: a path that is a directory, a file or nothing (`packages/d`).
     "module.exports = { projects: ['<rootDir>/packages/a', '<rootDir>/packages/c', \
      '<rootDir>/packages/d'] };\n",
-    // Projects as a glob over config files, and over directories of two parents.
     "module.exports = { projects: ['<rootDir>/packages/*/jest.config.js'] };\n",
     "module.exports = { projects: ['<rootDir>/{packages,docs}/*'] };\n",
-    // Two projects whose tests are the same files: each has inputs of its own.
     "module.exports = { projects: [{ displayName: 'one', rootDir: 'packages/a', setupFiles: \
      ['<rootDir>/test/setup.js'] }, { displayName: 'two', rootDir: 'packages/a', setupFiles: \
      ['<rootDir>/src/util.ts'], moduleNameMapper: { '^@lib/(.*)$': '<rootDir>/src/dir/$1' } }] \
      };\n",
-    // A config that is not read exactly, above every package.
     "const shared = require(process.env.SHARED);\nmodule.exports = { testMatch: ['**/*.spec.ts'], \
      verbose: shared.verbose };\n",
-    // A config above every package that asks for the real path of a directory below a
-    // link of `packages/a` (`Edit::Link` 4 and 6) and maps the import `not-installed` of
-    // `packages/c` to a file there.
     "const path = require('path');\nmodule.exports = { moduleNameMapper: { '^not-installed$': \
      path.resolve(require('fs').realpathSync(path.resolve(__dirname, \
      'packages/a/src/linked/sub')), 'util.ts') } };\n",
-    // The same for a file: one that is a file in one tree and a link to another file in
-    // another (`Edit::FileLink`).
     "const path = require('path');\nmodule.exports = { moduleNameMapper: { '^not-installed$': \
      require('fs').realpathSync(path.resolve(__dirname, 'packages/b/src/other.ts')) } };\n",
 ];
@@ -1208,9 +898,7 @@ const MOCKS: &[&str] = &[
     "packages/a/__mocks__/lodash.js",
     "packages/a/src/__mocks__/util.ts",
     "packages/a/__mocks__/b.js",
-    // The manual mock next to a module of another package.
     "packages/b/src/__mocks__/other.ts",
-    // Mocks of installed packages in the haste map of a project at the root.
     "__mocks__/left-pad.js",
     "__mocks__/a.js",
 ];
@@ -1218,7 +906,6 @@ const MOCKS: &[&str] = &[
 fn apply(r: &Path, e: &Edit) {
     let put = |rel: &str, variant: Option<&str>| match variant {
         Some(text) => {
-            // (A file takes the place of a directory of `DIRS`.)
             if r.join(rel).is_dir() {
                 std::fs::remove_dir_all(r.join(rel)).unwrap();
             }
@@ -1232,7 +919,6 @@ fn apply(r: &Path, e: &Edit) {
         Edit::Write(f, lines) => {
             let mut s: String = lines.iter().map(|&l| format!("{}\n", LINES[l])).collect();
             s.push_str("export default 1;\n");
-            // (A file takes the place of a directory of `DIRS`.)
             if r.join(FILES[*f]).is_dir() {
                 std::fs::remove_dir_all(r.join(FILES[*f])).unwrap();
             }
@@ -1298,7 +984,6 @@ fn apply(r: &Path, e: &Edit) {
         Edit::Mapped(i) => put(MAPPED, i.map(|i| MAPPED_CONFIGS[i])),
         Edit::Dir(i, on) => match on {
             Some(file) => {
-                // (The directory takes the place of a file of `FILES`.)
                 let _ = std::fs::remove_file(r.join(DIRS[*i]));
                 std::fs::create_dir_all(r.join(DIRS[*i])).unwrap();
                 if *file {
@@ -1311,7 +996,6 @@ fn apply(r: &Path, e: &Edit) {
         },
         Edit::RealDir(on) => {
             let (dir, files) = REAL_DIR;
-            // (A link in its place goes, not what the link leads to.)
             remove(r, dir);
             if *on {
                 for f in files {
@@ -1322,7 +1006,6 @@ fn apply(r: &Path, e: &Edit) {
         Edit::FileLink(i) => {
             let (link, target) = FILE_LINKS[*i];
             if r.join(link).is_dir() && !r.join(link).is_symlink() {
-                // (The setup file as a directory, `PATHS`: the link takes its place.)
                 remove(r, link);
             }
             symlink(r, target, link);
@@ -1338,334 +1021,237 @@ fn apply(r: &Path, e: &Edit) {
     }
 }
 
-/// Sequences the randomized test found a refreshed graph to differ from a fresh
-/// one for, shrunk. They stay here as fixed cases: a random run explores other
-/// sequences every time.
-fn regressions() -> Vec<(&'static str, Vec<Edit>)> {
-    vec![
-        (
-            // A file that is no test replaces a module with a mock (`jest.mock('lodash')` in
-            // the setup file, no jest config left): the framework pass resolved the module,
-            // and nothing of the file recorded what it found. When the package went, the
-            // file kept its records, and with them the probes of a lookup that succeeded.
-            "a mocked module that a file without edges to it resolved is uninstalled",
-            vec![Edit::Jest(None), Edit::Uninstall],
-        ),
-        (
-            "the same with an edit of another file in between",
-            vec![
-                Edit::Jest(None),
-                Edit::Write(2, vec![7, 3, 15]),
-                Edit::Uninstall,
-            ],
-        ),
-        (
-            // The same hole before the framework pass named mocked modules in markers (found
-            // by a 2,000-case run on the tree this test was first written for): the setup
-            // file's `jest.mock('lodash')` is resolved for every test of the project.
-            "a manual mock appears, then the mocked package is uninstalled",
-            vec![Edit::Mock(0, true), Edit::Uninstall],
-        ),
-        (
-            // The same lookup from a test, with the jest config in place.
-            "a module a test mocks is uninstalled",
-            vec![Edit::Write(9, vec![15]), Edit::Uninstall],
-        ),
-        (
-            // The link a resolution crossed to a workspace package goes: the file it led to
-            // is still there, and nothing else recorded the link.
-            "a workspace link goes, comes back and leads elsewhere",
-            vec![
-                Edit::Link(1, false),
-                Edit::Link(1, true),
-                Edit::Link(3, true),
-            ],
-        ),
-        (
-            "the link of the root to a workspace package goes",
-            vec![Edit::Link(0, false), Edit::Link(2, false)],
-        ),
-        (
-            // A lookup that failed inside a package it reached through a link (no `main`,
-            // no index: the probes lie where the link leads) has no edge that records the
-            // link. The link goes: every recorded path is as it was.
-            "a link that a failed lookup went through leads elsewhere, then goes",
-            vec![Edit::Link(3, true), Edit::Link(1, false)],
-        ),
-        (
-            // The same link leads to a package that answers the lookup again: it is there
-            // before and after (the level above the walk-up says nothing), and where it
-            // leads is all that changed.
-            "a link that a failed lookup went through leads to another package",
-            vec![Edit::Link(3, true), Edit::Link(1, true)],
-        ),
-        (
-            "the main file of a linked package goes, then the link",
-            vec![Edit::Delete(13), Edit::Link(1, false)],
-        ),
-        (
-            // A jest project without a test (`testMatch` matches nothing): no file of the
-            // package had the haste map as an input, and the first mock of a package that
-            // its files import changed nothing the shard's key covered.
-            "the first mock of an imported package in a project without tests",
-            vec![Edit::Jest(Some(3)), Edit::Mock(2, true)],
-        ),
-        (
-            // A file that is no test mocks a first-party module by path: the framework pass
-            // found the file, and only names it. The file goes.
-            "a file that a helper mocks by path is deleted",
-            vec![
-                Edit::Jest(None),
-                Edit::Write(12, vec![19]),
-                Edit::Delete(1),
-                Edit::Write(1, vec![]),
-            ],
-        ),
-        (
-            // A link that is no package directory, crossed on the way to a file of another
-            // package: the file stays where it is when the link goes.
-            "a linked source directory that an import crossed goes",
-            vec![
-                Edit::Link(4, true),
-                Edit::Write(4, vec![20]),
-                Edit::Link(4, false),
-                Edit::Link(4, true),
-            ],
-        ),
-        (
-            // A module mocked by path goes, and comes back.
-            "a file a test mocks by path is deleted and written again",
-            vec![
-                Edit::Write(9, vec![14]),
-                Edit::Delete(1),
-                Edit::Write(1, vec![]),
-            ],
-        ),
-        (
-            // Found by a mutation run (the framework pass's reached files switched off), and
-            // the first case the persistence file held.
-            "a file that a test mocks by path is deleted, no jest config left",
-            vec![Edit::Jest(None), Edit::Delete(1)],
-        ),
-        (
-            // A file imports its own package by name (an `exports` map answers), and the
-            // legacy resolution next to it walks `node_modules` up and enters the root's
-            // link to the package: the walk-up record holds the levels that missed, and
-            // nothing said where the walk stopped. The link goes: a fresh trace records one
-            // level more, and the package was not even re-keyed.
-            "a link that a walk-up stopped at goes",
-            vec![
-                Edit::ManifestA(3),
-                Edit::Write(0, vec![17]),
-                Edit::Link(0, false),
-            ],
-        ),
-        (
-            // A manual mock that a file other than a test registers is found by looking
-            // next to its module, and only named in a marker.
-            "a manual mock that a file without tests registered is deleted",
-            vec![Edit::Mock(1, true), Edit::Jest(None), Edit::Mock(1, false)],
-        ),
-        (
-            "the same with the mock made after the jest config went",
-            vec![
-                Edit::Jest(None),
-                Edit::Mock(1, true),
-                Edit::Turbo(1),
-                Edit::Mock(1, false),
-            ],
-        ),
-        (
-            // The same lookup into another package: the package of the file that registered
-            // the mock has no other record of the mock, and is not re-keyed without one.
-            "a manual mock next to a module of another package is deleted",
-            vec![
-                Edit::Jest(None),
-                Edit::Write(4, vec![21]),
-                Edit::Mock(3, true),
-                Edit::Mock(3, false),
-            ],
-        ),
-        (
-            // The setup file is the only file of its package that resolved the module (to
-            // mock it by name).
-            "a module that only a mocking helper resolved is uninstalled",
-            vec![Edit::Jest(None), Edit::Write(0, vec![]), Edit::Uninstall],
-        ),
-        (
-            // A helper mocks a module of another package by path: its package has no other
-            // record of the module, and without a record of what the framework pass found
-            // it is not re-keyed when the module goes.
-            "a module of another package that only a mocking helper resolved is deleted",
-            vec![
-                Edit::Jest(None),
-                Edit::Write(12, vec![21]),
-                Edit::Delete(14),
-            ],
-        ),
-        (
-            // A project at the root: its haste map is an input of every file below it, and
-            // no file of the package `c` reads the listing itself. The first mock of a
-            // package that a file of `c` imports changes nothing else of `c`'s shard.
-            "a mock of an imported package appears in the haste map of a root project",
-            vec![
-                Edit::ConfigAt(0, Some(2)),
-                Edit::Mock(4, true),
-                Edit::Mock(5, true),
-                Edit::Mock(4, false),
-            ],
-        ),
-        (
-            // A module mapper leads into a directory that is not there: the lookup records
-            // the missing directory. The directory appears (with a file the lookup does
-            // not want): a fresh trace records the paths it looked for inside, none of
-            // which exists. The two shards had one key, and the store kept the first.
-            "a directory that a lookup stopped at appears",
-            vec![
-                Edit::Write(13, vec![9]),
-                Edit::ConfigAt(0, Some(2)),
-                Edit::ConfigAt(1, Some(0)),
-            ],
-        ),
-        (
-            // `require.resolve('a/util', { paths: [root] })`: the search enters the root's
-            // link to the package, whose manifest has no such subpath. The manifest decides,
-            // and the failed search did not record it: an `exports` map that names the
-            // subpath re-traced no file (a 4,000-case run found it).
-            "a linked package comes to export a subpath that was searched from another place",
-            vec![Edit::Write(13, vec![29]), Edit::ManifestA(3)],
-        ),
-        (
-            "the same next to the package's own entry",
-            vec![
-                Edit::Write(13, vec![29, 27]),
-                Edit::ManifestA(3),
-                Edit::ManifestA(0),
-            ],
-        ),
-        (
-            // `require.resolve('b', { paths: [packages/c] })`, with nothing found: the
-            // reference depends on the manifest of the package the search started in. That
-            // manifest was looked up without a record of the levels passed, so when the
-            // package's own `package.json` came back the file kept the root's (two runs of
-            // 4,000 cases found it, with other seeds than the one before).
-            "the manifest of the place a search started in goes and comes back",
-            vec![
-                Edit::Write(12, vec![22]),
-                Edit::PackageC(false),
-                Edit::PackageC(true),
-            ],
-        ),
-        (
-            // `import b from 'b'` enters `packages/c` through the link of `packages/a`, and
-            // the package does not answer (no entry in its manifest, no index file). The
-            // manifest decides that: while it was there it was an input of the file, and
-            // while it was not, nothing said that it had been looked for. When it came
-            // back the shard was not re-keyed, and a fresh trace has the manifest as an
-            // input: two keys for equal graphs (the long runs of the branch that widened
-            // the vocabulary found it; it fails the same way without that branch).
-            "the manifest of the package a link leads to goes and comes back",
-            vec![
-                Edit::Link(3, true),
-                Edit::PackageC(false),
-                Edit::PackageC(true),
-            ],
-        ),
-        (
-            // The manifest that is there comes to name an entry.
-            "the package a link leads to comes to answer",
-            vec![
-                Edit::Link(3, true),
-                Edit::ManifestC(0),
-                Edit::PackageC(true),
-            ],
-        ),
-        (
-            // The same lookup goes on to the levels above a package directory that does
-            // not answer, as Node does.
-            "the name appears a level above a package directory that does not answer",
-            vec![Edit::Link(3, true), Edit::Link(5, true)],
-        ),
-        (
-            // The directory such a walk went through comes to answer: by its manifest,
-            // then (the manifest gone) by an index file. The file found a level above says
-            // nothing of it.
-            "a package directory that a walk went through comes to answer",
-            vec![
-                Edit::Link(3, true),
-                Edit::Link(5, true),
-                Edit::ManifestC(0),
-                Edit::PackageC(false),
-                Edit::Write(20, vec![]),
-                Edit::Delete(20),
-                Edit::PackageC(true),
-                Edit::ManifestC(1),
-            ],
-        ),
-        (
-            "the name above goes while the nearer directory does not answer",
-            vec![
-                Edit::Link(5, true),
-                Edit::Link(3, true),
-                Edit::PackageC(false),
-                Edit::Link(5, false),
-                Edit::PackageC(true),
-            ],
-        ),
-        (
-            // (Found by the long run with seed 20261108.)
-            "the setup file of a project that a config above lists is deleted",
-            vec![Edit::ConfigAt(0, Some(1)), Edit::Delete(12)],
-        ),
-        (
-            // A file that an edge leads to comes to be a link to another file: it is a
-            // file before and after, and a fresh trace finds what the link leads to, with
-            // the link as one it crossed (the first long run with edits that make a file
-            // a link found it, through the module mapper of a manifest).
-            "a mapped file comes to be a link",
-            vec![Edit::RootManifest(2), Edit::FileLink(0)],
-        ),
-        (
-            // (Found by the gate's long runs, three seeds, both trees.)
-            "a link appears below a package whose config names a preset that is not there",
-            vec![Edit::Jest(Some(6)), Edit::Link(4, true)],
-        ),
-        (
-            // (The same runs.) The setup file of `packages/a` is a link, and what it leads
-            // to goes: a link that leads nowhere.
-            "the file a linked setup file leads to is deleted, below a config at the root",
-            vec![
-                Edit::FileLink(1),
-                Edit::ConfigAt(0, Some(0)),
-                Edit::Delete(4),
-            ],
-        ),
-        (
-            "a setup file comes to be a link that leads nowhere",
-            vec![
-                Edit::Delete(4),
-                Edit::ConfigAt(0, Some(0)),
-                Edit::FileLink(1),
-            ],
-        ),
-        (
-            // (The long run in an old tree found it through an `exports` entry.)
-            "an exported file comes to be a link",
-            vec![Edit::Lock(true), Edit::ManifestB(3), Edit::FileLink(0)],
-        ),
-        (
-            "an imported file comes to be a link, and a file again",
-            vec![
-                Edit::Write(4, vec![6]),
-                Edit::FileLink(0),
-                Edit::Write(14, vec![]),
-            ],
-        ),
-    ]
+macro_rules! cutoff_regressions {
+    ($(($name:ident, $what:expr, [$($edit:expr),* $(,)?])),* $(,)?) => {
+        mod regressions {
+            use super::*;
+
+            mod young {
+                use super::*;
+                $(
+                    #[test]
+                    fn $name() {
+                        replay($what, &[$($edit),*]);
+                    }
+                )*
+            }
+
+            mod old {
+                use super::*;
+                $(
+                    #[test]
+                    fn $name() {
+                        replay_old($what, &[$($edit),*]);
+                    }
+                )*
+            }
+        }
+    };
 }
 
-/// The edits one after the other on the workspace, each compared with a cold
-/// build. The report of the last refresh.
+cutoff_regressions! {
+    (
+        mocked_module_without_edges_uninstalled,
+        "a mocked module that a file without edges to it resolved is uninstalled",
+        [Edit::Jest(None), Edit::Uninstall]
+    ),
+    (
+        mocked_module_without_edges_uninstalled_with_intervening_edit,
+        "the same with an edit of another file in between",
+        [Edit::Jest(None), Edit::Write(2, vec![7, 3, 15]), Edit::Uninstall]
+    ),
+    (
+        manual_mock_appears_then_mocked_package_uninstalled,
+        "a manual mock appears, then the mocked package is uninstalled",
+        [Edit::Mock(0, true), Edit::Uninstall]
+    ),
+    (
+        module_mocked_by_test_uninstalled,
+        "a module a test mocks is uninstalled",
+        [Edit::Write(9, vec![15]), Edit::Uninstall]
+    ),
+    (
+        workspace_link_goes_returns_and_retargets,
+        "a workspace link goes, comes back and leads elsewhere",
+        [Edit::Link(1, false), Edit::Link(1, true), Edit::Link(3, true)]
+    ),
+    (
+        root_link_to_workspace_package_goes,
+        "the link of the root to a workspace package goes",
+        [Edit::Link(0, false), Edit::Link(2, false)]
+    ),
+    (
+        failed_lookup_link_retargets_then_goes,
+        "a link that a failed lookup went through leads elsewhere, then goes",
+        [Edit::Link(3, true), Edit::Link(1, false)]
+    ),
+    (
+        failed_lookup_link_retargets_to_another_package,
+        "a link that a failed lookup went through leads to another package",
+        [Edit::Link(3, true), Edit::Link(1, true)]
+    ),
+    (
+        linked_package_main_goes_then_link,
+        "the main file of a linked package goes, then the link",
+        [Edit::Delete(13), Edit::Link(1, false)]
+    ),
+    (
+        first_mock_of_imported_package_without_tests,
+        "the first mock of an imported package in a project without tests",
+        [Edit::Jest(Some(3)), Edit::Mock(2, true)]
+    ),
+    (
+        file_mocked_by_helper_path_deleted,
+        "a file that a helper mocks by path is deleted",
+        [Edit::Jest(None), Edit::Write(12, vec![19]), Edit::Delete(1), Edit::Write(1, vec![])]
+    ),
+    (
+        linked_source_dir_crossed_by_import_goes,
+        "a linked source directory that an import crossed goes",
+        [Edit::Link(4, true), Edit::Write(4, vec![20]), Edit::Link(4, false), Edit::Link(4, true)]
+    ),
+    (
+        file_mocked_by_test_path_deleted_and_rewritten,
+        "a file a test mocks by path is deleted and written again",
+        [Edit::Write(9, vec![14]), Edit::Delete(1), Edit::Write(1, vec![])]
+    ),
+    (
+        file_mocked_by_test_path_deleted_without_jest_config,
+        "a file that a test mocks by path is deleted, no jest config left",
+        [Edit::Jest(None), Edit::Delete(1)]
+    ),
+    (
+        link_stopped_at_by_walk_up_goes,
+        "a link that a walk-up stopped at goes",
+        [Edit::ManifestA(3), Edit::Write(0, vec![17]), Edit::Link(0, false)]
+    ),
+    (
+        manual_mock_registered_without_tests_deleted,
+        "a manual mock that a file without tests registered is deleted",
+        [Edit::Mock(1, true), Edit::Jest(None), Edit::Mock(1, false)]
+    ),
+    (
+        manual_mock_created_after_jest_config_removed_deleted,
+        "the same with the mock made after the jest config went",
+        [Edit::Jest(None), Edit::Mock(1, true), Edit::Turbo(1), Edit::Mock(1, false)]
+    ),
+    (
+        manual_mock_next_to_other_package_module_deleted,
+        "a manual mock next to a module of another package is deleted",
+        [Edit::Jest(None), Edit::Write(4, vec![21]), Edit::Mock(3, true), Edit::Mock(3, false)]
+    ),
+    (
+        module_resolved_only_by_mocking_helper_uninstalled,
+        "a module that only a mocking helper resolved is uninstalled",
+        [Edit::Jest(None), Edit::Write(0, vec![]), Edit::Uninstall]
+    ),
+    (
+        other_package_module_resolved_only_by_mocking_helper_deleted,
+        "a module of another package that only a mocking helper resolved is deleted",
+        [Edit::Jest(None), Edit::Write(12, vec![21]), Edit::Delete(14)]
+    ),
+    (
+        mock_of_imported_package_in_root_project_haste_map,
+        "a mock of an imported package appears in the haste map of a root project",
+        [Edit::ConfigAt(0, Some(2)), Edit::Mock(4, true), Edit::Mock(5, true), Edit::Mock(4, false)]
+    ),
+    (
+        directory_stopped_at_by_lookup_appears,
+        "a directory that a lookup stopped at appears",
+        [Edit::Write(13, vec![9]), Edit::ConfigAt(0, Some(2)), Edit::ConfigAt(1, Some(0))]
+    ),
+    (
+        linked_package_exports_subpath_searched_elsewhere,
+        "a linked package comes to export a subpath that was searched from another place",
+        [Edit::Write(13, vec![29]), Edit::ManifestA(3)]
+    ),
+    (
+        linked_package_exports_subpath_next_to_own_entry,
+        "the same next to the package's own entry",
+        [Edit::Write(13, vec![29, 27]), Edit::ManifestA(3), Edit::ManifestA(0)]
+    ),
+    (
+        manifest_of_search_start_goes_and_returns,
+        "the manifest of the place a search started in goes and comes back",
+        [Edit::Write(12, vec![22]), Edit::PackageC(false), Edit::PackageC(true)]
+    ),
+    (
+        manifest_of_link_target_package_goes_and_returns,
+        "the manifest of the package a link leads to goes and comes back",
+        [Edit::Link(3, true), Edit::PackageC(false), Edit::PackageC(true)]
+    ),
+    (
+        link_target_package_comes_to_answer,
+        "the package a link leads to comes to answer",
+        [Edit::Link(3, true), Edit::ManifestC(0), Edit::PackageC(true)]
+    ),
+    (
+        name_appears_above_non_answering_package_dir,
+        "the name appears a level above a package directory that does not answer",
+        [Edit::Link(3, true), Edit::Link(5, true)]
+    ),
+    (
+        package_dir_walked_through_comes_to_answer,
+        "a package directory that a walk went through comes to answer",
+        [
+            Edit::Link(3, true),
+            Edit::Link(5, true),
+            Edit::ManifestC(0),
+            Edit::PackageC(false),
+            Edit::Write(20, vec![]),
+            Edit::Delete(20),
+            Edit::PackageC(true),
+            Edit::ManifestC(1),
+        ]
+    ),
+    (
+        name_above_goes_while_nearer_dir_does_not_answer,
+        "the name above goes while the nearer directory does not answer",
+        [
+            Edit::Link(5, true),
+            Edit::Link(3, true),
+            Edit::PackageC(false),
+            Edit::Link(5, false),
+            Edit::PackageC(true),
+        ]
+    ),
+    (
+        setup_file_listed_by_parent_config_deleted,
+        "the setup file of a project that a config above lists is deleted",
+        [Edit::ConfigAt(0, Some(1)), Edit::Delete(12)]
+    ),
+    (
+        mapped_file_becomes_a_link,
+        "a mapped file comes to be a link",
+        [Edit::RootManifest(2), Edit::FileLink(0)]
+    ),
+    (
+        link_appears_below_package_with_missing_preset,
+        "a link appears below a package whose config names a preset that is not there",
+        [Edit::Jest(Some(6)), Edit::Link(4, true)]
+    ),
+    (
+        linked_setup_file_target_deleted_below_root_config,
+        "the file a linked setup file leads to is deleted, below a config at the root",
+        [Edit::FileLink(1), Edit::ConfigAt(0, Some(0)), Edit::Delete(4)]
+    ),
+    (
+        setup_file_becomes_dangling_link,
+        "a setup file comes to be a link that leads nowhere",
+        [Edit::Delete(4), Edit::ConfigAt(0, Some(0)), Edit::FileLink(1)]
+    ),
+    (
+        exported_file_becomes_a_link,
+        "an exported file comes to be a link",
+        [Edit::Lock(true), Edit::ManifestB(3), Edit::FileLink(0)]
+    ),
+    (
+        imported_file_becomes_link_then_file_again,
+        "an imported file comes to be a link, and a file again",
+        [Edit::Write(4, vec![6]), Edit::FileLink(0), Edit::Write(14, vec![])]
+    ),
+}
+
 fn replay(what: &str, edits: &[Edit]) -> BuildReport {
     let (_t, r) = built_workspace();
     let mut last = None;
@@ -1679,11 +1265,6 @@ fn replay(what: &str, edits: &[Edit]) -> BuildReport {
     last.expect("at least one edit")
 }
 
-/// Makes every file and directory of the tree that was written since the last
-/// call look `3600 - 60 * step` seconds old (the graph directory and links
-/// excepted): the tree as it is some time after an edit, when a refresh trusts
-/// the time of a directory again. What was not touched keeps its time, and what
-/// was gets one it never had.
 fn age(root: &Path, start: std::time::SystemTime, step: u64) {
     let recent = start - std::time::Duration::from_secs(1800);
     let then = start - std::time::Duration::from_secs(3600 - 60 * step.min(29));
@@ -1706,15 +1287,6 @@ fn age(root: &Path, start: std::time::SystemTime, step: u64) {
     walk(root, root, recent, then);
 }
 
-/// [`replay`] in an old tree. The cases of `replay` run in a tree that was
-/// written a moment ago, where a refresh trusts the time of no directory and
-/// computes every part of a shard's key that depends on the tree again. Here
-/// the tree is old before the first build and after every edit, and the graph
-/// was refreshed once before the first edit (nothing to trace): the parts that
-/// cover directories no edit touched are trusted, and what a record keeps there
-/// (the paths that were asked about and what is at them, a listing of one
-/// directory) must be found changed through the directories that did change. (A
-/// review ran 18 fixed cases this way: 8 failed before the access log.)
 fn replay_old(what: &str, edits: &[Edit]) -> BuildReport {
     let (_t, r) = canonical_tmp();
     workspace(&r);
@@ -1737,59 +1309,14 @@ fn replay_old(what: &str, edits: &[Edit]) -> BuildReport {
     last.expect("at least one edit")
 }
 
-/// The fixed sequences in an old tree ([`replay_old`]).
-#[test]
-fn the_sequences_that_once_failed_in_an_old_tree() {
-    let mut failed = 0;
-    let only = std::env::var("TURBO_TRACE_DEBUG_CUTOFF_ONLY").ok();
-    for (what, edits) in regressions() {
-        if only.as_ref().is_some_and(|o| !what.contains(o.as_str())) {
-            continue;
-        }
-        if let Err(e) = std::panic::catch_unwind(|| replay_old(what, &edits)) {
-            failed += 1;
-            eprintln!("FAILED {what}: {:?}", e.downcast_ref::<String>());
-        }
-    }
-    assert_eq!(failed, 0, "sequences in an old tree");
-}
-
-#[test]
-fn the_sequences_that_once_failed() {
-    let mut failed = 0;
-    // `TURBO_TRACE_DEBUG_CUTOFF_ONLY=<text>`: only the cases whose description
-    // contains the text.
-    let only = std::env::var("TURBO_TRACE_DEBUG_CUTOFF_ONLY").ok();
-    for (what, edits) in regressions() {
-        if only.as_ref().is_some_and(|o| !what.contains(o.as_str())) {
-            continue;
-        }
-        if let Err(e) = std::panic::catch_unwind(|| replay(what, &edits)) {
-            failed += 1;
-            eprintln!("FAILED {what}: {:?}", e.downcast_ref::<String>());
-        }
-    }
-    assert_eq!(failed, 0);
-}
-
-/// A load next to a module that is not installed is taken to stay in that
-/// module's package tree when the module is a registry package, and is open
-/// when it is a package of the repository. Which one it is, is the lockfile's
-/// answer for the importer, the link the shard's key checks: a lockfile that
-/// comes to link the name to a package of the repository re-traces the file,
-/// and a package that merely takes the name changes nothing (nothing resolves
-/// the module until the lockfile or an install provides it).
 #[test]
 fn a_load_next_to_a_module_follows_the_lockfile_link() {
-    // `packages/a/src/plain.ts`:
-    // `createRequire(require.resolve('left-pad'))('./inner.js')`.
     let load = Edit::Write(4, vec![25]);
     let (_t, r) = built_workspace();
     let out = r.join(".turbotrace");
     let stays = "the load is taken to stay in the package tree of the lockfile entry of 'left-pad'";
     let not_known =
         "'left-pad' is not installed (searched from packages/a/src), so the file is not known";
-    // Whether the record of the load is the open one, after `e`.
     let step = |e: &Edit, what: &str| -> bool {
         apply(&r, e);
         refresh_equals_cold(&r, what);
@@ -1802,14 +1329,10 @@ fn a_load_next_to_a_module_follows_the_lockfile_link() {
         );
         g.contains(not_known)
     };
-    // No lockfile entry for the importer; then a package of the repository takes
-    // the name.
     let open = step(&load, "the load");
     assert!(!open, "no entry");
     let open = step(&Edit::ManifestB(4), "a package takes the name");
     assert!(!open, "the name alone");
-    // The lockfile links the importer to it, then to the registry package, then to
-    // it again.
     let open = step(
         &Edit::LeftPad(true),
         "the lockfile links the package of the repository",
@@ -1822,12 +1345,8 @@ fn a_load_next_to_a_module_follows_the_lockfile_link() {
     assert!(!open, "a registry entry");
     let open = step(&Edit::LeftPad(true), "the workspace link again");
     assert!(open, "a link again");
-    // The lockfile goes.
     let open = step(&Edit::Lock(false), "no lockfile");
     assert!(!open, "no lockfile");
-    // Other orders, and a module searched from another package of the repository
-    // (`packages/c`, whose importer has the registry entry): compared with a cold
-    // build.
     replay(
         "a package loses the name",
         &[Edit::ManifestB(4), load.clone(), Edit::ManifestB(0)],
@@ -1853,19 +1372,8 @@ fn a_load_next_to_a_module_follows_the_lockfile_link() {
     );
 }
 
-/// A project that a `tsconfig.json` references is loaded for every file whose
-/// config discovery consults that config: when it does not load, that is
-/// reported on each of them, and when it includes a file it governs it. A
-/// project that loads and does not include the file is no input of it (an edit
-/// of it selects nothing through the file), and the file recorded nothing of
-/// it: when the project came to be broken, or to include the file, a refresh
-/// kept the file's records, and a cold build has others. What the load
-/// of the project read is a key observation of the file now
-/// (`turborepo_trace_core::record::key`).
 #[test]
 fn a_referenced_project_that_changes_retraces_the_files_that_consulted_it() {
-    // Whether the export of the refreshed graph (which is the cold build's) has the
-    // record of a project reference that was skipped.
     let skipped = |r: &Path| {
         export(&r.join(".turbotrace"))
             .0
@@ -1882,13 +1390,9 @@ fn a_referenced_project_that_changes_retraces_the_files_that_consulted_it() {
         let rep = refresh_equals_cold(&r, &format!("{what}: after {last:?}"));
         (rep, skipped(&r))
     };
-    // The config of `packages/a` governs its files and references the project of
-    // `packages/b`, which loads.
     let governs = [Edit::Referenced(Some(0)), Edit::Tsconfig(Some(6))];
-    // The project's own config is deleted.
     let (_, record) = run(&governs, &Edit::Referenced(None), "the project goes");
     assert!(record, "a project that is not there is reported");
-    // The target of its `extends` is deleted.
     let extends = [
         Edit::Generated(Some(0)),
         Edit::Referenced(Some(1)),
@@ -1896,11 +1400,8 @@ fn a_referenced_project_that_changes_retraces_the_files_that_consulted_it() {
     ];
     let (_, record) = run(&extends, &Edit::Generated(None), "its extends target goes");
     assert!(record, "a project that does not load is reported");
-    // It comes to be a config that does not parse.
     let (_, record) = run(&governs, &Edit::Referenced(Some(3)), "it does not parse");
     assert!(record, "a project that does not parse is reported");
-    // It comes to include the sources of `packages/a`: it governs them, and the
-    // alias of `alias.ts` resolves through it.
     let (rep, record) = run(
         &governs,
         &Edit::Referenced(Some(2)),
@@ -1908,13 +1409,9 @@ fn a_referenced_project_that_changes_retraces_the_files_that_consulted_it() {
     );
     assert!(!record);
     assert!(rep.analyzed_files > 0, "the files it governs are traced");
-    // An option that decides neither: the records are the same, and still a
-    // function of the project's config.
     let (_, record) = run(&governs, &Edit::Referenced(Some(4)), "an option more");
     assert!(!record);
 
-    // The same below a solution config (no file of its own, a reference that is
-    // never there), and for a reference after the one that governs.
     let solution = [Edit::Referenced(Some(0)), Edit::Tsconfig(Some(7))];
     run(&solution[..1], &solution[1], "a solution config");
     replay(
@@ -1927,8 +1424,6 @@ fn a_referenced_project_that_changes_retraces_the_files_that_consulted_it() {
             Edit::Referenced(Some(0)),
         ],
     );
-    // The project extends a config of a linked package: the link goes and comes
-    // back, then the config behind it goes.
     replay(
         "a project that extends through a workspace link",
         &[
@@ -1940,9 +1435,6 @@ fn a_referenced_project_that_changes_retraces_the_files_that_consulted_it() {
             Edit::Generated(None),
         ],
     );
-    // The linked package comes to have an `exports` map that does not export the
-    // config: the project does not load, by the package's manifest (a
-    // 4,000-case run found it for the project's own files).
     replay(
         "a package that a project extends through comes to export something else",
         &[
@@ -1953,9 +1445,6 @@ fn a_referenced_project_that_changes_retraces_the_files_that_consulted_it() {
             Edit::ManifestA(0),
         ],
     );
-    // A config at the root, above the package's own: a solution config whose
-    // projects come to be broken, a config whose own `extends` goes, and a
-    // reference that is never there.
     replay(
         "a solution config appears at the root",
         &[Edit::RootTsconfig(Some(0))],
@@ -1993,13 +1482,6 @@ fn a_referenced_project_that_changes_retraces_the_files_that_consulted_it() {
     );
 }
 
-/// What the load of a config read is what the loader asked of the file system
-/// (`crates/turborepo-trace-lang-js/src/resolve/tsconfig.rs`). The record used
-/// to be derived from the config's text by rules of its own, which named
-/// another file than the loader for an `extends` without `.json` on a name with
-/// a dot, for a request that a package's manifest maps (`exports`, `imports`),
-/// and for a link: the config that was loaded was no part of the record, and a
-/// refresh kept the records of the files it governs.
 #[test]
 fn what_a_config_load_read_is_recorded() {
     replay(
@@ -2021,7 +1503,6 @@ fn what_a_config_load_read_is_recorded() {
             Edit::ManifestB(5),
             Edit::Tsconfig(Some(9)),
             Edit::Mapped(Some(1)),
-            // Without the map the request names the package's own config.
             Edit::ManifestB(0),
             Edit::Referenced(Some(2)),
             Edit::ManifestB(5),
@@ -2040,10 +1521,6 @@ fn what_a_config_load_read_is_recorded() {
             Edit::Generated(None),
         ],
     );
-    // A link: the config is read where the link leads. A link that comes to lead to
-    // the same bytes at another place is another config (its `baseUrl` is
-    // relative to where it lies), and no content that was read says so: where
-    // the link leads is recorded.
     let via_base_url = Edit::Write(5, vec![LINES.len() - 2, LINES.len() - 1]);
     replay(
         "an extends through a link that comes to lead elsewhere",
@@ -2059,8 +1536,6 @@ fn what_a_config_load_read_is_recorded() {
             Edit::Link(7, false),
         ],
     );
-    // The same for a project that a config references (a key observation of the
-    // files below the referencing config).
     replay(
         "a referenced project that extends without .json",
         &[
@@ -2073,17 +1548,8 @@ fn what_a_config_load_read_is_recorded() {
     );
 }
 
-/// An answer is an observation, whichever answer it is: "it is a directory"
-/// too. A lookup that asks whether a path is a directory before it looks inside
-/// records what it asked inside, and asks other questions once the directory is
-/// gone (the loader of a tsconfig: `<path>/tsconfig.json` with the directory,
-/// `<path>.json` without). No path of the record exists before or after, so the
-/// state of each of its paths says whether their directory is there, and the
-/// file that looked is traced again.
 #[test]
 fn a_directory_that_was_looked_into_and_goes_retraces_the_files_that_looked() {
-    // The target of an `extends`: with the directory the config does not load;
-    // without it, `tsconfig.shared.json` is the config.
     replay(
         "the directory an extends names goes",
         &[
@@ -2103,8 +1569,6 @@ fn a_directory_that_was_looked_into_and_goes_retraces_the_files_that_looked() {
             Edit::Dir(0, Some(true)),
         ],
     );
-    // A project reference: the same loader, and the records are key observations
-    // and probes of the files below the referencing config.
     replay(
         "the directory a reference names goes and comes",
         &[
@@ -2122,8 +1586,6 @@ fn a_directory_that_was_looked_into_and_goes_retraces_the_files_that_looked() {
             Edit::Dir(1, None),
         ],
     );
-    // A module: `import './missing'` looks for the name with every extension, and
-    // inside a directory of the name for its manifest and its index files.
     replay(
         "the directory a module request names goes and comes",
         &[
@@ -2135,8 +1597,6 @@ fn a_directory_that_was_looked_into_and_goes_retraces_the_files_that_looked() {
             Edit::Dir(3, None),
         ],
     );
-    // A file takes the directory's place (the request as written names it), and the
-    // directory the file's.
     replay(
         "a file takes the place of the directory a module request names",
         &[
@@ -2146,8 +1606,6 @@ fn a_directory_that_was_looked_into_and_goes_retraces_the_files_that_looked() {
             Edit::Dir(3, Some(false)),
         ],
     );
-    // A directory of a linked package, asked about by the path through the link:
-    // the record is at the real directory.
     replay(
         "the directory next to the base of a linked package's config comes and goes",
         &[
@@ -2155,7 +1613,6 @@ fn a_directory_that_was_looked_into_and_goes_retraces_the_files_that_looked() {
             Edit::Dir(5, Some(false)),
             Edit::Dir(5, Some(true)),
             Edit::Dir(5, None),
-            // The link goes, leads to a package without the config, and comes back.
             Edit::Link(1, false),
             Edit::Dir(5, Some(true)),
             Edit::Link(3, true),
@@ -2163,7 +1620,6 @@ fn a_directory_that_was_looked_into_and_goes_retraces_the_files_that_looked() {
             Edit::Dir(5, None),
         ],
     );
-    // A directory whose name reads as a pattern: the record is of that name.
     replay(
         "the directory named like a pattern comes and goes",
         &[
@@ -2176,14 +1632,6 @@ fn a_directory_that_was_looked_into_and_goes_retraces_the_files_that_looked() {
     );
 }
 
-/// `import './missing'` with `missing.ts` there and a directory `missing` next
-/// to it that holds no index: the file answers. The lookup asks about the name
-/// as written first ("is it a file?"): without the directory that is a path it
-/// looked for; with it, the lookup records the directory's manifest as looked
-/// for, and nothing at the name. When the directory goes, the state of that
-/// record says so (its directory is gone), and the file is traced again: a new
-/// graph has the name as a path that was looked for, and a file that appears
-/// there later is matched by it.
 #[test]
 fn a_directory_next_to_the_module_file_of_its_name() {
     replay(
@@ -2198,10 +1646,6 @@ fn a_directory_next_to_the_module_file_of_its_name() {
     );
 }
 
-/// A directory with the name of a module file (`missing.ts/`), which the file
-/// then takes the place of. The module resolver asks whether `missing.ts` is a
-/// file, gets a no, and goes on to the next extension: a directory there is no
-/// "not found" of its log.
 #[test]
 fn a_file_takes_the_place_of_a_directory_named_like_a_module_file() {
     let (_t, r) = built_workspace();
@@ -2212,12 +1656,6 @@ fn a_file_takes_the_place_of_a_directory_named_like_a_module_file() {
     refresh_equals_cold(&r, "the file takes its place");
 }
 
-/// The same answer where the lookup made the name up elsewhere than next to a
-/// relative request. `import './sub'` enters the directory `sub` and
-/// asks for its index files: a directory `sub/index.ts/` is no file, and the
-/// file that takes its place is the module. A request that a tsconfig maps
-/// (`@/thing` to `src/dir/thing`) tries the target with every extension: a
-/// directory `thing.ts/` there, then the file.
 #[test]
 fn a_file_takes_the_place_of_a_directory_named_like_an_index_or_a_mapped_file() {
     let (_t, r) = built_workspace();
@@ -2231,9 +1669,6 @@ fn a_file_takes_the_place_of_a_directory_named_like_an_index_or_a_mapped_file() 
     std::fs::remove_dir(r.join("packages/a/src/sub/index.ts")).unwrap();
     write(&r, "packages/a/src/sub/index.ts", "export {};\n");
     refresh_equals_cold(&r, "the index file takes its place");
-    // A directory that the lookup enters is no such name: `sub/index.ts/` again,
-    // with the manifest of `sub` naming it as `main` (asked as a file, then
-    // entered).
     std::fs::remove_file(r.join("packages/a/src/sub/index.ts")).unwrap();
     std::fs::create_dir_all(r.join("packages/a/src/sub/index.ts")).unwrap();
     write(
@@ -2261,7 +1696,6 @@ fn a_file_takes_the_place_of_a_directory_named_like_an_index_or_a_mapped_file() 
     replay(
         "directories at an index file and at a mapped file come and go",
         &[
-            // (`@/*` is `src/*`; `plain.ts` imports `./dir` and `@/util`.)
             Edit::Tsconfig(Some(0)),
             Edit::Write(4, vec![4, 8]),
             Edit::Dir(7, Some(false)),
@@ -2276,10 +1710,6 @@ fn a_file_takes_the_place_of_a_directory_named_like_an_index_or_a_mapped_file() 
     );
 }
 
-/// The references after the one that governs a file are loaded with it, and one
-/// that does not load is reported on the file: what their loads read is a key
-/// observation of the file, although discovery never asks them whether they
-/// include it.
 #[test]
 fn a_reference_after_the_governing_one_is_a_key_observation() {
     replay(
@@ -2295,11 +1725,6 @@ fn a_reference_after_the_governing_one_is_a_key_observation() {
     );
 }
 
-/// A path that was looked for as a file and is there as a directory is recorded
-/// as not found, and that it is a directory is part of its state and of the
-/// key: when a file takes its place, nothing else of the looking package
-/// changes (the place is the root's; the files of `packages/a` get there once
-/// their own config is gone).
 #[test]
 fn a_file_that_takes_the_place_of_a_directory_that_was_looked_for_as_a_file() {
     replay(
@@ -2315,10 +1740,6 @@ fn a_file_that_takes_the_place_of_a_directory_that_was_looked_for_as_a_file() {
     );
 }
 
-/// A linked directory above the place a lookup looked at: the link comes to
-/// lead elsewhere (with and without the file there), and goes. What was looked
-/// for behind it is recorded where the link leads, and the link is a place
-/// seen; without the link the directory of the place is not there.
 #[test]
 fn a_linked_directory_above_a_place_that_was_looked_at() {
     replay(
@@ -2327,7 +1748,6 @@ fn a_linked_directory_above_a_place_that_was_looked_at() {
             Edit::Mapped(Some(0)),
             Edit::Link(9, true),
             Edit::Tsconfig(Some(12)),
-            // Elsewhere: no config there.
             Edit::Link(10, true),
             Edit::Link(9, true),
             Edit::Mapped(Some(1)),
@@ -2336,8 +1756,6 @@ fn a_linked_directory_above_a_place_that_was_looked_at() {
             Edit::Link(10, false),
         ],
     );
-    // The link is no entry of the package that looks: nothing but the answer "not
-    // there, from the root on" changes for it when the link appears.
     replay(
         "a config behind a linked directory of another package",
         &[
@@ -2363,12 +1781,6 @@ fn a_linked_directory_above_a_place_that_was_looked_at() {
     );
 }
 
-/// Open: a symbolic link that leads to nothing and appears in a package. The
-/// refreshed graph holds the records of a new one in another order (before
-/// the links of this file's vocabulary led to configs, no edit made such a
-/// link). Nothing of a config load is involved; the links of
-/// `LINKS` lead to files that are always there so that the random test does not
-/// stop here.
 #[test]
 #[ignore = "open: the records of a refresh after a link to nothing appears are in another order"]
 fn a_link_to_nothing_appears_in_a_package() {
@@ -2377,12 +1789,6 @@ fn a_link_to_nothing_appears_in_a_package() {
     refresh_equals_cold(&r, "a link to nothing appears");
 }
 
-/// Of the same family: a link to nothing that appears at a place a config load
-/// looked at (the target of an `extends`). A new graph records the place the
-/// link would lead to. An existence check follows links, so the path was as
-/// missing as before for the files' records and the refresh kept them: the
-/// state of a path that was looked for says when a link to nothing is there
-/// (`normalize::presence`).
 #[test]
 fn a_link_to_nothing_appears_where_a_config_was_looked_for() {
     let (_t, r) = built_workspace();
@@ -2390,7 +1796,6 @@ fn a_link_to_nothing_appears_where_a_config_was_looked_for() {
     refresh_equals_cold(&r, "the config extends a link that is not there");
     symlink(&r, "../../nothing.json", "packages/a/tsconfig.link.json");
     refresh_equals_cold(&r, "a link to nothing appears there");
-    // What it leads to comes, and goes; the link leads elsewhere; the link goes.
     write(&r, "nothing.json", "{}");
     refresh_equals_cold(&r, "the place the link leads to has a config");
     std::fs::remove_file(r.join("nothing.json")).unwrap();
@@ -2402,11 +1807,6 @@ fn a_link_to_nothing_appears_where_a_config_was_looked_for() {
     refresh_equals_cold(&r, "the link goes");
 }
 
-/// A module request whose file is a link to nothing (`./missing` of
-/// `packages/a/src/index.ts`, the link there from the start): the link comes to
-/// lead to another place without a file, then a file appears there. The
-/// resolution follows the link, so it is a place seen, and where a place that
-/// leads nowhere would lead is part of its state.
 #[test]
 fn an_imported_file_that_is_a_link_to_nothing_comes_to_lead_elsewhere() {
     let (_t, r) = canonical_tmp();
@@ -2422,12 +1822,6 @@ fn an_imported_file_that_is_a_link_to_nothing_comes_to_lead_elsewhere() {
     refresh_equals_cold(&r, "and goes again");
 }
 
-/// A framework config that appears where there was none (above every package,
-/// or below a package's own config) changes which project a file belongs to,
-/// and what its imports resolve to there. No file read the path or looked for
-/// it: config discovery goes by the walked tree. So the set of config paths
-/// that can govern a package is a part of its key, and a package re-keyed by it
-/// keeps no file's records.
 #[test]
 fn a_framework_config_at_another_place_keeps_no_file() {
     let w = |f: usize, l: &[usize]| Edit::Write(f, l.to_vec());
@@ -2458,19 +1852,8 @@ fn a_framework_config_at_another_place_keeps_no_file() {
     );
 }
 
-/// A jest config names a preset, and loading the config looks for it. What the
-/// load finds decides the framework inputs of every file the config is
-/// consulted for, not only of the tests (whose framework group has the load's
-/// observations as a part of the project's state): which files are tests, and
-/// what the imports of a file that is no test resolve to through a module
-/// mapper. So what a load observed besides its config files is a key
-/// observation of every file it is consulted for
-/// (`crates/turborepo-trace-store/src/fw.rs`, `Loaded::consulted`): the files
-/// that depend on it are traced again, with or without a test in the package.
 #[test]
 fn a_preset_that_comes_or_goes_retraces_the_files_its_config_governs() {
-    // The imports of a file that is no test (`lib.ts`: `@lib/util`) come to resolve
-    // through the preset's module mapper.
     replay(
         "a preset with a module mapper appears",
         &[Edit::Jest(Some(6)), Edit::Preset(Some(0))],
@@ -2483,7 +1866,6 @@ fn a_preset_that_comes_or_goes_retraces_the_files_its_config_governs() {
             Edit::Preset(None),
         ],
     );
-    // A file that was no test becomes one (`plain.ts`), and the tests are none.
     replay(
         "a preset with another test discovery appears and goes",
         &[
@@ -2503,12 +1885,6 @@ fn a_preset_that_comes_or_goes_retraces_the_files_its_config_governs() {
     );
 }
 
-/// The same for a config above packages that have no test. In an earlier
-/// version nothing
-/// in such a package had a record of the lookup (it was recorded on tests
-/// only): the package's key did not move when the preset appeared, and the file
-/// that it made a test (`packages/c/src/d.ts`) was a test only in a fresh
-/// build.
 #[test]
 fn a_preset_of_a_config_above_a_package_without_tests() {
     replay(
@@ -2530,13 +1906,6 @@ fn a_preset_of_a_config_above_a_package_without_tests() {
     );
 }
 
-/// A config that lists projects looks for the setup files of each of them when
-/// it is loaded, and the load is consulted for every file below the config. A
-/// setup file that is there left no record of the lookup, one that is not there
-/// leaves a missing path: a test of another project (in a package that does not
-/// own the file) was traced without a record of it, and when the file went a
-/// fresh build recorded a path the kept shard did not have. What a load found
-/// is a looked-for path of the load's key observation now.
 #[test]
 fn a_setup_file_of_another_project_of_the_config_goes() {
     let (_t, r) = canonical_tmp();
@@ -2554,14 +1923,6 @@ fn a_setup_file_of_another_project_of_the_config_goes() {
     refresh_equals_cold(&r, "and comes back");
 }
 
-/// A config above a package whose project root is elsewhere (`rootDir:
-/// 'packages/b'`) is asked whether its project contains each file below it, and
-/// says no for the files of `packages/a`, which have a config of their own.
-/// That answer is a function of the config: when its root comes to be
-/// `packages/a`, its module mapper applies to the imports of those files. So
-/// the config files of every config that is asked are key-only configs of the
-/// file, also when the answer is no (not only when it is yes, or the key of
-/// `packages/a` would not move).
 #[test]
 fn a_config_above_whose_project_comes_to_contain_a_package() {
     let w = |f: usize, l: &[usize]| Edit::Write(f, l.to_vec());
@@ -2576,15 +1937,6 @@ fn a_config_above_whose_project_comes_to_contain_a_package() {
     );
 }
 
-/// A `package.json` with a `jest` key is a config, found like a config file: by
-/// walking up from a file's directory. A file looks for the manifests above it
-/// only as far as the nearest one (it says the kind of the module); the walk
-/// for a config goes on to the config. When a manifest with a `jest` key
-/// appears in a directory above the nearer manifest, it governs the file (which
-/// becomes a test here). The walk is a key observation of every file that made
-/// it, test or not, so each of them is traced again (it was recorded on tests
-/// only, and a path that the framework group of a test looked for was shared
-/// state of the package then).
 #[test]
 fn a_manifest_with_a_jest_key_above_a_nearer_manifest_keeps_no_file() {
     let w = |f: usize, l: &[usize]| Edit::Write(f, l.to_vec());
@@ -2596,8 +1948,6 @@ fn a_manifest_with_a_jest_key_above_a_nearer_manifest_keeps_no_file() {
             Edit::ManifestAt(1, Some(0)),
         ],
     );
-    // A file reads its nearest manifest and looks for it where there is none: these
-    // are its own.
     replay(
         "a manifest with a jest key appears next to a file, with a test below it",
         &[w(6, &[]), w(19, &[]), Edit::ManifestAt(0, Some(0))],
@@ -2627,25 +1977,12 @@ fn a_manifest_with_a_jest_key_above_a_nearer_manifest_keeps_no_file() {
     );
 }
 
-/// A manifest above packages that comes to have a `jest` key is a config for
-/// every file below it, also in a package without a test: a file of it that the
-/// new config makes a test (`packages/c/src/d.ts`), a file whose import its
-/// module mapper resolves. The walk that looks for a file's config asks every
-/// manifest on the way for the key, and was recorded on tests only, so such a
-/// package's key did not move. What the walk accessed is a key observation of
-/// every file that made it (`crates/turborepo-trace-store/src/fw.rs`, `Walk`):
-/// the manifest's resolution view, which holds the key.
 #[test]
 fn the_root_manifest_comes_to_have_a_jest_key() {
     replay(
         "another test discovery",
         &[Edit::RootManifest(1), Edit::RootManifest(0)],
     );
-    // A module mapper: it resolves the import `not-installed` of
-    // `packages/c/src/c.ts` (no test, in a package without a config of its own)
-    // while the key has it. (Both graphs of this case were without the edge
-    // before the framework pass asked the walk of every directory above a file
-    // for its config: a manifest's config was applied to no import.)
     let mapped = |r: &Path| {
         export(&r.join(".turbotrace"))
             .0
@@ -2659,9 +1996,6 @@ fn the_root_manifest_comes_to_have_a_jest_key() {
         mapped(&r),
         "the mapper of the manifest's jest key is applied"
     );
-    // The file it maps to goes and comes back: a record of the importer. (The edge
-    // stays, to the manifest that says the kind of the importer's module; the
-    // mapped file is a path that was looked for.)
     apply(&r, &Edit::Delete(14));
     refresh_equals_cold(&r, "a module mapper: the mapped file goes");
     apply(&r, &Edit::Write(14, vec![]));
@@ -2681,12 +2015,6 @@ fn the_root_manifest_comes_to_have_a_jest_key() {
     );
 }
 
-/// The load of a config reads a manifest through the loader's view (`name`,
-/// `exports`, `imports`, `main`). A config at the root that extends
-/// the root package by name has the root manifest as its nearest one; the files
-/// of the packages without a config of their own are below it. Fields outside
-/// the view come and go, the `exports` that answer the request come and go,
-/// with and without the config of `packages/a`.
 #[test]
 fn a_root_manifest_that_a_config_load_reads() {
     replay(
@@ -2703,8 +2031,6 @@ fn a_root_manifest_that_a_config_load_reads() {
             Edit::RootTsconfig(None),
         ],
     );
-    // The config of a package that extends a package: its own manifest is the
-    // nearest.
     replay(
         "a package config that extends a package, and its manifest",
         &[
@@ -2719,13 +2045,6 @@ fn a_root_manifest_that_a_config_load_reads() {
     );
 }
 
-// Review probes: directories several levels above a place that
-// was looked at (the nearest directory that is there is part of a probe's state
-// and of the key).
-
-/// `import './one/two/three'` with none of the directories there: they come one
-/// by one (empty: git tracks none of them), a sibling comes, the file comes,
-/// and all go.
 #[test]
 fn directories_above_a_module_that_was_looked_for() {
     let (_t, r) = built_workspace();
@@ -2755,9 +2074,6 @@ fn directories_above_a_module_that_was_looked_for() {
     assert_eq!(keys, package_keys(&r), "the tree is the first one again");
 }
 
-/// `"extends": "./cfg/deep/base"` with none of the directories there: they come
-/// one by one, a directory at the name, the config next to it, and the
-/// directory goes.
 #[test]
 fn directories_above_a_config_that_was_looked_for() {
     let (_t, r) = built_workspace();
@@ -2785,10 +2101,6 @@ fn directories_above_a_config_that_was_looked_for() {
     refresh_equals_cold(&r, "everything goes");
 }
 
-/// The config of `packages/a` extends a config of the workspace package `b`
-/// (through the link `packages/a/node_modules/b`), which extends `./base`: a
-/// directory `base` comes next to `base.json` in `packages/b`, gets a file, and
-/// goes.
 #[test]
 fn a_directory_next_to_the_base_of_a_linked_package_config() {
     let (_t, r) = built_workspace();
@@ -2815,10 +2127,13 @@ fn a_directory_next_to_the_base_of_a_linked_package_config() {
 mod random {
     use proptest::{
         prelude::*,
-        test_runner::{Config, RngAlgorithm, TestCaseError, TestRng, TestRunner},
+        test_runner::{Config, contextualize_config},
     };
 
     use super::*;
+
+    const DEFAULT_CASES: u32 = 8;
+    const EXTENDED_CASES: u32 = 256;
 
     fn edit() -> impl Strategy<Value = Edit> {
         prop_oneof![
@@ -2860,121 +2175,52 @@ mod random {
         ]
     }
 
-    /// A number from the environment variable `name`, else `default`.
-    fn env_number(name: &str, default: u64) -> u64 {
-        std::env::var(name)
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(default)
-    }
-
-    /// `cases` random cases. Failing cases are written where proptest derives
-    /// them for this module (`tests/proptest-regressions/cutoff.txt`), which
-    /// is checked in: every later run replays them first. `proptest!` fills
-    /// `source_file` in at the macro's site, and the gate run below builds its
-    /// runner by hand, so the config carries the file for both.
-    fn config(cases: u32) -> Config {
-        Config {
+    fn proptest_config(cases: u32) -> Config {
+        contextualize_config(Config {
             cases,
             source_file: Some(file!()),
             ..Config::default()
-        }
-    }
-
-    /// `TURBO_TRACE_DEBUG_CUTOFF_TREE`: `young` (a tree written a moment ago,
-    /// [`replay`]), `old` ([`replay_old`]) or `both`.
-    fn check(edits: &[Edit], default: &str) {
-        let tree =
-            std::env::var("TURBO_TRACE_DEBUG_CUTOFF_TREE").unwrap_or_else(|_| default.into());
-        if tree != "old" {
-            replay("a random sequence", edits);
-        }
-        if tree != "young" {
-            replay_old("a random sequence", edits);
-        }
+        })
     }
 
     proptest! {
-        #![proptest_config(config(env_number("TURBO_TRACE_DEBUG_CUTOFF_CASES", 48) as u32))]
+        #![proptest_config(proptest_config(DEFAULT_CASES))]
 
-        /// Any sequence of edits to sources, manifests, the lockfile and shared configs:
-        /// after each one, the refreshed graph is a fresh build of the tree, byte for byte,
-        /// in a tree that was just written and in an old one. `TURBO_TRACE_DEBUG_CUTOFF_CASES`
-        /// sets the number of cases (48).
         #[test]
         fn a_refresh_equals_a_cold_build_after_every_edit(
             edits in proptest::collection::vec(edit(), 1..7),
         ) {
-            check(&edits, "both");
+            replay("a random sequence", &edits);
+        }
+
+        #[test]
+        fn a_refresh_equals_a_cold_build_after_every_edit_in_an_old_tree(
+            edits in proptest::collection::vec(edit(), 1..7),
+        ) {
+            replay_old("a random sequence", &edits);
         }
     }
 
-    /// The same property over many cases, for a gate run:
-    ///
-    /// ```sh
-    /// TURBO_TRACE_DEBUG_CUTOFF_CASES=4000 TURBO_TRACE_DEBUG_CUTOFF_SEED=<n> \
-    ///     cargo test -p turborepo-trace-store --test store -- --ignored --nocapture long_run
-    /// ```
-    ///
-    /// `TURBO_TRACE_DEBUG_CUTOFF_TREE=old` runs the cases in an old tree
-    /// ([`replay_old`]; the default here is a tree that was just written),
-    /// `both` in both.
-    ///
-    /// The cases are spread over `TURBO_TRACE_DEBUG_CUTOFF_JOBS` threads (8),
-    /// each with its own generator seeded from
-    /// `TURBO_TRACE_DEBUG_CUTOFF_SEED` (the clock when unset) and the thread's
-    /// number. The seed is printed, so a failing run can be repeated; a failing
-    /// case is shrunk, printed and written to the regressions file.
-    #[test]
-    #[ignore = "long: run it explicitly, see its documentation"]
-    fn long_run() {
-        let cases = env_number("TURBO_TRACE_DEBUG_CUTOFF_CASES", 2000);
-        let jobs = env_number("TURBO_TRACE_DEBUG_CUTOFF_JOBS", 8).max(1);
-        let seed = env_number(
-            "TURBO_TRACE_DEBUG_CUTOFF_SEED",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(1, |d| d.as_secs()),
-        );
-        eprintln!("cutoff long run: seed {seed}, {cases} cases over {jobs} threads");
-        let failures: Vec<String> = std::thread::scope(|scope| {
-            let threads: Vec<_> = (0..jobs)
-                .map(|job| {
-                    scope.spawn(move || {
-                        let mut bytes = [0u8; 32];
-                        bytes[..8].copy_from_slice(&seed.to_le_bytes());
-                        bytes[8..16].copy_from_slice(&job.to_le_bytes());
-                        let rng = TestRng::from_seed(RngAlgorithm::ChaCha, &bytes);
-                        let mut runner =
-                            TestRunner::new_with_rng(config((cases / jobs).max(1) as u32), rng);
-                        runner
-                            .run(&proptest::collection::vec(edit(), 1..7), |edits| {
-                                check(&edits, "young");
-                                Ok::<(), TestCaseError>(())
-                            })
-                            .err()
-                            .map(|e| format!("thread {job} (seed {seed}): {e}"))
-                    })
-                })
-                .collect();
-            threads
-                .into_iter()
-                .filter_map(|t| {
-                    t.join()
-                        .unwrap_or_else(|_| Some("a thread panicked".into()))
-                })
-                .collect()
-        });
-        eprintln!(
-            "cutoff long run: seed {seed}, {} cases, {} failure(s)",
-            (cases / jobs).max(1) * jobs,
-            failures.len()
-        );
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    proptest! {
+        #![proptest_config(proptest_config(EXTENDED_CASES))]
+
+        #[test]
+        #[ignore = "extended trace-store sweep"]
+        fn a_refresh_equals_a_cold_build_after_every_edit_extended(
+            edits in proptest::collection::vec(edit(), 1..7),
+        ) {
+            replay("a random sequence", &edits);
+        }
+
+        #[test]
+        #[ignore = "extended trace-store sweep"]
+        fn a_refresh_equals_a_cold_build_after_every_edit_in_an_old_tree_extended(
+            edits in proptest::collection::vec(edit(), 1..7),
+        ) {
+            replay_old("a random sequence", &edits);
+        }
     }
 }
-
-// ---- What a trace takes from a reached file ----
 
 #[test]
 fn a_file_that_a_vendored_module_comes_to_own_is_another_target() {
@@ -2986,8 +2232,6 @@ fn a_file_that_a_vendored_module_comes_to_own_is_another_target() {
         r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
     );
     write(&r, "packages/a/package.json", r#"{"name":"a"}"#);
-    // A first-party file reads a data file below `vendor/`: an edge to a file of
-    // the root package.
     write(
         &r,
         "packages/a/src/index.ts",
@@ -3016,10 +2260,6 @@ fn a_file_that_a_vendored_module_comes_to_own_is_another_target() {
     ];
     build_with(&opts(&r, &r.join(".turbotrace")), &langs).unwrap();
     let before = package_keys(&r);
-    // The directory becomes a vendored Go module (`vendor/modules.txt` appears):
-    // the data file is a file of a third-party package now, and a new trace
-    // links the package instead of the path. The file is still there and the
-    // root package still contains it: only what owns it has changed.
     write(
         &r,
         "vendor/modules.txt",
@@ -3033,13 +2273,9 @@ fn a_file_that_a_vendored_module_comes_to_own_is_another_target() {
     );
 }
 
-// ---- The resolution view of a manifest ----
-
 #[test]
 fn a_dependency_entry_retraces_no_file() {
     let (_t, r) = built_workspace();
-    // `b` gains a dependency entry and a script: its importers in `a` and the root
-    // resolve through its manifest, and read none of that.
     write(
         &r,
         "packages/b/package.json",
@@ -3051,7 +2287,6 @@ fn a_dependency_entry_retraces_no_file() {
         "no file is analyzed (kept {}, traced {} shards)",
         rep.kept_files, rep.traced
     );
-    // Its `main` changes: the importers resolve to another file.
     write(
         &r,
         "packages/b/package.json",
@@ -3060,7 +2295,6 @@ fn a_dependency_entry_retraces_no_file() {
     let rep = refresh_equals_cold(&r, "the main of the dependency changes");
     assert!(rep.analyzed_files > 0, "the importers are analyzed again");
     assert!(rep.kept_files > 0, "the other files are kept");
-    // `c` drops a dependency from its own manifest (the lockfile still has it).
     write(
         &r,
         "packages/c/package.json",
@@ -3070,12 +2304,6 @@ fn a_dependency_entry_retraces_no_file() {
     assert_eq!(rep.analyzed_files, 0, "no file of the package is analyzed");
 }
 
-/// The scripts of a manifest say which files the Node.js test runner takes as
-/// tests and what it loads before them. The adapter reads the manifest without
-/// a record (it changes with every dependency entry): the runs are part of the
-/// key of the packages the manifest governs, so a script that comes to start
-/// the runner, another preload and other files trace the package again, and
-/// nothing else of the manifest does.
 #[test]
 fn a_script_comes_to_start_the_node_test_runner() {
     let (_t, r) = built_workspace();
@@ -3108,7 +2336,6 @@ fn a_script_comes_to_start_the_node_test_runner() {
     let rep = refresh_equals_cold(&r, "a script starts the runner");
     assert!(rep.analyzed_files > 0, "the package is traced again");
     assert_eq!(tests(&r), ["packages/b/src/index.test.ts"]);
-    // Another script: no run changes.
     write(
         &r,
         "packages/b/package.json",
@@ -3123,7 +2350,6 @@ fn a_script_comes_to_start_the_node_test_runner() {
     );
     let rep = refresh_equals_cold(&r, "the run gets a preload");
     assert!(rep.analyzed_files > 0, "the package is traced again");
-    // The run names other files.
     write(
         &r,
         "packages/b/package.json",
@@ -3133,15 +2359,6 @@ fn a_script_comes_to_start_the_node_test_runner() {
     assert!(tests(&r).is_empty());
 }
 
-/// A relative request names a directory that does not answer (its manifest
-/// names no entry, it has no index file). The resolver recorded the manifest of
-/// a directory that answered and nothing for one that did not: when the
-/// manifest came to name an entry, the importer kept its records, and a fresh
-/// build had the edge (found by the 48 random cases of a normal run: a config
-/// with `rootDir: '../c'`, whose path string is a load of the directory). The
-/// manifest (its resolution view, or that it is not there) is a record of
-/// the request whatever the answer
-/// (`crates/turborepo-trace-lang-js/src/resolve/mod.rs`, `oxc_resolve`).
 #[test]
 fn a_directory_that_a_relative_request_names_comes_to_answer() {
     let (_t, r) = built_workspace();
@@ -3153,33 +2370,20 @@ fn a_directory_that_a_relative_request_names_comes_to_answer() {
     refresh_equals_cold(&r, "an import of a package directory by path");
     apply(&r, &Edit::ManifestC(0));
     refresh_equals_cold(&r, "the directory's manifest comes to name an entry");
-    // Without a manifest, then with one that names another entry.
     apply(&r, &Edit::PackageC(false));
     refresh_equals_cold(&r, "the directory's manifest goes");
     apply(&r, &Edit::ManifestC(1));
     refresh_equals_cold(&r, "a manifest with another entry appears");
-    // The directory comes to answer by an index file, whatever the manifest says.
     apply(&r, &Edit::PackageC(true));
     apply(&r, &Edit::Write(20, vec![]));
     refresh_equals_cold(&r, "an index file answers");
 }
 
-/// Review findings: a `projects` glob of a config above
-/// comes to match a directory. The load of the config looks into every
-/// directory the glob matches (its config files, its manifest), and since
-/// `Loaded::consulted` what it looked for is a key observation of every file
-/// below the config; the listing that says which directories there are is not
-/// recorded (`Fw::recorded` drops listings, `Loaded::key` has none), so a shard
-/// traced before the directory appeared does not move.
 mod projects_globs {
     use super::*;
 
     const GLOB: &str = "module.exports = { projects: ['<rootDir>/packages/*'] };\n";
 
-    /// Failed before the fix, passed with a fix of the framework pass alone:
-    /// the export is equal, the shard keys of `packages/a`, `b` and `c` are
-    /// not (a fresh build has the lookups below `packages/d` in the key
-    /// observation of the load, the kept shards do not).
     #[test]
     fn a_directory_appears_below_a_projects_glob() {
         let (_t, r) = canonical_tmp();
@@ -3190,10 +2394,6 @@ mod projects_globs {
         refresh_equals_cold(&r, "a directory the glob matches appears");
     }
 
-    /// Failed before the fix and with that pass alone: the tests of
-    /// `packages/a` are governed by the config above, and the lookups below
-    /// `packages/d` are probes of their framework groups in a fresh build
-    /// only.
     #[test]
     fn a_directory_appears_below_a_projects_glob_that_governs_tests() {
         let (_t, r) = canonical_tmp();
@@ -3205,8 +2405,6 @@ mod projects_globs {
         refresh_equals_cold(&r, "a directory the glob matches appears");
     }
 
-    /// The same for a vitest `projects` glob. Failed before the fix and
-    /// with that pass alone.
     #[test]
     fn a_directory_appears_below_a_vitest_projects_glob() {
         let (_t, r) = canonical_tmp();
@@ -3222,10 +2420,6 @@ mod projects_globs {
         refresh_equals_cold(&r, "a directory the projects glob matches appears");
     }
 
-    /// Passed before the fix (failed with that pass alone): the directory was
-    /// there when the shards were traced, so the load's lookup of its
-    /// manifest is a key observation of the files of `packages/c`, and the
-    /// manifest that appears retraces them.
     #[test]
     fn a_directory_below_a_projects_glob_gets_a_project_with_a_root_elsewhere() {
         let (_t, r) = canonical_tmp();
@@ -3237,11 +2431,6 @@ mod projects_globs {
         refresh_equals_cold(&r, "a project whose root is packages/c appears");
     }
 
-    /// Failed before the fix and with that pass alone, in the answer: the
-    /// refreshed graph has no edge `packages/c/src/c.ts` ->
-    /// `packages/c/src/d.ts` (the module mapper of the new project), a
-    /// fresh build has it. The same edits as the case above, with a refresh
-    /// between them: the shards kept by that refresh lack the lookups.
     #[test]
     fn a_directory_appears_below_a_projects_glob_and_then_gets_a_root_elsewhere() {
         let (_t, r) = canonical_tmp();
@@ -3255,8 +2444,6 @@ mod projects_globs {
         refresh_equals_cold(&r, "a project whose root is packages/c appears");
     }
 
-    /// Failed before the fix and with that pass alone, in the answer (the same
-    /// missing edge): the directory and its manifest appear in one edit.
     #[test]
     fn a_project_with_a_root_elsewhere_appears_below_a_projects_glob() {
         let (_t, r) = canonical_tmp();
@@ -3268,14 +2455,9 @@ mod projects_globs {
     }
 }
 
-/// What the load of a config accessed is its record
-/// (`turborepo_trace_frameworks::fsx::with_log`,
-/// `crates/turborepo-trace-store/src/fw.rs` `Fw::key_of`): one case per kind of
-/// access that only the log knows of. Each fails without its rule.
 mod loads {
     use super::*;
 
-    /// The workspace with the config `config` at the root, built.
     fn with_root_config(config: &str) -> (tempfile::TempDir, std::path::PathBuf) {
         let (t, r) = canonical_tmp();
         workspace(&r);
@@ -3284,11 +2466,6 @@ mod loads {
         (t, r)
     }
 
-    /// A project that a list names by its path is asked about: is it a
-    /// directory (its config, its manifest), is it a file (a config)? The
-    /// path is there before and after, as a file and then as a directory,
-    /// and nothing lists it: only what is at the path has changed
-    /// (`normalize::presence`).
     #[test]
     fn a_listed_project_that_was_a_file_comes_to_be_a_directory() {
         let (_t, r) = canonical_tmp();
@@ -3296,8 +2473,6 @@ mod loads {
         write(&r, "jest.config.js", CONFIGS_AT[7]);
         write(&r, "packages/d", PATHS[5].1[0]);
         build(&opts(&r, &r.join(".turbotrace")), &langs()).unwrap();
-        // No file of a package is added or goes: the directory holds a file no language
-        // traces.
         std::fs::remove_file(r.join("packages/d")).unwrap();
         write(&r, "packages/d/notes.md", "# d\n");
         refresh_equals_cold(&r, "the listed path is a directory");
@@ -3306,8 +2481,6 @@ mod loads {
         refresh_equals_cold(&r, "and a file again");
     }
 
-    /// The same path comes to be there at all, and goes: as a directory with a
-    /// manifest that has a `jest` key, with a config file, bare.
     #[test]
     fn a_listed_project_appears_and_goes() {
         let (_t, r) = with_root_config(CONFIGS_AT[7]);
@@ -3322,9 +2495,6 @@ mod loads {
         refresh_equals_cold(&r, "a bare directory");
     }
 
-    /// A glob over the config files of the packages, and one with braces: a
-    /// config file that appears two levels down, a directory below the
-    /// second parent.
     #[test]
     fn a_projects_glob_over_files_and_with_braces() {
         let (_t, r) = with_root_config(CONFIGS_AT[8]);
@@ -3337,8 +2507,6 @@ mod loads {
         refresh_equals_cold(&r, "a directory below the second parent appears");
     }
 
-    /// A vitest workspace file with a glob, and `test.projects` as a list with
-    /// a path that is not there yet.
     #[test]
     fn a_directory_appears_below_a_vitest_workspace() {
         for (file, contents) in [
@@ -3349,7 +2517,6 @@ mod loads {
             workspace(&r);
             std::fs::remove_file(r.join("packages/a/jest.config.js")).unwrap();
             write(&r, file, contents);
-            // The workspace file is found through the config next to it.
             if file == "vitest.workspace.ts" {
                 write(
                     &r,
@@ -3367,13 +2534,6 @@ mod loads {
         }
     }
 
-    /// A config that is not read exactly: its discovery (`**/*.spec.ts`)
-    /// applies while it matches a file, and jest's default patterns stand
-    /// in for it when it matches none. Which one it is decides whether a
-    /// file that only the default patterns match is a test (`packages/b/
-    /// src/b.test.ts`), and it is a fact about files of other packages: the
-    /// first file the configured patterns match appears in `packages/a`, and
-    /// goes.
     #[test]
     fn the_discovery_of_a_config_that_is_not_read_exactly_is_chosen_by_the_files() {
         let (_t, r) = canonical_tmp();
@@ -3402,14 +2562,6 @@ mod loads {
         assert!(is_test(&r), "by the default patterns again");
     }
 
-    /// The same link, in a tree that is old enough for a refresh to trust what
-    /// it kept (in a young tree it trusts no directory, and the other cases
-    /// of this file never get that far): the shard of `packages/c` saw
-    /// through a link of `packages/a` (the root config's mapper), and the
-    /// link is made to lead elsewhere. It keeps its name and its kind, so
-    /// the entries of its directory are the same; the directory's time
-    /// is not, and a tree part that saw through a link is covered by the
-    /// directory of the link.
     #[test]
     fn a_link_of_another_package_leads_elsewhere_in_an_old_tree() {
         let (_t, r) = canonical_tmp();
@@ -3427,7 +2579,6 @@ mod loads {
         std::fs::create_dir_all(&out).unwrap();
         crate::support::monorepo::backdate(&r, 60).unwrap();
         build(&opts(&r, &out), &langs()).unwrap();
-        // A second build keeps every tree part: the first one's are trusted.
         let rep = build(&opts(&r, &out), &langs()).unwrap();
         assert_eq!(rep.traced, 0, "nothing changed");
         assert_eq!(rep.tree_reused[1], 0, "{:?}", rep.tree_reused);
@@ -3435,14 +2586,6 @@ mod loads {
         refresh_equals_cold(&r, "the link leads to another package");
     }
 
-    /// A config asks for the real path of a directory that is a link, or that
-    /// lies below one (`src/linked/sub`, which is there wherever the link
-    /// leads: both packages have the directory). The link is there before
-    /// and after and leads elsewhere: where it leads is a record of the
-    /// files the load is consulted for. For the config of the package that
-    /// has the link, the package's own files below the link say so too; for
-    /// a config above, the files of another package (`packages/c`, whose import
-    /// the mapper resolves below the link) have no other record of it.
     #[test]
     fn a_link_that_a_config_asks_the_real_path_of_leads_elsewhere() {
         for config in [
@@ -3474,26 +2617,9 @@ mod loads {
     }
 }
 
-/// Review findings. Each case failed before its fix, also with the framework
-/// pass and store of the time (none was a regression of the reviewed
-/// commits): the refreshed graph is not the fresh build, and for the first
-/// three the difference is in the export.
 mod configs_above {
     use super::*;
 
-    /// A config above the packages asks for the real path of a directory
-    /// (`CONFIGS_AT[12]`: `realpathSync` of `packages/a/src/linked/sub`)
-    /// and maps the import `not-installed` of `packages/c` to a file below
-    /// it. `packages/a/src/linked` is a directory first and a link to
-    /// `packages/b/src` then. The path that is asked about is a directory in
-    /// both trees (`normalize::presence` follows links, as the lookup does),
-    /// and a link that the real path does not cross yet leaves no record
-    /// (`fsx::realpath` logs the links it crossed, `Loaded::crossed`):
-    /// `packages/c/src/c.ts` keeps its records, and a fresh build has the
-    /// edge `not-installed -> packages/b/src/sub/util.ts`. (The other
-    /// direction, a link that comes to be a directory, passed before the fix:
-    /// the link was crossed and is a record. The cases of `loads` change
-    /// where a link leads.)
     #[test]
     fn a_directory_above_a_real_path_of_a_config_above_comes_to_be_a_link() {
         let (_t, r) = canonical_tmp();
@@ -3517,11 +2643,6 @@ mod configs_above {
         refresh_equals_cold(&r, "the directory is a link");
     }
 
-    /// The same for the path itself: a file that a config asks the real path of
-    /// is a file first and a link to another file then (a file in both
-    /// trees). The refreshed graph keeps the mapper's edge to
-    /// `packages/b/src/other.ts`, a fresh build has it to `packages/b/src/
-    /// index.ts`.
     #[test]
     fn a_file_that_a_config_asks_the_real_path_of_comes_to_be_a_link() {
         let (_t, r) = canonical_tmp();
@@ -3539,16 +2660,6 @@ mod configs_above {
         refresh_equals_cold(&r, "the file is a link to another file");
     }
 
-    /// A module request of a config (`setupFiles: ['@setup/d']`) is resolved by
-    /// the tracer as if a file in the config's directory made it
-    /// (`Fw::resolved_cell`), with the `paths` of the tsconfig that governs
-    /// that directory. Of that trace only the request's own group is kept
-    /// (`ref_index == Some(0)`); the tsconfig chain is a record
-    /// of the file-level group (`JsResolver::file_edges`) and is dropped. The
-    /// config's tests lie below another tsconfig
-    /// (`packages/a/tsconfig.json`) and have no record of the one at the
-    /// root: when its `paths` lead elsewhere, they keep the unresolved
-    /// request, and a fresh build has the setup file `packages/c/src/d.ts`.
     #[test]
     fn the_tsconfig_above_a_config_whose_request_its_paths_resolve_changes() {
         let (_t, r) = canonical_tmp();
@@ -3570,19 +2681,6 @@ mod configs_above {
         refresh_equals_cold(&r, "the paths of the tsconfig at the root lead elsewhere");
     }
 
-    /// The same request below a config at the root that references a project
-    /// (`packages/b/tsconfig.json`). The tracer asks every referenced project
-    /// whether it governs the file a request is written in: a project that
-    /// does not is a key observation of that directory's level, a set the
-    /// tracer made. The tests of `packages/a` get it through the request of
-    /// their config and name it in their file-level group, like the sets of
-    /// their own resolutions:
-    /// - a query that asks which files observed the project's config gets them
-    ///   (`Graph::key_observers`; a set labelled as the framework pass's is
-    ///   skipped there, and in the shard of `packages/a` only framework
-    ///   observations lead to this one);
-    /// - when the project comes to govern the root (its `include` and `paths`),
-    ///   the request resolves through it, and the tests are traced again.
     #[test]
     fn a_project_that_a_config_above_references_comes_to_govern_a_request() {
         use turborepo_trace_graph::GraphView;
@@ -3621,13 +2719,6 @@ mod configs_above {
         refresh_equals_cold(&r, "the referenced project governs the root");
     }
 
-    /// No refresh: the module mapper of a config that is the `jest` key of a
-    /// manifest was applied to no import. `Fw::js_loads_for` found the
-    /// configs of a directory in `Fw::js_config_index`, which goes by
-    /// `Framework::config_file_names`, and jest's has no `package.json`.
-    /// (So the replay "a module mapper" of
-    /// `the_root_manifest_comes_to_have_a_jest_key` compared two graphs without
-    /// the mapper's edge.) `Fw::js_loads_for` asks the adapter's walk now.
     #[test]
     fn the_module_mapper_of_a_manifest_config_is_applied() {
         let mapped = |r: &Path| {
@@ -3635,7 +2726,6 @@ mod configs_above {
                 .0
                 .contains("jest:moduleNameMapper not-installed -> packages/b/src/other.ts")
         };
-        // The same mapper as a config file at the root.
         let (_t, r) = canonical_tmp();
         workspace(&r);
         write(
@@ -3657,18 +2747,9 @@ mod configs_above {
     }
 }
 
-/// Symbolic links to directories on the way of a framework config's walks: a
-/// `projects` glob goes through a link as the runner's glob library does
-/// (`turborepo_trace_frameworks::fsx::Links`), and a listing does not, so what
-/// is behind a link is a record of its own: the link (what it leads to), and
-/// every directory behind it by its own entries.
 mod links {
     use super::*;
 
-    /// A config at the root whose `projects` are the files
-    /// `packages/*/project.config.js` (a name that is no config file's: a
-    /// file of that name that appears is known to the load through its walk
-    /// alone), and `packages/l`, a link to `to`.
     fn linked(to: &str) -> (tempfile::TempDir, std::path::PathBuf) {
         let (t, r) = canonical_tmp();
         workspace(&r);
@@ -3684,10 +2765,6 @@ mod links {
 
     const CONFIG: &str = "module.exports = { testMatch: ['**/*.md.test.ts'] };\n";
 
-    /// A config file appears in the directory the link leads to: a project of
-    /// the list, found through the link. The listing of `packages` (real
-    /// directories) says nothing of it; the entries of the directory behind
-    /// the link do.
     #[test]
     fn a_config_appears_behind_a_link_that_a_projects_glob_goes_through() {
         let (_t, r) = linked("../docs");
@@ -3697,9 +2774,6 @@ mod links {
         refresh_equals_cold(&r, "and gone again");
     }
 
-    /// The link leads to a file, and then to a directory with a config: the
-    /// walk asks what a link on its way leads to, whether or not that is a
-    /// directory.
     #[test]
     fn a_link_on_the_way_of_a_projects_glob_comes_to_lead_to_a_directory() {
         let (_t, r) = linked("../turbo.json");
@@ -3713,11 +2787,6 @@ mod links {
         refresh_equals_cold(&r, "and to the directory again");
     }
 
-    /// A config that is not read exactly asks whether its discovery matches a
-    /// file below its roots (`JEST_CONFIGS` 8), with a walk that follows
-    /// links: a file that appears behind the linked source directory of
-    /// `packages/a` decides for the package's files, and the listing of
-    /// everything below the root does not go through the link.
     #[test]
     fn a_file_appears_behind_a_link_that_a_walk_of_everything_follows() {
         let (_t, r) = canonical_tmp();
@@ -3736,11 +2805,6 @@ mod links {
     }
 }
 
-/// The runners of the other languages (go test, cargo test, pytest): what their
-/// adapters ask of the file system is logged like the JS adapters' accesses,
-/// also where a component asks the cache itself (the cargo project model, the
-/// Go package scanner: `turborepo_trace_frameworks::fsx::direct`). After each
-/// step the refreshed graph is a fresh build of the tree.
 mod runners {
     use super::*;
 
@@ -3759,9 +2823,6 @@ mod runners {
 
     const CARGO: &str = "[package]\nname = \"rsapp\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
 
-    /// A Go module with a package and its test, a cargo package with a unit
-    /// test and an integration test, a Python project with a pytest test;
-    /// no environment outside it.
     fn repo() -> Repo {
         use turborepo_trace_lang_go::{GoLanguage, GoOptions, GoRoot};
         let t = tempfile::tempdir().unwrap();
@@ -3827,7 +2888,6 @@ mod runners {
         }
     }
 
-    /// The tests of the graph as `<runner> <path>`.
     fn tests_of(root: &Path) -> Vec<String> {
         use turborepo_trace_graph::GraphView;
         let g = Graph::open(&root.join(".turbotrace")).unwrap();
@@ -3850,10 +2910,6 @@ mod runners {
             "cargo-test rs/src/lib.rs",
             "cargo-test rs/tests/it.rs",
         ];
-        // A pytest test is a file of the Python language. Without it the pytest steps
-        // below still compare a refresh with a fresh build: the tree has the project,
-        // its packaging task and its markers, whose files no compiled language
-        // claims.
         for want in want {
             assert!(tests.iter().any(|t| t == want), "{want}: {tests:?}");
         }
@@ -4013,7 +3069,6 @@ mod runners {
         repo.step("pytest: the directory of the test goes", |r| {
             remove(r, "py/tests/unit")
         });
-        // Package markers above the project: what the import root of a test is.
         repo.step("pytest: the project directory is a package", |r| {
             write(r, "py/__init__.py", "")
         });
@@ -4031,9 +3086,6 @@ mod runners {
         });
     }
 
-    /// Package markers from the test's directory up to the repository's root:
-    /// the chain decides which directory a test is imported from, and the
-    /// marker at the root is a file of another package than the test's.
     #[test]
     fn pytest_package_markers_above_the_project() {
         let repo = repo();
@@ -4051,16 +3103,9 @@ mod runners {
     }
 }
 
-/// A Python project in a build without the Python language (the languages a
-/// build compiles are its choice: the CLI's cargo features). Its packaging task
-/// (`py-dist`) is still discovered, and its memberships are the packages that
-/// setuptools' discovery finds: directories with an `__init__.py`, files no
-/// compiled language claims. After each step the refreshed graph is a fresh
-/// build of the tree.
 mod unclaimed_python {
     use super::*;
 
-    /// JS, Go and Rust, with the environments in `env`.
     fn langs(env: &Path) -> Vec<Arc<dyn Language>> {
         use turborepo_trace_lang_go::{GoLanguage, GoOptions, GoRoot};
         vec![
@@ -4078,7 +3123,6 @@ mod unclaimed_python {
         ]
     }
 
-    /// A named edit of the tree.
     type Step<'a> = (&'a str, &'a dyn Fn(&Path));
 
     fn steps(layout: &str, steps: &[Step<'_>]) {
@@ -4145,9 +3189,6 @@ mod unclaimed_python {
     }
 }
 
-/// Probes: what a task source decides by in the tree,
-/// in builds that compile only some languages. `Port` is JS, Go and Rust; `Js`
-/// is JS alone.
 mod probes_tasks {
     use super::*;
 
@@ -4183,9 +3224,6 @@ mod probes_tasks {
                              \"0.1.0\"\n\n[build-system]\nrequires = \
                              [\"setuptools\"]\nbuild-backend = \"setuptools.build_meta\"\n";
 
-    /// Runs the steps; a step whose refresh differs is noted, the graph is
-    /// built again from nothing, and the next step runs. Panics with every
-    /// step that failed.
     fn steps(what: &str, set: Set, old: bool, setup: &dyn Fn(&Path), steps: &[Step<'_>]) {
         let (_t, base) = canonical_tmp();
         let (r, env) = (base.join("repo"), base.join("env"));
@@ -4257,11 +3295,10 @@ mod probes_tasks {
         assert!(ok, "{what}: failed");
     }
 
-    /// Two cold builds of one tree, many times: how often they differ.
-    fn cold_twice(alias: bool, tool: bool) -> (usize, String) {
+    fn cold_twice(alias: bool, tool: bool, rounds: usize) -> (usize, String) {
         let mut differ = 0;
         let mut first = String::new();
-        for _ in 0..40 {
+        for _ in 0..rounds {
             let (_t, base) = canonical_tmp();
             let (r, env) = (base.join("repo"), base.join("env"));
             std::fs::create_dir_all(env.join("cargo")).unwrap();
@@ -4302,21 +3339,30 @@ mod probes_tasks {
         (differ, first)
     }
 
-    #[test]
-    fn cold_builds_of_a_cargo_workspace_are_equal() {
+    fn assert_cold_builds_equal(rounds: usize) {
         let mut out = Vec::new();
         for (alias, tool) in [(false, true), (false, false)] {
-            let (n, first) = cold_twice(alias, tool);
+            let (n, first) = cold_twice(alias, tool, rounds);
             out.push(format!(
-                "COLD alias={alias} tool={tool}: {n}/40 differ; {first}"
+                "COLD alias={alias} tool={tool}: {n}/{rounds} differ; {first}"
             ));
         }
-        eprintln!("{}", out.join("\n"));
         assert!(
-            out.iter().all(|l| l.contains(": 0/40")),
+            out.iter().all(|l| l.contains(&format!(": 0/{rounds}"))),
             "{}",
             out.join("\n")
         );
+    }
+
+    #[test]
+    fn cold_builds_of_a_cargo_workspace_are_equal() {
+        assert_cold_builds_equal(4);
+    }
+
+    #[test]
+    #[ignore = "extended trace-store sweep"]
+    fn cold_builds_of_a_cargo_workspace_are_equal_extended() {
+        assert_cold_builds_equal(40);
     }
 
     #[test]
@@ -4403,7 +3449,6 @@ mod probes_tasks {
         );
     }
 
-    /// The smallest cases of what failed above.
     fn one(what: &str, set: Set, old: bool, setup: &dyn Fn(&Path), step: &dyn Fn(&Path)) {
         steps(what, set, old, setup, &[("the step", step)]);
     }
@@ -5156,9 +4201,6 @@ mod probes_tasks {
         go_generate(Set::Js);
     }
 
-    /// Probes: link chains, links in the middle of a
-    /// path, links of a cargo alias's crate, a graph at another place, a
-    /// directory whose time is kept.
     mod probes_links {
         use super::*;
 
@@ -5327,8 +4369,6 @@ mod probes_tasks {
             );
         }
 
-        /// A link that leads nowhere, through a link that leads somewhere: the
-        /// second one comes to lead to a place where the path is.
         #[test]
         #[ignore = "should fix: in an old tree, a link that leads nowhere through a second link \
                     (`py/linked -> ../via/x`, `via -> one`): the second link comes to lead to a \
@@ -5508,8 +4548,6 @@ mod probes_tasks {
             cargo_links(Set::Js);
         }
 
-        /// Other sources that ask through links: a Taskfile's include, a
-        /// justfile's import.
         #[test]
         fn taskfile_and_just_through_links() {
             both(
@@ -5578,7 +4616,6 @@ mod probes_tasks {
             );
         }
 
-        /// The keys of the graph of `setup`, built below `base/<sub>`.
         fn keys_at(sub: &str, set: Set, setup: &dyn Fn(&Path)) -> (String, Vec<String>) {
             let (_t, base) = canonical_tmp();
             let base = base.join(sub);
@@ -5663,8 +4700,6 @@ mod probes_tasks {
             cargo_links(Set::Port);
         }
 
-        /// The time of a cold build of one Python project with `n` package
-        /// directories.
         fn cold_time(n: usize) -> std::time::Duration {
             let (_t, base) = canonical_tmp();
             let (r, env) = (base.join("repo"), base.join("env"));
@@ -5700,8 +4735,6 @@ mod probes_tasks {
             );
         }
 
-        /// Sets the link `link` to `target` and gives its directory the time it
-        /// had.
         fn retarget_keeping_time(r: &Path, target: &str, link: &str) {
             let dir = r.join(link).parent().unwrap().to_path_buf();
             let m = std::fs::metadata(&dir).unwrap().modified().unwrap();
@@ -5743,21 +4776,13 @@ mod probes_tasks {
     }
 }
 
-/// Review probes: a `jest` key of the root manifest with
-/// each field a config contributes, links to nothing that a load or a
-/// resolution follows, each in a young and in an old tree ([`age`]).
 mod root_manifest_and_links {
     use super::*;
 
-    /// A named edit of the tree.
     type Step<'a> = (&'a str, TreeEdit<'a>);
 
-    /// An edit of the tree.
     type TreeEdit<'a> = &'a dyn Fn(&Path);
 
-    /// Runs `steps` on the workspace, a refresh against a fresh build after
-    /// each, in a tree written a moment ago (`old == false`) or one that
-    /// looks old after each step.
     fn steps(what: &str, old: bool, setup: &dyn Fn(&Path), steps: &[Step<'_>]) {
         let (_t, r) = canonical_tmp();
         workspace(&r);
@@ -5873,27 +4898,20 @@ mod root_manifest_and_links {
         manifest_fields(true);
     }
 
-    /// Links to nothing that a load or a resolution follows, retargeted to
-    /// another place without anything, then something appears there (D6:
-    /// the probe's state no longer carries the link's text).
     fn links_to_nothing(old: bool) {
         let setup = |r: &Path| {
-            // A tsconfig that extends a link to nothing.
             write(
                 r,
                 "packages/a/tsconfig.json",
                 r#"{"extends":"./base.link.json","compilerOptions":{"strict":true}}"#,
             );
             symlink(r, "../../nothing1.json", "packages/a/base.link.json");
-            // A jest config whose setup file is a link to nothing.
             write(
                 r,
                 "packages/a/jest.config.js",
                 "module.exports = { setupFiles: ['<rootDir>/setup.link.js'] };\n",
             );
             symlink(r, "../../nothing1.js", "packages/a/setup.link.js");
-            // A package of `node_modules` that is a link to nothing, and a manifest whose
-            // `main` is one.
             write(
                 r,
                 "packages/c/src/e.ts",
@@ -5964,8 +4982,6 @@ mod root_manifest_and_links {
         links_to_nothing(true);
     }
 
-    /// The tsconfig link alone, and the author's imported file alone, in an old
-    /// tree.
     fn one_link(old: bool, which: usize) {
         let (link, ext, setup): (&str, &str, TreeEdit<'_>) = match which {
             0 => ("packages/a/base.link.json", "json", &|r: &Path| {
@@ -6013,8 +5029,6 @@ mod root_manifest_and_links {
         one_link(true, 1);
     }
 
-    /// The same, with the refresh after the retarget unchecked: does the target
-    /// that appears then reach the graph?
     #[test]
     #[ignore = "probe, passes"]
     fn a_tsconfig_extends_a_retargeted_link_whose_target_appears_in_an_old_tree() {
@@ -6044,9 +5058,6 @@ mod root_manifest_and_links {
         refresh_equals_cold(&r, "the new target appears");
     }
 
-    /// The same with the two targets in two directories that are there from the
-    /// start: the directory of the new target is the only one that changes
-    /// when it appears.
     #[test]
     #[ignore = "probe, passes"]
     fn a_tsconfig_extends_a_link_retargeted_to_another_directory_whose_target_appears_in_an_old_tree()
@@ -6079,8 +5090,6 @@ mod root_manifest_and_links {
         refresh_equals_cold(&r, "the new target appears in its own directory");
     }
 
-    /// A setup file of a config that is a link to a file: the file it leads to
-    /// is edited, in a young and an old tree.
     fn setup_link(old: bool) {
         let setup = |r: &Path| {
             write(

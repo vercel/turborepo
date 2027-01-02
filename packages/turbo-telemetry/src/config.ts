@@ -1,26 +1,21 @@
 import { readFileSync, writeFileSync, rmSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
+import type { TelemetryConfigContents } from "./generated/telemetry-config";
 import utils from "./utils";
 
 const DEBUG_ENV_VAR = "TURBO_TELEMETRY_DEBUG";
 const DISABLED_ENV_VAR = "TURBO_TELEMETRY_DISABLED";
 const DO_NOT_TRACK_ENV_VAR = "DO_NOT_TRACK";
 
-const ConfigSchema = z.object({
+const ConfigSchema: z.ZodType<TelemetryConfigContents> = z.object({
   telemetry_enabled: z.boolean(),
   telemetry_id: z.string(),
   telemetry_salt: z.string()
 });
 
-type Config = z.infer<typeof ConfigSchema>;
+type Config = TelemetryConfigContents;
 
-/**
- * NOTE: This package is a direct port of the telemetry config struct from the turbo-telemetry crate. Any changes
- * made here should be reflected in the turbo-telemetry crate as well.
- *
- * https://github.com/vercel/turborepo/blob/main/crates/turborepo-telemetry/src/config.rs
- */
 export class TelemetryConfig {
   config: Config;
   private configPath: string;

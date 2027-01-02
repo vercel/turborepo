@@ -2,7 +2,7 @@ import path from "node:path";
 import fs from "fs-extra";
 import { setupTestFixtures } from "@turbo/test-utils";
 import { describe, it, expect } from "@jest/globals";
-import type { PackageManager } from "@turbo/utils";
+import type { PackageManager } from "@turbo/utils/types";
 import {
   replacePackageManagerReferences,
   transform
@@ -156,8 +156,6 @@ describe("replacePackageManagerReferences", () => {
         "pnpm exec turbo build",
         "```"
       ].join("\n");
-      // npx is a separate binary, not in the replacement list.
-      // yarn/pnpm are bare matches and get replaced with the target PM.
       const result = replacePackageManagerReferences("pnpm", input);
       expect(result).toBe(
         [

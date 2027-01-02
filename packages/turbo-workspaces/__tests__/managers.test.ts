@@ -1,12 +1,14 @@
+import os from "node:os";
 import path from "node:path";
+import execa from "execa";
 import fs from "fs-extra";
 import { setupTestFixtures } from "@turbo/test-utils";
-import type { PackageJson } from "@turbo/utils";
-import { describe, it, expect, jest } from "@jest/globals";
+import type { PackageJson } from "@turbo/utils/types";
+import { beforeEach, describe, it, expect, jest } from "@jest/globals";
 import { Logger } from "../src/logger";
 import { MANAGERS } from "../src/managers";
+import { getWorkspaceDetails } from "../src/get-workspace-details";
 import {
-  generateDetectMatrix,
   generateCreateMatrix,
   generateRemoveMatrix,
   generateReadMatrix,
@@ -26,24 +28,27 @@ type PackageJsonWithDevEngines = PackageJson & {
   };
 };
 
+function makeWorkspace(files: Record<string, unknown>): string {
+  const workspaceRoot = fs.mkdtempSync(
+    path.join(os.tmpdir(), "turbo-workspaces-managers-")
+  );
+
+  for (const [filePath, content] of Object.entries(files)) {
+    const absolutePath = path.join(workspaceRoot, filePath);
+    fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
+    if (typeof content === "string") {
+      fs.writeFileSync(absolutePath, content);
+    } else {
+      fs.writeJsonSync(absolutePath, content);
+    }
+  }
+
+  return workspaceRoot;
+}
+
 describe("managers", () => {
   const { useFixture } = setupTestFixtures({
     directory: path.join(__dirname, "../")
-  });
-
-  describe("detect", () => {
-    it.each(generateDetectMatrix())(
-      "$project $type project detected by $manager manager - (expect: $result)",
-      async ({ project, manager, type, result }) => {
-        const { root } = useFixture({ fixture: `./${project}/${type}` });
-
-        const detectResult = await MANAGERS[manager].detect({
-          workspaceRoot: root
-        });
-
-        expect(detectResult).toEqual(result);
-      }
-    );
   });
 
   describe("create", () => {
@@ -53,9 +58,7 @@ describe("managers", () => {
         const { root, readJson } = useFixture({
           fixture: `./${project}/${type}`
         });
-        const testProject = await MANAGERS[project].read({
-          workspaceRoot: root
-        });
+        const testProject = await getWorkspaceDetails({ root });
 
         expect(testProject.packageManager).toEqual(project);
 
@@ -70,13 +73,10 @@ describe("managers", () => {
         });
 
         if (dry) {
-          await expect(
-            MANAGERS[project].detect({ workspaceRoot: root })
-          ).resolves.toEqual(true);
+          await expect(getWorkspaceDetails({ root })).resolves.toMatchObject({
+            packageManager: project
+          });
         } else {
-          await expect(
-            MANAGERS[manager].detect({ workspaceRoot: root })
-          ).resolves.toEqual(true);
           const packageJson = readJson<PackageJsonWithDevEngines>(
             path.join(root, "package.json")
           );
@@ -105,9 +105,7 @@ describe("managers", () => {
           useFixture({
             fixture: `./${fixtureManager}/${fixtureType}`
           });
-        const project = await MANAGERS[fixtureManager].read({
-          workspaceRoot: root
-        });
+        const project = await getWorkspaceDetails({ root });
         expect(project.packageManager).toEqual(fixtureManager);
 
         if (withNodeModules) {
@@ -215,7 +213,7 @@ describe("managers", () => {
       };
       write(packageJsonPath, JSON.stringify(packageJson, null, 2));
 
-      const project = await MANAGERS.npm.read({ workspaceRoot: root });
+      const project = await getWorkspaceDetails({ root });
       await MANAGERS.npm.remove({
         project,
         to: { name: "pnpm", version: "9.12.3" },
@@ -250,7 +248,7 @@ describe("managers", () => {
       };
       write(packageJsonPath, JSON.stringify(packageJson, null, 2));
 
-      const project = await MANAGERS.npm.read({ workspaceRoot: root });
+      const project = await getWorkspaceDetails({ root });
       await MANAGERS.npm.remove({
         project,
         to: { name: "pnpm", version: "9.12.3" },
@@ -263,79 +261,96 @@ describe("managers", () => {
       expect(updatedPackageJson?.packageManager).toBeUndefined();
       expect(updatedPackageJson?.devEngines?.packageManager).toBeUndefined();
     });
+
+    it("wraps aube node_modules removal failures in ConvertError", async () => {
+      const root = makeWorkspace({
+        "package.json": {
+          name: "aube-project",
+          packageManager: "aube@0.1.0",
+          workspaces: ["packages/*"]
+        },
+        "packages/app/package.json": { name: "app" }
+      });
+      const project = await getWorkspaceDetails({ root });
+      const rm = jest
+        .spyOn(fs, "rm")
+        .mockRejectedValueOnce(new Error("node_modules removal failed"));
+
+      try {
+        await expect(
+          MANAGERS.aube.remove({
+            project,
+            to: { name: "npm", version: "10.0.0" },
+            logger: new Logger({ interactive: false, dry: false }),
+            options: { interactive: false, dry: false }
+          })
+        ).rejects.toMatchObject({
+          name: "ConvertError",
+          type: "error_removing_node_modules"
+        });
+      } finally {
+        rm.mockRestore();
+      }
+    });
   });
+
+  const expectedMonorepoWorkspaces = [
+    {
+      name: "docs",
+      root: path.join("apps", "docs"),
+      packageJson: path.join("apps", "docs", "package.json")
+    },
+    {
+      name: "web",
+      root: path.join("apps", "web"),
+      packageJson: path.join("apps", "web", "package.json")
+    },
+    {
+      name: "tsconfig",
+      root: path.join("packages", "tsconfig"),
+      packageJson: path.join("packages", "tsconfig", "package.json")
+    },
+    {
+      name: "ui",
+      root: path.join("packages", "ui"),
+      packageJson: path.join("packages", "ui", "package.json")
+    }
+  ];
 
   describe("read", () => {
     it.each(generateReadMatrix())(
-      "reads $toManager workspaces from $fixtureManager $fixtureType project - (shouldThrow: $shouldThrow)",
-      async ({ fixtureManager, fixtureType, toManager, shouldThrow }) => {
+      "reads $fixtureManager $fixtureType workspaces",
+      async ({ fixtureManager, fixtureType }) => {
         const { root, directoryName } = useFixture({
           fixture: `./${fixtureManager}/${fixtureType}`
         });
 
-        const read = async () =>
-          MANAGERS[toManager].read({ workspaceRoot: path.join(root) });
-        if (shouldThrow) {
-          if (toManager === "pnpm") {
-            await expect(read).rejects.toThrow("Not a pnpm project");
-          } else if (toManager === "yarn") {
-            await expect(read).rejects.toThrow("Not a yarn project");
-          } else if (toManager === "bun") {
-            await expect(read).rejects.toThrow("Not a bun project");
-          } else if (toManager === "vlt") {
-            await expect(read).rejects.toThrow("Not a vlt project");
-          } else {
-            await expect(read).rejects.toThrow("Not an npm project");
-          }
-          return;
-        }
-        const project = await MANAGERS[toManager].read({
-          workspaceRoot: path.join(root)
-        });
+        const project = await getWorkspaceDetails({ root });
 
         expect(project.name).toEqual(
-          fixtureType === "monorepo" ? `${toManager}-workspaces` : toManager
+          fixtureType === "monorepo"
+            ? `${fixtureManager}-workspaces`
+            : fixtureManager
         );
-        expect(project.packageManager).toEqual(toManager);
+        expect(project.packageManager).toEqual(fixtureManager);
 
-        // paths
         expect(project.paths.root).toMatch(new RegExp(`^.*/${directoryName}$`));
         expect(project.paths.packageJson).toMatch(
           new RegExp(`^.*/${directoryName}/package.json$`)
         );
-
-        if (fixtureManager === "pnpm") {
-          new RegExp(`^.*/${directoryName}/pnpm-lock.yaml$`);
-        } else if (fixtureManager === "yarn") {
-          new RegExp(`^.*/${directoryName}/yarn.lock$`);
-        } else if (fixtureManager === "npm") {
-          new RegExp(`^.*/${directoryName}/package-lock.json$`);
-        } else if (fixtureManager === "bun") {
-          new RegExp(`^.*/${directoryName}/bun.lockb$`);
-        } else if (fixtureManager === "vlt") {
-          new RegExp(`^.*/${directoryName}/vlt-lock.json$`);
-        } else {
-          throw new Error("Invalid fixtureManager");
-        }
 
         if (fixtureType === "non-monorepo") {
           expect(project.workspaceData.workspaces).toEqual([]);
           expect(project.workspaceData.globs).toEqual([]);
         } else {
           expect(project.workspaceData.globs).toEqual(["apps/*", "packages/*"]);
-          for (const workspace of project.workspaceData.workspaces) {
-            const type = ["web", "docs"].includes(workspace.name)
-              ? "apps"
-              : "packages";
-            expect(workspace.paths.packageJson).toMatch(
-              new RegExp(
-                `^.*${directoryName}/${type}/${workspace.name}/package.json$`
-              )
-            );
-            expect(workspace.paths.root).toMatch(
-              new RegExp(`^.*${directoryName}/${type}/${workspace.name}$`)
-            );
-          }
+          expect(
+            project.workspaceData.workspaces.map((workspace) => ({
+              name: workspace.name,
+              root: path.relative(root, workspace.paths.root),
+              packageJson: path.relative(root, workspace.paths.packageJson)
+            }))
+          ).toEqual(expectedMonorepoWorkspaces);
         }
       }
     );
@@ -343,13 +358,12 @@ describe("managers", () => {
 
   describe("read - alternate workspace format", () => {
     it.each(generateReadMatrix())(
-      "reads $toManager workspaces using alternate format from $fixtureManager $fixtureType project - (shouldThrow: $shouldThrow)",
-      async ({ fixtureManager, fixtureType, toManager, shouldThrow }) => {
+      "reads $fixtureManager $fixtureType workspaces using alternate format",
+      async ({ fixtureManager, fixtureType }) => {
         const { root, directoryName, readJson, write } = useFixture({
           fixture: `./${fixtureManager}/${fixtureType}`
         });
 
-        // alter the fixtures package.json to use the alternate workspace format
         const packageJsonPath = path.join(root, "package.json");
         const packageJson = readJson<PackageJson>(packageJsonPath);
         if (packageJson?.workspaces) {
@@ -359,69 +373,32 @@ describe("managers", () => {
           write(packageJsonPath, JSON.stringify(packageJson, null, 2));
         }
 
-        const read = async () =>
-          MANAGERS[toManager].read({ workspaceRoot: root });
-        if (shouldThrow) {
-          if (toManager === "pnpm") {
-            await expect(read).rejects.toThrow("Not a pnpm project");
-          } else if (toManager === "yarn") {
-            await expect(read).rejects.toThrow("Not a yarn project");
-          } else if (toManager === "bun") {
-            await expect(read).rejects.toThrow("Not a bun project");
-          } else if (toManager === "vlt") {
-            await expect(read).rejects.toThrow("Not a vlt project");
-          } else {
-            await expect(read).rejects.toThrow("Not an npm project");
-          }
-          return;
-        }
-        const project = await MANAGERS[toManager].read({
-          workspaceRoot: root
-        });
+        const project = await getWorkspaceDetails({ root });
 
         expect(project.name).toEqual(
-          fixtureType === "monorepo" ? `${toManager}-workspaces` : toManager
+          fixtureType === "monorepo"
+            ? `${fixtureManager}-workspaces`
+            : fixtureManager
         );
-        expect(project.packageManager).toEqual(toManager);
+        expect(project.packageManager).toEqual(fixtureManager);
 
-        // paths
         expect(project.paths.root).toMatch(new RegExp(`^.*/${directoryName}$`));
         expect(project.paths.packageJson).toMatch(
           new RegExp(`^.*/${directoryName}/package.json$`)
         );
-
-        if (fixtureManager === "pnpm") {
-          new RegExp(`^.*/${directoryName}/pnpm-lock.yaml$`);
-        } else if (fixtureManager === "yarn") {
-          new RegExp(`^.*/${directoryName}/yarn.lock$`);
-        } else if (fixtureManager === "npm") {
-          new RegExp(`^.*/${directoryName}/package-lock.json$`);
-        } else if (fixtureManager === "bun") {
-          new RegExp(`^.*/${directoryName}/bun.lockb$`);
-        } else if (fixtureManager === "vlt") {
-          new RegExp(`^.*/${directoryName}/vlt-lock.json$`);
-        } else {
-          throw new Error("Invalid fixtureManager");
-        }
 
         if (fixtureType === "non-monorepo") {
           expect(project.workspaceData.workspaces).toEqual([]);
           expect(project.workspaceData.globs).toEqual([]);
         } else {
           expect(project.workspaceData.globs).toEqual(["apps/*", "packages/*"]);
-          for (const workspace of project.workspaceData.workspaces) {
-            const type = ["web", "docs"].includes(workspace.name)
-              ? "apps"
-              : "packages";
-            expect(workspace.paths.packageJson).toMatch(
-              new RegExp(
-                `^.*${directoryName}/${type}/${workspace.name}/package.json$`
-              )
-            );
-            expect(workspace.paths.root).toMatch(
-              new RegExp(`^.*${directoryName}/${type}/${workspace.name}$`)
-            );
-          }
+          expect(
+            project.workspaceData.workspaces.map((workspace) => ({
+              name: workspace.name,
+              root: path.relative(root, workspace.paths.root),
+              packageJson: path.relative(root, workspace.paths.packageJson)
+            }))
+          ).toEqual(expectedMonorepoWorkspaces);
         }
       }
     );
@@ -435,9 +412,7 @@ describe("managers", () => {
           fixture: `./${fixtureManager}/${fixtureType}`
         });
 
-        const project = await MANAGERS[fixtureManager].read({
-          workspaceRoot: root
-        });
+        const project = await getWorkspaceDetails({ root });
 
         expect(project.packageManager).toEqual(fixtureManager);
 
@@ -463,9 +438,7 @@ describe("managers", () => {
           fixture: `./${fixtureManager}/${fixtureType}`
         });
 
-        const project = await MANAGERS[fixtureManager].read({
-          workspaceRoot: root
-        });
+        const project = await getWorkspaceDetails({ root });
 
         expect(project.packageManager).toEqual(fixtureManager);
 
@@ -486,5 +459,107 @@ describe("managers", () => {
         }
       }
     );
+  });
+
+  describe("convertLock from bun to pnpm", () => {
+    beforeEach(() => {
+      jest.clearAllMocks();
+    });
+
+    it("preserves an existing yarn.lock during a dry run", async () => {
+      jest.mocked(execa).mockResolvedValue({ stdout: "" } as never);
+      const root = makeWorkspace({
+        "package.json": {
+          name: "bun-project",
+          packageManager: "bun@1.2.0",
+          workspaces: ["packages/*"]
+        },
+        "bun.lock": "",
+        "yarn.lock": "# yarn lockfile v1\n"
+      });
+      const project = await getWorkspaceDetails({ root });
+
+      await MANAGERS.pnpm.convertLock({
+        project,
+        to: { name: "pnpm", version: "9.0.0" },
+        logger: new Logger({ interactive: false }),
+        options: { interactive: false, dry: true }
+      });
+
+      expect(execa).not.toHaveBeenCalled();
+      expect(fs.existsSync(path.join(root, "bun.lock"))).toEqual(true);
+      expect(fs.existsSync(path.join(root, "yarn.lock"))).toEqual(true);
+    });
+  });
+
+  describe("convertLock from bun to yarn", () => {
+    beforeEach(() => {
+      jest.clearAllMocks();
+    });
+
+    const bunWorkspace = (lockfile: "bun.lock" | "bun.lockb") =>
+      makeWorkspace({
+        "package.json": {
+          name: "bun-project",
+          packageManager: "bun@1.2.0",
+          workspaces: ["packages/*"]
+        },
+        [lockfile]: ""
+      });
+
+    const convertLock = async (root: string) => {
+      const project = await getWorkspaceDetails({ root });
+      await MANAGERS.yarn.convertLock({
+        project,
+        to: { name: "yarn", version: "1.22.19" },
+        logger: new Logger({ interactive: false }),
+        options: { interactive: false }
+      });
+    };
+
+    it("drops a text bun.lock without running the binary converter", async () => {
+      jest.mocked(execa).mockResolvedValue({ stdout: "" } as never);
+      const root = bunWorkspace("bun.lock");
+
+      await convertLock(root);
+
+      expect(execa).not.toHaveBeenCalled();
+      expect(fs.existsSync(path.join(root, "bun.lock"))).toEqual(false);
+      expect(fs.existsSync(path.join(root, "yarn.lock"))).toEqual(false);
+    });
+
+    it("keeps everything on a dry run", async () => {
+      const root = bunWorkspace("bun.lock");
+      const project = await getWorkspaceDetails({ root });
+
+      await MANAGERS.yarn.convertLock({
+        project,
+        to: { name: "yarn", version: "1.22.19" },
+        logger: new Logger({ interactive: false }),
+        options: { interactive: false, dry: true }
+      });
+
+      expect(execa).not.toHaveBeenCalled();
+      expect(fs.existsSync(path.join(root, "bun.lock"))).toEqual(true);
+    });
+
+    it("converts a binary bun.lockb into yarn.lock", async () => {
+      jest
+        .mocked(execa)
+        .mockResolvedValue({ stdout: "# yarn lockfile v1\n" } as never);
+      const root = bunWorkspace("bun.lockb");
+
+      await convertLock(root);
+
+      expect(execa).toHaveBeenCalledWith(
+        "bun",
+        ["bun.lockb"],
+        expect.objectContaining({ cwd: root })
+      );
+      expect(fs.readFileSync(path.join(root, "yarn.lock"), "utf8")).toEqual(
+        "# yarn lockfile v1\n"
+      );
+      expect(fs.existsSync(path.join(root, "bun.lockb"))).toEqual(false);
+    });
   });
 });

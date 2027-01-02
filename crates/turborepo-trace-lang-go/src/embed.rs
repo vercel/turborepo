@@ -90,7 +90,6 @@ pub fn has_meta(s: &str) -> bool {
 pub fn match_elem(pattern: &str, name: &str) -> Option<bool> {
     let p: Vec<char> = pattern.chars().collect();
     let n: Vec<char> = name.chars().collect();
-    // Iterative glob matching with single-star backtracking (linear in practice).
     let (mut pi, mut ni) = (0usize, 0usize);
     let mut star: Option<(usize, usize)> = None;
     let mut syntax_ok = check_syntax(&p);
@@ -131,7 +130,6 @@ pub fn match_elem(pattern: &str, name: &str) -> Option<bool> {
         } else if ni == n.len() {
             return syntax_ok.then_some(true);
         }
-        // Mismatch: backtrack to the last star.
         match star {
             Some((sp, sn)) if sn < n.len() => {
                 star = Some((sp, sn + 1));
@@ -143,7 +141,6 @@ pub fn match_elem(pattern: &str, name: &str) -> Option<bool> {
     }
 }
 
-/// Whether every `[...]` class and `\` escape in `p` is well formed.
 fn check_syntax(p: &[char]) -> bool {
     let mut i = 0;
     while i < p.len() {
@@ -164,11 +161,8 @@ fn check_syntax(p: &[char]) -> bool {
     true
 }
 
-/// A parsed `[...]` class: its ranges, whether it is negated, and the index
-/// after its `]`.
 type Class = (Vec<(char, char)>, bool, usize);
 
-/// Parses the class at `start` (Go's `path.Match` rules). `None` if malformed.
 fn parse_class(p: &[char], start: usize) -> Option<Class> {
     fn get_esc(p: &[char], i: &mut usize) -> Option<char> {
         let mut c = *p.get(*i)?;
@@ -202,20 +196,16 @@ fn parse_class(p: &[char], start: usize) -> Option<Class> {
     }
 }
 
-/// Index after the `]` closing the class at `start`, if well formed.
 fn class_end(p: &[char], start: usize) -> Option<usize> {
     parse_class(p, start).map(|(_, _, e)| e)
 }
 
-/// Matches `ch` against the class at `start`: `(matched, index after the
-/// class)`, or `None` if malformed.
 fn class(p: &[char], start: usize, ch: char) -> Option<(bool, usize)> {
     let (ranges, negated, end) = parse_class(p, start)?;
     let matched = ranges.iter().any(|&(lo, hi)| lo <= ch && ch <= hi);
     Some((matched != negated, end))
 }
 
-/// The `go/build` reserved names that are never embedded.
 fn is_bad_name(name: &str) -> bool {
     matches!(name, ".bzr" | ".hg" | ".git" | ".svn" | "CVS")
 }
@@ -263,7 +253,6 @@ pub fn expand(
     limit: usize,
 ) -> Result<Expansion, EmbedError> {
     let mut out = Expansion::default();
-    // Glob element by element.
     let mut cur: Vec<PathBuf> = vec![pkg_dir.to_path_buf()];
     let elems: Vec<&str> = p.glob.split('/').collect();
     for (k, elem) in elems.iter().enumerate() {
@@ -465,7 +454,6 @@ mod tests {
                 "static/sub/b.js"
             ]
         );
-        // `*` matches dot files directly (`image/*` embeds `image/.tempfile`).
         let e = expand(&fs, root, &parse("tmpl/*").unwrap(), 100).unwrap();
         assert_eq!(names(root, &e), ["tmpl/.y.html", "tmpl/x.html"]);
         let e = expand(&fs, root, &parse("*.txt").unwrap(), 100).unwrap();
@@ -478,7 +466,6 @@ mod tests {
             expand(&fs, root, &parse("empty").unwrap(), 100),
             Err(EmbedError::EmptyDir(_))
         ));
-        // Another module's files are never embedded.
         assert_eq!(
             expand(&fs, root, &parse("static/nested/c.txt").unwrap(), 100),
             Err(EmbedError::NoMatch)

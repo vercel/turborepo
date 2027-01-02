@@ -46,6 +46,44 @@ const actualFs = jest.requireActual<typeof import("node:fs")>("node:fs");
 const mockExecFileSync = jest.mocked(execFileSync);
 const mockRmSync = jest.mocked(rmSync);
 
+function createMockTarballBody(
+  sourceDir: string,
+  files: Array<{
+    path: string;
+    content?: string;
+    type?: "file" | "directory";
+  }>
+): ReadableStream<Uint8Array> {
+  const tarSourceDir = join(sourceDir, "tarroot");
+  mkdirSync(tarSourceDir, { recursive: true });
+
+  for (const file of files) {
+    const fullPath = join(tarSourceDir, file.path);
+    if (file.type === "directory") {
+      mkdirSync(fullPath, { recursive: true });
+    } else {
+      mkdirSync(join(fullPath, ".."), { recursive: true });
+      writeFileSync(fullPath, file.content ?? "");
+    }
+  }
+
+  const passThrough = new PassThrough();
+
+  tar
+    .create(
+      {
+        gzip: true,
+        cwd: sourceDir
+      },
+      ["tarroot"]
+    )
+    .pipe(passThrough);
+
+  return Readable.toWeb(
+    Readable.from(passThrough)
+  ) as ReadableStream<Uint8Array>;
+}
+
 describe("examples", () => {
   const originalFetch = global.fetch;
 
@@ -104,7 +142,6 @@ describe("examples", () => {
         const url = "https://github.com/vercel/turborepo/";
         await isUrlOk(url);
 
-        // Verify that fetch was called with a dispatcher option
         expect(global.fetch).toHaveBeenCalledWith(
           url,
           expect.objectContaining({
@@ -270,6 +307,18 @@ describe("examples", () => {
         "https://codeload.github.com/vercel/turborepo/tar.gz/main",
         expect.any(Object)
       );
+    });
+
+    it("rejects invalid example names without invoking Git or writing files", async () => {
+      for (const invalidName of ["", "../evil", "foo/bar", "bad name"]) {
+        await expect(
+          downloadAndExtractExample(root, invalidName)
+        ).rejects.toThrow("Invalid example name");
+      }
+
+      expect(mockExecFileSync).not.toHaveBeenCalled();
+      expect(global.fetch).not.toHaveBeenCalled();
+      expect(readdirSync(root)).toEqual([]);
     });
 
     it("falls back when the temporary directory cannot be removed", async () => {
@@ -612,7 +661,6 @@ describe("examples", () => {
       mkdirSync(root, { recursive: true });
 
       try {
-        // Extraction fails because we returned an empty ArrayBuffer
         await expect(
           downloadAndExtractRepo(root, {
             username: "private-user",
@@ -658,13 +706,11 @@ describe("examples", () => {
     });
 
     it("allows paths that contain .. but stay within root", () => {
-      // foo/../bar resolves to just "bar" which is still within root
       expect(isPathSafe("/tmp/extract", "foo/../bar")).toBe(true);
       expect(isPathSafe("/tmp/extract", "a/b/../c")).toBe(true);
     });
 
     it("blocks absolute paths that escape root", () => {
-      // An absolute path would resolve to itself, escaping the root
       expect(isPathSafe("/tmp/extract", "/etc/passwd")).toBe(false);
     });
   });
@@ -713,57 +759,19 @@ describe("examples", () => {
     });
 
     afterEach(() => {
-      // Clean up both directories
       const baseDir = join(testDir, "..");
       rmSync(baseDir, { recursive: true, force: true });
     });
 
-    /**
-     * Helper to create a mock tarball response body from a directory structure
-     */
-    async function createMockTarballBody(
-      files: Array<{
-        path: string;
-        content?: string;
-        type?: "file" | "directory";
-      }>
-    ): Promise<ReadableStream<Uint8Array>> {
-      // Create the source structure
-      const tarSourceDir = join(sourceDir, "tarroot");
-      mkdirSync(tarSourceDir, { recursive: true });
-
-      for (const file of files) {
-        const fullPath = join(tarSourceDir, file.path);
-        if (file.type === "directory") {
-          mkdirSync(fullPath, { recursive: true });
-        } else {
-          mkdirSync(join(fullPath, ".."), { recursive: true });
-          writeFileSync(fullPath, file.content ?? "");
-        }
-      }
-
-      // Create tarball stream
-      const passThrough = new PassThrough();
-
-      tar
-        .create(
-          {
-            gzip: true,
-            cwd: sourceDir
-          },
-          ["tarroot"]
-        )
-        .pipe(passThrough);
-
-      const nodeReadable = Readable.from(passThrough);
-      return Readable.toWeb(nodeReadable) as ReadableStream<Uint8Array>;
-    }
-
-    it("extracts files from a tarball successfully", async () => {
-      const mockBody = await createMockTarballBody([
+    it("extracts files and nested directories from a tarball successfully", async () => {
+      const mockBody = createMockTarballBody(sourceDir, [
         { path: "file.txt", content: "Hello World" },
         { path: "subdir", type: "directory" },
-        { path: "subdir/nested.txt", content: "Nested content" }
+        { path: "subdir/nested.txt", content: "Nested content" },
+        { path: "a", type: "directory" },
+        { path: "a/b", type: "directory" },
+        { path: "a/b/c", type: "directory" },
+        { path: "a/b/c/deep.txt", content: "Deep file" }
       ]);
 
       global.fetch = jest.fn(() =>
@@ -788,6 +796,9 @@ describe("examples", () => {
       expect(readFileSync(join(testDir, "subdir", "nested.txt"), "utf-8")).toBe(
         "Nested content"
       );
+      expect(
+        readFileSync(join(testDir, "a", "b", "c", "deep.txt"), "utf-8")
+      ).toBe("Deep file");
     });
 
     it("throws error on failed download (non-ok response)", async () => {
@@ -828,7 +839,7 @@ describe("examples", () => {
     });
 
     it("respects filter function", async () => {
-      const mockBody = await createMockTarballBody([
+      const mockBody = createMockTarballBody(sourceDir, [
         { path: "include.txt", content: "Included" },
         { path: "exclude.txt", content: "Excluded" }
       ]);
@@ -867,7 +878,7 @@ describe("examples", () => {
     });
 
     it("strips correct number of path components", async () => {
-      const mockBody = await createMockTarballBody([
+      const mockBody = createMockTarballBody(sourceDir, [
         { path: "examples", type: "directory" },
         { path: "examples/basic", type: "directory" },
         { path: "examples/basic/package.json", content: "{}" }
@@ -883,39 +894,11 @@ describe("examples", () => {
       await streamingExtract({
         url: "https://example.com/tarball.tar.gz",
         root: testDir,
-        strip: 3, // Strip "tarroot/examples/basic"
+        strip: 3,
         filter: (p: string) => p.includes("examples/basic/")
       });
 
       expect(existsSync(join(testDir, "package.json"))).toBe(true);
-    });
-
-    it("extracts nested directory structures correctly", async () => {
-      const mockBody = await createMockTarballBody([
-        { path: "a", type: "directory" },
-        { path: "a/b", type: "directory" },
-        { path: "a/b/c", type: "directory" },
-        { path: "a/b/c/deep.txt", content: "Deep file" }
-      ]);
-
-      global.fetch = jest.fn(() =>
-        Promise.resolve({
-          ok: true,
-          body: mockBody
-        } as Response)
-      ) as typeof fetch;
-
-      await streamingExtract({
-        url: "https://example.com/tarball.tar.gz",
-        root: testDir,
-        strip: 1,
-        filter: () => true
-      });
-
-      expect(existsSync(join(testDir, "a", "b", "c", "deep.txt"))).toBe(true);
-      expect(
-        readFileSync(join(testDir, "a", "b", "c", "deep.txt"), "utf-8")
-      ).toBe("Deep file");
     });
 
     it("uses proxy agent when HTTPS_PROXY is set", async () => {
@@ -923,7 +906,7 @@ describe("examples", () => {
       process.env.HTTPS_PROXY = "http://proxy.example.com:8080";
 
       try {
-        const mockBody = await createMockTarballBody([
+        const mockBody = createMockTarballBody(sourceDir, [
           { path: "file.txt", content: "Hello" }
         ]);
 
@@ -941,7 +924,6 @@ describe("examples", () => {
           filter: () => true
         });
 
-        // Verify that fetch was called with a dispatcher option
         expect(global.fetch).toHaveBeenCalledWith(
           "https://example.com/tarball.tar.gz",
           expect.objectContaining({
@@ -969,7 +951,7 @@ describe("examples", () => {
       delete process.env.http_proxy;
 
       try {
-        const mockBody = await createMockTarballBody([
+        const mockBody = createMockTarballBody(sourceDir, [
           { path: "file.txt", content: "Hello" }
         ]);
 
@@ -987,7 +969,6 @@ describe("examples", () => {
           filter: () => true
         });
 
-        // Verify that fetch was called with undefined dispatcher
         expect(global.fetch).toHaveBeenCalledWith(
           "https://example.com/tarball.tar.gz",
           expect.objectContaining({
@@ -1011,7 +992,7 @@ describe("examples", () => {
       process.env.GITHUB_TOKEN = "test_fake_token_streaming";
 
       try {
-        const mockBody = await createMockTarballBody([
+        const mockBody = createMockTarballBody(sourceDir, [
           { path: "file.txt", content: "Hello" }
         ]);
 
@@ -1069,59 +1050,14 @@ describe("examples", () => {
       rmSync(baseDir, { recursive: true, force: true });
     });
 
-    /**
-     * Lists leftover `turbo-download-` temporary directories so tests can
-     * assert that failed downloads clean up after themselves.
-     */
     function listDownloadTempDirs(): Array<string> {
       return readdirSync(tmpdir()).filter((name) =>
         name.startsWith("turbo-download-")
       );
     }
 
-    /**
-     * Helper to create a mock tarball response body rooted at "tarroot",
-     * mirroring the codeload.github.com archive layout.
-     */
-    async function createMockTarballBody(
-      files: Array<{
-        path: string;
-        content?: string;
-        type?: "file" | "directory";
-      }>
-    ): Promise<ReadableStream<Uint8Array>> {
-      const tarSourceDir = join(sourceDir, "tarroot");
-      mkdirSync(tarSourceDir, { recursive: true });
-
-      for (const file of files) {
-        const fullPath = join(tarSourceDir, file.path);
-        if (file.type === "directory") {
-          mkdirSync(fullPath, { recursive: true });
-        } else {
-          mkdirSync(join(fullPath, ".."), { recursive: true });
-          writeFileSync(fullPath, file.content ?? "");
-        }
-      }
-
-      const passThrough = new PassThrough();
-
-      tar
-        .create(
-          {
-            gzip: true,
-            cwd: sourceDir
-          },
-          ["tarroot"]
-        )
-        .pipe(passThrough);
-
-      return Readable.toWeb(
-        Readable.from(passThrough)
-      ) as ReadableStream<Uint8Array>;
-    }
-
     it("streams the archive to disk and extracts the selected directory", async () => {
-      const mockBody = await createMockTarballBody([
+      const mockBody = createMockTarballBody(sourceDir, [
         { path: "examples/basic", type: "directory" },
         { path: "examples/basic/package.json", content: "{}" },
         { path: "examples/basic/README.md", content: "# Example" },
@@ -1148,12 +1084,11 @@ describe("examples", () => {
       expect(readFileSync(join(testDir, "README.md"), "utf-8")).toBe(
         "# Example"
       );
-      // Files outside the selected directory are not extracted.
       expect(existsSync(join(testDir, "large.bin"))).toBe(false);
     });
 
     it("extracts the whole repository when no file path is selected", async () => {
-      const mockBody = await createMockTarballBody([
+      const mockBody = createMockTarballBody(sourceDir, [
         { path: "file.txt", content: "Hello World" },
         { path: "subdir", type: "directory" },
         { path: "subdir/nested.txt", content: "Nested content" }
@@ -1198,7 +1133,6 @@ describe("examples", () => {
     it("cleans up the temporary archive when the body transfer fails", async () => {
       const body = new ReadableStream<Uint8Array>({
         start(controller) {
-          // First bytes of a gzip stream before the connection dies.
           controller.enqueue(new Uint8Array([31, 139]));
           controller.error(new Error("Connection reset mid-download"));
         }
@@ -1221,8 +1155,6 @@ describe("examples", () => {
     });
 
     it("cleans up the temporary archive when extraction fails", async () => {
-      // A complete body whose payload is not a gzip archive, so extraction
-      // fails after the download itself has succeeded.
       const body = new ReadableStream<Uint8Array>({
         start(controller) {
           controller.enqueue(new Uint8Array([1, 2, 3, 4]));
@@ -1255,7 +1187,6 @@ describe("examples", () => {
             downloadSignal = init?.signal ?? undefined;
             const body = new ReadableStream<Uint8Array>({
               start(controller) {
-                // Deliver a first chunk, then stall without ending the body.
                 controller.enqueue(new Uint8Array([31]));
                 downloadSignal?.addEventListener("abort", () => {
                   controller.error(new Error("This operation was aborted"));
@@ -1275,7 +1206,6 @@ describe("examples", () => {
 
         expect(downloadSignal?.aborted).toBe(false);
 
-        // The timeout must stay armed while the body is stalled.
         await jest.advanceTimersByTimeAsync(120_000);
 
         expect(downloadSignal?.aborted).toBe(true);

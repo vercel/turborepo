@@ -127,7 +127,6 @@ pub struct PathResolver {
     cfg: PathResolverConfig,
 }
 
-/// Probe mode: exact listing match, or case-insensitive fallback.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Mode {
     Exact,
@@ -243,7 +242,6 @@ impl PathResolver {
                 }
             }
         }
-        // Directory: index files, then the directory itself.
         let dir = match mode {
             Mode::Exact => fs.is_dir(base).then(|| base.to_path_buf()),
             Mode::CaseInsensitive => match fs.lookup(base) {
@@ -276,8 +274,6 @@ impl PathResolver {
                 }
                 Some(r) => return Some(r),
                 None => {
-                    // In case-insensitive mode an exactly spelled index file inside a
-                    // mismatched directory is still a mismatch.
                     if mode == Mode::CaseInsensitive && dir_mismatch && fs.is_file(&p) {
                         return Some(Resolved::CaseMismatch {
                             path: p,
@@ -432,7 +428,6 @@ mod tests {
             r.resolve("./empty", &src, &c),
             Resolved::Dir(src.join("empty"))
         );
-        // Trailing slash: directories only.
         assert!(matches!(
             r.resolve("./a.js/", &src, &c),
             Resolved::NotFound { .. }
@@ -494,7 +489,6 @@ mod tests {
                 is_dir: false
             }
         );
-        // Directory component mismatch with an index file.
         let py = PathResolver::new(PathResolverConfig {
             roots: vec![root.join("lib")],
             index_files: vec!["__init__.py".into()],

@@ -68,7 +68,6 @@ fn status_reports_porcelain_letters_until_the_path_is_committed() {
     let lock = dir.join("turbo.lock");
     git(dir, &["init", "--quiet"]);
     let fake = FakeGit::new();
-    // Both sides give the same two status letters, or nothing.
     let agree = |code: Option<&str>| {
         if let Some(code) = code {
             fake.set_status(&lock, code);

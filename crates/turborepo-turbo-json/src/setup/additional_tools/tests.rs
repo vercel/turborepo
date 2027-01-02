@@ -177,7 +177,6 @@ fn unknown_tools_are_declared_without_registration() {
     assert_eq!(*windows.format, ArtifactFormat::Binary);
     assert_eq!(windows.root_prefix, None);
 
-    // Serialization round-trips the authored field names for `turbo prune`.
     let json = json!({"futureFlags": {"experimentalSetup": true},
         "setup": {"additionalTools": {"fixture": tool()}}})
     .to_string();

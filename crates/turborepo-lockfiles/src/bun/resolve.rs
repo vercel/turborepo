@@ -2,12 +2,6 @@ use semver::{Version, VersionReq};
 
 use super::{BunLockfile, PackageEntry, PackageIdent, PackageKey, PossibleKeyIter, VersionSpec};
 
-/// Marks a specifier that names a lockfile key.
-///
-/// `all_dependencies` emits one for every dependency it resolved inside a
-/// specific installation, so `resolve_package` returns that exact entry instead
-/// of searching by version and landing on a sibling installation of the same
-/// ident. No package manifest can declare a specifier in this form.
 pub(super) const LOCKFILE_KEY_SPEC_PREFIX: &str = "lockfile-key:";
 
 impl BunLockfile {
@@ -20,12 +14,10 @@ impl BunLockfile {
     ) -> Result<Option<crate::Package>, crate::Error> {
         let ident = PackageIdent::parse(&entry.ident);
 
-        // Filter out workspace mapping entries
         if ident.is_workspace() {
             return Ok(None);
         }
 
-        // Check for overrides
         if override_version != resolved_version {
             let override_ident = format!("{name}@{override_version}");
             if let Some((_override_key, override_entry)) = self.index.get_by_ident(&override_ident)
@@ -37,11 +29,6 @@ impl BunLockfile {
         Ok(Some(self.package_for_entry(entry)))
     }
 
-    /// The package a lockfile entry resolves to.
-    ///
-    /// The `+<patch path>` suffix is for cache identity only: it is not SemVer,
-    /// so `find_matching_version` matches ranges against `entry.version()`
-    /// rather than this string.
     fn package_for_entry(&self, entry: &PackageEntry) -> crate::Package {
         let mut version = entry.version().to_string();
         if let Some(patch) = self.data.patched_dependencies.get(&entry.ident) {
@@ -54,7 +41,6 @@ impl BunLockfile {
         }
     }
 
-    /// Resolve a dependency that named the lockfile key it resolved to.
     pub(super) fn resolve_named_entry(
         &self,
         entry_key: &str,
@@ -70,17 +56,12 @@ impl BunLockfile {
         Ok(Some(self.package_for_entry(entry)))
     }
 
-    /// Check if a package version satisfies a version specification.
-    ///
-    /// Returns true if the version satisfies the spec, false otherwise.
-    /// For non-semver specs (tags, catalogs, workspaces), returns true.
     pub(super) fn version_satisfies_spec(&self, version: &str, version_spec: &str) -> bool {
         let spec = VersionSpec::parse(version_spec);
 
         match spec {
             VersionSpec::Semver(spec_str) => {
                 let Ok(ver) = Version::parse(version) else {
-                    // If we can't parse the version, be lenient and accept it
                     return true;
                 };
 
@@ -97,14 +78,11 @@ impl BunLockfile {
                 }
 
                 let Ok(req) = VersionReq::parse(&spec_str) else {
-                    // If we can't parse the requirement, be lenient and accept it
                     return true;
                 };
 
                 req.matches(&ver)
             }
-            // For non-semver specs (tags, catalogs, workspace), accept any version
-            // since validation happens elsewhere
             _ => true,
         }
     }
@@ -120,11 +98,6 @@ impl BunLockfile {
             return Some((direct_key, entry));
         }
 
-        // Walk up the parent chain using PackageKey so scoped package names
-        // are handled correctly. A naive split on '/' would treat a top-level
-        // scoped key like "@types/webpack" as having parent "@types" and
-        // incorrectly return the "@types/webpack" entry itself as a nested
-        // entry for a "webpack" dependency.
         let mut current = PackageKey::parse(entry_key);
         while let Some(parent) = current.parent() {
             let ancestor_key = format!("{parent}/{dependency}");
@@ -140,12 +113,6 @@ impl BunLockfile {
         None
     }
 
-    /// Find a package version that satisfies the given version spec.
-    ///
-    /// Searches in order:
-    /// 1. Workspace-scoped entries
-    /// 2. Top-level entries
-    /// 3. Nested/aliased entries (by searching all idents)
     pub(super) fn find_matching_version(
         &self,
         workspace_name: &str,
@@ -154,14 +121,8 @@ impl BunLockfile {
         override_version: &str,
         resolved_version: &str,
     ) -> Result<Option<crate::Package>, crate::Error> {
-        // When an override is active, the overridden version is authoritative
-        // and should always be accepted regardless of the original version spec.
-        // For example, if a package declares `"lightningcss": "1.30.2"` but the
-        // root package.json overrides it to `"1.30.1"`, the resolved version
-        // 1.30.1 must be accepted even though it doesn't satisfy `^1.30.2`.
         let has_override = override_version != resolved_version;
 
-        // Try workspace-scoped first
         if let Some(entry) = self.index.get_workspace_scoped(workspace_name, name)
             && let Some(pkg) =
                 self.process_package_entry(entry, name, override_version, resolved_version)?
@@ -170,9 +131,6 @@ impl BunLockfile {
             return Ok(Some(pkg));
         }
 
-        // Try hoisted/top-level. The workspace-scoped entry was already tried
-        // and rejected above, so skip straight to the hoisted entry instead of
-        // letting the scoped lookup answer for it a second time.
         if let Some((_key, entry)) = self.index.find_package(None, name)
             && let Some(pkg) =
                 self.process_package_entry(entry, name, override_version, resolved_version)?
@@ -181,10 +139,6 @@ impl BunLockfile {
             return Ok(Some(pkg));
         }
 
-        // Search for nested/aliased versions that match.
-        // The index pre-filters to entries with '/' in the key whose ident
-        // name matches, excluding bundled deps and workspace mappings, so
-        // this only visits actual candidates instead of every package.
         for (lockfile_key, entry) in self.index.nested_candidates(name) {
             if let Some(pkg) =
                 self.process_package_entry(entry, name, override_version, resolved_version)?
@@ -205,8 +159,6 @@ impl BunLockfile {
     }
 
     pub(super) fn apply_overrides<'a>(&'a self, name: &str, version: &'a str) -> &'a str {
-        // Keys carrying a parent range (`"webpack@^4"`) never match a bare
-        // name, so only unscoped rules (and their `"."` entry) apply here.
         self.data
             .overrides
             .get(name)
@@ -214,16 +166,11 @@ impl BunLockfile {
             .unwrap_or(version)
     }
 
-    /// Resolves a catalog reference to the actual version
-    /// Supports both default catalog ("catalog:") and named catalogs
-    /// ("catalog:group:")
     pub(super) fn resolve_catalog_version(&self, name: &str, catalog_ref: &str) -> Option<&str> {
         if let Some(stripped) = catalog_ref.strip_prefix("catalog:") {
             if stripped.is_empty() {
-                // Default catalog reference: "catalog:"
                 self.data.catalog.get(name).map(|s| s.as_str())
             } else {
-                // Named catalog reference: "catalog:group:"
                 self.data
                     .catalogs
                     .get(stripped)
@@ -234,8 +181,6 @@ impl BunLockfile {
         }
     }
 
-    // Given a specific key for a package, return the most specific key that is
-    // present in the lockfile
     pub(super) fn package_entry(&self, key: &str) -> Option<(&str, &PackageEntry)> {
         let (key, entry) =
             PossibleKeyIter::new(key).find_map(|k| self.data.packages.get_key_value(k))?;

@@ -389,7 +389,6 @@ async fn pnpm_11_locks_its_published_module_bins() {
         .unwrap();
     let expected: BTreeMap<String, String> = serde_json::from_value(bins).unwrap();
     assert_eq!(selected.artifact().executables, expected);
-    // The pnpm 10 pair is not a pnpm 11 layout, even though its files exist.
     let mut legacy = pkg.clone();
     legacy["bin"] = json!({"pnpm":"bin/pnpm.cjs","pnpx":"bin/pnpx.cjs"});
     let bytes = archive(&legacy, &files);
@@ -423,7 +422,6 @@ async fn native_pnpm_locks_each_platform_registry_sha512_from_metadata_alone() {
         .await
         .unwrap();
     selected.verify_authored(Some(&pin)).unwrap();
-    // The wrapper's metadata and bytes, then only each platform's metadata.
     let requests = server.requests();
     assert_eq!(requests.len(), 2 + PLATFORMS.len(), "{requests:?}");
     assert!(
@@ -456,8 +454,6 @@ async fn native_pnpm_locks_each_platform_registry_sha512_from_metadata_alone() {
                 .eq(["pn", "pnpm", "pnpx", "pnx"].iter())
         );
     }
-    // Platform packages are checked by the host that provisions them, so
-    // another release's package or one without its binary still locks here.
     let mut other = natives.clone();
     let package = r#"{"name":"@pnpm/exe.linux-x64","version":"12.0.0"}"#;
     other[2].1 = fx::tgz(&[
@@ -474,8 +470,6 @@ async fn native_pnpm_locks_each_platform_registry_sha512_from_metadata_alone() {
             .await
             .unwrap();
     }
-    // Either host's Corepack location in the wrapper would shadow the
-    // verified binary.
     let shadow = fx::wrapper(&[("pnpm-native", fx::BINARY, 0o755)]);
     let shadow_exe = fx::wrapper(&[("pnpm-native.exe", fx::BINARY, 0o755)]);
     for wrapper in [&shadow, &shadow_exe] {

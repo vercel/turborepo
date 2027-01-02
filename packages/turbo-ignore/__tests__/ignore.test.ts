@@ -1,25 +1,79 @@
-// eslint-disable-next-line camelcase -- This is a test file
-import child_process, {
+import childProcess, {
   type ChildProcess,
   type ExecException
 } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spyConsole, spyExit, type SpyExit, mockEnv } from "@turbo/test-utils";
 import {
-  spyConsole,
-  spyExit,
-  type SpyExit,
-  mockEnv,
-  validateLogs
-} from "@turbo/test-utils";
-import { describe, it, expect, jest } from "@jest/globals";
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  jest
+} from "@jest/globals";
 import { TurboIgnoreTelemetry, TelemetryConfig } from "@turbo/telemetry";
 import { turboIgnore } from "../src/ignore";
 
+type ExecFileSpy = jest.SpiedFunction<typeof childProcess.execFile>;
+
 function expectBuild(mockExit: SpyExit) {
+  expect(mockExit.exit).toHaveBeenCalledTimes(1);
   expect(mockExit.exit).toHaveBeenCalledWith(1);
 }
 
 function expectIgnore(mockExit: SpyExit) {
+  expect(mockExit.exit).toHaveBeenCalledTimes(1);
   expect(mockExit.exit).toHaveBeenCalledWith(0);
+}
+
+function mockDryRun(
+  spy: ExecFileSpy,
+  outcome: { error: string } | { stdout: string | null }
+) {
+  spy.mockImplementation((_file, _args, _options, callback) => {
+    if (!callback) {
+      return {} as unknown as ChildProcess;
+    }
+    if ("error" in outcome) {
+      return callback(
+        { message: outcome.error } as unknown as ExecException,
+        "stdout",
+        "stderr"
+      ) as unknown as ChildProcess;
+    }
+    return callback(
+      null,
+      outcome.stdout as unknown as string,
+      "stderr"
+    ) as unknown as ChildProcess;
+  });
+}
+
+function setVercelEnv(opts: {
+  sha?: string;
+  branch?: string;
+  message?: string;
+}) {
+  process.env.VERCEL = "1";
+  if (opts.sha !== undefined) {
+    process.env.VERCEL_GIT_PREVIOUS_SHA = opts.sha;
+  }
+  if (opts.branch !== undefined) {
+    process.env.VERCEL_GIT_COMMIT_REF = opts.branch;
+  }
+  if (opts.message !== undefined) {
+    process.env.VERCEL_GIT_COMMIT_MESSAGE = opts.message;
+  }
+}
+
+function writeJson(filePath: string, data: Record<string, unknown>) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, JSON.stringify(data));
 }
 
 describe("turboIgnore()", () => {
@@ -43,786 +97,497 @@ describe("turboIgnore()", () => {
     })
   });
 
-  it("throws error and allows build when exec fails", () => {
-    const mockExec = jest
-      .spyOn(child_process, "execFile")
-      .mockImplementation((file, args, options, callback) => {
-        if (callback) {
-          return callback(
-            { message: "error details" } as unknown as ExecException,
-            "stdout",
-            "stderr"
-          ) as unknown as ChildProcess;
-        }
-        return {} as unknown as ChildProcess;
-      });
+  let fixtureRoot: string;
+  let repoRoot: string;
+  let appDir: string;
+  let invalidAppDir: string;
+  let missingAppDir: string;
+  let noVersionHintsRoot: string;
 
-    turboIgnore("test-workspace", { telemetry });
+  let execSyncSpy: jest.SpiedFunction<typeof childProcess.execSync>;
+  let execFileSyncSpy: jest.SpiedFunction<typeof childProcess.execFileSync>;
+  let execFileSpy: ExecFileSpy;
 
-    expect(mockExec).toHaveBeenCalledWith(
+  function expectDryRun(opts: {
+    filter: string;
+    task?: string;
+    turbo?: string;
+    cwd?: string;
+    maxBuffer?: number;
+  }) {
+    const execOptions =
+      opts.maxBuffer !== undefined
+        ? { cwd: opts.cwd ?? repoRoot, maxBuffer: opts.maxBuffer }
+        : { cwd: opts.cwd ?? repoRoot };
+    expect(execFileSpy).toHaveBeenCalledWith(
       "npx",
       [
         "-y",
-        "turbo@^2",
+        opts.turbo ?? "turbo@^2",
         "run",
-        "build",
-        "--filter=test-workspace...[HEAD^]",
+        opts.task ?? "build",
+        `--filter=${opts.filter}`,
         "--dry=json"
       ],
-      expect.anything(),
-      expect.anything()
+      execOptions,
+      expect.any(Function)
     );
+  }
 
-    expect(mockConsole.error).toHaveBeenNthCalledWith(
-      1,
+  beforeAll(() => {
+    fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), "turbo-ignore-test-"));
+    repoRoot = path.join(fixtureRoot, "monorepo");
+    appDir = path.join(repoRoot, "apps", "web");
+    invalidAppDir = path.join(repoRoot, "apps", "invalid");
+    missingAppDir = path.join(repoRoot, "apps", "missing");
+    noVersionHintsRoot = path.join(fixtureRoot, "no-version-hints");
+
+    fs.mkdirSync(missingAppDir, { recursive: true });
+    writeJson(path.join(repoRoot, "package.json"), {
+      name: "test-monorepo",
+      private: true,
+      devDependencies: {}
+    });
+    writeJson(path.join(repoRoot, "turbo.json"), { tasks: { build: {} } });
+    writeJson(path.join(appDir, "package.json"), { name: "test-app" });
+    writeJson(path.join(invalidAppDir, "package.json"), { version: "1.0.0" });
+    writeJson(path.join(noVersionHintsRoot, "package.json"), {
+      name: "test-app"
+    });
+    writeJson(path.join(noVersionHintsRoot, "turbo.json"), {});
+  });
+
+  beforeEach(() => {
+    delete process.env.VERCEL;
+    delete process.env.VERCEL_GIT_PREVIOUS_SHA;
+    delete process.env.VERCEL_GIT_COMMIT_REF;
+    delete process.env.VERCEL_GIT_COMMIT_MESSAGE;
+    delete process.env.TURBO_FORCE;
+
+    execSyncSpy = jest
+      .spyOn(childProcess, "execSync")
+      .mockReturnValue(Buffer.from("chore: regular commit\n"));
+    execFileSyncSpy = jest
+      .spyOn(childProcess, "execFileSync")
+      .mockImplementation(() => {
+        throw new Error("unexpected git execFileSync call");
+      });
+    execFileSpy = jest
+      .spyOn(childProcess, "execFile")
+      .mockImplementation(() => {
+        throw new Error("unexpected npx execFile call");
+      });
+  });
+
+  afterEach(() => {
+    execSyncSpy.mockRestore();
+    execFileSyncSpy.mockRestore();
+    execFileSpy.mockRestore();
+  });
+
+  afterAll(() => {
+    fs.rmSync(fixtureRoot, { recursive: true, force: true });
+  });
+
+  it("logs unknown error and allows build (exit 1) when exec fails", () => {
+    mockDryRun(execFileSpy, { error: "error details" });
+
+    turboIgnore("test-workspace", { directory: appDir, telemetry });
+
+    expectDryRun({ filter: "test-workspace...[HEAD^]" });
+    expect(mockConsole.error).toHaveBeenCalledWith(
       "≫  ",
       "UNKNOWN_ERROR: error details"
     );
-
     expectBuild(mockExit);
-    mockExec.mockRestore();
   });
 
-  it("throws pretty error and allows build when exec fails", () => {
-    const mockExec = jest
-      .spyOn(child_process, "execFile")
-      .mockImplementation((file, args, options, callback) => {
-        if (callback) {
-          return callback(
-            {
-              message:
-                "run failed: We did not detect an in-use package manager for your project"
-            } as unknown as ExecException,
-            "stdout",
-            "stderr"
-          ) as unknown as ChildProcess;
-        }
-        return {} as unknown as ChildProcess;
+  it.each<
+    [string, boolean, string | undefined, boolean, string, string, string]
+  >([
+    [
+      "missing package manager",
+      false,
+      undefined,
+      false,
+      "test-workspace...[HEAD^]",
+      "run failed: We did not detect an in-use package manager for your project",
+      'turbo-ignore could not complete - no package manager detected, please commit a lockfile, or set "devEngines.packageManager" in your root "package.json"'
+    ],
+    [
+      "missing previous SHA on Vercel",
+      true,
+      undefined,
+      true,
+      "test-workspace...[too-far-back]",
+      " ERROR  run failed: failed to resolve packages to run: commit too-far-back does not exist",
+      "turbo-ignore could not complete - a ref or SHA is invalid. It could have been removed from the branch history via a force push, or this could be a shallow clone with insufficient history"
+    ],
+    [
+      "unreachable fallback parent commit",
+      false,
+      "HEAD^",
+      false,
+      "test-workspace...[HEAD^]",
+      "ERROR run failed: failed to resolve packages to run: commit HEAD^ does not exist",
+      "turbo-ignore could not complete - parent commit does not exist or is unreachable"
+    ]
+  ])(
+    "warns and allows build (exit 1) for known non-fatal turbo error (%s)",
+    (
+      _name,
+      vercel,
+      fallback,
+      useTelemetry,
+      expectedFilter,
+      errorMessage,
+      expectedWarning
+    ) => {
+      if (vercel) {
+        setVercelEnv({
+          sha: "too-far-back",
+          branch: "my-branch",
+          message: "feat: update"
+        });
+        execFileSyncSpy.mockReturnValue(Buffer.from("commit\n"));
+      }
+      mockDryRun(execFileSpy, { error: errorMessage });
+
+      turboIgnore("test-workspace", {
+        directory: appDir,
+        fallback,
+        telemetry: useTelemetry ? telemetry : undefined
       });
 
-    turboIgnore("test-workspace", {});
+      expectDryRun({ filter: expectedFilter });
+      expect(mockConsole.warn).toHaveBeenCalledWith("≫  ", expectedWarning);
+      expectBuild(mockExit);
+    }
+  );
 
-    expect(mockExec).toHaveBeenCalledWith(
-      "npx",
-      [
-        "-y",
-        "turbo@^2",
-        "run",
-        "build",
-        "--filter=test-workspace...[HEAD^]",
-        "--dry=json"
-      ],
-      expect.anything(),
-      expect.anything()
-    );
+  it("skips checks and allows build (exit 1) when no workspace can be found", () => {
+    turboIgnore(undefined, { directory: missingAppDir });
 
-    expect(mockConsole.warn).toHaveBeenNthCalledWith(
-      3,
-      "≫  ",
-      `turbo-ignore could not complete - no package manager detected, please commit a lockfile, or set "devEngines.packageManager" in your root "package.json"`
-    );
-
-    expectBuild(mockExit);
-    mockExec.mockRestore();
-  });
-
-  it("throws pretty error and allows build when can't find previous sha", () => {
-    process.env.VERCEL = "1";
-    process.env.VERCEL_GIT_PREVIOUS_SHA = "too-far-back";
-    process.env.VERCEL_GIT_COMMIT_REF = "my-branch";
-
-    const mockExecSync = jest
-      .spyOn(child_process, "execFileSync")
-      .mockReturnValue("commit");
-
-    const mockExec = jest
-      .spyOn(child_process, "execFile")
-      .mockImplementation((file, args, options, callback) => {
-        if (callback) {
-          return callback(
-            {
-              message:
-                " ERROR  run failed: failed to resolve packages to run: commit too-far-back does not exist"
-            } as unknown as ExecException,
-            "stdout",
-            "stderr"
-          ) as unknown as ChildProcess;
-        }
-        return {} as unknown as ChildProcess;
-      });
-
-    turboIgnore("test-workspace", { telemetry });
-
-    expect(mockExec).toHaveBeenCalledWith(
-      "npx",
-      [
-        "-y",
-        "turbo@^2",
-        "run",
-        "build",
-        "--filter=test-workspace...[too-far-back]",
-        "--dry=json"
-      ],
-      expect.anything(),
-      expect.anything()
-    );
-
-    expect(mockConsole.warn).toHaveBeenNthCalledWith(
-      3,
-      "≫  ",
-      `turbo-ignore could not complete - a ref or SHA is invalid. It could have been removed from the branch history via a force push, or this could be a shallow clone with insufficient history`
-    );
-
-    expectBuild(mockExit);
-    mockExecSync.mockRestore();
-    mockExec.mockRestore();
-  });
-
-  it("throws pretty error and allows build when fallback fails", () => {
-    const mockExec = jest
-      .spyOn(child_process, "execFile")
-      .mockImplementation((file, args, options, callback) => {
-        if (callback) {
-          return callback(
-            {
-              message:
-                "ERROR run failed: failed to resolve packages to run: commit HEAD^ does not exist"
-            } as unknown as ExecException,
-            "stdout",
-            "stderr"
-          ) as unknown as ChildProcess;
-        }
-        return {} as unknown as ChildProcess;
-      });
-
-    turboIgnore("test-workspace", { fallback: "HEAD^" });
-
-    expect(mockExec).toHaveBeenCalledWith(
-      "npx",
-      [
-        "-y",
-        "turbo@^2",
-        "run",
-        "build",
-        "--filter=test-workspace...[HEAD^]",
-        "--dry=json"
-      ],
-      expect.anything(),
-      expect.anything()
-    );
-
-    expect(mockConsole.warn).toHaveBeenNthCalledWith(
-      3,
-      "≫  ",
-      `turbo-ignore could not complete - parent commit does not exist or is unreachable`
-    );
-
-    expectBuild(mockExit);
-    mockExec.mockRestore();
-  });
-
-  it("skips checks and allows build when no workspace can be found", () => {
-    turboIgnore(undefined, { directory: "__fixtures__/no-app" });
-    expect(mockConsole.error).toHaveBeenNthCalledWith(
-      1,
+    expect(mockConsole.error).toHaveBeenCalledWith(
       "≫  ",
       expect.stringContaining(
         " could not be found. turbo-ignore inferencing failed"
       )
     );
-
+    expect(execFileSpy).not.toHaveBeenCalled();
     expectBuild(mockExit);
   });
 
-  it("skips checks and allows build when a workspace with no name is found", () => {
-    turboIgnore(undefined, { directory: "__fixtures__/invalid-app" });
-    expect(mockConsole.error).toHaveBeenNthCalledWith(
-      1,
+  it("skips checks and allows build (exit 1) when workspace package.json has no name", () => {
+    turboIgnore(undefined, { directory: invalidAppDir });
+
+    expect(mockConsole.error).toHaveBeenCalledWith(
       "≫  ",
       expect.stringContaining(' is missing the "name" field (required).')
     );
+    expect(execFileSpy).not.toHaveBeenCalled();
     expectBuild(mockExit);
   });
 
-  it("skips checks and allows build when no monorepo root can be found", () => {
-    turboIgnore(undefined, { directory: "/" });
-    expectBuild(mockExit);
-    expect(mockConsole.error).toHaveBeenNthCalledWith(
-      1,
+  it("skips checks and allows build (exit 1) when no monorepo root can be found", () => {
+    turboIgnore(undefined, { directory: path.parse(process.cwd()).root });
+
+    expect(mockConsole.error).toHaveBeenCalledWith(
       "≫  ",
       "Monorepo root not found. turbo-ignore inferencing failed"
     );
+    expect(execFileSpy).not.toHaveBeenCalled();
+    expectBuild(mockExit);
   });
 
-  it("skips checks and allows build when TURBO_FORCE is set", () => {
+  it("skips checks and allows build (exit 1) when TURBO_FORCE is set", () => {
     process.env.TURBO_FORCE = "true";
-    turboIgnore(undefined, { directory: "test-workspace" });
-    expect(mockConsole.log).toHaveBeenNthCalledWith(
-      2,
+
+    turboIgnore(undefined, { directory: appDir });
+
+    expect(mockConsole.warn).toHaveBeenCalledWith(
+      "≫  ",
+      expect.stringContaining('Use "turbo query affected" instead.')
+    );
+    expect(mockConsole.log).toHaveBeenCalledWith(
       "≫  ",
       "`TURBO_FORCE` detected"
     );
+    expect(execSyncSpy).not.toHaveBeenCalled();
+    expect(execFileSyncSpy).not.toHaveBeenCalled();
+    expect(execFileSpy).not.toHaveBeenCalled();
     expectBuild(mockExit);
   });
 
-  it("allows build when no comparison is returned", () => {
-    process.env.VERCEL = "1";
-    process.env.VERCEL_GIT_PREVIOUS_SHA = "";
-    process.env.VERCEL_GIT_COMMIT_REF = "my-branch";
-    turboIgnore("test-app", { directory: "__fixtures__/app" });
-    expect(mockConsole.log).toHaveBeenNthCalledWith(
-      5,
+  it("allows build (exit 1) on Vercel when previous SHA is missing and no fallback is set", () => {
+    setVercelEnv({ sha: "", branch: "my-branch", message: "feat: update" });
+
+    turboIgnore("test-app", { directory: appDir });
+
+    expect(mockConsole.warn).toHaveBeenCalledWith(
+      "≫  ",
+      expect.stringContaining("Vercel's built-in project skipping")
+    );
+    expect(mockConsole.log).toHaveBeenCalledWith(
       "≫  ",
       'No previous deployments found for "test-app" on branch "my-branch"'
     );
+    expect(execSyncSpy).not.toHaveBeenCalled();
+    expect(execFileSpy).not.toHaveBeenCalled();
     expectBuild(mockExit);
   });
 
-  it("skips build for `previousDeploy` comparison with no changes", () => {
-    process.env.VERCEL = "1";
-    process.env.VERCEL_GIT_PREVIOUS_SHA = "last-deployed-sha";
-    process.env.VERCEL_GIT_COMMIT_REF = "my-branch";
-
-    const mockExecSync = jest
-      .spyOn(child_process, "execFileSync")
-      .mockReturnValue("commit");
-
-    const mockExec = jest
-      .spyOn(child_process, "execFile")
-      .mockImplementation((file, args, options, callback) => {
-        if (callback) {
-          return callback(
-            null,
-            '{"packages":[],"tasks":[]}',
-            "stderr"
-          ) as unknown as ChildProcess;
-        }
-        return {} as unknown as ChildProcess;
-      });
-    turboIgnore(undefined, { directory: "__fixtures__/app" });
-    validateLogs(mockConsole.log, [
-      [
-        "≫  ",
-        "Using Turborepo to determine if this project is affected by the commit...\n"
-      ],
-      ["≫  ", 'Inferred "test-app" as workspace from "package.json"'],
-      ["≫  ", 'Inferred turbo version ^2 based on "tasks" in "turbo.json"'],
-      ["≫  ", 'Using "build" as the task as it was unspecified'],
-      [
-        "≫  ",
-        `Found previous deployment ("last-deployed-sha") for "test-app" on branch "my-branch"`
-      ],
-      [
-        "≫  ",
-        'Analyzing results of `npx -y turbo@^2 run build --filter="test-app...[last-deployed-sha]" --dry=json`'
-      ],
-      ["≫  ", "This project and its dependencies are not affected"],
-      [expect.stringContaining("⏭ Ignoring the change")]
-    ]);
-
-    expectIgnore(mockExit);
-    mockExecSync.mockRestore();
-    mockExec.mockRestore();
-  });
-
-  it("allows build for `previousDeploy` comparison with changes", () => {
-    process.env.VERCEL = "1";
-    process.env.VERCEL_GIT_PREVIOUS_SHA = "last-deployed-sha";
-    process.env.VERCEL_GIT_COMMIT_REF = "my-branch";
-
-    const mockExecSync = jest
-      .spyOn(child_process, "execFileSync")
-      .mockReturnValue("commit");
-
-    const mockExec = jest
-      .spyOn(child_process, "execFile")
-      .mockImplementation((file, args, options, callback) => {
-        if (callback) {
-          return callback(
-            null,
-            '{"packages":["test-app"],"tasks":[]}',
-            "stderr"
-          ) as unknown as ChildProcess;
-        }
-        return {} as unknown as ChildProcess;
-      });
-    turboIgnore(undefined, {
-      task: "workspace#build",
-      directory: "__fixtures__/app"
+  it("allows build (exit 1) on Vercel when previous SHA is unreachable and no fallback is set", () => {
+    setVercelEnv({
+      sha: "missing-sha",
+      branch: "my-branch",
+      message: "feat: update"
     });
-    validateLogs(mockConsole.log, [
-      [
-        "≫  ",
-        "Using Turborepo to determine if this project is affected by the commit...\n"
-      ],
-      ["≫  ", 'Inferred "test-app" as workspace from "package.json"'],
-      ["≫  ", 'Inferred turbo version ^2 based on "tasks" in "turbo.json"'],
-      ["≫  ", 'Using "workspace#build" as the task from the arguments'],
-      [
-        "≫  ",
-        'Found previous deployment ("last-deployed-sha") for "test-app" on branch "my-branch"'
-      ],
-      [
-        "≫  ",
-        'Analyzing results of `npx -y turbo@^2 run "workspace#build" --filter="test-app...[last-deployed-sha]" --dry=json`'
-      ],
-      ["≫  ", 'This commit affects "test-app"'],
-      [expect.stringContaining("✓ Proceeding with deployment")]
-    ]);
+    execFileSyncSpy.mockImplementation(() => {
+      throw new Error("fatal: Not a valid object name missing-sha");
+    });
 
+    turboIgnore("test-app", { directory: appDir });
+
+    expect(execFileSyncSpy).toHaveBeenCalledWith(
+      "git",
+      ["cat-file", "-t", "missing-sha"],
+      { stdio: "ignore" }
+    );
+    expect(execFileSpy).not.toHaveBeenCalled();
     expectBuild(mockExit);
-    mockExecSync.mockRestore();
-    mockExec.mockRestore();
   });
 
-  it("allows build for `previousDeploy` comparison with single dependency change", () => {
-    process.env.VERCEL = "1";
-    process.env.VERCEL_GIT_PREVIOUS_SHA = "last-deployed-sha";
-    process.env.VERCEL_GIT_COMMIT_REF = "my-branch";
+  it("skips build (exit 0) for previousDeploy comparison with no affected packages", () => {
+    setVercelEnv({
+      sha: "last-deployed-sha",
+      branch: "my-branch",
+      message: "feat: unrelated change"
+    });
+    execFileSyncSpy.mockReturnValue(Buffer.from("commit\n"));
+    mockDryRun(execFileSpy, { stdout: '{"packages":[],"tasks":[]}' });
 
-    const mockExecSync = jest
-      .spyOn(child_process, "execFileSync")
-      .mockReturnValue("commit");
+    turboIgnore(undefined, { directory: appDir, telemetry });
 
-    const mockExec = jest
-      .spyOn(child_process, "execFile")
-      .mockImplementation((file, args, options, callback) => {
-        if (callback) {
-          return callback(
-            null,
-            '{"packages":["test-app", "ui"],"tasks":[]}',
-            "stderr"
-          ) as unknown as ChildProcess;
-        }
-        return {} as unknown as ChildProcess;
-      });
-    turboIgnore(undefined, { directory: "__fixtures__/app" });
-    validateLogs(mockConsole.log, [
-      [
-        "≫  ",
-        "Using Turborepo to determine if this project is affected by the commit...\n"
-      ],
-      ["≫  ", 'Inferred "test-app" as workspace from "package.json"'],
-      ["≫  ", 'Inferred turbo version ^2 based on "tasks" in "turbo.json"'],
-      ["≫  ", 'Using "build" as the task as it was unspecified'],
-      [
-        "≫  ",
-        'Found previous deployment ("last-deployed-sha") for "test-app" on branch "my-branch"'
-      ],
-      [
-        "≫  ",
-        'Analyzing results of `npx -y turbo@^2 run build --filter="test-app...[last-deployed-sha]" --dry=json`'
-      ],
-      ["≫  ", 'This commit affects "test-app" and 1 dependency (ui)'],
-      [expect.stringContaining("✓ Proceeding with deployment")]
-    ]);
-
-    expectBuild(mockExit);
-    mockExecSync.mockRestore();
-    mockExec.mockRestore();
+    expect(execFileSyncSpy).toHaveBeenCalledWith(
+      "git",
+      ["cat-file", "-t", "last-deployed-sha"],
+      { stdio: "ignore" }
+    );
+    expectDryRun({ filter: "test-app...[last-deployed-sha]" });
+    expect(mockConsole.log).toHaveBeenCalledWith(
+      "≫  ",
+      "This project and its dependencies are not affected"
+    );
+    expectIgnore(mockExit);
   });
 
-  it("allows build for `previousDeploy` comparison with multiple dependency changes", () => {
-    process.env.VERCEL = "1";
-    process.env.VERCEL_GIT_PREVIOUS_SHA = "last-deployed-sha";
-    process.env.VERCEL_GIT_COMMIT_REF = "my-branch";
+  it.each<[string, string[], string]>([
+    [
+      "workspace itself changed",
+      ["test-app"],
+      'This commit affects "test-app"'
+    ],
+    [
+      "workspace and one dependency changed",
+      ["test-app", "ui"],
+      'This commit affects "test-app" and 1 dependency (ui)'
+    ],
+    [
+      "workspace and multiple dependencies changed",
+      ["test-app", "ui", "tsconfig"],
+      'This commit affects "test-app" and 2 dependencies (ui, tsconfig)'
+    ]
+  ])("allows build (exit 1) when %s", (_name, packages, expectedLog) => {
+    setVercelEnv({
+      sha: "last-deployed-sha",
+      branch: "my-branch",
+      message: "feat: update"
+    });
+    execFileSyncSpy.mockReturnValue(Buffer.from("commit\n"));
+    mockDryRun(execFileSpy, {
+      stdout: JSON.stringify({ packages, tasks: [] })
+    });
 
-    const mockExecSync = jest
-      .spyOn(child_process, "execFileSync")
-      .mockReturnValue("commit");
+    turboIgnore(undefined, { directory: appDir });
 
-    const mockExec = jest
-      .spyOn(child_process, "execFile")
-      .mockImplementation((file, args, options, callback) => {
-        if (callback) {
-          return callback(
-            null,
-            '{"packages":["test-app", "ui", "tsconfig"],"tasks":[]}',
-            "stderr"
-          ) as unknown as ChildProcess;
-        }
-        return {} as unknown as ChildProcess;
-      });
-    turboIgnore(undefined, { directory: "__fixtures__/app" });
-    validateLogs(mockConsole.log, [
-      [
-        "≫  ",
-        "Using Turborepo to determine if this project is affected by the commit...\n"
-      ],
-      ["≫  ", 'Inferred "test-app" as workspace from "package.json"'],
-      ["≫  ", 'Inferred turbo version ^2 based on "tasks" in "turbo.json"'],
-      ["≫  ", 'Using "build" as the task as it was unspecified'],
-      [
-        "≫  ",
-        'Found previous deployment ("last-deployed-sha") for "test-app" on branch "my-branch"'
-      ],
-      [
-        "≫  ",
-        'Analyzing results of `npx -y turbo@^2 run build --filter="test-app...[last-deployed-sha]" --dry=json`'
-      ],
-      [
-        "≫  ",
-        'This commit affects "test-app" and 2 dependencies (ui, tsconfig)'
-      ],
-      [expect.stringContaining("✓ Proceeding with deployment")]
-    ]);
-
+    expectDryRun({ filter: "test-app...[last-deployed-sha]" });
+    expect(mockConsole.log).toHaveBeenCalledWith("≫  ", expectedLog);
     expectBuild(mockExit);
-    mockExecSync.mockRestore();
-    mockExec.mockRestore();
   });
 
-  it("allows build for unavailable `previousDeploy` comparison with fallback", () => {
-    process.env.VERCEL = "1";
-    process.env.VERCEL_GIT_PREVIOUS_SHA = "last-deployed-sha";
-    process.env.VERCEL_GIT_COMMIT_REF = "my-branch";
+  it("allows build (exit 1) using fallback when previousDeploy SHA is unreachable", () => {
+    setVercelEnv({
+      sha: "last-deployed-sha",
+      branch: "my-branch",
+      message: "feat: update"
+    });
+    execFileSyncSpy.mockImplementation(() => {
+      throw new Error("fatal: Not a valid object name last-deployed-sha");
+    });
+    mockDryRun(execFileSpy, {
+      stdout: '{"packages":["test-app"],"tasks":[]}'
+    });
 
-    const mockExecSync = jest
-      .spyOn(child_process, "execFileSync")
-      .mockImplementation((file: string, args?: ReadonlyArray<string>) => {
-        if (file === "git" && args && args[0] === "cat-file") {
-          throw new Error("fatal: Not a valid object name last-deployed-sha");
-        }
-        return "";
-      });
-
-    const mockExec = jest
-      .spyOn(child_process, "execFile")
-      .mockImplementation((file, args, options, callback) => {
-        if (callback) {
-          return callback(
-            null,
-            '{"packages":["test-app"],"tasks":[]}',
-            "stderr"
-          ) as unknown as ChildProcess;
-        }
-        return {} as unknown as ChildProcess;
-      });
     turboIgnore(undefined, {
       task: "workspace#build",
       fallback: "HEAD^2",
-      directory: "__fixtures__/app"
+      directory: appDir
     });
-    validateLogs(mockConsole.log, [
-      [
-        "≫  ",
-        "Using Turborepo to determine if this project is affected by the commit...\n"
-      ],
-      ["≫  ", 'Inferred "test-app" as workspace from "package.json"'],
-      ["≫  ", 'Inferred turbo version ^2 based on "tasks" in "turbo.json"'],
-      ["≫  ", 'Using "workspace#build" as the task from the arguments'],
-      [
-        "≫  ",
-        'Previous deployment ("last-deployed-sha") for "test-app" on branch "my-branch" is unreachable.'
-      ],
-      ["≫  ", "Falling back to ref HEAD^2"],
-      [
-        "≫  ",
-        'Analyzing results of `npx -y turbo@^2 run "workspace#build" --filter="test-app...[HEAD^2]" --dry=json`'
-      ],
-      ["≫  ", 'This commit affects "test-app"'],
-      [expect.stringContaining("✓ Proceeding with deployment")]
-    ]);
 
+    expect(execFileSyncSpy).toHaveBeenCalledWith(
+      "git",
+      ["cat-file", "-t", "last-deployed-sha"],
+      { stdio: "ignore" }
+    );
+    expectDryRun({
+      task: "workspace#build",
+      filter: "test-app...[HEAD^2]"
+    });
+    expect(mockConsole.log).toHaveBeenCalledWith(
+      "≫  ",
+      'Analyzing results of `npx -y turbo@^2 run "workspace#build" --filter="test-app...[HEAD^2]" --dry=json`'
+    );
     expectBuild(mockExit);
-    mockExecSync.mockRestore();
-    mockExec.mockRestore();
   });
 
-  it("throws error and allows build when json cannot be parsed", () => {
-    const mockExec = jest
-      .spyOn(child_process, "execFile")
-      .mockImplementation((file, args, options, callback) => {
-        if (callback) {
-          return callback(null, "stdout", "stderr") as unknown as ChildProcess;
-        }
-        return {} as unknown as ChildProcess;
-      });
+  it.each<[string, string | null]>([
+    ["invalid JSON stdout", "stdout"],
+    ["null stdout", null]
+  ])("logs parse error and allows build (exit 1) on %s", (_name, stdout) => {
+    mockDryRun(execFileSpy, { stdout });
 
-    turboIgnore(undefined, { directory: "__fixtures__/app" });
+    turboIgnore(undefined, { directory: appDir });
 
-    expect(mockExec).toHaveBeenCalledWith(
-      "npx",
-      [
-        "-y",
-        "turbo@^2",
-        "run",
-        "build",
-        "--filter=test-app...[HEAD^]",
-        "--dry=json"
-      ],
-      expect.anything(),
-      expect.anything()
-    );
-
-    expect(mockConsole.error).toHaveBeenNthCalledWith(
-      1,
+    expectDryRun({ filter: "test-app...[HEAD^]" });
+    expect(mockConsole.error).toHaveBeenCalledWith(
       "≫  ",
       'Failed to parse JSON output from `npx -y turbo@^2 run build --filter="test-app...[HEAD^]" --dry=json`.'
     );
-
     expectBuild(mockExit);
-    mockExec.mockRestore();
   });
 
-  it("throws error and allows build when stdout is null", () => {
-    const mockExec = jest
-      .spyOn(child_process, "execFile")
-      .mockImplementation((file, args, options, callback) => {
-        if (callback) {
-          return callback(
-            null,
-            null as unknown as string,
-            "stderr"
-          ) as unknown as ChildProcess;
-        }
-        return {} as unknown as ChildProcess;
-      });
+  it("skips build (exit 0) without invoking turbo for a skip commit override", () => {
+    setVercelEnv({ message: "[vercel skip]" });
 
-    turboIgnore(undefined, { directory: "__fixtures__/app" });
+    turboIgnore(undefined, { directory: appDir });
 
-    expect(mockExec).toHaveBeenCalledWith(
-      "npx",
-      [
-        "-y",
-        "turbo@^2",
-        "run",
-        "build",
-        "--filter=test-app...[HEAD^]",
-        "--dry=json"
-      ],
-      expect.anything(),
-      expect.anything()
-    );
-
-    expect(mockConsole.error).toHaveBeenNthCalledWith(
-      1,
+    expect(mockConsole.log).toHaveBeenCalledWith(
       "≫  ",
-      'Failed to parse JSON output from `npx -y turbo@^2 run build --filter="test-app...[HEAD^]" --dry=json`.'
+      "Found commit message: [vercel skip]"
     );
-
-    expectBuild(mockExit);
-    mockExec.mockRestore();
-  });
-
-  it("skips when commit message contains a skip string", () => {
-    process.env.VERCEL = "1";
-    process.env.VERCEL_GIT_COMMIT_MESSAGE = "[vercel skip]";
-
-    turboIgnore(undefined, { directory: "__fixtures__/app" });
-
-    validateLogs(mockConsole.log, [
-      [
-        "≫  ",
-        "Using Turborepo to determine if this project is affected by the commit...\n"
-      ],
-      ["≫  ", 'Inferred "test-app" as workspace from "package.json"'],
-      ["≫  ", 'Inferred turbo version ^2 based on "tasks" in "turbo.json"'],
-      ["≫  ", 'Using "build" as the task as it was unspecified'],
-      ["≫  ", "Found commit message: [vercel skip]"],
-      [expect.stringContaining("⏭ Ignoring the change")]
-    ]);
-
+    expect(execSyncSpy).not.toHaveBeenCalled();
+    expect(execFileSyncSpy).not.toHaveBeenCalled();
+    expect(execFileSpy).not.toHaveBeenCalled();
     expectIgnore(mockExit);
   });
 
-  it("deploys when commit message contains a deploy string", () => {
-    process.env.VERCEL = "1";
-    process.env.VERCEL_GIT_COMMIT_MESSAGE = "[vercel deploy]";
+  it("allows build (exit 1) without invoking turbo for a deploy commit override", () => {
+    setVercelEnv({ message: "[vercel deploy]" });
 
-    turboIgnore(undefined, { directory: "__fixtures__/app" });
+    turboIgnore(undefined, { directory: appDir });
 
-    validateLogs(mockConsole.log, [
-      [
-        "≫  ",
-        "Using Turborepo to determine if this project is affected by the commit...\n"
-      ],
-      ["≫  ", 'Inferred "test-app" as workspace from "package.json"'],
-      ["≫  ", 'Inferred turbo version ^2 based on "tasks" in "turbo.json"'],
-      ["≫  ", 'Using "build" as the task as it was unspecified'],
-      ["≫  ", "Found commit message: [vercel deploy]"],
-      [expect.stringContaining("✓ Proceeding with deployment")]
-    ]);
-
+    expect(mockConsole.log).toHaveBeenCalledWith(
+      "≫  ",
+      "Found commit message: [vercel deploy]"
+    );
+    expect(execSyncSpy).not.toHaveBeenCalled();
+    expect(execFileSyncSpy).not.toHaveBeenCalled();
+    expect(execFileSpy).not.toHaveBeenCalled();
     expectBuild(mockExit);
   });
 
-  it("runs full turbo-ignore check when commit message contains a conflicting string", () => {
-    process.env.VERCEL = "1";
-    process.env.VERCEL_GIT_COMMIT_MESSAGE = "[vercel deploy] [vercel skip]";
-    process.env.VERCEL_GIT_PREVIOUS_SHA = "last-deployed-sha";
-    process.env.VERCEL_GIT_COMMIT_REF = "my-branch";
+  it("runs dry-run comparison when commit message has conflicting overrides", () => {
+    setVercelEnv({
+      sha: "last-deployed-sha",
+      branch: "my-branch",
+      message: "[vercel deploy] [vercel skip]"
+    });
+    execFileSyncSpy.mockReturnValue(Buffer.from("commit\n"));
+    mockDryRun(execFileSpy, { stdout: '{"packages":[],"tasks":[]}' });
 
-    const mockExecSync = jest
-      .spyOn(child_process, "execFileSync")
-      .mockReturnValue("commit");
+    turboIgnore(undefined, { directory: appDir });
 
-    const mockExec = jest
-      .spyOn(child_process, "execFile")
-      .mockImplementation((file, args, options, callback) => {
-        if (callback) {
-          return callback(
-            null,
-            '{"packages":[],"tasks":[]}',
-            "stderr"
-          ) as unknown as ChildProcess;
-        }
-        return {} as unknown as ChildProcess;
-      });
-
-    turboIgnore(undefined, { directory: "__fixtures__/app" });
-
-    validateLogs(mockConsole.log, [
-      [
-        "≫  ",
-        "Using Turborepo to determine if this project is affected by the commit...\n"
-      ],
-      ["≫  ", 'Inferred "test-app" as workspace from "package.json"'],
-      ["≫  ", 'Inferred turbo version ^2 based on "tasks" in "turbo.json"'],
-      ["≫  ", 'Using "build" as the task as it was unspecified'],
-      [
-        "≫  ",
-        "Conflicting commit messages found: [vercel deploy] and [vercel skip]"
-      ],
-      [
-        "≫  ",
-        `Found previous deployment ("last-deployed-sha") for "test-app" on branch "my-branch"`
-      ],
-      [
-        "≫  ",
-        'Analyzing results of `npx -y turbo@^2 run build --filter="test-app...[last-deployed-sha]" --dry=json`'
-      ],
-      ["≫  ", "This project and its dependencies are not affected"],
-      [expect.stringContaining("Ignoring the change")]
-    ]);
-
+    expect(mockConsole.log).toHaveBeenCalledWith(
+      "≫  ",
+      "Conflicting commit messages found: [vercel deploy] and [vercel skip]"
+    );
+    expectDryRun({ filter: "test-app...[last-deployed-sha]" });
     expectIgnore(mockExit);
-    mockExecSync.mockRestore();
-    mockExec.mockRestore();
   });
 
-  it("passes max buffer to turbo execution", () => {
-    const mockExec = jest
-      .spyOn(child_process, "execFile")
-      .mockImplementation((file, args, options, callback) => {
-        if (callback) {
-          return callback(
-            null,
-            '{"packages": [],"tasks":[]}',
-            "stderr"
-          ) as unknown as ChildProcess;
-        }
-        return {} as unknown as ChildProcess;
-      });
+  it("falls back to process.cwd when --directory does not exist", () => {
+    const cwdSpy = jest.spyOn(process, "cwd").mockReturnValue(appDir);
+    mockDryRun(execFileSpy, { stdout: '{"packages":[],"tasks":[]}' });
 
-    turboIgnore(undefined, { directory: "__fixtures__/app", maxBuffer: 1024 });
+    try {
+      const nonexistentDir = path.join(fixtureRoot, "does-not-exist");
+      turboIgnore(undefined, { directory: nonexistentDir });
 
-    expect(mockExec).toHaveBeenCalledWith(
-      "npx",
-      [
-        "-y",
-        "turbo@^2",
-        "run",
-        "build",
-        "--filter=test-app...[HEAD^]",
-        "--dry=json"
-      ],
-      expect.objectContaining({ maxBuffer: 1024 }),
-      expect.anything()
-    );
-
-    mockExec.mockRestore();
+      expect(mockConsole.warn).toHaveBeenCalledWith(
+        "≫  ",
+        `Directory "${nonexistentDir}" does not exist, using current directory`
+      );
+      expectDryRun({ filter: "test-app...[HEAD^]" });
+      expectIgnore(mockExit);
+    } finally {
+      cwdSpy.mockRestore();
+    }
   });
 
-  it("runs with telemetry", () => {
-    const mockExec = jest
-      .spyOn(child_process, "execFile")
-      .mockImplementation((file, args, options, callback) => {
-        if (callback) {
-          return callback(
-            null,
-            '{"packages": [],"tasks":[]}',
-            "stderr"
-          ) as unknown as ChildProcess;
-        }
-        return {} as unknown as ChildProcess;
-      });
+  it("uses process.cwd when --directory is omitted", () => {
+    const cwdSpy = jest.spyOn(process, "cwd").mockReturnValue(appDir);
+    mockDryRun(execFileSpy, { stdout: '{"packages":[],"tasks":[]}' });
+
+    try {
+      turboIgnore("explicit-workspace", {});
+
+      expectDryRun({ filter: "explicit-workspace...[HEAD^]" });
+      expectIgnore(mockExit);
+    } finally {
+      cwdSpy.mockRestore();
+    }
+  });
+
+  it("forwards maxBuffer and passes unquoted task argument to execFile", () => {
+    mockDryRun(execFileSpy, { stdout: '{"packages":[],"tasks":[]}' });
 
     turboIgnore(undefined, {
-      directory: "__fixtures__/app",
-      maxBuffer: 1024,
-      telemetry
+      directory: appDir,
+      task: "workspace#build",
+      maxBuffer: 1024
     });
 
-    expect(mockExec).toHaveBeenCalledWith(
-      "npx",
-      [
-        "-y",
-        "turbo@^2",
-        "run",
-        "build",
-        "--filter=test-app...[HEAD^]",
-        "--dry=json"
-      ],
-      expect.objectContaining({ maxBuffer: 1024 }),
-      expect.anything()
-    );
-
-    mockExec.mockRestore();
+    expectDryRun({
+      task: "workspace#build",
+      filter: "test-app...[HEAD^]",
+      maxBuffer: 1024
+    });
+    expectIgnore(mockExit);
   });
 
-  it("allows build if packages is missing", () => {
-    const mockExec = jest
-      .spyOn(child_process, "execFile")
-      .mockImplementation((file, args, options, callback) => {
-        if (callback) {
-          return callback(
-            null,
-            '{"tasks":[]}',
-            "stderr"
-          ) as unknown as ChildProcess;
-        }
-        return {} as unknown as ChildProcess;
-      });
+  it("allows build (exit 1) for single-package repos where dry-run omits packages", () => {
+    mockDryRun(execFileSpy, { stdout: '{"tasks":[]}' });
 
-    turboIgnore(undefined, {
-      directory: "__fixtures__/app"
-    });
+    turboIgnore(undefined, { directory: appDir });
 
+    expect(mockConsole.log).toHaveBeenCalledWith(
+      "≫  ",
+      "Detected single package repo"
+    );
     expectBuild(mockExit);
-    mockExec.mockRestore();
   });
 
-  it("defaults to latest turbo if no hints for version", () => {
-    const mockExec = jest
-      .spyOn(child_process, "execFile")
-      .mockImplementation((file, args, options, callback) => {
-        if (callback) {
-          return callback(
-            null,
-            '{"packages": [],"tasks":[]}',
-            "stderr"
-          ) as unknown as ChildProcess;
-        }
-        return {} as unknown as ChildProcess;
-      });
+  it("defaults to unversioned turbo when no version hints exist", () => {
+    mockDryRun(execFileSpy, { stdout: '{"packages":[],"tasks":[]}' });
 
-    turboIgnore(undefined, { directory: "__fixtures__/invalid_turbo_json" });
+    turboIgnore(undefined, { directory: noVersionHintsRoot });
 
-    expect(mockExec).toHaveBeenCalledWith(
-      "npx",
-      [
-        "-y",
-        "turbo",
-        "run",
-        "build",
-        "--filter=test-app...[HEAD^]",
-        "--dry=json"
-      ],
-      expect.anything(),
-      expect.anything()
-    );
-
-    mockExec.mockRestore();
+    expectDryRun({
+      turbo: "turbo",
+      filter: "test-app...[HEAD^]",
+      cwd: noVersionHintsRoot
+    });
+    expectIgnore(mockExit);
   });
 });

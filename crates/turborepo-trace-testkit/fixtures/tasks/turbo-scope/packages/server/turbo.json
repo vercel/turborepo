@@ -1,6 +1,6 @@
 {
   "extends": ["//"],
   "tasks": {
-    "build": { "outputs": ["$TURBO_ROOT$/**/dist/**/*"] }
+    "build": { "outputs": ["$TURBO_EXTENDS$", "$TURBO_ROOT$/**/dist/**/*"] }
   }
 }

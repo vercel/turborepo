@@ -1,10 +1,7 @@
-//! On-disk file names for local cache entries.
-
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 
-/// Counter for unique temporary file names within this process.
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const TEMP_PREFIX: char = '.';
@@ -107,8 +104,6 @@ pub fn parse_entry_file_name(name: &str) -> Option<EntryFile<'_>> {
     None
 }
 
-/// Generates a unique temporary sibling path for an atomic write to
-/// `final_path`, formatted as `.<file_name>.<pid>.<counter>.tmp`.
 pub(crate) fn generate_temp_path(final_path: &AbsoluteSystemPath) -> AbsoluteSystemPathBuf {
     let file_name = final_path.file_name().unwrap_or("cache");
     let unique_id = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -122,8 +117,6 @@ pub(crate) fn generate_temp_path(final_path: &AbsoluteSystemPath) -> AbsoluteSys
         .join_component(&temp_name)
 }
 
-/// Whether `name` ends with the temporary file suffix (`.tmp`), including
-/// legacy temporary names from older releases that eviction still cleans up.
 pub(crate) fn is_temp_file_name(name: &str) -> bool {
     name.ends_with(TEMP_SUFFIX)
 }
@@ -251,22 +244,17 @@ mod tests {
             "0123456789abcdef",
             "0123456789abcdef.json",
             "0123456789abcdef.tar.zst.bak",
-            // Leading dot belongs only to temporary files.
             ".0123456789abcdef.tar.zst",
             ".0123456789abcdef-meta.json",
             ".0123456789abcdef-manifest.json",
-            // Temporary files must carry the leading dot.
             "0123456789abcdef.tar.zst.4711.tmp",
             "0123456789abcdef-manifest.json.tmp",
-            // Temporary files require a dot-separated numeric tag before `.tmp`.
             ".0123456789abcdef.tar.zst.tmp",
             ".0123456789abcdef.tar.zstfoo.tmp",
             ".0123456789abcdef.tar.zst.notes.tmp",
             ".0123456789abcdef.tar.zst..4711.tmp",
-            // Empty or dot-prefixed hashes are invalid.
             "..tar.zst.4711.tmp",
             "..0123456789abcdef.tar.zst.4711.tmp",
-            // Paths with directory separators are not file names.
             "cache/0123456789abcdef.tar.zst",
             "cache\\0123456789abcdef.tar.zst",
         ] {

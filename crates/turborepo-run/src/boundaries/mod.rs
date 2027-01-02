@@ -7,29 +7,30 @@ use std::collections::HashMap;
 
 use turborepo_boundaries::TurboJsonProvider;
 pub use turborepo_boundaries::{BoundariesConfig, Error};
-use turborepo_errors::Spanned;
-use turborepo_microfrontends_config::UnifiedTurboJsonLoader;
 use turborepo_repository::package_graph::PackageName;
+use turborepo_spanned::Spanned;
+use turborepo_turbo_json::TurboJsonLoader;
 
 pub struct RunTurboJsonProvider<'a> {
-    turbo_json_loader: &'a UnifiedTurboJsonLoader,
+    turbo_json_loader: &'a TurboJsonLoader,
 }
 
 impl<'a> RunTurboJsonProvider<'a> {
-    pub fn new(turbo_json_loader: &'a UnifiedTurboJsonLoader) -> Self {
+    pub fn new(turbo_json_loader: &'a TurboJsonLoader) -> Self {
         Self { turbo_json_loader }
     }
 }
 
 impl<'a> TurboJsonProvider for RunTurboJsonProvider<'a> {
     fn has_turbo_json(&self, pkg: &PackageName) -> bool {
-        self.turbo_json_loader.load(pkg).is_ok()
+        matches!(self.turbo_json_loader.load(pkg), Ok(Some(_)))
     }
 
     fn boundaries_config(&self, pkg: &PackageName) -> Option<&BoundariesConfig> {
         self.turbo_json_loader
             .load(pkg)
             .ok()
+            .flatten()
             .and_then(|turbo_json| turbo_json.boundaries.as_ref())
             .map(|spanned| spanned.as_inner())
     }
@@ -38,6 +39,7 @@ impl<'a> TurboJsonProvider for RunTurboJsonProvider<'a> {
         self.turbo_json_loader
             .load(pkg)
             .ok()
+            .flatten()
             .and_then(|turbo_json| turbo_json.tags.as_ref())
     }
 
@@ -45,6 +47,7 @@ impl<'a> TurboJsonProvider for RunTurboJsonProvider<'a> {
         self.turbo_json_loader
             .load(pkg)
             .ok()
+            .flatten()
             .and_then(|turbo_json| turbo_json.boundaries.as_ref())
             .map(|spanned| spanned.as_inner())
             .and_then(|boundaries| boundaries.implicit_dependencies.as_ref())

@@ -1,12 +1,5 @@
 use super::*;
 
-pub(super) fn redirect(status: u16, location: &str) -> String {
-    format!(
-        "HTTP/1.1 {status} Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: \
-         close\r\n\r\n"
-    )
-}
-
 fn client(source: &Fixture, targets: &[&Fixture]) -> Result<DownloadClient, Error> {
     let targets: Vec<_> = targets
         .iter()
@@ -18,9 +11,14 @@ fn client(source: &Fixture, targets: &[&Fixture]) -> Result<DownloadClient, Erro
 #[tokio::test]
 async fn approved_hops_reach_digest_verified_final_bytes() -> TestResult {
     let target = Fixture::new(OK, "", Duration::ZERO).await?;
-    let middle = Fixture::new(&redirect(302, &target.url()), "", Duration::ZERO).await?;
+    let middle = Fixture::new(&redirect_response(302, &target.url()), "", Duration::ZERO).await?;
     for status in [301, 302, 303, 307, 308] {
-        let source = Fixture::new(&redirect(status, &middle.url()), "", Duration::ZERO).await?;
+        let source = Fixture::new(
+            &redirect_response(status, &middle.url()),
+            "",
+            Duration::ZERO,
+        )
+        .await?;
         let client = client(&source, &[&middle, &target])?;
         let artifact = client
             .download_verified(
@@ -37,7 +35,7 @@ async fn approved_hops_reach_digest_verified_final_bytes() -> TestResult {
         assert_eq!(source.hits(), 2);
     }
     let wrong = "a".repeat(64);
-    let source = Fixture::new(&redirect(302, &target.url()), "", Duration::ZERO).await?;
+    let source = Fixture::new(&redirect_response(302, &target.url()), "", Duration::ZERO).await?;
     assert_eq!(
         client(&source, &[&target])?
             .download_verified(&source.url(), ExpectedSha256::from_hex(&wrong)?, limits(3)?)
@@ -45,7 +43,6 @@ async fn approved_hops_reach_digest_verified_final_bytes() -> TestResult {
             .err(),
         Some(Error::DigestMismatch)
     );
-    // Byte limits still apply to the final response.
     assert_eq!(
         client(&source, &[&target])?
             .read_metadata(&source.url(), limits(2)?)
@@ -66,8 +63,7 @@ async fn unapproved_malformed_or_unbounded_redirects_are_rejected() -> TestResul
         format!("http://localhost:{port}/artifact"),
         target.url().replacen("http://", "https://", 1),
     ] {
-        let source = Fixture::new(&redirect(302, &location), "", Duration::ZERO).await?;
-        // Approving `other` never approves an unrelated or credentialed target.
+        let source = Fixture::new(&redirect_response(302, &location), "", Duration::ZERO).await?;
         let client = client(&source, &[&other])?;
         assert_eq!(
             client.read_metadata(&source.url(), limits(3)?).await,
@@ -83,9 +79,7 @@ async fn unapproved_malformed_or_unbounded_redirects_are_rejected() -> TestResul
             .await,
         Err(Error::RedirectRejected)
     );
-    // A relative self-redirect resolves against the current URL; only explicit
-    // approval permits it, and then the hop limit ends the loop.
-    let source = Fixture::new(&redirect(307, "/again"), "", Duration::ZERO).await?;
+    let source = Fixture::new(&redirect_response(307, "/again"), "", Duration::ZERO).await?;
     assert_eq!(
         source
             .client()?
@@ -108,13 +102,13 @@ async fn unapproved_malformed_or_unbounded_redirects_are_rejected() -> TestResul
 async fn https_redirect_mode_keeps_the_hop_limit_and_loopback_fixtures_on_loopback() -> TestResult {
     let digest = || ExpectedSha256::from_hex(ABC_SHA256);
     let target = Fixture::new(OK, "", Duration::ZERO).await?;
-    let source = Fixture::new(&redirect(302, &target.url()), "", Duration::ZERO).await?;
+    let source = Fixture::new(&redirect_response(302, &target.url()), "", Duration::ZERO).await?;
     let client = source.client()?.with_https_redirects();
     let artifact = client
         .download_verified(&source.url(), digest()?, limits(3)?)
         .await?;
     assert_eq!(artifact.as_bytes(), b"abc");
-    let looping = Fixture::new(&redirect(307, "/again"), "", Duration::ZERO).await?;
+    let looping = Fixture::new(&redirect_response(307, "/again"), "", Duration::ZERO).await?;
     assert_eq!(
         looping
             .client()?
@@ -125,10 +119,9 @@ async fn https_redirect_mode_keeps_the_hop_limit_and_loopback_fixtures_on_loopba
         Some(Error::RedirectRejected)
     );
     assert_eq!(looping.hits(), 1 + MAX_REDIRECTS);
-    // An HTTP fixture request may never leave literal loopback addresses.
     let port = Url::parse(&target.origin)?.port().ok_or("fixture port")?;
     let source = Fixture::new(
-        &redirect(302, &format!("http://localhost:{port}/artifact")),
+        &redirect_response(302, &format!("http://localhost:{port}/artifact")),
         "",
         Duration::ZERO,
     )

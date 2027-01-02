@@ -1,5 +1,6 @@
 mod de;
 mod identifiers;
+mod parse;
 mod protocol_resolver;
 mod resolution;
 mod ser;
@@ -11,11 +12,9 @@ use std::{
     sync::Arc,
 };
 
-use de::Entry;
 use identifiers::{Descriptor, Ident, Locator};
 use percent_encoding::percent_decode_str;
 use protocol_resolver::DescriptorResolver;
-use rustc_hash::{FxHashMap, FxHashSet};
 use semver::Version;
 use serde::{
     Deserialize, Serialize,
@@ -31,7 +30,7 @@ use super::Lockfile;
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("Unable to parse yaml: {0}")]
-    Parse(#[from] serde_yaml_ng::Error),
+    Parse(#[from] parse::ParseError),
     #[error("Unable to parse identifier: {0}")]
     Identifiers(#[from] identifiers::Error),
     #[error("Unable to find original package in patch locator {0}")]
@@ -60,15 +59,12 @@ pub enum Error {
     MissingCatalogEntry { name: String, catalog: String },
 }
 
-// We depend on BTree iteration being sorted for correct serialization
 type Map<K, V> = std::collections::BTreeMap<K, V>;
 
 type SharedLocator = Arc<Locator<'static>>;
 
 type CatalogMap = Map<String, Map<String, String>>;
-// See the `overrides` field of `BerryLockfile` for why overrides are grouped
-// by the unscoped name of the dependency they target.
-type OverridesByName = FxHashMap<String, Vec<(Resolution, String)>>;
+type OverridesByName = HashMap<String, Vec<(Resolution, String)>>;
 type PackageExtensionMap = Map<String, Map<String, String>>;
 type ManifestParts = (Vec<(Resolution, String)>, CatalogMap, PackageExtensionMap);
 
@@ -130,12 +126,9 @@ impl<'de> Deserialize<'de> for BerryResolutionMap {
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let capacity = map.size_hint().unwrap_or(0);
                 let mut entries: Vec<(String, String)> = Vec::with_capacity(capacity);
-                // Selectors come from a manifest, so a scan of the entries already seen
-                // is quadratic in their count. Index them instead.
                 let mut indices: HashMap<String, usize> = HashMap::with_capacity(capacity);
                 while let Some((key, value)) = map.next_entry::<String, String>()? {
                     if let Some(&index) = indices.get(&key) {
-                        // A repeated selector keeps its first position and last value.
                         entries[index].1 = value;
                     } else {
                         indices.insert(key.clone(), entries.len());
@@ -152,52 +145,21 @@ impl<'de> Deserialize<'de> for BerryResolutionMap {
 
 #[derive(Debug)]
 pub struct BerryLockfile {
-    // Lockfile metadata only: packages are moved into `locator_package`.
     data: LockfileData,
     resolutions: Map<Descriptor<'static>, SharedLocator>,
-    // Descriptors whose reference carries a `::` params section, keyed by the
-    // same descriptor with the params dropped. Yarn appends them to `link:`,
-    // `portal:`, `file:` and patched resolutions while a manifest declares
-    // those dependencies without, so an edge resolved from a manifest only
-    // matches an entry through this map. None marks ambiguous stripped ranges.
     without_params: Map<Descriptor<'static>, Option<Descriptor<'static>>>,
-    // Yarn qualifies link locators by the package that declared the link. The
-    // dependency descriptor omits that qualifier, so keep a scoped alias for
-    // dependency lookup without changing the lockfile descriptor we serialize.
-    // Unlike `without_params`, this resolves a stripped range that is shared by
-    // several parents, since the declaring package identifies the entry.
-    // Grouped by parent locator so merged entries hash and store the parent once.
     link_resolutions: HashMap<SharedLocator, HashMap<Descriptor<'static>, Descriptor<'static>>>,
-    // A mapping from descriptors without protocols to a range with a protocol
     resolver: DescriptorResolver,
     locator_package: Map<SharedLocator, BerryPackage>,
-    // Map of regular locators to patch locators that apply to them
     patches: Map<SharedLocator, SharedLocator>,
-    // Descriptors that come from package extensions.
     extensions: HashSet<Descriptor<'static>>,
-    // Project-defined package extensions and the descriptors they inject.
     project_extensions: Vec<(Descriptor<'static>, Vec<Descriptor<'static>>)>,
-    // Package overrides from the root package.json `resolutions` field,
-    // grouped by the unscoped name of the dependency each override targets.
-    // Override matching runs for every dependency edge during lockfile
-    // parsing (`populate_extensions`) and again during transitive closure
-    // calculation, so scanning every override per edge is
-    // O(edges x overrides). Grouping by target name turns that scan into a
-    // single hash lookup per edge. Each bucket preserves root manifest
-    // declaration order so the first matching override wins, and overrides
-    // targeting other names can never
-    // match. `Arc` makes the per-`subgraph` clone a refcount bump.
     overrides: Arc<OverridesByName>,
-    // Map from workspace paths to package locators
     workspace_path_to_locator: HashMap<String, SharedLocator>,
-    // Yarn 4+ catalog support
     catalogs: Arc<CatalogMap>,
 }
 
-// This is the direct representation of the lockfile as it appears on disk.
-// More internal tracking is required for effectively altering the lockfile
-#[derive(Debug, Clone, Deserialize)]
-#[serde(try_from = "Map<String, Entry>")]
+#[derive(Debug, Clone)]
 pub struct LockfileData {
     metadata: Metadata,
     packages: Map<String, BerryPackage>,
@@ -217,7 +179,6 @@ struct BerryPackage {
     peer_dependencies: Option<Map<String, String>>,
     dependencies_meta: Option<Map<String, DependencyMeta>>,
     peer_dependencies_meta: Option<Map<String, DependencyMeta>>,
-    // Structured metadata we need to persist
     bin: Option<Map<String, String>>,
     link_type: Option<String>,
     resolution: String,
@@ -225,8 +186,8 @@ struct BerryPackage {
     conditions: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord, Clone, Copy)]
-struct DependencyMeta {
+#[derive(Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Clone, Copy)]
+pub(crate) struct DependencyMeta {
     optional: Option<bool>,
     unplugged: Option<bool>,
     built: Option<bool>,
@@ -235,11 +196,8 @@ struct DependencyMeta {
 #[derive(Debug, Clone, Deserialize)]
 pub struct BerryManifest {
     resolutions: Option<BerryResolutionMap>,
-    // Yarn 4+ catalog support - default catalog
     catalog: Option<Map<String, String>>,
-    // Yarn 4+ catalog support - named catalogs
     catalogs: Option<Map<String, Map<String, String>>>,
-    // Dependencies injected by project-level packageExtensions.
     package_extensions: Option<Map<String, Map<String, String>>>,
 }
 
@@ -298,7 +256,7 @@ impl BerryLockfile {
         > = HashMap::new();
         let mut resolver = DescriptorResolver::default();
         let mut workspace_path_to_locator = HashMap::new();
-        let mut interned_locators: FxHashSet<SharedLocator> = FxHashSet::default();
+        let mut interned_locators: HashSet<SharedLocator> = HashSet::new();
         let mut intern_locator = |locator: Locator<'static>| -> SharedLocator {
             if let Some(existing) = interned_locators.get(&locator) {
                 Arc::clone(existing)
@@ -308,9 +266,6 @@ impl BerryLockfile {
                 shared
             }
         };
-        // Packages move into `locator_package`, the only place they are read
-        // after construction; `data` keeps just the metadata. `lockfile()`
-        // rebuilds the on-disk package map from `locator_package` for encoding.
         let LockfileData { metadata, packages } = lockfile;
         for (key, package) in packages {
             let locator =
@@ -345,8 +300,6 @@ impl BerryLockfile {
                 }
                 let descriptor = descriptor.into_owned();
                 if let Some(stripped) = descriptor.without_params() {
-                    // Params can bind relative paths to different parents. Do not
-                    // select an arbitrary package when the stripped range is ambiguous.
                     without_params
                         .entry(stripped)
                         .and_modify(|entry| *entry = None)
@@ -395,9 +348,7 @@ impl BerryLockfile {
     }
 
     fn populate_extensions(&mut self) -> Result<(), Error> {
-        // Only membership matters (the survivors feed the unordered
-        // `extensions` set), so a fast hash is safe here.
-        let mut possible_extensions: FxHashSet<_> = self
+        let mut possible_extensions: HashSet<_> = self
             .resolutions
             .keys()
             .filter(|descriptor| matches!(descriptor.protocol(), Some("npm")))
@@ -413,7 +364,6 @@ impl BerryLockfile {
                 possible_extensions.remove(&descriptor);
             }
 
-            // For Yarn 4, remove any patch sources that are accounted for by a patch
             if let Some(Locator { ident, reference }) = locator.patched_locator() {
                 possible_extensions.remove(&Descriptor {
                     ident,
@@ -439,7 +389,8 @@ impl BerryLockfile {
             let dependencies = dependencies
                 .into_iter()
                 .map(|(name, range)| {
-                    let mut descriptor = Descriptor::new(&name, &range)?;
+                    let range = self.catalog_range(&name, &range)?.unwrap_or(&range);
+                    let mut descriptor = Descriptor::new(&name, range)?;
                     if descriptor.protocol().is_none()
                         && let Some(range) = self.resolver.get(&descriptor)
                     {
@@ -453,13 +404,6 @@ impl BerryLockfile {
         Ok(())
     }
 
-    /// The lockfile entry a descriptor resolved from a manifest points at.
-    ///
-    /// Yarn appends a `::` params section to some resolutions (`link:`,
-    /// `portal:` and `file:` entries carry `::locator=<workspace locator>`,
-    /// patched ones add `::version=..&hash=..`), which a manifest never
-    /// declares, so a dependency edge matches the entry with the params
-    /// dropped when no entry carries its exact reference.
     fn lockfile_entry(
         &self,
         descriptor: &Descriptor<'static>,
@@ -471,8 +415,6 @@ impl BerryLockfile {
         self.resolutions.get_key_value(resolved)
     }
 
-    /// Like [`Self::lockfile_entry`], but uses the declaring package to pick a
-    /// `link:` entry when several parents share the same stripped descriptor.
     fn lockfile_entry_from<'a>(
         &'a self,
         descriptor: &Descriptor<'static>,
@@ -524,15 +466,11 @@ impl BerryLockfile {
         Ok(())
     }
 
-    // Helper function for inverting the resolution map.
-    // Groups by shared `Arc` pointer first so merged entries with many
-    // descriptors hash a long locator once per allocation rather than once
-    // per descriptor, then merges by value so equal locators always collapse.
     fn locator_to_descriptors(&self) -> HashMap<&Locator<'static>, Vec<&Descriptor<'static>>> {
-        let mut by_ptr: FxHashMap<
+        let mut by_ptr: HashMap<
             *const Locator<'static>,
             (&Locator<'static>, Vec<&Descriptor<'static>>),
-        > = FxHashMap::with_capacity_and_hasher(self.locator_package.len(), Default::default());
+        > = HashMap::with_capacity(self.locator_package.len());
 
         for (descriptor, locator) in &self.resolutions {
             by_ptr
@@ -554,7 +492,6 @@ impl BerryLockfile {
         reverse_lookup
     }
 
-    /// Constructs a new lockfile data ready to be serialized
     pub fn lockfile(&self) -> Result<LockfileData, Error> {
         let mut packages = Map::new();
         let mut metadata = self.data.metadata.clone();
@@ -588,8 +525,6 @@ impl BerryLockfile {
         Ok(LockfileData { metadata, packages })
     }
 
-    /// Produces a new lockfile containing only the given workspaces and
-    /// packages
     fn subgraph(
         &self,
         workspace_packages: &[String],
@@ -600,7 +535,6 @@ impl BerryLockfile {
         let mut resolutions = Map::new();
         let mut patches = Map::new();
 
-        // Include all workspace packages and their references
         for (locator, package) in &self.locator_package {
             if workspace_packages
                 .iter()
@@ -608,7 +542,6 @@ impl BerryLockfile {
                 .chain(iter::once("."))
                 .any(|path| locator.is_workspace_path(path))
             {
-                //  We need to track all of the descriptors coming out the workspace
                 for (name, range) in package.dependencies.iter().flatten() {
                     let dependency = self.resolve_dependency(locator, name, range.as_ref())?;
                     let (descriptor, dep_locator) = self
@@ -617,9 +550,6 @@ impl BerryLockfile {
                     resolutions.insert(descriptor.clone(), Arc::clone(dep_locator));
                 }
 
-                // Included workspaces will always have their locator listed as a descriptor.
-                // All other descriptors should show up in the other workspace package
-                // dependencies.
                 resolutions.insert(
                     Descriptor::from(locator.as_ref().clone()),
                     Arc::clone(locator),
@@ -643,7 +573,6 @@ impl BerryLockfile {
                 resolutions.insert(descriptor.clone(), Arc::clone(dep_locator));
             }
 
-            // If the package has an associated patch we include it in the subgraph
             if let Some(patch_locator) = self.patches.get(shared_locator) {
                 patches.insert(Arc::clone(shared_locator), Arc::clone(patch_locator));
             }
@@ -658,7 +587,6 @@ impl BerryLockfile {
                     .find(|(_, patch)| *patch == shared_locator)
             {
                 patches.insert(Arc::clone(original), Arc::clone(shared_locator));
-                // We include the patched dependency resolution
                 let Locator { ident, reference } = original.as_owned();
                 resolutions.insert(
                     Descriptor {
@@ -670,38 +598,6 @@ impl BerryLockfile {
             }
         }
 
-        for patch in patches.values() {
-            let patch_descriptors = reverse_lookup
-                .get(patch.as_ref())
-                .ok_or_else(|| Error::MissingDescriptorsForPatchLocator(patch.as_ref().clone()))?;
-
-            // For each patch descriptor we extract the primary descriptor that each patch
-            // descriptor targets and check if that descriptor is present in the
-            // pruned map and add it if it is present
-            for patch_descriptor in patch_descriptors {
-                let version = patch_descriptor.primary_version().ok_or_else(|| {
-                    Error::InvalidPatchDescriptor {
-                        descriptor: Box::new((*patch_descriptor).clone()),
-                        locator: Box::new(patch.as_ref().clone()),
-                    }
-                })?;
-                let primary_descriptor = Descriptor {
-                    ident: patch_descriptor.ident.clone(),
-                    range: version.into(),
-                };
-
-                if resolutions.contains_key(&primary_descriptor) {
-                    resolutions.insert((*patch_descriptor).clone(), Arc::clone(patch));
-                }
-            }
-        }
-
-        // Package extension dependencies aren't recorded on the package they extend.
-        // Match their descriptors against reachable peer requirements so merged
-        // lockfile entries retain only the ranges Yarn will reconstruct. Yarn's
-        // @types extensions don't necessarily correspond to peer requirements,
-        // so retain those when their unscoped package is a reachable
-        // dependency.
         {
             let mut dependency_names = HashSet::new();
             let mut package_names = HashSet::new();
@@ -788,14 +684,35 @@ impl BerryLockfile {
             }
         }
 
+        for patch in patches.values() {
+            let patch_descriptors = reverse_lookup
+                .get(patch.as_ref())
+                .ok_or_else(|| Error::MissingDescriptorsForPatchLocator(patch.as_ref().clone()))?;
+
+            for patch_descriptor in patch_descriptors {
+                let version = patch_descriptor.primary_version().ok_or_else(|| {
+                    Error::InvalidPatchDescriptor {
+                        descriptor: Box::new((*patch_descriptor).clone()),
+                        locator: Box::new(patch.as_ref().clone()),
+                    }
+                })?;
+                let primary_descriptor = Descriptor {
+                    ident: patch_descriptor.ident.clone(),
+                    range: version.into(),
+                };
+
+                if resolutions.contains_key(&primary_descriptor) {
+                    resolutions.insert((*patch_descriptor).clone(), Arc::clone(patch));
+                }
+            }
+        }
+
         Ok(Self {
             data: self.data.clone(),
             resolutions,
             without_params: self.without_params.clone(),
             link_resolutions: self.link_resolutions.clone(),
             patches,
-            // We clone the following structures without any alterations and
-            // rely on resolutions being correctly pruned.
             locator_package: self.locator_package.clone(),
             resolver: self.resolver.clone(),
             extensions: self.extensions.clone(),
@@ -806,37 +723,44 @@ impl BerryLockfile {
         })
     }
 
+    /// The version a `catalog:` reference stands for, or `None` when the range
+    /// names no catalog. Yarn records the resolved version in the lockfile, so
+    /// every range read from a manifest has to be translated before it is
+    /// matched against a lockfile entry.
+    fn catalog_range(&self, name: &str, range: &str) -> Result<Option<&str>, Error> {
+        if self.catalogs.is_empty() {
+            return Ok(None);
+        }
+        let Some(catalog_spec) = range.strip_prefix("catalog:") else {
+            return Ok(None);
+        };
+        // catalog: with no name uses the default catalog
+        let catalog_name = if catalog_spec.is_empty() {
+            "default"
+        } else {
+            catalog_spec
+        };
+
+        self.catalogs
+            .get(catalog_name)
+            .and_then(|catalog| catalog.get(name))
+            .map(|version| version.as_str())
+            .ok_or_else(|| Error::MissingCatalogEntry {
+                name: name.to_string(),
+                catalog: catalog_name.to_string(),
+            })
+            .map(Some)
+    }
+
     fn resolve_dependency(
         &self,
         locator: &Locator,
         name: &str,
         range: &str,
     ) -> Result<Descriptor<'static>, Error> {
-        // Handle catalog: protocol (Yarn 4+)
-        let resolved_range = if !self.catalogs.is_empty() && range.starts_with("catalog:") {
-            let catalog_spec = &range["catalog:".len()..];
-            // catalog: with no name uses the default catalog
-            let catalog_name = if catalog_spec.is_empty() {
-                "default"
-            } else {
-                catalog_spec
-            };
-
-            // Look up the version in the specified catalog
-            self.catalogs
-                .get(catalog_name)
-                .and_then(|catalog| catalog.get(name))
-                .map(|version| version.as_str())
-                .ok_or_else(|| Error::MissingCatalogEntry {
-                    name: name.to_string(),
-                    catalog: catalog_name.to_string(),
-                })?
-        } else {
-            range
-        };
+        let resolved_range = self.catalog_range(name, range)?.unwrap_or(range);
 
         let mut dependency = Descriptor::new(name, resolved_range)?;
-        // If there's no protocol we attempt to find a known one
         if dependency.protocol().is_none()
             && let Some(range) = self.resolver.get(&dependency)
         {
@@ -856,12 +780,9 @@ impl BerryLockfile {
             }
         }
 
-        // TODO Could we dedupe and wrap in Rc?
         Ok(dependency.into_owned())
     }
 
-    /// Resolves a dependency declared by the package at `locator` to its
-    /// lockfile package.
     fn resolve_package_from(
         &self,
         locator: &Locator,
@@ -885,8 +806,6 @@ impl BerryLockfile {
         }))
     }
 
-    /// Every locator [`BerryLockfile::locator_for_workspace_path`] can return
-    /// for some workspace path (possibly with repeats).
     fn workspace_locators(&self) -> impl Iterator<Item = &Locator<'static>> {
         self.workspace_path_to_locator
             .values()
@@ -904,8 +823,6 @@ impl BerryLockfile {
             .get(workspace_path)
             .map(Arc::as_ref)
             .or_else(|| {
-                // This is an inefficient fallback we use in case our old logic was catching
-                // edge cases that the eager approach misses.
                 self.locator_package
                     .keys()
                     .map(Arc::as_ref)
@@ -917,9 +834,6 @@ impl BerryLockfile {
     }
 }
 
-/// Groups overrides by the unscoped name of the dependency they target,
-/// preserving root manifest declaration order within each bucket so the first
-/// matching override wins.
 fn group_overrides_by_name(overrides: Vec<(Resolution, String)>) -> OverridesByName {
     let mut by_name = OverridesByName::default();
     for (resolution, reference) in overrides {
@@ -931,24 +845,9 @@ fn group_overrides_by_name(overrides: Vec<(Resolution, String)>) -> OverridesByN
     by_name
 }
 
-/// Resolves transitive dependency edges for the shared closure DP.
-///
-/// The per-workspace closure walk resolves every transitive edge through
-/// [`Lockfile::resolve_package`], which applies root `resolutions` overrides
-/// with the *workspace's* locator as the depending package. Catalog lookup,
-/// protocol inference, and descriptor resolution ignore that locator, and
-/// unscoped overrides never consult it. Only a parent-scoped override
-/// (`parent/dependency`) does, and it can only match a locator whose ident is
-/// its parent ident. An edge is therefore workspace-independent unless its
-/// override bucket holds a scoped override whose parent is a workspace ident;
-/// such edges are reported as sensitive and the DP falls back to the walk.
 struct BerryEdgeResolver<'a> {
     lockfile: &'a BerryLockfile,
-    // Any workspace locator. Every workspace resolves a non-sensitive edge
-    // identically, so resolving through this one is representative.
     workspace_locator: &'a Locator<'static>,
-    // Override buckets (by unscoped target name) holding a parent-scoped
-    // override whose parent ident belongs to a workspace.
     sensitive_targets: HashSet<&'a str>,
 }
 
@@ -983,8 +882,6 @@ impl<'a> BerryEdgeResolver<'a> {
 }
 
 impl crate::TransitiveEdgeResolver for BerryEdgeResolver<'_> {
-    // Descriptor/version parsing and string-keyed map lookups make each
-    // resolution expensive enough to benefit from parallelism.
     fn parallel(&self) -> bool {
         true
     }
@@ -994,9 +891,6 @@ impl crate::TransitiveEdgeResolver for BerryEdgeResolver<'_> {
         name: &str,
         version: &str,
     ) -> Result<crate::TransitiveEdgeResolution, crate::Error> {
-        // Overrides are bucketed by the unscoped name of the dependency's
-        // ident, which `resolve_dependency` derives from `name` alone. An
-        // unparseable name fails identically below for every workspace.
         if !self.sensitive_targets.is_empty()
             && let Ok(ident) = Ident::try_from(name)
             && self.sensitive_targets.contains(ident.name())
@@ -1011,17 +905,13 @@ impl crate::TransitiveEdgeResolver for BerryEdgeResolver<'_> {
 }
 
 impl Lockfile for BerryLockfile {
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(skip_all)]
     fn resolve_package(
         &self,
         workspace_path: &str,
         name: &str,
         version: &str,
     ) -> Result<Option<crate::Package>, crate::Error> {
-        // Retrieving the workspace package is necessary in case there's a
-        // workspace specific override.
-        // In practice, this is extremely silly since changing the version of
-        // the dependency in the workspace's package.json does the same thing.
         let workspace_locator = self
             .locator_for_workspace_path(workspace_path)
             .ok_or_else(|| crate::Error::MissingWorkspace(workspace_path.to_string()))?;
@@ -1029,7 +919,7 @@ impl Lockfile for BerryLockfile {
         self.resolve_package_from(workspace_locator, name, version)
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(skip_all)]
     fn all_dependencies(
         &self,
         key: &str,
@@ -1133,17 +1023,14 @@ impl Lockfile for BerryLockfile {
 
 impl LockfileData {
     pub fn from_bytes(s: &[u8]) -> Result<Self, Error> {
-        // Single-pass fast path for the machine-generated subset. Falls
-        // back to serde for anything it declines — including semantic
-        // errors (missing metadata/resolution), so error reporting stays
-        // on the serde path.
-        if let Ok(text) = std::str::from_utf8(s)
-            && let Some(entries) = de::fast_parse::parse(text)
-            && let Ok(data) = Self::try_from(entries)
-        {
-            return Ok(data);
-        }
-        serde_yaml_ng::from_slice(s).map_err(Error::from)
+        let text = std::str::from_utf8(s).map_err(|error| {
+            Error::Parse(parse::ParseError::message(format!(
+                "invalid utf-8: {error}"
+            )))
+        })?;
+        let entries = parse::parse(text).map_err(Error::Parse)?;
+        Self::try_from(entries)
+            .map_err(|error| Error::Parse(parse::ParseError::message(error.to_string())))
     }
 }
 
@@ -1203,7 +1090,6 @@ impl BerryManifest {
 
         let mut catalogs = self.catalogs.unwrap_or_default();
 
-        // Add default catalog with "default" as the key
         if let Some(default_catalog) = self.catalog {
             catalogs.insert("default".to_string(), default_catalog);
         }
@@ -1216,14 +1102,152 @@ impl BerryManifest {
     }
 }
 
+impl BerryLockfile {
+    pub(crate) fn diff_view(&self) -> crate::diff::LockfileView {
+        use crate::diff::{
+            LockfileView, ViewDepKind, ViewEdge, ViewImporter, ViewMeta, ViewPackage, ViewPlatform,
+            ViewTarget, join_importer_path,
+        };
+
+        fn target_of(locator: &Locator<'_>) -> ViewTarget {
+            if let Some(path) = locator.reference.strip_prefix("workspace:") {
+                ViewTarget::Importer(join_importer_path(".", path))
+            } else {
+                ViewTarget::Package(locator.to_string())
+            }
+        }
+        fn edges_of(
+            lockfile: &BerryLockfile,
+            locator: &Locator<'_>,
+            package: &BerryPackage,
+            by_name: &std::collections::HashMap<String, Vec<String>>,
+        ) -> Vec<ViewEdge> {
+            let mut edges = Vec::new();
+            for (name, range) in package.dependencies.iter().flatten() {
+                let optional = package
+                    .dependencies_meta
+                    .as_ref()
+                    .and_then(|m| m.get(name))
+                    .and_then(|m| m.optional)
+                    .unwrap_or(false);
+                let target = lockfile
+                    .resolve_dependency(locator, name, range)
+                    .ok()
+                    .and_then(|dep| lockfile.lockfile_entry_from(&dep, locator))
+                    .map(|(_, resolved)| target_of(resolved))
+                    .unwrap_or_else(|| match by_name.get(name).map(Vec::as_slice) {
+                        // A resolution may rewire a range to a version the lockfile
+                        // stores under another selector; the sole locked package of
+                        // that name is the same recovery Yarn's reader uses.
+                        Some([only]) => ViewTarget::Package(only.clone()),
+                        _ => ViewTarget::Unresolved(range.clone()),
+                    });
+                edges.push(ViewEdge {
+                    name: name.clone(),
+                    kind: if optional {
+                        ViewDepKind::Optional
+                    } else {
+                        ViewDepKind::Prod
+                    },
+                    target,
+                    specifier: Some(range.clone()),
+                });
+            }
+            for (name, range) in package.peer_dependencies.iter().flatten() {
+                edges.push(ViewEdge {
+                    name: name.clone(),
+                    kind: ViewDepKind::Peer,
+                    target: ViewTarget::Unresolved(range.clone()),
+                    specifier: Some(range.clone()),
+                });
+            }
+            edges
+        }
+        fn parse_conditions(c: &str) -> ViewPlatform {
+            let mut p = ViewPlatform::default();
+            for term in c.split(['&', '|', '(', ')']) {
+                let Some((k, v)) = term.trim().split_once('=') else {
+                    continue;
+                };
+                let v = v.trim().to_string();
+                match k.trim() {
+                    "os" => p.os.push(v),
+                    "cpu" => p.cpu.push(v),
+                    "libc" => p.libc.push(v),
+                    _ => {}
+                }
+            }
+            p
+        }
+        fn patch_hash(locator: &str) -> Option<String> {
+            let i = locator.find("hash=")?;
+            let rest = &locator[i + "hash=".len()..];
+            Some(rest[..rest.find('&').unwrap_or(rest.len())].to_string())
+        }
+
+        let mut by_name: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for locator in self.locator_package.keys() {
+            if locator.reference.starts_with("workspace:") {
+                continue;
+            }
+            by_name
+                .entry(locator.ident.to_string())
+                .or_default()
+                .push(locator.to_string());
+        }
+
+        let mut packages = Vec::new();
+        let mut importers = Vec::new();
+        for (locator, package) in &self.locator_package {
+            let dependencies = edges_of(self, locator, package, &by_name);
+            if let Some(path) = locator.reference.strip_prefix("workspace:") {
+                let mut imp = ViewImporter::new(path);
+                imp.name = Some(locator.ident.to_string());
+                imp.dependencies = dependencies;
+                importers.push(imp);
+                continue;
+            }
+            let locator_string = locator.to_string();
+            let mut pkg = ViewPackage::new(
+                locator_string.clone(),
+                locator.ident.to_string(),
+                package.version.clone(),
+            );
+            pkg.integrity = package.checksum.clone();
+            if !locator_string.contains("@npm:") || locator_string.contains("@patch:") {
+                pkg.resolution = Some(locator_string.clone());
+            }
+            if locator_string.contains("@patch:") {
+                pkg.patch = patch_hash(&locator_string);
+            }
+            pkg.dependencies = dependencies;
+            if let Some(conditions) = package.conditions.as_deref() {
+                pkg.platform = parse_conditions(conditions);
+            }
+            packages.push(pkg);
+        }
+        let mut shared_ids: HashMap<*const Locator<'static>, Arc<str>> = HashMap::default();
+        let descriptors = self
+            .resolutions
+            .iter()
+            .map(|(descriptor, locator)| {
+                let id = shared_ids
+                    .entry(Arc::as_ptr(locator))
+                    .or_insert_with(|| Arc::from(locator.to_string()));
+                (descriptor.to_string(), Arc::clone(id))
+            })
+            .collect();
+        LockfileView::from_parts(packages, importers, descriptors, ViewMeta::default())
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
 
     #[test]
     fn test_turbo_version_rejects_non_semver() {
-        // Malicious version strings that could be used for RCE via npx should be
-        // rejected
         let malicious_versions = [
             "file:./malicious.tgz",
             "https://evil.com/malicious.tgz",
@@ -1233,7 +1257,6 @@ mod test {
         ];
 
         for malicious_version in malicious_versions {
-            // Berry lockfile format has turbo in packages section with version field
             let yaml = format!(
                 r#"__metadata:
   version: 6
@@ -1321,8 +1344,6 @@ mod test {
         let data = LockfileData::from_bytes(yaml.as_bytes()).unwrap();
         let lockfile = BerryLockfile::new(data, None).unwrap();
 
-        // Resolving "buffer" with version "npm:buffer@6.0.3" from workspace "a"
-        // should return the npm package, not the workspace.
         let resolved = lockfile
             .resolve_package("packages/a", "buffer", "npm:buffer@6.0.3")
             .unwrap();
@@ -1331,7 +1352,6 @@ mod test {
         assert_eq!(pkg.key, "buffer@npm:6.0.3");
         assert_eq!(pkg.version, "6.0.3");
 
-        // Pruning for workspace "a" should include the npm buffer package
         let subgraph = lockfile
             .subgraph(
                 &["packages/a".to_string()],
@@ -1347,9 +1367,6 @@ mod test {
 
     #[test]
     fn test_prune_with_ambiguous_link_dependency() {
-        // Two workspaces link the same relative path. Their params-free
-        // descriptors are identical, so pruning has to use the declaring
-        // package to select the entry Yarn recorded for it.
         let yaml = r#"__metadata:
   version: 8
   cacheKey: 10c0
@@ -1469,12 +1486,10 @@ mod test {
             );
         };
 
-        // issue #14040 declares the parent-specific selector first
         assert_resolution(
             r#"{"resolutions":{"root/child":"2.0.0","child":"1.0.0"}}"#,
             "2.0.0",
         );
-        // Reversing declaration order makes the generic selector win.
         assert_resolution(
             r#"{"resolutions":{"child":"1.0.0","root/child":"2.0.0"}}"#,
             "1.0.0",
@@ -1548,6 +1563,61 @@ mod test {
             !String::from_utf8(without_parser.encode().unwrap())
                 .unwrap()
                 .contains("@babel/types@npm:^7.8.3")
+        );
+    }
+
+    #[test]
+    fn test_prune_resolves_catalog_in_project_package_extension() {
+        let yaml = r#"__metadata:
+  version: 10
+  cacheKey: 10c0
+
+"is-number@npm:7.0.0":
+  version: 7.0.0
+  resolution: "is-number@npm:7.0.0"
+  languageName: node
+  linkType: hard
+
+"kind-of@npm:6.0.3":
+  version: 6.0.3
+  resolution: "kind-of@npm:6.0.3"
+  languageName: node
+  linkType: hard
+
+"site@workspace:packages/site":
+  version: 0.0.0-use.local
+  resolution: "site@workspace:packages/site"
+  dependencies:
+    is-number: "npm:7.0.0"
+  languageName: unknown
+  linkType: soft
+
+"root@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "root@workspace:."
+  languageName: unknown
+  linkType: soft
+"#;
+
+        let mut catalog = Map::new();
+        catalog.insert("kind-of".to_string(), "6.0.3".to_string());
+        let manifest = BerryManifest::new([], Some(catalog), None).with_package_extensions([(
+            "is-number@7.0.0".to_string(),
+            [("kind-of".to_string(), "catalog:".to_string())],
+        )]);
+
+        let lockfile = BerryLockfile::load(yaml.as_bytes(), Some(manifest)).unwrap();
+        let pruned = lockfile
+            .subgraph(
+                &["packages/site".to_string()],
+                &["is-number@npm:7.0.0".to_string()],
+            )
+            .unwrap();
+
+        let encoded = String::from_utf8(pruned.encode().unwrap()).unwrap();
+        assert!(
+            encoded.contains("\"kind-of@npm:6.0.3\""),
+            "catalog: in a package extension should keep the resolved dependency: {encoded}"
         );
     }
 
@@ -1843,6 +1913,94 @@ mod test {
     }
 
     #[test]
+    fn test_prune_keeps_patch_descriptor_for_extension_dependency() {
+        // Regression test for https://github.com/vercel/turborepo/issues/15579
+        // A package extension injects a range whose patched descriptor is only
+        // reachable after the extension's dependencies are added, so checking
+        // patch descriptors first dropped `typescript@npm:^6` from the patch
+        // entry and the pruned install failed with YN0028.
+        let yaml = r#"__metadata:
+  version: 8
+  cacheKey: 10c0
+
+"@typescript/typescript6@npm:6.0.1":
+  version: 6.0.1
+  resolution: "@typescript/typescript6@npm:6.0.1"
+  dependencies:
+    typescript: "npm:^6"
+  languageName: node
+  linkType: hard
+
+"app@workspace:packages/app":
+  version: 0.0.0-use.local
+  resolution: "app@workspace:packages/app"
+  dependencies:
+    is-number: "npm:7.0.0"
+    typescript: "npm:6.0.3"
+  languageName: unknown
+  linkType: soft
+
+"is-number@npm:7.0.0":
+  version: 7.0.0
+  resolution: "is-number@npm:7.0.0"
+  languageName: node
+  linkType: hard
+
+"root@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "root@workspace:."
+  languageName: unknown
+  linkType: soft
+
+"typescript@npm:6.0.3, typescript@npm:^6":
+  version: 6.0.3
+  resolution: "typescript@npm:6.0.3"
+  languageName: node
+  linkType: hard
+
+"typescript@patch:typescript@npm%3A6.0.3#optional!builtin<compat/typescript>, typescript@patch:typescript@npm%3A^6#optional!builtin<compat/typescript>":
+  version: 6.0.3
+  resolution: "typescript@patch:typescript@npm%3A6.0.3#optional!builtin<compat/typescript>::version=6.0.3"
+  languageName: node
+  linkType: hard
+"#;
+
+        let manifest = BerryManifest::new(Vec::new(), None, None).with_package_extensions([(
+            "is-number@^7.0.0".to_string(),
+            HashMap::from([(
+                "@typescript/typescript6".to_string(),
+                "npm:6.0.1".to_string(),
+            )]),
+        )]);
+        let data = LockfileData::from_bytes(yaml.as_bytes()).unwrap();
+        let lockfile = BerryLockfile::new(data, Some(manifest)).unwrap();
+
+        let pruned = lockfile
+            .subgraph(
+                &["packages/app".to_string()],
+                &[
+                    "is-number@npm:7.0.0".to_string(),
+                    "typescript@npm:6.0.3".to_string(),
+                ],
+            )
+            .expect("pruning a workspace with an extension dependency should succeed");
+
+        let encoded = String::from_utf8(pruned.encode().unwrap()).unwrap();
+        let patch_key = encoded
+            .lines()
+            .find(|line| line.starts_with("\"typescript@patch:"))
+            .unwrap_or_else(|| panic!("pruned lockfile should keep the patch entry: {encoded}"));
+        assert!(
+            patch_key.contains("typescript@patch:typescript@npm%3A6.0.3"),
+            "patch entry should keep the descriptor the workspace reached: {encoded}"
+        );
+        assert!(
+            patch_key.contains("typescript@patch:typescript@npm%3A^6"),
+            "patch entry should keep the descriptor for the range the extension added: {encoded}"
+        );
+    }
+
+    #[test]
     fn test_prune_with_semver_range_resolution() {
         // Regression test for https://github.com/vercel/turborepo/issues/15144
         // A `resolutions` entry may be any npm SemVer range. Yarn records such
@@ -2072,10 +2230,8 @@ mod test {
         let (overrides, all_catalogs, package_extensions) = manifest.into_parts().unwrap();
         assert!(package_extensions.is_empty());
 
-        // No resolutions, so overrides should be empty
         assert!(overrides.is_empty());
 
-        // Should have both default and named
         assert_eq!(all_catalogs.len(), 2);
         assert!(all_catalogs.contains_key("default"));
         assert!(all_catalogs.contains_key("react18"));
@@ -2233,11 +2389,6 @@ mod test {
 
     #[test]
     fn test_many_distinct_resolutions_are_retained_in_order() {
-        // Selectors are contributor-controlled, and deduplicating them by scanning
-        // the entries already read is quadratic in their count. Reading this many
-        // unused selectors took 44s before the entries were indexed and 0.2s
-        // after, so the bound below leaves room for a slow machine while still
-        // failing a return to the scan.
         const COUNT: usize = 100_000;
         let selectors = (0..COUNT)
             .map(|index| format!(r#""package-{index}":"{index}.0.0""#))

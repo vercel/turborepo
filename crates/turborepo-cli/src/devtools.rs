@@ -11,22 +11,20 @@ use turborepo_devtools::{
     GraphData, GraphEdge, RepositoryGraphBuilder, TaskGraphData, TaskGraphError, TaskNode,
     package_graph_to_data,
 };
-use turborepo_engine::{EngineBuilder, TaskNode as EngineTaskNode};
-use turborepo_microfrontends_config::UnifiedTurboJsonLoader;
-use turborepo_package_watcher::repository_graph::RepositoryGraphFeatures;
+use turborepo_ecosystems::repository_loader::{LoadOptions, RepositoryLoader};
 use turborepo_repository::{
-    package_graph::{PackageGraph, PackageGraphBuilder, PackageName},
+    package_graph::{PackageGraph, PackageName},
     toolchain::ProbeEnv,
 };
-use turborepo_run::engine_loader::EngineTurboJsonLoader;
-use turborepo_run_opts::Opts;
+use turborepo_run::{engine_loader::EngineTurboJsonLoader, opts::Opts};
 use turborepo_style::ColorConfig;
+use turborepo_task_graph::{EngineBuilder, TaskNode as EngineTaskNode};
 use turborepo_task_id::TaskName;
-use turborepo_turbo_json::TurboJsonReader;
+use turborepo_turbo_json::{RootConfig, TurboJsonLoader, TurboJsonReader};
 
 use crate::{
-    Args,
-    commands::{CommandBase, managed},
+    cli::{Args, resolve_configuration_from_args_and_root},
+    commands::{ConfigCtx, managed},
     env::Env,
 };
 
@@ -35,7 +33,7 @@ use crate::{
 /// This implementation builds task graphs using the same logic as `turbo run`,
 /// ensuring consistency between what the devtools shows and what turbo actually
 /// executes.
-pub struct ProperTaskGraphBuilder {
+pub(crate) struct ProperTaskGraphBuilder {
     repo_root: AbsoluteSystemPathBuf,
     args: Args,
     env: Env,
@@ -45,7 +43,7 @@ pub struct ProperTaskGraphBuilder {
 
 impl ProperTaskGraphBuilder {
     /// Create a new proper task graph builder
-    pub fn new(repo_root: AbsoluteSystemPathBuf, args: Args, env: Env) -> Self {
+    pub(crate) fn new(repo_root: AbsoluteSystemPathBuf, args: Args, env: Env) -> Self {
         Self {
             repo_root,
             args,
@@ -56,11 +54,11 @@ impl ProperTaskGraphBuilder {
 
     /// Selects managed tools for turbo's own probes before the first build,
     /// like `turbo run`. Invalid configuration is left to that build.
-    pub fn activate_managed(&mut self) -> Result<(), turborepo_run::Error> {
-        let Ok(opts) = self.resolve_opts() else {
+    pub(crate) fn activate_managed(&mut self) -> Result<(), turborepo_run::Error> {
+        let Ok((ctx, _opts)) = self.resolve_ctx() else {
             return Ok(());
         };
-        let managed = managed::select_for_discovery(&self.base(opts))?;
+        let managed = managed::select_for_discovery(&ctx)?;
         self.managed = managed.map(|tools| tools.snapshot().fingerprint().to_owned());
         Ok(())
     }
@@ -68,8 +66,8 @@ impl ProperTaskGraphBuilder {
     /// Reselects managed tools for every build like a new command, so drift
     /// fails with `turbo setup` guidance instead of probing other tools. A
     /// different selection still asks for a restart, matching `turbo watch`.
-    fn reselect_managed(&self, opts: &Opts) -> Result<ProbeEnv, TaskGraphError> {
-        let current = managed::select_for_discovery(&self.base(opts.clone()))
+    fn reselect_managed(&self, ctx: &ConfigCtx) -> Result<ProbeEnv, TaskGraphError> {
+        let current = managed::select_for_discovery(ctx)
             .map_err(|error| TaskGraphError::BuildError(error.to_string()))?;
         if current.as_ref().map(|tools| tools.snapshot().fingerprint()) != self.managed.as_deref() {
             return Err(TaskGraphError::BuildError(
@@ -79,24 +77,17 @@ impl ProperTaskGraphBuilder {
             ));
         }
         match current {
-            Some(tools) => tools.probe_env().map_err(TaskGraphError::BuildError),
+            Some(tools) => tools
+                .probe_env()
+                .map_err(|error| TaskGraphError::BuildError(error.to_string())),
             None => Ok(ProbeEnv::default()),
         }
     }
 
-    fn base(&self, opts: Opts) -> CommandBase {
-        CommandBase::from_opts(
-            opts,
-            self.repo_root.clone(),
-            crate::get_version(),
-            ColorConfig::new(true),
-            self.env.clone(),
-        )
-    }
-
-    fn resolve_opts(&self) -> Result<Opts, TaskGraphError> {
-        let config = CommandBase::load_config(&self.repo_root, &self.args, &self.env)
-            .map_err(|error| TaskGraphError::BuildError(error.to_string()))?;
+    fn resolve_ctx(&self) -> Result<(ConfigCtx, Opts), TaskGraphError> {
+        let (config, root_config) =
+            resolve_configuration_from_args_and_root(&self.repo_root, &self.args, &self.env)
+                .map_err(|error| TaskGraphError::BuildError(error.to_string()))?;
         let root_turbo_json_path = config
             .root_turbo_json_path(&self.repo_root)
             .map_err(|error| TaskGraphError::BuildError(error.to_string()))?;
@@ -106,9 +97,18 @@ impl ProperTaskGraphBuilder {
                 root_turbo_json_path, self.repo_root
             )));
         }
-        let (run_selector, execution_selector) = self.args.selectors();
-        Opts::new(&self.repo_root, &run_selector, &execution_selector, config)
-            .map_err(|error| TaskGraphError::BuildError(error.to_string()))
+        let ctx = ConfigCtx::from_config(
+            self.repo_root.clone(),
+            crate::get_version(),
+            ColorConfig::new(true),
+            &self.env,
+            &config,
+            root_config.as_ref(),
+        );
+        let invocation = self.args.run_invocation();
+        let opts = Opts::new(&self.repo_root, &invocation, config, self.env.ambient())
+            .map_err(|error| TaskGraphError::BuildError(error.to_string()))?;
+        Ok((ctx, opts))
     }
 
     /// Build the package graph for the repository
@@ -117,18 +117,18 @@ impl ProperTaskGraphBuilder {
         opts: &Opts,
         probe_env: ProbeEnv,
     ) -> Result<PackageGraph, TaskGraphError> {
-        let features = RepositoryGraphFeatures::new(&opts.future_flags).with_probe_env(probe_env);
-        let root_package_json = features
-            .load_root_package_json(&self.repo_root)
+        let features = RepositoryLoader::new(&opts.future_flags).with_probe_env(probe_env);
+        let observation = features
+            .observe_root(&self.repo_root)
             .map_err(|e| TaskGraphError::BuildError(format!("Failed to load package.json: {e}")))?;
 
-        let builder = PackageGraphBuilder::new_optional(&self.repo_root, root_package_json)
-            .with_single_package_mode(opts.run_opts.single_package)
-            .with_allow_no_package_manager(opts.repo_opts.allow_no_package_manager);
-
         features
-            .configure(builder)
-            .build()
+            .load(
+                observation,
+                LoadOptions::new()
+                    .with_single_package_mode(opts.run_opts.single_package)
+                    .with_allow_no_package_manager(opts.repo_opts.allow_no_package_manager),
+            )
             .await
             .map_err(|e| TaskGraphError::BuildError(format!("Failed to build package graph: {e}")))
     }
@@ -138,10 +138,9 @@ impl ProperTaskGraphBuilder {
         &self,
         pkg_graph: &PackageGraph,
         opts: &Opts,
+        root_config: Option<RootConfig>,
     ) -> Result<TaskGraphData, TaskGraphError> {
-        // Create turbo json loader
-        let reader =
-            TurboJsonReader::new(self.repo_root.clone()).with_future_flags(opts.future_flags);
+        let reader = TurboJsonReader::new(self.repo_root.clone()).with_root_config(root_config);
         let loader = match opts.run_opts.single_package {
             true => {
                 let root_scripts = pkg_graph
@@ -156,29 +155,28 @@ impl ProperTaskGraphBuilder {
                             .collect()
                     })
                     .unwrap_or_default();
-                UnifiedTurboJsonLoader::single_package(
+                TurboJsonLoader::single_package(
                     reader,
                     opts.repo_opts.root_turbo_json_path.clone(),
                     root_scripts,
                 )
             }
-            false => UnifiedTurboJsonLoader::workspace(
+            false => TurboJsonLoader::workspace(
                 reader,
                 opts.repo_opts.root_turbo_json_path.clone(),
                 pkg_graph.package_scope_directories(),
             ),
         };
 
-        // Collect authoritative execution scopes, including aggregates.
         let workspaces: Vec<PackageName> = pkg_graph
             .package_scope_directories()
             .map(|(name, _)| name)
             .collect();
 
-        // Collect all root tasks from turbo.json AND root package.json scripts
-        // For devtools, we want to show all tasks including root tasks
         let mut root_tasks: Vec<TaskName<'static>> = loader
             .load(&PackageName::Root)
+            .ok()
+            .flatten()
             .map(|turbo_json| {
                 turbo_json
                     .tasks
@@ -188,8 +186,6 @@ impl ProperTaskGraphBuilder {
             })
             .unwrap_or_default();
 
-        // Also add catalog-backed root tasks so //#script tasks appear even
-        // when not listed in turbo.json.
         if let Some(context) = pkg_graph.package_task_context(&PackageName::Root) {
             for native_task in context.native_tasks().tasks() {
                 if native_task.script().is_none() {
@@ -202,8 +198,6 @@ impl ProperTaskGraphBuilder {
             }
         }
 
-        // Build engine with all tasks
-        // We use `add_all_tasks` to get the complete task graph for visualization
         let engine_loader = EngineTurboJsonLoader::new(&loader);
         let engine = EngineBuilder::new(
             &self.repo_root,
@@ -214,26 +208,21 @@ impl ProperTaskGraphBuilder {
         .with_workspaces(workspaces)
         .with_root_tasks(root_tasks)
         .add_all_tasks()
-        .do_not_validate_engine() // Don't validate for devtools visualization
+        .do_not_validate_engine()
         .build()
         .map_err(|e| TaskGraphError::BuildError(format!("Failed to build task graph: {e}")))?;
 
-        // Convert engine to TaskGraphData
         let mut nodes = Vec::new();
         let mut edges = Vec::new();
 
-        // Collect task nodes
         for task_node in engine.tasks() {
             match task_node {
-                EngineTaskNode::Root => {
-                    // Skip the synthetic root node in the output
-                }
+                EngineTaskNode::Root => {}
                 EngineTaskNode::Task(task_id) => {
                     let package = task_id.package().to_string();
                     let task = task_id.task().to_string();
                     let id = task_id.to_string();
 
-                    // Get display/script text from the native-task catalog.
                     let script = pkg_graph
                         .package_task_context(&PackageName::from(task_id.package()))
                         .and_then(|context| context.native_tasks().get(task_id.task()))
@@ -250,7 +239,6 @@ impl ProperTaskGraphBuilder {
             }
         }
 
-        // Collect edges from dependencies
         for task_node in engine.tasks() {
             if let EngineTaskNode::Task(task_id) = task_node
                 && let Some(deps) = engine.dependencies(task_id)
@@ -262,7 +250,6 @@ impl ProperTaskGraphBuilder {
                             target: dep_id.to_string(),
                         });
                     }
-                    // Skip edges to Root node
                 }
             }
         }
@@ -277,11 +264,12 @@ impl ProperTaskGraphBuilder {
     }
 
     async fn build_graph_data(&self) -> Result<GraphData, TaskGraphError> {
-        let opts = self.resolve_opts()?;
-        let probe_env = self.reselect_managed(&opts)?;
+        let (ctx, opts) = self.resolve_ctx()?;
+        let probe_env = self.reselect_managed(&ctx)?;
         let pkg_graph = self.build_package_graph(&opts, probe_env).await?;
         let package_graph = package_graph_to_data(&pkg_graph);
-        let task_graph = self.build_engine_task_graph(&pkg_graph, &opts)?;
+        let root_config = ctx.root_config().cloned();
+        let task_graph = self.build_engine_task_graph(&pkg_graph, &opts, root_config)?;
         Ok(GraphData {
             package_graph,
             task_graph,
@@ -305,7 +293,7 @@ mod tests {
     use turborepo_devtools::RepositoryGraphBuilder;
 
     use super::ProperTaskGraphBuilder;
-    use crate::{Args, Env};
+    use crate::{Env, cli::Args};
 
     fn setup_cargo(root: &AbsoluteSystemPathBuf) {
         root.join_components(&["crates", "rust-app", "src"])
@@ -495,9 +483,10 @@ mod tests {
         builder.build_graphs().await.expect("build from turbo.json");
         assert!(
             builder
-                .resolve_opts()
+                .resolve_ctx()
                 .expect("resolve turbo.json")
-                .repo_opts
+                .0
+                .repo_opts()
                 .root_turbo_json_path
                 .ends_with("turbo.json")
         );
@@ -515,9 +504,10 @@ mod tests {
             .expect("build from turbo.jsonc");
         assert!(
             builder
-                .resolve_opts()
+                .resolve_ctx()
                 .expect("resolve turbo.jsonc")
-                .repo_opts
+                .0
+                .repo_opts()
                 .root_turbo_json_path
                 .ends_with("turbo.jsonc")
         );
@@ -554,9 +544,10 @@ mod tests {
             .expect("refresh still uses custom config");
         assert_eq!(
             builder
-                .resolve_opts()
+                .resolve_ctx()
                 .expect("resolve custom config")
-                .repo_opts
+                .0
+                .repo_opts()
                 .root_turbo_json_path,
             custom_config
         );

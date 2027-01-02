@@ -4,8 +4,11 @@ version = "0.1.0"
 edition = { workspace = true }
 license = "MIT"
 
+[package.metadata]
+concept = "Resolves each setting from flags, environment, config files, and `turbo.json`, by precedence."
+
 [dependencies]
-camino = { workspace = true }
+camino = { workspace = true, features = ["serde1"] }
 miette = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
@@ -13,15 +16,15 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 turbopath = { workspace = true }
 turborepo-api-client = { workspace = true }
-turborepo-auth = { path = "../turborepo-auth" }
+turborepo-auth = { workspace = true }
 turborepo-cache = { workspace = true }
-turborepo-dirs = { path = "../turborepo-dirs" }
+turborepo-dirs = { workspace = true }
 turborepo-otel = { workspace = true }
-turborepo-repository = { path = "../turborepo-repository" }
-turborepo-scm = { path = "../turborepo-scm" }
+turborepo-repository = { workspace = true }
+turborepo-scm = { workspace = true }
 turborepo-secret = { workspace = true }
 turborepo-stdio = { workspace = true }
-turborepo-turbo-json = { path = "../turborepo-turbo-json" }
+turborepo-turbo-json = { workspace = true }
 turborepo-types = { workspace = true }
 
 [dev-dependencies]

@@ -73,8 +73,6 @@ impl ReleaseIndex {
                 {
                     return Err(Error::Index);
                 }
-                // Unknown upstream fields and non-default variants do not
-                // influence the selected official archive.
                 if variant == "default"
                     && digests
                         .insert(target.to_owned(), sha256.to_owned())

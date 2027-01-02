@@ -1,12 +1,13 @@
 import path from "node:path";
 import fs from "fs-extra";
 import { getWorkspaceDetails, type Project } from "@turbo/workspaces";
-import { type PackageJson, getAvailablePackageManagers } from "@turbo/utils";
+import type { PackageJson } from "@turbo/utils/types";
+import { getAvailablePackageManagers } from "@turbo/utils/managers";
 import { getTransformerHelpers } from "../utils/get-transformer-helpers";
+import { formatJson } from "../utils/format-json";
 import type { TransformerResults } from "../runner";
 import type { Transformer, TransformerArgs } from "../types";
 
-// transformer details
 const TRANSFORMER = "add-package-manager";
 const DESCRIPTION =
   "Set the `devEngines.packageManager` key in root `package.json` file";
@@ -94,7 +95,7 @@ export async function transformer({
     };
     runner.modifyFile({
       filePath: packageJsonPath,
-      after: newJson
+      after: formatJson(newJson)
     });
   }
 

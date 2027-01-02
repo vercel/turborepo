@@ -5,36 +5,45 @@ edition = { workspace = true }
 license = "MIT"
 description = "Language-agnostic pruned monorepo orchestration for Turborepo"
 
+[package.metadata]
+concept = "`turbo prune`: write a pruned copy of the repository for chosen packages."
+
 [lints]
 workspace = true
 
 [dependencies]
-fs-err = "2.9.0"
-globwalk = { version = "0.1.0", path = "../turborepo-globwalk" }
-ignore = "0.4.24"
+fs-err = { workspace = true }
+globwalk = { workspace = true }
+ignore = { workspace = true }
 miette = { workspace = true }
-rayon = "1"
+rayon = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 turbopath = { workspace = true }
-turborepo-config = { path = "../turborepo-config" }
-turborepo-engine = { workspace = true }
+turborepo-config = { workspace = true }
+turborepo-ecosystems = { workspace = true }
+turborepo-javascript = { workspace = true }
 turborepo-lockfiles = { workspace = true }
-turborepo-microfrontends-config = { workspace = true }
-turborepo-package-watcher = { workspace = true }
 turborepo-repository = { workspace = true }
-turborepo-setup = { path = "../turborepo-setup" }
+turborepo-scm = { workspace = true }
+turborepo-setup = { workspace = true }
 turborepo-stdio = { workspace = true }
 turborepo-style = { workspace = true }
-turborepo-telemetry = { path = "../turborepo-telemetry" }
+turborepo-task-graph = { workspace = true }
+turborepo-telemetry = { workspace = true }
 turborepo-turbo-json = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 [dev-dependencies]
+proptest = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }
-turborepo-errors = { workspace = true }
+turborepo-cargo = { workspace = true }
+turborepo-go = { workspace = true }
+turborepo-repository = { workspace = true, features = ["test-support"] }
+turborepo-spanned = { workspace = true }
+turborepo-uv = { workspace = true }

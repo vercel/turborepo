@@ -4,6 +4,16 @@ version = "0.1.0"
 edition = { workspace = true }
 license = "MIT"
 
+[features]
+default = ["rustls-tls"]
+# Cross-crate test fixtures. Consumers enable this via dev-dependencies.
+test-support = []
+native-tls = ["turborepo-testkit/native-tls"]
+rustls-tls = ["turborepo-testkit/rustls-tls"]
+
+[package.metadata]
+concept = "The repository model: packages, their relationships, pinned versions, and change facts."
+
 [lints]
 workspace = true
 
@@ -17,12 +27,12 @@ dunce = { workspace = true }
 either = { workspace = true }
 futures = { workspace = true }
 glob = "0.3.3"
-globwalk = { version = "0.1.0", path = "../turborepo-globwalk" }
+globwalk = { workspace = true }
 itertools = { workspace = true }
 miette = { workspace = true }
-node-semver = "2.2.0"
+node-semver = { workspace = true }
 petgraph = { workspace = true }
-rayon = "1"
+rayon = { workspace = true }
 regex = { workspace = true }
 rust-ini = "0.20.0"
 serde = { workspace = true, features = ["derive"] }
@@ -31,25 +41,32 @@ serde_yaml_ng = { workspace = true }
 thiserror = { workspace = true }
 tokio.workspace = true
 toml = { workspace = true }
-toml_edit = { workspace = true }
 tracing.workspace = true
+ts-rs = { workspace = true }
 turbopath = { workspace = true }
-turborepo-errors = { workspace = true }
-turborepo-graph-utils = { path = "../turborepo-graph-utils" }
+turborepo-blocking = { workspace = true }
+turborepo-graph-utils = { workspace = true }
 turborepo-lockfile-hash = { workspace = true }
 turborepo-lockfiles = { workspace = true }
 turborepo-package-manager = { workspace = true }
-turborepo-rayon-compat = { workspace = true }
+turborepo-spanned = { workspace = true }
 turborepo-task-id = { workspace = true }
-wax = { workspace = true }
+turborepo-types = { workspace = true }
 which = { workspace = true }
-xxhash-rust = { version = "0.8", features = ["xxh64"] }
+xxhash-rust = { workspace = true, features = ["xxh64"] }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 [dev-dependencies]
-insta = { workspace = true }
 pretty_assertions = { workspace = true }
+proptest = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
+turborepo-javascript = { workspace = true }
+turborepo-platform = { workspace = true }
+turborepo-repository = { workspace = true, features = ["test-support"] }
+turborepo-setup = { workspace = true }
+turborepo-testkit = { workspace = true }
+turborepo-tool-install = { workspace = true }
+turborepo-turbo-json = { workspace = true }

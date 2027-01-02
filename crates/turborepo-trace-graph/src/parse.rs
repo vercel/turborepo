@@ -1,23 +1,3 @@
-//! Lexer and recursive-descent parser for the query language.
-//!
-//! ```text
-//! query    := expr EOF
-//! expr     := 'let' NAME '=' expr 'in' expr
-//!           | primary (setop primary)*            -- left-associative, equal precedence
-//! setop    := '+' | '-' | '^' | 'union' | 'except' | 'intersect'
-//! primary  := '(' expr ')'
-//!           | NAME '(' [expr (',' expr)*] ')'     -- function call
-//!           | WORD | STRING                       -- literal: path, glob, pkg:name, number
-//!           | '$' NAME                            -- variable
-//! ```
-//!
-//! Words are runs of `[A-Za-z0-9_./*?@:~%!#|-]` (plus non-ASCII), `[...]`
-//! classes and `{a,b}` groups (a comma inside braces belongs to the word). A
-//! word may not start with `-`, so `a - b` is a difference and `my-file.ts` is
-//! one word. Strings use `"` or `'` with `\` escapes and may contain anything.
-//! `let`, `in`, `union`, `except` and `intersect` are keywords only where
-//! the grammar expects them, so a file named `in` still parses as a literal.
-
 use std::fmt;
 
 /// A byte range in the query source.
@@ -224,7 +204,6 @@ fn is_word_byte(b: u8) -> bool {
         || b >= 0x80
 }
 
-// Invariant: `i` is a char boundary inside the string.
 #[allow(clippy::expect_used)]
 fn lex(src: &str) -> Result<Vec<(Tok, SrcSpan)>, QueryError> {
     let b = src.as_bytes();
@@ -418,7 +397,7 @@ impl Parser {
                         .with_hint("use letters, digits and `_`"),
                 );
             }
-            self.bump(); // `=`
+            self.bump();
             let value = self.expr()?;
             match self.peek() {
                 Tok::Word(w) if w == "in" => {
@@ -461,8 +440,6 @@ impl Parser {
         Ok(lhs)
     }
 
-    /// The right operand of a set operator: a primary, or a `let` that extends
-    /// to the end.
     fn primary_or_let(&mut self) -> Result<Expr, QueryError> {
         if matches!(self.peek(), Tok::Word(w) if w == "let") && matches!(self.peek_at(2), Tok::Eq) {
             self.expr()

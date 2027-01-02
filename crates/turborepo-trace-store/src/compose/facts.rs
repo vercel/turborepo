@@ -1,7 +1,3 @@
-//! Per-file facts of the composed graph
-//! (`turborepo_trace_core::RefSink::fact`): tagged strings a language plugin
-//! recorded with a file's extraction, read in place from the shards.
-
 use rayon::prelude::*;
 use turborepo_trace_graph::NodeId;
 

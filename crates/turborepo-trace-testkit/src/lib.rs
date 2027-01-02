@@ -36,14 +36,15 @@
 //! [`fixture_snapshot!`] traces a fixture directory and compares the JSON
 //! output with an [`insta`] snapshot stored next to the calling test.
 
-// Every public item is documented (the workspace lint, kept per crate here).
 #![warn(missing_docs)]
 
 mod checks;
+mod repo;
 mod rng;
 mod snapshot;
 /// The stub language: a trivial language for end-to-end tests of the tracer.
 pub mod stub;
+mod workspace;
 
 pub use checks::{
     Failure, check_comments_and_strings, check_deterministic, check_input, check_linear_time,
@@ -51,9 +52,11 @@ pub use checks::{
 };
 #[doc(hidden)]
 pub use insta as __insta;
+pub use repo::repo_model;
 pub use rng::XorShift;
 pub use snapshot::{fixture_json, redact_base};
 pub use turborepo_trace_core::Language;
+pub use workspace::declared_workspace_dirs;
 
 /// How the inserted reference statement is escaped inside a [`Wrapper`].
 #[derive(Copy, Clone, Debug)]

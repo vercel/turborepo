@@ -7,33 +7,6 @@
 //! file creation event for this cookie file. Once it sees this event,
 //! the daemon knows that the file system events are up to date and we
 //! won't get any stale events.
-//!
-//! Here's the `CookieWriter` flow:
-//! - `CookieWriter` spins up a `watch_for_cookie_requests` task and creates a
-//!   `cookie_requests` mpsc channel to send a cookie request to that task. The
-//!   cookie request consists of a oneshot `Sender` that the task can use to
-//!   send back the serial number.
-//! - The `watch_for_cookie_requests` task watches for cookie requests on
-//!   `cookie_requests_rx`. When one occurs, it creates the cookie file and
-//!   bumps the serial. It then sends the serial back using the `Sender`
-//! - When `CookieWriter::cookie_request` is called, it sends the cookie request
-//!   to the `watch_for_cookie_request` channel and then waits for the serial as
-//!   a response (with a timeout). Upon getting the serial, a `CookiedRequest`
-//!   gets returned with the serial number attached.
-//!
-//! And here's the `CookieWatcher` flow:
-//! - `GlobWatcher` creates a `CookieWatcher`.
-//! - `GlobWatcher` gets queries about globs that are wrapped in
-//!   `CookiedRequest`. It passes these requests to
-//!   `CookieWatcher::check_request`
-//! - If the serial number attached to `CookiedRequest` has already been seen,
-//!   `CookieWatcher::check_request` returns the inner query immediately.
-//!   Otherwise, it gets stored in `CookieWatcher`.
-//! - `GlobWatcher` waits for file system events on `recv`. When it gets an
-//!   event, it passes the event to `CookieWatcher::pop_ready_requests`. If this
-//!   event is indeed a cookie event, we return all of the requests that are now
-//!   allowed to be processed (i.e. their serial number is now less than or
-//!   equal to the latest seen serial).
 
 use std::{collections::BinaryHeap, fs::OpenOptions, time::Duration};
 
@@ -70,15 +43,10 @@ pub enum CookieError {
 /// for a downstream, filewatching-backed service.
 #[derive(Clone)]
 pub struct CookieWriter {
-    // Where we put the cookie files, usually `<repo_root>/.turbo/cookies`
     cookie_root: AbsoluteSystemPathBuf,
     timeout: Duration,
     cookie_request_sender_lazy:
         OptionalWatch<mpsc::Sender<oneshot::Sender<Result<usize, CookieError>>>>,
-    // _exit_ch exists to trigger a close on the receiver when all instances
-    // of this struct are dropped. The task that is receiving events will exit,
-    // dropping the other sender for the broadcast channel, causing all receivers
-    // to be notified of a close.
     _exit_ch: mpsc::Sender<()>,
 }
 
@@ -106,25 +74,20 @@ impl<T> PartialOrd for CookiedRequest<T> {
 
 impl<T> Ord for CookiedRequest<T> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Lower serials should be sorted higher, since the heap pops the highest values
-        // first
         other.serial.cmp(&self.serial)
     }
 }
 
 /// CookieWatcher is used by downstream filewatching-backed services to
 /// know when it is safe to handle a particular request.
-pub(crate) struct CookieWatcher<T> {
-    // Where we expect to find the cookie files, usually `<repo_root>/.turbo/cookies`
+pub struct CookieWatcher<T> {
     cookie_root: AbsoluteSystemPathBuf,
-    // We don't necessarily get requests in serial-order, but we want to keep them
-    // in order so we don't have to scan all requests every time we get a new cookie.
     pending_requests: BinaryHeap<CookiedRequest<T>>,
     latest: usize,
 }
 
 impl<T> CookieWatcher<T> {
-    pub(crate) fn new(cookie_root: AbsoluteSystemPathBuf) -> Self {
+    pub fn new(cookie_root: AbsoluteSystemPathBuf) -> Self {
         Self {
             cookie_root,
             pending_requests: BinaryHeap::new(),
@@ -132,18 +95,16 @@ impl<T> CookieWatcher<T> {
         }
     }
 
-    pub(crate) fn root(&self) -> &AbsoluteSystemPath {
+    pub fn root(&self) -> &AbsoluteSystemPath {
         &self.cookie_root
     }
 
     /// Check if this request can be handled immediately. If so, return it. If
     /// not, queue it
-    pub(crate) fn check_request(&mut self, cookied_request: CookiedRequest<T>) -> Option<T> {
+    pub fn check_request(&mut self, cookied_request: CookiedRequest<T>) -> Option<T> {
         if cookied_request.serial <= self.latest {
-            // We've already seen the cookie for this request, handle it now
             Some(cookied_request.request)
         } else {
-            // We haven't seen the cookie for this request yet, hold onto it
             self.pending_requests.push(cookied_request);
             None
         }
@@ -153,7 +114,7 @@ impl<T> CookieWatcher<T> {
     /// The returned vector might be empty if this was a cookie file but we
     /// don't have any requests that are ready to be handled. None is
     /// returned if this is not a cookie file being created.
-    pub(crate) fn pop_ready_requests(
+    pub fn pop_ready_requests(
         &mut self,
         event_kind: EventKind,
         path: &AbsoluteSystemPath,
@@ -201,9 +162,6 @@ impl CookieWriter {
             let root = cookie_root.to_owned();
             async move {
                 if source.ready().await.is_err() {
-                    // here we need to wait for confirmation that the watching end is ready
-                    // before we start sending requests. this has the side effect of not
-                    // enabling the cookie writing mechanism until the watcher is ready
                     return;
                 }
 
@@ -213,7 +171,6 @@ impl CookieWriter {
                     .send(Some(cookie_requests_tx))
                     .is_err()
                 {
-                    // the receiver has already been dropped
                     tracing::debug!("nobody listening for cookie requests, exiting");
                     return;
                 };
@@ -229,7 +186,7 @@ impl CookieWriter {
         }
     }
 
-    pub(crate) fn root(&self) -> &AbsoluteSystemPath {
+    pub fn root(&self) -> &AbsoluteSystemPath {
         &self.cookie_root
     }
 
@@ -237,18 +194,14 @@ impl CookieWriter {
     /// `watch_for_cookie_file_requests` task. Waits on a response from the
     /// task, and returns a `CookiedRequest` with the expected serial
     /// number.
-    pub(crate) async fn cookie_request<T>(
-        &self,
-        request: T,
-    ) -> Result<CookiedRequest<T>, CookieError> {
-        // we need to write the cookie from a single task so as to serialize them
+    pub async fn cookie_request<T>(&self, request: T) -> Result<CookiedRequest<T>, CookieError> {
         tokio::time::timeout(self.timeout, self.cookie_request_inner(request, None)).await?
     }
 
     /// Internal services may want to wait for the cookie
     /// system to be set up, before issuing a timeout for the
     /// cookie request.
-    pub(crate) async fn initialized_cookie_request<T>(
+    pub async fn initialized_cookie_request<T>(
         &self,
         request: T,
     ) -> Result<CookiedRequest<T>, CookieError> {
@@ -304,7 +257,6 @@ fn handle_cookie_file_request(
         let mut opts = OpenOptions::new();
         opts.truncate(true).create(true).write(true);
         let result = {
-            // dropping the resulting file closes the handle
             trace!("writing cookie {}", cookie_path);
             cookie_path
                 .ensure_dir()
@@ -315,7 +267,6 @@ fn handle_cookie_file_request(
                 })
         };
         let result = result.map(|_| *serial);
-        // We don't care if the client has timed out and gone away
         let _ = req.send(result);
     }
 }
@@ -413,7 +364,7 @@ impl<T, U: CookieReady + Clone> CookiedOptionalWatch<T, U> {
         Ok(SomeRef(self.value.borrow()))
     }
 
-    pub(crate) fn watch(&self) -> watch::Receiver<Option<T>> {
+    pub fn watch(&self) -> watch::Receiver<Option<T>> {
         self.value.clone()
     }
 }
@@ -523,7 +474,6 @@ mod test {
             reqs_tx,
             cookie_writer,
         };
-        // race request and file event. Either order should work.
         tokio_scoped::scope(|scope| {
             scope.spawn(client.request());
             send_file_events
@@ -535,7 +485,6 @@ mod test {
                 .unwrap();
         });
 
-        // explicitly send the cookie first
         tokio_scoped::scope(|scope| {
             send_file_events
                 .send(Ok(Event {
@@ -547,7 +496,6 @@ mod test {
             scope.spawn(client.request());
         });
 
-        // send a cookie with a much higher value
         tokio_scoped::scope(|scope| {
             send_file_events
                 .send(Ok(Event {
@@ -606,9 +554,6 @@ mod test {
             }))
             .unwrap();
 
-        // Expect 2 rpcs to be ready. We don't know which ones they will be
-        // but we also don't care. We don't have ordering semantics on the client
-        // side.
         join_set.join_next().await.unwrap().unwrap();
         join_set.join_next().await.unwrap().unwrap();
 

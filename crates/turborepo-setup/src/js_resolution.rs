@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
+    AdapterId,
     bun_provision::BunTransport,
     lock::{self, Document, Installation, Lock, Tool, reconcile::Resolution},
     node_provision::{NodePlan, NodeTransport},
@@ -33,8 +34,6 @@ pub enum Error {
     Unsupported(&'static str),
 }
 
-// Without an authoritative pin, only one unambiguous exact identity is in
-// scope. Never choose the first dev alternative or query a floating index.
 pub(crate) fn exact_manager(declaration: &Declaration) -> Result<String, Error> {
     let (floating, ambiguous, missing, limit) = match declaration.manager {
         Manager::Npm => (
@@ -92,8 +91,6 @@ pub(crate) fn exact_manager(declaration: &Declaration) -> Result<String, Error> 
     Ok(version)
 }
 
-// Pure portable payload checks, matching the locked registry adapters without
-// host/promotion restrictions. Inspect EVERY variant, not the current platform.
 pub(crate) fn validate_registry(tool: &Tool, declaration: &Declaration) -> Result<(), Error> {
     let invalid = || Error::Registry(crate::registry_resolution::Error::InvalidLock);
     let (_name, version) =
@@ -103,9 +100,9 @@ pub(crate) fn validate_registry(tool: &Tool, declaration: &Declaration) -> Resul
         return Err(invalid());
     };
     let id = match declaration.manager {
-        Manager::Npm => "npm",
-        Manager::Pnpm => "pnpm",
-        Manager::Yarn => "yarn",
+        Manager::Npm => AdapterId::Npm.as_str(),
+        Manager::Pnpm => AdapterId::Pnpm.as_str(),
+        Manager::Yarn => AdapterId::Yarn.as_str(),
         _ => return Err(invalid()),
     };
     if tool.adapter != id || !tool.options.is_empty() {
@@ -137,7 +134,13 @@ fn remove_node_npm_exports(node: &mut Tool) {
         }
     }
 }
-const JS: [&str; 5] = ["node", "npm", "pnpm", "yarn", "bun"];
+const JS: [AdapterId; 5] = [
+    AdapterId::Node,
+    AdapterId::Npm,
+    AdapterId::Pnpm,
+    AdapterId::Yarn,
+    AdapterId::Bun,
+];
 
 /// Concrete async resolver for the existing synchronous reconcile callback.
 /// Callers can block_on OUTSIDE async; reconcile owns checked publication.
@@ -173,10 +176,8 @@ async fn resolve_inner(
         schema_version: lock::SCHEMA_VERSION,
         tools,
     })?;
-    // Preserved payloads passed preflight; new payloads come from validated
-    // adapter resolutions, with native byte-specific integrity checked above.
     let mut js = snapshot.declarations().clone();
-    js.retain(|id, _| JS.contains(&id.as_str()));
+    js.retain(|id, _| AdapterId::parse(id).is_some_and(|id| JS.contains(&id)));
     if !candidate.matches_native(&js)? {
         return Err(Error::Unsupported(
             "candidate differs from captured provenance",
@@ -197,8 +198,9 @@ pub(crate) async fn resolve_tools_with_bun(
     let snapshot = request.snapshot();
     snapshot.ensure_current()?;
     let manager = snapshot.package_manager()?;
-    // Bun runs the repository's scripts itself; every other setup needs Node.
-    let declares_node = snapshot.declarations().contains_key("node");
+    let declares_node = snapshot
+        .declarations()
+        .contains_key(AdapterId::Node.as_str());
     if !declares_node && !manager.as_ref().is_some_and(|m| m.manager == Manager::Bun) {
         return Err(Error::Unsupported(
             "a captured Node declaration is required",
@@ -206,10 +208,10 @@ pub(crate) async fn resolve_tools_with_bun(
     }
     let manager_id = match manager.as_ref().map(|m| m.manager) {
         None => None,
-        Some(Manager::Npm) => Some("npm"),
-        Some(Manager::Pnpm) => Some("pnpm"),
-        Some(Manager::Yarn) => Some("yarn"),
-        Some(Manager::Bun) => Some("bun"),
+        Some(Manager::Npm) => Some(AdapterId::Npm.as_str()),
+        Some(Manager::Pnpm) => Some(AdapterId::Pnpm.as_str()),
+        Some(Manager::Yarn) => Some(AdapterId::Yarn.as_str()),
+        Some(Manager::Bun) => Some(AdapterId::Bun.as_str()),
         Some(_) => return Err(Error::Unsupported("package manager declaration resolution")),
     };
     let manager_version = manager
@@ -227,14 +229,19 @@ pub(crate) async fn resolve_tools_with_bun(
         .previous_selection()
         .into_iter()
         .flat_map(Lock::tools)
-        .filter(|(id, _)| snapshot.declarations().contains_key(*id) && JS.contains(&id.as_str()))
+        .filter(|(id, _)| {
+            snapshot.declarations().contains_key(*id)
+                && AdapterId::parse(id).is_some_and(|id| JS.contains(&id))
+        })
         .map(|(id, tool)| (id.clone(), tool.clone()))
         .collect();
-    if declares_node && !request.version_ids().contains("node") {
+    if declares_node && !request.version_ids().contains(AdapterId::Node.as_str()) {
         let previous = request
             .previous_selection()
             .ok_or(Error::Unsupported("missing locked Node"))?;
-        let Installation::Managed { artifacts } = &previous.tools()["node"].installation else {
+        let Installation::Managed { artifacts } =
+            &previous.tools()[AdapterId::Node.as_str()].installation
+        else {
             return Err(Error::Unsupported(
                 "only managed Node artifacts are supported",
             ));
@@ -242,7 +249,7 @@ pub(crate) async fn resolve_tools_with_bun(
         for platform in artifacts.keys() {
             NodePlan::from_lock(previous, *platform)?;
         }
-        let version = semver::Version::parse(&previous.tools()["node"].version)
+        let version = semver::Version::parse(&previous.tools()[AdapterId::Node.as_str()].version)
             .map_err(|_| Error::Unsupported("invalid locked Node"))?;
         if !requirements.matches_locked_version(&version) {
             return Err(Error::Unsupported(
@@ -268,16 +275,15 @@ pub(crate) async fn resolve_tools_with_bun(
             validate_registry(tool, declaration)?;
         }
     }
-    // Preserved shapes and native choices are checked before EITHER transport.
-    if request.version_ids().contains("node") {
+    if request.version_ids().contains(AdapterId::Node.as_str()) {
         let mut selected = node.resolve_native(&requirements, true).await?.into_tool();
-        selected.declarations = snapshot.declarations()["node"].clone();
-        tools.insert("node".into(), selected);
+        selected.declarations = snapshot.declarations()[AdapterId::Node.as_str()].clone();
+        tools.insert(AdapterId::Node.as_str().into(), selected);
     }
     snapshot.ensure_current()?;
     if let (Some(version), Some(declaration), Some(id)) = (manager_version, &manager, manager_id) {
         let bundled = if declaration.manager == Manager::Npm {
-            match crate::bundled_npm::resolve(snapshot, &tools["node"]) {
+            match crate::bundled_npm::resolve(snapshot, &tools[AdapterId::Node.as_str()]) {
                 Ok(tool) => Some(tool),
                 Err(crate::bundled_npm::Error::NotMatching) => None,
                 Err(error) => return Err(error.into()),
@@ -316,17 +322,16 @@ pub(crate) async fn resolve_tools_with_bun(
         tools.insert(id.into(), tool);
     }
     if tools
-        .get("npm")
+        .get(AdapterId::Npm.as_str())
         .is_some_and(|tool| matches!(tool.installation, Installation::Managed { .. }))
+        && (request.version_ids().contains(AdapterId::Node.as_str())
+            || request.ownership_ids().contains(AdapterId::Node.as_str()))
     {
-        // Independent npm owns npm/npx, never Node's release/artifact identity.
-        if request.version_ids().contains("node") || request.ownership_ids().contains("node") {
-            remove_node_npm_exports(
-                tools
-                    .get_mut("node")
-                    .ok_or(Error::Unsupported("missing Node selection"))?,
-            );
-        }
+        remove_node_npm_exports(
+            tools
+                .get_mut(AdapterId::Node.as_str())
+                .ok_or(Error::Unsupported("missing Node selection"))?,
+        );
     }
     snapshot.ensure_current()?;
     Ok(tools)

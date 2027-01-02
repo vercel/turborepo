@@ -4,9 +4,11 @@ version = "0.1.0"
 edition = { workspace = true }
 license = "MIT"
 
+[package.metadata]
+concept = "The command-line grammar, dispatch, and one thin adapter per command."
+
 [features]
 # Allows configuring a specific tls backend for reqwest.
-# See top level Cargo.toml for more details.
 default = ["rustls-tls"]
 native-tls = [
   "turborepo-api-client/native-tls",
@@ -14,6 +16,7 @@ native-tls = [
   "turbo-updater/native-tls",
   "turborepo-run/native-tls",
   "turborepo-watch/native-tls",
+  "turborepo-testkit/native-tls",
 ]
 rustls-tls = [
   "turborepo-api-client/rustls-tls",
@@ -22,62 +25,67 @@ rustls-tls = [
   "turbo-updater/rustls-tls",
   "turborepo-run/rustls-tls",
   "turborepo-watch/rustls-tls",
+  "turborepo-testkit/rustls-tls",
 ]
-heap-dhat = ["dep:dhat"]
+heap-dhat = ["dep:dhat", "turborepo-testkit/heap-dhat"]
 # Cross-crate fixtures only. Consumers must enable this via dev-dependencies.
-test-support = ["turborepo-setup/test-support"]
-pprof = ["turborepo-tracing/pprof"]
+test-support = [
+  "turborepo-setup/test-support",
+  "turborepo-setup-engine/test-support",
+]
+pprof = ["turborepo-tracing/pprof", "turborepo-testkit/pprof"]
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 [dev-dependencies]
 anyhow = { workspace = true, features = ["backtrace"] }
-flate2 = "1.1.9"
-http = "1.1.0"
-insta = { workspace = true }
+assert_cmd = { workspace = true }
+flate2 = { workspace = true }
+http = { workspace = true }
+insta = { version = "1.40.0", features = ["json", "filters", "redactions"] }
 itertools = { workspace = true }
+nix = { workspace = true, features = ["signal"] }
+portable-pty = { workspace = true }
 pretty_assertions = { workspace = true }
-serial_test = "3.0"
-tar = { version = "0.4.45", default-features = false }
+rand = { workspace = true }
+serial_test = { workspace = true }
+tar = { workspace = true }
 test-case = { workspace = true }
 tracing.workspace = true
 turborepo-download = { workspace = true, features = ["test-support"] }
 # Loopback TLS fixtures for the docs client, which the factory builds.
 turborepo-http = { workspace = true, features = ["test-support"] }
 turborepo-run-context = { workspace = true }
-turborepo-setup = { path = "../turborepo-setup", features = ["test-support"] }
+turborepo-setup = { workspace = true, features = ["test-support"] }
 turborepo-setup-catalog = { workspace = true, features = ["test-support"] }
-turborepo-tool-install = { path = "../turborepo-tool-install", features = [
-  "test-support",
-] }
+turborepo-setup-engine = { workspace = true, features = ["test-support"] }
+turborepo-testkit = { workspace = true }
+turborepo-tool-install = { workspace = true, features = ["test-support"] }
 turborepo-vercel-api-mock = { workspace = true }
 
 [lints]
 workspace = true
 
 [dependencies]
-camino = "1.1.4"
+camino = { workspace = true }
 console = { workspace = true }
 dhat = { workspace = true, optional = true }
-dialoguer = { workspace = true, features = ["fuzzy-select", "password"] }
-dirs-next = "2.0.0"
+dirs-next = { workspace = true }
 dunce = { workspace = true }
 futures = { workspace = true }
-go-parse-duration = "0.1.1"
-humantime = "2.1.0"
 itertools = { workspace = true }
-libc = "0.2.140"
+libc = { workspace = true }
 miette = { workspace = true, features = ["fancy"] }
-pidlock = { path = "../turborepo-pidlock" }
-rand = { workspace = true }
-rayon = "1.7.0"
+pidlock = { workspace = true }
+rayon = { workspace = true }
 reqwest = { workspace = true, default-features = false, features = ["json"] }
-same-file = "=1.0.6"
+same-file = { workspace = true }
 semver = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-shared_child = "1.0.0"
+shared_child = { workspace = true }
+turborepo-cargo = { workspace = true }
+turborepo-ecosystems = { workspace = true }
 
-sysinfo = "0.27.7"
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full", "time"] }
@@ -86,52 +94,53 @@ toml = { workspace = true }
 tracing-appender = "0.2.2"
 tracing.workspace = true
 turborepo-stdio = { workspace = true }
-usage = { package = "usage-rs", version = "=6.5.0", features = ["completions"] }
+usage = { workspace = true, features = ["completions"] }
 
 turbo-updater = { workspace = true }
 turbopath = { workspace = true }
 turborepo-ai-agents = { workspace = true }
+turborepo-analytics = { workspace = true }
 turborepo-api-client = { workspace = true }
-turborepo-auth = { path = "../turborepo-auth" }
+turborepo-auth = { workspace = true }
+turborepo-blocking = { workspace = true }
 turborepo-boundaries = { workspace = true }
+turborepo-build-info = { workspace = true }
 turborepo-ci = { workspace = true }
-turborepo-config = { path = "../turborepo-config" }
+turborepo-config = { workspace = true }
 turborepo-daemon = { workspace = true }
-turborepo-devtools = { path = "../turborepo-devtools" }
-turborepo-dirs = { path = "../turborepo-dirs" }
-turborepo-engine = { workspace = true }
+turborepo-devtools = { workspace = true }
+turborepo-dirs = { workspace = true }
 turborepo-gitignore = { workspace = true }
 turborepo-http = { workspace = true }
-turborepo-json-rewrite = { path = "../turborepo-json-rewrite" }
+turborepo-json-rewrite = { workspace = true }
 turborepo-log = { workspace = true }
 turborepo-microfrontends = { workspace = true }
 turborepo-microfrontends-config = { workspace = true }
-turborepo-package-watcher = { workspace = true }
 turborepo-platform = { workspace = true }
 turborepo-process = { workspace = true }
 turborepo-profile-md = { workspace = true }
 turborepo-prune = { workspace = true }
-turborepo-query = { workspace = true }
 turborepo-query-api = { workspace = true }
-turborepo-rayon-compat = { workspace = true }
-turborepo-repository = { path = "../turborepo-repository" }
+turborepo-repository = { workspace = true }
+turborepo-repository-watcher = { workspace = true }
 turborepo-run = { workspace = true, default-features = false }
-turborepo-run-opts = { workspace = true }
 turborepo-secret = { workspace = true }
-turborepo-setup = { path = "../turborepo-setup" }
+turborepo-setup = { workspace = true }
 turborepo-setup-catalog = { workspace = true }
+turborepo-setup-engine = { workspace = true }
 turborepo-shim = { workspace = true }
 turborepo-signals = { workspace = true }
 turborepo-style = { workspace = true }
+turborepo-task-graph = { workspace = true }
 turborepo-task-id = { workspace = true }
-turborepo-telemetry = { path = "../turborepo-telemetry" }
-turborepo-tool-install = { path = "../turborepo-tool-install" }
+turborepo-telemetry = { workspace = true }
+turborepo-tool-install = { workspace = true }
 turborepo-trace = { workspace = true }
 turborepo-tracing = { workspace = true }
-turborepo-turbo-json = { path = "../turborepo-turbo-json" }
+turborepo-tui = { workspace = true }
+turborepo-turbo-json = { workspace = true }
 turborepo-types = { workspace = true }
-turborepo-ui = { workspace = true, features = ["tui"] }
-turborepo-vercel-api = { path = "../turborepo-vercel-api" }
+turborepo-vercel-api = { workspace = true }
 turborepo-watch = { workspace = true }
 webbrowser = { workspace = true }
 which = { workspace = true }
@@ -139,7 +148,7 @@ which = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 # rustc's own MSVC linker lookup, to report Rust's external prerequisite.
 find-msvc-tools = "0.1.9"
-windows-sys = { version = "0.59", features = [
+windows-sys = { workspace = true, features = [
   "Win32_Foundation",
   "Win32_Security",
   "Win32_Security_Authorization",
@@ -149,5 +158,9 @@ windows-sys = { version = "0.59", features = [
   "Win32_System_Threading",
 ] }
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+base64 = { workspace = true }
+rustls = { workspace = true, features = ["ring", "std"] }
+
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.59", features = ["Win32_System_Console"] }
+windows-sys = { workspace = true, features = ["Win32_System_Console"] }

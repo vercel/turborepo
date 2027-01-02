@@ -485,7 +485,6 @@ fn graph_document(packages: serde_json::Map<String, serde_json::Value>) -> Strin
     .to_string()
 }
 
-/// `count` packages in one cycle, each declaring one peer that nothing binds.
 fn peer_cycle_document(count: usize) -> String {
     let packages = (0..count)
         .map(|index| {
@@ -503,7 +502,6 @@ fn peer_cycle_document(count: usize) -> String {
     graph_document(packages)
 }
 
-/// `count` packages in one chain, each declaring one peer that nothing binds.
 fn peer_chain_document(count: usize) -> String {
     let packages = (0..count)
         .map(|index| {
@@ -552,8 +550,6 @@ fn lists_the_unbound_peers_of_a_deep_chain() {
     assert_eq!(top, expected);
 }
 
-/// One package hoisting `deps` dependencies for all of its `variants`, each
-/// variant declaring a peer of its own so every one restores to its own key.
 fn shared_inheritance_document(deps: usize, variants: usize) -> String {
     let dependencies = (0..deps)
         .map(|index| (format!("dep{index}"), serde_json::json!("1.0.0")))

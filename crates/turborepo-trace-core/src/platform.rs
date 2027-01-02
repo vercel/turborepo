@@ -107,8 +107,6 @@ pub struct Platform {
     pub libc: Libc,
 }
 
-/// OS names that appear in platform-specific package and file names, and in
-/// `--target`.
 const OS_TOKENS: &[(&str, Os)] = &[
     ("darwin", Os::Darwin),
     ("macos", Os::Darwin),
@@ -127,7 +125,6 @@ const OS_TOKENS: &[(&str, Os)] = &[
     ("wasi", Os::Wasm),
 ];
 
-/// Architecture names in package and file names, and in `--target`.
 const ARCH_TOKENS: &[(&str, Arch)] = &[
     ("x64", Arch::X86_64),
     ("amd64", Arch::X86_64),
@@ -149,9 +146,6 @@ const ARCH_TOKENS: &[(&str, Arch)] = &[
     ("mips64el", Arch::Mips64el),
 ];
 
-/// Extra spellings accepted by [`Platform::parse`] only (Go, Rust and Python
-/// names). They are not used by [`Platform::matches_name`], whose token set
-/// follows npm package naming.
 const PARSE_OS_ALIASES: &[(&str, Os)] = &[("solaris", Os::SunOs), ("wasip1", Os::Wasm)];
 const PARSE_ARCH_ALIASES: &[(&str, Arch)] = &[
     ("386", Arch::X86),
@@ -370,7 +364,6 @@ impl Platform {
         Some(Platform { os, arch, libc })
     }
 
-    /// `<arch>-<vendor>-<os>[-<env>]` or `<arch>-<os>[-<env>]`.
     fn parse_triple(target: &str) -> Option<Self> {
         let lower = target.to_ascii_lowercase();
         let mut it = lower.split('-').filter(|s| !s.is_empty());
@@ -388,8 +381,6 @@ impl Platform {
         };
         Some(Platform { os, arch, libc })
     }
-
-    // ---- Node ----
 
     /// `process.platform`.
     pub const fn node_os(&self) -> &'static str {
@@ -432,7 +423,6 @@ impl Platform {
             }
         }
         for t in &tokens {
-            // Bare `32`/`64` are architectures only next to an OS (`esbuild-linux-64`).
             if (*t == "32" || *t == "64") && !saw_os {
                 continue;
             }
@@ -457,8 +447,6 @@ impl Platform {
         true
     }
 
-    // ---- Shared libraries ----
-
     /// Whether a file name is a shared library for this platform (`libfoo.so`,
     /// `libfoo.so.1.2`, on macOS also `libfoo.dylib`, on Windows only
     /// `foo.dll`), as in nft's `sharedlibEmit`. Node native addons
@@ -467,8 +455,6 @@ impl Platform {
     pub fn is_sharedlib(&self, name: &[u8]) -> bool {
         is_sharedlib_for(self.os, name)
     }
-
-    // ---- Python ----
 
     /// `sys.platform`: `linux`, `darwin`, `win32`, else the Rust OS name.
     pub const fn python_sys_platform(&self) -> &'static str {
@@ -584,8 +570,6 @@ impl Platform {
         }
     }
 
-    // ---- Go ----
-
     /// `GOOS`.
     pub const fn go_os(&self) -> &'static str {
         self.os.go()
@@ -621,7 +605,6 @@ impl Platform {
         let stem = name.split_once('.').map_or(name, |(s, _)| s);
         let stem = stem.strip_suffix("_test").unwrap_or(stem);
         let parts: Vec<&str> = stem.split('_').collect();
-        // The first element is the base name, never a constraint.
         let n = parts.len();
         let known_os = |s: &str| GO_KNOWN_OS.contains(&s);
         let known_arch = |s: &str| GO_KNOWN_ARCH.contains(&s);
@@ -640,8 +623,6 @@ impl Platform {
         }
         true
     }
-
-    // ---- Rust ----
 
     /// `cfg(target_os)`.
     pub const fn rust_target_os(&self) -> &'static str {
@@ -786,7 +767,6 @@ pub fn is_sharedlib_for(os: Os, name: &[u8]) -> bool {
     if os == Os::Windows {
         return name.ends_with(b".dll");
     }
-    // `*.so` or `*.so.*`.
     memmem::find_iter(name, b".so").any(|i| i > 0 && (i + 3 == name.len() || name[i + 3] == b'.'))
 }
 
@@ -809,7 +789,6 @@ mod tests {
         assert_eq!(p("darwin/arm64").libc, Libc::None);
         assert!(Platform::parse("plan9/x64").is_none());
         assert!(Platform::parse("linux").is_none());
-        // Go and Rust spellings.
         assert_eq!(p("windows/386").arch, Arch::X86);
         assert_eq!(p("linux/mips64le").arch, Arch::Mips64el);
         let t = p("x86_64-unknown-linux-musl");

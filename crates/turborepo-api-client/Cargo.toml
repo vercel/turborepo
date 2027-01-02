@@ -4,33 +4,39 @@ version = "0.1.0"
 edition = { workspace = true }
 license = "MIT"
 
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[package.metadata]
+concept = "Calls the Vercel and Remote Cache API: each endpoint, its credentials, and its response types."
+
 [features]
 native-tls = ["reqwest/native-tls"]
 rustls-tls = ["turborepo-http/rustls-tls"]
 
 [dev-dependencies]
 anyhow = { workspace = true }
-http = "1.1.0"
+http = { workspace = true }
 httpmock = { workspace = true }
 insta = { workspace = true }
+proptest = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 turborepo-vercel-api-mock = { workspace = true }
 
 [lints]
 workspace = true
 
+[build-dependencies]
+rustc_version = "0.2.3"
+
 [dependencies]
 bytes.workspace = true
 chrono.workspace = true
 reqwest = { workspace = true, features = ["json", "stream"] }
-rustc_version_runtime = "0.2.1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
-tokio-stream = "0.1.15"
+tokio-stream = { workspace = true }
 tracing = { workspace = true }
 turborepo-ai-agents = { workspace = true }
 turborepo-ci = { workspace = true }

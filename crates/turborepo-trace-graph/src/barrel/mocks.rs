@@ -195,13 +195,6 @@ pub fn markers<G: GraphView>(g: &G, n: NodeId) -> impl Iterator<Item = Marker<'_
         .filter_map(|e| Marker::parse(e.specifier?))
 }
 
-/// Whether the specifier is the label of an edge the framework layer added for
-/// something the runner loads before the test file registers its mocks: the
-/// config, setup files, the environment, the transform. Not: an import of the
-/// file resolved through an alias or a haste mock, and what the test file
-/// itself asks the runner for (`requireActual`, the source of an automock, a
-/// manual mock), whose own imports go through the registry with the mocks in
-/// place.
 fn before_mocks(spec: &str) -> bool {
     let Some((fw, rest)) = spec.split_once(':') else {
         return false;
@@ -215,8 +208,6 @@ fn before_mocks(spec: &str) -> bool {
     )
 }
 
-/// Whether the specifier is a label of the framework layer (not a request as
-/// written).
 fn labelled(spec: &str) -> bool {
     spec.split_once(':')
         .is_some_and(|(fw, _)| matches!(fw, "jest" | "vitest"))
@@ -229,25 +220,18 @@ fn loads_module(attr: EdgeAttr) -> bool {
     )
 }
 
-/// A child process or worker has its own module registry. Loads reached
-/// through it do not inherit the test's replacements.
 fn fresh_registry(attr: EdgeAttr) -> bool {
     matches!(attr.kind(), RefKind::Worker | RefKind::ChildProcess)
 }
 
-/// Files with a hazard, and `(file, module)` for every real load.
 #[derive(Default)]
 struct Index {
     hazards: Vec<NodeId>,
     actual: Vec<(NodeId, NodeId)>,
-    /// The view has the tags of the derived layer: `actual` is empty, and the
-    /// files that load a module for real are the nodes tagged `mock:actual
-    /// <module>`.
     tagged: bool,
 }
 
 impl Index {
-    /// The files that load `module` for real.
     fn loading<G: GraphView>(&self, g: &G, module: NodeId) -> Vec<NodeId> {
         if self.tagged {
             return g
@@ -267,8 +251,6 @@ impl Index {
 
 fn index<G: GraphView>(g: &G) -> Index {
     let mut ix = Index::default();
-    // From the derived layer's tags (the real loads are asked for per module,
-    // below), else from every node.
     if let Some(hazards) = g.tagged(TAG_HAZARD) {
         ix.hazards = hazards.iter().map(|&n| NodeId(n)).collect();
         ix.tagged = true;
@@ -296,19 +278,11 @@ fn index<G: GraphView>(g: &G) -> Index {
 }
 
 struct Candidate {
-    /// Index into the results.
     result: usize,
     entry: NodeId,
-    /// `(module, at, jest, by path)`.
     replaced: Vec<(NodeId, String, bool, bool)>,
 }
 
-/// Takes out of `results` the change-driven entries that reach every seed of
-/// the change set only through manual mocks that no file they load registers
-/// ([`lazy`], [`PruneReport::unregistered`]) or through modules they replace
-/// with a mock (see the module documentation, [`PruneReport::mocked`]). `seeds`
-/// are the seed nodes of the pass (deferred candidates included), `causes` the
-/// changed ones with what changed, `filter` the pass's traversal filter.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply<G: GraphView>(
     engine: &Engine<'_, G>,
@@ -324,7 +298,6 @@ pub(crate) fn apply<G: GraphView>(
         return;
     }
     let g = engine.graph();
-    // `TURBO_TRACE_DEBUG_MOCKS_TIMING=1`: where the pass spends its time (stderr).
     let timing =
         turborepo_trace_core::debug::var_os("MOCKS_TIMING").map(|_| std::time::Instant::now());
     let lap = |what: &str| {
@@ -335,7 +308,6 @@ pub(crate) fn apply<G: GraphView>(
             );
         }
     };
-    // Only what the change reaches matters to any of the walks.
     let order = bfs(engine, filter, seeds.iter().copied()).1;
     let reached = NodeSet::from_iter_in(g.node_count(), order.iter().copied());
     lap("what the change reaches");
@@ -375,7 +347,6 @@ pub(crate) fn apply<G: GraphView>(
                     module,
                     at,
                 } => {
-                    // A manifest is never a module (the trace side does not name one).
                     if let Some(n) = g.node_by_path(module)
                         && !module.ends_with("package.json")
                     {
@@ -413,8 +384,6 @@ pub(crate) fn apply<G: GraphView>(
         return;
     }
     let mut left = cands.len();
-    // Hazards and real loads in the files an entry reaches (over every edge the
-    // engine follows: a superset of what the test loads).
     let all = engine.options().traversal;
     lap("candidates");
     let ix = index(g);
@@ -453,21 +422,14 @@ pub(crate) fn apply<G: GraphView>(
 
     let fwd = engine.forward();
     let n = g.node_count() as usize;
-    // Generation stamps: visited nodes and cut modules of the current candidate.
     let mut seen = vec![0u32; n];
-    // Nodes already walked in an independent runtime (child process or worker).
-    // That walk is a superset of the Jest walk, so a node seen there need not
-    // be walked again in the test's registry.
     let mut indep_seen = vec![0u32; n];
     let mut cut = vec![0u32; n];
-    // Cut modules that a mock names by path (every load of the file gets the mock).
     let mut pathed = vec![0u32; n];
     let mut stack: Vec<NodeId> = Vec::new();
     let mut freed: Vec<(usize, MockSkip)> = Vec::new();
     for (generation, c) in (1u32..).zip(&cands) {
         let mut before: Vec<NodeId> = Vec::new();
-        // `(target, independent registry)`. A file imported in Jest and also
-        // forked is queued in both contexts.
         let mut own: Vec<(NodeId, bool)> = Vec::new();
         for e in g.out_edges(c.entry) {
             let Some(to) = e.to else { continue };
@@ -483,7 +445,6 @@ pub(crate) fn apply<G: GraphView>(
         }
         seen[c.entry.index()] = generation;
         let mut selected = false;
-        // Before the mocks: no cut.
         stack.clear();
         for &t in &before {
             if seen[t.index()] != generation {
@@ -527,12 +488,8 @@ pub(crate) fn apply<G: GraphView>(
             continue;
         }
         let jest = c.replaced.iter().all(|r| r.2);
-        // Whether the load `from → to` returns the mock.
-        // Every edge of `from` to the cut module must be a load the runner answers with
-        // the mock.
         let intercepted = |from: NodeId, to: NodeId| {
             if jest {
-                // An ES module file is not loaded through `require`.
                 let p = g.path(from);
                 if p.ends_with(".mjs") || p.ends_with(".mts") {
                     return false;
@@ -544,10 +501,6 @@ pub(crate) fn apply<G: GraphView>(
                     continue;
                 }
                 let spec = e.specifier.unwrap_or("");
-                // Not a load (a read of the source); a request with a query, which names
-                // another module (vite's `?raw`, `?url`); in vitest Node's own `require`
-                // (an import resolved through an alias is a labelled edge of that kind);
-                // an import by path of a module the mock names by a bare request.
                 if !loads_module(e.attr)
                     || spec.contains('?')
                     || (!jest && e.kind() == RefKind::Require && !labelled(spec))
@@ -562,9 +515,6 @@ pub(crate) fn apply<G: GraphView>(
             }
             any
         };
-        // The test's own imports. `indep` is an independent module registry
-        // (reached through a child process or a worker): replacements do not
-        // apply there, so cut modules are followed.
         let mut skip: Option<(NodeId, NodeId)> = None;
         let mut walk: Vec<(NodeId, bool)> = Vec::new();
         for &(t, indep) in &own {
@@ -615,8 +565,6 @@ pub(crate) fn apply<G: GraphView>(
             st.other_path += 1;
             continue;
         }
-        // Nothing was cut on the way (the change reaches the entry through edges the
-        // walks do not follow, such as a deferred candidate's own rule): keep it.
         let Some((importer, module)) = skip else {
             st.other_path += 1;
             continue;
@@ -663,8 +611,6 @@ mod tests {
         mem::EdgeSpec,
     };
 
-    /// `t.test.ts → user.ts → m.ts → deep.ts`, `t.test.ts` a jest test
-    /// (babel-jest).
     fn fixture() -> Fx {
         let mut f = Fx::new();
         f.import("t.test.ts", "user.ts", None);
@@ -679,8 +625,6 @@ mod tests {
         f.b.add_edge(n, EdgeSpec::new(None, RefKind::Manifest).specifier(spec));
     }
 
-    /// The entries a modification of `changed` selects, and what `--explain`
-    /// says for `t.test.ts`.
     fn run(f: Fx, changed: &str, mocks: bool) -> (Vec<String>, String) {
         let (g, ids, src) = f.build();
         let engine = Engine::new(&g);
@@ -729,18 +673,15 @@ mod tests {
                 "  not selected through m.ts: replaced by the mock at t.test.ts:3 (loaded by \
                  user.ts)\n"
             );
-            // Off: selected.
             let mut f = fixture();
             mark(&mut f, "t.test.ts", REPLACES);
             assert_eq!(run(f, changed, false).0, ["t.test.ts"]);
         }
-        // What the test loads in front of the module still selects it.
         for changed in ["user.ts", "t.test.ts"] {
             let mut f = fixture();
             mark(&mut f, "t.test.ts", REPLACES);
             assert_eq!(run(f, changed, true).0, ["t.test.ts"], "{changed}");
         }
-        // Without the marker nothing is cut.
         assert_eq!(run(fixture(), "deep.ts", true).0, ["t.test.ts"]);
     }
 
@@ -751,7 +692,6 @@ mod tests {
         f.import("t.test.ts", "other.ts", None);
         f.import("other.ts", "deep.ts", None);
         assert_eq!(run(f, "deep.ts", true).0, ["t.test.ts"]);
-        // ... but not for the module itself.
         let mut f = fixture();
         mark(&mut f, "t.test.ts", REPLACES);
         f.import("t.test.ts", "other.ts", None);
@@ -759,9 +699,6 @@ mod tests {
         assert!(run(f, "m.ts", true).0.is_empty());
     }
 
-    /// A child process or worker does not share the test's module registry, so
-    /// a load of the replaced module there keeps the test. The same helper
-    /// imported inside Jest is still cut on that path.
     #[test]
     fn an_independent_runtime_does_not_inherit_replacements() {
         let mut f = fixture();
@@ -782,7 +719,6 @@ mod tests {
         f.import("child.ts", "m.ts", None);
         assert_eq!(run(f, "deep.ts", true).0, ["t.test.ts"]);
 
-        // Imported in Jest (cut) and also forked (real load).
         let mut f = fixture();
         mark(&mut f, "t.test.ts", REPLACES);
         f.import("t.test.ts", "helper.ts", None);
@@ -796,7 +732,6 @@ mod tests {
         );
         assert_eq!(run(f, "deep.ts", true).0, ["t.test.ts"]);
 
-        // Only the in-process import: still cut.
         let mut f = fixture();
         mark(&mut f, "t.test.ts", REPLACES);
         f.import("t.test.ts", "helper.ts", None);
@@ -806,7 +741,6 @@ mod tests {
 
     #[test]
     fn what_the_runner_loads_before_the_mocks_is_not_cut() {
-        // A setup file that imports the module (or what imports it).
         for via in ["m.ts", "user.ts"] {
             let mut f = fixture();
             mark(&mut f, "t.test.ts", REPLACES);
@@ -824,7 +758,6 @@ mod tests {
                 "setup imports {via}"
             );
         }
-        // `requireActual` of the module in the test.
         let mut f = fixture();
         mark(&mut f, "t.test.ts", REPLACES);
         mark(&mut f, "t.test.ts", "mock:actual m.ts");
@@ -836,7 +769,6 @@ mod tests {
             900,
         );
         assert_eq!(run(f, "deep.ts", true).0, ["t.test.ts"]);
-        // `requireActual` of something else: its imports still get the mock.
         let mut f = fixture();
         mark(&mut f, "t.test.ts", REPLACES);
         mark(&mut f, "t.test.ts", "mock:actual user.ts");
@@ -848,7 +780,6 @@ mod tests {
             900,
         );
         assert!(run(f, "deep.ts", true).0.is_empty());
-        // An import through an alias is an import: cut.
         let mut f = Fx::new();
         f.import("t.test.ts", "user.ts", None);
         f.edge(
@@ -865,8 +796,6 @@ mod tests {
 
     #[test]
     fn a_bracket_real_load_keeps_the_test_selected() {
-        // `jest['requireActual']('./m')` is a real load. The framework layer records
-        // it as `mock:actual`. The replacement does not drop the test.
         let mut f = fixture();
         mark(&mut f, "t.test.ts", REPLACES);
         mark(&mut f, "t.test.ts", "mock:actual m.ts");
@@ -883,18 +812,15 @@ mod tests {
 
     #[test]
     fn real_loads_and_hazards_in_the_files_the_test_reaches() {
-        // A helper loads the real module.
         let mut f = fixture();
         mark(&mut f, "t.test.ts", REPLACES);
         f.import("t.test.ts", "helper.ts", None);
         mark(&mut f, "helper.ts", "mock:actual m.ts");
         assert_eq!(run(f, "deep.ts", true).0, ["t.test.ts"]);
-        // A helper nobody of this test loads does not count.
         let mut f = fixture();
         mark(&mut f, "t.test.ts", REPLACES);
         mark(&mut f, "elsewhere.ts", "mock:actual m.ts");
         assert!(run(f, "deep.ts", true).0.is_empty());
-        // A hazard in a helper, or on the test (its project).
         for on in ["helper.ts", "t.test.ts"] {
             let mut f = fixture();
             mark(&mut f, "t.test.ts", REPLACES);
@@ -910,7 +836,6 @@ mod tests {
 
     #[test]
     fn only_loads_are_intercepted_and_only_by_a_runner_that_transpiles() {
-        // A file read of the module's source is not a load.
         let mut f = fixture();
         mark(&mut f, "t.test.ts", REPLACES);
         f.edge("user.ts", "m.ts", RefKind::FsRead, "./m.ts", 500);
@@ -946,8 +871,6 @@ mod tests {
         f.jest("t.test.ts", "module.exports = {};");
         mark(&mut f, "t.test.ts", REPLACES);
         assert_eq!(run(f, "m.ts", true).0, ["t.test.ts"]);
-        // A module the mock names by a bare request: imports by a bare request (also
-        // through an alias) get the mock, an import by path may load another file.
         let named = |spec: &str| {
             let mut f = Fx::new();
             f.import("t.test.ts", "user.ts", None);
@@ -978,10 +901,6 @@ mod tests {
 
     const REGISTERED: &str = "jest:manual_mock __mocks__/n.ts registered by helper.ts";
 
-    /// `user.ts → n.ts`, and `helper.ts` registers `__mocks__/n.ts` as the mock
-    /// of `n.ts` without a factory (the derived edge `n.ts →
-    /// __mocks__/n.ts`); the mock imports `mockdep.ts`. The jest test
-    /// `t.test.ts` imports `imports`.
     fn lazy_fixture(imports: &[&str]) -> Fx {
         let mut f = Fx::new();
         for i in imports {
@@ -997,8 +916,6 @@ mod tests {
 
     #[test]
     fn a_delimiter_in_the_registrant_path_does_not_select_the_suffix_file() {
-        // `src/registered by helper.ts` registers the mock. `helper.ts` is a different
-        // file whose path is the suffix of a split on ` registered by `.
         let mut f = Fx::new();
         f.import("t.test.ts", "src/registered by helper.ts", None);
         f.import("t.test.ts", "user.ts", None);
@@ -1020,9 +937,6 @@ mod tests {
         let (sel, _) = run(f, "mockdep.ts", true);
         assert_eq!(sel, ["t.test.ts"]);
 
-        // An ambiguous legacy label is not a condition. The test that loads the real
-        // registrant stays selected, rather than being dropped because the suffix
-        // path exists.
         let mut f = Fx::new();
         f.import("t.test.ts", "src/registered by helper.ts", None);
         f.import("t.test.ts", "user.ts", None);
@@ -1043,8 +957,6 @@ mod tests {
 
     #[test]
     fn a_manual_mock_counts_for_tests_that_load_a_file_that_registers_it() {
-        // The test requests `n.ts` and loads no file that registers the mock: it gets
-        // the real module.
         for changed in ["__mocks__/n.ts", "mockdep.ts"] {
             let (sel, why) = run(lazy_fixture(&["user.ts"]), changed, true);
             assert!(sel.is_empty(), "{changed}: {sel:?}");
@@ -1053,29 +965,24 @@ mod tests {
                 "  not selected through __mocks__/n.ts: the mock of n.ts for tests that load \
                  helper.ts, which the test does not\n"
             );
-            // Off: an edge like any other.
             assert_eq!(
                 run(lazy_fixture(&["user.ts"]), changed, false).0,
                 ["t.test.ts"]
             );
         }
-        // The module itself still selects the test.
         assert_eq!(
             run(lazy_fixture(&["user.ts"]), "n.ts", true).0,
             ["t.test.ts"]
         );
-        // It loads the helper too: the mock runs.
         assert_eq!(
             run(lazy_fixture(&["user.ts", "helper.ts"]), "mockdep.ts", true).0,
             ["t.test.ts"]
         );
-        // The helper alone, with nothing that requests the module: no path at all.
         assert!(
             run(lazy_fixture(&["helper.ts"]), "mockdep.ts", false)
                 .0
                 .is_empty()
         );
-        // Another path to the change; an import of the mock file itself.
         for (from, to) in [("t.test.ts", "mockdep.ts"), ("n.ts", "__mocks__/n.ts")] {
             let mut f = lazy_fixture(&["user.ts"]);
             f.import(from, to, None);
@@ -1085,7 +992,6 @@ mod tests {
                 "{from} -> {to}"
             );
         }
-        // Two files register it: one of them is enough.
         let second = "jest:manual_mock __mocks__/n.ts registered by other.ts";
         let mut f = lazy_fixture(&["user.ts", "other.ts"]);
         f.edge("n.ts", "__mocks__/n.ts", RefKind::Require, second, 910);
@@ -1099,7 +1005,6 @@ mod tests {
             why.contains("(or one of 1 other file(s) that register it)"),
             "{why}"
         );
-        // A registering file that is not in the graph: no condition to check.
         let mut f = Fx::new();
         f.import("t.test.ts", "n.ts", None);
         f.edge(
@@ -1115,9 +1020,6 @@ mod tests {
 
     #[test]
     fn a_test_selected_by_another_path_gets_that_chain() {
-        // `t.test.ts → n.ts → __mocks__/n.ts → mockdep.ts` is the shortest chain, and
-        // the test does not load the helper; it is selected through `long.ts →
-        // far.ts → mockdep.ts`.
         let mut f = Fx::new();
         f.import("t.test.ts", "n.ts", None);
         f.edge("n.ts", "__mocks__/n.ts", RefKind::Require, REGISTERED, 900);
@@ -1165,8 +1067,6 @@ mod tests {
 
     #[test]
     fn a_replaced_module_and_an_unregistered_mock_together() {
-        // The change reaches the test through a module it replaces and through a manual
-        // mock it does not get: neither path counts.
         let with = |helper: bool| {
             let mut f = fixture();
             mark(&mut f, "t.test.ts", REPLACES);
@@ -1197,14 +1097,12 @@ mod tests {
             lazy::parse("jest:manual_mock by:12"),
             Some(lazy::ManualBy::Node(NodeId(12)))
         );
-        // The separator occurs twice. The suffix must not be read as the registrant.
         assert_eq!(
             lazy::parse(
                 "jest:manual_mock __mocks__/n.ts registered by src/registered by helper.ts"
             ),
             None
         );
-        // A test's own manual mock, other labels, other layers.
         assert_eq!(lazy::parse("jest:manual_mock src/__mocks__/a.ts"), None);
         assert_eq!(
             lazy::parse("jest:require_actual a.ts registered by b.ts"),

@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { StaticWorkspace, type StaticPackage } from "../js/dist/index.js";
 
 const execFileAsync = promisify(execFile);
 const binding = pathToFileURL(
@@ -25,6 +26,42 @@ const nativeFlags = {
   experimentalPythonWorkspaces: true,
   experimentalGoWorkspaces: true
 };
+
+function makePackage(
+  root: string,
+  name: string,
+  relativePath: string,
+  toolchain = "javascript",
+  manifest = "package.json"
+): StaticPackage {
+  return {
+    name,
+    absolutePath: path.join(root, relativePath),
+    relativePath: path.normalize(relativePath),
+    manifestPath: path.join(relativePath, manifest),
+    toolchain
+  };
+}
+
+function makeJsPackages(root: string): StaticPackage[] {
+  return [
+    makePackage(root, "web", "apps/web"),
+    makePackage(root, "z-base", "packages/base"),
+    makePackage(root, "a-middle", "packages/middle"),
+    makePackage(root, "unrelated", "packages/unrelated")
+  ];
+}
+
+function makeMixedPackages(root: string): StaticPackage[] {
+  const jsPackages = makeJsPackages(root);
+  return [
+    jsPackages[0]!,
+    makePackage(root, "core", "crates/core", "rust", "Cargo.toml"),
+    makePackage(root, "service", "go/service", "go", "go.mod"),
+    ...jsPackages.slice(1),
+    makePackage(root, "py-api", "python/api", "python", "pyproject.toml")
+  ];
+}
 
 async function write(root: string, file: string, contents: string) {
   const target = path.join(root, file);
@@ -82,7 +119,6 @@ async function fixture(t: TestContext, mixed = true) {
       "Cargo.toml",
       '[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n[workspace.metadata]\nname = "rust-aggregate"\n'
     );
-    // Intentionally no src/lib.rs, src/main.rs, or explicit Cargo targets.
     await write(
       root,
       "crates/core/Cargo.toml",
@@ -131,8 +167,6 @@ async function runIsolated(
   await writeFile(log, "");
   if (mode !== "absent") env.PATH = bin;
   if (mode === "trap") {
-    // An absolute shebang also works with an otherwise empty PATH. Logging
-    // before failure catches discovery that swallows a failed tool invocation.
     for (const tool of [
       "cargo",
       "rustc",
@@ -272,7 +306,7 @@ describe("StaticWorkspace", () => {
   });
 
   it("propagates across co-located native and JavaScript packages", async (t) => {
-    const { dir, root } = await selectiveFixture(t);
+    const { root } = await selectiveFixture(t);
     await write(
       root,
       "crates/app/package.json",
@@ -287,20 +321,21 @@ describe("StaticWorkspace", () => {
         dependencies: { "rust-wrapper": "*" }
       })
     );
-    await runIsolated(
-      dir,
-      root,
-      `
-      const workspace = await StaticWorkspace.find(root);
-      const result = await workspace.affectedCandidates(["crates/core/src/changed.rs"]);
-      assert.equal(result.conservative, false);
-      assert.deepEqual(result.packages.map(p => p.name).sort(), ["core", "rust-app", "rust-wrapper", "web"]);
-    `
-    );
+    const workspace = await StaticWorkspace.find(root);
+    const result = await workspace.affectedCandidates([
+      "crates/core/src/changed.rs"
+    ]);
+    assert.equal(result.conservative, false);
+    assert.deepEqual(result.packages.map((p) => p.name).sort(), [
+      "core",
+      "rust-app",
+      "rust-wrapper",
+      "web"
+    ]);
   });
 
   it("retains consumers when a co-located native manifest is removed", async (t) => {
-    const { dir, root } = await selectiveFixture(t);
+    const { root } = await selectiveFixture(t);
     await write(
       root,
       "crates/app/package.json",
@@ -312,21 +347,17 @@ describe("StaticWorkspace", () => {
       JSON.stringify({ name: "web", dependencies: { "rust-wrapper": "*" } })
     );
     await rm(path.join(root, "crates/app/Cargo.toml"));
-    await runIsolated(
-      dir,
-      root,
-      `
-      const workspace = await StaticWorkspace.find(root);
-      const result = await workspace.affectedCandidates(["crates/app/Cargo.toml"]);
-      assert.equal(result.conservative, true);
-      assert.deepEqual(result.packages, await workspace.findPackages());
-      assert.ok(result.packages.some(p => p.name === "web"));
-    `
-    );
+    const workspace = await StaticWorkspace.find(root);
+    const result = await workspace.affectedCandidates([
+      "crates/app/Cargo.toml"
+    ]);
+    assert.equal(result.conservative, true);
+    assert.deepEqual(result.packages, await workspace.findPackages());
+    assert.ok(result.packages.some((p) => p.name === "web"));
   });
 
   it("matches global inputs inside packages without invalidating unrelated source edits", async (t) => {
-    const { dir, root } = await selectiveFixture(t);
+    const { root } = await selectiveFixture(t);
     await write(
       root,
       "turbo.json",
@@ -339,20 +370,22 @@ describe("StaticWorkspace", () => {
         tasks: {}
       })
     );
-    await runIsolated(
-      dir,
-      root,
-      `
-      const workspace = await StaticWorkspace.find(root);
-      assert.equal(workspace.affectednessComplete, true);
-      assert.deepEqual((await workspace.affectedCandidates(["apps/web/a.js"])).packages.map(p => p.name), ["web"]);
-      assert.deepEqual(await workspace.affectedCandidates(["python/shared/deleted.py"]), { packages: await workspace.findPackages(), conservative: true });
-    `
+    const workspace = await StaticWorkspace.find(root);
+    assert.equal(workspace.affectednessComplete, true);
+    assert.deepEqual(
+      (await workspace.affectedCandidates(["apps/web/a.js"])).packages.map(
+        (p) => p.name
+      ),
+      ["web"]
+    );
+    assert.deepEqual(
+      await workspace.affectedCandidates(["python/shared/deleted.py"]),
+      { packages: await workspace.findPackages(), conservative: true }
     );
   });
 
   it("resolves uv paths relative to their declaration owner and honors overrides", async (t) => {
-    const { dir, root } = await selectiveFixture(t);
+    const { root } = await selectiveFixture(t);
     await write(
       root,
       "pyproject.toml",
@@ -363,46 +396,44 @@ describe("StaticWorkspace", () => {
       "python/api/pyproject.toml",
       '[project]\nname = "py-api"\nversion = "0.1.0"\n[dependency-groups]\ndev = ["Py.Core"]\n'
     );
-    await runIsolated(
-      dir,
-      root,
-      `
-      const workspace = await StaticWorkspace.find(root);
-      assert.equal(workspace.affectednessComplete, true);
-      assert.deepEqual((await workspace.affectedCandidates(["python/shared/a.py"])).packages.map(p => p.name).sort(), ["py-api", "py-core"]);
-    `
+    const workspace = await StaticWorkspace.find(root);
+    assert.equal(workspace.affectednessComplete, true);
+    assert.deepEqual(
+      (await workspace.affectedCandidates(["python/shared/a.py"])).packages
+        .map((p) => p.name)
+        .sort(),
+      ["py-api", "py-core"]
     );
+
     await write(
       root,
       "python/api/pyproject.toml",
       '[project]\nname = "py-api"\nversion = "0.1.0"\ndependencies = ["Py.Core"]\n[tool.uv.sources]\nPy_Core = { index = "pypi" }\n'
     );
-    await runIsolated(
-      dir,
-      root,
-      `
-      const workspace = await StaticWorkspace.find(root);
-      assert.equal(workspace.affectednessComplete, true);
-      assert.deepEqual((await workspace.affectedCandidates(["python/shared/a.py"])).packages.map(p => p.name), ["py-core"]);
-    `
+    const overridden = await StaticWorkspace.find(root);
+    assert.equal(overridden.affectednessComplete, true);
+    assert.deepEqual(
+      (
+        await overridden.affectedCandidates(["python/shared/a.py"])
+      ).packages.map((p) => p.name),
+      ["py-core"]
     );
   });
 
   it("preserves cyclic Cargo development inputs without task-ordering claims", async (t) => {
-    const { dir, root } = await selectiveFixture(t);
+    const { root } = await selectiveFixture(t);
     await write(
       root,
       "crates/core/Cargo.toml",
       '[package]\nname = "core"\nversion = "0.1.0"\n[dev-dependencies]\napp = { package = "rust-app", path = "../app" }\n'
     );
-    await runIsolated(
-      dir,
-      root,
-      `
-      const workspace = await StaticWorkspace.find(root);
-      assert.equal(workspace.affectednessComplete, true);
-      assert.deepEqual((await workspace.affectedCandidates(["crates/app/a.rs"])).packages.map(p => p.name).sort(), ["core", "rust-app"]);
-    `
+    const workspace = await StaticWorkspace.find(root);
+    assert.equal(workspace.affectednessComplete, true);
+    assert.deepEqual(
+      (await workspace.affectedCandidates(["crates/app/a.rs"])).packages
+        .map((p) => p.name)
+        .sort(),
+      ["core", "rust-app"]
     );
   });
 
@@ -420,19 +451,13 @@ describe("StaticWorkspace", () => {
     ]
   ]) {
     it(`reports unresolved static dependencies for ${file}: ${contents}`, async (t) => {
-      const { dir, root } = await selectiveFixture(t);
+      const { root } = await selectiveFixture(t);
       await write(root, file!, contents!);
-      await runIsolated(
-        dir,
-        root,
-        `
-        const workspace = await StaticWorkspace.find(root);
-        assert.equal(workspace.affectednessComplete, false);
-        const result = await workspace.affectedCandidates(["apps/web/a.js"]);
-        assert.equal(result.conservative, true);
-        assert.deepEqual(result.packages, await workspace.findPackages());
-      `
-      );
+      const workspace = await StaticWorkspace.find(root);
+      assert.equal(workspace.affectednessComplete, false);
+      const result = await workspace.affectedCandidates(["apps/web/a.js"]);
+      assert.equal(result.conservative, true);
+      assert.deepEqual(result.packages, await workspace.findPackages());
     });
   }
   for (const mode of ["absent", "empty", "trap"] as const) {
@@ -496,77 +521,96 @@ describe("StaticWorkspace", () => {
   }
 
   it("preserves co-located JavaScript and Rust packages in deterministic order", async (t) => {
-    const { dir, root } = await fixture(t);
+    const { root } = await fixture(t);
     await write(
       root,
       "crates/core/package.json",
       JSON.stringify({ name: "zzz-js", version: "1.0.0" })
     );
-    await runIsolated(
-      dir,
-      root,
-      `
-      const workspace = await StaticWorkspace.find(root);
-      const expected = [...mixedPackages];
-      expected.splice(1, 0, pkg("zzz-js", "crates/core"));
-      assert.deepEqual(await workspace.findPackages(), expected);
-      assert.deepEqual(await workspace.affectedCandidates(["crates/core/deleted.txt"]), {
-        packages: expected, conservative: true
-      });
-    `
+    const workspace = await StaticWorkspace.find(root);
+    const expected = makeMixedPackages(root);
+    expected.splice(1, 0, makePackage(root, "zzz-js", "crates/core"));
+    assert.deepEqual(await workspace.findPackages(), expected);
+    assert.deepEqual(
+      await workspace.affectedCandidates(["crates/core/deleted.txt"]),
+      {
+        packages: expected,
+        conservative: true
+      }
     );
   });
 
   it("maps JavaScript changes through the transitive input-dependent closure", async (t) => {
-    const { dir, root } = await fixture(t, false);
-    await runIsolated(
-      dir,
-      root,
-      `
-      const workspace = await StaticWorkspace.find(root);
-      assert.equal(workspace.dependencyGraphComplete, true);
-      assert.deepEqual(workspace.unloadedToolchains, []);
-      assert.deepEqual(await workspace.findPackages(), jsPackages);
-      for (const [files, packages] of [
-        [[], []],
-        [["apps/web/deleted.js"], [jsPackages[0]]],
-        [["packages/base/deleted.js"], jsPackages.slice(0, 3)],
-        [["packages/middle/deleted.js"], [jsPackages[0], jsPackages[2]]],
-        [["packages/unrelated/deleted.js"], [jsPackages[3]]],
-        [["packages/base/a.js", "packages/base/a.js", "apps/web/b.js"], jsPackages.slice(0, 3)]
-      ]) {
-        assert.deepEqual(await workspace.affectedCandidates(files), { packages, conservative: false });
-      }
-      for (const file of ["package.json", "package-lock.json", "turbo.json", "unowned/deleted.txt"]) {
-        assert.deepEqual(await workspace.affectedCandidates([file]), {
-          packages: jsPackages, conservative: false
-        }, file);
-      }
-      for (const file of ["apps/web/package.json", "packages/deleted/package.json", "apps/web/nested/yarn.lock"]) {
-        assert.deepEqual(await workspace.affectedCandidates([file]), {
-          packages: jsPackages, conservative: true
-        }, file);
-      }
-    `
-    );
+    const { root } = await fixture(t, false);
+    const jsPackages = makeJsPackages(root);
+    const workspace = await StaticWorkspace.find(root);
+    assert.equal(workspace.dependencyGraphComplete, true);
+    assert.deepEqual(workspace.unloadedToolchains, []);
+    assert.deepEqual(await workspace.findPackages(), jsPackages);
+    for (const [files, packages] of [
+      [[], []],
+      [["apps/web/deleted.js"], [jsPackages[0]!]],
+      [["packages/base/deleted.js"], jsPackages.slice(0, 3)],
+      [["packages/middle/deleted.js"], [jsPackages[0]!, jsPackages[2]!]],
+      [["packages/unrelated/deleted.js"], [jsPackages[3]!]],
+      [
+        ["packages/base/a.js", "packages/base/a.js", "apps/web/b.js"],
+        jsPackages.slice(0, 3)
+      ]
+    ] as const) {
+      assert.deepEqual(await workspace.affectedCandidates([...files]), {
+        packages,
+        conservative: false
+      });
+    }
+    for (const file of [
+      "package.json",
+      "package-lock.json",
+      "turbo.json",
+      "unowned/deleted.txt"
+    ]) {
+      assert.deepEqual(
+        await workspace.affectedCandidates([file]),
+        {
+          packages: jsPackages,
+          conservative: false
+        },
+        file
+      );
+    }
+    for (const file of [
+      "apps/web/package.json",
+      "packages/deleted/package.json",
+      "apps/web/nested/yarn.lock"
+    ]) {
+      assert.deepEqual(
+        await workspace.affectedCandidates([file]),
+        {
+          packages: jsPackages,
+          conservative: true
+        },
+        file
+      );
+    }
   });
 
   it("suppresses native manifests and unloaded owners when their flags are off", async (t) => {
-    const { dir, root } = await fixture(t);
+    const { root } = await fixture(t);
+    const jsPackages = makeJsPackages(root);
     await write(root, "turbo.json", JSON.stringify({ tasks: {} }));
-    await runIsolated(
-      dir,
-      root,
-      `
-      const workspace = await StaticWorkspace.find(root);
-      assert.equal(workspace.dependencyGraphComplete, true);
-      assert.deepEqual(workspace.unloadedToolchains, []);
-      assert.deepEqual(await workspace.findPackages(), jsPackages);
-      assert.deepEqual(workspace.workspaceRoots(), [{ toolchain: "javascript", kind: "npm", relativePath: "" }]);
-      assert.deepEqual(await workspace.affectedCandidates(["apps/web/deleted.js"]), {
-        packages: [jsPackages[0]], conservative: false
-      });
-    `
+    const workspace = await StaticWorkspace.find(root);
+    assert.equal(workspace.dependencyGraphComplete, true);
+    assert.deepEqual(workspace.unloadedToolchains, []);
+    assert.deepEqual(await workspace.findPackages(), jsPackages);
+    assert.deepEqual(workspace.workspaceRoots(), [
+      { toolchain: "javascript", kind: "npm", relativePath: "" }
+    ]);
+    assert.deepEqual(
+      await workspace.affectedCandidates(["apps/web/deleted.js"]),
+      {
+        packages: [jsPackages[0]!],
+        conservative: false
+      }
     );
   });
 
@@ -579,39 +623,47 @@ describe("StaticWorkspace", () => {
     }
   ]) {
     it(`falls back to all JavaScript packages for configured ${"globalDependencies" in config ? "globalDependencies" : "global.inputs"}`, async (t) => {
-      const { dir, root } = await fixture(t, false);
+      const { root } = await fixture(t, false);
+      const jsPackages = makeJsPackages(root);
       await write(root, "turbo.json", JSON.stringify(config));
-      await runIsolated(
-        dir,
-        root,
-        `
-        const workspace = await StaticWorkspace.find(root);
-        assert.equal(workspace.dependencyGraphComplete, true);
-        assert.deepEqual(workspace.unloadedToolchains, []);
-        assert.deepEqual(await workspace.affectedCandidates(["config/shared.json"]), { packages: jsPackages, conservative: true });
-        assert.deepEqual(await workspace.affectedCandidates(["apps/web/deleted.js"]), { packages: [jsPackages[0]], conservative: false });
-        assert.deepEqual(await workspace.affectedCandidates([]), { packages: [], conservative: false });
-      `
+      const workspace = await StaticWorkspace.find(root);
+      assert.equal(workspace.dependencyGraphComplete, true);
+      assert.deepEqual(workspace.unloadedToolchains, []);
+      assert.deepEqual(
+        await workspace.affectedCandidates(["config/shared.json"]),
+        { packages: jsPackages, conservative: true }
       );
+      assert.deepEqual(
+        await workspace.affectedCandidates(["apps/web/deleted.js"]),
+        { packages: [jsPackages[0]!], conservative: false }
+      );
+      assert.deepEqual(await workspace.affectedCandidates([]), {
+        packages: [],
+        conservative: false
+      });
     });
   }
 
   for (const mixed of [false, true]) {
     it(`rejects absolute and escaping change paths before ${mixed ? "conservative fallback" : "JavaScript mapping"}`, async (t) => {
-      const { dir, root } = await fixture(t, mixed);
-      await runIsolated(
-        dir,
-        root,
-        `
-        const workspace = await StaticWorkspace.find(root);
-        for (const file of [path.join(root, "apps/web/a.js"), path.resolve(root, "../outside.js"),
-                            "../outside.js", "apps/../../outside.js"]) {
-          await assert.rejects(() => workspace.affectedCandidates([file]), file);
-          await assert.rejects(() => workspace.affectedCandidates(["apps/web/a.js", file]), file);
-        }
-        assert.deepEqual(await workspace.affectedCandidates([]), { packages: [], conservative: false });
-      `
-      );
+      const { root } = await fixture(t, mixed);
+      const workspace = await StaticWorkspace.find(root);
+      for (const file of [
+        path.join(root, "apps/web/a.js"),
+        path.resolve(root, "../outside.js"),
+        "../outside.js",
+        "apps/../../outside.js"
+      ]) {
+        await assert.rejects(() => workspace.affectedCandidates([file]), file);
+        await assert.rejects(
+          () => workspace.affectedCandidates(["apps/web/a.js", file]),
+          file
+        );
+      }
+      assert.deepEqual(await workspace.affectedCandidates([]), {
+        packages: [],
+        conservative: false
+      });
     });
   }
 
@@ -622,18 +674,12 @@ describe("StaticWorkspace", () => {
     ["go/service/go.mod", "go 1.22.0\n"]
   ]) {
     it(`rejects malformed ${file} rather than silently omitting a package`, async (t) => {
-      const { dir, root } = await fixture(t);
+      const { root } = await fixture(t);
       await write(root, file!, contents!);
-      await runIsolated(
-        dir,
-        root,
-        `
-        await assert.rejects(async () => {
-          const workspace = await StaticWorkspace.find(root);
-          await workspace.findPackages();
-        });
-      `
-      );
+      await assert.rejects(async () => {
+        const workspace = await StaticWorkspace.find(root);
+        await workspace.findPackages();
+      });
     });
   }
 
@@ -678,36 +724,31 @@ describe("StaticWorkspace", () => {
   });
 
   it("ignores absent native workspaces even when their flags are enabled", async (t) => {
-    const { dir, root } = await fixture(t, false);
+    const { root } = await fixture(t, false);
+    const jsPackages = makeJsPackages(root);
     await write(
       root,
       "turbo.json",
       JSON.stringify({ futureFlags: nativeFlags, tasks: {} })
     );
-    await runIsolated(
-      dir,
-      root,
-      `
-      const workspace = await StaticWorkspace.find(root);
-      assert.equal(workspace.dependencyGraphComplete, true);
-      assert.deepEqual(workspace.unloadedToolchains, []);
-      assert.deepEqual(await workspace.findPackages(), jsPackages);
-      assert.deepEqual(await workspace.affectedCandidates(["packages/base/deleted.js"]), {
-        packages: jsPackages.slice(0, 3), conservative: false
-      });
-    `
+    const workspace = await StaticWorkspace.find(root);
+    assert.equal(workspace.dependencyGraphComplete, true);
+    assert.deepEqual(workspace.unloadedToolchains, []);
+    assert.deepEqual(await workspace.findPackages(), jsPackages);
+    assert.deepEqual(
+      await workspace.affectedCandidates(["packages/base/deleted.js"]),
+      {
+        packages: jsPackages.slice(0, 3),
+        conservative: false
+      }
     );
   });
 
   it("does not infer a native-only root without the JavaScript workspace context", async (t) => {
-    const { dir, root } = await fixture(t);
+    const { root } = await fixture(t);
     await rm(path.join(root, "package.json"));
     await rm(path.join(root, "package-lock.json"));
-    await runIsolated(
-      dir,
-      root,
-      `await assert.rejects(() => StaticWorkspace.find(root));`
-    );
+    await assert.rejects(() => StaticWorkspace.find(root));
   });
 
   it(

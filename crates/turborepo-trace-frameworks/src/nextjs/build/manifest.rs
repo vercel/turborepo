@@ -25,8 +25,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-
-use crate::fsx;
+use turborepo_trace_core::fsx;
 
 /// Which bundler produced the build.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,6 +204,7 @@ pub struct Prerender {
 /// A loaded build output.
 #[derive(Clone, Debug)]
 pub struct NextBuild {
+    pub(crate) fs: turborepo_trace_core::Fsx,
     /// The dist dir (`.next`).
     pub dist: PathBuf,
     /// The project dir (where `next build` ran).
@@ -241,7 +241,6 @@ pub struct NextBuild {
     pub warnings: Vec<String>,
 }
 
-/// Top-level directories of the dist dir that are not build output of routes.
 const SKIP_TOP: &[&str] = &[
     "cache",
     "types",
@@ -268,11 +267,17 @@ fn rel_str(p: &Path) -> String {
         .join("/")
 }
 
-fn walk(dir: &Path, rel: &str, depth: usize, out: &mut BTreeSet<String>) {
+fn walk(
+    fs: &turborepo_trace_core::Fsx,
+    dir: &Path,
+    rel: &str,
+    depth: usize,
+    out: &mut BTreeSet<String>,
+) {
     if depth > 64 {
         return;
     }
-    let Some(entries) = fsx::read_dir(dir) else {
+    let Some(entries) = fs.read_dir(dir) else {
         return;
     };
     for (p, is_dir) in entries {
@@ -288,15 +293,13 @@ fn walk(dir: &Path, rel: &str, depth: usize, out: &mut BTreeSet<String>) {
             if rel.is_empty() && SKIP_TOP.contains(&name) {
                 continue;
             }
-            walk(&p, &r, depth + 1, out);
+            walk(fs, &p, &r, depth + 1, out);
         } else if !name.ends_with(".map") && !(rel.is_empty() && SKIP_TOP.contains(&name)) {
             out.insert(r);
         }
     }
 }
 
-/// Percent-decodes `%XX` sequences (manifest paths of route groups and dynamic
-/// segments).
 pub(crate) fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -325,19 +328,13 @@ fn hex(c: u8) -> Option<u8> {
     }
 }
 
-/// A manifest path of a static file as a dist-relative path:
-/// `/_next/static/x.js`, `static/x.js` and (webpack client modules) `x.js`
-/// under `static/chunks`.
 fn static_path(s: &str) -> String {
     let s = s.strip_prefix('/').unwrap_or(s);
     let s = s.strip_prefix("_next/").unwrap_or(s);
     percent_decode(s)
 }
 
-/// The JSON value assigned in a `globalThis.X["key"] = {...};` manifest script.
 pub(crate) fn assigned_json(src: &str) -> Option<Value> {
-    // The last assignment is the manifest; an earlier one initializes the
-    // container.
     let at = src
         .rfind("] = ")
         .map(|i| i + 4)
@@ -364,15 +361,20 @@ fn strs(v: Option<&Value>) -> Vec<String> {
 
 impl NextBuild {
     /// Loads the build in `<project>/.next`.
-    pub fn load(project: &Path) -> Result<NextBuild, String> {
-        NextBuild::load_dist(project, &project.join(".next"))
+    pub fn load(fs: &turborepo_trace_core::Fsx, project: &Path) -> Result<NextBuild, String> {
+        NextBuild::load_dist(fs, project, &project.join(".next"))
     }
 
     /// Loads the build output in `dist`, built from `project`.
-    pub fn load_dist(project: &Path, dist: &Path) -> Result<NextBuild, String> {
+    pub fn load_dist(
+        fs: &turborepo_trace_core::Fsx,
+        project: &Path,
+        dist: &Path,
+    ) -> Result<NextBuild, String> {
         let project = fsx::normalize(project);
         let dist = fsx::normalize(dist);
-        let build_id = fsx::read_to_string(dist.join("BUILD_ID"))
+        let build_id = fs
+            .read_to_string(dist.join("BUILD_ID"))
             .map_err(|e| {
                 format!(
                     "{}: no BUILD_ID ({e}); not a production build",
@@ -382,8 +384,9 @@ impl NextBuild {
             .trim()
             .to_string();
         let mut files = BTreeSet::new();
-        walk(&dist, "", 0, &mut files);
+        walk(fs, &dist, "", 0, &mut files);
         let mut b = NextBuild {
+            fs: fs.clone(),
             dist,
             project,
             build_id,
@@ -418,7 +421,7 @@ impl NextBuild {
 
     /// Reads a dist-relative file.
     pub fn read(&self, rel: &str) -> Option<Vec<u8>> {
-        fsx::read(self.dist.join(rel)).ok()
+        self.fs.read(self.dist.join(rel)).ok()
     }
 
     fn json_opt(&self, rel: &str) -> Option<Value> {
@@ -496,7 +499,6 @@ impl NextBuild {
         };
         let app_build = self.json_opt("app-build-manifest.json");
 
-        // App Router.
         let app_paths = self.json_opt("server/app-paths-manifest.json");
         let pathnames = self
             .json_opt("app-path-routes-manifest.json")
@@ -621,7 +623,6 @@ impl NextBuild {
             });
         }
 
-        // Pages Router.
         let pages = self.json_opt("server/pages-manifest.json");
         for (pathname, file) in pages
             .as_ref()
@@ -802,8 +803,6 @@ impl NextBuild {
         let fcm = self
             .json_opt("server/functions-config-manifest.json")
             .unwrap_or(Value::Null);
-        // Middleware: an edge entry of the middleware manifest, or a Node entry
-        // (`server/middleware.js`) whose matchers are in the functions config.
         let mut files: Vec<String> = Vec::new();
         let mut matchers: Vec<Value> = Vec::new();
         for (_, m) in edge
@@ -846,7 +845,6 @@ impl NextBuild {
                 fs.extend(t.inside);
                 external = t.external;
             }
-            // Edge instrumentation and middleware chunks.
             let prefix = format!("server/edge-{name}");
             fs.extend(
                 self.files
@@ -926,7 +924,6 @@ impl NextBuild {
     }
 }
 
-/// `to` relative to `from` (both absolute, normalized), with `..` segments.
 fn rel_from(from: &Path, to: &Path) -> String {
     let a: Vec<_> = from.components().collect();
     let b: Vec<_> = to.components().collect();

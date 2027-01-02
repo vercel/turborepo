@@ -40,8 +40,6 @@ fn unsafe_external_state_after_download_blocks_publication_and_setup_repairs_it(
     }
     let repair = Upstream::new(&f, false, None);
     f.run(&repair, FROZEN).unwrap();
-    // Trust preflight failed before anything was published, so the repair
-    // freshly verifies every artifact.
     assert_eq!(repair.hits(), 3);
     assert!(Installed::open(&f.owned).current().unwrap().is_some());
     f.no_execution();

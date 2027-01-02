@@ -1,0 +1,1431 @@
+{
+  "policies": {},
+  "cases": [
+    {
+      "name": "declared npm resolves to npm",
+      "files": {
+        "package.json": {
+          "packageManager": "npm@8.19.4"
+        }
+      },
+      "expected": "npm",
+      "rust": {
+        "manager": "npm",
+        "display": "npm@8.19.4"
+      }
+    },
+    {
+      "name": "declared pnpm resolves to pnpm",
+      "files": {
+        "package.json": {
+          "packageManager": "pnpm@9.12.3"
+        }
+      },
+      "expected": "pnpm",
+      "rust": {
+        "manager": "pnpm9",
+        "display": "pnpm@9.12.3"
+      }
+    },
+    {
+      "name": "declared pnpm 7 resolves to pnpm",
+      "files": {
+        "package.json": {
+          "packageManager": "pnpm@7.2.0"
+        }
+      },
+      "expected": "pnpm",
+      "rust": {
+        "manager": "pnpm",
+        "display": "pnpm@7.2.0"
+      }
+    },
+    {
+      "name": "a declared pnpm 6 resolves to pnpm",
+      "files": {
+        "package.json": {
+          "packageManager": "pnpm@6.35.1"
+        }
+      },
+      "expected": "pnpm",
+      "rust": {
+        "manager": "pnpm6",
+        "display": "pnpm@6.35.1"
+      }
+    },
+    {
+      "name": "declared pnpm 10 resolves to pnpm9 with raw display",
+      "files": {
+        "package.json": {
+          "packageManager": "pnpm@10.0.0"
+        }
+      },
+      "expected": "pnpm",
+      "rust": {
+        "manager": "pnpm9",
+        "display": "pnpm@10.0.0"
+      }
+    },
+    {
+      "name": "declared pnpm 11 resolves to pnpm9 with raw display",
+      "files": {
+        "package.json": {
+          "packageManager": "pnpm@11.0.0"
+        }
+      },
+      "expected": "pnpm",
+      "rust": {
+        "manager": "pnpm9",
+        "display": "pnpm@11.0.0"
+      }
+    },
+    {
+      "name": "declared pnpm 12 resolves to pnpm9 with raw display",
+      "files": {
+        "package.json": {
+          "packageManager": "pnpm@12.0.0"
+        }
+      },
+      "expected": "pnpm",
+      "rust": {
+        "manager": "pnpm9",
+        "display": "pnpm@12.0.0"
+      }
+    },
+    {
+      "name": "declared pnpm 12 with integrity hash keeps raw display",
+      "files": {
+        "package.json": {
+          "packageManager": "pnpm@12.0.0+sha512.abc"
+        }
+      },
+      "expected": "pnpm",
+      "rust": {
+        "manager": "pnpm9",
+        "display": "pnpm@12.0.0+sha512.abc"
+      }
+    },
+    {
+      "name": "declared pnpm 12 prerelease keeps raw display",
+      "files": {
+        "package.json": {
+          "packageManager": "pnpm@12.0.0-alpha.1"
+        }
+      },
+      "expected": "pnpm",
+      "rust": {
+        "manager": "pnpm",
+        "display": "pnpm@12.0.0-alpha.1"
+      }
+    },
+    {
+      "name": "declared bun resolves to bun",
+      "files": {
+        "package.json": {
+          "packageManager": "bun@1.0.1"
+        }
+      },
+      "expected": "bun",
+      "rust": {
+        "manager": "bun",
+        "display": "bun@1.0.1"
+      }
+    },
+    {
+      "name": "declared yarn classic resolves to yarn",
+      "files": {
+        "package.json": {
+          "packageManager": "yarn@1.22.7"
+        }
+      },
+      "expected": "yarn",
+      "rust": {
+        "manager": "yarn",
+        "display": "yarn@1.22.7"
+      }
+    },
+    {
+      "name": "declared yarn 2 resolves to berry",
+      "files": {
+        "package.json": {
+          "packageManager": "yarn@2.0.0"
+        }
+      },
+      "expected": "yarn",
+      "rust": {
+        "manager": "berry",
+        "display": "yarn@2.0.0"
+      }
+    },
+    {
+      "name": "declared yarn 4 resolves to berry",
+      "files": {
+        "package.json": {
+          "packageManager": "yarn@4.5.0"
+        }
+      },
+      "expected": "yarn",
+      "rust": {
+        "manager": "berry",
+        "display": "yarn@4.5.0"
+      }
+    },
+    {
+      "name": "declared yarn with corepack integrity hash resolves to berry",
+      "files": {
+        "package.json": {
+          "packageManager": "yarn@3.2.3+sha224.953c8233f7a92884eee2de69a1b92d1f2ec1655e66d08071ba9a02fa"
+        }
+      },
+      "expected": "yarn",
+      "rust": {
+        "manager": "berry",
+        "display": "yarn@3.2.3+sha224.953c8233f7a92884eee2de69a1b92d1f2ec1655e66d08071ba9a02fa"
+      }
+    },
+    {
+      "name": "declared vlt resolves to vlt",
+      "files": {
+        "package.json": {
+          "packageManager": "vlt@1.8.0"
+        }
+      },
+      "expected": "vlt",
+      "rust": {
+        "manager": "vlt",
+        "display": "vlt@1.8.0"
+      }
+    },
+    {
+      "name": "declared nub without lockfile defaults to npm lockfile format",
+      "files": {
+        "package.json": {
+          "packageManager": "nub@0.1.0"
+        }
+      },
+      "expected": "nub",
+      "rust": {
+        "manager": "nub:npm",
+        "display": "nub@0.1.0"
+      }
+    },
+    {
+      "name": "declared aube without lockfile defaults to npm lockfile format",
+      "files": {
+        "package.json": {
+          "packageManager": "aube@0.1.0"
+        }
+      },
+      "expected": "aube",
+      "rust": {
+        "manager": "aube:npm",
+        "display": "aube@0.1.0"
+      }
+    },
+    {
+      "name": "a devEngines declaration follows the same rules",
+      "files": {
+        "package.json": {
+          "devEngines": {
+            "packageManager": {
+              "name": "yarn",
+              "version": "4.1.1"
+            }
+          }
+        }
+      },
+      "expected": "yarn",
+      "rust": {
+        "manager": "berry",
+        "display": "yarn@4.1.1"
+      }
+    },
+    {
+      "name": "a devEngines version range within one major is accepted",
+      "files": {
+        "package.json": {
+          "devEngines": {
+            "packageManager": {
+              "name": "pnpm",
+              "version": "^9.0.0"
+            }
+          }
+        }
+      },
+      "expected": "pnpm",
+      "rust": {
+        "manager": "pnpm9",
+        "display": "pnpm@^9.0.0"
+      }
+    },
+    {
+      "name": "devEngines pnpm 12 exact resolves to pnpm9",
+      "files": {
+        "package.json": {
+          "devEngines": {
+            "packageManager": {
+              "name": "pnpm",
+              "version": "12.0.0"
+            }
+          }
+        }
+      },
+      "expected": "pnpm",
+      "rust": {
+        "manager": "pnpm9",
+        "display": "pnpm@12.0.0"
+      }
+    },
+    {
+      "name": "devEngines pnpm 12 range preserves range in display",
+      "files": {
+        "package.json": {
+          "devEngines": {
+            "packageManager": {
+              "name": "pnpm",
+              "version": "^12.0.0"
+            }
+          }
+        }
+      },
+      "expected": "pnpm",
+      "rust": {
+        "manager": "pnpm9",
+        "display": "pnpm@^12.0.0"
+      }
+    },
+    {
+      "name": "devEngines pnpm major-only range resolves to pnpm9",
+      "files": {
+        "package.json": {
+          "devEngines": {
+            "packageManager": {
+              "name": "pnpm",
+              "version": "9"
+            }
+          }
+        }
+      },
+      "expected": "pnpm",
+      "rust": {
+        "manager": "pnpm9",
+        "display": "pnpm@9"
+      }
+    },
+    {
+      "name": "devEngines pnpm comparator range resolves to pnpm9",
+      "files": {
+        "package.json": {
+          "devEngines": {
+            "packageManager": {
+              "name": "pnpm",
+              "version": ">=9.0.0 <10.0.0"
+            }
+          }
+        }
+      },
+      "expected": "pnpm",
+      "rust": {
+        "manager": "pnpm9",
+        "display": "pnpm@>=9.0.0 <10.0.0"
+      }
+    },
+    {
+      "name": "devEngines pnpm same-major or range resolves to pnpm9",
+      "files": {
+        "package.json": {
+          "devEngines": {
+            "packageManager": {
+              "name": "pnpm",
+              "version": ">=9.0.0 <10.0.0 || >=9.5.0 <10.0.0"
+            }
+          }
+        }
+      },
+      "expected": "pnpm",
+      "rust": {
+        "manager": "pnpm9",
+        "display": "pnpm@>=9.0.0 <10.0.0 || >=9.5.0 <10.0.0"
+      }
+    },
+    {
+      "name": "devEngines pnpm 6 caret range resolves to pnpm6",
+      "files": {
+        "package.json": {
+          "devEngines": {
+            "packageManager": {
+              "name": "pnpm",
+              "version": "^6.35.1"
+            }
+          }
+        }
+      },
+      "expected": "pnpm",
+      "rust": {
+        "manager": "pnpm6",
+        "display": "pnpm@^6.35.1"
+      }
+    },
+    {
+      "name": "devEngines pnpm 8 exact resolves to pnpm",
+      "files": {
+        "package.json": {
+          "devEngines": {
+            "packageManager": {
+              "name": "pnpm",
+              "version": "8.15.9"
+            }
+          }
+        }
+      },
+      "expected": "pnpm",
+      "rust": {
+        "manager": "pnpm",
+        "display": "pnpm@8.15.9"
+      }
+    },
+    {
+      "name": "devEngines pnpm 9 prerelease resolves to pnpm",
+      "files": {
+        "package.json": {
+          "devEngines": {
+            "packageManager": {
+              "name": "pnpm",
+              "version": "9.12.3-alpha.0"
+            }
+          }
+        }
+      },
+      "expected": "pnpm",
+      "rust": {
+        "manager": "pnpm",
+        "display": "pnpm@9.12.3-alpha.0"
+      }
+    },
+    {
+      "name": "devEngines yarn classic exact resolves to yarn",
+      "files": {
+        "package.json": {
+          "devEngines": {
+            "packageManager": {
+              "name": "yarn",
+              "version": "1.22.22"
+            }
+          }
+        }
+      },
+      "expected": "yarn",
+      "rust": {
+        "manager": "yarn",
+        "display": "yarn@1.22.22"
+      }
+    },
+    {
+      "name": "devEngines yarn berry range resolves to berry",
+      "files": {
+        "package.json": {
+          "devEngines": {
+            "packageManager": {
+              "name": "yarn",
+              "version": "^4.0.0"
+            }
+          }
+        }
+      },
+      "expected": "yarn",
+      "rust": {
+        "manager": "berry",
+        "display": "yarn@^4.0.0"
+      }
+    },
+    {
+      "name": "devEngines yarn classic range resolves to yarn",
+      "files": {
+        "package.json": {
+          "devEngines": {
+            "packageManager": {
+              "name": "yarn",
+              "version": "^1.22.0"
+            }
+          }
+        }
+      },
+      "expected": "yarn",
+      "rust": {
+        "manager": "yarn",
+        "display": "yarn@^1.22.0"
+      }
+    },
+    {
+      "name": "devEngines npm matches npm lockfile",
+      "files": {
+        "package.json": {
+          "devEngines": {
+            "packageManager": {
+              "name": "npm",
+              "version": "8.19.4"
+            }
+          }
+        },
+        "package-lock.json": "{}\n"
+      },
+      "expected": "npm",
+      "rust": {
+        "manager": "npm",
+        "display": "npm@8.19.4",
+        "detect": "npm"
+      }
+    },
+    {
+      "name": "devEngines bun resolves to bun",
+      "files": {
+        "package.json": {
+          "devEngines": {
+            "packageManager": {
+              "name": "bun",
+              "version": "1.1.0"
+            }
+          }
+        }
+      },
+      "expected": "bun",
+      "rust": {
+        "manager": "bun",
+        "display": "bun@1.1.0"
+      }
+    },
+    {
+      "name": "devEngines vlt matches vlt lockfile",
+      "files": {
+        "package.json": {
+          "devEngines": {
+            "packageManager": {
+              "name": "vlt",
+              "version": "1.8.0"
+            }
+          }
+        },
+        "vlt-lock.json": "{\"lockfileVersion\": 1, \"options\": {}, \"nodes\": {}, \"edges\": {}}\n"
+      },
+      "expected": "vlt",
+      "rust": {
+        "manager": "vlt",
+        "display": "vlt@1.8.0",
+        "detect": "vlt"
+      }
+    },
+    {
+      "name": "devEngines aube without lockfile defaults to npm lockfile format",
+      "files": {
+        "package.json": {
+          "devEngines": {
+            "packageManager": {
+              "name": "aube",
+              "version": "0.1.0"
+            }
+          }
+        }
+      },
+      "expected": "aube",
+      "rust": {
+        "manager": "aube:npm",
+        "display": "aube@0.1.0"
+      }
+    },
+    {
+      "name": "devEngines nub without lockfile defaults to npm lockfile format",
+      "files": {
+        "package.json": {
+          "devEngines": {
+            "packageManager": {
+              "name": "nub",
+              "version": "0.1.0"
+            }
+          }
+        }
+      },
+      "expected": "nub",
+      "rust": {
+        "manager": "nub:npm",
+        "display": "nub@0.1.0"
+      }
+    },
+    {
+      "name": "devEngines aube borrows npm lockfile",
+      "files": {
+        "package.json": {
+          "devEngines": {
+            "packageManager": {
+              "name": "aube",
+              "version": "0.1.0"
+            }
+          }
+        },
+        "package-lock.json": "{}\n"
+      },
+      "expected": "aube",
+      "rust": {
+        "manager": "aube:npm",
+        "display": "aube@0.1.0"
+      }
+    },
+    {
+      "name": "devEngines nub borrows pnpm lockfile",
+      "files": {
+        "package.json": {
+          "devEngines": {
+            "packageManager": {
+              "name": "nub",
+              "version": "0.1.0"
+            }
+          }
+        },
+        "pnpm-lock.yaml": ""
+      },
+      "expected": "nub",
+      "rust": {
+        "manager": "nub:pnpm",
+        "display": "nub@0.1.0"
+      }
+    },
+    {
+      "name": "devEngines nub prefers bun lockfile over native nub lockfile",
+      "files": {
+        "package.json": {
+          "devEngines": {
+            "packageManager": {
+              "name": "nub",
+              "version": "0.6.0"
+            }
+          }
+        },
+        "bun.lock": "",
+        "nub.lock": "lockfileVersion: '9.0'\n"
+      },
+      "expected": "nub",
+      "rust": {
+        "manager": "nub:bun",
+        "display": "nub@0.6.0",
+        "lockfile": "bun.lock"
+      }
+    },
+    {
+      "name": "npm url declaration omits url from display",
+      "files": {
+        "package.json": {
+          "packageManager": "npm@https://example.com/a@b"
+        }
+      },
+      "expected": "npm",
+      "rust": {
+        "manager": "npm",
+        "display": "npm"
+      }
+    },
+    {
+      "name": "bun url declaration omits url from display",
+      "files": {
+        "package.json": {
+          "packageManager": "bun@https://example.com/a@b"
+        }
+      },
+      "expected": "bun",
+      "rust": {
+        "manager": "bun",
+        "display": "bun"
+      }
+    },
+    {
+      "name": "vlt url declaration omits url from display",
+      "files": {
+        "package.json": {
+          "packageManager": "vlt@https://example.com/a@b"
+        }
+      },
+      "expected": "vlt",
+      "rust": {
+        "manager": "vlt",
+        "display": "vlt"
+      }
+    },
+    {
+      "name": "pnpm url declaration resolves via lockfile and omits url from display",
+      "files": {
+        "package.json": {
+          "packageManager": "pnpm@https://registry.npmjs.org/pnpm/-/pnpm-12.0.0.tgz"
+        },
+        "pnpm-lock.yaml": "lockfileVersion: '9.0'\n"
+      },
+      "expected": "pnpm",
+      "rust": {
+        "manager": "pnpm",
+        "display": "pnpm"
+      }
+    },
+    {
+      "name": "yarn url declaration detects yarn classic from lockfile",
+      "files": {
+        "package.json": {
+          "packageManager": "yarn@https://example.com/a@b"
+        },
+        "yarn.lock": "# THIS IS AN AUTOGENERATED FILE. DO NOT EDIT THIS FILE DIRECTLY.\n# yarn lockfile v1\n"
+      },
+      "expected": "yarn",
+      "rust": {
+        "manager": "yarn",
+        "display": "yarn"
+      }
+    },
+    {
+      "name": "yarn url declaration detects berry from lockfile",
+      "files": {
+        "package.json": {
+          "packageManager": "yarn@https://repo.yarnpkg.com/4.5.0/packages/yarnpkg-cli/bin/yarn.js"
+        },
+        "yarn.lock": "# This file is generated by running \"yarn install\" inside your project.\n\n__metadata:\n  version: 6\n  cacheKey: 8\n"
+      },
+      "expected": "yarn",
+      "rust": {
+        "manager": "berry",
+        "display": "yarn"
+      }
+    },
+    {
+      "name": "yarn url declaration errors on unrecognized lockfile",
+      "files": {
+        "package.json": {
+          "packageManager": "yarn@https://example.com/yarn.js"
+        },
+        "yarn.lock": "not a yarn lockfile\n"
+      },
+      "expected": "unresolved",
+      "rust": {
+        "error": "unrecognized_yarn_lockfile"
+      }
+    },
+    {
+      "name": "nub url declaration resolves underlying pnpm9 lockfile",
+      "files": {
+        "package.json": {
+          "packageManager": "nub@https://example.com/a@b"
+        },
+        "pnpm-lock.yaml": "lockfileVersion: '9.0'\n"
+      },
+      "expected": "nub",
+      "rust": {
+        "manager": "nub:pnpm9",
+        "display": "nub"
+      }
+    },
+    {
+      "name": "aube url declaration resolves underlying pnpm9 lockfile",
+      "files": {
+        "package.json": {
+          "packageManager": "aube@https://example.com/a@b"
+        },
+        "pnpm-lock.yaml": "lockfileVersion: '9.0'\n"
+      },
+      "expected": "aube",
+      "rust": {
+        "manager": "aube:pnpm9",
+        "display": "aube"
+      }
+    },
+    {
+      "name": "packageManager takes precedence over devEngines",
+      "files": {
+        "package.json": {
+          "packageManager": "pnpm@8.15.9",
+          "devEngines": {
+            "packageManager": {
+              "name": "pnpm",
+              "version": "^12.0.0"
+            }
+          }
+        }
+      },
+      "expected": "pnpm",
+      "rust": {
+        "manager": "pnpm",
+        "display": "pnpm@8.15.9"
+      }
+    },
+    {
+      "name": "packageManager takes precedence over invalid devEngines",
+      "files": {
+        "package.json": {
+          "packageManager": "npm@10.5.0",
+          "devEngines": {
+            "packageManager": {
+              "name": "not-supported",
+              "version": 1
+            }
+          }
+        }
+      },
+      "expected": "npm",
+      "rust": {
+        "manager": "npm",
+        "display": "npm@10.5.0"
+      }
+    },
+    {
+      "name": "a declared npm wins over a pnpm lockfile",
+      "files": {
+        "package.json": {
+          "packageManager": "npm@10.5.0"
+        },
+        "pnpm-lock.yaml": "lockfileVersion: '9.0'\n"
+      },
+      "expected": "npm",
+      "rust": {
+        "manager": "npm",
+        "display": "npm@10.5.0",
+        "detect": "pnpm"
+      }
+    },
+    {
+      "name": "a declared yarn wins over an npm lockfile",
+      "files": {
+        "package.json": {
+          "packageManager": "yarn@1.22.19"
+        },
+        "package-lock.json": "{}\n"
+      },
+      "expected": "yarn",
+      "rust": {
+        "manager": "yarn",
+        "display": "yarn@1.22.19",
+        "detect": "npm"
+      }
+    },
+    {
+      "name": "a declared yarn 3 keeps its declaration over a yarn 1 lockfile",
+      "files": {
+        "package.json": {
+          "packageManager": "yarn@3.2.3"
+        },
+        "yarn.lock": "# yarn lockfile v1\n"
+      },
+      "expected": "yarn",
+      "rust": {
+        "manager": "berry",
+        "display": "yarn@3.2.3",
+        "detect": "yarn"
+      }
+    },
+    {
+      "name": "declared packageManager wins over multiple lockfiles",
+      "files": {
+        "package.json": {
+          "packageManager": "npm@10.5.0"
+        },
+        "package-lock.json": "{}\n",
+        "vlt-lock.json": "{}\n"
+      },
+      "expected": "npm",
+      "rust": {
+        "manager": "npm",
+        "display": "npm@10.5.0",
+        "detect": {
+          "error": {
+            "multiple_package_managers": [
+              "npm",
+              "vlt"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "declared vlt wins over multiple lockfiles",
+      "files": {
+        "package.json": {
+          "packageManager": "vlt@1.9.0"
+        },
+        "package-lock.json": "{}\n",
+        "vlt-lock.json": "{}\n"
+      },
+      "expected": "vlt",
+      "rust": {
+        "manager": "vlt",
+        "display": "vlt@1.9.0"
+      }
+    },
+    {
+      "name": "declared nub borrows npm lockfile",
+      "files": {
+        "package.json": {
+          "packageManager": "nub@0.1.0"
+        },
+        "package-lock.json": "{}\n"
+      },
+      "expected": "nub",
+      "rust": {
+        "manager": "nub:npm",
+        "display": "nub@0.1.0",
+        "detect": "npm"
+      }
+    },
+    {
+      "name": "declared nub resolves native nub lockfile",
+      "files": {
+        "package.json": {
+          "packageManager": "nub@0.1.0"
+        },
+        "nub.lock": "lockfileVersion: '9.0'\n"
+      },
+      "expected": "nub",
+      "rust": {
+        "manager": "nub:pnpm9",
+        "display": "nub@0.1.0",
+        "lockfile": "nub.lock",
+        "detect": {
+          "error": "no_package_manager"
+        }
+      }
+    },
+    {
+      "name": "a declared nub resolves the lockfile it borrows",
+      "files": {
+        "package.json": {
+          "packageManager": "nub@0.6.0"
+        },
+        "pnpm-lock.yaml": "lockfileVersion: '9.0'\n"
+      },
+      "expected": "nub",
+      "rust": {
+        "manager": "nub:pnpm9",
+        "display": "nub@0.6.0"
+      }
+    },
+    {
+      "name": "a declared aube resolves the lockfile it borrows",
+      "files": {
+        "package.json": {
+          "packageManager": "aube@0.4.0"
+        },
+        "package-lock.json": "{}\n"
+      },
+      "expected": "aube",
+      "rust": {
+        "manager": "aube:npm",
+        "display": "aube@0.4.0"
+      }
+    },
+    {
+      "name": "a declared vlt reads its workspaces from vlt.json",
+      "files": {
+        "package.json": {
+          "packageManager": "vlt@1.9.0"
+        },
+        "vlt.json": {
+          "workspaces": [
+            "packages/*"
+          ]
+        },
+        "vlt-lock.json": "{}\n"
+      },
+      "expected": "vlt",
+      "rust": {
+        "manager": "vlt",
+        "display": "vlt@1.9.0"
+      }
+    },
+    {
+      "name": "a malformed declaration falls back to the lockfile",
+      "files": {
+        "package.json": {
+          "packageManager": "nonsense"
+        },
+        "package-lock.json": "{}\n"
+      },
+      "expected": "npm",
+      "rust": {
+        "manager": "npm",
+        "display": "npm",
+        "declaration_error": "invalid_package_manager",
+        "detect": "npm"
+      }
+    },
+    {
+      "name": "rejected tag declaration falls back to pnpm lockfile and omits version",
+      "files": {
+        "package.json": {
+          "packageManager": "pnpm@latest"
+        },
+        "pnpm-lock.yaml": "lockfileVersion: '9.0'\n"
+      },
+      "expected": "pnpm",
+      "rust": {
+        "manager": "pnpm",
+        "display": "pnpm",
+        "declaration_error": "invalid_package_manager",
+        "detect": "pnpm"
+      }
+    },
+    {
+      "name": "a legacy declaration with a trailing newline falls back to the lockfile",
+      "files": {
+        "package.json": {
+          "packageManager": "pnpm@9.12.3\n"
+        },
+        "package-lock.json": "{}\n"
+      },
+      "expected": "npm",
+      "rust": {
+        "manager": "npm",
+        "display": "npm",
+        "declaration_error": "invalid_package_manager"
+      }
+    },
+    {
+      "name": "malformed declaration prefers bun text lockfile over binary lockfile",
+      "files": {
+        "package.json": {
+          "packageManager": "nonsense"
+        },
+        "bun.lock": "",
+        "bun.lockb": ""
+      },
+      "expected": "bun",
+      "rust": {
+        "manager": "bun",
+        "display": "bun",
+        "declaration_error": "invalid_package_manager",
+        "detect": "bun"
+      }
+    },
+    {
+      "name": "malformed declaration ignores native nub lockfile when pnpm lockfile exists",
+      "files": {
+        "package.json": {
+          "packageManager": "nonsense"
+        },
+        "nub.lock": "lockfileVersion: '9.0'\nimporters:\n  .: {}\n",
+        "pnpm-lock.yaml": "lockfileVersion: '9.0'\nimporters:\n  .: {}\n"
+      },
+      "expected": "pnpm",
+      "rust": {
+        "manager": "pnpm",
+        "display": "pnpm",
+        "declaration_error": "invalid_package_manager",
+        "detect": "pnpm"
+      }
+    },
+    {
+      "name": "malformed declaration detects native aube lockfile",
+      "files": {
+        "package.json": {
+          "packageManager": "nonsense"
+        },
+        "aube-lock.yaml": "lockfileVersion: '9.0'\nimporters:\n  .: {}\n"
+      },
+      "expected": "aube",
+      "rust": {
+        "manager": "aube:pnpm9",
+        "display": "aube",
+        "declaration_error": "invalid_package_manager",
+        "detect": "aube:pnpm9"
+      }
+    },
+    {
+      "name": "a monorepo with a declared pnpm and a workspace file",
+      "files": {
+        "package.json": {
+          "name": "monorepo",
+          "private": true,
+          "packageManager": "pnpm@9.12.3"
+        },
+        "pnpm-workspace.yaml": "packages:\n  - 'packages/*'\n",
+        "packages/app/package.json": {
+          "name": "app",
+          "version": "1.0.0"
+        }
+      },
+      "expected": "pnpm",
+      "rust": {
+        "manager": "pnpm9",
+        "display": "pnpm@9.12.3"
+      }
+    },
+    {
+      "name": "devEngines pnpm mismatches npm lockfile",
+      "files": {
+        "package.json": {
+          "devEngines": {
+            "packageManager": {
+              "name": "pnpm",
+              "version": "9.12.3"
+            }
+          }
+        },
+        "package-lock.json": "{}\n"
+      },
+      "expected": "unresolved",
+      "rust": {
+        "error": {
+          "lockfile_mismatch": {
+            "declared": "pnpm",
+            "detected": "npm"
+          }
+        },
+        "detect": "npm"
+      }
+    },
+    {
+      "name": "devEngines npm mismatches vlt lockfile",
+      "files": {
+        "package.json": {
+          "devEngines": {
+            "packageManager": {
+              "name": "npm",
+              "version": "10.5.0"
+            }
+          }
+        },
+        "vlt-lock.json": "{}\n"
+      },
+      "expected": "unresolved",
+      "rust": {
+        "error": {
+          "lockfile_mismatch": {
+            "declared": "npm",
+            "detected": "vlt"
+          }
+        },
+        "detect": "vlt"
+      }
+    },
+    {
+      "name": "devEngines fails on npm and pnpm lockfiles",
+      "files": {
+        "package.json": {
+          "devEngines": {
+            "packageManager": {
+              "name": "pnpm",
+              "version": "9.12.3"
+            }
+          }
+        },
+        "package-lock.json": "{}\n",
+        "pnpm-lock.yaml": ""
+      },
+      "expected": "unresolved",
+      "rust": {
+        "error": {
+          "multiple_package_managers": [
+            "pnpm",
+            "npm"
+          ]
+        },
+        "detect": {
+          "error": {
+            "multiple_package_managers": [
+              "pnpm",
+              "npm"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "devEngines fails on npm and vlt lockfiles",
+      "files": {
+        "package.json": {
+          "devEngines": {
+            "packageManager": {
+              "name": "vlt",
+              "version": "1.9.0"
+            }
+          }
+        },
+        "package-lock.json": "{}\n",
+        "vlt-lock.json": "{}\n"
+      },
+      "expected": "unresolved",
+      "rust": {
+        "error": {
+          "multiple_package_managers": [
+            "npm",
+            "vlt"
+          ]
+        },
+        "detect": {
+          "error": {
+            "multiple_package_managers": [
+              "npm",
+              "vlt"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "no declaration and no lockfile leaves the repository unresolved",
+      "files": {
+        "package.json": {}
+      },
+      "expected": "unresolved",
+      "rust": {
+        "error": "missing_package_manager",
+        "detect": {
+          "error": "no_package_manager"
+        }
+      }
+    },
+    {
+      "name": "devEngines without packageManager key leaves the repository unresolved",
+      "files": {
+        "package.json": {
+          "devEngines": {}
+        },
+        "package-lock.json": "{}\n"
+      },
+      "expected": "unresolved",
+      "rust": {
+        "error": "missing_package_manager",
+        "detect": "npm"
+      }
+    },
+    {
+      "name": "devEngines missing name is not replaced by a lockfile",
+      "files": {
+        "package.json": {
+          "devEngines": {
+            "packageManager": {
+              "version": "9.12.3"
+            }
+          }
+        },
+        "pnpm-lock.yaml": "lockfileVersion: '9.0'\n"
+      },
+      "expected": "unresolved",
+      "rust": {
+        "error": {
+          "invalid_dev_engines": "name` is required"
+        }
+      }
+    },
+    {
+      "name": "devEngines missing version is not replaced by a lockfile",
+      "files": {
+        "package.json": {
+          "devEngines": {
+            "packageManager": {
+              "name": "pnpm"
+            }
+          }
+        },
+        "pnpm-lock.yaml": "lockfileVersion: '9.0'\n"
+      },
+      "expected": "unresolved",
+      "rust": {
+        "error": {
+          "invalid_dev_engines": "version` is required"
+        }
+      }
+    },
+    {
+      "name": "an invalid devEngines declaration fails instead of guessing",
+      "files": {
+        "package.json": {
+          "devEngines": {
+            "packageManager": {
+              "name": "yarnn",
+              "version": "4.1.1"
+            }
+          }
+        }
+      },
+      "expected": "unresolved",
+      "rust": {
+        "error": {
+          "invalid_dev_engines": "name` must be one of"
+        }
+      }
+    },
+    {
+      "name": "a bare native nub lockfile is unresolved and not detected as nub",
+      "files": {
+        "package.json": {},
+        "nub.lock": "lockfileVersion: '9.0'\n"
+      },
+      "expected": "unresolved",
+      "rust": {
+        "error": "missing_package_manager",
+        "detect": {
+          "error": "no_package_manager"
+        }
+      }
+    },
+    {
+      "name": "an aube-first repository with only aube's own lockfile is unresolved",
+      "files": {
+        "package.json": {},
+        "aube-lock.yaml": "lockfileVersion: '9.0'\n"
+      },
+      "expected": "unresolved",
+      "rust": {
+        "error": "missing_package_manager",
+        "detect": "aube:pnpm9"
+      }
+    },
+    {
+      "name": "an npm lockfile on its own",
+      "files": {
+        "package.json": {},
+        "package-lock.json": "{}\n"
+      },
+      "expected": "unresolved",
+      "rust": {
+        "error": "missing_package_manager",
+        "detect": "npm"
+      }
+    },
+    {
+      "name": "a pnpm lockfile on its own",
+      "files": {
+        "package.json": {},
+        "pnpm-lock.yaml": "lockfileVersion: '9.0'\n"
+      },
+      "expected": "unresolved",
+      "rust": {
+        "error": "missing_package_manager",
+        "detect": "pnpm"
+      }
+    },
+    {
+      "name": "a yarn lockfile on its own",
+      "files": {
+        "package.json": {},
+        "yarn.lock": "# yarn lockfile v1\n"
+      },
+      "expected": "unresolved",
+      "rust": {
+        "error": "missing_package_manager",
+        "detect": "yarn"
+      }
+    },
+    {
+      "name": "a bun text lockfile on its own",
+      "files": {
+        "package.json": {},
+        "bun.lock": ""
+      },
+      "expected": "unresolved",
+      "rust": {
+        "error": "missing_package_manager",
+        "detect": "bun"
+      }
+    },
+    {
+      "name": "a vlt lockfile on its own",
+      "files": {
+        "package.json": {},
+        "vlt-lock.json": "{}\n"
+      },
+      "expected": "unresolved",
+      "rust": {
+        "error": "missing_package_manager",
+        "detect": "vlt"
+      }
+    },
+    {
+      "name": "a pnpm workspace file before the first install",
+      "files": {
+        "package.json": {},
+        "pnpm-workspace.yaml": "packages:\n  - 'packages/*'\n"
+      },
+      "expected": "unresolved",
+      "rust": {
+        "error": "missing_package_manager",
+        "detect": {
+          "error": "no_package_manager"
+        }
+      }
+    },
+    {
+      "name": "a malformed declaration with a bun binary lockfile",
+      "files": {
+        "package.json": {
+          "packageManager": "nonsense"
+        },
+        "bun.lockb": ""
+      },
+      "expected": "unresolved",
+      "rust": {
+        "error": "bun_binary_lockfile",
+        "declaration_error": "invalid_package_manager",
+        "detect": {
+          "error": "bun_binary_lockfile"
+        }
+      }
+    },
+    {
+      "name": "a malformed declaration with a yarn and an npm lockfile",
+      "files": {
+        "package.json": {
+          "packageManager": "nonsense"
+        },
+        "yarn.lock": "# yarn lockfile v1\n",
+        "package-lock.json": "{}\n"
+      },
+      "expected": "unresolved",
+      "rust": {
+        "error": {
+          "multiple_package_managers": [
+            "npm",
+            "yarn"
+          ]
+        },
+        "declaration_error": "invalid_package_manager",
+        "detect": {
+          "error": {
+            "multiple_package_managers": [
+              "npm",
+              "yarn"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "a malformed declaration with an unrecognizable yarn lockfile",
+      "files": {
+        "package.json": {
+          "packageManager": "nonsense"
+        },
+        "yarn.lock": "not a yarn lockfile\n"
+      },
+      "expected": "unresolved",
+      "rust": {
+        "error": "unrecognized_yarn_lockfile",
+        "declaration_error": "invalid_package_manager",
+        "detect": {
+          "error": "unrecognized_yarn_lockfile"
+        }
+      }
+    },
+    {
+      "name": "an invalid devEngines declaration is not replaced by a lockfile",
+      "files": {
+        "package.json": {
+          "devEngines": {
+            "packageManager": {
+              "name": "pnpm",
+              "version": ">=9.0.0"
+            }
+          }
+        },
+        "package-lock.json": "{}\n"
+      },
+      "expected": "unresolved",
+      "rust": {
+        "error": {
+          "invalid_dev_engines": "one major version"
+        }
+      }
+    }
+  ]
+}

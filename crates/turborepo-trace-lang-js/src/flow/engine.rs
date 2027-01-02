@@ -1,5 +1,3 @@
-//! The abstract evaluator: expressions, bindings, calls.
-
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -12,6 +10,7 @@ use oxc_span::GetSpan;
 use turborepo_trace_core::{env::EnvFrom, eval::Value};
 
 use super::{
+    module::{ModuleHost, ModuleKind},
     stable::{Facts, any_written, written},
     sym::SymState,
     value::{ArrV, Builtin, FnRef, ImportRef, MAX_ITEMS, ObjV, Trust, V, join},
@@ -21,66 +20,44 @@ use crate::extract::{
     origin::{self, Tag},
 };
 
-/// Evaluation steps per site while the file budget lasts.
 const SITE_STEPS: u32 = 20_000;
-/// Evaluation steps per site once the file budget is used up.
 const MIN_STEPS: u32 = 300;
-/// Evaluation steps per file (beyond it every site gets [`MIN_STEPS`]).
 const FILE_STEPS: u32 = 400_000;
-/// Maximum evaluation nesting.
 const MAX_DEPTH: u32 = 160;
-/// Maximum nested inlined calls.
 const MAX_INLINE: usize = 8;
-/// Maximum call sites joined for one parameter.
 const MAX_CALL_SITES: usize = 64;
-/// Maximum argument combinations of one builtin call or concatenation.
 const MAX_COMBOS: usize = 64;
-/// Passes over a binding whose definition refers to itself.
 const MAX_PASSES: usize = 3;
-/// Whole-file mutation-fact and reference-scan budget. Exhaustion falls back
-/// to "anything may be written" / "not a literal binding".
 const FACT_BUDGET: u32 = 1_000_000;
-/// Bytes of flow output (memoized values and site results) one file may retain.
 const FILE_OUT_BYTES: usize = 8 << 20;
 
-/// A binding being evaluated.
 struct Busy<'a> {
     sym: SymbolId,
-    /// The value handed to definitions that refer to the binding itself.
     partial: V<'a>,
 }
 
-/// How a function can be called.
 pub(super) enum Reach<'a> {
-    /// Through a name: its direct calls in the file; `escapes` when the name is
-    /// also used as a value or exported.
     Named {
         calls: Vec<&'a CallExpression<'a>>,
         escapes: bool,
         name: Box<str>,
     },
-    /// Passed as argument number `arg` of `call`.
     Callback {
         call: &'a CallExpression<'a>,
         arg: usize,
     },
-    /// By callers the analysis cannot see (a method, a returned closure, ...).
-    Unseen { name: Box<str> },
+    Unseen {
+        name: Box<str>,
+    },
 }
 
-/// What is known about a function's body.
 pub(super) struct FnInfo<'a> {
     pub returns: Vec<&'a Expression<'a>>,
-    /// A generator, or a body whose returns could not all be collected: calls
-    /// are unknown.
     pub generator: bool,
 }
 
-/// Evaluated call arguments.
 pub(super) struct Args<'a> {
     vals: Vec<V<'a>>,
-    /// From this index on, every argument is one of these (a spread of unknown
-    /// length).
     rest: Option<V<'a>>,
 }
 
@@ -93,27 +70,22 @@ impl<'a> Args<'a> {
         }
     }
 
-    /// Arguments with known values and no spread.
     pub(super) fn of(vals: Vec<V<'a>>) -> Self {
         Args { vals, rest: None }
     }
 
-    /// The positional arguments (without a spread of unknown length).
     pub(super) fn positional(&self) -> &[V<'a>] {
         &self.vals
     }
 
-    /// Whether a spread of unknown length follows the positional arguments.
     pub(super) fn has_rest(&self) -> bool {
         self.rest.is_some()
     }
 
-    /// The positional arguments and the value of every further one.
     pub(super) fn into_parts(self) -> (Vec<V<'a>>, Option<V<'a>>) {
         (self.vals, self.rest)
     }
 
-    /// The arguments from index `i` on, as an array.
     pub(super) fn tail(&self, i: usize) -> V<'a> {
         V::array(
             self.vals.iter().skip(i).cloned().collect(),
@@ -134,34 +106,24 @@ pub(crate) struct Engine<'a, 's> {
     depth: u32,
     memo: HashMap<SymbolId, V<'a>>,
     busy: Vec<Busy<'a>>,
-    /// Lowest index into `busy` whose partial value was read since the marker
-    /// was reset.
     lowest_hit: usize,
-    /// Parameter bindings of the calls being inlined (innermost last).
     pub(super) frames: Vec<Vec<(SymbolId, V<'a>)>>,
-    /// Whether the innermost frame was read since the flag was reset.
     frame_used: bool,
     inlining: Vec<u32>,
     guess: Option<Box<str>>,
-    /// Where the load being evaluated searches from, for the part of its
-    /// request that is an environment variable ([`Engine::site_load`]).
     asked_from: Option<EnvFrom>,
     fns: HashMap<u32, Rc<FnInfo<'a>>>,
     reach: HashMap<u32, Rc<Reach<'a>>>,
     pub(super) facts: Option<Rc<Facts<'a>>>,
     pub(super) checking: Vec<SymbolId>,
-    /// Calls of imported functions evaluated so far ([`super::env`]).
     pub(super) env: super::env::EnvState,
-    /// Symbolic mode ([`super::sym`]): the expression nodes of the file.
     pub(super) sym: Option<SymState<'a>>,
-    /// [`Engine::literal_binding`], once per symbol.
     pub(super) literal_eligible: RefCell<HashMap<SymbolId, bool>>,
-    /// Remaining whole-file fact and reference-scan work.
     fact_left: Cell<u32>,
-    /// Remaining bytes that may be cloned into memoized values or site results.
     out_left: Cell<usize>,
-    /// What the tests around a use say about a binding ([`super::guard`]).
     pub(super) guards: super::guard::Guards<'a>,
+    pub(super) host: Option<&'s mut dyn ModuleHost>,
+    pub(super) module_mode: bool,
 }
 
 impl<'a, 's> Engine<'a, 's> {
@@ -199,10 +161,39 @@ impl<'a, 's> Engine<'a, 's> {
             literal_eligible: RefCell::new(HashMap::new()),
             fact_left: Cell::new(FACT_BUDGET),
             out_left: Cell::new(FILE_OUT_BYTES),
+            host: None,
+            module_mode: false,
         }
     }
 
-    /// Charges whole-file mutation-fact or reference-scan work.
+    #[cfg(test)]
+    pub(super) fn new_module(
+        nodes: &'s AstNodes<'a>,
+        scoping: &'s Scoping,
+        src: &'a str,
+        file_name: Option<&'s str>,
+        host: Option<&'s mut dyn ModuleHost>,
+    ) -> Self {
+        let mut e = Self::new(nodes, scoping, src, file_name);
+        e.host = host;
+        e.module_mode = true;
+        e
+    }
+
+    #[cfg(test)]
+    pub(super) fn call_fn_noargs(&mut self, f: FnRef<'a>) -> V<'a> {
+        self.site_inline(f, &Args::of(Vec::new()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn symbol_site(&mut self, sym: SymbolId) -> V<'a> {
+        self.begin();
+        let budget = self.site_steps;
+        let v = self.symbol(sym);
+        self.end(budget);
+        v
+    }
+
     pub(super) fn charge_facts(&self, n: u32) -> bool {
         let left = self.fact_left.get();
         if left < n {
@@ -213,8 +204,6 @@ impl<'a, 's> Engine<'a, 's> {
         true
     }
 
-    /// Charges bytes before a clone into the memo or a site result. `false`
-    /// means the caller must keep an unknown instead of the value.
     pub(super) fn charge_out(&self, n: usize) -> bool {
         let left = self.out_left.get();
         if n > left {
@@ -224,8 +213,6 @@ impl<'a, 's> Engine<'a, 's> {
         self.out_left.set(left - n);
         true
     }
-
-    // ---- sites ----
 
     pub(super) fn begin(&mut self) {
         self.site_steps = if self.file_steps > 0 {
@@ -249,7 +236,6 @@ impl<'a, 's> Engine<'a, 's> {
         self.total_steps = self.total_steps.saturating_add(used as u64);
     }
 
-    /// The value of the expression `e` of a site.
     pub(super) fn site(&mut self, e: &'a Expression<'a>) -> Option<V<'a>> {
         self.begin();
         let budget = self.site_steps;
@@ -258,7 +244,6 @@ impl<'a, 's> Engine<'a, 's> {
         Some(v)
     }
 
-    /// The value of a spread argument (`f(...xs)`): any element.
     pub(super) fn site_spread(&mut self, e: &'a Expression<'a>) -> Option<V<'a>> {
         self.begin();
         let budget = self.site_steps;
@@ -268,7 +253,6 @@ impl<'a, 's> Engine<'a, 's> {
         Some(v)
     }
 
-    /// The value of a `new X(...)` site.
     pub(super) fn site_new(&mut self, n: &'a NewExpression<'a>) -> Option<V<'a>> {
         self.begin();
         let budget = self.site_steps;
@@ -277,8 +261,6 @@ impl<'a, 's> Engine<'a, 's> {
         Some(v)
     }
 
-    /// The result of calling the file's function `f` with `args`, as a site of
-    /// its own.
     pub(super) fn site_inline(&mut self, f: FnRef<'a>, args: &Args<'a>) -> V<'a> {
         self.begin();
         let budget = self.site_steps;
@@ -287,9 +269,6 @@ impl<'a, 's> Engine<'a, 's> {
         v
     }
 
-    /// The value of the expression node `k`, as a site of its own
-    /// ([`super::anchors`]: the expressions a path is built with). `None`
-    /// for other kinds of nodes.
     pub(super) fn site_node(&mut self, k: AstKind<'a>) -> Option<V<'a>> {
         self.begin();
         let budget = self.site_steps;
@@ -339,29 +318,21 @@ impl<'a, 's> Engine<'a, 's> {
         self.guess.take()
     }
 
-    /// Where the load evaluated last searches from ([`Engine::site_load`]); the
-    /// file for any other site.
     pub(super) fn take_from(&mut self) -> EnvFrom {
         self.asked_from.take().unwrap_or_default()
     }
 
-    /// The step budget of the site being evaluated.
     pub(super) fn budget(&self) -> u32 {
         self.site_steps
     }
 
-    /// Evaluation steps used so far (of the file budget).
     pub(super) fn steps_used(&self) -> u32 {
         FILE_STEPS - self.file_steps
     }
 
-    /// Total evaluation steps spent across all sites in this file, including
-    /// sites evaluated after `file_steps` reached zero.
     pub(super) fn total_steps(&self) -> u64 {
         self.total_steps
     }
-
-    // ---- helpers ----
 
     pub(super) fn tick(&mut self) -> bool {
         if self.site_steps == 0 {
@@ -381,7 +352,6 @@ impl<'a, 's> Engine<'a, 's> {
         }
     }
 
-    /// Cleaned source text of `span`.
     pub(super) fn text(&self, span: Span) -> String {
         origin::clean(
             self.src
@@ -394,8 +364,6 @@ impl<'a, 's> Engine<'a, 's> {
         V::unknown(tag, payload, &self.text(span))
     }
 
-    /// An unknown derived from the leaf `j` (a property of it, a method
-    /// result): it keeps the origin of `j`'s unknown parts.
     pub(super) fn derived(&mut self, j: &JsVal, span: Span) -> V<'a> {
         if let Some(v) = self.sym_derived(j, span) {
             return v;
@@ -415,12 +383,10 @@ impl<'a, 's> Engine<'a, 's> {
         V::Js(JsVal::Unknown(origin::derive(&rs.join(" "), &text)))
     }
 
-    /// The result of calling the unknown function value `j`.
     fn derived_call(&mut self, j: &JsVal, span: Span) -> V<'a> {
         if let JsVal::Unknown(r) = j
             && let Some(v) = super::env::call_of_arg(r)
         {
-            // A helper summary: calling an argument.
             return v;
         }
         match j {
@@ -437,7 +403,6 @@ impl<'a, 's> Engine<'a, 's> {
         }
     }
 
-    /// The parent of `id`, skipping parentheses and TypeScript value wrappers.
     pub(super) fn parent(&self, mut id: NodeId) -> (NodeId, AstKind<'a>) {
         loop {
             let p = self.nodes.parent_id(id);
@@ -456,8 +421,6 @@ impl<'a, 's> Engine<'a, 's> {
             }
         }
     }
-
-    // ---- expressions ----
 
     pub(super) fn eval(&mut self, e: &'a Expression<'a>) -> V<'a> {
         if !self.tick() || self.depth >= MAX_DEPTH {
@@ -479,21 +442,43 @@ impl<'a, 's> Engine<'a, 's> {
             Expression::NumericLiteral(n) => {
                 let txt = self.src.get(n.span.start as usize..n.span.end as usize);
                 match txt {
-                    // Decimal digits are their own text (`010` is octal in sloppy code).
                     Some(t)
                         if t.len() <= 15
                             && t.bytes().all(|b| b.is_ascii_digit())
                             && (t.len() == 1 || !t.starts_with('0')) =>
                     {
-                        V::str(t)
+                        if self.module_mode {
+                            V::num(t)
+                        } else {
+                            V::str(t)
+                        }
                     }
                     _ => self.unk(Tag::Unknown, "", n.span),
                 }
             }
-            Expression::BooleanLiteral(_) => V::scalar(),
+            Expression::BooleanLiteral(b) => {
+                if self.module_mode {
+                    V::bool(b.value)
+                } else {
+                    V::scalar()
+                }
+            }
             Expression::NullLiteral(_) => V::Void,
             Expression::BigIntLiteral(b) => self.unk(Tag::Unknown, "", b.span),
-            Expression::RegExpLiteral(r) => self.unk(Tag::Unknown, "", r.span),
+            Expression::RegExpLiteral(r) => {
+                if !self.module_mode {
+                    self.unk(Tag::Unknown, "", r.span)
+                } else {
+                    let txt = self.src.get(r.span.start as usize..r.span.end as usize);
+                    match txt.and_then(|t| {
+                        let p = t.rfind('/')?;
+                        (p > 0 && t.starts_with('/')).then(|| (&t[1..p], &t[p + 1..]))
+                    }) {
+                        Some((source, flags)) => V::regex(source, flags),
+                        None => self.unk(Tag::Unknown, "", r.span),
+                    }
+                }
+            }
             Expression::Identifier(id) => self.ident(id),
             Expression::ParenthesizedExpression(p) => self.eval(&p.expression),
             Expression::TSAsExpression(x) => self.eval(&x.expression),
@@ -501,7 +486,6 @@ impl<'a, 's> Engine<'a, 's> {
             Expression::TSNonNullExpression(x) => self.eval(&x.expression),
             Expression::TSTypeAssertion(x) => self.eval(&x.expression),
             Expression::TSInstantiationExpression(x) => self.eval(&x.expression),
-            // A promise and its settled value are not distinguished.
             Expression::AwaitExpression(a) => self.eval(&a.argument),
             Expression::SequenceExpression(s) => match s.expressions.last() {
                 Some(last) => self.eval(last),
@@ -515,14 +499,33 @@ impl<'a, 's> Engine<'a, 's> {
             Expression::LogicalExpression(l) => {
                 let left = self.eval(&l.left);
                 match l.operator {
-                    // `a && b`: `b`, or `a` when it is falsy. The falsy value matters:
-                    // `(cond && x) || y` must still see `y`, and `` `f${s && '-' + s}` `` is
-                    // `f` for an empty `s`.
                     LogicalOperator::And => {
                         let right = self.eval(&l.right);
                         match falsy_part(&left) {
                             Some(f) => join([right, f]),
                             None => right,
+                        }
+                    }
+                    LogicalOperator::Coalesce if self.module_mode => {
+                        let right = self.eval(&l.right);
+                        let mut keep = Vec::new();
+                        let mut maybe_null = false;
+                        for leaf in left.into_leaves() {
+                            match leaf {
+                                V::Void => maybe_null = true,
+                                V::Alts(_) => {}
+                                V::Js(JsVal::Unknown(_)) | V::Import(_) => {
+                                    maybe_null = true;
+                                    keep.push(leaf);
+                                }
+                                other => keep.push(other),
+                            }
+                        }
+                        if maybe_null || keep.is_empty() {
+                            keep.push(right);
+                            join(keep)
+                        } else {
+                            join(keep)
                         }
                     }
                     LogicalOperator::Or | LogicalOperator::Coalesce => {
@@ -564,16 +567,13 @@ impl<'a, 's> Engine<'a, 's> {
             Expression::FunctionExpression(f) => V::Func(FnRef::Function(f)),
             Expression::CallExpression(c) => self.call(c),
             Expression::NewExpression(n) => self.new_expr(n),
-            Expression::ChainExpression(c) => {
-                // `a?.b`: the value, or `undefined` (never a path).
-                match &c.expression {
-                    ChainElement::CallExpression(call) => self.call(call),
-                    ChainElement::TSNonNullExpression(x) => self.eval(&x.expression),
-                    ChainElement::StaticMemberExpression(m) => self.static_member(m),
-                    ChainElement::ComputedMemberExpression(m) => self.computed_member(m),
-                    ChainElement::PrivateFieldExpression(m) => self.private_member(m),
-                }
-            }
+            Expression::ChainExpression(c) => match &c.expression {
+                ChainElement::CallExpression(call) => self.call(call),
+                ChainElement::TSNonNullExpression(x) => self.eval(&x.expression),
+                ChainElement::StaticMemberExpression(m) => self.static_member(m),
+                ChainElement::ComputedMemberExpression(m) => self.computed_member(m),
+                ChainElement::PrivateFieldExpression(m) => self.private_member(m),
+            },
             Expression::StaticMemberExpression(m) => self.static_member(m),
             Expression::ComputedMemberExpression(m) => self.computed_member(m),
             Expression::PrivateFieldExpression(m) => self.private_member(m),
@@ -596,7 +596,10 @@ impl<'a, 's> Engine<'a, 's> {
             Expression::ImportExpression(i) => {
                 let m = self.eval(&i.source);
                 match &m {
-                    V::Js(JsVal::Str(Value::Str(s))) => self.module_value(s),
+                    V::Js(JsVal::Str(Value::Str(s))) => {
+                        let s = s.clone();
+                        self.module_import(&s, ModuleKind::Namespace, i.span)
+                    }
                     _ => match self.sym_require(&m, i.span) {
                         Some(x) => x,
                         None => self.unk(Tag::Unknown, "", i.span),
@@ -668,15 +671,15 @@ impl<'a, 's> Engine<'a, 's> {
         acc.unwrap_or_else(|| V::str(""))
     }
 
-    /// A leaf as a `+` operand. `None`: a value that is never part of a path.
     fn operand(&self, l: &V<'a>, left: bool, span: Span) -> Option<JsVal> {
         let reason = || origin::mark(Tag::Unknown, "", &self.text(span));
         Some(match l {
-            // A number or boolean becomes its text.
+            V::Num(n) => JsVal::Str(Value::Str(n.to_string())),
+            V::Bool(b) => JsVal::Str(Value::Str(b.to_string())),
             l if l.is_scalar() => JsVal::Unknown(reason()),
+            V::Regex(..) => return None,
             V::Js(j) if left => {
                 let j = match (j, self.file_name) {
-                    // `${import.meta.url}/../x`
                     (JsVal::FileUrl, Some(n)) => JsVal::Url(Anchor::FileDir, Value::str(n)),
                     (j, _) => j.clone(),
                 };
@@ -697,7 +700,6 @@ impl<'a, 's> Engine<'a, 's> {
         })
     }
 
-    /// `a + b` (also template literals).
     pub(super) fn concat(&mut self, a: V<'a>, b: V<'a>, span: Span) -> V<'a> {
         let (la, lb) = (a.leaves(), b.leaves());
         if la.len() * lb.len() > MAX_COMBOS {
@@ -721,9 +723,6 @@ impl<'a, 's> Engine<'a, 's> {
         join(out)
     }
 
-    /// The `+` operator: a concatenation, unless both operands can be numbers
-    /// (a numeric literal is kept as its digits, so `n + 1` would otherwise
-    /// read as `"11"`): then the result is unknown.
     fn add(&mut self, a: V<'a>, b: V<'a>, span: Span) -> V<'a> {
         let numeric = |v: &V<'a>| v.leaves().iter().any(V::maybe_number);
         if !(numeric(&a) && numeric(&b)) {
@@ -753,8 +752,6 @@ impl<'a, 's> Engine<'a, 's> {
         join(out)
     }
 
-    // ---- members ----
-
     fn static_member(&mut self, m: &'a StaticMemberExpression<'a>) -> V<'a> {
         if matches!(
             m.object.get_inner_expression(),
@@ -783,19 +780,17 @@ impl<'a, 's> Engine<'a, 's> {
         self.member_by(o, k, m.span)
     }
 
-    /// `o[k]`.
     pub(super) fn member_by(&mut self, o: V<'a>, k: V<'a>, span: Span) -> V<'a> {
         if matches!(o, V::Js(JsVal::Obj(Obj::ProcessEnv)))
             && let Some(v) = super::env::env_of_args(&k)
         {
-            // A helper summary: `process.env[<argument>]`.
             return v;
         }
         let mut out = Vec::new();
         for key in k.leaves() {
             match key {
                 V::Js(JsVal::Str(Value::Str(name))) => out.push(self.member(o.clone(), name, span)),
-                // `o[undefined]`, `o[null]`: the properties of those names.
+                V::Num(n) => out.push(self.member(o.clone(), n, span)),
                 V::Void => {
                     out.push(self.member(o.clone(), "undefined", span));
                     out.push(self.member(o.clone(), "null", span));
@@ -809,7 +804,6 @@ impl<'a, 's> Engine<'a, 's> {
         join(out)
     }
 
-    /// `o[<unknown key>]`: any property or element.
     pub(super) fn any_member(&mut self, o: V<'a>, span: Span) -> V<'a> {
         let leaves = o.into_leaves();
         let mut out = Vec::with_capacity(leaves.len());
@@ -817,7 +811,7 @@ impl<'a, 's> Engine<'a, 's> {
             out.push(match l {
                 V::Object(obj) => {
                     let v = obj.values().shared();
-                    if any_written(&obj, &self.facts()) {
+                    if !self.module_mode && any_written(&obj, &self.facts()) {
                         join([
                             v,
                             V::unknown(Tag::Unknown, "", "property written elsewhere"),
@@ -844,7 +838,6 @@ impl<'a, 's> Engine<'a, 's> {
         join(out)
     }
 
-    /// `o.name`.
     pub(super) fn member(&mut self, o: V<'a>, name: &str, span: Span) -> V<'a> {
         let leaves = o.into_leaves();
         let mut out = Vec::with_capacity(leaves.len());
@@ -856,7 +849,6 @@ impl<'a, 's> Engine<'a, 's> {
 
     fn env(&self, name: &str) -> V<'a> {
         match name {
-            // The temporary directory by convention.
             "TMPDIR" | "TMP" | "TEMP" | "RUNNER_TEMP" => {
                 V::Js(JsVal::Path(Anchor::Tmp, Value::str("")))
             }
@@ -884,13 +876,10 @@ impl<'a, 's> Engine<'a, 's> {
             }
             V::Js(JsVal::FileUrl) if name == "href" => V::Js(JsVal::FileUrl),
             V::Js(JsVal::FileUrl) if name == "pathname" => V::Js(self.scope().this_file()),
-            // The URL of a file next to a resolved module, as a string or as its path.
             V::Js(JsVal::Resolved(m, p)) if matches!(name, "pathname" | "href") => {
                 V::Js(JsVal::Resolved(m, p))
             }
             V::Js(j @ JsVal::Unknown(_)) => self.derived_member(&j, name, span),
-            // `length` of a string or path is a number; anything else of a string-like
-            // value (a character, a part of a URL object) is a string derived from it.
             V::Js(JsVal::Str(_) | JsVal::Path(..) | JsVal::File | JsVal::Resolved(..))
                 if name == "length" =>
             {
@@ -907,7 +896,6 @@ impl<'a, 's> Engine<'a, 's> {
             V::Builtin(Builtin::Tmp) => V::Builtin(Builtin::Tmp),
             V::Builtin(Builtin::Fs) if name == "promises" => V::Builtin(Builtin::FsPromises),
             V::Builtin(b) => V::Method(b, name.into()),
-            // `fs.realpathSync.native`
             V::Method(b, m) if name == "native" => V::Method(b, m),
             V::Method(..) | V::Func(_) | V::Loader(_) => self.unk(Tag::Unknown, "", span),
             V::Import(i) => V::Import(Rc::new(ImportRef {
@@ -918,26 +906,27 @@ impl<'a, 's> Engine<'a, 's> {
                     format!("{}.{name}", i.name).into()
                 },
             })),
+            V::Bool(_) | V::Num(_) | V::Regex(..) | V::NextJestFactory | V::NextJestValue(_) => {
+                self.unk(Tag::Unknown, "", span)
+            }
             V::Alts(_) => V::Void,
         }
     }
 
     pub(super) fn obj_get(&mut self, o: &ObjV<'a>, name: &str) -> V<'a> {
         let v = match o.get(name) {
-            // Cross-file facts only: the per-file pass keeps joining the open value.
             Some(v) if self.sym.is_some() && o.is_exact(name) => {
                 join(std::iter::once(v.clone()).chain(o.late.clone()))
             }
             Some(v) => join(std::iter::once(v.clone()).chain(o.open.clone())),
             None if o.map && name == "size" => V::scalar(),
-            // Some other property may hold the open value; this one may also be missing.
             None => match &o.open {
                 Some(open) => join([open.clone(), V::Void]),
                 None => V::Void,
             },
         }
         .shared();
-        if written(o, name, &self.facts()) {
+        if !self.module_mode && written(o, name, &self.facts()) {
             join([
                 v,
                 V::unknown(Tag::Unknown, "", "property written elsewhere"),
@@ -948,21 +937,19 @@ impl<'a, 's> Engine<'a, 's> {
     }
 
     fn arr_at(&mut self, a: &ArrV<'a>, i: usize) -> V<'a> {
-        // Reordered somewhere in the file (`xs.sort()` on an alias): any element.
-        let at = if a.trust == Trust::Shared && self.facts().array_reorder() {
+        let at = if !self.module_mode && a.trust == Trust::Shared && self.facts().array_reorder() {
             a.elems.to_vec()
         } else {
             a.elems.get(i).cloned().into_iter().collect()
         };
         let v = join(at.into_iter().chain(a.rest.clone())).shared();
-        if a.trust == Trust::Shared && self.facts().array_mutation() {
+        if !self.module_mode && a.trust == Trust::Shared && self.facts().array_mutation() {
             join([v, V::unknown(Tag::Unknown, "", "array modified elsewhere")])
         } else {
             v
         }
     }
 
-    /// Any element of an iterable.
     pub(super) fn elements(&mut self, v: V<'a>, span: Span) -> V<'a> {
         let leaves = v.into_leaves();
         let mut out = Vec::with_capacity(leaves.len());
@@ -970,7 +957,10 @@ impl<'a, 's> Engine<'a, 's> {
             out.push(match l {
                 V::Array(a) => {
                     let v = a.elements().shared();
-                    if a.trust == Trust::Shared && self.facts().array_mutation() {
+                    if !self.module_mode
+                        && a.trust == Trust::Shared
+                        && self.facts().array_mutation()
+                    {
                         join([v, V::unknown(Tag::Unknown, "", "array modified elsewhere")])
                     } else {
                         v
@@ -989,7 +979,6 @@ impl<'a, 's> Engine<'a, 's> {
         join(out)
     }
 
-    /// Any key of an object (`for…in`, `Object.keys`).
     fn keys(&mut self, v: V<'a>, span: Span) -> V<'a> {
         let leaves = v.into_leaves();
         let mut out = Vec::new();
@@ -1008,8 +997,6 @@ impl<'a, 's> Engine<'a, 's> {
         }
         join(out)
     }
-
-    // ---- literals ----
 
     fn prop_key(&mut self, key: &'a PropertyKey<'a>, computed: bool) -> Option<String> {
         match key {
@@ -1049,11 +1036,8 @@ impl<'a, 's> Engine<'a, 's> {
                     let key = self.prop_key(&p.key, p.computed);
                     let val = match p.kind {
                         PropertyKind::Init => self.eval(&p.value),
-                        // An accessor computes its value.
                         PropertyKind::Get | PropertyKind::Set => self.unk(Tag::Unknown, "", p.span),
                     };
-                    // A setter that uses `this` can write any property on an assignment
-                    // to its own; `__proto__: base` inherits every property of `base`.
                     let setter = p.kind == PropertyKind::Set
                         && matches!(&p.value, Expression::FunctionExpression(f)
                             if self.facts().uses_this(f.span.start));
@@ -1067,9 +1051,6 @@ impl<'a, 's> Engine<'a, 's> {
                     match key {
                         Some(k) => {
                             obj.set(&k, val, false);
-                            // Written by name after every spread so far: the spreads'
-                            // unknown properties do not reach it (cross-file facts
-                            // only: the per-file pass does not track it).
                             if self.sym.is_some()
                                 && p.kind == PropertyKind::Init
                                 && !setter
@@ -1099,7 +1080,7 @@ impl<'a, 's> Engine<'a, 's> {
                                 if let Some(op) = &src.open {
                                     obj.widen(op.clone());
                                 }
-                                if any_written(&src, &self.facts()) {
+                                if !self.module_mode && any_written(&src, &self.facts()) {
                                     obj.widen(V::unknown(
                                         Tag::Unknown,
                                         "",
@@ -1132,17 +1113,23 @@ impl<'a, 's> Engine<'a, 's> {
             match el {
                 ArrayExpressionElement::SpreadElement(s) => {
                     let v = self.eval(&s.argument);
-                    match &v {
-                        V::Array(src)
-                            if src.rest.is_none()
-                                && arr.rest.is_none()
-                                && src.trust != Trust::Shared =>
-                        {
-                            arr.elems.extend(src.elems.iter().cloned());
-                        }
-                        _ => {
-                            let els = self.elements(v, s.span);
-                            arr.add(els);
+                    if self.module_mode {
+                        let mut out = Vec::new();
+                        self.spread_array_value(&mut out, v, s.span);
+                        arr.elems.extend(out);
+                    } else {
+                        match &v {
+                            V::Array(src)
+                                if src.rest.is_none()
+                                    && arr.rest.is_none()
+                                    && src.trust != Trust::Shared =>
+                            {
+                                arr.elems.extend(src.elems.iter().cloned());
+                            }
+                            _ => {
+                                let els = self.elements(v, s.span);
+                                arr.add(els);
+                            }
                         }
                     }
                 }
@@ -1163,11 +1150,7 @@ impl<'a, 's> Engine<'a, 's> {
         V::Array(Rc::new(arr))
     }
 
-    // ---- bindings ----
-
-    /// The value of a binding: the join of all its definitions.
     pub(super) fn symbol(&mut self, sym: SymbolId) -> V<'a> {
-        // A parameter of the call being inlined.
         if let Some(frame) = self.frames.last()
             && let Some((_, v)) = frame.iter().find(|(s, _)| *s == sym)
         {
@@ -1180,7 +1163,6 @@ impl<'a, 's> Engine<'a, 's> {
             {
                 return v;
             }
-            // Reassigned in the body: also every assigned value.
             let (mut vals, plus) = self.writes(sym);
             vals.push(v);
             return self.with_plus(join(vals), plus);
@@ -1207,9 +1189,6 @@ impl<'a, 's> Engine<'a, 's> {
         let outer_low = std::mem::replace(&mut self.lowest_hit, usize::MAX);
         let outer_used = std::mem::replace(&mut self.frame_used, false);
         let mut v = self.definitions(sym);
-        // A definition that refers to the binding itself (`dir = resolve(dir)`):
-        // evaluate again with the previous result until it is stable; otherwise
-        // widen.
         let mut pass = 1;
         while self.lowest_hit <= k && pass < MAX_PASSES {
             self.busy[k].partial = v.clone();
@@ -1220,9 +1199,6 @@ impl<'a, 's> Engine<'a, 's> {
             }
             v = next;
             if pass == MAX_PASSES {
-                // In symbolic mode, a binding that keeps reading deeper into the same
-                // values (a function that walks a structure by calling itself) is
-                // everything those reads can reach.
                 v = match self.sym_widen(sym, k, &v) {
                     Some(w) => w,
                     None => {
@@ -1233,18 +1209,17 @@ impl<'a, 's> Engine<'a, 's> {
             }
         }
         self.busy.truncate(k);
-        // Containers: trusted only as far as the uses of the binding allow.
         if v.has_container() {
             v = if self.literal_binding(sym) {
                 self.stabilize(sym, v)
+            } else if self.module_mode {
+                v
             } else {
                 v.shared()
             };
         }
         let low = self.lowest_hit;
         let used = self.frame_used;
-        // Memoize unless the value depends on an outer binding still being evaluated or
-        // on the parameters of an inlined call.
         if low >= k && !used && self.site_steps > 0 {
             if self.charge_out(v.retained_bytes()) {
                 self.memo.insert(sym, v.clone());
@@ -1262,15 +1237,12 @@ impl<'a, 's> Engine<'a, 's> {
         v
     }
 
-    /// Sets the value handed to definitions that refer to the binding at
-    /// position `k` of the bindings being evaluated.
     pub(super) fn busy_partial(&mut self, k: usize, v: V<'a>) {
         if let Some(b) = self.busy.get_mut(k) {
             b.partial = v;
         }
     }
 
-    /// The join of the definitions of `sym` (one evaluation, no fixpoint).
     pub(super) fn definitions_of(&mut self, sym: SymbolId) -> V<'a> {
         self.definitions(sym)
     }
@@ -1280,7 +1252,6 @@ impl<'a, 's> Engine<'a, 's> {
         let mut vals = Vec::new();
         let mut decls: Vec<NodeId> = scoping.symbol_declarations(sym).take(9).collect();
         if decls.len() > 8 {
-            // Too many redeclarations to join: one of them is not known.
             decls.truncate(8);
             vals.push(V::unknown(
                 Tag::Unknown,
@@ -1296,14 +1267,11 @@ impl<'a, 's> Engine<'a, 's> {
         self.with_plus(join(vals), plus)
     }
 
-    /// `x += e`: any of the other values, optionally followed by something
-    /// derived from `e`.
     fn with_plus(&mut self, base: V<'a>, plus: Vec<&'a Expression<'a>>) -> V<'a> {
         if plus.is_empty() {
             return base;
         }
         let mut out = vec![base.clone()];
-        // A value that may be a number is added to, not appended to (`n += 1`).
         let (numbers, strings): (Vec<V<'a>>, Vec<V<'a>>) =
             base.into_leaves().into_iter().partition(V::maybe_number);
         let strings = join(strings);
@@ -1329,8 +1297,6 @@ impl<'a, 's> Engine<'a, 's> {
         join(out)
     }
 
-    /// The values assigned to `sym` after its declaration, and the operands of
-    /// `+=`.
     fn writes(&mut self, sym: SymbolId) -> (Vec<V<'a>>, Vec<&'a Expression<'a>>) {
         let scoping = self.scoping;
         let mut vals = Vec::new();
@@ -1372,7 +1338,6 @@ impl<'a, 's> Engine<'a, 's> {
         (vals, plus)
     }
 
-    /// The value `sym` gets from the declaration node `decl`.
     fn declared(&mut self, sym: SymbolId, decl: NodeId) -> V<'a> {
         let name = origin::clean(self.scoping.symbol_name(sym));
         match self.nodes.kind(decl) {
@@ -1403,10 +1368,6 @@ impl<'a, 's> Engine<'a, 's> {
             AstKind::FormalParameter(p) => self.param(p, decl, sym),
             AstKind::Function(f) => {
                 if f.body.is_some() {
-                    // In sloppy code a function declared in a block is also a `var` of the
-                    // enclosing function, shared with the declarations of that name in
-                    // other blocks: which one a call outside the block reaches is not
-                    // known here.
                     let nested = !matches!(
                         self.nodes.parent_kind(decl),
                         AstKind::Program(_)
@@ -1428,25 +1389,23 @@ impl<'a, 's> Engine<'a, 's> {
                         V::Func(FnRef::Function(f))
                     }
                 } else if f.declare {
-                    // `declare function`: defined somewhere else.
                     V::unknown(Tag::Unknown, "", &name)
                 } else {
-                    // An overload signature: the implementation is another declaration.
                     V::Void
                 }
             }
-            AstKind::ImportDefaultSpecifier(_) => match self.import_source(decl) {
-                Some(m) => match self.module_value(m) {
-                    V::Import(i) => V::Import(Rc::new(ImportRef {
-                        module: i.module.clone(),
-                        name: "default".into(),
-                    })),
-                    v => v,
-                },
+            AstKind::ImportDefaultSpecifier(s) => match self.import_source(decl) {
+                Some(m) => {
+                    let m = m.to_owned();
+                    self.module_import(&m, ModuleKind::Default, s.span)
+                }
                 None => V::unknown(Tag::Unknown, "", &name),
             },
-            AstKind::ImportNamespaceSpecifier(_) => match self.import_source(decl) {
-                Some(m) => self.module_value(m),
+            AstKind::ImportNamespaceSpecifier(s) => match self.import_source(decl) {
+                Some(m) => {
+                    let m = m.to_owned();
+                    self.module_import(&m, ModuleKind::Namespace, s.span)
+                }
                 None => V::unknown(Tag::Unknown, "", &name),
             },
             AstKind::ImportSpecifier(s) => {
@@ -1457,17 +1416,12 @@ impl<'a, 's> Engine<'a, 's> {
                 };
                 match (self.import_source(decl), imported) {
                     (Some(m), Some(n)) if s.import_kind == ImportOrExportKind::Value => {
-                        let module = self.module_value(m);
+                        let m = m.to_owned();
                         if n == "default" {
-                            match module {
-                                V::Import(i) => V::Import(Rc::new(ImportRef {
-                                    module: i.module.clone(),
-                                    name: "default".into(),
-                                })),
-                                v => v,
-                            }
+                            self.module_import(&m, ModuleKind::Default, s.span)
                         } else {
-                            self.member(module, n, s.span)
+                            let n = n.to_owned();
+                            self.module_import(&m, ModuleKind::Named(&n), s.span)
                         }
                     }
                     _ => V::unknown(Tag::Unknown, "", &name),
@@ -1476,7 +1430,10 @@ impl<'a, 's> Engine<'a, 's> {
             AstKind::TSImportEqualsDeclaration(d) => match &d.module_reference {
                 TSModuleReference::ExternalModuleReference(r) => {
                     match r.expression.value.as_str() {
-                        Some(m) => self.module_value(m),
+                        Some(m) => {
+                            let m = m.to_owned();
+                            self.module_import(&m, ModuleKind::Require, d.span)
+                        }
                         None => V::unknown(Tag::Unknown, "", &name),
                     }
                 }
@@ -1484,7 +1441,6 @@ impl<'a, 's> Engine<'a, 's> {
             },
             AstKind::TSEnumDeclaration(e) => {
                 let mut props = Vec::new();
-                // Numeric members also map their number back to their name (`E[1]`).
                 let mut reverse: Vec<(Rc<str>, V<'a>)> = Vec::new();
                 let mut next: Option<u64> = Some(0);
                 let mut open = None;
@@ -1512,7 +1468,6 @@ impl<'a, 's> Engine<'a, 's> {
                             _ => None,
                         },
                         Some(Expression::StringLiteral(_) | Expression::TemplateLiteral(_)) => {
-                            // A string member has no reverse mapping.
                             next = None;
                             props.push((Rc::from(key), v));
                             continue;
@@ -1524,7 +1479,6 @@ impl<'a, 's> Engine<'a, 's> {
                             reverse.push((Rc::from(n.to_string()), V::str(key)));
                             next = n.checked_add(1);
                         }
-                        // A computed number: some key maps back to this name.
                         None => {
                             open = Some(self.unk(Tag::Unknown, "", m.span));
                             next = None;
@@ -1546,8 +1500,6 @@ impl<'a, 's> Engine<'a, 's> {
         }
     }
 
-    /// The module specifier of the import declaration containing the specifier
-    /// `decl` (`None` for type-only imports).
     fn import_source(&self, decl: NodeId) -> Option<&'a str> {
         match self.nodes.parent_kind(decl) {
             AstKind::ImportDeclaration(d) if d.import_kind == ImportOrExportKind::Value => {
@@ -1557,8 +1509,6 @@ impl<'a, 's> Engine<'a, 's> {
         }
     }
 
-    /// The value of a module's namespace (for the builtin modules, the module
-    /// object).
     pub(super) fn module_value(&self, spec: &str) -> V<'a> {
         match spec.strip_prefix("node:").unwrap_or(spec) {
             "path" | "path/posix" => V::Js(JsVal::Obj(Obj::Path)),
@@ -1579,7 +1529,41 @@ impl<'a, 's> Engine<'a, 's> {
         }
     }
 
-    /// Destructures `v` with `pattern` into `out`.
+    pub(super) fn module_import(&mut self, spec: &str, kind: ModuleKind<'_>, span: Span) -> V<'a> {
+        let local = spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/');
+        if self.module_mode
+            && local
+            && let Some(host) = self.host.as_deref_mut()
+        {
+            return match host.load(spec) {
+                Ok(m) => {
+                    let v = match kind {
+                        ModuleKind::Require => m.require_value(),
+                        ModuleKind::Namespace => m.namespace(),
+                        ModuleKind::Default => m.import_default(),
+                        ModuleKind::Named(n) => m.import_named(n),
+                    };
+                    crate::extract::config::flow_from_config(&v)
+                }
+                Err(why) => V::unknown(Tag::Unknown, "", &format!("module '{spec}' ({why})")),
+            };
+        }
+        match kind {
+            ModuleKind::Require | ModuleKind::Namespace => self.module_value(spec),
+            ModuleKind::Default => match self.module_value(spec) {
+                V::Import(i) => V::Import(Rc::new(ImportRef {
+                    module: i.module.clone(),
+                    name: "default".into(),
+                })),
+                v => v,
+            },
+            ModuleKind::Named(n) => {
+                let module = self.module_value(spec);
+                self.member(module, n, span)
+            }
+        }
+    }
+
     fn destructure(
         &mut self,
         pattern: &'a BindingPattern<'a>,
@@ -1604,7 +1588,6 @@ impl<'a, 's> Engine<'a, 's> {
                     self.destructure(&p.value, sub, out);
                 }
                 if let Some(r) = &o.rest {
-                    // The remaining properties: a subset of the object.
                     self.destructure(&r.argument, v, out);
                 }
             }
@@ -1627,7 +1610,6 @@ impl<'a, 's> Engine<'a, 's> {
         }
     }
 
-    /// The part of `v` that `pattern` binds to `sym`.
     fn pick(&mut self, pattern: &'a BindingPattern<'a>, v: V<'a>, sym: SymbolId) -> V<'a> {
         if let BindingPattern::BindingIdentifier(_) = pattern {
             return v;
@@ -1644,7 +1626,6 @@ impl<'a, 's> Engine<'a, 's> {
         }
     }
 
-    /// `v`, or the default `init` where `v` may be `undefined`.
     fn with_default(&mut self, v: V<'a>, init: &'a Expression<'a>) -> V<'a> {
         let mut out = Vec::new();
         let mut need = false;
@@ -1664,11 +1645,6 @@ impl<'a, 's> Engine<'a, 's> {
         join(out)
     }
 
-    // ---- parameters ----
-
-    /// The value of the parameter `p` (declaration node `decl`) outside an
-    /// inlined call: the join of the arguments at every call the analysis
-    /// sees, plus an unknown with origin `Param` when there can be others.
     fn param(&mut self, p: &'a FormalParameter<'a>, decl: NodeId, sym: SymbolId) -> V<'a> {
         let name = origin::clean(self.scoping.symbol_name(sym));
         let list = self.nodes.parent_id(decl);
@@ -1682,8 +1658,6 @@ impl<'a, 's> Engine<'a, 's> {
             return V::unknown(Tag::Unknown, "", &name);
         };
         let reach = self.reach(f, fn_id);
-        // The call sites are other activations: the frames of inlined calls do not
-        // apply.
         let frames = std::mem::take(&mut self.frames);
         let mut vals = Vec::new();
         match &*reach {
@@ -1717,14 +1691,11 @@ impl<'a, 's> Engine<'a, 's> {
             v = self.with_default(v, init);
         }
         if self.facts().uses_arguments(f.span().start) {
-            // `arguments[i] = x` aliases the parameter.
             v = join([v, V::unknown(Tag::Unknown, "", &name)]);
         }
-        // A parameter is an alias of whatever the callers pass.
         self.pick(&p.pattern, v.shared(), sym)
     }
 
-    /// How the function `f` (node `fn_id`) can be called.
     pub(super) fn reach(&mut self, f: FnRef<'a>, fn_id: NodeId) -> Rc<Reach<'a>> {
         let key = f.span().start;
         if let Some(r) = self.reach.get(&key) {
@@ -1774,7 +1745,6 @@ impl<'a, 's> Engine<'a, 's> {
                     );
                 }
                 AstKind::AssignmentExpression(a) => {
-                    // `name = function () {}`
                     let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left else {
                         return Reach::Unseen {
                             name: self.text(a.left.span()).into(),
@@ -1793,8 +1763,6 @@ impl<'a, 's> Engine<'a, 's> {
                 AstKind::CallExpression(c) => {
                     let fspan = f.span();
                     if c.callee.get_inner_expression().span() == fspan {
-                        // An immediately invoked function. Its own name can call it again
-                        // with other arguments.
                         let recursive = symbols
                             .iter()
                             .any(|s| scoping.get_resolved_references(*s).next().is_some());
@@ -1828,8 +1796,6 @@ impl<'a, 's> Engine<'a, 's> {
                     };
                 }
                 _ if symbols.is_empty() => return Reach::Unseen { name },
-                // A named function expression used as a value: its own name only sees the
-                // recursive calls.
                 _ => exported = true,
             }
         }
@@ -1859,9 +1825,6 @@ impl<'a, 's> Engine<'a, 's> {
                 }
             }
         }
-        // A function nothing in the file refers to is still reachable where top-level
-        // declarations are globals (classic scripts): no call site bounds its
-        // parameters.
         if calls.is_empty() {
             escapes = true;
         }
@@ -1872,8 +1835,6 @@ impl<'a, 's> Engine<'a, 's> {
         }
     }
 
-    /// The value the callee of `call` passes as parameter `param` of its
-    /// callback argument number `arg`.
     fn callback_param(
         &mut self,
         call: &'a CallExpression<'a>,
@@ -1905,12 +1866,9 @@ impl<'a, 's> Engine<'a, 's> {
                 match (method, arg, param) {
                     (_, 0, 0) if iterates => {
                         let recv = self.eval(&m.object);
-                        // Only an array has these methods: a string or a plain object
-                        // in the receiver's place has no elements to hand out.
                         let recv = self.sym_as_array(recv, m.object.span());
                         self.elements(recv, m.object.span())
                     }
-                    // The index.
                     (_, 0, 1) if iterates => V::unknown(Tag::Listing, "", name),
                     (_, 0, 2) if iterates => self.eval(&m.object),
                     ("reduce" | "reduceRight", 0, 1) => {
@@ -1925,7 +1883,6 @@ impl<'a, 's> Engine<'a, 's> {
                     _ => unseen(self),
                 }
             }
-            // `describe.each(table)(title, (a, b) => ...)`
             Expression::CallExpression(inner)
                 if matches!(
                     inner.callee.get_inner_expression(),
@@ -1941,13 +1898,10 @@ impl<'a, 's> Engine<'a, 's> {
                 for row in rows.into_leaves() {
                     match row {
                         V::Array(_) => out.push(self.member(row, &param.to_string(), inner.span)),
-                        // A row that is not known (an imported table, a call result) can be
-                        // an array: any of its elements.
                         V::Js(j @ JsVal::Unknown(_)) => out.push(self.derived(&j, inner.span)),
                         V::Import(_) | V::Builtin(_) | V::Method(..) => {
                             out.push(self.elements(row, inner.span))
                         }
-                        // A row that is not an array is the only argument.
                         other if param == 0 => out.push(other),
                         _ => out.push(V::Void),
                     }
@@ -1957,8 +1911,6 @@ impl<'a, 's> Engine<'a, 's> {
             _ => unseen(self),
         }
     }
-
-    // ---- calls ----
 
     pub(super) fn args(&mut self, args: &'a [Argument<'a>]) -> Args<'a> {
         let mut out = Args {
@@ -2026,7 +1978,6 @@ impl<'a, 's> Engine<'a, 's> {
         }
     }
 
-    /// Calls the value `f`.
     pub(super) fn call_value(&mut self, f: V<'a>, args: &'a [Argument<'a>], span: Span) -> V<'a> {
         let leaves = f.into_leaves();
         let mut out = Vec::with_capacity(leaves.len());
@@ -2043,21 +1994,20 @@ impl<'a, 's> Engine<'a, 's> {
                 V::Js(JsVal::Obj(Obj::Require)) => {
                     let a = self.args(args);
                     match a.get(0) {
-                        V::Js(JsVal::Str(Value::Str(m))) => self.module_value(&m),
+                        V::Js(JsVal::Str(Value::Str(m))) => {
+                            self.module_import(&m, ModuleKind::Require, span)
+                        }
                         v => match self.sym_require(&v, span) {
                             Some(x) => x,
                             None => self.unk(Tag::Call, "require", span),
                         },
                     }
                 }
-                // `String(x)`
                 V::Js(JsVal::Obj(Obj::StringCtor)) => {
                     let v = self.args(args).get(0);
                     self.stringified(v, span)
                 }
                 V::Method(b, name) => self.builtin(b, &name, args, span),
-                // The module a `require` made by `createRequire(elsewhere)` loads: not a
-                // value of the file.
                 V::Loader(_) => self.unk(Tag::Call, "require", span),
                 V::Builtin(Builtin::Tmp) => V::Builtin(Builtin::Tmp),
                 V::Import(_) | V::Js(JsVal::Unknown(_)) if self.sym.is_some() => {
@@ -2069,9 +2019,22 @@ impl<'a, 's> Engine<'a, 's> {
                         },
                     }
                 }
+                V::NextJestFactory => {
+                    let a = self.args(args);
+                    let custom = self.exported_value(a.get(0), span);
+                    let wrapped = self.next_jest_config(custom, span);
+                    V::NextJestValue(Rc::new(wrapped))
+                }
+                V::NextJestValue(inner) => (*inner).clone(),
                 V::Import(i) => {
                     let a = self.args(args);
-                    self.import_call(&i.module, &i.name, &a, span)
+                    if self.module_mode
+                        && let Some(v) = self.config_import_call(&i, &a, span)
+                    {
+                        v
+                    } else {
+                        self.import_call(&i.module, &i.name, &a, span)
+                    }
                 }
                 V::Js(j @ JsVal::Unknown(_)) => self.derived_call(&j, span),
                 V::Void => V::Void,
@@ -2081,7 +2044,206 @@ impl<'a, 's> Engine<'a, 's> {
         join(out)
     }
 
-    /// The returns of a function.
+    fn config_import_call(&mut self, i: &ImportRef, a: &Args<'a>, _span: Span) -> Option<V<'a>> {
+        let member = i.name.rsplit('.').next().unwrap_or(&i.name);
+        if matches!(i.module.as_ref(), "next/jest" | "next/jest.js")
+            && matches!(i.name.as_ref(), "*" | "default" | "nextJest")
+        {
+            return Some(V::NextJestFactory);
+        }
+        match member {
+            "defineConfig" | "defineProject" | "defineWorkspace" | "defineVitestConfig"
+            | "defineJestConfig"
+                if !a.positional().is_empty() =>
+            {
+                Some(a.get(0))
+            }
+            "mergeConfig" if a.positional().len() >= 2 && !a.has_rest() => {
+                let x = a.get(0);
+                let y = a.get(1);
+                Some(self.merge_config(x, y))
+            }
+            _ => None,
+        }
+    }
+
+    fn next_jest_config(&mut self, x: V<'a>, _span: Span) -> V<'a> {
+        let x = self.exported_value(x, _span);
+        match x {
+            V::Object(o) => {
+                let mut o = (*o).clone();
+                let mut transform = ObjV {
+                    props: Vec::new(),
+                    open: None,
+                    exact: Vec::new(),
+                    late: None,
+                    trust: Trust::Fresh,
+                    map: false,
+                };
+                let resolved =
+                    match evaluator::Located::new("next/dist/build/swc/jest-transformer", false) {
+                        Some(l) => V::Js(JsVal::Resolved(l, Value::str(""))),
+                        None => V::unknown(Tag::Unknown, "", "next transformer"),
+                    };
+                transform.set(
+                    "^.+\\.(js|jsx|ts|tsx|mjs)$",
+                    V::array(vec![resolved, V::object(Vec::new(), None)], None),
+                    false,
+                );
+                if let Some(custom) = o.get("transform").cloned() {
+                    self.spread_object_value(&mut transform, custom, _span);
+                }
+                o.set("transform", V::Object(Rc::new(transform)), false);
+                let mut ignore = vec![V::str("/node_modules/"), V::str("/.next/")];
+                match o.get("testPathIgnorePatterns").cloned() {
+                    None | Some(V::Void) => {}
+                    Some(V::Array(arr)) if arr.rest.is_none() => {
+                        ignore.extend(arr.elems.iter().cloned());
+                    }
+                    Some(V::Array(arr)) => {
+                        ignore.push(arr.elements());
+                    }
+                    Some(other) => {
+                        self.spread_array_value(&mut ignore, other, _span);
+                    }
+                }
+                o.set("testPathIgnorePatterns", V::array(ignore, None), false);
+                V::Object(Rc::new(o))
+            }
+            V::Alts(vs) => join(vs.iter().map(|v| self.next_jest_config(v.clone(), _span))),
+            other => other,
+        }
+    }
+
+    fn exported_value(&mut self, v: V<'a>, span: Span) -> V<'a> {
+        let mut out = Vec::new();
+        for l in v.into_leaves() {
+            out.push(match l {
+                V::Func(f) => self.inline(f, &Args::of(Vec::new()), span),
+                other => other,
+            });
+        }
+        join(out)
+    }
+
+    fn spread_object_value(&mut self, target: &mut ObjV<'a>, v: V<'a>, _span: Span) {
+        if let V::Alts(vs) = &v {
+            let mut keys: Vec<String> = Vec::new();
+            for branch in vs.iter() {
+                if let V::Object(src) = branch {
+                    for (k, _) in &src.props {
+                        if !keys.iter().any(|x| x == &**k) {
+                            keys.push(k.to_string());
+                        }
+                    }
+                }
+            }
+            for key in keys {
+                let cur = target.get(&key).cloned().unwrap_or(V::Void);
+                let vals: Vec<V<'a>> = vs
+                    .iter()
+                    .map(|branch| match branch {
+                        V::Object(src) => src.get(&key).cloned().unwrap_or_else(|| cur.clone()),
+                        _ => cur.clone(),
+                    })
+                    .collect();
+                target.set(&key, join(vals), false);
+            }
+            for branch in vs.iter() {
+                match branch {
+                    V::Object(src) => {
+                        if let Some(op) = &src.open {
+                            target.widen(op.clone());
+                        }
+                    }
+                    V::Js(JsVal::Unknown(r)) => {
+                        target.widen(V::Js(JsVal::Unknown(r.clone())));
+                    }
+                    V::Import(i) => target.widen(V::Import(i.clone())),
+                    _ => {}
+                }
+            }
+            return;
+        }
+        for l in v.into_leaves() {
+            match l {
+                V::Object(src) => {
+                    for (k, x) in &src.props {
+                        target.set(k, x.clone(), false);
+                    }
+                    if let Some(op) = &src.open {
+                        target.widen(op.clone());
+                    }
+                }
+                V::Void => {}
+                V::Alts(_) => {}
+                other => target.widen(other),
+            }
+        }
+    }
+
+    fn spread_array_value(&mut self, out: &mut Vec<V<'a>>, v: V<'a>, span: Span) {
+        for l in v.into_leaves() {
+            match l {
+                V::Array(a) if a.rest.is_none() => out.extend(a.elems.iter().cloned()),
+                V::Array(a) => out.push(a.elements()),
+                V::Void => {}
+                V::Js(JsVal::Str(Value::Str(s))) => {
+                    out.extend(s.chars().map(|c| V::str(c.to_string())));
+                }
+                _ => out.push(self.unk(Tag::Unknown, "", span)),
+            }
+        }
+    }
+
+    fn merge_config(&mut self, a: V<'a>, b: V<'a>) -> V<'a> {
+        match (a, b) {
+            (V::Alts(xs), b) => join(xs.iter().map(|x| self.merge_config(x.clone(), b.clone()))),
+            (a, V::Alts(ys)) => join(ys.iter().map(|y| self.merge_config(a.clone(), y.clone()))),
+            (a, V::Void) => a,
+            (V::Void, b) => b,
+            (V::Object(x), V::Object(y)) => {
+                let mut x = (*x).clone();
+                for (k, v) in &y.props {
+                    let merged = match x.get(k) {
+                        Some(old) => self.merge_config(old.clone(), v.clone()),
+                        None => v.clone(),
+                    };
+                    x.set(k, merged, false);
+                }
+                if x.open.is_none() {
+                    x.open = y.open.clone();
+                }
+                V::Object(Rc::new(x))
+            }
+            (V::Array(x), V::Array(y)) => {
+                let mut els = x.elems.clone();
+                if x.rest.is_some() {
+                    els.push(x.elements());
+                }
+                if y.rest.is_none() {
+                    els.extend(y.elems.iter().cloned());
+                } else {
+                    els.push(y.elements());
+                }
+                V::array(els, None)
+            }
+            (V::Array(x), b @ V::Js(JsVal::Str(Value::Str(_)))) => {
+                let mut els = x.elems.clone();
+                els.push(b);
+                V::array(els, None)
+            }
+            (V::Object(x), u @ V::Js(JsVal::Unknown(_))) => {
+                let mut x = (*x).clone();
+                if let V::Js(JsVal::Unknown(r)) = &u {
+                    x.open = Some(V::Js(JsVal::Unknown(r.clone())));
+                }
+                join([V::Object(Rc::new(x)), u])
+            }
+            (_, b) => b,
+        }
+    }
+
     pub(super) fn fn_info(&mut self, f: FnRef<'a>) -> Rc<FnInfo<'a>> {
         let key = f.span().start;
         if let Some(i) = self.fns.get(&key) {
@@ -2114,8 +2276,6 @@ impl<'a, 's> Engine<'a, 's> {
         info
     }
 
-    /// Evaluates a call of the file's function `f` with `args`: the join of its
-    /// returns.
     pub(super) fn inline(&mut self, f: FnRef<'a>, args: &Args<'a>, span: Span) -> V<'a> {
         let key = f.span().start;
         if self.inlining.len() >= MAX_INLINE || self.inlining.contains(&key) || !self.tick() {
@@ -2132,11 +2292,7 @@ impl<'a, 's> Engine<'a, 's> {
             FnRef::Function(func) => &func.params,
             FnRef::Arrow(a) => &a.params,
         };
-        // Bind the parameters. Defaults are evaluated in the callee, where earlier
-        // parameters are already bound. Whether the callee reads its own frame says
-        // nothing about the caller's (the arguments were evaluated there).
         let outer_used = self.frame_used;
-        // `arguments[i] = x` in the body writes the parameter (sloppy code).
         let aliased = self.facts().uses_arguments(key);
         self.inlining.push(key);
         self.frames.push(Vec::new());
@@ -2149,7 +2305,6 @@ impl<'a, 's> Engine<'a, 's> {
                 v = join([v, self.unk(Tag::Unknown, "", p.span)]);
             }
             let mut bound = Vec::new();
-            // An argument is an alias of the caller's value.
             self.destructure(&p.pattern, v.shared(), &mut bound);
             if let Some(frame) = self.frames.last_mut() {
                 frame.extend(bound);
@@ -2172,12 +2327,9 @@ impl<'a, 's> Engine<'a, 's> {
         join(out)
     }
 
-    /// Applies a path builtin of the token evaluator to every combination of
-    /// argument leaves.
     pub(super) fn apply(&mut self, f: Func, args: &Args<'a>, span: Span) -> V<'a> {
         let mut vals = args.vals.clone();
         if let Some(r) = &args.rest {
-            // `path.join(dir, ...parts)`: some unknown number of further segments.
             let mut tails = Vec::new();
             for l in r.leaves() {
                 tails.push(match l {
@@ -2195,7 +2347,6 @@ impl<'a, 's> Engine<'a, 's> {
                 .leaves()
                 .iter()
                 .map(|l| match l {
-                    // `path.join(undefined)`, `path.join(3)` throw.
                     V::Void => None,
                     l if l.is_scalar() => None,
                     l => self.operand(l, true, span).map(|j| match (l, j) {
@@ -2218,11 +2369,9 @@ impl<'a, 's> Engine<'a, 's> {
             for (l, &i) in lists.iter().zip(&idx) {
                 match l.get(i) {
                     Some(Some(j)) => combo.push(j.clone()),
-                    // `path.join(undefined)` throws: no value.
                     Some(None) | None => void = true,
                 }
             }
-            // `path.basename(p, undefined)` is `path.basename(p)`.
             if void
                 && f == Func::PathBasename
                 && combo.len() == 1
@@ -2258,11 +2407,6 @@ impl<'a, 's> Engine<'a, 's> {
         join(out)
     }
 
-    /// `createRequire(filename)`: a `require` that resolves as a module at
-    /// `filename` would. For the file itself, or any file in its directory,
-    /// that is the file's own `require`; for a known path elsewhere a
-    /// [`V::Loader`]; otherwise unknown, so that nothing loaded through it
-    /// is resolved from the wrong place.
     fn create_require(&mut self, args: &Args<'a>, span: Span) -> V<'a> {
         let mut out = Vec::new();
         for l in args.get(0).into_leaves() {
@@ -2278,7 +2422,6 @@ impl<'a, 's> Engine<'a, 's> {
                         _ => self.unk(Tag::Call, "", span),
                     },
                 },
-                // `createRequire(undefined)` throws.
                 V::Void => V::Void,
                 _ => self.unk(Tag::Call, "", span),
             });
@@ -2286,12 +2429,6 @@ impl<'a, 's> Engine<'a, 's> {
         join(out)
     }
 
-    /// `require.resolve(request, options)`: with `{ paths: [p, ...] }` the
-    /// search starts at each `p` in turn instead of at the file (one
-    /// alternative per entry: the first that finds the module wins at
-    /// runtime). Node reads no other option. Options that are
-    /// not understood (not an object literal's value, an unknown spread,
-    /// entries that are not known paths) make the result unknown.
     fn resolve_with(&mut self, args: &Args<'a>, span: Span) -> V<'a> {
         if args.has_rest() {
             return self.unk(Tag::Call, "", span);
@@ -2300,16 +2437,13 @@ impl<'a, 's> Engine<'a, 's> {
         let mut out = Vec::new();
         for opts in args.get(1).into_leaves() {
             match opts {
-                // No options: from the file.
                 V::Void => {
                     out.push(self.apply(Func::Resolve, &Args::of(vec![request.clone()]), span))
                 }
-                // Node reads only `options.paths`.
                 V::Object(o) if !o.map => {
                     let paths = self.obj_get(&o, "paths");
                     for p in paths.into_leaves() {
                         match p {
-                            // `paths: undefined`: from the file.
                             V::Void => out.push(self.apply(
                                 Func::Resolve,
                                 &Args::of(vec![request.clone()]),
@@ -2326,7 +2460,6 @@ impl<'a, 's> Engine<'a, 's> {
                                                 _ => self.unk(Tag::Call, "", span),
                                             },
                                         },
-                                        // An entry that is no string throws.
                                         V::Void => V::Void,
                                         _ => self.unk(Tag::Call, "", span),
                                     });
@@ -2342,8 +2475,6 @@ impl<'a, 's> Engine<'a, 's> {
         join(out)
     }
 
-    /// `require.resolve(request)` searching from `start`
-    /// ([`evaluator::resolve_from`]), for every alternative of `request`.
     fn resolve_at(&mut self, request: &V<'a>, start: &evaluator::Start, span: Span) -> V<'a> {
         let mut out = Vec::new();
         for r in request.leaves() {
@@ -2356,7 +2487,6 @@ impl<'a, 's> Engine<'a, 's> {
                         _ => self.unk(Tag::Call, "", span),
                     },
                 },
-                // `resolve(undefined)` throws.
                 V::Void => V::Void,
                 _ => self.unk(Tag::Call, "", span),
             });
@@ -2364,27 +2494,12 @@ impl<'a, 's> Engine<'a, 's> {
         join(out)
     }
 
-    /// The path a call of a `require` function resolves (a site of the
-    /// recognizer whose callee is not the file's own `require`:
-    /// [`super::Ask::Load`]): what the call's first argument names, from
-    /// where the function searches. `req.resolve(x)` is its own value.
-    ///
-    /// A request that is exactly an environment variable (`req(process.env.X)`)
-    /// has no value here whatever function is asked, so it stays its own
-    /// value, and the place of the function is said next to it
-    /// ([`Engine::take_from`]): the file, a known directory elsewhere, or
-    /// unknown. The environment layer resolves the values the repository
-    /// assigns; only a relative one depends on the place, and with an unknown
-    /// place it resolves nothing. Any other request asked of a function for
-    /// another place is resolved there or is unknown, as the place decides.
     pub(super) fn site_load(&mut self, c: &'a CallExpression<'a>) -> Option<V<'a>> {
         self.begin();
         self.asked_from = None;
         let budget = self.site_steps;
         let v = match c.callee.get_inner_expression() {
             Expression::StaticMemberExpression(m) if m.property.name == "resolve" => {
-                // An absolute path or a builtin module is its own answer, whatever
-                // function resolves it.
                 let fixed = match c.arguments.as_slice() {
                     [_] => {
                         let a = self.args(&c.arguments);
@@ -2402,8 +2517,6 @@ impl<'a, 's> Engine<'a, 's> {
             callee => {
                 let f = self.eval(callee);
                 let a = self.args(&c.arguments);
-                // A builtin module or an absolute path is the same for every `require`
-                // function.
                 let (fixed, other): (Vec<V<'a>>, Vec<V<'a>>) = a
                     .get(0)
                     .into_leaves()
@@ -2411,7 +2524,6 @@ impl<'a, 's> Engine<'a, 's> {
                     .partition(same_everywhere);
                 let mut out = fixed;
                 let request = join(other.iter().cloned());
-                // The alternatives that are exactly an environment variable, and the rest.
                 let (named, rest): (Vec<V<'a>>, Vec<V<'a>>) = other.iter().cloned().partition(
                     |l| matches!(l, V::Js(JsVal::Unknown(r)) if super::env::exact_env(r).is_some()),
                 );
@@ -2422,7 +2534,6 @@ impl<'a, 's> Engine<'a, 's> {
                         break;
                     }
                     let place = match l {
-                        // The file's own `require`: the request, from the file.
                         V::Js(JsVal::Obj(Obj::Require)) => {
                             out.push(request.clone());
                             EnvFrom::File
@@ -2437,7 +2548,6 @@ impl<'a, 's> Engine<'a, 's> {
                                 evaluator::Start::Next(..) => EnvFrom::Unknown,
                             }
                         }
-                        // Not a function: the call throws.
                         V::Void => {
                             out.push(V::Void);
                             continue;
@@ -2454,7 +2564,6 @@ impl<'a, 's> Engine<'a, 's> {
                         }
                     };
                     if !named.is_empty() {
-                        // Functions for different places: no one place can be said.
                         from = Some(match from {
                             Some(f) if f != place => EnvFrom::Unknown,
                             _ => place,
@@ -2470,6 +2579,30 @@ impl<'a, 's> Engine<'a, 's> {
     }
 
     fn new_expr(&mut self, n: &'a NewExpression<'a>) -> V<'a> {
+        if self.module_mode
+            && let Expression::Identifier(id) = n.callee.get_inner_expression()
+            && id.name == "RegExp"
+            && id
+                .reference_id
+                .get()
+                .is_none_or(|r| !self.scoping.has_binding(r))
+        {
+            let a = self.args(&n.arguments);
+            let source = match a.get(0) {
+                V::Js(JsVal::Str(Value::Str(s))) => Some((s.clone(), String::new())),
+                V::Regex(source, flags) => Some((source.to_string(), flags.to_string())),
+                _ => None,
+            };
+            let flags = match a.vals.get(1) {
+                None | Some(V::Void) => Some(None),
+                Some(V::Js(JsVal::Str(Value::Str(f)))) => Some(Some(f.clone())),
+                _ => None,
+            };
+            return match (source, flags) {
+                (Some((source, own)), Some(flags)) => V::regex(source, flags.unwrap_or(own)),
+                _ => self.unk(Tag::Unknown, "", n.span),
+            };
+        }
         let callee = self.eval(&n.callee);
         match callee {
             V::Js(JsVal::Obj(Obj::UrlCtor)) => {
@@ -2500,9 +2633,6 @@ impl<'a, 's> Engine<'a, 's> {
                         };
                         let known =
                             matches!(&i, JsVal::Str(Value::Str(s)) if !s.starts_with("file:"));
-                        // An unknown input against a file URL: taken as a relative
-                        // reference (like an unknown segment of `path.resolve`), so the
-                        // result is something below the base's directory.
                         if let (
                             JsVal::Unknown(r),
                             Some(base @ (JsVal::FileUrl | JsVal::Url(..) | JsVal::Resolved(..))),
@@ -2529,8 +2659,6 @@ impl<'a, 's> Engine<'a, 's> {
                         a.extend(b);
                         out.push(match evaluator::url_ctor(&a, &self.scope()) {
                             Some(j) => V::Js(j),
-                            // A known input that is no file path against a base that is a
-                            // file URL (or no base): another scheme (`https:`, `data:`).
                             None if known
                                 && a.get(1).is_none_or(|b| {
                                     matches!(
@@ -2582,8 +2710,6 @@ impl<'a, 's> Engine<'a, 's> {
         }
     }
 
-    /// An object from `[key, value]` pairs (`new Map(pairs)`,
-    /// `Object.fromEntries`).
     fn entries_object(&mut self, pairs: V<'a>, span: Span, map: bool) -> V<'a> {
         let mut obj = ObjV {
             props: Vec::new(),
@@ -2593,6 +2719,37 @@ impl<'a, 's> Engine<'a, 's> {
             trust: Trust::Fresh,
             map,
         };
+        if self.module_mode {
+            let rows = self.elements(pairs, span);
+            let mut grouped: Vec<(String, Vec<V<'a>>)> = Vec::new();
+            let mut unknown_row = false;
+            for row in rows.into_leaves() {
+                match &row {
+                    V::Array(a) if a.rest.is_none() && a.elems.len() >= 2 => match &a.elems[0] {
+                        V::Js(JsVal::Str(Value::Str(k))) => {
+                            if let Some((_, vals)) = grouped.iter_mut().find(|(key, _)| key == k) {
+                                vals.push(a.elems[1].clone());
+                            } else {
+                                grouped.push((k.clone(), vec![a.elems[1].clone()]));
+                            }
+                        }
+                        _ => unknown_row = true,
+                    },
+                    V::Void => {}
+                    V::Js(j @ JsVal::Unknown(_)) => {
+                        obj.widen(self.derived(j, span));
+                    }
+                    _ => unknown_row = true,
+                }
+            }
+            for (k, vals) in grouped {
+                obj.set(&k, join(vals), false);
+            }
+            if unknown_row {
+                obj.widen(self.unk(Tag::Unknown, "", span));
+            }
+            return V::Object(Rc::new(obj));
+        }
         let rows = self.elements(pairs, span);
         for row in rows.into_leaves() {
             match &row {
@@ -2608,11 +2765,7 @@ impl<'a, 's> Engine<'a, 's> {
         V::Object(Rc::new(obj))
     }
 
-    // ---- methods ----
-
     fn method(&mut self, recv: V<'a>, name: &str, args: &'a [Argument<'a>], span: Span) -> V<'a> {
-        // Promises are their settled values: `p.then(f)` is `f(p)`, `p.catch(f)` is `p`
-        // or what the handler returns, `p.finally(f)` is `p`.
         match name {
             "then" | "catch" => {
                 let Some(cb) = args.first().and_then(|a| a.as_expression()) else {
@@ -2629,7 +2782,6 @@ impl<'a, 's> Engine<'a, 's> {
                     rest: None,
                 };
                 let mut r = self.call_with(f, &a, span);
-                // `p.then(onFulfilled, onRejected)`: also what the second one returns.
                 if name == "then"
                     && let Some(cb) = args.get(1).and_then(|a| a.as_expression())
                 {
@@ -2655,12 +2807,10 @@ impl<'a, 's> Engine<'a, 's> {
             }
             out.push(match l {
                 V::Js(JsVal::Obj(o)) => match evaluator::obj_member(o, name, &self.scope()) {
-                    // `require.resolve(request, options)`.
                     Some(JsVal::Func(Func::Resolve)) if args.len() > 1 => {
                         let a = self.args(args);
                         self.resolve_with(&a, span)
                     }
-                    // `import.meta.resolve(request, parent)`: a parent is not followed.
                     Some(JsVal::Func(Func::MetaResolve)) if args.len() > 1 => {
                         let a = self.args(args);
                         match a.get(1) {
@@ -2695,12 +2845,10 @@ impl<'a, 's> Engine<'a, 's> {
                     };
                     self.inline(f, &a, span)
                 }
-                // `req.resolve(request)` of a `require` made by `createRequire(elsewhere)`.
                 V::Loader(start) if name == "resolve" => {
                     let a = self.args(args);
                     match a.get(1) {
                         V::Void if !a.has_rest() => self.resolve_at(&a.get(0), &start, span),
-                        // Options on top of another start: not followed.
                         _ => self.unk(Tag::Call, "", span),
                     }
                 }
@@ -2719,10 +2867,22 @@ impl<'a, 's> Engine<'a, 's> {
                         Some(v) => v,
                         None => {
                             let a = self.args(args);
-                            self.import_call(&i.module, &callee, &a, span)
+                            if self.module_mode
+                                && let V::Import(mi) = &member
+                                && let Some(v) = self.config_import_call(mi, &a, span)
+                            {
+                                v
+                            } else {
+                                self.import_call(&i.module, &callee, &a, span)
+                            }
                         }
                     }
                 }
+                V::Bool(_)
+                | V::Num(_)
+                | V::Regex(..)
+                | V::NextJestFactory
+                | V::NextJestValue(_) => self.unk(Tag::Call, "", span),
                 V::Alts(_) => V::Void,
             });
         }
@@ -2741,7 +2901,6 @@ impl<'a, 's> Engine<'a, 's> {
             _ => None,
         };
         if V::Js(j.clone()).is_scalar() {
-            // `n.toString()`, `n.toFixed(2)`, `flag.valueOf()`: some text.
             return self.unk(Tag::Unknown, "", span);
         }
         match name {
@@ -2767,25 +2926,38 @@ impl<'a, 's> Engine<'a, 's> {
             }
             "replace" | "replaceAll" => {
                 let a = self.args(args);
-                match (known, a.get(0), a.get(1)) {
-                    (
-                        Some(s),
-                        V::Js(JsVal::Str(Value::Str(from))),
-                        V::Js(JsVal::Str(Value::Str(to))),
-                        // `$&`, `$1`, `$$` in the replacement are patterns.
-                    ) if !from.is_empty() && !to.contains('$') => {
-                        if replacement_fits(&s, &from, &to, name == "replaceAll") {
-                            V::str(if name == "replace" {
-                                s.replacen(&from, &to, 1)
-                            } else {
-                                s.replace(&from, &to)
-                            })
-                        } else {
-                            // A chain of replacements grows the string at every step
-                            // (`'a'.replaceAll('a', 'aa')` doubles it), and a step is one
-                            // eval: the result is unknown once it passes [`MAX_STR`].
-                            self.derived(&j, span)
+                let parse_pattern = |v: V<'a>, all_name: bool| -> Option<(String, bool)> {
+                    match v {
+                        V::Js(JsVal::Str(Value::Str(p))) => Some((p, all_name)),
+                        V::Regex(source, flags) if self.module_mode => {
+                            let all = flags.contains('g');
+                            if flags.chars().any(|f| !matches!(f, 'g' | 'u' | 's' | 'm'))
+                                || (all_name && !all)
+                            {
+                                return None;
+                            }
+                            Some((crate::extract::config::literal_regex(&source)?, all))
                         }
+                        _ => None,
+                    }
+                };
+                match (known, a.get(0), a.get(1)) {
+                    (Some(s), pat, V::Js(JsVal::Str(Value::Str(to)))) => {
+                        if !self.module_mode && to.contains('$') {
+                            return self.derived(&j, span);
+                        }
+                        if let Some((from, all)) = parse_pattern(pat, name == "replaceAll")
+                            && !from.is_empty()
+                            && let Some(with) = crate::extract::config::replacement_text(&from, &to)
+                            && replacement_fits(&s, &from, &with, all)
+                        {
+                            return V::str(if all {
+                                s.replace(&from, &with)
+                            } else {
+                                s.replacen(&from, &with, 1)
+                            });
+                        }
+                        self.derived(&j, span)
                     }
                     _ => self.derived(&j, span),
                 }
@@ -2795,17 +2967,27 @@ impl<'a, 's> Engine<'a, 's> {
                 Some(s) => V::str(s.to_uppercase()),
                 None => self.derived(&j, span),
             },
-            "split" | "match" | "matchAll" => V::array(Vec::new(), Some(self.derived(&j, span))),
-            // Booleans and numbers, for a receiver known to be a string. (An unknown
-            // receiver can be any object with a method of that name.)
+            "split" => {
+                if self.module_mode
+                    && let Some(s) = &known
+                    && let V::Js(JsVal::Str(Value::Str(sep))) = self.args(args).get(0)
+                {
+                    let parts: Vec<V<'a>> = if sep.is_empty() {
+                        s.chars().map(|c| V::str(c.to_string())).collect()
+                    } else {
+                        s.split(&sep).map(V::str).collect()
+                    };
+                    return V::array(parts, None);
+                }
+                V::array(Vec::new(), Some(self.derived(&j, span)))
+            }
+            "match" | "matchAll" => V::array(Vec::new(), Some(self.derived(&j, span))),
             "startsWith" | "endsWith" | "includes" | "indexOf" | "lastIndexOf"
             | "localeCompare" | "search" | "charCodeAt" | "codePointAt"
                 if !matches!(j, JsVal::Unknown(_)) =>
             {
                 V::scalar()
             }
-            // `<unknown>.join(<anchored path>, ...)`: taken as `path.join`, as the token
-            // evaluator does (bundler namespace objects), with a record.
             "join" | "resolve" if matches!(j, JsVal::Unknown(_)) => {
                 let a = self.args(args);
                 let anchored = matches!(a.vals.first(), Some(V::Js(JsVal::Path(..))));
@@ -2852,7 +3034,6 @@ impl<'a, 's> Engine<'a, 's> {
                     Some(sep) if a.rest.is_none() && a.trust != Trust::Shared => {
                         let mut acc: Option<V<'a>> = None;
                         for e in &a.elems {
-                            // `join` writes `undefined` and `null` as the empty string.
                             let e = &join(e.leaves().iter().map(|l| match l {
                                 V::Void => V::str(""),
                                 l => l.clone(),
@@ -2869,7 +3050,6 @@ impl<'a, 's> Engine<'a, 's> {
                     }
                     _ => {
                         let els = self.elements(this, span);
-                        // Starts with some element.
                         let tail = V::unknown(Tag::Listing, "", &self.text(span));
                         let joined = self.concat(els.clone(), tail, span);
                         join([els, joined])
@@ -2877,6 +3057,33 @@ impl<'a, 's> Engine<'a, 's> {
                 }
             }
             "map" | "flatMap" => {
+                if self.module_mode && a.rest.is_none() {
+                    let mut out: Vec<V<'a>> = Vec::new();
+                    if let Some(cb) = args.first().and_then(|x| x.as_expression()) {
+                        let f = self.eval(cb);
+                        for (i, x) in a.elems.iter().enumerate() {
+                            let arg = Args {
+                                vals: vec![x.clone(), V::num(i.to_string())],
+                                rest: None,
+                            };
+                            let r = self.call_with(f.clone(), &arg, span);
+                            if name == "flatMap" {
+                                for l in r.into_leaves() {
+                                    match l {
+                                        V::Array(ys) if ys.rest.is_none() => {
+                                            out.extend(ys.elems.iter().cloned())
+                                        }
+                                        other => out.push(other),
+                                    }
+                                }
+                            } else {
+                                out.push(r);
+                            }
+                        }
+                        return V::array(out, None);
+                    }
+                    return self.unk(Tag::Unknown, "", span);
+                }
                 let els = self.elements(this, span);
                 let mapped = match args.first().and_then(|x| x.as_expression()) {
                     Some(cb) => {
@@ -2903,7 +3110,47 @@ impl<'a, 's> Engine<'a, 's> {
                 };
                 V::array(Vec::new(), Some(mapped))
             }
-            // A copy with new elements: `xs.with(i, x)`, `xs.toSpliced(i, n, ...items)`.
+            "filter" if self.module_mode && a.rest.is_none() => {
+                if let Some(cb) = args.first().and_then(|x| x.as_expression()) {
+                    let f = self.eval(cb);
+                    let mut out = Vec::new();
+                    let mut exact = true;
+                    for (i, x) in a.elems.iter().enumerate() {
+                        let arg = Args {
+                            vals: vec![x.clone(), V::num(i.to_string())],
+                            rest: None,
+                        };
+                        let r = self.call_with(f.clone(), &arg, span);
+                        let mut keep = false;
+                        let mut drop = false;
+                        let mut unknown = false;
+                        for l in r.into_leaves() {
+                            match l {
+                                V::Bool(false) | V::Void => drop = true,
+                                V::Bool(true) => keep = true,
+                                _ => unknown = true,
+                            }
+                        }
+                        if unknown {
+                            exact = false;
+                            out.push(x.clone());
+                        } else if keep && !drop {
+                            out.push(x.clone());
+                        } else if keep && drop {
+                            exact = false;
+                            out.push(x.clone());
+                        }
+                    }
+                    let arr = V::array(out, None);
+                    return if exact {
+                        arr
+                    } else {
+                        join([arr, self.unk(Tag::Unknown, "", span)])
+                    };
+                }
+                let els = self.elements(this, span);
+                V::array(Vec::new(), Some(els))
+            }
             "with" | "toSpliced" => {
                 let a = self.args(args);
                 let skip = if name == "with" { 1 } else { 2 };
@@ -2960,7 +3207,6 @@ impl<'a, 's> Engine<'a, 's> {
             "forEach" | "clear" => V::Void,
             "includes" | "indexOf" | "lastIndexOf" | "some" | "every" | "findIndex"
             | "findLastIndex" | "push" | "unshift" | "has" | "delete" => V::scalar(),
-            // Chainable: the set or array itself, with the new element.
             "add" | "fill" => {
                 let v = self.args(args).get(0);
                 let mut arr = (**a).clone();
@@ -2972,7 +3218,6 @@ impl<'a, 's> Engine<'a, 's> {
         }
     }
 
-    /// Calls `f` with already evaluated arguments.
     fn call_with(&mut self, f: V<'a>, args: &Args<'a>, span: Span) -> V<'a> {
         let leaves = f.into_leaves();
         let mut out = Vec::with_capacity(leaves.len());
@@ -2980,7 +3225,6 @@ impl<'a, 's> Engine<'a, 's> {
             out.push(match l {
                 V::Func(fr) => self.inline(fr, args, span),
                 V::Js(JsVal::Func(func)) => {
-                    // `xs.map(path.basename)`: only the element is meaningful.
                     let a = Args {
                         vals: args.vals.iter().take(1).cloned().collect(),
                         rest: None,
@@ -2997,8 +3241,6 @@ impl<'a, 's> Engine<'a, 's> {
         join(out)
     }
 
-    /// `String(v)`, `v.toString()`: the text of a number or boolean is a string
-    /// like any other (unknown); other values are themselves.
     fn stringified(&mut self, v: V<'a>, span: Span) -> V<'a> {
         if !v.leaves().iter().any(V::is_scalar) {
             return v;
@@ -3028,7 +3270,6 @@ impl<'a, 's> Engine<'a, 's> {
         }
         let this = V::Object(o.clone());
         match name {
-            // `Map` methods.
             "get" => {
                 let a = self.args(args);
                 self.member_by(this, a.get(0), span)
@@ -3044,7 +3285,6 @@ impl<'a, 's> Engine<'a, 's> {
             "entries" => self.entries(this, span),
             "clear" | "forEach" => V::Void,
             "has" | "delete" | "hasOwnProperty" => V::scalar(),
-            // Chainable: the map itself, with the new entry.
             "set" => {
                 let a = self.args(args);
                 let mut obj = (**o).clone();
@@ -3062,8 +3302,40 @@ impl<'a, 's> Engine<'a, 's> {
         }
     }
 
-    /// `[key, value]` pairs of an object.
     fn entries(&mut self, o: V<'a>, span: Span) -> V<'a> {
+        if self.module_mode {
+            let mut alts = Vec::new();
+            for l in o.into_leaves() {
+                match l {
+                    V::Object(obj) => {
+                        let shared = obj.trust == Trust::Shared;
+                        let mut elems = Vec::new();
+                        for (k, v) in &obj.props {
+                            let v = if shared {
+                                self.obj_get(&obj, k)
+                            } else {
+                                v.clone().shared()
+                            };
+                            elems.push(V::array(vec![V::str(&**k), v], None));
+                        }
+                        if obj.open.is_some()
+                            || (!self.module_mode && any_written(&obj, &self.facts()))
+                        {
+                            elems.push(self.unk(Tag::Unknown, "", span));
+                        }
+                        alts.push(V::array(elems, None));
+                    }
+                    V::Void => {}
+                    V::Js(j @ JsVal::Unknown(_)) => {
+                        let d = self.derived(&j, span);
+                        alts.push(V::array(vec![d], None));
+                    }
+                    V::Alts(_) => {}
+                    other => alts.push(other),
+                }
+            }
+            return join(alts);
+        }
         let mut rows = Vec::new();
         for l in o.into_leaves() {
             match l {
@@ -3077,7 +3349,8 @@ impl<'a, 's> Engine<'a, 's> {
                         };
                         rows.push(V::array(vec![V::str(&**k), v], None));
                     }
-                    if obj.open.is_some() || any_written(&obj, &self.facts()) {
+                    if obj.open.is_some() || (!self.module_mode && any_written(&obj, &self.facts()))
+                    {
                         let k = self.unk(Tag::Unknown, "", span);
                         let v = self.any_member(V::Object(obj.clone()), span);
                         rows.push(V::array(vec![k, v], None));
@@ -3092,6 +3365,36 @@ impl<'a, 's> Engine<'a, 's> {
             }
         }
         V::array(Vec::new(), Some(join(rows)))
+    }
+
+    fn object_list(&mut self, o: V<'a>, span: Span, keys: bool) -> V<'a> {
+        let mut alts = Vec::new();
+        for l in o.into_leaves() {
+            match l {
+                V::Object(obj) => {
+                    let mut elems = Vec::new();
+                    for (k, v) in &obj.props {
+                        if keys {
+                            elems.push(V::str(&**k));
+                        } else {
+                            elems.push(v.clone());
+                        }
+                    }
+                    if obj.open.is_some() || (!self.module_mode && any_written(&obj, &self.facts()))
+                    {
+                        elems.push(self.unk(Tag::Unknown, "", span));
+                    }
+                    alts.push(V::array(elems, None));
+                }
+                V::Void => {}
+                V::Js(j @ JsVal::Unknown(_)) => {
+                    let d = self.derived(&j, span);
+                    alts.push(V::array(vec![d], None));
+                }
+                _ => alts.push(self.unk(Tag::Unknown, "", span)),
+            }
+        }
+        join(alts)
     }
 
     fn builtin(&mut self, b: Builtin, name: &str, args: &'a [Argument<'a>], span: Span) -> V<'a> {
@@ -3137,8 +3440,6 @@ impl<'a, 's> Engine<'a, 's> {
                 "readFileSync" | "readFile" | "readJsonSync" | "readJson" | "readJSON"
                 | "readJSONSync",
             ) => self.unk(Tag::Data, "", span),
-            // A boolean, a file descriptor, a file handle or a `Stats` object: not a path,
-            // but what is read from it is some number or text (`stat.size`, `fh.readFile()`).
             (
                 Builtin::Fs | Builtin::FsPromises,
                 "existsSync" | "exists" | "statSync" | "stat" | "lstatSync" | "lstat" | "openSync"
@@ -3160,13 +3461,21 @@ impl<'a, 's> Engine<'a, 's> {
             (Builtin::Module, _) => self.unk(Tag::Call, "", span),
             (Builtin::Object, "keys") => {
                 let o = self.args(args).get(0);
-                let k = self.keys(o, span);
-                V::array(Vec::new(), Some(k))
+                if self.module_mode {
+                    self.object_list(o, span, true)
+                } else {
+                    let k = self.keys(o, span);
+                    V::array(Vec::new(), Some(k))
+                }
             }
             (Builtin::Object, "values") => {
                 let o = self.args(args).get(0);
-                let v = self.any_member(o, span);
-                V::array(Vec::new(), Some(v))
+                if self.module_mode {
+                    self.object_list(o, span, false)
+                } else {
+                    let v = self.any_member(o, span);
+                    V::array(Vec::new(), Some(v))
+                }
             }
             (Builtin::Object, "entries") => {
                 let o = self.args(args).get(0);
@@ -3244,10 +3553,6 @@ impl<'a, 's> Engine<'a, 's> {
     }
 }
 
-/// Whether a request resolves alike from every `require` function, wherever it
-/// searches from: a builtin module by its `node:` name, or an absolute path (a
-/// path is not searched: one anchored at the file, the working directory or a
-/// resolved module, or written out).
 fn same_everywhere(request: &V<'_>) -> bool {
     match request {
         V::Js(JsVal::Str(Value::Str(s))) => s.starts_with("node:") || s.starts_with('/'),
@@ -3258,21 +3563,16 @@ fn same_everywhere(request: &V<'_>) -> bool {
     }
 }
 
-/// Whether every leaf is a non-empty known string or path (so `a || b` is `a`).
-/// The digit `0` can be the number (numeric literals are kept as their text).
 fn always_truthy(v: &V<'_>) -> bool {
     v.leaves().iter().all(|l| match l {
         V::Js(JsVal::Str(Value::Str(s))) => !s.is_empty() && s != "0",
         V::Js(JsVal::Path(..) | JsVal::Url(..) | JsVal::FileUrl | JsVal::File) => true,
         V::Object(_) | V::Array(_) | V::Func(_) => true,
+        V::Bool(true) | V::Num(_) => true,
         _ => false,
     })
 }
 
-/// Whether the string `s` stays within [`MAX_STR`] once `replace` (`all`:
-/// `replaceAll`) rewrites its `from` occurrences by `to`. Decided before
-/// anything is allocated, so that an expansion that would not fit never
-/// happens.
 fn replacement_fits(s: &str, from: &str, to: &str, all: bool) -> bool {
     let hits = match all {
         true => s.matches(from).count(),
@@ -3306,9 +3606,6 @@ fn js_space(c: char) -> bool {
     )
 }
 
-/// What `a && b` evaluates to when `a` is falsy: `None` when `a` is always
-/// truthy; else the empty string, `undefined` / `null` ([`V::Void`]) or a
-/// number or boolean (`0`, `false`, `NaN`).
 fn falsy_part<'a>(v: &V<'a>) -> Option<V<'a>> {
     let mut out = Vec::new();
     for l in v.leaves() {
@@ -3321,15 +3618,17 @@ fn falsy_part<'a>(v: &V<'a>) -> Option<V<'a>> {
             | V::Array(_)
             | V::Func(_) => {}
             V::Void => out.push(V::Void),
+            V::Bool(false) => out.push(V::bool(false)),
+            V::Bool(true) => {}
+            V::Num(n) if n.as_ref() != "0" => {}
+            V::Num(_) => out.push(V::num("0")),
+            V::Regex(..) => {}
             _ => out.push(V::scalar()),
         }
     }
     (!out.is_empty()).then(|| join(out))
 }
 
-/// The `return` arguments of a function body (not of nested functions). Sets
-/// `opaque` when the body is too deep or has too many returns to collect them
-/// all.
 fn collect_returns<'a>(
     s: &'a Statement<'a>,
     out: &mut Vec<&'a Expression<'a>>,

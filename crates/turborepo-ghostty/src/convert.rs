@@ -1,7 +1,7 @@
 use libghostty_vt::style::{self, Underline};
 use ratatui::style::{Color, Modifier, Style};
 
-pub fn rgb_color(c: libghostty_vt::color::Rgb) -> Color {
+pub(crate) fn rgb_color(c: libghostty_vt::color::Rgb) -> Color {
     Color::Rgb(c.r, c.g, c.b)
 }
 
@@ -13,7 +13,7 @@ fn resolve_color(color: &style::StyleColor) -> Option<Color> {
     }
 }
 
-pub fn style(s: &style::Style) -> Style {
+pub(crate) fn style(s: &style::Style) -> Style {
     let mut result = Style::default();
 
     if let Some(fg) = resolve_color(&s.fg_color) {

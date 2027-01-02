@@ -1,11 +1,3 @@
-//! Integration tests for `turborepo-trace`, compiled as one program.
-//!
-//! `crates/turborepo-trace/Cargo.toml` sets `autotests = false` and registers
-//! this file as the `trace` target: a `.rs` file beside it is a module of this
-//! program, not a program of its own, and `support` compiles the helpers once
-//! for every module that spawns the harness. A platform gate stays on the
-//! tests it covers, so a module compiles the same way it did alone.
-
 mod support;
 
 mod affected;
@@ -31,7 +23,9 @@ mod affected_exports;
 mod affected_floor;
 mod affected_flow;
 mod affected_fwconfig;
+mod affected_go_inputs;
 mod affected_goanchors;
+mod affected_goclimb;
 mod affected_gomod;
 mod affected_gonames;
 mod affected_governors;
@@ -43,6 +37,7 @@ mod affected_names;
 mod affected_names_package;
 mod affected_names_runner;
 mod affected_nextjest;
+mod affected_node_test;
 mod affected_patharg;
 mod affected_rustnames;
 mod affected_rusttests;
@@ -65,4 +60,5 @@ mod cache_files;
 mod lint;
 mod location;
 mod root_relative;
+mod shadow_oracle;
 mod why;

@@ -6,7 +6,7 @@ use turborepo_vercel_api::telemetry::{TelemetryCommandEvent, TelemetryEvent};
 use uuid::Uuid;
 
 use super::{Event, EventBuilder, EventType, Identifiable};
-use crate::{config::TelemetryConfig, telem};
+use crate::{Telemetry, config::TelemetryConfig};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandEventBuilder {
@@ -14,6 +14,8 @@ pub struct CommandEventBuilder {
     command: String,
     parent_id: Option<String>,
     is_ci: bool,
+    #[serde(skip)]
+    telemetry: Telemetry,
 }
 
 impl Identifiable for CommandEventBuilder {
@@ -24,7 +26,7 @@ impl Identifiable for CommandEventBuilder {
 
 impl EventBuilder for CommandEventBuilder {
     fn with_parent<U: Identifiable>(mut self, parent_event: &U) -> Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.parent_id = Some(parent_event.get_id().clone());
@@ -32,7 +34,7 @@ impl EventBuilder for CommandEventBuilder {
     }
 
     fn track(&self, event: Event) {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return;
         }
 
@@ -45,21 +47,20 @@ impl EventBuilder for CommandEventBuilder {
             EventType::NonSensitive => event.value.to_string(),
         };
 
-        telem(TelemetryEvent::Command(TelemetryCommandEvent {
-            id: self.id.clone(),
-            command: self.command.clone(),
-            parent_id: self.parent_id.clone(),
-            key: event.key,
-            value: val,
-        }));
+        self.telemetry
+            .send(TelemetryEvent::Command(TelemetryCommandEvent {
+                id: self.id.clone(),
+                command: self.command.clone(),
+                parent_id: self.parent_id.clone(),
+                key: event.key,
+                value: val,
+            }));
     }
 
     fn child(&self) -> Self {
-        Self::new(&self.command).with_parent(self)
+        Self::new(&self.command, self.telemetry.clone()).with_parent(self)
     }
 }
-
-// events
 
 #[derive(Debug, Clone, Serialize, Deserialize, Copy)]
 pub enum LoginMethod {
@@ -69,13 +70,14 @@ pub enum LoginMethod {
 }
 
 impl CommandEventBuilder {
-    pub fn new(command: &str) -> Self {
-        if crate::is_disabled() {
+    pub fn new(command: &str, telemetry: Telemetry) -> Self {
+        if telemetry.is_disabled() {
             return Self {
                 id: String::new(),
                 command: String::new(),
                 parent_id: None,
                 is_ci: false,
+                telemetry,
             };
         }
 
@@ -84,11 +86,16 @@ impl CommandEventBuilder {
             command: command.to_string(),
             parent_id: None,
             is_ci: turborepo_ci::is_ci(),
+            telemetry,
         }
     }
 
+    pub fn telemetry(&self) -> Telemetry {
+        self.telemetry.clone()
+    }
+
     pub fn track_call(&self) -> &Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.track(Event {
@@ -100,9 +107,8 @@ impl CommandEventBuilder {
         self
     }
 
-    // args
     pub fn track_arg_usage(&self, arg: &str, is_set: bool) -> &Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.track(Event {
@@ -115,7 +121,7 @@ impl CommandEventBuilder {
     }
 
     pub fn track_arg_value(&self, arg: &str, val: impl Display, is_sensitive: EventType) -> &Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.track(Event {
@@ -127,9 +133,8 @@ impl CommandEventBuilder {
         self
     }
 
-    // ui
     pub fn track_ui_mode(&self, val: impl Display) -> &Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.track(Event {
@@ -141,9 +146,8 @@ impl CommandEventBuilder {
         self
     }
 
-    // telemetry
     pub fn track_telemetry_config(&self, enabled: bool) -> &Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.track(Event {
@@ -155,9 +159,8 @@ impl CommandEventBuilder {
         self
     }
 
-    // gen
     pub fn track_generator_option(&self, option: &str) -> &Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.track(Event {
@@ -170,7 +173,7 @@ impl CommandEventBuilder {
     }
 
     pub fn track_generator_tag(&self, tag: &str) -> &Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.track(Event {
@@ -182,9 +185,8 @@ impl CommandEventBuilder {
         self
     }
 
-    // login
     pub fn track_login_method(&self, method: LoginMethod) -> &Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.track(Event {
@@ -200,9 +202,8 @@ impl CommandEventBuilder {
         self
     }
 
-    // Successful/Failed logins
     pub fn track_login_success(&self, succeeded: bool) -> &Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.track(Event {

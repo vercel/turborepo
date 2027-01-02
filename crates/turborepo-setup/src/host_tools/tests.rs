@@ -82,9 +82,19 @@ fn version_parsers_handle_real_tool_outputs() {
 #[cfg(unix)]
 fn write_stub(dir: &Path, name: &str, script: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
+
     let path = dir.join(name);
-    fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    // Write to a sibling and rename it into place. Writing the executable
+    // directly leaves a short window where a fork in another test inherits
+    // the write descriptor, and executing that stub then fails with ETXTBSY.
+    let stub = tempfile::Builder::new()
+        .prefix(name)
+        .tempfile_in(dir)
+        .unwrap()
+        .into_temp_path();
+    fs::write(&stub, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    stub.persist(&path).unwrap();
     path
 }
 
@@ -214,82 +224,84 @@ fn dated_rust_channels_follow_the_probed_compiler_not_its_commit_date() {
     }
 }
 
-#[cfg(unix)]
-#[test]
-fn probes_and_verifies_host_node_python_go_rust_and_detects_drift() {
-    let bin = tempfile::tempdir().unwrap();
-    let node = write_stub(bin.path(), "node", "echo v22.14.0");
-    let npm = write_stub(bin.path(), "npm", "echo 10.9.2");
-    let python = write_stub(bin.path(), "python3", "echo 'Python 3.12.9'");
-    let go = write_stub(bin.path(), "go", "echo 'go version go1.23.6 linux/amd64'");
-    let _gofmt = write_stub(bin.path(), "gofmt", "exit 0");
-    let rustc = write_stub(
-        bin.path(),
-        "rustc",
-        "echo 'rustc 1.85.1 (4eb161250 2025-03-15)'",
-    );
-    let _cargo = write_stub(bin.path(), "cargo", "echo 'cargo 1.85.1 (abc 2025-03-15)'");
+struct HostFixture {
+    _repo: tempfile::TempDir,
+    sources: Snapshot,
+    lock: Lock,
+}
 
-    let repo = tempfile::tempdir().unwrap();
-    fs::write(
-        repo.path().join("package.json"),
-        r#"{"engines":{"node":">=22.10.0"}}"#,
-    )
-    .unwrap();
-    fs::write(repo.path().join(".python-version"), "3.12.7\n").unwrap();
-    fs::write(
-        repo.path().join("pyproject.toml"),
-        "[project]\nname = \"app\"\nrequires-python = \">=3.12.8\"\n",
-    )
-    .unwrap();
-    fs::write(
-        repo.path().join("go.mod"),
-        "module example.com/app\n\ngo 1.23.2\n",
-    )
-    .unwrap();
-    fs::write(
-        repo.path().join("rust-toolchain.toml"),
-        "[toolchain]\nchannel = \"1.85.0\"\n",
-    )
-    .unwrap();
-    fs::write(
-        repo.path().join("Cargo.toml"),
-        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nrust-version = \"1.85.0\"\n",
-    )
-    .unwrap();
+impl HostFixture {
+    fn new(bundled_npm: bool) -> Self {
+        let repo = tempfile::tempdir().unwrap();
+        fs::write(
+            repo.path().join("package.json"),
+            r#"{"engines":{"node":">=22.10.0"}}"#,
+        )
+        .unwrap();
+        if bundled_npm {
+            fs::write(repo.path().join(".python-version"), "3.12.7\n").unwrap();
+        }
+        fs::write(
+            repo.path().join("pyproject.toml"),
+            "[project]\nname = \"app\"\nrequires-python = \">=3.12.8\"\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.path().join("go.mod"),
+            "module example.com/app\n\ngo 1.23.2\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.path().join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.85.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.path().join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nrust-version = \"1.85.0\"\n",
+        )
+        .unwrap();
 
-    let lock_json = serde_json::json!({
-        "schemaVersion": 0,
-        "tools": {
+        let (node_options, node_execs, python_version, python_decl) = if bundled_npm {
+            (
+                serde_json::json!({"bundled-npm": ["10.9.2"]}),
+                serde_json::json!({"node": "bin/node", "npm": "bin/npm", "npx": "bin/npx"}),
+                "3.12.7",
+                serde_json::json!([{"file": ".python-version", "request": "3.12.7"}]),
+            )
+        } else {
+            (
+                serde_json::json!({}),
+                serde_json::json!({"node": "bin/node"}),
+                "3.12.8",
+                serde_json::json!([{"file": "pyproject.toml", "field": "project.requires-python", "request": ">=3.12.8"}]),
+            )
+        };
+
+        let mut tools = serde_json::json!({
             "node": {
                 "adapter": "node",
                 "version": "22.12.0",
-                "options": {"bundled-npm": ["10.9.2"]},
+                "options": node_options,
                 "declarations": [{"file": "package.json", "field": "engines.node", "request": ">=22.10.0"}],
                 "installation": {"kind": "managed", "artifacts": {"linux-x64-gnu": {"distribution": {
                     "url": "https://nodejs.org/dist/v22.12.0/node-v22.12.0-linux-x64.tar.gz",
                     "sha256": "a".repeat(64),
                     "format": "tar-gz",
                     "rootPrefix": "node-v22.12.0-linux-x64",
-                    "executables": {"node": "bin/node", "npm": "bin/npm", "npx": "bin/npx"}
+                    "executables": node_execs
                 }}}}
-            },
-            "npm": {
-                "adapter": "npm",
-                "version": "10.9.2",
-                "declarations": [{"file": "package.json", "field": "packageManager", "request": "npm@10.9.2"}],
-                "installation": {"kind": "bundled", "owner": "node"}
             },
             "python": {
                 "adapter": "python",
-                "version": "3.12.7",
-                "declarations": [{"file": ".python-version", "request": "3.12.7"}],
+                "version": python_version,
+                "declarations": python_decl,
                 "installation": {"kind": "managed", "artifacts": {"linux-x64-gnu": {"distribution": {
-                    "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20250101/cpython-3.12.7.tar.gz",
+                    "url": format!("https://github.com/astral-sh/python-build-standalone/releases/download/20250101/cpython-{python_version}.tar.gz"),
                     "sha256": "b".repeat(64),
                     "format": "tar-gz",
                     "rootPrefix": "python",
-                    "destination": "cpython-3.12.7-linux-x86_64-gnu",
+                    "destination": format!("cpython-{python_version}-linux-x86_64-gnu"),
                     "executables": {"python": "bin/python3", "python3": "bin/python3"}
                 }}}}
             },
@@ -318,24 +330,287 @@ fn probes_and_verifies_host_node_python_go_rust_and_detects_drift() {
                     "executables": {"rustc": "bin/rustc"}
                 }}}}
             }
+        });
+        if bundled_npm {
+            tools["npm"] = serde_json::json!({
+                "adapter": "npm",
+                "version": "10.9.2",
+                "declarations": [{"file": "package.json", "field": "packageManager", "request": "npm@10.9.2"}],
+                "installation": {"kind": "bundled", "owner": "node"}
+            });
         }
-    });
-    let lock = Lock::parse(&serde_json::to_vec(&lock_json).unwrap()).unwrap();
-    let sources = Snapshot::capture_with(
-        repo.path(),
-        crate::lock::Ecosystems {
-            rust: true,
-            python: true,
-            go: true,
-        },
-    )
-    .unwrap();
 
+        let lock_json = serde_json::json!({ "schemaVersion": 0, "tools": tools });
+        let lock = Lock::parse(&serde_json::to_vec(&lock_json).unwrap()).unwrap();
+        let sources = Snapshot::capture_with(
+            repo.path(),
+            crate::lock::Ecosystems {
+                rust: true,
+                python: true,
+                go: true,
+            },
+        )
+        .unwrap();
+        Self {
+            _repo: repo,
+            sources,
+            lock,
+        }
+    }
+
+    fn without_tool(&self, id: &str) -> Lock {
+        let mut doc = crate::lock::Document {
+            schema_version: crate::lock::SCHEMA_VERSION,
+            tools: self.lock.tools().clone(),
+        };
+        doc.tools.remove(id);
+        doc.tools.retain(
+            |_, tool| !matches!(&tool.installation, Installation::Bundled { owner } if owner == id),
+        );
+        Lock::new(doc).unwrap()
+    }
+}
+
+fn synthetic_record(name: &str, version: &str, bundled_npm: Option<&str>) -> HostToolRecord {
+    let executable = PathBuf::from(format!("/host/bin/{name}"));
+    let mut executables = BTreeMap::from([(name.to_owned(), executable.clone())]);
+    if bundled_npm.is_some() {
+        executables.insert("npm".into(), PathBuf::from("/host/bin/npm"));
+    }
+    HostToolRecord {
+        kind: HostKind::Host,
+        executable,
+        version: version.into(),
+        bundled_npm_version: bundled_npm.map(str::to_owned),
+        executables,
+    }
+}
+
+#[test]
+fn compatibility_matrix_covers_declared_pins_and_availability() {
+    #[derive(Clone, Copy, Debug)]
+    enum Outcome {
+        Compatible,
+        Incompatible,
+        MissingBundledNpm,
+        BundledNpmMismatch,
+        Inactive,
+    }
+
+    let fixture = HostFixture::new(true);
+    let cases = [
+        (
+            HostTool::Node,
+            "22.14.0",
+            Some("10.9.2"),
+            true,
+            Outcome::Compatible,
+        ),
+        (
+            HostTool::Node,
+            "20.18.0",
+            Some("10.9.2"),
+            true,
+            Outcome::Incompatible,
+        ),
+        (
+            HostTool::Node,
+            "22.9.0",
+            Some("10.9.2"),
+            true,
+            Outcome::Incompatible,
+        ),
+        (
+            HostTool::Node,
+            "22.14.0",
+            None,
+            true,
+            Outcome::MissingBundledNpm,
+        ),
+        (
+            HostTool::Node,
+            "22.14.0",
+            Some("10.9.3"),
+            true,
+            Outcome::BundledNpmMismatch,
+        ),
+        (
+            HostTool::Node,
+            "22.14.0",
+            Some("10.9.2"),
+            false,
+            Outcome::Inactive,
+        ),
+        (HostTool::Python, "3.12.9", None, true, Outcome::Compatible),
+        (
+            HostTool::Python,
+            "3.12.7",
+            None,
+            true,
+            Outcome::Incompatible,
+        ),
+        (
+            HostTool::Python,
+            "3.13.0",
+            None,
+            true,
+            Outcome::Incompatible,
+        ),
+        (
+            HostTool::Python,
+            "3.12.9-rc.1",
+            None,
+            true,
+            Outcome::Incompatible,
+        ),
+        (HostTool::Python, "3.12.9", None, false, Outcome::Inactive),
+        (HostTool::Go, "1.23.6", None, true, Outcome::Compatible),
+        (HostTool::Go, "1.23.1", None, true, Outcome::Incompatible),
+        (HostTool::Go, "1.24.0", None, true, Outcome::Incompatible),
+        (HostTool::Go, "1.23.6", None, false, Outcome::Inactive),
+        (HostTool::Rust, "1.85.1", None, true, Outcome::Compatible),
+        (HostTool::Rust, "1.84.0", None, true, Outcome::Incompatible),
+        (HostTool::Rust, "1.86.0", None, true, Outcome::Incompatible),
+        (
+            HostTool::Rust,
+            "1.85.1-nightly",
+            None,
+            true,
+            Outcome::Incompatible,
+        ),
+        (HostTool::Rust, "1.85.1", None, false, Outcome::Inactive),
+    ];
+
+    for (tool, version, bundled_npm, active, expected) in cases {
+        let lock = if active {
+            fixture.lock.clone()
+        } else {
+            fixture.without_tool(tool.id())
+        };
+        let record = synthetic_record(tool.id(), version, bundled_npm);
+        let host_tools = HostTools::from_map(BTreeMap::from([(tool.id().into(), record)])).unwrap();
+        let result = host_tools.validate_for_lock(&fixture.sources, &lock);
+        match (expected, result) {
+            (Outcome::Compatible, Ok(())) => {}
+            (Outcome::Incompatible, Err(Error::Incompatible { tool: actual, .. }))
+                if actual == tool => {}
+            (Outcome::MissingBundledNpm, Err(Error::MissingBundledNpm { .. })) => {}
+            (Outcome::BundledNpmMismatch, Err(Error::BundledNpmMismatch { .. })) => {}
+            (Outcome::Inactive, Err(Error::InactiveTool { tool: actual })) if actual == tool => {}
+            (expected, actual) => {
+                panic!(
+                    "{tool} {version} (npm={bundled_npm:?}, active={active}): expected \
+                     {expected:?}, got {actual:?}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn path_precedence_and_exclusions_prefer_caller_order_and_siblings() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let managed_bin = root.path().join("repo/.turbo/bin");
+    let store_root = root.path().join("store");
+    let store_nested = store_root.join("envs/abc/bin");
+    let symlink_to_store = root.path().join("store-link");
+    let non_exec_dir = root.path().join("non-exec");
+    let first_host = root.path().join("host-first");
+    let second_host = root.path().join("host-second");
+    for dir in [
+        &managed_bin,
+        &store_nested,
+        &non_exec_dir,
+        &first_host,
+        &second_host,
+    ] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    symlink(&store_nested, &symlink_to_store).unwrap();
+
+    write_stub(&managed_bin, "node", "echo v99.0.0");
+    write_stub(&store_nested, "node", "echo v99.0.0");
+    fs::write(non_exec_dir.join("node"), "#!/bin/sh\necho v18.0.0\n").unwrap();
+    let first_node = write_stub(&first_host, "node", "echo v22.14.0");
+    let second_node = write_stub(&second_host, "node", "echo v22.12.0");
+
+    let path = std::env::join_paths([
+        PathBuf::new(),
+        managed_bin.clone(),
+        store_nested.clone(),
+        symlink_to_store.clone(),
+        non_exec_dir.clone(),
+        first_host.clone(),
+        second_host.clone(),
+    ])
+    .unwrap();
+    let excludes = [managed_bin.clone(), store_root.clone()];
+
+    assert_eq!(
+        find_on_path(&["node"], Some(&path), &excludes),
+        Some(first_node.clone())
+    );
+    let reversed = std::env::join_paths([&second_host, &first_host]).unwrap();
+    assert_eq!(
+        find_on_path(&["node"], Some(&reversed), &excludes),
+        Some(second_node.clone())
+    );
+
+    let py_fallback = write_stub(&first_host, "python", "echo 'Python 3.12.8'");
+    let py3 = write_stub(&second_host, "python3", "echo 'Python 3.12.9'");
+    assert_eq!(
+        find_on_path(&["python3", "python"], Some(&path), &excludes),
+        Some(py3)
+    );
+    fs::remove_file(second_host.join("python3")).unwrap();
+    assert_eq!(
+        find_on_path(&["python3", "python"], Some(&path), &excludes),
+        Some(py_fallback)
+    );
+
+    let first_npm = write_stub(&first_host, "npm", "echo 10.9.0");
+    let second_npm = write_stub(&second_host, "npm", "echo 10.9.2");
+    write_stub(&managed_bin, "gofmt", "exit 0");
+    let second_gofmt = write_stub(&second_host, "gofmt", "exit 0");
+    assert_eq!(
+        find_sibling_or_path(&second_node, "npm", Some(&path), &excludes),
+        Some(second_npm)
+    );
+    assert_eq!(
+        find_sibling_or_path(&first_node, "npm", Some(&path), &excludes),
+        Some(first_npm)
+    );
+    assert_eq!(
+        find_sibling_or_path(&first_node, "gofmt", Some(&path), &excludes),
+        Some(second_gofmt)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn probes_and_verifies_host_node_python_go_rust_and_detects_drift() {
+    let bin = tempfile::tempdir().unwrap();
+    let node = write_stub(bin.path(), "node", "echo v22.14.0");
+    let npm = write_stub(bin.path(), "npm", "echo 10.9.2");
+    let python = write_stub(bin.path(), "python3", "echo 'Python 3.12.9'");
+    let go = write_stub(bin.path(), "go", "echo 'go version go1.23.6 linux/amd64'");
+    let _gofmt = write_stub(bin.path(), "gofmt", "exit 0");
+    let rustc = write_stub(
+        bin.path(),
+        "rustc",
+        "echo 'rustc 1.85.1 (4eb161250 2025-03-15)'",
+    );
+    let _cargo = write_stub(bin.path(), "cargo", "echo 'cargo 1.85.1 (abc 2025-03-15)'");
+
+    let fixture = HostFixture::new(true);
     let config = HostToolConfig::with_path(
         HostToolSet::parse("node,python,go,rust").unwrap(),
         Some(bin.path().as_os_str().to_owned()),
     );
-    let probed = probe_active_for_lock(&sources, &lock, &config, &[]).unwrap();
+    let probed = probe_active_for_lock(&fixture.sources, &fixture.lock, &config, &[]).unwrap();
     assert_eq!(probed.get("node").unwrap().version, "22.14.0");
     assert_eq!(probed.get("node").unwrap().executable, node);
     assert_eq!(
@@ -361,8 +636,6 @@ fn probes_and_verifies_host_node_python_go_rust_and_detects_drift() {
             .contains_key("cargo")
     );
 
-    // Inventory tool for Go exports GOTOOLCHAIN=local and no GOROOT;
-    // Rust exports CARGO_HOME and no RUSTUP_TOOLCHAIN/RUSTUP_HOME.
     let go_tool = probed
         .get("go")
         .unwrap()
@@ -386,15 +659,12 @@ fn probes_and_verifies_host_node_python_go_rust_and_detects_drift() {
     assert!(!rust_tool.vars.contains_key(&ManagedVar::RustupToolchain));
     assert!(!rust_tool.vars.contains_key(&ManagedVar::RustupHome));
 
-    // Re-verification succeeds while binaries match.
     probed.verify_all().unwrap();
 
-    // A bundled npm mismatch only disqualifies Node, not the other host tools.
     write_stub(bin.path(), "npm", "echo 10.9.3");
-    let mixed = probe_active_for_lock(&sources, &lock, &config, &[]).unwrap();
+    let mixed = probe_active_for_lock(&fixture.sources, &fixture.lock, &config, &[]).unwrap();
     assert!(!mixed.contains("node"));
     assert!(mixed.contains("go") && mixed.contains("python") && mixed.contains("rust"));
-    // Re-verification notices npm upgraded in place, too.
     assert!(matches!(
         probed.verify_all(),
         Err(Error::RecordedDrifted {
@@ -406,7 +676,6 @@ fn probes_and_verifies_host_node_python_go_rust_and_detects_drift() {
     write_stub(bin.path(), "npm", "echo 10.9.2");
     probed.verify_all().unwrap();
 
-    // Upgrading host node binary without re-running setup triggers drift.
     write_stub(bin.path(), "node", "echo v22.15.0");
     assert!(matches!(
         probed.verify_all(),
@@ -416,7 +685,6 @@ fn probes_and_verifies_host_node_python_go_rust_and_detects_drift() {
         })
     ));
 
-    // Deleting host node binary fails closed.
     fs::remove_file(&node).unwrap();
     assert!(matches!(
         probed.verify_all(),
@@ -430,119 +698,33 @@ fn probes_and_verifies_host_node_python_go_rust_and_detects_drift() {
 #[cfg(unix)]
 #[test]
 fn incompatible_missing_and_unusable_hosts_leave_tools_managed() {
+    let managed_bin = tempfile::tempdir().unwrap();
     let bin = tempfile::tempdir().unwrap();
+    write_stub(managed_bin.path(), "node", "echo v22.12.0");
     write_stub(bin.path(), "node", "echo v20.18.0");
-    write_stub(bin.path(), "python3", "echo 'Python 3.12.6'");
-    write_stub(bin.path(), "go", "echo 'go version go1.23.1 linux/amd64'");
-    write_stub(
-        bin.path(),
-        "rustc",
-        "echo 'rustc 1.84.0 (4eb161250 2025-01-01)'",
-    );
-    write_stub(bin.path(), "cargo", "echo 'cargo 1.84.0 (abc 2025-01-01)'");
+    write_stub(bin.path(), "rustc", "exit 1");
+    write_stub(bin.path(), "cargo", "echo 'cargo 1.85.1 (abc 2025-03-15)'");
 
-    let repo = tempfile::tempdir().unwrap();
-    fs::write(
-        repo.path().join("package.json"),
-        r#"{"engines":{"node":">=22.10.0"}}"#,
-    )
-    .unwrap();
-    fs::write(
-        repo.path().join("pyproject.toml"),
-        "[project]\nname = \"app\"\nrequires-python = \">=3.12.8\"\n",
-    )
-    .unwrap();
-    fs::write(
-        repo.path().join("go.mod"),
-        "module example.com/app\n\ngo 1.23.2\n",
-    )
-    .unwrap();
-    fs::write(
-        repo.path().join("rust-toolchain.toml"),
-        "[toolchain]\nchannel = \"1.85.0\"\n",
-    )
-    .unwrap();
-
-    let lock_json = serde_json::json!({
-        "schemaVersion": 0,
-        "tools": {
-            "node": {
-                "adapter": "node",
-                "version": "22.12.0",
-                "declarations": [{"file": "package.json", "field": "engines.node", "request": ">=22.10.0"}],
-                "installation": {"kind": "managed", "artifacts": {"linux-x64-gnu": {"distribution": {
-                    "url": "https://nodejs.org/dist/v22.12.0/node-v22.12.0-linux-x64.tar.gz",
-                    "sha256": "a".repeat(64),
-                    "format": "tar-gz",
-                    "rootPrefix": "node-v22.12.0-linux-x64",
-                    "executables": {"node": "bin/node"}
-                }}}}
-            },
-            "python": {
-                "adapter": "python",
-                "version": "3.12.8",
-                "declarations": [{"file": "pyproject.toml", "field": "project.requires-python", "request": ">=3.12.8"}],
-                "installation": {"kind": "managed", "artifacts": {"linux-x64-gnu": {"distribution": {
-                    "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20250101/cpython-3.12.8.tar.gz",
-                    "sha256": "b".repeat(64),
-                    "format": "tar-gz",
-                    "rootPrefix": "python",
-                    "destination": "cpython-3.12.8-linux-x86_64-gnu",
-                    "executables": {"python": "bin/python3", "python3": "bin/python3"}
-                }}}}
-            },
-            "go": {
-                "adapter": "go",
-                "version": "1.23.4",
-                "declarations": [{"file": "go.mod", "field": "go", "request": "1.23.2"}],
-                "installation": {"kind": "managed", "artifacts": {"linux-x64-gnu": {"distribution": {
-                    "url": "https://go.dev/dl/go1.23.4.linux-amd64.tar.gz",
-                    "sha256": "c".repeat(64),
-                    "format": "tar-gz",
-                    "rootPrefix": "go",
-                    "executables": {"go": "bin/go", "gofmt": "bin/gofmt"}
-                }}}}
-            },
-            "rust": {
-                "adapter": "rust",
-                "version": "1.85.0",
-                "options": {"profile": ["default"]},
-                "declarations": [{"file": "rust-toolchain.toml", "field": "toolchain.channel", "request": "1.85.0"}],
-                "installation": {"kind": "managed", "artifacts": {"linux-x64-gnu": {"rustc": {
-                    "url": "https://static.rust-lang.org/dist/rustc-1.85.0-x86_64-unknown-linux-gnu.tar.gz",
-                    "sha256": "d".repeat(64),
-                    "format": "tar-gz",
-                    "rootPrefix": "rustc-1.85.0-x86_64-unknown-linux-gnu/rustc",
-                    "executables": {"rustc": "bin/rustc"}
-                }}}}
-            }
-        }
-    });
-    let lock = Lock::parse(&serde_json::to_vec(&lock_json).unwrap()).unwrap();
-    let sources = Snapshot::capture_with(
-        repo.path(),
-        crate::lock::Ecosystems {
-            rust: true,
-            python: true,
-            go: true,
-        },
-    )
-    .unwrap();
-
+    let fixture = HostFixture::new(false);
+    let path = std::env::join_paths([managed_bin.path(), bin.path()]).unwrap();
+    let excludes = [managed_bin.path().to_path_buf()];
+    let lock_without_go = fixture.without_tool("go");
     let config = HostToolConfig::with_path(
         HostToolSet::parse("node,python,go,rust").unwrap(),
-        Some(bin.path().as_os_str().to_owned()),
+        Some(path),
     );
     assert!(
-        probe_active_for_lock(&sources, &lock, &config, &[])
+        probe_active_for_lock(&fixture.sources, &lock_without_go, &config, &excludes)
             .unwrap()
             .is_empty()
     );
 
-    // A rustup proxy can be present without the requested nightly installed.
-    write_stub(bin.path(), "rustc", "exit 1");
-    fs::remove_file(bin.path().join("python3")).unwrap();
     write_stub(bin.path(), "node", "echo v22.12.0");
-    let mixed = probe_active_for_lock(&sources, &lock, &config, &[]).unwrap();
+    let mixed =
+        probe_active_for_lock(&fixture.sources, &lock_without_go, &config, &excludes).unwrap();
     assert_eq!(mixed.ids(), [HostTool::Node].into());
+    assert_eq!(
+        mixed.get("node").unwrap().executable,
+        bin.path().join("node")
+    );
 }

@@ -1,13 +1,7 @@
-//! turbo's native packages (`sources::native`): the tasks turbo derives for
-//! Cargo crates and the test tasks of uv projects, with their `turbo.json`
-//! definitions.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
 
-use turborepo_trace_frameworks::fsx;
 use turborepo_trace_tasks::{
     Options, TaskSet, discover,
     sources::Workspace,
@@ -24,7 +18,6 @@ fn repo(name: &str, files: &[(&str, &str)]) -> PathBuf {
         "trace-native-{name}-{}-{nanos}",
         std::process::id()
     ));
-    // A directory of the test's own: never one that is already there.
     std::fs::create_dir(&dir).unwrap();
     for (rel, text) in files {
         let p = dir.join(rel);
@@ -35,7 +28,9 @@ fn repo(name: &str, files: &[(&str, &str)]) -> PathBuf {
 }
 
 fn tasks(root: &Path, rels: &[&str]) -> TaskSet {
-    discover(&Workspace::from_roots(root, rels), &Options::default())
+    let mut ws = Workspace::from_roots(root, rels);
+    ws.model = turborepo_trace_testkit::repo_model(root);
+    discover(&ws, &Options::default())
 }
 
 fn names(set: &TaskSet, rel: &str) -> Vec<String> {
@@ -58,7 +53,7 @@ const CARGO_TURBO: &str = r#"{
   "futureFlags": { "experimentalCargoWorkspaces": true },
   "tasks": {
     "build": { "dependsOn": ["^build"], "outputs": ["dist/**"] },
-    "app#build": { "outputs": ["out/**"] },
+    "app#build": { "dependsOn": ["^build"], "outputs": ["dist/**", "out/**"] },
     "test": {}
   }
 }"#;
@@ -153,6 +148,7 @@ fn cargo_task_discovery_respects_the_hosts_resolved_members() {
         &root,
         [".", "crates/app", "crates/lib-a", "crates/app/fixtures"],
     );
+    ws.model = turborepo_trace_testkit::repo_model(&root);
     ws.cargo_members = Some(["crates/app".to_owned(), "crates/lib-a".to_owned()].into());
     let set = discover(&ws, &Options::default());
     assert!(names(&set, "crates/app/fixtures").is_empty());
@@ -174,15 +170,12 @@ fn crates_have_the_tasks_turbo_derives() {
         names(&set, "crates/app"),
         ["build", "check", "dev", "format", "lint", "run", "test"]
     );
-    // A library has no binary to run.
     assert_eq!(
         names(&set, "crates/lib-a"),
         ["build", "check", "format", "lint", "test"]
     );
     let build = get(&set, "crates/app", "build");
     assert_eq!(build.lines, ["cargo build --package=app --locked"]);
-    // `turbo.json`: the generic definition and the crate's own (`app#build`), and
-    // what the command writes.
     assert!(
         build
             .spec
@@ -205,10 +198,8 @@ fn crates_have_the_tasks_turbo_derives() {
     ] {
         assert!(outputs.contains(&o.as_path()), "{o:?} not in {outputs:?}");
     }
-    // The test task starts the crate's tests.
     let test = get(&set, "crates/lib-a", "test");
     assert_eq!(test.lines, ["cargo test --package=lib-a --locked"]);
-    // The crate's tests, not the workspace's.
     assert!(
         test.spec.runs.iter().any(|r| matches!(
             r,
@@ -219,9 +210,6 @@ fn crates_have_the_tasks_turbo_derives() {
     );
 }
 
-/// A `[package]` in the root manifest is a package like any other: turbo
-/// names it by its crate, and `<crate>#<task>` in `turbo.json` is its
-/// definition.
 #[test]
 fn a_crate_at_the_repository_root_has_its_own_definitions() {
     let root = repo(
@@ -261,7 +249,6 @@ fn a_crate_at_the_repository_root_has_its_own_definitions() {
         .map(|o| o.path.as_path())
         .collect();
     assert!(outputs.contains(&root.join("out").as_path()), "{outputs:?}");
-    // Another crate's definition is not the root crate's.
     assert!(
         !outputs.contains(&root.join("gen").as_path()),
         "{outputs:?}"
@@ -309,7 +296,6 @@ fn uv_projects_that_declare_pytest_have_a_test_task() {
     let set = tasks(&root, &[".", "packages/py-app", "packages/py-lib"]);
     assert_eq!(names(&set, "packages/py-app"), ["test"]);
     assert!(names(&set, "packages/py-lib").is_empty());
-    // The root declares no pytest: the workspace has no test task.
     assert!(names(&set, ".").is_empty());
     let test = get(&set, "packages/py-app", "test");
     assert_eq!(
@@ -326,8 +312,6 @@ fn uv_projects_that_declare_pytest_have_a_test_task() {
     );
 }
 
-/// turbo derives no task from a dependency with an environment marker: a
-/// project that names pytest only that way has no test task.
 #[test]
 fn a_uv_project_with_pytest_behind_a_marker_has_no_test_task() {
     let root = repo(
@@ -362,7 +346,7 @@ fn go_modules_have_the_tasks_turbo_derives() {
         &[
             (
                 "turbo.json",
-                r#"{ "futureFlags": { "experimentalGoWorkspaces": true }, "tasks": { "build": { "outputs": ["dist/**"] }, "api#build": { "dependsOn": ["^build"] } } }"#,
+                r#"{ "futureFlags": { "experimentalGoWorkspaces": true }, "tasks": { "build": { "outputs": ["dist/**"] }, "api#build": { "dependsOn": ["^build"], "outputs": ["dist/**"] } } }"#,
             ),
             (
                 "go.work",
@@ -386,26 +370,19 @@ fn go_modules_have_the_tasks_turbo_derives() {
             ("tools/other/main.go", "package main\n"),
         ],
     );
-    // A linked directory is no part of the module, as for `go build ./...`: its
-    // main package does not count. (Through the cache of a graph build, which
-    // lists a link to a directory as a directory.)
     #[cfg(unix)]
     std::os::unix::fs::symlink(root.join("packages/lib/cmd"), root.join("apps/api/linked"))
         .unwrap();
-    let set = fsx::with_fs(&fsx::cache(), || {
-        tasks(&root, &[".", "apps/api", "packages/lib", "tools/other"])
-    });
+    let set = tasks(&root, &[".", "apps/api", "packages/lib", "tools/other"]);
     assert_eq!(
         names(&set, "apps/api"),
         ["build", "dev", "format", "lint", "test"]
     );
-    // Two main packages: nothing to run, and the build selects every package.
     assert_eq!(
         names(&set, "packages/lib"),
         ["build", "format", "lint", "test"]
     );
     assert_eq!(get(&set, "packages/lib", "build").lines, ["go build ./..."]);
-    // Not used by the `go.work`.
     assert!(names(&set, "tools/other").is_empty());
     let build = get(&set, "apps/api", "build");
     assert_eq!(build.lines, ["go build ."]);
@@ -418,7 +395,6 @@ fn go_modules_have_the_tasks_turbo_derives() {
     for o in [root.join("apps/api/api"), root.join("apps/api/dist")] {
         assert!(outputs.contains(&o.as_path()), "{o:?} not in {outputs:?}");
     }
-    // `api#build` (turbo's name of the module's package) applies.
     assert!(
         build
             .spec

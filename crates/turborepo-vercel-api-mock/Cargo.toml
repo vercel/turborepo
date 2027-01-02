@@ -4,18 +4,24 @@ version = "0.1.0"
 edition = { workspace = true }
 license = "MIT"
 
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[package.metadata]
+concept = "Test server that imitates the Vercel and Remote Cache API."
 
 [lints]
 workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
-axum = { workspace = true }
-futures-util = "0.3.31"
+axum = { workspace = true, features = ["form", "http1", "json", "tokio"] }
+futures-util = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
+turborepo-blocking = { workspace = true }
 turborepo-stdio = { workspace = true }
 turborepo-vercel-api = { workspace = true }
+
+[dev-dependencies]
+reqwest = { workspace = true, features = ["stream"] }

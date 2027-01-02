@@ -1,0 +1,10 @@
+{
+  /* Workspace ui comment */
+  "extends": ["//"],
+  "pipeline": {
+    // Task test comment
+    "test": {
+      "dependsOn": ["$IS_SERVER"]
+    }
+  }
+}

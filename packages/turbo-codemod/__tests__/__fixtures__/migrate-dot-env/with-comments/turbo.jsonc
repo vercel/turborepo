@@ -1,0 +1,24 @@
+{
+  // Root schema comment
+  "$schema": "https://turborepo.dev/schema.json",
+  // Global env files move to globalDependencies
+  "globalDotEnv": [".env"],
+  "pipeline": {
+    "build": {
+      // Task dot env comment
+      "dotEnv": ["build/.env"],
+      // Build outputs comment
+      "outputs": ["dist/**"]
+    },
+    "test": {
+      // Task inputs comment
+      "dotEnv": ["test/.env"],
+      "inputs": [
+        // keep this note
+        "test/**/*.ts"
+      ]
+    },
+    "lint": {}
+  },
+  "ui": "tui"
+}

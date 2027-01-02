@@ -6,9 +6,11 @@ use std::{
     time::Duration,
 };
 
-pub use error::Error;
+pub(crate) use error::Error;
 use tracing::warn;
-use turborepo_api_client::{CacheClient, Client, TokenClient};
+use turborepo_api_client::{
+    Attempt, CacheClient, Client, SessionOutcome, TokenClient, is_vercel_url,
+};
 use turborepo_secret::Credential;
 use turborepo_style::{BOLD, ColorConfig, start_spinner};
 use url::Url;
@@ -17,8 +19,8 @@ use crate::{
     LoginOptions, Token,
     auth::{
         ExistingTokenSource, classify_existing_vercel_token, ensure_non_vercel_redirect_allowed,
-        ensure_trusted_vercel_api, generate_csrf_state, is_vercel,
-        should_attempt_vercel_token_refresh, should_skip_existing_token_for_login,
+        ensure_trusted_vercel_api, generate_csrf_state, should_attempt_vercel_token_refresh,
+        should_skip_existing_token_for_login,
     },
     device_flow::{self, TokenSet},
     error,
@@ -112,47 +114,43 @@ async fn reuse_existing_token_with_recovery<T>(
 where
     T: Client + TokenClient + CacheClient,
 {
-    match reuse_existing_token(
-        token.clone(),
-        api_client,
-        linked_team_id,
-        linked_team_slug,
-        Some(valid_token_callback(
-            valid_message,
-            color_config,
-            RemoteCacheHint::for_login(true, linked_team_id, linked_team_slug),
-        )),
-    )
-    .await
-    {
-        Ok(Some(token)) => return Ok(Some(token)),
-        Ok(None) => {}
-        Err(err) if err.is_auth_rejection() => {}
-        Err(err) => return Err(err),
-    }
+    let session = crate::auth::api_session_for_token(token.into_inner());
+    let outcome = session
+        .run(|auth| {
+            let token = Token::existing_secret(auth.token);
+            async move {
+                match reuse_existing_token(
+                    token,
+                    api_client,
+                    linked_team_id,
+                    linked_team_slug,
+                    Some(valid_token_callback(
+                        valid_message,
+                        color_config,
+                        RemoteCacheHint::for_login(true, linked_team_id, linked_team_slug),
+                    )),
+                )
+                .await
+                {
+                    Ok(Some(token)) => Attempt::Done(Some(token)),
+                    Ok(None) => Attempt::Rejected(crate::auth::TokenAttemptError::Rejected),
+                    Err(err) if err.is_auth_rejection() => {
+                        Attempt::Rejected(crate::auth::TokenAttemptError::Rejected)
+                    }
+                    Err(err) => Attempt::Failed(crate::auth::TokenAttemptError::Error(err)),
+                }
+            }
+        })
+        .await;
 
-    let Some(recovered_token) =
-        crate::auth::recover_token_after_forbidden(token.into_inner()).await?
-    else {
-        return Ok(None);
-    };
-
-    match reuse_existing_token(
-        Token::existing_secret(recovered_token),
-        api_client,
-        linked_team_id,
-        linked_team_slug,
-        Some(valid_token_callback(
-            valid_message,
-            color_config,
-            RemoteCacheHint::for_login(true, linked_team_id, linked_team_slug),
-        )),
-    )
-    .await
-    {
-        Ok(result) => Ok(result),
-        Err(err) if err.is_auth_rejection() => Ok(None),
-        Err(err) => Err(err),
+    match outcome {
+        SessionOutcome::Done(token) | SessionOutcome::Recovered(token) => Ok(token),
+        SessionOutcome::Failed(crate::auth::TokenAttemptError::Error(err)) => Err(err),
+        SessionOutcome::Failed(crate::auth::TokenAttemptError::Rejected)
+        | SessionOutcome::Rejected(_) => Ok(None),
+        SessionOutcome::RecoveryFailed { error, .. } => {
+            Err(crate::auth::credential_recovery_error(error))
+        }
     }
 }
 
@@ -186,22 +184,16 @@ pub async fn login<T: Client + TokenClient + CacheClient>(
         linked_team_slug,
     } = *options;
 
-    let is_vercel_login = is_vercel(login_url_configuration);
+    let is_vercel_login = is_vercel_url(login_url_configuration);
     let remote_cache_hint =
         RemoteCacheHint::for_login(is_vercel_login, linked_team_id, linked_team_slug);
     if is_vercel_login {
         ensure_trusted_vercel_api(api_client)?;
     }
 
-    // Check if passed in token exists first.
-    // For Vercel logins, --force is silently ignored.
     if !force || is_vercel_login {
         if let Some(token) = existing_token {
-            let token_source = if token.is_saved_vercel() {
-                classify_existing_vercel_token(token.expose())?
-            } else {
-                ExistingTokenSource::Other
-            };
+            let token_source = classify_existing_vercel_token(token);
             let skip_existing_token = should_skip_existing_token_for_login(
                 token_source,
                 is_vercel_login,
@@ -211,7 +203,7 @@ pub async fn login<T: Client + TokenClient + CacheClient>(
             if is_vercel_login && should_attempt_vercel_token_refresh(token_source) {
                 match crate::auth::get_token_with_refresh_for_login().await {
                     Ok(Some(token_secret)) => {
-                        if classify_existing_vercel_token(token_secret.expose())?
+                        if classify_existing_vercel_token(&token_secret)
                             != ExistingTokenSource::LegacyAuth
                             && let Some(token) = reuse_existing_token_with_recovery(
                                 Token::existing_secret(token_secret),
@@ -268,7 +260,7 @@ pub async fn login<T: Client + TokenClient + CacheClient>(
         } else if is_vercel_login {
             match crate::auth::get_token_with_refresh_for_login().await {
                 Ok(Some(token_secret)) => {
-                    if classify_existing_vercel_token(token_secret.expose())?
+                    if classify_existing_vercel_token(&token_secret)
                         != ExistingTokenSource::LegacyAuth
                         && let Some(token) = reuse_existing_token_with_recovery(
                             Token::existing_secret(token_secret),
@@ -379,10 +371,20 @@ fn wait_for_browser_confirmation() -> Result<bool, Error> {
     }
 
     turborepo_stdio::stdout!("  Press Enter to open the browser...");
-    turborepo_stdio::stdout().flush()?;
+    turborepo_stdio::stdout().flush().map_err(|source| {
+        crate::error::Error::Io(turbopath::IoError::new(
+            "wait_for_browser_confirmation",
+            source,
+        ))
+    })?;
 
     let mut input = String::new();
-    io::stdin().read_line(&mut input)?;
+    io::stdin().read_line(&mut input).map_err(|source| {
+        crate::error::Error::Io(turbopath::IoError::new(
+            "wait_for_browser_confirmation",
+            source,
+        ))
+    })?;
 
     Ok(true)
 }
@@ -540,8 +542,6 @@ fn wait_for_login_redirect(
             return Ok(token);
         }
 
-        // Not the request we're looking for — send a minimal response and
-        // keep listening.
         let mut write_stream = stream;
         let _ = write_stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
     }
@@ -561,8 +561,6 @@ mod tests {
     use turborepo_vercel_api_mock::start_test_server;
 
     use super::*;
-    // One lock for the crate: the tests of `auth` and `logout` set the same
-    // variables.
     use crate::auth::tests::ENV_LOCK;
 
     fn create_mock_config_dir() -> AbsoluteSystemPathBuf {
@@ -787,8 +785,6 @@ mod tests {
             _team_id: Option<&str>,
             _team_slug: Option<&str>,
         ) -> turborepo_api_client::Result<CachingStatusResponse> {
-            // Mimics a token that is active at the user level but has lost
-            // access to the team (e.g. an expired SAML session).
             if token.expose() == "team-forbidden-token" {
                 return Err(turborepo_api_client::Error::UnknownStatus {
                     code: "forbidden".to_string(),
@@ -890,16 +886,22 @@ mod tests {
     #[tokio::test]
     async fn test_vercel_login_rejects_untrusted_api_url() {
         let color_config = turborepo_style::ColorConfig::new(false);
-        let api_client = MockApiClient::with_base_url("https://attacker.test/api");
-        let options = LoginOptions::new(&color_config, "https://vercel.com", &api_client);
+        for expected_api_url in [
+            "https://attacker.test/api",
+            "https://token@vercel.com/api",
+            "https://api.vercel.com:8443/",
+        ] {
+            let api_client = MockApiClient::with_base_url(expected_api_url);
+            let options = LoginOptions::new(&color_config, "https://vercel.com", &api_client);
 
-        let result = login(&options).await;
+            let result = login(&options).await;
 
-        assert_matches!(
-            result,
-            Err(Error::UntrustedVercelApiUrl { ref api_url })
-                if api_url == "https://attacker.test/api"
-        );
+            assert_matches!(
+                result,
+                Err(Error::UntrustedVercelApiUrl { ref api_url })
+                    if api_url == expected_api_url
+            );
+        }
     }
 
     #[tokio::test]
@@ -996,8 +998,6 @@ mod tests {
     async fn test_reuse_existing_token_skips_team_check_when_unlinked() {
         let api_client = MockApiClient::new();
 
-        // The team-forbidden token is reusable when no team is linked because
-        // the team access check should not run at all.
         let reused = reuse_existing_token(
             Token::existing("team-forbidden-token".to_string()),
             &api_client,
@@ -1132,15 +1132,12 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
 
         let handle = std::thread::spawn(move || {
-            // First: a request without a token (e.g. favicon). Listener should
-            // respond with 204 and keep waiting.
             let mut stream = std::net::TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
             let request = "GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\n\r\n";
             stream.write_all(request.as_bytes()).unwrap();
             let mut buf = [0u8; 256];
             let _ = std::io::Read::read(&mut stream, &mut buf);
 
-            // Second: the real callback with a token.
             let mut stream = std::net::TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
             let request =
                 "GET /?token=my-login-token&state=test-state HTTP/1.1\r\nHost: localhost\r\n\r\n";

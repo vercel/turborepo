@@ -11,8 +11,8 @@ turborepo-boundaries
     ├── tags/ - Package tag system for grouping
     ├── imports/ - Import location tracking
     └── Validation engine
-        ├── Parse source files (swc)
-        ├── Trace imports (turbo-trace)
+        ├── Parse source files (oxc)
+        ├── Trace imports (turborepo-trace-lang-js)
         └── Check against rules
 ```
 
@@ -22,4 +22,4 @@ Rules can specify:
 
 ## Notes
 
-Uses `swc` for fast TypeScript/JavaScript parsing and `turbo-trace` for import resolution. Produces actionable error messages with source locations via `miette`.
+Uses `oxc` for fast TypeScript/JavaScript parsing and `turborepo-trace-lang-js` for import resolution. Produces actionable error messages with source locations via `miette`.

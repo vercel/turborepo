@@ -343,8 +343,32 @@ mod tests {
         root
     }
 
-    fn rejected(root: &tempfile::TempDir, arch: Architecture) -> &'static str {
-        detect(root.path(), arch).unwrap_err().reason
+    fn assert_rejected(
+        root: &tempfile::TempDir,
+        arch: Architecture,
+        expected_path_suffix: Option<&str>,
+        expected_reason: &str,
+    ) -> LibcError {
+        let error = detect(root.path(), arch).unwrap_err();
+        match expected_path_suffix {
+            Some(suffix) => assert!(
+                error.path().ends_with(suffix),
+                "expected error path ending with {suffix:?}, got {}",
+                error.path().display()
+            ),
+            None => assert_eq!(error.path(), root.path()),
+        }
+        let message = error.to_string();
+        assert!(
+            message.contains(&error.path().display().to_string()),
+            "expected diagnostic {message:?} to name {}",
+            error.path().display()
+        );
+        assert!(
+            message.contains(expected_reason),
+            "expected diagnostic {message:?} to contain {expected_reason:?}"
+        );
+        error
     }
 
     #[test]
@@ -409,9 +433,11 @@ mod tests {
                 })
             );
             fs::write(root.path().join("lib/libc.so.6"), b"invalid").unwrap();
-            assert_eq!(
-                rejected(&root, Architecture::Arm64),
-                "no glibc release version"
+            assert_rejected(
+                &root,
+                Architecture::Arm64,
+                Some("lib/libc.so.6"),
+                "no glibc release version",
             );
         }
     }
@@ -423,8 +449,12 @@ mod tests {
             ("bin/sh", &shell),
             ("lib64/ld-linux-x86-64.so.2", b"loader"),
         ]);
-        let error = detect(root.path(), Architecture::X64).unwrap_err();
-        assert!(error.path().ends_with("lib64/libc.so.6"));
+        let error = assert_rejected(
+            &root,
+            Architecture::X64,
+            Some("lib64/libc.so.6"),
+            "cannot read",
+        );
         let cause = fs::metadata(error.path()).unwrap_err();
         assert!(error.to_string().contains(&cause.to_string()));
     }
@@ -459,7 +489,6 @@ mod tests {
             let shell = elf(machine, Some(&format!("/{loader}")));
             for (releases, expected) in [
                 (&["1.2.5"][..], musl("1.2.5")),
-                // Repeats of one release and git builds are unambiguous.
                 (&["1.1.24", "1.1.24"][..], musl("1.1.24")),
                 (
                     &["1.2.5-git-12-gabcdef0"][..],
@@ -478,23 +507,25 @@ mod tests {
         let loader = "lib/ld-musl-x86_64.so.1";
         let shell = elf(X64, Some("/lib/ld-musl-x86_64.so.1"));
         let root = host(&[("bin/sh", &shell)]);
-        assert_eq!(
-            rejected(&root, Architecture::X64),
-            "cannot resolve the C library loader"
+        assert_rejected(
+            &root,
+            Architecture::X64,
+            Some(loader),
+            "cannot resolve the C library loader",
         );
         for contents in [
-            // Another architecture's loader, or no banner at all.
             musl_loader("aarch64", &["1.2.5"]),
             b"1.2.5\0".to_vec(),
-            // No release, a malformed one, or two different ones.
             musl_loader("x86_64", &[]),
             musl_loader("x86_64", &["1.2", "1.2.5-", "v1.2.5", "1.2.x"]),
             musl_loader("x86_64", &["1.2.4", "1.2.5"]),
         ] {
             let root = host(&[("bin/sh", &shell), (loader, &contents)]);
-            assert_eq!(
-                rejected(&root, Architecture::X64),
-                "no musl release version"
+            assert_rejected(
+                &root,
+                Architecture::X64,
+                Some(loader),
+                "no musl release version",
             );
         }
     }
@@ -502,7 +533,15 @@ mod tests {
     #[test]
     fn unclassifiable_hosts_fail_closed() {
         let glibc = Some("/lib64/ld-linux-x86-64.so.2");
-        assert_eq!(rejected(&host(&[]), Architecture::X64), "cannot read");
+        assert_rejected(&host(&[]), Architecture::X64, Some("bin/sh"), "cannot read");
+        let dir_shell = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir_shell.path().join("bin/sh")).unwrap();
+        assert_rejected(
+            &dir_shell,
+            Architecture::X64,
+            Some("bin/sh"),
+            "not a regular file",
+        );
         for (shell, reason) in [
             (elf(X64, None), "no ELF interpreter"),
             (
@@ -526,20 +565,26 @@ mod tests {
                 "not a 64-bit little-endian ELF executable",
             ),
         ] {
-            assert_eq!(
-                rejected(&host(&[("bin/sh", &shell)]), Architecture::X64),
-                reason
+            assert_rejected(
+                &host(&[("bin/sh", &shell)]),
+                Architecture::X64,
+                Some("bin/sh"),
+                reason,
             );
         }
         let shell = elf(X64, glibc);
         let root = host(&[("bin/sh", &shell)]);
-        assert_eq!(
-            rejected(&root, Architecture::X64),
-            "cannot resolve the C library loader"
+        assert_rejected(
+            &root,
+            Architecture::X64,
+            Some("lib64/ld-linux-x86-64.so.2"),
+            "cannot resolve the C library loader",
         );
-        assert_eq!(
-            rejected(&root, Architecture::Unknown),
-            "unsupported architecture"
+        assert_rejected(
+            &root,
+            Architecture::Unknown,
+            None,
+            "unsupported architecture",
         );
         for libc in [
             b"no banner".as_slice(),
@@ -551,9 +596,11 @@ mod tests {
                 ("lib64/ld-linux-x86-64.so.2", b"loader"),
                 ("lib64/libc.so.6", libc),
             ]);
-            assert_eq!(
-                rejected(&root, Architecture::X64),
-                "no glibc release version"
+            assert_rejected(
+                &root,
+                Architecture::X64,
+                Some("lib64/libc.so.6"),
+                "no glibc release version",
             );
         }
     }
@@ -561,8 +608,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn system_files_agree_with_the_running_host() {
-        // glibc-linked test binaries compare the file-based result with the
-        // version reported by the glibc that loaded this process.
         let files = detect(Path::new("/"), Platform::current().arch());
         assert_eq!(host_libc(), files.map(Some));
     }

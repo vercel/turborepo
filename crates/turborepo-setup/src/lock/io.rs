@@ -7,7 +7,7 @@ use std::{
 
 use super::{Declaration, Error, Lock, MAX_LOCK_BYTES, declarations};
 use crate::{
-    NodeDiscoveryError, NodeRequirements, node_discovery::UniqueJson, package_manager,
+    AdapterId, NodeDiscoveryError, NodeRequirements, node_discovery::UniqueJson, package_manager,
     writer_storage::WriterStorage,
 };
 
@@ -16,8 +16,17 @@ pub use snapshot::Snapshot;
 
 pub type DeclarationMap = BTreeMap<String, Vec<Declaration>>;
 const LOCK_NAME: &str = "turbo.lock";
-const NATIVE: [&str; 10] = [
-    "node", "npm", "pnpm", "uv", "python", "rust", "rustup", "go", "yarn", "bun",
+const NATIVE: [AdapterId; 10] = [
+    AdapterId::Node,
+    AdapterId::Npm,
+    AdapterId::Pnpm,
+    AdapterId::Uv,
+    AdapterId::Python,
+    AdapterId::Rust,
+    AdapterId::Rustup,
+    AdapterId::Go,
+    AdapterId::Yarn,
+    AdapterId::Bun,
 ];
 /// rustup's root toolchain files. Both at once is ambiguous, not precedence.
 const RUST_TOOLCHAIN_FILES: [&str; 2] = ["rust-toolchain.toml", "rust-toolchain"];
@@ -37,7 +46,11 @@ pub enum StorageError {
     #[error(transparent)]
     Lock(#[from] Error),
     #[error("setup lock I/O failed")]
-    Io(#[from] io::Error),
+    Io {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
     #[error("invalid native setup declarations")]
     Declarations,
     #[error(transparent)]
@@ -77,8 +90,17 @@ fn sort_declarations(values: &mut [Declaration]) {
 
 impl Lock {
     pub fn read(root: &Path) -> Result<Option<Self>, StorageError> {
-        let root = root.canonicalize()?;
-        read_optional(&root, LOCK_NAME, MAX_LOCK_BYTES)?
+        let root = root
+            .canonicalize()
+            .map_err(|source| crate::lock::io::StorageError::Io {
+                operation: "read",
+                source,
+            })?;
+        read_optional(&root, LOCK_NAME, MAX_LOCK_BYTES)
+            .map_err(|source| crate::lock::io::StorageError::Io {
+                operation: "read",
+                source,
+            })?
             .map(|bytes| Self::parse(&bytes).map_err(StorageError::from))
             .transpose()
     }
@@ -104,7 +126,7 @@ impl Lock {
     /// would satisfy them. Unknown adapters are outside this native probe.
     pub fn matches_native(&self, current: &DeclarationMap) -> Result<bool, Error> {
         for (id, values) in current {
-            if !NATIVE.contains(&id.as_str()) {
+            if !AdapterId::parse(id).is_some_and(|id| NATIVE.contains(&id)) {
                 return Err(Error::Invalid("non-native declaration map"));
             }
             declarations(values)?;
@@ -115,7 +137,9 @@ impl Lock {
         }
         let mut locked = BTreeMap::new();
         for (id, tool) in self.tools() {
-            if NATIVE.contains(&id.as_str()) || NATIVE.contains(&tool.adapter.as_str()) {
+            if AdapterId::parse(id).is_some_and(|id| NATIVE.contains(&id))
+                || AdapterId::parse(&tool.adapter).is_some_and(|id| NATIVE.contains(&id))
+            {
                 if id != &tool.adapter {
                     return Ok(false);
                 }
@@ -225,7 +249,12 @@ pub fn probe_native_in(
     root: &Path,
     ecosystems: Ecosystems,
 ) -> Result<DeclarationMap, StorageError> {
-    let root = root.canonicalize()?;
+    let root = root
+        .canonicalize()
+        .map_err(|source| crate::lock::io::StorageError::Io {
+            operation: "probe_native_in",
+            source,
+        })?;
     probe_native_with(ecosystems, |file, limit| read_optional(&root, file, limit))
 }
 
@@ -233,7 +262,11 @@ pub(crate) fn probe_native_with(
     ecosystems: Ecosystems,
     mut read: impl FnMut(&'static str, usize) -> io::Result<Option<Vec<u8>>>,
 ) -> Result<DeclarationMap, StorageError> {
-    let manifest = read("package.json", crate::node_discovery::MAX_MANIFEST_BYTES)?
+    let manifest = read("package.json", crate::node_discovery::MAX_MANIFEST_BYTES)
+        .map_err(|source| crate::lock::io::StorageError::Io {
+            operation: "probe_native_with",
+            source,
+        })?
         .map(String::from_utf8)
         .transpose()
         .map_err(|error| NodeDiscoveryError::Read("package.json", io::Error::other(error)))?;
@@ -260,17 +293,17 @@ pub(crate) fn probe_native_with(
         })
         .collect();
     if !sources.is_empty() {
-        result.insert("node".into(), sources);
+        result.insert(AdapterId::Node.as_str().into(), sources);
     }
     if let Some(manifest) = manifest {
         let UniqueJson(value) =
             serde_json::from_str(&manifest).map_err(|_| StorageError::Declarations)?;
         if let Some(manager) = package_manager::discover_package_manager(&value)? {
             let name = match manager.manager {
-                package_manager::Manager::Npm => "npm",
-                package_manager::Manager::Pnpm => "pnpm",
-                package_manager::Manager::Yarn => "yarn",
-                package_manager::Manager::Bun => "bun",
+                package_manager::Manager::Npm => AdapterId::Npm.as_str(),
+                package_manager::Manager::Pnpm => AdapterId::Pnpm.as_str(),
+                package_manager::Manager::Yarn => AdapterId::Yarn.as_str(),
+                package_manager::Manager::Bun => AdapterId::Bun.as_str(),
                 _ => return Err(StorageError::Declarations),
             };
             let mut sources = Vec::new();
@@ -279,8 +312,6 @@ pub(crate) fn probe_native_with(
                     .source
                     .strip_prefix("package.json#")
                     .ok_or(StorageError::Declarations)?;
-                // Preserve manager identity, integrity, onFail, and version-field
-                // presence even for advisory alternatives of another manager.
                 let raw = value.pointer(pointer).ok_or(StorageError::Declarations)?;
                 if pointer == "/packageManager" {
                     sources.push(Declaration {
@@ -300,7 +331,6 @@ pub(crate) fn probe_native_with(
                     }
                 }
             }
-            // The lock schema bounds provenance to 64 locations per tool.
             declarations(&sources)?;
             result.insert(name.into(), sources);
         }
@@ -308,16 +338,20 @@ pub(crate) fn probe_native_with(
     if ecosystems.rust {
         let mut present = Vec::new();
         for file in RUST_TOOLCHAIN_FILES {
-            if let Some(bytes) = read(file, MAX_TOOLCHAIN_BYTES)? {
+            if let Some(bytes) = read(file, MAX_TOOLCHAIN_BYTES).map_err(|source| {
+                crate::lock::io::StorageError::Io {
+                    operation: "probe_native_with",
+                    source,
+                }
+            })? {
                 present.push((file, bytes));
             }
         }
         match present.as_slice() {
             [] => {}
-            // The private installer serves whichever channel the file names.
             [(file, bytes)] => {
                 result.insert(
-                    "rustup".into(),
+                    AdapterId::Rustup.as_str().into(),
                     vec![Declaration {
                         file: (*file).into(),
                         field: None,
@@ -325,7 +359,10 @@ pub(crate) fn probe_native_with(
                     }],
                 );
                 let toolchain = rust_toolchain(file, bytes.clone())?;
-                result.insert("rust".into(), toolchain.declarations().to_vec());
+                result.insert(
+                    AdapterId::Rust.as_str().into(),
+                    toolchain.declarations().to_vec(),
+                );
             }
             _ => return Err(StorageError::Declarations),
         }
@@ -338,12 +375,12 @@ pub(crate) fn probe_native_with(
             field: Some(source.field.into()),
             request: source.request.clone(),
         });
-        result.insert("go".into(), sources.collect());
+        result.insert(AdapterId::Go.as_str().into(), sources.collect());
     }
     if ecosystems.python
         && let Some(uv) = crate::uv_discovery::UvRequirement::read_with(&mut read)?
     {
-        result.insert("uv".into(), vec![uv.declaration()]);
+        result.insert(AdapterId::Uv.as_str().into(), vec![uv.declaration()]);
     }
     for values in result.values_mut() {
         declarations(values)?;
@@ -373,12 +410,33 @@ fn write_with(
     before_replace: impl FnOnce() -> io::Result<()>,
 ) -> Result<WriteOutcome, StorageError> {
     let bytes = lock.canonical_bytes()?;
-    let mut guard = WriterStorage::acquire(root)?;
-    if records(guard.read_lock()?.as_deref(), &bytes) {
+    let mut guard =
+        WriterStorage::acquire(root).map_err(|source| crate::lock::io::StorageError::Io {
+            operation: "write_with",
+            source,
+        })?;
+    if records(
+        guard
+            .read_lock()
+            .map_err(|source| crate::lock::io::StorageError::Io {
+                operation: "write_with",
+                source,
+            })?
+            .as_deref(),
+        &bytes,
+    ) {
         return Ok(WriteOutcome::Unchanged);
     }
-    before_replace()?;
-    guard.replace(&bytes)?;
+    before_replace().map_err(|source| crate::lock::io::StorageError::Io {
+        operation: "write_with",
+        source,
+    })?;
+    guard
+        .replace(&bytes)
+        .map_err(|source| crate::lock::io::StorageError::Io {
+            operation: "write_with",
+            source,
+        })?;
     Ok(WriteOutcome::Written)
 }
 

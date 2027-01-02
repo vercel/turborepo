@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::{collections::BTreeMap, fs};
+use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
@@ -98,33 +98,11 @@ fn relocated_clones_mirrors_provenance_and_bookkeeping_are_stable() {
             }
         }
     }
-    let mut identities = Vec::new();
-    for (value, timestamp) in [(original, 1), (mirrored, 9999)] {
-        let clone = tempfile::tempdir().unwrap();
-        let cache = tempfile::tempdir().unwrap();
-        fs::write(
-            clone.path().join("turbo.lock"),
-            serde_json::to_vec(&value).unwrap(),
-        )
-        .unwrap();
-        fs::write(
-            cache.path().join("inventory.json"),
-            json!({"installedAt":timestamp,
-            "installationRoot":clone.path(), "cacheRoot":cache.path()})
-            .to_string(),
-        )
-        .unwrap();
-        let parsed = Lock::parse(&fs::read(clone.path().join("turbo.lock")).unwrap()).unwrap();
-        let selected =
-            ExecutionSnapshot::select(&parsed, context(), &ids(&["javascript", "npm", "pnpm"]))
-                .unwrap();
-        assert!(
-            !String::from_utf8_lossy(selected.canonical_identity())
-                .contains(clone.path().to_str().unwrap())
-        );
-        identities.push(selected.fingerprint().to_owned());
-    }
-    assert_eq!(identities[0], identities[1]);
+    let first = snapshot(&original, context());
+    let second = snapshot(&mirrored, context());
+    assert_eq!(first.fingerprint(), second.fingerprint());
+    assert_eq!(first.canonical_identity(), second.canonical_identity());
+    assert!(!String::from_utf8_lossy(second.canonical_identity()).contains("example.test"));
 }
 
 #[test]
@@ -200,7 +178,6 @@ fn any_payload_never_erases_execution_isolation() {
     let mut any = fixture();
     let parts = any["tools"]["javascript"]["installation"]["artifacts"]["linux-x64-gnu"].clone();
     any["tools"]["javascript"]["installation"]["artifacts"] = json!({"any":parts});
-    // An equivalent native selector does not change actual bytes or layout.
     assert_eq!(
         snapshot(&any, context()).fingerprint(),
         snapshot(&fixture(), context()).fingerprint()
@@ -441,7 +418,6 @@ fn clone_local_identity_marks_its_resolution_and_keeps_artifact_binding() {
     expected["resolution"] = json!("clone-local");
     let actual: Value = serde_json::from_slice(local.canonical_identity()).unwrap();
     assert_eq!(actual, expected);
-    // Different verified bytes still change a clone-local identity.
     let mut changed = fixture();
     changed["tools"]["npm"]["installation"]["artifacts"]["any"]["distribution"]["sha256"] =
         json!("e".repeat(64));
@@ -488,6 +464,50 @@ fn sha512_native_pnpm_parts_contribute_their_digest() {
 fn host_tools_hash_probed_version_and_kind_host_without_local_paths() {
     use crate::host_tools::{HostKind, HostToolRecord, HostTools};
 
+    #[derive(Clone, Copy, Debug)]
+    enum HostFixture {
+        Managed,
+        HostAtUsrLocal(&'static str),
+        HostAtNixStore(&'static str),
+        UnselectedHostOnly,
+    }
+
+    impl HostFixture {
+        fn host_tools(self) -> HostTools {
+            let record = |version: &str, path: &str| HostToolRecord {
+                kind: HostKind::Host,
+                executable: path.into(),
+                version: version.into(),
+                bundled_npm_version: None,
+                executables: BTreeMap::from([("node".into(), path.into())]),
+            };
+            match self {
+                Self::Managed => HostTools::empty(),
+                Self::HostAtUsrLocal(version) => HostTools::from_map(BTreeMap::from([(
+                    "node".into(),
+                    record(version, "/usr/local/bin/node"),
+                )]))
+                .unwrap(),
+                Self::HostAtNixStore(version) => HostTools::from_map(BTreeMap::from([(
+                    "node".into(),
+                    record(version, "/nix/store/abc-nodejs/bin/node"),
+                )]))
+                .unwrap(),
+                Self::UnselectedHostOnly => HostTools::from_map(BTreeMap::from([(
+                    "go".into(),
+                    HostToolRecord {
+                        kind: HostKind::Host,
+                        executable: "/usr/local/bin/go".into(),
+                        version: "1.23.6".into(),
+                        bundled_npm_version: None,
+                        executables: BTreeMap::from([("go".into(), "/usr/local/bin/go".into())]),
+                    },
+                )]))
+                .unwrap(),
+            }
+        }
+    }
+
     let mut value = fixture();
     let js = value["tools"]
         .as_object_mut()
@@ -501,33 +521,34 @@ fn host_tools_hash_probed_version_and_kind_host_without_local_paths() {
     let parsed = lock(&value);
     let selected = ids(&["node", "npm", "pnpm"]);
 
-    let managed = ExecutionSnapshot::select(&parsed, context(), &selected).unwrap();
+    let managed = ExecutionSnapshot::select_with_host(
+        &parsed,
+        context(),
+        &selected,
+        &HostFixture::Managed.host_tools(),
+    )
+    .unwrap();
     assert!(!managed.has_host_tools());
 
-    let host_record = |version: &str, path: &str| {
-        HostTools::from_map(BTreeMap::from([(
-            "node".into(),
-            HostToolRecord {
-                kind: HostKind::Host,
-                executable: path.into(),
-                version: version.into(),
-                bundled_npm_version: None,
-                executables: BTreeMap::from([("node".into(), path.into())]),
-            },
-        )]))
-        .unwrap()
-    };
+    let unselected_host = ExecutionSnapshot::select_with_host(
+        &parsed,
+        context(),
+        &selected,
+        &HostFixture::UnselectedHostOnly.host_tools(),
+    )
+    .unwrap();
+    assert!(!unselected_host.has_host_tools());
+    assert_eq!(unselected_host.fingerprint(), managed.fingerprint());
 
-    // Host node with the same version as managed has kind: "host", so its
-    // fingerprint is distinct from managed.
     let host_24_0_0 = ExecutionSnapshot::select_with_host(
         &parsed,
         context(),
         &selected,
-        &host_record("24.0.0", "/usr/local/bin/node"),
+        &HostFixture::HostAtUsrLocal("24.0.0").host_tools(),
     )
     .unwrap();
     assert!(host_24_0_0.has_host_tools());
+    assert!(!host_24_0_0.clone_local());
     assert_ne!(host_24_0_0.fingerprint(), managed.fingerprint());
     let identity: Value = serde_json::from_slice(host_24_0_0.canonical_identity()).unwrap();
     assert_eq!(identity["tools"]["node"]["version"], json!("24.0.0"));
@@ -536,26 +557,86 @@ fn host_tools_hash_probed_version_and_kind_host_without_local_paths() {
         json!({"kind": "host"})
     );
 
-    // Different container paths with the exact same probed version produce the
-    // same Remote Cache fingerprint.
     let host_relocated = ExecutionSnapshot::select_with_host(
         &parsed,
         context(),
         &selected,
-        &host_record("24.0.0", "/nix/store/abc-nodejs/bin/node"),
+        &HostFixture::HostAtNixStore("24.0.0").host_tools(),
     )
     .unwrap();
     assert_eq!(host_relocated.fingerprint(), host_24_0_0.fingerprint());
 
-    // A container runtime patch (24.0.0 -> 24.0.1) changes the fingerprint.
     let host_24_0_1 = ExecutionSnapshot::select_with_host(
         &parsed,
         context(),
         &selected,
-        &host_record("24.0.1", "/usr/local/bin/node"),
+        &HostFixture::HostAtUsrLocal("24.0.1").host_tools(),
     )
     .unwrap();
     assert_ne!(host_24_0_1.fingerprint(), host_24_0_0.fingerprint());
     let patched: Value = serde_json::from_slice(host_24_0_1.canonical_identity()).unwrap();
     assert_eq!(patched["tools"]["node"]["version"], json!("24.0.1"));
+
+    let clone_local_managed =
+        ExecutionSnapshot::select_clone_local(&parsed, context(), &selected).unwrap();
+    let clone_local_host = ExecutionSnapshot::select_clone_local_with_host(
+        &parsed,
+        context(),
+        &selected,
+        &HostFixture::HostAtUsrLocal("24.0.0").host_tools(),
+    )
+    .unwrap();
+    assert!(clone_local_host.clone_local());
+    assert!(clone_local_host.has_host_tools());
+    assert_ne!(clone_local_host.fingerprint(), host_24_0_0.fingerprint());
+    assert_ne!(
+        clone_local_host.fingerprint(),
+        clone_local_managed.fingerprint()
+    );
+    let clone_identity: Value =
+        serde_json::from_slice(clone_local_host.canonical_identity()).unwrap();
+    assert_eq!(clone_identity["resolution"], json!("clone-local"));
+    assert_eq!(
+        clone_identity["tools"]["node"]["installation"],
+        json!({"kind": "host"})
+    );
+
+    let mut bundled = value.clone();
+    bundled["tools"]["node"]["options"] = json!({"bundled-npm": ["11.0.0"]});
+    bundled["tools"]["node"]["installation"]["artifacts"]["linux-x64-gnu"]
+        .as_object_mut()
+        .unwrap()
+        .remove("headers");
+    bundled["tools"]["node"]["installation"]["artifacts"]["linux-x64-gnu"]["runtime"]
+        ["executables"] = json!({"node": "bin/node", "npm": "bin/npm", "npx": "bin/npx"});
+    bundled["tools"]["node"]["installation"]["artifacts"]["windows-x64"]["runtime"]
+        ["executables"] = json!({"node": "bin/node", "npm": "npm.cmd", "npx": "npx.cmd"});
+    bundled["tools"]["npm"]["installation"] = json!({"kind": "bundled", "owner": "node"});
+    let bundled_lock = lock(&bundled);
+    let bundled_host = ExecutionSnapshot::select_with_host(
+        &bundled_lock,
+        context(),
+        &ids(&["node", "npm"]),
+        &HostFixture::HostAtUsrLocal("24.0.1").host_tools(),
+    )
+    .unwrap();
+    assert_eq!(
+        bundled_host.tools()["node"].installation,
+        SelectedInstallation::Host
+    );
+    assert_eq!(
+        bundled_host.tools()["npm"].installation,
+        SelectedInstallation::Bundled {
+            owner: "node".into()
+        }
+    );
+    assert!(matches!(
+        ExecutionSnapshot::select_with_host(
+            &bundled_lock,
+            context(),
+            &ids(&["node"]),
+            &HostFixture::HostAtUsrLocal("24.0.1").host_tools(),
+        ),
+        Err(Error::MissingOwner)
+    ));
 }

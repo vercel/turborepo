@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 
 use crate::{
+    AdapterId,
     lock::{
         self, Alternate, AlternateFormat, Artifact, Document, Format, Installation, Lock, Tool,
     },
@@ -76,20 +77,19 @@ pub async fn resolve_request(
     let snapshot = request.snapshot();
     let previous = snapshot.previous_lock().map(Lock::tools);
     let mut tools = BTreeMap::new();
-    for id in ["rustup", "rust"] {
+    for id in [AdapterId::Rustup.as_str(), AdapterId::Rust.as_str()] {
         let Some(declarations) = snapshot.declarations().get(id) else {
             continue;
         };
         let locked = previous.and_then(|tools| tools.get(id));
         if !request.version_ids().contains(id) {
-            // Reconcile requires these bytes unchanged; absence is its drift.
             tools.extend(locked.map(|tool| (id.to_owned(), tool.clone())));
             continue;
         }
         if request.offline() {
             return Err(Error::Unavailable("offline Rust metadata".into()));
         }
-        let tool = if id == "rustup" {
+        let tool = if id == AdapterId::Rustup.as_str() {
             transport.resolve(declarations.clone()).await?
         } else {
             let mut toolchain = snapshot
@@ -236,7 +236,7 @@ pub fn resolve(toolchain: &Toolchain, manifest: &[u8]) -> Result<Tool, Error> {
         }
     }
     let tool = Tool {
-        adapter: "rust".into(),
+        adapter: AdapterId::Rust.as_str().into(),
         version,
         declarations: toolchain.declarations().to_vec(),
         options,
@@ -244,7 +244,7 @@ pub fn resolve(toolchain: &Toolchain, manifest: &[u8]) -> Result<Tool, Error> {
     };
     Lock::new(Document {
         schema_version: lock::SCHEMA_VERSION,
-        tools: BTreeMap::from([("rust".into(), tool.clone())]),
+        tools: BTreeMap::from([(AdapterId::Rust.as_str().into(), tool.clone())]),
     })?;
     Ok(tool)
 }

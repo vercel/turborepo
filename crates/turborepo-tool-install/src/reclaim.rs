@@ -28,11 +28,186 @@ pub struct Reclaimed {
 
 /// A setup publishes a tree or an environment before the record that names
 /// it, so anything younger may belong to a run still in progress.
-const MIN_AGE: Duration = Duration::from_secs(60 * 60);
+pub(crate) const MIN_AGE: Duration = Duration::from_secs(60 * 60);
 /// Replaced generations kept, newest first, so a revert reuses them whole.
-const GENERATIONS_KEPT: usize = 1;
+pub(crate) const GENERATIONS_KEPT: usize = 1;
 /// Staging younger than this may belong to a setup still running.
-const STAGING_MIN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+pub(crate) const STAGING_MIN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReclaimEnvEntry<P = PathBuf> {
+    pub(crate) env: EnvKey,
+    pub(crate) age: Duration,
+    pub(crate) path: P,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReclaimTreeEntry<P = PathBuf> {
+    pub(crate) key: String,
+    pub(crate) path: P,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EnvReclaimPlan<P = PathBuf> {
+    pub(crate) keep_trees: BTreeSet<String>,
+    pub(crate) remove_envs: Vec<P>,
+}
+
+pub(crate) fn plan_env_reclaim<P>(
+    live: &BTreeSet<EnvKey>,
+    envs: Vec<ReclaimEnvEntry<P>>,
+    mut sealed_trees: impl FnMut(&EnvKey) -> Result<Option<BTreeSet<String>>, Error>,
+) -> Result<EnvReclaimPlan<P>, Error> {
+    let mut unreferenced: Vec<_> = envs
+        .into_iter()
+        .filter(|entry| !live.contains(&entry.env))
+        .collect();
+    unreferenced.sort_by(|a, b| {
+        a.age
+            .cmp(&b.age)
+            .then_with(|| a.env.as_str().cmp(b.env.as_str()))
+    });
+    let doomed = |index: usize, age: Duration| index >= GENERATIONS_KEPT && age >= MIN_AGE;
+
+    let mut keep_trees = BTreeSet::new();
+    for env in live {
+        if let Some(trees) = sealed_trees(env)? {
+            keep_trees.extend(trees);
+        }
+    }
+    for (index, entry) in unreferenced.iter().enumerate() {
+        if doomed(index, entry.age) {
+            continue;
+        }
+        if let Some(trees) = sealed_trees(&entry.env)? {
+            keep_trees.extend(trees);
+        }
+    }
+
+    let remove_envs = unreferenced
+        .into_iter()
+        .enumerate()
+        .filter(|(index, entry)| doomed(*index, entry.age))
+        .map(|(_, entry)| entry.path)
+        .collect();
+    Ok(EnvReclaimPlan {
+        keep_trees,
+        remove_envs,
+    })
+}
+
+fn old_enough(age: Option<Duration>, min_age: Duration) -> bool {
+    age.is_some_and(|age| age >= min_age)
+}
+
+pub(crate) trait ReclaimOps {
+    type EnvPath;
+    type TreePath;
+    type StagingPath;
+
+    fn list_envs(&mut self) -> Result<Vec<ReclaimEnvEntry<Self::EnvPath>>, Error>;
+    fn sealed_trees(&mut self, env: &EnvKey) -> Result<Option<BTreeSet<String>>, Error>;
+    fn remove_env(&mut self, path: &Self::EnvPath) -> bool;
+
+    fn list_trees(&mut self) -> Result<Vec<ReclaimTreeEntry<Self::TreePath>>, Error>;
+    fn tree_age(&mut self, path: &Self::TreePath) -> Option<Duration>;
+    fn remove_tree(&mut self, path: &Self::TreePath) -> bool;
+
+    fn list_staging(&mut self) -> Result<Vec<Self::StagingPath>, Error>;
+    fn staging_age(&mut self, path: &Self::StagingPath) -> Option<Duration>;
+    fn remove_staging(&mut self, path: &Self::StagingPath) -> bool;
+}
+
+pub(crate) fn reclaim_with<O: ReclaimOps>(
+    live: &BTreeSet<EnvKey>,
+    ops: &mut O,
+) -> Result<Reclaimed, Error> {
+    let envs = ops.list_envs()?;
+    let env_plan = plan_env_reclaim(live, envs, |env| ops.sealed_trees(env))?;
+
+    let mut reclaimed = Reclaimed::default();
+    for path in &env_plan.remove_envs {
+        if ops.remove_env(path) {
+            reclaimed.envs += 1;
+        }
+    }
+    // Ages are read per entry, right before its removal: another setup may
+    // replace a later entry while an earlier one is being removed.
+    for ReclaimTreeEntry { key, path } in ops.list_trees()? {
+        if env_plan.keep_trees.contains(&key) || !old_enough(ops.tree_age(&path), MIN_AGE) {
+            continue;
+        }
+        if ops.remove_tree(&path) {
+            reclaimed.trees += 1;
+        }
+    }
+    for path in ops.list_staging()? {
+        if old_enough(ops.staging_age(&path), STAGING_MIN_AGE) && ops.remove_staging(&path) {
+            reclaimed.staging += 1;
+        }
+    }
+    Ok(reclaimed)
+}
+
+struct FsReclaimOps<'a> {
+    store: &'a UserStore,
+    now: SystemTime,
+}
+
+impl ReclaimOps for FsReclaimOps<'_> {
+    type EnvPath = PathBuf;
+    type TreePath = PathBuf;
+    type StagingPath = PathBuf;
+
+    fn list_envs(&mut self) -> Result<Vec<ReclaimEnvEntry<PathBuf>>, Error> {
+        Ok(entries(&self.store.root.join("envs"))?
+            .into_iter()
+            .filter_map(|(name, path)| {
+                let env = EnvKey::try_from(name).ok()?;
+                Some(ReclaimEnvEntry {
+                    age: age(&path, self.now).unwrap_or_default(),
+                    env,
+                    path,
+                })
+            })
+            .collect())
+    }
+
+    fn sealed_trees(&mut self, env: &EnvKey) -> Result<Option<BTreeSet<String>>, Error> {
+        self.store.sealed_trees(env)
+    }
+
+    fn remove_env(&mut self, path: &PathBuf) -> bool {
+        remove(path)
+    }
+
+    fn list_trees(&mut self) -> Result<Vec<ReclaimTreeEntry<PathBuf>>, Error> {
+        Ok(entries(&self.store.root.join("trees"))?
+            .into_iter()
+            .map(|(key, path)| ReclaimTreeEntry { key, path })
+            .collect())
+    }
+
+    fn tree_age(&mut self, path: &PathBuf) -> Option<Duration> {
+        age(path, self.now)
+    }
+
+    fn remove_tree(&mut self, path: &PathBuf) -> bool {
+        remove(path)
+    }
+
+    fn list_staging(&mut self) -> Result<Vec<PathBuf>, Error> {
+        staging_entries(&self.store.tmp())
+    }
+
+    fn staging_age(&mut self, path: &PathBuf) -> Option<Duration> {
+        age(path, self.now)
+    }
+
+    fn remove_staging(&mut self, path: &PathBuf) -> bool {
+        remove(path)
+    }
+}
 
 impl UserStore {
     /// Removes environments no record names, keeping the newest replaced
@@ -40,61 +215,9 @@ impl UserStore {
     /// An environment that cannot be read stops the round before the first
     /// removal, so it never acts on a partial view.
     pub fn reclaim(&self, live: &Live, now: SystemTime) -> Result<Reclaimed, Error> {
-        let mut unreferenced = Vec::new();
-        for (name, path) in entries(&self.root.join("envs"))? {
-            let Ok(env) = EnvKey::try_from(name) else {
-                continue;
-            };
-            if live.0.contains(&env) {
-                continue;
-            }
-            // An environment whose age cannot be read survives this round.
-            unreferenced.push((age(&path, now).unwrap_or_default(), env, path));
-        }
-        // Newest first, so the generation replaced last survives one upgrade.
-        unreferenced.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.as_str().cmp(b.1.as_str())));
-        let doomed = |index: usize, age: Duration| index >= GENERATIONS_KEPT && age >= MIN_AGE;
-
-        let mut keep = BTreeSet::new();
-        for env in &live.0 {
-            if let Some(trees) = self.sealed_trees(env)? {
-                keep.extend(trees);
-            }
-        }
-        for (index, (age, env, _)) in unreferenced.iter().enumerate() {
-            if doomed(index, *age) {
-                continue;
-            }
-            if let Some(trees) = self.sealed_trees(env)? {
-                keep.extend(trees);
-            }
-        }
-
-        let mut reclaimed = Reclaimed::default();
-        for (index, (age, _, path)) in unreferenced.iter().enumerate() {
-            if doomed(index, *age) && remove(path) {
-                reclaimed.envs += 1;
-            }
-        }
-        for (name, path) in entries(&self.root.join("trees"))? {
-            if keep.contains(&name) || !old_enough(&path, now, MIN_AGE) {
-                continue;
-            }
-            if remove(&path) {
-                reclaimed.trees += 1;
-            }
-        }
-        for path in staging_entries(&self.tmp())? {
-            if old_enough(&path, now, STAGING_MIN_AGE) && remove(&path) {
-                reclaimed.staging += 1;
-            }
-        }
-        Ok(reclaimed)
+        let mut ops = FsReclaimOps { store: self, now };
+        reclaim_with(&live.0, &mut ops)
     }
-}
-
-fn old_enough(path: &Path, now: SystemTime, min_age: Duration) -> bool {
-    age(path, now).is_some_and(|age| age >= min_age)
 }
 
 /// The real, key-named directories in `dir`, sorted by name.
@@ -103,10 +226,18 @@ fn entries(dir: &Path) -> Result<Vec<(String, PathBuf)>, Error> {
     let read = match fs::read_dir(dir) {
         Ok(read) => read,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(found),
-        Err(e) => return Err(e.into()),
+        Err(e) => {
+            return Err(crate::Error::Io {
+                operation: "entries",
+                source: e,
+            });
+        }
     };
     for entry in read {
-        let entry = entry?;
+        let entry = entry.map_err(|source| crate::Error::Io {
+            operation: "entries",
+            source,
+        })?;
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
@@ -114,7 +245,13 @@ fn entries(dir: &Path) -> Result<Vec<(String, PathBuf)>, Error> {
             || !name
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            || !entry.file_type()?.is_dir()
+            || !entry
+                .file_type()
+                .map_err(|source| crate::Error::Io {
+                    operation: "entries",
+                    source,
+                })?
+                .is_dir()
         {
             continue;
         }
@@ -129,11 +266,20 @@ fn staging_entries(dir: &Path) -> Result<Vec<PathBuf>, Error> {
     let read = match fs::read_dir(dir) {
         Ok(read) => read,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
+        Err(e) => {
+            return Err(crate::Error::Io {
+                operation: "staging_entries",
+                source: e,
+            });
+        }
     };
     let mut found = read
         .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<Result<Vec<_>, io::Error>>()?;
+        .collect::<Result<Vec<_>, io::Error>>()
+        .map_err(|source| crate::Error::Io {
+            operation: "staging_entries",
+            source,
+        })?;
     found.sort();
     Ok(found)
 }

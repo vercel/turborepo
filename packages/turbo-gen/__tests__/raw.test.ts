@@ -1,11 +1,16 @@
-import { describe, it, expect, jest } from "@jest/globals";
+import { describe, it, expect, jest, afterEach } from "@jest/globals";
+import * as logger from "@turbo/utils/logger";
+import type { RepoDescription } from "@turbo/utils/types";
 import { raw } from "../src/commands/raw";
 import * as run from "../src/commands/run";
 import * as workspace from "../src/commands/workspace";
 
 describe("raw", () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
   const testMatrix = [
-    // run
     {
       command: "run",
       options: { config: "../config.ts", root: "../" },
@@ -37,7 +42,6 @@ describe("raw", () => {
         args: ["cool name", "packages/cool-name"]
       }
     },
-    // workspace
     {
       command: "workspace",
       options: {},
@@ -112,7 +116,6 @@ describe("raw", () => {
         examplePath: "packages/cool-name"
       }
     },
-    // different casing
     {
       command: "workspace",
       options: {
@@ -145,12 +148,9 @@ describe("raw", () => {
       target,
       calledWith
     }: (typeof testMatrix)[number]) => {
-      // mock generation functions, we only care if they are called,
-      // and what they are called with
       const mockWorkspace = jest
         .spyOn(workspace, "workspace")
         .mockResolvedValue(undefined);
-
       const mockRun = jest.spyOn(run, "run").mockResolvedValue(undefined);
 
       await raw(command, { json: JSON.stringify(options) });
@@ -167,9 +167,91 @@ describe("raw", () => {
         );
         expect(mockRun).not.toHaveBeenCalled();
       }
-
-      mockWorkspace.mockRestore();
-      mockRun.mockRestore();
     }
   );
+
+  it("passes a validated repoDescription separately from command options", async () => {
+    const description: RepoDescription = {
+      root: "/repo",
+      packageManager: {
+        name: "pnpm",
+        variant: "pnpm9",
+        declaredVersion: "9.12.3",
+        lockfile: "pnpm-lock.yaml",
+        registryCommand: { executable: "pnpm", args: ["dlx"] }
+      },
+      globs: ["packages/*"],
+      packages: [{ name: "app", path: "packages/app" }]
+    };
+    const mockWorkspace = jest
+      .spyOn(workspace, "workspace")
+      .mockResolvedValue(undefined);
+    const mockRun = jest.spyOn(run, "run").mockResolvedValue(undefined);
+
+    await raw("workspace", {
+      json: JSON.stringify({
+        name: "cool-name",
+        repo_description: description
+      })
+    });
+    expect(mockWorkspace).toHaveBeenCalledWith(
+      {
+        name: "cool-name",
+        empty: true,
+        copy: false,
+        showAllDependencies: false
+      },
+      description
+    );
+    expect(mockWorkspace.mock.calls[0]?.[0]).not.toHaveProperty(
+      "repoDescription"
+    );
+
+    await raw("run", {
+      json: JSON.stringify({
+        generator_name: "custom",
+        root: "/repo",
+        repo_description: description
+      })
+    });
+    expect(mockRun).toHaveBeenCalledWith(
+      "custom",
+      { root: "/repo" },
+      description
+    );
+  });
+
+  it.each([
+    {
+      label: "malformed repoDescription",
+      command: "workspace",
+      json: JSON.stringify({ repo_description: { root: "/repo" } })
+    },
+    {
+      label: "non-object JSON array",
+      command: "run",
+      json: JSON.stringify(["not-an-object"])
+    },
+    {
+      label: "invalid JSON syntax",
+      command: "run",
+      json: "{invalid"
+    },
+    {
+      label: "unknown command",
+      command: "unknown",
+      json: "{}"
+    }
+  ])("exits with code 1 on $label", async ({ command, json }) => {
+    const mockError = jest.spyOn(logger, "error").mockImplementation(() => {});
+    const mockExit = jest.spyOn(process, "exit").mockImplementation(((
+      code?: number
+    ) => {
+      throw new Error(`process.exit(${code})`);
+    }) as never);
+
+    await expect(raw(command, { json })).rejects.toThrow("process.exit(1)");
+    expect(mockError).toHaveBeenCalled();
+    expect(mockExit).toHaveBeenCalledWith(1);
+  });
 });

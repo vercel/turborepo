@@ -1,13 +1,10 @@
-use rustc_hash::FxHashMap;
+use std::collections::HashMap;
 
 use super::identifiers::{Descriptor, Ident};
 
-/// A data structure for resolving descriptors when the protocol isn't known
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct DescriptorResolver {
-    // Only probed by key (never iterated), so the fast non-DoS-resistant hash
-    // cannot affect results; it is filled once per lockfile descriptor.
-    mapping: FxHashMap<Key, Entry>,
+pub(crate) struct DescriptorResolver {
+    mapping: HashMap<Key, Entry>,
 }
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
@@ -29,16 +26,13 @@ struct RangeAndProtocol {
 }
 
 impl DescriptorResolver {
-    /// Add a descriptor to the resolver
-    pub fn insert(&mut self, descriptor: &Descriptor) -> Option<String> {
+    pub(crate) fn insert(&mut self, descriptor: &Descriptor) -> Option<String> {
         let key = Key::new(descriptor)?;
         let entry = self.mapping.entry(key).or_default();
         entry.insert_descriptor(descriptor)
     }
 
-    /// If given a descriptor without a protocol it will return all matching
-    /// descriptors with a protocol
-    pub fn get(&self, descriptor: &Descriptor) -> Option<&str> {
+    pub(crate) fn get(&self, descriptor: &Descriptor) -> Option<&str> {
         let key = Key::new(descriptor)?;
         self.mapping.get(&key).and_then(|e| e.get(descriptor))
     }
@@ -53,8 +47,6 @@ impl Key {
 }
 
 impl Entry {
-    // Insert the given descriptor's range into the correct slot depending if it is
-    // with or without a protocol
     fn insert_descriptor(&mut self, descriptor: &Descriptor) -> Option<String> {
         let range = descriptor.range()?.to_string();
         match descriptor.protocol() {
@@ -67,8 +59,6 @@ impl Entry {
                         range,
                         protocol: protocol.to_string(),
                     }) {
-                        // We only return an ejected range if the protocol isn't the default npm
-                        // protocol
                         Some(RangeAndProtocol { range, protocol }) if protocol != "npm" => {
                             Some(range)
                         }
@@ -83,8 +73,6 @@ impl Entry {
     }
 
     fn get(&self, descriptor: &Descriptor) -> Option<&str> {
-        // We only return the without protocol range if `without` is present
-        // and the given descriptor is also without a protocol
         if self.without.is_some() && descriptor.protocol().is_none() {
             self.without.as_deref()
         } else {

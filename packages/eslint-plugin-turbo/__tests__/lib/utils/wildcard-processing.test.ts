@@ -81,8 +81,6 @@ describe("wildcardTests", () => {
   it("fails an adversarial pattern without branching", () => {
     const pattern = `${"*A".repeat(10)}B`;
     const testables = wildcardTests([pattern, `!${pattern}`]);
-    // A backtracking regex over this pattern and key tries every way to split
-    // the key's `A`s across the wildcards, which takes seconds.
     const key = `B${"A".repeat(36)}`;
 
     const start = performance.now();

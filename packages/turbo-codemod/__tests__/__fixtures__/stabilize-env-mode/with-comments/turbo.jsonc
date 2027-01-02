@@ -1,0 +1,23 @@
+{
+  // Root schema comment
+  "$schema": "https://turborepo.dev/schema.json",
+  // Experimental global passthrough env
+  "experimentalGlobalPassThroughEnv": ["LEGACY_GLOBAL"],
+  "globalPassThroughEnv": ["EXISTING_GLOBAL"],
+  "pipeline": {
+    // Build task comment
+    "build": {
+      // Experimental task passthrough env
+      "experimentalPassThroughEnv": ["LEGACY_BUILD"],
+      "passThroughEnv": ["EXISTING_BUILD"],
+      // Build outputs comment
+      "outputs": ["dist/**"]
+    },
+    "lint": {},
+    "dev": {
+      // Dev passthrough comment
+      "experimentalPassThroughEnv": ["LEGACY_DEV_B", "LEGACY_DEV_A"]
+    }
+  },
+  "ui": "tui"
+}

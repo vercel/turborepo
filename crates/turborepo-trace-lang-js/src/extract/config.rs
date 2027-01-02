@@ -101,22 +101,12 @@ use crate::lexer::{Dialect, Kw, Lexer, NEWLINE_BEFORE, TokKind, Token, UNTERMINA
 /// Maximum number of tokens evaluated; longer files are truncated (with a
 /// note).
 pub const MAX_TOKENS: usize = 200_000;
-/// Maximum evaluation steps.
 const MAX_STEPS: u32 = 400_000;
-/// Maximum function call depth.
 const MAX_CALL_DEPTH: u32 = 8;
-/// Maximum nesting of values while parsing.
 const MAX_NEST: u32 = 128;
-/// Maximum statement, block, and conditional-statement depth. Deeper code is
-/// truncated instead of recursing (a nested `if`/`{` chain is not bounded by
-/// [`MAX_NEST`], which counts expressions only).
 const MAX_STMT_DEPTH: u32 = 96;
-/// Maximum length of an unknown-value reason.
 const MAX_REASON: usize = 160;
-/// Nodes retained by cloning or inserting evaluated values in one budget.
 const MAX_VALUE_NODES: u64 = 250_000;
-/// Bytes retained by those values (string and key text, plus a per-node
-/// charge).
 const MAX_VALUE_BYTES: u64 = 16 * 1024 * 1024;
 
 struct ValueBudget {
@@ -158,8 +148,6 @@ fn value_budget_hit() -> bool {
     VALUE_BUDGET.with(|b| b.borrow().as_ref().is_some_and(|b| b.hit))
 }
 
-/// Charges `v` against the active budget. `false` once the budget is exhausted
-/// (further copies must not be retained). No budget: always allowed.
 fn admit_value(v: &ConfigVal) -> bool {
     VALUE_BUDGET.with(|slot| {
         let mut slot = slot.borrow_mut();
@@ -224,20 +212,24 @@ fn admit_value(v: &ConfigVal) -> bool {
     })
 }
 
-/// A copy of `v` to retain. Over the budget, an unknown value instead of
-/// another deep copy of the same graph.
 fn bounded_clone(v: &ConfigVal) -> ConfigVal {
     if admit_value(v) {
-        v.clone()
+        v.clone_unbudgeted()
     } else {
         ConfigVal::unknown("evaluated value budget")
+    }
+}
+
+impl Clone for ConfigVal {
+    fn clone(&self) -> ConfigVal {
+        bounded_clone(self)
     }
 }
 
 static INSTANCE: AtomicU64 = AtomicU64::new(1);
 
 /// A statically evaluated config value.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum ConfigVal {
     /// `null` or `undefined` (also a missing value in alternatives).
     Null,
@@ -336,6 +328,44 @@ impl ConfigObj {
 }
 
 impl ConfigVal {
+    fn clone_unbudgeted(&self) -> ConfigVal {
+        match self {
+            ConfigVal::Null => ConfigVal::Null,
+            ConfigVal::Bool(b) => ConfigVal::Bool(*b),
+            ConfigVal::Num(n) => ConfigVal::Num(n.clone()),
+            ConfigVal::Str(v) => ConfigVal::Str(v.clone()),
+            ConfigVal::CwdPath(v) => ConfigVal::CwdPath(v.clone()),
+            ConfigVal::Regex { source, flags } => ConfigVal::Regex {
+                source: source.clone(),
+                flags: flags.clone(),
+            },
+            ConfigVal::Resolve { spec, from_dir } => ConfigVal::Resolve {
+                spec: spec.clone(),
+                from_dir: from_dir.clone(),
+            },
+            ConfigVal::Arr(xs) => {
+                ConfigVal::Arr(xs.iter().map(ConfigVal::clone_unbudgeted).collect())
+            }
+            ConfigVal::Obj(o) => ConfigVal::Obj(ConfigObj {
+                entries: o
+                    .entries
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone_unbudgeted()))
+                    .collect(),
+                open: o.open.clone(),
+            }),
+            ConfigVal::Alts(xs) => {
+                ConfigVal::Alts(xs.iter().map(ConfigVal::clone_unbudgeted).collect())
+            }
+            ConfigVal::Function(f) => ConfigVal::Function(f.clone()),
+            ConfigVal::External { module, path } => ConfigVal::External {
+                module: module.clone(),
+                path: path.clone(),
+            },
+            ConfigVal::Unknown(r) => ConfigVal::Unknown(r.clone()),
+        }
+    }
+
     /// A string value.
     pub fn str(s: impl Into<String>) -> ConfigVal {
         ConfigVal::Str(Value::Str(s.into()))
@@ -407,8 +437,6 @@ impl ConfigVal {
         match self {
             ConfigVal::Obj(o) => match o.get(key) {
                 Some(v) => Some(bounded_clone(v)),
-                // The reason is the unknown part itself, so that every field of the same
-                // open object reports the same construct.
                 None => o.open.as_ref().map(|r| ConfigVal::Unknown(r.clone())),
             },
             ConfigVal::Alts(vs) => {
@@ -814,6 +842,89 @@ impl ConfigHost for NoLoad {
     }
 }
 
+/// The config evaluator copies object values. Consumers that rely on a setting
+/// to *exclude* work must not trust a copy if the module could mutate an alias.
+/// Accept only immutable declarations and a plain export of data.
+pub fn declarative_config(src: &[u8]) -> bool {
+    crate::flow::guarded_parse(src, Dialect::JS, |text| {
+        Some(declarative_config_shallow(text))
+    })
+    .unwrap_or(false)
+}
+
+fn declarative_config_shallow(text: &str) -> bool {
+    use oxc_ast::ast::*;
+    fn value(e: &Expression<'_>, depth: u8) -> bool {
+        let Some(depth) = depth.checked_sub(1) else {
+            return false;
+        };
+        let plain = |e: &Expression<'_>| value(e, depth);
+        match e.get_inner_expression() {
+            Expression::Identifier(_) | Expression::StringLiteral(_) | Expression::BooleanLiteral(_)
+            | Expression::NumericLiteral(_) | Expression::NullLiteral(_) | Expression::RegExpLiteral(_) => true,
+            Expression::ArrayExpression(a) => a.elements.iter().all(|e| e.as_expression().is_some_and(plain)),
+            Expression::ObjectExpression(o) => o.properties.iter().all(|p| matches!(p,
+                ObjectPropertyKind::ObjectProperty(p) if !p.computed && !p.method && plain(&p.value))),
+            Expression::StaticMemberExpression(m) => plain(&m.object),
+            Expression::BinaryExpression(b) => plain(&b.left) && plain(&b.right),
+            Expression::CallExpression(c) => {
+                let require = |e: &Expression<'_>| matches!(e, Expression::Identifier(i) if i.name == "require");
+                (require(&c.callee) || matches!(&c.callee, Expression::StaticMemberExpression(m)
+                    if require(&m.object) && m.property.name == "resolve"))
+                    && matches!(c.arguments.first(), Some(Argument::StringLiteral(_)))
+                    && c.arguments.iter().all(|a| a.as_expression().is_some_and(plain))
+            }
+            _ => false,
+        }
+    }
+    let alloc = oxc_allocator::Allocator::default();
+    let parsed = oxc_parser::Parser::new(&alloc, text, oxc_span::SourceType::unambiguous()).parse();
+    if parsed.fatal_error || !parsed.diagnostics.is_empty() {
+        return false;
+    }
+    let Some((export, declarations)) = parsed.program.body.split_last() else {
+        return false;
+    };
+    const MAX_DEPTH: u8 = 32;
+    for statement in declarations {
+        let Statement::VariableDeclaration(decl) = statement else {
+            return false;
+        };
+        if decl.kind != VariableDeclarationKind::Const {
+            return false;
+        }
+        for binding in &decl.declarations {
+            let BindingPattern::BindingIdentifier(name) = &binding.id else {
+                return false;
+            };
+            if matches!(name.name.as_str(), "require" | "module")
+                || !binding.init.as_ref().is_some_and(|e| value(e, MAX_DEPTH))
+            {
+                return false;
+            }
+        }
+    }
+    match export {
+        Statement::ExportDefaultDeclaration(d) => d
+            .declaration
+            .as_expression()
+            .is_some_and(|e| value(e, MAX_DEPTH)),
+        Statement::ExpressionStatement(s) => {
+            let Expression::AssignmentExpression(a) = &s.expression else {
+                return false;
+            };
+            let AssignmentTarget::StaticMemberExpression(m) = &a.left else {
+                return false;
+            };
+            a.operator == oxc_syntax::operator::AssignmentOperator::Assign
+                && m.property.name == "exports"
+                && matches!(&m.object, Expression::Identifier(i) if i.name == "module")
+                && value(&a.right, MAX_DEPTH)
+        }
+        _ => false,
+    }
+}
+
 /// Evaluates the config module `src`, located at the absolute path `file`
 /// (`/`-separated).
 pub fn eval_config(
@@ -932,7 +1043,6 @@ fn eval_module_bounded(
     let n = ev.toks.len();
     ev.hoist(0, n);
     ev.block(0, n);
-    // A call of one export (a factory called by the module that imports it).
     let wanted = call.is_some();
     let called = call.map(|(export, args)| {
         let f = if export == "default" {
@@ -949,32 +1059,30 @@ fn eval_module_bounded(
             )),
         }
     });
-    // A config exported as a function is called with no arguments (not when the
-    // caller wanted one export called with its arguments).
     let mut exported: Option<(u64, u32)> = None;
     for slot in 0..if wanted { 0 } else { 2 } {
-        let v = if slot == 0 {
-            ev.out.esm_default.clone()
+        let f = match if slot == 0 {
+            ev.out.esm_default.as_ref()
         } else {
-            ev.out.cjs.clone()
+            ev.out.cjs.as_ref()
+        } {
+            Some(ConfigVal::Function(f)) => f.clone(),
+            _ => continue,
         };
-        if let Some(ConfigVal::Function(f)) = v {
-            exported.get_or_insert(f.id);
-            // What `import d from` gives: the default export, else `module.exports`.
-            if slot == 0 || ev.out.esm_default.is_none() {
-                ev.out.default_function = Some(f.clone());
-            }
-            ev.note_line(
-                f.line,
-                NoteKind::FunctionConfig,
-                "config is a function; called with no arguments".into(),
-            );
-            let r = ev.invoke(&f, Vec::new(), "exported config function");
-            if slot == 0 {
-                ev.out.esm_default = Some(r);
-            } else {
-                ev.out.cjs = Some(r);
-            }
+        exported.get_or_insert(f.id);
+        if slot == 0 || ev.out.esm_default.is_none() {
+            ev.out.default_function = Some(f.clone());
+        }
+        ev.note_line(
+            f.line,
+            NoteKind::FunctionConfig,
+            "config is a function; called with no arguments".into(),
+        );
+        let r = ev.invoke(&f, Vec::new(), "exported config function");
+        if slot == 0 {
+            ev.out.esm_default = Some(r);
+        } else {
+            ev.out.cjs = Some(r);
         }
     }
     if ev.exhausted {
@@ -987,8 +1095,6 @@ fn eval_module_bounded(
     if value_budget_hit() {
         ev.note(0, NoteKind::Truncated, "evaluated value budget".into());
     }
-    // A function nobody called is as opaque as an unknown value: what its body does
-    // with the bindings it sees is not known.
     let mut opaque = ev.opaque.take();
     let mut escaped = ev.escaped.take();
     for m in std::mem::take(&mut ev.fn_meta) {
@@ -1009,7 +1115,6 @@ fn eval_module_bounded(
     opaque.dedup();
     escaped.sort_unstable();
     escaped.dedup();
-    // Where the bindings of each import declaration are used.
     if !ev.out.imports.is_empty() {
         let mut imports = std::mem::take(&mut ev.out.imports);
         for (k, t) in ev.toks.iter().enumerate() {
@@ -1036,55 +1141,31 @@ fn eval_module_bounded(
     (out, called)
 }
 
-/// The closer index for each opener (`(`, `[`, `{`, template head), `u32::MAX`
-/// otherwise.
 fn match_brackets(toks: &[Token]) -> Vec<u32> {
-    let mut close = vec![u32::MAX; toks.len()];
-    let mut stack: Vec<usize> = Vec::new();
-    for (i, t) in toks.iter().enumerate() {
-        match t.kind {
-            TokKind::LParen | TokKind::LBracket | TokKind::LBrace | TokKind::TemplateHead => {
-                stack.push(i)
+    let brackets = &crate::lexer::DEPTH_BRACKETS;
+    let mates = brackets
+        .mates(toks.len(), |i| toks[i].kind)
+        .unwrap_or_else(|| vec![None; toks.len()]);
+    toks.iter()
+        .enumerate()
+        .map(|(i, t)| {
+            if brackets.is_open(t.kind) {
+                mates[i].map_or(u32::MAX, |x| x as u32)
+            } else {
+                u32::MAX
             }
-            TokKind::RParen | TokKind::RBracket | TokKind::RBrace | TokKind::TemplateTail => {
-                if let Some(o) = stack.pop() {
-                    close[o] = i as u32;
-                }
-            }
-            _ => {}
-        }
-    }
-    close
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug)]
 enum Body {
     Expr(usize, usize),
     Block(usize, usize),
-    /// A synthetic function returning a fixed value (`createJestConfig(x)` is
-    /// an async function resolving to the merged config).
     Const(ConfigVal),
-    /// `next/jest`'s `createJestConfig`, the result of `nextJest(options)`:
-    /// called with the custom config (an object or a function returning
-    /// one), it returns a [`Body::Const`] function resolving to
-    /// [`next_jest_config`] of it.
     NextJestFactory,
 }
 
-/// What `next/jest` resolves a custom config `x` to, for the fields the tracer
-/// uses: `x` itself, with `testPathIgnorePatterns` prefixed by `/node_modules/`
-/// and `/.next/` (next's own entries come first), and with next's SWC
-/// `transform` entry before the custom ones: `{ '^.+\\.(js|jsx|ts|tsx|mjs)$':
-/// [require.resolve('next/dist/build/swc/jest-transformer'), options] }`
-/// (resolved from `dir`, the config's directory, so that it equals what the
-/// config itself gets from `require.resolve('next/dist/build/swc/
-/// jest-transformer')`). Configs rewrite that entry
-/// (`Object.entries(config.transform).map(...)`, to wrap or replace next's
-/// transformer with their own file), so it has to be there to be rewritten.
-/// next also adds `moduleNameMapper` entries (style and asset imports,
-/// `next/font`, `server-only`) that point into the `next` package (opaque in
-/// query mode). They are left out: without them the tracer follows the real
-/// imported asset file instead of next's stub, which only adds inputs.
 fn next_jest_config(x: ConfigVal, dir: &str) -> ConfigVal {
     let ConfigVal::Obj(mut o) = x else {
         return match x {
@@ -1102,7 +1183,6 @@ fn next_jest_config(x: ConfigVal, dir: &str) -> ConfigVal {
                 spec: NEXT_JEST_TRANSFORMER.to_string(),
                 from_dir: dir.to_string(),
             },
-            // The transformer's options (SWC settings): not paths.
             ConfigVal::Obj(ConfigObj::default()),
         ]),
     );
@@ -1120,16 +1200,9 @@ fn next_jest_config(x: ConfigVal, dir: &str) -> ConfigVal {
     ConfigVal::Obj(o)
 }
 
-/// The file pattern of the `transform` entry `next/jest` adds.
 const NEXT_JEST_TRANSFORM_PATTERN: &str = "^.+\\.(js|jsx|ts|tsx|mjs)$";
-/// The transformer module of that entry.
 const NEXT_JEST_TRANSFORMER: &str = "next/dist/build/swc/jest-transformer";
 
-/// `Object.keys(x)`, `Object.values(x)` or `Object.entries(x)` (`which`) of a
-/// known object: an array in insertion order (entries are `[key, value]`
-/// arrays). An open object (an unknown spread) adds one unknown element, so
-/// what is built from the list stays a superset. `None` when `x` is not an
-/// object.
 fn object_list(which: &str, x: ConfigVal, why: &str) -> Option<ConfigVal> {
     match x {
         ConfigVal::Obj(o) => {
@@ -1156,16 +1229,11 @@ fn object_list(which: &str, x: ConfigVal, why: &str) -> Option<ConfigVal> {
     }
 }
 
-/// `Object.fromEntries(x)` of a known array of `[key, value]` arrays with known
-/// string keys. Any other element (an unknown one, a computed key) leaves the
-/// object [open](ConfigObj::open). `None` when `x` is not an array.
 fn object_from_entries(x: ConfigVal, why: &str) -> Option<ConfigVal> {
     match x {
         ConfigVal::Arr(xs) => {
             let mut o = ConfigObj::default();
             for x in xs {
-                // One entry, or the alternatives of one (a callback with several `return`s):
-                // `[key, value]` arrays that agree on a known key.
                 let pairs: Vec<(String, ConfigVal)> = x
                     .alternatives()
                     .into_iter()
@@ -1197,7 +1265,6 @@ fn object_from_entries(x: ConfigVal, why: &str) -> Option<ConfigVal> {
     }
 }
 
-/// String methods evaluated on a known string ([`string_method`]).
 fn is_string_method(name: &str) -> bool {
     matches!(
         name,
@@ -1205,12 +1272,6 @@ fn is_string_method(name: &str) -> bool {
     )
 }
 
-/// `s.<name>(args)` for a known string and known arguments; `None` when an
-/// argument is not known or the call needs a regex engine.
-/// `replace`/`replaceAll` take a string pattern or a regex that matches one
-/// literal string (`/\./g`, `/\//`: [`literal_regex`]), which covers
-/// the escaping and separator rewrites configs do; the replacement may use `$$`
-/// and `$&`.
 fn string_method(s: &str, name: &str, args: &[ConfigVal]) -> Option<ConfigVal> {
     match name {
         "trim" if args.is_empty() => Some(ConfigVal::str(s.trim())),
@@ -1243,28 +1304,7 @@ fn string_method(s: &str, name: &str, args: &[ConfigVal]) -> Option<ConfigVal> {
                 return None;
             }
             let rep = args[1].as_str()?;
-            let mut with = String::with_capacity(rep.len());
-            let mut it = rep.chars().peekable();
-            while let Some(c) = it.next() {
-                if c != '$' {
-                    with.push(c);
-                    continue;
-                }
-                match it.peek() {
-                    Some('$') => {
-                        it.next();
-                        with.push('$');
-                    }
-                    Some('&') => {
-                        it.next();
-                        with.push_str(&pat);
-                    }
-                    // The text before or after the match, a named group: not modelled.
-                    Some('`' | '\'' | '<') => return None,
-                    // The pattern has no capture group: `$1` is literal text.
-                    _ => with.push('$'),
-                }
-            }
+            let with = replacement_text(&pat, rep)?;
             Some(ConfigVal::str(if all {
                 s.replace(&pat, &with)
             } else {
@@ -1275,16 +1315,35 @@ fn string_method(s: &str, name: &str, args: &[ConfigVal]) -> Option<ConfigVal> {
     }
 }
 
-/// The one string a regex source matches, when it is a sequence of literal
-/// characters (plain characters and escaped punctuation; no anchors, classes,
-/// groups or quantifiers).
-fn literal_regex(source: &str) -> Option<String> {
+pub(crate) fn replacement_text(pat: &str, rep: &str) -> Option<String> {
+    let mut with = String::with_capacity(rep.len());
+    let mut it = rep.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '$' {
+            with.push(c);
+            continue;
+        }
+        match it.peek() {
+            Some('$') => {
+                it.next();
+                with.push('$');
+            }
+            Some('&') => {
+                it.next();
+                with.push_str(pat);
+            }
+            Some('`' | '\'' | '<') => return None,
+            _ => with.push('$'),
+        }
+    }
+    Some(with)
+}
+
+pub(crate) fn literal_regex(source: &str) -> Option<String> {
     let mut out = String::with_capacity(source.len());
     let mut it = source.chars();
     while let Some(c) = it.next() {
         match c {
-            // An escaped punctuation character stands for itself; a letter or digit after a
-            // backslash is a class, an anchor or a back-reference.
             '\\' => match it.next()? {
                 e if e.is_ascii_punctuation() => out.push(e),
                 _ => return None,
@@ -1298,7 +1357,6 @@ fn literal_regex(source: &str) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-/// Whether `module`/`path` names `next/jest`'s default export (`nextJest`).
 fn is_next_jest(module: &str, path: &[String]) -> bool {
     matches!(module, "next/jest" | "next/jest.js")
         && (path.is_empty() || (path.len() == 1 && path[0] == "default"))
@@ -1306,22 +1364,15 @@ fn is_next_jest(module: &str, path: &[String]) -> bool {
 
 #[derive(Clone, Debug)]
 struct FnDef {
-    /// Parameter tokens (inside the parentheses, or the single identifier).
     params: (usize, usize),
     body: Body,
 }
 
-/// What [`Ev::make_func`] records about a function of the source.
 struct FnMeta {
-    /// Index into `Ev::funcs`.
     index: u32,
-    /// Byte range of the definition.
     span: (u32, u32),
     shape: Option<FunctionShape>,
-    /// Whether the evaluator called it.
     invoked: bool,
-    /// Known strings of the bindings its body names (see
-    /// [`ConfigModule::escaped`]).
     captured: Vec<String>,
 }
 
@@ -1331,7 +1382,6 @@ struct Frame {
     done: Option<ConfigVal>,
 }
 
-/// One path element of an assignment target.
 #[derive(Clone, Debug)]
 enum Key {
     Name(String),
@@ -1349,30 +1399,19 @@ struct Ev<'s, 'h> {
     scopes: Vec<HashMap<&'s str, ConfigVal>>,
     apis: Vec<ApiBinding<'s>>,
     funcs: Vec<FnDef>,
-    /// Source-level facts about the functions of `funcs` made by
-    /// [`Ev::make_func`].
     fn_meta: Vec<FnMeta>,
-    /// [`ConfigModule::opaque`] and [`ConfigModule::escaped`], collected while
-    /// evaluating.
     opaque: RefCell<Vec<(u32, u32)>>,
     escaped: RefCell<Vec<String>>,
     frames: Vec<Frame>,
     host: &'h mut dyn ConfigHost,
     out: ConfigModule,
-    /// Completed loads, keyed by [`ConfigHost::module_id`] when the host has
-    /// one, else by the raw specifier. One retained module per identity.
     loaded: HashMap<String, Rc<Result<ConfigModule, String>>>,
-    /// What [`ConfigHost::load_package`] answered, by specifier.
     packages: HashMap<String, Option<Result<ConfigModule, String>>>,
-    /// The functions of other modules that imports made visible here: the
-    /// specifier of the module and the name it exports the function as
-    /// ([`ConfigHost::call_export`]).
     foreign: HashMap<(u64, u32), (String, String)>,
     instance: u64,
     steps: u32,
     cond: u32,
     nest: u32,
-    /// [`block`] / [`Ev::statement`] / [`Ev::cond_stmt`] recursion.
     stmt_depth: u32,
     exhausted: bool,
 }
@@ -1392,8 +1431,6 @@ fn is_opener(k: TokKind) -> bool {
 }
 
 impl<'s> Ev<'s, '_> {
-    // ---- token helpers ----
-
     fn tok(&self, i: usize) -> Token {
         self.toks.get(i).copied().unwrap_or_default()
     }
@@ -1438,9 +1475,6 @@ impl<'s> Ev<'s, '_> {
         self.line_starts.partition_point(|s| *s <= off) as u32
     }
 
-    /// The known strings the tokens `a..b` can see through bindings: the values
-    /// of the identifiers they name (following `.member` chains), for
-    /// [`ConfigModule::escaped`].
     fn visible_strings(&self, a: usize, b: usize, out: &mut Vec<String>) {
         fn strings(v: &ConfigVal, depth: u32, out: &mut Vec<String>) {
             if depth > 8 || out.len() > 4096 {
@@ -1485,8 +1519,6 @@ impl<'s> Ev<'s, '_> {
         }
     }
 
-    /// Records where the value of property `name` is written (the tokens
-    /// `a..b`), for [`ConfigModule::properties`].
     fn note_property(&mut self, name: &str, a: usize, b: usize) {
         let b = b.min(self.toks.len());
         if a < b && self.out.properties.len() < 4096 {
@@ -1496,8 +1528,6 @@ impl<'s> Ev<'s, '_> {
         }
     }
 
-    /// Records that the evaluator could not follow the tokens `a..b`
-    /// ([`ConfigModule::opaque`]).
     fn note_opaque(&self, a: usize, b: usize) {
         let b = b.min(self.toks.len());
         if a >= b {
@@ -1511,7 +1541,6 @@ impl<'s> Ev<'s, '_> {
         self.escaped.borrow_mut().extend(seen);
     }
 
-    /// What the function `def` does, if it is a recognized shape.
     fn function_shape(&self, def: &FnDef) -> Option<FunctionShape> {
         let (pa, pb) = def.params;
         let param = self.ident(pa, pb)?;
@@ -1528,7 +1557,6 @@ impl<'s> Ev<'s, '_> {
                 b -= 1;
             }
         }
-        // `require.resolve(<param>)`.
         if b == a + 6
             && self.tok(a).kw == Kw::Require
             && self.kind(a + 1, b) == TokKind::Dot
@@ -1542,11 +1570,6 @@ impl<'s> Ev<'s, '_> {
         self.default_resolver_shape(param, pa, pb, a, b)
     }
 
-    /// `<options>.defaultResolver(<request>, { ...<options>, conditions: C })`
-    /// as the whole body `a..b` of a function with the parameters
-    /// `(request, options)`: the requests `C` compares `request` with
-    /// (`request === 'x'`), or `None` in the shape when `C` does not depend
-    /// on the request.
     fn default_resolver_shape(
         &self,
         request: &str,
@@ -1555,7 +1578,6 @@ impl<'s> Ev<'s, '_> {
         a: usize,
         b: usize,
     ) -> Option<FunctionShape> {
-        // The second parameter: after the first top-level comma.
         let comma = self.skip_expr(pa, pb);
         let options = self.ident(comma + 1, pb)?;
         if self.ident(a, b) != Some(options)
@@ -1570,11 +1592,9 @@ impl<'s> Ev<'s, '_> {
             return None;
         }
         let c = self.closer_of(a + 6)?;
-        // `}` then `)`, with an optional trailing comma.
         if !(c + 1 == b - 1 || (self.kind(c + 1, b) == TokKind::Comma && c + 2 == b - 1)) {
             return None;
         }
-        // `{ ...options, conditions: C }` and nothing else.
         if self.kind(a + 7, c) != TokKind::Ellipsis
             || self.ident(a + 8, c) != Some(options)
             || self.kind(a + 9, c) != TokKind::Comma
@@ -1587,7 +1607,6 @@ impl<'s> Ev<'s, '_> {
         if !(ce == c || (self.kind(ce, c) == TokKind::Comma && ce + 1 == c)) {
             return None;
         }
-        // Every use of `request` in C is a comparison with a string literal.
         let mut requests = Vec::new();
         let mut k = a + 12;
         while k < ce {
@@ -1611,8 +1630,6 @@ impl<'s> Ev<'s, '_> {
         ))
     }
 
-    /// The source text of the tokens `a..b` as the reason of an unknown value.
-    /// Also records the range as one the evaluator could not follow.
     fn reason(&self, a: usize, b: usize) -> Box<str> {
         let b = b.min(self.toks.len());
         if a >= b {
@@ -1670,9 +1687,6 @@ impl<'s> Ev<'s, '_> {
         decode(raw, EscapeRules::JS).ok().map(Cow::into_owned)
     }
 
-    /// Whether the token at `k` ends a statement by ASI: it starts a new line,
-    /// the token before it can end an expression, and it can start a
-    /// statement.
     fn asi_break(&self, k: usize) -> bool {
         let t = self.tok(k);
         if t.flags & NEWLINE_BEFORE == 0 || k == 0 {
@@ -1729,8 +1743,6 @@ impl<'s> Ev<'s, '_> {
         }
     }
 
-    /// End of the statement starting at `i`: the index of its `;`, of the
-    /// enclosing closer, or of the first token of the next statement (ASI).
     fn stmt_end(&self, i: usize, end: usize) -> usize {
         let mut k = i;
         while k < end {
@@ -1752,8 +1764,6 @@ impl<'s> Ev<'s, '_> {
         end
     }
 
-    /// End of an expression without evaluating it: the first `,`, `;` or
-    /// enclosing closer at nesting 0, or an ASI break.
     fn skip_expr(&self, i: usize, end: usize) -> usize {
         let mut k = i;
         while k < end {
@@ -1775,9 +1785,6 @@ impl<'s> Ev<'s, '_> {
         end
     }
 
-    /// End of a scalar leaf expression: like [`Ev::skip_expr`], but also stops
-    /// at the operators the structural evaluator handles (`?`, `:`, `??`,
-    /// `||`, `&&`, `=>`, `=`) and at TypeScript `as` / `satisfies`.
     fn leaf_end(&self, i: usize, end: usize) -> usize {
         let mut k = i;
         while k < end {
@@ -1808,9 +1815,6 @@ impl<'s> Ev<'s, '_> {
         end
     }
 
-    /// The `>` that closes the type arguments opened by the `<` at `i`, if
-    /// there is one before the statement ends (`<` is a comparison
-    /// otherwise).
     fn type_args_end(&self, i: usize, end: usize) -> Option<usize> {
         let mut depth = 0u32;
         let mut k = i;
@@ -1834,8 +1838,6 @@ impl<'s> Ev<'s, '_> {
         None
     }
 
-    /// Skips a TypeScript type (after `:`, `as`, `satisfies`) up to a value
-    /// terminator.
     fn skip_type(&self, i: usize, end: usize, stop_at_assign: bool) -> usize {
         let mut k = i;
         while k < end {
@@ -1844,7 +1846,6 @@ impl<'s> Ev<'s, '_> {
                 return k;
             }
             match t.kind {
-                // Type arguments: the comma of `Record<Kind, string>` ends nothing.
                 TokKind::Lt if k > i && self.tok(k - 1).kind == TokKind::Ident => {
                     if let Some(c) = self.type_args_end(k, end) {
                         k = c;
@@ -1865,8 +1866,6 @@ impl<'s> Ev<'s, '_> {
         }
         end
     }
-
-    // ---- scopes ----
 
     fn lookup(&self, name: &str) -> Option<&ConfigVal> {
         self.scopes.iter().rev().find_map(|s| s.get(name))
@@ -1901,9 +1900,6 @@ impl<'s> Ev<'s, '_> {
         self.cond > self.frames.last().map_or(0, |f| f.cond_base)
     }
 
-    // ---- statements ----
-
-    /// Registers function declarations of the block `[i, end)` (hoisting).
     fn hoist(&mut self, i: usize, end: usize) {
         let mut k = i;
         while k < end {
@@ -1924,8 +1920,6 @@ impl<'s> Ev<'s, '_> {
         }
     }
 
-    /// Walks statements in `[i, end)`. Stops early if a function frame
-    /// returned.
     fn block(&mut self, i: usize, end: usize) {
         if !self.begin_stmt(i) {
             return;
@@ -1947,7 +1941,6 @@ impl<'s> Ev<'s, '_> {
         }
     }
 
-    /// Walks the statement at `i` as conditional.
     fn cond_stmt(&mut self, i: usize, end: usize) -> usize {
         if !self.begin_stmt(i) {
             return end;
@@ -1981,7 +1974,6 @@ impl<'s> Ev<'s, '_> {
         r
     }
 
-    /// `false` when statement depth is exhausted: the caller skips the region.
     fn begin_stmt(&mut self, i: usize) -> bool {
         if self.stmt_depth >= MAX_STMT_DEPTH {
             self.note(i, NoteKind::Truncated, "statement depth limit".into());
@@ -2068,7 +2060,6 @@ impl<'s> Ev<'s, '_> {
                     .then(|| self.closer_of(i + 1))
                     .flatten()
                 else {
-                    // `for await (...)`.
                     if self.kind(i + 2, end) == TokKind::LParen
                         && let Some(c) = self.closer_of(i + 2)
                     {
@@ -2080,7 +2071,6 @@ impl<'s> Ev<'s, '_> {
             }
             Kw::Do => {
                 let j = self.cond_stmt(i + 1, end);
-                // `while (...)`.
                 if self.tok(j).kw == Kw::While
                     && let Some(c) = self.closer_of(j + 1)
                 {
@@ -2142,7 +2132,6 @@ impl<'s> Ev<'s, '_> {
             }
             "declare" if self.kind(i + 1, end) == TokKind::Ident => {
                 let j = self.stmt_end(i, end);
-                // `declare module 'x' { ... }` / `declare global { ... }`.
                 return if self.kind(j, end) == TokKind::LBrace {
                     self.closer_of(j).map_or(end, |c| c + 1)
                 } else {
@@ -2154,8 +2143,6 @@ impl<'s> Ev<'s, '_> {
         self.expr_stmt(i, end)
     }
 
-    /// Skips a declaration that ends with a `{...}` body (class, interface,
-    /// enum).
     fn skip_braced(&self, i: usize, end: usize) -> usize {
         let mut k = i;
         while k < end {
@@ -2174,7 +2161,6 @@ impl<'s> Ev<'s, '_> {
 
     fn expr_stmt(&mut self, i: usize, end: usize) -> usize {
         let e = self.stmt_end(i, end);
-        // Assignment targets: `a.b.c = v`, `a['b'] = v`, `a ??= v`.
         let (target, j) = self.lvalue(i, e);
         if let Some((root, keys)) = target {
             match self.tok(j).kind {
@@ -2192,7 +2178,6 @@ impl<'s> Ev<'s, '_> {
                     return e;
                 }
                 TokKind::LParen if j < e && !keys.is_empty() => {
-                    // `arr.push(...)`, `Object.assign(target, ...)`.
                     let method = keys.last().cloned();
                     if let Some(Key::Name(m)) = method {
                         let obj_keys = &keys[..keys.len() - 1];
@@ -2223,8 +2208,6 @@ impl<'s> Ev<'s, '_> {
         e
     }
 
-    /// Whether the statement `[i, e)` starts with a tracked binding (so
-    /// skipping it may hide a mutation).
     fn tracked_mutation(&self, i: usize, e: usize) -> bool {
         let Some(name) = self.ident(i, e) else {
             return false;
@@ -2238,8 +2221,6 @@ impl<'s> Ev<'s, '_> {
         )
     }
 
-    /// Parses `name(.prop | [key])*` at `i`. Returns the root and keys, and the
-    /// index after.
     fn lvalue(&mut self, i: usize, end: usize) -> (Option<(&'s str, Vec<Key>)>, usize) {
         let Some(root) = self.ident(i, end) else {
             return (None, i);
@@ -2313,7 +2294,6 @@ impl<'s> Ev<'s, '_> {
                 v
             }
         };
-        // `module.exports...` / `exports...`.
         let (slot, rest): (Option<&mut ConfigVal>, &[Key]) = match (root, keys.first()) {
             ("module", Some(Key::Name(e))) if e == "exports" => {
                 if keys.len() == 1 {
@@ -2432,8 +2412,6 @@ impl<'s> Ev<'s, '_> {
                 _ => return,
             }
         }
-        // Conditional pushes still add the elements: consumers union array elements, so
-        // keeping them over-approximates.
         match cur {
             ConfigVal::Arr(a) => {
                 if front {
@@ -2469,8 +2447,6 @@ impl<'s> Ev<'s, '_> {
         }
     }
 
-    /// `Object.assign(target, ...sources)` as a statement.
-    // Invariant: the match guard checked that the key is present.
     #[allow(clippy::expect_used)]
     fn object_assign_stmt(&mut self, at: usize, i: usize, c: usize) {
         let Some(root) = self.ident(i, c) else {
@@ -2513,10 +2489,6 @@ impl<'s> Ev<'s, '_> {
         }
     }
 
-    // ---- declarations ----
-
-    /// `const a = 1, {b} = c;` after the keyword. Returns the end and the bound
-    /// names.
     fn decl(&mut self, mut i: usize, end: usize) -> (usize, Vec<&'s str>) {
         let mut names = Vec::new();
         let e = self.stmt_end(i, end);
@@ -2535,7 +2507,6 @@ impl<'s> Ev<'s, '_> {
                 j = self.skip_type(j + 1, e, true);
             }
             let v = if self.kind(j, e) == TokKind::Assign {
-                // `const X = require('y')`: the CommonJS form of an import declaration.
                 if self.tok(j + 1).kw == Kw::Require
                     && self.kind(j + 2, e) == TokKind::LParen
                     && self.kind(j + 3, e) == TokKind::Str
@@ -2556,7 +2527,6 @@ impl<'s> Ev<'s, '_> {
                 ConfigVal::Null
             };
             self.bind_pattern(pat, pat_end, v, &mut names);
-            // Skip anything the expression parser left (an unsupported tail).
             if self.kind(j, e) != TokKind::Comma {
                 j = self.skip_expr(j, e);
             }
@@ -2573,7 +2543,6 @@ impl<'s> Ev<'s, '_> {
         }
     }
 
-    /// Binds the pattern `[a, b)` (identifier, object or array pattern) to `v`.
     fn bind_pattern(&mut self, a: usize, b: usize, v: ConfigVal, names: &mut Vec<&'s str>) {
         if !self.step() {
             return;
@@ -2591,7 +2560,6 @@ impl<'s> Ev<'s, '_> {
                 let mut used: Vec<String> = Vec::new();
                 while k < c {
                     let e = self.skip_expr(k, c);
-                    // `...rest`
                     if self.kind(k, e) == TokKind::Ellipsis {
                         if let Some(n) = self.ident(k + 1, e) {
                             let rest = match &v {
@@ -2690,8 +2658,6 @@ impl<'s> Ev<'s, '_> {
         }
     }
 
-    // ---- modules ----
-
     fn load(&mut self, spec: &str) -> Result<ConfigModule, String> {
         let key = self
             .host
@@ -2703,11 +2669,6 @@ impl<'s> Ev<'s, '_> {
         let r = self.host.load(spec);
         if r.is_ok() && !self.out.loaded.iter().any(|s| s == spec) {
             self.out.loaded.push(spec.to_string());
-        }
-        if let Ok(m) = &r
-            && let Some(v) = m.cjs.as_ref().or(m.esm_default.as_ref())
-        {
-            let _ = admit_value(v);
         }
         self.loaded.insert(key, Rc::new(r.clone()));
         r
@@ -2721,9 +2682,6 @@ impl<'s> Ev<'s, '_> {
             || spec == ".."
     }
 
-    /// The module of a bare specifier, when the host follows its package as
-    /// source ([`ConfigHost::load_package`]). Node's own modules are never
-    /// asked for.
     fn load_package(&mut self, spec: &str) -> Option<Result<ConfigModule, String>> {
         if api::is_tracked_module(api::normalize_module(spec)) || spec.starts_with("node:") {
             return None;
@@ -2739,9 +2697,6 @@ impl<'s> Ev<'s, '_> {
         r
     }
 
-    /// Remembers where the functions of another module that `v` (what `kind`
-    /// imports from `spec`) makes visible come from, so that a call of one
-    /// can be handed to the host.
     fn note_foreign(&mut self, spec: &str, kind: ImportKind<'_>, v: &ConfigVal) {
         let own = self.instance;
         let mut add = |f: &FuncVal, export: &str| {
@@ -2754,7 +2709,6 @@ impl<'s> Ev<'s, '_> {
         match (v, kind) {
             (ConfigVal::Function(f), ImportKind::Named(n)) => add(f, n),
             (ConfigVal::Function(f), _) => add(f, "default"),
-            // `const { defineConfig } = require('x')`, `import * as x`: the members.
             (ConfigVal::Obj(o), ImportKind::Require | ImportKind::Namespace) => {
                 for (k, x) in &o.entries {
                     if let ConfigVal::Function(f) = x {
@@ -2766,7 +2720,6 @@ impl<'s> Ev<'s, '_> {
         }
     }
 
-    /// The value of `require(spec)` / a namespace import.
     fn module_value(&mut self, at: usize, spec: &str, kind: ImportKind<'_>) -> ConfigVal {
         let followed = if Self::is_local_spec(spec) {
             Some(self.load(spec))
@@ -2777,8 +2730,6 @@ impl<'s> Ev<'s, '_> {
             return match r {
                 Ok(m) => {
                     let v = match (kind, &m.default_function) {
-                        // A default-exported factory is a function for its caller
-                        // (`require` gives it when it is `module.exports`).
                         (ImportKind::Default | ImportKind::Named("default"), Some(f))
                             if self.host.factories() =>
                         {
@@ -2830,14 +2781,12 @@ impl<'s> Ev<'s, '_> {
             e
         };
         let mut j = i + 1;
-        // `import type ...`
         if self.is_word(j, e, "type")
             && !matches!(self.kind(j + 1, e), TokKind::Comma)
             && !self.is_word(j + 1, e, "from")
         {
             return after;
         }
-        // Side-effect import.
         if self.kind(j, e) == TokKind::Str {
             return after;
         }
@@ -2848,7 +2797,6 @@ impl<'s> Ev<'s, '_> {
             && self.kind(j + 1, e) != TokKind::Star
         {
             if self.kind(j + 1, e) == TokKind::Assign {
-                // TS `import x = require('y')`.
                 let (v, _) = self.expr(j + 2, e);
                 self.bind(n, v);
                 return after;
@@ -2935,7 +2883,6 @@ impl<'s> Ev<'s, '_> {
         match t.kw {
             Kw::Default => {
                 let k = j + 1;
-                // `export default function name() {}` / `export default async function`.
                 let fn_at = if self.tok(k).kw == Kw::Function {
                     Some(k)
                 } else if self.is_word(k, end, "async") && self.tok(k + 1).kw == Kw::Function {
@@ -2995,7 +2942,6 @@ impl<'s> Ev<'s, '_> {
                 None => self.stmt_end(j, end) + 1,
             },
             _ if t.kind == TokKind::Assign => {
-                // TS `export = value`.
                 let (v, e) = self.expr(j + 1, end);
                 self.out.cjs = Some(v);
                 self.stmt_end(e, end)
@@ -3050,8 +2996,6 @@ impl<'s> Ev<'s, '_> {
                 }
             }
             _ => {
-                // `export type`, `export interface`, `export * from`, `export class`,
-                // `export async function`, `export enum`, `export declare`.
                 if self.is_word(j, end, "async") && self.tok(j + 1).kw == Kw::Function {
                     return match self.function_at(j + 1, end) {
                         Some((def, e)) => {
@@ -3082,11 +3026,8 @@ impl<'s> Ev<'s, '_> {
         }
     }
 
-    // ---- functions ----
-
     fn make_func(&mut self, def: FnDef, at: usize) -> ConfigVal {
         let id = self.funcs.len() as u32;
-        // The tokens of the body, and the token that ends the definition.
         let (body, last) = match def.body {
             Body::Expr(a, b) => ((a, b), b.saturating_sub(1)),
             Body::Block(a, b) => ((a, b), b),
@@ -3111,8 +3052,6 @@ impl<'s> Ev<'s, '_> {
         })
     }
 
-    /// A `function` at `i` (the keyword): its definition and the index after
-    /// its body.
     fn function_at(&self, i: usize, end: usize) -> Option<(FnDef, usize)> {
         let mut k = i + 1;
         if self.kind(k, end) == TokKind::Star {
@@ -3121,7 +3060,6 @@ impl<'s> Ev<'s, '_> {
         if self.kind(k, end) == TokKind::Ident {
             k += 1;
         }
-        // Generic parameters `<T>`.
         if self.kind(k, end) == TokKind::Lt {
             while k < end && self.kind(k, end) != TokKind::LParen {
                 k += 1;
@@ -3133,14 +3071,12 @@ impl<'s> Ev<'s, '_> {
         let pc = self.closer_of(k)?;
         let mut b = pc + 1;
         if self.kind(b, end) == TokKind::Colon {
-            // Return type: up to the body's `{` at nesting 0.
             while b < end && self.kind(b, end) != TokKind::LBrace {
                 if matches!(self.kind(b, end), TokKind::LParen | TokKind::LBracket) {
                     b = self.closer_of(b)?;
                 }
                 b += 1;
             }
-            // `: { a: string } {`: take the last brace pair before the next statement.
             while let Some(c) = self.closer_of(b)
                 && self.kind(c + 1, end) == TokKind::LBrace
             {
@@ -3160,8 +3096,6 @@ impl<'s> Ev<'s, '_> {
         ))
     }
 
-    /// An arrow function at `i` (`(a) => ...`, `a => ...`, `async (a) => ...`),
-    /// with its definition and the index after it.
     fn arrow_at(&self, i: usize, end: usize) -> Option<(FnDef, usize)> {
         let mut k = i;
         if self.is_word(k, end, "async")
@@ -3211,11 +3145,9 @@ impl<'s> Ev<'s, '_> {
         ))
     }
 
-    // Invariant: the frame was pushed by this function.
     #[allow(clippy::expect_used)]
     fn invoke(&mut self, f: &FuncVal, args: Vec<ConfigVal>, what: &str) -> ConfigVal {
         if f.id.0 != self.instance {
-            // A function another module exports: the host may call it there.
             if let Some((spec, export)) = self.foreign.get(&f.id).cloned()
                 && let Some(v) = self.host.call_export(&spec, &export, &args)
             {
@@ -3232,11 +3164,10 @@ impl<'s> Ev<'s, '_> {
         if let Some(m) = self.fn_meta.iter_mut().find(|m| m.index == f.id.1) {
             m.invoked = true;
         }
-        match &def.body {
-            Body::Const(v) => return v.clone(),
+        match def.body {
+            Body::Const(v) => return v,
             Body::NextJestFactory => {
                 let custom = match args.into_iter().next() {
-                    // `createJestConfig(async () => ({...}))`: next awaits the function.
                     Some(ConfigVal::Function(g)) => {
                         self.invoke(&g, Vec::new(), "custom jest config")
                     }
@@ -3256,7 +3187,6 @@ impl<'s> Ev<'s, '_> {
             Body::Expr(..) | Body::Block(..) => {}
         }
         self.scopes.push(HashMap::new());
-        // Parameters.
         let (pa, pb) = def.params;
         let mut k = pa;
         let mut idx = 0usize;
@@ -3271,7 +3201,6 @@ impl<'s> Ev<'s, '_> {
                 }
                 break;
             }
-            // TS parameter modifiers.
             while matches!(
                 self.ident(a, e),
                 Some("public" | "private" | "protected" | "readonly")
@@ -3321,14 +3250,11 @@ impl<'s> Ev<'s, '_> {
                     }
                 }
             }
-            // Handled above.
             Body::Const(_) | Body::NextJestFactory => ConfigVal::Null,
         };
         self.scopes.pop();
         r
     }
-
-    // ---- expressions ----
 
     fn args(&mut self, i: usize, c: usize) -> Vec<ConfigVal> {
         let mut out = Vec::new();
@@ -3350,8 +3276,6 @@ impl<'s> Ev<'s, '_> {
         out
     }
 
-    /// After an item at `e` in a comma-separated list ending at `c`: skips
-    /// anything unparsed up to the next comma and past it.
     fn after_item(&self, e: usize, c: usize) -> usize {
         let e = if self.kind(e, c) == TokKind::Comma {
             e
@@ -3365,8 +3289,6 @@ impl<'s> Ev<'s, '_> {
         }
     }
 
-    /// Evaluates the expression at `i`; returns the value and the index after
-    /// it.
     fn expr(&mut self, i: usize, end: usize) -> (ConfigVal, usize) {
         if !self.step() || i >= end {
             return (
@@ -3391,8 +3313,6 @@ impl<'s> Ev<'s, '_> {
         if self.kind(j, end) != TokKind::Question {
             return (c, j);
         }
-        // The condition only selects between branches, and both are kept: an
-        // environment-dependent condition makes nothing unknown.
         let mut k = notes_before;
         while k < self.out.notes.len() {
             if self.out.notes[k].kind == NoteKind::EnvDependent {
@@ -3440,7 +3360,6 @@ impl<'s> Ev<'s, '_> {
         (l, j)
     }
 
-    /// A unary value followed by TypeScript `as T` / `satisfies T` / `!`.
     fn postfix_types(&mut self, i: usize, end: usize) -> (ConfigVal, usize) {
         let (v, mut j) = self.unary(i, end);
         loop {
@@ -3462,7 +3381,6 @@ impl<'s> Ev<'s, '_> {
         if t.kind == TokKind::Ident && t.kw == Kw::Await {
             return self.unary(i + 1, end);
         }
-        // `<T>value` (TS cast in .ts, not .tsx).
         if self.structural_start(i, end) {
             let (v, j) = self.primary(i, end);
             return self.postfix(v, i, j, end);
@@ -3473,18 +3391,11 @@ impl<'s> Ev<'s, '_> {
         self.leaf(i, end)
     }
 
-    /// A scalar expression that is one call of `fs.realpathSync(p)` or of
-    /// `path.resolve(...)` / `path.join(...)` with such a call among its
-    /// arguments (the leaf evaluator knows no file system). The real path
-    /// comes from the host ([`ConfigHost::realpath`]); a path that does not
-    /// exist stays as written, since `realpathSync` would throw there and
-    /// the config would not load at all.
     fn realpath_expr(&mut self, i: usize, end: usize) -> Option<(ConfigVal, usize)> {
         let e = self.leaf_end(i, end);
         if !(i..e).any(|k| self.is_word(k, e, "realpathSync")) {
             return None;
         }
-        // The callee: `require('fs')` or a binding, then `.member` names, then `(`.
         let mut k = i;
         let (module, mut path): (String, Vec<String>) =
             if self.tok(k).kw == Kw::Require && self.kind(k + 1, e) == TokKind::LParen {
@@ -3526,7 +3437,6 @@ impl<'s> Ev<'s, '_> {
                 self.host.realpath(p).unwrap_or_else(|| p.to_string())
             }
             1 => {
-                // From the last absolute argument on.
                 let start = strs.iter().rposition(|s| s.starts_with('/'))?;
                 path::normalize_str(&strs[start..].join("/"))
             }
@@ -3540,8 +3450,6 @@ impl<'s> Ev<'s, '_> {
         Some((ConfigVal::str(v), e))
     }
 
-    /// Whether the expression at `i` is handled structurally (rather than as a
-    /// scalar leaf through the partial evaluator).
     fn structural_start(&self, i: usize, end: usize) -> bool {
         let t = self.tok(i);
         match t.kind {
@@ -3582,8 +3490,6 @@ impl<'s> Ev<'s, '_> {
                 }
                 match self.lookup(name) {
                     None => false,
-                    // `name.replace(...)` on a known string is evaluated here; every other
-                    // string expression (`name + '/x'`) goes through the leaf evaluator.
                     Some(ConfigVal::Str(Value::Str(_))) => {
                         next == TokKind::Dot
                             && matches!(self.ident(i + 2, end), Some(m) if is_string_method(m))
@@ -3665,8 +3571,6 @@ impl<'s> Ev<'s, '_> {
                 }
             };
         }
-        // `new RegExp(source, flags)` with a known source: the same value as a regex
-        // literal.
         if t.kw == Kw::New
             && self.is_word(i + 1, end, "RegExp")
             && self.kind(i + 2, end) == TokKind::LParen
@@ -3683,7 +3587,6 @@ impl<'s> Ev<'s, '_> {
                     source,
                     flags: flags.unwrap_or_default(),
                 },
-                // `new RegExp(/x/)`, `new RegExp(/x/, 'i')`.
                 (Some(ConfigVal::Regex { source, flags: own }), Some(flags)) => ConfigVal::Regex {
                     source,
                     flags: flags.unwrap_or(own),
@@ -3698,7 +3601,6 @@ impl<'s> Ev<'s, '_> {
             "null" | "undefined" => return (ConfigVal::Null, i + 1),
             _ => {}
         }
-        // `require(...)`, `require.resolve(...)`, `import(...)`.
         if t.kw == Kw::Require || t.kw == Kw::Import {
             let resolve = self.kind(i + 1, end) == TokKind::Dot;
             let lp = if resolve { i + 3 } else { i + 1 };
@@ -3792,7 +3694,6 @@ impl<'s> Ev<'s, '_> {
         }
     }
 
-    /// Member accesses, indexing and calls after a structural value.
     fn postfix(
         &mut self,
         mut v: ConfigVal,
@@ -3853,7 +3754,6 @@ impl<'s> Ev<'s, '_> {
                 _ => break,
             }
         }
-        // Operators the structural evaluator does not model (`+`, comparisons...).
         if j >= end
             || self.asi_break(j)
             || self.is_word(j, end, "as")
@@ -3869,12 +3769,6 @@ impl<'s> Ev<'s, '_> {
         (v, j)
     }
 
-    /// `table[key]` where `key` is not one known string: over an object literal
-    /// whose keys are all known (a lookup table, `patterns[process.env.KIND
-    /// ?? 'e2e']`), the value is one of the table's values: the entry of
-    /// each known alternative of the key, and every entry for an unknown
-    /// one. Only for a host that evaluates factories
-    /// ([`ConfigHost::factories`]); `None` otherwise and for anything else.
     fn lookup_any(&mut self, table: &ConfigVal, key: &ConfigVal) -> Option<ConfigVal> {
         let ConfigVal::Obj(o) = table else {
             return None;
@@ -3922,11 +3816,6 @@ impl<'s> Ev<'s, '_> {
         }
     }
 
-    /// An array kept as a superset of the real value. The imprecision stays on
-    /// the value (an unknown alternative next to the superset), so only
-    /// consumers of that field report it, not every reader of the file: a
-    /// `transformIgnorePatterns.filter(...)` the tracer never reads makes
-    /// no test uncertain.
     fn superset(&mut self, v: ConfigVal, start: usize, end: usize) -> ConfigVal {
         let r = self.reason(start, end);
         ConfigVal::alts([
@@ -3954,13 +3843,11 @@ impl<'s> Ev<'s, '_> {
                 }
                 ConfigVal::Arr(out)
             }
-            // On an empty array these are exact.
             (ConfigVal::Arr(xs), "filter" | "slice" | "reverse" | "sort" | "flat")
                 if xs.is_empty() =>
             {
                 v
             }
-            // `filter` with a callback whose results are all known: exact.
             (ConfigVal::Arr(xs), "filter")
                 if matches!(args.first(), Some(ConfigVal::Function(_))) =>
             {
@@ -4011,7 +3898,6 @@ impl<'s> Ev<'s, '_> {
                     ConfigVal::Unknown(self.reason(start, end))
                 }
             }
-            // `xs.join(sep)` over known strings.
             (ConfigVal::Arr(xs), "join") => {
                 let sep = match args.first() {
                     None | Some(ConfigVal::Null) => Some(","),
@@ -4058,7 +3944,6 @@ impl<'s> Ev<'s, '_> {
         match f {
             ConfigVal::Function(fv) => self.invoke(&fv, args, "call"),
             ConfigVal::External { module, path } if is_next_jest(&module, &path) => {
-                // `nextJest(options)` returns `createJestConfig`.
                 let id = self.funcs.len() as u32;
                 self.funcs.push(FnDef {
                     params: (0, 0),
@@ -4069,7 +3954,6 @@ impl<'s> Ev<'s, '_> {
                     id: (self.instance, id),
                 })
             }
-            // `require('fs').realpathSync(p)`: see [`Ev::realpath_expr`].
             ConfigVal::External { module, path }
                 if api::normalize_module(&module) == "fs"
                     && matches!(
@@ -4132,7 +4016,6 @@ impl<'s> Ev<'s, '_> {
                 continue;
             }
             let mut a = k;
-            // Modifiers: `get x()`, `set x()`, `async x()`, `*x()`.
             if matches!(self.ident(a, e), Some("get" | "set" | "async"))
                 && !matches!(
                     self.kind(a + 1, e),
@@ -4167,7 +4050,6 @@ impl<'s> Ev<'s, '_> {
                     v
                 }
                 TokKind::LParen | TokKind::Lt => {
-                    // Method: `key(...) { ... }`.
                     let mut p = after_key;
                     while p < e && self.kind(p, e) != TokKind::LParen {
                         p += 1;
@@ -4194,16 +4076,13 @@ impl<'s> Ev<'s, '_> {
                         None => ConfigVal::unknown("method"),
                     }
                 }
-                _ => {
-                    // Shorthand `{ key }`.
-                    match self.ident(a, e) {
-                        Some(n) => match self.lookup(n).cloned() {
-                            Some(v) => v,
-                            None => self.leaf(a, a + 1).0,
-                        },
-                        None => ConfigVal::unknown(self.reason(k, e)),
-                    }
-                }
+                _ => match self.ident(a, e) {
+                    Some(n) => match self.lookup(n).cloned() {
+                        Some(v) => v,
+                        None => self.leaf(a, a + 1).0,
+                    },
+                    None => ConfigVal::unknown(self.reason(k, e)),
+                },
             };
             match key {
                 Some(key) => o.set(key, value),
@@ -4225,7 +4104,6 @@ impl<'s> Ev<'s, '_> {
                 break;
             }
             if self.kind(k, c) == TokKind::Comma {
-                // Hole.
                 k += 1;
                 continue;
             }
@@ -4242,13 +4120,11 @@ impl<'s> Ev<'s, '_> {
         ConfigVal::Arr(out)
     }
 
-    /// A scalar expression through the partial evaluator.
     fn leaf(&mut self, i: usize, end: usize) -> (ConfigVal, usize) {
         let e = self.leaf_end(i, end).max((i + 1).min(end));
         if i >= e {
             return (ConfigVal::unknown("empty"), e);
         }
-        // Numbers and plain booleans are cheap to recognize here.
         if e == i + 1 && self.tok(i).kind == TokKind::Number {
             return (
                 ConfigVal::Num(String::from_utf8_lossy(self.text(i)).into_owned()),
@@ -4288,10 +4164,6 @@ impl<'s> Ev<'s, '_> {
         if v.has_unknown() {
             self.note_opaque(i, e);
         }
-        // The URL of a directory ends with `/`, and so does its path:
-        // `fileURLToPath(new URL('.', import.meta.url))` is `<dir>/`, which configs
-        // concatenate (`${root}$1`). The path model drops trailing slashes, so it is
-        // put back for exactly this form.
         let v = match v {
             ConfigVal::Str(Value::Str(s)) if !s.ends_with('/') && self.is_dir_url(i, e) => {
                 ConfigVal::str(format!("{s}/"))
@@ -4301,10 +4173,6 @@ impl<'s> Ev<'s, '_> {
         (v, e)
     }
 
-    /// Whether the tokens `i..e` are `new URL('<dir>', import.meta.url)`,
-    /// optionally inside `fileURLToPath(...)` or followed by `.pathname`,
-    /// where `<dir>` names a directory by URL rules: `.`, `..` or a path
-    /// ending with `/`.
     fn is_dir_url(&self, i: usize, e: usize) -> bool {
         let (mut a, mut b) = (i, e);
         if self.is_word(a, b, "fileURLToPath")
@@ -4358,8 +4226,6 @@ impl<'s> Ev<'s, '_> {
                 "null" | "undefined" => ConfigVal::Null,
                 _ => ConfigVal::Unknown(r),
             },
-            // URLs of local files are used as paths in configs (`new URL('./x',
-            // import.meta.url).pathname`, `fileURLToPath(...)`).
             JsVal::FileUrl => ConfigVal::str(self.file.clone()),
             JsVal::Url(Anchor::FileDir, v) => {
                 let joined = path::join([Value::str(self.dir.clone()), v]);
@@ -4378,7 +4244,6 @@ enum ImportKind<'a> {
     Named(&'a str),
 }
 
-/// Sets `path.last` inside `cur`, creating intermediate objects.
 fn set_path(
     cur: &mut ConfigVal,
     path: &[Key],
@@ -4421,7 +4286,6 @@ fn set_path(
             Ok(())
         }
         (cur, _) => {
-            // Mutating something we cannot model: it becomes unknown.
             *cur = ConfigVal::alts([
                 cur.clone(),
                 ConfigVal::Unknown(format!("{detail} = …").into()),
@@ -4431,7 +4295,6 @@ fn set_path(
     }
 }
 
-/// `l ?? r` (`falsy`: `l || r`, where `false` and `''` also select `r`).
 fn or_combine(l: ConfigVal, r: ConfigVal, falsy: bool) -> ConfigVal {
     match l {
         ConfigVal::Null => r,
@@ -4457,7 +4320,6 @@ fn or_combine(l: ConfigVal, r: ConfigVal, falsy: bool) -> ConfigVal {
     }
 }
 
-/// A destructuring default: `v` unless it is missing.
 fn default_of(v: ConfigVal, d: ConfigVal) -> ConfigVal {
     match v {
         ConfigVal::Null => d,
@@ -4466,16 +4328,18 @@ fn default_of(v: ConfigVal, d: ConfigVal) -> ConfigVal {
     }
 }
 
-/// One retained module, copied for a caller only while the value budget allows.
 fn clone_loaded(r: &Result<ConfigModule, String>) -> Result<ConfigModule, String> {
     match r {
         Ok(m) => {
-            if let Some(v) = m.cjs.as_ref().or(m.esm_default.as_ref())
-                && !admit_value(v)
-            {
+            let has_values = m.cjs.is_some() || m.esm_default.is_some() || !m.named.is_empty();
+            if has_values && value_budget_hit() {
                 return Err("helper value budget".into());
             }
-            Ok(m.clone())
+            let cloned = m.clone();
+            if has_values && value_budget_hit() {
+                return Err("helper value budget".into());
+            }
+            Ok(cloned)
         }
         Err(e) => Err(e.clone()),
     }
@@ -4504,7 +4368,6 @@ fn to_jsval(v: &ConfigVal) -> Option<JsVal> {
     })
 }
 
-/// `{ ...v }` into `o`.
 fn spread_into(o: &mut ConfigObj, v: ConfigVal, conditional: bool) {
     match v {
         ConfigVal::Obj(src) => {
@@ -4522,8 +4385,6 @@ fn spread_into(o: &mut ConfigObj, v: ConfigVal, conditional: bool) {
         }
         ConfigVal::Null | ConfigVal::Bool(_) | ConfigVal::Num(_) => {}
         ConfigVal::Alts(vs) => {
-            // Per key: the alternatives of each branch (a branch without the key keeps
-            // the current value).
             let mut keys: Vec<String> = Vec::new();
             for v in &vs {
                 if let ConfigVal::Obj(x) = v {
@@ -4558,13 +4419,11 @@ fn spread_into(o: &mut ConfigObj, v: ConfigVal, conditional: bool) {
     }
 }
 
-/// `[ ...v ]` into `out`.
 fn spread_array(out: &mut Vec<ConfigVal>, v: ConfigVal) {
     match v {
         ConfigVal::Arr(xs) => out.extend(xs),
         ConfigVal::Null => {}
         ConfigVal::Alts(vs) => {
-            // Union of the branches (over-approximates).
             for v in vs {
                 spread_array(out, v);
             }
@@ -4573,6 +4432,177 @@ fn spread_array(out: &mut Vec<ConfigVal>, v: ConfigVal) {
             out.extend(s.chars().map(|c| ConfigVal::str(c.to_string())))
         }
         other => out.push(ConfigVal::Unknown(format!("...{}", short(&other)).into())),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn config_from_flow(v: crate::flow::value::V<'_>, file: &str, dir: &str) -> ConfigVal {
+    use crate::flow::value::V;
+    match v {
+        V::Js(j) => jsval_to_config(j, file, dir),
+        V::Void => ConfigVal::Null,
+        V::Bool(b) => ConfigVal::Bool(b),
+        V::Num(n) => ConfigVal::Num(n.to_string()),
+        V::Regex(source, flags) => ConfigVal::Regex {
+            source: source.to_string(),
+            flags: flags.to_string(),
+        },
+        V::Object(o) => ConfigVal::Obj(ConfigObj {
+            entries: o
+                .props
+                .iter()
+                .map(|(k, v)| (k.to_string(), config_from_flow(v.clone(), file, dir)))
+                .collect(),
+            open: o.open.as_ref().map(|_| "open".into()),
+        }),
+        V::Array(a) => {
+            let mut xs: Vec<ConfigVal> = a
+                .elems
+                .iter()
+                .map(|v| config_from_flow(v.clone(), file, dir))
+                .collect();
+            if a.rest.is_some() {
+                xs.push(ConfigVal::Unknown("array element".into()));
+            }
+            ConfigVal::Arr(xs)
+        }
+        V::Alts(vs) => ConfigVal::alts(vs.iter().map(|v| config_from_flow(v.clone(), file, dir))),
+        V::Func(_) | V::NextJestFactory | V::NextJestValue(_) => ConfigVal::Function(FuncVal {
+            line: 0,
+            id: (0, 0),
+        }),
+        V::Import(i) => {
+            let name = &*i.name;
+            if name.contains("[]") || name.contains(".*") {
+                return ConfigVal::Unknown(format!("{}#{}", i.module, name).into());
+            }
+            let path = if name == "*" || name == "default" {
+                Vec::new()
+            } else {
+                name.split('.').map(str::to_owned).collect()
+            };
+            ConfigVal::External {
+                module: i.module.to_string(),
+                path,
+            }
+        }
+        V::Builtin(_) | V::Method(..) | V::Loader(_) => {
+            ConfigVal::Unknown("flow builtin value".into())
+        }
+    }
+}
+
+#[cfg(test)]
+fn jsval_to_config(j: JsVal, file: &str, dir: &str) -> ConfigVal {
+    match j {
+        JsVal::Str(v) => ConfigVal::Str(v),
+        JsVal::Path(Anchor::FileDir, v) => {
+            let joined = path::join([Value::str(dir), v]);
+            ConfigVal::Str(path::normalize(joined, false))
+        }
+        JsVal::Path(Anchor::Cwd, v) => ConfigVal::CwdPath(v),
+        JsVal::Path(Anchor::Tmp, _) => ConfigVal::Unknown("temporary path".into()),
+        JsVal::File | JsVal::FileUrl => ConfigVal::str(file),
+        JsVal::Url(Anchor::FileDir, v) => {
+            let joined = path::join([Value::str(dir), v]);
+            ConfigVal::Str(path::normalize(joined, false))
+        }
+        JsVal::Url(Anchor::Cwd, v) => ConfigVal::CwdPath(v),
+        JsVal::Url(Anchor::Tmp, _) => ConfigVal::Unknown("temporary path".into()),
+        JsVal::Resolved(l, p) if p.as_str() == Some("") => {
+            let from_dir = resolved_dir(&l, dir).unwrap_or_else(|| dir.to_string());
+            ConfigVal::Resolve {
+                spec: l.module().to_string(),
+                from_dir,
+            }
+        }
+        JsVal::Resolved(..) => ConfigVal::Unknown("resolved path".into()),
+        JsVal::Arr(xs) => ConfigVal::Arr(
+            xs.into_iter()
+                .map(|j| jsval_to_config(j, file, dir))
+                .collect(),
+        ),
+        JsVal::Alts(xs) => ConfigVal::alts(xs.into_iter().map(|j| jsval_to_config(j, file, dir))),
+        JsVal::Unknown(r) => ConfigVal::Unknown(r),
+        JsVal::Obj(_) | JsVal::Func(_) => ConfigVal::Unknown("flow builtin value".into()),
+    }
+}
+
+#[cfg(test)]
+fn resolved_dir(l: &evaluator::Located, dir: &str) -> Option<String> {
+    match l.start() {
+        None => Some(dir.to_string()),
+        Some(evaluator::Start::Dir(d)) => {
+            let joined = path::join([Value::str(dir), Value::str(d.to_string())]);
+            match path::normalize(joined, false) {
+                Value::Str(s) => Some(s),
+                _ => None,
+            }
+        }
+        Some(evaluator::Start::Next(..)) => None,
+    }
+}
+
+pub(crate) fn flow_from_config<'a>(v: &ConfigVal) -> crate::flow::value::V<'a> {
+    use crate::flow::value::{ImportRef, Trust, V};
+    match v {
+        ConfigVal::Null => V::Void,
+        ConfigVal::Bool(b) => V::bool(*b),
+        ConfigVal::Num(n) => V::num(n.clone()),
+        ConfigVal::Str(Value::Alternatives(xs)) => crate::flow::value::join(
+            xs.iter()
+                .map(|x| V::Js(JsVal::Str(x.clone())))
+                .collect::<Vec<_>>(),
+        ),
+        ConfigVal::Str(x) => V::Js(JsVal::Str(x.clone())),
+        ConfigVal::CwdPath(Value::Alternatives(xs)) => crate::flow::value::join(
+            xs.iter()
+                .map(|x| V::Js(JsVal::Path(evaluator::Anchor::Cwd, x.clone())))
+                .collect::<Vec<_>>(),
+        ),
+        ConfigVal::CwdPath(x) => V::Js(JsVal::Path(evaluator::Anchor::Cwd, x.clone())),
+        ConfigVal::Regex { source, flags } => V::regex(source.clone(), flags.clone()),
+        ConfigVal::Resolve { spec, from_dir } => {
+            if spec.starts_with("./") || spec.starts_with("../") {
+                let joined = path::join([Value::str(from_dir.clone()), Value::str(spec.clone())]);
+                V::Js(JsVal::Str(path::normalize(joined, false)))
+            } else if let Some(l) = evaluator::Located::new(spec, false) {
+                V::Js(JsVal::Resolved(l, Value::str("")))
+            } else {
+                V::Js(JsVal::Unknown(spec.clone().into()))
+            }
+        }
+        ConfigVal::Arr(xs) => V::array(xs.iter().map(flow_from_config).collect(), None),
+        ConfigVal::Obj(o) => {
+            let props = o
+                .entries
+                .iter()
+                .map(|(k, v)| (k.as_str().into(), flow_from_config(v)))
+                .collect();
+            let open = o.open.as_ref().map(|r| V::Js(JsVal::Unknown(r.clone())));
+            V::Object(std::rc::Rc::new(crate::flow::value::ObjV {
+                props,
+                open,
+                exact: Vec::new(),
+                late: None,
+                trust: Trust::Fresh,
+                map: false,
+            }))
+        }
+        ConfigVal::Alts(xs) => crate::flow::value::join(xs.iter().map(flow_from_config)),
+        ConfigVal::Function(_) => V::Js(JsVal::Unknown("function".into())),
+        ConfigVal::External { module, path } => {
+            let name = if path.is_empty() {
+                "*".to_owned()
+            } else {
+                path.join(".")
+            };
+            V::Import(std::rc::Rc::new(ImportRef {
+                module: module.as_str().into(),
+                name: name.into(),
+            }))
+        }
+        ConfigVal::Unknown(r) => V::Js(JsVal::Unknown(r.clone())),
     }
 }
 
@@ -4623,7 +4653,6 @@ mod tests {
         )
     }
 
-    /// Compact rendering for assertions.
     fn show(v: &ConfigVal) -> String {
         match v {
             ConfigVal::Null => "null".into(),
@@ -4788,7 +4817,6 @@ mod tests {
         let mut rs = Vec::new();
         v.unknown_reasons(&mut rs);
         assert!(rs.iter().any(|r| r.contains("process.env")), "{rs:?}");
-        // `next/jest` is modelled: the custom config comes through.
         assert_eq!(
             v.field("testEnvironment")
                 .and_then(|e| e.as_str().map(str::to_string)),
@@ -4801,9 +4829,6 @@ mod tests {
         );
     }
 
-    /// `Object.entries(x).map(...)` rebuilt with `Object.fromEntries`: the
-    /// usual way to rewrite every value of a config object (jest
-    /// `transform` options).
     #[test]
     fn object_entries_and_from_entries() {
         let m = ev(r#"
@@ -4842,13 +4867,11 @@ mod tests {
         };
         assert_eq!(pair[0].as_str(), Some("x"));
         assert!(matches!(&pair[1], ConfigVal::Obj(_)), "{pair:?}");
-        // An empty object stays empty and closed: no uncertainty for the field.
         let none = v.field("none").unwrap();
         assert!(
             matches!(&none, ConfigVal::Obj(o) if o.entries.is_empty() && o.open.is_none()),
             "{none:?}"
         );
-        // Unknown entries leave the object open (a superset), known ones are kept.
         for f in ["open", "computed"] {
             let x = v.field(f).unwrap();
             assert!(
@@ -4867,9 +4890,6 @@ mod tests {
         ));
     }
 
-    /// The shape of a vitest `resolve.alias` list whose first `find` is built
-    /// with `new RegExp` from a list of generated files (`xs.map(x =>
-    /// x.replace(/\./g, '\\.')) .join('|')` inside a negative lookahead).
     #[test]
     fn string_methods_join_and_new_regexp() {
         let m = eval_config(
@@ -4932,13 +4952,11 @@ mod tests {
         assert_eq!(f("amp"), r#""src[/]manifest.mjs""#);
         assert_eq!(f("upper"), r#""SRC/MANIFEST.MJS""#);
         assert_eq!(f("parts"), r#"["gen", "known-ids.mjs"]"#);
-        // A regex that is not one literal string needs a regex engine: unknown.
         assert!(matches!(x.field("classRegex"), Some(ConfigVal::Unknown(_))));
         assert_eq!(f("numbers"), r#""1-2-3""#);
         assert!(matches!(x.field("mixed"), Some(ConfigVal::Unknown(_))));
     }
 
-    /// A host with one symlink: `/r/pkg/node_modules/@scope/x` is a pnpm link.
     struct Links;
 
     impl ConfigHost for Links {
@@ -4954,9 +4972,6 @@ mod tests {
         }
     }
 
-    /// A jest `moduleNameMapper` target that reaches a sibling package of a
-    /// dependency in the package manager's store:
-    /// `path.resolve(fs.realpathSync(<link>), '../shared/...')`.
     #[test]
     fn realpath_of_a_known_path() {
         let src = r#"
@@ -4994,13 +5009,10 @@ mod tests {
             format!(r#""{store}/x/a.js""#)
         );
         assert_eq!(show(&v.field("direct").unwrap()), format!(r#""{store}/x""#));
-        // A path that does not exist stays as written (`realpathSync` would throw
-        // there).
         assert_eq!(show(&v.field("missing").unwrap()), r#""/r/pkg/nowhere""#);
         assert!(matches!(v.field("unknown"), Some(ConfigVal::Unknown(_))));
     }
 
-    /// A jest resolver module: the exported function and its shape.
     #[test]
     fn jest_resolver_shapes() {
         let shape = |src: &str| {
@@ -5012,7 +5024,6 @@ mod tests {
             );
             m.exported_function.and_then(|f| f.shape)
         };
-        // The default resolver with one more condition for one request.
         assert_eq!(
             shape(
                 r#"
@@ -5030,7 +5041,6 @@ mod tests {
                 "esm-only-pkg".into()
             ])))
         );
-        // Several requests, a block body, the literal on the left.
         assert_eq!(
             shape(
                 r#"
@@ -5047,7 +5057,6 @@ mod tests {
                 "b/c".into()
             ])))
         );
-        // The same conditions for every request.
         assert_eq!(
             shape(
                 "module.exports = (request, options) => options.defaultResolver(request, { \
@@ -5055,9 +5064,6 @@ mod tests {
             ),
             Some(FunctionShape::DefaultResolverConditions(None))
         );
-        // Anything else is not this shape: the request is used in another way, the
-        // request is rewritten, more options change, or the resolver does its
-        // own lookup.
         for other in [
             "module.exports = (request, options) => options.defaultResolver(request, { \
              ...options, conditions: request.startsWith('@x/') ? ['import'] : options.conditions \
@@ -5073,9 +5079,6 @@ mod tests {
         }
     }
 
-    /// What the evaluator could not follow: ranges whose value is unknown,
-    /// functions nobody called, and the known strings bindings made visible
-    /// there.
     #[test]
     fn opaque_ranges_escaped_values_and_function_shapes() {
         let src = r#"
@@ -5104,8 +5107,6 @@ mod tests {
             };
         "#;
         let m = ev(src);
-        // Passed to an untracked helper, named in a function nobody called, passed to a
-        // plugin: the evaluator cannot say what happens to these.
         assert_eq!(m.escaped, ["/r/pkg/gen", "/r/pkg/lib", "/r/pkg/out"]);
         let text = |&(a, b): &(u32, u32)| &src[a as usize..b as usize];
         let opaque: Vec<&str> = m.opaque.iter().map(text).collect();
@@ -5116,7 +5117,6 @@ mod tests {
         ] {
             assert!(opaque.contains(&want), "{want}: {opaque:?}");
         }
-        // The alias target and the modelled resolver are not opaque.
         assert!(!opaque.iter().any(|o| o.contains("SRC")), "{opaque:?}");
         assert!(
             !opaque.iter().any(|o| o.contains("require.resolve(id)")),
@@ -5137,13 +5137,11 @@ mod tests {
         assert_eq!(s, Some(FunctionShape::RequireResolve));
         assert!(t.starts_with("(id: string)") && t.ends_with('}'), "{t}");
         assert_eq!(shape(2).unwrap().0, None);
-        // `require.resolve(x, { paths })` resolves from the given directory.
         assert_eq!(show(&v.field("pinned").unwrap()), "resolve(dep @ /r/other)");
     }
 
     #[test]
     fn next_jest_async_wrapper() {
-        // An async config that awaits the `next/jest` wrapper and edits its result.
         let m = ev(r#"
             import type { Config } from 'jest';
             import nextJest from 'next/jest';
@@ -5173,21 +5171,17 @@ mod tests {
             show(&v.field("setupFilesAfterEnv").unwrap()),
             r#"["<rootDir>/jest/after-env.ts"]"#
         );
-        // `(x ?? []).filter(...)` on an empty array is exact: no note.
         assert!(
             !m.notes.iter().any(|n| n.kind == NoteKind::Unsupported),
             "{:?}",
             m.notes
         );
-        // `filter` with a callback the evaluator can decide is exact; otherwise a
-        // superset.
         let m = ev(r#"
             const keep = (p) => true;
             module.exports = { a: ['a', 'b', null].filter(keep), b: ['x', 'y'].filter((p) => p !== 'x') };
         "#);
         let v = m.config().unwrap();
         assert_eq!(show(&v.field("a").unwrap()), r#"["a", "b", null]"#);
-        // The undecided filter: the superset plus an unknown, on the value only.
         let b = v.field("b").unwrap();
         assert!(
             b.alternatives().iter().any(|x| show(x) == r#"["x", "y"]"#),
@@ -5202,18 +5196,15 @@ mod tests {
             "{:?}",
             m.notes
         );
-        // CJS, `createJestConfig` bound to a name, a function custom config.
         let m = ev(r#"
             const nextJest = require('next/jest');
             const createJestConfig = nextJest({ dir: './' });
             module.exports = createJestConfig(async () => ({ testEnvironment: 'jsdom' }));
         "#);
-        // next's own `transform` entry is part of the resolved config.
         assert_eq!(
             cfg(&m),
             r#"{testEnvironment: "jsdom", transform: {^.+\.(js|jsx|ts|tsx|mjs)$: [resolve(next/dist/build/swc/jest-transformer @ /r/pkg), {}]}, testPathIgnorePatterns: ["/node_modules/", "/.next/"]}"#
         );
-        // `defineConfig` from `jest` is the identity.
         let m = ev(r#"
             import { defineConfig } from 'jest';
             export default defineConfig({ roots: ['<rootDir>/src'] });
@@ -5280,9 +5271,6 @@ mod tests {
         assert!(m.notes.iter().any(|n| n.kind == NoteKind::NotFollowed));
     }
 
-    /// A host that follows factories: `@acme/e2e` is a workspace package (its
-    /// source is `FACTORY`), `./local` a helper, and exported functions are
-    /// called.
     struct Factories {
         calls: u32,
     }
@@ -5377,7 +5365,6 @@ mod tests {
             r#"testMatch: ("*.e2e.ts" | "*.spec.ts"), "#,
             r#"projects: [{name: "a", testMatch: [("*.e2e.ts" | "*.spec.ts"), pat(*.e2e.a.ts | *.spec.a.ts)]}]}"#
         );
-        // An import, a `require` with destructuring, and a namespace.
         for src in [
             "import { defineConfig } from '@acme/e2e';\nexport default defineConfig(__dirname);",
             "const { defineConfig } = require('@acme/e2e');\nmodule.exports = \
@@ -5389,7 +5376,6 @@ mod tests {
             assert_eq!(cfg(&m), expected, "{src}");
             assert_eq!(calls, 1, "{src}");
         }
-        // The result is an object like any other: spread and overridden.
         let (m, _) = ev_factories(
             "import { defineConfig } from '@acme/e2e';\nexport default { \
              ...defineConfig(__dirname), testDir: './spec', testMatch: '*.spec.ts', projects: \
@@ -5399,21 +5385,17 @@ mod tests {
             cfg(&m),
             r#"{globalSetup: "/r/tooling/e2e/setup.ts", testDir: "./spec", outputDir: "/r/app/out", testMatch: "*.spec.ts", projects: null}"#
         );
-        // The same for a local helper, whose `__dirname` is its own; and a default
-        // export.
         let (m, _) = ev_factories(
             "import wrap, { defineConfig } from './local';\nexport default wrap({ dir: \
              defineConfig('/x').globalSetup });",
         );
         assert_eq!(cfg(&m), r#"{dir: "/r/setup.ts", wrapped: true}"#);
-        // A factory that is `module.exports`.
         let (m, _) = ev_factories("const make = require('./cjs');\nmodule.exports = make('/x');");
         assert_eq!(cfg(&m), r#"{testDir: "/x"}"#);
     }
 
     #[test]
     fn factory_that_cannot_be_evaluated_is_unknown() {
-        // An export that is not a function, and one that does not exist.
         let (m, _) = ev_factories(
             "import { notAFunction, missing } from '@acme/e2e';\nexport default { a: \
              notAFunction('x'), b: missing('x') };",
@@ -5421,7 +5403,6 @@ mod tests {
         let v = m.config().unwrap();
         assert!(v.field("a").unwrap().has_unknown(), "{}", cfg(&m));
         assert!(v.field("b").unwrap().has_unknown(), "{}", cfg(&m));
-        // A workspace package the host could not load: unknown, with a note.
         let (m, _) = ev_factories(
             "import { defineConfig } from '@acme/broken';\nexport default defineConfig(__dirname);",
         );
@@ -5437,21 +5418,16 @@ mod tests {
 
     #[test]
     fn packages_and_helper_functions_are_not_followed_by_default() {
-        // A package's `defineConfig(x)` is `x`, whatever the package: no host is asked.
         let m =
             ev("import { defineConfig } from '@acme/e2e';\nexport default \
                 defineConfig(__dirname);");
         assert_eq!(cfg(&m), r#""/r/pkg""#);
-        // A followed package is not `External`, but an installed one still is: the
-        // identity.
         let (m, calls) = ev_factories(
             "import { defineConfig } from '@playwright/test';\nexport default defineConfig({ \
              testDir: './e2e' });",
         );
         assert_eq!(cfg(&m), r#"{testDir: "./e2e"}"#);
         assert_eq!(calls, 0);
-        // A helper's function is not called, and a lookup with an unknown key is
-        // unknown.
         let m = ev_with(
             "import { f } from './h';\nconst table = { a: 'x', b: 'y' };\nexport default { v: \
              f('a'), t: table[process.env.K ?? 'a'] };",
@@ -5466,7 +5442,6 @@ mod tests {
 
     #[test]
     fn type_arguments_in_annotations() {
-        // The comma of `Record<K, V>` does not end the declarator.
         let m = ev(r#"
             type Kind = 'a' | 'b';
             const table: Record<Kind, string> = { a: 'x', b: 'y' };
@@ -5499,7 +5474,6 @@ mod tests {
         }
     }
 
-    /// An alias of one object keeps both fields. The copy is the same shape.
     #[test]
     fn shared_object_alias_keeps_fields() {
         let m = ev(
@@ -5517,8 +5491,6 @@ mod tests {
         );
     }
 
-    /// A few nested statements still run. A chain past the depth budget
-    /// truncates instead of recursing.
     #[test]
     fn statement_depth_keeps_shallow_nests_and_truncates() {
         let m = ev("{ { module.exports = { a: 1 }; } }");
@@ -5540,5 +5512,43 @@ mod tests {
             "{:?}",
             m.notes
         );
+    }
+
+    #[test]
+    fn declarative_config_rejects_deep_source_before_parsing() {
+        let n = 200_000;
+        let parens = format!(
+            "const unused = {}1{};\nmodule.exports = {{ transform: {{ '^.+\\.tsx?$': ['ts-jest', \
+             {{ isolatedModules: true }}] }} }};\n",
+            "(".repeat(n),
+            ")".repeat(n)
+        );
+        assert!(!declarative_config(parens.as_bytes()));
+        let chain = format!(
+            "const unused = c{};\nmodule.exports = {{}};\n",
+            " ? a : c".repeat(4000)
+        );
+        assert!(!declarative_config(chain.as_bytes()));
+        assert!(declarative_config(
+            b"const cfg = { transform: { '^.+\\\\.tsx?$': ['ts-jest', { isolatedModules: true }] \
+              } };\nmodule.exports = cfg;\n"
+        ));
+    }
+
+    #[test]
+    fn shared_object_graph_through_module_exports_is_bounded() {
+        let mut src = String::from("module.exports = { x: 1 };\n");
+        for _ in 0..18 {
+            src.push_str("module.exports = { a: module.exports, b: module.exports };\n");
+        }
+        let m = ev(&src);
+        assert!(
+            m.notes
+                .iter()
+                .any(|n| n.kind == NoteKind::Truncated && n.detail.contains("budget")),
+            "notes: {:?}",
+            m.notes
+        );
+        assert!(m.config().is_some_and(|v| v.has_unknown()));
     }
 }

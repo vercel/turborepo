@@ -7,7 +7,7 @@ use crate::config::{
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct KeyValuePair(String, String);
+pub(crate) struct KeyValuePair(String, String);
 impl FromStr for KeyValuePair {
     type Err = String;
     fn from_str(value: &str) -> Result<Self, Self::Err> {
@@ -26,7 +26,7 @@ impl FromStr for KeyValuePair {
 /// enabled in `turbo.json`, configuring observability from any source is
 /// rejected.
 #[derive(UsageArgs, Clone, Debug, Default, PartialEq)]
-pub struct ExperimentalOtelCliArgs {
+pub(crate) struct ExperimentalOtelCliArgs {
     /// Enable or disable OpenTelemetry metrics export.
     #[usage(
         long = "experimental-otel-enabled",
@@ -129,7 +129,7 @@ pub struct ExperimentalOtelCliArgs {
 }
 
 impl ExperimentalOtelCliArgs {
-    pub fn to_config(&self) -> Option<ExperimentalOtelOptions> {
+    pub(crate) fn to_config(&self) -> Option<ExperimentalOtelOptions> {
         let mut options = ExperimentalOtelOptions::default();
         let mut touched = false;
 

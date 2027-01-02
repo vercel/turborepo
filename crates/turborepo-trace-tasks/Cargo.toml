@@ -6,8 +6,17 @@ license = "MIT"
 description = "Build tooling for `turbo trace`: package scripts, task runners and code generators recognized (never executed) into task specs"
 publish = false
 
+[package.metadata]
+concept = "Task discovery and command recognition: what a task reads and writes, never executed."
+
 [lib]
 bench = false
+
+[features]
+default = ["rustls-tls"]
+native-tls = ["turborepo-testkit/native-tls"]
+rustls-tls = ["turborepo-testkit/rustls-tls"]
+python = ["turborepo-trace-frameworks/python"]
 
 [dependencies]
 memchr = { workspace = true }
@@ -19,17 +28,17 @@ turbopath = { workspace = true }
 turborepo-trace-core = { workspace = true }
 turborepo-trace-frameworks = { workspace = true }
 turborepo-trace-lang-js = { workspace = true }
-xxhash-rust = { workspace = true }
+xxhash-rust = { workspace = true, features = ["xxh3"] }
 
 [dev-dependencies]
-# The snapshots cover pytest projects: the adapter is on for the tests.
 insta = { workspace = true }
 tempfile = { workspace = true }
-turborepo-trace-frameworks = { workspace = true, features = [
-  "go",
-  "python",
-  "rust",
-] }
+turborepo-repository = { workspace = true }
+turborepo-testkit = { workspace = true }
+turborepo-trace = { workspace = true }
+turborepo-trace-frameworks = { workspace = true, features = ["go", "rust"] }
+turborepo-trace-tasks = { workspace = true, features = ["python"] }
+turborepo-trace-testkit = { workspace = true }
 
 [lints]
 workspace = true

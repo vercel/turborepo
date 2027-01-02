@@ -1,5 +1,6 @@
 import path from "node:path";
 import fs from "node:fs";
+import os from "node:os";
 import { Linter } from "eslint";
 import {
   afterEach,
@@ -12,8 +13,9 @@ import {
 import { setupTestFixtures } from "@turbo/test-utils";
 import { RULES } from "../../../../lib/constants";
 import rule, { clearCache } from "../../../../lib/rules/no-undeclared-env-vars";
+import { Project } from "../../../../lib/utils/calculate-inputs";
 
-const FIXTURE = "workspace-configs-reload";
+const FIXTURE = "workspace-configs";
 
 const linter = new Linter();
 
@@ -30,11 +32,6 @@ function isTurboConfigPath(filePath: fs.PathLike | number): boolean {
   );
 }
 
-/**
- * Count filesystem operations that touch turbo.json/turbo.jsonc files. ESLint
- * creates the rule once per source file, so these counters track exactly the
- * per-file validation work the rule performs on configs.
- */
 function instrumentFs() {
   const counts: FsSnapshot = {
     configExistsSync: 0,
@@ -46,8 +43,6 @@ function instrumentFs() {
     statSync: fs.statSync,
     readFileSync: fs.readFileSync
   };
-  // The module namespace types these functions as read-only, so swap them
-  // out through a mutable view for the duration of a test.
   const mutableFs = fs as unknown as {
     existsSync: typeof fs.existsSync;
     statSync: typeof fs.statSync;
@@ -96,7 +91,6 @@ describe("turbo config cache in no-undeclared-env-vars", () => {
     directory: path.join(__dirname, "../../../../")
   });
 
-  // Controlled clock for the validation interval
   let mockNow: number;
 
   const lintFile = (
@@ -140,17 +134,14 @@ describe("turbo config cache in no-undeclared-env-vars", () => {
 
     const instrument = instrumentFs();
     try {
-      // The first file initializes the project cache
       lintFile(files[0], code, cwd);
       const afterFirstFile = instrument.snapshot();
 
-      // ESLint creates the rule once per source file
       for (let i = 0; i < 24; i++) {
         lintFile(files[i % files.length], code, cwd);
       }
       const afterBatch = instrument.snapshot();
 
-      // A batch of unchanged files performs no per-file config validation
       expect(
         afterBatch.configExistsSync - afterFirstFile.configExistsSync
       ).toBe(0);
@@ -173,8 +164,6 @@ describe("turbo config cache in no-undeclared-env-vars", () => {
       lintFile(webFile, code, cwd);
       const afterInit = instrument.snapshot();
 
-      // A lint run after the validation interval (e.g. a later editor pass)
-      // sweeps the configs, but nothing changed so nothing is re-read
       mockNow += 1_500;
       lintFile(webFile, code, cwd);
       const afterValidation = instrument.snapshot();
@@ -186,7 +175,6 @@ describe("turbo config cache in no-undeclared-env-vars", () => {
         afterValidation.configReadFileSync - afterInit.configReadFileSync
       ).toBe(0);
 
-      // Findings are still correct
       expect(lintFile(webFile, code, cwd)).toEqual([]);
     } finally {
       instrument.restore();
@@ -199,38 +187,30 @@ describe("turbo config cache in no-undeclared-env-vars", () => {
     const webConfigPath = path.join(cwd, "apps/web/turbo.json");
     const original = fs.readFileSync(webConfigPath, "utf8");
 
-    try {
-      // ENV_2 is declared by apps/web/turbo.json
-      expect(lintFile(webFile, "const { ENV_2 } = process.env;", cwd)).toEqual(
-        []
-      );
+    expect(lintFile(webFile, "const { ENV_2 } = process.env;", cwd)).toEqual(
+      []
+    );
 
-      // Same-size content change: ENV_2 -> ENV_4 (size is unchanged, mtime is not)
-      const edited = original.replace('"ENV_2"', '"ENV_4"');
-      expect(edited).not.toBe(original);
-      expect(edited).toHaveLength(original.length);
-      fs.writeFileSync(webConfigPath, edited);
+    const edited = original.replace('"ENV_2"', '"ENV_4"');
+    expect(edited).not.toBe(original);
+    expect(edited).toHaveLength(original.length);
+    fs.writeFileSync(webConfigPath, edited);
 
-      // A lint run within the interval is served from the cached project
-      expect(lintFile(webFile, "const { ENV_4 } = process.env;", cwd)).toEqual([
-        expect.objectContaining({
-          message: expect.stringContaining("ENV_4 is not listed")
-        })
-      ]);
+    expect(lintFile(webFile, "const { ENV_4 } = process.env;", cwd)).toEqual([
+      expect.objectContaining({
+        message: expect.stringContaining("ENV_4 is not listed")
+      })
+    ]);
 
-      // The next lint run after the interval reloads the edited config
-      mockNow += 1_500;
-      expect(lintFile(webFile, "const { ENV_4 } = process.env;", cwd)).toEqual(
-        []
-      );
-      expect(lintFile(webFile, "const { ENV_2 } = process.env;", cwd)).toEqual([
-        expect.objectContaining({
-          message: expect.stringContaining("ENV_2 is not listed")
-        })
-      ]);
-    } finally {
-      fs.writeFileSync(webConfigPath, original);
-    }
+    mockNow += 1_500;
+    expect(lintFile(webFile, "const { ENV_4 } = process.env;", cwd)).toEqual(
+      []
+    );
+    expect(lintFile(webFile, "const { ENV_2 } = process.env;", cwd)).toEqual([
+      expect.objectContaining({
+        message: expect.stringContaining("ENV_2 is not listed")
+      })
+    ]);
   });
 
   it("detects removed and newly added workspace configs", () => {
@@ -239,39 +219,28 @@ describe("turbo config cache in no-undeclared-env-vars", () => {
     const docsConfigPath = path.join(cwd, "apps/docs/turbo.json");
     const original = fs.readFileSync(docsConfigPath, "utf8");
 
-    try {
-      // ENV_3 is declared by apps/docs/turbo.json
-      expect(lintFile(docsFile, "const { ENV_3 } = process.env;", cwd)).toEqual(
-        []
-      );
+    expect(lintFile(docsFile, "const { ENV_3 } = process.env;", cwd)).toEqual(
+      []
+    );
 
-      // Remove the workspace config
-      fs.rmSync(docsConfigPath);
-      mockNow += 1_500;
-      expect(lintFile(docsFile, "const { ENV_3 } = process.env;", cwd)).toEqual(
-        [
-          expect.objectContaining({
-            message: "ENV_3 is not listed as a dependency in root turbo.json"
-          })
-        ]
-      );
+    fs.rmSync(docsConfigPath);
+    mockNow += 1_500;
+    expect(lintFile(docsFile, "const { ENV_3 } = process.env;", cwd)).toEqual([
+      expect.objectContaining({
+        message: "ENV_3 is not listed as a dependency in root turbo.json"
+      })
+    ]);
 
-      // Re-add a config declaring a different variable
-      fs.writeFileSync(docsConfigPath, original.replace('"ENV_3"', '"ENV_5"'));
-      mockNow += 1_500;
-      expect(lintFile(docsFile, "const { ENV_5 } = process.env;", cwd)).toEqual(
-        []
-      );
-      expect(lintFile(docsFile, "const { ENV_3 } = process.env;", cwd)).toEqual(
-        [
-          expect.objectContaining({
-            message: expect.stringContaining("ENV_3 is not listed")
-          })
-        ]
-      );
-    } finally {
-      fs.writeFileSync(docsConfigPath, original);
-    }
+    fs.writeFileSync(docsConfigPath, original.replace('"ENV_3"', '"ENV_5"'));
+    mockNow += 1_500;
+    expect(lintFile(docsFile, "const { ENV_5 } = process.env;", cwd)).toEqual(
+      []
+    );
+    expect(lintFile(docsFile, "const { ENV_3 } = process.env;", cwd)).toEqual([
+      expect.objectContaining({
+        message: expect.stringContaining("ENV_3 is not listed")
+      })
+    ]);
   });
 
   it("detects edits to the root config on the next validation", () => {
@@ -280,28 +249,47 @@ describe("turbo config cache in no-undeclared-env-vars", () => {
     const rootConfigPath = path.join(cwd, "turbo.json");
     const original = fs.readFileSync(rootConfigPath, "utf8");
 
-    try {
-      // CI is declared by the root turbo.json globalEnv
-      expect(lintFile(docsFile, "const { CI } = process.env;", cwd)).toEqual(
-        []
-      );
+    expect(lintFile(docsFile, "const { CI } = process.env;", cwd)).toEqual([]);
 
-      const edited = original.replace('"CI"', '"CI_2"');
-      expect(edited).not.toBe(original);
-      fs.writeFileSync(rootConfigPath, edited);
+    const edited = original.replace('"CI"', '"CI_2"');
+    expect(edited).not.toBe(original);
+    fs.writeFileSync(rootConfigPath, edited);
 
-      mockNow += 1_500;
-      expect(lintFile(docsFile, "const { CI_2 } = process.env;", cwd)).toEqual(
-        []
-      );
-      expect(lintFile(docsFile, "const { CI } = process.env;", cwd)).toEqual([
-        expect.objectContaining({
-          message: expect.stringContaining("CI is not listed")
-        })
-      ]);
-    } finally {
-      fs.writeFileSync(rootConfigPath, original);
-    }
+    mockNow += 1_500;
+    expect(lintFile(docsFile, "const { CI_2 } = process.env;", cwd)).toEqual(
+      []
+    );
+    expect(lintFile(docsFile, "const { CI } = process.env;", cwd)).toEqual([
+      expect.objectContaining({
+        message: expect.stringContaining("CI is not listed")
+      })
+    ]);
+  });
+
+  it("handles invalid workspace turbo.json on reload and recovers after it is fixed", () => {
+    const { root: cwd } = useFixture({ fixture: FIXTURE });
+    const webFile = path.join(cwd, "apps/web/index.js");
+    const webConfigPath = path.join(cwd, "apps/web/turbo.json");
+    const original = fs.readFileSync(webConfigPath, "utf8");
+
+    expect(
+      lintFile(webFile, "const { CI, ENV_2 } = process.env;", cwd)
+    ).toEqual([]);
+
+    fs.writeFileSync(webConfigPath, "invalid json");
+    mockNow += 1_500;
+    expect(lintFile(webFile, "const { CI } = process.env;", cwd)).toEqual([]);
+    expect(lintFile(webFile, "const { ENV_2 } = process.env;", cwd)).toEqual([
+      expect.objectContaining({
+        message: "ENV_2 is not listed as a dependency in root turbo.json"
+      })
+    ]);
+
+    fs.writeFileSync(webConfigPath, original);
+    mockNow += 1_500;
+    expect(
+      lintFile(webFile, "const { CI, ENV_2 } = process.env;", cwd)
+    ).toEqual([]);
   });
 
   it("produces identical findings with a warm cache as with a cold cache", () => {
@@ -321,10 +309,8 @@ describe("turbo config cache in no-undeclared-env-vars", () => {
       }
     ];
 
-    // Warm: one shared project cache across the whole batch
     const warm = files.map(({ file, code }) => lintFile(file, code, cwd));
 
-    // Cold: fresh caches for every file
     const cold = files.map(({ file, code }) => {
       clearCache();
       mockNow += 1_500;
@@ -332,5 +318,93 @@ describe("turbo config cache in no-undeclared-env-vars", () => {
     });
 
     expect(warm).toEqual(cold);
+  });
+});
+
+describe("Project.reload", () => {
+  const { useFixture } = setupTestFixtures({
+    directory: path.join(__dirname, "../../../../")
+  });
+
+  afterEach(() => {
+    clearCache();
+  });
+
+  it("updates key() and test() after turbo.json and .env edits", () => {
+    const { root: cwd } = useFixture({ fixture: FIXTURE });
+    const project = new Project(cwd);
+    const initialDotEnvHash =
+      project.key().workspaceTasks.web.build.dotEnv?.hashes[".env"];
+
+    expect(project.test("web", "ENV_2")).toBe(true);
+    expect(project.test("web", "ENV_4")).toBe(false);
+    expect(project.test("web", "ADDED_DOT_ENV")).toBe(false);
+
+    const webConfigPath = path.join(cwd, "apps/web/turbo.json");
+    const webDotEnvPath = path.join(cwd, "apps/web/.env");
+    fs.writeFileSync(
+      webConfigPath,
+      fs.readFileSync(webConfigPath, "utf8").replace('"ENV_2"', '"ENV_4"')
+    );
+    fs.appendFileSync(webDotEnvPath, "\nADDED_DOT_ENV=1\n");
+
+    project.reload();
+
+    expect(project.test("web", "ENV_4")).toBe(true);
+    expect(project.test("web", "ENV_2")).toBe(false);
+    expect(project.test("web", "ADDED_DOT_ENV")).toBe(true);
+    expect(project.key().workspaceTasks.web.build.env).toContain("ENV_4");
+    expect(project.key().workspaceTasks.web.build.env).not.toContain("ENV_2");
+    expect(
+      project.key().workspaceTasks.web.build.dotEnv?.hashes[".env"]
+    ).not.toBe(initialDotEnvHash);
+  });
+
+  it("handles invalid turbo.json without throwing and recovers on next valid reload", () => {
+    // Isolate outside the enclosing checkout so root discovery cannot walk up to the repo's turbo.json.
+    const cwd = fs.mkdtempSync(
+      path.join(os.tmpdir(), "eslint-plugin-turbo-invalid-root-")
+    );
+    try {
+      fs.cpSync(
+        path.join(__dirname, "../../../../__fixtures__", FIXTURE),
+        cwd,
+        { recursive: true }
+      );
+      const rootConfigPath = path.join(cwd, "turbo.json");
+      const original = fs.readFileSync(rootConfigPath, "utf8");
+      const project = new Project(cwd);
+
+      expect(project.test("web", "CI")).toBe(true);
+      expect(project.test("web", "ENV_2")).toBe(true);
+
+      fs.writeFileSync(rootConfigPath, "invalid json");
+      expect(() => {
+        project.reload();
+      }).not.toThrow();
+
+      expect(project.test("web", "CI")).toBe(false);
+      expect(project.test("web", "ENV_2")).toBe(true);
+
+      fs.writeFileSync(rootConfigPath, original);
+      project.reload();
+      expect(project.test("web", "CI")).toBe(true);
+      expect(project.test("web", "ENV_2")).toBe(true);
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps key() and test() stable across repeated reloads without file changes", () => {
+    const { root: cwd } = useFixture({ fixture: FIXTURE });
+    const project = new Project(cwd);
+    const initialKey = structuredClone(project.key());
+
+    project.reload();
+    project.reload();
+
+    expect(project.key()).toEqual(initialKey);
+    expect(project.test("web", "ENV_2")).toBe(true);
+    expect(project.test("web", "ENV_3")).toBe(false);
   });
 });

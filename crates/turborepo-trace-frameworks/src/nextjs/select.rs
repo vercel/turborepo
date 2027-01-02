@@ -215,21 +215,23 @@ pub struct ResolvedSite {
 /// parameter to a URL API) and scanning their call sites too, up to `levels`
 /// rounds.
 pub fn scan_sites(
+    fs: &turborepo_trace_core::Fsx,
     files: &[PathBuf],
     apis: &[UrlApi],
     resolver: &dyn ImportResolver,
 ) -> Vec<UrlSite> {
-    scan_sites_with(files, apis, resolver, 4).0
+    scan_sites_with(fs, files, apis, resolver, 4).0
 }
 
 /// [`scan_sites`] with the round limit; also returns the derived wrappers.
 pub fn scan_sites_with(
+    fs: &turborepo_trace_core::Fsx,
     files: &[PathBuf],
     apis: &[UrlApi],
     resolver: &dyn ImportResolver,
     levels: u32,
 ) -> (Vec<UrlSite>, Vec<Wrapper>) {
-    let cache = Files::new(resolver);
+    let cache = Files::new(resolver, fs);
     let mut out = Vec::new();
     let mut wrappers: Vec<Wrapper> = Vec::new();
     let mut new: Vec<Wrapper> = Vec::new();
@@ -258,8 +260,6 @@ pub fn scan_sites_with(
             }
         }
     }
-    // Wrappers derived in the last round stay unscanned: their sites count as
-    // unresolved.
     if !new.is_empty() {
         for s in &mut out {
             if let Some(w) = &s.forwarded
@@ -309,16 +309,7 @@ pub fn resolve_sites(app: &NextApp, sites: &[UrlSite], ctx: &RequestContext) -> 
                     }
                     Outcome::Routes => {}
                 }
-                // Overlap semantics: every candidate, ...
                 let mut ids: Vec<&String> = mm.candidates.iter().chain(&mm.routes).collect();
-                // ... except that a literal segment of the URL that names a static route
-                // directory goes there: candidates reaching it only through a dynamic segment
-                // (`/api/aliases/**` vs `/[team]/[project]/[[...rest]]`) would need the
-                // whole static subtree to miss, which a request the code wrote for a handler
-                // does not intend. Not applied through rewrites.
-                // The static directory is looked up in the whole route table, so a request
-                // for a missing handler (`/api/search`) finds nothing rather than the dynamic
-                // page.
                 if s.kind != UrlUse::Navigation && mm.via.is_empty() {
                     let mut prefix: Vec<&String> = Vec::new();
                     for (i, seg) in u.segs.iter().enumerate() {
@@ -337,11 +328,6 @@ pub fn resolve_sites(app: &NextApp, sites: &[UrlSite], ctx: &RequestContext) -> 
                         ids.retain(|id| app.table.route(id).is_some_and(static_at));
                         prefix.push(l);
                     }
-                    // A data request (`fetch`, SWR) targets a handler; a page only if the URL
-                    // names it by a static segment (an RSC/HTML fetch). A page matched purely
-                    // through dynamic segments (`/v9/projects/*` vs `/[team]/[project]/[id]`)
-                    // is an API path on another base, and an unknown origin (`${base}/v1/x`)
-                    // is an API base.
                     if s.kind == UrlUse::Fetch {
                         let lits: Vec<(usize, &String)> = u
                             .segs
@@ -397,8 +383,6 @@ impl GraphImports {
             }
             let mut m = HashMap::new();
             for e in g.out_edges(n) {
-                // Module edges only: a package specifier also has an edge to the manifest
-                // (`package.json`) consulted to resolve it.
                 if !matches!(
                     e.kind(),
                     turborepo_trace_graph::RefKind::Import
@@ -426,17 +410,14 @@ impl GraphImports {
 }
 
 impl ImportResolver for GraphImports {
-    fn resolve(&self, from: &Path, spec: &str) -> Option<PathBuf> {
+    fn resolve(&self, fs: &turborepo_trace_core::Fsx, from: &Path, spec: &str) -> Option<PathBuf> {
         self.map
             .get(from)
             .and_then(|m| m.get(spec).cloned())
-            .or_else(|| ImportResolver::resolve(&self.simple, from, spec))
+            .or_else(|| ImportResolver::resolve(&self.simple, fs, from, spec))
     }
 }
 
-/// The URL segments a route file at `rel` (relative to the app root) would
-/// have, for route-table changes. `None` if the file is not under a router
-/// directory or is private.
 fn file_route(app: &NextApp, rel: &str) -> Option<(Router, String, Vec<Seg>, String)> {
     let t = &app.table;
     let (router, dir) = if let Some(a) = t
@@ -552,7 +533,6 @@ pub fn select_e2e<G: GraphView>(
     let any_route = ov.node(&format!("next:any-route:{tag}"));
     let any_handler = ov.node(&format!("next:any-handler:{tag}"));
 
-    // Global and routing inputs.
     for f in &app.globals.files {
         let n = ov.node(&rel(&f.file));
         ov.edge(g_node, n);
@@ -566,7 +546,6 @@ pub fn select_e2e<G: GraphView>(
     for m in &app.globals.memberships {
         ov.membership(g_node, &rel(&m.dir), &m.pattern);
     }
-    // Modified env files and public assets are not graph nodes: link changed ones.
     for c in &changes.files {
         if let Some(r) = in_app(&c.path)
             && (r.starts_with("public/")
@@ -582,7 +561,6 @@ pub fn select_e2e<G: GraphView>(
         }
     }
 
-    // Route nodes.
     let mut route_node: HashMap<String, NodeId> = HashMap::new();
     let mut soft_node: HashMap<String, NodeId> = HashMap::new();
     for r in &app.table.routes {
@@ -609,15 +587,9 @@ pub fn select_e2e<G: GraphView>(
         }
         route_node.insert(r.id.clone(), n);
     }
-    // Pages may call any handler too: an unresolved navigation reaches handlers
-    // through fetch sites only, so `any-route` does not imply `any-handler`.
 
-    // Fetch sites.
     if let Some(sites) = opts.fetch {
         for s in sites {
-            // Navigations are visits only if a test performs them; built URLs are not
-            // requests (the site that uses one is evaluated on its own), and linking them
-            // would chain page closures through redirect helpers.
             if matches!(s.site.kind, UrlUse::Navigation | UrlUse::Build) {
                 continue;
             }
@@ -636,7 +608,6 @@ pub fn select_e2e<G: GraphView>(
         }
     }
 
-    // Tailwind.
     if app.tailwind.enabled {
         let t_node = ov.node(&format!("next:tailwind:{tag}"));
         ov.edge(g_node, t_node);
@@ -674,7 +645,6 @@ pub fn select_e2e<G: GraphView>(
         }
     }
 
-    // Specs.
     let mut spec_nodes = Vec::new();
     let mut verdict_info: Vec<(Vec<String>, Vec<String>, Vec<String>)> = Vec::new();
     let mut spec_urls: Vec<Vec<UrlPat>> = Vec::new();
@@ -758,10 +728,6 @@ pub fn select_e2e<G: GraphView>(
                         ov.edge(sn, n);
                     }
                 }
-                // The matcher stopped before the rules were followed to the end,
-                // so it does not know which routes the URL reaches. Treat that as
-                // a navigation this selection cannot resolve, whatever the policy,
-                // rather than as a spec that visits no affected route.
                 if m.ambiguities.contains(&Ambiguity::RuleBudget) {
                     unresolved.push(format!(
                         "{}: the app's rules branch too much to follow",
@@ -792,7 +758,6 @@ pub fn select_e2e<G: GraphView>(
         ));
     }
 
-    // Route-table changes.
     let mut table_nodes: Vec<NodeId> = Vec::new();
     if opts.route_table == RouteTableMode::Rematch {
         for c in &changes.files {
@@ -820,7 +785,6 @@ pub fn select_e2e<G: GraphView>(
                 }
                 "pages-special" => ov.edge(g_node, x),
                 _ => {
-                    // A layout-level file: every route below its directory.
                     let is_root = Some(dir_rel.as_str()) == app.table.app_dir.as_deref();
                     if is_root || router == Router::Pages {
                         ov.edge(g_node, x);
@@ -837,7 +801,6 @@ pub fn select_e2e<G: GraphView>(
         }
     }
 
-    // Run `affected`.
     let engine = Engine::new(&ov);
     let mut entries = NodeSet::new(ov.node_count());
     for &n in &spec_nodes {
@@ -905,7 +868,6 @@ pub fn select_e2e<G: GraphView>(
     }
 }
 
-/// A URL pattern read as route segments (unknown segments as dynamic ones).
 fn parse_route_segs(u: &UrlPat) -> Vec<Seg> {
     let mut v: Vec<Seg> = u
         .segs
@@ -941,8 +903,6 @@ fn classify(w: &[String]) -> Reason {
     if has("next:any-route") {
         return Reason::IncompleteVisits;
     }
-    // The route nearest the spec is the visited one; a route deeper in the chain
-    // was reached through a fetch site.
     let routes: Vec<&String> = w
         .iter()
         .filter(|x| x.starts_with("route:") || x.starts_with("route-soft:"))

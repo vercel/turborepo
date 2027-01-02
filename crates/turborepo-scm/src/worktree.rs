@@ -29,10 +29,6 @@ impl WorktreeInfo {
     }
 
     /// Detect worktree configuration from a path within a Git repository.
-    ///
-    /// Walks up from `path` to the nearest directory Git treats as a
-    /// repository, then reads the git metadata directly from the filesystem
-    /// instead of spawning a `git rev-parse` subprocess.
     #[tracing::instrument]
     pub fn detect(path: &AbsoluteSystemPath) -> Result<Self, Error> {
         let worktree_root = find_git_ancestor(path)?;
@@ -141,14 +137,6 @@ pub fn resolve_git_dir(worktree_root: &AbsoluteSystemPath) -> Result<AbsoluteSys
     }
 }
 
-/// Whether `dot_git` holds the metadata Git resolves a repository through: a
-/// pointer file, or a directory with `HEAD` and the common directory's
-/// `objects` and `refs`.
-///
-/// Git walks past an empty or half-initialized `.git` directory and keeps
-/// looking up the tree. A repository may keep refs and objects in a common
-/// directory (`commondir` / `GIT_COMMON_DIR`) or objects in an external store
-/// (`GIT_OBJECT_DIRECTORY`).
 fn is_git_repository_entry(dot_git: &AbsoluteSystemPath, cwd: &std::path::Path) -> bool {
     let objects_dir = std::env::var_os("GIT_OBJECT_DIRECTORY");
     let common_dir = std::env::var_os("GIT_COMMON_DIR");
@@ -207,8 +195,6 @@ fn resolve_relative_dir(base: &std::path::Path, path: &std::path::Path) -> std::
     }
 }
 
-/// Walk up from `path` looking for a directory Git itself treats as a
-/// repository.
 fn find_git_ancestor(path: &AbsoluteSystemPath) -> Result<AbsoluteSystemPathBuf, Error> {
     let mut current = path.to_owned();
     loop {
@@ -236,8 +222,6 @@ mod tests {
 
     use super::*;
 
-    /// Derive the main worktree root from the git common directory path.
-    /// Only used by the subprocess-based test helper for equivalence testing.
     fn resolve_main_worktree_root(
         cwd: &AbsoluteSystemPath,
         git_common_dir: &str,
@@ -288,7 +272,6 @@ mod tests {
         for cmd in cmds {
             require_git_cmd(repo_root, cmd);
         }
-        // Create an initial commit so we can create worktrees
         repo_root
             .join_component("README.md")
             .create_with_contents("# Test")
@@ -315,7 +298,6 @@ mod tests {
         let (_tmp, repo_root) = tmp_dir();
         setup_repository(&repo_root);
 
-        // Create a linked worktree inside our temp directory
         let worktree_path = repo_root.join_component("worktree-linked");
         require_git_cmd(
             &repo_root,
@@ -341,7 +323,6 @@ mod tests {
         let (_tmp, repo_root) = tmp_dir();
         setup_repository(&repo_root);
 
-        // Main worktree: .git directory.
         let main_git_dir = resolve_git_dir(&repo_root).unwrap();
         assert_eq!(main_git_dir, repo_root.join_component(".git"));
 
@@ -357,8 +338,6 @@ mod tests {
             ],
         );
 
-        // Linked worktree: .git is a pointer file; the resolved gitdir holds
-        // the per-worktree index.
         let linked_git_dir = resolve_git_dir(&worktree_path).unwrap();
         assert_ne!(linked_git_dir, worktree_path.join_component(".git"));
         assert!(linked_git_dir.join_component("index").exists());
@@ -381,9 +360,6 @@ mod tests {
             ],
         );
 
-        // The gix fast path must work from a linked worktree; before the
-        // `.git` pointer file was resolved, this returned None and every
-        // package fell back to git subprocesses.
         let scm = crate::SCM::new(&worktree_path);
         let index = scm
             .build_tracked_repo_index_eager()
@@ -400,7 +376,6 @@ mod tests {
     #[test]
     fn test_non_git_directory() {
         let (_tmp, dir) = tmp_dir();
-        // Don't initialize git - just use the temp directory
 
         let result = WorktreeInfo::detect(&dir);
         assert!(result.is_err());
@@ -411,7 +386,6 @@ mod tests {
         let (_tmp, repo_root) = tmp_dir();
         setup_repository(&repo_root);
 
-        // Create a subdirectory
         let subdir = repo_root.join_component("packages").join_component("app");
         subdir.create_dir_all().unwrap();
 
@@ -419,7 +393,6 @@ mod tests {
 
         assert_eq!(info.worktree_root, repo_root);
         assert_eq!(info.main_worktree_root, repo_root);
-        // git_root should resolve to repo_root even when called from subdir
         assert_eq!(info.git_root, repo_root);
         assert!(!info.is_linked_worktree());
     }
@@ -465,8 +438,6 @@ mod tests {
             cwd
         ));
 
-        // A relative store is interpreted from the directory Git runs in, not
-        // from the repository root found above it.
         let subdir = worktree.join_component("packages").join_component("app");
         subdir.create_dir_all().unwrap();
         let subdir_cwd = subdir.as_std_path();
@@ -534,10 +505,6 @@ mod tests {
 
     #[test]
     fn test_linked_worktree_outside_main_repo() {
-        // Reproduces the real-world scenario where the worktree lives at a sibling
-        // path (e.g. ~/Vercel/front-worktree/branch) rather than inside the main
-        // repo (~/Vercel/front). git_root must resolve to the worktree root so
-        // that path anchoring works correctly in the SCM layer.
         let (_tmp_main, repo_root) = tmp_dir();
         let (_tmp_wt, worktree_parent) = tmp_dir();
         setup_repository(&repo_root);
@@ -558,8 +525,6 @@ mod tests {
 
         assert_eq!(info.worktree_root, worktree_path);
         assert_eq!(info.main_worktree_root, repo_root);
-        // git_root must be the worktree root, NOT the main worktree root,
-        // otherwise path anchoring fails with "is not parent of"
         assert_eq!(info.git_root, worktree_path);
         assert!(info.is_linked_worktree());
     }
@@ -569,7 +534,6 @@ mod tests {
         let (_tmp, repo_root) = tmp_dir();
         setup_repository(&repo_root);
 
-        // Create a linked worktree inside our temp directory
         let worktree_path = repo_root.join_component("worktree-subdir-test");
         require_git_cmd(
             &repo_root,
@@ -582,7 +546,6 @@ mod tests {
             ],
         );
 
-        // Create a subdirectory in the linked worktree
         let subdir = worktree_path.join_component("packages");
         subdir.create_dir_all().unwrap();
 
@@ -593,8 +556,6 @@ mod tests {
         assert!(info.is_linked_worktree());
     }
 
-    /// Detect worktree info using a git subprocess (the old implementation).
-    /// Used as a reference to verify the pure-Rust implementation.
     fn detect_via_subprocess(
         path: &AbsoluteSystemPath,
     ) -> Result<WorktreeInfo, Box<dyn std::error::Error>> {
@@ -646,7 +607,6 @@ mod tests {
         let (_tmp, repo_root) = tmp_dir();
         setup_repository(&repo_root);
 
-        // Create a linked worktree
         let worktree_path = repo_root.join_component("worktree-equiv");
         require_git_cmd(
             &repo_root,
@@ -665,7 +625,6 @@ mod tests {
         let wt_subdir = worktree_path.join_component("src");
         wt_subdir.create_dir_all().unwrap();
 
-        // Verify both implementations agree for every scenario
         let test_paths = [
             ("main root", &repo_root),
             ("main subdir", &subdir),

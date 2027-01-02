@@ -32,6 +32,8 @@ pub struct Dep {
     pub key: String,
     /// The real package name (`package = "…"` renames).
     pub package: String,
+    /// The Cargo version requirement, including inherited requirements.
+    pub requirement: Option<semver::VersionReq>,
     /// Table.
     pub kind: DepKind,
     /// `[target.<key>.…]` key, if platform-specific.
@@ -45,8 +47,9 @@ pub struct Dep {
     pub git: Option<String>,
     /// `optional = true`.
     pub optional: bool,
-    /// `default-features` (default true).
-    pub default_features: bool,
+    /// An omitted setting inherits the workspace value, or defaults to true
+    /// when reading a dependency without its workspace manifest.
+    pub default_features: Option<bool>,
     /// `features = […]`.
     pub features: Vec<String>,
 }
@@ -149,6 +152,43 @@ pub struct WorkspaceDecl {
     pub dependencies: BTreeMap<String, Value>,
 }
 
+/// Keys added to or removed from `[workspace.dependencies]` when the rest
+/// of the workspace is unchanged. Only plain local paths qualify. An edit to
+/// an existing entry can change the features Cargo unifies across consumers.
+pub fn local_dependency_changes(
+    before: &str,
+    after: &str,
+) -> Option<std::collections::BTreeSet<String>> {
+    fn split(text: &str) -> Option<(Table, Table)> {
+        let mut manifest: Table = toml::from_str(text).ok()?;
+        let workspace = manifest.get_mut("workspace")?.as_table_mut()?;
+        let deps = match workspace.remove("dependencies") {
+            Some(Value::Table(deps)) => deps,
+            Some(_) => return None,
+            None => Table::new(),
+        };
+        Some((manifest, deps))
+    }
+    let (old, a) = split(before)?;
+    let (new, b) = split(after)?;
+    if old != new {
+        return None;
+    }
+    let mut changed = std::collections::BTreeSet::new();
+    for key in a.keys().chain(b.keys()) {
+        let value = match (a.get(key), b.get(key)) {
+            (Some(x), Some(y)) if x == y => continue,
+            (Some(v), None) | (None, Some(v)) => v.as_table()?,
+            _ => return None,
+        };
+        if value.len() != 1 || value.get("path")?.as_str()?.is_empty() {
+            return None;
+        }
+        changed.insert(key.clone());
+    }
+    Some(changed)
+}
+
 /// A parsed `Cargo.toml`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Manifest {
@@ -194,6 +234,106 @@ pub struct Manifest {
 /// Why a manifest could not be read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManifestError(pub String);
+
+/// Rustc accepts attached and separate lint names, long options, and
+/// response files. Cargo also uses unit separators for encoded flags.
+pub fn flags_enforce_docs(flags: &str) -> bool {
+    let mut level = false;
+    for arg in flags
+        .split(|c: char| c.is_whitespace() || c == '\x1f')
+        .filter(|arg| !arg.is_empty())
+    {
+        if arg.starts_with('@') {
+            return true;
+        }
+        let lint = if level {
+            level = false;
+            arg
+        } else if let Some(rest) = ["-D", "-F", "--deny", "--forbid"]
+            .iter()
+            .find_map(|flag| arg.strip_prefix(flag))
+        {
+            if rest.is_empty() {
+                level = true;
+                continue;
+            }
+            rest.trim_start_matches('=')
+        } else {
+            continue;
+        };
+        if matches!(lint, "missing_docs" | "missing-docs" | "warnings")
+            || lint.starts_with("rustdoc::")
+        {
+            return true;
+        }
+    }
+    level
+}
+
+/// Check build, target and environment settings. A configuration include
+/// can supply flags outside the file being inspected, so keep the edit.
+pub fn config_enforces_docs(text: &str) -> bool {
+    fn check(table: &Table) -> bool {
+        table.iter().any(|(key, value)| {
+            let key = key.to_ascii_lowercase();
+            if key == "include" {
+                return true;
+            }
+            if key.ends_with("rustflags") || key.ends_with("rustdocflags") {
+                return match value.get("value").unwrap_or(value) {
+                    Value::String(flags) => flags_enforce_docs(flags),
+                    Value::Array(args) => args
+                        .iter()
+                        .map(Value::as_str)
+                        .collect::<Option<Vec<_>>>()
+                        .is_none_or(|args| flags_enforce_docs(&args.join("\x1f"))),
+                    _ => true,
+                };
+            }
+            value.as_table().is_some_and(check)
+        })
+    }
+    toml::from_str::<Table>(text).map_or(true, |table| check(&table))
+}
+
+/// Whether missing documentation can fail compilation. `None` requests the
+/// containing workspace manifest when the package inherits lint settings.
+pub fn enforces_docs(text: &str, workspace: bool) -> Option<bool> {
+    let Ok(manifest) = toml::from_str::<Table>(text) else {
+        return Some(true);
+    };
+    let local = manifest.get("lints");
+    let inherit = local
+        .and_then(|l| l.get("workspace"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    let lints = if workspace || inherit {
+        if !workspace
+            && manifest
+                .get("package")
+                .and_then(|p| p.get("workspace"))
+                .is_some()
+        {
+            // An explicit workspace path need not be an ancestor.
+            return Some(true);
+        }
+        manifest.get("workspace")?.get("lints")
+    } else {
+        local
+    };
+    let rust = lints.and_then(|l| l.get("rust"));
+    let level = |name: &str| {
+        let value = rust?.get(name)?;
+        value.as_str().or_else(|| value.get("level")?.as_str())
+    };
+    // A module can enable missing_docs locally. A manifest-wide warning
+    // denial therefore matters even without a manifest missing_docs entry.
+    let missing = level("missing_docs").or_else(|| level("missing-docs"));
+    Some(
+        matches!(missing, Some("deny" | "forbid"))
+            || matches!(level("warnings"), Some("deny" | "forbid")),
+    )
+}
 
 impl Manifest {
     /// Parses the manifest text of the `Cargo.toml` in `dir`.
@@ -301,9 +441,9 @@ impl Manifest {
     }
 
     /// Applies `workspace = true` inheritance from the workspace root manifest
-    /// `ws`: path, git, package, default-features and version come from
-    /// `[workspace.dependencies]`; features are the union; `optional` stays the
-    /// member's.
+    /// `ws`: path, git, package and version come from
+    /// `[workspace.dependencies]`; features (including defaults) are
+    /// additive; `optional` stays the member's.
     pub fn inherit(&mut self, ws: &Manifest) {
         let Some(decl) = &ws.workspace else { return };
         for &i in &self.inherited {
@@ -315,10 +455,13 @@ impl Manifest {
             };
             let (base, _) = dep_from(&d.key, v, d.kind, d.target.clone(), &ws.dir);
             d.package = base.package;
+            d.requirement = base.requirement;
             d.path = base.path;
             d.path_base = ws.dir.clone();
             d.git = base.git;
-            d.default_features = base.default_features;
+            if d.default_features != Some(true) {
+                d.default_features = base.default_features;
+            }
             let mut f = base.features;
             for x in std::mem::take(&mut d.features) {
                 if !f.contains(&x) {
@@ -376,7 +519,6 @@ impl Manifest {
             let p = dir.join(rel);
             fs.is_file(&p).then_some(p)
         };
-        // lib
         let lib_path = match self.lib.as_ref().and_then(|l| l.path.as_deref()) {
             Some(p) => Some(normalize(&dir.join(p))),
             None => file("src/lib.rs"),
@@ -401,14 +543,11 @@ impl Manifest {
                     .unwrap_or_else(|| crate_name.clone())
                     .replace('-', "_"),
                 root,
-                // `test` and `doctest` both default to true for a library:
-                // either makes `cargo test` run tests from its crate root.
                 tested: decl.test.unwrap_or(true) || (decl.doctest.unwrap_or(true) && doctestable),
                 required_features: Vec::new(),
                 proc_macro: decl.proc_macro,
             });
         }
-        // bins
         let mut bins = Vec::new();
         for d in &self.bins {
             let name = d.name.clone().unwrap_or_else(|| pkg.clone());
@@ -570,7 +709,6 @@ fn target_list(t: &Table, key: &str) -> Vec<TargetDecl> {
         .unwrap_or_default()
 }
 
-/// A dependency entry; returns it and whether it says `workspace = true`.
 fn dep_from(
     key: &str,
     v: &Value,
@@ -581,13 +719,17 @@ fn dep_from(
     let mut d = Dep {
         key: key.to_owned(),
         package: key.to_owned(),
+        requirement: v
+            .as_str()
+            .or_else(|| v.get("version")?.as_str())
+            .and_then(|s| s.parse().ok()),
         kind,
         target,
         path: None,
         path_base: dir.to_path_buf(),
         git: None,
         optional: false,
-        default_features: true,
+        default_features: None,
         features: Vec::new(),
     };
     let mut inherited = false;
@@ -599,11 +741,11 @@ fn dep_from(
         d.path = s("path");
         d.git = s("git");
         d.optional = t.get("optional").and_then(Value::as_bool).unwrap_or(false);
+        inherited = t.get("workspace").and_then(Value::as_bool) == Some(true);
         d.default_features = t
             .get("default-features")
             .or_else(|| t.get("default_features"))
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
+            .and_then(Value::as_bool);
         d.features = t
             .get("features")
             .and_then(Value::as_array)
@@ -614,12 +756,10 @@ fn dep_from(
                     .collect()
             })
             .unwrap_or_default();
-        inherited = t.get("workspace").and_then(Value::as_bool) == Some(true);
     }
     (d, inherited)
 }
 
-/// `<dir>/*.rs` and `<dir>/*/main.rs`, as `(name, root)`, sorted by name.
 fn discover(fs: &DirCache, dir: &Path) -> Vec<(String, PathBuf)> {
     let Some(listing) = fs.list(dir) else {
         return Vec::new();
@@ -663,13 +803,8 @@ pub fn member_glob_matches(pat: &str, rel: &str) -> bool {
             .all(|(a, b)| seg_matches(a.as_bytes(), b.as_bytes()))
 }
 
-/// Cells filled while matching one segment. Past this, the segment is treated
-/// as a match so a member is not dropped because matching stopped.
 const MAX_GLOB_CELLS: usize = 100_000;
 
-/// `*` / `?` match of one path segment. Dynamic programming, so a run of stars
-/// cannot backtrack exponentially. A segment that would exceed
-/// [`MAX_GLOB_CELLS`] matches: excluding it would hide a workspace member.
 fn seg_matches(pat: &[u8], text: &[u8]) -> bool {
     if pat.len().saturating_mul(text.len().saturating_add(1)) > MAX_GLOB_CELLS {
         return true;
@@ -707,6 +842,77 @@ fn seg_matches(pat: &[u8], text: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compiler_doc_lint_settings() {
+        for flags in [
+            "-Dmissing_docs",
+            "--deny missing-docs",
+            "-F\x1fwarnings",
+            "--forbid=missing_docs",
+            "@flags",
+        ] {
+            assert!(flags_enforce_docs(flags), "{flags}");
+        }
+        assert!(config_enforces_docs(
+            r#"[env]
+RUSTFLAGS = { value = "-Dmissing\u005fdocs", force = true }"#
+        ));
+        assert!(config_enforces_docs(
+            r#"[build]
+rustdocflags = ["-D", "warnings"]"#
+        ));
+        assert!(!config_enforces_docs(
+            r#"[build]
+rustflags = ["--cfg", "tokio_unstable", "-D", "unused-imports"]"#
+        ));
+    }
+
+    #[test]
+    fn workspace_diff_only_accepts_plain_path_entries() {
+        let base = "[workspace.dependencies]\na = { path = 'a' }\n";
+        let moved = "[workspace.dependencies]\nb = { path = 'b' }\n";
+        assert_eq!(
+            local_dependency_changes(base, moved),
+            Some(["a".to_owned(), "b".to_owned()].into())
+        );
+        for changed in [
+            "[workspace.dependencies]\na = { path = 'other' }",
+            "[workspace.dependencies]\nb = { path = 'b', features = ['extra'] }",
+            "[workspace.dependencies]\nb = '1'",
+            "[workspace]\nresolver = '3'",
+            "[workspace]\nmembers = ['b']",
+            "[workspace.package]\nedition = '2024'",
+            "[workspace.dependencies",
+        ] {
+            assert_eq!(local_dependency_changes(base, changed), None, "{changed}");
+            assert_eq!(local_dependency_changes(changed, base), None, "{changed}");
+        }
+    }
+
+    #[test]
+    fn a_member_can_enable_defaults_disabled_by_the_workspace() {
+        let ws = Manifest::parse(
+            Path::new("/w"),
+            r#"
+[workspace.dependencies]
+helper = { version = "1", default-features = false }
+"#,
+        )
+        .unwrap();
+        let mut member = Manifest::parse(
+            Path::new("/w/app"),
+            r#"
+[package]
+name = "app"
+[dependencies]
+helper = { workspace = true, default-features = true }
+"#,
+        )
+        .unwrap();
+        member.inherit(&ws);
+        assert_eq!(member.deps[0].default_features, Some(true));
+    }
 
     #[test]
     fn parses_packages_deps_and_workspaces() {
@@ -753,7 +959,7 @@ default = ["serde"]
         assert_eq!(serde.features, ["derive"]);
         let r = m.deps.iter().find(|d| d.key == "renamed").unwrap();
         assert_eq!(r.package, "real-name");
-        assert!(!r.default_features);
+        assert_eq!(r.default_features, Some(false));
         let w = m.deps.iter().find(|d| d.key == "winapi").unwrap();
         assert_eq!(w.target.as_deref(), Some("cfg(windows)"));
         assert_eq!(
@@ -775,13 +981,21 @@ shared = { path = "crates/shared", features = ["y"], default-features = false }
         )
         .unwrap();
         assert!(!ws.is_package());
+        assert_eq!(
+            m.deps
+                .iter()
+                .find(|d| d.key == "shared")
+                .unwrap()
+                .default_features,
+            None
+        );
         let mut m2 = m.clone();
         m2.inherit(&ws);
         let s = m2.deps.iter().find(|d| d.key == "shared").unwrap();
         assert_eq!(s.path.as_deref(), Some("crates/shared"));
         assert_eq!(s.path_base, Path::new("/w"));
         assert_eq!(s.features, ["y", "x"]);
-        assert!(!s.default_features);
+        assert_eq!(s.default_features, Some(false));
     }
 
     #[test]

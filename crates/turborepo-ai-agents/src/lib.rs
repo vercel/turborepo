@@ -6,78 +6,59 @@
 //!
 //! Heuristics match [`@vercel/detect-agent`](https://github.com/vercel/vercel)
 //! so that Turborepo and the Vercel CLI report the same agent names.
-#![allow(clippy::disallowed_methods)]
 
-use std::{env, path::Path, sync::OnceLock};
+use std::{borrow::Cow, env, path::Path, sync::OnceLock};
 
-static AGENT: OnceLock<Option<&'static str>> = OnceLock::new();
+static AGENT: OnceLock<Option<Cow<'static, str>>> = OnceLock::new();
 
 const DEVIN_LOCAL_PATH: &str = "/opt/.devin";
 
-pub fn get_agent() -> Option<&'static str> {
-    *AGENT.get_or_init(detect)
-}
+const AGENT_ENV_RULES: &[(&[&str], &str)] = &[
+    (&["CURSOR_TRACE_ID"], "cursor"),
+    (&["CURSOR_AGENT"], "cursor-cli"),
+    (&["GEMINI_CLI"], "gemini"),
+    (&["CODEX_SANDBOX"], "codex"),
+    (&["AUGMENT_AGENT"], "augment-cli"),
+    (&["OPENCODE_CLIENT", "OPENCODE"], "opencode"),
+    (&["CLAUDECODE", "CLAUDE_CODE"], "claude"),
+    (&["REPL_ID"], "replit"),
+];
 
-/// Checks a single env var; returns `true` when set to a non-empty value.
-fn env_is_set(name: &str) -> bool {
-    !env::var(name).unwrap_or_default().is_empty()
+#[allow(clippy::disallowed_methods)]
+pub fn get_agent() -> Option<&'static str> {
+    AGENT
+        .get_or_init(|| {
+            detect_in(
+                |name| env::var(name).ok(),
+                || Path::new(DEVIN_LOCAL_PATH).exists(),
+            )
+        })
+        .as_deref()
 }
 
 /// Detection heuristics in priority order, matching `@vercel/detect-agent`.
-fn detect() -> Option<&'static str> {
-    // 1. Explicit self-identification — highest priority.
-    if let Ok(val) = env::var("AI_AGENT") {
+fn detect_in(
+    lookup: impl Fn(&str) -> Option<String>,
+    has_devin_marker: impl FnOnce() -> bool,
+) -> Option<Cow<'static, str>> {
+    if let Some(val) = lookup("AI_AGENT") {
         let trimmed = val.trim();
         if !trimmed.is_empty() {
-            // Leak the trimmed string so we can return a &'static str.
-            // This runs exactly once per process (OnceLock).
-            return Some(Box::leak(trimmed.to_string().into_boxed_str()));
+            return Some(Cow::Owned(trimmed.to_owned()));
         }
     }
 
-    // 2. Cursor (editor integrated terminal)
-    if env_is_set("CURSOR_TRACE_ID") {
-        return Some("cursor");
+    for &(vars, agent) in AGENT_ENV_RULES {
+        if vars
+            .iter()
+            .any(|var| lookup(var).is_some_and(|val| !val.is_empty()))
+        {
+            return Some(Cow::Borrowed(agent));
+        }
     }
 
-    // 3. Cursor CLI agent mode
-    if env_is_set("CURSOR_AGENT") {
-        return Some("cursor-cli");
-    }
-
-    // 4. Google Gemini CLI
-    if env_is_set("GEMINI_CLI") {
-        return Some("gemini");
-    }
-
-    // 5. OpenAI Codex sandbox
-    if env_is_set("CODEX_SANDBOX") {
-        return Some("codex");
-    }
-
-    // 6. Augment agent
-    if env_is_set("AUGMENT_AGENT") {
-        return Some("augment-cli");
-    }
-
-    // 7. OpenCode
-    if env_is_set("OPENCODE_CLIENT") || env_is_set("OPENCODE") {
-        return Some("opencode");
-    }
-
-    // 8. Claude Code (Anthropic) — two env var spellings
-    if env_is_set("CLAUDECODE") || env_is_set("CLAUDE_CODE") {
-        return Some("claude");
-    }
-
-    // 9. Replit
-    if env_is_set("REPL_ID") {
-        return Some("replit");
-    }
-
-    // 10. Devin — detected via filesystem marker
-    if Path::new(DEVIN_LOCAL_PATH).exists() {
-        return Some("devin");
+    if has_devin_marker() {
+        return Some(Cow::Borrowed("devin"));
     }
 
     None
@@ -85,180 +66,158 @@ fn detect() -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use std::env;
-
     use super::*;
 
-    const ALL_AGENT_VARS: &[&str] = &[
-        "AI_AGENT",
-        "CURSOR_TRACE_ID",
-        "CURSOR_AGENT",
-        "GEMINI_CLI",
-        "CODEX_SANDBOX",
-        "AUGMENT_AGENT",
-        "OPENCODE_CLIENT",
-        "OPENCODE",
-        "CLAUDECODE",
-        "CLAUDE_CODE",
-        "REPL_ID",
-    ];
+    type EnvPairs<'a> = &'a [(&'a str, &'a str)];
 
-    fn clear_agent_env() {
-        for var in ALL_AGENT_VARS {
-            unsafe { env::remove_var(var) };
+    fn detect_from(vars: EnvPairs<'_>, devin_marker: bool) -> Option<String> {
+        detect_in(
+            |name| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned())
+            },
+            || devin_marker,
+        )
+        .map(Cow::into_owned)
+    }
+
+    #[test]
+    fn detects_agents_from_input_maps_empty_values_and_casing() {
+        let cases: &[(EnvPairs<'_>, bool, Option<&str>)] = &[
+            (&[], false, None),
+            (&[("UNRELATED", "1")], false, None),
+            (&[("AI_AGENT", "custom-agent")], false, Some("custom-agent")),
+            (&[("AI_AGENT", "  my-agent  ")], false, Some("my-agent")),
+            (
+                &[("AI_AGENT", "  MyCustomAgent  ")],
+                false,
+                Some("MyCustomAgent"),
+            ),
+            (&[("AI_AGENT", "")], false, None),
+            (&[("AI_AGENT", "   \t\n  ")], false, None),
+            (&[("CURSOR_TRACE_ID", "some-uuid")], false, Some("cursor")),
+            (&[("CURSOR_AGENT", "1")], false, Some("cursor-cli")),
+            (&[("GEMINI_CLI", "1")], false, Some("gemini")),
+            (&[("CODEX_SANDBOX", "seatbelt")], false, Some("codex")),
+            (&[("AUGMENT_AGENT", "1")], false, Some("augment-cli")),
+            (&[("OPENCODE_CLIENT", "opencode")], false, Some("opencode")),
+            (&[("OPENCODE", "1")], false, Some("opencode")),
+            (&[("CLAUDECODE", "1")], false, Some("claude")),
+            (&[("CLAUDE_CODE", "1")], false, Some("claude")),
+            (&[("REPL_ID", "1")], false, Some("replit")),
+            (&[], true, Some("devin")),
+            (&[("CURSOR_TRACE_ID", "")], false, None),
+            (&[("OPENCODE_CLIENT", ""), ("OPENCODE", "")], false, None),
+            (&[("CLAUDECODE", ""), ("CLAUDE_CODE", "")], false, None),
+            (&[("CURSOR_TRACE_ID", " ")], false, Some("cursor")),
+            (&[("ai_agent", "custom-agent")], false, None),
+            (&[("cursor_trace_id", "some-uuid")], false, None),
+            (&[("claude_code", "1")], false, None),
+            (&[("opencode", "1")], false, None),
+        ];
+
+        for &(vars, devin_marker, expected) in cases {
+            assert_eq!(
+                detect_from(vars, devin_marker).as_deref(),
+                expected,
+                "vars={vars:?}, devin_marker={devin_marker}"
+            );
         }
     }
 
-    /// The tests of this binary run as threads of one process and set the
-    /// same variables: each holds this lock while it does.
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn lock_agent_env() -> std::sync::MutexGuard<'static, ()> {
-        let guard = ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        clear_agent_env();
-        guard
-    }
-
     #[test]
-    fn test_no_agent() {
-        let _env = lock_agent_env();
-        assert_eq!(detect(), None);
-    }
+    fn resolves_overlapping_signals_by_priority_with_empty_fallthrough() {
+        let cases: &[(EnvPairs<'_>, bool, Option<&str>)] = &[
+            (
+                &[
+                    ("AI_AGENT", "custom-priority"),
+                    ("CURSOR_TRACE_ID", "some-uuid"),
+                    ("CLAUDE_CODE", "1"),
+                ],
+                true,
+                Some("custom-priority"),
+            ),
+            (
+                &[("CURSOR_TRACE_ID", "some-uuid"), ("CURSOR_AGENT", "1")],
+                false,
+                Some("cursor"),
+            ),
+            (
+                &[("CURSOR_TRACE_ID", "some-uuid"), ("CLAUDE_CODE", "1")],
+                false,
+                Some("cursor"),
+            ),
+            (
+                &[("CURSOR_AGENT", "1"), ("GEMINI_CLI", "1")],
+                false,
+                Some("cursor-cli"),
+            ),
+            (
+                &[("GEMINI_CLI", "1"), ("CODEX_SANDBOX", "seatbelt")],
+                false,
+                Some("gemini"),
+            ),
+            (
+                &[("CODEX_SANDBOX", "seatbelt"), ("AUGMENT_AGENT", "1")],
+                false,
+                Some("codex"),
+            ),
+            (
+                &[("AUGMENT_AGENT", "1"), ("OPENCODE", "1")],
+                false,
+                Some("augment-cli"),
+            ),
+            (
+                &[("OPENCODE", "1"), ("CLAUDE_CODE", "1")],
+                false,
+                Some("opencode"),
+            ),
+            (
+                &[("CLAUDECODE", "1"), ("REPL_ID", "1")],
+                false,
+                Some("claude"),
+            ),
+            (&[("REPL_ID", "1")], true, Some("replit")),
+            (
+                &[("AI_AGENT", "   "), ("CURSOR_TRACE_ID", "some-uuid")],
+                false,
+                Some("cursor"),
+            ),
+            (
+                &[("AI_AGENT", ""), ("CLAUDE_CODE", "1")],
+                false,
+                Some("claude"),
+            ),
+            (&[("AI_AGENT", " \t ")], true, Some("devin")),
+            (
+                &[("CURSOR_TRACE_ID", ""), ("CURSOR_AGENT", "1")],
+                false,
+                Some("cursor-cli"),
+            ),
+            (
+                &[("OPENCODE_CLIENT", ""), ("OPENCODE", "1")],
+                false,
+                Some("opencode"),
+            ),
+            (
+                &[("CLAUDECODE", ""), ("CLAUDE_CODE", "1")],
+                false,
+                Some("claude"),
+            ),
+            (
+                &[("CURSOR_TRACE_ID", ""), ("CLAUDE_CODE", "")],
+                true,
+                Some("devin"),
+            ),
+        ];
 
-    #[test]
-    fn test_ai_agent_explicit() {
-        let _env = lock_agent_env();
-        unsafe { env::set_var("AI_AGENT", "custom-agent") };
-        assert_eq!(detect(), Some("custom-agent"));
-        clear_agent_env();
-    }
-
-    #[test]
-    fn test_ai_agent_whitespace_only() {
-        let _env = lock_agent_env();
-        unsafe { env::set_var("AI_AGENT", "   ") };
-        assert_eq!(detect(), None);
-        clear_agent_env();
-    }
-
-    #[test]
-    fn test_ai_agent_trimmed() {
-        let _env = lock_agent_env();
-        unsafe { env::set_var("AI_AGENT", "  my-agent  ") };
-        assert_eq!(detect(), Some("my-agent"));
-        clear_agent_env();
-    }
-
-    #[test]
-    fn test_cursor() {
-        let _env = lock_agent_env();
-        unsafe { env::set_var("CURSOR_TRACE_ID", "some-uuid") };
-        assert_eq!(detect(), Some("cursor"));
-        clear_agent_env();
-    }
-
-    #[test]
-    fn test_cursor_cli() {
-        let _env = lock_agent_env();
-        unsafe { env::set_var("CURSOR_AGENT", "1") };
-        assert_eq!(detect(), Some("cursor-cli"));
-        clear_agent_env();
-    }
-
-    #[test]
-    fn test_gemini() {
-        let _env = lock_agent_env();
-        unsafe { env::set_var("GEMINI_CLI", "1") };
-        assert_eq!(detect(), Some("gemini"));
-        clear_agent_env();
-    }
-
-    #[test]
-    fn test_codex() {
-        let _env = lock_agent_env();
-        unsafe { env::set_var("CODEX_SANDBOX", "seatbelt") };
-        assert_eq!(detect(), Some("codex"));
-        clear_agent_env();
-    }
-
-    #[test]
-    fn test_augment() {
-        let _env = lock_agent_env();
-        unsafe { env::set_var("AUGMENT_AGENT", "1") };
-        assert_eq!(detect(), Some("augment-cli"));
-        clear_agent_env();
-    }
-
-    #[test]
-    fn test_opencode_client() {
-        let _env = lock_agent_env();
-        unsafe { env::set_var("OPENCODE_CLIENT", "opencode") };
-        assert_eq!(detect(), Some("opencode"));
-        clear_agent_env();
-    }
-
-    #[test]
-    fn test_opencode() {
-        let _env = lock_agent_env();
-        unsafe { env::set_var("OPENCODE", "1") };
-        assert_eq!(detect(), Some("opencode"));
-        clear_agent_env();
-    }
-
-    #[test]
-    fn test_claude_code() {
-        let _env = lock_agent_env();
-        unsafe { env::set_var("CLAUDE_CODE", "1") };
-        assert_eq!(detect(), Some("claude"));
-        clear_agent_env();
-    }
-
-    #[test]
-    fn test_claudecode() {
-        let _env = lock_agent_env();
-        unsafe { env::set_var("CLAUDECODE", "1") };
-        assert_eq!(detect(), Some("claude"));
-        clear_agent_env();
-    }
-
-    #[test]
-    fn test_replit() {
-        let _env = lock_agent_env();
-        unsafe { env::set_var("REPL_ID", "1") };
-        assert_eq!(detect(), Some("replit"));
-        clear_agent_env();
-    }
-
-    #[test]
-    fn test_empty_env_var_ignored() {
-        let _env = lock_agent_env();
-        unsafe { env::set_var("CURSOR_TRACE_ID", "") };
-        assert_eq!(detect(), None);
-        clear_agent_env();
-    }
-
-    #[test]
-    fn test_ai_agent_takes_priority() {
-        let _env = lock_agent_env();
-        unsafe {
-            env::set_var("AI_AGENT", "custom-priority");
-            env::set_var("CURSOR_TRACE_ID", "some-uuid");
-            env::set_var("CLAUDE_CODE", "1");
+        for &(vars, devin_marker, expected) in cases {
+            assert_eq!(
+                detect_from(vars, devin_marker).as_deref(),
+                expected,
+                "vars={vars:?}, devin_marker={devin_marker}"
+            );
         }
-        assert_eq!(detect(), Some("custom-priority"));
-        clear_agent_env();
-    }
-
-    #[test]
-    fn test_cursor_takes_priority_over_claude() {
-        let _env = lock_agent_env();
-        unsafe {
-            env::set_var("CURSOR_TRACE_ID", "some-uuid");
-            env::set_var("CLAUDE_CODE", "1");
-        }
-        assert_eq!(detect(), Some("cursor"));
-        clear_agent_env();
     }
 }

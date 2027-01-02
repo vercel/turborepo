@@ -37,6 +37,16 @@ pub enum TokKind {
     Punct(u8),
 }
 
+/// Rust's bracket pairs, with depth recovery: any closer closes the innermost
+/// opener, as the token scanner has always matched groups.
+pub const BRACKETS: turborepo_trace_core::lexkit::brackets::Brackets<TokKind> =
+    turborepo_trace_core::lexkit::brackets::Brackets::new(&[
+        (TokKind::Punct(b'('), TokKind::Punct(b')')),
+        (TokKind::Punct(b'['), TokKind::Punct(b']')),
+        (TokKind::Punct(b'{'), TokKind::Punct(b'}')),
+    ])
+    .recovery(turborepo_trace_core::lexkit::brackets::Recovery::Depth);
+
 /// The form of a string literal.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum StrForm {
@@ -133,7 +143,6 @@ fn is_ident_continue(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
 }
 
-/// Byte length of the UTF-8 sequence led by `b` (1 for invalid lead bytes).
 #[inline]
 fn utf8_len(b: u8) -> usize {
     match b {
@@ -147,14 +156,21 @@ fn utf8_len(b: u8) -> usize {
 /// Tokenizes `src` into `out` (cleared first) and reports unterminated
 /// constructs.
 pub fn tokenize(src: &[u8], out: &mut Vec<Tok>, issues: &mut Vec<LexIssue>) {
+    tokenize_with_comments(src, out, issues, |_, _| {});
+}
+
+pub(crate) fn tokenize_with_comments(
+    src: &[u8],
+    out: &mut Vec<Tok>,
+    issues: &mut Vec<LexIssue>,
+    mut comment: impl FnMut(usize, std::ops::Range<usize>),
+) {
     out.clear();
     let n = src.len();
     let mut i = 0usize;
-    // A leading UTF-8 BOM is not a token. Offsets stay in the original buffer.
     if src.starts_with(&[0xEF, 0xBB, 0xBF]) {
         i = 3;
     }
-    // Shebang (not an inner attribute `#![`), including one after a BOM.
     let head = &src[i..];
     if head.starts_with(b"#!")
         && !head
@@ -181,7 +197,9 @@ pub fn tokenize(src: &[u8], out: &mut Vec<Tok>, issues: &mut Vec<LexIssue>) {
         }
         match b {
             b'/' if src.get(i + 1) == Some(&b'/') => {
+                let start = i;
                 i = memchr(b'\n', &src[i..]).map_or(n, |p| i + p);
+                comment(out.len(), start..i);
             }
             b'/' if src.get(i + 1) == Some(&b'*') => {
                 let start = i;
@@ -203,6 +221,7 @@ pub fn tokenize(src: &[u8], out: &mut Vec<Tok>, issues: &mut Vec<LexIssue>) {
                                 depth -= 1;
                                 i = j + 2;
                                 if depth == 0 {
+                                    comment(out.len(), start..i);
                                     break;
                                 }
                             } else if src[j] == b'/' && src.get(j + 1) == Some(&b'*') {
@@ -238,10 +257,34 @@ pub fn tokenize(src: &[u8], out: &mut Vec<Tok>, issues: &mut Vec<LexIssue>) {
             }
             b'0'..=b'9' => {
                 let s = i;
+                let radix = src[s] == b'0'
+                    && matches!(
+                        src.get(s + 1),
+                        Some(b'x' | b'X' | b'b' | b'B' | b'o' | b'O')
+                    );
                 i += 1;
+                let mut suffix_started = false;
+                let mut seen_exponent = false;
                 loop {
                     while i < n && is_ident_continue(src[i]) {
+                        let exponent = !radix
+                            && !suffix_started
+                            && !seen_exponent
+                            && matches!(src[i], b'e' | b'E');
+                        if src[i].is_ascii_alphabetic() && !exponent {
+                            suffix_started = true;
+                        }
+                        if exponent {
+                            seen_exponent = true;
+                        }
                         i += 1;
+                        if exponent
+                            && i + 1 < n
+                            && matches!(src[i], b'+' | b'-')
+                            && (src[i + 1].is_ascii_digit() || src[i + 1] == b'_')
+                        {
+                            i += 1;
+                        }
                     }
                     if i + 1 < n && src[i] == b'.' && src[i + 1].is_ascii_digit() {
                         i += 1;
@@ -273,8 +316,6 @@ pub fn tokenize(src: &[u8], out: &mut Vec<Tok>, issues: &mut Vec<LexIssue>) {
     }
 }
 
-/// Scans a `"`-terminated string body with backslash escapes from `i`. Returns
-/// the offset past the closing quote and whether it was found.
 fn scan_quoted(src: &[u8], mut i: usize) -> (usize, bool) {
     let n = src.len();
     while i < n {
@@ -293,9 +334,6 @@ fn scan_quoted(src: &[u8], mut i: usize) -> (usize, bool) {
     (n, false)
 }
 
-/// Scans a raw string starting at the `#`s or `"` at `i` (after the
-/// `r`/`br`/`cr` prefix). Returns `(end, content_start, content_end,
-/// terminated)`, or `None` if it is not a raw string opening.
 fn scan_raw(src: &[u8], i: usize) -> Option<(usize, usize, usize, bool)> {
     let n = src.len();
     let mut j = i;
@@ -322,9 +360,6 @@ fn scan_raw(src: &[u8], i: usize) -> Option<(usize, usize, usize, bool)> {
     Some((n, cs, n, false))
 }
 
-/// Handles identifiers that start a literal (`r"`, `r#"`, `r#ident`, `b"`,
-/// `b'`, `br"`, `c"`, `cr"`). Returns the next offset if a literal or raw
-/// identifier was consumed.
 fn prefixed_literal(
     src: &[u8],
     i: usize,
@@ -369,8 +404,6 @@ fn prefixed_literal(
         });
         e
     };
-    // The prefix must be a whole identifier start: `br"` is a literal, `abr"` is
-    // not (the caller only calls this at identifier starts).
     match (b, at(1), at(2)) {
         (b'r', Some(b'"'), _) | (b'r', Some(b'#'), Some(b'"' | b'#')) => {
             raw_str(out, issues, StrForm::Raw, i + 1)
@@ -399,14 +432,8 @@ fn prefixed_literal(
     }
 }
 
-/// Most bytes scanned inside a char `\u{...}` after `{`. Six hex digits plus
-/// separators stay well under this. A longer body is not a char literal.
 const MAX_CHAR_UNICODE_BODY: usize = 64;
 
-/// Closing-quote offset of a char escape starting at `q` (`'`), or `None`.
-///
-/// `\u{...}` counts hex digits (at most six) and skips `_` after the first
-/// digit. Other escapes use a short window (`'\u{10FFFF}'` without separators).
 fn char_escape_close(src: &[u8], q: usize) -> Option<usize> {
     let n = src.len();
     if src.get(q + 2) == Some(&b'u') && src.get(q + 3) == Some(&b'{') {
@@ -434,8 +461,6 @@ fn char_escape_close(src: &[u8], q: usize) -> Option<usize> {
         .filter(|&p| src[p] == b'\'')
 }
 
-/// At a `'` (offset `q`; the token starts at `start`, before a `b` prefix): a
-/// char literal, a lifetime/label, or a lone quote. Returns the next offset.
 fn char_or_lifetime(
     src: &[u8],
     q: usize,
@@ -585,6 +610,29 @@ mod tests {
         assert_eq!(k[2], (TokKind::Num, "1.5e3".into()));
         assert_eq!(k[3], (TokKind::Num, "0x_ff".into()));
         assert_eq!(k[4], (TokKind::Num, "1".into()));
+    }
+
+    #[test]
+    fn signed_exponents_stay_in_one_number_token() {
+        let nums = |src: &str| {
+            kinds(src)
+                .into_iter()
+                .filter_map(|(kind, text)| (kind == TokKind::Num).then_some(text))
+                .collect::<Vec<_>>()
+                .join("|")
+        };
+        assert_eq!(nums("1e+2"), "1e+2");
+        assert_eq!(nums("1.5E-3"), "1.5E-3");
+        assert_eq!(nums("1e2+3"), "1e2|3");
+        assert_eq!(nums("0x1e+2"), "0x1e|2");
+        assert_eq!(nums("1e + 2"), "1e|2");
+        assert_eq!(nums("1e+ 2"), "1e|2");
+        assert_eq!(nums("1e+_2"), "1e+_2");
+        assert_eq!(nums("1E-_2"), "1E-_2");
+        assert_eq!(nums("1e+ _2"), "1e");
+        assert_eq!(nums("1usize+_alias"), "1usize");
+        assert_eq!(nums("1isize-_alias"), "1isize");
+        assert_eq!(nums("1e2f64"), "1e2f64");
     }
 
     #[test]

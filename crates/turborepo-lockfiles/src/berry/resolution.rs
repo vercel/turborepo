@@ -1,7 +1,5 @@
 use std::fmt;
 
-use pest::{Parser, iterators::Pair};
-use pest_derive::Parser;
 use regex::regex;
 use thiserror::Error;
 
@@ -9,26 +7,20 @@ use super::identifiers::{Descriptor, Ident, Locator};
 
 #[derive(Debug, Error)]
 pub enum Error {
-    #[error("Unable to parse: {0}")]
-    // Boxed due to this enum variant being much larger than the others
-    Pest(#[from] Box<pest::error::Error<Rule>>),
     #[error("Unexpected end of input.")]
     UnexpectedEOI,
     #[error("Unexpected token.")]
-    UnexpectedToken(Rule),
+    UnexpectedToken,
     #[error("Invalid identifier used as specifier: {0}")]
     InvalidSpecifier(#[from] super::identifiers::Error),
 }
 
-/// A resolution that can appear in the resolutions field of the top level
-/// package.json
 #[derive(Debug, PartialEq, Clone, Eq, PartialOrd, Ord, Hash)]
 pub struct Resolution {
     from: Option<Specifier>,
     descriptor: Specifier,
 }
 
-// This is essentially an Ident with an optional semver range
 #[derive(Debug, PartialEq, Clone, Eq, PartialOrd, Ord, Hash)]
 struct Specifier {
     full_name: String,
@@ -36,78 +28,110 @@ struct Specifier {
     ident: Ident<'static>,
 }
 
-#[derive(Parser)]
-#[grammar = "src/berry/resolution.pest"]
-struct ResolutionParser;
-
-pub fn parse_resolution(resolution: &str) -> Result<Resolution, Error> {
-    let resolution = ResolutionParser::parse(Rule::resolution, resolution)
-        .map_err(Box::new)?
-        .next()
-        .ok_or(Error::UnexpectedEOI)?;
-
-    match resolution.as_rule() {
-        Rule::resolution => {
-            let mut specifiers = resolution.into_inner();
-            let s1 = parse_specifier(specifiers.next().ok_or(Error::UnexpectedEOI)?)?
-                .ok_or(Error::UnexpectedEOI)?;
-            let s2 = specifiers
-                .next()
-                .map(parse_specifier)
-                .transpose()?
-                .flatten();
-            Ok(if let Some(s2) = s2 {
-                Resolution {
-                    from: Some(s1),
-                    descriptor: s2,
-                }
-            } else {
-                Resolution {
-                    from: None,
-                    descriptor: s1,
-                }
-            })
+// Mirrors Yarn's resolution grammar:
+//
+// resolution = SOI ~ ((specifier ~ "/" ~ specifier) | specifier) ~ EOI
+// specifier = (fullName ~ "@" ~ description) | fullName
+// fullName = ("@" ~ ident ~ "/" ~ ident) | ident
+// ident = (!("/" | "@") ~ ANY)+
+// description = (!("/") ~ ANY)+
+//
+// The choices are ordered and backtrack to the start of the rule, as in PEG.
+pub(crate) fn parse_resolution(resolution: &str) -> Result<Resolution, Error> {
+    let mut pos = 0;
+    let first = parse_specifier(resolution, &mut pos)?.ok_or(Error::UnexpectedEOI)?;
+    if resolution[pos..].starts_with('/') {
+        pos += 1;
+        if let Some(second) = parse_specifier(resolution, &mut pos)?
+            && pos == resolution.len()
+        {
+            return Ok(Resolution {
+                from: Some(first),
+                descriptor: second,
+            });
         }
-        Rule::EOI => Err(Error::UnexpectedEOI),
-        _ => Err(Error::UnexpectedToken(resolution.as_rule())),
     }
+
+    pos = 0;
+    let descriptor = parse_specifier(resolution, &mut pos)?.ok_or(Error::UnexpectedEOI)?;
+    if pos != resolution.len() {
+        return Err(Error::UnexpectedToken);
+    }
+    Ok(Resolution {
+        from: None,
+        descriptor,
+    })
 }
 
-fn parse_specifier(specifier: Pair<'_, Rule>) -> Result<Option<Specifier>, Error> {
-    match specifier.as_rule() {
-        Rule::specifier => {
-            let mut parts = specifier.into_inner();
-            let full_name = parts.next().ok_or(Error::UnexpectedEOI)?.as_str();
-            let description = parts.next().map(|p| p.as_str());
-            let spec = Specifier::new(full_name, description)?;
-            Ok(Some(spec))
+fn parse_specifier(input: &str, pos: &mut usize) -> Result<Option<Specifier>, Error> {
+    let Some(full_name) = parse_full_name(input, pos) else {
+        return Ok(None);
+    };
+    let after_full_name = *pos;
+    let description = if input[after_full_name..].starts_with('@') {
+        *pos = after_full_name + 1;
+        let description = parse_description(input, pos);
+        if description.is_none() {
+            *pos = after_full_name;
         }
-        Rule::EOI => Ok(None),
-        _ => Err(Error::UnexpectedToken(specifier.as_rule())),
+        description
+    } else {
+        None
+    };
+    Ok(Some(Specifier::new(full_name, description)?))
+}
+
+fn parse_full_name<'a>(input: &'a str, pos: &mut usize) -> Option<&'a str> {
+    let start = *pos;
+    if input[start..].starts_with('@') {
+        *pos += 1;
+        if parse_ident(input, pos).is_some() && input[*pos..].starts_with('/') {
+            *pos += 1;
+            if parse_ident(input, pos).is_some() {
+                return Some(&input[start..*pos]);
+            }
+        }
+        *pos = start;
     }
+    parse_ident(input, pos)?;
+    Some(&input[start..*pos])
+}
+
+fn parse_ident<'a>(input: &'a str, pos: &mut usize) -> Option<&'a str> {
+    let start = *pos;
+    let end = input.as_bytes()[start..]
+        .iter()
+        .position(|&b| b == b'/' || b == b'@')
+        .map_or(input.len(), |offset| start + offset);
+    if end == start {
+        return None;
+    }
+    *pos = end;
+    Some(&input[start..end])
+}
+
+fn parse_description<'a>(input: &'a str, pos: &mut usize) -> Option<&'a str> {
+    let start = *pos;
+    let end = input.as_bytes()[start..]
+        .iter()
+        .position(|&b| b == b'/')
+        .map_or(input.len(), |offset| start + offset);
+    if end == start {
+        return None;
+    }
+    *pos = end;
+    Some(&input[start..end])
 }
 
 impl Resolution {
-    /// The unscoped name of the dependency this resolution overrides.
-    /// [`Resolution::reduce_dependency`] can only match a dependency with
-    /// this exact ident, so callers may bucket resolutions by name instead
-    /// of scanning every resolution for every dependency edge.
     pub fn target_name(&self) -> &str {
         self.descriptor.ident.name()
     }
 
-    /// The ident of the depending package this resolution is scoped to
-    /// (`parent/dependency`), if any. Only scoped resolutions consult the
-    /// depending package's locator in [`Resolution::reduce_dependency`], and
-    /// they can only match a locator with this exact ident.
     pub fn parent_ident(&self) -> Option<&Ident<'static>> {
         self.from.as_ref().map(Specifier::ident)
     }
 
-    /// Returns a new descriptor if an override is applicable
-    // reference: version that this resolution resolves to
-    // locator: package that depends on the dependency
-    // dependency: package that we are considering overriding
     pub fn reduce_dependency<'b>(
         &self,
         reference: &str,
@@ -118,14 +142,10 @@ impl Resolution {
         // ::locator={ROOT_WORKSPACE}@workspace:. ( with @ and : escaped)
         if let Some(from) = &self.from {
             let from_ident = from.ident();
-            // If the from doesn't match the locator we skip
             if from_ident != &locator.ident {
                 return None;
             }
 
-            // Since we have already checked the ident portion of the locator for equality
-            // we can avoid an allocation caused by constructing a locator by just checking
-            // the reference portion.
             if let Some(desc) = &from.description
                 && !Self::eq_with_protocol(&locator.reference, desc, "npm:")
             {
@@ -151,7 +171,6 @@ impl Resolution {
             return None;
         }
 
-        // We have a match an we now override the dependency
         let mut dependency_override = dependency.clone();
         dependency_override.range = reference.to_string().into();
         if Self::needs_default_protocol(reference) {
@@ -186,32 +205,26 @@ impl Resolution {
             || regex!(r"^[^v][a-z0-9._-]*$").is_match(reference)
     }
 
-    // Checks if two references are equal with a default protocol
-    // Avoids any allocations
     fn eq_with_protocol(
         reference: &str,
         incomplete_reference: &str,
         default_protocol: &str,
     ) -> bool {
         match Self::needs_default_protocol(incomplete_reference) {
-            // We need to inject a protocol
             true => {
                 if let Some(stripped_reference) = reference.strip_prefix(default_protocol) {
                     stripped_reference == incomplete_reference
                 } else {
-                    // The reference doesn't use the default protocol so adding it to the incomplete
-                    // reference would result in the references being different
                     false
                 }
             }
-            // The protocol is already present
             false => reference == incomplete_reference,
         }
     }
 }
 
 impl Specifier {
-    pub fn new(full_name: &str, description: Option<&str>) -> Result<Specifier, Error> {
+    pub(crate) fn new(full_name: &str, description: Option<&str>) -> Result<Specifier, Error> {
         let ident = Ident::try_from(full_name)?.to_owned();
 
         Ok(Specifier {
@@ -221,7 +234,7 @@ impl Specifier {
         })
     }
 
-    pub fn ident(&self) -> &Ident<'static> {
+    pub(crate) fn ident(&self) -> &Ident<'static> {
         &self.ident
     }
 }
@@ -252,34 +265,32 @@ mod test {
 
     use super::*;
 
+    fn full_name(input: &str) -> Option<&str> {
+        let mut pos = 0;
+        let name = parse_full_name(input, &mut pos)?;
+        (pos == input.len()).then_some(name)
+    }
+
+    fn specifier(input: &str) -> Option<Specifier> {
+        let mut pos = 0;
+        let spec = parse_specifier(input, &mut pos).ok()??;
+        (pos == input.len()).then_some(spec)
+    }
+
     #[test]
     fn test_full_name() {
-        assert_eq!(
-            ResolutionParser::parse(Rule::fullName, "relay-compiler")
-                .unwrap()
-                .as_str(),
-            "relay-compiler"
-        );
-        assert_eq!(
-            ResolutionParser::parse(Rule::fullName, "@babel/types")
-                .unwrap()
-                .as_str(),
-            "@babel/types"
-        );
+        assert_eq!(full_name("relay-compiler"), Some("relay-compiler"));
+        assert_eq!(full_name("@babel/types"), Some("@babel/types"));
     }
 
     #[test]
     fn test_specifier() {
         assert_eq!(
-            ResolutionParser::parse(Rule::specifier, "replay-compiler")
-                .unwrap()
-                .as_str(),
+            specifier("replay-compiler").unwrap().to_string(),
             "replay-compiler"
         );
         assert_eq!(
-            ResolutionParser::parse(Rule::specifier, "replay-compiler@npm:1.0.0")
-                .unwrap()
-                .as_str(),
+            specifier("replay-compiler@npm:1.0.0").unwrap().to_string(),
             "replay-compiler@npm:1.0.0"
         );
     }
@@ -323,6 +334,45 @@ mod test {
                 descriptor: Specifier::new("is-odd", None).unwrap()
             }
         );
+    }
+
+    #[test]
+    fn test_malformed_resolutions_are_rejected() {
+        for input in [
+            "",
+            "@scope",
+            "@scope/@name",
+            "webpack/memory-fs/extra",
+            "foo@/bar",
+            "a//b",
+            "/a",
+            "a/",
+            "a@",
+            "a@/b",
+        ] {
+            assert!(
+                parse_resolution(input).is_err(),
+                "expected {input:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_resolution_round_trips() {
+        for input in [
+            "relay-compiler",
+            "@babel/core",
+            "relay-compiler@npm:1.0.0",
+            "@babel/core@npm:7.0.0",
+            "webpack/memory-fs",
+            "@babel/core@npm:7.0.0/@babel/generator",
+            "@scope/pkg@npm:1.0.0/@other/dep",
+            "café/naïve@npm:1.0.0",
+        ] {
+            let resolution = parse_resolution(input)
+                .unwrap_or_else(|e| panic!("expected {input:?} to parse: {e}"));
+            assert_eq!(resolution.to_string(), input);
+        }
     }
 
     #[test]

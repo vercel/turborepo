@@ -20,7 +20,6 @@ fn bun_with(script: &str) -> (Fixture, LoopbackServer) {
         Platform::LinuxX64Gnu => "linux-x64-baseline",
         _ => "linux-aarch64",
     };
-    // `bun()`'s exits 93 when run: proves the shims execute this binary.
     let archive = stored_zip(&format!("bun-{target}/bun"), script.as_bytes());
     let path = format!("{RELEASE}/bun-{target}.zip");
     let key = serde_json::to_value(platform).unwrap();
@@ -152,7 +151,6 @@ fn bun_without_an_offline_mode_is_refused_before_offline_setup_changes_anything(
     );
     assert_eq!(bun_args(&f), ["install --frozen-lockfile"]);
     assert_eq!((u.hits(), f.manifest()), (hits, manifest));
-    // Plans report it; tools-only offline setup is unaffected.
     let lock = turborepo_setup::lock::Lock::parse(&fs::read(root.join("turbo.lock")).unwrap());
     let plan = f.dependencies(&["--plan", "--offline"]);
     assert_eq!(
@@ -167,7 +165,6 @@ fn bun_without_an_offline_mode_is_refused_before_offline_setup_changes_anything(
 
 #[test]
 fn bun_failures_missing_locks_and_lock_migrations_are_actionable() {
-    // Bun's refusal of a stale lock passes its exit status through.
     let (f, u) = installing("[ -f stale ] && exit 1\ntrue");
     fs::write(f.owned.root().join("bun.lockb"), "binary").unwrap();
     fs::write(f.owned.root().join("stale"), "").unwrap();
@@ -175,7 +172,6 @@ fn bun_failures_missing_locks_and_lock_migrations_are_actionable() {
     fs::remove_file(f.owned.root().join("stale")).unwrap();
     assert_eq!(f.run(&u, &["--frozen"]).unwrap(), 0);
 
-    // A text lock written beside the committed binary one is removed.
     let (f, u) = installing("echo '{}' > bun.lock");
     fs::write(f.owned.root().join("bun.lockb"), "binary").unwrap();
     let error = f.run(&u, &["--frozen"]).unwrap_err().to_string();

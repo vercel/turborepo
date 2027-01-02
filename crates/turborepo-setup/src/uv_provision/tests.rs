@@ -12,7 +12,6 @@ use crate::{
     test_store::{Outcome, TestStore},
 };
 
-// Prints how it was reached; must never be a real uv.
 const FIXTURE: &str =
     "#!/bin/sh\necho \
      \"$0|$UV_PYTHON_INSTALL_DIR|$UV_PYTHON_DOWNLOADS|$UV_PYTHON_PREFERENCE|$UV_PYTHON|$*\"\n";
@@ -128,14 +127,9 @@ async fn locked_uv_installs_verified_tree_with_repo_scoped_launchers() {
         let current = store.current().unwrap().unwrap();
         assert_eq!(current.tools, [plan.inventory_tool().clone()]);
         let uv = store.tree_of(plan.inventory_tool());
-        // A locked Python is not in this selection: uv's interpreter directory
-        // is a path in the environment that never exists.
         let python = fs::canonicalize(current.bin.parent().unwrap())
             .unwrap()
             .join("unselected/python");
-        // Through the environment's bin launchers, the caller's global
-        // interpreter settings are replaced by repo scope. The tree holds only
-        // the verified archive.
         for binary in ["uv", "uvx"] {
             assert_eq!(
                 run(&current.bin.join(binary)),
@@ -152,7 +146,6 @@ async fn locked_uv_installs_verified_tree_with_repo_scoped_launchers() {
             .collect();
         assert_eq!(tree.len(), 2, "{tree:?}");
         assert!(!python.exists());
-        // Healthy repeat is network-free; fresh preparation re-verifies bytes.
         assert_eq!(
             install(&store, &plan, &transport, fresh).await.unwrap(),
             Outcome::Unchanged
@@ -335,7 +328,6 @@ async fn windows_x64_exports_the_flat_zip_binaries_and_installs_only_on_windows(
     ]);
     let (upstream, transport) = serve(platform, bytes.clone());
     let plan = plan(document(platform, &bytes), platform).unwrap();
-    // No launcher: the Store exports the official binaries themselves.
     assert_eq!(
         plan.inventory_tool().executables,
         BTreeMap::from([
@@ -344,7 +336,6 @@ async fn windows_x64_exports_the_flat_zip_binaries_and_installs_only_on_windows(
         ])
     );
     assert_eq!(plan.inventory_tool().platform, "windows-x64");
-    // Lock creation on any host may verify and extract it for listing only.
     let prepared = plan.download(&transport).await.unwrap();
     assert!(prepared.binary().ends_with("uv.exe"));
     assert_eq!(fs::read(prepared.binary()).unwrap(), b"uv");

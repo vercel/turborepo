@@ -1,8 +1,3 @@
-//! `turbo trace why` end to end (the harness's `affected --why`,
-//! `--why-summary`): every test a change selects is explained with the reason
-//! the selection gives, link by link, with the other witnesses that select it
-//! too.
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{path::Path, process::Command};
@@ -17,7 +12,6 @@ fn write(root: &Path, rel: &str, content: &str) {
     std::fs::write(p, content).unwrap();
 }
 
-/// The harness's exit code and output.
 fn run(root: &Path, args: &[&str]) -> (i32, String) {
     let o = Command::new(support::harness())
         .args(args)
@@ -37,9 +31,7 @@ fn args<'a>(first: &[&'a str], change: &[&'a str], last: &[&'a str]) -> Vec<&'a 
     [first, &["--tests", "jest"], change, last].concat()
 }
 
-/// What the selection lists for `change`: each test with the `__typename` of
-/// its reason in `turbo trace affected --json`.
-fn selected(root: &Path, change: &[&str]) -> Vec<(String, &'static str)> {
+fn selected(root: &Path, change: &[&str]) -> Vec<(String, Value)> {
     let (_, out) = run(
         root,
         &args(&["affected", "--format", "selection"], change, &[]),
@@ -48,26 +40,19 @@ fn selected(root: &Path, change: &[&str]) -> Vec<(String, &'static str)> {
     let mut items = Vec::new();
     for p in doc["packages"].as_array().unwrap() {
         for s in p["selected"].as_array().unwrap() {
-            let kind = match s["reason"].as_str().unwrap() {
-                "test-changed" => "TestChanged",
-                "change" => "FileChanged",
-                "dependency" => "PackageDependencyChanged",
-                "name" => "NameReferenced",
-                "task" => "TaskChanged",
-                "not-in-graph" => "NotInGraph",
-                _ => "Uncertain",
-            };
-            items.push((s["path"].as_str().unwrap().to_owned(), kind));
+            items.push((s["path"].as_str().unwrap().to_owned(), s["reason"].clone()));
         }
         for u in p["unknown"].as_array().unwrap() {
-            items.push((u.as_str().unwrap().to_owned(), "UnknownTest"));
+            items.push((
+                u.as_str().unwrap().to_owned(),
+                serde_json::json!({ "__typename": "UnknownTest" }),
+            ));
         }
     }
-    items.sort();
+    items.sort_by(|a, b| a.0.cmp(&b.0));
     items
 }
 
-/// `why <test>` for `change`, as JSON.
 fn why(root: &Path, change: &[&str], test: &str) -> Value {
     let (code, out) = run(
         root,
@@ -91,20 +76,6 @@ fn links(v: &Value) -> Vec<&str> {
         .collect()
 }
 
-/// A pnpm workspace with the constructs that select broadly.
-///
-/// ```text
-/// packages/framework/normalize.js   import(spec), spec a parameter       declares util
-/// packages/harness/setup.js         boots the framework                  declares framework
-/// packages/util/other.js            nothing imports it
-/// packages/util/list.js             nothing imports it; it lists docs/
-/// packages/reader/index.js          readText(p): fs.readFileSync(p)      p is a parameter
-/// services/a/test/a.test.js         boots the framework; imports ../src/a.js
-/// services/b/test/b.test.js         boots the framework; readText(join(ROOT, name))  
-/// services/n/test/token.test.js     readText(base + '/secrets/' + name)  a name
-/// services/r/test/root.test.js      readText(join(ROOT, name))           ROOT: three levels up
-/// services/p/test/plain.test.js     imports ../src/plain.js
-/// ```
 fn workspace() -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
@@ -130,7 +101,6 @@ fn workspace() -> tempfile::TempDir {
             ),
         );
         for dep in deps {
-            // One link per declared dependency, as pnpm installs them.
             let link = r.join(dir).join("node_modules/@x").join(dep);
             std::fs::create_dir_all(link.parent().unwrap()).unwrap();
             turborepo_trace_core::os::symlink(r.join("packages").join(dep), link).unwrap();
@@ -233,16 +203,6 @@ const TOKEN: &str = "services/n/test/token.test.js";
 const ROOT: &str = "services/r/test/root.test.js";
 const PLAIN: &str = "services/p/test/plain.test.js";
 
-/// Workspaces without a per-package `node_modules` (a load is not bounded by
-/// what a package declares), a build task whose source has a computed load,
-/// and a task with a command the trace does not know.
-///
-/// ```text
-/// lib/src/index.ts     require(name)            built by lib#build into lib/dist
-/// app/lib.test.js      requires ../lib/dist/index.js
-/// app/plain.test.js    requires ./plain.js
-/// app/odd.spec.js      looks like a test; the jest config's pattern leaves it out
-/// ```
 fn tasks() -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
@@ -302,9 +262,6 @@ fn tasks() -> tempfile::TempDir {
 const LIB: &str = "app/lib.test.js";
 const APP_PLAIN: &str = "app/plain.test.js";
 
-/// Every test that `affected` selects is explained by `why`, with the same
-/// kind of reason, a first witness and (unless the test is listed without a
-/// chain) the steps to the test.
 #[test]
 fn every_selected_test_is_explained_with_the_reason_of_the_selection() {
     let w = workspace();
@@ -321,6 +278,7 @@ fn every_selected_test_is_explained_with_the_reason_of_the_selection() {
                 &["--changed", "services/a/package.json"],
                 &["--changed", "packages/reader/index.js", "docs/guide.md"],
                 &["--changed", "docs/guide.md", "--strict"],
+                &["--changed", "docs/guide.md", "--on-uncertain", "unknown"],
             ],
         ),
         (
@@ -338,22 +296,24 @@ fn every_selected_test_is_explained_with_the_reason_of_the_selection() {
     let mut kinds = std::collections::BTreeSet::new();
     for (root, changes) in cases {
         for change in *changes {
-            for (test, kind) in selected(root, change) {
+            for (test, reason) in selected(root, change) {
                 let v = why(root, change, &test);
                 assert_eq!(v["selected"], true, "{change:?} {test}: {v}");
-                assert_eq!(v["reason"]["__typename"], kind, "{change:?} {test}: {v}");
+                assert_eq!(v["reason"], reason, "{change:?} {test}: {v}");
                 let first = &v["witnesses"][0];
-                if !matches!(kind, "UnknownTest" | "NotInGraph") {
+                if !matches!(
+                    reason["__typename"].as_str(),
+                    Some("UnknownTest" | "NotInGraph")
+                ) {
                     assert_eq!(first["reason"], v["reason"], "{change:?} {test}: {v}");
                     let chain = first["chain"].as_array().unwrap();
                     assert_eq!(chain.last().unwrap()["file"], test.as_str(), "{v}");
                     assert!(!first["link"].as_str().unwrap().is_empty(), "{v}");
                 }
-                kinds.insert(kind);
+                kinds.insert(reason["__typename"].as_str().unwrap().to_owned());
             }
         }
     }
-    // The fixtures show the kinds a broad selection is made of.
     for kind in [
         "FileChanged",
         "NameReferenced",
@@ -363,6 +323,32 @@ fn every_selected_test_is_explained_with_the_reason_of_the_selection() {
     ] {
         assert!(kinds.contains(kind), "no {kind} in {kinds:?}");
     }
+}
+
+#[test]
+fn a_manifest_name_is_explained_by_its_runtime_read() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    write(
+        r,
+        "package.json",
+        r#"{"name":"demo","directory":"src/data"}"#,
+    );
+    write(r, "jest.config.js", "module.exports = {};");
+    write(r, "src/data/file.txt", "example");
+    write(
+        r,
+        "read.test.js",
+        "const fs = require('node:fs');\nconst pkg = require('./package.json');\nfunction read(p) \
+         { return fs.readFileSync(p); }\nread(pkg.directory + '/' + process.env.FILE);\n",
+    );
+    let v = why(r, &["--changed", "src/data/file.txt"], "read.test.js");
+    let w = &v["witnesses"][0];
+    assert_eq!(w["link"], "name reference", "{v}");
+    assert_eq!(
+        w["chain"][1]["via"], r#"require "./package.json" at read.test.js:2"#,
+        "{v}"
+    );
 }
 
 #[test]
@@ -376,7 +362,6 @@ fn a_name_reference_is_explained_with_the_name_and_the_read() {
     let w = &v["witnesses"][0];
     assert_eq!(w["link"], "name reference", "{v}");
     assert_eq!(w["changed"], "services/n/secrets/dev.token");
-    // The name and the read it is loaded with, each with its line of source.
     assert_eq!(w["code"][0]["file"], "services/n/test/paths.js", "{v}");
     assert_eq!(w["code"][0]["line"], 3);
     assert!(
@@ -394,7 +379,6 @@ fn a_name_reference_is_explained_with_the_name_and_the_read() {
             .contains("readFileSync(p"),
         "{v}"
     );
-    // From the file with the name to the test, with the reference of each step.
     assert_eq!(w["chain"][0]["file"], "services/n/test/paths.js");
     assert_eq!(w["chain"][1]["file"], TOKEN);
     assert!(
@@ -460,7 +444,6 @@ fn a_bounded_load_is_explained_with_its_bound() {
             .contains("bounded only by the packages"),
         "{v}"
     );
-    // The load, with its line, and the way from it to the test.
     assert_eq!(w["code"][0]["file"], "packages/framework/normalize.js");
     assert!(
         w["code"][0]["text"]
@@ -473,9 +456,6 @@ fn a_bounded_load_is_explained_with_its_bound() {
     assert_eq!(w["chain"].as_array().unwrap().last().unwrap()["file"], A);
 }
 
-/// A load is bounded by the packages it can reach, and it selects when a file
-/// of one of them depends on the change: `why` names that file, which is the
-/// next thing to ask about.
 #[test]
 fn a_bound_names_the_file_to_ask_about_next() {
     let d = workspace();
@@ -493,7 +473,6 @@ fn a_bound_names_the_file_to_ask_about_next() {
         ),
         "{text}"
     );
-    // That file is explained like a test: it lists the directory of the change.
     let v = why(r, &change, "packages/util/list.js");
     assert_eq!(v["selected"], true, "{v}");
     assert_eq!(v["reason"]["__typename"], "FileChanged", "{v}");
@@ -512,25 +491,21 @@ fn a_bound_names_the_file_to_ask_about_next() {
 fn two_witnesses_are_both_listed() {
     let d = workspace();
     let r = d.path();
-    // The change is in a package the framework's load can reach, and below the
-    // repository root that the test's own read names.
     let change = ["--changed", "packages/util/other.js"];
     let v = why(r, &change, B);
     assert_eq!(v["witnesses"].as_array().unwrap().len(), 2, "{v}");
     let mut found = links(&v);
     found.sort_unstable();
     assert_eq!(found, ["bounded load", "name reference"], "{v}");
-    // The first is the selection's own.
     let listed = selected(r, &change);
-    let kind = listed.iter().find(|s| s.0 == B).unwrap().1;
-    assert_eq!(v["witnesses"][0]["reason"]["__typename"], kind, "{v}");
+    let reason = &listed.iter().find(|s| s.0 == B).unwrap().1;
+    assert_eq!(&v["witnesses"][0]["reason"], reason, "{v}");
     let text = why_text(r, &change, B);
     assert!(
         text.contains("selected through 2 independent witnesses"),
         "{text}"
     );
     assert!(text.contains("\n  2. "), "{text}");
-    // The other test of the load has it alone.
     assert_eq!(links(&why(r, &change, A)), ["bounded load"]);
 }
 
@@ -590,7 +565,6 @@ fn an_unrelated_pair_is_not_selected() {
 fn a_test_behind_a_task_is_selected_with_no_change_at_all() {
     let d = tasks();
     let r = d.path();
-    // An unrelated change, and the file of the task's package.
     for change in [
         &["--changed", "README.md"][..],
         &["--changed", "lib/src/other.ts"][..],
@@ -605,7 +579,6 @@ fn a_test_behind_a_task_is_selected_with_no_change_at_all() {
             .find(|w| w["noChange"] == true)
             .unwrap();
         assert_eq!(w["reason"]["__typename"], "Uncertain", "{v}");
-        // Through the task that builds what the test loads.
         let chain: Vec<&str> = w["chain"]
             .as_array()
             .unwrap()
@@ -621,12 +594,10 @@ fn a_test_behind_a_task_is_selected_with_no_change_at_all() {
         "{text}"
     );
     assert!(text.contains("(needs no change)"), "{text}");
-    // A changed input of the task is one more witness.
     let v = why(r, &["--changed", "lib/src/other.ts"], LIB);
     assert_eq!(v["reason"]["__typename"], "FileChanged", "{v}");
     assert_eq!(v["witnesses"][0]["link"], "task input", "{v}");
     assert_eq!(v["witnesses"].as_array().unwrap().len(), 2, "{v}");
-    // A test that loads nothing of it is not selected.
     assert_eq!(
         why(r, &["--changed", "README.md"], APP_PLAIN)["selected"],
         false
@@ -663,12 +634,8 @@ fn the_summary_ranks_the_constructs_by_the_tests_they_select() {
         listed.len() as u64,
         "{v}"
     );
-    // Sorted by the tests each selects first.
     let counts: Vec<u64> = rows.iter().map(|r| r["tests"].as_u64().unwrap()).collect();
     assert!(counts.windows(2).all(|w| w[0] >= w[1]), "{v}");
-    // The framework's load selects two tests. One of them is selected first by
-    // its own read, which names the repository root, as a third test is: the
-    // load has one test first, and the name's row says its test stays selected.
     let sum = |link: &str, field: &str| -> u64 {
         rows.iter()
             .filter(|r| r["link"] == link)
@@ -688,8 +655,6 @@ fn the_summary_ranks_the_constructs_by_the_tests_they_select() {
         "{v}"
     );
     assert_eq!(load["example"], A, "{v}");
-    // The lint finding at the load, with the cost `lint` reports for it: two
-    // tests reach it.
     assert_eq!(
         load["code"]["file"], "packages/framework/normalize.js",
         "{v}"
@@ -720,7 +685,6 @@ fn the_summary_ranks_the_constructs_by_the_tests_they_select() {
 fn the_summary_without_a_change_is_the_floor() {
     let d = tasks();
     let r = d.path();
-    // The harness takes a change; a file that nothing reads stands for none.
     let (_, out) = run(
         r,
         &args(
@@ -744,8 +708,6 @@ fn the_summary_without_a_change_is_the_floor() {
     );
 }
 
-/// `--explain` with several entries: a note that an entry before it printed is
-/// not repeated.
 #[test]
 fn explain_lists_an_uncertainty_once() {
     let d = workspace();
@@ -764,7 +726,6 @@ fn explain_lists_an_uncertainty_once() {
         text.contains("uncertaintie(s) listed above for another entry"),
         "{text}"
     );
-    // One entry alone has its notes.
     let (_, text) = run(
         r,
         &args(

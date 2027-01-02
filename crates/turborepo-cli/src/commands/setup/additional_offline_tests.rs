@@ -7,12 +7,25 @@ use super::{super::shared_store::unreachable_origin, *};
 const OFFLINE: &[&str] = &["--frozen", "--tools-only", "--offline"];
 const OFFLINE_FORCE: &[&str] = &["--frozen", "--tools-only", "--offline", "--force"];
 
-/// A fresh clone of the seed repository with its committed lock.
-fn clone_of(seed: &Fixture) -> (Fixture, LoopbackServer) {
-    let (f, u) = fixture();
+/// Node plus one additional tool, without starting a loopback server.
+fn additional_fixture() -> Fixture {
+    let mut f = Fixture::new();
+    f.lock["tools"].as_object_mut().unwrap().remove("pnpm");
+    f.declare(json!({}));
+    declare(
+        &f,
+        json!({"fixture": tool(format!("{:x}", Sha256::digest(artifact())))}),
+    );
+    f
+}
+
+/// A fresh clone of the seed repository with its committed lock, without a
+/// loopback server.
+fn clone_repo(seed: &Fixture) -> Fixture {
+    let f = additional_fixture();
     let lock = fs::read(seed.owned.root().join("turbo.lock")).unwrap();
     fs::write(f.owned.root().join("turbo.lock"), lock).unwrap();
-    (f, u)
+    f
 }
 
 #[test]
@@ -21,18 +34,18 @@ fn other_clones_install_additional_tools_from_the_shared_store_offline() {
     assert_eq!(seed.run(&u, LOCAL).unwrap(), 0);
     assert_eq!(u.hits(), 2);
     let store = seed.owned.home();
+    let unreachable = unreachable_origin();
     for flags in [FROZEN, OFFLINE, OFFLINE_FORCE] {
-        let (f, other) = clone_of(&seed);
+        let f = clone_repo(&seed);
         let origin = if flags == FROZEN {
-            other.origin().to_owned()
+            u.origin()
         } else {
-            unreachable_origin()
+            unreachable.as_str()
         };
-        assert_eq!(f.run_with(&origin, store, flags).unwrap(), 0, "{flags:?}");
-        assert_eq!(other.hits(), 0);
-        // The clone's record now makes offline setup a trusted repeat.
-        for flags in [OFFLINE, OFFLINE_FORCE] {
-            assert_eq!(f.run_with(&unreachable_origin(), store, flags).unwrap(), 0);
+        assert_eq!(f.run_with(origin, store, flags).unwrap(), 0, "{flags:?}");
+        assert_eq!(u.hits(), 2, "{flags:?}");
+        for repeat in [OFFLINE, OFFLINE_FORCE] {
+            assert_eq!(f.run_with(&unreachable, store, repeat).unwrap(), 0);
         }
         f.no_execution();
     }
@@ -48,9 +61,10 @@ fn offline_setup_names_each_additional_tool_missing_from_the_store() {
          {:x})",
         Sha256::digest(artifact())
     );
-    let (f, _) = clone_of(&seed);
+    let f = clone_repo(&seed);
+    let unreachable = unreachable_origin();
     let text = f
-        .run_with(&unreachable_origin(), f.owned.home(), OFFLINE_FORCE)
+        .run_with(&unreachable, f.owned.home(), OFFLINE_FORCE)
         .unwrap_err()
         .to_string();
     assert!(
@@ -59,7 +73,6 @@ fn offline_setup_names_each_additional_tool_missing_from_the_store() {
     );
     assert!(f.manifest().is_none());
 
-    // With Node installed by another repository, only the tool is missing.
     let other = Fixture::new();
     let upstream = Upstream::new(&other, false, None);
     assert_eq!(
@@ -69,7 +82,7 @@ fn offline_setup_names_each_additional_tool_missing_from_the_store() {
         0
     );
     let text = f
-        .run_with(&unreachable_origin(), f.owned.home(), OFFLINE_FORCE)
+        .run_with(&unreachable, f.owned.home(), OFFLINE_FORCE)
         .unwrap_err()
         .to_string();
     assert!(
@@ -82,7 +95,7 @@ fn offline_setup_names_each_additional_tool_missing_from_the_store() {
 
 #[test]
 fn the_artifact_mirror_serves_host_prefixed_paths_with_canonical_provenance() {
-    let (f, _) = fixture();
+    let f = additional_fixture();
     let routes = [
         (
             format!("/mirror/node{}", f.node_path.strip_prefix("/dist").unwrap()),
@@ -115,7 +128,6 @@ fn the_artifact_mirror_serves_host_prefixed_paths_with_canonical_provenance() {
     assert_eq!(run(LOCAL).unwrap(), 0);
     assert_eq!(m.hits(), 2);
     assert!(m.requests().iter().all(|path| path.starts_with("/mirror/")));
-    // turbo.lock keeps the declared URL, never the mirror location.
     let lock = fs::read_to_string(f.owned.root().join("turbo.lock")).unwrap();
     assert!(lock.contains("https://downloads.example.test/fixture-1.2.3.tar.gz"));
     assert!(!lock.contains("127.0.0.1") && !lock.contains("/mirror"));

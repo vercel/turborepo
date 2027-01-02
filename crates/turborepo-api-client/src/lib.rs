@@ -6,6 +6,7 @@
 // miette's derive macro causes false positives for this lint
 #![allow(unused_assignments)]
 #![deny(clippy::all)]
+#![allow(clippy::disallowed_macros)]
 
 use std::{
     backtrace::Backtrace,
@@ -33,13 +34,25 @@ use url::Url;
 pub use crate::error::{Error, Rejection, Result, is_auth_rejection_status};
 
 pub mod analytics;
+pub mod batching;
+mod credential_provider;
 mod error;
 mod retry;
+mod session;
 mod shared_http_client;
 pub mod telemetry;
+mod vercel_url;
 pub use bytes::Bytes;
+pub use credential_provider::{
+    CredentialProvider, CredentialRecoveryError, CredentialRecoveryFuture, StaticCredentialProvider,
+};
+pub use session::{ApiSession, Attempt, SessionOutcome};
 pub use shared_http_client::SharedHttpClient;
 pub use tokio_stream::Stream;
+pub use vercel_url::{
+    DEFAULT_API_URL, is_approved_vercel_destination, is_vercel_origin, is_vercel_url,
+    validate_credential_destination,
+};
 
 /// Reusable transports for generic requests and destination-restricted
 /// credentials.
@@ -89,23 +102,6 @@ impl std::ops::Deref for HttpClient {
     }
 }
 
-/// Only these exact HTTPS origins may receive automatically loaded Vercel
-/// credentials.
-pub fn is_approved_vercel_destination(url: &Url) -> bool {
-    url.scheme() == "https"
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.port_or_known_default() == Some(443)
-        && matches!(url.host_str(), Some("vercel.com" | "api.vercel.com"))
-}
-
-pub fn validate_credential_destination(credential: &Credential, url: &Url) -> Result<()> {
-    if credential.is_saved_vercel() && !is_approved_vercel_destination(url) {
-        return Err(Error::SavedVercelCredentialDestination);
-    }
-    Ok(())
-}
-
 fn allows_authorization_header(allowed_headers: &str) -> bool {
     allowed_headers == "*"
         || allowed_headers
@@ -144,6 +140,45 @@ fn response_error(response: Response, status: StatusCode) -> Error {
         },
         Err(err) => err.into(),
     }
+}
+
+async fn upload_response_error(response: Response, status: StatusCode) -> Error {
+    #[derive(Deserialize)]
+    struct WrappedAPIError {
+        error: APIError,
+    }
+
+    let message = match response.text().await {
+        Ok(body) => {
+            if let Ok(WrappedAPIError { error }) = serde_json::from_str::<WrappedAPIError>(&body) {
+                let code = error.code.trim();
+                let msg = error.message.trim();
+                match (code.is_empty(), msg.is_empty()) {
+                    (false, false) => format!("{code}: {msg}"),
+                    (true, false) => msg.to_string(),
+                    (false, true) => code.to_string(),
+                    (true, true) => "request failed".to_string(),
+                }
+            } else {
+                let trimmed = body.trim();
+                if trimmed.is_empty() || trimmed.starts_with('<') {
+                    "request failed".to_string()
+                } else {
+                    let single_line = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let mut chars = single_line.chars();
+                    let truncated: String = chars.by_ref().take(200).collect();
+                    if chars.next().is_some() {
+                        format!("{truncated}...")
+                    } else {
+                        truncated
+                    }
+                }
+            }
+        }
+        Err(_) => "request failed".to_string(),
+    };
+
+    Error::HttpStatus { status, message }
 }
 
 async fn legacy_token_rejection_error(
@@ -265,8 +300,6 @@ pub struct APIClient {
     use_preflight: bool,
     timeout: Option<Duration>,
     upload_timeout: Option<Duration>,
-    // Kept on APIClient, not the shared reqwest client: different API clients
-    // (and different teams/tokens on the same client) must not block each other.
     artifact_rate_limits: Arc<Mutex<HashMap<ArtifactRateLimitKey, retry::RateLimit>>>,
 }
 
@@ -310,11 +343,9 @@ impl Client for APIClient {
             .header("Content-Type", "application/json")
             .bearer_auth(token.expose());
 
-        let response =
-            retry::make_retryable_request(request_builder, retry::RetryStrategy::Timeout)
-                .await?
-                .into_response()
-                .error_for_status()?;
+        let response = retry::make_request(request_builder, retry::RetryStrategy::Timeout, None)
+            .await?
+            .error_for_status()?;
 
         Ok(response.json().await?)
     }
@@ -354,11 +385,9 @@ impl Client for APIClient {
             .query(&[("token", token.expose()), ("tokenName", token_name)])
             .header("User-Agent", self.user_agent.clone());
 
-        let response =
-            retry::make_retryable_request(request_builder, retry::RetryStrategy::Timeout)
-                .await?
-                .into_response()
-                .error_for_status()?;
+        let response = retry::make_request(request_builder, retry::RetryStrategy::Timeout, None)
+            .await?
+            .error_for_status()?;
 
         let verification_response: VerificationResponse = response.json().await?;
 
@@ -438,13 +467,12 @@ impl APIClient {
             .bearer_auth(token.expose())
             .json(&serde_json::json!({ "hashes": hashes }));
         let request = Self::add_team_params(request, team_id, team_slug);
-        let response = retry::make_rate_limited_request(
+        let response = retry::make_request(
             request,
             retry::RetryStrategy::Timeout,
-            self.artifact_rate_limit(token, team_id, team_slug),
+            Some(self.artifact_rate_limit(token, team_id, team_slug)),
         )
-        .await?
-        .into_response();
+        .await?;
         if response.status() == StatusCode::FORBIDDEN {
             return Err(Self::handle_403(response).await);
         }
@@ -490,13 +518,12 @@ impl CacheClient for APIClient {
             request_builder = request_builder.bearer_auth(token.expose());
         }
 
-        let response = retry::make_rate_limited_request(
+        let response = retry::make_request(
             request_builder,
             retry::RetryStrategy::Timeout,
-            self.artifact_rate_limit(token, team_id, team_slug),
+            Some(self.artifact_rate_limit(token, team_id, team_slug)),
         )
         .await?;
-        let response = response.into_response();
 
         match response.status() {
             StatusCode::FORBIDDEN => Err(Self::handle_403(response).await),
@@ -595,13 +622,12 @@ impl CacheClient for APIClient {
             request_builder = request_builder.header(ArtifactHeaders::DIRTY_HASH, dirty_hash);
         }
 
-        let response = retry::make_rate_limited_request(
+        let response = retry::make_request(
             request_builder,
             retry::RetryStrategy::Connection,
-            self.artifact_rate_limit(token, team_id, team_slug),
+            Some(self.artifact_rate_limit(token, team_id, team_slug)),
         )
-        .await?
-        .into_response();
+        .await?;
 
         if response.status() == StatusCode::FORBIDDEN {
             return Err(Self::handle_403(response).await);
@@ -609,7 +635,7 @@ impl CacheClient for APIClient {
 
         if !response.status().is_success() {
             let status = response.status();
-            return Err(response_error(response, status));
+            return Err(upload_response_error(response, status).await);
         }
         Ok(())
     }
@@ -629,13 +655,12 @@ impl CacheClient for APIClient {
 
         let request_builder = Self::add_team_params(request_builder, team_id, team_slug);
 
-        let response = retry::make_rate_limited_request(
+        let response = retry::make_request(
             request_builder,
             retry::RetryStrategy::Timeout,
-            self.artifact_rate_limit(token, team_id, team_slug),
+            Some(self.artifact_rate_limit(token, team_id, team_slug)),
         )
         .await?
-        .into_response()
         .error_for_status()?;
 
         Ok(response.json().await?)
@@ -785,7 +810,6 @@ impl APIClient {
         team_id: Option<&str>,
         team_slug: Option<&str>,
     ) -> retry::RateLimit {
-        // Keep credentials out of the map, which lives for the lifetime of this client.
         let key = (
             team_id.map(str::to_owned),
             team_slug.map(str::to_owned),
@@ -877,21 +901,8 @@ impl APIClient {
             .header("Access-Control-Request-Headers", request_headers)
             .bearer_auth(token.expose());
 
-        let response = match rate_limit {
-            Some(rate_limit) => {
-                retry::make_rate_limited_request(
-                    request_builder,
-                    retry::RetryStrategy::Timeout,
-                    rate_limit,
-                )
-                .await?
-            }
-            None => {
-                retry::make_retryable_request(request_builder, retry::RetryStrategy::Timeout)
-                    .await?
-            }
-        }
-        .into_response();
+        let response =
+            retry::make_request(request_builder, retry::RetryStrategy::Timeout, rate_limit).await?;
 
         let headers = response.headers();
         let location = if let Some(location) = headers.get("Location") {
@@ -1033,11 +1044,9 @@ impl APIClient {
             .header("User-Agent", self.user_agent.clone())
             .form(&[("token", token.expose())]);
 
-        let response =
-            retry::make_retryable_request(request_builder, retry::RetryStrategy::Timeout)
-                .await?
-                .into_response()
-                .error_for_status()?;
+        let response = retry::make_request(request_builder, retry::RetryStrategy::Timeout, None)
+            .await?
+            .error_for_status()?;
 
         Ok(response.json().await?)
     }
@@ -1092,9 +1101,7 @@ impl APIClient {
             .header("Content-Type", "application/json");
 
         let response =
-            retry::make_retryable_request(request_builder, retry::RetryStrategy::Timeout)
-                .await?
-                .into_response();
+            retry::make_request(request_builder, retry::RetryStrategy::Timeout, None).await?;
         let status = response.status();
         match status {
             StatusCode::OK => Ok(response.json::<Response>().await?.metadata),
@@ -1117,11 +1124,9 @@ impl APIClient {
             .header("User-Agent", self.user_agent.clone())
             .bearer_auth(token.expose());
 
-        let response =
-            retry::make_retryable_request(request_builder, retry::RetryStrategy::Timeout)
-                .await?
-                .into_response()
-                .error_for_status()?;
+        let response = retry::make_request(request_builder, retry::RetryStrategy::Timeout, None)
+            .await?
+            .error_for_status()?;
 
         let UserinfoResponse {
             sub,
@@ -1155,11 +1160,9 @@ impl APIClient {
             .header("User-Agent", self.user_agent.clone())
             .bearer_auth(token.expose())
             .header("Content-Type", "application/json");
-        let response =
-            retry::make_retryable_request(request_builder, retry::RetryStrategy::Timeout)
-                .await?
-                .into_response()
-                .error_for_status()?;
+        let response = retry::make_request(request_builder, retry::RetryStrategy::Timeout, None)
+            .await?
+            .error_for_status()?;
 
         Ok(response.json().await?)
     }
@@ -1187,9 +1190,7 @@ impl APIClient {
             .form(&[("token", token.expose()), ("client_id", &client_id)]);
 
         let response =
-            retry::make_retryable_request(request_builder, retry::RetryStrategy::Timeout)
-                .await?
-                .into_response();
+            retry::make_request(request_builder, retry::RetryStrategy::Timeout, None).await?;
         let status = response.status();
         if !status.is_success() {
             return Err(response_error(response, status));
@@ -1208,9 +1209,7 @@ impl APIClient {
             .header("Content-Type", "application/json");
 
         let response =
-            retry::make_retryable_request(request_builder, retry::RetryStrategy::Timeout)
-                .await?
-                .into_response();
+            retry::make_request(request_builder, retry::RetryStrategy::Timeout, None).await?;
         let status = response.status();
         match status {
             StatusCode::OK => Ok(()),
@@ -1231,54 +1230,6 @@ impl APIAuth {
     }
 }
 
-// Anon Client
-#[derive(Clone)]
-pub struct AnonAPIClient {
-    client: reqwest::Client,
-    base_url: String,
-    user_agent: String,
-}
-
-impl AnonAPIClient {
-    fn make_url(&self, endpoint: &str) -> String {
-        format!("{}{}", self.base_url, endpoint)
-    }
-
-    pub fn new(base_url: impl AsRef<str>, timeout: u64, version: &str) -> Result<Self> {
-        let client_build = if timeout != 0 {
-            reqwest::Client::builder()
-                .timeout(Duration::from_secs(timeout))
-                .build()
-        } else {
-            reqwest::Client::builder().build()
-        };
-
-        let client = client_build.map_err(Error::TlsError)?;
-
-        let user_agent = build_user_agent(version);
-        Ok(AnonAPIClient {
-            client,
-            base_url: base_url.as_ref().to_string(),
-            user_agent,
-        })
-    }
-
-    /// Creates an AnonAPIClient using a pre-built `reqwest::Client`, avoiding
-    /// redundant TLS initialization.
-    pub fn new_with_client(
-        client: reqwest::Client,
-        base_url: impl AsRef<str>,
-        version: &str,
-    ) -> Self {
-        let user_agent = build_user_agent(version);
-        AnonAPIClient {
-            client,
-            base_url: base_url.as_ref().to_string(),
-            user_agent,
-        }
-    }
-}
-
 pub(crate) fn add_ai_agent_header(builder: RequestBuilder) -> RequestBuilder {
     match turborepo_ai_agents::get_agent() {
         Some(agent) => builder.header("x-ai-agent", agent),
@@ -1290,7 +1241,7 @@ fn build_user_agent(version: &str) -> String {
     format!(
         "turbo {} {} {} {}",
         version,
-        rustc_version_runtime::version(),
+        env!("RUSTC_VERSION"),
         env::consts::OS,
         env::consts::ARCH
     )
@@ -1309,8 +1260,9 @@ mod test {
     use url::Url;
 
     use crate::{
-        APIAuth, APIClient, AnonAPIClient, CacheClient, CachingStatus, Client, Credential, Error,
-        Rejection, TokenClient, TokenKind, telemetry::TelemetryClient,
+        APIAuth, APIClient, CacheClient, CachingStatus, Client, Credential, Error, Rejection,
+        SharedHttpClient, TokenClient, TokenKind,
+        telemetry::{DeferredTelemetryClient, TelemetryClient},
     };
 
     #[tokio::test]
@@ -1339,37 +1291,6 @@ mod test {
         );
         received.assert_calls_async(1).await;
         Ok(())
-    }
-
-    #[test]
-    fn saved_vercel_destinations_are_exact_https_origins() {
-        for approved in [
-            "https://vercel.com/api",
-            "https://api.vercel.com/login",
-            "https://vercel.com:443/path",
-        ] {
-            assert!(
-                super::is_approved_vercel_destination(&Url::parse(approved).unwrap()),
-                "{approved}"
-            );
-        }
-        for rejected in [
-            "http://vercel.com/api",
-            "https://vercel.com:8443",
-            "https://foo.vercel.com",
-            "https://vercel.com.evil.test",
-            "https://vercel.com@evil.test",
-            "https://user@vercel.com",
-            "https://:password@api.vercel.com",
-            "https://vercel.com.",
-            "https://127.0.0.1",
-            "ftp://vercel.com",
-        ] {
-            assert!(
-                !super::is_approved_vercel_destination(&Url::parse(rejected).unwrap()),
-                "{rejected}"
-            );
-        }
     }
 
     #[tokio::test]
@@ -1579,8 +1500,6 @@ mod test {
                 })
                 .await;
             let mut transport = APIClient::build_http_client(None)?;
-            // Exercise saved credentials' redirect policy with a generic test token
-            // so the loopback server does not need an exception to the origin allowlist.
             transport.normal = transport.no_redirect.clone();
             let client =
                 APIClient::new_with_client(transport, server.base_url(), None, None, "test", false);
@@ -1845,7 +1764,6 @@ mod test {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(start_test_server(port, Some(ready_tx)));
 
-        // Wait for server to be ready
         tokio::time::timeout(Duration::from_secs(5), ready_rx)
             .await
             .map_err(|_| anyhow::anyhow!("Test server failed to start"))??;
@@ -1882,8 +1800,6 @@ mod test {
             )
             .await;
 
-        // Since PreflightResponse returns a Url,
-        // do_preflight would error if the Url is relative
         assert!(response.is_ok());
 
         let response = client
@@ -1974,7 +1890,6 @@ mod test {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(start_test_server(port, Some(ready_tx)));
 
-        // Wait for server to be ready
         tokio::time::timeout(Duration::from_secs(5), ready_rx)
             .await
             .map_err(|_| anyhow::anyhow!("Test server failed to start"))??;
@@ -2019,14 +1934,13 @@ mod test {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(start_test_server(port, Some(ready_tx)));
 
-        // Wait for server to be ready
         tokio::time::timeout(Duration::from_secs(5), ready_rx)
             .await
             .map_err(|_| anyhow::anyhow!("Test server failed to start"))??;
 
         let base_url = format!("http://localhost:{port}");
 
-        let client = AnonAPIClient::new(&base_url, 10, "2.0.0")?;
+        let client = DeferredTelemetryClient::new(SharedHttpClient::new(), &base_url, "2.0.0");
 
         let events = vec![
             TelemetryEvent::Generic(TelemetryGenericEvent {
@@ -2061,14 +1975,13 @@ mod test {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(start_test_server(port, Some(ready_tx)));
 
-        // Wait for server to be ready
         tokio::time::timeout(Duration::from_secs(5), ready_rx)
             .await
             .map_err(|_| anyhow::anyhow!("Test server failed to start"))??;
 
         let base_url = format!("http://localhost:{port}");
 
-        let client = AnonAPIClient::new(&base_url, 10, "2.0.0")?;
+        let client = DeferredTelemetryClient::new(SharedHttpClient::new(), &base_url, "2.0.0");
 
         let events = vec![];
 
@@ -2090,14 +2003,13 @@ mod test {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(start_test_server(port, Some(ready_tx)));
 
-        // Wait for server to be ready
         tokio::time::timeout(Duration::from_secs(5), ready_rx)
             .await
             .map_err(|_| anyhow::anyhow!("Test server failed to start"))??;
 
         let base_url = format!("http://localhost:{port}");
 
-        let client = AnonAPIClient::new(&base_url, 10, "2.0.0")?;
+        let client = DeferredTelemetryClient::new(SharedHttpClient::new(), &base_url, "2.0.0");
 
         let events = vec![TelemetryEvent::Generic(TelemetryGenericEvent {
             id: "generic-id".to_string(),
@@ -2372,6 +2284,34 @@ mod test {
     }
 
     #[tokio::test]
+    async fn mock_server_rejects_artifact_hash_path_traversal() -> Result<()> {
+        let port = turborepo_vercel_api_mock::request_open_port().unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(start_test_server(port, Some(ready_tx)));
+        tokio::time::timeout(Duration::from_secs(5), ready_rx).await??;
+
+        let http = reqwest::Client::new();
+        for hash in ["%2Fetc%2Fpasswd", "..%2Fsecret", "a%2Fb"] {
+            let get = http
+                .get(format!("http://localhost:{port}/v8/artifacts/{hash}"))
+                .send()
+                .await?;
+            assert_eq!(get.status(), StatusCode::BAD_REQUEST, "GET {hash}");
+
+            let put = http
+                .put(format!("http://localhost:{port}/v8/artifacts/{hash}"))
+                .header("x-artifact-duration-v2", "1")
+                .header("content-length", "0")
+                .send()
+                .await?;
+            assert_eq!(put.status(), StatusCode::BAD_REQUEST, "PUT {hash}");
+        }
+
+        handle.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_api_client_with_upload_timeout() -> Result<()> {
         let port = turborepo_vercel_api_mock::request_open_port().unwrap();
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
@@ -2379,7 +2319,6 @@ mod test {
         tokio::time::timeout(Duration::from_secs(5), ready_rx).await??;
 
         let base_url = format!("http://localhost:{port}");
-        // Ensure separate timeout and upload_timeout both work
         let client = APIClient::new(
             &base_url,
             Some(Duration::from_secs(5)),
@@ -2389,11 +2328,9 @@ mod test {
         )?;
         let token = Credential::generic("test-token".to_string().into());
 
-        // Regular API calls should work (uses client with regular timeout)
         let user = client.get_user(&token).await?;
         assert_eq!(user.user.id, turborepo_vercel_api_mock::EXPECTED_USER_ID);
 
-        // Cache upload should work (uses cache_client with upload timeout)
         let body = b"upload timeout test";
         let artifact_body = tokio_stream::once(Ok(Bytes::copy_from_slice(body)));
         client
@@ -2423,7 +2360,6 @@ mod test {
         tokio::time::timeout(Duration::from_secs(5), ready_rx).await??;
 
         let base_url = format!("http://localhost:{port}");
-        // No timeout specified — should still work
         let client = APIClient::new(&base_url, None, None, "2.0.0", false)?;
         let token = Credential::generic("test-token".to_string().into());
 
@@ -2446,33 +2382,6 @@ mod test {
                 None,
             )
             .await?;
-
-        handle.abort();
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_anon_client_no_timeout() -> Result<()> {
-        let port = turborepo_vercel_api_mock::request_open_port().unwrap();
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-        let handle = tokio::spawn(start_test_server(port, Some(ready_tx)));
-        tokio::time::timeout(Duration::from_secs(5), ready_rx).await??;
-
-        let base_url = format!("http://localhost:{port}");
-        // timeout=0 means no timeout
-        let client = AnonAPIClient::new(&base_url, 0, "2.0.0")?;
-
-        let events = vec![TelemetryEvent::Generic(TelemetryGenericEvent {
-            id: "no-timeout-id".to_string(),
-            key: "key".to_string(),
-            value: "value".to_string(),
-            parent_id: None,
-        })];
-
-        let result = client
-            .record_telemetry(events, "test-id", "test-session")
-            .await;
-        assert!(result.is_ok());
 
         handle.abort();
         Ok(())
@@ -2914,6 +2823,134 @@ mod test {
 
         introspect.assert_calls_async(2).await;
         revoke.assert_calls_async(0).await;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn put_artifact_surfaces_http_status_and_error_body() -> Result<()> {
+        let server = httpmock::MockServer::start_async().await;
+        server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::PUT)
+                    .path("/v8/artifacts/too-large-json");
+                then.status(400).json_body(serde_json::json!({
+                    "error": {
+                        "code": "size_limit_exceeded",
+                        "message": "File size limit exceeded (100 MB)"
+                    }
+                }));
+            })
+            .await;
+        server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::PUT)
+                    .path("/v8/artifacts/too-large-text");
+                then.status(413).body("Request Entity Too Large");
+            })
+            .await;
+        server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::PUT)
+                    .path("/v8/artifacts/html-error");
+                then.status(413)
+                    .body("<html><body>413 Request Entity Too Large</body></html>");
+            })
+            .await;
+        server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::PUT)
+                    .path("/v8/artifacts/server-outage");
+                then.status(503).body("upstream unavailable");
+            })
+            .await;
+
+        let client = APIClient::new(server.base_url(), None, None, "test", false)?;
+        let token = Credential::generic("token".into());
+
+        let json_err = client
+            .put_artifact(
+                "too-large-json",
+                tokio_stream::iter([Ok(Bytes::from_static(b"data"))]),
+                4,
+                10,
+                None,
+                &token,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            json_err.to_string(),
+            "[HTTP 400 Bad Request] size_limit_exceeded: File size limit exceeded (100 MB)"
+        );
+        assert_eq!(json_err.classify(), Rejection::Other);
+
+        let text_err = client
+            .put_artifact(
+                "too-large-text",
+                tokio_stream::iter([Ok(Bytes::from_static(b"data"))]),
+                4,
+                10,
+                None,
+                &token,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            text_err.to_string(),
+            "[HTTP 413 Payload Too Large] Request Entity Too Large"
+        );
+        assert_eq!(text_err.classify(), Rejection::Other);
+
+        let html_err = client
+            .put_artifact(
+                "html-error",
+                tokio_stream::iter([Ok(Bytes::from_static(b"data"))]),
+                4,
+                10,
+                None,
+                &token,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            html_err.to_string(),
+            "[HTTP 413 Payload Too Large] request failed"
+        );
+        assert_eq!(html_err.classify(), Rejection::Other);
+
+        let outage_err = client
+            .put_artifact(
+                "server-outage",
+                tokio_stream::iter([Ok(Bytes::from_static(b"data"))]),
+                4,
+                10,
+                None,
+                &token,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            outage_err.to_string(),
+            "[HTTP 503 Service Unavailable] upstream unavailable"
+        );
+        assert_eq!(outage_err.classify(), Rejection::Outage);
 
         Ok(())
     }

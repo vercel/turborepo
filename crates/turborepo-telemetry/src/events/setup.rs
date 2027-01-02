@@ -120,7 +120,7 @@ fn failure_events(failure: SetupFailure, elapsed: Duration) -> [Event; 3] {
 
 impl CommandEventBuilder {
     fn track_all<const N: usize>(&self, events: [Event; N]) -> &Self {
-        if !crate::is_disabled() {
+        if !self.telemetry().is_disabled() {
             events.into_iter().for_each(|event| self.track(event));
         }
         self

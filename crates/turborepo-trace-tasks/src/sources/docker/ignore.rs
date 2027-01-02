@@ -49,14 +49,6 @@ pub struct Ignore {
     pub patterns: Vec<(bool, String)>,
 }
 
-/// `{p,p/**}`: `p` itself and everything below it.
-///
-/// Docker patterns treat `,`, `{` and `}` as literals. Those bytes are escaped
-/// before they are placed in a brace alternative, so a `COPY` of
-/// `notes,extra.go` stays that file instead of the brace split `notes` /
-/// `extra.go`. `None` when the translation would not match the literal path and
-/// its children: the caller then covers the whole context, which keeps every
-/// file the build might copy.
 fn and_below(p: &str) -> Option<String> {
     let atom = escape_brace_atom(p);
     let pat = if atom == "**" || atom.ends_with("/**") {
@@ -73,15 +65,12 @@ fn and_below(p: &str) -> Option<String> {
     Some(pat)
 }
 
-/// Escapes Docker-literal bytes that brace expansion would treat as syntax.
 fn escape_brace_atom(p: &str) -> String {
     let b = p.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'\\' {
-            // Preserve Docker wildcard escapes. An ordinary backslash is
-            // literal and must itself be escaped in the task glob.
             out.push(b'\\');
             if matches!(b.get(i + 1), Some(b'*' | b'?' | b'[' | b']' | b'\\')) {
                 i += 1;
@@ -112,8 +101,6 @@ fn escape_brace_atom(p: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
-/// Index of the closing `]` of a character class starting at `open`, if it has
-/// one.
 fn class_end(b: &[u8], open: usize) -> Option<usize> {
     let mut j = open + 1;
     if matches!(b.get(j), Some(b'!' | b'^')) {
@@ -129,8 +116,6 @@ fn class_end(b: &[u8], open: usize) -> Option<usize> {
     None
 }
 
-/// Whether `p` has an unescaped Docker wildcard (`*`, `?`, or a character
-/// class).
 fn docker_has_wild(p: &str) -> bool {
     let b = p.as_bytes();
     let mut i = 0;
@@ -144,8 +129,6 @@ fn docker_has_wild(p: &str) -> bool {
     false
 }
 
-/// Takes `cost` bytes from `budget`; `false`, with the budget spent, when it
-/// does not fit.
 fn take(budget: &mut usize, cost: usize) -> bool {
     if *budget < cost {
         *budget = 0;
@@ -156,8 +139,6 @@ fn take(budget: &mut usize, cost: usize) -> bool {
     }
 }
 
-/// Takes what a [`Membership`] holds besides its excludes: the struct, the
-/// directory it clones, the pattern and the reason.
 fn charge_membership(budget: &mut usize, ctx: &Path, pattern: &str, reason: &str) -> bool {
     take(
         budget,
@@ -165,8 +146,6 @@ fn charge_membership(budget: &mut usize, ctx: &Path, pattern: &str, reason: &str
     )
 }
 
-/// Appends each item as an owned exclude while the budget holds its copy;
-/// `false` when one did not fit.
 fn push_excludes<'a>(
     dst: &mut Vec<String>,
     items: impl Iterator<Item = &'a str>,
@@ -181,8 +160,6 @@ fn push_excludes<'a>(
     true
 }
 
-/// One membership with its excludes sorted and deduplicated (a `.dockerignore`
-/// pattern and a `--exclude` can name the same path).
 fn finish(ctx: &Path, pattern: String, mut exclude: Vec<String>, reason: &str) -> Membership {
     exclude.sort();
     exclude.dedup();
@@ -208,7 +185,6 @@ pub fn clean(p: &str) -> String {
     parts.join("/")
 }
 
-/// The literal leading segments of a glob (`apps/*/src` → `apps`).
 fn static_prefix(p: &str) -> String {
     crate::glob::split_static_prefix(p).0.to_string()
 }
@@ -267,8 +243,6 @@ impl Ignore {
         budget: &mut usize,
     ) -> Expansion {
         let Some(s_pat) = src.map_or(Some("**".to_string()), and_below) else {
-            // The source cannot be named without dropping a literal comma or brace.
-            // The whole context keeps every file the build might copy.
             return Expansion {
                 memberships: vec![Membership::new(ctx.to_path_buf(), "**", reason)],
                 truncated: true,
@@ -288,8 +262,6 @@ impl Ignore {
         };
         let extra: Vec<String> = extra.iter().filter_map(|e| keep(&clean(e))).collect();
         if self.patterns.is_empty() {
-            // Only `extra` can exceed the budget, and one dropped `--exclude`
-            // covers more of the source than the build copies, never less.
             let mut exclude = Vec::new();
             let fits = push_excludes(&mut exclude, extra.iter().map(String::as_str), budget);
             return Expansion {
@@ -300,10 +272,6 @@ impl Ignore {
         if *budget == 0 {
             return whole_source();
         }
-        // Each pattern's `{p,p/**}` is built once; every membership that
-        // repeats it is charged for its own copy.
-        // Parallel to `patterns`. `None` is an exclude that could not be named;
-        // it is dropped, which keeps more files than the build copies.
         let expanded: Vec<Option<String>> = self.patterns.iter().map(|(_, p)| keep(p)).collect();
         let exclusions: Vec<usize> = self
             .patterns
@@ -313,7 +281,6 @@ impl Ignore {
             .map(|(i, _)| i)
             .collect();
         let mut out = Vec::new();
-        // Files no pattern matches: the source, minus every pattern.
         let mut exclude = Vec::new();
         let mut fits = charge_membership(budget, ctx, &s_pat, reason);
         if fits {
@@ -345,7 +312,6 @@ impl Ignore {
                         a == b || a.starts_with(&format!("{b}/")) || b.is_empty()
                     };
                     if under(&np, &sp) && !crate::glob::is_glob(s) {
-                        // The exception lies within the source.
                         match and_below(n) {
                             Some(p) => p,
                             None => return whole_source(),
@@ -353,7 +319,6 @@ impl Ignore {
                     } else if under(&sp, &np) || under(&np, &sp) {
                         s_pat.clone()
                     } else {
-                        // Disjoint literal prefixes.
                         continue;
                     }
                 }
@@ -381,8 +346,6 @@ impl Ignore {
         out.sort();
         out.dedup();
         if unsound_exclude {
-            // A dropped exclude keeps files the build does not copy. Say so, and
-            // cover the source rather than invent a pattern that misses it.
             return whole_source();
         }
         Expansion {
@@ -392,7 +355,6 @@ impl Ignore {
     }
 }
 
-/// Whether `pattern` matches `path` or one of its parent directories.
 fn matches_or_parent(pattern: &str, path: &str) -> bool {
     if crate::glob::matches(pattern, path) {
         return true;
@@ -427,7 +389,6 @@ mod tests {
         assert!(ig.excluded("dist/a.js"));
         assert!(ig.excluded("CHANGELOG.md"));
         assert!(!ig.excluded("README.md"));
-        // `*.md` is anchored at the context root.
         assert!(!ig.excluded("docs/guide.md"));
         assert!(ig.excluded("src/a.test.ts"));
         assert!(ig.excluded("cache/x"));
@@ -476,16 +437,13 @@ mod tests {
                         }
                     };
                     let want = in_source && !ig.excluded(f);
-                    // Sound: everything wanted is a member.
                     assert!(!want || member(&ms, f), "{src:?} {source:?} {f}: {ms:?}");
                     if !src.contains('!') {
-                        // Exact without exceptions.
                         assert_eq!(member(&ms, f), want, "{src:?} {source:?} {f}");
                     }
                 }
             }
         }
-        // Allow-list style stays precise for the whole context.
         let ig = Ignore::parse("*\n!src\n!package.json\n");
         let mut budget = MAX_MEMBERSHIP_BYTES;
         let ms = ig.memberships(ctx, None, &[], "t", &mut budget).memberships;
@@ -494,7 +452,6 @@ mod tests {
         assert!(!member(&ms, "README.md"));
     }
 
-    /// What the memberships hold, as `budget` charges it.
     fn retained(ms: &[Membership]) -> usize {
         ms.iter()
             .map(|m| {
@@ -510,7 +467,6 @@ mod tests {
             .sum()
     }
 
-    /// An ordinary ignore file stays exact.
     #[test]
     fn ordinary_expansion_is_not_truncated() {
         let ig = Ignore::parse("node_modules\n**/dist\n!apps/web/dist/keep\n");
@@ -529,9 +485,6 @@ mod tests {
         assert!(budget < MAX_MEMBERSHIP_BYTES && budget > MAX_MEMBERSHIP_BYTES - 4096);
     }
 
-    /// N exceptions followed by N exclusions used to retain N² owned globs out
-    /// of a sub-megabyte file. Past the budget one membership covers the whole
-    /// source: files the build does not copy are members too, never fewer.
     #[test]
     fn exceptions_and_exclusions_expand_within_budget() {
         let n = 400;
@@ -551,15 +504,11 @@ mod tests {
             retained(&e.memberships),
             std::mem::size_of::<Membership>() + 4 + 2 + 6
         );
-        // Sound: what the build copies (re-included by an exception) is a member.
         for f in ["keep0/a.ts", "keep399/a.ts", "top.ts"] {
             assert!(member(&e.memberships, f), "{f}: {:?}", e.memberships);
         }
     }
 
-    /// The budget is shared by every `COPY` of the analysis, so a Dockerfile
-    /// that copies the context repeatedly cannot multiply the expansion back
-    /// up.
     #[test]
     fn budget_is_shared_across_sources() {
         let ig = Ignore::parse("!src\nsrc/gen\n");
@@ -569,7 +518,6 @@ mod tests {
         let e = loop {
             calls += 1;
             let e = ig.memberships(ctx, None, &[], "COPY .", &mut budget);
-            // Sound on every call: the exception keeps `src`.
             assert!(member(&e.memberships, "src/a.ts"));
             if e.truncated {
                 assert_eq!(e.memberships.len(), 1);
@@ -577,19 +525,13 @@ mod tests {
             }
         };
         assert_eq!(budget, 0);
-        // `MAX_MEMBERSHIP_BYTES` of a two-membership expansion, certainly more
-        // calls than one analysis of this ignore used to hold.
         assert!(calls > 1000, "{calls} calls before the budget ran out");
-        // Past it every later `COPY` is the cheap whole-source membership.
         let next = ig.memberships(ctx, None, &[], "COPY .", &mut budget);
         assert!(next.truncated);
         assert_eq!(retained(&next.memberships), retained(&e.memberships));
         assert_eq!(budget, 0);
     }
 
-    /// A literal comma or brace in a `COPY` source is the file, not a brace
-    /// alternative. The same bytes in an ignore pattern still exclude that
-    /// file.
     #[test]
     fn comma_and_brace_literals_stay_in_the_copy() {
         let ctx = Path::new("/ctx");

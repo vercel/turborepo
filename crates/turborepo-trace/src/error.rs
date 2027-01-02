@@ -1,5 +1,3 @@
-//! The error of the commands.
-
 /// What can go wrong in `turbo trace`.
 #[derive(Debug, thiserror::Error, miette::Diagnostic)]
 pub enum Error {
@@ -18,9 +16,15 @@ pub enum Error {
     #[diagnostic(code(turbo_trace::failed))]
     Failed(String),
     /// Writing the output.
-    #[error("cannot write output: {0}")]
+    #[error("cannot write output: {source}")]
     #[diagnostic(code(turbo_trace::io))]
-    Io(#[from] std::io::Error),
+    Io {
+        /// The operation that failed.
+        operation: &'static str,
+        /// The underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 impl From<anyhow::Error> for Error {

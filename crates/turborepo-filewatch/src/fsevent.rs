@@ -1,31 +1,4 @@
-//! Watcher implementation for Darwin's FSEvents API
-//!
-//! The FSEvents API provides a mechanism to notify clients about directories
-//! they ought to re-scan in order to keep their internal data structures
-//! up-to-date with respect to the true state of the file system. (For example,
-//! when files or directories are created, modified, or removed.) It sends these
-//! notifications "in bulk", possibly notifying the client of changes to several
-//! directories in a single callback.
-//!
-//! For more information see the [FSEvents API reference][ref].
-//!
-//! ## Event translation
-//!
-//! Each callback path is translated from its flags into zero or more `notify`
-//! events. `HistoryDone` is ignored. `MustScanSubDirs` emits an `Other` event
-//! with the rescan flag; user- or kernel-dropped hints are attached as event
-//! info. In imprecise mode, other callbacks become `Any` events. In precise
-//! mode, create, remove, data-change, and metadata flags map to their
-//! corresponding event kinds. A rename flag becomes `RenameMode::Any` because
-//! FSEvents does not provide both the old and new paths. `RootChanged` is
-//! represented as a rename-from event with the `root changed` info string.
-//!
-//! [ref]: https://developer.apple.com/library/mac/documentation/Darwin/Reference/FSEvents_Ref/
-
 #![allow(non_upper_case_globals, dead_code)]
-// bitflags! with a 0 value defined triggers this clippy error,
-// but we want to be able to define a value for fs::kFSEventStreamEventFlagNone
-#![allow(clippy::bad_bit_mask)]
 
 use std::{
     collections::HashMap,
@@ -48,8 +21,6 @@ use notify::{
     Config, Error, Event, EventHandler, EventKind, RecursiveMode, Result, Watcher, WatcherKind,
     event::{CreateKind, DataChange, Flag, MetadataKind, ModifyKind, RemoveKind, RenameMode},
 };
-
-//use crate::event::*;
 
 type Sender<T> = std::sync::mpsc::Sender<T>;
 
@@ -83,42 +54,14 @@ bitflags::bitflags! {
   }
 }
 
-/// FSEvents-based `Watcher` implementation.
-///
-/// # Platform-Specific Behavior
-///
-/// This watcher uses `FSEventStreamCreate`, which accepts multiple absolute
-/// paths across filesystem devices and reports absolute paths to the callback.
-///
-/// # Example
-///
-/// ```ignore
-/// use notify::{Watcher, RecursiveMode};
-///
-/// let (tx, rx) = std::sync::mpsc::channel();
-/// let mut watcher = FsEventWatcher::new(tx, Default::default())?;
-///
-/// // Watch paths on the same or different filesystem devices.
-/// watcher.watch("/Users/foo/project", RecursiveMode::Recursive)?;
-/// watcher.watch("/Volumes/External/other", RecursiveMode::Recursive)?;
-/// ```
-pub struct FsEventWatcher {
+pub(crate) struct FsEventWatcher {
     paths: cf::CFMutableArrayRef,
     since_when: fs::FSEventStreamEventId,
     latency: cf::CFTimeInterval,
     flags: fs::FSEventStreamCreateFlags,
     event_handler: Arc<Mutex<dyn EventHandler>>,
     runloop: Option<(cf::CFRunLoopRef, thread::JoinHandle<()>)>,
-    /// Maps watched paths to their recursive mode flag. `true` means recursive
-    /// watching is enabled for that path and all descendants.
-    ///
-    /// Note: The callback iterates over this map for each event to determine if
-    /// the event should be handled. This is O(n) where n is the number of
-    /// watched paths, which is acceptable for typical usage (1-10 paths).
-    /// For watching hundreds of paths, consider using a radix trie for
-    /// O(depth) lookups.
     recursive_info: HashMap<PathBuf, bool>,
-    /// Last event observed by the callback, used to resume after watch changes.
     latest_event_id: Arc<AtomicU64>,
 }
 
@@ -141,7 +84,6 @@ impl fmt::Debug for FsEventWatcher {
 // other threads.
 unsafe impl Send for FsEventWatcher {}
 
-// It's Sync because all methods that change the mutable state use `&mut self`.
 unsafe impl Sync for FsEventWatcher {}
 
 fn translate_flags(flags: StreamFlags, precise: bool) -> Vec<Event> {
@@ -154,17 +96,10 @@ fn translate_flags(flags: StreamFlags, precise: bool) -> Vec<Event> {
     // callback will be invoked with an event where the HistoryDone flag is set.
     // The client should ignore the path supplied in this callback.»
     // — https://www.mbsplugins.eu/FSEventsNextEvent.shtml
-    //
-    // As a result, we just stop processing here and return an empty vec, which
-    // will ignore this completely and not emit any Events whatsoever.
     if flags.contains(StreamFlags::HISTORY_DONE) {
         return evs;
     }
 
-    // FSEvents provides two possible hints as to why events were dropped,
-    // however documentation on what those mean is scant, so we just pass them
-    // through in the info attr field. The intent is clear enough, and the
-    // additional information is provided if the user wants it.
     if flags.contains(StreamFlags::MUST_SCAN_SUBDIRS) {
         let e = Event::new(EventKind::Other).set_flag(Flag::Rescan);
         evs.push(if flags.contains(StreamFlags::USER_DROPPED) {
@@ -176,16 +111,11 @@ fn translate_flags(flags: StreamFlags, precise: bool) -> Vec<Event> {
         });
     }
 
-    // In imprecise mode, let's not even bother parsing the kind of the event
-    // except for the above very special events.
     if !precise {
         evs.push(Event::new(EventKind::Any));
         return evs;
     }
 
-    // This is most likely a rename or a removal. We assume rename but may want
-    // to figure out if it was a removal some way later (TODO). To denote the
-    // special nature of the event, we add an info string.
     if flags.contains(StreamFlags::ROOT_CHANGED) {
         evs.push(
             Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
@@ -193,12 +123,10 @@ fn translate_flags(flags: StreamFlags, precise: bool) -> Vec<Event> {
         );
     }
 
-    // A path was mounted at the event path; we treat that as a create.
     if flags.contains(StreamFlags::MOUNT) {
         evs.push(Event::new(EventKind::Create(CreateKind::Other)).set_info("mount"));
     }
 
-    // A path was unmounted at the event path; we treat that as a remove.
     if flags.contains(StreamFlags::UNMOUNT) {
         evs.push(Event::new(EventKind::Remove(RemoveKind::Other)).set_info("mount"));
     }
@@ -249,9 +177,6 @@ fn translate_flags(flags: StreamFlags, precise: bool) -> Vec<Event> {
         ))));
     }
 
-    // This is only described as "metadata changed", but it may be that it's
-    // only emitted for some more precise subset of events... if so, will need
-    // amending, but for now we have an Any-shaped bucket to put it in.
     if flags.contains(StreamFlags::INODE_META_MOD) {
         evs.push(Event::new(EventKind::Modify(ModifyKind::Metadata(
             MetadataKind::Any,
@@ -277,8 +202,6 @@ fn translate_flags(flags: StreamFlags, precise: bool) -> Vec<Event> {
         ))));
     }
 
-    // This is specifically described as a data change, which we take to mean
-    // is a content change.
     if flags.contains(StreamFlags::ITEM_MODIFIED) {
         evs.push(Event::new(EventKind::Modify(ModifyKind::Data(
             DataChange::Content,
@@ -321,8 +244,6 @@ impl Drop for StreamOwner {
     }
 }
 
-// Free the context when the stream created by `FSEventStreamCreate` is
-// released.
 extern "C" fn release_context(info: *const libc::c_void) {
     // Safety:
     // - The [documentation] for `FSEventStreamContext` states that `release` is
@@ -338,11 +259,9 @@ extern "C" fn release_context(info: *const libc::c_void) {
 }
 
 unsafe extern "C" {
-    /// Indicates whether the run loop is waiting for an event.
     safe fn CFRunLoopIsWaiting(runloop: cf::CFRunLoopRef) -> cf::Boolean;
 }
 
-// CoreFoundation false value
 const FALSE: Boolean = 0x0;
 
 impl FsEventWatcher {
@@ -415,7 +334,6 @@ impl FsEventWatcher {
                 cf::CFRunLoopStop(runloop);
             }
 
-            // Wait for the thread to shut down.
             let _ = thread_handle.join();
             let latest_event_id = self.latest_event_id.load(Ordering::Acquire);
             if latest_event_id != 0 {
@@ -459,8 +377,6 @@ impl FsEventWatcher {
         }
     }
 
-    // https://github.com/thibaudgg/rb-fsevent/blob/master/ext/fsevent_watch/main.c
-    //
     fn append_path(&mut self, path: &Path, recursive_mode: RecursiveMode) -> Result<()> {
         let canonical_path = path.to_path_buf().canonicalize()?;
         let str_path = canonical_path
@@ -471,8 +387,6 @@ impl FsEventWatcher {
             let mut err: cf::CFErrorRef = ptr::null_mut();
             let cf_path = cf::str_path_to_cfstring_ref(str_path, &mut err);
             if cf_path.is_null() {
-                // Most likely the directory was deleted, or permissions changed,
-                // while the above code was running.
                 cf::CFRelease(err as cf::CFRef);
                 return Err(Error::path_not_found().add_path(path.into()));
             }
@@ -486,12 +400,8 @@ impl FsEventWatcher {
 
     fn run(&mut self) -> Result<()> {
         if unsafe { cf::CFArrayGetCount(self.paths) } == 0 {
-            // TODO: Reconstruct and add paths to error
             return Err(Error::path_not_found());
         }
-        // Associate the stream context with our callback. FSEvents owns it once
-        // stream creation succeeds, and `StreamOwner` releases the stream on
-        // every thread startup and shutdown path.
         let stream_context_info = Box::into_raw(Box::new(StreamContextInfo {
             event_handler: self.event_handler.clone(),
             recursive_info: self.recursive_info.clone(),
@@ -524,7 +434,6 @@ impl FsEventWatcher {
             return Err(Error::generic("FSEventStreamCreate failed"));
         }
 
-        // Wrapper to help send CFRef types across threads.
         struct CFSendWrapper(cf::CFRef);
 
         // Safety:
@@ -534,7 +443,6 @@ impl FsEventWatcher {
 
         let stream = StreamOwner(stream);
 
-        // channel to pass runloop around
         let (rl_tx, rl_rx) = std::sync::mpsc::channel::<Result<CFSendWrapper>>();
 
         let thread_handle = thread::Builder::new()
@@ -555,8 +463,6 @@ impl FsEventWatcher {
                         return;
                     }
 
-                    // the calling to CFRunLoopRun will be terminated by CFRunLoopStop call in
-                    // drop()
                     if rl_tx.send(Ok(CFSendWrapper(cur_runloop))).is_err() {
                         fs::FSEventStreamStop(stream_ref);
                         return;
@@ -566,7 +472,6 @@ impl FsEventWatcher {
                     fs::FSEventStreamStop(stream_ref);
                 }
             })?;
-        // block until runloop has been sent
         let runloop = match rl_rx.recv() {
             Ok(Ok(runloop)) => runloop,
             Ok(Err(error)) => {
@@ -591,11 +496,10 @@ impl FsEventWatcher {
 extern "C" fn callback(
     stream_ref: fs::FSEventStreamRef,
     info: *mut libc::c_void,
-    num_events: libc::size_t,       // size_t numEvents
-    event_paths: *mut libc::c_void, // void *eventPaths
-    event_flags: *const fs::FSEventStreamEventFlags, /* const FSEventStreamEventFlags
-                                     * eventFlags[] */
-    event_ids: *const fs::FSEventStreamEventId, // const FSEventStreamEventId eventIds[]
+    num_events: libc::size_t,
+    event_paths: *mut libc::c_void,
+    event_flags: *const fs::FSEventStreamEventFlags,
+    event_ids: *const fs::FSEventStreamEventId,
 ) {
     unsafe {
         callback_impl(
@@ -609,20 +513,13 @@ extern "C" fn callback(
     }
 }
 
-/// Implementation of the FSEvents callback.
-///
-/// # Safety
-///
-/// This function is called from C code and must not panic, as unwinding across
-/// FFI boundaries is undefined behavior. All error conditions are handled
-/// gracefully by skipping malformed events.
 unsafe fn callback_impl(
     _stream_ref: fs::FSEventStreamRef,
     info: *mut libc::c_void,
-    num_events: libc::size_t,                        // size_t numEvents
-    event_paths: *mut libc::c_void,                  // void *eventPaths
-    event_flags: *const fs::FSEventStreamEventFlags, // const FSEventStreamEventFlags eventFlags[]
-    event_ids: *const fs::FSEventStreamEventId,      // const FSEventStreamEventId eventIds[]
+    num_events: libc::size_t,
+    event_paths: *mut libc::c_void,
+    event_flags: *const fs::FSEventStreamEventFlags,
+    event_ids: *const fs::FSEventStreamEventId,
 ) {
     let event_paths = event_paths as *const *const libc::c_char;
     let info = info as *const StreamContextInfo;
@@ -639,14 +536,8 @@ unsafe fn callback_impl(
         let path = PathBuf::from(OsStr::from_bytes(raw_path.to_bytes()));
 
         let flag = unsafe { *event_flags.add(p) };
-        // Use from_bits_truncate to handle unknown flags gracefully instead of
-        // panicking. Unknown flags are ignored, which is safe as they represent
-        // future FSEvents features.
         let flag = StreamFlags::from_bits_truncate(flag);
 
-        // Note: This is O(n) where n is the number of watched paths.
-        // For typical usage (1-10 paths), this is acceptable.
-        // For hundreds of paths, consider using a radix trie.
         let mut handle_event = false;
         for (p, r) in unsafe { &(*info).recursive_info } {
             if path.starts_with(p) {
@@ -667,7 +558,6 @@ unsafe fn callback_impl(
         }
 
         for ev in translate_flags(flag, true).into_iter() {
-            // TODO: precise
             let ev = ev.add_path(path.clone());
             let mut event_handler = event_handler
                 .lock()
@@ -678,7 +568,6 @@ unsafe fn callback_impl(
 }
 
 impl Watcher for FsEventWatcher {
-    /// Create a new watcher.
     fn new<F: EventHandler>(event_handler: F, _config: Config) -> Result<Self> {
         Self::from_event_handler(Arc::new(Mutex::new(event_handler)))
     }
@@ -735,8 +624,6 @@ fn test_fsevent_watches_multiple_paths() {
 
     let first_file = first.join("first.txt");
     let second_file = second.join("second.txt");
-    // Create an event immediately before adding a second path. Restarting the
-    // stream must replay this event from the previous watermark.
     std::fs::write(&first_file, b"first").unwrap();
     watcher.watch(&second, RecursiveMode::Recursive).unwrap();
     std::fs::write(&second_file, b"second").unwrap();
@@ -771,23 +658,12 @@ fn test_fsevent_watches_multiple_paths() {
     panic!("remaining path stopped emitting events after unwatching the first path");
 }
 
-/// A temporary RAM disk volume for testing FSEvents on non-root filesystems.
-///
-/// Creates a 10MB APFS-formatted RAM disk that is automatically ejected when
-/// dropped. The disk identifier (e.g., `/dev/disk5`) is stored to ensure
-/// reliable cleanup even if the volume path becomes unavailable.
-///
-/// Returns `None` if creation fails (e.g., due to permission issues with
-/// `hdiutil`).
 #[cfg(test)]
 struct TestVolume {
-    /// The mounted volume path (e.g., `/Volumes/TurboXXXXXX`)
     path: PathBuf,
-    /// The disk identifier (e.g., `/dev/disk5`) for guaranteed cleanup
     disk: String,
 }
 
-/// RAM disk size: 20480 sectors * 512 bytes = 10MB
 #[cfg(test)]
 const TEST_RAMDISK_SECTORS: u32 = 20480;
 
@@ -801,7 +677,6 @@ impl TestVolume {
         let temp = TempDir::with_prefix("Turbo").ok()?;
         let name = temp.path().file_name()?.to_str()?;
 
-        // Create RAM disk
         let output = Command::new("hdiutil")
             .args([
                 "attach",
@@ -817,14 +692,12 @@ impl TestVolume {
 
         let disk = String::from_utf8_lossy(&output.stdout).trim().to_string();
 
-        // Format the disk - if this fails, we need to detach the disk we created
         let status = Command::new("diskutil")
             .args(["erasevolume", "APFS", name, &disk])
             .status()
             .ok()?;
 
         if !status.success() {
-            // Try to detach the disk if formatting failed
             let _ = Command::new("hdiutil")
                 .args(["detach", "-force", &disk])
                 .status();
@@ -835,7 +708,6 @@ impl TestVolume {
         if path.exists() {
             Some(Self { path, disk })
         } else {
-            // Volume doesn't exist - clean up the disk
             let _ = Command::new("hdiutil")
                 .args(["detach", "-force", &disk])
                 .status();
@@ -853,28 +725,20 @@ impl Drop for TestVolume {
     fn drop(&mut self) {
         use std::process::Command;
 
-        // Best effort cleanup - try eject first (cleaner), then force detach
-        // Use to_string_lossy() to avoid panic on non-UTF8 paths in Drop
         let _ = Command::new("diskutil")
             .args(["eject", &self.path.to_string_lossy()])
             .status();
 
-        // Force detach by disk identifier as fallback - this always works
         let _ = Command::new("hdiutil")
             .args(["detach", "-force", &self.disk])
             .status();
     }
 }
 
-/// Test that file paths are reported correctly on non-root volumes.
-///
-/// This creates a temporary RAM disk to ensure we're testing on a non-root
-/// volume to ensure the absolute-path stream reports the mounted path.
 #[test]
 fn test_fsevent_reports_correct_absolute_paths() {
     use std::time::{Duration, Instant};
 
-    // Create a RAM disk to guarantee we're testing on a non-root volume
     let volume = match TestVolume::new() {
         Some(v) => v,
         None => {
@@ -895,19 +759,18 @@ fn test_fsevent_reports_correct_absolute_paths() {
         .watch(volume.path(), RecursiveMode::Recursive)
         .unwrap();
 
-    thread::sleep(Duration::from_millis(1000)); // FSEvents init time
+    thread::sleep(Duration::from_millis(1000));
 
     let test_file = volume.path().join("test_file.txt");
     std::fs::write(&test_file, b"test").unwrap();
 
-    // Wait for event with correct path
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut received = Vec::new();
     while Instant::now() < deadline {
         if let Ok(Ok(event)) = rx.recv_timeout(Duration::from_millis(100)) {
             received.extend(event.paths.clone());
             if event.paths.contains(&test_file) {
-                return; // Success
+                return;
             }
         }
     }

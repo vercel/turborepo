@@ -1,33 +1,3 @@
-//! Bound dependencies: [`Graph::bound_patch`].
-//!
-//! A language's cross-file binding (for JS / TS:
-//! `turborepo_trace_lang_js::xfile`) finds that a value a file reads or loads
-//! is supplied by another file: a caller passes the path, or the
-//! key that selects it from a table. The dependency then belongs to the
-//! supplier, and the record or the over-approximating edges on the file that
-//! contains the site are no longer needed. No shard can hold this: the callers
-//! of a function are in every shard. Like the per-test working directories
-//! ([`super::cwd`]) it is derived from the composed graph, as a [`Patch`]:
-//!
-//! | Bound dependency of a supplier | Added to the supplier |
-//! |---|---|
-//! | a path from the repository root | what a reference to it resolves to (as in [`super::cwd`]): an edge, a config input, or a probe when it is missing; module candidates for a module load |
-//! | something below a directory | the files below it and a `**` membership (reads); an open record (module loads) |
-//! | a module specifier of the site's file | edges to what the site's file resolves that specifier to (its stored edges); relative specifiers are resolved against the site's directory |
-//! | relative to the working directory | a `cwd_dependent` record |
-//! | a module relative to the working directory, evaluated for the tests' working directories | a `cwd_dependent` record that is entry-resolved ([`super::cwd`]): it counts for entries without a known working directory only |
-//! | unknown | an open record with the origin of the unknown part |
-//!
-//! A closed site with a parameter-origin record loses that record. A closed
-//! *resolved* site (its stored references already cover every value, such as
-//! every value of a lookup table) loses the edges the bound dependencies
-//! replace: the edges of the site itself and of references inside a closed
-//! table's literal, for the listed specifiers, to targets that the file does
-//! not also reach in another way.
-//!
-//! "Exists" is decided against the snapshot's walked-file list, so the patch is
-//! a function of the composed graph and the bound dependencies.
-
 use std::collections::{HashMap, HashSet};
 
 use turborepo_trace_core::{Phase, RefFlags, RefKind, UncertaintyKind};
@@ -131,8 +101,6 @@ fn is_module_kind(k: RefKind) -> bool {
     )
 }
 
-/// Where replaced edges are: at a site (its span), or inside a table literal
-/// (its span), with the specifiers that are replaced.
 type Rule<'a> = (Option<[u32; 2]>, [u32; 2], &'a [String]);
 
 fn loads_module(k: q::RefKind) -> bool {
@@ -147,9 +115,6 @@ fn loads_module(k: q::RefKind) -> bool {
     )
 }
 
-/// The import specifier a framework alias edge rewrites (`jest:moduleNameMapper
-/// <spec> -> <request>`, see `fw::alias_edges`): such an edge belongs to every
-/// reference of the file with that specifier.
 fn aliased_spec(label: &str) -> Option<&str> {
     let (left, rewritten) = label.split_once(" -> ")?;
     if rewritten.contains(" -> ") {
@@ -163,24 +128,15 @@ fn dir_of(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(d, _)| d)
 }
 
-/// The module edges of a file, by the specifier each names: what a bound
-/// dependency on a specifier resolves to at that file. Built once per file,
-/// because a call site per line would otherwise scan its edges again.
 struct ModuleEdges<'a> {
-    /// Sorted, without repeats (a file may name one specifier many times). A
-    /// specifier present with no node is one the file names but does not
-    /// resolve outside the graph (a builtin, an external).
     by_spec: HashMap<&'a str, Vec<Option<NodeId>>>,
 }
 
 impl<'a> ModuleEdges<'a> {
-    /// The module edges of a site's file `n`, where an alias edge names its
-    /// specifier only without a span.
     fn for_site(g: &'a Graph, n: NodeId) -> Self {
         Self::of(g, n, true)
     }
 
-    /// The module edges of a supplier `n`, read as it lists them itself.
     fn for_supplier(g: &'a Graph, n: NodeId) -> Self {
         Self::of(g, n, false)
     }
@@ -216,19 +172,11 @@ impl<'a> ModuleEdges<'a> {
     }
 }
 
-/// Whether a node reaches a file with a `cwd_dependent` record (itself
-/// included), answered for the nodes that are asked about: a search of the
-/// node's closure, which stops at the first such file. The nodes of a search
-/// that found none reach none either and are kept, so the searches together
-/// visit each node once. (The set of all nodes that reach such a file takes the
-/// reverse of every edge; a patch asks about the modules it binds.)
 struct CwdReach<'g> {
     g: &'g Graph,
     cwd_kind: usize,
-    /// Nodes known to reach a record, and known not to.
     yes: NodeSet,
     no: NodeSet,
-    /// Scratch of one search.
     seen: NodeSet,
 }
 
@@ -247,7 +195,6 @@ impl<'g> CwdReach<'g> {
         }
     }
 
-    /// Whether the file of node `x` has a `cwd_dependent` record.
     fn record(&self, x: u32) -> bool {
         let node = &self.g.nodes[x as usize];
         node.shard != NONE
@@ -277,8 +224,6 @@ impl<'g> CwdReach<'g> {
                 break;
             }
             for &y in self.g.fwd.neighbors(NodeId(x)).0 {
-                // A node known to reach none adds nothing; one known to reach one is
-                // found when it is popped.
                 if !self.no.contains(NodeId(y)) && self.seen.insert(NodeId(y)) {
                     visited.push(y);
                     stack.push(y);
@@ -287,7 +232,6 @@ impl<'g> CwdReach<'g> {
         }
         for x in &visited {
             self.seen.remove(NodeId(*x));
-            // A finished search without a record: none of its nodes reaches one.
             if !found {
                 self.no.insert(NodeId(*x));
             }
@@ -318,13 +262,9 @@ impl Graph {
             None => Vec::new(),
         };
         let has_walked = walked_buf.is_some();
-        // Module loads that reach files the supplier did not reach before: per-test
-        // resolutions of working-directory-relative references ([`super::cwd`]) were
-        // computed without them.
         let mut cwd_reach = CwdReach::new(self);
         let mut reach_of: HashMap<u32, NodeSet> = HashMap::new();
         let mut seen: HashSet<(u32, u32, u8)> = HashSet::new();
-        // The edges of a site's file and of a supplier, by specifier.
         let mut site_edges: HashMap<u32, ModuleEdges<'_>> = HashMap::new();
         let mut supplier_edges: HashMap<u32, ModuleEdges<'_>> = HashMap::new();
         for d in deps {
@@ -371,7 +311,6 @@ impl Graph {
                     String::new()
                 }
             );
-            // A repository path as a reference of the supplier.
             let resolve = |patch: &mut Patch,
                            seen: &mut HashSet<(u32, u32, u8)>,
                            kind: RefKind,
@@ -418,7 +357,6 @@ impl Graph {
                     ),
                 },
                 BoundTarget::Below(dir) if !is_module_kind(d.kind) => {
-                    // Reading something below a directory: every file below it.
                     if resolve(&mut patch, &mut seen, RefKind::FsRead, dir).is_none() {
                         open(
                             &mut patch,
@@ -444,7 +382,6 @@ impl Graph {
                     &format!("`{p}` relative to the working directory"),
                 ),
                 BoundTarget::Spec(s) => {
-                    // What the site's file resolves the specifier to.
                     let mut found = false;
                     let edges = site_edges
                         .entry(d.sink.0)
@@ -458,8 +395,6 @@ impl Graph {
                             }
                         }
                     }
-                    // A specifier the supplier itself lists (a module string of a route
-                    // table): its own references already are the dependency.
                     if !found
                         && !(s.starts_with("./") || s.starts_with("../"))
                         && supplier_edges
@@ -519,9 +454,6 @@ impl Graph {
                     open(&mut patch, &mut stats, kind, *origin, detail);
                 }
             }
-            // Loaded modules the supplier did not reach before, that reach a
-            // working-directory-relative reference: its per-test resolution does not cover
-            // the supplier's tests.
             if is_module_kind(d.kind) && !targets.is_empty() {
                 let reaching: Vec<u32> = targets
                     .iter()
@@ -544,8 +476,6 @@ impl Graph {
                 }
             }
         }
-        // Closed sites: drop the parameter-origin record, keeping records of other
-        // origins at the same place.
         let comp = crate::convert::query_unc_kind(
             crate::convert::UNCERTAINTY_KINDS
                 .iter()
@@ -576,8 +506,6 @@ impl Graph {
             }
             stats.dropped += 1;
         }
-        // Closed resolved sites and tables: cut the edges the bound dependencies
-        // replace.
         let mut by_node: HashMap<u32, Vec<Rule<'_>>> = HashMap::new();
         for c in closed.iter().filter(|c| !c.open) {
             by_node
@@ -586,7 +514,6 @@ impl Graph {
                 .push((Some(c.site), [0, 0], &c.specs));
         }
         for t in tables {
-            // Only together with a closed site of the same file.
             if let Some(v) = by_node.get_mut(&t.node.0) {
                 v.push((None, t.at, &t.specs));
             }
@@ -603,18 +530,13 @@ impl Graph {
                             Some(s) => span.start == s[0] && span.end == s[1],
                             None => span.start >= within[0] && span.end <= within[1],
                         };
-                        // Alternatives of one reference are joined with ` | `.
                         place && spec.split(" | ").all(|x| specs.iter().any(|s| s == x))
                     })
             };
-            // Specifiers the file also names in a reference that stays: their alias edges
-            // stay too.
             let mut kept_specs: HashSet<&str> = HashSet::new();
             let mut replaced_specs: HashSet<&str> = HashSet::new();
             for e in self.out_edges(n) {
                 if let (Some(_), Some(spec)) = (e.span, e.specifier) {
-                    // Only a module load that stays keeps its specifier's alias edges (the
-                    // manifest a site consulted to resolve a bare specifier does not).
                     let set = if replaced(&e) {
                         &mut replaced_specs
                     } else if loads_module(e.attr.kind()) {
@@ -631,7 +553,6 @@ impl Graph {
                         .and_then(aliased_spec)
                         .is_some_and(|s| replaced_specs.contains(s) && !kept_specs.contains(s))
             };
-            // A target is cut only when every edge to it is replaced.
             let mut keep: HashSet<u32> = HashSet::new();
             let mut cut: Vec<u32> = Vec::new();
             for e in self.out_edges(n) {
@@ -682,7 +603,6 @@ impl Graph {
         out
     }
 
-    /// The nodes `from` reaches.
     fn closure_of(&self, from: NodeId) -> NodeSet {
         let mut set = NodeSet::new(self.nodes.len() as u32);
         let mut stack = vec![from.0];

@@ -1,23 +1,3 @@
-//! Differential test for the four functions that decide a task's input files.
-//!
-//! `SCM::get_input_file_hashes` sends a request to one of four functions. Three
-//! ask Git, picked by whether the task lists `inputs` and whether it keeps the
-//! package's default files. The fourth walks the filesystem, and runs when
-//! there is no Git at all and again when a Git path fails.
-//!
-//! The walk knows what ignore rules hide, not what Git tracks. A `SourceView`
-//! therefore needs a third answer beside a package's default files and a
-//! tracked file's known hash, namely whether a path is tracked. Everything the
-//! two views can both answer must produce identical maps. The one answer only
-//! the Git view has is recorded in
-//! `tracked_file_that_git_ignores_is_the_one_recorded_difference`.
-//!
-//! The repositories here carry tracked, untracked, ignored and symlinked files,
-//! a tracked file that `.gitignore` also matches, a dirty tracked file, tasks
-//! with and without `inputs`, and package counts either side of the threshold
-//! that switches the Git path from per-package commands to one repository
-//! index.
-
 #![cfg(unix)]
 
 use turbopath::{
@@ -29,25 +9,16 @@ use crate::{FileHashMode, GitHashes, RepoGitIndex, SCM, test_utils};
 
 const PACKAGE: &str = "packages/a";
 
-/// Below this many packages `SCM::build_repo_index` returns `None` and every
-/// package runs its own Git commands.
 const REPO_INDEX_THRESHOLD: usize = 16;
 
-/// The fixture's tracked file that `.gitignore` also matches. Its presence in a
-/// default file set is the one fact a filesystem walk cannot recover.
 const GIT_ONLY: &str = "tracked-ignored.txt";
 
 #[derive(Clone, Copy, Debug)]
 enum Backend {
-    /// One repository index, built eagerly so the package count plays no part.
     Index,
-    /// No index, so each package runs `git ls-tree` and `git status`.
     PerPackageGit,
-    /// The repository index production asks for at this package count.
     Production,
-    /// No Git at all.
     Manual,
-    /// Git, forced to fail so every Git path moves to the walk mid-run.
     Fallback,
 }
 
@@ -60,7 +31,6 @@ const BACKENDS: [Backend; 5] = [
 ];
 
 impl Backend {
-    /// Whether the walk answers, and so whether [`GIT_ONLY`] can be selected.
     fn reads_the_walk(self) -> bool {
         matches!(self, Backend::Manual | Backend::Fallback)
     }
@@ -68,24 +38,23 @@ impl Backend {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Selection {
-    /// No `inputs`, so the package's default files.
     Default,
-    /// `inputs` without `$TURBO_DEFAULT$`.
     InputsOnly,
-    /// `inputs` with `$TURBO_DEFAULT$`.
     InputsAndDefaults,
-    /// The exact selection an authored input overriding a derived exclusion
-    /// uses, through `get_explicit_input_file_hashes`.
+    InputsAndDefaultsExcludedDirectory,
+    InputsAndDefaultsExcludedSiblingLiteral,
     Exact,
     NamedTrackedIgnored,
     NamedIgnored,
     NamedUntracked,
 }
 
-const SELECTIONS: [Selection; 7] = [
+const SELECTIONS: [Selection; 9] = [
     Selection::Default,
     Selection::InputsOnly,
     Selection::InputsAndDefaults,
+    Selection::InputsAndDefaultsExcludedDirectory,
+    Selection::InputsAndDefaultsExcludedSiblingLiteral,
     Selection::Exact,
     Selection::NamedTrackedIgnored,
     Selection::NamedIgnored,
@@ -97,6 +66,10 @@ impl Selection {
         match self {
             Selection::Default => &[],
             Selection::InputsOnly | Selection::InputsAndDefaults => &["src/**"],
+            Selection::InputsAndDefaultsExcludedDirectory => &["src/**", "!src"],
+            Selection::InputsAndDefaultsExcludedSiblingLiteral => {
+                &["../p1/src/index.ts", "!../p1/src/index.ts"]
+            }
             Selection::Exact => &["src/tracked.ts"],
             Selection::NamedTrackedIgnored => &["tracked-ignored.txt"],
             Selection::NamedIgnored => &["ignored.log"],
@@ -105,21 +78,39 @@ impl Selection {
     }
 
     fn include_default_files(self) -> bool {
-        matches!(self, Selection::InputsAndDefaults)
+        matches!(
+            self,
+            Selection::InputsAndDefaults
+                | Selection::InputsAndDefaultsExcludedDirectory
+                | Selection::InputsAndDefaultsExcludedSiblingLiteral
+        )
     }
 
-    /// The package's default files are selected, so the file set covers paths
-    /// the task never names. Those are the selections whose result depends on
-    /// whether a path is tracked.
     fn selects_default_files(self) -> bool {
-        matches!(self, Selection::Default | Selection::InputsAndDefaults)
+        matches!(
+            self,
+            Selection::Default
+                | Selection::InputsAndDefaults
+                | Selection::InputsAndDefaultsExcludedDirectory
+                | Selection::InputsAndDefaultsExcludedSiblingLiteral
+        )
     }
 
-    /// The package-relative files each backend must hash, written out rather
-    /// than derived from a backend, so a wrong selection fails here.
     fn expected(self) -> &'static [&'static str] {
         match self {
             Selection::Default | Selection::InputsAndDefaults => &[
+                "linked.txt",
+                "package.json",
+                "src/dirty.ts",
+                "src/tracked.ts",
+                "src/untracked-link.ts",
+                "src/untracked.ts",
+                GIT_ONLY,
+            ],
+            Selection::InputsAndDefaultsExcludedDirectory => {
+                &["linked.txt", "package.json", GIT_ONLY]
+            }
+            Selection::InputsAndDefaultsExcludedSiblingLiteral => &[
                 "linked.txt",
                 "package.json",
                 "src/dirty.ts",
@@ -146,14 +137,9 @@ impl Selection {
 struct Entry {
     path: &'static str,
     body: &'static str,
-    /// Committed, and force-added when `ignored` also hides it.
     tracked: bool,
-    /// `body` is a link target rather than file contents.
     link: bool,
-    /// Replacement contents written after the commit so a tracked entry starts
-    /// dirty in the working tree.
     dirty_body: Option<&'static str>,
-    /// Listed in `.gitignore`.
     ignored: bool,
 }
 
@@ -313,11 +299,6 @@ impl Fixture {
             let _ = git.git_attrs();
             git.set_bin(self.root.join_component("missing-git"));
             if !selection.selects_default_files() {
-                // Explicit-only selections hash matched files in-process
-                // without spawning `git.bin`. Moving `git.root` outside the
-                // package forces `get_package_file_hashes_from_inputs` to fail
-                // on `self.root.anchor(&full_pkg_path)` and fall back to manual
-                // hashing mid-run.
                 git.set_root(self.root.join_component("not-a-parent"));
             }
         }
@@ -326,7 +307,7 @@ impl Fixture {
 
     fn index(&self, scm: &SCM, backend: Backend) -> Option<RepoGitIndex> {
         match backend {
-            Backend::Index => scm.build_repo_index_eager(),
+            Backend::Index => scm.build_repo_index(REPO_INDEX_THRESHOLD),
             Backend::Production => scm.build_repo_index(self.packages),
             Backend::PerPackageGit | Backend::Manual | Backend::Fallback => None,
         }
@@ -335,15 +316,14 @@ impl Fixture {
     fn hashes(&self, backend: Backend, selection: Selection) -> GitHashes {
         let scm = self.scm(backend, selection);
         let index = self.index(&scm, backend);
-        let package = AnchoredSystemPathBuf::from_raw(PACKAGE).unwrap();
+        let scm = match index {
+            Some(index) => scm.with_repo_index(std::sync::Arc::new(index)),
+            None => scm,
+        };
+        let package = AnchoredSystemPathBuf::try_from(PACKAGE).unwrap();
         if selection == Selection::Exact {
             return scm
-                .get_explicit_input_file_hashes(
-                    &self.root,
-                    &package,
-                    selection.inputs(),
-                    index.as_ref(),
-                )
+                .get_explicit_input_file_hashes(&self.root, &package, selection.inputs())
                 .unwrap();
         }
         scm.get_package_file_hashes(
@@ -352,7 +332,6 @@ impl Fixture {
             selection.inputs(),
             selection.include_default_files(),
             None,
-            index.as_ref(),
         )
         .unwrap()
     }
@@ -362,9 +341,6 @@ impl Fixture {
             .join_unix_path(RelativeUnixPathBuf::new(format!("{PACKAGE}/{key}").as_str()).unwrap())
     }
 
-    /// Replaces one selected file with different contents, so a selection that
-    /// covers it has to report a new value. A symlink becomes a regular file,
-    /// which leaves the file it pointed at alone.
     fn mutate(&self, key: &str) {
         let path = self.at(key);
         if path
@@ -410,8 +386,6 @@ fn sorted(paths: impl IntoIterator<Item = &'static str>) -> Vec<String> {
     paths
 }
 
-/// The file-hash component of a task's key, computed the way
-/// `turborepo-task-hash` computes it. Sorted by path, hashed as one message.
 fn task_key(hashes: &GitHashes) -> String {
     let mut files: Vec<_> = hashes
         .iter()
@@ -462,25 +436,6 @@ fn every_backend_selects_the_same_files() {
     }
 }
 
-/// The one question the walk cannot answer, with the fixture that shows it and
-/// what the migration has to provide.
-///
-/// `tracked-ignored.txt` is committed with `git add -f`, so Git tracks it while
-/// `.gitignore` matches it. A default file set has to contain it, because its
-/// contents reach the task's cache key. The Git view reports it and the walk
-/// reports only what the ignore rules hide, so the two disagree on exactly this
-/// path, and only under default files.
-///
-/// `SourceView` is missing `is_tracked`. The Git-backed view answers it from
-/// the index. A walk-backed view cannot, so it answers "not tracked" for every
-/// path, which is the fallback this test pins. That answer is wrong here even
-/// when Git is reachable, and the mid-run fallback shows it, because a failed
-/// Git path still knows its Git root and the file's attributes and yet selects
-/// the same files as the walk with no Git at all. The migration has to supply
-/// `is_tracked` to whichever view the fallback builds, from the Git root it
-/// already carries, and give the no-Git view a documented answer for a path it
-/// cannot ask about. An `inputs` entry that names the file is selected by all
-/// four paths already, so the mismatch is confined to default files.
 #[test]
 fn tracked_file_that_git_ignores_is_the_one_recorded_difference() {
     let fixture = Fixture::new(3);
@@ -521,10 +476,6 @@ fn tracked_file_that_git_ignores_is_the_one_recorded_difference() {
 
 #[test]
 fn mutating_a_selected_input_changes_the_task_key() {
-    // The larger repository runs the default selection only. The package count
-    // changes which Git path answers, not which files a task selects, and
-    // `package_count_picks_the_repo_index_without_changing_the_selection`
-    // holds that for every selection.
     for (packages, selections) in [(3usize, &SELECTIONS[..]), (17, &SELECTIONS[..1])] {
         let fixture = Fixture::new(packages);
         for &selection in selections {

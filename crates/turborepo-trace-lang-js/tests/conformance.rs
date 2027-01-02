@@ -1,8 +1,3 @@
-//! The plugin-testkit conformance suite for plain JS (`.js`, JSX heuristic on).
-//! `conformance_ts.rs` and `conformance_tsx.rs` run it for the other
-//! dialects.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

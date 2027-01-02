@@ -24,7 +24,6 @@ fn rejects_compromised_emudhra_intermediates_with_trusted_roots()
             .clone(),
     )
     .build()?;
-    // Keep validation inside the captured certificates' validity windows.
     let now = UnixTime::since_unix_epoch(Duration::from_secs(1_792_497_600));
     for (host, pem) in [
         (

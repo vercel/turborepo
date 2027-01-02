@@ -3,7 +3,7 @@ import { execSync } from "node:child_process";
 import picocolors from "picocolors";
 import { input } from "@inquirer/prompts";
 import { getWorkspaceDetails, type Project } from "@turbo/workspaces";
-import { logger } from "@turbo/utils";
+import * as logger from "@turbo/utils/logger";
 import { checkGitStatus } from "../../utils/check-git-status";
 import { directoryInfo } from "../../utils/directory-info";
 import { Runner } from "../../runner/runner";
@@ -44,21 +44,10 @@ function endMigration({
   return process.exit(1);
 }
 
-/**
-Migration is done in 4 steps:
-  -- gather information
-  1. find the version (x) of turbo to migrate from (if not specified)
-  2. find the version (y) of turbo to migrate to (if not specified)
-  3. determine which codemods need to be run to move from version x to version y
-  -- action
-  4. execute the codemods (serially, and in order)
-  5. update the turbo version (optionally)
-**/
 export async function migrate(
   directory: MigrateCommandArgument,
   options: MigrateCommandOptions
 ) {
-  // check git status
   if (!options.dryRun) {
     checkGitStatus({ directory, force: options.force });
   }

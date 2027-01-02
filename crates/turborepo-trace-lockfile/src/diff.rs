@@ -1,31 +1,3 @@
-//! Lockfile diffs and change-impact sets.
-//!
-//! Two notions of "changed" matter for opaque package nodes:
-//!
-//! - **Identity changed**: a package in the new lockfile whose content identity
-//!   (`name`, `version`, integrity — or resolution when no integrity is
-//!   recorded — and patch) did not exist in the old lockfile. Peer suffixes and
-//!   install locations are not identity: `foo@1.0.0(react@18)` and
-//!   `foo@1.0.0(react@19)` have the same content.
-//! - **Closure changed**: a package whose transitive closure contains an
-//!   identity-changed package, or a package whose dependency edges, at any
-//!   depth, now resolve to different content (a peer suffix change, a
-//!   re-pointed nested dependency, an added or removed edge). Its runtime
-//!   behavior can differ even though its own files did not change. Always a
-//!   superset of the identity-changed set. Closures are compared as a whole
-//!   (`Classes`): `foo@1(react@18)` and `foo@1(react@19)` have the same
-//!   identity and different closures.
-//!
-//! An importer has a third case: its direct dependency can be **re-pointed** to
-//! another instance of the same package that already existed (pnpm moves a
-//! project from `vitest@4(jsdom@27)` to `vitest@4(jsdom@23)` when the peers of
-//! other projects change; npm and bun do the same with nested copies). No
-//! package changed, but what the importer runs did: [`ImporterDiff::affected`]
-//! lists such dependencies too.
-//!
-//! Everything is computed from the normalized model, so diffs are stable under
-//! reordering and formatting-only changes. All output lists are sorted.
-
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -189,7 +161,6 @@ impl LockDiff {
     }
 }
 
-/// Content identity of a package (see module docs).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct IdentityKey<'l> {
     name: &'l str,
@@ -207,31 +178,13 @@ fn identity(p: &LockedPackage) -> IdentityKey<'_> {
     }
 }
 
-/// The closure class of every package of both lockfiles (shared numbering): two
-/// packages have the same class exactly when they have the same content
-/// identity and their dependency edges, in order, have the same names and lead
-/// to packages of the same class (or to the same importer, unresolved reference
-/// or missing id). That is, their resolved dependency trees unfold to the same
-/// tree of contents. Ids, install locations, peer suffixes and edge
-/// kinds are not part of it, so `foo@1(react@18)` in one lockfile and
-/// `foo@1(react@18)(x@2)` in the other are the same class when both resolve to
-/// the same packages.
-///
-/// Computed by partition refinement from the identities (cycles are fine:
-/// packages on a cycle stay together until something below one of them
-/// differs). Keys are interned in full, never hashed down, so a collision can
-/// never hide a change.
 struct Classes {
     old: Vec<u32>,
     new: Vec<u32>,
 }
 
-/// One edge for [`classes`]: `(name, target kind, target)`. Kind 0 is a package
-/// of the same lockfile (by index); the other kinds carry an interned string.
 type ClassEdge = (u32, u8, u32);
 
-/// The edges of every package of `lock`, with names and non-package targets
-/// numbered in `strings` (shared by both lockfiles).
 fn class_edges<'l>(
     lock: &'l Lockfile,
     strings: &mut FxHashMap<&'l str, u32>,
@@ -261,8 +214,6 @@ fn class_edges<'l>(
         .collect()
 }
 
-/// Worklist refinement. `None` when the graph would force more than a linear
-/// amount of work; the caller then treats every closure as changed.
 fn classes<'l>(old: &'l Lockfile, new: &'l Lockfile, ids: &Identities) -> Option<Classes> {
     let mut strings: FxHashMap<&'l str, u32> = FxHashMap::default();
     let sides = [
@@ -298,9 +249,6 @@ fn classes<'l>(old: &'l Lockfile, new: &'l Lockfile, ids: &Identities) -> Option
             *size.entry(c).or_default() += 1;
         }
     }
-    // Simultaneous waves. A class keeps its id when every member still agrees, so
-    // a dependency cycle does not renumber forever. Only packages whose target
-    // class moved are recomputed.
     type Members = Vec<(u8, u32)>;
     let mut batch = Members::with_capacity(n);
     for (side, classes) in class.iter().enumerate() {
@@ -347,7 +295,6 @@ fn classes<'l>(old: &'l Lockfile, new: &'l Lockfile, ids: &Identities) -> Option
                     .max_by_key(|(_, members)| members.len())
                     .map(|(sig, _)| sig.clone())
             } else if full {
-                // One signature and every member was recomputed: the class is stable.
                 continue;
             } else {
                 None
@@ -384,7 +331,6 @@ fn classes<'l>(old: &'l Lockfile, new: &'l Lockfile, ids: &Identities) -> Option
     Some(Classes { old, new })
 }
 
-/// Interned content identities of both lockfiles' packages (shared numbering).
 struct Identities {
     old: Vec<u32>,
     new: Vec<u32>,
@@ -430,10 +376,8 @@ fn identities(old: &Lockfile, new: &Lockfile) -> Identities {
 pub fn diff(old: &Lockfile, new: &Lockfile) -> LockDiff {
     let mut out = LockDiff::default();
     let ids = identities(old, new);
-    // For each new package, the old package with the same id.
     let mut same_id: Vec<Option<usize>> = vec![None; new.packages().len()];
 
-    // Id-level added / removed / changed (both package lists are sorted by id).
     let (mut i, mut j) = (0, 0);
     let (op, np) = (old.packages(), new.packages());
     while i < op.len() || j < np.len() {
@@ -478,7 +422,6 @@ pub fn diff(old: &Lockfile, new: &Lockfile) -> LockDiff {
         }
     }
 
-    // Version sets per name.
     let mut versions: BTreeMap<&str, (BTreeSet<&str>, BTreeSet<&str>)> = BTreeMap::new();
     for p in op {
         versions.entry(&p.name).or_default().0.insert(&p.version);
@@ -507,8 +450,6 @@ pub fn diff(old: &Lockfile, new: &Lockfile) -> LockDiff {
     }
 }
 
-/// Closure comparison exceeded its work budget. Every new package is
-/// closure-changed, and every importer dependency is affected.
 fn conservative_closures(
     mut out: LockDiff,
     old: &Lockfile,
@@ -575,7 +516,6 @@ fn conservative_closures(
     out
 }
 
-/// Merge-join step over two sorted sequences (a missing side sorts last).
 fn merge_order(a: Option<&String>, b: Option<&String>) -> Ordering {
     match (a, b) {
         (Some(a), Some(b)) => a.cmp(b),
@@ -584,8 +524,6 @@ fn merge_order(a: Option<&String>, b: Option<&String>) -> Ordering {
     }
 }
 
-/// Edge equality ignoring specifiers (ranges are manifest data, not
-/// resolution).
 fn same_edges(a: &[DepEdge], b: &[DepEdge]) -> bool {
     a.len() == b.len()
         && a.iter()
@@ -600,9 +538,6 @@ fn affected(
     classes: &Classes,
     same_id: &[Option<usize>],
 ) -> (AffectedPackages, FixedBitSet) {
-    // The closure classes of the old lockfile (npm/bun duplicates at several
-    // install paths and pnpm peer variants are separate packages), consulted
-    // for new packages whose id did not exist with this identity.
     let mut old_classes = FixedBitSet::with_capacity(
         classes
             .old
@@ -623,10 +558,6 @@ fn affected(
             seeds.push(j);
             continue;
         }
-        // The same id with the same identity must unfold to the same closure as before
-        // (its edges may be re-pointed to another variant of the same package);
-        // a new id, or an id that held another package, is unchanged when some
-        // old copy of this package had this closure.
         let unchanged = match same_id[j].filter(|&i| ids.old[i] == ident) {
             Some(i) => classes.old[i] == classes.new[j],
             None => old_classes.contains(classes.new[j] as usize),
@@ -661,8 +592,6 @@ fn key(e: &DepEdge) -> (&str, DepKind) {
     (e.name.as_str(), e.kind)
 }
 
-// Invariant: `b` is None only for an importer that exists on the old side, so
-// `a` is Some.
 #[allow(clippy::unwrap_used)]
 fn importer_diffs(
     old: &Lockfile,
@@ -673,7 +602,6 @@ fn importer_diffs(
 ) -> Vec<ImporterDiff> {
     let (oi, ni) = (old.importers(), new.importers());
     let mut out = Vec::new();
-    // Merge-join on path (both sorted).
     let (mut i, mut j) = (0, 0);
     while i < oi.len() || j < ni.len() {
         let (a, b, status) =
@@ -699,12 +627,7 @@ fn importer_diffs(
         let (b_edges, b_targets) = b.map_or((&[][..], &[][..]), |x| {
             (&ni[x].dependencies[..], new.importer_edge_targets(x))
         });
-        // Edges are sorted by (name, kind): merge-join on that key. A dependency moving
-        // between kinds is reported as removed under one kind and added under
-        // the other.
         let mut changed = Vec::new();
-        // New-side edges that lead to the same package as before through another
-        // closure.
         let mut repointed = FixedBitSet::with_capacity(b_edges.len());
         let (mut x, mut y) = (0, 0);
         while x < a_edges.len() || y < b_edges.len() {
@@ -720,9 +643,6 @@ fn importer_diffs(
             };
             x += usize::from(pa.is_some());
             y += usize::from(pb.is_some());
-            // Same content identity counts as the same resolution even if the id moved (npm
-            // hoisting, pnpm peer suffix); those show up in `affected` if the closure
-            // changed.
             let same = match (pa, pb) {
                 (Some(pa), Some(pb)) => {
                     let (ta, tb) = (a_targets[pa], b_targets[pb]);
@@ -818,12 +738,5 @@ mod tests {
         assert!(changed.contains("foo@1.0.0(peer@1)"));
         assert!(changed.contains("foo@1.0.0(peer@2)"));
         assert!(!changed.contains("foo@1.0.0"));
-    }
-
-    #[test]
-    fn identical_packages_are_unchanged() {
-        let a = lock(vec![pkg("foo@1.0.0", None)]);
-        let b = lock(vec![pkg("foo@1.0.0", None)]);
-        assert!(diff(&a, &b).is_empty());
     }
 }

@@ -9,15 +9,27 @@ use turbopath::{
 use super::Error;
 use crate::cache_archive::restore_directory::{CachedDirTree, realpath_existing_prefix};
 
-pub fn restore_symlink(
+pub(crate) fn restore_symlink(
     dir_cache: &mut CachedDirTree,
     anchor: &AbsoluteSystemPath,
     entry: &tar::Entry<impl Read>,
 ) -> Result<AnchoredSystemPathBuf, Error> {
-    let processed_name = AnchoredSystemPathBuf::from_system_path(&entry.path()?)?;
+    let processed_name =
+        AnchoredSystemPathBuf::from_system_path(&entry.path().map_err(|source| {
+            crate::cache_archive::Error::IO {
+                operation: "restore_symlink",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            }
+        })?)?;
 
     let linkname = entry
-        .link_name()?
+        .link_name()
+        .map_err(|source| crate::cache_archive::Error::IO {
+            operation: "restore_symlink",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?
         .ok_or_else(|| Error::MalformedTar(Backtrace::capture()))?;
 
     let processed_linkname = validate_linkname(anchor, &processed_name, &linkname)?;
@@ -40,15 +52,27 @@ pub fn restore_symlink(
     Ok(processed_name)
 }
 
-pub fn restore_symlink_allow_missing_target(
+pub(crate) fn restore_symlink_allow_missing_target(
     dir_cache: &mut CachedDirTree,
     anchor: &AbsoluteSystemPath,
     entry: &tar::Entry<impl Read>,
 ) -> Result<AnchoredSystemPathBuf, Error> {
-    let processed_name = AnchoredSystemPathBuf::from_system_path(&entry.path()?)?;
+    let processed_name =
+        AnchoredSystemPathBuf::from_system_path(&entry.path().map_err(|source| {
+            crate::cache_archive::Error::IO {
+                operation: "restore_symlink_allow_missing_target",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            }
+        })?)?;
 
     let linkname = entry
-        .link_name()?
+        .link_name()
+        .map_err(|source| crate::cache_archive::Error::IO {
+            operation: "restore_symlink_allow_missing_target",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?
         .ok_or_else(|| Error::MalformedTar(Backtrace::capture()))?;
     let processed_linkname = validate_linkname(anchor, &processed_name, &linkname)?;
 
@@ -138,7 +162,12 @@ fn actually_restore_symlink<'a>(
     entry: &tar::Entry<impl Read>,
 ) -> Result<&'a AnchoredSystemPath, Error> {
     let link_name = entry
-        .link_name()?
+        .link_name()
+        .map_err(|source| crate::cache_archive::Error::IO {
+            operation: "actually_restore_symlink",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?
         .ok_or_else(|| Error::MalformedTar(Backtrace::capture()))?;
     let symlink_to = link_name.to_str().ok_or_else(|| {
         Error::Path(
@@ -146,6 +175,12 @@ fn actually_restore_symlink<'a>(
             Backtrace::capture(),
         )
     })?;
+    // Windows stores relative symlink targets literally. A later link that
+    // follows this one cannot resolve the archive's `/` separators.
+    #[cfg(windows)]
+    let native_target = symlink_to.replace('/', "\\");
+    #[cfg(windows)]
+    let symlink_to = native_target.as_str();
     let anchored_target = anchor.anchor(processed_linkname)?;
     let physical_target =
         dir_cache.record_symlink(processed_name.to_owned(), anchored_target, symlink_to)?;
@@ -176,9 +211,7 @@ fn actually_restore_symlink<'a>(
     Ok(processed_name)
 }
 
-// canonicalize_linkname determines (lexically) what the resolved path on the
-// system will be when linkname is restored verbatim.
-pub fn canonicalize_linkname(
+pub(crate) fn canonicalize_linkname(
     anchor: &AbsoluteSystemPath,
     processed_name: &AnchoredSystemPathBuf,
     linkname: &std::path::Path,
@@ -205,11 +238,9 @@ pub fn canonicalize_linkname(
     // should be treated as targets for that platform. The author may be
     // generating an artifact that should work on Windows on a Unix device.
     //
-    // Given all of that, our best option is to restore link targets _verbatim_.
-    // No modification, no slash conversion.
-    //
-    // In order to DAG sort them, however, we do need to canonicalize them.
-    // We canonicalize them as if we're restoring them verbatim.
+    // Resolve targets using the host's path rules for the DAG. On Unix a
+    // backslash is literal. On Windows both separators denote the same path,
+    // but the stored symlink needs native separators.
     //
     match turbopath::categorize(linkname) {
         // 1. Check to see if the link target is absolute _on the current platform_.

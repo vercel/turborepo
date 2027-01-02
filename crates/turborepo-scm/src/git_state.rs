@@ -39,16 +39,6 @@ impl LazyGitState {
         }
     }
 
-    /// Create an already-resolved instance (useful in tests).
-    pub fn resolved(state: Option<GitState>) -> Self {
-        let lock = OnceLock::new();
-        let _ = lock.set(state);
-        Self {
-            state: Arc::new(lock),
-            notify: Arc::new(tokio::sync::Notify::new()),
-        }
-    }
-
     /// Set the resolved value. No-op if already set.
     pub fn resolve(&self, state: Option<GitState>) {
         let _ = self.state.set(state);

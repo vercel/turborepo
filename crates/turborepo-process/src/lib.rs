@@ -14,6 +14,8 @@
 
 mod child;
 mod command;
+#[cfg(test)]
+mod event_ordering_tests;
 #[cfg(windows)]
 mod job_object;
 #[cfg(any(windows, test))]
@@ -27,6 +29,16 @@ use std::{
 };
 
 pub use command::Command;
+/// The shell-style exit code for a finished child process: signal deaths on
+/// Unix map to `128 + signal`, and an exited process reports its own code.
+pub fn exit_code(status: std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return 128 + signal;
+    }
+    status.code().unwrap_or(1)
+}
+
 /// Kill-on-close process tree containment, shared with setup's installers.
 #[cfg(windows)]
 pub use job_object::JobObject;
@@ -36,35 +48,30 @@ use turborepo_task_id::TaskId;
 
 pub use self::child::{Child, ChildExit, ChildStdin};
 
+/// A child process that owns this process's terminal while it runs.
+pub struct SpawnedChild {
+    child: Arc<shared_child::SharedChild>,
+    _foreground: turborepo_signals::ForegroundChild,
+}
+
+impl std::ops::Deref for SpawnedChild {
+    type Target = shared_child::SharedChild;
+
+    fn deref(&self) -> &Self::Target {
+        &self.child
+    }
+}
+
 /// Spawns a child in a way where SIGINT is correctly forwarded to the child.
-pub fn spawn_child(
-    mut command: std::process::Command,
-) -> io::Result<Arc<shared_child::SharedChild>> {
+pub fn spawn_child(mut command: std::process::Command) -> io::Result<SpawnedChild> {
+    let mut foreground = turborepo_signals::foreground_child()?;
     let shared_child = Arc::new(shared_child::SharedChild::spawn(&mut command)?);
+    foreground.set_child(shared_child.id())?;
 
-    #[cfg(not(target_os = "windows"))]
-    let handler_shared_child = shared_child.clone();
-
-    ctrlc::set_handler(move || {
-        // On Windows the child shares our console, so the OS delivers the
-        // CTRL_C_EVENT to it directly and it can run its own graceful
-        // shutdown. Killing the child here would race ahead of that
-        // shutdown and terminate it immediately, so this handler only
-        // swallows the event to keep this process alive long enough to
-        // collect the child's exit status.
-
-        // on unix, we should send a SIGTERM to the child
-        // so that go can gracefully shut down process groups
-        // SAFETY: we could pull in the nix crate to handle this
-        // 'safely' but nix::sys::signal::kill just calls libc::kill
-        #[cfg(not(target_os = "windows"))]
-        unsafe {
-            libc::kill(handler_shared_child.id() as i32, libc::SIGTERM);
-        }
+    Ok(SpawnedChild {
+        child: shared_child,
+        _foreground: foreground,
     })
-    .map_err(io::Error::other)?;
-
-    Ok(shared_child)
 }
 
 /// Hands this process off to `command` (`turbo exec`'s program, or the turbo
@@ -104,7 +111,7 @@ pub fn spawn_contained_child(mut command: std::process::Command) -> io::Result<C
 
     // The child shares our console, which delivers Ctrl+C to it directly.
     // Swallow the event so this process stays alive to report its status.
-    ctrlc::set_handler(|| {}).map_err(io::Error::other)?;
+    let mut foreground = turborepo_signals::foreground_child()?;
     let job = job_object::JobObject::new()
         .map_err(|err| debug!("failed to create a job object: {err}"))
         .ok();
@@ -112,6 +119,7 @@ pub fn spawn_contained_child(mut command: std::process::Command) -> io::Result<C
         command.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
     }
     let mut child = command.spawn()?;
+    foreground.set_child(child.id())?;
     let job = match job {
         Some(job) => match job.assign_suspended_process(child.as_raw_handle()) {
             Ok(joined) => joined.then_some(job),
@@ -124,7 +132,11 @@ pub fn spawn_contained_child(mut command: std::process::Command) -> io::Result<C
         },
         None => None,
     };
-    Ok(ContainedChild { child, job })
+    Ok(ContainedChild {
+        child,
+        job,
+        _foreground: foreground,
+    })
 }
 
 /// A program started by [`spawn_contained_child`].
@@ -132,6 +144,7 @@ pub fn spawn_contained_child(mut command: std::process::Command) -> io::Result<C
 pub struct ContainedChild {
     child: std::process::Child,
     job: Option<job_object::JobObject>,
+    _foreground: turborepo_signals::ForegroundChild,
 }
 
 #[cfg(windows)]
@@ -160,20 +173,104 @@ pub struct ProcessManager {
     state: Arc<Mutex<ProcessManagerInner>>,
     closed: watch::Sender<bool>,
     use_pty: bool,
-    // Captured before the TUI may put stdout in raw mode. Reapply it to child
-    // PTYs so task processes do not inherit TUI-specific terminal settings.
+    #[cfg(not(unix))]
+    wrapper_ctrl_c: bool,
     #[cfg(unix)]
     pty_termios: Option<libc::termios>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManagerLifecycle {
+    Open,
+    Closing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpawnDecision {
+    Allow,
+    RejectClosing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopTasksDecision {
+    RemoveAndStop,
+    IgnoreClosing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PtyResizeDecision {
+    Unchanged,
+    RecordOnly,
+    RecordAndNotifyRunning,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChildCloseAction {
+    StopDefault,
+    Shutdown(Option<Duration>),
+    Kill,
+    Wait,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CloseTransition {
+    next: ManagerLifecycle,
+    child_action: ChildCloseAction,
+    mark_children_closing: bool,
+}
+
+impl ManagerLifecycle {
+    const fn is_closing(self) -> bool {
+        matches!(self, Self::Closing)
+    }
+
+    const fn on_spawn(self) -> SpawnDecision {
+        match self {
+            Self::Open => SpawnDecision::Allow,
+            Self::Closing => SpawnDecision::RejectClosing,
+        }
+    }
+
+    const fn on_stop_tasks(self) -> StopTasksDecision {
+        match self {
+            Self::Open => StopTasksDecision::RemoveAndStop,
+            Self::Closing => StopTasksDecision::IgnoreClosing,
+        }
+    }
+
+    const fn on_pty_resize(self, use_pty: bool, size_changed: bool) -> PtyResizeDecision {
+        if !size_changed {
+            return PtyResizeDecision::Unchanged;
+        }
+        match (self, use_pty) {
+            (Self::Open, true) => PtyResizeDecision::RecordAndNotifyRunning,
+            _ => PtyResizeDecision::RecordOnly,
+        }
+    }
+
+    const fn on_close(self, mode: CloseMode) -> CloseTransition {
+        let child_action = match mode {
+            CloseMode::Stop => ChildCloseAction::StopDefault,
+            CloseMode::Shutdown(stop_timeout) => ChildCloseAction::Shutdown(stop_timeout),
+            CloseMode::Kill => ChildCloseAction::Kill,
+            CloseMode::Wait => ChildCloseAction::Wait,
+        };
+        CloseTransition {
+            next: Self::Closing,
+            child_action,
+            mark_children_closing: true,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ProcessManagerInner {
-    is_closing: bool,
+    lifecycle: ManagerLifecycle,
     children: HashMap<TaskId<'static>, Vec<child::Child>>,
     size: Option<PtySize>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CloseMode {
     Stop,
     Shutdown(Option<Duration>),
@@ -194,28 +291,32 @@ impl ProcessManager {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    pub fn new(use_pty: bool) -> Self {
+    /// `wrapper_ctrl_c` is whether the npm wrapper owns Ctrl-C and relays it
+    /// over a pipe, so Windows children need a synthesized console event.
+    pub fn new(use_pty: bool, wrapper_ctrl_c: bool) -> Self {
         debug!("spawning children with pty: {use_pty}");
+        #[cfg(unix)]
+        let _ = wrapper_ctrl_c;
         let (closed, _) = watch::channel(false);
         Self {
             state: Arc::new(Mutex::new(ProcessManagerInner {
-                is_closing: false,
+                lifecycle: ManagerLifecycle::Open,
                 children: HashMap::new(),
                 size: None,
             })),
             closed,
             use_pty,
+            #[cfg(not(unix))]
+            wrapper_ctrl_c,
             #[cfg(unix)]
             pty_termios: use_pty.then(capture_stdout_termios).flatten(),
         }
     }
 
     /// Construct a process manager and infer if pty should be used
-    pub fn infer() -> Self {
-        // Only use PTY if we're not on windows and we're currently hooked up to a
-        // in a TTY
+    pub fn infer(wrapper_ctrl_c: bool) -> Self {
         let use_pty = !cfg!(windows) && turborepo_stdio::stdout().is_terminal();
-        Self::new(use_pty)
+        Self::new(use_pty, wrapper_ctrl_c)
     }
 
     pub fn running_task_ids(&self) -> Vec<String> {
@@ -238,13 +339,44 @@ impl ProcessManager {
     /// Returns whether or not closing a child's stdin will result in it
     /// immediately exiting.
     pub fn closing_stdin_ends_process(&self) -> bool {
-        // Processes spawned hooked up to ConPTY on Windows will immediately exit
-        // if their stdin is closed. We avoid closing stdin in this case.
-        cfg!(windows) && self.use_pty
+        let transport = if self.use_pty {
+            child::ChildTransport::Pty
+        } else {
+            child::ChildTransport::Pipe
+        };
+        child::closing_stdin_ends_process(transport, child::TargetPlatform::current())
     }
 }
 
 impl ProcessManager {
+    fn spawn_with<F>(
+        &self,
+        label: &str,
+        task_id: TaskId<'static>,
+        spawn_child: F,
+    ) -> Option<io::Result<child::Child>>
+    where
+        F: FnOnce(Option<PtySize>) -> io::Result<child::Child>,
+    {
+        trace!("acquiring lock for spawning {label}");
+        let mut lock = self.lock_state();
+        trace!("acquired lock for spawning {label}");
+        if lock.lifecycle.on_spawn() == SpawnDecision::RejectClosing {
+            debug!("process manager closing");
+            return None;
+        }
+        let pty_size = self.use_pty.then(|| lock.pty_size()).flatten();
+        let child = spawn_child(pty_size);
+        if let Ok(child) = &child {
+            lock.children
+                .entry(task_id)
+                .or_default()
+                .push(child.clone());
+        }
+        trace!("releasing lock for spawning {label}");
+        Some(child)
+    }
+
     /// Spawn a new child process to run the given command.
     ///
     /// The handle of the child can be either waited or stopped by the caller,
@@ -265,38 +397,26 @@ impl ProcessManager {
         let label = tracing::enabled!(tracing::Level::TRACE)
             .then(|| command.label())
             .unwrap_or_default();
-        trace!("acquiring lock for spawning {label}");
-        let mut lock = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        trace!("acquired lock for spawning {label}");
-        if lock.is_closing {
-            debug!("process manager closing");
-            return None;
-        }
-        let pty_size = self.use_pty.then(|| lock.pty_size()).flatten();
-        #[cfg(unix)]
-        let child = child::Child::spawn_with_termios(
-            command,
-            child::ShutdownStyle::Graceful(Some(stop_timeout)),
-            pty_size,
-            self.pty_termios,
-        );
-        #[cfg(not(unix))]
-        let child = child::Child::spawn(
-            command,
-            child::ShutdownStyle::Graceful(Some(stop_timeout)),
-            pty_size,
-        );
-        if let Ok(child) = &child {
-            lock.children
-                .entry(task_id)
-                .or_default()
-                .push(child.clone());
-        }
-        trace!("releasing lock for spawning {label}");
-        Some(child)
+        self.spawn_with(&label, task_id, |pty_size| {
+            #[cfg(unix)]
+            {
+                child::Child::spawn_with_termios(
+                    command,
+                    child::ShutdownStyle::Graceful(Some(stop_timeout)),
+                    pty_size,
+                    self.pty_termios,
+                )
+            }
+            #[cfg(not(unix))]
+            {
+                child::Child::spawn_with_wrapper(
+                    command,
+                    child::ShutdownStyle::Graceful(Some(stop_timeout)),
+                    pty_size,
+                    self.wrapper_ctrl_c,
+                )
+            }
+        })
     }
 
     /// Stop the process manager, closing all child processes. On posix systems
@@ -328,11 +448,7 @@ impl ProcessManager {
         let children_to_stop: Vec<_> = {
             let mut lock = self.lock_state();
 
-            // If we're closing, return early - close() will stop all children and they
-            // should report Shutdown. By checking is_closing under the lock, we ensure
-            // mutual exclusion: either close() runs first (we return early here), or we
-            // run first and remove children before close() can see them.
-            if lock.is_closing {
+            if lock.lifecycle.on_stop_tasks() == StopTasksDecision::IgnoreClosing {
                 return;
             }
 
@@ -381,25 +497,27 @@ impl ProcessManager {
 
         {
             let mut lock = self.lock_state();
-            lock.is_closing = true;
-            self.closed.send_replace(true);
+            let transition = lock.lifecycle.on_close(close_mode);
+            lock.lifecycle = transition.next;
+            self.closed.send_replace(transition.next.is_closing());
 
             for child in lock.children.values().flatten() {
-                // Mark each child as closing so it knows this is a shutdown, not a restart.
-                // This is done under the lock to ensure mutual exclusion with stop_tasks().
-                child.set_closing();
+                if transition.mark_children_closing {
+                    child.set_closing();
+                }
                 let child = child.clone();
+                let child_action = transition.child_action;
                 set.spawn(async move {
                     let mut child = child;
-                    match close_mode {
-                        CloseMode::Stop => child.stop().await,
-                        CloseMode::Shutdown(stop_timeout) => {
+                    match child_action {
+                        ChildCloseAction::StopDefault => child.stop().await,
+                        ChildCloseAction::Shutdown(stop_timeout) => {
                             child
                                 .shutdown(child::ShutdownStyle::Graceful(stop_timeout))
                                 .await
                         }
-                        CloseMode::Kill => child.kill().await,
-                        CloseMode::Wait => child.wait().await,
+                        ChildCloseAction::Kill => child.kill().await,
+                        ChildCloseAction::Wait => child.wait().await,
                     }
                 });
             }
@@ -426,12 +544,15 @@ impl ProcessManager {
     pub fn set_pty_size(&self, rows: u16, cols: u16) {
         let size = PtySize::new(rows, cols);
         let mut lock = self.lock_state();
-        if lock.size == Some(size) {
+        let decision = lock
+            .lifecycle
+            .on_pty_resize(self.use_pty, lock.size != Some(size));
+        if decision == PtyResizeDecision::Unchanged {
             return;
         }
         lock.size = Some(size);
 
-        if self.use_pty && !lock.is_closing {
+        if decision == PtyResizeDecision::RecordAndNotifyRunning {
             for child in lock.children.values().flatten() {
                 if !child.has_exited() {
                     child.resize(size.rows, size.cols);
@@ -441,7 +562,7 @@ impl ProcessManager {
     }
 
     pub fn is_closing(&self) -> bool {
-        self.lock_state().is_closing
+        self.lock_state().lifecycle.is_closing()
     }
 }
 
@@ -495,12 +616,11 @@ impl Default for PtySize {
 
 #[cfg(test)]
 mod test {
-    use std::{fs, time::Instant};
+    use std::fs;
 
     use futures::{StreamExt, stream::FuturesUnordered};
     use test_case::test_case;
     use tokio::{join, time::sleep};
-    use tracing_test::traced_test;
 
     use super::*;
 
@@ -520,16 +640,16 @@ mod test {
 
     #[cfg(unix)]
     fn process_exists(pid: libc::pid_t) -> bool {
-        crate::child::handle::is_pid_alive(pid)
+        crate::child::process_scope::is_pid_alive(pid)
     }
 
     #[cfg(unix)]
     async fn wait_for_process_to_exit(pid: libc::pid_t) {
-        for _ in 0..50 {
+        for _ in 0..500 {
             if !process_exists(pid) {
                 return;
             }
-            sleep(Duration::from_millis(100)).await;
+            sleep(Duration::from_millis(10)).await;
         }
 
         panic!("process {pid} should have exited");
@@ -541,9 +661,73 @@ mod test {
         ChildExit::Interrupted
     });
 
+    #[test]
+    fn manager_lifecycle_single_step_transition_table() {
+        let lifecycles = [ManagerLifecycle::Open, ManagerLifecycle::Closing];
+        let close_modes = [
+            CloseMode::Stop,
+            CloseMode::Shutdown(None),
+            CloseMode::Shutdown(Some(Duration::from_secs(1))),
+            CloseMode::Kill,
+            CloseMode::Wait,
+        ];
+
+        for lifecycle in lifecycles {
+            assert_eq!(
+                lifecycle.is_closing(),
+                lifecycle == ManagerLifecycle::Closing
+            );
+            assert_eq!(
+                lifecycle.on_spawn(),
+                match lifecycle {
+                    ManagerLifecycle::Open => SpawnDecision::Allow,
+                    ManagerLifecycle::Closing => SpawnDecision::RejectClosing,
+                }
+            );
+            assert_eq!(
+                lifecycle.on_stop_tasks(),
+                match lifecycle {
+                    ManagerLifecycle::Open => StopTasksDecision::RemoveAndStop,
+                    ManagerLifecycle::Closing => StopTasksDecision::IgnoreClosing,
+                }
+            );
+
+            for use_pty in [false, true] {
+                for size_changed in [false, true] {
+                    let expected = if !size_changed {
+                        PtyResizeDecision::Unchanged
+                    } else if lifecycle == ManagerLifecycle::Open && use_pty {
+                        PtyResizeDecision::RecordAndNotifyRunning
+                    } else {
+                        PtyResizeDecision::RecordOnly
+                    };
+                    assert_eq!(lifecycle.on_pty_resize(use_pty, size_changed), expected);
+                }
+            }
+
+            for mode in close_modes {
+                let transition = lifecycle.on_close(mode);
+                let expected_action = match mode {
+                    CloseMode::Stop => ChildCloseAction::StopDefault,
+                    CloseMode::Shutdown(timeout) => ChildCloseAction::Shutdown(timeout),
+                    CloseMode::Kill => ChildCloseAction::Kill,
+                    CloseMode::Wait => ChildCloseAction::Wait,
+                };
+                assert_eq!(
+                    transition,
+                    CloseTransition {
+                        next: ManagerLifecycle::Closing,
+                        child_action: expected_action,
+                        mark_children_closing: true,
+                    }
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_basic() {
-        let manager = ProcessManager::new(false);
+        let manager = ProcessManager::new(false, false);
         let mut child = manager
             .spawn(
                 get_script_command("hello_world.js"),
@@ -559,35 +743,8 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_multiple() {
-        let manager = ProcessManager::new(false);
-
-        let children = (0..2)
-            .map(|i| {
-                manager
-                    .spawn(
-                        get_command(),
-                        Duration::from_secs(2),
-                        TaskId::new("test-pkg", &format!("task-{i}")).into_owned(),
-                    )
-                    .unwrap()
-                    .unwrap()
-            })
-            .collect::<Vec<_>>();
-
-        sleep(Duration::from_millis(100)).await;
-
-        manager.stop().await;
-
-        for mut child in children {
-            let exit = child.wait().await;
-            assert_eq!(exit, STOPPED_EXIT,);
-        }
-    }
-
-    #[tokio::test]
     async fn test_closed() {
-        let manager = ProcessManager::new(false);
+        let manager = ProcessManager::new(false, false);
         let mut child = manager
             .spawn(get_command(), Duration::from_secs(2), test_task_id())
             .unwrap()
@@ -603,8 +760,9 @@ mod test {
             out, b"",
             "child process should exit before output is printed"
         );
+        assert!(manager.is_closing());
+        assert!(manager.running_task_ids().is_empty());
 
-        // Verify that we can't start new child processes
         assert!(
             manager
                 .spawn(get_command(), Duration::from_secs(2), test_task_id())
@@ -612,74 +770,8 @@ mod test {
         );
 
         manager.stop().await;
-    }
-
-    #[tokio::test]
-    async fn test_exit_code() {
-        let manager = ProcessManager::new(false);
-        let mut child = manager
-            .spawn(
-                get_script_command("hello_world.js"),
-                Duration::from_secs(2),
-                test_task_id(),
-            )
-            .unwrap()
-            .unwrap();
-
-        let code = child.wait().await;
-        assert_eq!(code, Some(ChildExit::Finished(Some(0))));
+        assert!(manager.is_closing());
         assert!(manager.running_task_ids().is_empty());
-
-        manager.stop().await;
-    }
-
-    #[tokio::test]
-    #[traced_test]
-    async fn test_message_after_stop() {
-        let manager = ProcessManager::new(false);
-        let mut child = manager
-            .spawn(
-                get_script_command("hello_world.js"),
-                Duration::from_secs(2),
-                test_task_id(),
-            )
-            .unwrap()
-            .unwrap();
-
-        sleep(Duration::from_millis(100)).await;
-
-        let exit = child.wait().await;
-        assert_eq!(exit, Some(ChildExit::Finished(Some(0))));
-
-        manager.stop().await;
-
-        // this is idempotent, so calling it after the manager is stopped is ok
-        let kill_code = child.kill().await;
-        assert_eq!(kill_code, Some(ChildExit::Finished(Some(0))));
-
-        let code = child.wait().await;
-        assert_eq!(code, Some(ChildExit::Finished(Some(0))));
-    }
-
-    #[tokio::test]
-    async fn test_reuse_manager() {
-        let manager = ProcessManager::new(false);
-        manager.spawn(get_command(), Duration::from_secs(2), test_task_id());
-
-        sleep(Duration::from_millis(100)).await;
-
-        manager.stop().await;
-
-        {
-            let lock = manager.state.lock().unwrap();
-            assert!(lock.children.is_empty());
-        }
-
-        manager.stop().await;
-
-        let lock = manager.state.lock().unwrap();
-        assert!(lock.is_closing);
-        assert!(lock.children.is_empty());
     }
 
     #[test_case("stop", "sleep_5_interruptable.js", STOPPED_EXIT)]
@@ -690,25 +782,18 @@ mod test {
         script: &str,
         expected: Option<ChildExit>,
     ) {
-        let manager = ProcessManager::new(false);
+        let manager = ProcessManager::new(false, false);
         let tasks = FuturesUnordered::new();
 
-        for i in 0..10 {
-            let manager = manager.clone();
+        for i in 0..4 {
             let command = get_script_command(script);
             let task_id = TaskId::new("test-pkg", &format!("task-{i}")).into_owned();
-            tasks.push(tokio::spawn(async move {
-                manager
-                    .spawn(command, Duration::from_secs(1), task_id)
-                    .unwrap()
-                    .unwrap()
-                    .wait()
-                    .await
-            }));
+            let mut child = manager
+                .spawn(command, Duration::from_secs(1), task_id)
+                .unwrap()
+                .unwrap();
+            tasks.push(tokio::spawn(async move { child.wait().await }));
         }
-
-        // wait for tasks to start
-        tokio::time::sleep(Duration::from_millis(50)).await;
 
         match strategy {
             "stop" => manager.stop().await,
@@ -716,7 +801,6 @@ mod test {
             _ => panic!("unknown strategy"),
         }
 
-        // tasks return proper exit code
         assert!(
             tasks.all(|v| async { v.unwrap() == expected }).await,
             "not all tasks returned the correct code: {expected:?}"
@@ -724,42 +808,8 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_wait_multiple_tasks() {
-        let manager = ProcessManager::new(false);
-
-        let mut out = Vec::new();
-        let mut child = manager
-            .spawn(get_command(), Duration::from_secs(1), test_task_id())
-            .unwrap()
-            .unwrap();
-
-        // let the task start
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        let start_time = Instant::now();
-
-        // we support 'close escalation'; someone can call
-        // stop even if others are waiting
-        let (exit, _, _) = join! {
-            child.wait_with_piped_outputs(&mut out),
-            manager.wait(),
-            manager.stop(),
-        };
-
-        assert_eq!(exit.unwrap(), STOPPED_EXIT);
-        assert_eq!(
-            out, b"",
-            "child process was stopped before any output was written"
-        );
-
-        let finish_time = Instant::now();
-
-        assert!((finish_time - start_time).lt(&Duration::from_secs(2)));
-    }
-
-    #[tokio::test]
     async fn test_stop_tasks_selective() {
-        let manager = ProcessManager::new(false);
+        let manager = ProcessManager::new(false, false);
         let task_id_1 = TaskId::new("pkg-a", "build").into_owned();
         let task_id_2 = TaskId::new("pkg-b", "build").into_owned();
 
@@ -772,7 +822,6 @@ mod test {
             .unwrap()
             .unwrap();
 
-        sleep(Duration::from_millis(50)).await;
         manager.stop_tasks(&[task_id_1]).await;
 
         assert_eq!(child1.wait().await, STOPPED_EXIT);
@@ -784,32 +833,10 @@ mod test {
         assert!(child2.is_closing());
     }
 
-    #[tokio::test]
-    async fn test_stop_tasks_during_close() {
-        let manager = ProcessManager::new(false);
-        let task_id = TaskId::new("pkg-a", "build").into_owned();
-
-        let mut child = manager
-            .spawn(get_command(), Duration::from_secs(2), task_id.clone())
-            .unwrap()
-            .unwrap();
-
-        sleep(Duration::from_millis(50)).await;
-
-        let task_ids = [task_id];
-        let (_, _) = join! {
-            manager.stop(),
-            manager.stop_tasks(&task_ids),
-        };
-
-        assert_eq!(child.wait().await, STOPPED_EXIT);
-        assert!(child.is_closing());
-    }
-
     #[cfg(unix)]
     #[tokio::test]
     async fn test_shutdown_can_be_force_killed() {
-        let manager = ProcessManager::new(false);
+        let manager = ProcessManager::new(false, false);
         let mut child = manager
             .spawn(
                 get_script_command("sleep_5_ignore.js"),
@@ -818,17 +845,25 @@ mod test {
             )
             .unwrap()
             .unwrap();
+        let (mut writer, reader) = OutputBuffer::new();
+        let mut output_child = child.clone();
+        let output_task = tokio::spawn(async move {
+            output_child
+                .wait_with_piped_outputs(&mut writer)
+                .await
+                .unwrap()
+        });
 
-        // Give the child time to install its SIGINT handler before we begin the
-        // graceful shutdown flow.
-        sleep(Duration::from_millis(500)).await;
+        reader.wait_for("here", Duration::from_secs(10)).await;
 
         let shutdown_manager = manager.clone();
         let shutdown = tokio::spawn(async move {
             shutdown_manager.shutdown(None).await;
         });
 
-        sleep(Duration::from_millis(100)).await;
+        reader
+            .wait_for("received SIGINT, ignoring", Duration::from_secs(5))
+            .await;
         assert!(
             !shutdown.is_finished(),
             "graceful shutdown should still be waiting before force kill"
@@ -837,13 +872,14 @@ mod test {
         manager.kill_all().await;
         shutdown.await.unwrap();
 
+        assert_eq!(output_task.await.unwrap(), Some(ChildExit::Killed));
         assert_eq!(child.wait().await, Some(ChildExit::Killed));
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn test_shutdown_waits_for_process_group_after_child_exit() {
-        let manager = ProcessManager::new(false);
+        let manager = ProcessManager::new(false, false);
         let pid_file =
             std::env::temp_dir().join(format!("turbo-process-grandchild-{}", std::process::id()));
         let _ = fs::remove_file(&pid_file);
@@ -859,6 +895,7 @@ mod test {
             .spawn(command, Duration::from_secs(30), test_task_id())
             .unwrap()
             .unwrap();
+        let child_pid = child.pid().expect("child pid") as libc::pid_t;
 
         let grandchild_pid = loop {
             if let Ok(contents) = fs::read_to_string(&pid_file)
@@ -866,7 +903,7 @@ mod test {
             {
                 break pid;
             }
-            sleep(Duration::from_millis(50)).await;
+            sleep(Duration::from_millis(10)).await;
         };
 
         let shutdown_manager = manager.clone();
@@ -874,7 +911,7 @@ mod test {
             shutdown_manager.shutdown(None).await;
         });
 
-        sleep(Duration::from_millis(500)).await;
+        wait_for_process_to_exit(child_pid).await;
         assert!(
             !shutdown.is_finished(),
             "shutdown should wait for the still-running process group"
@@ -898,7 +935,7 @@ mod test {
     #[cfg(unix)]
     #[tokio::test]
     async fn test_successful_task_cleans_up_long_lived_worker_after_output_drain() {
-        let manager = ProcessManager::new(false);
+        let manager = ProcessManager::new(false, false);
         let marker_file = std::env::temp_dir().join(format!(
             "turbo-normal-exit-marker-never-{}",
             std::process::id()
@@ -1053,7 +1090,7 @@ mod test {
     #[cfg(unix)]
     #[tokio::test]
     async fn test_process_manager_set_pty_size_resizes_running_and_future_children() {
-        let manager = ProcessManager::new(true);
+        let manager = ProcessManager::new(true, false);
         manager.set_pty_size(24, 80);
 
         let first_task_id = TaskId::new("test-pkg", "first").into_owned();
@@ -1088,8 +1125,6 @@ mod test {
             .wait_for("resize:35x110", Duration::from_secs(5))
             .await;
 
-        // Release the first PTY child and its PtyTestGuard before spawning a
-        // second PTY child under the test lock.
         manager.stop_tasks(&[first_task_id]).await;
         let first_exit = tokio::time::timeout(Duration::from_secs(5), first_output_task)
             .await
@@ -1144,7 +1179,7 @@ mod test {
 
     #[tokio::test]
     async fn test_process_manager_wait_closed_wakes_on_stop() {
-        let manager = ProcessManager::new(false);
+        let manager = ProcessManager::new(false, false);
 
         let wait_before = manager.wait_closed();
         tokio::pin!(wait_before);

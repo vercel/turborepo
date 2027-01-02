@@ -1,0 +1,2420 @@
+#![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+    process::Output,
+};
+
+use crate::common::{git, run_turbo_with_env, setup};
+
+const GATE: (&str, &str) = ("TURBO_EXPERIMENTAL_TRACE", "1");
+const GATE_MESSAGE: &str = "`turbo trace` is experimental: set TURBO_EXPERIMENTAL_TRACE=1";
+
+fn fixture(name: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    setup::copy_fixture(name, dir.path()).unwrap();
+    setup::setup_git(dir.path()).unwrap();
+    dir
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn cache_home(root: &Path) -> std::path::PathBuf {
+    root.join(".git").join("trace-cache-home")
+}
+
+fn machine_cache(root: &Path) -> std::path::PathBuf {
+    let base = if cfg!(target_os = "macos") {
+        cache_home(root).join("Library/Caches")
+    } else {
+        cache_home(root)
+    };
+    base.join("turbo/trace")
+}
+
+fn turbo_at(root: &Path, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let home = cache_home(root);
+    let home = home.to_str().unwrap();
+    let mut all = vec![GATE, ("XDG_CACHE_HOME", home)];
+    if cfg!(target_os = "macos") {
+        all.push(("HOME", home));
+    }
+    all.extend_from_slice(env);
+    run_turbo_with_env(cwd, args, &all)
+}
+
+fn trace(dir: &Path, args: &[&str]) -> Output {
+    trace_with_env(dir, args, &[])
+}
+
+fn trace_with_env(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut words = vec!["trace"];
+    words.extend_from_slice(args);
+    turbo_at(dir, dir, &words, env)
+}
+
+#[cfg(unix)]
+fn affected(dir: &Path, args: &[&str]) -> BTreeSet<String> {
+    let mut words = vec!["affected"];
+    words.extend_from_slice(args);
+    let output = trace(dir, &words);
+    assert!(
+        output.status.success(),
+        "turbo trace {words:?} failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    stdout(&output).lines().map(str::to_owned).collect()
+}
+
+#[track_caller]
+fn assert_selects(selected: &BTreeSet<String>, expected: &[&str], not_expected: &[&str]) {
+    for test in expected {
+        assert!(
+            selected.contains(*test),
+            "{test} not selected: {selected:?}"
+        );
+    }
+    for test in not_expected {
+        assert!(!selected.contains(*test), "{test} selected: {selected:?}");
+    }
+}
+
+#[test]
+fn trace_is_hidden_from_help() {
+    let dir = fixture("trace_jest");
+    for env in [&[][..], &[GATE][..]] {
+        let output = run_turbo_with_env(dir.path(), &["--help"], env);
+        assert!(output.status.success(), "{}", stderr(&output));
+        let help = stdout(&output);
+        assert!(help.contains("Usage: turbo"), "{help}");
+        assert!(
+            !help
+                .lines()
+                .any(|line| line.trim_start().starts_with("trace")),
+            "`trace` is listed in `turbo --help`:\n{help}"
+        );
+    }
+}
+
+#[test]
+fn without_the_gate_trace_is_a_task_name() {
+    let dir = fixture("trace_jest");
+    let commands: [&[&str]; 4] = [
+        &["trace", "affected"],
+        &["trace", "affected", "--json", "--exit-code"],
+        &["trace", "lint"],
+        &["trace"],
+    ];
+    let envs: [&[(&str, &str)]; 2] = [&[], &[("TURBO_EXPERIMENTAL_TRACE", "0")]];
+    for args in commands {
+        for env in envs {
+            let output = run_turbo_with_env(dir.path(), args, env);
+            let mut run = vec!["run"];
+            run.extend_from_slice(args);
+            let expected = run_turbo_with_env(dir.path(), &run, env);
+            assert_eq!(
+                output.status.code(),
+                expected.status.code(),
+                "turbo {args:?} with {env:?}\nstderr:\n{}\nturbo {run:?}:\n{}",
+                stderr(&output),
+                stderr(&expected)
+            );
+            assert!(
+                !stderr(&output).contains(GATE_MESSAGE),
+                "turbo {args:?} with {env:?}: {}",
+                stderr(&output)
+            );
+            assert!(!dir.path().join(".turbo/trace").exists());
+        }
+    }
+    assert!(!dir.path().join(".turbotrace").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn trace_is_not_supported_on_windows_yet() {
+    let dir = fixture("trace_jest");
+    let output = trace(dir.path(), &["affected"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("not supported on Windows yet"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn trace_reports_the_selection_on_stdout_with_clean_stderr() {
+    let dir = fixture("trace_jest");
+    let output = trace(
+        dir.path(),
+        &["affected", "--changed", "packages/math/src/add.js"],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let selected: BTreeSet<String> = stdout(&output).lines().map(str::to_owned).collect();
+    assert_selects(&selected, &[JEST_ADD, JEST_TOTAL], &[JEST_MUL, JEST_GREET]);
+    assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+}
+
+#[test]
+fn trace_reports_errors_on_stderr_with_exit_code_one() {
+    let dir = fixture("trace_jest");
+    let output = trace(dir.path(), &[]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stdout(&output).is_empty(),
+        "unexpected stdout: {}",
+        stdout(&output)
+    );
+    let err = stderr(&output);
+    assert!(
+        err.contains("turbo trace affected") || err.contains("not supported on Windows"),
+        "{err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn trace_stops_before_running_when_run_options_are_invalid() {
+    let dir = fixture("trace_jest");
+    let output = trace_with_env(
+        dir.path(),
+        &["affected", "--changed", JEST_ADD],
+        &[("TURBO_CONCURRENCY", "invalid")],
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stdout(&output).is_empty(),
+        "unexpected stdout: {}",
+        stdout(&output)
+    );
+    let err = stderr(&output);
+    assert!(err.contains("Invalid value for"), "{err}");
+    assert!(!err.contains("turbo trace affected"), "{err}");
+}
+
+#[cfg(unix)]
+const JEST_ADD: &str = "packages/math/test/add.test.js";
+#[cfg(unix)]
+const JEST_MUL: &str = "packages/math/test/mul.test.js";
+#[cfg(unix)]
+const JEST_TOTAL: &str = "packages/app/test/total.test.js";
+#[cfg(unix)]
+const JEST_GREET: &str = "packages/app/test/greet.test.js";
+
+#[cfg(unix)]
+#[test]
+fn jest_affected_by_a_working_tree_edit() {
+    let dir = fixture("trace_jest");
+    assert_eq!(affected(dir.path(), &["--base", "HEAD"]), BTreeSet::new());
+
+    fs::write(
+        dir.path().join("packages/math/src/mul.js"),
+        "function mul(a, b) {\n  return b * a;\n}\n\nmodule.exports = { mul };\n",
+    )
+    .unwrap();
+    let selected = affected(dir.path(), &["--base", "HEAD"]);
+    assert_selects(&selected, &[JEST_MUL, JEST_TOTAL], &[JEST_ADD, JEST_GREET]);
+
+    let output = trace_with_env(dir.path(), &["affected"], &[("TURBO_SCM_BASE", "HEAD")]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let from_env: BTreeSet<String> = stdout(&output).lines().map(str::to_owned).collect();
+    assert_eq!(from_env, selected);
+}
+
+#[cfg(unix)]
+#[test]
+fn jest_affected_reads_resolved_scm_base() {
+    let dir = fixture("trace_jest");
+    git(dir.path(), &["checkout", "-b", "feature"]);
+    fs::write(
+        dir.path().join("packages/math/src/mul.js"),
+        "function mul(a, b) {\n  return b * a;\n}\n\nmodule.exports = { mul };\n",
+    )
+    .unwrap();
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-m", "change mul", "--quiet"]);
+
+    let from_main = affected(dir.path(), &[]);
+    assert_selects(&from_main, &[JEST_MUL, JEST_TOTAL], &[JEST_ADD, JEST_GREET]);
+
+    fs::create_dir_all(dir.path().join(".turbo")).unwrap();
+    fs::write(
+        dir.path().join(".turbo/config.json"),
+        r#"{"scmBase":"HEAD"}"#,
+    )
+    .unwrap();
+    assert_eq!(affected(dir.path(), &[]), BTreeSet::new());
+
+    assert_eq!(affected(dir.path(), &["--base", "main"]), from_main);
+}
+
+#[cfg(unix)]
+#[test]
+fn jest_affected_relative_to_the_invocation_directory() {
+    let dir = fixture("trace_jest");
+    let app = dir.path().join("packages/app");
+    let output = turbo_at(
+        dir.path(),
+        &app,
+        &["trace", "affected", "--changed", "src/greet.js"],
+        &[],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let selected: BTreeSet<String> = stdout(&output).lines().map(str::to_owned).collect();
+    assert_selects(&selected, &[JEST_GREET], &[JEST_TOTAL]);
+}
+
+#[cfg(unix)]
+#[test]
+fn jest_affected_relative_to_the_handed_invocation_cwd() {
+    let dir = fixture("trace_jest");
+    let app = dir.path().join("packages/app");
+    let output = turbo_at(
+        dir.path(),
+        dir.path(),
+        &[
+            "--skip-infer",
+            "trace",
+            "affected",
+            "--changed",
+            "src/greet.js",
+        ],
+        &[("TURBO_INVOCATION_CWD", app.to_str().unwrap())],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let selected: BTreeSet<String> = stdout(&output).lines().map(str::to_owned).collect();
+    assert_selects(&selected, &[JEST_GREET], &[JEST_TOTAL]);
+}
+
+#[cfg(unix)]
+#[test]
+fn jest_filter_narrows_the_output_only() {
+    let dir = fixture("trace_jest");
+    let selected = affected(
+        dir.path(),
+        &["--changed", "packages/math/src/add.js", "--filter", "app"],
+    );
+    assert_selects(&selected, &[JEST_TOTAL], &[JEST_ADD, JEST_MUL, JEST_GREET]);
+}
+
+#[cfg(unix)]
+#[test]
+fn jest_json_is_byte_stable_and_has_the_query_shape() {
+    let dir = fixture("trace_jest");
+    fs::write(
+        dir.path().join("packages/math/src/add.js"),
+        "function add(a, b) {\n  return b + a;\n}\n\nmodule.exports = { add };\n",
+    )
+    .unwrap();
+    let run = || {
+        let output = trace(dir.path(), &["affected", "--base", "HEAD", "--json"]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        output.stdout
+    };
+    let first = run();
+    let second = run();
+    assert_eq!(
+        String::from_utf8_lossy(&first),
+        String::from_utf8_lossy(&second)
+    );
+
+    let json: serde_json::Value = serde_json::from_slice(&first).unwrap();
+    let object = json.as_object().unwrap();
+    assert_eq!(
+        object.keys().collect::<Vec<_>>(),
+        ["affectedTests", "uncoveredTasks"]
+    );
+    assert_eq!(json["uncoveredTasks"]["length"], 0);
+    let items = json["affectedTests"]["items"].as_array().unwrap();
+    assert_eq!(json["affectedTests"]["length"], items.len());
+    let paths: BTreeSet<&str> = items
+        .iter()
+        .map(|item| item["path"].as_str().unwrap())
+        .collect();
+    assert!(
+        paths.contains(JEST_ADD) && paths.contains(JEST_TOTAL),
+        "{paths:?}"
+    );
+    for item in items {
+        for key in ["path", "package", "task", "reason"] {
+            assert!(item.get(key).is_some(), "{key} missing in {item}");
+        }
+        assert!(item["reason"]["__typename"].is_string(), "{item}");
+    }
+    let add = items.iter().find(|item| item["path"] == JEST_ADD).unwrap();
+    assert_eq!(add["package"], "math");
+    let total = items
+        .iter()
+        .find(|item| item["path"] == JEST_TOTAL)
+        .unwrap();
+    assert_eq!(total["package"], "app");
+}
+
+#[cfg(unix)]
+#[test]
+fn jest_exit_code_follows_the_selection() {
+    let dir = fixture("trace_jest");
+    let output = trace(dir.path(), &["affected", "--base", "HEAD", "--exit-code"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+
+    fs::write(
+        dir.path().join("packages/app/src/greet.js"),
+        "function greet(name) {\n  return `Hi, ${name}!`;\n}\n\nmodule.exports = { greet };\n",
+    )
+    .unwrap();
+    let output = trace(dir.path(), &["affected", "--base", "HEAD", "--exit-code"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(stdout(&output).lines().any(|line| line == JEST_GREET));
+
+    let output = trace(
+        dir.path(),
+        &[
+            "affected",
+            "--base",
+            "HEAD",
+            "--exit-code",
+            "--tests",
+            "no-such-framework",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+}
+
+#[cfg(unix)]
+#[test]
+fn jest_why_shows_the_chain() {
+    let dir = fixture("trace_jest");
+    let output = trace(
+        dir.path(),
+        &["why", JEST_TOTAL, "packages/app/src/total.js"],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(
+        text.starts_with(&format!(
+            "{JEST_TOTAL}: selected by the change to packages/app/src/total.js (modified) \
+             (FileChanged packages/app/src/total.js)\n"
+        )),
+        "{text}"
+    );
+    assert!(text.contains("  1. import: modified\n"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "-> {JEST_TOTAL}  (require \"../src/total\" at {JEST_TOTAL}:"
+        )),
+        "{text}"
+    );
+    let output = trace(
+        dir.path(),
+        &["why", JEST_TOTAL, "packages/app/src/greet.js"],
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        format!(
+            "{JEST_TOTAL}: not selected by this change (the change to packages/app/src/greet.js \
+             (modified))\n"
+        )
+    );
+    let output = trace(
+        dir.path(),
+        &[
+            "why",
+            JEST_TOTAL,
+            "packages/app/src/greet.js",
+            "--changed",
+            "packages/app/src/greet.js",
+            "packages/math/src/mul.js",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(
+        text.contains(&format!(
+            "the whole change:\n{JEST_TOTAL}: selected by 2 changed paths (FileChanged \
+             packages/math/src/mul.js)\n"
+        )),
+        "{text}"
+    );
+    let output = trace(dir.path(), &["why"]);
+    assert!(!output.status.success(), "{}", stdout(&output));
+    assert!(
+        stderr(&output).contains("missing <test>"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn why_explains_every_selected_test_with_the_reason_of_affected() {
+    let cases: &[(&str, &[&str])] = &[
+        ("trace_jest", &["packages/math/src/mul.js"]),
+        ("trace_jest", &["packages/app/src/greet.js", JEST_ADD]),
+        ("trace_jest", &["package.json"]),
+        ("trace_vitest", &["packages/core/src/slug.ts"]),
+        ("trace_vitest", &["packages/core/src/clamp.ts"]),
+        ("trace_polyglot", &["services/ledger/money/money.go"]),
+        ("trace_polyglot", &["shared/rates.json"]),
+        ("trace_polyglot", &["crates/rates/src/convert.rs"]),
+        ("trace_go_climb", &["shared/defaults.json"]),
+    ];
+    let mut explained = 0;
+    for (name, changed) in cases {
+        let dir = fixture(name);
+        let change = [&["--changed"][..], changed].concat();
+        let output = trace(dir.path(), &[&["affected", "--json"][..], &change].concat());
+        assert!(output.status.success(), "{name}: {}", stderr(&output));
+        let listed: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+        let items = listed["affectedTests"]["items"].as_array().unwrap();
+        for item in items {
+            let test = item["path"].as_str().unwrap();
+            let output = trace(
+                dir.path(),
+                &[&["why", test, "--json"][..], &change].concat(),
+            );
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "{name} {changed:?} {test}: {}{}",
+                stdout(&output),
+                stderr(&output)
+            );
+            let why: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+            assert_eq!(why["selected"], true, "{name} {changed:?}: {why}");
+            assert_eq!(why["reason"], item["reason"], "{name} {changed:?}: {why}");
+            let first = &why["witnesses"][0];
+            assert_eq!(first["reason"], item["reason"], "{name} {changed:?}: {why}");
+            assert_eq!(
+                first["chain"].as_array().unwrap().last().unwrap()["file"],
+                test,
+                "{name} {changed:?}: {why}"
+            );
+            explained += 1;
+        }
+        let output = trace(
+            dir.path(),
+            &[&["why", "--summary", "--json"][..], &change].concat(),
+        );
+        assert_eq!(output.status.code(), Some(0), "{name}: {}", stderr(&output));
+        let summary: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+        assert_eq!(
+            summary["selected"],
+            items.len(),
+            "{name} {changed:?}: {summary}"
+        );
+        let by_construct: u64 = summary["constructs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["tests"].as_u64().unwrap())
+            .sum();
+        assert_eq!(
+            by_construct,
+            items.len() as u64,
+            "{name} {changed:?}: {summary}"
+        );
+    }
+    assert!(
+        explained >= 9,
+        "only {explained} selected tests in the fixtures"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn jest_explain_says_why() {
+    let dir = fixture("trace_jest");
+    let output = trace(
+        dir.path(),
+        &[
+            "affected",
+            "--changed",
+            "packages/app/src/greet.js",
+            "--explain",
+            JEST_GREET,
+            JEST_ADD,
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("greet.test.js"), "{text}");
+    assert!(text.contains("add.test.js"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn lint_is_clean_on_the_fixtures() {
+    for name in ["trace_jest", "trace_vitest", "trace_polyglot"] {
+        let dir = fixture(name);
+        let output = trace(dir.path(), &["lint"]);
+        assert_eq!(output.status.code(), Some(0), "{name}: {}", stderr(&output));
+        let output = trace(dir.path(), &["lint", "--json"]);
+        assert_eq!(output.status.code(), Some(0), "{name}: {}", stderr(&output));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn another_root_turbo_json_selects_every_test() {
+    let dir = fixture("trace_jest");
+    fs::copy(
+        dir.path().join("turbo.json"),
+        dir.path().join("custom-turbo.json"),
+    )
+    .unwrap();
+    let custom = ["--root-turbo-json", "custom-turbo.json"];
+    let output = trace(
+        dir.path(),
+        &[
+            &[
+                "affected",
+                "--changed",
+                "packages/math/src/mul.js",
+                "--json",
+            ][..],
+            &custom[..],
+        ]
+        .concat(),
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let json: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let items = json["affectedTests"]["items"].as_array().unwrap();
+    let paths: BTreeSet<&str> = items.iter().map(|i| i["path"].as_str().unwrap()).collect();
+    assert_eq!(
+        paths,
+        BTreeSet::from([JEST_ADD, JEST_MUL, JEST_TOTAL, JEST_GREET]),
+        "{json}"
+    );
+    for item in items {
+        assert_eq!(item["reason"]["__typename"], "AllTestsChanged", "{json}");
+        let why = item["reason"]["description"].as_str().unwrap();
+        assert!(why.contains("--root-turbo-json"), "{why}");
+    }
+    let named = trace(
+        dir.path(),
+        &[
+            "affected",
+            "--changed",
+            "packages/math/src/mul.js",
+            "--root-turbo-json",
+            "turbo.json",
+        ],
+    );
+    assert!(named.status.success(), "{}", stderr(&named));
+    let lines: BTreeSet<String> = stdout(&named).lines().map(str::to_owned).collect();
+    assert_selects(&lines, &[JEST_MUL, JEST_TOTAL], &[JEST_ADD, JEST_GREET]);
+    for args in [
+        &["lint"][..],
+        &["why", JEST_MUL, "packages/math/src/mul.js"][..],
+    ] {
+        let output = trace(dir.path(), &[args, &custom[..]].concat());
+        assert!(!output.status.success(), "{args:?}: {}", stdout(&output));
+        // (miette wraps the message.)
+        let err: String = stderr(&output)
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '|')
+            .collect();
+        assert!(err.contains("--root-turbo-json"), "{}", stderr(&output));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn lint_reads_no_baseline_or_config_file() {
+    let dir = fixture("trace_jest");
+    for text in [
+        "this is not json\n",
+        r#"{"version":1,"entries":[{"rule":"unconstrained-load","file":"packages/app/src/total.js","key":"gone","count":1}]}"#,
+    ] {
+        fs::write(dir.path().join("lint-baseline.json"), text).unwrap();
+        for args in [&["lint"][..], &["lint", "--json"][..]] {
+            let output = trace(dir.path(), args);
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "{args:?}: {}",
+                stderr(&output)
+            );
+        }
+    }
+    let hints = dir.path().join("hints.toml");
+    fs::write(&hints, "[lint.rules]\nno-such-rule = \"error\"\n").unwrap();
+    let env = [("TURBO_TRACE_DEBUG_HINTS", hints.to_str().unwrap())];
+    for args in [&["lint"][..], &["lint", "--json"][..]] {
+        let output = trace_with_env(dir.path(), args, &env);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+#[cfg(unix)]
+const VITEST_SLUG: &str = "packages/core/test/slug.test.ts";
+#[cfg(unix)]
+const VITEST_CLAMP: &str = "packages/core/test/clamp.test.ts";
+#[cfg(unix)]
+const VITEST_TITLE: &str = "packages/web/test/title.test.ts";
+#[cfg(unix)]
+const VITEST_FORMAT: &str = "packages/web/test/format.test.ts";
+
+#[cfg(unix)]
+#[test]
+fn vitest_affected_by_a_working_tree_edit() {
+    let dir = fixture("trace_vitest");
+    assert_eq!(affected(dir.path(), &["--base", "HEAD"]), BTreeSet::new());
+
+    fs::write(
+        dir.path().join("packages/core/src/slug.ts"),
+        "export function slugify(text: string): string {\n  return \
+         text.trim().toLowerCase().replace(/\\s+/g, \"-\");\n}\n",
+    )
+    .unwrap();
+    let selected = affected(dir.path(), &["--base", "HEAD"]);
+    assert_selects(
+        &selected,
+        &[VITEST_SLUG, VITEST_TITLE],
+        &[VITEST_CLAMP, VITEST_FORMAT],
+    );
+
+    git(dir.path(), &["commit", "-am", "edit slug", "--quiet"]);
+    let between = affected(dir.path(), &["--base", "HEAD~1", "--head", "HEAD"]);
+    assert_eq!(between, selected);
+    assert_eq!(affected(dir.path(), &["--base", "HEAD"]), BTreeSet::new());
+}
+
+#[cfg(unix)]
+#[test]
+fn vitest_new_test_file_selects_itself() {
+    let dir = fixture("trace_vitest");
+    let new_test = "packages/web/test/extra.test.ts";
+    fs::write(
+        dir.path().join(new_test),
+        "import { expect, test } from \"vitest\";\nimport { formatCount } from \
+         \"../src/format\";\n\ntest(\"one\", () => {\n  expect(formatCount(1)).toBe(\"1 \
+         item\");\n});\n",
+    )
+    .unwrap();
+    let selected = affected(dir.path(), &["--base", "HEAD"]);
+    assert_selects(&selected, &[new_test], &[VITEST_FORMAT, VITEST_SLUG]);
+}
+
+#[cfg(unix)]
+#[test]
+fn vitest_files_hidden_by_a_dot_ignore_file_are_traced() {
+    let dir = fixture("trace_vitest");
+    let r = dir.path();
+    let new_test = "packages/web/test/extra.test.ts";
+    let uses_hidden = "packages/web/test/hidden.test.ts";
+    fs::write(
+        r.join(".ignore"),
+        "packages/web/test/extra.test.ts\npackages/web/src/hidden.ts\n",
+    )
+    .unwrap();
+    fs::write(
+        r.join("packages/web/src/hidden.ts"),
+        "export const hidden = 1;\n",
+    )
+    .unwrap();
+    fs::write(
+        r.join(uses_hidden),
+        "import { expect, test } from \"vitest\";\nimport { hidden } from \
+         \"../src/hidden\";\n\ntest(\"hidden\", () => {\n  expect(hidden).toBe(1);\n});\n",
+    )
+    .unwrap();
+    git(r, &["add", "-A"]);
+    git(r, &["commit", "-m", "hidden files", "--quiet"]);
+
+    fs::write(
+        r.join("packages/web/src/hidden.ts"),
+        "export const hidden = 2;\n",
+    )
+    .unwrap();
+    let selected = affected(r, &["--base", "HEAD"]);
+    assert_selects(&selected, &[uses_hidden], &[VITEST_FORMAT, VITEST_TITLE]);
+
+    git(r, &["checkout", "--", "."]);
+    fs::write(
+        r.join(new_test),
+        "import { expect, test } from \"vitest\";\nimport { formatCount } from \
+         \"../src/format\";\n\ntest(\"one\", () => {\n  expect(formatCount(1)).toBe(\"1 \
+         item\");\n});\n",
+    )
+    .unwrap();
+    let selected = affected(r, &["--base", "HEAD"]);
+    assert_selects(&selected, &[new_test], &[uses_hidden, VITEST_FORMAT]);
+}
+
+#[cfg(unix)]
+#[test]
+fn vitest_json_is_byte_stable() {
+    let dir = fixture("trace_vitest");
+    let args = [
+        "affected",
+        "--changed",
+        "packages/core/src/slug.ts",
+        "--json",
+    ];
+    let first = trace(dir.path(), &args);
+    let second = trace(dir.path(), &args);
+    assert!(first.status.success(), "{}", stderr(&first));
+    assert_eq!(stdout(&first), stdout(&second));
+    let json: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert!(json["affectedTests"]["items"].is_array(), "{json}");
+}
+
+#[cfg(unix)]
+const POLY_PRICE: &str = "apps/web/test/price.test.ts";
+#[cfg(unix)]
+const POLY_GREETING: &str = "apps/web/test/greeting.test.ts";
+#[cfg(unix)]
+const POLY_JS_RATES: &str = "apps/web/test/rates.test.ts";
+#[cfg(unix)]
+const POLY_MONEY: &str = "services/ledger/money/money_test.go";
+#[cfg(unix)]
+const POLY_BOOK: &str = "services/ledger/book/book_test.go";
+#[cfg(unix)]
+const POLY_RUST_UNIT: &str = "crates/rates/src/lib.rs";
+#[cfg(unix)]
+const POLY_RUST_INTEGRATION: &str = "crates/rates/tests/convert.rs";
+
+#[cfg(unix)]
+struct JsonSelection {
+    tests: BTreeMap<String, String>,
+    uncovered: Vec<String>,
+}
+
+#[cfg(unix)]
+fn affected_json(dir: &Path, args: &[&str]) -> JsonSelection {
+    let mut words = vec!["affected", "--json"];
+    words.extend_from_slice(args);
+    let output = trace(dir, &words);
+    assert!(
+        output.status.success(),
+        "turbo trace {words:?} failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let tests = json["affectedTests"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            (
+                item["path"].as_str().unwrap().to_owned(),
+                item["task"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    let uncovered = json["uncoveredTasks"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["task"].as_str().unwrap().to_owned())
+        .collect();
+    JsonSelection { tests, uncovered }
+}
+
+#[cfg(unix)]
+fn test_paths(selection: &JsonSelection) -> BTreeSet<&str> {
+    selection.tests.keys().map(String::as_str).collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn polyglot_go_change_selects_its_package_and_importers() {
+    let dir = fixture("trace_polyglot");
+    let selection = affected_json(dir.path(), &["--changed", "services/ledger/money/money.go"]);
+    assert_eq!(
+        test_paths(&selection),
+        BTreeSet::from([POLY_MONEY, POLY_BOOK])
+    );
+    assert!(
+        selection.tests.values().all(|task| task == "ledger#test"),
+        "{:?}",
+        selection.tests
+    );
+    assert_eq!(selection.uncovered, Vec::<String>::new());
+
+    let selected = affected(dir.path(), &["--changed", "services/ledger/book/book.go"]);
+    assert_eq!(selected, BTreeSet::from([POLY_BOOK.to_owned()]));
+
+    let output = trace(
+        dir.path(),
+        &[
+            "affected",
+            "--changed",
+            "services/ledger/money/money.go",
+            "--explain",
+            POLY_BOOK,
+            POLY_PRICE,
+            POLY_RUST_UNIT,
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(
+        text.contains(&format!(
+            "affected {POLY_BOOK}: modified services/ledger/money/money.go → \
+             services/ledger/book/book.go → {POLY_BOOK}"
+        )),
+        "{text}"
+    );
+    assert!(text.contains(&format!("unaffected {POLY_PRICE}")), "{text}");
+    assert!(
+        text.contains(&format!("unaffected {POLY_RUST_UNIT}")),
+        "{text}"
+    );
+
+    let selection = affected_json(
+        dir.path(),
+        &[
+            "--changed",
+            "services/ledger/money/money.go",
+            "--tests",
+            "gotest",
+        ],
+    );
+    assert_eq!(
+        test_paths(&selection),
+        BTreeSet::from([POLY_MONEY, POLY_BOOK])
+    );
+    assert_eq!(selection.uncovered, ["rates#test", "web#test"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn polyglot_rust_change_selects_the_crate_tests() {
+    let dir = fixture("trace_polyglot");
+    let selection = affected_json(dir.path(), &["--changed", "crates/rates/src/convert.rs"]);
+    assert_eq!(
+        test_paths(&selection),
+        BTreeSet::from([POLY_RUST_UNIT, POLY_RUST_INTEGRATION])
+    );
+    assert!(
+        selection.tests.values().all(|task| task == "rates#test"),
+        "{:?}",
+        selection.tests
+    );
+    assert_eq!(selection.uncovered, Vec::<String>::new());
+
+    let selected = affected(
+        dir.path(),
+        &[
+            "--changed",
+            "crates/rates/src/convert.rs",
+            "--tests",
+            "cargo-test",
+        ],
+    );
+    assert_eq!(
+        selected,
+        BTreeSet::from([POLY_RUST_UNIT.to_owned(), POLY_RUST_INTEGRATION.to_owned()])
+    );
+
+    let selected = affected(dir.path(), &["--changed", POLY_RUST_INTEGRATION]);
+    assert_eq!(selected, BTreeSet::from([POLY_RUST_INTEGRATION.to_owned()]));
+}
+
+#[cfg(unix)]
+#[test]
+fn polyglot_ts_change_selects_the_tests_that_import_it() {
+    let dir = fixture("trace_polyglot");
+    let selection = affected_json(dir.path(), &["--changed", "apps/web/src/price.ts"]);
+    assert_eq!(test_paths(&selection), BTreeSet::from([POLY_PRICE]));
+    assert_eq!(selection.tests[POLY_PRICE], "web#test");
+    assert_eq!(selection.uncovered, Vec::<String>::new());
+
+    let selected = affected(dir.path(), &["--changed", "apps/web/src/greeting.ts"]);
+    assert_eq!(selected, BTreeSet::from([POLY_GREETING.to_owned()]));
+}
+
+#[cfg(unix)]
+#[test]
+fn polyglot_shared_file_selects_every_test_that_reads_it() {
+    let dir = fixture("trace_polyglot");
+    let readers = BTreeSet::from([
+        POLY_JS_RATES,
+        POLY_BOOK,
+        POLY_RUST_UNIT,
+        POLY_RUST_INTEGRATION,
+    ]);
+    let selection = affected_json(dir.path(), &["--changed", "shared/rates.json"]);
+    assert_eq!(test_paths(&selection), readers);
+    assert_eq!(selection.tests[POLY_JS_RATES], "web#test");
+    assert_eq!(selection.tests[POLY_BOOK], "ledger#test");
+    assert_eq!(selection.tests[POLY_RUST_UNIT], "rates#test");
+    assert_eq!(selection.tests[POLY_RUST_INTEGRATION], "rates#test");
+    assert_eq!(selection.uncovered, Vec::<String>::new());
+
+    let output = trace(
+        dir.path(),
+        &[
+            "affected",
+            "--changed",
+            "shared/rates.json",
+            "--explain",
+            POLY_BOOK,
+            POLY_RUST_INTEGRATION,
+            POLY_MONEY,
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(
+        text.contains(&format!(
+            "affected {POLY_BOOK}: modified shared/rates.json → {POLY_BOOK}"
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "affected {POLY_RUST_INTEGRATION}: modified shared/rates.json → {POLY_RUST_UNIT} → \
+             {POLY_RUST_INTEGRATION}"
+        )),
+        "{text}"
+    );
+    assert!(text.contains(&format!("unaffected {POLY_MONEY}")), "{text}");
+
+    fs::write(
+        dir.path().join("shared/rates.json"),
+        "{\n  \"EUR\": 109,\n  \"GBP\": 127\n}\n",
+    )
+    .unwrap();
+    let selected = affected(dir.path(), &["--base", "HEAD"]);
+    let selected: BTreeSet<&str> = selected.iter().map(String::as_str).collect();
+    assert_eq!(selected, readers);
+}
+
+#[cfg(unix)]
+#[test]
+fn polyglot_unrelated_change_selects_nothing() {
+    let dir = fixture("trace_polyglot");
+    let selection = affected_json(dir.path(), &["--changed", "README.md"]);
+    assert_eq!(selection.tests, BTreeMap::new());
+    assert_eq!(selection.uncovered, Vec::<String>::new());
+    let output = trace(
+        dir.path(),
+        &["affected", "--changed", "README.md", "--exit-code"],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+}
+
+#[cfg(unix)]
+#[test]
+fn go_climbing_string_explain_reports_parent_steps_and_working_directory() {
+    let dir = fixture("trace_go_climb");
+    let output = trace(
+        dir.path(),
+        &[
+            "affected",
+            "--changed",
+            "shared/defaults.json",
+            "--explain",
+            "services/billing/config/config_test.go",
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(
+        text.contains(
+            "the string 'shared/defaults.json' with parent steps, 3 up from the working directory \
+             (services/billing/config/)"
+        ),
+        "{text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_base_that_moved_on_is_compared_at_the_merge_base() {
+    let dir = fixture("trace_jest");
+    let add = dir.path().join("packages/math/src/add.js");
+    let edited = "function add(a, b) {\n  return b + a;\n}\n\nmodule.exports = { add };\n";
+    git(dir.path(), &["checkout", "--quiet", "-b", "work"]);
+    fs::write(&add, edited).unwrap();
+    git(dir.path(), &["commit", "--quiet", "-am", "work"]);
+    git(dir.path(), &["checkout", "--quiet", "main"]);
+    fs::write(&add, edited).unwrap();
+    git(
+        dir.path(),
+        &["commit", "--quiet", "-am", "the same edit on main"],
+    );
+    git(dir.path(), &["checkout", "--quiet", "work"]);
+
+    let selected = affected(dir.path(), &["--base", "main"]);
+    assert_selects(&selected, &[JEST_ADD, JEST_TOTAL], &[JEST_GREET]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pull_request_run_in_the_shipped_configuration() {
+    let dir = fixture("trace_jest");
+    git(dir.path(), &["checkout", "--quiet", "-b", "work"]);
+    edit_mul(dir.path());
+    git(dir.path(), &["commit", "--quiet", "-am", "mul"]);
+    git(dir.path(), &["checkout", "--quiet", "main"]);
+    fs::write(
+        dir.path().join("packages/math/src/add.js"),
+        "function add(a, b) {\n  return b + a;\n}\n\nmodule.exports = { add };\n",
+    )
+    .unwrap();
+    git(dir.path(), &["commit", "--quiet", "-am", "main moves on"]);
+    git(dir.path(), &["checkout", "--quiet", "work"]);
+    let cache = dir.path().join(".git/turbo-cache");
+    let output = trace_with_env(
+        dir.path(),
+        &["affected", "--cache-dir", cache.to_str().unwrap()],
+        &[
+            ("CI", "1"),
+            ("GITHUB_ACTIONS", "true"),
+            ("GITHUB_BASE_REF", "main"),
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let selected: BTreeSet<String> = stdout(&output).lines().map(str::to_owned).collect();
+    assert_selects(&selected, &[JEST_MUL, JEST_TOTAL], &[JEST_ADD, JEST_GREET]);
+    let err = stderr(&output);
+    assert!(
+        err.contains("Resolved base ref from GitHub Actions event: main"),
+        "{err}"
+    );
+    assert!(err.contains("put the graph of"), "{err}");
+    assert_eq!(cached_artifacts(&cache).len(), 1);
+    assert!(machine_cache(dir.path()).is_dir());
+    assert!(!dir.path().join(".turbo/trace/cache").exists());
+}
+
+#[test]
+fn a_task_named_trace_still_runs_with_the_gate_off() {
+    let dir = fixture("trace_jest");
+    fs::write(
+        dir.path().join("turbo.json"),
+        "{\n  \"tasks\": {\n    \"test\": {},\n    \"trace\": {}\n  }\n}\n",
+    )
+    .unwrap();
+    git(dir.path(), &["commit", "--quiet", "-am", "a trace task"]);
+    let output = run_turbo_with_env(dir.path(), &["trace", "--dry=json"], &[]);
+    assert!(
+        output.status.success(),
+        "`turbo trace --dry=json` (the task) failed\nstderr:\n{}",
+        stderr(&output)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        json["tasks"]
+            .as_array()
+            .is_some_and(|tasks| tasks.iter().any(|t| t["taskId"] == "math#trace")),
+        "{json}"
+    );
+}
+
+#[test]
+fn a_task_named_trace_still_runs_after_a_leading_run_flag_with_the_gate_off() {
+    let dir = fixture("trace_jest");
+    fs::write(
+        dir.path().join("turbo.json"),
+        "{\n  \"tasks\": {\n    \"test\": {},\n    \"trace\": {}\n  }\n}\n",
+    )
+    .unwrap();
+    git(dir.path(), &["commit", "--quiet", "-am", "a trace task"]);
+    for args in [
+        &["--filter", "math", "trace", "--dry=json"][..],
+        &["-F", "math", "trace", "--dry=json"][..],
+        &["--no-daemon", "trace", "--dry=json"][..],
+    ] {
+        let output = run_turbo_with_env(dir.path(), args, &[]);
+        assert!(
+            output.status.success(),
+            "`turbo {args:?}` (the task) failed\nstderr:\n{}",
+            stderr(&output)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(
+            json["tasks"]
+                .as_array()
+                .is_some_and(|tasks| tasks.iter().any(|t| t["taskId"] == "math#trace")),
+            "{json}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_run_leaves_the_work_tree_clean() {
+    let dir = fixture("trace_jest");
+    affected(dir.path(), &["--base", "HEAD"]);
+    let status = std::process::Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&status.stdout), "");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_configuration_file_is_not_read() {
+    let dir = fixture("trace_jest");
+    fs::write(dir.path().join("turbotrace.toml"), "this is [not toml\n").unwrap();
+    let output = trace(dir.path(), &["affected", "--base", "HEAD"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+}
+
+#[test]
+fn trace_without_a_subcommand_is_an_error_with_the_gate() {
+    let dir = fixture("trace_jest");
+    let output = trace(dir.path(), &[]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(
+        err.contains("turbo trace affected") || err.contains("not supported on Windows"),
+        "{err}"
+    );
+}
+
+#[test]
+fn run_is_unchanged_by_the_gate() {
+    let dir = fixture("trace_jest");
+    let hashes = |env: &[(&str, &str)]| {
+        let output = run_turbo_with_env(dir.path(), &["run", "test", "--dry=json"], env);
+        assert!(output.status.success(), "{}", stderr(&output));
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        json["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|task| {
+                (
+                    task["taskId"].as_str().unwrap().to_owned(),
+                    task["hash"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let off = hashes(&[]);
+    assert!(!off.is_empty());
+    assert_eq!(off, hashes(&[GATE]));
+}
+
+#[cfg(unix)]
+fn clone(src: &Path, dst: &Path) {
+    let out = std::process::Command::new("git")
+        .args(["clone", "--quiet", "--no-hardlinks"])
+        .arg(src)
+        .arg(dst)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    git(dst, &["config", "user.email", "turbo-test@example.com"]);
+    git(dst, &["config", "user.name", "Turbo Test"]);
+}
+
+#[cfg(unix)]
+fn copy_dir(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let to = dst.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &to);
+        } else {
+            fs::copy(entry.path(), &to).unwrap();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn edit_mul(root: &Path) {
+    let path = root.join("packages/math/src/mul.js");
+    let before = fs::read_to_string(&path).unwrap();
+    let after = before.replacen("a * b", "b * a", 1);
+    assert_ne!(before, after, "the fixture's mul.js changed");
+    assert_eq!(before.len(), after.len());
+    fs::write(&path, after).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn the_graph_is_in_dot_turbo_and_its_caches_are_not() {
+    let dir = fixture("trace_jest");
+    affected(dir.path(), &["--changed", "packages/math/src/add.js"]);
+    let graph = dir.path().join(".turbo/trace");
+    assert!(graph.join("graph.json").is_file());
+    assert!(graph.join("store").is_dir());
+    let mut names: Vec<String> = fs::read_dir(&graph)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["graph.json", "store"], "{names:?}");
+    assert!(!dir.path().join(".turbotrace").exists());
+    let caches: Vec<_> = fs::read_dir(machine_cache(dir.path())).unwrap().collect();
+    assert_eq!(caches.len(), 1);
+    let cache = caches[0].as_ref().unwrap().path();
+    assert!(cache.join("hashes").is_file(), "no hashes in {cache:?}");
+    let named = fs::read_to_string(cache.join("graph-dir")).unwrap();
+    assert!(named.trim_end().ends_with(".turbo/trace"), "{named}");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_graph_caches_follow_cache_max_size() {
+    let dir = fixture("trace_jest");
+    let selected = affected(dir.path(), &["--changed", "packages/math/src/add.js"]);
+    assert_selects(&selected, &[JEST_ADD, JEST_TOTAL], &[]);
+    let mut cache_files = Vec::new();
+    walk_files(&machine_cache(dir.path()), &mut cache_files);
+    assert!(
+        cache_files.iter().any(|name| name != "graph-dir"),
+        "the first run wrote no graph caches: {cache_files:?}"
+    );
+
+    let output = trace_with_env(
+        dir.path(),
+        &["affected", "--changed", "packages/math/src/add.js"],
+        &[("TURBO_CACHE_MAX_SIZE", "1B")],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(dir.path().join(".turbo/trace/graph.json").is_file());
+    let mut remaining = Vec::new();
+    walk_files(&machine_cache(dir.path()), &mut remaining);
+    let remaining: Vec<String> = remaining
+        .into_iter()
+        .filter(|name| name != "graph-dir")
+        .collect();
+    assert!(
+        remaining.is_empty(),
+        "cache files survived cacheMaxSize: {remaining:?}"
+    );
+}
+
+#[cfg(unix)]
+fn walk_files(dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_dir() {
+            walk_files(&entry.path(), out);
+        } else {
+            out.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn dot_turbo_restored_into_a_second_checkout_selects_as_a_cold_build() {
+    let first = fixture("trace_jest");
+    edit_mul(first.path());
+    let in_first = affected(first.path(), &["--base", "HEAD"]);
+    assert_selects(&in_first, &[JEST_MUL, JEST_TOTAL], &[JEST_ADD, JEST_GREET]);
+
+    let second = tempfile::tempdir().unwrap();
+    let second = second.path().join("repo");
+    clone(first.path(), &second);
+    copy_dir(&first.path().join(".turbo"), &second.join(".turbo"));
+    fs::write(
+        second.join("packages/math/src/add.js"),
+        fs::read_to_string(second.join("packages/math/src/add.js"))
+            .unwrap()
+            .replacen("a + b", "b + a", 1),
+    )
+    .unwrap();
+    let restored = affected(&second, &["--base", "HEAD"]);
+
+    let third = tempfile::tempdir().unwrap();
+    let third = third.path().join("repo");
+    clone(first.path(), &third);
+    fs::copy(
+        second.join("packages/math/src/add.js"),
+        third.join("packages/math/src/add.js"),
+    )
+    .unwrap();
+    let cold = affected(&third, &["--base", "HEAD"]);
+    assert_eq!(restored, cold);
+    assert_selects(&cold, &[JEST_ADD, JEST_TOTAL], &[JEST_MUL, JEST_GREET]);
+}
+
+#[cfg(unix)]
+fn cached_artifacts(cache: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(cache)
+        .map(|entries| {
+            entries
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| n.ends_with(".tar.zst"))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+#[cfg(unix)]
+#[test]
+fn the_graph_travels_through_the_turbo_cache() {
+    let scratch = tempfile::tempdir().unwrap();
+    let cache = scratch.path().join("turbo-cache");
+    let cache_arg = cache.to_str().unwrap();
+
+    let main = fixture("trace_jest");
+    let output = trace_with_env(
+        main.path(),
+        &["affected", "--base", "HEAD", "--cache-dir", cache_arg],
+        &[("CI", "1")],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("put the graph of"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(cached_artifacts(&cache).len(), 1);
+    let output = trace_with_env(
+        main.path(),
+        &["affected", "--base", "HEAD", "--cache-dir", cache_arg],
+        &[("CI", "1")],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        !stderr(&output).contains("put the graph"),
+        "{}",
+        stderr(&output)
+    );
+    let other = scratch.path().join("other-cache");
+    let output = trace(
+        main.path(),
+        &[
+            "affected",
+            "--base",
+            "HEAD",
+            "--cache-dir",
+            other.to_str().unwrap(),
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(cached_artifacts(&other).is_empty());
+
+    let fresh = scratch.path().join("fresh");
+    clone(main.path(), &fresh);
+    git(&fresh, &["checkout", "--quiet", "-b", "feature"]);
+    edit_mul(&fresh);
+    git(&fresh, &["commit", "--quiet", "-am", "mul"]);
+    let output = trace(
+        &fresh,
+        &["affected", "--base", "main", "--cache-dir", cache_arg],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("restored the graph of"),
+        "{}",
+        stderr(&output)
+    );
+    let restored: BTreeSet<String> = stdout(&output).lines().map(str::to_owned).collect();
+
+    let cold = scratch.path().join("cold");
+    clone(&fresh, &cold);
+    git(&cold, &["branch", "--quiet", "main", "origin/main"]);
+    let empty = scratch.path().join("empty-cache");
+    let output = trace(
+        &cold,
+        &[
+            "affected",
+            "--base",
+            "main",
+            "--cache-dir",
+            empty.to_str().unwrap(),
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!stderr(&output).contains("restored"), "{}", stderr(&output));
+    let cold: BTreeSet<String> = stdout(&output).lines().map(str::to_owned).collect();
+    assert_eq!(restored, cold);
+    assert_selects(&cold, &[JEST_MUL, JEST_TOTAL], &[JEST_ADD, JEST_GREET]);
+
+    let unread = scratch.path().join("unread");
+    clone(&fresh, &unread);
+    git(&unread, &["branch", "--quiet", "main", "origin/main"]);
+    let output = trace(
+        &unread,
+        &[
+            "affected",
+            "--base",
+            "main",
+            "--cache-dir",
+            cache_arg,
+            "--cache=local:w",
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!stderr(&output).contains("restored"), "{}", stderr(&output));
+}
+
+#[cfg(unix)]
+fn remote_cache_of(cache: &Path) -> httpmock::MockServer {
+    let server = httpmock::MockServer::start();
+    server.mock(|when, then| {
+        when.path("/v8/artifacts/status");
+        then.status(200)
+            .json_body(serde_json::json!({"status": "enabled"}));
+    });
+    for name in cached_artifacts(cache) {
+        let key = name.strip_suffix(".tar.zst").unwrap().to_owned();
+        let body = fs::read(cache.join(&name)).unwrap();
+        server.mock(|when, then| {
+            when.path(format!("/v8/artifacts/{key}"));
+            then.status(200).body(body);
+        });
+    }
+    server
+}
+
+#[cfg(unix)]
+fn transport_files(root: &Path) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                if entry.file_name() != ".git" {
+                    walk(root, &path, out);
+                }
+            } else if entry.file_name() == "transport.graph" {
+                out.push(path.strip_prefix(root).unwrap().display().to_string());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out
+}
+
+#[cfg(unix)]
+const JEST_ROOT: &str = "packages/app/test/root.test.js";
+
+#[cfg(unix)]
+fn fixture_without_dot_turbo_ignored() -> tempfile::TempDir {
+    let dir = fixture("trace_jest");
+    fs::write(dir.path().join(".gitignore"), "node_modules/\n.npmrc\n").unwrap();
+    fs::write(
+        dir.path().join(JEST_ROOT),
+        "const { readdirSync, readFileSync } = require('fs');\nconst { join } = \
+         require('path');\nconst root = join(__dirname, '../../..');\ntest('root', () => {\n  for \
+         (const name of readdirSync(root)) {\n    readFileSync(join(root, name));\n  }\n});\n",
+    )
+    .unwrap();
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "--quiet", "-m", "root listing"]);
+    dir
+}
+
+#[cfg(unix)]
+#[track_caller]
+fn selected(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> (Vec<String>, String) {
+    let output = trace_with_env(dir, args, env);
+    assert!(output.status.success(), "{}", stderr(&output));
+    (
+        stdout(&output).lines().map(str::to_owned).collect(),
+        stderr(&output),
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn the_graph_from_the_remote_cache_is_installed_and_is_not_a_change() {
+    let scratch = tempfile::tempdir().unwrap();
+    let cache = scratch.path().join("turbo-cache");
+    let none = Vec::<String>::new();
+
+    let main = fixture_without_dot_turbo_ignored();
+    let (tests, err) = selected(
+        main.path(),
+        &[
+            "affected",
+            "--base",
+            "HEAD",
+            "--cache-dir",
+            cache.to_str().unwrap(),
+        ],
+        &[("CI", "1")],
+    );
+    assert!(err.contains("put the graph of"), "{err}");
+    assert_eq!(tests, none);
+    assert_eq!(transport_files(main.path()), none);
+
+    let server = remote_cache_of(&cache);
+    let api = server.base_url();
+    let remote = [
+        ("TURBO_API", api.as_str()),
+        ("TURBO_TOKEN", "token"),
+        ("TURBO_TEAM", "team"),
+    ];
+    let fresh = scratch.path().join("fresh");
+    clone(main.path(), &fresh);
+    git(&fresh, &["checkout", "--quiet", "-b", "feature"]);
+    git(
+        &fresh,
+        &["commit", "--quiet", "--allow-empty", "-m", "nothing"],
+    );
+    let args = ["affected", "--base", "main", "--cache=remote:r"];
+    let (tests, err) = selected(&fresh, &args, &remote);
+    assert_eq!(tests, none, "{err}");
+    assert_eq!(transport_files(&fresh), none);
+    assert!(err.contains("restored the graph of"), "{err}");
+    let (tests, err) = selected(&fresh, &args, &remote);
+    assert_eq!(tests, none, "{err}");
+    assert!(!err.contains("restored"), "{err}");
+
+    fs::write(fresh.join(".turbo/trace/transport.graph"), "left behind\n").unwrap();
+    let (tests, err) = selected(&fresh, &args, &remote);
+    assert_eq!(tests, none, "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_cache_entries_of_the_graph_are_not_a_change() {
+    let none = Vec::<String>::new();
+    let main = fixture_without_dot_turbo_ignored();
+    let args = ["affected", "--base", "HEAD"];
+    let (tests, err) = selected(main.path(), &args, &[("CI", "1")]);
+    assert!(err.contains("put the graph of"), "{err}");
+    assert_eq!(tests, none);
+    let cache = main.path().join(".turbo/cache");
+    assert_eq!(cached_artifacts(&cache).len(), 1);
+    let (tests, err) = selected(main.path(), &args, &[("CI", "1")]);
+    assert_eq!(tests, none, "{err}");
+
+    let server = remote_cache_of(&cache);
+    let api = server.base_url();
+    let remote = [
+        ("TURBO_API", api.as_str()),
+        ("TURBO_TOKEN", "token"),
+        ("TURBO_TEAM", "team"),
+    ];
+    let scratch = tempfile::tempdir().unwrap();
+    let fresh = scratch.path().join("fresh");
+    clone(main.path(), &fresh);
+    git(&fresh, &["checkout", "--quiet", "-b", "feature"]);
+    git(
+        &fresh,
+        &["commit", "--quiet", "--allow-empty", "-m", "nothing"],
+    );
+    let args = ["affected", "--base", "main", "--cache=local:rw,remote:r"];
+    let (tests, err) = selected(&fresh, &args, &remote);
+    assert!(err.contains("restored the graph of"), "{err}");
+    assert_eq!(cached_artifacts(&fresh.join(".turbo/cache")).len(), 1);
+    assert_eq!(tests, none, "{err}");
+
+    fs::write(fresh.join(".turbo/cache/notes.txt"), "n\n").unwrap();
+    let (tests, _) = selected(&fresh, &args, &remote);
+    assert_eq!(tests, [JEST_ROOT]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_tracked_file_named_like_a_cache_entry_is_a_change() {
+    let none = Vec::<String>::new();
+    let main = fixture_without_dot_turbo_ignored();
+    let entry = ".turbo/cache/0123456789abcdef-meta.json";
+    let args = ["affected", "--base", "main"];
+    git(main.path(), &["checkout", "--quiet", "-b", "feature"]);
+    let (tests, err) = selected(main.path(), &args, &[]);
+    assert_eq!(tests, none, "{err}");
+
+    fs::create_dir_all(main.path().join(".turbo/cache")).unwrap();
+    fs::write(main.path().join(entry), "{}\n").unwrap();
+    let (tests, err) = selected(main.path(), &args, &[]);
+    assert_eq!(tests, none, "{err}");
+
+    git(main.path(), &["add", "-f", entry]);
+    let (tests, err) = selected(main.path(), &args, &[]);
+    assert_eq!(tests, [JEST_ROOT], "{err}");
+    git(main.path(), &["commit", "--quiet", "-m", "a fixture"]);
+    let (tests, err) = selected(main.path(), &args, &[]);
+    assert_eq!(tests, [JEST_ROOT], "{err}");
+
+    git(main.path(), &["checkout", "--quiet", "main"]);
+    git(main.path(), &["merge", "--quiet", "--ff-only", "feature"]);
+    git(main.path(), &["checkout", "--quiet", "feature"]);
+    git(main.path(), &["rm", "--quiet", entry]);
+    git(main.path(), &["commit", "--quiet", "-m", "no fixture"]);
+    fs::create_dir_all(main.path().join(".turbo/cache")).unwrap();
+    fs::write(main.path().join(entry), "{\"changed\": true}\n").unwrap();
+    let (tests, err) = selected(main.path(), &args, &[]);
+    assert_eq!(tests, [JEST_ROOT], "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_task_of_a_runner_the_trace_does_not_cover_runs_whole() {
+    let dir = fixture("trace_jest");
+    let math = dir.path().join("packages/math/package.json");
+    let manifest = fs::read_to_string(&math).unwrap();
+    let mut json: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+    json["scripts"]["test"] = "mocha".into();
+    fs::write(&math, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+    fs::remove_file(dir.path().join("packages/math/jest.config.js")).unwrap();
+    git(dir.path(), &["commit", "--quiet", "-am", "mocha"]);
+    fs::write(
+        dir.path().join("packages/app/src/greet.js"),
+        fs::read_to_string(dir.path().join("packages/app/src/greet.js")).unwrap() + "\n",
+    )
+    .unwrap();
+    let output = trace(dir.path(), &["affected", "--base", "HEAD", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let tasks: Vec<&str> = json["uncoveredTasks"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["task"].as_str().unwrap())
+        .collect();
+    assert_eq!(tasks, ["math#test"], "{json}");
+    let output = trace(dir.path(), &["affected", "--base", "HEAD", "--exit-code"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("math#test runs whole"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn tests_takes_only_the_frameworks_it_supports() {
+    let dir = fixture("trace_jest");
+    for framework in ["playwright", "pytest", "mocha"] {
+        let output = trace(
+            dir.path(),
+            &["affected", "--changed", JEST_MUL, "--tests", framework],
+        );
+        assert!(!output.status.success(), "--tests {framework} succeeded");
+        assert!(
+            stderr(&output).contains("unknown test framework"),
+            "{}",
+            stderr(&output)
+        );
+        let output = trace(
+            dir.path(),
+            &[
+                "affected",
+                "--changed",
+                JEST_MUL,
+                "--tests",
+                framework,
+                "--exit-code",
+            ],
+        );
+        assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    }
+    let selected = affected(dir.path(), &["--changed", JEST_MUL, "--tests", "jest"]);
+    assert_selects(&selected, &[JEST_MUL], &[JEST_ADD]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pytest_task_runs_whole() {
+    let dir = fixture("trace_jest");
+    let math = dir.path().join("packages/math/package.json");
+    let manifest = fs::read_to_string(&math).unwrap();
+    let mut json: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+    json["scripts"]["test"] = "pytest".into();
+    fs::write(&math, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+    git(dir.path(), &["commit", "--quiet", "-am", "pytest"]);
+    let selection = affected_json(dir.path(), &["--changed", "packages/app/src/greet.js"]);
+    assert_eq!(selection.uncovered, ["math#test"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn native_packages_have_their_test_tasks() {
+    let dir = fixture("cargo_monorepo");
+    fs::create_dir_all(dir.path().join("crates/lib-a/tests")).unwrap();
+    fs::write(
+        dir.path().join("crates/lib-a/tests/it.rs"),
+        "#[test]\nfn it() {}\n",
+    )
+    .unwrap();
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "--quiet", "-m", "a test"]);
+    let selection = affected_json(dir.path(), &["--changed", "crates/lib-a/src/lib.rs"]);
+    assert_eq!(
+        selection
+            .tests
+            .get("crates/lib-a/tests/it.rs")
+            .map(String::as_str),
+        Some("lib-a#test"),
+        "{:?}",
+        selection.tests
+    );
+    assert!(selection.uncovered.is_empty(), "{:?}", selection.uncovered);
+
+    let dir = fixture("uv_monorepo");
+    let app = dir.path().join("python/py-app/pyproject.toml");
+    fs::write(
+        &app,
+        fs::read_to_string(&app).unwrap() + "\n[dependency-groups]\ndev = [\"pytest\"]\n",
+    )
+    .unwrap();
+    git(dir.path(), &["commit", "--quiet", "-am", "pytest"]);
+    let selection = affected_json(
+        dir.path(),
+        &["--changed", "python/py-app/src/py_app/__init__.py"],
+    );
+    assert_eq!(selection.uncovered, ["py-app#test"]);
+}
+
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+struct Row {
+    package: String,
+    task: String,
+    reason: String,
+}
+
+#[cfg(unix)]
+fn row(package: &str, task: &str, reason: &str) -> Row {
+    Row {
+        package: package.to_owned(),
+        task: task.to_owned(),
+        reason: reason.to_owned(),
+    }
+}
+
+#[cfg(unix)]
+fn affected_rows(dir: &Path, args: &[&str]) -> BTreeMap<String, Row> {
+    let mut words = vec!["affected", "--json"];
+    words.extend_from_slice(args);
+    let output = trace(dir, &words);
+    assert!(
+        output.status.success(),
+        "turbo trace {words:?} failed\nstdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["uncoveredTasks"]["length"], 0, "{json}");
+    json["affectedTests"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            (
+                item["path"].as_str().unwrap().to_owned(),
+                Row {
+                    package: item["package"].as_str().unwrap().to_owned(),
+                    task: item["task"].as_str().unwrap_or_default().to_owned(),
+                    reason: item["reason"]["__typename"].as_str().unwrap().to_owned(),
+                },
+            )
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn rows(expected: &[(&str, Row)]) -> BTreeMap<String, Row> {
+    expected
+        .iter()
+        .map(|(path, r)| ((*path).to_owned(), row(&r.package, &r.task, &r.reason)))
+        .collect()
+}
+
+#[cfg(unix)]
+fn edit(root: &Path, rel: &str, from: &str, to: &str) {
+    let path = root.join(rel);
+    let text = fs::read_to_string(&path).unwrap();
+    assert_eq!(text.matches(from).count(), 1, "{rel}: {from}");
+    fs::write(&path, text.replace(from, to)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_go_test_has_the_task_of_the_script_that_starts_it() {
+    let dir = fixture("trace_go_scripts");
+    for (changed, test, package) in [
+        (
+            "services/billing/app/invoice/invoice.go",
+            "services/billing/app/invoice/invoice_test.go",
+            "billing",
+        ),
+        (
+            "services/search/engine/index/index.go",
+            "services/search/engine/index/index_test.go",
+            "search",
+        ),
+        (
+            "services/queue/worker/worker.go",
+            "services/queue/worker/worker_test.go",
+            "queue",
+        ),
+        (
+            "services/batch/two/two.go",
+            "services/batch/two/two_test.go",
+            "batch",
+        ),
+        (
+            "services/mail/smtp/smtp.go",
+            "services/mail/smtp/smtp_test.go",
+            "mail",
+        ),
+        ("services/ops/ops.go", "services/ops/ops_test.go", "ops"),
+    ] {
+        assert_eq!(
+            affected_rows(dir.path(), &["--changed", changed]),
+            rows(&[(
+                test,
+                row(package, &format!("{package}#test"), "FileChanged")
+            )]),
+            "{changed}"
+        );
+        assert_eq!(
+            affected(dir.path(), &["--changed", changed, "--filter", package]),
+            BTreeSet::from([test.to_owned()]),
+            "{changed}"
+        );
+    }
+    assert_eq!(
+        affected_rows(dir.path(), &["--changed", "services/queue/tools/tools.go"]),
+        rows(&[(
+            "services/queue/tools/tools_test.go",
+            row("queue", "", "FileChanged")
+        )])
+    );
+    assert_eq!(
+        affected_rows(dir.path(), &["--changed", "tools/lint/lint.go"]),
+        rows(&[("tools/lint/lint_test.go", row("//", "", "FileChanged"))])
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_changed_script_selects_the_tests_it_starts() {
+    let dir = fixture("trace_go_scripts");
+    let changed = |package: &str| row(package, &format!("{package}#test"), "TaskChanged");
+    for (package, from, to, tests) in [
+        (
+            "billing",
+            "go test ./...",
+            "go test -race ./...",
+            [
+                "services/billing/app/billing_test.go",
+                "services/billing/app/invoice/invoice_test.go",
+            ],
+        ),
+        (
+            "search",
+            "-race",
+            "-race -count=1",
+            [
+                "services/search/engine/index/index_test.go",
+                "services/search/engine/search_test.go",
+            ],
+        ),
+        (
+            "queue",
+            "-tags=integration",
+            "-tags=integration,slow",
+            [
+                "services/queue/queue_test.go",
+                "services/queue/worker/worker_test.go",
+            ],
+        ),
+        (
+            "batch",
+            "go test",
+            "go test -short",
+            [
+                "services/batch/one/one_test.go",
+                "services/batch/two/two_test.go",
+            ],
+        ),
+        (
+            "mail",
+            "./scripts/test.sh",
+            "./scripts/test.sh --verbose",
+            [
+                "services/mail/mail_test.go",
+                "services/mail/smtp/smtp_test.go",
+            ],
+        ),
+    ] {
+        let manifest = format!("services/{package}/package.json");
+        edit(dir.path(), &manifest, from, to);
+        let expected = rows(&[(tests[0], changed(package)), (tests[1], changed(package))]);
+        assert_eq!(
+            affected_rows(dir.path(), &["--base", "HEAD"]),
+            expected,
+            "{package}"
+        );
+        git(dir.path(), &["checkout", "--quiet", "--", &manifest]);
+        let selected = affected_rows(dir.path(), &["--changed", &manifest]);
+        assert_eq!(
+            selected.keys().collect::<Vec<_>>(),
+            expected.keys().collect::<Vec<_>>(),
+            "{package}"
+        );
+        assert!(
+            selected
+                .values()
+                .all(|r| r.task == format!("{package}#test")),
+            "{package}: {selected:?}"
+        );
+    }
+
+    edit(
+        dir.path(),
+        "services/billing/package.json",
+        "\"version\": \"1.0.0\"",
+        "\"version\": \"1.0.1\"",
+    );
+    assert_eq!(
+        affected_rows(dir.path(), &["--base", "HEAD"]),
+        BTreeMap::new()
+    );
+    git(dir.path(), &["checkout", "--quiet", "--", "."]);
+
+    edit(
+        dir.path(),
+        "services/mail/scripts/test.sh",
+        "go test ./...",
+        "go test -race ./...",
+    );
+    assert_eq!(
+        affected_rows(dir.path(), &["--base", "HEAD"]),
+        rows(&[
+            ("services/mail/mail_test.go", changed("mail")),
+            ("services/mail/smtp/smtp_test.go", changed("mail")),
+        ])
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_changed_jest_script_selects_the_tests_it_starts() {
+    let dir = fixture("trace_jest");
+    edit(
+        dir.path(),
+        "packages/math/package.json",
+        "\"test\": \"jest\"",
+        "\"test\": \"jest --ci\"",
+    );
+    let changed = row("math", "math#test", "TaskChanged");
+    assert_eq!(
+        affected_rows(dir.path(), &["--base", "HEAD"]),
+        rows(&[
+            (JEST_ADD, row("math", "math#test", "TaskChanged")),
+            (JEST_MUL, changed),
+        ])
+    );
+}
+
+const NODE_MUL: &str = "packages/math/test/mul.test.js";
+const NODE_SLUG: &str = "packages/text/src/slug.test.ts";
+const NODE_TITLE: &str = "packages/text/src/nested/title.test.ts";
+const NODE_BUILT: &str = "packages/built/src/id.test.ts";
+const NODE_COMPUTED: &str = "packages/computed/test/one.test.js";
+
+#[cfg(unix)]
+fn framework_items(dir: &Path, args: &[&str]) -> Vec<(String, String, String)> {
+    let mut words = vec!["affected", "--json"];
+    words.extend_from_slice(args);
+    let output = trace(dir, &words);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let items = json["affectedTests"]["items"].as_array().unwrap();
+    assert_eq!(json["affectedTests"]["length"], items.len());
+    items
+        .iter()
+        .map(|item| {
+            assert!(item.get("framework").is_some(), "no framework key: {item}");
+            let text = |key: &str| item[key].as_str().unwrap_or("-").to_owned();
+            (text("path"), text("framework"), text("task"))
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn json_items_name_their_framework() {
+    let dir = fixture("trace_jest");
+    let items = framework_items(dir.path(), &["--changed", JEST_MUL]);
+    assert_eq!(
+        items,
+        [(
+            JEST_MUL.to_owned(),
+            "jest".to_owned(),
+            "math#test".to_owned()
+        )]
+    );
+    let dir = fixture("trace_vitest");
+    let items = framework_items(dir.path(), &["--changed", VITEST_CLAMP]);
+    assert_eq!(
+        items,
+        [(
+            VITEST_CLAMP.to_owned(),
+            "vitest".to_owned(),
+            "core#test".to_owned()
+        )]
+    );
+    let dir = fixture("trace_node_test");
+    let items = framework_items(dir.path(), &["--changed", "packages/text/src/title.ts"]);
+    let item = |path: &str, framework: &str, task: &str| {
+        (path.to_owned(), framework.to_owned(), task.to_owned())
+    };
+    assert_eq!(
+        items,
+        [
+            item(NODE_BUILT, "-", "built#test"),
+            item(NODE_COMPUTED, "-", "computed#test"),
+            item(NODE_TITLE, "node-test", "text#test"),
+        ]
+    );
+    let output = trace(
+        dir.path(),
+        &[
+            "affected",
+            "--changed",
+            "packages/text/src/title.ts",
+            "--explain",
+            NODE_TITLE,
+            NODE_SLUG,
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert_eq!(
+        text.matches("  a test of: node-test\n").count(),
+        2,
+        "{text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_two_frameworks_take_is_one_item_per_framework() {
+    let dir = fixture("trace_node_test");
+    fs::write(dir.path().join("jest.config.js"), "module.exports = {};\n").unwrap();
+    git(dir.path(), &["add", "-A"]);
+    git(
+        dir.path(),
+        &["commit", "--quiet", "-m", "a root jest config"],
+    );
+    let items = framework_items(dir.path(), &["--changed", NODE_MUL]);
+    let item = |path: &str, framework: &str, task: &str| {
+        (path.to_owned(), framework.to_owned(), task.to_owned())
+    };
+    assert_eq!(
+        items,
+        [
+            item(NODE_MUL, "jest", "-"),
+            item(NODE_MUL, "node-test", "math#test"),
+        ]
+    );
+    let selected = trace(dir.path(), &["affected", "--changed", NODE_MUL]);
+    assert_eq!(stdout(&selected), format!("{NODE_MUL}\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn tests_filter_keeps_items_of_other_frameworks() {
+    let dir = fixture("trace_node_test");
+    fs::write(dir.path().join("jest.config.js"), "module.exports = {};\n").unwrap();
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "--quiet", "-m", "probe"]);
+    for (asked, other) in [("jest", "node-test"), ("node-test", "jest")] {
+        let output = trace(
+            dir.path(),
+            &[
+                "affected",
+                "--json",
+                "--tests",
+                asked,
+                "--changed",
+                "packages/math/src/add.js",
+            ],
+        );
+        assert!(output.status.success(), "{}", stderr(&output));
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let items = json["affectedTests"]["items"].as_array().unwrap();
+        assert!(
+            items.iter().any(|i| i["framework"] == asked),
+            "no {asked} item: {json}"
+        );
+        assert!(
+            !items.iter().any(|i| i["framework"] == other),
+            "--tests {asked} lists an item of {other}: {json}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[track_caller]
+fn for_runners(dir: &Path, args: &[&str], dirs: &[(&str, &str)]) -> serde_json::Value {
+    let run = |flag: &'static str| {
+        let output = trace(dir, &[&["affected", flag][..], args].concat());
+        assert!(output.status.success(), "{flag}: {}", stderr(&output));
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let json = run("--json");
+    let doc = run("--for-runners");
+    assert_eq!(
+        doc.as_object().unwrap().keys().collect::<Vec<_>>(),
+        [
+            "version",
+            "runAll",
+            "runWhole",
+            "files",
+            "unselected",
+            "total"
+        ]
+    );
+    assert_eq!(doc["version"], 1);
+    let items = json["affectedTests"]["items"].as_array().unwrap();
+    let paths: Vec<&serde_json::Value> = items.iter().map(|item| &item["path"]).collect();
+    assert_eq!(
+        doc["files"].as_array().unwrap().iter().collect::<Vec<_>>(),
+        paths
+    );
+    let all = |item: &serde_json::Value| item["reason"]["__typename"] == "AllTestsChanged";
+    assert_eq!(doc["runAll"], items.iter().any(all), "{json}");
+    assert_eq!(doc["runAll"], !items.is_empty() && items.iter().all(all));
+    let whole: BTreeSet<String> = json["uncoveredTasks"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|task| {
+            let package = task["package"].as_str().unwrap();
+            let (_, dir) = dirs.iter().find(|(name, _)| *name == package).unwrap();
+            if dir.is_empty() {
+                String::new()
+            } else {
+                format!("{dir}/")
+            }
+        })
+        .collect();
+    assert_eq!(
+        doc["runWhole"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>(),
+        whole.iter().collect::<Vec<_>>()
+    );
+    let unselected = doc["unselected"].as_array().unwrap();
+    assert!(
+        unselected.iter().all(|path| !paths.contains(&path)),
+        "{doc}"
+    );
+    assert_eq!(doc["total"], paths.len() + unselected.len());
+    doc
+}
+
+#[cfg(unix)]
+const JEST_DIRS: &[(&str, &str)] = &[("math", "packages/math"), ("app", "packages/app")];
+
+#[cfg(unix)]
+#[test]
+fn for_runners_lists_the_selected_and_the_unselected_tests() {
+    let dir = fixture("trace_jest");
+    let args = ["--changed", "packages/math/src/mul.js"];
+    let doc = for_runners(dir.path(), &args, JEST_DIRS);
+    assert_eq!(
+        doc,
+        serde_json::json!({
+            "version": 1,
+            "runAll": false,
+            "runWhole": [],
+            "files": [JEST_TOTAL, JEST_MUL],
+            "unselected": [JEST_GREET, JEST_ADD],
+            "total": 4,
+        })
+    );
+    let bytes = |_| {
+        trace(
+            dir.path(),
+            &[&["affected", "--for-runners"][..], &args].concat(),
+        )
+        .stdout
+    };
+    let first = bytes(());
+    assert_eq!(first.iter().filter(|b| **b == b'\n').count(), 1);
+    assert_eq!(first, bytes(()));
+
+    let doc = for_runners(
+        dir.path(),
+        &[&args[..], &["--filter", "app"]].concat(),
+        JEST_DIRS,
+    );
+    assert_eq!(doc["files"], serde_json::json!([JEST_TOTAL]));
+    assert_eq!(doc["unselected"], serde_json::json!([JEST_GREET]));
+
+    for other in ["--json", "--explain"] {
+        let output = trace(dir.path(), &["affected", "--for-runners", other, JEST_MUL]);
+        assert!(!output.status.success(), "{other}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn for_runners_says_when_every_test_runs() {
+    let dir = fixture("trace_jest");
+    fs::copy(
+        dir.path().join("turbo.json"),
+        dir.path().join("custom-turbo.json"),
+    )
+    .unwrap();
+    for args in [
+        &[
+            "--changed",
+            JEST_MUL,
+            "--root-turbo-json",
+            "custom-turbo.json",
+        ][..],
+        &["--base", "no-such-ref"][..],
+    ] {
+        let doc = for_runners(dir.path(), args, JEST_DIRS);
+        assert_eq!(doc["runAll"], true, "{args:?}");
+        assert_eq!(
+            doc["files"],
+            serde_json::json!([JEST_GREET, JEST_TOTAL, JEST_ADD, JEST_MUL])
+        );
+        assert_eq!(doc["unselected"], serde_json::json!([]));
+        assert_eq!(doc["total"], 4);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn for_runners_names_the_directory_of_an_uncovered_task() {
+    let dir = fixture("trace_jest");
+    let math = dir.path().join("packages/math/package.json");
+    let manifest = fs::read_to_string(&math).unwrap();
+    fs::write(&math, manifest.replace("\"jest\"", "\"mocha\"")).unwrap();
+    fs::remove_file(dir.path().join("packages/math/jest.config.js")).unwrap();
+    let doc = for_runners(
+        dir.path(),
+        &["--changed", "packages/app/src/greet.js"],
+        JEST_DIRS,
+    );
+    assert_eq!(doc["runWhole"], serde_json::json!(["packages/math/"]));
+    assert_eq!(doc["runAll"], false);
+}
+
+#[cfg(unix)]
+#[test]
+fn for_runners_runs_everything_for_an_uncovered_task_of_the_root_package() {
+    let dir = fixture("trace_jest");
+    let root = dir.path().join("package.json");
+    let manifest = fs::read_to_string(&root).unwrap();
+    let scripts = "\"private\": true,\n  \"scripts\": { \"test\": \"mocha\" },";
+    fs::write(&root, manifest.replace("\"private\": true,", scripts)).unwrap();
+    let doc = for_runners(
+        dir.path(),
+        &["--changed", "packages/app/src/greet.js"],
+        &[
+            ("//", ""),
+            ("math", "packages/math"),
+            ("app", "packages/app"),
+        ],
+    );
+    assert_eq!(doc["runWhole"], serde_json::json!([""]), "{doc}");
+    assert_eq!(doc["runAll"], false);
+    assert_eq!(doc["files"], serde_json::json!([JEST_GREET]));
+    assert_eq!(
+        doc["unselected"],
+        serde_json::json!([JEST_TOTAL, JEST_ADD, JEST_MUL])
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn for_runners_lists_an_unknown_test_as_a_file_to_run() {
+    let dir = fixture("trace_jest");
+    fs::remove_file(dir.path().join("packages/math/jest.config.js")).unwrap();
+    let output = trace(
+        dir.path(),
+        &[
+            "affected",
+            "--json",
+            "--changed",
+            "packages/app/src/greet.js",
+        ],
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let unknown: Vec<&str> = json["affectedTests"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["reason"]["__typename"] == "UnknownTest")
+        .map(|item| item["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(unknown, [JEST_ADD, JEST_MUL], "{json}");
+    let doc = for_runners(
+        dir.path(),
+        &["--changed", "packages/app/src/greet.js"],
+        JEST_DIRS,
+    );
+    assert_eq!(
+        doc["files"],
+        serde_json::json!([JEST_GREET, JEST_ADD, JEST_MUL])
+    );
+    assert_eq!(doc["unselected"], serde_json::json!([JEST_TOTAL]));
+}
+
+#[cfg(unix)]
+#[test]
+fn for_runners_lists_the_tests_of_every_framework_together() {
+    let dir = fixture("trace_polyglot");
+    let dirs = [
+        ("web", "apps/web"),
+        ("ledger", "services/ledger"),
+        ("rates", "crates/rates"),
+    ];
+    let args = ["--changed", "services/ledger/money/money.go"];
+    let doc = for_runners(dir.path(), &args, &dirs);
+    assert_eq!(doc["files"], serde_json::json!([POLY_BOOK, POLY_MONEY]));
+    let unselected: Vec<&str> = doc["unselected"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|path| path.as_str().unwrap())
+        .collect();
+    for other in [
+        POLY_PRICE,
+        POLY_GREETING,
+        POLY_RUST_UNIT,
+        POLY_RUST_INTEGRATION,
+    ] {
+        assert!(unselected.contains(&other), "{other}: {doc}");
+    }
+    let doc = for_runners(
+        dir.path(),
+        &[&args[..], &["--tests", "gotest"]].concat(),
+        &dirs,
+    );
+    assert_eq!(
+        doc["runWhole"],
+        serde_json::json!(["apps/web/", "crates/rates/"])
+    );
+}

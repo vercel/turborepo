@@ -22,30 +22,22 @@
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
-use turborepo_trace_core::UncertaintyKind;
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::{DirCache, Fsx, UncertaintyKind, fsx};
 
 use super::eval::{
     Exp, Glob, Issue, Origin, Var, Vars, find_top, has_unknown, pattern_match, subst_stem, words,
 };
 
-/// Maximum include nesting.
 const MAX_INCLUDE_DEPTH: usize = 16;
-/// Include attempts in one parse, including missing files and repeated aliases.
 const MAX_INCLUDE_VISITS: usize = 64;
-/// Bytes of makefile text parsed across every include.
 const MAX_PARSE_BYTES: usize = 4 * 1024 * 1024;
-/// Maximum makefile size read.
 const MAX_FILE: usize = 4 * 1024 * 1024;
-/// Maximum number of rules kept.
 const MAX_RULES: usize = 20_000;
-/// Nested `ifeq` / `ifdef` frames. Deeper nesting is skipped.
 const MAX_COND_DEPTH: usize = 32;
-/// Logical lines parsed across every included file.
 const MAX_PARSE_LINES: usize = 200_000;
-/// Missing includes and other probes retained for the whole makefile.
 const MAX_PROBES: usize = 1_024;
 
 /// One rule (a static pattern rule is split into one rule per target).
@@ -57,8 +49,9 @@ pub struct Rule {
     pub prereqs: Vec<String>,
     /// Order-only prerequisites (after `|`).
     pub order_only: Vec<String>,
-    /// Raw recipe lines (prefix removed, continuations kept as `\` + newline).
-    pub recipe: Vec<String>,
+    /// Raw recipe lines (prefix removed, continuations kept as `\` + newline),
+    /// shared by every target of the rule that contributed them.
+    pub recipe: Arc<Vec<String>>,
     /// `::` rule.
     pub double_colon: bool,
     /// A pattern rule (`%` in the targets).
@@ -90,6 +83,8 @@ pub struct TargetVar {
 /// A parsed makefile.
 #[derive(Clone, Debug, Default)]
 pub struct Db {
+    /// File access.
+    pub fs: Fsx,
     /// The top makefile.
     pub path: PathBuf,
     /// Its directory (make's working directory).
@@ -125,7 +120,7 @@ impl Db {
     /// The default goal: `.DEFAULT_GOAL` if set, else the first target.
     pub fn default_goal(&self) -> Option<String> {
         if let Some(v) = self.vars.get(".DEFAULT_GOAL") {
-            let mut e = Exp::new(&self.vars, &self.dir);
+            let mut e = Exp::new(&self.fs, &self.vars, &self.dir);
             let g = e.expand(&v.value);
             if let Some(w) = words(&g).next()
                 && !has_unknown(w)
@@ -190,15 +185,15 @@ struct Frame {
     state: Branch,
     any_true: bool,
     any_unknown: bool,
-    /// The parent was not active (everything inside is skipped).
     dead: bool,
     desc: String,
 }
 
 /// Parses the makefile at `path` (read through `fsx`).
-pub fn parse_file(path: &Path) -> Db {
+pub fn parse_file(fs: &Fsx, path: &Path) -> Db {
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut db = Db {
+        fs: fs.clone(),
         path: path.to_path_buf(),
         dir: dir.clone(),
         suffixes: DEFAULT_SUFFIXES.iter().map(|s| s.to_string()).collect(),
@@ -209,6 +204,7 @@ pub fn parse_file(path: &Path) -> Db {
         cond: Vec::new(),
         prefix: '\t',
         cur_rules: Vec::new(),
+        pending_recipe: Vec::new(),
         stack: Vec::new(),
         visits: 0,
         bytes: 0,
@@ -216,6 +212,7 @@ pub fn parse_file(path: &Path) -> Db {
         incomplete: false,
     };
     p.include(path, 0, true);
+    p.end_recipe();
     if !p.cond.is_empty() {
         p.db.issue(UncertaintyKind::ParseIncomplete, "missing `endif`");
     }
@@ -226,6 +223,7 @@ pub fn parse_file(path: &Path) -> Db {
 pub fn parse_str(path: &Path, src: &str) -> Db {
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut db = Db {
+        fs: Fsx::new(std::sync::Arc::new(DirCache::new())),
         path: path.to_path_buf(),
         dir,
         suffixes: DEFAULT_SUFFIXES.iter().map(|s| s.to_string()).collect(),
@@ -237,6 +235,7 @@ pub fn parse_str(path: &Path, src: &str) -> Db {
         cond: Vec::new(),
         prefix: '\t',
         cur_rules: Vec::new(),
+        pending_recipe: Vec::new(),
         stack: vec![path.to_path_buf()],
         visits: 1,
         bytes: src.len().min(MAX_PARSE_BYTES),
@@ -247,6 +246,7 @@ pub fn parse_str(path: &Path, src: &str) -> Db {
         p.note_incomplete("make parse byte limit");
     }
     p.text(src, 0);
+    p.end_recipe();
     db
 }
 
@@ -254,15 +254,11 @@ struct Parser<'d> {
     db: &'d mut Db,
     cond: Vec<Frame>,
     prefix: char,
-    /// Rules receiving recipe lines.
     cur_rules: Vec<usize>,
-    /// Files being read (cycle guard).
+    pending_recipe: Vec<String>,
     stack: Vec<PathBuf>,
-    /// Include attempts so far, shared by the whole parse.
     visits: usize,
-    /// Makefile bytes parsed so far.
     bytes: usize,
-    /// Logical lines parsed so far.
     lines_seen: usize,
     incomplete: bool,
 }
@@ -298,11 +294,7 @@ impl Parser<'_> {
         self.db.files.push(path.to_path_buf());
     }
 
-    /// Reads `path`. `top`: the main makefile (a missing one is not a probe).
     fn include(&mut self, path: &Path, depth: usize, top: bool) -> bool {
-        // Cycle and depth guards stay as they were. The visit and byte budgets
-        // are shared across the whole parse, so repeated includes cannot
-        // multiply work by alias.
         if depth > MAX_INCLUDE_DEPTH || self.stack.iter().any(|p| p == path) {
             return true;
         }
@@ -311,7 +303,7 @@ impl Parser<'_> {
             self.note_incomplete("make include limit");
             return true;
         }
-        let Ok(bytes) = fsx::read(path) else {
+        let Ok(bytes) = self.db.fs.read(path) else {
             if !top {
                 self.remember_probe(path);
             }
@@ -325,7 +317,6 @@ impl Parser<'_> {
         self.remember_file(path);
         let text = String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_FILE)]).into_owned();
         self.stack.push(path.to_path_buf());
-        // MAKEFILE_LIST grows with every file read.
         let list = self
             .db
             .files
@@ -340,21 +331,34 @@ impl Parser<'_> {
         self.db
             .vars
             .insert("MAKEFILE_LIST".into(), Var::simple(list));
-        let saved = std::mem::take(&mut self.cur_rules);
+        let saved_rules = std::mem::take(&mut self.cur_rules);
+        let saved_recipe = std::mem::take(&mut self.pending_recipe);
         self.text(&text, depth);
-        self.cur_rules = saved;
-        self.cur_rules.clear();
+        self.end_recipe();
+        self.cur_rules = saved_rules;
+        self.pending_recipe = saved_recipe;
+        self.end_recipe();
         self.stack.pop();
         true
     }
 
-    /// Whether the current line is skipped. Does not allocate.
+    fn end_recipe(&mut self) {
+        if self.cur_rules.is_empty() {
+            self.pending_recipe.clear();
+            return;
+        }
+        let lines = Arc::new(std::mem::take(&mut self.pending_recipe));
+        for r in std::mem::take(&mut self.cur_rules) {
+            if let Some(rule) = self.db.rules.get_mut(r) {
+                rule.recipe = Arc::clone(&lines);
+            }
+        }
+    }
+
     fn skipped(&self) -> bool {
         self.cond.iter().any(|f| f.dead || f.state == Branch::False)
     }
 
-    /// The conditional context: `None` when skipped, else the descriptions of
-    /// the unknown conditionals around.
     fn active(&self) -> Option<Vec<Issue>> {
         if self.skipped() {
             return None;
@@ -382,7 +386,6 @@ impl Parser<'_> {
             self.lines_seen += 1;
             let line = lines[i];
             i += 1;
-            // Recipe lines.
             if !self.cur_rules.is_empty() && line.starts_with(self.prefix) {
                 let mut body = line[self.prefix.len_utf8()..].to_string();
                 while ends_with_odd_backslashes(&body) && i < lines.len() {
@@ -392,9 +395,9 @@ impl Parser<'_> {
                     body.push_str(next.strip_prefix(self.prefix).unwrap_or(next));
                 }
                 if let Some(ctx) = self.active() {
+                    self.pending_recipe.push(body);
                     for &r in &self.cur_rules {
                         if let Some(rule) = self.db.rules.get_mut(r) {
-                            rule.recipe.push(body.clone());
                             for c in &ctx {
                                 push_issue(&mut rule.issues, c.clone());
                             }
@@ -403,7 +406,6 @@ impl Parser<'_> {
                 }
                 continue;
             }
-            // Logical line.
             let mut logical = line.to_string();
             while ends_with_odd_backslashes(&logical) && i < lines.len() {
                 logical.pop();
@@ -419,7 +421,6 @@ impl Parser<'_> {
                 continue;
             }
             let (word, rest) = split_word(t);
-            // `define` (also when skipped, to find its `endef`).
             let (def_mods, def_word, def_rest) = strip_modifiers(t);
             if def_word == "define" {
                 let mut body = Vec::new();
@@ -439,7 +440,7 @@ impl Parser<'_> {
                     body.push(l);
                 }
                 if let Some(ctx) = self.active() {
-                    self.cur_rules.clear();
+                    self.end_recipe();
                     let header = def_rest.trim();
                     let (name, op) = match header.rfind(['=']) {
                         Some(_) => {
@@ -463,12 +464,12 @@ impl Parser<'_> {
             let Some(ctx) = self.active() else { continue };
             match word {
                 "include" | "-include" | "sinclude" => {
-                    self.cur_rules.clear();
+                    self.end_recipe();
                     self.include_directive(word, rest, depth, &ctx);
                     continue;
                 }
                 "vpath" => {
-                    self.cur_rules.clear();
+                    self.end_recipe();
                     self.db.issue(
                         UncertaintyKind::UnsupportedSyntax,
                         "vpath: prerequisites may be found in other directories",
@@ -476,27 +477,25 @@ impl Parser<'_> {
                     continue;
                 }
                 "undefine" => {
-                    self.cur_rules.clear();
+                    self.end_recipe();
                     let (_, w, r) = strip_modifiers(t);
                     let n = if w == "undefine" { r } else { rest };
-                    let mut e = Exp::new(&self.db.vars, &self.db.dir);
+                    let mut e = Exp::new(&self.db.fs, &self.db.vars, &self.db.dir);
                     let n = e.expand(n.trim());
                     self.db.vars.remove(n.trim());
                     continue;
                 }
                 "load" | "-load" => {
-                    self.cur_rules.clear();
+                    self.end_recipe();
                     self.db
                         .issue(UncertaintyKind::UnsupportedSyntax, "load: make extension");
                     continue;
                 }
                 _ => {}
             }
-            // `override`/`export`/`unexport`/`private` prefixes.
             let (mods, _, _) = strip_modifiers(t);
             let body = strip_modifier_words(t);
             if body.is_empty() {
-                // Bare `export`/`unexport`.
                 if mods.iter().any(|m| m == "export") {
                     self.db.export_all = true;
                 }
@@ -508,7 +507,7 @@ impl Parser<'_> {
                     op_start,
                     op,
                 } => {
-                    self.cur_rules.clear();
+                    self.end_recipe();
                     let name = &body[..name_end];
                     let value = body[op_start + op.len()..].trim_start();
                     self.assign(name, op, value, &mods, ctx, false);
@@ -517,23 +516,19 @@ impl Parser<'_> {
                     self.rule(body, colon, double, ctx);
                 }
                 LineKind::Other => {
-                    self.cur_rules.clear();
+                    self.end_recipe();
                     if mods.iter().any(|m| m == "export" || m == "unexport") {
-                        // `export VAR1 VAR2`.
-                        let mut e = Exp::new(&self.db.vars, &self.db.dir);
+                        let mut e = Exp::new(&self.db.fs, &self.db.vars, &self.db.dir);
                         let names = e.expand(body);
                         let export = mods.iter().any(|m| m == "export");
                         for n in words(&names) {
-                            // An exported variable that is not defined comes from the
-                            // environment: nothing to record.
                             if let Some(v) = self.db.vars.get_mut(n) {
                                 v.exported = export;
                             }
                         }
                         continue;
                     }
-                    // A bare function call (`$(eval …)`, `$(info …)`) or garbage.
-                    let mut e = Exp::new(&self.db.vars, &self.db.dir);
+                    let mut e = Exp::new(&self.db.fs, &self.db.vars, &self.db.dir);
                     let out = e.expand(body);
                     let (issues, globs) =
                         (std::mem::take(&mut e.issues), std::mem::take(&mut e.globs));
@@ -565,7 +560,7 @@ impl Parser<'_> {
     fn conditional(&mut self, word: &str, rest: &str) {
         match word {
             "endif" => {
-                self.cur_rules.clear();
+                self.end_recipe();
                 if self.cond.pop().is_none() {
                     self.db
                         .issue(UncertaintyKind::ParseIncomplete, "extraneous `endif`");
@@ -646,12 +641,11 @@ impl Parser<'_> {
         }
     }
 
-    /// Evaluates a condition: its state and a description.
     fn eval_cond(&mut self, word: &str, rest: &str) -> (Branch, String) {
         let desc = format!("{word} {}", short(rest.trim()));
         let rest = rest.trim();
         let mut malformed = false;
-        let mut e = Exp::new(&self.db.vars, &self.db.dir);
+        let mut e = Exp::new(&self.db.fs, &self.db.vars, &self.db.dir);
         let r = match word {
             "ifdef" | "ifndef" => {
                 let name = e.expand(rest);
@@ -667,7 +661,6 @@ impl Parser<'_> {
                 } else if super::eval::default_var(name).is_some() {
                     Some(!super::eval::default_var(name).unwrap_or("").is_empty())
                 } else {
-                    // May come from the environment or the command line.
                     None
                 };
                 match defined {
@@ -695,7 +688,6 @@ impl Parser<'_> {
                 }
             },
         };
-        // A `$(wildcard)` in a condition concerns every target.
         let globs = std::mem::take(&mut e.globs);
         drop(e);
         for g in globs {
@@ -713,7 +705,7 @@ impl Parser<'_> {
     }
 
     fn include_directive(&mut self, word: &str, rest: &str, depth: usize, ctx: &[Issue]) {
-        let mut e = Exp::new(&self.db.vars, &self.db.dir);
+        let mut e = Exp::new(&self.db.fs, &self.db.vars, &self.db.dir);
         let names = e.expand(rest);
         let issues = e.issues;
         let mut globs = e.globs;
@@ -721,9 +713,6 @@ impl Parser<'_> {
             push_issue(&mut self.db.issues, i);
         }
         for c in ctx {
-            // An include inside an unknown conditional: its rules carry the issue through
-            // the variables and rules it defines; record it globally (it may define
-            // anything).
             push_issue(&mut self.db.issues, c.clone());
         }
         for w in words(&names).map(str::to_string).collect::<Vec<_>>() {
@@ -735,7 +724,7 @@ impl Parser<'_> {
                 continue;
             }
             let paths: Vec<PathBuf> = if crate::glob::is_glob(&w) {
-                let (found, g, limited) = super::eval::wildcard_word(&self.db.dir, &w);
+                let (found, g, limited) = super::eval::wildcard_word(&self.db.fs, &self.db.dir, &w);
                 if limited {
                     self.note_incomplete("make wildcard walk exceeded its budget");
                 }
@@ -764,7 +753,7 @@ impl Parser<'_> {
         ctx: Vec<Issue>,
         is_define: bool,
     ) {
-        let mut e = Exp::new(&self.db.vars, &self.db.dir);
+        let mut e = Exp::new(&self.db.fs, &self.db.vars, &self.db.dir);
         let name = e.expand(name_raw.trim());
         let name = name.trim().to_string();
         let mut issues = e.issues;
@@ -785,7 +774,7 @@ impl Parser<'_> {
         issues.extend(ctx);
         let mut var = match op {
             ":=" | "::=" | ":::=" => {
-                let mut e = Exp::new(&self.db.vars, &self.db.dir);
+                let mut e = Exp::new(&self.db.fs, &self.db.vars, &self.db.dir);
                 let v = e.expand(&value);
                 issues.extend(e.issues);
                 Var {
@@ -812,7 +801,7 @@ impl Parser<'_> {
             }
             "+=" => match self.db.vars.get(&name).cloned() {
                 Some(old) if !old.recursive => {
-                    let mut e = Exp::new(&self.db.vars, &self.db.dir);
+                    let mut e = Exp::new(&self.db.fs, &self.db.vars, &self.db.dir);
                     let v = e.expand(&value);
                     issues.extend(e.issues);
                     let mut globs = old.globs.clone();
@@ -839,7 +828,6 @@ impl Parser<'_> {
                     None => Var::recursive(value),
                 },
             },
-            // A shell command's output: unknown wherever it is used.
             "!=" => Var::simple(super::eval::unknown("shell")),
             _ => Var::recursive(value),
         };
@@ -848,7 +836,7 @@ impl Parser<'_> {
             push_issue(&mut var.issues, i);
         }
         if name == ".RECIPEPREFIX" {
-            let mut e = Exp::new(&self.db.vars, &self.db.dir);
+            let mut e = Exp::new(&self.db.fs, &self.db.vars, &self.db.dir);
             let v = e.expand(&var.value);
             self.prefix = v.chars().next().unwrap_or('\t');
         }
@@ -859,7 +847,7 @@ impl Parser<'_> {
         let targets_raw = &line[..colon];
         let rest = &line[colon + if double { 2 } else { 1 }..];
         let mut issues = ctx;
-        let mut e = Exp::new(&self.db.vars, &self.db.dir);
+        let mut e = Exp::new(&self.db.fs, &self.db.vars, &self.db.dir);
         let texp = e.expand(targets_raw);
         let mut globs = std::mem::take(&mut e.globs);
         issues.extend(std::mem::take(&mut e.issues));
@@ -867,8 +855,6 @@ impl Parser<'_> {
         let mut targets: Vec<String> = Vec::new();
         for w in words(&texp) {
             if has_unknown(w) {
-                // An unknown target may be what a known prerequisite names: every target is
-                // affected.
                 self.db.issue(
                     UncertaintyKind::ComputedSpecifier,
                     format!("computed target `{}`", short(targets_raw.trim())),
@@ -877,7 +863,6 @@ impl Parser<'_> {
                 targets.push(w.to_string());
             }
         }
-        // Target-specific variable: `targets: [override|export|private] VAR op value`.
         let rest_mods_stripped = strip_modifier_words(rest.trim_start());
         if let LineKind::Assign {
             name_end,
@@ -898,8 +883,7 @@ impl Parser<'_> {
                         issues: issues.clone(),
                     });
                 }
-                // A target-specific variable line does not start a recipe context.
-                self.cur_rules.clear();
+                self.end_recipe();
                 return;
             }
         }
@@ -907,9 +891,8 @@ impl Parser<'_> {
             Some(s) => (&rest[..s], Some(rest[s + 1..].trim_start().to_string())),
             None => (rest, None),
         };
-        // Static pattern rule: `targets: target-pattern: prereq-patterns`.
         let static_split = find_rule_colon(prq_raw);
-        let mut e = Exp::new(&self.db.vars, &self.db.dir);
+        let mut e = Exp::new(&self.db.fs, &self.db.vars, &self.db.dir);
         let (tpat, prq_exp) = match static_split {
             Some(c) => {
                 let tp = e.expand(&prq_raw[..c]);
@@ -943,9 +926,8 @@ impl Parser<'_> {
                 );
                 continue;
             }
-            // Make expands wildcards in prerequisites (not in pattern prerequisites).
             let expanded: Vec<String> = if crate::glob::is_glob(w) && !w.contains('%') {
-                let (found, g, limited) = super::eval::wildcard_word(&self.db.dir, w);
+                let (found, g, limited) = super::eval::wildcard_word(&self.db.fs, &self.db.dir, w);
                 if limited {
                     push_issue(
                         &mut issues,
@@ -970,7 +952,6 @@ impl Parser<'_> {
                 prereqs.extend(expanded);
             }
         }
-        // Special targets.
         if targets.len() == 1 && is_special_target(&targets[0]) {
             match targets[0].as_str() {
                 ".PHONY" => self.db.phony.extend(prereqs.iter().cloned()),
@@ -989,10 +970,9 @@ impl Parser<'_> {
                 }
                 _ => {}
             }
-            self.cur_rules.clear();
+            self.end_recipe();
             return;
         }
-        // Old-style suffix rule: `.c.o:` → `%.o: %.c`, `.c:` → `%: %.c`.
         let mut pattern = targets.iter().any(|t| t.contains('%'));
         if !pattern
             && targets.len() == 1
@@ -1006,14 +986,13 @@ impl Parser<'_> {
         if self.db.rules.len() >= MAX_RULES {
             self.db
                 .issue(UncertaintyKind::ParseIncomplete, "too many make rules");
-            self.cur_rules.clear();
+            self.end_recipe();
             return;
         }
-        let recipe: Vec<String> = inline.into_iter().collect();
-        self.cur_rules.clear();
+        let inline: Vec<String> = inline.into_iter().collect();
+        self.end_recipe();
         match tpat {
             Some(tp) if !pattern => {
-                // Static pattern rule: one rule per target.
                 for t in &targets {
                     let Some(stem) = pattern_match(&tp, t) else {
                         continue;
@@ -1023,7 +1002,7 @@ impl Parser<'_> {
                         targets: vec![t.clone()],
                         prereqs: prereqs.iter().map(|p| subst_stem(p, &stem)).collect(),
                         order_only: order_only.iter().map(|p| subst_stem(p, &stem)).collect(),
-                        recipe: recipe.clone(),
+                        recipe: Arc::default(),
                         double_colon: double,
                         pattern: false,
                         stem: Some(stem),
@@ -1047,7 +1026,7 @@ impl Parser<'_> {
                     targets,
                     prereqs,
                     order_only,
-                    recipe,
+                    recipe: Arc::default(),
                     double_colon: double,
                     pattern,
                     stem: None,
@@ -1057,6 +1036,7 @@ impl Parser<'_> {
                 self.push_rule(rule);
             }
         }
+        self.pending_recipe = inline;
     }
 
     fn push_rule(&mut self, r: Rule) {
@@ -1064,7 +1044,6 @@ impl Parser<'_> {
         self.cur_rules.push(self.db.rules.len() - 1);
     }
 
-    /// `.c.o` → (`.c`, `.o`); `.c` → (`.c`, ``), when the suffixes are known.
     fn suffix_rule(&self, t: &str) -> Option<(String, String)> {
         if !t.starts_with('.') || t.contains('/') {
             return None;
@@ -1129,8 +1108,6 @@ fn split_word(t: &str) -> (&str, &str) {
     }
 }
 
-/// Leading `override`/`export`/`unexport`/`private` words, the next word and
-/// the rest.
 fn strip_modifiers(t: &str) -> (Vec<String>, &str, &str) {
     let mut mods = Vec::new();
     let mut rest = t;
@@ -1145,8 +1122,6 @@ fn strip_modifiers(t: &str) -> (Vec<String>, &str, &str) {
     }
 }
 
-/// `t` without leading modifier words (only when followed by something that is
-/// not an assignment operator: `export = x` assigns the variable `export`).
 fn strip_modifier_words(t: &str) -> &str {
     let mut rest = t;
     loop {
@@ -1169,7 +1144,6 @@ fn strip_modifier_words(t: &str) -> &str {
     }
 }
 
-/// `NAME =`, `NAME :=` … in a define header.
 fn split_define_op(h: &str) -> (&str, &str) {
     for op in [":::=", "::=", ":=", "?=", "+=", "!=", "="] {
         if let Some(n) = h.strip_suffix(op) {
@@ -1192,8 +1166,6 @@ enum LineKind {
     Other,
 }
 
-/// Whether a line is an assignment or a rule: the first top-level `=` or `:`
-/// decides.
 fn classify(s: &str) -> LineKind {
     let b = s.as_bytes();
     let mut depth = 0usize;
@@ -1254,7 +1226,6 @@ fn classify(s: &str) -> LineKind {
                         op: ":=",
                     };
                 }
-                // A Windows drive letter (`C:\`).
                 if i == 1
                     && b.get(2).is_some_and(|&x| x == b'\\' || x == b'/')
                     && b[0].is_ascii_alphabetic()
@@ -1272,8 +1243,6 @@ fn classify(s: &str) -> LineKind {
     LineKind::Other
 }
 
-/// The colon of a static pattern rule in a prerequisite list (not part of
-/// `:=`).
 fn find_rule_colon(s: &str) -> Option<usize> {
     match classify(s) {
         LineKind::Rule { colon, .. } => Some(colon),
@@ -1281,7 +1250,6 @@ fn find_rule_colon(s: &str) -> Option<usize> {
     }
 }
 
-/// The two arguments of `ifeq`: `(a,b)`, `"a" "b"`, `'a' 'b'`.
 fn cond_args(s: &str) -> Option<(String, String)> {
     let s = s.trim();
     if let Some(inner) = s.strip_prefix('(') {
@@ -1315,7 +1283,7 @@ mod tests {
     }
 
     fn val(d: &Db, name: &str) -> String {
-        let mut e = Exp::new(&d.vars, &d.dir);
+        let mut e = Exp::new(&d.fs, &d.vars, &d.dir);
         e.var(name)
     }
 
@@ -1344,7 +1312,7 @@ mod tests {
         assert_eq!(val(&d, "SRCS"), "a.c b.c");
         assert_eq!(val(&d, "X"), "a#b");
         assert_eq!(val(&d, "RECIPE"), "\techo one\n\techo two");
-        assert_eq!(d.rules[0].recipe, vec!["@echo hi".to_string()]);
+        assert_eq!(*d.rules[0].recipe, vec!["@echo hi".to_string()]);
     }
 
     #[test]
@@ -1357,11 +1325,9 @@ mod tests {
         assert_eq!(val(&d, "A"), "l");
         assert!(d.vars["A"].issues.is_empty());
         assert_eq!(val(&d, "B"), "yes");
-        // Unknown: taken, with an issue.
         assert_eq!(val(&d, "C"), "maybe");
         assert!(!d.vars["C"].issues.is_empty());
         assert!(!d.vars.contains_key("D"));
-        // Nested in a false branch: skipped entirely.
         let d = db("ifeq (a,b)\nifeq ($(X),1)\nV = 1\nelse\nV = 2\nendif\nendif\n");
         assert!(!d.vars.contains_key("V"));
     }
@@ -1397,7 +1363,7 @@ mod tests {
              build\n",
         );
         assert_eq!(d.default_goal().as_deref(), Some("build"));
-        assert_eq!(d.rules[0].recipe, vec![" go test ./...".to_string()]);
+        assert_eq!(*d.rules[0].recipe, vec![" go test ./...".to_string()]);
     }
 
     #[test]
@@ -1416,7 +1382,6 @@ mod tests {
                 .iter()
                 .any(|(k, m)| *k == UncertaintyKind::ParseIncomplete && m.contains("nesting"))
         );
-        // Past the nesting budget the inner assignment is skipped, not expanded.
         assert!(!d.vars.contains_key("V"));
     }
 

@@ -1,13 +1,3 @@
-//! Third-party bare imports without `node_modules` (precision P12): a package's
-//! bare import resolves to the opaque package node of the version its own pnpm
-//! lockfile importer pins, not to another importer's (the root's) version of
-//! the same name, and not to whatever a `node_modules` directory above the
-//! repository root holds (Node's walk-up leaves the repository: a checkout
-//! next to other projects can reach a stray `../node_modules/<name>` of
-//! another version). So a lockfile bump of that importer's dependency selects
-//! its importers.
-
-// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{path::Path, sync::Arc};
@@ -61,7 +51,6 @@ fn an_install_above_the_repository_does_not_decide() {
     check(&r);
 }
 
-/// Writes the fixture repository at `r`, builds it and checks the resolutions.
 fn check(r: &Path) {
     let r = r.to_path_buf();
     write(&r, ".gitignore", "node_modules\n.turbotrace\n");
@@ -114,6 +103,7 @@ snapshots:
     let out = r.join(".turbotrace");
     let opts = GraphOptions {
         root: r.clone(),
+        members: crate::support::members(&r),
         out: Some(out.clone()),
         threads: 2,
         ..Default::default()

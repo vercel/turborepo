@@ -114,7 +114,10 @@ impl ProxyServer {
 
     #[doc(hidden)]
     pub async fn run_with_listener(self, listener: TcpListener) -> Result<(), ProxyError> {
-        let addr = listener.local_addr()?;
+        let addr = listener.local_addr().map_err(|source| ProxyError::Io {
+            operation: "run_with_listener",
+            source,
+        })?;
 
         info!(
             "Turborepo microfrontends proxy listening on http://{}",
@@ -149,7 +152,23 @@ impl ProxyServer {
                     return Ok(());
                 }
                 result = listener.accept() => {
-                    let (stream, remote_addr) = result?;
+                    let (stream, remote_addr) = match result {
+                        Ok(conn) => conn,
+                        Err(err) => {
+                            error!("Failed to accept connection: {}", err);
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            continue;
+                        }
+                    };
+
+                    let Ok(permit) = connection_semaphore.clone().try_acquire_owned() else {
+                        debug!(
+                            "Connection limit ({MAX_CONCURRENT_CONNECTIONS}) reached, rejecting connection from {}",
+                            remote_addr
+                        );
+                        drop(stream);
+                        continue;
+                    };
                     let io = TokioIo::new(stream);
 
                     let router = self.router.clone();
@@ -157,10 +176,9 @@ impl ProxyServer {
                     let ws_id_counter_clone = self.ws_id_counter.clone();
                     let ws_connection_count_clone = self.ws_connection_count.clone();
                     let http_client = self.http_client.clone();
-                    let semaphore = connection_semaphore.clone();
 
                     tokio::task::spawn(async move {
-                        let _permit = semaphore.acquire().await.ok()?;
+                        let _permit = permit;
 
                         debug!("New connection from {}", remote_addr);
 
@@ -199,7 +217,6 @@ impl ProxyServer {
                                 }
                             }
                         }
-                        Some(())
                     });
                 }
             }
@@ -228,20 +245,22 @@ impl ProxyServer {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{Ipv4Addr, SocketAddrV4};
-
-    use tokio::{net::TcpListener, sync::oneshot};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        sync::oneshot,
+    };
     use turborepo_microfrontends::Config;
 
     use super::*;
-    use crate::websocket::WEBSOCKET_CLOSE_DELAY;
 
-    fn create_test_config() -> Config {
+    fn create_test_config(proxy_port: Option<u16>) -> Config {
+        let options = proxy_port
+            .map(|p| format!(r#""options": {{ "localProxyPort": {p} }},"#))
+            .unwrap_or_default();
         let config_json = format!(
             r#"{{
-            "options": {{
-                "localProxyPort": {DEFAULT_PROXY_PORT}
-            }},
+            {options}
             "applications": {{
                 "web": {{
                     "development": {{
@@ -263,101 +282,14 @@ mod tests {
     }
 
     #[test]
-    fn test_proxy_server_new() {
-        let config = create_test_config();
-        let result = ProxyServer::new(config);
-        assert!(result.is_ok());
+    fn test_proxy_server_new_port_selection_and_invalid_config() {
+        let default_server = ProxyServer::new(create_test_config(None)).unwrap();
+        assert_eq!(default_server.port, DEFAULT_PROXY_PORT);
 
-        let server = result.unwrap();
-        assert_eq!(server.port, DEFAULT_PROXY_PORT);
-    }
+        let custom_server = ProxyServer::new(create_test_config(Some(4001))).unwrap();
+        assert_eq!(custom_server.port, 4001);
 
-    #[test]
-    fn test_proxy_server_new_with_default_port() {
-        let config_json = r#"{
-            "applications": {
-                "web": {
-                    "development": {
-                        "local": { "port": 3000 }
-                    }
-                }
-            }
-        }"#;
-        let config = Config::from_str(config_json, "test.json").unwrap();
-        let result = ProxyServer::new(config);
-        assert!(result.is_ok());
-
-        let server = result.unwrap();
-        assert_eq!(server.port, DEFAULT_PROXY_PORT);
-    }
-
-    #[test]
-    fn test_proxy_server_shutdown_handle() {
-        let config = create_test_config();
-        let server = ProxyServer::new(config).unwrap();
-
-        let handle = server.shutdown_handle();
-        let _rx = handle.subscribe();
-        assert_eq!(handle.receiver_count(), 1);
-    }
-
-    #[test]
-    fn test_proxy_server_set_shutdown_complete_tx() {
-        let config = create_test_config();
-        let mut server = ProxyServer::new(config).unwrap();
-
-        let (tx, _rx) = oneshot::channel();
-        server.set_shutdown_complete_tx(tx);
-        assert!(server.shutdown_complete_tx.is_some());
-    }
-
-    #[tokio::test]
-    async fn test_check_port_available_when_free() {
-        let config_json = r#"{
-            "options": {
-                "localProxyPort": 19999
-            },
-            "applications": {
-                "web": {
-                    "development": {
-                        "local": { "port": 3000 }
-                    }
-                }
-            }
-        }"#;
-        let config = Config::from_str(config_json, "test.json").unwrap();
-        let server = ProxyServer::new(config).unwrap();
-
-        let available = server.check_port_available().await;
-        assert!(available);
-    }
-
-    #[tokio::test]
-    async fn test_check_port_available_when_taken() {
-        let config_json = r#"{
-            "options": {
-                "localProxyPort": 19998
-            },
-            "applications": {
-                "web": {
-                    "development": {
-                        "local": { "port": 3000 }
-                    }
-                }
-            }
-        }"#;
-        let config = Config::from_str(config_json, "test.json").unwrap();
-        let server = ProxyServer::new(config).unwrap();
-
-        let _listener = TcpListener::bind("127.0.0.1:19998").await.unwrap();
-
-        let available = server.check_port_available().await;
-        assert!(!available);
-    }
-
-    #[tokio::test]
-    async fn test_proxy_server_with_invalid_config() {
-        let config_json = r#"{
+        let invalid_json = r#"{
             "applications": {
                 "web": {
                     "development": {
@@ -369,135 +301,122 @@ mod tests {
                 }
             }
         }"#;
-
-        let config = Config::from_str(config_json, "test.json").unwrap();
-        let result = ProxyServer::new(config);
-
-        assert!(result.is_err());
-        if let Err(err) = result {
-            assert!(matches!(err, ProxyError::Config(_)));
-        }
+        let invalid_config = Config::from_str(invalid_json, "test.json").unwrap();
+        let err = ProxyServer::new(invalid_config)
+            .err()
+            .expect("config without default app must fail");
+        assert!(matches!(err, ProxyError::Config(_)));
     }
 
     #[tokio::test]
-    async fn test_shutdown_signal_broadcasting() {
-        let config = create_test_config();
-        let server = ProxyServer::new(config).unwrap();
+    async fn test_proxy_server_shutdown_hooks() {
+        let mut server = ProxyServer::new(create_test_config(None)).unwrap();
+
+        let (tx, _rx) = oneshot::channel();
+        server.set_shutdown_complete_tx(tx);
+        assert!(server.shutdown_complete_tx.is_some());
 
         let shutdown_tx = server.shutdown_handle();
         let mut rx1 = shutdown_tx.subscribe();
         let mut rx2 = shutdown_tx.subscribe();
+        assert_eq!(shutdown_tx.receiver_count(), 2);
 
-        tokio::spawn(async move {
-            tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-            let _ = shutdown_tx.send(());
-        });
-
-        let result1 = tokio::time::timeout(WEBSOCKET_CLOSE_DELAY, rx1.recv()).await;
-
-        let result2 = tokio::time::timeout(WEBSOCKET_CLOSE_DELAY, rx2.recv()).await;
-
-        assert!(result1.is_ok());
-        assert!(result2.is_ok());
-    }
-
-    #[test]
-    fn test_remote_addr_creation() {
-        let addr = SocketAddr::from(([127, 0, 0, 1], DEFAULT_PROXY_PORT));
-        assert_eq!(addr.port(), DEFAULT_PROXY_PORT);
-        assert_eq!(addr.ip().to_string(), "127.0.0.1");
-    }
-
-    #[test]
-    fn test_socket_addr_v4_creation() {
-        let addr = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), DEFAULT_PROXY_PORT);
-        assert_eq!(addr.port(), DEFAULT_PROXY_PORT);
-        assert_eq!(addr.ip().to_string(), "127.0.0.1");
+        shutdown_tx.send(()).unwrap();
+        rx1.recv().await.unwrap();
+        rx2.recv().await.unwrap();
     }
 
     #[tokio::test]
-    async fn test_http_client_creation() {
-        let config = create_test_config();
-        let server = ProxyServer::new(config).unwrap();
+    async fn test_check_port_available_free_and_taken() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = ProxyServer::new(create_test_config(Some(port))).unwrap();
 
-        let client = &server.http_client;
-        assert_eq!(
-            std::mem::size_of_val(client),
-            std::mem::size_of::<HttpClient>()
+        assert!(
+            !server.check_port_available().await,
+            "bound port should report unavailable"
+        );
+
+        drop(listener);
+        assert!(
+            server.check_port_available().await,
+            "released port should report available"
         );
     }
 
-    #[test]
-    fn test_multiple_proxy_servers() {
-        let config1_json = r#"{
-            "options": { "localProxyPort": 4001 },
-            "applications": {
-                "web": {
-                    "development": {
-                        "local": { "port": 3000 }
-                    }
-                }
-            }
-        }"#;
-
-        let config2_json = r#"{
-            "options": { "localProxyPort": 4002 },
-            "applications": {
-                "web": {
-                    "development": {
-                        "local": { "port": 3000 }
-                    }
-                }
-            }
-        }"#;
-
-        let config1 = Config::from_str(config1_json, "test1.json").unwrap();
-        let config2 = Config::from_str(config2_json, "test2.json").unwrap();
-
-        let server1 = ProxyServer::new(config1);
-        let server2 = ProxyServer::new(config2);
-
-        assert!(server1.is_ok());
-        assert!(server2.is_ok());
-
-        assert_eq!(server1.unwrap().port, 4001);
-        assert_eq!(server2.unwrap().port, 4002);
-    }
-
     #[tokio::test]
-    async fn test_oneshot_channel_communication() {
-        let (tx, rx) = oneshot::channel::<()>();
-
-        tokio::spawn(async move {
-            tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-            let _ = tx.send(());
+    async fn test_connection_limit_rejects_excess_and_recovers() {
+        let upstream = (3000..=9999)
+            .find_map(|port| std::net::TcpListener::bind(("127.0.0.1", port)).ok())
+            .unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::Write as _;
+            for mut stream in upstream.incoming().flatten() {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
         });
+        let config_json = format!(
+            r#"{{
+            "options": {{ "localProxyPort": {DEFAULT_PROXY_PORT} }},
+            "applications": {{
+                "web": {{
+                    "development": {{
+                        "local": {{ "port": {upstream_port} }}
+                    }}
+                }}
+            }}
+        }}"#
+        );
+        let config = Config::from_str(&config_json, "test.json").unwrap();
 
-        let result = tokio::time::timeout(WEBSOCKET_CLOSE_DELAY, rx).await;
+        let mut server = ProxyServer::new(config).unwrap();
+        server.connection_semaphore = Arc::new(Semaphore::new(1));
+        let shutdown_handle = server.shutdown_handle();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
 
-        assert!(result.is_ok());
-    }
+        let permit = server
+            .connection_semaphore
+            .clone()
+            .try_acquire_owned()
+            .unwrap();
+        let server_handle = tokio::spawn(async move { server.run_with_listener(listener).await });
 
-    #[tokio::test]
-    async fn test_broadcast_channel_multiple_receivers() {
-        let (tx, _rx) = broadcast::channel::<()>(10);
+        let mut rejected = TcpStream::connect(addr).await.unwrap();
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(
+            tokio::time::Duration::from_secs(2),
+            rejected.read(&mut byte),
+        )
+        .await
+        .expect("excess connection should be closed, not queued");
+        match read {
+            Ok(0) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {}
+            other => panic!("expected excess connection to be closed, got {other:?}"),
+        }
 
-        let mut rx1 = tx.subscribe();
-        let mut rx2 = tx.subscribe();
-        let mut rx3 = tx.subscribe();
+        drop(permit);
 
-        assert_eq!(tx.receiver_count(), 4);
+        let mut accepted = TcpStream::connect(addr).await.unwrap();
+        accepted
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut status = [0u8; 9];
+        tokio::time::timeout(
+            tokio::time::Duration::from_secs(2),
+            accepted.read_exact(&mut status),
+        )
+        .await
+        .expect("proxy should still serve connections after rejecting excess")
+        .unwrap();
+        assert_eq!(&status, b"HTTP/1.1 ");
 
-        tokio::spawn(async move {
-            let _ = tx.send(());
-        });
-
-        let result1 = rx1.recv().await;
-        let result2 = rx2.recv().await;
-        let result3 = rx3.recv().await;
-
-        assert!(result1.is_ok());
-        assert!(result2.is_ok());
-        assert!(result3.is_ok());
+        let _ = shutdown_handle.send(());
+        assert!(server_handle.await.unwrap().is_ok());
     }
 }
