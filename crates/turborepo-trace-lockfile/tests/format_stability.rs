@@ -24,11 +24,11 @@ impl<'a> SwapStream<'a> {
     }
 
     fn shuffle<T>(&mut self, items: &mut [T]) {
-        let swaps = self.lists.get(self.cursor).map_or(&[][..], Vec::as_slice);
-        self.cursor += 1;
         if items.len() < 2 {
             return;
         }
+        let swaps = self.lists.get(self.cursor).map_or(&[][..], Vec::as_slice);
+        self.cursor += 1;
         let len = items.len();
         for &(a, b) in swaps {
             items.swap(a % len, b % len);
@@ -198,17 +198,25 @@ struct YamlStyle {
     comment_slots: Vec<(usize, bool)>,
 }
 
-fn restyle_yaml(src: &str, style: &YamlStyle) -> String {
+struct YamlRewriteStats {
+    mapping_visits: usize,
+    quote_visits: usize,
+    line_count: usize,
+}
+
+fn restyle_yaml_with_stats(src: &str, style: &YamlStyle) -> (String, YamlRewriteStats) {
     let mut lines: Vec<String> = src.lines().map(str::to_string).collect();
+    let mut mapping_visits = 0;
     if style.shuffle {
         let mut swaps = SwapStream::new(&style.mapping_swaps);
         lines = shuffle_mapping(&lines, 0, &mut swaps);
+        mapping_visits = swaps.cursor;
     }
     if style.expand_flow {
         lines = lines.iter().flat_map(|l| expand_flow_line(l)).collect();
     }
+    let mut quote_visits = 0;
     if style.quote_keys || style.quote_values {
-        let mut quote_cursor = 0;
         lines = lines
             .iter()
             .map(|l| {
@@ -217,11 +225,12 @@ fn restyle_yaml(src: &str, style: &YamlStyle) -> String {
                     style.quote_keys,
                     style.quote_values,
                     &style.quote_actions,
-                    &mut quote_cursor,
+                    &mut quote_visits,
                 )
             })
             .collect();
     }
+    let line_count = lines.len();
     if style.comments && !lines.is_empty() {
         let len = lines.len();
         let mut insertions: Vec<(usize, bool)> = style
@@ -254,8 +263,25 @@ fn restyle_yaml(src: &str, style: &YamlStyle) -> String {
     let nl = if style.crlf { "\r\n" } else { "\n" };
     let mut s = lines.join(nl);
     s.push_str(nl);
-    s
+    (
+        s,
+        YamlRewriteStats {
+            mapping_visits,
+            quote_visits,
+            line_count,
+        },
+    )
 }
+
+fn restyle_yaml(src: &str, style: &YamlStyle) -> String {
+    restyle_yaml_with_stats(src, style).0
+}
+
+const YAML_MAPPING_BUDGET: usize = 64;
+const YAML_QUOTE_BUDGET: usize = 384;
+const YAML_COMMENT_LINE_RANGE: usize = 512;
+const JSON_MAPPING_BUDGET: usize = 64;
+const YARN_CLASSIC_MAPPING_BUDGET: usize = 64;
 
 fn mapping_swaps_strategy(
     max_mappings: usize,
@@ -285,14 +311,14 @@ fn yaml_style() -> impl Strategy<Value = YamlStyle> {
             any::<bool>(),
             any::<bool>(),
             any::<bool>(),
-            quote_actions_strategy(48),
+            quote_actions_strategy(YAML_QUOTE_BUDGET),
         ),
         (
             any::<bool>(),
             any::<bool>(),
             any::<bool>(),
-            mapping_swaps_strategy(48, 4),
-            prop::collection::vec((0..128usize, any::<bool>()), 0..=4),
+            mapping_swaps_strategy(YAML_MAPPING_BUDGET, 4),
+            prop::collection::vec((0..YAML_COMMENT_LINE_RANGE, any::<bool>()), 0..=4),
         ),
     )
         .prop_map(
@@ -320,6 +346,12 @@ const YAML_FIXTURES: [(&str, LockfileKind); 5] = [
     ("pnpm/v6-single/pnpm-lock.yaml", LockfileKind::Pnpm),
     ("yarn/berry-v8/yarn.lock", LockfileKind::YarnBerry),
     ("yarn/berry-v6/yarn.lock", LockfileKind::YarnBerry),
+];
+
+const JSON_FIXTURES: [(&str, LockfileKind); 3] = [
+    ("npm/v3/package-lock.json", LockfileKind::Npm),
+    ("npm/v2/package-lock.json", LockfileKind::Npm),
+    ("bun/v1/bun.lock", LockfileKind::Bun),
 ];
 
 fn emit_json(
@@ -593,12 +625,74 @@ fn rewrites_really_change_the_text() {
 
     let yarn = fixture("yarn/classic/yarn.lock");
     let yarn_swaps = vec![vec![(0, 2)], vec![(0, 1)], vec![]];
-    let out = restyle_yarn_classic(&yarn, &mut SwapStream::new(&yarn_swaps), true, true);
+    let mut yarn_stream = SwapStream::new(&yarn_swaps);
+    let out = restyle_yarn_classic(&yarn, &mut yarn_stream, true, true);
     assert_ne!(out, yarn);
     assert!(
         out.contains("\"debug@4.3.4\":") && out.contains("\"version\" 4.3.4"),
         "{out}"
     );
+    assert!(
+        yarn_stream.cursor <= YARN_CLASSIC_MAPPING_BUDGET,
+        "yarn classic mapping visits ({}) exceeded budget ({YARN_CLASSIC_MAPPING_BUDGET})",
+        yarn_stream.cursor
+    );
+
+    let full_yaml_style = YamlStyle {
+        shuffle: true,
+        expand_flow: true,
+        quote_keys: true,
+        quote_values: true,
+        quote_actions: vec![QuoteAction::Single; YAML_QUOTE_BUDGET],
+        comments: false,
+        reindent: false,
+        crlf: false,
+        mapping_swaps: vec![vec![(0, 1)]; YAML_MAPPING_BUDGET],
+        comment_slots: Vec::new(),
+    };
+    for (rel, kind) in YAML_FIXTURES {
+        let src = fixture(rel);
+        let (restyled, stats) = restyle_yaml_with_stats(&src, &full_yaml_style);
+        assert!(
+            stats.mapping_visits <= YAML_MAPPING_BUDGET,
+            "{rel} mapping visits ({}) exceeded budget ({YAML_MAPPING_BUDGET})",
+            stats.mapping_visits
+        );
+        assert!(
+            stats.quote_visits <= YAML_QUOTE_BUDGET,
+            "{rel} quote visits ({}) exceeded budget ({YAML_QUOTE_BUDGET})",
+            stats.quote_visits
+        );
+        assert!(
+            stats.line_count <= YAML_COMMENT_LINE_RANGE,
+            "{rel} line count ({}) exceeded comment range ({YAML_COMMENT_LINE_RANGE})",
+            stats.line_count
+        );
+        if rel == "pnpm/v9/pnpm-lock.yaml" {
+            assert!(
+                restyled.contains("'react-dom@18.3.1(react@18.3.1)':"),
+                "quote budget must reach peer-suffixed snapshot keys"
+            );
+            assert!(
+                restyled.starts_with("'settings':"),
+                "mapping swap budget must reach the root mapping"
+            );
+        }
+        assert_eq!(parse(kind, &restyled).unwrap(), parse(kind, &src).unwrap());
+    }
+
+    for (rel, _) in JSON_FIXTURES {
+        let src = fixture(rel);
+        let value: Value = serde_json::from_str(&strip_trailing_commas(&src)).unwrap();
+        let mut swaps = SwapStream::new(&[]);
+        let mut emitted = String::new();
+        emit_json(&value, &mut swaps, false, false, false, 0, &mut emitted);
+        assert!(
+            swaps.cursor <= JSON_MAPPING_BUDGET,
+            "{rel} object visits ({}) exceeded budget ({JSON_MAPPING_BUDGET})",
+            swaps.cursor
+        );
+    }
 }
 
 proptest! {
@@ -617,17 +711,13 @@ proptest! {
 
     #[test]
     fn json_rewrites_are_stable(
-        mapping_swaps in mapping_swaps_strategy(48, 4),
+        mapping_swaps in mapping_swaps_strategy(JSON_MAPPING_BUDGET, 4),
         pretty: bool,
         escape_slash: bool,
         trailing: bool,
-        which in 0..3usize,
+        which in 0..JSON_FIXTURES.len(),
     ) {
-        let (rel, kind) = [
-            ("npm/v3/package-lock.json", LockfileKind::Npm),
-            ("npm/v2/package-lock.json", LockfileKind::Npm),
-            ("bun/v1/bun.lock", LockfileKind::Bun),
-        ][which];
+        let (rel, kind) = JSON_FIXTURES[which];
         let src = fixture(rel);
         let value: Value = serde_json::from_str(&strip_trailing_commas(&src)).unwrap();
         let mut restyled = String::new();
@@ -643,7 +733,7 @@ proptest! {
 
     #[test]
     fn yarn_classic_rewrites_are_stable(
-        mapping_swaps in mapping_swaps_strategy(48, 4),
+        mapping_swaps in mapping_swaps_strategy(YARN_CLASSIC_MAPPING_BUDGET, 4),
         quote_flip: bool,
         crlf: bool,
     ) {
