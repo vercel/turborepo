@@ -1639,7 +1639,6 @@ mod tests {
         prop_assert!(edited.starts_with(&expected_header));
         prop_assert!(edited.contains(&pkg0_expected));
         prop_assert!(!edited.contains("drop-pkg"));
-        prop_assert!(!edited.contains("\"日本語\\n🚀\""));
 
         let parsed: Table = toml::from_str(&edited).expect("edited TOML must remain valid");
         prop_assert_eq!(

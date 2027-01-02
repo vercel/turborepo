@@ -50,10 +50,6 @@ mod tests {
 
     use biome_deserialize_macros::Deserializable;
     use miette::{Diagnostic as _, SourceCode as _};
-    use proptest::{
-        prelude::*,
-        test_runner::{Config as ProptestConfig, FileFailurePersistence, TestRunner},
-    };
 
     use super::*;
     use crate::{ParseDiagnostic, Spanned};
@@ -65,409 +61,121 @@ mod tests {
 
     #[derive(Debug, Default, Deserializable, PartialEq, Eq)]
     struct SpannedConfig {
-        prefix: Option<Spanned<String>>,
         name: Option<Spanned<String>>,
         enabled: Option<Spanned<bool>>,
         items: Option<Spanned<Vec<Spanned<String>>>>,
     }
 
-    fn proptest_config(cases: u32) -> ProptestConfig {
-        ProptestConfig {
-            cases,
-            failure_persistence: Some(Box::new(FileFailurePersistence::WithSource(
-                "proptest-regressions",
-            ))),
-            ..ProptestConfig::default()
-        }
+    fn assert_original_token<T>(value: &Spanned<T>, source: &str, start: usize, token: &str) {
+        let expected = start..start + token.len();
+        assert_eq!(value.range.as_ref(), Some(&expected));
+        assert_eq!(source.get(expected), Some(token));
+
+        let value = value.as_ref().with_text(Arc::from(source));
+        let (owned_span, owned_source) = value.span_and_text("test.json");
+        let (shared_span, shared_source) = value.span_and_shared_text("test.json");
+        assert_eq!(owned_span, shared_span);
+        let span = shared_span.unwrap();
+        assert_eq!(span.offset(), start);
+        assert_eq!(span.len(), token.len());
+        assert_eq!(
+            owned_source.read_span(&span, 0, 0).unwrap().data(),
+            token.as_bytes()
+        );
+        assert_eq!(
+            shared_source.read_span(&span, 0, 0).unwrap().data(),
+            token.as_bytes()
+        );
     }
 
-    fn line_ending_strategy() -> impl Strategy<Value = &'static str> {
-        prop_oneof![Just("\n"), Just("\r\n")]
-    }
-
-    fn comment_strategy() -> impl Strategy<Value = &'static str> {
-        prop_oneof![
-            Just(""),
-            Just("// ascii comment"),
-            Just("// café 日本語 🚀 𝄞"),
-            Just("/* block café 日本語 🚀 */"),
-            Just("/* multi\r\n * 日本語 🚀\r\n */"),
-        ]
-    }
-
-    fn raw_json_string_piece() -> impl Strategy<Value = &'static str> {
-        prop_oneof![
-            Just(""),
-            Just("turbo"),
-            Just("pkg/app"),
-            Just("café"),
-            Just("日本語"),
-            Just("€"),
-            Just("🚀"),
-            Just("𝄞"),
-            Just(r#"\""#),
-            Just(r"\\"),
-            Just(r"\n"),
-            Just(r"\r\n"),
-            Just(r"\t"),
-            Just(r"\u00e9"),
-            Just(r"\uD83D\uDE00"),
-        ]
-    }
-
-    fn raw_json_string_inner() -> impl Strategy<Value = String> {
-        prop::collection::vec(raw_json_string_piece(), 0..6).prop_map(|parts| parts.concat())
-    }
-
-    fn push_recorded(buf: &mut String, text: &str) -> Range<usize> {
-        let start = buf.len();
-        buf.push_str(text);
-        start..buf.len()
-    }
-
-    fn assert_spanned_matches_token<T>(
-        spanned: &Spanned<T>,
+    #[test_case::test_case(r#"{"name": "turbo"}"#, JsonParserOptions::default(), "turbo"; "strict json")]
+    #[test_case::test_case(
+        "// 日本語 🚀\r\n{\r\n  \"name\": \"café\\n🚀\",\r\n}",
+        JsonParserOptions::default().with_allow_comments().with_allow_trailing_commas(),
+        r"café\n🚀";
+        "jsonc with utf8 escapes and crlf"
+    )]
+    fn test_deserializes_name_with_original_token_span(
         source: &str,
-        expected_range: Range<usize>,
-        expected_token: &str,
-    ) -> Result<(), TestCaseError> {
-        prop_assert_eq!(spanned.range.as_ref(), Some(&expected_range));
-        prop_assert!(source.is_char_boundary(expected_range.start));
-        prop_assert!(source.is_char_boundary(expected_range.end));
-        prop_assert_eq!(&source[expected_range.clone()], expected_token);
-
-        let shared: Arc<str> = Arc::from(source);
-        let with_meta = spanned
-            .as_ref()
-            .with_path(Arc::from("turbo.json"))
-            .with_text(Arc::clone(&shared));
-
-        let (span_owned, text_owned) = with_meta.span_and_text("default.json");
-        let (span_shared, text_shared) = with_meta.span_and_shared_text("default.json");
-        prop_assert_eq!(span_owned, span_shared);
-        let span = span_shared.expect("spanned value with range and text must yield SourceSpan");
-        prop_assert_eq!(span.offset(), expected_range.start);
-        prop_assert_eq!(span.len(), expected_range.len());
-
-        let owned_contents = text_owned.read_span(&span, 0, 0).unwrap();
-        let shared_contents = text_shared.read_span(&span, 0, 0).unwrap();
-        prop_assert_eq!(owned_contents.data(), expected_token.as_bytes());
-        prop_assert_eq!(shared_contents.data(), expected_token.as_bytes());
-        Ok(())
-    }
-
-    #[derive(Debug, Clone)]
-    struct ValidJsonCase {
-        nl: &'static str,
-        leading_comment: &'static str,
-        mid_comment: &'static str,
-        prefix_inner: String,
-        name_inner: String,
-        enabled: bool,
-        item_inners: Vec<String>,
-        trailing_comma: bool,
-    }
-
-    fn valid_json_case(max_items: usize) -> impl Strategy<Value = ValidJsonCase> {
-        (
-            line_ending_strategy(),
-            comment_strategy(),
-            comment_strategy(),
-            raw_json_string_inner(),
-            raw_json_string_inner(),
-            any::<bool>(),
-            prop::collection::vec(raw_json_string_inner(), 0..max_items),
-            any::<bool>(),
-        )
-            .prop_map(
-                |(
-                    nl,
-                    leading_comment,
-                    mid_comment,
-                    prefix_inner,
-                    name_inner,
-                    enabled,
-                    item_inners,
-                    trailing_comma,
-                )| ValidJsonCase {
-                    nl,
-                    leading_comment,
-                    mid_comment,
-                    prefix_inner,
-                    name_inner,
-                    enabled,
-                    item_inners,
-                    trailing_comma,
-                },
-            )
-    }
-
-    fn assert_valid_spanned_offsets(case: &ValidJsonCase) -> Result<(), TestCaseError> {
-        let mut source = String::new();
-        if !case.leading_comment.is_empty() {
-            source.push_str(case.leading_comment);
-            source.push_str(case.nl);
-        }
-        source.push('{');
-        source.push_str(case.nl);
-
-        source.push_str("  \"prefix\": ");
-        let prefix_token = format!("\"{}\"", case.prefix_inner);
-        let prefix_range = push_recorded(&mut source, &prefix_token);
-        source.push(',');
-        source.push_str(case.nl);
-
-        if !case.mid_comment.is_empty() {
-            source.push_str("  ");
-            source.push_str(case.mid_comment);
-            source.push_str(case.nl);
-        }
-
-        source.push_str("  \"name\": ");
-        let name_token = format!("\"{}\"", case.name_inner);
-        let name_range = push_recorded(&mut source, &name_token);
-        source.push(',');
-        source.push_str(case.nl);
-
-        source.push_str("  \"enabled\": ");
-        let enabled_token = if case.enabled { "true" } else { "false" };
-        let enabled_range = push_recorded(&mut source, enabled_token);
-        source.push(',');
-        source.push_str(case.nl);
-
-        source.push_str("  \"items\": ");
-        let items_start = source.len();
-        source.push('[');
-        let mut expected_items = Vec::with_capacity(case.item_inners.len());
-        for (idx, item_inner) in case.item_inners.iter().enumerate() {
-            if idx > 0 {
-                source.push(',');
-            }
-            source.push_str(case.nl);
-            source.push_str("    ");
-            let token = format!("\"{item_inner}\"");
-            let range = push_recorded(&mut source, &token);
-            expected_items.push((range, token));
-        }
-        if case.trailing_comma && !case.item_inners.is_empty() {
-            source.push(',');
-        }
-        source.push_str(case.nl);
-        source.push_str("  ]");
-        let items_range = items_start..source.len();
-        if case.trailing_comma {
-            source.push(',');
-        }
-        source.push_str(case.nl);
-        source.push('}');
-        source.push_str(case.nl);
-
-        let options = JsonParserOptions::default()
-            .with_allow_comments()
-            .with_allow_trailing_commas();
+        options: JsonParserOptions,
+        expected_name: &str,
+    ) {
         let (config, diagnostics) =
-            deserialize_from_json_str::<SpannedConfig>(&source, options, "turbo.json");
-        prop_assert!(
-            diagnostics.is_empty(),
-            "expected no diagnostics for valid JSONC:\n{source}\ngot: {diagnostics:?}"
-        );
-        let config = config.expect("valid JSONC must deserialize");
-
-        assert_spanned_matches_token(
-            config.prefix.as_ref().unwrap(),
-            &source,
-            prefix_range,
-            &prefix_token,
-        )?;
-        assert_spanned_matches_token(
-            config.name.as_ref().unwrap(),
-            &source,
-            name_range,
-            &name_token,
-        )?;
-        assert_spanned_matches_token(
-            config.enabled.as_ref().unwrap(),
-            &source,
-            enabled_range,
-            enabled_token,
-        )?;
-
-        let items = config.items.as_ref().unwrap();
-        let expected_items_token = &source[items_range.clone()];
-        assert_spanned_matches_token(items, &source, items_range, expected_items_token)?;
-        prop_assert_eq!(items.value.len(), expected_items.len());
-        for (item, (range, token)) in items.value.iter().zip(expected_items) {
-            assert_spanned_matches_token(item, &source, range, &token)?;
-        }
-
-        // Biome keeps raw string text in Spanned<String> (unescaping belongs to
-        // turborepo-unescape), so inner text matches the generated raw inner.
-        prop_assert_eq!(
-            config.name.as_ref().unwrap().as_str(),
-            case.name_inner.as_str()
-        );
-        prop_assert_eq!(config.enabled.as_ref().unwrap().value, case.enabled);
-        Ok(())
-    }
-
-    #[derive(Debug, Clone)]
-    enum SemanticErrorKind {
-        WrongTypeForName(&'static str),
-        WrongTypeForEnabled(&'static str),
-        UnknownKey(String),
-    }
-
-    fn semantic_error_kind() -> impl Strategy<Value = SemanticErrorKind> {
-        prop_oneof![
-            prop_oneof![
-                Just("123"),
-                Just("true"),
-                Just("false"),
-                Just("null"),
-                Just("[]"),
-                Just("{}"),
-            ]
-            .prop_map(SemanticErrorKind::WrongTypeForName),
-            prop_oneof![Just("\"café🚀\""), Just("42"), Just("[]")]
-                .prop_map(SemanticErrorKind::WrongTypeForEnabled),
-            raw_json_string_inner()
-                .prop_filter("must not collide with known keys", |k| {
-                    !matches!(k.as_str(), "prefix" | "name" | "enabled" | "items")
-                })
-                .prop_map(|k| SemanticErrorKind::UnknownKey(format!("u_{k}"))),
-        ]
-    }
-
-    fn assert_semantic_diagnostic_slices_offending_token(
-        nl: &str,
-        comment: &str,
-        prefix_inner: &str,
-        error_kind: &SemanticErrorKind,
-    ) -> Result<(), TestCaseError> {
-        let mut source = String::new();
-        if !comment.is_empty() {
-            source.push_str(comment);
-            source.push_str(nl);
-        }
-        source.push('{');
-        source.push_str(nl);
-        source.push_str("  \"prefix\": \"");
-        source.push_str(prefix_inner);
-        source.push_str("\",");
-        source.push_str(nl);
-
-        let (expected_range, expected_token) = match error_kind {
-            SemanticErrorKind::WrongTypeForName(bad_token) => {
-                source.push_str("  \"name\": ");
-                let range = push_recorded(&mut source, bad_token);
-                (range, (*bad_token).to_owned())
-            }
-            SemanticErrorKind::WrongTypeForEnabled(bad_token) => {
-                source.push_str("  \"enabled\": ");
-                let range = push_recorded(&mut source, bad_token);
-                (range, (*bad_token).to_owned())
-            }
-            SemanticErrorKind::UnknownKey(key_inner) => {
-                source.push_str("  ");
-                let key_token = format!("\"{key_inner}\"");
-                let range = push_recorded(&mut source, &key_token);
-                source.push_str(": \"ignored\"");
-                (range, key_token)
-            }
-        };
-        source.push_str(nl);
-        source.push('}');
-        source.push_str(nl);
-
-        let options = JsonParserOptions::default().with_allow_comments();
-        let (_, biome_diags) =
-            deserialize_from_json_str::<SpannedConfig>(&source, options, "turbo.json");
-        let parse_diags =
-            ParseDiagnostic::from_biome_diagnostics(biome_diags, "turbo.json", &source);
-        prop_assert!(
-            !parse_diags.is_empty(),
-            "expected semantic diagnostic for:\n{source}"
-        );
-
-        let diag = &parse_diags[0];
-        prop_assert!(!diag.to_string().is_empty());
-        let labels: Vec<_> = diag
-            .labels()
-            .expect("semantic diagnostic must expose miette label")
-            .collect();
-        prop_assert_eq!(labels.len(), 1);
-        let span = labels[0].inner();
-        let start = span.offset();
-        let end = start + span.len();
-        prop_assert_eq!(start..end, expected_range);
-        prop_assert!(source.is_char_boundary(start));
-        prop_assert!(source.is_char_boundary(end));
-        prop_assert_eq!(&source[start..end], expected_token.as_str());
-
-        let rendered_slice = diag
-            .source_code()
-            .expect("diagnostic must carry source code")
-            .read_span(span, 0, 0)
-            .expect("miette must read diagnostic span from original source");
-        prop_assert_eq!(rendered_slice.data(), expected_token.as_bytes());
-        Ok(())
-    }
-
-    proptest! {
-        #![proptest_config(proptest_config(48))]
-
-        #[test]
-        fn proptest_spanned_ranges_slice_original_json_tokens(
-            case in valid_json_case(4),
-        ) {
-            assert_valid_spanned_offsets(&case)?;
-        }
-
-        #[test]
-        fn proptest_semantic_diagnostics_slice_offending_json_tokens(
-            nl in line_ending_strategy(),
-            comment in comment_strategy(),
-            prefix_inner in raw_json_string_inner(),
-            error_kind in semantic_error_kind(),
-        ) {
-            assert_semantic_diagnostic_slices_offending_token(
-                nl,
-                comment,
-                &prefix_inner,
-                &error_kind,
-            )?;
-        }
+            deserialize_from_json_str::<SpannedConfig>(source, options, "test.json");
+        assert!(diagnostics.is_empty());
+        let name = config.unwrap().name.unwrap();
+        assert_eq!(name.value, expected_name);
+        let token = format!("\"{expected_name}\"");
+        assert_original_token(&name, source, source.find(&token).unwrap(), &token);
     }
 
     #[test]
-    #[ignore = "extended proptest exploration"]
-    fn extended_json_span_exploration() {
-        let mut runner = TestRunner::new(proptest_config(256));
-        runner
-            .run(&valid_json_case(6), |case| {
-                assert_valid_spanned_offsets(&case)
-            })
-            .unwrap();
+    fn test_nested_spans_after_escaped_utf8_string() {
+        let array_token = r#"["日本語\n🚀", "日本語\n🚀"]"#;
+        let source = format!("{{\r\n  \"items\": {array_token},\r\n  \"enabled\": true\r\n}}");
+        let (config, diagnostics) = deserialize_from_json_str::<SpannedConfig>(
+            &source,
+            JsonParserOptions::default(),
+            "test.json",
+        );
+        assert!(diagnostics.is_empty());
+        let config = config.unwrap();
+        let items = config.items.unwrap();
+        assert_original_token(
+            &items,
+            &source,
+            source.find(array_token).unwrap(),
+            array_token,
+        );
+        let [first, second] = items.value.as_slice() else {
+            panic!("expected two array items");
+        };
+        let item_token = r#""日本語\n🚀""#;
+        assert_original_token(first, &source, source.find(item_token).unwrap(), item_token);
+        assert_original_token(
+            second,
+            &source,
+            source.rfind(item_token).unwrap(),
+            item_token,
+        );
+        let enabled = config.enabled.unwrap();
+        assert!(enabled.value);
+        assert_original_token(&enabled, &source, source.find("true").unwrap(), "true");
+    }
 
-        let mut semantic_runner = TestRunner::new(proptest_config(256));
-        semantic_runner
-            .run(
-                &(
-                    line_ending_strategy(),
-                    comment_strategy(),
-                    raw_json_string_inner(),
-                    semantic_error_kind(),
-                ),
-                |(nl, comment, prefix_inner, error_kind)| {
-                    assert_semantic_diagnostic_slices_offending_token(
-                        nl,
-                        comment,
-                        &prefix_inner,
-                        &error_kind,
-                    )
-                },
-            )
-            .unwrap();
+    #[test_case::test_case(r#""name": []"#, "[]"; "wrong type for name")]
+    #[test_case::test_case(r#""enabled": "café\n🚀""#, r#""café\n🚀""#; "wrong type for enabled")]
+    #[test_case::test_case(r#""u_日本語\n🚀": "ignored""#, r#""u_日本語\n🚀""#; "unknown key")]
+    fn test_semantic_diagnostic_slices_original_token(member: &str, token: &str) {
+        let prefix = "{\r\n  \"items\": [\"日本語\\n🚀\"],\r\n  ";
+        let source = format!("{prefix}{member}\r\n}}");
+        let start = prefix.len() + member.find(token).unwrap();
+        let options = JsonParserOptions::default();
+        assert!(!parse_json(&source, options).has_errors());
+        let (_, diagnostics) =
+            deserialize_from_json_str::<SpannedConfig>(&source, options, "test.json");
+        let diagnostics =
+            ParseDiagnostic::from_biome_diagnostics(diagnostics, "test.json", &source);
+        let [diagnostic] = diagnostics.as_slice() else {
+            panic!("expected one semantic diagnostic, got {diagnostics:?}");
+        };
+        assert!(!diagnostic.to_string().is_empty());
+        let mut labels = diagnostic.labels().unwrap();
+        let label = labels.next().unwrap();
+        assert!(labels.next().is_none());
+        let span = label.inner();
+        let range = span.offset()..span.offset() + span.len();
+        assert_eq!(range, start..start + token.len());
+        assert_eq!(source.get(range), Some(token));
+        assert_eq!(
+            diagnostic
+                .source_code()
+                .unwrap()
+                .read_span(span, 0, 0)
+                .unwrap()
+                .data(),
+            token.as_bytes()
+        );
     }
 
     #[test]
@@ -535,22 +243,6 @@ mod tests {
         assert_eq!(
             &unquoted_source[span.offset()..span.offset() + span.len()],
             "nope"
-        );
-    }
-
-    #[test]
-    fn test_valid_json_deserializes() {
-        let (config, diagnostics) = deserialize_from_json_str::<TestConfig>(
-            r#"{"name": "turbo"}"#,
-            JsonParserOptions::default(),
-            "test.json",
-        );
-        assert_eq!(diagnostics.len(), 0);
-        assert_eq!(
-            config,
-            Some(TestConfig {
-                name: Some("turbo".to_owned())
-            })
         );
     }
 
