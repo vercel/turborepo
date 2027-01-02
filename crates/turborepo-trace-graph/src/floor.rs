@@ -1279,6 +1279,11 @@ mod tests {
             runtime_entries: None,
         };
         let one = e.floor_impl(entries, &opts, &run);
+        assert!(
+            one.sites_reached() > 64,
+            "need >64 reachable sites so pass_bytes=0 runs multiple passes, got {}",
+            one.sites_reached()
+        );
         let many = e.floor_impl(
             entries,
             &opts,
@@ -1291,32 +1296,82 @@ mod tests {
     }
 
     fn pass_graph_strategy() -> impl Strategy<Value = (MemGraph, NodeSet, FloorOrder)> {
-        (4usize..48).prop_flat_map(|n| {
-            (
-                Just(n),
-                prop::collection::vec((0..n, 0..n), 0..n * 3),
-                prop::collection::vec(0..n, 1..n.clamp(2, 20)),
-                prop::collection::vec(0..n, 1..n.clamp(2, 16)),
-                prop_oneof![Just(FloorOrder::Freed), Just(FloorOrder::Weighted)],
+        (
+            65usize..=140,
+            3usize..=14,
+            2usize..=10,
+            0usize..8,
+            0usize..4,
+        )
+            .prop_flat_map(
+                |(site_count, hub_count, entry_count, extra_sites, isolated_entries)| {
+                    let connected = site_count + hub_count + entry_count;
+                    (
+                        Just((
+                            site_count,
+                            hub_count,
+                            entry_count,
+                            extra_sites,
+                            isolated_entries,
+                        )),
+                        prop::collection::vec(0..hub_count, site_count),
+                        prop::collection::vec(0..entry_count, hub_count),
+                        prop::collection::vec((0..connected, 0..connected), 0..48),
+                        prop_oneof![Just(FloorOrder::Freed), Just(FloorOrder::Weighted)],
+                    )
+                        .prop_map(
+                            |(
+                                (site_count, hub_count, entry_count, extra_sites, isolated_entries),
+                                site_hubs,
+                                hub_entries,
+                                extra_edges,
+                                by,
+                            )| {
+                                let mut b = MemGraph::builder();
+                                let sites: Vec<NodeId> = (0..site_count + extra_sites)
+                                    .map(|i| {
+                                        let n = b.file(&format!("s{i:03}.ts"));
+                                        b.uncertainty(
+                                            n,
+                                            UncertaintyKind::ComputedSpecifier,
+                                            1,
+                                            "x",
+                                        );
+                                        n
+                                    })
+                                    .collect();
+                                let hubs: Vec<NodeId> = (0..hub_count)
+                                    .map(|i| b.file(&format!("h{i:02}.ts")))
+                                    .collect();
+                                let entry_nodes: Vec<NodeId> = (0..entry_count + isolated_entries)
+                                    .map(|i| b.file(&format!("e{i:02}.ts")))
+                                    .collect();
+                                for (site, hub) in site_hubs.into_iter().enumerate() {
+                                    b.edge(hubs[hub], sites[site], RefKind::Import);
+                                }
+                                for (hub, entry) in hub_entries.into_iter().enumerate() {
+                                    b.edge(entry_nodes[entry], hubs[hub], RefKind::Import);
+                                }
+                                let connected_nodes: Vec<NodeId> = sites[..site_count]
+                                    .iter()
+                                    .chain(&hubs)
+                                    .chain(&entry_nodes[..entry_count])
+                                    .copied()
+                                    .collect();
+                                for (from, to) in extra_edges {
+                                    b.edge(
+                                        connected_nodes[from],
+                                        connected_nodes[to],
+                                        RefKind::Import,
+                                    );
+                                }
+                                let g = b.build().unwrap();
+                                let entries = NodeSet::from_iter_in(g.node_count(), entry_nodes);
+                                (g, entries, by)
+                            },
+                        )
+                },
             )
-                .prop_map(|(n, edges, sites, entry_ids, by)| {
-                    let mut b = MemGraph::builder();
-                    let nodes: Vec<NodeId> =
-                        (0..n).map(|i| b.file(&format!("f{i:03}.ts"))).collect();
-                    for (from, to) in edges {
-                        b.edge(nodes[from], nodes[to], RefKind::Import);
-                    }
-                    for s in sites {
-                        b.uncertainty(nodes[s], UncertaintyKind::ComputedSpecifier, 1, "x");
-                    }
-                    let g = b.build().unwrap();
-                    let entries = NodeSet::from_iter_in(
-                        g.node_count(),
-                        entry_ids.into_iter().map(|i| nodes[i]),
-                    );
-                    (g, entries, by)
-                })
-        })
     }
 
     #[test]
