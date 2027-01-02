@@ -366,21 +366,9 @@ fn npm_v2_reads_packages_and_ignores_legacy_tree() {
 }
 
 #[test]
-fn npm_v1_is_unsupported() {
-    let err = parse(
-        LockfileKind::Npm,
-        r#"{"lockfileVersion": 1, "dependencies": {}}"#,
-    )
-    .unwrap_err();
-    assert!(
-        matches!(err, Error::UnsupportedVersion { ref version, .. } if version == "1"),
-        "{err}"
-    );
-}
-
-#[test]
 fn npm_unsupported_version_reports_the_input_version() {
     for (src, expected) in [
+        (r#"{"lockfileVersion": 1, "dependencies": {}}"#, "1"),
         (r#"{"lockfileVersion": 0, "packages": {}}"#, "0"),
         (r#"{"lockfileVersion": -1, "packages": {}}"#, "-1"),
         (

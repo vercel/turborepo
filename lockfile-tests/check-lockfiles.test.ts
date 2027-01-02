@@ -479,4 +479,132 @@ process.exit(0);
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  test("yarn-berry validation passes only when yarn.lock stays byte-identical and fails on formatting-only edits or dependency bumps", async () => {
+    const tmpRoot = fs.mkdtempSync(
+      path.join(os.tmpdir(), "lockfile-berry-test-")
+    );
+    try {
+      const fixtureDir = path.join(tmpRoot, "fixture");
+      const stubBin = path.join(tmpRoot, "bin");
+      const turboDir = path.join(tmpRoot, "turbo-bin");
+
+      fs.mkdirSync(fixtureDir, { recursive: true });
+      fs.mkdirSync(stubBin, { recursive: true });
+      fs.mkdirSync(turboDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(fixtureDir, "yarn.lock"),
+        `__metadata:
+  version: 8
+  cacheKey: 10c0
+
+"ms@npm:^2.1.2":
+  version: 2.1.2
+  resolution: "ms@npm:2.1.2"
+  checksum: 10c0/ms212
+  languageName: node
+  linkType: hard
+`
+      );
+
+      writeExecutable(
+        stubBin,
+        "corepack",
+        `#!/usr/bin/env node
+process.exit(0);
+`
+      );
+      writeExecutable(
+        stubBin,
+        "git",
+        `#!/usr/bin/env node
+process.exit(0);
+`
+      );
+      writeExecutable(
+        stubBin,
+        "yarn",
+        `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const mode = process.env.STUB_YARN_MUTATE;
+if (mode && path.basename(process.cwd()) === "out") {
+  const lockfilePath = path.join(process.cwd(), "yarn.lock");
+  const before = fs.readFileSync(lockfilePath, "utf8");
+  let after;
+  if (mode === "comment") {
+    after = "# formatting-only edit\\n" + before;
+  } else if (mode === "bump") {
+    after = before
+      .replace("version: 2.1.2", "version: 2.1.4")
+      .replace('resolution: "ms@npm:2.1.2"', 'resolution: "ms@npm:2.1.4"')
+      .replace("checksum: 10c0/ms212", "checksum: 10c0/ms214");
+  } else {
+    process.stderr.write("unexpected STUB_YARN_MUTATE mode: " + mode + "\\n");
+    process.exit(1);
+  }
+  if (after === before) {
+    process.stderr.write("stub expected yarn.lock mutation for mode " + mode + "\\n");
+    process.exit(1);
+  }
+  fs.writeFileSync(lockfilePath, after);
+}
+`
+      );
+      const turboPath = writeExecutable(
+        turboDir,
+        "turbo",
+        `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const outDir = path.join(process.cwd(), "out");
+fs.mkdirSync(outDir, { recursive: true });
+fs.copyFileSync(path.join(process.cwd(), "yarn.lock"), path.join(outDir, "yarn.lock"));
+`
+      );
+
+      const berryTestCase: TestCase = {
+        fixture: {
+          filename: "berry-unchanged",
+          filepath: fixtureDir,
+          packageManager: "yarn-berry",
+          lockfileName: "yarn.lock",
+          packageManagerVersion: "yarn@4.5.0"
+        },
+        targetWorkspace: { name: "web" },
+        label: "berry-unchanged → web"
+      };
+
+      await withStubPath(stubBin, async () => {
+        const okResults = await new LocalRunner().runFixtureGroup(
+          [berryTestCase],
+          turboPath
+        );
+        assert.equal(okResults[0].success, true, okResults[0].error);
+        assert.equal(okResults[0].pruneSuccess, true);
+        assert.equal(okResults[0].validationSuccess, true);
+
+        for (const mode of ["comment", "bump"] as const) {
+          process.env.STUB_YARN_MUTATE = mode;
+          try {
+            const mutatedResults = await new LocalRunner().runFixtureGroup(
+              [berryTestCase],
+              turboPath
+            );
+            assert.equal(mutatedResults[0].success, false);
+            assert.equal(mutatedResults[0].pruneSuccess, true);
+            assert.equal(mutatedResults[0].validationSuccess, false);
+            assert.match(
+              mutatedResults[0].error ?? "",
+              /Lockfile validation changed yarn\.lock/
+            );
+          } finally {
+            delete process.env.STUB_YARN_MUTATE;
+          }
+        }
+      });
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });
