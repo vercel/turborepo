@@ -48,21 +48,20 @@ impl Platform {
     /// The compiled binary's OS and architecture, not runtime compatibility
     /// detection or a guarantee that a vendor publishes a matching artifact.
     pub const fn current() -> Self {
-        let os = if cfg!(target_os = "windows") {
-            OperatingSystem::Windows
-        } else if cfg!(target_os = "macos") {
-            OperatingSystem::Macos
-        } else if cfg!(target_os = "linux") {
-            OperatingSystem::Linux
-        } else {
-            OperatingSystem::Unknown
+        Self::from_rust_target(std::env::consts::OS, std::env::consts::ARCH)
+    }
+
+    const fn from_rust_target(os: &str, arch: &str) -> Self {
+        let os = match os.as_bytes() {
+            b"windows" => OperatingSystem::Windows,
+            b"macos" => OperatingSystem::Macos,
+            b"linux" => OperatingSystem::Linux,
+            _ => OperatingSystem::Unknown,
         };
-        let arch = if cfg!(target_arch = "x86_64") {
-            Architecture::X64
-        } else if cfg!(target_arch = "aarch64") {
-            Architecture::Arm64
-        } else {
-            Architecture::Unknown
+        let arch = match arch.as_bytes() {
+            b"x86_64" => Architecture::X64,
+            b"aarch64" => Architecture::Arm64,
+            _ => Architecture::Unknown,
         };
         Self::new(os, arch)
     }
@@ -81,39 +80,162 @@ mod tests {
     use super::*;
 
     #[test]
-    fn explicit_targets_preserve_os_and_architecture() {
-        for os in [
-            OperatingSystem::Windows,
-            OperatingSystem::Macos,
-            OperatingSystem::Linux,
-            OperatingSystem::Unknown,
-        ] {
-            for arch in [
+    fn supported_rust_targets_and_unknown_fallbacks() {
+        let supported = [
+            (
+                "windows",
+                "x86_64",
+                OperatingSystem::Windows,
                 Architecture::X64,
+            ),
+            (
+                "windows",
+                "aarch64",
+                OperatingSystem::Windows,
                 Architecture::Arm64,
+            ),
+            ("macos", "x86_64", OperatingSystem::Macos, Architecture::X64),
+            (
+                "macos",
+                "aarch64",
+                OperatingSystem::Macos,
+                Architecture::Arm64,
+            ),
+            ("linux", "x86_64", OperatingSystem::Linux, Architecture::X64),
+            (
+                "linux",
+                "aarch64",
+                OperatingSystem::Linux,
+                Architecture::Arm64,
+            ),
+        ];
+        for (rust_os, rust_arch, expected_os, expected_arch) in supported {
+            let platform = Platform::from_rust_target(rust_os, rust_arch);
+            assert_eq!(platform, Platform::new(expected_os, expected_arch));
+            assert_eq!(platform.os(), expected_os);
+            assert_eq!(platform.arch(), expected_arch);
+        }
+
+        let fallbacks = [
+            (
+                "darwin",
+                "x86_64",
+                OperatingSystem::Unknown,
+                Architecture::X64,
+            ),
+            (
+                "win32",
+                "x86_64",
+                OperatingSystem::Unknown,
+                Architecture::X64,
+            ),
+            (
+                "android",
+                "aarch64",
+                OperatingSystem::Unknown,
+                Architecture::Arm64,
+            ),
+            (
+                "freebsd",
+                "x86_64",
+                OperatingSystem::Unknown,
+                Architecture::X64,
+            ),
+            (
+                "linux",
+                "x64",
+                OperatingSystem::Linux,
                 Architecture::Unknown,
-            ] {
-                let platform = Platform::new(os, arch);
-                assert_eq!(platform.os(), os);
-                assert_eq!(platform.arch(), arch);
-            }
+            ),
+            (
+                "linux",
+                "arm64",
+                OperatingSystem::Linux,
+                Architecture::Unknown,
+            ),
+            (
+                "macos",
+                "amd64",
+                OperatingSystem::Macos,
+                Architecture::Unknown,
+            ),
+            (
+                "windows",
+                "x86",
+                OperatingSystem::Windows,
+                Architecture::Unknown,
+            ),
+            (
+                "linux",
+                "riscv64",
+                OperatingSystem::Linux,
+                Architecture::Unknown,
+            ),
+            (
+                "solaris",
+                "sparc64",
+                OperatingSystem::Unknown,
+                Architecture::Unknown,
+            ),
+            ("", "", OperatingSystem::Unknown, Architecture::Unknown),
+        ];
+        for (rust_os, rust_arch, expected_os, expected_arch) in fallbacks {
+            let platform = Platform::from_rust_target(rust_os, rust_arch);
+            assert_eq!(
+                platform,
+                Platform::new(expected_os, expected_arch),
+                "unexpected fallback for ({rust_os:?}, {rust_arch:?})"
+            );
+            assert_eq!(platform.os(), expected_os);
+            assert_eq!(platform.arch(), expected_arch);
         }
     }
 
     #[test]
-    fn current_is_const_and_matches_rust_target_constants() {
+    fn current_platform_matches_compiled_host_target() {
         const CURRENT: Platform = Platform::current();
-        let os = match std::env::consts::OS {
-            "windows" => OperatingSystem::Windows,
-            "macos" => OperatingSystem::Macos,
-            "linux" => OperatingSystem::Linux,
-            _ => OperatingSystem::Unknown,
-        };
-        let arch = match std::env::consts::ARCH {
-            "x86_64" => Architecture::X64,
-            "aarch64" => Architecture::Arm64,
-            _ => Architecture::Unknown,
-        };
-        assert_eq!(CURRENT, Platform::new(os, arch));
+
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        assert_eq!(
+            CURRENT,
+            Platform::new(OperatingSystem::Linux, Architecture::X64)
+        );
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        assert_eq!(
+            CURRENT,
+            Platform::new(OperatingSystem::Linux, Architecture::Arm64)
+        );
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        assert_eq!(
+            CURRENT,
+            Platform::new(OperatingSystem::Macos, Architecture::X64)
+        );
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        assert_eq!(
+            CURRENT,
+            Platform::new(OperatingSystem::Macos, Architecture::Arm64)
+        );
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        assert_eq!(
+            CURRENT,
+            Platform::new(OperatingSystem::Windows, Architecture::X64)
+        );
+        #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+        assert_eq!(
+            CURRENT,
+            Platform::new(OperatingSystem::Windows, Architecture::Arm64)
+        );
+        #[cfg(not(any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "linux", target_arch = "aarch64"),
+            all(target_os = "macos", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "windows", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "aarch64"),
+        )))]
+        assert!(
+            CURRENT.os() == OperatingSystem::Unknown || CURRENT.arch() == Architecture::Unknown,
+            "non-shipped host should classify at least one axis as Unknown, got {CURRENT:?}"
+        );
     }
 }
