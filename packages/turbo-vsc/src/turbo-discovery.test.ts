@@ -26,6 +26,10 @@ interface RecordedInvocation {
   argv: string[];
 }
 
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
 function makeFakeTurbo(
   dir: string,
   behavior: {
@@ -42,17 +46,17 @@ function makeFakeTurbo(
   const lines = ["#!/bin/sh"];
   if (behavior.logFile) {
     lines.push(
-      `{ printf 'CWD=%s\\n' "$(pwd)"; for arg in "$@"; do printf 'ARG=%s\\n' "$arg"; done; printf 'END\\n'; } >> "${behavior.logFile}"`
+      `{ printf 'CWD=%s\\n' "$(pwd)"; for arg in "$@"; do printf 'ARG=%s\\n' "$arg"; done; printf 'END\\n'; } >> ${shellQuote(behavior.logFile)}`
     );
   }
   if (behavior.sleepSeconds) {
-    lines.push(`"${SLEEP_BIN}" ${behavior.sleepSeconds}`);
+    lines.push(`${shellQuote(SLEEP_BIN)} ${behavior.sleepSeconds}`);
   }
   if (behavior.output !== undefined) {
-    lines.push(`printf '%s' '${behavior.output.replace(/'/g, "'\\''")}'`);
+    lines.push(`printf '%s' ${shellQuote(behavior.output)}`);
   }
   if (behavior.stderr !== undefined) {
-    lines.push(`printf '%s' '${behavior.stderr.replace(/'/g, "'\\''")}' >&2`);
+    lines.push(`printf '%s' ${shellQuote(behavior.stderr)} >&2`);
   }
   if (behavior.exitCode !== undefined) {
     lines.push(`exit ${behavior.exitCode}`);
