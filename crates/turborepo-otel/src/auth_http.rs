@@ -97,11 +97,10 @@ mod tests {
     #[tokio::test]
     async fn exporter_checks_actual_destination_and_preserves_generic_credentials() {
         let server = httpmock::MockServer::start_async().await;
-        let received = server
+        let any_metrics = server
             .mock_async(|when, then| {
-                when.path("/v1/metrics")
-                    .header("authorization", "Bearer synthetic-otel-sentinel");
-                then.status(200);
+                when.path("/v1/metrics");
+                then.status(500);
             })
             .await;
         let unauth_with_header = server
@@ -148,8 +147,16 @@ mod tests {
             "the destination rule refuses the request before a transport sees it: {refused}"
         );
         assert!(!refused.to_string().contains("synthetic-otel-sentinel"));
-        received.assert_calls_async(0).await;
+        any_metrics.assert_calls_async(0).await;
+        any_metrics.delete_async().await;
 
+        let received = server
+            .mock_async(|when, then| {
+                when.path("/v1/metrics")
+                    .header("authorization", "Bearer synthetic-otel-sentinel");
+                then.status(200);
+            })
+            .await;
         let generic = CredentialHttpClient::new(
             Some(Credential::generic("synthetic-otel-sentinel".into())),
             std::time::Duration::from_secs(10),
