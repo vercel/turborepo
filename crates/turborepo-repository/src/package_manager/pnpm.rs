@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -154,14 +154,17 @@ pub fn prune_workspace_patches_contents<R: AsRef<RelativeUnixPath>>(
 
     let patches_set: HashSet<&RelativeUnixPath> = patches.iter().map(|r| r.as_ref()).collect();
 
-    if let Some(patched_deps) = doc.get_mut("patchedDependencies")
-        && let Some(mapping) = patched_deps.as_mapping_mut()
-    {
-        mapping.retain(|_key, val| {
-            val.as_str()
-                .and_then(|s| RelativeUnixPathBuf::new(s).ok())
-                .is_some_and(|p| patches_set.contains(p.as_ref()))
-        });
+    if let Some(mut patched_deps) = doc.get_mut("patchedDependencies") {
+        if has_rules_section(patched_deps) {
+            patched_deps = &mut patched_deps["rules"];
+        }
+        if let Some(mapping) = patched_deps.as_mapping_mut() {
+            mapping.retain(|_key, val| {
+                patch_path(val)
+                    .and_then(|s| RelativeUnixPathBuf::new(s).ok())
+                    .is_some_and(|p| patches_set.contains(p.as_ref()))
+            });
+        }
     }
 
     serde_yaml_ng::to_string(&doc)
@@ -193,7 +196,6 @@ pub fn patch_paths_for_keys_in_contents(
 
     Ok(workspace
         .patched_dependencies
-        .unwrap_or_default()
         .into_iter()
         .filter_map(|(key, path)| patch_keys.contains(key.as_str()).then_some(path))
         .collect())
@@ -269,9 +271,8 @@ pub fn get_default_exclusions() -> &'static [&'static str] {
 pub(crate) struct PnpmWorkspace {
     pub packages: Vec<String>,
     link_workspace_packages: Option<LinkWorkspacePackages>,
-    #[serde(rename = "patchedDependencies")]
-    patched_dependencies:
-        Option<std::collections::BTreeMap<String, turbopath::RelativeUnixPathBuf>>,
+    #[serde(default, deserialize_with = "deserialize_patched_dependencies")]
+    patched_dependencies: BTreeMap<String, RelativeUnixPathBuf>,
     /// Default catalog (`catalog:` protocol resolves to these)
     #[serde(default, deserialize_with = "deserialize_catalog")]
     pub catalog: HashMap<String, String>,
@@ -334,6 +335,73 @@ fn catalog_scalar(value: &serde_yaml_ng::Value) -> Result<String, &'static str> 
         serde_yaml_ng::Value::Bool(flag) => Ok(flag.to_string()),
         _ => Err("catalog entries must be strings"),
     }
+}
+
+/// Read the `patchedDependencies` field of `pnpm-workspace.yaml`.
+///
+/// pnpm 12.30 lets an entry carry metadata beside its patch file, as in
+/// `foo@1.0.0: { path: patches/foo.patch, fixes: [...] }`, and lets the entries
+/// sit under `rules` beside an `unused` policy. Without `rules` every key is an
+/// entry, `unused` included, which is how pnpm reads it. An entry with no
+/// value is skipped, as pnpm skips an empty `rules:` or `unused:`.
+fn deserialize_patched_dependencies<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, RelativeUnixPathBuf>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged, expecting = "a patch file path or a map with a `path`")]
+    enum Patch {
+        Path(RelativeUnixPathBuf),
+        Detailed { path: RelativeUnixPathBuf },
+    }
+
+    let value = serde_yaml_ng::Value::deserialize(deserializer)?;
+    let entries = if has_rules_section(&value) {
+        &value["rules"]
+    } else {
+        &value
+    };
+    let entries = match entries {
+        serde_yaml_ng::Value::Mapping(entries) => entries,
+        serde_yaml_ng::Value::Null => return Ok(BTreeMap::new()),
+        _ => {
+            return Err(serde::de::Error::custom(
+                "patchedDependencies must be a map of patches",
+            ));
+        }
+    };
+
+    let mut patches = BTreeMap::new();
+    for (selector, patch) in entries {
+        if patch.is_null() {
+            continue;
+        }
+        let selector = catalog_scalar(selector).map_err(serde::de::Error::custom)?;
+        let (Patch::Path(path) | Patch::Detailed { path }) =
+            Patch::deserialize(patch).map_err(|err| {
+                serde::de::Error::custom(format!("patchedDependencies.{selector}: {err}"))
+            })?;
+        patches.insert(selector, path);
+    }
+    Ok(patches)
+}
+
+/// Whether `patchedDependencies` keeps its entries under `rules`. As in pnpm,
+/// `rules` is the section only when every value in it is a patch, so a package
+/// named `rules` with `fixes` stays an entry.
+fn has_rules_section(patched_dependencies: &serde_yaml_ng::Value) -> bool {
+    patched_dependencies
+        .get("rules")
+        .and_then(serde_yaml_ng::Value::as_mapping)
+        .is_some_and(|rules| rules.values().all(|patch| patch_path(patch).is_some()))
+}
+
+/// The patch file of a `patchedDependencies` entry, written as a path or as a
+/// map with a `path`.
+fn patch_path(patch: &serde_yaml_ng::Value) -> Option<&str> {
+    patch.get("path").unwrap_or(patch).as_str()
 }
 
 #[derive(Debug, Deserialize)]
@@ -826,5 +894,123 @@ catalogs:
         let config: PnpmWorkspace = serde_yaml_ng::from_str(yaml).unwrap();
         assert_eq!(config.catalog.get("123").unwrap(), "workspace:*");
         assert_eq!(config.catalog.get("zod").unwrap(), "19");
+    }
+
+    /// pnpm 12.30 lets a patch entry carry `fixes` and `unused` beside its
+    /// `path`, and lets the entries sit under `rules` beside an `unused`
+    /// policy.
+    const PNPM_12_DETAILED_PATCHES: &str = "patchedDependencies:\n  foo@1.0.0:\n    path: \
+                                            patches/foo.patch\n    fixes:\n      - \
+                                            GHSA-xxxx-yyyy-zzzz\n  bar: patches/bar.patch\n";
+    const PNPM_12_PATCH_RULES: &str = "patchedDependencies:\n  unused: warn\n  rules:\n    \
+                                       foo@1.0.0:\n      path: patches/foo.patch\n      unused: \
+                                       error\n    bar: patches/bar.patch\n";
+
+    #[test_case(PNPM_12_DETAILED_PATCHES ; "detailed entry")]
+    #[test_case(PNPM_12_PATCH_RULES ; "rules section")]
+    fn test_workspace_reads_pnpm_12_patches(patched_dependencies: &str) {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let repo_root = AbsoluteSystemPath::from_std_path(tmpdir.path()).unwrap();
+        let ws_path = repo_root.join_component(WORKSPACE_CONFIGURATION_PATH);
+        ws_path
+            .create_with_contents(format!("packages:\n  - \"apps/*\"\n{patched_dependencies}"))
+            .unwrap();
+        assert_eq!(
+            get_configured_workspace_globs(repo_root, &RepoFiles::new()),
+            Some(vec!["apps/*".to_string()])
+        );
+        let keys = ["foo@1.0.0", "bar", "unused"].map(String::from);
+        assert_eq!(
+            patch_paths_for_keys(&ws_path, &keys).unwrap(),
+            vec![
+                RelativeUnixPathBuf::new("patches/bar.patch").unwrap(),
+                RelativeUnixPathBuf::new("patches/foo.patch").unwrap(),
+            ]
+        );
+    }
+
+    #[test_case(
+        PNPM_12_DETAILED_PATCHES,
+        "patchedDependencies:\n  foo@1.0.0:\n    path: patches/foo.patch\n    fixes:\n      - \
+         GHSA-xxxx-yyyy-zzzz\n"
+        ; "detailed entry"
+    )]
+    #[test_case(
+        PNPM_12_PATCH_RULES,
+        "patchedDependencies:\n  unused: warn\n  rules:\n    foo@1.0.0:\n      path: \
+         patches/foo.patch\n      unused: error\n"
+        ; "rules section"
+    )]
+    fn test_prune_workspace_yaml_pnpm_12_patches(patched_dependencies: &str, expected: &str) {
+        let patches = [RelativeUnixPathBuf::new("patches/foo.patch").unwrap()];
+        let pruned = prune_workspace_patches_contents(patched_dependencies, &patches).unwrap();
+        assert_eq!(
+            serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&pruned).unwrap(),
+            serde_yaml_ng::from_str::<serde_yaml_ng::Value>(expected).unwrap(),
+        );
+    }
+
+    #[test]
+    fn test_workspace_parses_bare_patched_dependencies() {
+        let yaml = "packages:\n  - \"apps/*\"\npatchedDependencies:\n";
+        let config: PnpmWorkspace = serde_yaml_ng::from_str(yaml).unwrap();
+        assert!(config.patched_dependencies.is_empty());
+    }
+
+    #[test]
+    fn test_workspace_patch_error_names_the_entry() {
+        let yaml = "packages:\n  - \"apps/*\"\npatchedDependencies:\n  foo@1.0.0: 123\n";
+        let err = serde_yaml_ng::from_str::<PnpmWorkspace>(yaml).unwrap_err();
+        assert!(
+            err.to_string().contains("patchedDependencies.foo@1.0.0: "),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_workspace_keeps_a_package_named_rules() {
+        let patched_dependencies = "patchedDependencies:\n  rules:\n    path: \
+                                    patches/rules.patch\n    fixes:\n      - \
+                                    GHSA-xxxx-yyyy-zzzz\n  bar: patches/bar.patch\n";
+        let yaml = format!("packages:\n  - \"apps/*\"\n{patched_dependencies}");
+        let config: PnpmWorkspace = serde_yaml_ng::from_str(&yaml).unwrap();
+        assert_eq!(
+            config.patched_dependencies,
+            BTreeMap::from([
+                (
+                    "bar".to_string(),
+                    RelativeUnixPathBuf::new("patches/bar.patch").unwrap()
+                ),
+                (
+                    "rules".to_string(),
+                    RelativeUnixPathBuf::new("patches/rules.patch").unwrap()
+                ),
+            ])
+        );
+
+        let patches = [RelativeUnixPathBuf::new("patches/rules.patch").unwrap()];
+        let pruned = prune_workspace_patches_contents(patched_dependencies, &patches).unwrap();
+        assert_eq!(
+            serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&pruned).unwrap(),
+            serde_yaml_ng::from_str::<serde_yaml_ng::Value>(
+                "patchedDependencies:\n  rules:\n    path: patches/rules.patch\n    fixes:\n      \
+                 - GHSA-xxxx-yyyy-zzzz\n"
+            )
+            .unwrap(),
+        );
+    }
+
+    #[test]
+    fn test_workspace_parses_bare_rules_and_unquoted_patch_selectors() {
+        let yaml =
+            "packages:\n  - \"apps/*\"\npatchedDependencies:\n  rules:\n  123: patches/123.patch\n";
+        let config: PnpmWorkspace = serde_yaml_ng::from_str(yaml).unwrap();
+        assert_eq!(
+            config.patched_dependencies,
+            BTreeMap::from([(
+                "123".to_string(),
+                RelativeUnixPathBuf::new("patches/123.patch").unwrap()
+            )])
+        );
     }
 }
