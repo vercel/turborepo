@@ -13,13 +13,26 @@ fn fixture(rel: &str) -> String {
     std::fs::read_to_string(path).unwrap()
 }
 
-fn apply_swaps<T>(items: &mut [T], swaps: &[(usize, usize)]) {
-    if items.len() < 2 {
-        return;
+struct SwapStream<'a> {
+    lists: &'a [Vec<(usize, usize)>],
+    cursor: usize,
+}
+
+impl<'a> SwapStream<'a> {
+    fn new(lists: &'a [Vec<(usize, usize)>]) -> Self {
+        Self { lists, cursor: 0 }
     }
-    let len = items.len();
-    for &(a, b) in swaps {
-        items.swap(a % len, b % len);
+
+    fn shuffle<T>(&mut self, items: &mut [T]) {
+        let swaps = self.lists.get(self.cursor).map_or(&[][..], Vec::as_slice);
+        self.cursor += 1;
+        if items.len() < 2 {
+            return;
+        }
+        let len = items.len();
+        for &(a, b) in swaps {
+            items.swap(a % len, b % len);
+        }
     }
 }
 
@@ -32,7 +45,7 @@ fn is_blank_or_comment(line: &str) -> bool {
     t.is_empty() || t.starts_with('#')
 }
 
-fn shuffle_mapping(lines: &[String], indent: usize, swaps: &[(usize, usize)]) -> Vec<String> {
+fn shuffle_mapping(lines: &[String], indent: usize, swaps: &mut SwapStream<'_>) -> Vec<String> {
     let mut prefix = Vec::new();
     let mut entries: Vec<Vec<String>> = Vec::new();
     for line in lines {
@@ -62,7 +75,7 @@ fn shuffle_mapping(lines: &[String], indent: usize, swaps: &[(usize, usize)]) ->
             *e = body;
         }
     }
-    apply_swaps(&mut entries, swaps);
+    swaps.shuffle(&mut entries);
     prefix
         .into_iter()
         .chain(entries.into_iter().flatten())
@@ -78,31 +91,32 @@ fn key_colon(content: &str) -> Option<usize> {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum QuoteChoice {
+enum QuoteAction {
+    Keep,
     Single,
     Double,
-    Alternating,
 }
 
-fn quote(s: &str, choice: QuoteChoice, step: usize) -> String {
-    let single = match choice {
-        QuoteChoice::Single => true,
-        QuoteChoice::Double => false,
-        QuoteChoice::Alternating => step.is_multiple_of(2),
-    };
-    if single {
-        format!("'{}'", s.replace('\'', "''"))
-    } else {
-        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+fn apply_quote(s: &str, action: QuoteAction) -> String {
+    match action {
+        QuoteAction::Keep => s.to_string(),
+        QuoteAction::Single => format!("'{}'", s.replace('\'', "''")),
+        QuoteAction::Double => format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")),
     }
+}
+
+fn next_quote_action(actions: &[QuoteAction], cursor: &mut usize) -> QuoteAction {
+    let action = actions.get(*cursor).copied().unwrap_or(QuoteAction::Keep);
+    *cursor += 1;
+    action
 }
 
 fn requote_line(
     line: &str,
     keys: bool,
     values: bool,
-    choice: QuoteChoice,
-    line_index: usize,
+    actions: &[QuoteAction],
+    cursor: &mut usize,
 ) -> String {
     let ind = indent_of(line);
     let content = &line[ind..];
@@ -111,7 +125,7 @@ fn requote_line(
     };
     let (key, rest) = (&content[..c], &content[c + 1..]);
     let key = if keys {
-        quote(key, choice, line_index)
+        apply_quote(key, next_quote_action(actions, cursor))
     } else {
         key.to_string()
     };
@@ -121,7 +135,7 @@ fn requote_line(
         && !matches!(value, "true" | "false" | "null" | "~")
         && value.parse::<f64>().is_err();
     let value = if values && plain_value {
-        quote(value, choice, line_index + 1)
+        apply_quote(value, next_quote_action(actions, cursor))
     } else {
         value.to_string()
     };
@@ -176,33 +190,34 @@ struct YamlStyle {
     expand_flow: bool,
     quote_keys: bool,
     quote_values: bool,
-    quote_choice: QuoteChoice,
+    quote_actions: Vec<QuoteAction>,
     comments: bool,
     reindent: bool,
     crlf: bool,
-    swaps: Vec<(usize, usize)>,
+    mapping_swaps: Vec<Vec<(usize, usize)>>,
     comment_slots: Vec<(usize, bool)>,
 }
 
 fn restyle_yaml(src: &str, style: &YamlStyle) -> String {
     let mut lines: Vec<String> = src.lines().map(str::to_string).collect();
     if style.shuffle {
-        lines = shuffle_mapping(&lines, 0, &style.swaps);
+        let mut swaps = SwapStream::new(&style.mapping_swaps);
+        lines = shuffle_mapping(&lines, 0, &mut swaps);
     }
     if style.expand_flow {
         lines = lines.iter().flat_map(|l| expand_flow_line(l)).collect();
     }
     if style.quote_keys || style.quote_values {
+        let mut quote_cursor = 0;
         lines = lines
             .iter()
-            .enumerate()
-            .map(|(idx, l)| {
+            .map(|l| {
                 requote_line(
                     l,
                     style.quote_keys,
                     style.quote_values,
-                    style.quote_choice,
-                    idx,
+                    &style.quote_actions,
+                    &mut quote_cursor,
                 )
             })
             .collect();
@@ -242,16 +257,25 @@ fn restyle_yaml(src: &str, style: &YamlStyle) -> String {
     s
 }
 
-fn swaps_strategy(max_len: usize) -> impl Strategy<Value = Vec<(usize, usize)>> {
-    prop::collection::vec((0..64usize, 0..64usize), 0..=max_len)
+fn mapping_swaps_strategy(
+    max_mappings: usize,
+    max_swaps: usize,
+) -> impl Strategy<Value = Vec<Vec<(usize, usize)>>> {
+    prop::collection::vec(
+        prop::collection::vec((0..64usize, 0..64usize), 0..=max_swaps),
+        0..=max_mappings,
+    )
 }
 
-fn quote_choice_strategy() -> impl Strategy<Value = QuoteChoice> {
-    prop_oneof![
-        Just(QuoteChoice::Single),
-        Just(QuoteChoice::Double),
-        Just(QuoteChoice::Alternating),
-    ]
+fn quote_actions_strategy(max_tokens: usize) -> impl Strategy<Value = Vec<QuoteAction>> {
+    prop::collection::vec(
+        prop_oneof![
+            Just(QuoteAction::Keep),
+            Just(QuoteAction::Single),
+            Just(QuoteAction::Double),
+        ],
+        0..=max_tokens,
+    )
 }
 
 fn yaml_style() -> impl Strategy<Value = YamlStyle> {
@@ -261,30 +285,30 @@ fn yaml_style() -> impl Strategy<Value = YamlStyle> {
             any::<bool>(),
             any::<bool>(),
             any::<bool>(),
-            quote_choice_strategy(),
+            quote_actions_strategy(48),
         ),
         (
             any::<bool>(),
             any::<bool>(),
             any::<bool>(),
-            swaps_strategy(8),
+            mapping_swaps_strategy(48, 4),
             prop::collection::vec((0..128usize, any::<bool>()), 0..=4),
         ),
     )
         .prop_map(
             |(
-                (shuffle, expand_flow, quote_keys, quote_values, quote_choice),
-                (comments, reindent, crlf, swaps, comment_slots),
+                (shuffle, expand_flow, quote_keys, quote_values, quote_actions),
+                (comments, reindent, crlf, mapping_swaps, comment_slots),
             )| YamlStyle {
                 shuffle,
                 expand_flow,
                 quote_keys,
                 quote_values,
-                quote_choice,
+                quote_actions,
                 comments,
                 reindent,
                 crlf,
-                swaps,
+                mapping_swaps,
                 comment_slots,
             },
         )
@@ -300,7 +324,7 @@ const YAML_FIXTURES: [(&str, LockfileKind); 5] = [
 
 fn emit_json(
     v: &Value,
-    swaps: &[(usize, usize)],
+    swaps: &mut SwapStream<'_>,
     pretty: bool,
     trailing: bool,
     escape_slash: bool,
@@ -316,7 +340,7 @@ fn emit_json(
     match v {
         Value::Object(map) => {
             let mut keys: Vec<&String> = map.keys().collect();
-            apply_swaps(&mut keys, swaps);
+            swaps.shuffle(&mut keys);
             out.push('{');
             for (i, k) in keys.iter().enumerate() {
                 if i > 0 {
@@ -408,8 +432,7 @@ fn strip_trailing_commas(s: &str) -> String {
 
 fn restyle_yarn_classic(
     src: &str,
-    entry_swaps: &[(usize, usize)],
-    field_swaps: &[(usize, usize)],
+    swaps: &mut SwapStream<'_>,
     quote_flip: bool,
     crlf: bool,
 ) -> String {
@@ -427,7 +450,7 @@ fn restyle_yarn_classic(
             entries.last_mut().unwrap().push(line.to_string());
         }
     }
-    apply_swaps(&mut entries, entry_swaps);
+    swaps.shuffle(&mut entries);
     let mut out = header;
     out.push(String::new());
     for e in entries {
@@ -452,10 +475,10 @@ fn restyle_yarn_classic(
                 fields.last_mut().unwrap().push(l.clone());
             }
         }
-        apply_swaps(&mut fields, field_swaps);
+        swaps.shuffle(&mut fields);
         for mut f in fields {
             let mut nested = f.split_off(1);
-            apply_swaps(&mut nested, field_swaps);
+            swaps.shuffle(&mut nested);
             for l in f.into_iter().chain(nested) {
                 out.push(if quote_flip { flip_yarn_value(&l) } else { l });
             }
@@ -505,11 +528,17 @@ fn rewrites_really_change_the_text() {
         expand_flow: true,
         quote_keys: true,
         quote_values: true,
-        quote_choice: QuoteChoice::Alternating,
+        quote_actions: vec![
+            QuoteAction::Single,
+            QuoteAction::Double,
+            QuoteAction::Keep,
+            QuoteAction::Single,
+            QuoteAction::Double,
+        ],
         comments: true,
         reindent: true,
         crlf: true,
-        swaps: vec![(0, 2), (1, 3)],
+        mapping_swaps: vec![vec![(0, 2)], vec![(0, 1)], vec![(1, 3)]],
         comment_slots: vec![(1, true), (3, false)],
     };
     let src = fixture("pnpm/v9/pnpm-lock.yaml");
@@ -527,7 +556,7 @@ fn rewrites_really_change_the_text() {
     );
     assert!(out.contains('\'') && out.contains('"'));
     let other = YamlStyle {
-        swaps: vec![(0, 1)],
+        mapping_swaps: vec![vec![(0, 1)], vec![], vec![(0, 2)]],
         ..all.clone()
     };
     let first_keys = |s: &str| {
@@ -547,8 +576,24 @@ fn rewrites_really_change_the_text() {
         parse(LockfileKind::Pnpm, &src).unwrap()
     );
 
+    let sibling_json: Value =
+        serde_json::from_str(r#"{"a":{"x":1,"y":2},"b":{"x":1,"y":2}}"#).unwrap();
+    let independent = vec![vec![], vec![(0, 1)], vec![]];
+    let mut emitted = String::new();
+    emit_json(
+        &sibling_json,
+        &mut SwapStream::new(&independent),
+        false,
+        false,
+        false,
+        0,
+        &mut emitted,
+    );
+    assert_eq!(emitted, r#"{"a":{"y":2,"x":1},"b":{"x":1,"y":2}}"#);
+
     let yarn = fixture("yarn/classic/yarn.lock");
-    let out = restyle_yarn_classic(&yarn, &[(0, 2)], &[(0, 1)], true, true);
+    let yarn_swaps = vec![vec![(0, 2)], vec![(0, 1)], vec![]];
+    let out = restyle_yarn_classic(&yarn, &mut SwapStream::new(&yarn_swaps), true, true);
     assert_ne!(out, yarn);
     assert!(
         out.contains("\"debug@4.3.4\":") && out.contains("\"version\" 4.3.4"),
@@ -572,7 +617,7 @@ proptest! {
 
     #[test]
     fn json_rewrites_are_stable(
-        swaps in swaps_strategy(8),
+        mapping_swaps in mapping_swaps_strategy(48, 4),
         pretty: bool,
         escape_slash: bool,
         trailing: bool,
@@ -588,7 +633,8 @@ proptest! {
         let mut restyled = String::new();
         // Trailing commas are JSONC; npm's parser is strict JSON.
         let trailing = trailing && kind == LockfileKind::Bun;
-        emit_json(&value, &swaps, pretty, trailing, escape_slash, 0, &mut restyled);
+        let mut swaps = SwapStream::new(&mapping_swaps);
+        emit_json(&value, &mut swaps, pretty, trailing, escape_slash, 0, &mut restyled);
         let a = parse(kind, &src).unwrap();
         let b = parse(kind, &restyled).map_err(|e| TestCaseError::fail(format!("{e}\n---\n{restyled}")))?;
         prop_assert_eq!(&a, &b, "{}", restyled);
@@ -597,13 +643,13 @@ proptest! {
 
     #[test]
     fn yarn_classic_rewrites_are_stable(
-        entry_swaps in swaps_strategy(8),
-        field_swaps in swaps_strategy(4),
+        mapping_swaps in mapping_swaps_strategy(48, 4),
         quote_flip: bool,
         crlf: bool,
     ) {
         let src = fixture("yarn/classic/yarn.lock");
-        let restyled = restyle_yarn_classic(&src, &entry_swaps, &field_swaps, quote_flip, crlf);
+        let mut swaps = SwapStream::new(&mapping_swaps);
+        let restyled = restyle_yarn_classic(&src, &mut swaps, quote_flip, crlf);
         let a = parse(LockfileKind::YarnClassic, &src).unwrap();
         let b = parse(LockfileKind::YarnClassic, &restyled).map_err(|e| TestCaseError::fail(format!("{e}\n---\n{restyled}")))?;
         prop_assert_eq!(&a, &b, "{}", restyled);

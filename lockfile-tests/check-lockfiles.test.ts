@@ -494,7 +494,17 @@ process.exit(0);
       fs.mkdirSync(turboDir, { recursive: true });
       fs.writeFileSync(
         path.join(fixtureDir, "yarn.lock"),
-        "__metadata:\n  version: 8\n"
+        `__metadata:
+  version: 8
+  cacheKey: 10c0
+
+"ms@npm:^2.1.2":
+  version: 2.1.2
+  resolution: "ms@npm:2.1.2"
+  checksum: 10c0/ms212
+  languageName: node
+  linkType: hard
+`
       );
 
       writeExecutable(
@@ -518,7 +528,17 @@ process.exit(0);
 const fs = require("node:fs");
 const path = require("node:path");
 if (process.env.STUB_YARN_MUTATE === "1" && path.basename(process.cwd()) === "out") {
-  fs.appendFileSync(path.join(process.cwd(), "yarn.lock"), "\\n# changed resolution\\n");
+  const lockfilePath = path.join(process.cwd(), "yarn.lock");
+  const before = fs.readFileSync(lockfilePath, "utf8");
+  const after = before
+    .replace("version: 2.1.2", "version: 2.1.4")
+    .replace('resolution: "ms@npm:2.1.2"', 'resolution: "ms@npm:2.1.4"')
+    .replace("checksum: 10c0/ms212", "checksum: 10c0/ms214");
+  if (after === before) {
+    process.stderr.write("stub expected resolved ms@npm:2.1.2 entry\\n");
+    process.exit(1);
+  }
+  fs.writeFileSync(lockfilePath, after);
 }
 `
       );
