@@ -44,6 +44,7 @@ describe("aube", () => {
       });
 
       const project = await getWorkspaceDetails({ root: workspaceRoot });
+      expect(project.packageManager).toEqual("aube");
       expect(project.paths.lockfile).toEqual(
         path.join(workspaceRoot, "aube-lock.yaml")
       );
