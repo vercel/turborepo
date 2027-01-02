@@ -35,17 +35,17 @@ impl Report {
 
     pub(crate) fn request(&mut self, request: &SetupRequest) {
         self.request = Some((
-            match request.mode {
+            match request.mode() {
                 Mode::Provision => SetupMode::Provision,
                 Mode::Check => SetupMode::Check,
                 Mode::Plan => SetupMode::Plan,
             },
-            match request.lock {
+            match request.lock() {
                 LockMode::Write => SetupLock::Write,
                 LockMode::Frozen => SetupLock::Frozen,
                 LockMode::NoLock => SetupLock::NoLock,
             },
-            if request.tools_only {
+            if request.tools_only() {
                 SetupDependencies::Skip
             } else {
                 SetupDependencies::Locked

@@ -209,11 +209,13 @@ pub(crate) async fn potential_tasks(
     Ok(run.get_potential_tasks()?)
 }
 
-pub(crate) fn print_potential_tasks(
+pub(crate) fn format_potential_tasks(
     potential_tasks: std::collections::BTreeMap<String, Vec<String>>,
     color_config: turborepo_style::ColorConfig,
-) {
-    turborepo_stdio::stdoutln!("No tasks provided, here are some potential ones\n",);
+) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::from("No tasks provided, here are some potential ones\n\n");
 
     for (task, packages) in potential_tasks
         .into_iter()
@@ -243,8 +245,17 @@ pub(crate) fn print_potential_tasks(
 
         let packages = color!(color_config, GREY, "{}", packages_str);
 
-        turborepo_stdio::stdoutln!("  {task}\n    {packages}")
+        let _ = writeln!(out, "  {task}\n    {packages}");
     }
+
+    out
+}
+
+pub(crate) fn print_potential_tasks(
+    potential_tasks: std::collections::BTreeMap<String, Vec<String>>,
+    color_config: turborepo_style::ColorConfig,
+) {
+    turborepo_stdio::stdout!("{}", format_potential_tasks(potential_tasks, color_config));
 }
 
 #[cfg(test)]
@@ -359,6 +370,211 @@ mod tests {
         assert!(
             err.labels()
                 .is_some_and(|mut labels| labels.next().is_some())
+        );
+    }
+
+    #[test]
+    fn format_potential_tasks_orders_truncates_and_escapes_terminal_controls() {
+        let color = turborepo_style::ColorConfig::new(true);
+        let many_packages: Vec<String> = (0..12)
+            .map(|idx| format!("pkg-{idx:02}-longname"))
+            .collect();
+        let potential = BTreeMap::from([
+            (
+                "z-small".to_owned(),
+                vec!["b-pkg".to_owned(), "a-pkg".to_owned()],
+            ),
+            ("a-big".to_owned(), many_packages),
+            (
+                "\u{1b}[2Kspoofed".to_owned(),
+                vec!["pkg-\u{1b}[31mred".to_owned()],
+            ),
+        ]);
+
+        let rendered = format_potential_tasks(potential, color);
+        assert!(rendered.starts_with("No tasks provided, here are some potential ones\n\n"));
+        let big_pos = rendered.find("  a-big\n").unwrap();
+        let small_pos = rendered.find("  z-small\n").unwrap();
+        let spoof_pos = rendered.find("  \\u{1b}[2Kspoofed\n").unwrap();
+        assert!(big_pos < small_pos && small_pos < spoof_pos, "{rendered}");
+        assert!(rendered.contains("    a-pkg, b-pkg\n"), "{rendered}");
+        assert!(rendered.contains(" and 6 more\n"), "{rendered}");
+        assert!(!rendered.contains('\u{1b}'), "raw escape in: {rendered:?}");
+        assert!(rendered.contains(r"pkg-\u{1b}[31mred"), "{rendered:?}");
+    }
+
+    fn test_run_ctx(dir: &std::path::Path, argv: &[&str]) -> RunCtx {
+        let repo_root = turbopath::AbsoluteSystemPathBuf::try_from(dir).unwrap();
+        let args =
+            crate::cli::Args::parse_args(argv.iter().map(std::ffi::OsString::from).collect())
+                .unwrap();
+        let env = crate::Env::default();
+        let mut resolved = None;
+        crate::cli::run_ctx(
+            &args,
+            repo_root,
+            "test",
+            turborepo_style::ColorConfig::new(true),
+            &env,
+            &mut resolved,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn discover_picker_tasks_tracks_hidden_root_tasks_excludes_unconfigured_scripts_and_skips_cache()
+     {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        std::fs::create_dir_all(dir.join("apps/my-app")).unwrap();
+        std::fs::create_dir_all(dir.join("packages/util")).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"root","private":true,"packageManager":"npm@10.5.0","workspaces":["apps/*","packages/*"],"scripts":{"lint":"echo root-lint"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("package-lock.json"),
+            r#"{"name":"root","lockfileVersion":3,"packages":{"":{"name":"root","workspaces":["apps/*","packages/*"]},"apps/my-app":{"name":"my-app","version":"1.0.0"},"packages/util":{"name":"util","version":"1.0.0"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("apps/my-app/package.json"),
+            r#"{"name":"my-app","version":"1.0.0","scripts":{"build":"echo build","lint":"echo lint","dev":"echo dev"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("packages/util/package.json"),
+            r#"{"name":"util","version":"1.0.0","scripts":{"lint":"echo lint"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("turbo.json"),
+            r#"{"tasks":{"build":{"outputs":[]},"lint":{},"//#lint":{}}}"#,
+        )
+        .unwrap();
+
+        let base = test_run_ctx(dir, &["turbo", "run"]);
+        let telemetry = CommandEventBuilder::new("run", turborepo_telemetry::Telemetry::default());
+        let discovered = discover_picker_tasks(&base, telemetry).await.unwrap();
+
+        assert!(!discovered.single_package);
+        assert!(discovered.root_tasks.contains("lint"));
+        assert_eq!(
+            discovered.tasks.get("lint"),
+            Some(&vec!["my-app".to_owned(), "util".to_owned()])
+        );
+        assert_eq!(
+            discovered.tasks.get("build"),
+            Some(&vec!["my-app".to_owned()])
+        );
+        assert!(
+            !discovered.tasks.contains_key("dev"),
+            "unconfigured scripts must be excluded from picker tasks: {:?}",
+            discovered.tasks
+        );
+        assert!(
+            discovered.potential_tasks.contains_key("dev"),
+            "potential_tasks should still report unconfigured scripts"
+        );
+        assert!(
+            !dir.join(".turbo/cache").exists(),
+            "task discovery must not open the cache"
+        );
+
+        let mut picker = crate::cli::picker::PickerState::new(
+            &discovered.tasks,
+            &discovered.root_tasks,
+            discovered.single_package,
+        );
+        for ch in "lint".chars() {
+            assert_eq!(
+                picker.handle_key(console::Key::Char(ch)),
+                crate::cli::picker::KeyOutcome::Continue
+            );
+        }
+        assert_eq!(
+            picker.handle_key(console::Key::Enter),
+            crate::cli::picker::KeyOutcome::Submit(vec![
+                "my-app#lint".to_owned(),
+                "util#lint".to_owned(),
+            ])
+        );
+        assert_eq!(
+            picker.handle_key(console::Key::Char(' ')),
+            crate::cli::picker::KeyOutcome::Continue
+        );
+        assert_eq!(
+            picker.handle_key(console::Key::Enter),
+            crate::cli::picker::KeyOutcome::Submit(vec![
+                "my-app#lint".to_owned(),
+                "util#lint".to_owned(),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_picker_tasks_uses_resolved_package_mode_in_cargo_workspace() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        std::fs::create_dir_all(dir.join("crates/lib-a/src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\nresolver = \
+             \"2\"\n\n[workspace.metadata]\nname = \"acme\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("Cargo.lock"), "version = 3\n").unwrap();
+        std::fs::write(
+            dir.join("crates/lib-a/Cargo.toml"),
+            "[package]\nname = \"lib-a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("crates/lib-a/src/lib.rs"), "").unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"root","private":true,"packageManager":"npm@10.5.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("package-lock.json"),
+            r#"{"name":"root","lockfileVersion":3,"packages":{"":{"name":"root"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("turbo.json"),
+            r#"{"futureFlags":{"experimentalCargoWorkspaces":true},"tasks":{"build":{"outputs":["dist/**"]}}}"#,
+        )
+        .unwrap();
+
+        let base = test_run_ctx(dir, &["turbo", "run", "--single-package"]);
+        let telemetry = CommandEventBuilder::new("run", turborepo_telemetry::Telemetry::default());
+        let discovered = discover_picker_tasks(&base, telemetry).await.unwrap();
+
+        assert!(
+            !discovered.single_package,
+            "cargo workspace should resolve multi-package mode even when --single-package is \
+             passed"
+        );
+        assert_eq!(
+            discovered.tasks.get("build"),
+            Some(&vec!["lib-a".to_owned()])
+        );
+
+        let mut picker = crate::cli::picker::PickerState::new(
+            &discovered.tasks,
+            &discovered.root_tasks,
+            discovered.single_package,
+        );
+        for ch in "lib-a#build".chars() {
+            assert_eq!(
+                picker.handle_key(console::Key::Char(ch)),
+                crate::cli::picker::KeyOutcome::Continue
+            );
+        }
+        assert_eq!(
+            picker.handle_key(console::Key::Enter),
+            crate::cli::picker::KeyOutcome::Submit(vec!["lib-a#build".to_owned()])
         );
     }
 }

@@ -11,15 +11,14 @@ concept = "WebSocket server that sends the package and task graphs to the devtoo
 workspace = true
 
 [dependencies]
-futures = { workspace = true }
 tokio = { workspace = true, features = ["full", "sync"] }
-
-axum = { workspace = true, features = ["ws"] }
 
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 
+base64 = { workspace = true }
 rand = { workspace = true }
+sha1 = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 

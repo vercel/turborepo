@@ -12,7 +12,6 @@ workspace = true
 
 [dependencies]
 dashmap = { workspace = true }
-futures-util = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { version = "1.0", default-features = false, features = [
   "http1",
@@ -28,13 +27,14 @@ hyper-util = { workspace = true, features = [
   "http1",
   "http2",
 ] }
+rand = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["macros"] }
-tokio-tungstenite = "0.26.2"
+tokio = { workspace = true, features = ["io-util", "macros"] }
 tracing = { workspace = true }
 turborepo-microfrontends = { workspace = true }
 url = "2.2.2"
 
 [dev-dependencies]
+proptest = { workspace = true }
 serial_test = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

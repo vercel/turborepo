@@ -7,6 +7,8 @@ use std::{
 use itertools::Itertools;
 use turbopath::AbsoluteSystemPathBuf;
 
+use crate::child::{StdioSetup, stdio_setup};
+
 /// A command builder that can be used to build both regular
 /// child processes and ones spawned hooked up to a PTY
 #[derive(Debug, Clone)]
@@ -145,10 +147,9 @@ impl From<Command> for std::process::Command {
             .envs(env)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .stdin(if open_stdin {
-                Stdio::piped()
-            } else {
-                Stdio::null()
+            .stdin(match stdio_setup(open_stdin) {
+                StdioSetup::Piped => Stdio::piped(),
+                StdioSetup::Null => Stdio::null(),
             });
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd.as_std_path());

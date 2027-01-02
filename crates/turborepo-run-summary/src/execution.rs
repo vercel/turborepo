@@ -676,11 +676,26 @@ mod test {
         json!({ "startTime": 123, "endTime": 234, "exitCode": 1, "error": "cannot find anything" })
         ; "failure"
     )]
+    #[test_case(
+        TaskExecutionSummary {
+            start_time: 123,
+            end_time: 234,
+            exit_code: None,
+            error: Some("spawn failed".into()),
+        },
+        json!({ "startTime": 123, "endTime": 234, "exitCode": null, "error": "spawn failed" })
+        ; "failure without exit code"
+    )]
     fn test_serialization(
-        value: impl serde::Serialize,
+        value: TaskExecutionSummary,
         expected: serde_json::Value,
     ) -> Result<(), serde_json::Error> {
-        assert_eq!(serde_json::to_value(value)?, expected);
+        let serialized = serde_json::to_value(&value)?;
+        assert_eq!(serialized, expected);
+        let obj = serialized.as_object().unwrap();
+        assert_eq!(obj.contains_key("error"), value.error.is_some());
+        assert!(obj.contains_key("exitCode"));
+        assert_eq!(value.is_failure(), value.exit_code != Some(0));
         Ok(())
     }
 
@@ -856,6 +871,34 @@ mod test {
         assert_eq!(summary.failed, 2);
         assert_eq!(summary.cached, 5);
         assert_eq!(summary.exit_code, 1);
+        assert!(!summary.is_full_turbo());
+
+        let zero_tasks = ExecutionSummary::new(
+            "turbo run build".to_string(),
+            SummaryState::default(),
+            None,
+            0,
+            start,
+            end,
+        );
+        assert!(!zero_tasks.is_full_turbo());
+
+        let all_cached = ExecutionSummary::new(
+            "turbo run build".to_string(),
+            SummaryState {
+                attempted: 3,
+                failed: 0,
+                cached: 3,
+                success: 0,
+                tasks: vec![],
+            },
+            None,
+            0,
+            start,
+            end,
+        );
+        assert!(all_cached.is_full_turbo());
+        assert_eq!(all_cached.successful(), 3);
     }
 
     // Regression tests for https://github.com/vercel/turborepo/issues/11527

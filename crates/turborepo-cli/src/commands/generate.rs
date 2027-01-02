@@ -211,13 +211,17 @@ pub(crate) struct Generate {
     pub command: Option<GenerateCommand>,
 }
 
+fn resolve_tag(tag: Option<String>) -> String {
+    tag.unwrap_or_else(|| get_version().to_string())
+}
+
 impl CliCommand for Generate {
     type Context = RepoCtx;
     const NAME: &'static str = "generate";
 
     async fn run(self, ctx: RepoCtx, event: CommandEventBuilder) -> Result<i32, CliError> {
         let Generate { tag, args, command } = self;
-        let tag = tag.unwrap_or_else(|| get_version().to_string());
+        let tag = resolve_tag(tag);
         let child_event = event.child();
         let exit_code = run(&ctx.repo_root, &tag, &command, &args, child_event)?;
         Ok(exit_code)
@@ -443,6 +447,14 @@ mod tests {
 
         assert_eq!(repository.package_manager, JsPackageManager::npm());
         assert!(repository.description.is_none());
+    }
+
+    #[test]
+    fn resolves_default_tag_to_current_version_and_preserves_explicit_tag() {
+        let default_tag = resolve_tag(None);
+        assert_eq!(default_tag, get_version());
+        assert_ne!(default_tag, "latest");
+        assert_eq!(resolve_tag(Some("1.2.3".to_string())), "1.2.3");
     }
 
     #[test]

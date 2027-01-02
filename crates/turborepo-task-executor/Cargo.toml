@@ -30,7 +30,6 @@ turborepo-run-cache = { workspace = true }
 # Command execution
 shell-words = { workspace = true }
 turborepo-env = { workspace = true }
-turborepo-graph-utils = { workspace = true }
 turborepo-process = { workspace = true }
 
 # Walking the task graph and hashing its tasks
@@ -81,6 +80,7 @@ which = { workspace = true }
 [dev-dependencies]
 insta = { workspace = true }
 pretty_assertions = { workspace = true }
+proptest = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 turborepo-ecosystems = { workspace = true }

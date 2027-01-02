@@ -24,13 +24,14 @@ use turborepo_tool_install::UserStore;
 
 use super::{Transports, run};
 use crate::setup::{
-    CatalogResolver, Error, RequestFlags, SetupRequest, check,
+    CatalogResolution, CatalogResolver, CheckRequest, Error, LockedProvisionRequest,
+    ProvisionRequest, RequestFlags, SetupRequest, ValidatedRequest, check,
     dependencies::Dependencies,
     effective,
     output::{ResolvedTool, ToolReport},
     plan, provision,
     root::Discovery,
-    trust, validate,
+    trust,
 };
 
 const ENABLED: &str = r#"{"futureFlags":{"experimentalSetup":true}}"#;
@@ -43,7 +44,7 @@ impl CatalogResolver for NoCatalog {
     fn resolve(
         &self,
         snapshot: Snapshot,
-        _request: &SetupRequest,
+        _resolution: CatalogResolution,
         _policy: &ToolDownloadPolicy,
         _status: &dyn Fn(Option<&str>),
     ) -> Result<(Snapshot, Vec<ResolvedTool>), Error> {
@@ -254,14 +255,14 @@ impl Fixture {
 
     fn run(
         &self,
-        request: &SetupRequest,
+        request: &LockedProvisionRequest,
         snapshot: Snapshot,
         upstream: &LoopbackServer,
     ) -> Result<ToolReport, Error> {
         run(
             &self.discovery(),
             snapshot,
-            request,
+            *request,
             &HostToolConfig::default(),
             Some(self.transports(upstream.origin())),
             &NoCatalog,
@@ -273,7 +274,7 @@ impl Fixture {
 
     fn provision(
         &self,
-        request: &SetupRequest,
+        request: &LockedProvisionRequest,
         upstream: &LoopbackServer,
     ) -> Result<ToolReport, Error> {
         self.run(request, self.sources(), upstream)
@@ -283,6 +284,7 @@ impl Fixture {
         check::run(
             &self.discovery(),
             self.sources(),
+            check_request(),
             &HostToolConfig::default(),
             &Dependencies::tools_only(),
             Some(self.owned.home()),
@@ -333,11 +335,37 @@ impl Fixture {
     }
 }
 
-fn request(flags: RequestFlags, ci: bool) -> SetupRequest {
-    SetupRequest::new(flags, ci).unwrap()
+fn check_request() -> CheckRequest {
+    match SetupRequest::new(
+        RequestFlags {
+            check: true,
+            tools_only: true,
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap()
+    .validate(true)
+    .unwrap()
+    {
+        ValidatedRequest::Check(check) => check,
+        other => panic!("expected check request, got {other:?}"),
+    }
 }
 
-fn frozen_tools_only() -> SetupRequest {
+fn request(flags: RequestFlags, ci: bool) -> LockedProvisionRequest {
+    match SetupRequest::new(flags, ci)
+        .unwrap()
+        .validate(flags.tools_only)
+        .unwrap()
+    {
+        ValidatedRequest::Provision(ProvisionRequest::Online(online)) => online.into(),
+        ValidatedRequest::Provision(ProvisionRequest::Offline(offline)) => offline.into(),
+        other => panic!("expected locked provision request, got {other:?}"),
+    }
+}
+
+fn frozen_tools_only() -> LockedProvisionRequest {
     request(
         RequestFlags {
             frozen: true,
@@ -348,7 +376,7 @@ fn frozen_tools_only() -> SetupRequest {
     )
 }
 
-fn force_tools_only() -> SetupRequest {
+fn force_tools_only() -> LockedProvisionRequest {
     request(
         RequestFlags {
             force: true,
@@ -360,7 +388,7 @@ fn force_tools_only() -> SetupRequest {
     )
 }
 
-fn offline_tools_only() -> SetupRequest {
+fn offline_tools_only() -> LockedProvisionRequest {
     request(
         RequestFlags {
             offline: true,
@@ -372,7 +400,7 @@ fn offline_tools_only() -> SetupRequest {
     )
 }
 
-fn offline_force_tools_only() -> SetupRequest {
+fn offline_force_tools_only() -> LockedProvisionRequest {
     request(
         RequestFlags {
             offline: true,
@@ -461,59 +489,35 @@ fn frozen_and_offline_validation_rejects_missing_and_stale_locks_without_effect(
         assert_eq!(empty.hits(), 0);
         f.no_execution();
     }
-    for (change, expected) in [
-        (
-            (".nvmrc", "24.x\n"),
-            "turbo.lock declarations changed: node: .nvmrc",
+    let f = Fixture::new();
+    fs::write(
+        f.owned.root().join("package.json"),
+        r#"{"packageManager":"pnpm@10.1.0"}"#,
+    )
+    .unwrap();
+    let before = snapshot(f.owned.root().parent().unwrap());
+    let frozen = f
+        .provision(&frozen_tools_only(), &empty)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        frozen.contains("turbo.lock declarations changed: pnpm: package.json (/packageManager)"),
+        "{frozen}"
+    );
+    let offline = f
+        .provision(&offline_tools_only(), &empty)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        offline.contains(
+            "offline setup cannot resolve changed tool declarations; run turbo setup --tools-only \
+             without --offline"
         ),
-        (
-            ("package.json", r#"{"packageManager":"pnpm@10.1.0"}"#),
-            "turbo.lock declarations changed: pnpm: package.json (/packageManager)",
-        ),
-    ] {
-        let f = Fixture::new();
-        fs::write(f.owned.root().join(change.0), change.1).unwrap();
-        let before = snapshot(f.owned.root().parent().unwrap());
-        let frozen = f
-            .provision(&frozen_tools_only(), &empty)
-            .unwrap_err()
-            .to_string();
-        assert!(frozen.contains(expected), "{frozen}");
-        let offline = f
-            .provision(&offline_tools_only(), &empty)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            offline.contains(
-                "offline setup cannot resolve changed tool declarations; run turbo setup \
-                 --tools-only without --offline"
-            ),
-            "{offline}"
-        );
-        assert_eq!(snapshot(f.owned.root().parent().unwrap()), before);
-        assert_eq!(empty.hits(), 0);
-        f.no_execution();
-    }
-    for (removed, _added) in [(true, false), (false, true)] {
-        let f = Fixture::new();
-        if removed {
-            fs::remove_file(f.owned.root().join(".nvmrc")).unwrap();
-        } else {
-            fs::write(f.owned.root().join(".node-version"), "24.0.0\n").unwrap();
-        }
-        let before = snapshot(f.owned.root().parent().unwrap());
-        let error = f
-            .provision(&frozen_tools_only(), &empty)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("turbo.lock declarations changed"), "{error}");
-        assert!(
-            error.contains(if removed { ".nvmrc" } else { ".node-version" }),
-            "{error}"
-        );
-        assert_eq!(snapshot(f.owned.root().parent().unwrap()), before);
-        assert_eq!(empty.hits(), 0);
-    }
+        "{offline}"
+    );
+    assert_eq!(snapshot(f.owned.root().parent().unwrap()), before);
+    assert_eq!(empty.hits(), 0);
+    f.no_execution();
 }
 
 #[test]
@@ -610,6 +614,7 @@ fn uv_lock_missing_and_declaration_drift_fail_before_any_effect() {
     let error = check::run(
         &f.discovery(),
         f.sources_with(ecosystems),
+        check_request(),
         &HostToolConfig::default(),
         &Dependencies::tools_only(),
         Some(f.owned.home()),
@@ -756,9 +761,10 @@ fn missing_committed_javascript_locks_fail_before_writers_in_every_mode() {
         let plan = effective::Plan::new(
             discovery.policy(),
             [ToolchainId::JAVASCRIPT],
-            request.tools_only,
+            request.tools_only(),
         );
-        let Err(error) = Dependencies::select(&discovery, &plan, &sources, &request) else {
+        let validated = request.validate(plan.tools_only()).unwrap();
+        let Err(error) = Dependencies::select(&discovery, &plan, &sources, validated) else {
             panic!("{flags:?} unexpectedly selected dependencies");
         };
         let error = error.to_string();
@@ -1378,54 +1384,5 @@ fn offline_rejects_missing_and_stale_locks_and_keeps_healthy_repeat_readonly() {
     assert_eq!(empty.hits(), 0);
     assert_eq!(f.check().unwrap(), 0);
     assert!(f.plan_report(false).unwrap().contains("reuse"));
-    f.no_execution();
-}
-
-#[test]
-fn offline_validation_rejects_update_lock_force_and_no_lock_combinations() {
-    let f = Fixture::new();
-    let upstream = install(&f);
-    let hits = upstream.hits();
-    let before = snapshot(f.owned.root().parent().unwrap());
-    for (flags, expected) in [
-        (
-            RequestFlags {
-                offline: true,
-                no_frozen: true,
-                tools_only: true,
-                update_lock: true,
-                ..Default::default()
-            },
-            "offline cannot resolve --update-lock",
-        ),
-        (
-            RequestFlags {
-                offline: true,
-                force: true,
-                no_frozen: true,
-                tools_only: true,
-                update_lock: true,
-                ..Default::default()
-            },
-            "this setup mode is not implemented",
-        ),
-        (
-            RequestFlags {
-                offline: true,
-                no_lock: true,
-                tools_only: true,
-                ..Default::default()
-            },
-            "this setup mode is not implemented",
-        ),
-    ] {
-        let request = request(flags, false);
-        let error = validate(&request, request.tools_only)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains(expected), "{error}");
-    }
-    assert_eq!(snapshot(f.owned.root().parent().unwrap()), before);
-    assert_eq!(upstream.hits(), hits);
     f.no_execution();
 }

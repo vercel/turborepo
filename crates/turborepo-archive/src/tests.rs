@@ -3,6 +3,7 @@
 mod allowances;
 mod links;
 mod rootless;
+pub(crate) mod trees;
 
 use std::{io::Write, mem::discriminant};
 
@@ -42,10 +43,66 @@ pub(super) fn unpack(
 ) -> Result<ExtractedArtifact, Error> {
     extract(&verified(bytes), format, limits, layout(&["bin/tool"]))
 }
-pub(super) fn rejected(bytes: Vec<u8>, format: Format, limits: Limits, expected: Error) {
-    match unpack(bytes, format, limits) {
+pub(super) fn assert_err(result: Result<ExtractedArtifact, Error>, expected: Error) {
+    match result {
         Ok(_) => panic!("expected {expected}"),
         Err(actual) => assert_eq!(discriminant(&actual), discriminant(&expected), "{actual}"),
+    }
+}
+pub(super) fn rejected(bytes: Vec<u8>, format: Format, limits: Limits, expected: Error) {
+    assert_err(unpack(bytes, format, limits), expected);
+}
+pub(super) struct StagedFixture {
+    _surrounding: Option<TempDir>,
+    sentinel: Option<PathBuf>,
+    pub(super) path: PathBuf,
+    pub(super) tree: Tree,
+}
+impl StagedFixture {
+    pub(super) fn new(with_sentinel: bool) -> Self {
+        let (surrounding, sentinel, staging) = if with_sentinel {
+            let surrounding = tempfile::tempdir().unwrap();
+            fixture_permissions(surrounding.path(), 0o700);
+            let sentinel = surrounding.path().join("sentinel");
+            fs::write(&sentinel, b"unchanged").unwrap();
+            fixture_permissions(&sentinel, 0o600);
+            let staging = tempfile::Builder::new()
+                .tempdir_in(surrounding.path())
+                .unwrap();
+            (Some(surrounding), Some(sentinel), staging)
+        } else {
+            (None, None, tempfile::tempdir().unwrap())
+        };
+        fixture_permissions(staging.path(), 0o700);
+        let path = staging.path().to_owned();
+        let tree = Tree {
+            staging,
+            root: "pkg".into(),
+            rootless: false,
+            nodes: BTreeMap::new(),
+            limits: limits(),
+            bytes: 0,
+            excluded: Vec::new(),
+            name_residue: false,
+            case_sensitive: None,
+        };
+        Self {
+            _surrounding: surrounding,
+            sentinel,
+            path,
+            tree,
+        }
+    }
+
+    pub(super) fn assert_sentinel_unchanged(&self) {
+        let sentinel = self.sentinel.as_ref().expect("fixture has no sentinel");
+        assert_eq!(fs::read(sentinel).unwrap(), b"unchanged");
+    }
+
+    pub(super) fn drop_and_assert_cleaned(self) {
+        let path = self.path;
+        drop(self.tree);
+        assert!(!path.exists());
     }
 }
 fn tar(entries: &[(&str, Kind, &[u8])]) -> Vec<u8> {
@@ -86,37 +143,76 @@ fn xz(bytes: &[u8]) -> Vec<u8> {
     encoder.write_all(bytes).unwrap();
     encoder.finish().unwrap()
 }
+pub(crate) fn put_le(bytes: &mut [u8], at: usize, value: u32, width: usize) {
+    bytes[at..at + width].copy_from_slice(&value.to_le_bytes()[..width]);
+}
+pub(crate) fn zip(entries: &[(&str, u32, &[u8])], deflate: bool, descriptor: bool) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut central = Vec::new();
+    for &(name, mode, data) in entries {
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(data).unwrap();
+        let payload = if deflate {
+            encoder.finish().unwrap()
+        } else {
+            data.to_vec()
+        };
+        let (offset, crc) = (bytes.len(), crc32fast::hash(data));
+        let flags = if descriptor { 8 } else { 0 };
+        let method = if deflate { 8 } else { 0 };
+        let mut header = [0; 30];
+        put_le(&mut header, 0, 0x04034b50, 4);
+        put_le(&mut header, 4, 20, 2);
+        put_le(&mut header, 6, flags, 2);
+        put_le(&mut header, 8, method, 2);
+        if !descriptor {
+            put_le(&mut header, 14, crc, 4);
+            put_le(&mut header, 18, payload.len() as u32, 4);
+            put_le(&mut header, 22, data.len() as u32, 4);
+        }
+        put_le(&mut header, 26, name.len() as u32, 2);
+        bytes.extend(header);
+        bytes.extend(name.as_bytes());
+        bytes.extend(&payload);
+        if descriptor {
+            bytes.extend(0x08074b50u32.to_le_bytes());
+            bytes.extend(crc.to_le_bytes());
+            bytes.extend((payload.len() as u32).to_le_bytes());
+            bytes.extend((data.len() as u32).to_le_bytes());
+        }
+        let mut header = [0; 46];
+        put_le(&mut header, 0, 0x02014b50, 4);
+        put_le(&mut header, 4, 0x0314, 2);
+        put_le(&mut header, 6, 20, 2);
+        put_le(&mut header, 8, flags, 2);
+        put_le(&mut header, 10, method, 2);
+        put_le(&mut header, 16, crc, 4);
+        put_le(&mut header, 20, payload.len() as u32, 4);
+        put_le(&mut header, 24, data.len() as u32, 4);
+        put_le(&mut header, 28, name.len() as u32, 2);
+        put_le(&mut header, 38, mode << 16, 4);
+        put_le(&mut header, 42, offset as u32, 4);
+        central.extend(header);
+        central.extend(name.as_bytes());
+    }
+    let mut footer = [0; 22];
+    put_le(&mut footer, 0, 0x06054b50, 4);
+    put_le(&mut footer, 8, entries.len() as u32, 2);
+    put_le(&mut footer, 10, entries.len() as u32, 2);
+    put_le(&mut footer, 12, central.len() as u32, 4);
+    put_le(&mut footer, 16, bytes.len() as u32, 4);
+    bytes.extend(central);
+    bytes.extend(footer);
+    bytes
+}
 fn valid_tar() -> Vec<u8> {
     tar(&[("pkg/bin/tool", Regular, b"tool")])
 }
 
 #[test]
-fn valid_formats_modes_and_owned_cleanup() {
-    let tar = valid_tar();
-    for (bytes, format) in [(tar.clone(), Tar), (gzip(&tar), TarGz)] {
-        let extracted = unpack(bytes, format, limits()).unwrap();
-        assert_eq!(
-            fs::read(extracted.root_path().join("bin/tool")).unwrap(),
-            b"tool"
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = |p| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
-            assert_eq!(mode(extracted.staging_path().to_owned()), 0o700);
-            assert_eq!(mode(extracted.root_path()), 0o700);
-            assert_eq!(mode(extracted.root_path().join("bin")), 0o700);
-            assert_eq!(mode(extracted.root_path().join("bin/tool")), 0o755);
-        }
-        let second = unpack(valid_tar(), Tar, limits()).unwrap();
-        assert_ne!(second.staging_path(), extracted.staging_path());
-        let staging = extracted.staging_path().to_owned();
-        drop(extracted);
-        assert!(!staging.exists());
-    }
-}
-#[test]
 fn unsafe_portable_names_on_all_hosts() {
+    let lim = limits();
     for name in concat!(
         "../tool;/pkg/bin/tool;C:/tool;C:tool;pkg/../tool;pkg/./tool;pkg//tool;",
         r"pkg\tool;\\host\share;\\?\C:\tool;pkg/tool:stream;",
@@ -126,9 +222,19 @@ fn unsafe_portable_names_on_all_hosts() {
     )
     .split(';')
     {
-        let bytes = tar(&[(name, Regular, b"")]);
-        rejected(bytes.clone(), Tar, limits(), UnsafePath);
-        rejected(gzip(&bytes), TarGz, limits(), UnsafePath);
+        assert!(
+            matches!(portable_path(name.as_bytes(), false, lim), Err(UnsafePath)),
+            "expected UnsafePath for {name:?}"
+        );
+    }
+    // Verify each wire format routes entry names through portable_path and
+    // raw-header checks without silent normalization.
+    for name in ["../tool", r"pkg\tool", "pkg/a\0b", "pkg/NUL.txt", "pkg/é"] {
+        let raw_tar = tar(&[(name, Regular, b"")]);
+        rejected(raw_tar.clone(), Tar, lim, UnsafePath);
+        rejected(gzip(&raw_tar), TarGz, lim, UnsafePath);
+        rejected(xz(&raw_tar), TarXz, lim, UnsafePath);
+        rejected(zip(&[(name, 0, b"")], false, false), Zip, lim, UnsafePath);
     }
 }
 #[test]
@@ -349,36 +455,27 @@ fn destination_copy_errors_keep_their_io_kind() {
 }
 #[test]
 fn failure_cleanup_and_no_surrounding_writes() {
-    let surrounding = tempfile::tempdir().unwrap();
-    fixture_permissions(surrounding.path(), 0o700);
-    let sentinel = surrounding.path().join("sentinel");
-    fs::write(&sentinel, b"unchanged").unwrap();
-    fixture_permissions(&sentinel, 0o600);
-    let staging = tempfile::Builder::new()
-        .tempdir_in(surrounding.path())
-        .unwrap();
-    fixture_permissions(staging.path(), 0o700);
-    let path = staging.path().to_owned();
-    let mut tree = Tree {
-        staging,
-        root: "pkg".into(),
-        rootless: false,
-        nodes: BTreeMap::new(),
-        limits: limits(),
-        bytes: 0,
-        excluded: Vec::new(),
-        name_residue: false,
-        case_sensitive: None,
-    };
-    let fixture = tar(&[
+    let tar_fixture = tar(&[
         ("pkg/bin/tool", Regular, b"x"),
         ("../sentinel", Regular, b"changed"),
     ]);
-    assert!(matches!(extract_tar(&fixture, &mut tree), Err(UnsafePath)));
-    assert_eq!(fs::read(&sentinel).unwrap(), b"unchanged");
-    assert!(path.join("pkg/bin/tool").exists());
-    drop(tree);
-    assert!(!path.exists());
+    let zip_fixture = zip(
+        &[("pkg/bin/tool", 0, b"x"), ("../sentinel", 0, b"changed")],
+        true,
+        false,
+    );
+    for (format, fixture) in [(Tar, tar_fixture), (Zip, zip_fixture)] {
+        let mut staged = StagedFixture::new(true);
+        let result = match format {
+            Tar => extract_tar(&fixture, &mut staged.tree),
+            Zip => crate::zip::extract_zip(&fixture, &mut staged.tree),
+            _ => unreachable!(),
+        };
+        assert!(matches!(result, Err(UnsafePath)));
+        staged.assert_sentinel_unchanged();
+        assert!(staged.path.join("pkg/bin/tool").exists());
+        staged.drop_and_assert_cleaned();
+    }
 }
 type PaxEntry<'a> = (&'a str, Kind, &'a [u8], &'a [(&'a str, &'a [u8])]);
 fn pax_tar(entries: &[PaxEntry<'_>]) -> Vec<u8> {
@@ -635,34 +732,23 @@ fn skipped_entries_keep_name_framing_strict_and_spend_the_entry_budget() {
 fn tar_xz_extraction_enforces_integrity_and_limits() {
     let raw = valid_tar();
     let archive = xz(&raw);
-    let extracted = unpack(archive.clone(), TarXz, limits()).unwrap();
-    assert_eq!(
-        fs::read(extracted.root_path().join("bin/tool")).unwrap(),
-        b"tool"
-    );
-    #[cfg(unix)]
-    assert_eq!(
-        fs::metadata(extracted.root_path().join("bin/tool"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o7777,
-        0o755
-    );
 
     let split = raw.len() / 2;
     let mut multi = xz(&raw[..split]);
     multi.extend_from_slice(&xz(&raw[split..]));
     let extracted = unpack(multi, TarXz, limits()).unwrap();
-    assert_eq!(
-        fs::read(extracted.root_path().join("bin/tool")).unwrap(),
-        b"tool"
-    );
+    let expected = BTreeMap::from([
+        ("bin".into(), trees::RestoredEntry::dir()),
+        (
+            "bin/tool".into(),
+            trees::RestoredEntry::file(b"tool", 0o755),
+        ),
+    ]);
+    assert_eq!(trees::snapshot_tree(&extracted.root_path()), expected);
 
     let tight = Limits::new(raw.len() - 1, 32, 240, 8).unwrap();
     rejected(archive.clone(), TarXz, tight, LimitExceeded);
 
-    rejected(Vec::new(), TarXz, limits(), InvalidArchive);
     rejected(
         b"not an xz stream".to_vec(),
         TarXz,

@@ -239,188 +239,225 @@ mod tests {
     }
 
     #[test]
-    fn test_config_dir_with_env_var() {
-        let test_path = if cfg!(windows) {
+    fn test_config_dir_from_parts() {
+        let abs_override = if cfg!(windows) {
             "C:\\test\\config"
         } else {
             "/test/config"
         };
-
-        let result = config_dir_from_parts(Some(test_path), None, current_dir);
-        assert!(result.is_ok());
-        let path = result.unwrap();
-        assert!(path.is_some());
-        assert_eq!(path.unwrap().as_str(), test_path);
-    }
-
-    #[test]
-    fn test_config_dir_with_relative_path() {
-        let result = config_dir_from_parts(Some("relative/path"), None, current_dir);
-        assert!(result.is_ok());
-        let path = result.unwrap();
-        assert!(path.is_some());
-        assert!(path.unwrap().as_path().is_absolute());
-    }
-
-    #[test]
-    fn test_config_dir_without_env_var() {
         let default_path = if cfg!(windows) {
             PathBuf::from("C:\\Users\\test\\config")
         } else {
             PathBuf::from("/Users/test/config")
         };
-        let result = config_dir_from_parts(None, Some(default_path), current_dir);
-        assert!(result.is_ok());
-        let path = result.unwrap();
-        assert!(path.is_some());
-        assert!(path.unwrap().as_path().is_absolute());
+        let expected_relative = current_dir().unwrap().join("relative").join("path");
+
+        assert_eq!(
+            config_dir_from_parts(Some(abs_override), Some(default_path.clone()), current_dir)
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            abs_override
+        );
+        assert_eq!(
+            config_dir_from_parts(Some("relative/path"), None, current_dir)
+                .unwrap()
+                .unwrap()
+                .as_std_path(),
+            expected_relative.as_path()
+        );
+        assert_eq!(
+            config_dir_from_parts(None, Some(default_path.clone()), current_dir)
+                .unwrap()
+                .unwrap()
+                .as_std_path(),
+            default_path.as_path()
+        );
+        assert_eq!(
+            config_dir_from_parts(None, None, current_dir).unwrap(),
+            None
+        );
+        assert!(matches!(
+            config_dir_from_parts(Some(""), None, current_dir),
+            Err(PathError::InvalidUnicode(_))
+        ));
+        assert!(matches!(
+            config_dir_from_parts(Some("relative/path"), None, || Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "cwd removed"
+            ))),
+            Err(PathError::IO { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_config_dir_anchors_relative_override_against_symlink_cwd() {
+        use std::{
+            sync::atomic::{AtomicU64, Ordering},
+            time::{SystemTime, UNIX_EPOCH},
+        };
+
+        struct OwnedTempDir(PathBuf);
+        impl OwnedTempDir {
+            fn create(prefix: &str) -> Self {
+                static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+                let root = std::env::temp_dir();
+                let pid = std::process::id();
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                for _ in 0..64 {
+                    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                    let candidate = root.join(format!("{prefix}-{pid}-{nanos}-{seq}"));
+                    match std::fs::create_dir(&candidate) {
+                        Ok(()) => return Self(candidate),
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(err) => panic!("failed to create temp dir {candidate:?}: {err}"),
+                    }
+                }
+                panic!("failed to allocate unique temp dir under {root:?}");
+            }
+        }
+        impl Drop for OwnedTempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let base = OwnedTempDir::create("turborepo-dirs-symlink");
+        let target = base.0.join("real");
+        std::fs::create_dir(&target).unwrap();
+        let link = base.0.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let resolved = config_dir_from_parts(Some("sub/config"), None, || Ok(link.clone()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.as_std_path(), link.join("sub/config").as_path());
     }
 
     #[test]
-    fn test_vercel_config_dir_with_env_var() {
-        let test_path = if cfg!(windows) {
+    fn test_vercel_config_dir_from_parts() {
+        let abs_override = if cfg!(windows) {
             "C:\\vercel\\config"
         } else {
             "/vercel/config"
         };
-
-        let result = vercel_config_dir_from_parts(Some(test_path), None);
-        assert!(result.is_ok());
-        let path = result.unwrap();
-        assert!(path.is_some());
-        assert_eq!(path.unwrap().as_str(), test_path);
-    }
-
-    #[test]
-    fn test_vercel_config_dir_with_invalid_env_var() {
-        let result = vercel_config_dir_from_parts(Some("relative/path"), None);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_vercel_config_dir_without_env_var() {
         let default_path = if cfg!(windows) {
             PathBuf::from("C:\\Users\\test\\config")
         } else {
             PathBuf::from("/Users/test/config")
         };
-        let result = vercel_config_dir_from_parts(None, Some(default_path));
-        assert!(result.is_ok());
-        let path = result.unwrap();
-        assert!(path.is_some());
-        assert!(path.unwrap().as_path().is_absolute());
+
+        assert_eq!(
+            vercel_config_dir_from_parts(Some(abs_override), Some(default_path.clone()))
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            abs_override
+        );
+        assert_eq!(
+            vercel_config_dir_from_parts(None, Some(default_path.clone()))
+                .unwrap()
+                .unwrap()
+                .as_std_path(),
+            default_path.as_path()
+        );
+        assert_eq!(vercel_config_dir_from_parts(None, None).unwrap(), None);
+        assert!(matches!(
+            vercel_config_dir_from_parts(Some("relative/path"), None),
+            Err(PathError::NotAbsolute(_))
+        ));
+        assert!(matches!(
+            vercel_config_dir_from_parts(Some(""), None),
+            Err(PathError::InvalidUnicode(_))
+        ));
     }
 
     #[test]
-    fn test_config_dir_empty_env_var() {
-        let result = config_dir_from_parts(Some(""), None, current_dir);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_vercel_config_dir_empty_env_var() {
-        let result = vercel_config_dir_from_parts(Some(""), None);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_config_dir_and_vercel_config_dir_independence() {
-        let turbo_path = if cfg!(windows) {
-            "C:\\Users\\test\\config"
-        } else {
-            "/Users/test/config"
-        };
-        let default_vercel_path = if cfg!(windows) {
-            PathBuf::from("C:\\Users\\test\\vercel")
-        } else {
-            PathBuf::from("/Users/test/vercel")
-        };
-
-        let turbo_result = config_dir_from_parts(Some(turbo_path), None, current_dir);
-        let vercel_result = vercel_config_dir_from_parts(None, Some(default_vercel_path));
-
-        assert!(turbo_result.is_ok(), "turbo_result should be ok");
-        let turbo_path_result = turbo_result.unwrap();
-        assert!(turbo_path_result.is_some(), "turbo path should be some");
-        assert_eq!(turbo_path_result.unwrap().as_str(), turbo_path);
-
-        assert!(vercel_result.is_ok(), "vercel_result should be ok");
-        let vercel_path = vercel_result.unwrap().expect("vercel path should be some");
-        assert_ne!(vercel_path.as_str(), turbo_path);
-    }
-
-    #[test]
-    fn test_vercel_config_dir_and_config_dir_independence() {
-        let vercel_path = if cfg!(windows) {
-            "C:\\Users\\test\\vercel"
-        } else {
-            "/Users/test/vercel"
-        };
-        let default_turbo_path = if cfg!(windows) {
-            PathBuf::from("C:\\Users\\test\\config")
-        } else {
-            PathBuf::from("/Users/test/config")
-        };
-
-        let vercel_result = vercel_config_dir_from_parts(Some(vercel_path), None);
-        let turbo_result = config_dir_from_parts(None, Some(default_turbo_path), current_dir);
-
-        assert!(vercel_result.is_ok(), "vercel_result should be ok");
-        let vercel_path_result = vercel_result.unwrap();
-        assert!(vercel_path_result.is_some(), "vercel path should be some");
-        assert_eq!(vercel_path_result.unwrap().as_str(), vercel_path);
-
-        assert!(turbo_result.is_ok(), "turbo_result should be ok");
-        let turbo_path = turbo_result.unwrap().expect("turbo path should be some");
-        assert_ne!(turbo_path.as_str(), vercel_path);
-    }
-
-    #[test]
-    fn test_normalize_override_value_absolute() {
+    fn test_normalize_override_value() {
         let base = if cfg!(windows) {
             PathBuf::from("C:\\repo")
         } else {
             PathBuf::from("/repo")
         };
-        let absolute = base.join("config");
-        let value = absolute.to_string_lossy().into_owned();
-        assert_eq!(normalize_override_value(Some(value.clone())), Some(value));
-    }
+        let absolute = base.join("config").to_string_lossy().into_owned();
+        assert_eq!(
+            normalize_override_value(Some(absolute.clone())),
+            Some(absolute)
+        );
 
-    #[test]
-    fn test_normalize_override_value_relative_is_anchored() {
-        let resolved = normalize_override_value(Some("relative".to_owned())).unwrap();
-        assert!(PathBuf::from(&resolved).is_absolute());
-        assert!(resolved.ends_with("relative"));
-    }
-
-    #[test]
-    fn test_normalize_override_value_unset_or_empty() {
-        assert!(normalize_override_value(None).is_none());
-        let expected_cwd = AbsoluteSystemPathBuf::cwd().unwrap().as_str().to_owned();
+        let cwd = AbsoluteSystemPathBuf::cwd().unwrap();
+        assert_eq!(
+            normalize_override_value(Some("relative".to_owned())),
+            Some(cwd.join_component("relative").as_str().to_owned())
+        );
         assert_eq!(
             normalize_override_value(Some(String::new())),
-            Some(expected_cwd)
+            Some(cwd.as_str().to_owned())
+        );
+        assert_eq!(normalize_override_value(None), None);
+    }
+
+    #[test]
+    fn test_config_dirs_overrides_and_command_export() {
+        let empty = ConfigDirs::default();
+        assert!(empty.turbo().is_none());
+        assert!(empty.vercel().is_none());
+        assert_eq!(empty.env_pairs().count(), 0);
+
+        let turbo = if cfg!(windows) {
+            "C:\\turbo\\config"
+        } else {
+            "/turbo/config"
+        };
+        let vercel = if cfg!(windows) {
+            "C:\\vercel\\config"
+        } else {
+            "/vercel/config"
+        };
+
+        let turbo_only = ConfigDirs::from_overrides(Some(turbo.to_owned()), None);
+        assert_eq!(turbo_only.turbo(), Some(turbo));
+        assert!(turbo_only.vercel().is_none());
+        assert_eq!(
+            turbo_only.env_pairs().collect::<Vec<_>>(),
+            vec![("TURBO_CONFIG_DIR_PATH", turbo)]
+        );
+
+        let both = ConfigDirs::from_overrides(Some(turbo.to_owned()), Some(vercel.to_owned()));
+        assert_eq!(both.turbo(), Some(turbo));
+        assert_eq!(both.vercel(), Some(vercel));
+        assert_eq!(
+            both.env_pairs().collect::<Vec<_>>(),
+            vec![
+                ("TURBO_CONFIG_DIR_PATH", turbo),
+                ("VERCEL_CONFIG_DIR_PATH", vercel),
+            ]
+        );
+
+        let mut command = std::process::Command::new("turbo");
+        both.apply_to_command(&mut command);
+        let envs: Vec<_> = command
+            .get_envs()
+            .map(|(k, v)| (k.to_str().unwrap(), v.and_then(|val| val.to_str())))
+            .collect();
+        assert_eq!(
+            envs,
+            vec![
+                ("TURBO_CONFIG_DIR_PATH", Some(turbo)),
+                ("VERCEL_CONFIG_DIR_PATH", Some(vercel)),
+            ]
         );
     }
 
     #[test]
-    fn test_config_dirs_default_is_empty() {
-        let dirs = ConfigDirs::default();
-        assert!(dirs.turbo().is_none());
-        assert!(dirs.vercel().is_none());
-    }
-
-    #[test]
     fn test_error_display() {
-        let error = Error::ConfigDirNotFound;
-        assert_eq!(error.to_string(), "Config directory not found.");
-    }
-
-    #[test]
-    fn test_error_debug() {
-        let error = Error::ConfigDirNotFound;
-        let debug_str = format!("{:?}", error);
-        assert!(debug_str.contains("ConfigDirNotFound"));
+        assert_eq!(
+            Error::ConfigDirNotFound.to_string(),
+            "Config directory not found."
+        );
     }
 }

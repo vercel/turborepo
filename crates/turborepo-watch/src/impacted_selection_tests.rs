@@ -1,4 +1,4 @@
-use std::{collections::HashSet, fs, sync::Arc};
+use std::{collections::HashSet, fs, sync::Arc, time::Duration};
 
 use serde_json::json;
 use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
@@ -18,7 +18,10 @@ use turborepo_task_graph::Building;
 use turborepo_task_id::TaskId;
 use turborepo_types::{TaskDefinition, TaskInputs};
 
-use super::{ChangedPackages, WatchClient, WatchTaskSelection, package_graph_invalidated};
+use super::state::{
+    RerunPlan, RunTrigger, WatchAction, WatchState, WatchTaskSelection, package_graph_invalidated,
+    plan_rerun,
+};
 
 struct NativeContributor {
     root: AbsoluteSystemPathBuf,
@@ -288,14 +291,72 @@ async fn mixed_toolchain_watch_selects_impacted_tasks_and_partial_reruns_without
         HashSet::from([web, serve.clone()])
     );
 
-    let mut partial = ChangedPackages::Some {
-        packages: fallback.packages,
-        changed_files: changed(&["apps/go/src/main.go"]),
+    let watch_spec = turborepo_repository::toolchain::WatchSpec {
+        definition_file_names: vec![
+            "Cargo.toml".into(),
+            "go.mod".into(),
+            "pyproject.toml".into(),
+        ],
+        ..Default::default()
     };
-    partial.filter_to_watched(&packages(&["go-app"]));
-    assert!(
-        matches!(partial, ChangedPackages::Some { ref packages, .. } if names(packages) == HashSet::from(["go-app".into()]))
+    let lockfile_name = graph
+        .javascript()
+        .package_manager()
+        .map(|pm| pm.lockfile_name());
+    let planned_partial = plan_rerun(
+        RunTrigger::Partial {
+            packages: fallback.packages,
+            changed_files: changed(&["apps/go/src/main.go"]),
+        },
+        &task_input_selection,
+        &packages(&["go-app"]),
+        lockfile_name,
+        &watch_spec,
     );
+    assert!(matches!(
+        planned_partial,
+        RerunPlan::Partial {
+            ref entrypoint_packages,
+            invalidate_package_graph: false,
+            ..
+        } if names(entrypoint_packages) == HashSet::from(["go-app".into()])
+    ));
+
+    let empty_watched = plan_rerun(
+        RunTrigger::Partial {
+            packages: packages(&["go-app"]),
+            changed_files: changed(&["apps/go/src/main.go"]),
+        },
+        &task_input_selection,
+        &HashSet::new(),
+        lockfile_name,
+        &watch_spec,
+    );
+    assert!(matches!(
+        empty_watched,
+        RerunPlan::Partial {
+            ref entrypoint_packages,
+            ..
+        } if entrypoint_packages.is_empty()
+    ));
+
+    let no_overlap = plan_rerun(
+        RunTrigger::Partial {
+            packages: packages(&["go-app"]),
+            changed_files: changed(&["apps/go/src/main.go"]),
+        },
+        &task_input_selection,
+        &packages(&["py-app"]),
+        lockfile_name,
+        &watch_spec,
+    );
+    assert!(matches!(
+        no_overlap,
+        RerunPlan::Partial {
+            ref entrypoint_packages,
+            ..
+        } if entrypoint_packages.is_empty()
+    ));
 
     let all = task_input_selection.impacted_by(&packages(&["web"]), &changed(&["turbo.json"]));
     assert_eq!(
@@ -309,24 +370,32 @@ async fn mixed_toolchain_watch_selects_impacted_tasks_and_partial_reruns_without
     );
     assert!(!all.stoppable_ids.contains(&dev));
     assert!(all.stoppable_ids.contains(&serve));
-    let pending = std::sync::Mutex::new(partial);
-    WatchClient::handle_change_event(&pending, PackageChangeEvent::Rediscover);
-    let mut rediscovered = WatchClient::take_pending_changes(&pending).unwrap();
-    rediscovered.filter_to_watched(&packages(&["go-app"]));
-    assert!(matches!(rediscovered, ChangedPackages::All));
+
+    let mut state = WatchState::new();
+    state.on_event(
+        PackageChangeEvent::Package {
+            name: PackageName::from("go-app"),
+            changed_files: Arc::new(changed(&["apps/go/src/main.go"])),
+        },
+        Duration::ZERO,
+    );
+    state.on_event(PackageChangeEvent::Rediscover, Duration::from_millis(50));
+    let WatchAction::StartRun(trigger) = state.next_action(Duration::from_millis(50)) else {
+        panic!("rediscover must start immediately");
+    };
+    assert_eq!(
+        plan_rerun(
+            trigger,
+            &task_input_selection,
+            &packages(&["go-app"]),
+            lockfile_name,
+            &watch_spec,
+        ),
+        RerunPlan::Rediscover
+    );
     assert!(package_graph_invalidated(
         &changed(&["crates/cargo/Cargo.toml"]),
-        graph
-            .javascript()
-            .package_manager()
-            .map(|pm| pm.lockfile_name()),
-        &turborepo_repository::toolchain::WatchSpec {
-            definition_file_names: vec![
-                "Cargo.toml".into(),
-                "go.mod".into(),
-                "pyproject.toml".into()
-            ],
-            ..Default::default()
-        },
+        lockfile_name,
+        &watch_spec,
     ));
 }

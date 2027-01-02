@@ -20,7 +20,10 @@ use turborepo_setup::{
 use turborepo_tool_install::{Reuse, Selection};
 
 use super::*;
-use crate::setup::{CatalogResolver, RequestFlags, trust, validate};
+use crate::setup::{
+    CatalogResolution, CatalogResolver, PlanRequest, RequestFlags, SetupRequest, ValidatedRequest,
+    trust,
+};
 
 const ENABLED: &str = r#"{"futureFlags":{"experimentalSetup":true}}"#;
 const UNSUPPORTED_SETUP: &str =
@@ -34,7 +37,7 @@ impl CatalogResolver for NoCatalog {
     fn resolve(
         &self,
         snapshot: Snapshot,
-        _request: &SetupRequest,
+        _resolution: CatalogResolution,
         _policy: &ToolDownloadPolicy,
         _status: &dyn Fn(Option<&str>),
     ) -> Result<(Snapshot, Vec<ResolvedTool>), Error> {
@@ -174,14 +177,14 @@ impl Fixture {
 
     fn plan_report(
         &self,
-        request: &SetupRequest,
+        request: &PlanRequest,
         upstream: &LoopbackServer,
     ) -> Result<String, Error> {
         let dependencies = Dependencies::tools_only();
         super::report(
             &self.discovery(),
             self.sources(),
-            request,
+            *request,
             &dependencies,
             Some(self.transports(upstream.origin())),
             &NoCatalog,
@@ -268,8 +271,15 @@ impl Fixture {
     }
 }
 
-fn request(flags: RequestFlags, ci: bool) -> SetupRequest {
-    SetupRequest::new(flags, ci).unwrap()
+fn request(flags: RequestFlags, ci: bool) -> PlanRequest {
+    match SetupRequest::new(flags, ci)
+        .unwrap()
+        .validate(flags.tools_only)
+        .unwrap()
+    {
+        ValidatedRequest::Plan(plan) => plan,
+        other => panic!("expected plan request, got {other:?}"),
+    }
 }
 
 fn plan_flags() -> RequestFlags {
@@ -469,39 +479,6 @@ fn plan_policy_rejects_missing_locks_force_and_offline_proposals_without_state()
         f.no_execution();
         assert!(!f.owned.root().join(".turbo").exists());
     }
-    for flags in [
-        RequestFlags {
-            no_lock: true,
-            ..plan_flags()
-        },
-        RequestFlags {
-            no_frozen: true,
-            update_lock: true,
-            force: true,
-            ..plan_flags()
-        },
-    ] {
-        let request = request(flags, false);
-        assert!(matches!(
-            validate(&request, request.tools_only),
-            Err(Error::NotImplemented)
-        ));
-    }
-    let before = snapshot(f.owned.root().parent().unwrap());
-    let hits = upstream.hits();
-    assert!(matches!(
-        SetupRequest::new(
-            RequestFlags {
-                update_lock: true,
-                ..plan_flags()
-            },
-            true
-        ),
-        Err(Error::FrozenUpdateLock)
-    ));
-    assert_eq!(snapshot(f.owned.root().parent().unwrap()), before);
-    assert_eq!(upstream.hits(), hits);
-    assert!(!f.owned.root().join(".turbo").exists());
 }
 
 #[test]
@@ -519,7 +496,7 @@ fn plan_rejects_drift_of_original_discovery_sources_and_policy_before_reporting(
         let result = super::report(
             &discovery,
             sources,
-            &request,
+            request,
             &dependencies,
             transports,
             &NoCatalog,

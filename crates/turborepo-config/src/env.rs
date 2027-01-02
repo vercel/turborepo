@@ -295,6 +295,13 @@ mod test {
         env.insert("turbo_remote_cache_upload_timeout".into(), "200".into());
         env.insert("turbo_tui_scrollback_length".into(), "2048".into());
         env.insert("turbo_concurrency".into(), "50%".into());
+        env.insert("turbo_cache_max_age".into(), "7d".into());
+        env.insert("turbo_cache_max_size".into(), "10GB".into());
+        env.insert("turbo_no_update_notifier".into(), "true".into());
+        env.insert("turbo_sso_login_callback_port".into(), "9789".into());
+        env.insert("turbo_scm_base".into(), "main".into());
+        env.insert("turbo_scm_head".into(), "HEAD".into());
+        env.insert("turbo_log_file".into(), "turbo.log".into());
         let config = EnvVars::new(&env)
             .layer(&ResolvedConfig::default())
             .unwrap();
@@ -322,6 +329,41 @@ mod test {
             Some(AbsoluteSystemPathBuf::new(root_turbo_json).unwrap())
         );
         assert_eq!(Some("50%".to_owned()), config.concurrency);
+        assert_eq!(Some("7d".to_owned()), config.cache_max_age);
+        assert_eq!(Some("10GB".to_owned()), config.cache_max_size);
+        assert_eq!(Some(true), config.no_update_notifier);
+        assert_eq!(Some(9789), config.sso_login_callback_port);
+        assert_eq!(Some("main".to_owned()), config.scm_base);
+        assert_eq!(Some("HEAD".to_owned()), config.scm_head);
+        assert_eq!(
+            Some(LogFileConfig::Path("turbo.log".to_owned())),
+            config.log_file
+        );
+    }
+
+    #[test]
+    fn cache_and_log_file_env_interactions() {
+        let forced = read_layer(&[("turbo_cache", "local:rw"), ("turbo_force", "1")]);
+        assert_eq!(forced.force, Some(true));
+        assert_eq!(forced.cache, None);
+
+        let remote_only = read_layer(&[("turbo_cache", "remote:rw"), ("turbo_remote_only", "1")]);
+        assert_eq!(remote_only.cache, Some(CacheConfig::remote_only()));
+        assert_eq!(remote_only.remote_only, None);
+
+        let remote_ro = read_layer(&[
+            ("turbo_cache", "remote:r"),
+            ("turbo_remote_cache_read_only", "true"),
+        ]);
+        assert_eq!(remote_ro.cache, Some(CacheConfig::remote_read_only()));
+        assert_eq!(remote_ro.remote_cache_read_only, None);
+
+        for flag in ["1", "true"] {
+            assert_eq!(
+                read_layer(&[("turbo_log_file", flag)]).log_file,
+                Some(LogFileConfig::Enabled)
+            );
+        }
     }
 
     #[test]
@@ -385,17 +427,6 @@ mod test {
     }
 
     #[test]
-    fn empty_bool_env_setting_is_unset() {
-        for key in ["turbo_preflight", "turbo_force", "turbo_ui", "turbo_daemon"] {
-            let config = read_layer(&[(key, "")]);
-            assert_eq!(config.preflight, None);
-            assert_eq!(config.force, None);
-            assert_eq!(config.ui, None);
-            assert_eq!(config.daemon, None);
-        }
-    }
-
-    #[test]
     fn numeric_env_settings_parse_and_report_invalid_values() {
         let config = read_layer(&[
             ("turbo_remote_cache_timeout", "45"),
@@ -441,16 +472,6 @@ mod test {
     }
 
     #[test]
-    fn empty_numeric_env_setting_is_unset() {
-        let config = read_layer(&[
-            ("turbo_remote_cache_timeout", ""),
-            ("turbo_remote_cache_upload_timeout", ""),
-        ]);
-        assert_eq!(config.timeout, None);
-        assert_eq!(config.upload_timeout, None);
-    }
-
-    #[test]
     fn signature_env_var_is_not_read() {
         let config = read_layer(&[("turbo_signature", "maybe")]);
         assert_eq!(config.signature, None);
@@ -458,32 +479,42 @@ mod test {
 
     #[test]
     fn test_empty_env_setting() {
-        let mut env: HashMap<OsString, OsString> = HashMap::new();
-        env.insert("turbo_api".into(), "".into());
-        env.insert("turbo_login".into(), "".into());
-        env.insert("turbo_team".into(), "".into());
-        env.insert("turbo_teamid".into(), "".into());
-        env.insert("turbo_token".into(), "".into());
-        env.insert("turbo_ui".into(), "".into());
-        env.insert("turbo_daemon".into(), "".into());
-        env.insert("turbo_env_mode".into(), "".into());
-        env.insert("turbo_preflight".into(), "".into());
-        env.insert("turbo_scm_head".into(), "".into());
-        env.insert("turbo_scm_base".into(), "".into());
-        env.insert("turbo_root_turbo_json".into(), "".into());
-        env.insert("turbo_force".into(), "".into());
-        env.insert("turbo_log_order".into(), "".into());
-        env.insert("turbo_remote_only".into(), "".into());
-        env.insert("turbo_remote_cache_read_only".into(), "".into());
-        env.insert("turbo_run_summary".into(), "".into());
-        env.insert("turbo_allow_no_turbo_json".into(), "".into());
-        env.insert("turbo_tui_scrollback_length".into(), "".into());
-        env.insert("turbo_concurrency".into(), "".into());
-        let layer = EnvVars::new(&env)
-            .layer(&ResolvedConfig::default())
-            .unwrap();
+        let layer = read_layer(&[
+            ("turbo_api", ""),
+            ("turbo_login", ""),
+            ("turbo_team", ""),
+            ("turbo_teamid", ""),
+            ("turbo_token", ""),
+            ("turbo_ui", ""),
+            ("turbo_daemon", ""),
+            ("turbo_env_mode", ""),
+            ("turbo_preflight", ""),
+            ("turbo_scm_head", ""),
+            ("turbo_scm_base", ""),
+            ("turbo_root_turbo_json", ""),
+            ("turbo_force", ""),
+            ("turbo_log_order", ""),
+            ("turbo_remote_only", ""),
+            ("turbo_remote_cache_read_only", ""),
+            ("turbo_run_summary", ""),
+            ("turbo_allow_no_turbo_json", ""),
+            ("turbo_remote_cache_timeout", ""),
+            ("turbo_remote_cache_upload_timeout", ""),
+            ("turbo_tui_scrollback_length", ""),
+            ("turbo_sso_login_callback_port", ""),
+            ("turbo_concurrency", ""),
+            ("turbo_cache_max_age", ""),
+            ("turbo_cache_max_size", ""),
+            ("turbo_no_update_notifier", ""),
+            ("turbo_log_file", ""),
+        ]);
+        assert_eq!(layer.timeout, None);
+        assert_eq!(layer.upload_timeout, None);
         assert_eq!(layer.tui_scrollback_length, None);
+        assert_eq!(layer.sso_login_callback_port, None);
         assert_eq!(layer.concurrency, None);
+        assert_eq!(layer.cache_max_age, None);
+        assert_eq!(layer.cache_max_size, None);
         assert_eq!(layer.force, None);
         assert_eq!(layer.preflight, None);
         assert_eq!(layer.ui, None);
@@ -491,8 +522,12 @@ mod test {
         assert_eq!(layer.env_mode, None);
         assert_eq!(layer.root_turbo_json_path, None);
         assert_eq!(layer.log_order, None);
+        assert_eq!(layer.remote_only, None);
+        assert_eq!(layer.remote_cache_read_only, None);
         assert_eq!(layer.run_summary, None);
         assert_eq!(layer.allow_no_turbo_json, None);
+        assert_eq!(layer.no_update_notifier, None);
+        assert_eq!(layer.log_file, None);
 
         let config: ResolvedConfig = layer.into();
         assert_eq!(config.api_url(), crate::DEFAULT_API_URL);

@@ -196,7 +196,7 @@ impl ChildHandle {
             None => (None, None),
         };
 
-        let stdin = if keep_stdin_open {
+        let stdin = if crate::child::should_expose_pty_stdin(keep_stdin_open) {
             stdin.map(ChildInput::Pty)
         } else {
             None

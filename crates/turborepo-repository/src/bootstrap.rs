@@ -915,4 +915,165 @@ mod tests {
         let registry = registry.with_adapter(Arc::new(FourthAdapter { inventories }));
         assert_eq!(registry.enabled_ids().count(), 1);
     }
+
+    struct FailingFourthAdapter;
+
+    impl ToolchainBootstrap for FailingFourthAdapter {
+        fn id(&self) -> ToolchainId {
+            ToolchainId::new("fourth")
+        }
+
+        fn probe(
+            &self,
+            dir: &AbsoluteSystemPath,
+        ) -> Result<Option<BootstrapWorkspace>, BootstrapError> {
+            let manifest = dir.join_component("fourth.workspace");
+            if !manifest.exists() {
+                return Ok(None);
+            }
+            Err(BootstrapError::new(
+                self.id(),
+                manifest,
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "malformed workspace"),
+            ))
+        }
+    }
+
+    #[test]
+    fn observe_covers_root_nested_member_explicit_config_and_no_manifest() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
+        let sibling_temp = tempfile::tempdir().unwrap();
+        let sibling_root = AbsoluteSystemPathBuf::try_from(sibling_temp.path()).unwrap();
+        let external_temp = tempfile::tempdir().unwrap();
+        let external_config = AbsoluteSystemPathBuf::try_from(external_temp.path())
+            .unwrap()
+            .join_component("selected.json");
+        external_config.create_with_contents("{}").unwrap();
+
+        // No manifest at an isolated root.
+        let empty = RepositoryBootstrap::new(Registry::default())
+            .observe(&root)
+            .unwrap();
+        assert_eq!(empty.root(), &*root);
+        assert!(!empty.is_repository());
+        assert!(!empty.is_workspace());
+        assert!(!empty.owns(&root).unwrap());
+        assert!(empty.root_package_json().is_none());
+        let missing_err = empty.into_graph_parts().unwrap_err();
+        assert!(matches!(
+            missing_err,
+            crate::package_json::Error::Io { ref source, .. }
+                if source.kind() == std::io::ErrorKind::NotFound
+        ));
+
+        // Native root without package.json + displaced explicit config does not
+        // reanchor root.
+        write(&root, "fourth.workspace", "member\n");
+        let inventories = Arc::new(AtomicUsize::new(0));
+        let registry = Registry::default().with_adapter(Arc::new(FourthAdapter {
+            inventories: inventories.clone(),
+        }));
+        let native_only = RepositoryBootstrap::new(registry.clone())
+            .with_config_path(external_config.clone())
+            .observe(&root)
+            .unwrap();
+        assert_eq!(native_only.root(), &*root);
+        assert!(native_only.is_repository());
+        assert!(native_only.is_workspace());
+        assert!(native_only.owns(&root).unwrap());
+        assert!(native_only.owns(&root.join_component("member")).unwrap());
+        assert!(
+            native_only
+                .owns(&AbsoluteSystemPathBuf::from_unknown(&root, "member/src"))
+                .unwrap()
+        );
+        assert!(!native_only.owns(&root.join_component("unrelated")).unwrap());
+        assert!(!native_only.owns(&sibling_root).unwrap());
+        assert!(native_only.root_package_json().is_none());
+        assert_eq!(
+            native_only.contributor_plan().config_path(),
+            Some(&*external_config)
+        );
+        let (js_pkg, plan) = native_only.into_graph_parts().unwrap();
+        assert!(js_pkg.is_none());
+        assert_eq!(plan.root(), &*root);
+        assert_eq!(plan.config_path(), Some(&*external_config));
+
+        // Incidental root package.json stays non-participating beside a native
+        // workspace.
+        write(
+            &root,
+            "package.json",
+            r#"{"name":"incidental","private":true}"#,
+        );
+        let with_incidental = RepositoryBootstrap::new(registry.clone())
+            .observe(&root)
+            .unwrap();
+        assert!(with_incidental.is_workspace());
+        assert!(with_incidental.root_package_json().is_none());
+        let (js_pkg, resolved, _) = with_incidental.into_graph_parts_with_javascript().unwrap();
+        assert!(js_pkg.is_none());
+        assert!(resolved.is_none());
+
+        // Participating root package.json joins the graph alongside native workspaces.
+        write(
+            &root,
+            "package.json",
+            r#"{"name":"mixed","packageManager":"npm@10.0.0"}"#,
+        );
+        let with_participating = RepositoryBootstrap::new(registry.clone())
+            .observe(&root)
+            .unwrap();
+        assert_eq!(
+            with_participating
+                .root_package_json()
+                .and_then(|pkg| pkg.name.as_deref())
+                .map(String::as_str),
+            Some("mixed")
+        );
+        let (js_pkg, resolved, _) = with_participating
+            .into_graph_parts_with_javascript()
+            .unwrap();
+        assert_eq!(
+            js_pkg
+                .as_ref()
+                .and_then(|pkg| pkg.name.as_deref())
+                .map(String::as_str),
+            Some("mixed")
+        );
+        assert_eq!(
+            resolved.unwrap().package_manager(),
+            &crate::package_manager::JsPackageManager::npm()
+        );
+
+        // Malformed root package.json propagates a package.json error.
+        write(&root, "package.json", "{");
+        assert!(matches!(
+            RepositoryBootstrap::new(registry).observe(&root),
+            Err(RootObservationError::PackageJson(_))
+        ));
+
+        // Invalid enabled native workspace marker propagates BootstrapError with exact
+        // path, both with and without an incidental root package.json.
+        let failing_registry = Registry::default().with_adapter(Arc::new(FailingFourthAdapter));
+        for has_package_json in [false, true] {
+            if has_package_json {
+                write(&root, "package.json", r#"{"name":"incidental"}"#);
+            } else {
+                std::fs::remove_file(root.join_component("package.json")).unwrap();
+            }
+            let err = RepositoryBootstrap::new(failing_registry.clone())
+                .observe(&root)
+                .unwrap_err();
+            match err {
+                RootObservationError::Bootstrap(bootstrap_err) => {
+                    assert_eq!(bootstrap_err.toolchain, ToolchainId::new("fourth"));
+                    assert_eq!(bootstrap_err.path, root.join_component("fourth.workspace"));
+                    assert!(bootstrap_err.to_string().contains("fourth workspace at "));
+                }
+                other => panic!("expected Bootstrap error, got {other:?}"),
+            }
+        }
+    }
 }

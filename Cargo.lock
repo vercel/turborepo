@@ -291,7 +291,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "021e862c184ae977658b36c4500f7feac3221ca5da43e3f25bd04ab6c79a29b5"
 dependencies = [
  "axum-core",
- "base64 0.22.1",
  "bytes",
  "form_urlencoded",
  "futures-util",
@@ -311,14 +310,11 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "serde_urlencoded",
- "sha1",
  "sync_wrapper",
  "tokio",
- "tokio-tungstenite",
  "tower 0.5.2",
  "tower-layer",
  "tower-service",
- "tracing",
 ]
 
 [[package]]
@@ -338,7 +334,6 @@ dependencies = [
  "sync_wrapper",
  "tower-layer",
  "tower-service",
- "tracing",
 ]
 
 [[package]]
@@ -1346,12 +1341,6 @@ dependencies = [
  "once_cell",
  "parking_lot_core",
 ]
-
-[[package]]
-name = "data-encoding"
-version = "2.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8566979429cf69b49a5c740c60791108e86440e8be149bbea4fe54d2c32d6e2"
 
 [[package]]
 name = "debugid"
@@ -2411,12 +2400,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "go-parse-duration"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "558b88954871f5e5b2af0e62e2e176c8bde7a6c2c4ed41b13d138d96da2e2cbd"
-
-[[package]]
 name = "granit-parser"
 version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2650,12 +2633,6 @@ name = "human_format"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c3b1f728c459d27b12448862017b96ad4767b1ec2ec5e6434e99f1577f085b8"
-
-[[package]]
-name = "humantime"
-version = "2.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a3a5bfb195931eeb336b2a7b4d761daec841b97f947d34394601737a7bba5e4"
 
 [[package]]
 name = "hybrid-array"
@@ -4675,6 +4652,7 @@ version = "0.1.4"
 dependencies = [
  "libc",
  "log",
+ "proptest",
  "rand 0.9.3",
  "tempfile",
  "thiserror 2.0.18",
@@ -6732,18 +6710,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tokio-tungstenite"
-version = "0.26.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a9daff607c6d2bf6c16fd681ccb7eecc83e4e2cdc1ca067ffaadfca5de7f084"
-dependencies = [
- "futures-util",
- "log",
- "tokio",
- "tungstenite",
-]
-
-[[package]]
 name = "tokio-util"
 version = "0.7.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7103,23 +7069,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tungstenite"
-version = "0.26.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4793cb5e56680ecbb1d843515b23b6de9a75eb04b66643e256a396d43be33c13"
-dependencies = [
- "bytes",
- "data-encoding",
- "http",
- "httparse",
- "log",
- "rand 0.9.3",
- "sha1",
- "thiserror 2.0.18",
- "utf-8",
-]
-
-[[package]]
 name = "turbo"
 version = "0.1.0"
 dependencies = [
@@ -7223,6 +7172,7 @@ dependencies = [
  "http",
  "httpmock",
  "insta",
+ "proptest",
  "reqwest",
  "rustc_version 0.2.3",
  "serde",
@@ -7250,6 +7200,7 @@ dependencies = [
  "hex",
  "lzma-rust2",
  "nix 0.26.2",
+ "proptest",
  "sha2 0.10.8",
  "tar",
  "tempfile",
@@ -7266,6 +7217,7 @@ dependencies = [
  "http",
  "httpmock",
  "insta",
+ "proptest",
  "rand 0.9.3",
  "reqwest",
  "serde",
@@ -7314,6 +7266,7 @@ dependencies = [
  "oxc_parser",
  "oxc_resolver 11.24.3",
  "oxc_span",
+ "proptest",
  "rayon",
  "tempfile",
  "test-case",
@@ -7360,6 +7313,7 @@ dependencies = [
  "os_str_bytes",
  "petgraph 0.8.3",
  "pin-project",
+ "proptest",
  "reqwest",
  "serde",
  "serde_json",
@@ -7429,9 +7383,7 @@ dependencies = [
  "find-msvc-tools",
  "flate2",
  "futures",
- "go-parse-duration",
  "http",
- "humantime",
  "insta",
  "itertools 0.14.0",
  "libc",
@@ -7565,6 +7517,7 @@ dependencies = [
  "miette",
  "notify",
  "pidlock",
+ "proptest",
  "prost 0.14.3",
  "semver 1.0.23",
  "serde",
@@ -7601,11 +7554,11 @@ dependencies = [
 name = "turborepo-devtools"
 version = "0.1.0"
 dependencies = [
- "axum",
- "futures",
+ "base64 0.22.1",
  "rand 0.9.3",
  "serde",
  "serde_json",
+ "sha1",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
@@ -7675,6 +7628,7 @@ version = "0.1.0"
 dependencies = [
  "dashmap 6.2.1",
  "hex",
+ "proptest",
  "regex",
  "serde",
  "sha2 0.10.8",
@@ -7694,6 +7648,7 @@ dependencies = [
  "ignore",
  "libc",
  "notify",
+ "proptest",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
@@ -7884,8 +7839,6 @@ version = "0.1.0"
 dependencies = [
  "crop",
  "globwalk",
- "go-parse-duration",
- "humantime",
  "itertools 0.14.0",
  "jsonc-parser",
  "pidlock",
@@ -7947,15 +7900,15 @@ name = "turborepo-microfrontends-proxy"
 version = "0.1.0"
 dependencies = [
  "dashmap 6.2.1",
- "futures-util",
  "http-body-util",
  "hyper",
  "hyper-rustls",
  "hyper-util",
+ "proptest",
+ "rand 0.9.3",
  "serial_test",
  "thiserror 2.0.18",
  "tokio",
- "tokio-tungstenite",
  "tracing",
  "turborepo-microfrontends",
  "url",
@@ -8033,6 +7986,7 @@ dependencies = [
  "itertools 0.14.0",
  "libc",
  "portable-pty",
+ "proptest",
  "shared_child",
  "tempfile",
  "test-case",
@@ -8065,6 +8019,7 @@ dependencies = [
  "ignore",
  "libc",
  "miette",
+ "proptest",
  "rayon",
  "serde_json",
  "tempfile",
@@ -8172,6 +8127,7 @@ dependencies = [
  "node-semver",
  "petgraph 0.8.3",
  "pretty_assertions",
+ "proptest",
  "rayon",
  "regex",
  "rust-ini",
@@ -8413,6 +8369,7 @@ dependencies = [
  "hex",
  "ignore",
  "nom 7.1.3",
+ "proptest",
  "rayon",
  "serde",
  "serde_json",
@@ -8478,6 +8435,7 @@ dependencies = [
  "hex",
  "jsonc-parser",
  "libc",
+ "proptest",
  "reqwest",
  "rustix 1.1.6",
  "same-file",
@@ -8512,9 +8470,11 @@ dependencies = [
  "flate2",
  "futures",
  "lzma-rust2",
+ "proptest",
+ "regex",
  "serde",
- "serde-saphyr",
  "serde_json",
+ "serde_yaml_ng",
  "sha2 0.10.8",
  "tar",
  "thiserror 2.0.18",
@@ -8524,6 +8484,7 @@ dependencies = [
  "turborepo-setup",
  "turborepo-turbo-json",
  "url",
+ "zstd",
 ]
 
 [[package]]
@@ -8580,6 +8541,7 @@ dependencies = [
  "miette",
  "nix 0.26.2",
  "pretty_assertions",
+ "proptest",
  "semver 1.0.23",
  "serde",
  "serde_json",
@@ -8643,6 +8605,7 @@ version = "0.1.0"
 dependencies = [
  "console 0.16.2",
  "indicatif",
+ "proptest",
  "turborepo-ci",
  "turborepo-stdio",
 ]
@@ -8683,6 +8646,7 @@ dependencies = [
  "miette",
  "petgraph 0.8.3",
  "pretty_assertions",
+ "proptest",
  "rayon",
  "serde",
  "shell-words",
@@ -8695,7 +8659,6 @@ dependencies = [
  "turborepo-cache",
  "turborepo-ecosystems",
  "turborepo-env",
- "turborepo-graph-utils",
  "turborepo-hash",
  "turborepo-javascript",
  "turborepo-log",
@@ -8723,6 +8686,7 @@ dependencies = [
 name = "turborepo-task-filter"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "tempfile",
  "tokio",
  "tracing",
@@ -8750,6 +8714,7 @@ dependencies = [
  "miette",
  "petgraph 0.8.3",
  "pretty_assertions",
+ "proptest",
  "rand 0.9.3",
  "serde_json",
  "tempfile",
@@ -8783,6 +8748,7 @@ dependencies = [
  "globwalk",
  "itertools 0.14.0",
  "petgraph 0.8.3",
+ "proptest",
  "rayon",
  "serde",
  "serde_json",
@@ -8872,6 +8838,7 @@ dependencies = [
 name = "turborepo-toml"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "toml",
 ]
 
@@ -9177,6 +9144,7 @@ dependencies = [
  "console 0.16.2",
  "crossterm 0.29.0",
  "futures",
+ "proptest",
  "ratatui",
  "serde",
  "serde_json",
@@ -9210,6 +9178,7 @@ dependencies = [
  "insta",
  "miette",
  "pretty_assertions",
+ "proptest",
  "rayon",
  "schemars",
  "serde",
@@ -9250,6 +9219,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "console 0.16.2",
+ "proptest",
  "turborepo-log",
  "turborepo-stdio",
  "turborepo-style",
@@ -9260,6 +9230,7 @@ name = "turborepo-unescape"
 version = "0.1.0"
 dependencies = [
  "biome_deserialize",
+ "proptest",
  "schemars",
  "serde",
  "serde_json",
@@ -9325,6 +9296,7 @@ version = "0.1.0"
 dependencies = [
  "globwalk",
  "miette",
+ "proptest",
  "serde_json",
  "tempfile",
  "thiserror 2.0.18",
@@ -9533,12 +9505,6 @@ checksum = "1d3b624c2128c68c730930654cb718ef03c3792bfd7b2e8d4447ee58c2e4dfe7"
 dependencies = [
  "usage-argv",
 ]
-
-[[package]]
-name = "utf-8"
-version = "0.7.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09cc8ee72d2a9becf2f2febe0205bbed8fc6615b7cb429ad062dc7b7ddd036a9"
 
 [[package]]
 name = "utf8_iter"

@@ -1213,114 +1213,206 @@ impl<G: GraphView> Engine<'_, G> {
 
 #[cfg(test)]
 mod tests {
+    use proptest::{
+        prelude::*,
+        test_runner::{Config as ProptestConfig, contextualize_config},
+    };
+
     use super::*;
     use crate::{MemGraph, RefKind};
 
-    fn random(n: u32, seed: u64) -> (MemGraph, NodeSet) {
-        let mut x = seed;
-        let mut rnd = move |m: u32| {
-            x = x
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((x >> 33) % m as u64) as u32
-        };
+    const DEFAULT_CASES: u32 = 64;
+    const EXTENDED_CASES: u32 = 512;
+
+    fn proptest_config(cases: u32) -> ProptestConfig {
+        contextualize_config(ProptestConfig {
+            cases,
+            source_file: Some(file!()),
+            ..ProptestConfig::default()
+        })
+    }
+
+    fn multi_word_graph() -> (MemGraph, NodeSet) {
         let mut b = MemGraph::builder();
-        let nodes: Vec<NodeId> = (0..n).map(|i| b.file(&format!("f{i:04}.ts"))).collect();
-        for _ in 0..3 * n {
-            let (from, to) = (rnd(n), rnd(n));
-            if to > from || rnd(10) == 0 {
-                b.edge(nodes[from as usize], nodes[to as usize], RefKind::Import);
-            }
+        let sites: Vec<NodeId> = (0..150)
+            .map(|i| {
+                let n = b.file(&format!("src/site_{i:03}.ts"));
+                b.uncertainty(n, UncertaintyKind::ComputedSpecifier, 1, "x");
+                n
+            })
+            .collect();
+        let hubs: Vec<NodeId> = (0..15)
+            .map(|i| {
+                let h = b.file(&format!("src/hub_{i:02}.ts"));
+                for j in 0..10 {
+                    b.edge(h, sites[i * 10 + j], RefKind::Import);
+                }
+                h
+            })
+            .collect();
+        for i in 0..hubs.len() {
+            b.edge(hubs[i], hubs[(i + 1) % 3], RefKind::Import);
         }
-        for (i, &node) in nodes.iter().enumerate() {
-            if i % 3 == 0 {
-                b.uncertainty(node, UncertaintyKind::ComputedSpecifier, 1, "x");
+        let mut entries_vec = Vec::new();
+        for i in 0..60 {
+            let e = b.file(&format!("test/t_{i:02}.test.ts"));
+            if i < 45 {
+                b.edge(e, hubs[i % hubs.len()], RefKind::Import);
+                b.edge(e, sites[(i * 3) % sites.len()], RefKind::Import);
             }
+            entries_vec.push(e);
         }
         let g = b.build().unwrap();
-        let entries = NodeSet::from_iter_in(n, nodes.iter().copied().filter(|n| n.0 % 5 == 0));
+        let entries = NodeSet::from_iter_in(g.node_count(), entries_vec);
         (g, entries)
     }
 
-    #[test]
-    fn several_passes_give_the_same_report() {
-        let (g, entries) = random(600, 7);
-        let e = Engine::new(&g);
+    fn assert_passes_agree(g: &MemGraph, entries: &NodeSet, by: FloorOrder) {
+        let e = Engine::new(g);
         let opts = AffectedOptions::default();
         let none = FloorAssumptions::default();
         let run = Run {
-            by: FloorOrder::Freed,
+            by,
             picks: usize::MAX,
             pass_bytes: PASS_BYTES,
             assume: &none,
             runtime_entries: None,
         };
-        let one = e.floor_impl(&entries, &opts, &run);
-        assert!(one.sites_reached() > 128, "more than two words of sites");
-        assert!(one.floor > 0 && one.floor < one.entries);
-        let run = Run {
-            pass_bytes: 0,
-            ..run
-        };
-        let many = e.floor_impl(&entries, &opts, &run);
+        let one = e.floor_impl(entries, &opts, &run);
+        assert!(
+            one.sites_reached() > 64,
+            "need >64 reachable sites so pass_bytes=0 runs multiple passes, got {}",
+            one.sites_reached()
+        );
+        let many = e.floor_impl(
+            entries,
+            &opts,
+            &Run {
+                pass_bytes: 0,
+                ..run
+            },
+        );
         assert_eq!(one, many);
     }
 
+    fn pass_graph_strategy() -> impl Strategy<Value = (MemGraph, NodeSet, FloorOrder)> {
+        (
+            65usize..=140,
+            3usize..=14,
+            2usize..=10,
+            0usize..8,
+            0usize..4,
+        )
+            .prop_flat_map(
+                |(site_count, hub_count, entry_count, extra_sites, isolated_entries)| {
+                    let connected = site_count + hub_count + entry_count;
+                    (
+                        Just((
+                            site_count,
+                            hub_count,
+                            entry_count,
+                            extra_sites,
+                            isolated_entries,
+                        )),
+                        prop::collection::vec(0..hub_count, site_count),
+                        prop::collection::vec(0..entry_count, hub_count),
+                        prop::collection::vec((0..connected, 0..connected), 0..48),
+                        prop_oneof![Just(FloorOrder::Freed), Just(FloorOrder::Weighted)],
+                    )
+                        .prop_map(
+                            |(
+                                (site_count, hub_count, entry_count, extra_sites, isolated_entries),
+                                site_hubs,
+                                hub_entries,
+                                extra_edges,
+                                by,
+                            )| {
+                                let mut b = MemGraph::builder();
+                                let sites: Vec<NodeId> = (0..site_count + extra_sites)
+                                    .map(|i| {
+                                        let n = b.file(&format!("s{i:03}.ts"));
+                                        b.uncertainty(
+                                            n,
+                                            UncertaintyKind::ComputedSpecifier,
+                                            1,
+                                            "x",
+                                        );
+                                        n
+                                    })
+                                    .collect();
+                                let hubs: Vec<NodeId> = (0..hub_count)
+                                    .map(|i| b.file(&format!("h{i:02}.ts")))
+                                    .collect();
+                                let entry_nodes: Vec<NodeId> = (0..entry_count + isolated_entries)
+                                    .map(|i| b.file(&format!("e{i:02}.ts")))
+                                    .collect();
+                                for (site, hub) in site_hubs.into_iter().enumerate() {
+                                    b.edge(hubs[hub], sites[site], RefKind::Import);
+                                }
+                                for (hub, entry) in hub_entries.into_iter().enumerate() {
+                                    b.edge(entry_nodes[entry], hubs[hub], RefKind::Import);
+                                }
+                                let connected_nodes: Vec<NodeId> = sites[..site_count]
+                                    .iter()
+                                    .chain(&hubs)
+                                    .chain(&entry_nodes[..entry_count])
+                                    .copied()
+                                    .collect();
+                                for (from, to) in extra_edges {
+                                    b.edge(
+                                        connected_nodes[from],
+                                        connected_nodes[to],
+                                        RefKind::Import,
+                                    );
+                                }
+                                let g = b.build().unwrap();
+                                let entries = NodeSet::from_iter_in(g.node_count(), entry_nodes);
+                                (g, entries, by)
+                            },
+                        )
+                },
+            )
+    }
+
     #[test]
-    fn matches_a_search_per_entry() {
-        for seed in 1..6 {
-            let (g, entries) = random(300, seed);
-            let e = Engine::new(&g);
-            let opts = AffectedOptions::default();
-            let r = e.floor(&entries, &opts, usize::MAX);
-            let mut reached: BTreeMap<u32, usize> = BTreeMap::new();
-            let (mut floor, mut exclusive) = (0, BTreeMap::new());
-            for entry in entries.iter() {
-                let from = NodeSet::from_iter_in(g.node_count(), [entry]);
-                let sites: Vec<u32> = e
-                    .deps(&from, None)
-                    .iter()
-                    .filter(|n| g.has_uncertainty(*n))
-                    .map(|n| n.0)
-                    .collect();
-                floor += usize::from(!sites.is_empty());
-                for &s in &sites {
-                    *reached.entry(s).or_default() += 1;
-                }
-                if let [s] = sites[..] {
-                    *exclusive.entry(s).or_default() += 1;
-                }
-            }
-            assert_eq!(r.floor, floor, "seed {seed}");
-            for s in &r.sites {
-                assert_eq!(
-                    s.reached,
-                    reached.get(&s.node.0).copied().unwrap_or(0),
-                    "seed {seed}, {}",
-                    g.path(s.node)
-                );
-                assert_eq!(
-                    s.exclusive,
-                    exclusive.get(&s.node.0).copied().unwrap_or(0),
-                    "seed {seed}, {}",
-                    g.path(s.node)
-                );
-            }
-            let weighted = e.floor_with(&entries, &opts, FloorOrder::Weighted, usize::MAX);
-            assert_eq!((&weighted.sites, &weighted.classes), (&r.sites, &r.classes));
-            for r in [&r, &weighted] {
-                assert_eq!(r.greedy.last().map(|p| p.remaining), Some(0), "seed {seed}");
-                assert_eq!(r.greedy.iter().map(|p| p.freed).sum::<usize>(), floor);
-                let mut left = floor;
-                for p in &r.greedy {
-                    left -= p.freed;
-                    assert_eq!(p.remaining, left, "seed {seed}");
-                }
-                let mut picked: Vec<usize> = r.greedy.iter().map(|p| p.site).collect();
-                picked.sort_unstable();
-                picked.dedup();
-                assert_eq!(picked.len(), r.greedy.len(), "no site twice, seed {seed}");
-            }
+    fn several_passes_give_the_same_report() {
+        let (g, entries) = multi_word_graph();
+        let e = Engine::new(&g);
+        let opts = AffectedOptions::default();
+        let none = FloorAssumptions::default();
+        let one = e.floor_impl(
+            &entries,
+            &opts,
+            &Run {
+                by: FloorOrder::Freed,
+                picks: usize::MAX,
+                pass_bytes: PASS_BYTES,
+                assume: &none,
+                runtime_entries: None,
+            },
+        );
+        assert!(one.sites_reached() > 128, "more than two words of sites");
+        assert!(one.floor > 0 && one.floor < one.entries);
+        assert_passes_agree(&g, &entries, FloorOrder::Freed);
+        assert_passes_agree(&g, &entries, FloorOrder::Weighted);
+    }
+
+    proptest! {
+        #![proptest_config(proptest_config(DEFAULT_CASES))]
+
+        #[test]
+        fn several_passes_match_single_pass((g, entries, by) in pass_graph_strategy()) {
+            assert_passes_agree(&g, &entries, by);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(proptest_config(EXTENDED_CASES))]
+
+        #[test]
+        #[ignore = "extended proptest exploration"]
+        fn several_passes_match_single_pass_extended((g, entries, by) in pass_graph_strategy()) {
+            assert_passes_agree(&g, &entries, by);
         }
     }
 

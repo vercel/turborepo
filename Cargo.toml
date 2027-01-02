@@ -201,7 +201,7 @@ hyper-rustls = { version = "0.27.7", default-features = false }
 
 anyhow = "1.0.69"
 assert_cmd = "2.0.8"
-axum = "0.8.4"
+axum = { version = "0.8.4", default-features = false }
 base64 = "0.22.1"
 biome_deserialize = { version = "0.6.0", features = ["serde"] }
 biome_deserialize_macros = { version = "0.6.0" }
@@ -226,10 +226,8 @@ dhat = "0.3.3"
 flate2 = "1.1.9"
 fs-err = "2.9.0"
 futures-util = "0.3.31"
-go-parse-duration = "0.1.1"
 http = "1.1.0"
 http-body-util = "0.1"
-humantime = "2.1.0"
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 ignore = "0.4.32"
 jsonc-parser = "0.23.0"

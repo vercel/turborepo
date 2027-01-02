@@ -13,6 +13,19 @@ use super::{
 };
 use crate::TaskGraph;
 
+/// Result of dispatching one task through [`TaskRunner::start`].
+pub(crate) enum StartedTask {
+    /// Spawned an async task that holds its capacity slot until its
+    /// [`TaskSignal`] reports and whose handle must drain before completion.
+    Running(TaskJoinHandle),
+    /// Spawned a dry-run handle whose capacity slot releases immediately while
+    /// its handle still drains before completion.
+    DryRun(TaskJoinHandle),
+    /// Completed without spawning a drained handle (no command or watch-mode
+    /// persistent background task).
+    Completed,
+}
+
 /// Executes the tasks a scheduler dispatches and returns their outcomes.
 ///
 /// The runner owns the run's execution mode so the scheduler only schedules
@@ -60,8 +73,8 @@ impl TaskRunner {
         task_hashes: &mut ComputedHashes,
         factory: &ExecContextFactory<'_>,
         telemetry: &GenericEventBuilder,
-        mut signal: TaskSignal,
-    ) -> Result<Option<TaskJoinHandle>, Error> {
+        make_signal: impl FnOnce() -> TaskSignal,
+    ) -> Result<StartedTask, Error> {
         let parent = Span::current();
         let span = tracing::debug_span!(parent: &parent, "queue_task", task = %info);
         let _enter = span.enter();
@@ -141,8 +154,7 @@ impl TaskRunner {
                 tokio::spawn(
                     async move { Ok(dry_run_exec_context.execute_dry_run(&run_events).await) },
                 );
-            signal.finish(Ok(()));
-            Ok(Some(handle))
+            Ok(StartedTask::DryRun(handle))
         } else {
             let takes_input = task_definition.interactive || task_definition.persistent;
 
@@ -158,8 +170,7 @@ impl TaskRunner {
                 )?
             };
             let Some(mut exec_context) = exec_context else {
-                signal.finish(Ok(()));
-                return Ok(None);
+                return Ok(StartedTask::Completed);
             };
 
             let task_id_str = info.to_string();
@@ -190,7 +201,6 @@ impl TaskRunner {
             let manager = scheduler.manager.clone();
 
             if self.is_watch && task_definition.persistent {
-                signal.finish(Ok(()));
                 let bg_tracker = TaskTracker::noop(info);
                 tokio::spawn(async move {
                     let _outcome = exec_context
@@ -198,11 +208,11 @@ impl TaskRunner {
                         .await;
                     manager.stop_tasks(&with_tasks).await;
                 });
-                Ok(None)
+                Ok(StartedTask::Completed)
             } else {
                 let tracker = scheduler.run_tracker.track_task(info);
+                let mut signal = make_signal();
                 let handle = tokio::spawn(async move {
-                    let mut signal = signal;
                     let outcome = exec_context
                         .execute(parent_span.id(), tracker, task_handle, move |result| {
                             signal.finish(result)
@@ -211,7 +221,7 @@ impl TaskRunner {
                     manager.stop_tasks(&with_tasks).await;
                     outcome
                 });
-                Ok(Some(handle))
+                Ok(StartedTask::Running(handle))
             }
         }
     }

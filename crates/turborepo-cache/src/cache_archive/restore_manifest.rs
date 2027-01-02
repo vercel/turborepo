@@ -18,6 +18,8 @@ const MANIFEST_VERSION: u32 = 2;
 pub(crate) struct RestoreManifest {
     #[serde(default)]
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    anchor: Option<String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     link_targets: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -49,6 +51,7 @@ impl Default for RestoreManifest {
     fn default() -> Self {
         Self {
             version: MANIFEST_VERSION,
+            anchor: None,
             link_targets: HashMap::new(),
             applied_remaps: BTreeMap::new(),
             files: HashMap::new(),
@@ -58,13 +61,20 @@ impl Default for RestoreManifest {
 }
 
 impl RestoreManifest {
-    pub(crate) fn new() -> Self {
-        Self::default()
+    pub(crate) fn for_anchor(anchor: &AbsoluteSystemPath) -> Self {
+        Self {
+            anchor: Some(anchor.as_str().to_owned()),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn matches_anchor(&self, anchor: &AbsoluteSystemPath) -> bool {
+        self.anchor.as_deref() == Some(anchor.as_str())
     }
 
     #[cfg(test)]
     pub(crate) fn from_disk(anchor: &AbsoluteSystemPath, paths: &[AnchoredSystemPathBuf]) -> Self {
-        let mut manifest = Self::new();
+        let mut manifest = Self::for_anchor(anchor);
         for path in paths {
             let disk_path = anchor.resolve(path);
             let key = path.to_unix().into_inner();
@@ -219,7 +229,7 @@ impl RestoreManifest {
         anchor: &AbsoluteSystemPath,
         remap: &ArchivePathRemap,
     ) -> Option<Vec<turbopath::AnchoredSystemPathBuf>> {
-        if self.version != MANIFEST_VERSION {
+        if self.version != MANIFEST_VERSION || !self.matches_anchor(anchor) {
             return None;
         }
         if !self.applied_remaps.is_empty() {

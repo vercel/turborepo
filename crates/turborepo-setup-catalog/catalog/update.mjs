@@ -11,7 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { gzipSync } from "node:zlib";
+import * as zlib from "node:zlib";
 
 const AQUA_REGISTRY = "aquaproj/aqua-registry";
 const MISE = "https://github.com/jdx/mise";
@@ -119,8 +119,10 @@ const recipes = await fetchOk(
   `https://raw.githubusercontent.com/${AQUA_REGISTRY}/${tag}/registry.yaml`
 );
 writeFileSync(
-  join(catalog, "aqua-registry.yaml.gz"),
-  gzipSync(Buffer.from(await recipes.arrayBuffer()), { level: 9 })
+  join(catalog, "aqua-registry.yaml.zst"),
+  zlib.zstdCompressSync(Buffer.from(await recipes.arrayBuffer()), {
+    params: { [zlib.constants.ZSTD_c_compressionLevel]: 19 }
+  })
 );
 
 const checkout = mkdtempSync(join(tmpdir(), "turborepo-catalog-"));

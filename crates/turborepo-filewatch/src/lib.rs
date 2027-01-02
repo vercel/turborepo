@@ -27,6 +27,8 @@ pub mod cookies;
 #[cfg(target_os = "macos")]
 mod fsevent;
 mod optional_watch;
+#[cfg(test)]
+mod source_state_tests;
 pub mod watch_ignore;
 
 pub use optional_watch::OptionalWatch;
@@ -111,7 +113,7 @@ impl WatchInterest {
         let _ = control.send(WatcherControl::Refresh(None));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     fn paths(&self) -> Vec<PathBuf> {
         self.0
             .lock()
@@ -126,7 +128,7 @@ impl WatchInterest {
 #[derive(Debug)]
 enum WatcherControl {
     Refresh(
-        #[cfg_attr(not(target_os = "linux"), expect(dead_code))]
+        #[cfg_attr(not(any(target_os = "linux", test)), expect(dead_code))]
         Option<tokio::sync::oneshot::Sender<()>>,
     ),
 }
@@ -223,7 +225,7 @@ impl SubscriptionRegistry {
         state.entries.clear();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     fn physical_paths(&self) -> Vec<PathBuf> {
         self.state
             .lock()
@@ -643,7 +645,6 @@ fn route_event(registry: &SubscriptionRegistry, event: Result<&Event, NotifyErro
 #[cfg(test)]
 mod test {
     use std::{
-        assert_matches,
         path::Path,
         sync::{Arc, atomic::AtomicUsize},
         time::Duration,
@@ -892,103 +893,6 @@ mod test {
     }
 
     #[tokio::test]
-    async fn scoped_subscription_drops_irrelevant_burst_before_channel() {
-        let registry = Arc::new(super::SubscriptionRegistry::new(None));
-        let (_ready_tx, ready) = tokio::sync::watch::channel(super::SourceState::Ready);
-        let source = super::WatchSource {
-            ready,
-            registry: registry.clone(),
-            repository_ignore: None,
-        };
-        let mut subscription = source
-            .subscribe(super::WatchScope::predicate(|path| {
-                !path
-                    .components()
-                    .any(|component| component.as_os_str() == ".cache")
-            }))
-            .await
-            .unwrap();
-
-        for index in 0..30_000 {
-            let event = Event {
-                paths: vec![Path::new("repo/.cache").join(format!("output-{index}"))],
-                kind: EventKind::Create(notify::event::CreateKind::File),
-                attrs: Default::default(),
-            };
-            super::route_event(&registry, Ok(&event));
-        }
-
-        let source_path = Path::new("repo/src/index.ts").to_path_buf();
-        let event = Event {
-            paths: vec![source_path.clone()],
-            kind: EventKind::Create(notify::event::CreateKind::File),
-            attrs: Default::default(),
-        };
-        super::route_event(&registry, Ok(&event));
-
-        let received = subscription.recv().await.unwrap().unwrap();
-        assert_eq!(received.paths, vec![source_path]);
-    }
-
-    #[tokio::test]
-    async fn startup_failure_reaches_waiting_subscriber() {
-        let registry = Arc::new(super::SubscriptionRegistry::new(None));
-        let (ready_tx, ready) = tokio::sync::watch::channel(super::SourceState::Starting);
-        let source = super::WatchSource {
-            ready,
-            registry: registry.clone(),
-            repository_ignore: None,
-        };
-        let subscription = tokio::spawn({
-            let source = source.clone();
-            async move { source.subscribe(super::WatchScope::all()).await }
-        });
-        tokio::task::yield_now().await;
-
-        let cause = Arc::new(super::WatchError::Setup(
-            "injected startup failure".to_string(),
-        ));
-        ready_tx
-            .send(super::SourceState::Failed(cause.clone()))
-            .unwrap();
-        registry.close();
-
-        let error = match subscription.await.unwrap() {
-            Ok(_) => panic!("expected startup failure"),
-            Err(error) => error,
-        };
-        let super::SubscribeError::Startup(received) = error else {
-            panic!("expected startup failure, got {error}");
-        };
-        assert!(Arc::ptr_eq(&cause, &received));
-    }
-
-    #[tokio::test]
-    async fn startup_failure_reaches_late_subscriber() {
-        let registry = Arc::new(super::SubscriptionRegistry::new(None));
-        let cause = Arc::new(super::WatchError::Setup(
-            "retained startup failure".to_string(),
-        ));
-        let (_ready_tx, ready) =
-            tokio::sync::watch::channel(super::SourceState::Failed(cause.clone()));
-        registry.close();
-        let source = super::WatchSource {
-            ready,
-            registry,
-            repository_ignore: None,
-        };
-
-        let error = match source.subscribe(super::WatchScope::all()).await {
-            Ok(_) => panic!("expected startup failure"),
-            Err(error) => error,
-        };
-        let super::SubscribeError::Startup(received) = error else {
-            panic!("expected startup failure, got {error}");
-        };
-        assert!(Arc::ptr_eq(&cause, &received));
-    }
-
-    #[tokio::test]
     async fn setup_task_failure_preserves_concrete_cause() {
         let (repo_root, _tmp) = temp_dir();
         let repo_root = repo_root.to_realpath().unwrap();
@@ -1177,85 +1081,6 @@ mod test {
         );
         let queued = startup_receiver.try_recv().unwrap().unwrap();
         assert_eq!(queued.paths, vec![source.as_std_path().to_owned()]);
-    }
-
-    #[tokio::test]
-    async fn fatal_driver_failure_reaches_subscriber_before_close() {
-        let registry = Arc::new(super::SubscriptionRegistry::new(None));
-        let (_ready_tx, ready) = tokio::sync::watch::channel(super::SourceState::Ready);
-        let source = super::WatchSource {
-            ready,
-            registry: registry.clone(),
-            repository_ignore: None,
-        };
-        let mut subscription = source.subscribe(super::WatchScope::all()).await.unwrap();
-
-        super::route_fatal_driver_error(
-            &registry,
-            "failed to reconcile filesystem watches",
-            &super::WatchError::Setup("injected failure".to_string()),
-        );
-        registry.close();
-
-        let error = subscription.recv().await.unwrap().unwrap_err();
-        assert!(!error.is_invalidation());
-        assert!(error.to_string().contains("injected failure"));
-    }
-
-    #[tokio::test]
-    async fn rescan_events_bypass_subscription_scopes() {
-        let (sender, source) = super::WatchSource::channel();
-        let mut first = source
-            .subscribe(super::WatchScope::predicate(|path| path.ends_with("first")))
-            .await
-            .unwrap();
-        let mut second = source
-            .subscribe(super::WatchScope::predicate(|path| {
-                path.ends_with("second")
-            }))
-            .await
-            .unwrap();
-        sender
-            .send(Ok(Event::new(EventKind::Other)
-                .set_flag(notify::event::Flag::Rescan)
-                .add_path(Path::new("outside-both-scopes").to_path_buf())))
-            .await
-            .unwrap();
-
-        assert!(first.recv().await.unwrap().is_err());
-        assert!(second.recv().await.unwrap().is_err());
-    }
-
-    #[tokio::test]
-    async fn dropping_scoped_subscription_unregisters_it() {
-        let registry = Arc::new(super::SubscriptionRegistry::new(None));
-        let (_ready_tx, ready) = tokio::sync::watch::channel(super::SourceState::Ready);
-        let source = super::WatchSource {
-            ready,
-            registry: registry.clone(),
-            repository_ignore: None,
-        };
-        let subscription = source.subscribe(super::WatchScope::all()).await.unwrap();
-        assert_eq!(
-            registry
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .entries
-                .len(),
-            1
-        );
-
-        drop(subscription);
-
-        assert!(
-            registry
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .entries
-                .is_empty()
-        );
     }
 
     macro_rules! expect_filesystem_event {
@@ -1828,44 +1653,38 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_close() {
-        let (repo_root, _tmp_repo_root) = temp_dir();
-        let repo_root = repo_root.to_realpath().unwrap();
-
-        let mut recv = {
-            let watcher = fs_watcher(&repo_root);
-            watcher.subscribe().await.unwrap()
-        };
-
-        tokio::time::timeout(Duration::from_millis(100), async move {
-            loop {
-                if let Err(e) = recv.recv().await {
-                    assert_matches!(e, broadcast::error::RecvError::Closed);
-                    return;
-                }
-            }
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
     async fn scoped_subscription_closes_with_watcher() {
         let (repo_root, _tmp_repo_root) = temp_dir();
         let repo_root = repo_root.to_realpath().unwrap();
 
         let watcher = fs_watcher(&repo_root);
         let source = watcher.source();
-        let mut subscription = source.subscribe(super::WatchScope::all()).await.unwrap();
+        let mut unscoped = watcher.subscribe().await.unwrap();
+        let mut scoped = source
+            .subscribe(super::WatchScope::predicate(|path| {
+                path.ends_with("target")
+            }))
+            .await
+            .unwrap();
         drop(watcher);
 
         tokio::time::timeout(Duration::from_millis(100), async {
             loop {
-                if matches!(
-                    subscription.recv().await,
-                    Err(broadcast::error::RecvError::Closed)
-                ) {
-                    break;
+                match unscoped.recv().await {
+                    Ok(_) => continue,
+                    Err(err) => {
+                        assert!(matches!(err, broadcast::error::RecvError::Closed));
+                        break;
+                    }
+                }
+            }
+            loop {
+                match scoped.recv().await {
+                    Ok(_) => continue,
+                    Err(err) => {
+                        assert!(matches!(err, broadcast::error::RecvError::Closed));
+                        break;
+                    }
                 }
             }
         })
@@ -2131,7 +1950,9 @@ mod test {
             crate::backend::recursive::RecursivePolicy {
                 watch_ancestors: false,
                 ignore_startup_errors: false,
-                allow_control_parent: crate::backend::allow_all_control_parents,
+                control_watch: crate::backend::recursive::ControlWatchPolicy::ParentDirectories {
+                    allow_parent: crate::backend::allow_all_control_parents,
+                },
             },
         )
         .await;
@@ -2172,7 +1993,9 @@ mod test {
             crate::backend::recursive::RecursivePolicy {
                 watch_ancestors: true,
                 ignore_startup_errors: true,
-                allow_control_parent: crate::backend::allow_all_control_parents,
+                control_watch: crate::backend::recursive::ControlWatchPolicy::ParentDirectories {
+                    allow_parent: crate::backend::allow_all_control_parents,
+                },
             },
         )
         .await
@@ -2233,6 +2056,429 @@ mod test {
             .unwrap_err();
         assert!(invalidation.is_invalidation());
 
+        let _ = exit_tx.send(());
+        driver.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn exact_control_watch_omits_home_parent_and_detects_external_ignore_updates() {
+        use std::sync::{Mutex, RwLock};
+
+        use notify::{EventHandler, RecursiveMode};
+
+        struct RecordingWatcher(Arc<Mutex<Vec<(std::path::PathBuf, RecursiveMode)>>>);
+
+        impl crate::backend::WatchHandle for RecordingWatcher {
+            fn watch_path(&mut self, path: &Path, mode: RecursiveMode) -> notify::Result<()> {
+                self.0.lock().unwrap().push((path.to_owned(), mode));
+                Ok(())
+            }
+
+            fn unwatch_path(&mut self, _path: &Path) -> notify::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct ExternalControlIgnore {
+            git_config: std::path::PathBuf,
+            next_global: std::path::PathBuf,
+            controls: RwLock<Vec<std::path::PathBuf>>,
+            loaded_next_rules: RwLock<Option<String>>,
+        }
+
+        impl crate::WatchIgnore for ExternalControlIgnore {
+            fn refresh_for_event<'a>(
+                &'a self,
+                paths: &'a [std::path::PathBuf],
+            ) -> crate::WatchIgnoreRefreshFuture<'a> {
+                let mut controls = self.controls.write().unwrap();
+                let previous = controls.clone();
+                let config_changed = paths.iter().any(|path| path == &self.git_config);
+                let control_changed = paths.iter().any(|path| controls.contains(path));
+                if config_changed {
+                    *controls = vec![self.git_config.clone(), self.next_global.clone()];
+                    *self.loaded_next_rules.write().unwrap() =
+                        std::fs::read_to_string(&self.next_global).ok();
+                    // Simulate an edit to the new excludes file between this
+                    // config refresh read and `ControlFileWatcher::reconcile`
+                    // snapshotting its baseline.
+                    std::fs::write(&self.next_global, "v2/\n").unwrap();
+                } else if paths.iter().any(|path| path == &self.next_global) {
+                    *self.loaded_next_rules.write().unwrap() =
+                        std::fs::read_to_string(&self.next_global).ok();
+                }
+                Box::pin(async move {
+                    Ok(crate::WatchIgnoreRefresh {
+                        invalidates_consumers: config_changed || control_changed,
+                        previous_controls: (config_changed || control_changed).then_some(previous),
+                    })
+                })
+            }
+
+            fn control_paths(&self) -> Vec<std::path::PathBuf> {
+                self.controls.read().unwrap().clone()
+            }
+
+            fn is_relevant(&self, _path: &Path, _is_dir: bool) -> bool {
+                true
+            }
+
+            fn should_refresh(&self, path: &Path) -> bool {
+                self.controls.read().unwrap().iter().any(|c| c == path)
+            }
+
+            fn into_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+                self
+            }
+        }
+
+        async fn expect_invalidation(sub: &mut super::WatchSubscription) {
+            let err = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            assert!(err.is_invalidation());
+        }
+
+        let (home, _tmp) = temp_dir();
+        let home = home.to_realpath().unwrap();
+        let repo_root = home.join_component("repo");
+        repo_root.create_dir_all().unwrap();
+        let git_config = repo_root.join_components(&[".git", "config"]);
+        git_config.ensure_dir().unwrap();
+        git_config.create_with_contents("[core]\n").unwrap();
+        let global_ignore = home.join_component(".gitignore_global");
+        global_ignore.create_with_contents("aaa/\n").unwrap();
+        let missing_control = home.join_components(&[".config", "git", "ignore"]);
+        let next_global_ignore = home.join_component(".gitignore_next");
+        next_global_ignore.create_with_contents("v1/\n").unwrap();
+        let sibling_icons = home.join_components(&["sibling", "node_modules", "icons"]);
+        sibling_icons.create_dir_all().unwrap();
+
+        let cookie_dir = repo_root.join_components(&[".turbo", "cookies"]);
+        crate::backend::prepare_cookie_dir(&repo_root, &cookie_dir)
+            .await
+            .unwrap();
+        let cookie_path = cookie_dir.join_component(".turbo-cookie");
+        let barrier = cookie_dir.join_component("1.cookie");
+
+        let external_ignore = Arc::new(ExternalControlIgnore {
+            git_config: git_config.as_std_path().to_owned(),
+            next_global: next_global_ignore.as_std_path().to_owned(),
+            controls: RwLock::new(vec![
+                git_config.as_std_path().to_owned(),
+                global_ignore.as_std_path().to_owned(),
+                missing_control.as_std_path().to_owned(),
+            ]),
+            loaded_next_rules: RwLock::new(None),
+        });
+        let repository_ignore: Arc<dyn super::WatchIgnore> = external_ignore.clone();
+        let registry = Arc::new(super::SubscriptionRegistry::new(None));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_clone = recorded.clone();
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+
+        let started = crate::backend::recursive::start_recursive(
+            repo_root.clone(),
+            cookie_dir,
+            repository_ignore.clone(),
+            registry.clone(),
+            move |mut handler| {
+                handler.handle_event(Ok(Event::new(EventKind::Create(
+                    notify::event::CreateKind::File,
+                ))
+                .add_path(cookie_path.as_std_path().to_owned())));
+                tokio::spawn(async move {
+                    while let Some(event) = event_rx.recv().await {
+                        handler.handle_event(event);
+                    }
+                });
+                Ok(RecordingWatcher(recorded_clone))
+            },
+            crate::backend::recursive::RecursivePolicy {
+                watch_ancestors: false,
+                ignore_startup_errors: false,
+                control_watch: crate::backend::recursive::ControlWatchPolicy::ExactPaths {
+                    poll_interval: Duration::from_millis(20),
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            recorded.lock().unwrap().as_slice(),
+            &[(repo_root.as_std_path().to_owned(), RecursiveMode::Recursive)],
+            "primary recursive watcher must watch only repo_root, never $HOME"
+        );
+
+        let (_ready_tx, ready) = tokio::sync::watch::channel(super::SourceState::Ready);
+        let source = super::WatchSource {
+            ready,
+            registry,
+            repository_ignore: Some(repository_ignore),
+        };
+        let mut subscription = source.subscribe(super::WatchScope::all()).await.unwrap();
+
+        started.mark_ready();
+        let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
+        let driver = tokio::spawn(started.run(exit_rx));
+
+        for i in 0..50 {
+            let file = sibling_icons.join_component(&format!("icon-{i}.svg"));
+            file.create_with_contents("<svg/>").unwrap();
+            file.remove_file().unwrap();
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), subscription.recv())
+                .await
+                .is_err(),
+            "changes in a sibling directory under $HOME must not emit events or invalidations"
+        );
+
+        // A poll may observe both truncation and the subsequent write. Require a
+        // spontaneous invalidation, then fence off any others before the next edit.
+        let expect_edit = async |sub: &mut super::WatchSubscription| {
+            expect_invalidation(sub).await;
+            event_tx
+                .send(Ok(Event::new(EventKind::Create(
+                    notify::event::CreateKind::File,
+                ))
+                .add_path(barrier.as_std_path().to_owned())))
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    match sub.recv().await.unwrap() {
+                        Err(err) => assert!(err.is_invalidation()),
+                        Ok(event) => {
+                            assert_eq!(event.paths, [barrier.as_std_path()]);
+                            break;
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("control watcher did not deliver the barrier");
+        };
+
+        global_ignore.create_with_contents("bbb/\n").unwrap();
+        expect_edit(&mut subscription).await;
+
+        let staging = home.join_component(".gitignore_global.tmp");
+        staging.create_with_contents("ccc/\n").unwrap();
+        std::fs::rename(staging.as_std_path(), global_ignore.as_std_path()).unwrap();
+        expect_edit(&mut subscription).await;
+
+        global_ignore.remove_file().unwrap();
+        expect_edit(&mut subscription).await;
+
+        global_ignore.create_with_contents("ddd/\n").unwrap();
+        expect_edit(&mut subscription).await;
+
+        missing_control.ensure_dir().unwrap();
+        missing_control.create_with_contents("ignored/\n").unwrap();
+        expect_edit(&mut subscription).await;
+
+        event_tx
+            .send(Ok(Event::new(EventKind::Modify(ModifyKind::Any))
+                .add_path(git_config.as_std_path().to_owned())))
+            .unwrap();
+        expect_invalidation(&mut subscription).await;
+        expect_invalidation(&mut subscription).await;
+        assert_eq!(
+            external_ignore.loaded_next_rules.read().unwrap().as_deref(),
+            Some("v2/\n"),
+            "edit between config refresh and reconcile baseline must trigger one follow-up refresh"
+        );
+
+        global_ignore.create_with_contents("eee/\n").unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), subscription.recv())
+                .await
+                .is_err(),
+            "unchanged watch set and retired control file must not loop or emit invalidations"
+        );
+
+        next_global_ignore.create_with_contents("v3/\n").unwrap();
+        expect_edit(&mut subscription).await;
+        assert_eq!(
+            external_ignore.loaded_next_rules.read().unwrap().as_deref(),
+            Some("v3/\n")
+        );
+
+        let _ = exit_tx.send(());
+        driver.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn service_cookie_synchronizes_external_control_watcher_before_delivery() {
+        use std::sync::RwLock;
+
+        use notify::EventHandler;
+
+        struct NoopWatch;
+
+        impl crate::backend::WatchHandle for NoopWatch {
+            fn watch_path(
+                &mut self,
+                _path: &Path,
+                _mode: notify::RecursiveMode,
+            ) -> notify::Result<()> {
+                Ok(())
+            }
+
+            fn unwatch_path(&mut self, _path: &Path) -> notify::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct GlobalIgnore {
+            global: std::path::PathBuf,
+            loaded_rules: RwLock<Option<String>>,
+        }
+
+        impl crate::WatchIgnore for GlobalIgnore {
+            fn refresh_for_event<'a>(
+                &'a self,
+                paths: &'a [std::path::PathBuf],
+            ) -> crate::WatchIgnoreRefreshFuture<'a> {
+                let matched = paths.iter().any(|path| path == &self.global);
+                if matched {
+                    *self.loaded_rules.write().unwrap() =
+                        std::fs::read_to_string(&self.global).ok();
+                }
+                Box::pin(async move {
+                    Ok(crate::WatchIgnoreRefresh {
+                        invalidates_consumers: matched,
+                        previous_controls: None,
+                    })
+                })
+            }
+
+            fn control_paths(&self) -> Vec<std::path::PathBuf> {
+                vec![self.global.clone()]
+            }
+
+            fn is_relevant(&self, _path: &Path, _is_dir: bool) -> bool {
+                true
+            }
+
+            fn should_refresh(&self, path: &Path) -> bool {
+                path == self.global
+            }
+
+            fn into_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+                self
+            }
+        }
+
+        let (home, _tmp) = temp_dir();
+        let home = home.to_realpath().unwrap();
+        let repo_root = home.join_component("repo");
+        repo_root.create_dir_all().unwrap();
+        let global_ignore = home.join_component(".gitignore_global");
+        global_ignore.create_with_contents("v1/\n").unwrap();
+
+        let cookie_dir = repo_root.join_components(&[".turbo", "cookies"]);
+        crate::backend::prepare_cookie_dir(&repo_root, &cookie_dir)
+            .await
+            .unwrap();
+        let readiness_cookie = cookie_dir.join_component(".turbo-cookie");
+
+        let ignore = Arc::new(GlobalIgnore {
+            global: global_ignore.as_std_path().to_owned(),
+            loaded_rules: RwLock::new(Some("v1/\n".to_string())),
+        });
+        let repository_ignore: Arc<dyn super::WatchIgnore> = ignore.clone();
+        let registry = Arc::new(super::SubscriptionRegistry::new(None));
+        let (event_tx, event_rx) = std::sync::mpsc::channel::<crate::EventResult>();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let mut started_tx = Some(started_tx);
+
+        let start = tokio::spawn({
+            let repo_root = repo_root.clone();
+            let cookie_dir = cookie_dir.clone();
+            let registry = registry.clone();
+            async move {
+                crate::backend::recursive::start_recursive(
+                    repo_root,
+                    cookie_dir,
+                    repository_ignore,
+                    registry,
+                    move |mut handler| {
+                        if let Some(tx) = started_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        std::thread::spawn(move || {
+                            while let Ok(event) = event_rx.recv() {
+                                handler.handle_event(event);
+                            }
+                        });
+                        Ok(NoopWatch)
+                    },
+                    crate::backend::recursive::RecursivePolicy {
+                        watch_ancestors: false,
+                        ignore_startup_errors: false,
+                        control_watch: crate::backend::recursive::ControlWatchPolicy::ExactPaths {
+                            poll_interval: Duration::from_secs(60),
+                        },
+                    },
+                )
+                .await
+            }
+        });
+
+        started_rx.await.unwrap();
+        event_tx
+            .send(Ok(Event::new(EventKind::Create(
+                notify::event::CreateKind::File,
+            ))
+            .add_path(readiness_cookie.as_std_path().to_owned())))
+            .unwrap();
+
+        let started = start.await.unwrap().unwrap();
+        started.mark_ready();
+        let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
+        let driver = tokio::spawn(started.run(exit_rx));
+
+        let (_ready_tx, ready) = tokio::sync::watch::channel(super::SourceState::Ready);
+        let source = super::WatchSource {
+            ready,
+            registry,
+            repository_ignore: None,
+        };
+        let mut subscription = source.subscribe(super::WatchScope::all()).await.unwrap();
+
+        for (serial, rules) in [(1usize, "v2/\n"), (2usize, "v3/\n")] {
+            global_ignore.create_with_contents(rules).unwrap();
+            let cookie_path = cookie_dir.join_component(&format!("{serial}.cookie"));
+            event_tx
+                .send(Ok(Event::new(EventKind::Create(
+                    notify::event::CreateKind::File,
+                ))
+                .add_path(cookie_path.as_std_path().to_owned())))
+                .unwrap();
+
+            let first = tokio::time::timeout(Duration::from_secs(1), subscription.recv())
+                .await
+                .expect("timed out waiting for invalidation before cookie")
+                .expect("subscription closed");
+            assert!(
+                first.as_ref().is_err_and(|err| err.is_invalidation()),
+                "expected invalidation before service cookie {serial}, got {first:?}"
+            );
+            assert_eq!(ignore.loaded_rules.read().unwrap().as_deref(), Some(rules));
+
+            let second = tokio::time::timeout(Duration::from_secs(1), subscription.recv())
+                .await
+                .expect("timed out waiting for service cookie")
+                .expect("subscription closed")
+                .expect("expected cookie event after invalidation");
+            assert_eq!(second.paths, vec![cookie_path.as_std_path().to_owned()]);
+        }
+
+        drop(event_tx);
         let _ = exit_tx.send(());
         driver.await.unwrap();
     }

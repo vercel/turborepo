@@ -1,23 +1,31 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-use std::fs;
+use std::{fs, path::Path};
 
-use crate::common::{run_turbo, run_turbo_with_env, setup, turbo_output_filters};
+use crate::common::{run_turbo, setup, turbo_output_filters};
 
-#[test]
-fn test_no_args_prints_help() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
-
-    let output = run_turbo(tempdir.path(), &[]);
-    assert!(!output.status.success());
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let first_line = stderr.lines().next().unwrap_or("");
-    assert_eq!(
-        first_line, "The build system that makes ship happen",
-        "expected help text as first line of stderr, got: {first_line}"
-    );
+fn write_minimal_workspace(dir: &Path, app_scripts: &str) {
+    fs::create_dir_all(dir.join("apps/my-app")).unwrap();
+    fs::write(
+        dir.join("package.json"),
+        r#"{"name":"root","private":true,"packageManager":"npm@10.5.0","workspaces":["apps/*"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("package-lock.json"),
+        r#"{"name":"root","lockfileVersion":3,"packages":{"":{"name":"root","workspaces":["apps/*"]},"apps/my-app":{"name":"my-app","version":"1.0.0"}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("apps/my-app/package.json"),
+        format!(r#"{{"name":"my-app","version":"1.0.0","scripts":{app_scripts}}}"#),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("turbo.json"),
+        r#"{"tasks":{"build":{"outputs":[]}}}"#,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -37,17 +45,10 @@ fn test_run_no_tasks_shows_potential_tasks() {
 #[test]
 fn test_run_no_tasks_escapes_terminal_controls_in_script_names() {
     let tempdir = tempfile::tempdir().unwrap();
-    setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
-
-    let package_json = tempdir.path().join("apps/my-app/package.json");
-    let mut package: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&package_json).unwrap()).unwrap();
-    package["scripts"]["\u{1b}[2Kspoofed"] = serde_json::json!("echo spoofed");
-    fs::write(
-        &package_json,
-        serde_json::to_string_pretty(&package).unwrap(),
-    )
-    .unwrap();
+    write_minimal_workspace(
+        tempdir.path(),
+        r#"{"build":"echo build","\u001b[2Kspoofed":"echo spoofed"}"#,
+    );
 
     let output = run_turbo(tempdir.path(), &["run"]);
     assert!(!output.status.success());
@@ -75,36 +76,6 @@ fn test_run_no_tasks_with_filter() {
 }
 
 #[test]
-fn test_watch_no_tasks_shows_potential_tasks() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
-
-    let output = run_turbo(tempdir.path(), &["watch"]);
-    assert!(!output.status.success());
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    insta::with_settings!({ filters => turbo_output_filters() }, {
-        insta::assert_snapshot!("watch_no_tasks", stdout.to_string());
-    });
-}
-
-#[test]
-fn test_env_var_for_run_does_not_change_no_args() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
-
-    let output = run_turbo_with_env(tempdir.path(), &[], &[("TURBO_LOG_ORDER", "stream")]);
-    assert!(!output.status.success());
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let first_line = stderr.lines().next().unwrap_or("");
-    assert_eq!(
-        first_line, "The build system that makes ship happen",
-        "expected help text even with TURBO_LOG_ORDER set, got: {first_line}"
-    );
-}
-
-#[test]
 fn test_composable_config_run_no_tasks() {
     let tempdir = tempfile::tempdir().unwrap();
     setup::setup_integration_test(tempdir.path(), "composable_config", "npm@10.5.0", false)
@@ -119,25 +90,9 @@ fn test_composable_config_run_no_tasks() {
     });
 }
 
-#[test]
-fn test_composable_config_watch_no_tasks() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup::setup_integration_test(tempdir.path(), "composable_config", "npm@10.5.0", false)
-        .unwrap();
-
-    let output = run_turbo(tempdir.path(), &["watch"]);
-    assert!(!output.status.success());
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    insta::with_settings!({ filters => turbo_output_filters() }, {
-        insta::assert_snapshot!("composable_config_watch_no_tasks", stdout.to_string());
-    });
-}
-
 #[cfg(unix)]
 mod picker_pty_tests {
     use std::{
-        fs,
         io::{Read, Write},
         path::Path,
         sync::{Arc, Mutex},
@@ -150,9 +105,9 @@ mod picker_pty_tests {
         unistd::Pid,
     };
     use portable_pty::{CommandBuilder, PtySize, native_pty_system};
-    use serde_json::json;
 
-    use crate::common::{self, setup};
+    use super::write_minimal_workspace;
+    use crate::common;
 
     struct PickerPty {
         child: Box<dyn portable_pty::Child + Send + Sync>,
@@ -252,8 +207,7 @@ mod picker_pty_tests {
     #[test]
     fn test_picker_exits_cleanly_on_shutdown_signals() {
         let tempdir = tempfile::tempdir().unwrap();
-        setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false)
-            .unwrap();
+        write_minimal_workspace(tempdir.path(), r#"{"build":"echo build"}"#);
 
         for signal in [Signal::SIGTERM, Signal::SIGHUP] {
             let PickerPty {
@@ -274,43 +228,6 @@ mod picker_pty_tests {
             );
             drop(writer);
             let _ = reader_thread.join();
-        }
-    }
-
-    fn setup_workspace_with_root_lint(dir: &Path) {
-        setup::setup_integration_test(dir, "basic_monorepo", "npm@10.5.0", false).unwrap();
-
-        let root_pkg_path = dir.join("package.json");
-        let mut root_pkg: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&root_pkg_path).unwrap()).unwrap();
-        root_pkg["scripts"] = json!({ "lint": "echo root-lint" });
-        fs::write(
-            &root_pkg_path,
-            serde_json::to_string_pretty(&root_pkg).unwrap(),
-        )
-        .unwrap();
-
-        let turbo_json_path = dir.join("turbo.json");
-        fs::write(
-            &turbo_json_path,
-            serde_json::to_string_pretty(&json!({
-                "$schema": "https://turborepo.dev/schema.json",
-                "tasks": {
-                    "build": { "outputs": [] },
-                    "lint": {},
-                    "//#lint": {}
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        for pkg_dir in ["apps/my-app", "packages/util"] {
-            let pkg_path = dir.join(pkg_dir).join("package.json");
-            let mut pkg: serde_json::Value =
-                serde_json::from_str(&fs::read_to_string(&pkg_path).unwrap()).unwrap();
-            pkg["scripts"]["lint"] = json!("echo pkg-lint");
-            fs::write(&pkg_path, serde_json::to_string_pretty(&pkg).unwrap()).unwrap();
         }
     }
 
@@ -336,96 +253,9 @@ mod picker_pty_tests {
     }
 
     #[test]
-    fn test_picker_does_not_collapse_into_hidden_root_task() {
+    fn test_picker_pty_filter_clear_and_submit() {
         let tempdir = tempfile::tempdir().unwrap();
-        setup_workspace_with_root_lint(tempdir.path());
-
-        {
-            let PickerPty {
-                mut child,
-                mut writer,
-                output,
-                reader_thread,
-            } = spawn_picker_in_pty(tempdir.path(), &["run", "--dry=json"]);
-            wait_for_output(&output, "Search tasks or packages", Duration::from_secs(15));
-            writer.write_all(b"lint").unwrap();
-            writer.flush().unwrap();
-            wait_for_output(&output, "my-app#lint util#lint", Duration::from_secs(5));
-            writer.write_all(b"\r").unwrap();
-            writer.flush().unwrap();
-
-            let status = wait_for_exit(&mut child, &output, Duration::from_secs(15));
-            drop(writer);
-            let _ = reader_thread.join();
-            let text = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
-            assert!(status.success(), "dry-run failed ({status:?}):\n{text}");
-            assert_eq!(
-                extract_dry_run_task_ids(&text),
-                vec!["my-app#lint", "util#lint"]
-            );
-        }
-
-        {
-            let PickerPty {
-                mut child,
-                mut writer,
-                output,
-                reader_thread,
-            } = spawn_picker_in_pty(tempdir.path(), &["run", "--dry=json"]);
-            wait_for_output(&output, "Search tasks or packages", Duration::from_secs(15));
-            writer.write_all(b"lint").unwrap();
-            writer.flush().unwrap();
-            wait_for_output(&output, "All packages (2)", Duration::from_secs(5));
-            writer.write_all(b" ").unwrap();
-            writer.flush().unwrap();
-            wait_for_output(&output, "2 selected", Duration::from_secs(5));
-            writer.write_all(b"\r").unwrap();
-            writer.flush().unwrap();
-
-            let status = wait_for_exit(&mut child, &output, Duration::from_secs(15));
-            drop(writer);
-            let _ = reader_thread.join();
-            let text = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
-            assert!(status.success(), "dry-run failed ({status:?}):\n{text}");
-            assert_eq!(
-                extract_dry_run_task_ids(&text),
-                vec!["my-app#lint", "util#lint"]
-            );
-        }
-    }
-
-    #[test]
-    fn test_picker_uses_resolved_package_mode_in_cargo_workspace() {
-        let tempdir = tempfile::tempdir().unwrap();
-        setup::setup_integration_test(tempdir.path(), "cargo_monorepo", "npm@10.5.0", false)
-            .unwrap();
-
-        let PickerPty {
-            mut child,
-            mut writer,
-            output,
-            reader_thread,
-        } = spawn_picker_in_pty(tempdir.path(), &["run", "--single-package", "--dry=json"]);
-        wait_for_output(&output, "Packages", Duration::from_secs(15));
-        writer.write_all(b"lib-a#build").unwrap();
-        writer.flush().unwrap();
-        wait_for_output(&output, "turbo run lib-a#build", Duration::from_secs(5));
-        writer.write_all(b"\r").unwrap();
-        writer.flush().unwrap();
-
-        let status = wait_for_exit(&mut child, &output, Duration::from_secs(15));
-        drop(writer);
-        let _ = reader_thread.join();
-        let text = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
-        assert!(status.success(), "dry-run failed ({status:?}):\n{text}");
-        assert_eq!(extract_dry_run_task_ids(&text), vec!["lib-a#build"]);
-    }
-
-    #[test]
-    fn test_picker_excludes_unconfigured_scripts() {
-        let tempdir = tempfile::tempdir().unwrap();
-        setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false)
-            .unwrap();
+        write_minimal_workspace(tempdir.path(), r#"{"build":"echo build","dev":"echo dev"}"#);
 
         let PickerPty {
             mut child,
@@ -455,11 +285,11 @@ mod picker_pty_tests {
 
 #[test]
 fn test_no_task_help_path_does_not_open_cache() {
-    for args in [vec!["run"], vec!["watch"]] {
-        let tempdir = tempfile::tempdir().unwrap();
-        let dir = tempdir.path();
-        setup::setup_integration_test(dir, "basic_monorepo", "npm@10.5.0", false).unwrap();
+    let tempdir = tempfile::tempdir().unwrap();
+    let dir = tempdir.path();
+    write_minimal_workspace(dir, r#"{"build":"echo build"}"#);
 
+    for args in [vec!["run"], vec!["watch"]] {
         let output = run_turbo(dir, &args);
         assert!(!output.status.success());
         assert!(

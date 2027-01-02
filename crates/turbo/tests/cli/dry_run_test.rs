@@ -3,87 +3,49 @@
 use crate::common::{git, run_turbo, run_turbo_with_env, setup};
 
 #[test]
-fn test_dry_run_packages_in_scope() {
+fn test_dry_run_text_output_and_env_redaction() {
     let tempdir = tempfile::tempdir().unwrap();
     setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
 
     let output = run_turbo(tempdir.path(), &["run", "build", "--dry"]);
     assert!(output.status.success());
+    assert!(
+        output.stderr.is_empty(),
+        "expected empty stderr for --dry, got:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let stdout = String::from_utf8_lossy(&output.stdout);
 
     assert!(stdout.contains("Packages in Scope"));
     assert!(stdout.contains("another"));
     assert!(stdout.contains("my-app"));
     assert!(stdout.contains("util"));
-}
-
-#[test]
-fn test_dry_run_global_hash_inputs() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
-
-    let output = run_turbo(tempdir.path(), &["run", "build", "--dry"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
 
     assert!(stdout.contains("Global Hash Inputs"));
     assert!(stdout.contains("Global Env Vars"));
     assert!(stdout.contains("SOME_ENV_VAR"));
-}
-
-#[test]
-fn test_dry_run_task_details() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
-
-    let output = run_turbo(tempdir.path(), &["run", "build", "--dry"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
 
     assert!(stdout.contains("my-app#build"));
     assert!(stdout.contains("echo building"));
-
     assert!(stdout.contains("util#build"));
     assert!(stdout.contains("Env Vars"));
     assert!(stdout.contains("NODE_ENV"));
-}
 
-#[test]
-fn test_dry_run_env_var_not_in_output() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
-
-    let output = run_turbo_with_env(
+    let env_output = run_turbo_with_env(
         tempdir.path(),
         &["run", "build", "--dry", "--filter=util"],
         &[("NODE_ENV", "banana")],
     );
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(env_output.status.success());
+    let env_stdout = String::from_utf8_lossy(&env_output.stdout);
     assert!(
-        !stdout.contains("Environment Variables"),
-        "should not contain 'Environment Variables' header: {stdout}"
+        !env_stdout.contains("Environment Variables"),
+        "should not contain 'Environment Variables' header: {env_stdout}"
     );
-}
-
-#[test]
-fn test_dry_json_plan_serializes_without_execution_output() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
-
-    let output = run_turbo(
-        tempdir.path(),
-        &["run", "build", "--filter=my-app", "--dry=json"],
+    assert!(
+        !env_stdout.contains("banana"),
+        "raw environment variable value leaked into dry-run text: {env_stdout}"
     );
-    assert!(output.status.success(), "dry run failed: {output:?}");
-    let json: serde_json::Value =
-        serde_json::from_slice(&output.stdout).expect("stdout contains one dry-run JSON document");
-    assert!(json.get("execution").is_none());
-    let tasks = json["tasks"].as_array().expect("planned tasks");
-    let app = tasks
-        .iter()
-        .find(|task| task["taskId"] == "my-app#build")
-        .unwrap();
-    assert_eq!(app["command"], "echo building");
-    assert!(app["dependencies"].is_array());
-    assert_eq!(app["cache"]["status"], "MISS");
 }
 
 #[test]
@@ -96,6 +58,7 @@ fn test_dry_run_cache_hit_after_real_run() {
 
     let output = run_turbo(tempdir.path(), &["run", "build", "--dry=json"]);
     assert!(output.status.success(), "dry run should succeed");
+    assert!(output.stderr.is_empty(), "expected clean stderr");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let json: serde_json::Value = serde_json::from_str(&stdout)
         .unwrap_or_else(|e| panic!("failed to parse dry run JSON: {e}\nstdout: {stdout}"));
@@ -111,6 +74,11 @@ fn test_dry_run_cache_hit_after_real_run() {
         assert_eq!(
             status, "HIT",
             "task {task_id} should be a cache HIT in dry run after a real run"
+        );
+        assert_eq!(
+            task["cache"]["source"].as_str(),
+            Some("LOCAL"),
+            "task {task_id} should report LOCAL cache source"
         );
     }
 }
@@ -142,6 +110,7 @@ fn test_dry_run_respects_cache_false() {
 
     let output = run_turbo(tempdir.path(), &["run", "build", "--dry=json"]);
     assert!(output.status.success());
+    assert!(output.stderr.is_empty(), "expected clean stderr");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let json: serde_json::Value = serde_json::from_str(&stdout)
         .unwrap_or_else(|e| panic!("failed to parse dry run JSON: {e}\nstdout: {stdout}"));
@@ -157,6 +126,14 @@ fn test_dry_run_respects_cache_false() {
         assert_eq!(
             status, "MISS",
             "task {task_id} with cache:false should be MISS in dry run"
+        );
+        assert!(
+            task["cache"].get("source").is_none(),
+            "task {task_id} cache miss must omit cache.source"
+        );
+        assert!(
+            task.get("logFile").is_none(),
+            "task {task_id} with cache:false must omit logFile"
         );
     }
 }

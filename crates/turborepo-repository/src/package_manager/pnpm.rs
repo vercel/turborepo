@@ -459,32 +459,13 @@ impl PnpmCatalogs {
 
 #[cfg(test)]
 mod test {
-    use std::{collections::BTreeMap, fs::File};
+    use std::collections::BTreeMap;
 
     use serde_json::json;
-    use tempfile::tempdir;
     use test_case::test_case;
-    use turbopath::{AbsoluteSystemPathBuf, RelativeUnixPathBuf};
+    use turbopath::RelativeUnixPathBuf;
 
     use super::*;
-
-    #[test]
-    fn test_detect_pnpm() -> Result<(), Error> {
-        let repo_root = tempdir().map_err(|source| crate::package_manager::Error::Io {
-            operation: "test_detect_pnpm",
-            source,
-        })?;
-        let repo_root_path = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
-        let lockfile_path = repo_root.path().join(LOCKFILE);
-        File::create(lockfile_path).map_err(|source| crate::package_manager::Error::Io {
-            operation: "test_detect_pnpm",
-            source,
-        })?;
-        let package_manager = JsPackageManager::detect_package_manager(&repo_root_path)?;
-        assert_eq!(package_manager, JsPackageManager::pnpm());
-
-        Ok(())
-    }
 
     #[test]
     fn test_patch_pruning() {

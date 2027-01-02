@@ -204,6 +204,13 @@ impl Permit<'_> {
         self.completed = true;
         emit(effect);
     }
+
+    #[cfg(test)]
+    fn cancel_at(mut self, now: Instant) {
+        self.completed = true;
+        let mut state = self.breaker.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.cancel_probe(self.token, now);
+    }
 }
 
 impl Drop for Permit<'_> {
@@ -237,6 +244,8 @@ fn emit(effect: Effect) {
 #[cfg(test)]
 mod tests {
     use std::backtrace::Backtrace;
+
+    use proptest::{prelude::*, test_runner::TestCaseError};
 
     use super::*;
     use crate::http::Error;
@@ -363,5 +372,414 @@ mod tests {
         let probe = breaker.enter_at(recovered_at).unwrap();
         probe.finish_at(&Ok(()), recovered_at);
         assert!(breaker.enter_at(recovered_at).is_some());
+    }
+
+    const SLOTS: usize = 6;
+    const IMMEDIATE: usize = SLOTS;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Class {
+        Ok,
+        Connect,
+        Timeout,
+        InvalidTag,
+        Forbidden,
+        InvalidDuration,
+    }
+
+    impl Class {
+        fn is_outage(self) -> bool {
+            matches!(self, Self::Connect | Self::Timeout)
+        }
+
+        fn error(self) -> Option<Error> {
+            match self {
+                Self::Ok => None,
+                Self::Connect => Some(Error::Connect),
+                Self::Timeout => Some(Error::Timeout("hash".into())),
+                Self::InvalidTag => Some(Error::InvalidTag(Backtrace::capture())),
+                Self::Forbidden => Some(Error::ForbiddenRemoteCacheWrite),
+                Self::InvalidDuration => Some(Error::InvalidDuration(Backtrace::capture())),
+            }
+        }
+    }
+
+    fn finish_with(permit: Permit<'_>, class: Class, now: Instant) {
+        let error = class.error();
+        let result = match &error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        };
+        permit.finish_at(&result, now);
+    }
+
+    #[derive(Clone, Debug)]
+    enum Step {
+        Advance(u64),
+        Request(Class),
+        Hold { slot: u8 },
+        Finish { slot: u8, class: Class },
+        Cancel { slot: u8 },
+        CancelProbe,
+    }
+
+    fn advance() -> impl Strategy<Value = u64> {
+        let cooldown = COOLDOWN.as_millis() as u64;
+        prop_oneof![
+            3 => 0u64..2_000,
+            3 => (cooldown - 100)..=(cooldown + 200),
+            1 => 0u64..120_000,
+        ]
+    }
+
+    fn classes() -> impl Strategy<Value = Class> {
+        prop_oneof![
+            3 => Just(Class::Ok),
+            4 => Just(Class::Connect),
+            2 => Just(Class::Timeout),
+            1 => Just(Class::InvalidTag),
+            1 => Just(Class::Forbidden),
+            1 => Just(Class::InvalidDuration),
+        ]
+    }
+
+    fn slots() -> impl Strategy<Value = u8> {
+        0u8..(SLOTS as u8)
+    }
+
+    fn steps() -> impl Strategy<Value = Step> {
+        prop_oneof![
+            2 => advance().prop_map(Step::Advance),
+            10 => classes().prop_map(Step::Request),
+            4 => slots().prop_map(|slot| Step::Hold { slot }),
+            5 => (slots(), classes()).prop_map(|(slot, class)| Step::Finish { slot, class }),
+            1 => slots().prop_map(|slot| Step::Cancel { slot }),
+            4 => Just(Step::CancelProbe),
+        ]
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Kind {
+        Request,
+        Probe,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct Grant {
+        kind: Kind,
+        window: u64,
+        slot: usize,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Gate {
+        Admitting,
+        Cooling { until: Instant },
+        Probing { slot: usize },
+    }
+
+    struct Oracle {
+        gate: Gate,
+        failures: u8,
+        window: u64,
+        live_probes: usize,
+    }
+
+    impl Oracle {
+        fn new() -> Self {
+            Self {
+                gate: Gate::Admitting,
+                failures: 0,
+                window: 0,
+                live_probes: 0,
+            }
+        }
+
+        fn enter(&mut self, slot: usize, now: Instant) -> Option<Grant> {
+            match self.gate {
+                Gate::Admitting => Some(Grant {
+                    kind: Kind::Request,
+                    window: self.window,
+                    slot,
+                }),
+                Gate::Cooling { until } if now >= until => {
+                    assert_eq!(self.live_probes, 0, "second live recovery probe");
+                    self.gate = Gate::Probing { slot };
+                    self.live_probes = 1;
+                    Some(Grant {
+                        kind: Kind::Probe,
+                        window: self.window,
+                        slot,
+                    })
+                }
+                Gate::Cooling { .. } | Gate::Probing { .. } => None,
+            }
+        }
+
+        fn begin_cooldown(&mut self, now: Instant) {
+            self.gate = Gate::Cooling {
+                until: now + COOLDOWN,
+            };
+            self.window += 1;
+            self.failures = 0;
+        }
+
+        fn finish(&mut self, grant: Grant, class: Class, now: Instant) -> bool {
+            let outage = class.is_outage();
+            match (self.gate, grant.kind) {
+                (Gate::Admitting, Kind::Request) if grant.window == self.window => {
+                    if outage {
+                        self.failures = self.failures.saturating_add(1);
+                        if self.failures >= FAILURE_THRESHOLD {
+                            self.begin_cooldown(now);
+                        }
+                    } else {
+                        self.failures = 0;
+                    }
+                    true
+                }
+                (Gate::Probing { slot }, Kind::Probe)
+                    if grant.slot == slot && grant.window == self.window =>
+                {
+                    self.live_probes -= 1;
+                    if outage {
+                        self.begin_cooldown(now);
+                    } else {
+                        self.gate = Gate::Admitting;
+                        self.window += 1;
+                        self.failures = 0;
+                    }
+                    true
+                }
+                _ => false,
+            }
+        }
+
+        fn cancel(&mut self, grant: Grant, now: Instant) -> bool {
+            match (self.gate, grant.kind) {
+                (Gate::Probing { slot }, Kind::Probe)
+                    if grant.slot == slot && grant.window == self.window =>
+                {
+                    self.live_probes -= 1;
+                    self.gate = Gate::Cooling {
+                        until: now + COOLDOWN,
+                    };
+                    true
+                }
+                _ => false,
+            }
+        }
+    }
+
+    struct Held<'a> {
+        permit: Permit<'a>,
+        grant: Grant,
+    }
+
+    fn snapshot(breaker: &OutageBreaker) -> Phase {
+        breaker.0.lock().unwrap_or_else(|e| e.into_inner()).phase
+    }
+
+    fn enter<'a>(
+        breaker: &'a OutageBreaker,
+        oracle: &mut Oracle,
+        slot: usize,
+        now: Instant,
+    ) -> Result<Option<(Grant, Permit<'a>)>, TestCaseError> {
+        let expected = oracle.enter(slot, now);
+        let actual = breaker.enter_at(now);
+        match (expected, actual) {
+            (Some(grant), Some(permit)) => {
+                let expected_role = match grant.kind {
+                    Kind::Request => PermitRole::Request,
+                    Kind::Probe => PermitRole::Probe,
+                };
+                if permit.token.role != expected_role {
+                    return Err(TestCaseError::fail(format!(
+                        "enter expected {expected_role:?} permit, got {:?}",
+                        permit.token.role
+                    )));
+                }
+                Ok(Some((grant, permit)))
+            }
+            (None, None) => Ok(None),
+            (expected, actual) => Err(TestCaseError::fail(format!(
+                "enter expected {}, got {}",
+                expected.is_some(),
+                actual.is_some()
+            ))),
+        }
+    }
+
+    fn settle_finish(
+        breaker: &OutageBreaker,
+        oracle: &mut Oracle,
+        held: Held<'_>,
+        class: Class,
+        now: Instant,
+    ) -> Result<bool, TestCaseError> {
+        let before = snapshot(breaker);
+        let Held { permit, grant } = held;
+        let changed = oracle.finish(grant, class, now);
+        finish_with(permit, class, now);
+        if !changed {
+            prop_assert_eq!(
+                snapshot(breaker),
+                before,
+                "stale completion changed breaker state"
+            );
+        }
+        Ok(changed)
+    }
+
+    fn settle_cancel(
+        breaker: &OutageBreaker,
+        oracle: &mut Oracle,
+        held: Held<'_>,
+        now: Instant,
+    ) -> Result<(), TestCaseError> {
+        let before = snapshot(breaker);
+        let Held { permit, grant } = held;
+        let changed = oracle.cancel(grant, now);
+        permit.cancel_at(now);
+        if !changed {
+            prop_assert_eq!(
+                snapshot(breaker),
+                before,
+                "stale cancellation changed breaker state"
+            );
+        }
+        Ok(())
+    }
+
+    fn flush_re_admission<'a>(
+        breaker: &'a OutageBreaker,
+        oracle: &mut Oracle,
+        handles: &mut [Option<Held<'a>>],
+        now: Instant,
+    ) -> Result<(), TestCaseError> {
+        let mut admitted_at = now;
+        match oracle.gate {
+            Gate::Probing { slot } => {
+                let held = handles[slot]
+                    .take()
+                    .ok_or_else(|| TestCaseError::fail("probe gate without a probe permit"))?;
+                prop_assert!(
+                    settle_finish(breaker, oracle, held, Class::Ok, now)?,
+                    "live probe was stale"
+                );
+            }
+            Gate::Cooling { until } => {
+                admitted_at = now.max(until);
+                let (grant, permit) =
+                    enter(breaker, oracle, IMMEDIATE, admitted_at)?.ok_or_else(|| {
+                        TestCaseError::fail("cooling breaker did not admit at deadline")
+                    })?;
+                prop_assert_eq!(grant.kind, Kind::Probe, "re-admission was not a probe");
+                prop_assert!(
+                    settle_finish(
+                        breaker,
+                        oracle,
+                        Held { permit, grant },
+                        Class::Ok,
+                        admitted_at
+                    )?,
+                    "recovery probe was stale"
+                );
+            }
+            Gate::Admitting => {}
+        }
+        prop_assert_eq!(oracle.gate, Gate::Admitting, "breaker did not recover");
+        let (grant, permit) = enter(breaker, oracle, IMMEDIATE, admitted_at)?
+            .ok_or_else(|| TestCaseError::fail("recovered breaker did not admit a request"))?;
+        prop_assert_eq!(
+            grant.kind,
+            Kind::Request,
+            "recovered breaker issued a probe"
+        );
+        prop_assert!(
+            settle_finish(
+                breaker,
+                oracle,
+                Held { permit, grant },
+                Class::Ok,
+                admitted_at
+            )?,
+            "recovered request was stale"
+        );
+        Ok(())
+    }
+
+    fn check_history<'a>(breaker: &'a OutageBreaker, steps: &[Step]) -> Result<(), TestCaseError> {
+        let base = Instant::now();
+        let mut elapsed = 0u64;
+        let mut now = base;
+        let mut oracle = Oracle::new();
+        let mut handles: Vec<Option<Held<'a>>> = (0..SLOTS).map(|_| None).collect();
+
+        for step in steps {
+            match *step {
+                Step::Advance(ms) => {
+                    elapsed = elapsed.saturating_add(ms);
+                    now = base + Duration::from_millis(elapsed);
+                }
+                Step::Request(class) => {
+                    if let Some((grant, permit)) = enter(breaker, &mut oracle, IMMEDIATE, now)? {
+                        prop_assert!(
+                            settle_finish(
+                                breaker,
+                                &mut oracle,
+                                Held { permit, grant },
+                                class,
+                                now
+                            )?,
+                            "fresh request was stale"
+                        );
+                    }
+                }
+                Step::Hold { slot } => {
+                    let slot = slot as usize;
+                    if handles[slot].is_some() {
+                        continue;
+                    }
+                    if let Some((grant, permit)) = enter(breaker, &mut oracle, slot, now)? {
+                        handles[slot] = Some(Held { permit, grant });
+                    }
+                }
+                Step::Finish { slot, class } => {
+                    if let Some(held) = handles[slot as usize].take() {
+                        settle_finish(breaker, &mut oracle, held, class, now)?;
+                    }
+                }
+                Step::Cancel { slot } => {
+                    if let Some(held) = handles[slot as usize].take() {
+                        settle_cancel(breaker, &mut oracle, held, now)?;
+                    }
+                }
+                Step::CancelProbe => {
+                    if let Some(slot) = handles.iter().position(|held| {
+                        held.as_ref()
+                            .is_some_and(|held| held.grant.kind == Kind::Probe)
+                    }) && let Some(held) = handles[slot].take()
+                    {
+                        settle_cancel(breaker, &mut oracle, held, now)?;
+                    }
+                }
+            }
+        }
+
+        flush_re_admission(breaker, &mut oracle, &mut handles, now)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn generated_outage_and_recovery_histories(
+            history in proptest::collection::vec(steps(), 1..64),
+        ) {
+            let breaker = OutageBreaker::default();
+            check_history(&breaker, &history)?;
+        }
     }
 }

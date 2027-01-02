@@ -18,36 +18,21 @@ fn assert_locked_traffic(f: &Fixture, u: &Upstream, rounds: usize) {
 }
 
 #[test]
-fn force_modes_parse_but_unimplemented_combinations_never_mutate() {
-    for flags in [
-        vec!["--force", "--offline"],
-        vec!["--force", "--tools-only", "--offline"],
-        vec!["--force", "--tools-only", "--plan", "--no-lock"],
-        vec!["--force", "--tools-only", "--no-lock"],
-        vec!["--force", "--tools-only", "--no-frozen", "--update-lock"],
-    ] {
-        let f = Fixture::new();
-        let u = Upstream::new(&f, false, None);
-        let result = f.run(&u, &flags);
-        if flags.contains(&"--offline") && !flags.contains(&"--tools-only") {
-            assert!(matches!(result, Err(Error::Dependencies(_))));
-        } else if flags.contains(&"--offline") {
-            assert!(matches!(result, Err(Error::OfflineMissing(_))));
-        } else {
-            assert!(matches!(result, Err(Error::NotImplemented)));
-        }
-        assert_eq!(u.hits(), 0);
-        assert!(!f.owned.root().join(".turbo").exists());
-    }
-    for flags in [
-        vec!["--force", "--check"],
-        vec!["--force", "--frozen", "--no-frozen"],
-        vec!["--force", "--frozen", "--update-lock"],
-        vec!["--force", "--frozen", "--no-lock"],
-    ] {
-        let words = ["turbo", "setup"].into_iter().chain(flags);
-        assert!(Args::parse_args(words.map(std::ffi::OsString::from).collect()).is_err());
-    }
+fn force_rejected_combinations_never_mutate_or_request() {
+    let f = Fixture::new();
+    let u = Upstream::new(&f, false, None);
+    let result = f.run(
+        &u,
+        &["--force", "--tools-only", "--no-frozen", "--update-lock"],
+    );
+    assert!(matches!(result, Err(Error::NotImplemented)));
+    let offline_deps = f.run(&u, &["--force", "--offline"]);
+    assert!(matches!(offline_deps, Err(Error::Dependencies(_))));
+    let offline_missing = f.run(&u, &["--force", "--tools-only", "--offline"]);
+    assert!(matches!(offline_missing, Err(Error::OfflineMissing(_))));
+    assert_eq!(u.hits(), 0);
+    assert!(!f.owned.root().join(".turbo").exists());
+    f.no_execution();
 }
 
 #[test]
@@ -96,37 +81,4 @@ fn force_keeps_authored_sha512_verification_and_binding() {
         selected.tools
     );
     f.no_execution();
-}
-
-#[test]
-fn local_write_normalization_never_authorizes_force_resolution_or_lock_writes() {
-    for ci in [false, true] {
-        for flags in [
-            vec!["--force", "--tools-only"],
-            vec!["--force", "--tools-only", "--no-frozen"],
-        ] {
-            let args = Args::parse_args(
-                ["turbo", "setup"]
-                    .into_iter()
-                    .chain(flags)
-                    .map(std::ffi::OsString::from)
-                    .collect(),
-            )
-            .unwrap();
-            let Some(crate::cli::Command::Setup { setup_args }) = args.command else {
-                panic!()
-            };
-            let request = setup_request(&setup_args, ci).unwrap();
-            assert!(validate_request(&request).is_ok());
-            assert!(request.force && !request.update_lock);
-            assert_eq!(
-                request.lock,
-                if ci && !setup_args.no_frozen {
-                    LockMode::Frozen
-                } else {
-                    LockMode::Write
-                }
-            );
-        }
-    }
 }

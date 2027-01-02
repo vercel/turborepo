@@ -158,7 +158,7 @@ pub(crate) async fn daemon_client(
                         base.color_config,
                         GREY,
                         "{}s",
-                        humantime::format_duration(Duration::from_millis(status.uptime_ms))
+                        turborepo_daemon::format_duration(Duration::from_millis(status.uptime_ms))
                     )
                 );
                 turborepo_stdio::stdoutln!(
@@ -207,9 +207,8 @@ pub(crate) async fn daemon_server(
         tracing::error!("failed to set file logger: {}", e);
     }
 
-    let timeout = go_parse_duration::parse_duration(idle_time)
-        .map_err(|_| DaemonError::InvalidTimeout(idle_time.to_owned()))
-        .map(|d| Duration::from_nanos(d as u64))?;
+    let timeout = turborepo_daemon::parse_duration(idle_time)
+        .ok_or_else(|| DaemonError::InvalidTimeout(idle_time.to_owned()))?;
 
     let exit_signal = Interrupts::ctrl_c().map(|result| {
         if let Err(e) = result {

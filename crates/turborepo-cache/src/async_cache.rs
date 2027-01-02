@@ -37,6 +37,103 @@ enum WorkerRequest {
     Shutdown(oneshot::Sender<Arc<Mutex<UploadMap>>>, oneshot::Sender<()>),
 }
 
+enum WriterStop {
+    ChannelClosed,
+    Shutdown {
+        closing: oneshot::Sender<Arc<Mutex<UploadMap>>>,
+        done: oneshot::Sender<()>,
+    },
+}
+
+async fn drain_workers(workers: &mut FuturesUnordered<tokio::task::JoinHandle<()>>) {
+    while let Some(worker) = workers.next().await {
+        let _ = worker;
+    }
+}
+
+async fn run_write_worker(
+    real_cache: Arc<CacheMultiplexer>,
+    max_workers: usize,
+    mut write_consumer: mpsc::Receiver<WorkerRequest>,
+) {
+    let semaphore = Arc::new(Semaphore::new(max_workers));
+    let mut workers = FuturesUnordered::new();
+    let warnings = Arc::new(AtomicU8::new(0));
+
+    let mut stop = WriterStop::ChannelClosed;
+    while let Some(request) = write_consumer.recv().await {
+        match request {
+            WorkerRequest::WriteRequest(box WriteRequest {
+                snapshot,
+                anchor,
+                key,
+                duration,
+                files,
+                remap,
+                sha,
+                dirty_hash,
+            }) => {
+                let Ok(permit) = semaphore.clone().acquire_owned().await else {
+                    break;
+                };
+                let real_cache = real_cache.clone();
+                let warnings = warnings.clone();
+                let worker_span = tracing::span!(Level::TRACE, "cache worker: cache PUT");
+                workers.push(tokio::spawn(
+                    async move {
+                        if let Err(err) = real_cache
+                            .put_with_remap(
+                                &anchor,
+                                &key,
+                                &files,
+                                &remap,
+                                duration,
+                                sha.as_deref(),
+                                dirty_hash.as_deref(),
+                            )
+                            .await
+                        {
+                            let num_warnings = warnings.load(std::sync::atomic::Ordering::Acquire);
+                            if num_warnings <= WARNING_CUTOFF {
+                                warnings
+                                    .store(num_warnings + 1, std::sync::atomic::Ordering::Release);
+                                turborepo_log::warn(
+                                    turborepo_log::Source::turbo(turborepo_log::Subsystem::Cache),
+                                    format!("{err}"),
+                                )
+                                .emit();
+                            }
+                        }
+                        drop(snapshot);
+                        drop(permit);
+                    }
+                    .instrument(worker_span),
+                ));
+            }
+            WorkerRequest::Flush(callback) => {
+                drain_workers(&mut workers).await;
+                let _ = callback.send(());
+            }
+            WorkerRequest::Shutdown(closing, done) => {
+                stop = WriterStop::Shutdown { closing, done };
+                break;
+            }
+        }
+    }
+    drop(write_consumer);
+
+    match stop {
+        WriterStop::Shutdown { closing, done } => {
+            closing.send(real_cache.requests().unwrap_or_default()).ok();
+            drain_workers(&mut workers).await;
+            done.send(()).ok();
+        }
+        WriterStop::ChannelClosed => {
+            drain_workers(&mut workers).await;
+        }
+    }
+}
+
 impl AsyncCache {
     pub fn new(
         opts: &CacheOpts,
@@ -46,99 +143,19 @@ impl AsyncCache {
     ) -> Result<AsyncCache, CacheError> {
         let max_workers = usize::try_from(opts.workers).unwrap_or(usize::MAX);
         let real_cache = Arc::new(CacheMultiplexer::new(opts, repo_root, remote, run_events)?);
-        let (writer_sender, mut write_consumer) = mpsc::channel(max_workers);
+        Ok(Self::from_multiplexer(real_cache, max_workers))
+    }
 
-        let worker_real_cache = real_cache.clone();
-        tokio::spawn(async move {
-            let semaphore = Arc::new(Semaphore::new(max_workers));
-            let mut workers = FuturesUnordered::new();
-            let real_cache = worker_real_cache;
-            let warnings = Arc::new(AtomicU8::new(0));
-
-            let mut shutdown_callback = None;
-            while let Some(request) = write_consumer.recv().await {
-                match request {
-                    WorkerRequest::WriteRequest(box WriteRequest {
-                        snapshot,
-                        anchor,
-                        key,
-                        duration,
-                        files,
-                        remap,
-                        sha,
-                        dirty_hash,
-                    }) => {
-                        let Ok(permit) = semaphore.clone().acquire_owned().await else {
-                            break;
-                        };
-                        let real_cache = real_cache.clone();
-                        let warnings = warnings.clone();
-                        let worker_span = tracing::span!(Level::TRACE, "cache worker: cache PUT");
-                        workers.push(tokio::spawn(
-                            async move {
-                                if let Err(err) = real_cache
-                                    .put_with_remap(
-                                        &anchor,
-                                        &key,
-                                        &files,
-                                        &remap,
-                                        duration,
-                                        sha.as_deref(),
-                                        dirty_hash.as_deref(),
-                                    )
-                                    .await
-                                {
-                                    let num_warnings =
-                                        warnings.load(std::sync::atomic::Ordering::Acquire);
-                                    if num_warnings <= WARNING_CUTOFF {
-                                        warnings.store(
-                                            num_warnings + 1,
-                                            std::sync::atomic::Ordering::Release,
-                                        );
-                                        turborepo_log::warn(
-                                            turborepo_log::Source::turbo(
-                                                turborepo_log::Subsystem::Cache,
-                                            ),
-                                            format!("{err}"),
-                                        )
-                                        .emit();
-                                    }
-                                }
-                                drop(snapshot);
-                                drop(permit);
-                            }
-                            .instrument(worker_span),
-                        ))
-                    }
-                    WorkerRequest::Flush(callback) => {
-                        while let Some(worker) = workers.next().await {
-                            let _ = worker;
-                        }
-                        drop(callback);
-                    }
-                    WorkerRequest::Shutdown(closing, done) => {
-                        shutdown_callback = Some((closing, done));
-                        break;
-                    }
-                };
-            }
-            drop(write_consumer);
-
-            let shutdown_callback = if let Some((closing, done)) = shutdown_callback {
-                closing.send(real_cache.requests().unwrap_or_default()).ok();
-                Some(done)
-            } else {
-                None
-            };
-
-            while let Some(worker) = workers.next().await {
-                let _ = worker;
-            }
-
-            if let Some(callback) = shutdown_callback {
-                callback.send(()).ok();
-            }
-        });
+    pub(crate) fn from_multiplexer(
+        real_cache: Arc<CacheMultiplexer>,
+        max_workers: usize,
+    ) -> AsyncCache {
+        let (writer_sender, write_consumer) = mpsc::channel(max_workers);
+        tokio::spawn(run_write_worker(
+            real_cache.clone(),
+            max_workers,
+            write_consumer,
+        ));
 
         let (dry_run_sender, mut dry_run_receiver) =
             mpsc::unbounded_channel::<(String, oneshot::Sender<Option<CacheHitMetadata>>)>();
@@ -161,11 +178,11 @@ impl AsyncCache {
             }
         });
 
-        Ok(AsyncCache {
+        AsyncCache {
             real_cache,
             writer_sender,
             dry_run_sender,
-        })
+        }
     }
 
     /// Queues a write. `sha` and `dirty_hash` are the Git state the entry
@@ -316,8 +333,7 @@ impl AsyncCache {
             .send(WorkerRequest::Flush(tx))
             .await
             .map_err(|_| CacheError::CacheShuttingDown)?;
-        rx.await.ok();
-        Ok(())
+        rx.await.map_err(|_| CacheError::CacheShuttingDown)
     }
 
     /// Shut down the cache, waiting for all workers to finish writing.
@@ -346,8 +362,7 @@ impl AsyncCache {
     #[tracing::instrument(skip_all)]
     pub async fn shutdown(&self) -> Result<(), CacheError> {
         let (_, closed_rx) = self.start_shutdown().await?;
-        closed_rx.await.ok();
-        Ok(())
+        closed_rx.await.map_err(|_| CacheError::CacheShuttingDown)
     }
 }
 

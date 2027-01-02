@@ -49,56 +49,8 @@ pub fn underlying_lockfile_manager(repo_root: &AbsoluteSystemPath) -> LockfileFo
 mod tests {
     use tempfile::tempdir;
     use turbopath::AbsoluteSystemPathBuf;
-    use turborepo_package_manager::Family;
-    use turborepo_spanned::Spanned;
 
     use super::*;
-    use crate::{
-        package_json::PackageJson,
-        package_manager::{JsPackageManager, npm},
-    };
-
-    #[test]
-    fn test_nub_detected_only_via_package_manager_field() {
-        let dir = tempdir().unwrap();
-        let repo_root = AbsoluteSystemPathBuf::try_from(dir.path()).unwrap();
-
-        repo_root.join_component(npm::LOCKFILE).create().unwrap();
-        let detected = JsPackageManager::detect_package_manager(&repo_root).unwrap();
-        assert_eq!(detected, JsPackageManager::npm());
-
-        let package_json = PackageJson {
-            package_manager: Some(Spanned::new("nub@0.1.0".to_string())),
-            ..Default::default()
-        };
-        let pm =
-            JsPackageManager::read_or_detect_package_manager(&package_json, &repo_root).unwrap();
-        assert_eq!(pm.family(), Family::Nub);
-    }
-
-    #[test]
-    fn test_native_lockfile_without_field_is_not_nub() {
-        let dir = tempdir().unwrap();
-        let repo_root = AbsoluteSystemPathBuf::try_from(dir.path()).unwrap();
-
-        repo_root
-            .join_component(LOCKFILE)
-            .create_with_contents("lockfileVersion: '9.0'\n")
-            .unwrap();
-        let detected = JsPackageManager::detect_package_manager(&repo_root);
-        assert!(
-            !matches!(detected, Ok(ref pm) if pm.family() == Family::Nub),
-            "a bare nub.lock must not be detected as nub, got {detected:?}"
-        );
-
-        let package_json = PackageJson {
-            package_manager: Some(Spanned::new("nub@0.1.0".to_string())),
-            ..Default::default()
-        };
-        let pm =
-            JsPackageManager::read_or_detect_package_manager(&package_json, &repo_root).unwrap();
-        assert_eq!(pm.family(), Family::Nub);
-    }
 
     #[test]
     fn test_nub_underlying_lockfile_resolution() {

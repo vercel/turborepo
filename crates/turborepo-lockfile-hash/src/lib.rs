@@ -81,7 +81,14 @@ fn canonicalize<T: Owned>(
 
 #[cfg(test)]
 mod tests {
-    use super::hash;
+    use super::{canonical_builder, hash, proto_capnp};
+
+    fn canonical_bytes<'a>(packages: impl ExactSizeIterator<Item = (&'a str, &'a str)>) -> Vec<u8> {
+        let message = canonical_builder(packages).unwrap();
+        let segments = message.get_segments_for_output();
+        assert_eq!(segments.len(), 1);
+        segments[0].to_vec()
+    }
 
     #[test]
     fn preserves_byte_compatible_fingerprints() {
@@ -116,5 +123,44 @@ mod tests {
             .iter()
             .map(|(key, version)| (key.as_str(), version.as_str()));
         assert_eq!(hash(pairs).unwrap(), "4fd770c37194168e");
+    }
+
+    #[test]
+    fn canonical_layout_separates_key_and_version_boundaries() {
+        let ab_c = [("ab", "c")];
+        let a_bc = [("a", "bc")];
+        assert_ne!(
+            hash(ab_c.into_iter()).unwrap(),
+            hash(a_bc.into_iter()).unwrap()
+        );
+        assert_ne!(
+            canonical_bytes(ab_c.into_iter()),
+            canonical_bytes(a_bc.into_iter())
+        );
+
+        let two = [("a", "1"), ("b", "2")];
+        let joined = [("a", "1b2")];
+        assert_ne!(
+            hash(two.into_iter()).unwrap(),
+            hash(joined.into_iter()).unwrap()
+        );
+
+        let message = canonical_builder(two.into_iter()).unwrap();
+        let reader = message
+            .get_root_as_reader::<proto_capnp::lock_file_packages::Reader<'_>>()
+            .unwrap();
+        let decoded: Vec<(&str, &str, bool)> = reader
+            .get_packages()
+            .unwrap()
+            .iter()
+            .map(|pkg| {
+                (
+                    pkg.get_key().unwrap().to_str().unwrap(),
+                    pkg.get_version().unwrap().to_str().unwrap(),
+                    pkg.get_found(),
+                )
+            })
+            .collect();
+        assert_eq!(decoded, [("a", "1", true), ("b", "2", true)]);
     }
 }

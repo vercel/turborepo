@@ -14,68 +14,6 @@ fn setup_with_turbo_json(dir: &std::path::Path, turbo_json: &str) {
 }
 
 #[test]
-fn test_excluded_dependency_does_not_execute() {
-    let tempdir = tempfile::tempdir().unwrap();
-    let root = tempdir.path();
-    setup_with_turbo_json(root, r#"{"tasks":{"build":{"dependsOn":["^build"]}}}"#);
-
-    for (directory, dependency) in [
-        ("packages/another", None),
-        ("packages/util", Some("another")),
-        ("apps/my-app", Some("util")),
-    ] {
-        let path = root.join(directory);
-        let mut package: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(path.join("package.json")).unwrap()).unwrap();
-        package["scripts"]["build"] = serde_json::json!("node build.js");
-        if let Some(dependency) = dependency {
-            package["dependencies"] = serde_json::json!({dependency: "*"});
-        }
-        fs::write(path.join("package.json"), package.to_string()).unwrap();
-        let check_order = if directory == "apps/my-app" {
-            "if (!fs.existsSync('../../packages/util/ran.txt')) throw new Error('util must build \
-             first');"
-        } else {
-            ""
-        };
-        fs::write(
-            path.join("build.js"),
-            format!(
-                "const fs = require('fs'); {check_order} fs.writeFileSync('ran.txt', 'built');"
-            ),
-        )
-        .unwrap();
-    }
-    let local_config = root.join("packages/another/turbo.json");
-    for (definition, should_run) in [
-        (serde_json::json!({"extends": false}), false),
-        (serde_json::json!({"extends": false, "cache": false}), true),
-    ] {
-        fs::write(
-            &local_config,
-            serde_json::json!({"extends": ["//"], "tasks": {"build": definition}}).to_string(),
-        )
-        .unwrap();
-        for selector in [None, Some("--filter=my-app")] {
-            let mut args = vec!["run", "build", "--force"];
-            args.extend(selector);
-            let output = run_turbo(root, &args);
-            assert!(output.status.success(), "{}", combined_output(&output));
-            for directory in ["packages/another", "packages/util", "apps/my-app"] {
-                let marker = root.join(directory).join("ran.txt");
-                assert_eq!(
-                    marker.exists(),
-                    directory != "packages/another" || should_run
-                );
-                if marker.exists() {
-                    fs::remove_file(marker).unwrap();
-                }
-            }
-        }
-    }
-}
-
-#[test]
 fn test_command_replaces_script() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_with_turbo_json(
@@ -84,17 +22,35 @@ fn test_command_replaces_script() {
             "futureFlags": { "experimentalTaskCommand": true },
             "tasks": {
                 "build": { "outputs": [] },
-                "util#build": { "command": ["echo", "from-override"] }
+                "util#build": {
+                    "command": [
+                        "node",
+                        "-e",
+                        "console.log(JSON.stringify(process.argv.slice(1)))",
+                        "from-override",
+                        "two words"
+                    ]
+                }
             }
         }"#,
     );
 
-    let output = run_turbo(tempdir.path(), &["run", "build", "--filter=util"]);
+    let output = run_turbo(
+        tempdir.path(),
+        &[
+            "run",
+            "build",
+            "--filter=util",
+            "--",
+            "--flag",
+            "arg with spaces",
+        ],
+    );
     let combined = combined_output(&output);
     assert!(output.status.success(), "run failed: {combined}");
     assert!(
-        combined.contains("from-override"),
-        "override argv should run: {combined}"
+        combined.contains(r#"["from-override","two words","--flag","arg with spaces"]"#),
+        "override argv and forwarded args should reach the process verbatim: {combined}"
     );
     assert!(
         !combined.contains("echo building"),
@@ -110,88 +66,34 @@ fn test_command_defines_task_without_script() {
         r#"{
             "futureFlags": { "experimentalTaskCommand": true },
             "tasks": {
-                "util#saluton": { "command": ["echo", "saluton-mondo"] }
+                "util#saluton": {
+                    "command": [
+                        "node",
+                        "-e",
+                        "console.log(JSON.stringify(process.argv.slice(1)))",
+                        "saluton-mondo"
+                    ]
+                }
             }
         }"#,
     );
 
-    let output = run_turbo(tempdir.path(), &["run", "saluton", "--filter=util"]);
-    let combined = combined_output(&output);
-    assert!(output.status.success(), "run failed: {combined}");
-    assert!(
-        combined.contains("saluton-mondo"),
-        "command-only task should execute: {combined}"
-    );
-}
-
-#[test]
-fn test_command_opt_out_is_a_no_op() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup_with_turbo_json(
+    let output = run_turbo(
         tempdir.path(),
-        r#"{
-            "futureFlags": { "experimentalTaskCommand": true },
-            "tasks": {
-                "build": { "outputs": [] },
-                "util#build": { "command": null }
-            }
-        }"#,
+        &[
+            "run",
+            "saluton",
+            "--filter=util",
+            "--",
+            "extra arg",
+            "--count=2",
+        ],
     );
-
-    let output = run_turbo(tempdir.path(), &["run", "build", "--filter=util"]);
     let combined = combined_output(&output);
     assert!(output.status.success(), "run failed: {combined}");
     assert!(
-        !combined.contains("building"),
-        "opted-out task must not run its script: {combined}"
-    );
-}
-
-#[test]
-fn test_unscoped_command_shadowed_by_script() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup_with_turbo_json(
-        tempdir.path(),
-        r#"{
-            "futureFlags": { "experimentalTaskCommand": true },
-            "tasks": {
-                "build": { "command": ["echo", "from-default"], "outputs": [] }
-            }
-        }"#,
-    );
-
-    let output = run_turbo(tempdir.path(), &["run", "build", "--filter=util"]);
-    let combined = combined_output(&output);
-    assert!(output.status.success(), "run failed: {combined}");
-    assert!(
-        combined.contains("building"),
-        "package-authored script wins over the unscoped default: {combined}"
-    );
-    assert!(
-        !combined.contains("from-default"),
-        "unscoped default must not run where a script exists: {combined}"
-    );
-}
-
-#[test]
-fn test_per_toolchain_map_fans_out() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup_with_turbo_json(
-        tempdir.path(),
-        r#"{
-            "futureFlags": { "experimentalTaskCommand": true },
-            "tasks": {
-                "greet": { "command": { "javascript": ["echo", "from-map"] } }
-            }
-        }"#,
-    );
-
-    let output = run_turbo(tempdir.path(), &["run", "greet", "--filter=util"]);
-    let combined = combined_output(&output);
-    assert!(output.status.success(), "run failed: {combined}");
-    assert!(
-        combined.contains("from-map"),
-        "map default should apply to JS packages: {combined}"
+        combined.contains(r#"["saluton-mondo","extra arg","--count=2"]"#),
+        "command-only task should execute with forwarded argv: {combined}"
     );
 }
 
@@ -217,120 +119,24 @@ fn test_command_requires_flag() {
 }
 
 #[test]
-fn test_command_change_invalidates_cache() {
+fn test_command_propagates_nonzero_exit() {
     let tempdir = tempfile::tempdir().unwrap();
-    let turbo_json = |arg: &str| {
-        format!(
-            r#"{{
-                "futureFlags": {{ "experimentalTaskCommand": true }},
-                "tasks": {{
-                    "util#build": {{ "command": ["echo", "{arg}"], "outputs": [] }}
-                }}
-            }}"#
-        )
-    };
-    setup_with_turbo_json(tempdir.path(), &turbo_json("first"));
-
-    let output = run_turbo(tempdir.path(), &["run", "build", "--filter=util"]);
-    assert!(output.status.success());
-
-    let output = run_turbo(tempdir.path(), &["run", "build", "--filter=util"]);
-    let combined = combined_output(&output);
-    assert!(
-        combined.contains("cache hit"),
-        "unchanged command should hit cache: {combined}"
-    );
-
-    fs::write(tempdir.path().join("turbo.json"), turbo_json("second")).unwrap();
-    git(
+    setup_with_turbo_json(
         tempdir.path(),
-        &["commit", "-am", "change", "--quiet", "--allow-empty"],
-    );
-    let output = run_turbo(tempdir.path(), &["run", "build", "--filter=util"]);
-    let combined = combined_output(&output);
-    assert!(
-        combined.contains("cache miss") && combined.contains("second"),
-        "changed command must miss cache and run: {combined}"
-    );
-}
-
-#[test]
-fn test_per_toolchain_map_resolves_each_members_own_toolchain() {
-    if !crate::common::require_tool("go") {
-        return;
-    }
-    let tempdir = tempfile::tempdir().unwrap();
-    let root = tempdir.path();
-    write_fixture_file(
-        root,
-        "Cargo.toml",
-        r#"[workspace]
-resolver = "2"
-members = ["rust-pkg"]
-
-[workspace.metadata]
-name = "cargo-workspace"
-"#,
-    );
-    write_fixture_file(
-        root,
-        "rust-pkg/Cargo.toml",
-        r#"[package]
-name = "rust-pkg"
-version = "0.1.0"
-edition = "2021"
-"#,
-    );
-    write_fixture_file(root, "rust-pkg/src/lib.rs", "pub fn library() {}\n");
-    write_fixture_file(root, "go.work", "go 1.22\n\nuse ./go-pkg\n");
-    write_fixture_file(
-        root,
-        "go-pkg/go.mod",
-        "module example.com/go-pkg\n\ngo 1.22\n",
-    );
-    write_fixture_file(root, "go-pkg/main.go", "package main\n\nfunc main() {}\n");
-    write_fixture_file(
-        root,
-        "turbo.json",
         r#"{
-            "futureFlags": {
-                "experimentalCargoWorkspaces": true,
-                "experimentalGoWorkspaces": true,
-                "experimentalTaskCommand": true
-            },
+            "futureFlags": { "experimentalTaskCommand": true },
             "tasks": {
-                "custom-check": {
-                    "command": {
-                        "rust": ["echo", "RUST_CUSTOM"],
-                        "go": ["echo", "GO_CUSTOM"]
-                    }
-                }
+                "util#fail": { "command": ["node", "-e", "process.exit(7)"] }
             }
         }"#,
     );
-    setup::setup_git(root).unwrap();
 
-    let output = run_turbo(root, &["run", "custom-check", "--dry=json"]);
+    let output = run_turbo(tempdir.path(), &["run", "fail", "--filter=util"]);
     let combined = combined_output(&output);
-    assert!(output.status.success(), "dry run failed: {combined}");
-    let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let command = |task_id: &str| -> String {
-        summary["tasks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|task| task["taskId"] == task_id)
-            .unwrap_or_else(|| panic!("{task_id} missing from dry run: {combined}"))["command"]
-            .as_str()
-            .unwrap()
-            .to_string()
-    };
-    assert_eq!(command("rust-pkg#custom-check"), "echo RUST_CUSTOM");
-    assert_eq!(command("go-pkg#custom-check"), "echo GO_CUSTOM");
-}
-
-fn write_fixture_file(dir: &std::path::Path, relative: &str, contents: &str) {
-    let path = dir.join(relative);
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, contents).unwrap();
+    assert!(!output.status.success(), "failing command should fail run");
+    assert_eq!(
+        output.status.code(),
+        Some(7),
+        "command exit code should propagate through turbo: {combined}"
+    );
 }

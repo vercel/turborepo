@@ -736,10 +736,18 @@ impl<'a> RunSummary<'a> {
         pkg_dep_graph: &PackageGraph,
         ui: ColorConfig,
     ) -> Result<(), Error> {
-        self.normalize();
-
         let stdout = turborepo_stdio::stdout();
         let mut out = io::BufWriter::with_capacity(TEXT_OUTPUT_BUFFER_BYTES, stdout.lock());
+        self.format_text(&mut out, pkg_dep_graph, ui)
+    }
+
+    fn format_text(
+        &mut self,
+        mut out: impl Write,
+        pkg_dep_graph: &PackageGraph,
+        ui: ColorConfig,
+    ) -> Result<(), Error> {
+        self.normalize();
 
         if self.monorepo {
             writeln!(out, "\n{}", color!(ui, BOLD_CYAN, "Packages in Scope")).map_err(
@@ -1895,5 +1903,878 @@ mod tests {
             escape_dry_run_text("echo ok\n\t\x1b[31m::stop-commands::token"),
             "echo ok\\n\\t\\u{1b}[31m:\\:stop-commands:\\:token"
         );
+    }
+
+    fn task_with(
+        package: &'static str,
+        task: &'static str,
+        cache: TaskCacheSummary,
+        dependencies: Vec<TaskId<'static>>,
+        dependents: Vec<TaskId<'static>>,
+        execution: Option<crate::task::TaskExecutionSummary>,
+    ) -> TaskSummary {
+        let mut summary = task_summary();
+        summary.task_id = TaskId::new(package, task);
+        summary.task = task.to_string();
+        summary.package = package.to_string();
+        summary.shared.cache = cache;
+        summary.shared.dependencies = dependencies;
+        summary.shared.dependents = dependents;
+        summary.shared.execution = execution;
+        summary.shared.directory = Some(format!("packages/{package}"));
+        summary
+    }
+
+    #[test]
+    fn run_summary_json_distinguishes_absent_null_and_empty_fields() {
+        let app = PackageName::from("app");
+        let lib = PackageName::from("lib");
+        let start = Local::now();
+        let end = start + chrono::Duration::milliseconds(25);
+        let env_list = vec!["SOME_ENV_VAR".to_string()];
+        let empty_env: Vec<String> = Vec::new();
+        let engines = BTreeMap::from([("node", ">=18")]);
+
+        for monorepo in [true, false] {
+            for dry_json in [true, false] {
+                for empty_scope in [true, false] {
+                    let mut summary = single_package_summary(&app);
+                    summary.monorepo = monorepo;
+                    summary.run_type = if dry_json {
+                        RunType::DryJson
+                    } else {
+                        RunType::Real
+                    };
+                    summary.packages = if empty_scope {
+                        Vec::new()
+                    } else {
+                        vec![&app, &lib]
+                    };
+                    summary.tasks = if empty_scope {
+                        Vec::new()
+                    } else {
+                        vec![
+                            task_with(
+                                "app",
+                                "test",
+                                TaskCacheSummary::cache_miss(),
+                                vec![TaskId::new("app", "build")],
+                                Vec::new(),
+                                None,
+                            ),
+                            task_with(
+                                "app",
+                                "build",
+                                TaskCacheSummary::cache_miss(),
+                                Vec::new(),
+                                vec![TaskId::new("app", "test")],
+                                None,
+                            ),
+                        ]
+                    };
+                    summary.execution = Some(ExecutionSummary::new(
+                        "turbo run build".to_string(),
+                        SummaryState {
+                            attempted: usize::from(!empty_scope) * 2,
+                            success: usize::from(!empty_scope) * 2,
+                            cached: 0,
+                            failed: 0,
+                            tasks: Vec::new(),
+                        },
+                        None,
+                        0,
+                        start,
+                        end,
+                    ));
+                    summary.global_hash_summary = GlobalHashSummary {
+                        root_key: "root-key",
+                        files: BTreeMap::new(),
+                        hash_of_external_dependencies: "",
+                        hash_of_internal_dependencies: "",
+                        environment_variables: GlobalEnvVarSummary {
+                            specified: GlobalEnvConfiguration {
+                                env: if empty_scope { &empty_env } else { &env_list },
+                                pass_through_env: if empty_scope { None } else { Some(&empty_env) },
+                            },
+                            configured: if empty_scope { None } else { Some(Vec::new()) },
+                            inferred: if empty_scope { None } else { Some(Vec::new()) },
+                            pass_through: if empty_scope { None } else { Some(Vec::new()) },
+                        },
+                        engines: (!empty_scope).then(|| engines.clone()),
+                    };
+
+                    let rendered = summary.format_json().unwrap();
+                    let json: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+                    let obj = json.as_object().unwrap();
+
+                    assert_eq!(obj.get("monorepo"), Some(&json!(monorepo)));
+                    assert_eq!(obj.contains_key("execution"), !dry_json);
+                    assert_eq!(obj.contains_key("packages"), monorepo);
+                    if monorepo {
+                        let expected_pkgs = if empty_scope {
+                            json!([])
+                        } else {
+                            json!(["app", "lib"])
+                        };
+                        assert_eq!(obj.get("packages"), Some(&expected_pkgs));
+                    }
+
+                    let tasks = obj["tasks"].as_array().unwrap();
+                    if empty_scope {
+                        assert!(tasks.is_empty());
+                    } else if monorepo {
+                        let ids: Vec<_> = tasks
+                            .iter()
+                            .map(|t| t["taskId"].as_str().unwrap())
+                            .collect();
+                        assert_eq!(ids, vec!["app#build", "app#test"]);
+                        assert!(tasks[0].get("package").is_some());
+                        assert!(tasks[0].get("directory").is_some());
+                    } else {
+                        let ids: Vec<_> = tasks
+                            .iter()
+                            .map(|t| t["taskId"].as_str().unwrap())
+                            .collect();
+                        assert_eq!(ids, vec!["build", "test"]);
+                        assert!(tasks[0].get("package").is_none());
+                        assert!(tasks[0].get("directory").is_none());
+                        assert_eq!(tasks[0]["dependents"], json!(["test"]));
+                        assert_eq!(tasks[1]["dependencies"], json!(["build"]));
+                    }
+
+                    let global = obj["globalCacheInputs"].as_object().unwrap();
+                    assert_eq!(global.get("files"), Some(&json!({})));
+                    assert_eq!(global.get("hashOfExternalDependencies"), Some(&json!("")));
+                    assert_eq!(global.get("hashOfInternalDependencies"), Some(&json!("")));
+                    assert_eq!(
+                        global.get("engines"),
+                        Some(&if empty_scope {
+                            json!(null)
+                        } else {
+                            json!({ "node": ">=18" })
+                        })
+                    );
+                    let global_env = global["environmentVariables"].as_object().unwrap();
+                    let specified = global_env["specified"].as_object().unwrap();
+                    if empty_scope {
+                        assert_eq!(specified.get("env"), Some(&json!([])));
+                        assert_eq!(specified.get("passThroughEnv"), Some(&json!(null)));
+                        assert_eq!(global_env.get("configured"), Some(&json!(null)));
+                        assert_eq!(global_env.get("inferred"), Some(&json!(null)));
+                        assert_eq!(global_env.get("passthrough"), Some(&json!(null)));
+                    } else {
+                        assert_eq!(specified.get("env"), Some(&json!(["SOME_ENV_VAR"])));
+                        assert_eq!(specified.get("passThroughEnv"), Some(&json!([])));
+                        assert_eq!(global_env.get("configured"), Some(&json!([])));
+                        assert_eq!(global_env.get("inferred"), Some(&json!([])));
+                        assert_eq!(global_env.get("passthrough"), Some(&json!([])));
+                    }
+
+                    assert_eq!(
+                        obj["scm"],
+                        json!({ "type": "git", "sha": null, "branch": null })
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn run_report_and_summary_keep_stable_task_ids_across_permutations() {
+        let app = PackageName::from("app");
+        let lib = PackageName::from("lib");
+        let root = PackageName::Root;
+        let canonical = [
+            task_with(
+                "//",
+                "build",
+                TaskCacheSummary::cache_miss(),
+                vec![TaskId::new("lib", "build"), TaskId::new("app", "build")],
+                Vec::new(),
+                None,
+            ),
+            task_with(
+                "app",
+                "build",
+                TaskCacheSummary::cache_miss(),
+                vec![TaskId::new("lib", "build")],
+                vec![TaskId::new("app", "test"), TaskId::new("//", "build")],
+                None,
+            ),
+            task_with(
+                "app",
+                "test",
+                TaskCacheSummary::cache_miss(),
+                vec![TaskId::new("app", "build")],
+                Vec::new(),
+                None,
+            ),
+            task_with(
+                "lib",
+                "build",
+                TaskCacheSummary::cache_miss(),
+                Vec::new(),
+                vec![TaskId::new("app", "build"), TaskId::new("//", "build")],
+                None,
+            ),
+        ];
+
+        let expected_ids = ["//#build", "app#build", "app#test", "lib#build"];
+        let mut baseline_json = None;
+
+        for perm in (0..canonical.len()).permutations(canonical.len()) {
+            let mut summary = single_package_summary(&app);
+            summary.monorepo = true;
+            summary.run_type = RunType::DryJson;
+            summary.packages = vec![&root, &app, &lib];
+            summary.tasks = perm.into_iter().map(|i| canonical[i].clone()).collect();
+
+            let report = RunReport::from_summary(&summary);
+            let report_ids: Vec<String> = report
+                .tasks()
+                .iter()
+                .map(|t| t.task_id.to_string())
+                .collect();
+            assert_eq!(report_ids, expected_ids);
+            for id in expected_ids {
+                assert!(report.task(id).is_some(), "expected report task `{id}`");
+            }
+            assert!(report.task("build").is_none());
+            assert!(report.task("missing#build").is_none());
+
+            let rendered: serde_json::Value =
+                serde_json::from_str(&summary.format_json().unwrap()).unwrap();
+            let tasks = rendered["tasks"].as_array().unwrap();
+            let json_ids: Vec<_> = tasks
+                .iter()
+                .map(|t| t["taskId"].as_str().unwrap())
+                .collect();
+            assert_eq!(json_ids, expected_ids);
+            assert_eq!(tasks[0]["dependencies"], json!(["app#build", "lib#build"]));
+            assert_eq!(tasks[1]["dependents"], json!(["//#build", "app#test"]));
+            assert_eq!(tasks[3]["dependents"], json!(["//#build", "app#build"]));
+
+            if let Some(expected) = &baseline_json {
+                assert_eq!(&rendered["tasks"], expected);
+            } else {
+                baseline_json = Some(rendered["tasks"].clone());
+            }
+        }
+    }
+
+    #[test]
+    fn run_report_projects_execution_counts_and_cache_statuses() {
+        use turborepo_log::{CacheOutcome, CacheSource};
+
+        let app = PackageName::from("app");
+        let lib = PackageName::from("lib");
+        let start = Local::now();
+        let end = start + chrono::Duration::milliseconds(40);
+        let local_hit = || {
+            TaskCacheSummary::from(Some(HashTrackerCacheHitMetadata {
+                local: true,
+                remote: false,
+                time_saved: 12,
+                sha: None,
+                dirty_hash: None,
+            }))
+        };
+        let remote_hit = || {
+            TaskCacheSummary::from(Some(HashTrackerCacheHitMetadata {
+                local: false,
+                remote: true,
+                time_saved: 34,
+                sha: Some("deadbeef".into()),
+                dirty_hash: None,
+            }))
+        };
+
+        let mut dry = single_package_summary(&app);
+        dry.monorepo = true;
+        dry.run_type = RunType::DryJson;
+        dry.packages = vec![&app, &lib];
+        dry.execution = Some(ExecutionSummary::new(
+            "turbo run build --dry=json".to_string(),
+            SummaryState::default(),
+            None,
+            0,
+            start,
+            end,
+        ));
+        dry.tasks = vec![
+            task_with("lib", "build", remote_hit(), Vec::new(), Vec::new(), None),
+            task_with(
+                "app",
+                "test",
+                TaskCacheSummary::cache_miss(),
+                Vec::new(),
+                Vec::new(),
+                None,
+            ),
+            task_with("app", "build", local_hit(), Vec::new(), Vec::new(), None),
+        ];
+
+        let dry_report = RunReport::from_summary(&dry);
+        assert_eq!(dry_report.exit_code(), 0);
+        assert_eq!(dry_report.attempted(), 0);
+        assert_eq!(dry_report.cached(), 0);
+        assert_eq!(dry_report.success(), 0);
+        assert_eq!(dry_report.failed(), 0);
+        assert!(!dry_report.full_turbo());
+        assert_eq!(dry_report.packages(), &[app.clone(), lib.clone()]);
+        assert_eq!(dry_report.tasks().len(), 3);
+        for task in dry_report.tasks() {
+            assert!(task.shared.execution.is_none());
+        }
+        let app_build = dry_report.task("app#build").unwrap();
+        assert_eq!(app_build.shared.cache.status(), CacheOutcome::Hit);
+        assert_eq!(app_build.shared.cache.source(), Some(CacheSource::Local));
+        assert!(app_build.shared.cache.local && !app_build.shared.cache.remote);
+        let lib_build = dry_report.task("lib#build").unwrap();
+        assert_eq!(lib_build.shared.cache.status(), CacheOutcome::Hit);
+        assert_eq!(lib_build.shared.cache.source(), Some(CacheSource::Remote));
+        assert!(!lib_build.shared.cache.local && lib_build.shared.cache.remote);
+        let app_test = dry_report.task("app#test").unwrap();
+        assert_eq!(app_test.shared.cache.status(), CacheOutcome::Miss);
+        assert_eq!(app_test.shared.cache.source(), None);
+        assert!(!app_test.shared.cache.local && !app_test.shared.cache.remote);
+
+        let mut mixed = single_package_summary(&app);
+        mixed.monorepo = true;
+        mixed.run_type = RunType::Real;
+        mixed.packages = vec![&app, &lib];
+        mixed.execution = Some(ExecutionSummary::new(
+            "turbo run build".to_string(),
+            SummaryState {
+                attempted: 6,
+                success: 1,
+                cached: 2,
+                failed: 2,
+                tasks: Vec::new(),
+            },
+            None,
+            1,
+            start,
+            end,
+        ));
+        mixed.tasks = vec![
+            task_with(
+                "app",
+                "build",
+                TaskCacheSummary::cache_miss(),
+                Vec::new(),
+                Vec::new(),
+                Some(crate::task::TaskExecutionSummary {
+                    start_time: 10,
+                    end_time: 20,
+                    error: None,
+                    exit_code: Some(0),
+                }),
+            ),
+            task_with(
+                "app",
+                "lint",
+                local_hit(),
+                Vec::new(),
+                Vec::new(),
+                Some(crate::task::TaskExecutionSummary {
+                    start_time: 10,
+                    end_time: 12,
+                    error: None,
+                    exit_code: Some(0),
+                }),
+            ),
+            task_with(
+                "lib",
+                "build",
+                remote_hit(),
+                Vec::new(),
+                Vec::new(),
+                Some(crate::task::TaskExecutionSummary {
+                    start_time: 10,
+                    end_time: 15,
+                    error: None,
+                    exit_code: Some(0),
+                }),
+            ),
+            task_with(
+                "app",
+                "test",
+                TaskCacheSummary::cache_miss(),
+                Vec::new(),
+                Vec::new(),
+                Some(crate::task::TaskExecutionSummary {
+                    start_time: 20,
+                    end_time: 30,
+                    error: Some("command exited with 1".into()),
+                    exit_code: Some(1),
+                }),
+            ),
+            task_with(
+                "lib",
+                "test",
+                TaskCacheSummary::cache_miss(),
+                Vec::new(),
+                Vec::new(),
+                Some(crate::task::TaskExecutionSummary {
+                    start_time: 20,
+                    end_time: 21,
+                    error: Some("spawn failed".into()),
+                    exit_code: None,
+                }),
+            ),
+        ];
+
+        let mixed_report = RunReport::from_summary(&mixed);
+        assert_eq!(mixed_report.exit_code(), 1);
+        assert_eq!(mixed_report.attempted(), 6);
+        assert_eq!(mixed_report.success(), 1);
+        assert_eq!(mixed_report.cached(), 2);
+        assert_eq!(mixed_report.failed(), 2);
+        assert!(!mixed_report.full_turbo());
+        assert!(
+            !mixed_report
+                .task("app#build")
+                .unwrap()
+                .shared
+                .execution
+                .as_ref()
+                .unwrap()
+                .is_failure()
+        );
+        assert!(
+            mixed_report
+                .task("app#test")
+                .unwrap()
+                .shared
+                .execution
+                .as_ref()
+                .unwrap()
+                .is_failure()
+        );
+        assert!(
+            mixed_report
+                .task("lib#test")
+                .unwrap()
+                .shared
+                .execution
+                .as_ref()
+                .unwrap()
+                .is_failure()
+        );
+        let mixed_json: serde_json::Value =
+            serde_json::from_str(&mixed.format_json().unwrap()).unwrap();
+        assert_eq!(mixed_json["execution"]["attempted"], 6);
+        assert_eq!(mixed_json["execution"]["success"], 1);
+        assert_eq!(mixed_json["execution"]["cached"], 2);
+        assert_eq!(mixed_json["execution"]["failed"], 2);
+        assert_eq!(mixed_json["execution"]["exitCode"], 1);
+
+        let mut full_turbo = single_package_summary(&app);
+        full_turbo.execution = Some(ExecutionSummary::new(
+            "turbo run build".to_string(),
+            SummaryState {
+                attempted: 2,
+                success: 0,
+                cached: 2,
+                failed: 0,
+                tasks: Vec::new(),
+            },
+            None,
+            0,
+            start,
+            end,
+        ));
+        let full_turbo_report = RunReport::from_summary(&full_turbo);
+        assert!(full_turbo_report.full_turbo());
+        assert_eq!(full_turbo_report.attempted(), 2);
+        assert_eq!(full_turbo_report.cached(), 2);
+
+        let mut empty = single_package_summary(&app);
+        empty.packages.clear();
+        empty.tasks.clear();
+        empty.execution = None;
+        let empty_report = RunReport::from_summary(&empty);
+        assert_eq!(empty_report.exit_code(), 0);
+        assert_eq!(empty_report.attempted(), 0);
+        assert_eq!(empty_report.cached(), 0);
+        assert_eq!(empty_report.success(), 0);
+        assert_eq!(empty_report.failed(), 0);
+        assert!(!empty_report.full_turbo());
+        assert!(empty_report.packages().is_empty());
+        assert!(empty_report.tasks().is_empty());
+    }
+
+    async fn two_package_graph(root: &AbsoluteSystemPath) -> PackageGraph {
+        use turborepo_repository::{
+            discovery::{DiscoveryResponse, WorkspaceData},
+            package_json::PackageJson,
+            package_manager::JsPackageManager,
+        };
+
+        let app_manifest = root.join_components(&["apps", "my-app", "package.json"]);
+        let util_manifest = root.join_components(&["packages", "util", "package.json"]);
+        let response = DiscoveryResponse {
+            package_manager: JsPackageManager::npm(),
+            workspaces: [app_manifest.clone(), util_manifest.clone()]
+                .into_iter()
+                .map(|path| WorkspaceData::new(path, None).unwrap())
+                .collect(),
+        };
+        let manifests = HashMap::from([
+            (
+                app_manifest,
+                PackageJson::from_value(json!({
+                    "name": "my-app", "scripts": { "build": "echo app" }
+                }))
+                .unwrap(),
+            ),
+            (
+                util_manifest,
+                PackageJson::from_value(json!({
+                    "name": "util", "scripts": { "build": "echo util" }
+                }))
+                .unwrap(),
+            ),
+        ]);
+        turborepo_javascript::graph_builder(root, PackageJson::default())
+            .with_package_discovery(move || {
+                let response = response.clone();
+                async move { Ok(response) }
+            })
+            .with_package_json_loader(move |path: &AbsoluteSystemPath| {
+                manifests.get(path).cloned().ok_or_else(|| {
+                    turborepo_repository::package_json::Error::Io {
+                        operation: "manifest_loader",
+                        source: io::Error::new(io::ErrorKind::NotFound, "missing"),
+                    }
+                })
+            })
+            .without_external_dependencies()
+            .build()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn dry_run_text_renders_monorepo_and_single_package_sections() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+        let graph = two_package_graph(&root).await;
+
+        let root_pkg = PackageName::Root;
+        let my_app = PackageName::from("my-app");
+        let util = PackageName::from("util");
+        let global_env = vec!["SOME_ENV_VAR".to_string()];
+
+        let mut deferred_task = task_with(
+            "my-app",
+            "build",
+            TaskCacheSummary::cache_miss(),
+            vec![TaskId::new("util", "build")],
+            Vec::new(),
+            None,
+        );
+        deferred_task.shared.hash = None;
+        deferred_task.shared.hash_reason =
+            Some("Deferred because JIT hashing mode was used.".into());
+        deferred_task.shared.command = "echo ::error::forged && echo ##[stop-commands]token".into();
+        deferred_task.shared.directory = Some("apps/my-app".into());
+
+        let mut util_task = task_with(
+            "util",
+            "build",
+            TaskCacheSummary::from(Some(HashTrackerCacheHitMetadata {
+                local: true,
+                remote: false,
+                time_saved: 5,
+                sha: None,
+                dirty_hash: None,
+            })),
+            Vec::new(),
+            vec![TaskId::new("my-app", "build")],
+            None,
+        );
+        util_task.shared.directory = Some("packages/util".into());
+        util_task.shared.environment_variables.specified.env = vec!["NODE_ENV".into()];
+
+        let mut monorepo = single_package_summary(&my_app);
+        monorepo.monorepo = true;
+        monorepo.run_type = RunType::DryText;
+        monorepo.packages = vec![&root_pkg, &my_app, &util];
+        monorepo.tasks = vec![util_task.clone(), deferred_task.clone()];
+        monorepo
+            .global_hash_summary
+            .environment_variables
+            .specified
+            .env = &global_env;
+
+        let mut mono_buf = Vec::new();
+        monorepo
+            .format_text(&mut mono_buf, &graph, ColorConfig::new(true))
+            .unwrap();
+        let mono_text = String::from_utf8(mono_buf).unwrap();
+
+        assert!(mono_text.contains("Packages in Scope"));
+        assert!(mono_text.contains("my-app"));
+        assert!(mono_text.contains("util"));
+        assert!(!mono_text.contains("//"));
+        assert!(mono_text.contains("Global Hash Inputs"));
+        assert!(mono_text.contains("Global Env Vars"));
+        assert!(mono_text.contains("SOME_ENV_VAR"));
+        assert!(mono_text.contains("Tasks to Run"));
+        assert!(mono_text.contains("my-app#build"));
+        assert!(mono_text.contains("Deferred because JIT hashing mode was used."));
+        assert!(mono_text.contains(":\\:error:\\:forged"));
+        assert!(mono_text.contains("##\\[stop-commands]token"));
+        assert!(!mono_text.contains("::error::forged"));
+        assert!(!mono_text.contains("##["));
+        assert!(mono_text.contains("util#build"));
+        assert!(mono_text.contains("Cached (Local)"));
+        assert!(mono_text.contains("Env Vars"));
+        assert!(mono_text.contains("NODE_ENV"));
+        assert!(!mono_text.contains("Environment Variables"));
+
+        let mut single = single_package_summary(&my_app);
+        single.monorepo = false;
+        single.run_type = RunType::DryText;
+        single.tasks = vec![task_with(
+            "//",
+            "test",
+            TaskCacheSummary::cache_miss(),
+            vec![TaskId::new("//", "build")],
+            Vec::new(),
+            None,
+        )];
+
+        let mut single_buf = Vec::new();
+        single
+            .format_text(&mut single_buf, &graph, ColorConfig::new(true))
+            .unwrap();
+        let single_text = String::from_utf8(single_buf).unwrap();
+
+        assert!(!single_text.contains("Packages in Scope"));
+        assert!(!single_text.contains("  Package"));
+        assert!(!single_text.contains("  Directory"));
+        assert!(single_text.contains("Global Hash Inputs"));
+        assert!(single_text.contains("Tasks to Run"));
+        assert!(single_text.contains("  Task"));
+        assert!(single_text.contains("  Dependencies"));
+        assert!(single_text.contains("build"));
+        assert!(!single_text.contains("//#build"));
+        assert!(!single_text.contains("Environment Variables"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_tracker_to_summary_builds_typed_report_and_wire_json() {
+        use turborepo_log::{CacheOutcome, CacheSource};
+        use turborepo_types::HashTrackerDetailedMap;
+
+        struct StaticEngine(HashMap<TaskId<'static>, TaskDefinition>);
+
+        impl EngineInfo for StaticEngine {
+            type TaskIter<'a> = std::iter::Empty<&'a TaskId<'static>>;
+
+            fn task_definition(&self, task_id: &TaskId<'static>) -> Option<&TaskDefinition> {
+                self.0.get(task_id)
+            }
+
+            fn dependencies(&self, _task_id: &TaskId<'static>) -> Option<Self::TaskIter<'_>> {
+                Some(std::iter::empty())
+            }
+
+            fn dependents(&self, _task_id: &TaskId<'static>) -> Option<Self::TaskIter<'_>> {
+                Some(std::iter::empty())
+            }
+        }
+
+        struct StaticHashes(HashMap<String, Option<HashTrackerCacheHitMetadata>>);
+
+        impl HashTrackerInfo for StaticHashes {
+            fn hash(&self, task_id: &TaskId) -> Option<Arc<str>> {
+                Some(Arc::from(format!("hash-{}", task_id.package())))
+            }
+
+            fn env_vars(&self, _task_id: &TaskId) -> Option<HashTrackerDetailedMap> {
+                Some(HashTrackerDetailedMap::default())
+            }
+
+            fn cache_status(&self, task_id: &TaskId) -> Option<HashTrackerCacheHitMetadata> {
+                self.0.get(&task_id.to_string()).cloned().flatten()
+            }
+
+            fn expanded_outputs(
+                &self,
+                _task_id: &TaskId,
+            ) -> Option<Vec<turbopath::AnchoredSystemPathBuf>> {
+                None
+            }
+
+            fn framework(&self, _task_id: &TaskId) -> Option<String> {
+                None
+            }
+
+            fn expanded_inputs(
+                &self,
+                _task_id: &TaskId,
+            ) -> Option<Vec<(turbopath::RelativeUnixPathBuf, String)>> {
+                Some(Vec::new())
+            }
+        }
+
+        let tempdir = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+        let graph = two_package_graph(&root).await;
+
+        let app_build = TaskId::new("my-app", "build").into_owned();
+        let util_build = TaskId::new("util", "build").into_owned();
+        let engine = StaticEngine(HashMap::from([
+            (app_build.clone(), TaskDefinition::default()),
+            (
+                util_build.clone(),
+                TaskDefinition {
+                    cache: false,
+                    ..Default::default()
+                },
+            ),
+        ]));
+        let hashes = StaticHashes(HashMap::from([
+            (
+                app_build.to_string(),
+                Some(HashTrackerCacheHitMetadata {
+                    local: true,
+                    remote: false,
+                    time_saved: 15,
+                    sha: None,
+                    dirty_hash: None,
+                }),
+            ),
+            (util_build.to_string(), None),
+        ]));
+        let env = EnvironmentVariableMap::default();
+        let scm = SCM::Manual(turborepo_scm::FileHashMode::ContentOnly);
+        let packages = HashSet::from([PackageName::from("util"), PackageName::from("my-app")]);
+        let external = HashMap::from([
+            ("my-app".to_string(), "app-ext".to_string()),
+            ("util".to_string(), "util-ext".to_string()),
+        ]);
+        let dry_config = SummaryConfig {
+            dry_run: Some(DryRunMode::Json),
+            should_save: false,
+            single_package: false,
+            framework_inference: true,
+            pass_through_args: Vec::new(),
+        };
+        let state = SummaryState {
+            attempted: 0,
+            failed: 0,
+            cached: 0,
+            success: 0,
+            tasks: vec![
+                TaskState {
+                    task_id: util_build.clone(),
+                    execution: None,
+                },
+                TaskState {
+                    task_id: app_build.clone(),
+                    execution: None,
+                },
+            ],
+        };
+        let start = Local::now();
+        let end = start + chrono::Duration::milliseconds(10);
+        let mut run_summary = RunTracker::new(
+            start,
+            "turbo run build --dry=json".to_string(),
+            "2.0.0",
+            Some("tester".to_string()),
+            None,
+        )
+        .with_summary_state(state)
+        .to_summary(
+            &root,
+            None,
+            0,
+            end,
+            &dry_config,
+            &packages,
+            GlobalHashSummary {
+                root_key: "root-key",
+                files: BTreeMap::new(),
+                hash_of_external_dependencies: "",
+                hash_of_internal_dependencies: "",
+                environment_variables: GlobalEnvVarSummary {
+                    specified: GlobalEnvConfiguration {
+                        env: &[],
+                        pass_through_env: None,
+                    },
+                    configured: None,
+                    inferred: None,
+                    pass_through: None,
+                },
+                engines: None,
+            },
+            EnvMode::Strict,
+            TaskSummaryFactory::new(
+                &graph,
+                &engine,
+                &hashes,
+                &env,
+                &dry_config,
+                EnvMode::Strict,
+                Some(&external),
+            ),
+            &env,
+            &scm,
+        )
+        .await
+        .unwrap();
+
+        let report = RunReport::from_summary(&run_summary);
+        assert_eq!(report.exit_code(), 0);
+        assert_eq!(report.attempted(), 0);
+        assert_eq!(report.cached(), 0);
+        assert_eq!(report.success(), 0);
+        assert_eq!(report.failed(), 0);
+        assert!(!report.full_turbo());
+        assert_eq!(
+            report.packages(),
+            &[PackageName::from("my-app"), PackageName::from("util")]
+        );
+        let ids: Vec<_> = report
+            .tasks()
+            .iter()
+            .map(|t| t.task_id.to_string())
+            .collect();
+        assert_eq!(ids, vec!["my-app#build", "util#build"]);
+        assert_eq!(
+            report.task("my-app#build").unwrap().shared.cache.status(),
+            CacheOutcome::Hit
+        );
+        assert_eq!(
+            report.task("my-app#build").unwrap().shared.cache.source(),
+            Some(CacheSource::Local)
+        );
+        assert_eq!(
+            report.task("util#build").unwrap().shared.cache.status(),
+            CacheOutcome::Miss
+        );
+        assert_eq!(
+            report.task("util#build").unwrap().shared.cache.source(),
+            None
+        );
+
+        let json: serde_json::Value =
+            serde_json::from_str(&run_summary.format_json().unwrap()).unwrap();
+        assert!(json.get("execution").is_none());
+        assert_eq!(json["packages"], json!(["my-app", "util"]));
+        assert_eq!(json["tasks"][0]["taskId"], "my-app#build");
+        assert!(json["tasks"][0].get("logFile").is_some());
+        assert_eq!(json["tasks"][0]["cache"]["status"], "HIT");
+        assert_eq!(json["tasks"][0]["cache"]["source"], "LOCAL");
+        assert_eq!(json["tasks"][1]["taskId"], "util#build");
+        assert!(json["tasks"][1].get("logFile").is_none());
+        assert_eq!(json["tasks"][1]["cache"]["status"], "MISS");
+        assert!(json["tasks"][1]["cache"].get("source").is_none());
     }
 }

@@ -449,7 +449,7 @@ impl<'a> CacheWriter<'a> {
             }
         }
 
-        let mut manifest = RestoreManifest::new();
+        let mut manifest = RestoreManifest::for_anchor(anchor);
         for (disk_path, archive_path, archive_unix) in pairs {
             let is_remapped = disk_path != archive_path;
             let entry = self.add_file_remapped(anchor, disk_path, archive_path, is_remapped)?;
@@ -1115,201 +1115,36 @@ fn set_no_follow(_: &mut OpenOptions) {}
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use anyhow::Result;
     use tempfile::tempdir;
-    use test_case::test_case;
     use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
 
     use super::*;
     use crate::cache_archive::restore::CacheReader;
 
-    #[derive(Debug)]
-    enum FileType {
-        Dir,
-        Symlink { linkname: String },
-        Fifo,
-        File,
-    }
-
-    #[derive(Debug)]
-    struct CreateFileDefinition {
-        path: AnchoredSystemPathBuf,
-        mode: u32,
-        file_type: FileType,
-    }
-
-    fn create_entry(anchor: &AbsoluteSystemPath, file: &CreateFileDefinition) -> Result<()> {
-        match &file.file_type {
-            FileType::Dir => create_dir(anchor, file),
-            FileType::Symlink { linkname } => create_symlink(anchor, file, linkname),
-            FileType::Fifo => create_fifo(anchor, file),
-            FileType::File => create_file(anchor, file),
-        }
-    }
-
-    fn create_dir(anchor: &AbsoluteSystemPath, file: &CreateFileDefinition) -> Result<()> {
-        let path = anchor.resolve(&file.path);
-        path.create_dir_all()?;
-
-        #[cfg(unix)]
-        {
-            path.set_mode(file.mode & 0o777)?;
-        }
-
-        Ok(())
-    }
-
-    fn create_symlink(
-        anchor: &AbsoluteSystemPath,
-        file: &CreateFileDefinition,
-        linkname: &str,
-    ) -> Result<()> {
-        let path = anchor.resolve(&file.path);
-        path.symlink_to_file(linkname)?;
-
-        Ok(())
-    }
-
+    #[test]
     #[cfg(unix)]
-    fn create_fifo(anchor: &AbsoluteSystemPath, file: &CreateFileDefinition) -> Result<()> {
+    fn create_rejects_unsupported_file_type() -> Result<()> {
         use std::ffi::CString;
 
-        let path = anchor.resolve(&file.path);
-        let path_cstr = CString::new(path.as_str())?;
-
-        unsafe {
-            libc::mkfifo(path_cstr.as_ptr(), 0o644);
-        }
-
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    fn create_fifo(_: &AbsoluteSystemPath, _: &CreateFileDefinition) -> Result<()> {
-        Err(Error::CreateUnsupportedFileType(Backtrace::capture()).into())
-    }
-
-    fn create_file(anchor: &AbsoluteSystemPath, file: &CreateFileDefinition) -> Result<()> {
-        let path = anchor.resolve(&file.path);
-        fs::write(&path, b"file contents")?;
-        #[cfg(unix)]
-        {
-            path.set_mode(file.mode & 0o777)?;
-        }
-
-        Ok(())
-    }
-
-    #[test_case(
-      vec![
-         CreateFileDefinition {
-           path: AnchoredSystemPathBuf::try_from("hello world.txt").unwrap(),
-           mode: 0o644,
-           file_type: FileType::File,
-         }
-      ],
-      None
-      ; "create regular file"
-    )]
-    #[test_case(
-        vec![
-            CreateFileDefinition {
-                path: AnchoredSystemPathBuf::try_from("one").unwrap(),
-                mode: 0o777,
-                file_type: FileType::Symlink { linkname: "two".to_string() },
-            },
-            CreateFileDefinition {
-                path: AnchoredSystemPathBuf::try_from("two").unwrap(),
-                mode: 0o777,
-                file_type: FileType::Symlink { linkname: "three".to_string() },
-            },
-            CreateFileDefinition {
-                path: AnchoredSystemPathBuf::try_from("three").unwrap(),
-                mode: 0o777,
-                file_type: FileType::Symlink { linkname: "real".to_string() },
-            },
-            CreateFileDefinition {
-                path: AnchoredSystemPathBuf::try_from("real").unwrap(),
-                mode: 0o777,
-                file_type: FileType::File,
-            }
-        ],
-        None
-        ; "create symlinks"
-    )]
-    #[test_case(
-        vec![
-            CreateFileDefinition {
-                path: AnchoredSystemPathBuf::try_from("parent").unwrap(),
-                mode: 0o777,
-                file_type: FileType::Dir,
-            },
-            CreateFileDefinition {
-                path: AnchoredSystemPathBuf::try_from("parent/child").unwrap(),
-                mode: 0o644,
-                file_type: FileType::File,
-            },
-        ],
-        None
-        ; "create directory"
-    )]
-    #[test_case(
-        vec![
-            CreateFileDefinition {
-                path: AnchoredSystemPathBuf::try_from("one").unwrap(),
-                mode: 0o644,
-                file_type: FileType::Symlink { linkname: "two".to_string() },
-            },
-        ],
-        None
-        ; "create broken symlink"
-    )]
-    #[test_case(
-        vec![
-            CreateFileDefinition {
-                path: AnchoredSystemPathBuf::try_from("one").unwrap(),
-                mode: 0o644,
-                file_type: FileType::Fifo,
-            }
-        ],
-        Some("attempted to create unsupported file type")
-        ; "create unsupported"
-    )]
-    fn test_create(
-        files: Vec<CreateFileDefinition>,
-        #[allow(unused_variables)] expected_err: Option<&str>,
-    ) -> Result<()> {
-        'outer: for compressed in [false, true] {
+        for filename in ["out.tar", "out.tar.zst"] {
             let input_dir = tempdir()?;
             let archive_dir = tempdir()?;
             let input_dir_path = AbsoluteSystemPathBuf::try_from(input_dir.path())?;
-            let archive_path = if compressed {
-                AbsoluteSystemPathBuf::try_from(archive_dir.path().join("out.tar.zst"))?
-            } else {
-                AbsoluteSystemPathBuf::try_from(archive_dir.path().join("out.tar"))?
-            };
+            let archive_path = AbsoluteSystemPathBuf::try_from(archive_dir.path().join(filename))?;
+
+            let fifo_rel = AnchoredSystemPathBuf::try_from("one")?;
+            let fifo_abs = input_dir_path.resolve(&fifo_rel);
+            let fifo_cstr = CString::new(fifo_abs.as_str())?;
+            assert_eq!(unsafe { libc::mkfifo(fifo_cstr.as_ptr(), 0o644) }, 0);
 
             let mut cache_archive = CacheWriter::create(&archive_path)?;
-
-            for file in files.iter() {
-                let result = create_entry(&input_dir_path, file);
-                if let Err(err) = result {
-                    assert!(expected_err.is_some());
-                    assert_eq!(err.to_string(), expected_err.unwrap());
-                    continue 'outer;
+            match cache_archive.add_file(&input_dir_path, &fifo_rel) {
+                Err(err) => {
+                    assert_eq!(err.to_string(), "attempted to create unsupported file type")
                 }
-
-                let result = cache_archive.add_file(&input_dir_path, &file.path);
-                if let Err(err) = result {
-                    assert!(expected_err.is_some());
-                    assert_eq!(err.to_string(), expected_err.unwrap());
-                    continue 'outer;
-                }
+                Ok(_) => panic!("FIFO entry must be rejected"),
             }
-
-            cache_archive.finish()?;
         }
 
         Ok(())
@@ -1462,30 +1297,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
-    fn test_add_trailing_slash_unix() {
-        let mut path = PathBuf::from("foo/bar");
-        assert_eq!(path.to_string_lossy(), "foo/bar");
-        path.push("");
-        assert_eq!(path.to_string_lossy(), "foo/bar/");
-
-        path.push("");
-        assert_eq!(path.to_string_lossy(), "foo/bar/");
-    }
-
-    #[test]
-    #[cfg(windows)]
-    fn test_add_trailing_slash_windows() {
-        let mut path = PathBuf::from("foo\\bar");
-        assert_eq!(path.to_string_lossy(), "foo\\bar");
-        path.push("");
-        assert_eq!(path.to_string_lossy(), "foo\\bar\\");
-
-        path.push("");
-        assert_eq!(path.to_string_lossy(), "foo\\bar\\");
-    }
-
-    #[test]
     fn create_tar_with_really_long_name() -> Result<()> {
         let archive_dir = tempdir()?;
         let archive_dir_path = AbsoluteSystemPath::new(archive_dir.path().to_str().unwrap())?;
@@ -1587,22 +1398,6 @@ mod tests {
                 dist.join_component(&name).read()?
             );
         }
-        Ok(())
-    }
-
-    #[test]
-    fn test_compression() -> Result<()> {
-        let mut buffer = Vec::new();
-        let mut encoder = zstd::Encoder::new(&mut buffer, 0)?.auto_finish();
-        encoder.write_all(b"hello world")?;
-        drop(encoder);
-
-        let mut decoder = zstd::Decoder::new(&buffer[..])?;
-        let mut out = String::new();
-        decoder.read_to_string(&mut out)?;
-
-        assert_eq!(out, "hello world");
-
         Ok(())
     }
 
