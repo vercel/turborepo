@@ -435,3 +435,45 @@ fn excluded_dirty_link_keeps_tracked_defaults() {
         assert!(result.contains_key(&RelativeUnixPathBuf::new("control.txt").unwrap()));
     }
 }
+
+#[test]
+fn symlinked_package_directory_matches_between_indexed_and_unindexed_scm() {
+    let (_tmp, root) = test_utils::tmp_dir();
+    test_utils::init_repo(&root);
+    let external = root.join_components(&["external", "linked-pkg"]);
+    external.join_component("src").create_dir_all().unwrap();
+    external
+        .join_component("package.json")
+        .create_with_contents(r#"{"name":"linked-pkg"}"#)
+        .unwrap();
+    external
+        .join_components(&["src", "index.ts"])
+        .create_with_contents("export const linked = 1;\n")
+        .unwrap();
+    test_utils::commit_all(&root);
+
+    root.join_component("packages").create_dir_all().unwrap();
+    std::os::unix::fs::symlink(
+        "../external/linked-pkg",
+        root.join_components(&["packages", "linked"]),
+    )
+    .unwrap();
+
+    let package = AnchoredSystemPathBuf::try_from("packages/linked").unwrap();
+    let scm = SCM::new(&root);
+    let unindexed = scm
+        .get_package_file_hashes::<&str>(&root, &package, &[], true, None)
+        .unwrap();
+    let index = std::sync::Arc::new(
+        scm.build_repo_index_for_packages(&root, std::slice::from_ref(&package))
+            .unwrap(),
+    );
+    let indexed = scm
+        .with_repo_index(index)
+        .get_package_file_hashes::<&str>(&root, &package, &[], true, None)
+        .unwrap();
+
+    assert_eq!(indexed, unindexed);
+    assert!(indexed.contains_key(&RelativeUnixPathBuf::new("package.json").unwrap()));
+    assert!(indexed.contains_key(&RelativeUnixPathBuf::new("src/index.ts").unwrap()));
+}

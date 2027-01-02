@@ -16,7 +16,11 @@ use tokio::{
     sync::{broadcast, mpsc, oneshot, watch},
 };
 use tracing::{debug, trace};
+#[cfg(test)]
+use turbopath::PathRelation;
 use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf};
+#[cfg(test)]
+use turborepo_filewatch::cookies::{CookieWatcher, CookieWriter, CookiedRequest};
 use turborepo_filewatch::{WatchInterest, WatchScope, WatchSource};
 use turborepo_repository::discovery::DiscoveryResponse;
 use turborepo_scm::{Error as SCMError, GitHashes, SCM};
@@ -24,7 +28,7 @@ use turborepo_scm::{Error as SCMError, GitHashes, SCM};
 use crate::{
     RepositoryIgnore,
     debouncer::{Debouncer, PendingRefresh, RefreshCompletion, RefreshVersion},
-    globwatcher::GlobSet,
+    globwatcher::{GlobSet, event_may_be_directory},
     package_changes_watcher::path_is_under_prefix,
     package_watcher::DiscoveryData,
     scm_resource::SCMResource,
@@ -36,6 +40,12 @@ pub struct HashWatcher {
     query_tx: mpsc::Sender<Query>,
     slowest_files: Arc<turborepo_scm::SlowestFiles>,
     ignore_prefixes: Arc<RwLock<Vec<String>>>,
+    #[cfg(test)]
+    cookie_writer: Option<CookieWriter>,
+    #[cfg(test)]
+    sync_tx: Option<mpsc::Sender<CookiedRequest<oneshot::Sender<()>>>>,
+    #[cfg(test)]
+    ready_rx: Option<watch::Receiver<bool>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -78,7 +88,7 @@ impl InputGlobs {
         }
     }
 
-    fn as_inputs(&self) -> Vec<String> {
+    pub(crate) fn as_inputs(&self) -> Vec<String> {
         match self {
             InputGlobs::Default => Vec::new(),
             InputGlobs::DefaultWithExtras(glob_set) | InputGlobs::Specific(glob_set) => {
@@ -144,9 +154,57 @@ impl HashWatcher {
         file_events: impl Into<WatchSource>,
         scm: SCM,
     ) -> Self {
-        let file_events = file_events.into();
+        Self::new_inner(
+            repo_root,
+            package_discovery,
+            file_events.into(),
+            scm,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_cookies(
+        repo_root: AbsoluteSystemPathBuf,
+        package_discovery: watch::Receiver<Option<DiscoveryData>>,
+        file_events: impl Into<WatchSource>,
+        scm: SCM,
+        cookie_writer: CookieWriter,
+    ) -> Self {
+        Self::new_inner(
+            repo_root,
+            package_discovery,
+            file_events.into(),
+            scm,
+            Some(cookie_writer),
+        )
+    }
+
+    fn new_inner(
+        repo_root: AbsoluteSystemPathBuf,
+        package_discovery: watch::Receiver<Option<DiscoveryData>>,
+        file_events: WatchSource,
+        scm: SCM,
+        #[cfg(test)] cookie_writer: Option<CookieWriter>,
+    ) -> Self {
         let (exit_tx, exit_rx) = oneshot::channel();
         let (query_tx, query_rx) = mpsc::channel(16);
+        #[cfg(test)]
+        let (sync_tx, sync_rx, cookie_root, ready_tx, ready_rx) = match cookie_writer.as_ref() {
+            Some(writer) => {
+                let (tx, rx) = mpsc::channel(16);
+                let (r_tx, r_rx) = watch::channel(false);
+                (
+                    Some(tx),
+                    Some(rx),
+                    Some(writer.root().to_owned()),
+                    Some(r_tx),
+                    Some(r_rx),
+                )
+            }
+            None => (None, None, None, None, None),
+        };
         let slowest_files = Arc::new(turborepo_scm::SlowestFiles::new());
         let scm = scm.with_slowest_files_recorder(slowest_files.clone());
         let ignore_prefixes = Arc::new(RwLock::new(Vec::new()));
@@ -157,6 +215,13 @@ impl HashWatcher {
             query_rx,
             ignore_prefixes.clone(),
         );
+        #[cfg(test)]
+        let subscriber = match (sync_rx, cookie_root, ready_tx) {
+            (Some(sync_rx), Some(cookie_root), Some(ready_tx)) => {
+                subscriber.with_cookies(sync_rx, cookie_root, ready_tx)
+            }
+            _ => subscriber,
+        };
         let handle = tokio::spawn(subscriber.watch(exit_rx, file_events));
         Self {
             _exit_tx: exit_tx,
@@ -164,7 +229,42 @@ impl HashWatcher {
             query_tx,
             slowest_files,
             ignore_prefixes,
+            #[cfg(test)]
+            cookie_writer,
+            #[cfg(test)]
+            sync_tx,
+            #[cfg(test)]
+            ready_rx,
         }
+    }
+
+    #[cfg(test)]
+    #[expect(clippy::result_large_err, reason = "retain hash-watcher error details")]
+    pub(crate) async fn sync(&self, timeout: Duration) -> Result<(), Error> {
+        let (Some(cookie_writer), Some(sync_tx), Some(ready_rx)) =
+            (&self.cookie_writer, &self.sync_tx, &self.ready_rx)
+        else {
+            return Err(Error::Unavailable(
+                "hash watcher was not configured with cookies".to_string(),
+            ));
+        };
+        let mut ready_rx = ready_rx.clone();
+        tokio::time::timeout(timeout, ready_rx.wait_for(|ready| *ready))
+            .await
+            .map_err(|_| Error::Unavailable("hash watcher startup timed out".to_string()))??;
+        let (tx, rx) = oneshot::channel();
+        let req = cookie_writer
+            .cookie_request(tx)
+            .await
+            .map_err(|e| Error::Unavailable(e.to_string()))?;
+        sync_tx
+            .send(req)
+            .await
+            .map_err(|_| Error::Unavailable("hash watcher sync channel closed".to_string()))?;
+        tokio::time::timeout(timeout, rx)
+            .await
+            .map_err(|_| Error::Unavailable("hash watcher sync timed out".to_string()))??;
+        Ok(())
     }
 
     /// Update repository-relative prefixes the hash watcher must ignore.
@@ -233,6 +333,12 @@ struct Subscriber {
     flushes: Arc<AtomicUsize>,
     ignore_prefixes: Arc<RwLock<Vec<String>>>,
     #[cfg(test)]
+    sync_rx: Option<mpsc::Receiver<CookiedRequest<oneshot::Sender<()>>>>,
+    #[cfg(test)]
+    cookie_root: Option<AbsoluteSystemPathBuf>,
+    #[cfg(test)]
+    ready_tx: Option<watch::Sender<bool>>,
+    #[cfg(test)]
     hash_hook: Option<HashHook>,
 }
 
@@ -279,68 +385,113 @@ struct DynamicWatchScope {
     repo_root: AbsoluteSystemPathBuf,
     state: Arc<RwLock<WatchScopeState>>,
     physical_interest: WatchInterest,
+    #[cfg(test)]
+    cookie_root: Option<AbsoluteSystemPathBuf>,
 }
 
 impl DynamicWatchScope {
+    #[cfg(test)]
     fn new(
         repo_root: AbsoluteSystemPathBuf,
         repository_ignore: Arc<RepositoryIgnore>,
         ignore_prefixes: Arc<RwLock<Vec<String>>>,
     ) -> (Self, WatchScope) {
+        Self::new_inner(
+            repo_root,
+            repository_ignore,
+            ignore_prefixes,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn new_inner(
+        repo_root: AbsoluteSystemPathBuf,
+        repository_ignore: Arc<RepositoryIgnore>,
+        ignore_prefixes: Arc<RwLock<Vec<String>>>,
+        #[cfg(test)] cookie_root: Option<AbsoluteSystemPathBuf>,
+    ) -> (Self, WatchScope) {
         let state = Arc::new(RwLock::new(WatchScopeState::default()));
+        #[cfg(test)]
+        let predicate_cookie_root = cookie_root.clone();
         let dynamic = Self {
             repo_root: repo_root.clone(),
             state: state.clone(),
             physical_interest: WatchInterest::new(),
+            #[cfg(test)]
+            cookie_root,
         };
+        #[cfg(test)]
+        if let Some(root) = dynamic.cookie_root.as_ref() {
+            dynamic
+                .physical_interest
+                .extend([root.as_std_path().to_path_buf()]);
+        }
         let physical_interest = dynamic.physical_interest.clone();
-        let scope = WatchScope::predicate(move |path| {
-            let Ok(absolute_path) = AbsoluteSystemPathBuf::try_from(path) else {
-                return true;
-            };
-            let Ok(path) = repo_root.anchor(&absolute_path) else {
-                return false;
-            };
-            if ignore_prefixes
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .iter()
-                .any(|prefix| path_is_under_prefix(&path, prefix))
-            {
-                return false;
-            }
-            let state = state
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !state.initialized {
-                return repository_ignore.is_relevant(absolute_path.as_std_path(), false);
-            }
-            let Some(package_trie) = state.packages.get_ancestor(path.as_str()) else {
-                return false;
-            };
-            let Some(package) = package_trie.value() else {
-                return false;
-            };
-            let Some(package_path) = package_trie
-                .key()
-                .and_then(|path| AnchoredSystemPath::new(path).ok())
-            else {
-                return false;
-            };
-            let Some(path_in_package) = path.strip_prefix(package_path) else {
-                return false;
-            };
-            let path_in_package = path_in_package.to_unix();
-            let default_relevant =
-                repository_ignore.is_relevant(absolute_path.as_std_path(), false);
-
-            package.inputs.iter().any(|inputs| match inputs {
-                InputGlobs::Default => default_relevant,
-                InputGlobs::DefaultWithExtras(globs) => {
-                    globs.matches(&path_in_package) || default_relevant
+        let scope = WatchScope::event_filter(move |event| {
+            let kind = event.kind;
+            event.paths.retain(|path| {
+                let Ok(absolute_path) = AbsoluteSystemPathBuf::try_from(path.as_path()) else {
+                    return true;
+                };
+                #[cfg(test)]
+                if let Some(cookie_root) = predicate_cookie_root.as_ref()
+                    && cookie_root.relation_to_path(&absolute_path) == PathRelation::Parent
+                {
+                    return true;
                 }
-                InputGlobs::Specific(globs) => globs.matches(&path_in_package),
-            })
+                let Ok(path) = repo_root.anchor(&absolute_path) else {
+                    return false;
+                };
+                if ignore_prefixes
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .iter()
+                    .any(|prefix| path_is_under_prefix(&path, prefix))
+                {
+                    return false;
+                }
+                let state = state
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if !state.initialized {
+                    return repository_ignore.is_relevant(absolute_path.as_std_path(), false);
+                }
+                if RepositoryIgnore::is_gitignore(absolute_path.as_std_path()) {
+                    return true;
+                }
+                let Some(package_trie) = state.packages.get_ancestor(path.as_str()) else {
+                    return false;
+                };
+                let Some(package) = package_trie.value() else {
+                    return false;
+                };
+                let Some(package_path) = package_trie
+                    .key()
+                    .and_then(|path| AnchoredSystemPath::new(path).ok())
+                else {
+                    return false;
+                };
+                let Some(path_in_package) = path.strip_prefix(package_path) else {
+                    return false;
+                };
+                let path_in_package = path_in_package.to_unix();
+                let may_be_directory = event_may_be_directory(kind, absolute_path.as_std_path());
+                let default_relevant =
+                    repository_ignore.is_relevant(absolute_path.as_std_path(), false);
+
+                package.inputs.iter().any(|inputs| match inputs {
+                    InputGlobs::Default => default_relevant,
+                    InputGlobs::DefaultWithExtras(globs) => {
+                        globs.matches_or_affects_subtree(&path_in_package, may_be_directory)
+                            || default_relevant
+                    }
+                    InputGlobs::Specific(globs) => {
+                        globwalk::PACKAGE_CONFIG_INPUTS.contains(&path_in_package.as_str())
+                            || globs.matches_or_affects_subtree(&path_in_package, may_be_directory)
+                    }
+                })
+            });
         })
         .with_physical_interest(physical_interest);
         (dynamic, scope)
@@ -369,8 +520,14 @@ impl DynamicWatchScope {
             .state
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.physical_interest
-            .replace(state.packages.iter().flat_map(|(package_path, package)| {
+        #[cfg_attr(
+            not(test),
+            expect(unused_mut, reason = "test cookies append cookie_root")
+        )]
+        let mut paths: Vec<_> = state
+            .packages
+            .iter()
+            .flat_map(|(package_path, package)| {
                 let package_root = self.repo_root.as_std_path().join(package_path);
                 package.inputs.iter().flat_map(move |inputs| match inputs {
                     InputGlobs::Default => Vec::new(),
@@ -379,7 +536,13 @@ impl DynamicWatchScope {
                         .map(|prefix| package_root.join(prefix))
                         .collect(),
                 })
-            }));
+            })
+            .collect();
+        #[cfg(test)]
+        if let Some(cookie_root) = self.cookie_root.as_ref() {
+            paths.push(cookie_root.as_std_path().to_path_buf());
+        }
+        self.physical_interest.replace(paths);
     }
 
     fn insert(&self, spec: &HashSpec) {
@@ -457,8 +620,53 @@ impl FileHashes {
         }
     }
 
+    #[cfg(test)]
     fn get_changed_specs(&self, file_path: &AnchoredSystemPath) -> HashSet<HashSpec> {
-        self.0
+        self.get_changed_specs_for_event(file_path, false)
+    }
+
+    fn get_changed_specs_for_event(
+        &self,
+        file_path: &AnchoredSystemPath,
+        may_be_directory: bool,
+    ) -> HashSet<HashSpec> {
+        let mut changed = HashSet::new();
+        if RepositoryIgnore::is_gitignore(file_path.as_path()) {
+            let ignore_dir = file_path.parent();
+            for (package_key, specs) in self.0.iter() {
+                let Ok(package_path) = AnchoredSystemPath::new(package_key) else {
+                    continue;
+                };
+                let applies = match ignore_dir {
+                    None => true,
+                    Some(dir) if dir.as_str().is_empty() => true,
+                    Some(dir) => package_path.strip_prefix(dir).is_some(),
+                };
+                if !applies {
+                    continue;
+                }
+                for input_globs in specs.keys() {
+                    match input_globs {
+                        InputGlobs::Default => {
+                            changed.insert(HashSpec {
+                                package_path: package_path.to_owned(),
+                                inputs: InputGlobs::Default,
+                            });
+                        }
+                        inputs @ InputGlobs::DefaultWithExtras(_) => {
+                            changed.insert(HashSpec {
+                                package_path: package_path.to_owned(),
+                                inputs: inputs.clone(),
+                            });
+                        }
+                        InputGlobs::Specific(_) => {}
+                    }
+                }
+            }
+        }
+
+        if let Some(specs) = self
+            .0
             .get_ancestor(file_path.as_str())
             .and_then(|subtrie| subtrie.key().map(|key| (key, subtrie)))
             .and_then(|(package_path, subtrie)| {
@@ -486,7 +694,12 @@ impl FileHashes {
                             inputs: inputs.clone(),
                         }),
                         inputs @ InputGlobs::Specific(glob_set)
-                            if glob_set.matches(&change_in_package) =>
+                            if globwalk::PACKAGE_CONFIG_INPUTS
+                                .contains(&change_in_package.as_str())
+                                || glob_set.matches_or_affects_subtree(
+                                    &change_in_package,
+                                    may_be_directory,
+                                ) =>
                         {
                             Some(HashSpec {
                                 package_path: package_path.to_owned(),
@@ -497,7 +710,10 @@ impl FileHashes {
                     })
                     .collect::<HashSet<_>>()
             })
-            .unwrap_or_default()
+        {
+            changed.extend(specs);
+        }
+        changed
     }
 
     fn drain(&mut self, reason: &str) {
@@ -551,8 +767,27 @@ impl Subscriber {
             flushes: Arc::new(AtomicUsize::new(0)),
             ignore_prefixes,
             #[cfg(test)]
+            sync_rx: None,
+            #[cfg(test)]
+            cookie_root: None,
+            #[cfg(test)]
+            ready_tx: None,
+            #[cfg(test)]
             hash_hook: None,
         }
+    }
+
+    #[cfg(test)]
+    fn with_cookies(
+        mut self,
+        sync_rx: mpsc::Receiver<CookiedRequest<oneshot::Sender<()>>>,
+        cookie_root: AbsoluteSystemPathBuf,
+        ready_tx: watch::Sender<bool>,
+    ) -> Self {
+        self.sync_rx = Some(sync_rx);
+        self.cookie_root = Some(cookie_root);
+        self.ready_tx = Some(ready_tx);
+        self
     }
 
     fn is_ignored_prefix(&self, path: &AnchoredSystemPath) -> bool {
@@ -568,10 +803,17 @@ impl Subscriber {
         let repository_ignore = file_events
             .repository_ignore::<RepositoryIgnore>()
             .unwrap_or_else(|| Arc::new(RepositoryIgnore::new(self.repo_root.as_std_path())));
-        let (dynamic_scope, scope) = DynamicWatchScope::new(
+        #[cfg(test)]
+        let mut cookie_watcher = self
+            .cookie_root
+            .clone()
+            .map(CookieWatcher::<oneshot::Sender<()>>::new);
+        let (dynamic_scope, scope) = DynamicWatchScope::new_inner(
             self.repo_root.clone(),
             repository_ignore,
             self.ignore_prefixes.clone(),
+            #[cfg(test)]
+            self.cookie_root.clone(),
         );
         let mut file_events_recv = match file_events.subscribe(scope).await {
             Ok(subscription) => subscription,
@@ -592,7 +834,16 @@ impl Subscriber {
             &hash_update_tx,
         );
         dynamic_scope.replace(&hashes);
+        #[cfg(test)]
+        if cookie_watcher.is_some() {
+            dynamic_scope.flush().await;
+            if let Some(ready_tx) = self.ready_tx.as_ref() {
+                let _ = ready_tx.send(true);
+            }
+        }
         let mut package_discovery_open = true;
+        #[cfg(test)]
+        let mut sync_rx = self.sync_rx.take();
         loop {
             select! {
                 biased;
@@ -620,6 +871,34 @@ impl Subscriber {
                 file_event = file_events_recv.recv() => {
                     match file_event {
                         Ok(Ok(event)) => {
+                            #[cfg(test)]
+                            if let Some(watcher) = cookie_watcher.as_mut() {
+                                let mut is_cookie = false;
+                                for path in &event.paths {
+                                    if let Ok(abs_path) = AbsoluteSystemPathBuf::try_from(path.as_path())
+                                        && let Some(ready) = watcher.pop_ready_requests(event.kind, &abs_path)
+                                    {
+                                        is_cookie = true;
+                                        if self.package_discovery.has_changed().unwrap_or(false) {
+                                            self.package_discovery.borrow_and_update().clone_into(&mut package_data);
+                                            self.handle_package_data_update(
+                                                &package_data,
+                                                &graph_package_paths,
+                                                &mut hashes,
+                                                &hash_update_tx,
+                                            );
+                                            dynamic_scope.replace(&hashes);
+                                            dynamic_scope.flush().await;
+                                        }
+                                        for tx in ready {
+                                            let _ = tx.send(());
+                                        }
+                                    }
+                                }
+                                if is_cookie {
+                                    continue;
+                                }
+                            }
                             if event
                                 .paths
                                 .iter()
@@ -667,6 +946,41 @@ impl Subscriber {
                         &hash_update_tx,
                         &dynamic_scope,
                     ).await;
+                },
+                Some(sync_req) = async {
+                    #[cfg(test)]
+                    {
+                        match sync_rx.as_mut() {
+                            Some(rx) => rx.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    }
+                    #[cfg(not(test))]
+                    {
+                        std::future::pending::<Option<()>>().await
+                    }
+                } => {
+                    #[cfg(test)]
+                    if let Some(watcher) = cookie_watcher.as_mut()
+                        && let Some(tx) = watcher.check_request(sync_req)
+                    {
+                        if self.package_discovery.has_changed().unwrap_or(false) {
+                            self.package_discovery.borrow_and_update().clone_into(&mut package_data);
+                            self.handle_package_data_update(
+                                &package_data,
+                                &graph_package_paths,
+                                &mut hashes,
+                                &hash_update_tx,
+                            );
+                            dynamic_scope.replace(&hashes);
+                            dynamic_scope.flush().await;
+                        }
+                        let _ = tx.send(());
+                    }
+                    #[cfg(not(test))]
+                    {
+                        let () = sync_req;
+                    }
                 }
             }
         }
@@ -699,6 +1013,15 @@ impl Subscriber {
                 if !spec.is_package_local() {
                     let _ = tx.send(Err(Error::UnsupportedGlob));
                     trace!("unsupported glob in query {:?}", spec);
+                    return;
+                }
+                let known_package = hashes.contains_key(&spec)
+                    || hashes.contains_key(&HashSpec {
+                        package_path: spec.package_path.clone(),
+                        inputs: InputGlobs::Default,
+                    });
+                if known_package && path_traverses_symlink(&self.repo_root, &spec.package_path) {
+                    self.spawn_uncached_package_hash(spec, tx);
                     return;
                 }
                 if let Some(state) = hashes.get_mut(&spec) {
@@ -791,6 +1114,36 @@ impl Subscriber {
                 }
             },
         }
+    }
+
+    fn spawn_uncached_package_hash(
+        &self,
+        spec: HashSpec,
+        tx: oneshot::Sender<Result<Arc<GitHashes>, Error>>,
+    ) {
+        let repo_root = self.repo_root.clone();
+        let scm = self.scm.clone();
+        tokio::task::spawn(async move {
+            let scm_permit = scm.acquire_scm().await;
+            let scm_instance = scm_permit.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let inputs = spec.inputs.as_inputs();
+                scm_instance.get_package_file_hashes(
+                    &repo_root,
+                    &spec.package_path,
+                    &inputs,
+                    spec.inputs.include_default_files(),
+                    None,
+                )
+            })
+            .await;
+            let response = match result {
+                Ok(Ok(hashes)) => Ok(Arc::new(hashes)),
+                Ok(Err(e)) => Err(Error::HashingError(e.to_string())),
+                Err(e) => Err(Error::HashingError(e.to_string())),
+            };
+            let _ = tx.send(response);
+        });
     }
 
     fn queue_package_hash(
@@ -919,7 +1272,9 @@ impl Subscriber {
                 continue;
             }
             trace!("file change at {:?}", repo_relative_change_path);
-            let changed_specs_for_path = hashes.get_changed_specs(&repo_relative_change_path);
+            let may_be_directory = event_may_be_directory(event.kind, path.as_std_path());
+            let changed_specs_for_path =
+                hashes.get_changed_specs_for_event(&repo_relative_change_path, may_be_directory);
             if !changed_specs_for_path.is_empty() {
                 trace!("specs changed: {:?}", changed_specs_for_path);
                 changed_specs.extend(changed_specs_for_path);
@@ -1019,6 +1374,20 @@ impl Subscriber {
             "updated hash watcher package paths"
         );
     }
+}
+
+fn path_traverses_symlink(
+    repo_root: &AbsoluteSystemPathBuf,
+    package_path: &AnchoredSystemPath,
+) -> bool {
+    let mut current = repo_root.as_std_path().to_path_buf();
+    for component in package_path.as_path().components() {
+        current.push(component);
+        if std::fs::symlink_metadata(&current).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
