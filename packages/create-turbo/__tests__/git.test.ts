@@ -1,9 +1,9 @@
-import path from "node:path";
 import childProcess from "node:child_process";
 import type { SpawnSyncReturns } from "node:child_process";
 import fs from "node:fs";
+import path from "node:path";
+import { describe, expect, it, jest } from "@jest/globals";
 import { setupTestFixtures } from "@turbo/test-utils";
-import { describe, it, expect, jest } from "@jest/globals";
 import { DEFAULT_IGNORE, tryGitInit } from "../src/utils/git";
 
 function spawnResult(status: number): SpawnSyncReturns<Buffer> {
@@ -21,7 +21,7 @@ const SUCCESS = spawnResult(0);
 const FAILURE = spawnResult(1);
 
 describe("git", () => {
-  it("default .gitignore includes .turbo", async () => {
+  it("default .gitignore includes .turbo", () => {
     expect(DEFAULT_IGNORE).toContain(".turbo");
   });
 
@@ -31,8 +31,8 @@ describe("git", () => {
       options: { emptyFixture: true }
     });
 
-    it("inits a repo with a single commit", async () => {
-      const { root } = useFixture({ fixture: `git` });
+    it("inits a repo with a single commit in the project root", () => {
+      const { root } = useFixture({ fixture: "git" });
       const mockSpawnSync = jest
         .spyOn(childProcess, "spawnSync")
         .mockReturnValueOnce(FAILURE)
@@ -42,103 +42,81 @@ describe("git", () => {
       const result = tryGitInit(root);
       expect(result).toBe(true);
 
-      const expectedCalls: Array<[string, Array<string>]> = [
-        ["git", ["rev-parse", "--is-inside-work-tree"]],
-        ["hg", ["--cwd", ".", "root"]],
-        ["git", ["init"]],
-        ["git", ["checkout", "-b", "main"]],
-        ["git", ["add", "-A"]],
-        ["git", ["commit", "-m", "Initial commit from create-turbo"]]
-      ];
-      expect(mockSpawnSync).toHaveBeenCalledTimes(expectedCalls.length);
-      for (const [cmd, args] of expectedCalls) {
-        expect(mockSpawnSync).toHaveBeenCalledWith(cmd, args, {
-          stdio: "ignore",
-          cwd: root
-        });
-      }
-      mockSpawnSync.mockRestore();
-    });
-
-    it("creates exactly one commit with all changes", async () => {
-      const { root } = useFixture({ fixture: `git` });
-      const commitCalls: Array<Array<string>> = [];
-      const mockSpawnSync = jest
-        .spyOn(childProcess, "spawnSync")
-        .mockImplementation((command, args) => {
-          const cmd = String(command);
-          const argList = (args ?? []) as Array<string>;
-          if (cmd === "git" && argList[0] === "rev-parse") {
-            return FAILURE;
-          }
-          if (cmd === "hg") {
-            return FAILURE;
-          }
-          if (cmd === "git" && argList[0] === "commit") {
-            commitCalls.push(argList);
-          }
-          return SUCCESS;
-        });
-
-      tryGitInit(root);
-
-      expect(commitCalls).toHaveLength(1);
-      expect(commitCalls[0]).toEqual([
-        "commit",
-        "-m",
-        "Initial commit from create-turbo"
+      const expectedOpts = { stdio: "ignore", cwd: root };
+      expect(mockSpawnSync.mock.calls).toEqual([
+        ["git", ["rev-parse", "--is-inside-work-tree"], expectedOpts],
+        ["hg", ["--cwd", ".", "root"], expectedOpts],
+        ["git", ["init"], expectedOpts],
+        ["git", ["checkout", "-b", "main"], expectedOpts],
+        ["git", ["add", "-A"], expectedOpts],
+        [
+          "git",
+          ["commit", "-m", "Initial commit from create-turbo"],
+          expectedOpts
+        ]
       ]);
+
       mockSpawnSync.mockRestore();
     });
 
-    it("runs all git commands in the project root directory", async () => {
-      const { root } = useFixture({ fixture: `git` });
-      const cwdValues: Array<string | undefined> = [];
+    it("skips init if already in a git repo", () => {
+      const { root } = useFixture({ fixture: "git" });
+      fs.mkdirSync(path.join(root, ".git"), { recursive: true });
+      fs.writeFileSync(
+        path.join(root, ".git", "HEAD"),
+        "ref: refs/heads/dev\n"
+      );
+
       const mockSpawnSync = jest
         .spyOn(childProcess, "spawnSync")
-        .mockImplementation((command, args, options) => {
-          const opts = options as { cwd?: string };
-          cwdValues.push(opts?.cwd);
-          const cmd = String(command);
-          const argList = (args ?? []) as Array<string>;
-          if (cmd === "git" && argList[0] === "rev-parse") {
-            return FAILURE;
-          }
-          if (cmd === "hg") {
-            return FAILURE;
-          }
-          return SUCCESS;
-        });
-
-      tryGitInit(root);
-
-      expect(cwdValues.every((cwd) => cwd === root)).toBe(true);
-      mockSpawnSync.mockRestore();
-    });
-
-    it("skips init if already in a git repo", async () => {
-      const { root } = useFixture({
-        fixture: `git`
-      });
-      const mockSpawnSync = jest
-        .spyOn(childProcess, "spawnSync")
-        .mockReturnValueOnce(SUCCESS)
-        .mockReturnValue(SUCCESS);
+        .mockReturnValueOnce(SUCCESS);
 
       const result = tryGitInit(root);
       expect(result).toBe(false);
 
-      expect(mockSpawnSync).toHaveBeenCalledTimes(1);
-      expect(mockSpawnSync).toHaveBeenCalledWith(
-        "git",
-        ["rev-parse", "--is-inside-work-tree"],
-        { stdio: "ignore", cwd: root }
+      expect(mockSpawnSync.mock.calls).toEqual([
+        [
+          "git",
+          ["rev-parse", "--is-inside-work-tree"],
+          { stdio: "ignore", cwd: root }
+        ]
+      ]);
+      expect(fs.readFileSync(path.join(root, ".git", "HEAD"), "utf8")).toBe(
+        "ref: refs/heads/dev\n"
       );
+
       mockSpawnSync.mockRestore();
     });
 
-    it("returns false on unexpected error during init", async () => {
-      const { root } = useFixture({ fixture: `git` });
+    it("skips init if already in a mercurial repo", () => {
+      const { root } = useFixture({ fixture: "git" });
+      fs.mkdirSync(path.join(root, ".hg"), { recursive: true });
+      fs.writeFileSync(path.join(root, ".hg", "dirstate"), "existing");
+
+      const mockSpawnSync = jest
+        .spyOn(childProcess, "spawnSync")
+        .mockReturnValueOnce(FAILURE)
+        .mockReturnValueOnce(SUCCESS);
+
+      const result = tryGitInit(root);
+      expect(result).toBe(false);
+
+      const expectedOpts = { stdio: "ignore", cwd: root };
+      expect(mockSpawnSync.mock.calls).toEqual([
+        ["git", ["rev-parse", "--is-inside-work-tree"], expectedOpts],
+        ["hg", ["--cwd", ".", "root"], expectedOpts]
+      ]);
+      expect(fs.readFileSync(path.join(root, ".hg", "dirstate"), "utf8")).toBe(
+        "existing"
+      );
+
+      mockSpawnSync.mockRestore();
+    });
+
+    it("returns false without modifying files when git init fails", () => {
+      const { root } = useFixture({ fixture: "git" });
+      fs.writeFileSync(path.join(root, "package.json"), '{"name":"app"}');
+
       const mockSpawnSync = jest
         .spyOn(childProcess, "spawnSync")
         .mockReturnValueOnce(FAILURE)
@@ -148,93 +126,69 @@ describe("git", () => {
       const result = tryGitInit(root);
       expect(result).toBe(false);
 
-      const expectedCalls: Array<[string, Array<string>]> = [
-        ["git", ["rev-parse", "--is-inside-work-tree"]],
-        ["hg", ["--cwd", ".", "root"]],
-        ["git", ["init"]]
-      ];
+      const expectedOpts = { stdio: "ignore", cwd: root };
+      expect(mockSpawnSync.mock.calls).toEqual([
+        ["git", ["rev-parse", "--is-inside-work-tree"], expectedOpts],
+        ["hg", ["--cwd", ".", "root"], expectedOpts],
+        ["git", ["init"], expectedOpts]
+      ]);
+      expect(fs.readFileSync(path.join(root, "package.json"), "utf8")).toBe(
+        '{"name":"app"}'
+      );
 
-      expect(mockSpawnSync).toHaveBeenCalledTimes(expectedCalls.length);
-      for (const [cmd, args] of expectedCalls) {
-        expect(mockSpawnSync).toHaveBeenCalledWith(cmd, args, {
-          stdio: "ignore",
-          cwd: root
-        });
+      mockSpawnSync.mockRestore();
+    });
+
+    it.each([
+      { failingStep: "checkout", description: "checkout fails after init" },
+      {
+        failingStep: "commit",
+        description: "commit fails (e.g. missing git config)"
       }
-      mockSpawnSync.mockRestore();
-    });
+    ])(
+      "removes the created .git directory when $description",
+      ({ failingStep }) => {
+        const { root } = useFixture({ fixture: "git" });
+        fs.writeFileSync(path.join(root, "package.json"), '{"name":"app"}');
 
-    it("cleans up .git directory on failure after init", async () => {
-      const { root } = useFixture({ fixture: `git` });
-      const mockRmSync = jest.spyOn(fs, "rmSync").mockReturnValue(undefined);
-      const mockSpawnSync = jest
-        .spyOn(childProcess, "spawnSync")
-        .mockReturnValueOnce(FAILURE)
-        .mockReturnValueOnce(FAILURE)
-        .mockReturnValueOnce(SUCCESS)
-        .mockReturnValueOnce(FAILURE);
+        const mockSpawnSync = jest
+          .spyOn(childProcess, "spawnSync")
+          .mockImplementation((command, args) => {
+            const cmd = String(command);
+            const argList = (args ?? []) as Array<string>;
+            if (cmd === "git" && argList[0] === "rev-parse") {
+              return FAILURE;
+            }
+            if (cmd === "hg") {
+              return FAILURE;
+            }
+            if (cmd === "git" && argList[0] === "init") {
+              fs.mkdirSync(path.join(root, ".git"), { recursive: true });
+              fs.writeFileSync(
+                path.join(root, ".git", "HEAD"),
+                "ref: refs/heads/master\n"
+              );
+              return SUCCESS;
+            }
+            if (cmd === "git" && argList[0] === failingStep) {
+              return FAILURE;
+            }
+            return SUCCESS;
+          });
 
-      const result = tryGitInit(root);
-      expect(result).toBe(false);
+        const result = tryGitInit(root);
+        expect(result).toBe(false);
+        expect(fs.existsSync(path.join(root, ".git"))).toBe(false);
+        expect(fs.readFileSync(path.join(root, "package.json"), "utf8")).toBe(
+          '{"name":"app"}'
+        );
 
-      expect(mockRmSync).toHaveBeenCalledWith(path.join(root, ".git"), {
-        recursive: true,
-        force: true
-      });
-      mockSpawnSync.mockRestore();
-      mockRmSync.mockRestore();
-    });
+        mockSpawnSync.mockRestore();
+      }
+    );
 
-    it("cleans up .git directory when user has no git config (commit fails)", async () => {
-      const { root } = useFixture({ fixture: `git` });
-      const mockRmSync = jest.spyOn(fs, "rmSync").mockReturnValue(undefined);
-      const mockSpawnSync = jest
-        .spyOn(childProcess, "spawnSync")
-        .mockReturnValueOnce(FAILURE)
-        .mockReturnValueOnce(FAILURE)
-        .mockReturnValueOnce(SUCCESS)
-        .mockReturnValueOnce(SUCCESS)
-        .mockReturnValueOnce(SUCCESS)
-        .mockReturnValueOnce(FAILURE);
-
-      const result = tryGitInit(root);
-      expect(result).toBe(false);
-
-      expect(mockRmSync).toHaveBeenCalledWith(path.join(root, ".git"), {
-        recursive: true,
-        force: true
-      });
-      mockSpawnSync.mockRestore();
-      mockRmSync.mockRestore();
-    });
-
-    it("skips init if already in a mercurial repo", async () => {
-      const { root } = useFixture({
-        fixture: `git`
-      });
-      const mockSpawnSync = jest
-        .spyOn(childProcess, "spawnSync")
-        .mockReturnValueOnce(FAILURE)
-        .mockReturnValueOnce(SUCCESS)
-        .mockReturnValue(SUCCESS);
-
-      const result = tryGitInit(root);
-      expect(result).toBe(false);
-
-      expect(mockSpawnSync).toHaveBeenCalledTimes(2);
-      expect(mockSpawnSync).toHaveBeenCalledWith(
-        "git",
-        ["rev-parse", "--is-inside-work-tree"],
-        { stdio: "ignore", cwd: root }
-      );
-      expect(mockSpawnSync).toHaveBeenCalledWith("hg", ["--cwd", ".", "root"], {
-        stdio: "ignore",
-        cwd: root
-      });
-      mockSpawnSync.mockRestore();
-    });
-
-    it("rejects directory paths with shell metacharacters", async () => {
+    it("rejects directory paths with shell metacharacters without invoking git", () => {
+      const mockSpawnSync = jest.spyOn(childProcess, "spawnSync");
       const dangerousPaths = [
         "/tmp/$(whoami)",
         "/tmp/`id`",
@@ -248,6 +202,9 @@ describe("git", () => {
           "Directory path contains potentially unsafe characters"
         );
       }
+      expect(mockSpawnSync).not.toHaveBeenCalled();
+
+      mockSpawnSync.mockRestore();
     });
   });
 });
