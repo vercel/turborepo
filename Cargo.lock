@@ -4652,6 +4652,7 @@ version = "0.1.4"
 dependencies = [
  "libc",
  "log",
+ "proptest",
  "rand 0.9.3",
  "tempfile",
  "thiserror 2.0.18",
@@ -7516,6 +7517,7 @@ dependencies = [
  "miette",
  "notify",
  "pidlock",
+ "proptest",
  "prost 0.14.3",
  "semver 1.0.23",
  "serde",
@@ -8837,6 +8839,7 @@ dependencies = [
 name = "turborepo-toml"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "toml",
 ]
 
@@ -9228,6 +9231,7 @@ name = "turborepo-unescape"
 version = "0.1.0"
 dependencies = [
  "biome_deserialize",
+ "proptest",
  "schemars",
  "serde",
  "serde_json",

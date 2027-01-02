@@ -57,4 +57,5 @@ mod cache_files;
 mod lint;
 mod location;
 mod root_relative;
+mod shadow_oracle;
 mod why;

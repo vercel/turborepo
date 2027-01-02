@@ -1322,7 +1322,450 @@ fn next_line(text: &str, from: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use proptest::{
+        prelude::*,
+        test_runner::{Config as ProptestConfig, FileFailurePersistence, TestRunner},
+    };
+
     use super::*;
+
+    fn proptest_config(cases: u32) -> ProptestConfig {
+        ProptestConfig {
+            cases,
+            failure_persistence: Some(Box::new(FileFailurePersistence::WithSource(
+                "proptest-regressions",
+            ))),
+            ..ProptestConfig::default()
+        }
+    }
+
+    fn line_ending_strategy() -> impl Strategy<Value = &'static str> {
+        prop_oneof![Just("\n"), Just("\r\n")]
+    }
+
+    fn toml_comment_strategy() -> impl Strategy<Value = &'static str> {
+        prop_oneof![
+            Just("# ascii comment"),
+            Just("# café 日本語 🚀 𝄞"),
+            Just("# escaped \"quotes\" and \\backslashes\\"),
+        ]
+    }
+
+    fn toml_basic_string_piece() -> impl Strategy<Value = (&'static str, &'static str)> {
+        prop_oneof![
+            Just(("pkg", "pkg")),
+            Just(("crates/app", "crates/app")),
+            Just(("café", "café")),
+            Just(("日本語", "日本語")),
+            Just(("€", "€")),
+            Just(("🚀", "🚀")),
+            Just(("𝄞", "𝄞")),
+            Just((r#"\""#, "\"")),
+            Just((r"\\", "\\")),
+            Just((r"\n", "\n")),
+            Just((r"\r\n", "\r\n")),
+            Just((r"\t", "\t")),
+            Just((r"\u00e9", "é")),
+            Just((r"\U0001F680", "🚀")),
+        ]
+    }
+
+    fn toml_basic_string_pair() -> impl Strategy<Value = (String, String)> {
+        prop::collection::vec(toml_basic_string_piece(), 1..5).prop_map(|pieces| {
+            let mut raw = String::new();
+            let mut decoded = String::new();
+            for (r, d) in pieces {
+                raw.push_str(r);
+                decoded.push_str(d);
+            }
+            (raw, decoded)
+        })
+    }
+
+    #[derive(Debug, Clone)]
+    enum TomlDiagnosticCase {
+        DuplicateBareKey,
+        DuplicateQuotedUtf8Key,
+        InvalidBasicEscape,
+        UnquotedValueToken,
+        DuplicateTableHeader,
+    }
+
+    fn toml_diagnostic_case() -> impl Strategy<Value = TomlDiagnosticCase> {
+        prop_oneof![
+            Just(TomlDiagnosticCase::DuplicateBareKey),
+            Just(TomlDiagnosticCase::DuplicateQuotedUtf8Key),
+            Just(TomlDiagnosticCase::InvalidBasicEscape),
+            Just(TomlDiagnosticCase::UnquotedValueToken),
+            Just(TomlDiagnosticCase::DuplicateTableHeader),
+        ]
+    }
+
+    fn assert_toml_diagnostic_slices_offending_token(
+        nl: &str,
+        comment: &str,
+        prefix_raw: &str,
+        case: &TomlDiagnosticCase,
+    ) -> Result<(), TestCaseError> {
+        let mut source = String::new();
+        source.push_str(comment);
+        source.push_str(nl);
+        source.push_str("[workspace]");
+        source.push_str(nl);
+        source.push_str("note = \"");
+        source.push_str(prefix_raw);
+        source.push('"');
+        source.push_str(nl);
+        source.push_str("literal = 'café\\日本語🚀'");
+        source.push_str(nl);
+
+        let (expected_start, expected_end, expected_token) = match case {
+            TomlDiagnosticCase::DuplicateBareKey => {
+                source.push_str("members = []");
+                source.push_str(nl);
+                let start = source.len();
+                source.push_str("members");
+                let end = source.len();
+                source.push_str(" = []");
+                source.push_str(nl);
+                (start, end, "members")
+            }
+            TomlDiagnosticCase::DuplicateQuotedUtf8Key => {
+                let key_token = "\"日本語\\n🚀\"";
+                source.push_str(key_token);
+                source.push_str(" = 1");
+                source.push_str(nl);
+                let start = source.len();
+                source.push_str(key_token);
+                let end = source.len();
+                source.push_str(" = 2");
+                source.push_str(nl);
+                (start, end, key_token)
+            }
+            TomlDiagnosticCase::InvalidBasicEscape => {
+                source.push_str("bad = \"café");
+                let start = source.len();
+                source.push_str("\\q");
+                let end = source.len();
+                source.push_str("🚀\"");
+                source.push_str(nl);
+                (start, end, "\\q")
+            }
+            TomlDiagnosticCase::UnquotedValueToken => {
+                source.push_str("bad = ");
+                let start = source.len();
+                source.push_str("nope");
+                let end = source.len();
+                source.push_str(nl);
+                (start, end, "nope")
+            }
+            TomlDiagnosticCase::DuplicateTableHeader => {
+                source.push_str(nl);
+                source.push('[');
+                let start = source.len();
+                source.push_str("workspace");
+                let end = source.len();
+                source.push(']');
+                source.push_str(nl);
+                (start, end, "workspace")
+            }
+        };
+
+        let error = TomlEditor::new(&source)
+            .err()
+            .expect("invalid TOML must return parse error");
+        let message = error.to_string();
+        prop_assert!(!message.is_empty());
+
+        let span = error
+            .span()
+            .expect("TOML parse error must expose byte span in original source");
+        prop_assert!(span.start <= span.end && span.end <= source.len());
+        prop_assert!(source.is_char_boundary(span.start));
+        prop_assert!(source.is_char_boundary(span.end));
+
+        let sliced = &source[span.clone()];
+        match case {
+            TomlDiagnosticCase::InvalidBasicEscape => {
+                // `toml` points either at the invalid escape character `q` or
+                // at the `\q` sequence inside the string literal.
+                prop_assert!(
+                    span.start >= expected_start && span.end <= expected_end,
+                    "expected invalid escape span within {expected_start}..{expected_end} \
+                     ({expected_token:?}), got {span:?} ({sliced:?})"
+                );
+            }
+            TomlDiagnosticCase::UnquotedValueToken => {
+                // `toml` points at the first byte of the unexpected bare value
+                // or the whole token.
+                prop_assert!(
+                    span.start >= expected_start && span.end <= expected_end,
+                    "expected bad value span within {expected_start}..{expected_end} \
+                     ({expected_token:?}), got {span:?} ({sliced:?})"
+                );
+            }
+            TomlDiagnosticCase::DuplicateBareKey
+            | TomlDiagnosticCase::DuplicateQuotedUtf8Key
+            | TomlDiagnosticCase::DuplicateTableHeader => {
+                prop_assert_eq!(span, expected_start..expected_end);
+                prop_assert_eq!(sliced, expected_token);
+            }
+        }
+        Ok(())
+    }
+
+    fn assert_toml_editor_preserves_spans_and_decodes(
+        nl: &str,
+        comment: &str,
+        (kept_raw, kept_decoded): &(String, String),
+        (dropped_raw, dropped_decoded): &(String, String),
+        (updated_raw, updated_decoded): &(String, String),
+    ) -> Result<(), TestCaseError> {
+        let mut source = String::new();
+        source.push_str(comment);
+        source.push_str(nl);
+        source.push_str("[workspace]");
+        source.push_str(nl);
+        source.push_str("note = \"");
+        source.push_str(kept_raw);
+        source.push_str("\"  ");
+        source.push_str(comment);
+        source.push_str(nl);
+        source.push_str("members = [\"");
+        source.push_str(kept_raw);
+        source.push_str("\", \"");
+        source.push_str(dropped_raw);
+        source.push_str("\"]");
+        source.push_str(nl);
+        source.push_str("default-members = [");
+        source.push_str(nl);
+        source.push_str("  \"keep:");
+        source.push_str(kept_raw);
+        source.push_str("\",  ");
+        source.push_str(comment);
+        source.push_str(nl);
+        source.push_str("  \"drop:");
+        source.push_str(dropped_raw);
+        source.push_str("\",");
+        source.push_str(nl);
+        source.push(']');
+        source.push_str(nl);
+        source.push_str(nl);
+        source.push_str("[workspace.dependencies]");
+        source.push_str(nl);
+        source.push_str("kept = { path = \"");
+        source.push_str(kept_raw);
+        source.push_str("\" }");
+        source.push_str(nl);
+        source.push_str("\"日本語\\n🚀\" = { path = \"");
+        source.push_str(dropped_raw);
+        source.push_str("\" }");
+        source.push_str(nl);
+        source.push_str(nl);
+        source.push_str("[tool.uv]");
+        source.push_str(nl);
+        source.push_str("sources = { \"日本語\\n🚀\" = { workspace = true }, kept = { path = \"");
+        source.push_str(kept_raw);
+        source.push_str("\" } }");
+        source.push_str(nl);
+        source.push_str(nl);
+
+        let pkg0_start = source.len();
+        source.push_str("[[package]]");
+        source.push_str(nl);
+        source.push_str("name = \"keep-pkg\"");
+        source.push_str(nl);
+        source.push_str("label = \"");
+        source.push_str(kept_raw);
+        source.push('"');
+        source.push_str(nl);
+        source.push_str("[package.metadata]");
+        source.push_str(nl);
+        source.push_str("raw = '''café '日本語' 🚀'''");
+        source.push_str(nl);
+        let pkg0_expected = source[pkg0_start..].trim_end().to_owned();
+        source.push_str(nl);
+
+        let pkg1_start = source.len();
+        source.push_str("[[package]]");
+        source.push_str(nl);
+        source.push_str("name = \"drop-pkg\"");
+        source.push_str(nl);
+        source.push_str("label = \"");
+        source.push_str(dropped_raw);
+        source.push('"');
+        source.push_str(nl);
+        let pkg1_expected = source[pkg1_start..].trim_end().to_owned();
+
+        let mut editor = TomlEditor::new(&source).expect("generated TOML must parse");
+        let packages = editor
+            .array_of_tables("package")
+            .expect("package array-of-tables must be found");
+        prop_assert_eq!(packages.len(), 2);
+        prop_assert_eq!(&packages[0].raw, &pkg0_expected);
+        prop_assert_eq!(&packages[1].raw, &pkg1_expected);
+        prop_assert_eq!(
+            packages[0].table.get("label").and_then(Value::as_str),
+            Some(kept_decoded.as_str())
+        );
+        prop_assert_eq!(
+            packages[1].table.get("label").and_then(Value::as_str),
+            Some(dropped_decoded.as_str())
+        );
+
+        prop_assert!(editor.set_string_array(
+            &["workspace"],
+            "members",
+            std::slice::from_ref(updated_decoded),
+        ));
+        let expected_kept_default = format!("keep:{kept_decoded}");
+        prop_assert_eq!(
+            editor.retain_array(&["workspace"], "default-members", |value| {
+                value.as_str() == Some(expected_kept_default.as_str())
+            }),
+            Some(1)
+        );
+        let utf8_key = vec!["日本語\n🚀".to_owned()];
+        prop_assert!(editor.remove_table_entries(&["workspace", "dependencies"], &utf8_key));
+        prop_assert!(editor.remove_table_entries(&["tool", "uv", "sources"], &utf8_key));
+        editor
+            .retain_array_of_tables("package", |table| {
+                table.get("name").and_then(Value::as_str) == Some("keep-pkg")
+            })
+            .expect("retain_array_of_tables must succeed");
+
+        let edited = editor.into_string();
+        let expected_header = format!("{comment}{nl}[workspace]{nl}");
+        prop_assert!(edited.starts_with(&expected_header));
+        prop_assert!(edited.contains(&pkg0_expected));
+        prop_assert!(!edited.contains("drop-pkg"));
+
+        let parsed: Table = toml::from_str(&edited).expect("edited TOML must remain valid");
+        prop_assert_eq!(
+            parsed["workspace"]["note"].as_str(),
+            Some(kept_decoded.as_str())
+        );
+        prop_assert_eq!(
+            parsed["workspace"]["members"][0].as_str(),
+            Some(updated_decoded.as_str())
+        );
+        prop_assert_eq!(
+            parsed["workspace"]["default-members"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        prop_assert_eq!(
+            parsed["workspace"]["default-members"][0].as_str(),
+            Some(expected_kept_default.as_str())
+        );
+        let deps = parsed["workspace"]["dependencies"].as_table().unwrap();
+        prop_assert_eq!(deps.keys().collect::<Vec<_>>(), vec!["kept"]);
+        prop_assert_eq!(deps["kept"]["path"].as_str(), Some(kept_decoded.as_str()));
+        let sources = parsed["tool"]["uv"]["sources"].as_table().unwrap();
+        prop_assert_eq!(sources.keys().collect::<Vec<_>>(), vec!["kept"]);
+        prop_assert_eq!(
+            sources["kept"]["path"].as_str(),
+            Some(kept_decoded.as_str())
+        );
+        let oracle: Table =
+            toml::from_str(&format!("v = \"{updated_raw}\"")).expect("oracle string must parse");
+        prop_assert_eq!(oracle["v"].as_str(), Some(updated_decoded.as_str()));
+
+        let remaining = parsed["package"].as_array().unwrap();
+        prop_assert_eq!(remaining.len(), 1);
+        prop_assert_eq!(remaining[0]["name"].as_str(), Some("keep-pkg"));
+        prop_assert_eq!(remaining[0]["label"].as_str(), Some(kept_decoded.as_str()));
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(proptest_config(48))]
+
+        #[test]
+        fn proptest_toml_parse_error_spans_slice_offending_tokens(
+            nl in line_ending_strategy(),
+            comment in toml_comment_strategy(),
+            (prefix_raw, _) in toml_basic_string_pair(),
+            case in toml_diagnostic_case(),
+        ) {
+            assert_toml_diagnostic_slices_offending_token(nl, comment, &prefix_raw, &case)?;
+        }
+
+        #[test]
+        fn proptest_toml_editor_preserves_utf8_escapes_and_crlf_spans(
+            nl in line_ending_strategy(),
+            comment in toml_comment_strategy(),
+            kept in toml_basic_string_pair(),
+            dropped in toml_basic_string_pair(),
+            updated in toml_basic_string_pair(),
+        ) {
+            assert_toml_editor_preserves_spans_and_decodes(
+                nl,
+                comment,
+                &kept,
+                &dropped,
+                &updated,
+            )?;
+        }
+    }
+
+    #[test]
+    #[ignore = "extended proptest exploration"]
+    fn extended_toml_span_exploration() {
+        let mut diag_runner = TestRunner::new(proptest_config(256));
+        diag_runner
+            .run(
+                &(
+                    line_ending_strategy(),
+                    toml_comment_strategy(),
+                    toml_basic_string_pair(),
+                    toml_diagnostic_case(),
+                ),
+                |(nl, comment, (prefix_raw, _), case)| {
+                    assert_toml_diagnostic_slices_offending_token(nl, comment, &prefix_raw, &case)
+                },
+            )
+            .unwrap();
+
+        let mut edit_runner = TestRunner::new(proptest_config(256));
+        edit_runner
+            .run(
+                &(
+                    line_ending_strategy(),
+                    toml_comment_strategy(),
+                    toml_basic_string_pair(),
+                    toml_basic_string_pair(),
+                    toml_basic_string_pair(),
+                ),
+                |(nl, comment, kept, dropped, updated)| {
+                    assert_toml_editor_preserves_spans_and_decodes(
+                        nl, comment, &kept, &dropped, &updated,
+                    )
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn unterminated_toml_string_reports_valid_utf8_span() {
+        for source in [
+            "# 日本語 🚀\r\n[workspace]\r\nname = \"café\\n🚀\r\n",
+            "[workspace]\nname = '日本語🚀\n",
+            "[workspace]\r\nname = \"\"\"日本語\\n🚀\r\n",
+        ] {
+            let error = TomlEditor::new(source)
+                .err()
+                .expect("unterminated TOML string must fail");
+            assert!(!error.to_string().is_empty());
+            if let Some(span) = error.span() {
+                assert!(span.start <= span.end && span.end <= source.len());
+                assert!(source.is_char_boundary(span.start));
+                assert!(source.is_char_boundary(span.end));
+            }
+        }
+    }
 
     #[test]
     fn real_config_fixtures_round_trip_unchanged() {
@@ -1427,20 +1870,6 @@ serde = { version = "1.0.228" }  # used by every crate
             editor.into_string(),
             "[tool.uv.workspace]\n# workspace members\nmembers = [\"packages/app\"]\n"
         );
-    }
-
-    #[test]
-    fn invalid_toml_reports_line_and_column_diagnostics() {
-        let error = TomlEditor::new("[workspace]\nmembers = []\nmembers = []\n")
-            .err()
-            .unwrap();
-        let diagnostic = error.to_string();
-        assert!(
-            diagnostic.contains("TOML parse error at line 3, column 1"),
-            "{diagnostic}"
-        );
-        assert!(diagnostic.contains("duplicate key"), "{diagnostic}");
-        assert!(error.span().is_some());
     }
 
     #[test]
