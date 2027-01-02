@@ -1,105 +1,118 @@
-import { describe, it, mock } from "node:test";
 import assert from "node:assert/strict";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
-import fs from "node:fs/promises";
-import native from "./native";
-import type { Platform } from "./types";
+import { afterEach, describe, it } from "node:test";
+import { supportedPlatforms } from "./config";
+import native, { getNativePackageName } from "./native";
+
+const templateDir = path.join(__dirname, "..", "template");
+const tempDirectories: Array<string> = [];
+
+afterEach(async () => {
+  await Promise.all(
+    tempDirectories
+      .splice(0)
+      .map((directory) => rm(directory, { recursive: true, force: true }))
+  );
+});
+
+async function createTempBase() {
+  const base = await mkdtemp(path.join(tmpdir(), "turbo-releaser-native-"));
+  tempDirectories.push(base);
+  return base;
+}
+
+describe("getNativePackageName", () => {
+  it("calculates scoped and unscoped package names for every supported platform", () => {
+    assert.deepEqual(
+      supportedPlatforms.map((platform) =>
+        getNativePackageName("@turbo", platform)
+      ),
+      [
+        "@turbo/darwin-64",
+        "@turbo/darwin-arm64",
+        "@turbo/linux-64",
+        "@turbo/linux-arm64",
+        "@turbo/windows-64",
+        "@turbo/windows-arm64"
+      ]
+    );
+    assert.deepEqual(
+      supportedPlatforms.map((platform) =>
+        getNativePackageName("turbo", platform)
+      ),
+      [
+        "turbo-darwin-64",
+        "turbo-darwin-arm64",
+        "turbo-linux-64",
+        "turbo-linux-arm64",
+        "turbo-windows-64",
+        "turbo-windows-arm64"
+      ]
+    );
+  });
+});
 
 describe("generateNativePackage", () => {
-  const outputBaseDir = "/path/to";
-  const outputDir = "/path/to/output";
+  it("generates a clean scoped package for non-Windows platforms", async () => {
+    const outputBaseDir = await createTempBase();
+    const outputDir = path.join(outputBaseDir, "output");
+    await mkdir(outputDir, { recursive: true });
+    await writeFile(path.join(outputDir, "stale.txt"), "old");
 
-  it("should generate package correctly for non-Windows platform", async (t) => {
-    const mockRm = mock.fn((_path: string) => Promise.resolve());
-    const mockMkdir = mock.fn((_path: string) => Promise.resolve());
-    const mockCopyFile = mock.fn((_src: string, _dst: string) =>
-      Promise.resolve()
-    );
-    const mockWriteFile = mock.fn((_path: string, _data: string) =>
-      Promise.resolve()
-    );
-
-    t.mock.method(fs, "rm", mockRm);
-    t.mock.method(fs, "mkdir", mockMkdir);
-    t.mock.method(fs, "copyFile", mockCopyFile);
-    t.mock.method(fs, "writeFile", mockWriteFile);
-
-    const platform: Platform = { os: "darwin", arch: "x64" };
-    const version = "1.0.0";
     await native.generateNativePackage({
-      platform,
-      version,
+      platform: { os: "darwin", arch: "x64" },
+      version: "1.0.0",
       outputDir,
       outputBaseDir,
       packagePrefix: "@turbo"
     });
 
-    // Assert rm was called correctly
-    assert.equal(mockRm.mock.calls.length, 1);
-    assert.equal(mockRm.mock.calls[0].arguments[0], outputDir);
-
-    // Assert mkdir was called correctly
-    assert.equal(mockMkdir.mock.calls.length, 1);
+    assert.deepEqual((await readdir(outputDir)).sort(), [
+      "LICENSE",
+      "README.md",
+      "bin",
+      "package.json"
+    ]);
+    assert.deepEqual(await readdir(path.join(outputDir, "bin")), []);
     assert.equal(
-      mockMkdir.mock.calls[0].arguments[0],
-      path.join(outputDir, "bin")
-    );
-
-    // Assert copyFile was called correctly
-    assert.equal(mockCopyFile.mock.calls.length, 2);
-    assert.ok(
-      mockCopyFile.mock.calls[0].arguments[0].endsWith("template/README.md")
+      await readFile(path.join(outputDir, "README.md"), "utf8"),
+      await readFile(path.join(templateDir, "README.md"), "utf8")
     );
     assert.equal(
-      mockCopyFile.mock.calls[0].arguments[1],
-      path.join(outputDir, "README.md")
+      await readFile(path.join(outputDir, "LICENSE"), "utf8"),
+      await readFile(path.join(templateDir, "LICENSE"), "utf8")
     );
-    assert.ok(
-      mockCopyFile.mock.calls[1].arguments[0].endsWith("template/LICENSE")
+    assert.deepEqual(
+      JSON.parse(await readFile(path.join(outputDir, "package.json"), "utf8")),
+      {
+        name: "@turbo/darwin-64",
+        version: "1.0.0",
+        description:
+          "The darwin-x64 binary for turbo, a monorepo build system.",
+        repository: "https://github.com/vercel/turborepo",
+        bugs: "https://github.com/vercel/turborepo/issues",
+        homepage: "https://turborepo.dev",
+        license: "MIT",
+        os: ["darwin"],
+        cpu: ["x64"],
+        preferUnplugged: true,
+        publishConfig: { access: "public" }
+      }
     );
-    assert.equal(
-      mockCopyFile.mock.calls[1].arguments[1],
-      path.join(outputDir, "LICENSE")
-    );
-
-    // Assert writeFile was called correctly
-    assert.equal(mockWriteFile.mock.calls.length, 1);
-    const [filePath, content] = mockWriteFile.mock.calls[0].arguments;
-    assert.equal(filePath, path.join(outputDir, "package.json"));
-
-    const packageJson = JSON.parse(content) as {
-      name: string;
-      version: string;
-      description: string;
-      os: Array<string>;
-      cpu: Array<string>;
-      publishConfig: { access: string };
-    };
-    assert.equal(packageJson.name, `@turbo/darwin-${native.archToHuman.x64}`);
-    assert.equal(packageJson.version, version);
-    assert.equal(
-      packageJson.description,
-      "The darwin-x64 binary for turbo, a monorepo build system."
-    );
-    assert.deepEqual(packageJson.os, ["darwin"]);
-    assert.deepEqual(packageJson.cpu, ["x64"]);
-    assert.deepEqual(packageJson.publishConfig, { access: "public" });
   });
 
-  it("should handle Windows platform correctly", async (t) => {
-    const mockRm = mock.fn((_path: string) => Promise.resolve());
-    const mockMkdir = mock.fn((_path: string) => Promise.resolve());
-    const mockCopyFile = mock.fn((_src: string, _dst: string) =>
-      Promise.resolve()
-    );
-    const mockWriteFile = mock.fn((_path: string, _data: string) =>
-      Promise.resolve()
-    );
-
-    t.mock.method(fs, "rm", mockRm);
-    t.mock.method(fs, "mkdir", mockMkdir);
-    t.mock.method(fs, "copyFile", mockCopyFile);
-    t.mock.method(fs, "writeFile", mockWriteFile);
+  it("includes the bin/turbo wrapper and win32 os metadata for Windows", async () => {
+    const outputBaseDir = await createTempBase();
+    const outputDir = path.join(outputBaseDir, "output");
 
     await native.generateNativePackage({
       platform: { os: "windows", arch: "x64" },
@@ -109,35 +122,22 @@ describe("generateNativePackage", () => {
       packagePrefix: "@turbo"
     });
 
-    assert.equal(mockCopyFile.mock.calls.length, 3);
-    assert.ok(
-      mockCopyFile.mock.calls[0].arguments[0].endsWith("template/bin/turbo")
-    );
+    assert.deepEqual(await readdir(path.join(outputDir, "bin")), ["turbo"]);
     assert.equal(
-      mockCopyFile.mock.calls[0].arguments[1],
-      path.join(outputDir, "bin", "turbo")
+      await readFile(path.join(outputDir, "bin", "turbo"), "utf8"),
+      await readFile(path.join(templateDir, "bin", "turbo"), "utf8")
     );
-    const actualPackageJsonContents = mockWriteFile.mock.calls[0].arguments[1];
-    const actualPackageJson = JSON.parse(actualPackageJsonContents) as {
-      os: Array<string>;
-    };
-    assert.equal(actualPackageJson.os[0], "win32");
+    const packageJson = JSON.parse(
+      await readFile(path.join(outputDir, "package.json"), "utf8")
+    ) as Record<string, unknown>;
+    assert.equal(packageJson.name, "@turbo/windows-64");
+    assert.deepEqual(packageJson.os, ["win32"]);
+    assert.deepEqual(packageJson.cpu, ["x64"]);
   });
 
-  it("should mark the linux package as installable on android", async (t) => {
-    const mockRm = mock.fn((_path: string) => Promise.resolve());
-    const mockMkdir = mock.fn((_path: string) => Promise.resolve());
-    const mockCopyFile = mock.fn((_src: string, _dst: string) =>
-      Promise.resolve()
-    );
-    const mockWriteFile = mock.fn((_path: string, _data: string) =>
-      Promise.resolve()
-    );
-
-    t.mock.method(fs, "rm", mockRm);
-    t.mock.method(fs, "mkdir", mockMkdir);
-    t.mock.method(fs, "copyFile", mockCopyFile);
-    t.mock.method(fs, "writeFile", mockWriteFile);
+  it("marks Linux packages as installable on android", async () => {
+    const outputBaseDir = await createTempBase();
+    const outputDir = path.join(outputBaseDir, "output");
 
     await native.generateNativePackage({
       platform: { os: "linux", arch: "arm64" },
@@ -147,50 +147,95 @@ describe("generateNativePackage", () => {
       packagePrefix: "@turbo"
     });
 
-    const actualPackageJson = JSON.parse(
-      mockWriteFile.mock.calls[0].arguments[1]
-    ) as { os: Array<string> };
-    assert.deepEqual(actualPackageJson.os, ["android", "linux"]);
+    const packageJson = JSON.parse(
+      await readFile(path.join(outputDir, "package.json"), "utf8")
+    ) as Record<string, unknown>;
+    assert.equal(packageJson.name, "@turbo/linux-arm64");
+    assert.deepEqual(packageJson.os, ["android", "linux"]);
+    assert.deepEqual(packageJson.cpu, ["arm64"]);
   });
 
-  it("should propagate errors", async (t) => {
-    const mockRm = mock.fn(() => {
-      throw new Error("Failed to remove directory");
+  it("omits publishConfig for unscoped packages and applies custom descriptions", async () => {
+    const outputBaseDir = await createTempBase();
+    const outputDir = path.join(outputBaseDir, "output");
+
+    await native.generateNativePackage({
+      platform: { os: "linux", arch: "x64" },
+      version: "1.0.0",
+      outputDir,
+      outputBaseDir,
+      packagePrefix: "turbo",
+      description: "Custom turbo binary"
     });
-    t.mock.method(fs, "rm", mockRm);
 
-    await assert.rejects(
-      native.generateNativePackage({
-        platform: { os: "linux", arch: "x64" },
-        version: "1.2.0",
-        outputDir,
-        outputBaseDir,
-        packagePrefix: "@turbo"
-      }),
-      { message: "Failed to remove directory" }
-    );
+    const packageJson = JSON.parse(
+      await readFile(path.join(outputDir, "package.json"), "utf8")
+    ) as Record<string, unknown>;
+    assert.equal(packageJson.name, "turbo-linux-64");
+    assert.equal(packageJson.description, "Custom turbo binary");
+    assert.equal("publishConfig" in packageJson, false);
   });
 
-  it("should reject output directories outside the package base", async () => {
+  it("refuses output directories outside or equal to the package base without modifying files", async () => {
+    const parent = await createTempBase();
+    const outputBaseDir = path.join(parent, "base");
+    const outsideDir = path.join(parent, "elsewhere");
+    await mkdir(outputBaseDir, { recursive: true });
+    await mkdir(outsideDir, { recursive: true });
+    await writeFile(path.join(outputBaseDir, "keep-base.txt"), "base");
+    await writeFile(path.join(outsideDir, "keep-outside.txt"), "outside");
+
     await assert.rejects(
       native.generateNativePackage({
         platform: { os: "linux", arch: "x64" },
         version: "1.2.0",
-        outputDir: "/path/elsewhere",
+        outputDir: outsideDir,
         outputBaseDir,
         packagePrefix: "@turbo"
       }),
       {
-        message:
-          "Refusing to clean output directory outside package base: /path/elsewhere"
+        message: `Refusing to clean output directory outside package base: ${outsideDir}`
       }
     );
-  });
-});
 
-describe("archToHuman", () => {
-  it("should map architectures correctly", () => {
-    assert.equal(native.archToHuman.x64, "64");
-    assert.equal(native.archToHuman.arm64, "arm64");
+    await assert.rejects(
+      native.generateNativePackage({
+        platform: { os: "linux", arch: "x64" },
+        version: "1.2.0",
+        outputDir: outputBaseDir,
+        outputBaseDir,
+        packagePrefix: "@turbo"
+      }),
+      {
+        message: `Refusing to clean output directory outside package base: ${outputBaseDir}`
+      }
+    );
+
+    assert.equal(
+      await readFile(path.join(outputBaseDir, "keep-base.txt"), "utf8"),
+      "base"
+    );
+    assert.equal(
+      await readFile(path.join(outsideDir, "keep-outside.txt"), "utf8"),
+      "outside"
+    );
+  });
+
+  it("propagates filesystem errors when the output path cannot be prepared", async () => {
+    const outputBaseDir = await createTempBase();
+    const blocker = path.join(outputBaseDir, "blocker");
+    await writeFile(blocker, "not a directory");
+
+    await assert.rejects(
+      native.generateNativePackage({
+        platform: { os: "linux", arch: "x64" },
+        version: "1.2.0",
+        outputDir: path.join(blocker, "output"),
+        outputBaseDir,
+        packagePrefix: "@turbo"
+      }),
+      (error: NodeJS.ErrnoException) =>
+        error.code === "ENOTDIR" || error.code === "EEXIST"
+    );
   });
 });
