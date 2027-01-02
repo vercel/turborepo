@@ -12,6 +12,7 @@ interface GlobTaskConfig {
 }
 
 interface GlobConfig {
+  globalDependencies?: unknown;
   pipeline?: Record<string, GlobTaskConfig>;
 }
 
@@ -42,15 +43,17 @@ const transformerMeta = defineTurboJsonTransform<GlobConfig>({
   introducedIn: INTRODUCED_IN,
   edits: ({ file }) => {
     const config = file.value;
+    const edits: Array<TurboJsonEdit> = [];
+    cleanGlobArray(edits, ["globalDependencies"], config.globalDependencies);
+
     if (
       typeof config.pipeline !== "object" ||
       config.pipeline === null ||
       Array.isArray(config.pipeline)
     ) {
-      return [];
+      return edits;
     }
 
-    const edits: Array<TurboJsonEdit> = [];
     for (const [taskName, taskDef] of Object.entries(config.pipeline)) {
       cleanGlobArray(edits, ["pipeline", taskName, "inputs"], taskDef.inputs);
       cleanGlobArray(edits, ["pipeline", taskName, "outputs"], taskDef.outputs);

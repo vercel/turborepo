@@ -68,6 +68,41 @@ describe("clean-globs", () => {
     `);
   });
 
+  it("cleans globalDependencies globs", () => {
+    const { root, read } = useFixture({
+      fixture: "global-dependencies"
+    });
+
+    const result = transformer({
+      root,
+      options: { force: false, dryRun: false, print: false }
+    });
+
+    expect(result.fatalError).toBeUndefined();
+    expect(result.changes["turbo.json"].action).toBe("modified");
+    expect(JSON.parse(read("turbo.json"))).toMatchObject({
+      globalDependencies: ["../../app-store/**", "**/result.json"],
+      pipeline: { build: { outputs: ["../../app-store/**"] } }
+    });
+  });
+
+  it("cleans globalDependencies globs without a pipeline key", () => {
+    const { root, read, write } = useFixture({
+      fixture: "global-dependencies"
+    });
+    write("turbo.json", '{ "globalDependencies": ["**/**/result.json"] }\n');
+
+    const result = transformer({
+      root,
+      options: { force: false, dryRun: false, print: false }
+    });
+
+    expect(result.fatalError).toBeUndefined();
+    expect(read("turbo.json")).toBe(
+      '{ "globalDependencies": ["**/result.json"] }\n'
+    );
+  });
+
   it("collapses back-to-back doublestars", () => {
     const badGlobPatterns = [
       ["../../app-store/**/**", "../../app-store/**"],
