@@ -2370,7 +2370,7 @@ mod test {
         let readme = repo_root.join_components(&["dist", "README.md"]);
         readme.create_with_contents("notes").unwrap();
 
-        let watcher = fs_watcher(&repo_root);
+        let watcher = fs_watcher(&repo_root).await;
         let timeout = Duration::from_secs(5);
         let cookie_writer = CookieWriter::new(watcher.cookie_dir(), timeout, watcher.source());
         let glob_watcher = GlobWatcher::new(repo_root.clone(), cookie_writer, watcher.source());
