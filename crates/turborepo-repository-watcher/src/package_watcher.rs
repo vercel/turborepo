@@ -1360,4 +1360,331 @@ mod test {
         let resp = package_watcher.discover_packages_blocking().await.unwrap();
         assert_eq!(resp.package_manager, JsPackageManager::pnpm());
     }
+
+    #[derive(Debug, Clone)]
+    enum PackageWatcherStep {
+        RootFileInvalidation,
+        WatcherErrorInvalidation,
+        AdvanceMs(u64),
+        ReleaseInFlight,
+        DeliverPendingResult,
+        DeliverStaleResult(usize),
+    }
+
+    fn package_watcher_step_strategy()
+    -> impl proptest::strategy::Strategy<Value = PackageWatcherStep> {
+        use proptest::prelude::*;
+        prop_oneof![
+            4 => Just(PackageWatcherStep::RootFileInvalidation),
+            2 => Just(PackageWatcherStep::WatcherErrorInvalidation),
+            5 => prop_oneof![Just(4u64), Just(10u64), Just(15u64)]
+                .prop_map(PackageWatcherStep::AdvanceMs),
+            4 => Just(PackageWatcherStep::ReleaseInFlight),
+            4 => Just(PackageWatcherStep::DeliverPendingResult),
+            3 => (0usize..8usize).prop_map(PackageWatcherStep::DeliverStaleResult),
+        ]
+    }
+
+    fn package_watcher_proptest_config(cases: u32) -> proptest::test_runner::Config {
+        proptest::test_runner::contextualize_config(proptest::test_runner::Config {
+            cases,
+            source_file: Some(file!()),
+            failure_persistence: Some(Box::new(
+                proptest::test_runner::FileFailurePersistence::WithSource("proptest-regressions"),
+            )),
+            ..proptest::test_runner::Config::default()
+        })
+    }
+
+    fn parse_epoch_tag(tag: &str) -> Option<usize> {
+        let rest = tag.strip_prefix("epoch-")?;
+        let (epoch_str, _) = rest.split_once("-call-")?;
+        epoch_str.parse().ok()
+    }
+
+    fn verify_package_watcher_sequence(
+        repo_root: &AbsoluteSystemPathBuf,
+        repository_ignore: &Arc<crate::RepositoryIgnore>,
+        steps: Vec<PackageWatcherStep>,
+    ) -> Result<(), proptest::test_runner::TestCaseError> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use proptest::{prop_assert, prop_assert_eq};
+        use tokio::sync::{mpsc, oneshot};
+
+        use super::{DiscoveryResult, PackageState, State, Subscriber};
+        use crate::debouncer::RefreshVersion;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+
+        rt.block_on(async move {
+            let invalidation_epoch = Arc::new(AtomicUsize::new(1));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let in_flight = Arc::new(AtomicUsize::new(0));
+            let max_in_flight = Arc::new(AtomicUsize::new(0));
+            let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+
+            let hook = {
+                let invalidation_epoch = invalidation_epoch.clone();
+                let calls = calls.clone();
+                let in_flight = in_flight.clone();
+                let max_in_flight = max_in_flight.clone();
+                Arc::new(move |_, _| {
+                    let invalidation_epoch = invalidation_epoch.clone();
+                    let calls = calls.clone();
+                    let in_flight = in_flight.clone();
+                    let max_in_flight = max_in_flight.clone();
+                    let started_tx = started_tx.clone();
+                    Box::pin(async move {
+                        let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        let snapshot_epoch = invalidation_epoch.load(Ordering::SeqCst);
+                        let now_active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_in_flight.fetch_max(now_active, Ordering::SeqCst);
+                        let (release_tx, release_rx) = oneshot::channel::<()>();
+                        let _ = started_tx.send((call, snapshot_epoch, release_tx));
+                        let _ = release_rx.await;
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                        PackageState::NoPackageManager(format!("epoch-{snapshot_epoch}-call-{call}"))
+                    })
+                        as std::pin::Pin<Box<dyn std::future::Future<Output = PackageState> + Send>>
+                })
+            };
+
+            let (_file_event_tx, source) = WatchSource::channel();
+            let cookie_writer = CookieWriter::new(
+                &repo_root.join_component("cookies"),
+                Duration::from_secs(5),
+                source,
+            );
+            let mut subscriber = Subscriber::new(
+                repo_root.clone(),
+                cookie_writer,
+                false,
+                repository_ignore.clone(),
+            )
+            .unwrap();
+            subscriber.discovery_hook = Some(hook);
+            let published = subscriber.package_discovery_tx.subscribe();
+            let (package_state_tx, mut package_state_rx) = mpsc::channel(256);
+
+            let mut state = State::Pending(subscriber.queue_rediscovery(true, package_state_tx.clone()));
+            let mut gated_scan: Option<(usize, usize, oneshot::Sender<()>)> = None;
+            let mut stale_results: Vec<(RefreshVersion, String)> = Vec::new();
+            let mut last_published_epoch: usize = 0;
+
+            let root_event = notify::Event {
+                kind: notify::EventKind::Modify(notify::event::ModifyKind::Data(
+                    notify::event::DataChange::Content,
+                )),
+                paths: vec![repo_root.join_component("package.json").into()],
+                attrs: Default::default(),
+            };
+
+            let yield_tasks = || async {
+                for _ in 0..6 {
+                    tokio::task::yield_now().await;
+                }
+            };
+
+            yield_tasks().await;
+            if let Ok(scan) = started_rx.try_recv() {
+                gated_scan = Some(scan);
+            }
+
+            for step in steps {
+                match step {
+                    PackageWatcherStep::RootFileInvalidation => {
+                        invalidation_epoch.fetch_add(1, Ordering::SeqCst);
+                        subscriber
+                            .handle_file_event(&mut state, &root_event, &package_state_tx)
+                            .await;
+                        yield_tasks().await;
+                    }
+                    PackageWatcherStep::WatcherErrorInvalidation => {
+                        invalidation_epoch.fetch_add(1, Ordering::SeqCst);
+                        subscriber.bump_or_queue_rediscovery(&mut state, &package_state_tx);
+                        yield_tasks().await;
+                    }
+                    PackageWatcherStep::AdvanceMs(ms) => {
+                        tokio::time::advance(Duration::from_millis(ms)).await;
+                        yield_tasks().await;
+                    }
+                    PackageWatcherStep::ReleaseInFlight => {
+                        if let Some((_, _, release_tx)) = gated_scan.take() {
+                            let _ = release_tx.send(());
+                            yield_tasks().await;
+                        }
+                    }
+                    PackageWatcherStep::DeliverPendingResult => {
+                        if let Ok(result) = package_state_rx.try_recv() {
+                            let tag = match &result.state {
+                                PackageState::NoPackageManager(msg) => msg.clone(),
+                                _ => String::new(),
+                            };
+                            let result_epoch = parse_epoch_tag(&tag).unwrap_or(0);
+                            stale_results.push((result.version, tag.clone()));
+                            let latest_epoch = invalidation_epoch.load(Ordering::SeqCst);
+
+                            subscriber.handle_discovery_result(
+                                result,
+                                &mut state,
+                                &package_state_tx,
+                            );
+                            yield_tasks().await;
+
+                            if result_epoch < latest_epoch {
+                                prop_assert!(
+                                    matches!(state, State::Pending(_)),
+                                    "stale discovery from epoch {} must trigger rerun at epoch {}",
+                                    result_epoch,
+                                    latest_epoch
+                                );
+                                prop_assert!(
+                                    published.borrow().is_none(),
+                                    "stale discovery from epoch {} must not publish at epoch {}",
+                                    result_epoch,
+                                    latest_epoch
+                                );
+                            } else {
+                                prop_assert!(matches!(state, State::Ready(_)));
+                                prop_assert!(
+                                    matches!(published.borrow().as_ref(), Some(Err(msg)) if msg == &tag),
+                                    "un-invalidated discovery must publish its tag"
+                                );
+                                prop_assert!(result_epoch >= last_published_epoch);
+                                last_published_epoch = result_epoch;
+                            }
+                        }
+                    }
+                    PackageWatcherStep::DeliverStaleResult(idx) => {
+                        if let Some((stale_version, stale_tag)) =
+                            stale_results.get(idx % stale_results.len().max(1))
+                        {
+                            let read_published_tag = || match published.borrow().as_ref() {
+                                Some(Err(tag)) => Some(tag.clone()),
+                                _ => None,
+                            };
+                            let before_published = read_published_tag();
+                            let was_ready = matches!(state, State::Ready(_));
+                            let active_version = match &state {
+                                State::Pending(pending) => Some(pending.version()),
+                                State::Ready(_) => None,
+                            };
+                            if active_version != Some(*stale_version) {
+                                subscriber.handle_discovery_result(
+                                    DiscoveryResult {
+                                        version: *stale_version,
+                                        state: PackageState::NoPackageManager(format!(
+                                            "STALE-{stale_tag}"
+                                        )),
+                                    },
+                                    &mut state,
+                                    &package_state_tx,
+                                );
+                                prop_assert_eq!(
+                                    read_published_tag(),
+                                    before_published,
+                                    "stale discovery result must never overwrite published state"
+                                );
+                                prop_assert_eq!(matches!(state, State::Ready(_)), was_ready);
+                            }
+                        }
+                    }
+                }
+
+                if gated_scan.is_none()
+                    && let Ok(scan) = started_rx.try_recv()
+                {
+                    gated_scan = Some(scan);
+                }
+                prop_assert!(
+                    max_in_flight.load(Ordering::SeqCst) <= 1,
+                    "package discovery scans must never overlap"
+                );
+            }
+
+            // Quiescent drain: complete any active scan and follow-up rerun.
+            for _ in 0..4 {
+                if matches!(state, State::Ready(_)) && gated_scan.is_none() {
+                    break;
+                }
+                if gated_scan.is_none() {
+                    tokio::time::advance(Duration::from_millis(20)).await;
+                    yield_tasks().await;
+                    if let Ok(scan) = started_rx.try_recv() {
+                        gated_scan = Some(scan);
+                    }
+                }
+                if let Some((_, _, release_tx)) = gated_scan.take() {
+                    let _ = release_tx.send(());
+                    yield_tasks().await;
+                }
+                while let Ok(result) = package_state_rx.try_recv() {
+                    subscriber.handle_discovery_result(result, &mut state, &package_state_tx);
+                    yield_tasks().await;
+                }
+                if gated_scan.is_none()
+                    && let Ok(scan) = started_rx.try_recv()
+                {
+                    gated_scan = Some(scan);
+                }
+            }
+
+            prop_assert!(matches!(state, State::Ready(_)));
+            prop_assert_eq!(in_flight.load(Ordering::SeqCst), 0);
+            prop_assert!(max_in_flight.load(Ordering::SeqCst) <= 1);
+            let final_epoch = invalidation_epoch.load(Ordering::SeqCst);
+            let published_epoch = match published.borrow().as_ref() {
+                Some(Err(tag)) => parse_epoch_tag(tag),
+                _ => None,
+            };
+            prop_assert_eq!(
+                published_epoch,
+                Some(final_epoch),
+                "final published discovery must reflect the latest invalidation epoch"
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn subscriber_rejects_stale_discoveries_and_coalesces_invalidations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(tmp.path())
+            .unwrap()
+            .to_realpath()
+            .unwrap();
+        let repository_ignore = Arc::new(crate::RepositoryIgnore::new(repo_root.as_std_path()));
+        let mut runner =
+            proptest::test_runner::TestRunner::new(package_watcher_proptest_config(64));
+        runner
+            .run(
+                &proptest::collection::vec(package_watcher_step_strategy(), 1..35),
+                |steps| verify_package_watcher_sequence(&repo_root, &repository_ignore, steps),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore = "extended package watcher invalidation exploration"]
+    fn subscriber_invalidations_extended_exploration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(tmp.path())
+            .unwrap()
+            .to_realpath()
+            .unwrap();
+        let repository_ignore = Arc::new(crate::RepositoryIgnore::new(repo_root.as_std_path()));
+        let mut runner =
+            proptest::test_runner::TestRunner::new(package_watcher_proptest_config(512));
+        runner
+            .run(
+                &proptest::collection::vec(package_watcher_step_strategy(), 1..50),
+                |steps| verify_package_watcher_sequence(&repo_root, &repository_ignore, steps),
+            )
+            .unwrap();
+    }
 }

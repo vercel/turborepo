@@ -124,21 +124,6 @@ impl LspPackages {
         Self::new(packages)
     }
 
-    #[cfg(test)]
-    fn unscoped(sources: HashMap<AbsoluteSystemPathBuf, PackageSource>) -> Self {
-        Self::new(
-            sources
-                .into_iter()
-                .map(|(source_path, source)| LspPackage {
-                    identity: None,
-                    source_path,
-                    tasks: task_names_from_package_json(&PackageName::Root, &source.package_json),
-                    source: Some(source.text),
-                })
-                .collect(),
-        )
-    }
-
     fn new(mut packages: Vec<LspPackage>) -> Self {
         packages.sort_by(|left, right| {
             package_sort_key(left)
@@ -270,6 +255,20 @@ impl LspPackageCache {
 
     fn invalidate(&self) {
         lock_or_recover(&self.0).take();
+    }
+
+    async fn get_or_try_discover<E, F, Fut>(&self, discover: F) -> Result<Arc<LspPackages>, E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<RepositoryDiscoverySnapshot, E>>,
+    {
+        if let Some(packages) = self.get() {
+            return Ok(packages);
+        }
+        let response = discover().await?;
+        let packages = Arc::new(LspPackages::from_repository_discovery(response));
+        self.set(packages.clone());
+        Ok(packages)
     }
 }
 
@@ -925,38 +924,34 @@ impl Backend {
         reason = "retain structured repository discovery errors for LSP"
     )]
     async fn package_discovery(&self) -> Result<Arc<LspPackages>, package_graph::Error> {
-        if let Some(packages) = self.packages.get() {
-            return Ok(packages);
-        }
-        if lock_or_recover(&self.repo_root).is_none() {
-            return Err(package_graph::Error::Discovery(
-                discovery::Error::Unavailable,
-            ));
-        }
-        let daemon = {
-            let mut daemon = self.daemon.clone();
-            let daemon = daemon
-                .wait_for(|d| d.is_some())
-                .await
-                .map_err(|_| package_graph::Error::Discovery(discovery::Error::Unavailable))?;
-            let Some(daemon) = daemon.as_ref() else {
-                return Err(package_graph::Error::Discovery(
-                    discovery::Error::Unavailable,
-                ));
-            };
-            daemon.clone()
-        };
+        self.packages
+            .get_or_try_discover(|| async {
+                if lock_or_recover(&self.repo_root).is_none() {
+                    return Err(package_graph::Error::Discovery(
+                        discovery::Error::Unavailable,
+                    ));
+                }
+                let mut daemon = {
+                    let mut daemon = self.daemon.clone();
+                    let daemon = daemon.wait_for(|d| d.is_some()).await.map_err(|_| {
+                        package_graph::Error::Discovery(discovery::Error::Unavailable)
+                    })?;
+                    let Some(daemon) = daemon.as_ref() else {
+                        return Err(package_graph::Error::Discovery(
+                            discovery::Error::Unavailable,
+                        ));
+                    };
+                    daemon.clone()
+                };
 
-        let mut daemon = daemon;
-        let response = daemon
-            .discover_repository_blocking()
+                daemon
+                    .discover_repository_blocking()
+                    .await
+                    .map_err(|error| {
+                        package_graph::Error::Discovery(discovery::Error::Failed(Box::new(error)))
+                    })
+            })
             .await
-            .map_err(|error| {
-                package_graph::Error::Discovery(discovery::Error::Failed(Box::new(error)))
-            })?;
-        let packages = Arc::new(LspPackages::from_repository_discovery(response));
-        self.packages.set(packages.clone());
-        Ok(packages)
     }
 
     /// Handle a file update to a rope, emitting diagnostics if necessary.
@@ -970,6 +965,16 @@ impl Backend {
             .clone(),
         };
 
+        let Some(diagnostics) = self.compute_diagnostics(&rope).await else {
+            return;
+        };
+
+        self.client
+            .publish_diagnostics(uri, diagnostics, version)
+            .await;
+    }
+
+    async fn compute_diagnostics(&self, rope: &crop::Rope) -> Option<Vec<Diagnostic>> {
         let contents = rope.chunks().join("");
 
         let packages = self.package_discovery().await;
@@ -991,15 +996,11 @@ impl Backend {
         let mut diagnostics = vec![];
 
         // ParseResult cannot be sent across threads, so we must ensure it is dropped
-        // before we send the diagnostics. easiest way is just to scope it
+        // before returning to async callers.
         {
             let parse =
-                jsonc_parser::parse_to_ast(&contents, &Default::default(), &Default::default());
-
-            let parse = match parse {
-                Ok(parse) => parse,
-                Err(_) => return,
-            };
+                jsonc_parser::parse_to_ast(&contents, &Default::default(), &Default::default())
+                    .ok()?;
 
             let object = parse.value.as_ref().and_then(|v| v.as_object());
 
@@ -1034,7 +1035,7 @@ impl Backend {
                         tasks,
                         &transit_nodes,
                         packages,
-                        &rope,
+                        rope,
                         &mut diagnostics,
                         name,
                     );
@@ -1072,7 +1073,7 @@ impl Backend {
                                         suffix.value,
                                     ),
                                     range: convert_ranges(
-                                        &rope,
+                                        rope,
                                         collapse_string_range(string.range),
                                     ),
                                     severity: Some(DiagnosticSeverity::HINT),
@@ -1083,7 +1084,7 @@ impl Backend {
                                 if string.value == property.name.as_str() {
                                     diagnostics.push(Diagnostic {
                                         message: "A task cannot depend on itself.".to_string(),
-                                        range: convert_ranges(&rope, string.range),
+                                        range: convert_ranges(rope, string.range),
                                         severity: Some(DiagnosticSeverity::ERROR),
                                         code: Some(NumberOrString::String(
                                             "turbo:self-dependency".to_string(),
@@ -1102,7 +1103,7 @@ impl Backend {
                                               codemod."
                                         .to_string(),
                                     range: convert_ranges(
-                                        &rope,
+                                        rope,
                                         collapse_string_range(suffix.range),
                                     ),
                                     severity: Some(DiagnosticSeverity::ERROR),
@@ -1121,7 +1122,7 @@ impl Backend {
                                     tasks,
                                     &transit_nodes,
                                     packages,
-                                    &rope,
+                                    rope,
                                     &mut diagnostics,
                                     &suffix,
                                 );
@@ -1137,7 +1138,7 @@ impl Backend {
                     if let Some(error) = self.glob_validation.error(expression) {
                         diagnostics.push(Diagnostic {
                             message: format!("Invalid glob: {error}"),
-                            range: convert_ranges(&rope, collapse_string_range(string.range)),
+                            range: convert_ranges(rope, collapse_string_range(string.range)),
                             severity: Some(DiagnosticSeverity::ERROR),
                             ..Default::default()
                         });
@@ -1146,9 +1147,7 @@ impl Backend {
             }
         }
 
-        self.client
-            .publish_diagnostics(uri, diagnostics, version)
-            .await;
+        Some(diagnostics)
     }
 }
 
@@ -1285,6 +1284,9 @@ fn report_invalid_packages_and_tasks(
 }
 
 #[cfg(test)]
+mod index_invalidation_tests;
+
+#[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
     use std::{
@@ -1306,8 +1308,8 @@ mod tests {
     };
 
     use super::{
-        DAEMON_CONNECT_RETRIES, GLOB_VALIDATION_CACHE_LIMIT, GlobValidationCache, LspPackageCache,
-        LspPackages, PackageSource, collect_transit_node_tasks, is_turbo_extends_sentinel,
+        DAEMON_CONNECT_RETRIES, GLOB_VALIDATION_CACHE_LIMIT, GlobValidationCache, LspPackages,
+        PackageSource, collect_transit_node_tasks, is_turbo_extends_sentinel,
         report_invalid_packages_and_tasks, retain_unique_named, retry,
     };
 
@@ -1606,44 +1608,6 @@ mod tests {
         assert_eq!(packages.task_index().get("build"), Some(&vec![None]));
     }
 
-    #[test]
-    fn task_index_deduplicates_identities_and_is_built_once() {
-        let temp_dir = tempfile::tempdir().expect("temp dir");
-        let root = AbsoluteSystemPathBuf::new(temp_dir.path().to_str().expect("UTF-8 temp dir"))
-            .expect("absolute temp dir");
-        let pkg_a = root.join_components(&["a", "package.json"]);
-        let pkg_b = root.join_components(&["b", "package.json"]);
-        let sources = HashMap::from([
-            (
-                pkg_a.clone(),
-                PackageSource {
-                    text: r#"{"scripts":{"build":"a","test":"a"}}"#.to_string(),
-                    package_json: parse_package_json(
-                        r#"{"scripts":{"build":"a","test":"a"}}"#,
-                        &pkg_a,
-                    ),
-                },
-            ),
-            (
-                pkg_b.clone(),
-                PackageSource {
-                    text: r#"{"scripts":{"build":"b","test":"b"}}"#.to_string(),
-                    package_json: parse_package_json(
-                        r#"{"scripts":{"build":"b","test":"b"}}"#,
-                        &pkg_b,
-                    ),
-                },
-            ),
-        ]);
-        let packages = LspPackages::unscoped(sources);
-
-        let index = packages.task_index();
-        assert_eq!(index.get("build"), Some(&vec![None]));
-        assert_eq!(index.get("test"), Some(&vec![None]));
-
-        assert!(std::ptr::eq(index, packages.task_index()));
-    }
-
     #[tokio::test]
     async fn duplicate_names_remain_unscoped_without_hiding_valid_packages() {
         let repository = TestRepository::new();
@@ -1673,59 +1637,6 @@ mod tests {
         assert!(!labels.iter().any(|label| label == "duplicate#shared"));
         assert_eq!(packages.references("shared").len(), 2);
         assert_eq!(packages.task_index().get("shared"), Some(&vec![None]));
-    }
-
-    #[test]
-    fn package_cache_survives_changes_until_save_invalidation() {
-        let cache = LspPackageCache::default();
-        let packages = Arc::new(LspPackages::default());
-        cache.set(packages.clone());
-        assert!(Arc::ptr_eq(
-            &cache.get().expect("cached packages"),
-            &packages
-        ));
-        assert!(Arc::ptr_eq(
-            &cache.get().expect("cache survives another document change"),
-            &packages
-        ));
-        cache.invalidate();
-        assert!(cache.get().is_none());
-    }
-
-    #[test]
-    fn source_insertion_order_does_not_affect_lsp_results() {
-        let repository = TestRepository::new();
-        let first_path = repository.root.join_component("a-package.json");
-        let second_path = repository.root.join_component("b-package.json");
-        let first_source = r#"{"scripts":{"build":"first","alpha":"alpha"}}"#;
-        let second_source = r#"{"scripts":{"build":"second","beta":"beta"}}"#;
-        let source = |text: &str, path: &AbsoluteSystemPathBuf| PackageSource {
-            text: text.to_string(),
-            package_json: parse_package_json(text, path),
-        };
-        let forward = LspPackages::unscoped(HashMap::from([
-            (first_path.clone(), source(first_source, &first_path)),
-            (second_path.clone(), source(second_source, &second_path)),
-        ]));
-        let reverse = LspPackages::unscoped(HashMap::from([
-            (second_path.clone(), source(second_source, &second_path)),
-            (first_path.clone(), source(first_source, &first_path)),
-        ]));
-
-        assert_eq!(forward.completion_labels(), reverse.completion_labels());
-        assert_eq!(forward.task_index(), reverse.task_index());
-        assert_eq!(
-            forward
-                .references("build")
-                .into_iter()
-                .map(|reference| reference.uri)
-                .collect::<Vec<_>>(),
-            reverse
-                .references("build")
-                .into_iter()
-                .map(|reference| reference.uri)
-                .collect::<Vec<_>>()
-        );
     }
 
     #[tokio::test]

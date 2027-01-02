@@ -128,6 +128,49 @@ pub(crate) struct Counts {
     pub(crate) packages_selected: usize,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct GraphFreshness {
+    pub(crate) mode: String,
+    pub(crate) files: usize,
+    pub(crate) first_party: usize,
+    pub(crate) third_party: usize,
+    pub(crate) shards_reused: usize,
+    pub(crate) shards_traced: usize,
+    pub(crate) shards_written: usize,
+    pub(crate) analyzed_files: usize,
+    pub(crate) reused_extractions: usize,
+    pub(crate) kept_files: usize,
+    pub(crate) walk_cached: bool,
+    pub(crate) manifest_written: bool,
+    pub(crate) total_ms: u64,
+}
+
+impl GraphFreshness {
+    pub(crate) fn from_build_report(report: &turborepo_trace_store::BuildReport) -> Self {
+        let mode = match (report.traced, report.reused) {
+            (0, 0) => "empty",
+            (0, _) => "reused",
+            (_, 0) => "cold_build",
+            (_, _) => "refreshed",
+        };
+        Self {
+            mode: mode.to_owned(),
+            files: report.files,
+            first_party: report.first_party,
+            third_party: report.third_party,
+            shards_reused: report.reused,
+            shards_traced: report.traced,
+            shards_written: report.written,
+            analyzed_files: report.analyzed_files,
+            reused_extractions: report.reused_extractions,
+            kept_files: report.kept_files,
+            walk_cached: report.walk_cached,
+            manifest_written: report.manifest_written,
+            total_ms: report.timings_ms[5],
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Document {
     #[serde(skip)]
@@ -138,6 +181,8 @@ pub(crate) struct Document {
     pub(crate) functions: BTreeMap<String, Vec<String>>,
     #[serde(skip)]
     pub(crate) source_only: bool,
+    #[serde(skip)]
+    pub(crate) graph_freshness: Option<GraphFreshness>,
     pub(crate) schema: String,
     pub(crate) version: u32,
     #[serde(default)]
@@ -174,6 +219,7 @@ impl Document {
             harness_names: None,
             functions: BTreeMap::new(),
             source_only: false,
+            graph_freshness: None,
             schema: SCHEMA.to_owned(),
             version: VERSION,
             turbotrace: env!("CARGO_PKG_VERSION").to_owned(),
@@ -741,6 +787,7 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
         harness_names: None,
         functions: BTreeMap::new(),
         source_only: i.source_only,
+        graph_freshness: None,
         schema: SCHEMA.to_owned(),
         version: VERSION,
         turbotrace: env!("CARGO_PKG_VERSION").to_owned(),

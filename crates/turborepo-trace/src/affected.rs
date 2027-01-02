@@ -2679,7 +2679,7 @@ pub(crate) fn product(input: ProductInput<'_>, out: &mut dyn Write) -> Result<Pr
 
     let OpenedGraph {
         graph: mut g,
-        report,
+        report: build_report,
     } = open_graph(OpenGraph {
         loc: &loc,
         no_refresh: false,
@@ -2697,7 +2697,7 @@ pub(crate) fn product(input: ProductInput<'_>, out: &mut dyn Write) -> Result<Pr
         cwd: &cwd,
         loc: &loc,
         graph: &g,
-        report: report.as_ref(),
+        report: build_report.as_ref(),
         git: git.as_ref(),
         tracked: None,
         changed: &changed,
@@ -2829,12 +2829,14 @@ pub(crate) fn product(input: ProductInput<'_>, out: &mut dyn Write) -> Result<Pr
         full_package: &[],
     })?;
     if format == AffectedFormat::Selection {
-        let doc = selection
+        let mut doc = selection
             .document
             .context("--format selection produced no document")?;
+        doc.graph_freshness = build_report
+            .as_ref()
+            .map(crate::selection::GraphFreshness::from_build_report);
         #[cfg(feature = "rust")]
-        let doc = {
-            let mut doc = doc;
+        {
             if !strict
                 && let Some(base) = git.as_ref()
                 && let Some(functions) =
@@ -2844,8 +2846,7 @@ pub(crate) fn product(input: ProductInput<'_>, out: &mut dyn Write) -> Result<Pr
                 doc.harness_names = functions.harness_names;
                 doc.functions = functions.selected;
             }
-            doc
-        };
+        }
         turborepo_trace_core::timing::mark("affected: output");
         return Ok(ProductOutput::Selection(Box::new(doc)));
     }
