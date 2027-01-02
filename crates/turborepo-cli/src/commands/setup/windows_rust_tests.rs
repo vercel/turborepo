@@ -299,7 +299,7 @@ fn frozen_rust_setup_runs_the_verified_rustup_and_activates_its_proxies() {
         fs::read(repo.owned.root().join("turbo.lock")).unwrap(),
         lock
     );
-    let store = ["cargo", "envs", "repos", "tmp", "trees"];
+    let store = [".publish-lock", "cargo", "envs", "repos", "tmp", "trees"];
     let home: Vec<_> = fs::read_dir(repo.owned.home())
         .unwrap()
         .map(|entry| entry.unwrap().file_name())

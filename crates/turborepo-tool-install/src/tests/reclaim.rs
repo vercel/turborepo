@@ -60,38 +60,11 @@ fn a_replaced_generation_keeps_its_environment_and_trees() {
     assert!(!env_dir(&f.store, &one.env).exists());
     assert!(env_dir(&f.store, &two.env).exists());
     assert!(env_dir(&f.store, &three.env).exists());
-}
 
-#[test]
-fn a_tree_a_live_environment_names_is_never_removed() {
-    let f = fixture();
-    let staged = Cell::new(0);
-    let [one, _two, three] = generations(&f.store, repo().path(), &staged);
-    let reclaimed = f
-        .store
-        .reclaim(&Live::of([one.env.clone(), three.env]), later())
-        .unwrap();
-    assert_eq!(reclaimed.trees, 0);
-    assert!(tree(&f.store, "node", "1.0.0").exists());
-    assert!(env_dir(&f.store, &one.env).exists());
-}
-
-#[test]
-fn nothing_from_the_last_hour_is_removed() {
-    let f = fixture();
-    let staged = Cell::new(0);
-    let [one, two, three] = generations(&f.store, repo().path(), &staged);
-    let reclaimed = f
-        .store
-        .reclaim(&Live::of([three.env.clone()]), SystemTime::now())
-        .unwrap();
-    assert_eq!(reclaimed, Reclaimed::default());
-    for env in [&one.env, &two.env, &three.env] {
-        assert!(env_dir(&f.store, env).exists());
-    }
-    for version in ["1.0.0", "2.0.0", "3.0.0"] {
-        assert!(tree(&f.store, "node", version).exists());
-    }
+    assert_eq!(
+        f.store.reclaim(&Live::of([three.env]), later()).unwrap(),
+        Reclaimed::default()
+    );
 }
 
 #[test]
@@ -176,8 +149,9 @@ fn an_unreadable_live_environment_seal_removes_nothing() {
 fn an_unreadable_replaced_environment_seal_removes_nothing() {
     let f = fixture();
     let staged = Cell::new(0);
-    let [_one, two, three] = generations(&f.store, repo().path(), &staged);
+    let [one, two, three] = generations(&f.store, repo().path(), &staged);
     fs::write(env_dir(&f.store, &two.env).join("seal.json"), b"{").unwrap();
     assert!(f.store.reclaim(&Live::of([three.env]), later()).is_err());
     assert!(tree(&f.store, "node", "1.0.0").exists());
+    assert!(env_dir(&f.store, &one.env).exists());
 }

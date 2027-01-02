@@ -20,6 +20,7 @@ use std::{
 #[cfg(windows)]
 pub mod dacl;
 mod launcher;
+mod publish_lock;
 mod reclaim;
 mod repo_turbo;
 mod selection;
@@ -803,6 +804,8 @@ fn sync_tree(root: &Path) -> Result<(), Error> {
 #[cfg(all(windows, feature = "test-support"))]
 pub const IN_PLACE_PROBE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/probe.exe"));
 
+#[cfg(test)]
+mod recovery_tests;
 #[cfg(all(test, unix))]
 mod tests;
 #[cfg(all(test, windows))]

@@ -43,6 +43,7 @@ sha2 = { workspace = true, features = ["asm"] }
 rustix = { workspace = true, features = ["fs", "process"] }
 
 [dev-dependencies]
+proptest = { workspace = true }
 turborepo-tool-install = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(unix)'.dev-dependencies]
