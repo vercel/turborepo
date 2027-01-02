@@ -677,6 +677,11 @@ fn collapse_path_matches_reference_and_is_idempotent() {
         }
     }
     assert!(checked > 300, "checked={checked}");
+    assert_eq!(
+        collapse_path("/a/b/c/../../d/e/f/g/h/i/../j")
+            .map(|(collapsed, lowest)| (collapsed.into_owned(), lowest)),
+        Some(("/a/d/e/f/g/h/j".to_owned(), 1)),
+    );
 }
 
 proptest! {
