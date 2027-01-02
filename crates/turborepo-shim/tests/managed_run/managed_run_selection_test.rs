@@ -71,15 +71,6 @@ fn compatible_installed_peer_is_preserved_even_when_global_is_incomplete() {
         .unwrap(),
         Selection::Local(fs::canonicalize(&binary).unwrap())
     );
-    let command = std::process::Command::new(&binary)
-        .args(["run", "build", "--", "argument with spaces"])
-        .output()
-        .unwrap();
-    assert!(command.status.success());
-    assert_eq!(
-        String::from_utf8(command.stdout).unwrap().trim(),
-        "run build -- argument with spaces"
-    );
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]

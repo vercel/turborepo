@@ -297,7 +297,15 @@ fn managed_run_keeps_compatible_local_turbo_and_refuses_incompatible_pins() {
             .as_path(),
         version,
     );
-    let (code, text) = repo.turbo(&build);
+    let (code, text) = repo.turbo(&[
+        "run",
+        "build",
+        "--ui=stream",
+        "--verbosity=2",
+        "--summarize",
+        "--",
+        "argument with spaces",
+    ]);
     assert_eq!(code, 0, "{text}");
     let handoff = text
         .lines()
@@ -305,6 +313,21 @@ fn managed_run_keeps_compatible_local_turbo_and_refuses_incompatible_pins() {
     let package = TurboState::scoped_platform_package_dir();
     assert!(handoff.is_some_and(|line| line.contains(package)), "{text}");
     assert!(text.contains("pnpm.cjs run build"), "{text}");
+    let summaries: Vec<_> = fs::read_dir(repo.root.join(".turbo/runs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    assert_eq!(summaries.len(), 1, "{summaries:?}");
+    let summary: serde_json::Value =
+        serde_json::from_slice(&fs::read(&summaries[0]).unwrap()).unwrap();
+    let tasks = summary["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1, "{summary}");
+    assert_eq!(
+        tasks[0]["cliArguments"],
+        serde_json::json!(["argument with spaces"]),
+        "{summary}"
+    );
 }
 
 fn musl() -> bool {
