@@ -5,6 +5,7 @@ use turbopath::{AbsoluteSystemPath, AnchoredSystemPath, AnchoredSystemPathBuf, P
 use crate::{
     Error, GitHashes, GitRepo, SCM,
     hash_object::{hash_discovered_objects, hash_objects},
+    repo_index::RepoGitIndex,
 };
 
 /// The strategy used to hash a package's input files.
@@ -162,6 +163,11 @@ impl SCM {
             .iter()
             .map(resolve)
             .collect::<Result<Vec<_>, _>>()?;
+        if let Some(index) = repo_index
+            && can_skip_tracked_output_walk(index, git.root(), turbo_root, &inclusions, &exclusions)
+        {
+            return Ok(GitHashes::new());
+        }
         let files = globwalk::globwalk_with_settings(
             turbo_root,
             &inclusions,
@@ -270,6 +276,145 @@ impl SCM {
         }?;
         self.file_hash_mode().apply(turbo_root, hashes, true)
     }
+}
+
+const MAX_FAST_GLOB_LEN: usize = 4096;
+
+fn has_glob_meta(segment: &str) -> bool {
+    segment.bytes().any(|b| {
+        matches!(
+            b,
+            b'*' | b'?'
+                | b'['
+                | b']'
+                | b'{'
+                | b'}'
+                | b'('
+                | b')'
+                | b'<'
+                | b'>'
+                | b'$'
+                | b','
+                | b'\\'
+        )
+    })
+}
+
+fn is_trivially_valid_glob(glob: &str) -> bool {
+    if glob.is_empty() || glob.len() > MAX_FAST_GLOB_LEN {
+        return false;
+    }
+    let trimmed = glob.strip_suffix('/').unwrap_or(glob);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut prev_globstar = false;
+    for segment in trimmed.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return false;
+        }
+        if segment == "**" {
+            if prev_globstar {
+                return false;
+            }
+            prev_globstar = true;
+            continue;
+        }
+        prev_globstar = false;
+        if segment.contains("**") {
+            return false;
+        }
+        if segment.bytes().any(|b| {
+            matches!(
+                b,
+                b'?' | b'['
+                    | b']'
+                    | b'{'
+                    | b'}'
+                    | b'('
+                    | b')'
+                    | b'<'
+                    | b'>'
+                    | b'$'
+                    | b':'
+                    | b','
+                    | b'\\'
+            )
+        }) {
+            return false;
+        }
+    }
+    true
+}
+
+fn static_glob_prefix(glob: &str) -> Option<&str> {
+    let trimmed = glob.strip_suffix('/').unwrap_or(glob);
+    if trimmed.is_empty() || trimmed == "." {
+        return Some("");
+    }
+    let mut end = 0usize;
+    let bytes = trimmed.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let next_slash = bytes[pos..]
+            .iter()
+            .position(|&b| b == b'/')
+            .map_or(bytes.len(), |offset| pos + offset);
+        let segment = &trimmed[pos..next_slash];
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return None;
+        }
+        if has_glob_meta(segment) {
+            break;
+        }
+        end = next_slash;
+        pos = next_slash + 1;
+    }
+    Some(&trimmed[..end])
+}
+
+fn join_git_prefix(turbo_prefix: &str, static_prefix: &str) -> String {
+    match (turbo_prefix.is_empty(), static_prefix.is_empty()) {
+        (true, _) => static_prefix.to_owned(),
+        (false, true) => turbo_prefix.to_owned(),
+        (false, false) => format!("{turbo_prefix}/{static_prefix}"),
+    }
+}
+
+fn can_skip_tracked_output_walk(
+    index: &RepoGitIndex,
+    git_root: &AbsoluteSystemPath,
+    turbo_root: &AbsoluteSystemPath,
+    inclusions: &[ValidatedGlob],
+    exclusions: &[ValidatedGlob],
+) -> bool {
+    let Ok(turbo_prefix) = git_root.anchor(turbo_root) else {
+        return false;
+    };
+    let turbo_prefix = turbo_prefix.to_unix();
+    let turbo_prefix_str = turbo_prefix.as_str();
+
+    if inclusions
+        .iter()
+        .chain(exclusions.iter())
+        .any(|glob| !is_trivially_valid_glob(glob.as_str()))
+    {
+        return false;
+    }
+
+    for inclusion in inclusions {
+        let Some(static_prefix) = static_glob_prefix(inclusion.as_str()) else {
+            return false;
+        };
+        let git_prefix = join_git_prefix(turbo_prefix_str, static_prefix);
+        if index.has_tracked_symlink_for_prefix(&git_prefix)
+            || index.has_tracked_entries_for_prefix(&git_prefix)
+        {
+            return false;
+        }
+    }
+
+    true
 }
 
 impl GitRepo {
@@ -723,6 +868,164 @@ mod tests {
         root.join_components(&[".git", "HEAD"]).remove().unwrap();
         assert!(root.join_components(&[".git", "index"]).exists());
         assert!(read().is_err());
+    }
+
+    #[test]
+    fn test_tracked_outputs_indexed_matches_plain_across_patterns_and_states() {
+        let (_tmp, root) = tmp_dir();
+        setup_repository(&root);
+        let write = |rel: &[&str], contents: &str| {
+            let path = root.join_components(rel);
+            path.ensure_dir().unwrap();
+            path.create_with_contents(contents).unwrap();
+        };
+        write(
+            &["packages", "app", "src", "index.ts"],
+            "export const a = 1;\n",
+        );
+        write(&["packages", "app", "dist", "LICENSE"], "license v1\n");
+        write(&["packages", "app", "dist", "excluded.txt"], "excluded\n");
+        write(&["packages", "app", "dist", "deleted.txt"], "deleted\n");
+        write(
+            &["packages", "app", "dist", "modified.txt"],
+            "modified v1\n",
+        );
+        write(
+            &["packages", "other", "src", "index.ts"],
+            "export const b = 2;\n",
+        );
+        commit_all(&root);
+
+        write(&["packages", "app", "dist", "generated.js"], "generated\n");
+        write(
+            &["packages", "app", "dist", "modified.txt"],
+            "modified v2\n",
+        );
+        write(&["packages", "app", "coverage", "lcov.info"], "untracked\n");
+        write(&["packages", "other", "dist", "bundle.js"], "untracked\n");
+        root.join_components(&["packages", "app", "dist", "deleted.txt"])
+            .remove()
+            .unwrap();
+
+        let plain = SCM::new(&root);
+        let index = std::sync::Arc::new(plain.build_repo_index(usize::MAX).unwrap());
+        let indexed = plain.clone().with_repo_index(index);
+
+        let app = AnchoredSystemPath::new("packages/app").unwrap();
+        let other = AnchoredSystemPath::new("packages/other").unwrap();
+        let cases: &[(&AnchoredSystemPath, &[&str], &[&str])] = &[
+            (app, &["dist/**"], &[]),
+            (app, &["dist/**"], &["dist/excluded.txt"]),
+            (app, &["dist"], &["dist/excluded.txt"]),
+            (app, &["dist/LICENSE"], &[]),
+            (app, &["dist/LICENSE/"], &[]),
+            (app, &["dist/LICENSE"], &["dist/LICENSE"]),
+            (app, &["**/*.txt"], &["dist/excluded.txt"]),
+            (app, &["coverage/**"], &[]),
+            (other, &["dist/**"], &[]),
+            (app, &["dist/**", "coverage/**"], &["dist/excluded.txt"]),
+        ];
+
+        for &(pkg, inc, exc) in cases {
+            let inc: Vec<String> = inc.iter().map(|s| (*s).to_owned()).collect();
+            let exc: Vec<String> = exc.iter().map(|s| (*s).to_owned()).collect();
+            let expected = plain
+                .get_tracked_output_hashes(&root, pkg, &inc, &exc)
+                .unwrap();
+            let actual = indexed
+                .get_tracked_output_hashes(&root, pkg, &inc, &exc)
+                .unwrap();
+            assert_eq!(actual, expected, "pkg={pkg:?}, inc={inc:?}, exc={exc:?}");
+        }
+
+        let oversized = format!("dist/{}/*", "a".repeat(70_000));
+        let invalid_cases: &[(&[&str], &[&str])] = &[
+            (&["dist/[unclosed"], &[]),
+            (&["dist/**"], &["dist/[unclosed"]),
+            (&["dist/a**/b**"], &[]),
+            (&[oversized.as_str()], &[]),
+        ];
+        for &(inc, exc) in invalid_cases {
+            let inc: Vec<String> = inc.iter().map(|s| (*s).to_owned()).collect();
+            let exc: Vec<String> = exc.iter().map(|s| (*s).to_owned()).collect();
+            assert_eq!(
+                indexed
+                    .get_tracked_output_hashes(&root, other, &inc, &exc)
+                    .is_err(),
+                plain
+                    .get_tracked_output_hashes(&root, other, &inc, &exc)
+                    .is_err(),
+                "error parity mismatch for inc={inc:?}, exc={exc:?}"
+            );
+            assert!(
+                indexed
+                    .get_tracked_output_hashes(&root, other, &inc, &exc)
+                    .is_err(),
+                "expected invalid pattern error for inc={inc:?}, exc={exc:?}"
+            );
+        }
+
+        // These leave an empty segment once joined to the package path.
+        // `globwalk` rejects that on Unix but collapses it on Windows.
+        let empty_segment_cases: &[(&[&str], &[&str])] = &[
+            (&["dist/**"], &["/dist/foo.txt"]),
+            (&["dist/**"], &["dist//foo.txt"]),
+            (&["dist//"], &[]),
+            (&["dist/*//foo.txt"], &[]),
+        ];
+        for &(inc, exc) in empty_segment_cases {
+            let inc: Vec<String> = inc.iter().map(|s| (*s).to_owned()).collect();
+            let exc: Vec<String> = exc.iter().map(|s| (*s).to_owned()).collect();
+            let expected = plain
+                .get_tracked_output_hashes(&root, other, &inc, &exc)
+                .ok();
+            let actual = indexed
+                .get_tracked_output_hashes(&root, other, &inc, &exc)
+                .ok();
+            assert_eq!(actual, expected, "inc={inc:?}, exc={exc:?}");
+            if cfg!(not(windows)) {
+                assert!(
+                    actual.is_none(),
+                    "expected invalid pattern error for inc={inc:?}, exc={exc:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_tracked_outputs_through_differently_cased_symlink() {
+        let (_tmp, root) = tmp_dir();
+        setup_repository(&root);
+        require_git_cmd(&root, &["config", "--local", "core.symlinks", "true"]);
+        let target = root.join_components(&["packages", "app", "shared", "sub", "input.txt"]);
+        target.ensure_dir().unwrap();
+        target.create_with_contents("input\n").unwrap();
+        root.join_components(&["packages", "app", "alias"])
+            .symlink_to_dir("shared")
+            .unwrap();
+        commit_all(&root);
+
+        let plain = SCM::new(&root);
+        let index = std::sync::Arc::new(plain.build_repo_index(usize::MAX).unwrap());
+        let indexed = plain.clone().with_repo_index(index);
+        let app = AnchoredSystemPath::new("packages/app").unwrap();
+        let linked = RelativeUnixPathBuf::new("alias/sub/input.txt").unwrap();
+
+        for (pattern, found) in [
+            ("alias/sub/**", true),
+            ("Alias/sub/**", cfg!(windows)),
+            ("ALIAS/SUB/**", cfg!(windows)),
+        ] {
+            let inc = [pattern.to_owned()];
+            let expected = plain
+                .get_tracked_output_hashes(&root, app, &inc, &[])
+                .unwrap();
+            let actual = indexed
+                .get_tracked_output_hashes(&root, app, &inc, &[])
+                .unwrap();
+            assert_eq!(expected.contains_key(&linked), found, "{pattern}");
+            assert_eq!(actual, expected, "{pattern}");
+        }
     }
 
     #[test]

@@ -19,6 +19,7 @@ pub struct RepoGitIndex {
     root: AbsoluteSystemPathBuf,
     ls_tree_hashes: SortedGitHashes,
     status_entries: Vec<RepoStatusEntry>,
+    tracked_symlinks: Vec<RelativeUnixPathBuf>,
     untracked_symlinks: Vec<RelativeUnixPathBuf>,
     unsupported_paths: Vec<UnsupportedGitPath>,
     untracked_entries_populated: bool,
@@ -168,6 +169,9 @@ impl RepoGitIndex {
                             {
                                 match clean_entry_oid(e, &rel_path) {
                                     Ok(oid) => {
+                                        if e.mode == gix_index::entry::Mode::SYMLINK {
+                                            out.tracked_symlinks.push(rel_path.clone());
+                                        }
                                         out.clean.push((entry_index, rel_path, oid));
                                         continue;
                                     }
@@ -186,6 +190,11 @@ impl RepoGitIndex {
                                 abs_path.as_std_path(),
                             ) {
                                 Ok(fs_meta) => {
+                                    if e.mode == gix_index::entry::Mode::SYMLINK
+                                        || fs_meta.is_symlink()
+                                    {
+                                        out.tracked_symlinks.push(rel_path.clone());
+                                    }
                                     let fs_stat = match gix_index::entry::Stat::from_fs(&fs_meta) {
                                         Ok(stat) => stat,
                                         Err(err) => {
@@ -281,6 +290,7 @@ impl RepoGitIndex {
 
         let mut ls_tree_hashes = SortedGitHashes::with_capacity(num_entries);
         let mut status_entries = Vec::new();
+        let mut tracked_symlinks = Vec::new();
         let mut unsupported_paths = Vec::new();
         let mut diff_skip_blocked = has_special_entries;
         let mut diff_unsafe_count = 0usize;
@@ -377,6 +387,7 @@ impl RepoGitIndex {
                     is_untracked: false,
                 });
             }
+            tracked_symlinks.extend(chunk.tracked_symlinks);
             unsupported_paths.extend(chunk.unsupported);
         }
         for (candidate, outcome) in stale_iter {
@@ -396,6 +407,8 @@ impl RepoGitIndex {
         }
 
         status_entries.sort_by(|a, b| a.path.cmp(&b.path));
+        tracked_symlinks.sort();
+        tracked_symlinks.dedup();
         unsupported_paths.sort();
         unsupported_paths.dedup();
 
@@ -416,6 +429,7 @@ impl RepoGitIndex {
             root: git.root().to_owned(),
             ls_tree_hashes,
             status_entries,
+            tracked_symlinks,
             unsupported_paths,
             untracked_symlinks: Vec::new(),
             untracked_entries_populated: false,
@@ -507,10 +521,30 @@ impl RepoGitIndex {
             snapshot,
         )?;
 
+        let mut tracked_symlinks: Vec<RelativeUnixPathBuf> = ls_tree_hashes
+            .iter()
+            .map(|(path, _)| path)
+            .chain(
+                status_entries
+                    .iter()
+                    .filter(|entry| !entry.is_untracked && !entry.is_delete)
+                    .map(|entry| &entry.path),
+            )
+            .filter(|path| {
+                root.join_unix_path(path)
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.file_type().is_symlink())
+            })
+            .cloned()
+            .collect();
+        tracked_symlinks.sort();
+        tracked_symlinks.dedup();
+
         let mut index = Self {
             root,
             ls_tree_hashes,
             status_entries,
+            tracked_symlinks,
             untracked_symlinks: Vec::new(),
             unsupported_paths: Vec::new(),
             untracked_entries_populated: false,
@@ -658,16 +692,109 @@ impl RepoGitIndex {
     }
 
     pub(crate) fn is_tracked(&self, path: &RelativeUnixPathBuf) -> bool {
+        self.is_tracked_str(path.as_str())
+    }
+
+    fn is_tracked_str(&self, path: &str) -> bool {
         if let Ok(idx) = self
             .status_entries
-            .binary_search_by(|entry| entry.path.cmp(path))
+            .binary_search_by(|entry| entry.path.as_str().cmp(path))
         {
             let entry = &self.status_entries[idx];
             return !entry.is_untracked && !entry.is_delete;
         }
         self.ls_tree_hashes
-            .binary_search_by(|(entry_path, _)| entry_path.cmp(path))
+            .binary_search_by(|(entry_path, _)| entry_path.as_str().cmp(path))
             .is_ok()
+    }
+
+    fn is_deleted_str(&self, path: &str) -> bool {
+        if self.status_entries.is_empty() {
+            return false;
+        }
+        self.status_entries
+            .binary_search_by(|entry| entry.path.as_str().cmp(path))
+            .is_ok_and(|idx| self.status_entries[idx].is_delete)
+    }
+
+    pub(crate) fn has_tracked_symlink_for_prefix(&self, prefix: &str) -> bool {
+        // `wax` matches case-insensitively on Windows, so a differently cased
+        // prefix can still walk through a tracked symlink.
+        self.has_tracked_symlink_for_prefix_with(prefix, cfg!(windows))
+    }
+
+    fn has_tracked_symlink_for_prefix_with(&self, prefix: &str, ignore_case: bool) -> bool {
+        if self.tracked_symlinks.is_empty() {
+            return false;
+        }
+        if prefix.is_empty() {
+            return true;
+        }
+        if ignore_case {
+            return self
+                .tracked_symlinks
+                .iter()
+                .any(|link| may_overlap_ignoring_case(link.as_str(), prefix));
+        }
+        let mut current = prefix;
+        loop {
+            if self
+                .tracked_symlinks
+                .binary_search_by(|path| path.as_str().cmp(current))
+                .is_ok()
+            {
+                return true;
+            }
+            match current.rsplit_once('/') {
+                Some((parent, _)) => current = parent,
+                None => break,
+            }
+        }
+        let lo = self
+            .tracked_symlinks
+            .partition_point(|path| cmp_prefix_slash(path.as_str(), prefix).is_lt());
+        self.tracked_symlinks
+            .get(lo)
+            .is_some_and(|path| has_prefix_slash(path.as_str(), prefix))
+    }
+
+    pub(crate) fn has_tracked_entries_for_prefix(&self, prefix: &str) -> bool {
+        if prefix.is_empty() {
+            return self
+                .ls_tree_hashes
+                .iter()
+                .any(|(path, _)| !self.is_deleted_str(path.as_str()))
+                || self
+                    .status_entries
+                    .iter()
+                    .any(|entry| !entry.is_untracked && !entry.is_delete);
+        }
+        if self.is_tracked_str(prefix) {
+            return true;
+        }
+        let lo = self
+            .ls_tree_hashes
+            .partition_point(|(path, _)| cmp_prefix_slash(path.as_str(), prefix).is_lt());
+        for (path, _) in &self.ls_tree_hashes[lo..] {
+            if !has_prefix_slash(path.as_str(), prefix) {
+                break;
+            }
+            if !self.is_deleted_str(path.as_str()) {
+                return true;
+            }
+        }
+        let slo = self
+            .status_entries
+            .partition_point(|entry| cmp_prefix_slash(entry.path.as_str(), prefix).is_lt());
+        for entry in &self.status_entries[slo..] {
+            if !has_prefix_slash(entry.path.as_str(), prefix) {
+                break;
+            }
+            if !entry.is_untracked && !entry.is_delete {
+                return true;
+            }
+        }
+        false
     }
 
     pub(crate) fn clean_tracked_hash(&self, path: &RelativeUnixPathBuf) -> Option<OidHash> {
@@ -1153,11 +1280,40 @@ struct StatChunkOutput {
     clean: Vec<(usize, RelativeUnixPathBuf, OidHash)>,
     modified: Vec<RelativeUnixPathBuf>,
     deleted: Vec<RelativeUnixPathBuf>,
+    tracked_symlinks: Vec<RelativeUnixPathBuf>,
     unsupported: Vec<UnsupportedGitPath>,
     stale: Vec<StaleCandidate>,
     eol_sensitive_count: usize,
     diff_unsafe_count: usize,
     diff_unsafe_paths: Vec<RelativeUnixPathBuf>,
+}
+
+fn cmp_prefix_slash(path: &str, prefix: &str) -> std::cmp::Ordering {
+    match path.as_bytes().get(..prefix.len()) {
+        Some(head) => match head.cmp(prefix.as_bytes()) {
+            std::cmp::Ordering::Equal => match path.as_bytes().get(prefix.len()) {
+                Some(&byte) => byte.cmp(&b'/'),
+                None => std::cmp::Ordering::Less,
+            },
+            ord => ord,
+        },
+        None => path.as_bytes().cmp(prefix.as_bytes()),
+    }
+}
+
+/// Whether `link` may be `prefix`, one of its ancestors, or one of its
+/// descendants when names compare case-insensitively. `wax` folds Unicode
+/// case, which can equate non-ASCII and ASCII letters, so a non-ASCII
+/// component on the shared part of the paths counts as a match.
+fn may_overlap_ignoring_case(link: &str, prefix: &str) -> bool {
+    link.split('/')
+        .zip(prefix.split('/'))
+        .all(|(a, b)| !a.is_ascii() || !b.is_ascii() || a.eq_ignore_ascii_case(b))
+}
+
+fn has_prefix_slash(path: &str, prefix: &str) -> bool {
+    path.as_bytes().starts_with(prefix.as_bytes())
+        && path.as_bytes().get(prefix.len()) == Some(&b'/')
 }
 
 #[derive(Clone, Copy)]
@@ -1416,6 +1572,7 @@ mod tests {
             root: AbsoluteSystemPathBuf::try_from(std::env::temp_dir()).unwrap(),
             ls_tree_hashes,
             status_entries,
+            tracked_symlinks: Vec::new(),
             unsupported_paths: Vec::new(),
             untracked_symlinks: Vec::new(),
             untracked_entries_populated: true,
@@ -1447,6 +1604,38 @@ mod tests {
             "git {:?} failed: {}",
             args,
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn tracked_symlink_lookup_ignoring_case_covers_folded_aliases() {
+        let mut index = make_index(vec![], vec![]);
+        index.tracked_symlinks = vec![path("packages/app/alias"), path("vendor/\u{212A}it")];
+
+        for (prefix, expected) in [
+            ("packages/app/alias/sub", true),
+            ("packages/app/Alias/sub", true),
+            ("PACKAGES/APP/ALIAS", true),
+            ("Packages/App", true),
+            ("packages/app/\u{E9}lias/sub", true),
+            // U+212A KELVIN SIGN folds to `k`.
+            ("vendor/kit/sub", true),
+            ("packages/app/dist", false),
+            ("packages/app/aliases/sub", false),
+            ("packages/other/\u{E9}lias", false),
+        ] {
+            assert_eq!(
+                index.has_tracked_symlink_for_prefix_with(prefix, true),
+                expected,
+                "{prefix}"
+            );
+        }
+
+        assert!(index.has_tracked_symlink_for_prefix_with("packages/app/alias/sub", false));
+        assert!(!index.has_tracked_symlink_for_prefix_with("packages/app/Alias/sub", false));
+        assert_eq!(
+            index.has_tracked_symlink_for_prefix("packages/app/Alias/sub"),
+            cfg!(windows)
         );
     }
 

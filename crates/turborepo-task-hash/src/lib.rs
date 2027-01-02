@@ -34,8 +34,8 @@ use turborepo_task_graph::TaskNode;
 use turborepo_task_id::TaskId;
 use turborepo_telemetry::events::task::PackageTaskEventBuilder;
 use turborepo_types::{
-    EffectiveTaskInputs, EnvMode, HashTrackerCacheHitMetadata, HashTrackerDetailedMap,
-    HashTrackerInfo, TaskCommandOverride, TaskDefinitionHashInfo, TaskInputs,
+    EnvMode, HashTrackerCacheHitMetadata, HashTrackerDetailedMap, HashTrackerInfo,
+    TaskCommandOverride, TaskDefinitionHashInfo, TaskInputs, TaskOutputs,
 };
 
 fn env_var_names_for_debug_log(env_vars: &EnvironmentVariableMap) -> Vec<String> {
@@ -146,7 +146,8 @@ impl PackageInputsHashes {
         struct TaskInfo<'b> {
             task_id: TaskId<'static>,
             package_path: &'b AnchoredSystemPath,
-            inputs: EffectiveTaskInputs<'b>,
+            declared: &'b TaskInputs,
+            tracked_outputs: &'b TaskOutputs,
         }
 
         let collect_span = tracing::info_span!("collect_task_hash_keys").entered();
@@ -166,48 +167,69 @@ impl PackageInputsHashes {
             task_infos.push(TaskInfo {
                 task_id: task_id.clone(),
                 package_path,
-                inputs: EffectiveTaskInputs {
-                    declared: task_definition.inputs(),
-                    tracked_outputs: task_definition.outputs(),
-                },
+                declared: task_definition.inputs(),
+                tracked_outputs: task_definition.outputs(),
             });
         }
 
-        type HashKey<'a> = (AnchoredSystemPathBuf, EffectiveTaskInputs<'a>);
-        let mut unique_keys: Vec<HashKey<'_>> = Vec::new();
-        let mut key_indices: HashMap<HashKey<'_>, usize> = HashMap::new();
-        let mut task_key_map: Vec<usize> = Vec::with_capacity(task_infos.len());
+        type DeclaredKey<'a> = (&'a AnchoredSystemPath, &'a TaskInputs);
+        type TrackedOutputsKey<'a> = (&'a AnchoredSystemPath, &'a TaskOutputs);
+
+        let mut unique_declared: Vec<DeclaredKey<'_>> = Vec::new();
+        let mut declared_indices: HashMap<DeclaredKey<'_>, usize> = HashMap::new();
+        let mut task_declared_map: Vec<usize> = Vec::with_capacity(task_infos.len());
+
+        let mut unique_tracked_outputs: Vec<TrackedOutputsKey<'_>> = Vec::new();
+        let mut tracked_output_indices: HashMap<TrackedOutputsKey<'_>, usize> = HashMap::new();
+        let mut task_tracked_output_map: Vec<Option<usize>> = Vec::with_capacity(task_infos.len());
 
         for info in &task_infos {
-            let key = (info.package_path.to_owned(), info.inputs);
-            let idx = match key_indices.entry(key) {
+            let declared_key = (info.package_path, info.declared);
+            let declared_idx = match declared_indices.entry(declared_key) {
                 std::collections::hash_map::Entry::Occupied(e) => *e.get(),
                 std::collections::hash_map::Entry::Vacant(e) => {
-                    let idx = unique_keys.len();
-                    unique_keys.push(e.key().clone());
+                    let idx = unique_declared.len();
+                    unique_declared.push(declared_key);
                     e.insert(idx);
                     idx
                 }
             };
-            task_key_map.push(idx);
+            task_declared_map.push(declared_idx);
+
+            let tracked_idx = if info.tracked_outputs.inclusions.is_empty() {
+                None
+            } else {
+                let tracked_key = (info.package_path, info.tracked_outputs);
+                let idx = match tracked_output_indices.entry(tracked_key) {
+                    std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let idx = unique_tracked_outputs.len();
+                        unique_tracked_outputs.push(tracked_key);
+                        e.insert(idx);
+                        idx
+                    }
+                };
+                Some(idx)
+            };
+            task_tracked_output_map.push(tracked_idx);
         }
 
         debug!(
             total_tasks = task_infos.len(),
-            unique_hash_keys = unique_keys.len(),
+            unique_declared_keys = unique_declared.len(),
+            unique_tracked_output_keys = unique_tracked_outputs.len(),
             "file hash deduplication"
         );
         drop(collect_span);
 
         let hash_span = tracing::info_span!("hash_unique_inputs").entered();
         type FileHashesAndKey = (Arc<FileHashes<OidHash>>, String);
-        let file_hash_results: Vec<FileHashesAndKey> =
+        let declared_results: Vec<FileHashesAndKey> =
             turborepo_scm::parallel::flat_par_try_map_init(
-                &unique_keys,
+                &unique_declared,
                 || (),
-                |_, (package_path, effective_inputs)| {
-                    let inputs = effective_inputs.declared;
-                    let mut file_hashes = if !inputs.eager {
+                |_, &(package_path, inputs)| {
+                    let file_hashes = if !inputs.eager {
                         Arc::new(FileHashes(Vec::new()))
                     } else {
                         let all_globs: Vec<_> = inputs.all_globs().collect();
@@ -229,22 +251,32 @@ impl PackageInputsHashes {
                         hashes.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
                         Arc::new(FileHashes(hashes))
                     };
-                    let tracked_outputs = scm.get_tracked_output_hashes(
-                        repo_root,
-                        package_path,
-                        &effective_inputs.tracked_outputs.inclusions,
-                        &effective_inputs.tracked_outputs.exclusions,
-                    )?;
-                    if !tracked_outputs.is_empty() {
-                        file_hashes = combine_file_hashes(
-                            &file_hashes,
-                            &FileHashes(tracked_outputs.into_iter().collect()),
-                        );
-                    }
                     let hash = file_hashes.as_ref().hash();
                     Ok::<_, Error>((file_hashes, hash))
                 },
             )?;
+        let tracked_output_results: Vec<Option<FileHashes<OidHash>>> =
+            if unique_tracked_outputs.is_empty() {
+                Vec::new()
+            } else {
+                turborepo_scm::parallel::flat_par_try_map_init(
+                    &unique_tracked_outputs,
+                    || (),
+                    |_, &(package_path, outputs)| {
+                        let tracked_outputs = scm.get_tracked_output_hashes(
+                            repo_root,
+                            package_path,
+                            &outputs.inclusions,
+                            &outputs.exclusions,
+                        )?;
+                        if tracked_outputs.is_empty() {
+                            Ok::<_, Error>(None)
+                        } else {
+                            Ok(Some(FileHashes(tracked_outputs.into_iter().collect())))
+                        }
+                    },
+                )?
+            };
         drop(hash_span);
 
         let _span = tracing::info_span!("distribute_task_file_hashes").entered();
@@ -254,13 +286,36 @@ impl PackageInputsHashes {
         } else {
             HashMap::new()
         };
+        let mut combined_cache: HashMap<(usize, usize), FileHashesAndKey> = HashMap::new();
 
         for (i, info) in task_infos.into_iter().enumerate() {
-            let key_idx = task_key_map[i];
-            let (file_hashes, hash) = &file_hash_results[key_idx];
+            let declared_idx = task_declared_map[i];
+            let (file_hashes, hash) = match task_tracked_output_map[i].and_then(|tracked_idx| {
+                tracked_output_results[tracked_idx]
+                    .as_ref()
+                    .map(|h| (tracked_idx, h))
+            }) {
+                Some((tracked_idx, tracked_hashes)) => {
+                    let entry = combined_cache
+                        .entry((declared_idx, tracked_idx))
+                        .or_insert_with(|| {
+                            let combined = combine_file_hashes(
+                                &declared_results[declared_idx].0,
+                                tracked_hashes,
+                            );
+                            let combined_hash = combined.as_ref().hash();
+                            (combined, combined_hash)
+                        });
+                    (&entry.0, &entry.1)
+                }
+                None => {
+                    let (file_hashes, hash) = &declared_results[declared_idx];
+                    (file_hashes, hash)
+                }
+            };
 
             hashes.insert(info.task_id.clone(), hash.clone());
-            if needs_expanded_hashes || info.inputs.declared.has_deferred_inputs() {
+            if needs_expanded_hashes || info.declared.has_deferred_inputs() {
                 expanded_hashes.insert(info.task_id, Arc::clone(file_hashes));
             }
         }
