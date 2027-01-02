@@ -18,6 +18,11 @@
     },
     "test": {
       "dependsOn": ["build"],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/crates/turborepo-repository/tests/fixtures/repository-conformance/**",
+        "$TURBO_ROOT$/packages/turbo-workspaces/__fixtures__/**"
+      ],
       "command": ["node", "--import", "tsx", "--test", "__tests__/**/*.test.ts"]
     },
     "package": {

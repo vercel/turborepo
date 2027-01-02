@@ -294,6 +294,29 @@ describe("managers", () => {
     });
   });
 
+  const expectedMonorepoWorkspaces = [
+    {
+      name: "docs",
+      root: path.join("apps", "docs"),
+      packageJson: path.join("apps", "docs", "package.json")
+    },
+    {
+      name: "web",
+      root: path.join("apps", "web"),
+      packageJson: path.join("apps", "web", "package.json")
+    },
+    {
+      name: "tsconfig",
+      root: path.join("packages", "tsconfig"),
+      packageJson: path.join("packages", "tsconfig", "package.json")
+    },
+    {
+      name: "ui",
+      root: path.join("packages", "ui"),
+      packageJson: path.join("packages", "ui", "package.json")
+    }
+  ];
+
   describe("read", () => {
     it.each(generateReadMatrix())(
       "reads $fixtureManager $fixtureType workspaces",
@@ -321,19 +344,13 @@ describe("managers", () => {
           expect(project.workspaceData.globs).toEqual([]);
         } else {
           expect(project.workspaceData.globs).toEqual(["apps/*", "packages/*"]);
-          for (const workspace of project.workspaceData.workspaces) {
-            const type = ["web", "docs"].includes(workspace.name)
-              ? "apps"
-              : "packages";
-            expect(workspace.paths.packageJson).toMatch(
-              new RegExp(
-                `^.*${directoryName}/${type}/${workspace.name}/package.json$`
-              )
-            );
-            expect(workspace.paths.root).toMatch(
-              new RegExp(`^.*${directoryName}/${type}/${workspace.name}$`)
-            );
-          }
+          expect(
+            project.workspaceData.workspaces.map((workspace) => ({
+              name: workspace.name,
+              root: path.relative(root, workspace.paths.root),
+              packageJson: path.relative(root, workspace.paths.packageJson)
+            }))
+          ).toEqual(expectedMonorepoWorkspaces);
         }
       }
     );
@@ -375,19 +392,13 @@ describe("managers", () => {
           expect(project.workspaceData.globs).toEqual([]);
         } else {
           expect(project.workspaceData.globs).toEqual(["apps/*", "packages/*"]);
-          for (const workspace of project.workspaceData.workspaces) {
-            const type = ["web", "docs"].includes(workspace.name)
-              ? "apps"
-              : "packages";
-            expect(workspace.paths.packageJson).toMatch(
-              new RegExp(
-                `^.*${directoryName}/${type}/${workspace.name}/package.json$`
-              )
-            );
-            expect(workspace.paths.root).toMatch(
-              new RegExp(`^.*${directoryName}/${type}/${workspace.name}$`)
-            );
-          }
+          expect(
+            project.workspaceData.workspaces.map((workspace) => ({
+              name: workspace.name,
+              root: path.relative(root, workspace.paths.root),
+              packageJson: path.relative(root, workspace.paths.packageJson)
+            }))
+          ).toEqual(expectedMonorepoWorkspaces);
         }
       }
     );

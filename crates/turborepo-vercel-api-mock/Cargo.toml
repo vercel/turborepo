@@ -22,3 +22,6 @@ tokio = { workspace = true, features = ["full"] }
 turborepo-blocking = { workspace = true }
 turborepo-stdio = { workspace = true }
 turborepo-vercel-api = { workspace = true }
+
+[dev-dependencies]
+reqwest = { workspace = true, features = ["stream"] }

@@ -12,10 +12,29 @@ const POLYGLOT_MONOREPO_PATH = path.resolve(
 );
 
 describe("findPackages", () => {
-  it("enumerates packages", async () => {
+  it("enumerates named packages in relative-path order", async () => {
     const workspace = await Workspace.find(MONOREPO_PATH);
     const packages: Package[] = await workspace.findPackages();
-    assert.notEqual(packages.length, 0);
+
+    assert.deepEqual(
+      packages.map(({ name, relativePath, absolutePath }) => ({
+        name,
+        relativePath,
+        absolutePath
+      })),
+      [
+        {
+          name: "app-a",
+          relativePath: path.join("apps", "app"),
+          absolutePath: path.join(MONOREPO_PATH, "apps", "app")
+        },
+        {
+          name: "ui",
+          relativePath: path.join("packages", "ui"),
+          absolutePath: path.join(MONOREPO_PATH, "packages", "ui")
+        }
+      ]
+    );
   });
 
   it("returns a package graph", async () => {
@@ -48,15 +67,16 @@ describe("findPackages", () => {
     assert.deepEqual(packages["python/shared"].dependents, ["python/api"]);
   });
 
-  it("excludes toolchains that are not active", async () => {
+  it("excludes toolchains that are not active", async (t) => {
     const dir = await mkdtemp(path.join(tmpdir(), "turbo-repository-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
     await cp(POLYGLOT_MONOREPO_PATH, dir, { recursive: true });
     await writeFile(path.join(dir, "turbo.json"), '{"tasks": {}}\n');
 
     const workspace = await Workspace.find(dir);
     const packages = await workspace.findPackagesWithGraph();
 
-    assert.deepEqual(Object.keys(packages), ["apps/web"]);
+    assert.deepEqual(Object.keys(packages), [path.join("apps", "web")]);
   });
 
   for (const javascriptName of ["aaa-js", "zzz-js"]) {

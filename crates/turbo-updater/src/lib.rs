@@ -141,8 +141,11 @@ fn get_tag_from_version(pre: &semver::Prerelease) -> VersionTag {
     }
 }
 
-#[allow(clippy::disallowed_methods)]
-fn should_skip_notification(config_no_update: bool) -> bool {
+fn should_skip_notification_in(
+    config_no_update: bool,
+    is_terminal: impl FnOnce() -> bool,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> bool {
     if config_no_update {
         return true;
     }
@@ -150,16 +153,12 @@ fn should_skip_notification(config_no_update: bool) -> bool {
     if NOTIFIER_DISABLE_VARS
         .iter()
         .chain(ENVIRONMENTAL_DISABLE_VARS.iter())
-        .any(|var| std::env::var(var).is_ok())
+        .any(|var| lookup(var).is_some())
     {
         return true;
     }
 
-    if !turborepo_stdio::stdout().is_terminal() {
-        return true;
-    }
-
-    false
+    !is_terminal()
 }
 
 /// Configuration for the update check notification.
@@ -189,12 +188,19 @@ fn update_command(package_manager: &JsPackageManager) -> String {
         .command_line("@turbo/codemod@latest update")
 }
 
-pub fn display_update_check(config: UpdateCheckConfig) -> Result<(), UpdateNotifierError> {
-    if should_skip_notification(config.config_no_update) {
+fn display_update_check_in<R: Registry>(
+    config: UpdateCheckConfig,
+    registry: R,
+    is_terminal: impl FnOnce() -> bool,
+    lookup: impl Fn(&str) -> Option<String>,
+    render: impl FnOnce(&str) -> Result<(), UpdateNotifierError>,
+) -> Result<(), UpdateNotifierError> {
+    if should_skip_notification_in(config.config_no_update, is_terminal, lookup) {
         return Ok(());
     }
 
-    let version = check_for_updates(
+    let version = check_for_updates_with_registry(
+        registry,
         config.package_name,
         config.current_version,
         config.timeout,
@@ -220,13 +226,24 @@ pub fn display_update_check(config: UpdateCheckConfig) -> Result<(), UpdateNotif
         );
 
         if let Some(footer) = config.footer {
-            return ui::message(&format!("{msg}\n{footer}"));
+            return render(&format!("{msg}\n{footer}"));
         }
 
-        return ui::message(&msg);
+        return render(&msg);
     }
 
     Ok(())
+}
+
+#[allow(clippy::disallowed_methods)]
+pub fn display_update_check(config: UpdateCheckConfig) -> Result<(), UpdateNotifierError> {
+    display_update_check_in(
+        config,
+        NPMRegistry,
+        || turborepo_stdio::stdout().is_terminal(),
+        |var| std::env::var(var).ok(),
+        ui::message,
+    )
 }
 
 pub fn check_for_updates(
@@ -320,10 +337,10 @@ mod tests {
     }
 
     use std::{
-        cell::RefCell,
+        cell::{Cell, RefCell},
         net::TcpListener,
         sync::{
-            Arc, Mutex,
+            Arc,
             atomic::{AtomicBool, Ordering},
         },
         thread,
@@ -337,6 +354,21 @@ mod tests {
 
     thread_local! {
         static TEST_ORIGIN: RefCell<Option<String>> = const { RefCell::new(None) };
+        static RECORDING_REGISTRY_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    struct RecordingRegistry;
+
+    impl Registry for RecordingRegistry {
+        const NAME: &'static str = "test-recording-registry";
+
+        fn get_latest_version<T: HttpClient>(
+            _http: GenericHttpClient<T>,
+            _pkg: &Package,
+        ) -> UpdateResult<Option<String>> {
+            RECORDING_REGISTRY_CALLS.with(|calls| calls.set(calls.get() + 1));
+            Ok(Some("2.1.0".to_owned()))
+        }
     }
 
     struct OriginGuard(Option<String>);
@@ -394,223 +426,211 @@ mod tests {
         }
     }
 
-    static ENV_MUTEX: Mutex<()> = Mutex::new(());
+    type EnvPairs<'a> = &'a [(&'a str, &'a str)];
 
-    #[allow(clippy::disallowed_methods)]
-    fn with_env_vars<F, R>(vars: &[(&str, Option<&str>)], f: F) -> R
-    where
-        F: FnOnce() -> R,
-    {
-        let _guard = ENV_MUTEX.lock().unwrap();
+    fn skip_from(config_no_update: bool, is_terminal: bool, vars: EnvPairs<'_>) -> bool {
+        should_skip_notification_in(
+            config_no_update,
+            || is_terminal,
+            |name| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned())
+            },
+        )
+    }
 
-        let originals: Vec<_> = vars
-            .iter()
-            .map(|(key, value)| {
-                let original = std::env::var(key).ok();
-                unsafe {
-                    match value {
-                        Some(v) => std::env::set_var(key, v),
-                        None => std::env::remove_var(key),
-                    }
-                }
-                (*key, original)
-            })
-            .collect();
+    #[test]
+    fn update_notification_suppression_rules() {
+        let cases: &[(bool, bool, EnvPairs<'_>, bool)] = &[
+            (false, true, &[], false),
+            (false, true, &[("UNRELATED", "1")], false),
+            (
+                false,
+                true,
+                &[
+                    ("GITHUB_ACTIONS", "true"),
+                    ("BUILD_ID", "1"),
+                    ("AI_AGENT", "claude"),
+                ],
+                false,
+            ),
+            (
+                false,
+                true,
+                &[("ci", "1"), ("no_update_notifier", "1"), ("Ci", "true")],
+                false,
+            ),
+            (true, true, &[], true),
+            (false, true, &[("NO_UPDATE_NOTIFIER", "1")], true),
+            (false, true, &[("NO_UPDATE_NOTIFIER", "")], true),
+            (false, true, &[("NO_UPDATE_NOTIFIER", "   ")], true),
+            (false, true, &[("NO_UPDATE_NOTIFIER", "false")], true),
+            (false, true, &[("CI", "true")], true),
+            (false, true, &[("CI", "1")], true),
+            (false, true, &[("CI", "")], true),
+            (false, true, &[("CI", "   ")], true),
+            (
+                false,
+                true,
+                &[("NO_UPDATE_NOTIFIER", "1"), ("CI", "true")],
+                true,
+            ),
+            (
+                true,
+                true,
+                &[("NO_UPDATE_NOTIFIER", "1"), ("CI", "true")],
+                true,
+            ),
+            (false, false, &[], true),
+            (true, false, &[], true),
+            (false, false, &[("CI", "true")], true),
+        ];
 
-        let result = f();
+        for &(config_no_update, is_terminal, vars, expected) in cases {
+            assert_eq!(
+                skip_from(config_no_update, is_terminal, vars),
+                expected,
+                "config_no_update={config_no_update}, is_terminal={is_terminal}, vars={vars:?}"
+            );
+        }
+    }
 
-        for (key, original) in originals {
-            unsafe {
-                match original {
-                    Some(v) => std::env::set_var(key, v),
-                    None => std::env::remove_var(key),
-                }
-            }
+    #[test]
+    fn update_notification_opt_outs_skip_terminal_probe() {
+        let cases: &[(bool, EnvPairs<'_>)] = &[
+            (true, &[]),
+            (false, &[("NO_UPDATE_NOTIFIER", "1")]),
+            (false, &[("NO_UPDATE_NOTIFIER", "")]),
+            (false, &[("CI", "true")]),
+            (false, &[("CI", "")]),
+        ];
+
+        for &(config_no_update, vars) in cases {
+            assert!(
+                should_skip_notification_in(
+                    config_no_update,
+                    || panic!("terminal probe should not run when opted out"),
+                    |name| {
+                        vars.iter()
+                            .find(|(key, _)| *key == name)
+                            .map(|(_, value)| (*value).to_owned())
+                    },
+                ),
+                "config_no_update={config_no_update}, vars={vars:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn display_update_check_honors_suppression_guard() {
+        let pm = JsPackageManager::npm();
+        let make_config = |config_no_update| UpdateCheckConfig {
+            package_name: "turbo",
+            github_repo: "https://github.com/vercel/turborepo",
+            footer: None,
+            current_version: "2.0.0",
+            timeout: Some(Duration::from_millis(1)),
+            interval: Some(Duration::ZERO),
+            package_manager: &pm,
+            config_no_update,
+        };
+
+        let suppressed_cases: &[(bool, bool, EnvPairs<'_>)] = &[
+            (true, true, &[]),
+            (false, true, &[("NO_UPDATE_NOTIFIER", "1")]),
+            (false, true, &[("CI", "true")]),
+            (false, false, &[]),
+        ];
+
+        for &(config_no_update, is_terminal, vars) in suppressed_cases {
+            RECORDING_REGISTRY_CALLS.with(|calls| calls.set(0));
+            let mut rendered = None;
+            let result = display_update_check_in(
+                make_config(config_no_update),
+                RecordingRegistry,
+                || is_terminal,
+                |name| {
+                    vars.iter()
+                        .find(|(key, _)| *key == name)
+                        .map(|(_, value)| (*value).to_owned())
+                },
+                |msg| {
+                    rendered = Some(msg.to_owned());
+                    Ok(())
+                },
+            );
+            assert!(result.is_ok());
+            assert_eq!(
+                RECORDING_REGISTRY_CALLS.with(Cell::get),
+                0,
+                "suppressed call must not query registry: config_no_update={config_no_update}, \
+                 is_terminal={is_terminal}, vars={vars:?}"
+            );
+            assert!(
+                rendered.is_none(),
+                "suppressed call must not render notification: \
+                 config_no_update={config_no_update}, is_terminal={is_terminal}, vars={vars:?}"
+            );
         }
 
-        result
-    }
-
-    #[test]
-    fn test_skip_notification_when_config_no_update_is_true() {
-        with_env_vars(&[("NO_UPDATE_NOTIFIER", None), ("CI", None)], || {
-            assert!(
-                should_skip_notification(true),
-                "should skip when config_no_update is true"
-            );
-        });
-    }
-
-    #[test]
-    fn test_skip_notification_when_no_update_notifier_env_set() {
-        with_env_vars(&[("NO_UPDATE_NOTIFIER", Some("1")), ("CI", None)], || {
-            assert!(
-                should_skip_notification(false),
-                "should skip when NO_UPDATE_NOTIFIER is set"
-            );
-        });
-    }
-
-    #[test]
-    fn test_skip_notification_when_no_update_notifier_env_empty() {
-        with_env_vars(&[("NO_UPDATE_NOTIFIER", Some("")), ("CI", None)], || {
-            assert!(
-                should_skip_notification(false),
-                "should skip when NO_UPDATE_NOTIFIER is set (even if empty)"
-            );
-        });
-    }
-
-    #[test]
-    fn test_skip_notification_when_ci_env_set() {
-        with_env_vars(
-            &[("NO_UPDATE_NOTIFIER", None), ("CI", Some("true"))],
-            || {
-                assert!(
-                    should_skip_notification(false),
-                    "should skip when CI is set"
-                );
+        RECORDING_REGISTRY_CALLS.with(|calls| calls.set(0));
+        let mut rendered = None;
+        let result = display_update_check_in(
+            make_config(false),
+            RecordingRegistry,
+            || true,
+            |_| None,
+            |msg| {
+                rendered = Some(msg.to_owned());
+                Ok(())
             },
         );
-    }
-
-    #[test]
-    fn test_skip_notification_when_ci_env_set_to_any_value() {
-        with_env_vars(&[("NO_UPDATE_NOTIFIER", None), ("CI", Some("1"))], || {
-            assert!(
-                should_skip_notification(false),
-                "should skip when CI is set to any value"
-            );
-        });
-    }
-
-    #[test]
-    fn test_skip_notification_when_both_env_vars_set() {
-        with_env_vars(
-            &[("NO_UPDATE_NOTIFIER", Some("1")), ("CI", Some("true"))],
-            || {
-                assert!(
-                    should_skip_notification(false),
-                    "should skip when both env vars are set"
-                );
-            },
+        assert!(result.is_ok());
+        assert_eq!(
+            RECORDING_REGISTRY_CALLS.with(Cell::get),
+            1,
+            "unsuppressed call must query registry"
+        );
+        let msg = rendered.expect("unsuppressed call with newer version must render notification");
+        assert!(msg.contains("2.0.0"), "rendered={msg:?}");
+        assert!(msg.contains("v2.1.0"), "rendered={msg:?}");
+        assert!(
+            msg.contains("npx --yes @turbo/codemod@latest update"),
+            "rendered={msg:?}"
         );
     }
 
     #[test]
-    fn test_skip_notification_non_tty() {
-        with_env_vars(&[("NO_UPDATE_NOTIFIER", None), ("CI", None)], || {
-            let result = should_skip_notification(false);
-            let _ = result;
-        });
-    }
+    fn version_tag_maps_prereleases_and_rejects_invalid_semver() {
+        let cases = [
+            ("2.0.0", "latest"),
+            ("2.0.0-alpha.1", "latest"),
+            ("2.0.0-beta.2", "latest"),
+            ("2.0.0-rc.1", "latest"),
+            ("2.0.0-CANARY.1", "latest"),
+            ("2.0.0-canary.1", "canary"),
+            ("2.0.0-canary.123.abcdef", "canary"),
+            ("2.1.0-canary.20231201.abc123", "canary"),
+        ];
 
-    #[test]
-    fn test_get_tag_canary_prerelease() {
-        let pre = semver::Prerelease::new("canary.1").unwrap();
-        let tag = get_tag_from_version(&pre);
+        for (version, expected_tag) in cases {
+            let parsed = SemVerVersion::parse(version).unwrap();
+            let tag = get_tag_from_version(&parsed.pre);
+            assert_eq!(tag.to_string(), expected_tag, "version={version}");
+        }
+
+        let err = check_for_updates_with_registry(
+            LoopbackRegistry,
+            "turbo",
+            "not-a-semver",
+            Some(Duration::from_millis(1)),
+            Some(Duration::ZERO),
+        )
+        .expect_err("invalid semver should fail before reaching the registry");
         assert!(
-            matches!(tag, VersionTag::Canary),
-            "canary prerelease should return Canary tag"
-        );
-    }
-
-    #[test]
-    fn test_get_tag_canary_prerelease_with_suffix() {
-        let pre = semver::Prerelease::new("canary.123.abcdef").unwrap();
-        let tag = get_tag_from_version(&pre);
-        assert!(
-            matches!(tag, VersionTag::Canary),
-            "canary prerelease with suffix should return Canary tag"
-        );
-    }
-
-    #[test]
-    fn test_get_tag_empty_prerelease() {
-        let pre = semver::Prerelease::EMPTY;
-        let tag = get_tag_from_version(&pre);
-        assert!(
-            matches!(tag, VersionTag::Latest),
-            "empty prerelease should return Latest tag"
-        );
-    }
-
-    #[test]
-    fn test_get_tag_alpha_prerelease() {
-        let pre = semver::Prerelease::new("alpha.1").unwrap();
-        let tag = get_tag_from_version(&pre);
-        assert!(
-            matches!(tag, VersionTag::Latest),
-            "alpha prerelease should return Latest tag"
-        );
-    }
-
-    #[test]
-    fn test_get_tag_beta_prerelease() {
-        let pre = semver::Prerelease::new("beta.2").unwrap();
-        let tag = get_tag_from_version(&pre);
-        assert!(
-            matches!(tag, VersionTag::Latest),
-            "beta prerelease should return Latest tag"
-        );
-    }
-
-    #[test]
-    fn test_get_tag_rc_prerelease() {
-        let pre = semver::Prerelease::new("rc.1").unwrap();
-        let tag = get_tag_from_version(&pre);
-        assert!(
-            matches!(tag, VersionTag::Latest),
-            "rc prerelease should return Latest tag"
-        );
-    }
-
-    #[test]
-    fn test_version_tag_display_latest() {
-        let tag = VersionTag::Latest;
-        assert_eq!(tag.to_string(), "latest");
-    }
-
-    #[test]
-    fn test_version_tag_display_canary() {
-        let tag = VersionTag::Canary;
-        assert_eq!(tag.to_string(), "canary");
-    }
-
-    #[test]
-    fn test_version_parsing_stable() {
-        let version = SemVerVersion::parse("2.0.0").unwrap();
-        let tag = get_tag_from_version(&version.pre);
-        assert!(matches!(tag, VersionTag::Latest));
-    }
-
-    #[test]
-    fn test_version_parsing_canary() {
-        let version = SemVerVersion::parse("2.0.0-canary.1").unwrap();
-        let tag = get_tag_from_version(&version.pre);
-        assert!(matches!(tag, VersionTag::Canary));
-    }
-
-    #[test]
-    fn test_version_parsing_complex_canary() {
-        let version = SemVerVersion::parse("2.1.0-canary.20231201.abc123").unwrap();
-        let tag = get_tag_from_version(&version.pre);
-        assert!(matches!(tag, VersionTag::Canary));
-    }
-
-    #[test]
-    fn test_notifier_disable_vars_contains_no_update_notifier() {
-        assert!(
-            NOTIFIER_DISABLE_VARS.contains(&"NO_UPDATE_NOTIFIER"),
-            "NOTIFIER_DISABLE_VARS should contain NO_UPDATE_NOTIFIER"
-        );
-    }
-
-    #[test]
-    fn test_environmental_disable_vars_contains_ci() {
-        assert!(
-            ENVIRONMENTAL_DISABLE_VARS.contains(&"CI"),
-            "ENVIRONMENTAL_DISABLE_VARS should contain CI"
+            matches!(err, UpdateNotifierError::VersionError(_)),
+            "expected VersionError, got {err:?}"
         );
     }
 

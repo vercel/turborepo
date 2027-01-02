@@ -8,7 +8,7 @@ use jsonc_parser::{
 };
 use proptest::prelude::*;
 
-use crate::{Edit, PathSegment, apply_edits};
+use crate::{Edit, PathSegment, apply_edits, set_path, unset_path};
 
 const KEYS: [&str; 6] = ["tasks", "build", "cache", "globalEnv", "ui", "pipeline"];
 const STRINGS: [&str; 5] = ["build", "dist/**", "hello \"world\"", "line\nbreak", "日本"];
@@ -1406,9 +1406,270 @@ fn assert_case(case: &Case) -> Result<(), TestCaseError> {
     })
 }
 
+#[derive(Clone, Debug)]
+struct PathEditCase {
+    style: Style,
+    leading_comment: Option<Comment>,
+    trailing_comment: Option<Comment>,
+    team_key_variant: &'static str,
+    include_team_key: bool,
+    include_other_case_team_key: bool,
+    nested_target: bool,
+    match_case_sensitive: bool,
+    new_value: &'static str,
+}
+
+fn path_edit_case_strategy() -> impl Strategy<Value = PathEditCase> {
+    (
+        style_strategy(),
+        proptest::option::of(comment_strategy()),
+        proptest::option::of(comment_strategy()),
+        prop::sample::select(vec!["teamId", "teamid", "TEAMID"]),
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+        prop::sample::select(vec![
+            "\"team_new\"",
+            "\"https://cache.example\"",
+            "true",
+            "42",
+        ]),
+    )
+        .prop_map(
+            |(
+                style,
+                leading_comment,
+                trailing_comment,
+                team_key_variant,
+                include_team_key,
+                include_other_case_team_key,
+                nested_target,
+                match_case_sensitive,
+                new_value,
+            )| PathEditCase {
+                style,
+                leading_comment,
+                trailing_comment,
+                team_key_variant,
+                include_team_key,
+                include_other_case_team_key,
+                nested_target,
+                match_case_sensitive,
+                new_value,
+            },
+        )
+}
+
+fn render_path_edit_document(case: &PathEditCase) -> String {
+    let eol = case.style.eol;
+    let indent = case.style.indent_for(1);
+    let inner_indent = case.style.indent_for(2);
+    let gap = case.style.colon_gap;
+    let mut entries = Vec::new();
+    entries.push(format!(r#"{indent}"apiurl"{gap}"https://keep.example""#));
+    if case.include_team_key {
+        entries.push(format!(
+            r#"{indent}"{}"{gap}"team_old""#,
+            case.team_key_variant
+        ));
+    }
+    if case.include_other_case_team_key {
+        entries.push(format!(r#"{indent}"TeamId"{gap}"team_mixed""#));
+    }
+    if case.nested_target {
+        let trailing = if case.style.trailing_comma { "," } else { "" };
+        entries.push(format!(
+            r#"{indent}"remoteCache"{gap}{{{eol}{inner_indent}"enabled"{gap}true{trailing}{eol}{indent}}}"#
+        ));
+    }
+    entries.push(format!(r#"{indent}"timeout"{gap}30"#));
+
+    let mut doc = String::new();
+    if let Some(comment) = &case.leading_comment {
+        doc.push_str(&comment.raw);
+        doc.push_str(eol);
+    }
+    doc.push('{');
+    doc.push_str(eol);
+    for (idx, entry) in entries.iter().enumerate() {
+        doc.push_str(entry);
+        let is_last = idx + 1 == entries.len();
+        if !is_last || case.style.trailing_comma {
+            doc.push(',');
+        }
+        doc.push_str(eol);
+    }
+    doc.push('}');
+    if let Some(comment) = &case.trailing_comment {
+        doc.push_str(eol);
+        doc.push_str(&comment.raw);
+    }
+    doc
+}
+
+fn check_path_edit_case(case: &PathEditCase) -> Result<(), String> {
+    let source = render_path_edit_document(case);
+    let options = parse_options();
+    let path: &[&str] = if case.nested_target {
+        &["remoteCache", "apiUrl"]
+    } else {
+        &["teamId"]
+    };
+
+    let after_set = set_path(&source, path, case.new_value)
+        .map_err(|err| format!("set_path failed: {err}\nsource:\n{source}"))?;
+    let parsed_after_set = parse_to_value(&after_set, &options)
+        .map_err(|err| format!("set_path produced invalid JSONC: {err}\n{after_set}"))?
+        .ok_or_else(|| format!("set_path produced empty document\n{after_set}"))?;
+    let jsonc_parser::JsonValue::Object(set_obj) = &parsed_after_set else {
+        return Err(format!("expected object after set_path\n{after_set}"));
+    };
+    let expected_val = parse_to_value(case.new_value, &options)
+        .map_err(|err| err.to_string())?
+        .ok_or_else(|| "empty expected value".to_owned())?;
+
+    if case.nested_target {
+        let Some(jsonc_parser::JsonValue::Object(rc)) = set_obj.get("remoteCache") else {
+            return Err(format!("missing remoteCache object\n{after_set}"));
+        };
+        if rc.get("apiUrl") != Some(&expected_val) {
+            return Err(format!(
+                "nested set_path value mismatch: got {:?}",
+                rc.get("apiUrl")
+            ));
+        }
+        if rc.get("enabled") != Some(&jsonc_parser::JsonValue::Boolean(true)) {
+            return Err(format!(
+                "set_path lost sibling remoteCache.enabled\n{after_set}"
+            ));
+        }
+    } else if set_obj.get("teamId") != Some(&expected_val) {
+        return Err(format!(
+            "top-level set_path value mismatch: got {:?}",
+            set_obj.get("teamId")
+        ));
+    }
+    if set_obj.get("apiurl")
+        != Some(&jsonc_parser::JsonValue::String(
+            "https://keep.example".into(),
+        ))
+        || set_obj.get("timeout") != Some(&jsonc_parser::JsonValue::Number("30"))
+    {
+        return Err(format!("set_path modified untouched siblings\n{after_set}"));
+    }
+    for comment in case
+        .leading_comment
+        .iter()
+        .chain(case.trailing_comment.iter())
+    {
+        if !after_set.contains(&comment.raw) {
+            return Err(format!(
+                "set_path dropped outer comment {}\n{after_set}",
+                comment.raw
+            ));
+        }
+    }
+    let repeated_set = set_path(&after_set, path, case.new_value)
+        .map_err(|err| format!("repeated set_path failed: {err}\n{after_set}"))?;
+    if repeated_set != after_set {
+        return Err(format!(
+            "set_path was not idempotent\nfirst:\n{after_set}\nsecond:\n{repeated_set}"
+        ));
+    }
+
+    let after_unset = unset_path(&after_set, path, case.match_case_sensitive)
+        .map_err(|err| format!("unset_path failed: {err}\n{after_set}"))?
+        .ok_or_else(|| format!("unset_path missed path just written by set_path\n{after_set}"))?;
+    let parsed_after_unset = parse_to_value(&after_unset, &options)
+        .map_err(|err| format!("unset_path produced invalid JSONC: {err}\n{after_unset}"))?
+        .ok_or_else(|| format!("unset_path produced empty document\n{after_unset}"))?;
+    let jsonc_parser::JsonValue::Object(unset_obj) = &parsed_after_unset else {
+        return Err(format!("expected object after unset_path\n{after_unset}"));
+    };
+
+    if case.nested_target {
+        let Some(jsonc_parser::JsonValue::Object(rc)) = unset_obj.get("remoteCache") else {
+            return Err(format!(
+                "missing remoteCache object after unset\n{after_unset}"
+            ));
+        };
+        if rc.get("apiUrl").is_some() {
+            return Err(format!(
+                "unset_path did not remove remoteCache.apiUrl\n{after_unset}"
+            ));
+        }
+        if rc.get("enabled") != Some(&jsonc_parser::JsonValue::Boolean(true)) {
+            return Err(format!(
+                "unset_path lost sibling remoteCache.enabled\n{after_unset}"
+            ));
+        }
+    } else {
+        if unset_obj.get("teamId").is_some() {
+            return Err(format!("unset_path did not remove teamId\n{after_unset}"));
+        }
+        if !case.match_case_sensitive
+            && ["teamId", "teamid", "TEAMID", "TeamId"]
+                .iter()
+                .any(|key| unset_obj.get(key).is_some())
+        {
+            return Err(format!(
+                "case-insensitive unset_path left a teamId variant\n{after_unset}"
+            ));
+        }
+        if case.match_case_sensitive
+            && case.include_other_case_team_key
+            && unset_obj.get("TeamId")
+                != Some(&jsonc_parser::JsonValue::String("team_mixed".into()))
+        {
+            return Err(format!(
+                "case-sensitive unset_path removed different-case sibling\n{after_unset}"
+            ));
+        }
+    }
+    if unset_obj.get("apiurl")
+        != Some(&jsonc_parser::JsonValue::String(
+            "https://keep.example".into(),
+        ))
+        || unset_obj.get("timeout") != Some(&jsonc_parser::JsonValue::Number("30"))
+    {
+        return Err(format!(
+            "unset_path modified untouched siblings\n{after_unset}"
+        ));
+    }
+    for comment in case
+        .leading_comment
+        .iter()
+        .chain(case.trailing_comment.iter())
+    {
+        if !after_unset.contains(&comment.raw) {
+            return Err(format!(
+                "unset_path dropped outer comment {}\n{after_unset}",
+                comment.raw
+            ));
+        }
+    }
+    let repeated_unset = unset_path(&after_unset, path, case.match_case_sensitive)
+        .map_err(|err| format!("repeated unset_path failed: {err}\n{after_unset}"))?;
+    if repeated_unset.is_some() {
+        return Err(format!(
+            "repeated unset_path should return None\n{after_unset}"
+        ));
+    }
+
+    Ok(())
+}
+
 proptest! {
     #[test]
     fn generated_jsonc_edits_preserve_values_comments_and_untouched_spans(case in case_strategy()) {
         assert_case(&case)?;
+    }
+
+    #[test]
+    fn generated_set_and_unset_path_preserve_values_and_outer_comments(
+        case in path_edit_case_strategy()
+    ) {
+        check_path_edit_case(&case).map_err(TestCaseError::fail)?;
     }
 }

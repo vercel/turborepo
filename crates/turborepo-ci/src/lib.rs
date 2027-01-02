@@ -4,8 +4,6 @@
 //! - Env var containing current branch
 //! - Env var containing current user
 
-#![allow(clippy::disallowed_macros)]
-
 mod vendors;
 
 use std::{env, sync::OnceLock};
@@ -82,171 +80,58 @@ impl Vendor {
 
 #[cfg(test)]
 mod tests {
-    use tracing::info;
-
     use super::*;
 
-    fn get_vendor(name: &str) -> Vendor {
-        Vendor::ALL
-            .iter()
-            .copied()
-            .find(|v| v.name() == name)
-            .unwrap_or_else(|| unreachable!("vendor {name} not found"))
-    }
+    type EnvPairs<'a> = &'a [(&'a str, &'a str)];
 
-    fn infer_from(pairs: &[(&str, &str)]) -> Option<Vendor> {
-        Vendor::infer_in(|name| {
+    fn lookup_pairs<'a>(pairs: EnvPairs<'a>) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name: &str| {
             pairs
                 .iter()
                 .find(|(key, _)| *key == name)
                 .map(|(_, value)| (*value).to_owned())
-        })
+        }
     }
 
-    struct TestCase {
-        name: String,
-        set_env: Vec<String>,
-        want: Option<Vendor>,
+    fn is_ci_from(pairs: EnvPairs<'_>) -> bool {
+        is_ci_in(lookup_pairs(pairs))
     }
 
-    #[test]
-    fn is_ci_in_counts_only_a_non_empty_variable() {
-        let lookup = |pairs: &'static [(&'static str, &'static str)]| {
-            move |name: &str| {
-                pairs
-                    .iter()
-                    .find(|(key, _)| *key == name)
-                    .map(|(_, value)| (*value).to_owned())
-            }
-        };
-
-        assert!(!is_ci_in(lookup(&[])));
-        assert!(!is_ci_in(lookup(&[("CI", "")])));
-        assert!(!is_ci_in(lookup(&[("UNRELATED", "1")])));
-        assert!(is_ci_in(lookup(&[("CI", "1")])));
-        assert!(is_ci_in(lookup(&[("BUILD_ID", "123")])));
+    fn infer_from(pairs: EnvPairs<'_>) -> Option<Vendor> {
+        Vendor::infer_in(lookup_pairs(pairs))
     }
 
     #[test]
-    fn vendor_infer_in_matches_any_all_and_equals_rules() {
-        let lookup = |pairs: &'static [(&'static str, &'static str)]| {
-            move |name: &str| {
-                pairs
-                    .iter()
-                    .find(|(key, _)| *key == name)
-                    .map(|(_, value)| (*value).to_owned())
-            }
-        };
-
-        assert!(Vendor::infer_in(lookup(&[])).is_none());
-        assert!(Vendor::infer_in(lookup(&[("GITHUB_ACTIONS", "")])).is_none());
-        assert_eq!(
-            Vendor::infer_in(lookup(&[("GITHUB_ACTIONS", "true")])).map(|v| v.constant()),
-            Some("GITHUB_ACTIONS")
-        );
-        assert!(Vendor::infer_in(lookup(&[("BUILD_ID", "1")])).is_none());
-        assert_eq!(
-            Vendor::infer_in(lookup(&[
-                ("BUILD_ID", "1"),
-                ("JENKINS_URL", "https://ci.example")
-            ]))
-            .map(|v| v.constant()),
-            Some("JENKINS")
-        );
-        assert!(Vendor::infer_in(lookup(&[("CI_NAME", "other")])).is_none());
-        assert_eq!(
-            Vendor::infer_in(lookup(&[("CI_NAME", "codeship")])).map(|v| v.constant()),
-            Some("CODESHIP")
-        );
-    }
-
-    #[test]
-    #[allow(clippy::disallowed_methods)]
-    fn test_info() {
-        let tests = vec![
-            TestCase {
-                name: "AppVeyor".to_string(),
-                set_env: vec!["APPVEYOR".to_string()],
-                want: Some(get_vendor("AppVeyor")),
-            },
-            TestCase {
-                name: "Vercel".to_string(),
-                set_env: vec!["VERCEL".to_string(), "NOW_BUILDER".to_string()],
-                want: Some(get_vendor("Vercel")),
-            },
-            TestCase {
-                name: "Render".to_string(),
-                set_env: vec!["RENDER".to_string()],
-                want: Some(get_vendor("Render")),
-            },
-            TestCase {
-                name: "Netlify".to_string(),
-                set_env: vec!["NETLIFY".to_string()],
-                want: Some(get_vendor("Netlify CI")),
-            },
-            TestCase {
-                name: "Jenkins".to_string(),
-                set_env: vec!["BUILD_ID".to_string(), "JENKINS_URL".to_string()],
-                want: Some(get_vendor("Jenkins")),
-            },
-            TestCase {
-                name: "Jenkins - failing".to_string(),
-                set_env: vec!["BUILD_ID".to_string()],
-                want: None,
-            },
-            TestCase {
-                name: "GitHub Actions".to_string(),
-                set_env: vec!["GITHUB_ACTIONS".to_string()],
-                want: Some(get_vendor("GitHub Actions")),
-            },
-            TestCase {
-                name: "Codeship".to_string(),
-                set_env: vec!["CI_NAME=codeship".to_string()],
-                want: Some(get_vendor("Codeship")),
-            },
+    fn is_ci_in_counts_only_non_empty_ci_variables_with_exact_casing() {
+        let cases: &[(EnvPairs<'_>, bool)] = &[
+            (&[], false),
+            (&[("UNRELATED", "1")], false),
+            (&[("BUILD_ID", "123")], true),
+            (&[("BUILD_NUMBER", "42")], true),
+            (&[("CI", "1")], true),
+            (&[("CI_APP_ID", "app")], true),
+            (&[("CI_BUILD_ID", "build")], true),
+            (&[("CI_BUILD_NUMBER", "7")], true),
+            (&[("CI_NAME", "codeship")], true),
+            (&[("CONTINUOUS_INTEGRATION", "true")], true),
+            (&[("RUN_ID", "run-1")], true),
+            (&[("TEAMCITY_VERSION", "2024.1")], true),
+            (&[("CI", "false")], true),
+            (&[("CI", "0")], true),
+            (&[("CI", "   ")], true),
+            (&[("CI", "")], false),
+            (&[("BUILD_ID", "")], false),
+            (&[("CI", ""), ("BUILD_ID", "")], false),
+            (&[("CI", ""), ("RUN_ID", "1")], true),
+            (&[("ci", "1")], false),
+            (&[("build_id", "123")], false),
+            (&[("Ci", "true")], false),
+            (&[("GITHUB_ACTIONS", "true")], false),
+            (&[("VERCEL", "1")], false),
         ];
 
-        for TestCase {
-            name,
-            set_env,
-            want,
-        } in tests
-        {
-            info!("test case: {}", name);
-
-            let live_ci = if Vendor::get_name() == Some("GitHub Actions") {
-                let live_ci = std::env::var("GITHUB_ACTIONS").unwrap_or_default();
-                unsafe { env::remove_var("GITHUB_ACTIONS") };
-                Some(live_ci)
-            } else {
-                None
-            };
-
-            for env in set_env.iter() {
-                let mut env_parts = env.split('=');
-                let key = env_parts.next().unwrap();
-                let val = env_parts.next().unwrap_or("some value");
-                unsafe { env::set_var(key, val) };
-            }
-
-            assert_eq!(
-                Vendor::infer_in(|name| env::var(name).ok()).map(|v| v.name()),
-                want.map(|v| v.name())
-            );
-
-            if Vendor::get_name() == Some("GitHub Actions") {
-                if let Some(live_ci) = live_ci {
-                    unsafe { env::set_var("GITHUB_ACTIONS", live_ci) };
-                } else {
-                    unsafe { env::remove_var("GITHUB_ACTIONS") };
-                }
-            }
-
-            for env in set_env {
-                let mut env_parts = env.split('=');
-                let key = env_parts.next().unwrap();
-                unsafe { env::remove_var(key) };
-            }
+        for &(pairs, expected) in cases {
+            assert_eq!(is_ci_from(pairs), expected, "pairs={pairs:?}");
         }
     }
 
@@ -676,10 +561,11 @@ mod tests {
             },
         ];
 
+        let declared: Vec<Vendor> = cases.iter().map(|case| case.vendor).collect();
         assert_eq!(
-            cases.len(),
-            Vendor::ALL.len(),
-            "the regression table covers every vendor"
+            declared,
+            Vendor::ALL,
+            "the regression table covers every vendor in detection order"
         );
 
         for case in cases {
@@ -698,6 +584,42 @@ mod tests {
                             "{var} should infer {}",
                             case.name
                         );
+                        assert_eq!(
+                            infer_from(&[(var, "")]),
+                            None,
+                            "empty {var} must not infer {}",
+                            case.name
+                        );
+                        assert_eq!(
+                            infer_from(&[(var, "   ")]),
+                            Some(case.vendor),
+                            "non-empty whitespace {var} infers {}",
+                            case.name
+                        );
+                        for alt_case in [var.to_ascii_lowercase(), var.to_ascii_uppercase()] {
+                            if alt_case != *var {
+                                assert_eq!(
+                                    infer_from(&[(alt_case.as_str(), "1")]),
+                                    None,
+                                    "mismatched case {alt_case} must not infer {}",
+                                    case.name
+                                );
+                            }
+                        }
+                    }
+                    if vars.len() > 1 {
+                        for active in vars {
+                            let pairs: Vec<(&str, &str)> = vars
+                                .iter()
+                                .map(|var| (*var, if var == active { "1" } else { "" }))
+                                .collect();
+                            assert_eq!(
+                                infer_from(&pairs),
+                                Some(case.vendor),
+                                "{active} should still infer {} when sibling vars are empty",
+                                case.name
+                            );
+                        }
                     }
                 }
                 EnvCase::All(vars) => {
@@ -708,16 +630,43 @@ mod tests {
                         "{} needs every variable",
                         case.name
                     );
-                    for omitted in vars {
-                        let rest: Vec<(&str, &str)> = vars
+                    for target in vars {
+                        let omitted: Vec<(&str, &str)> = vars
                             .iter()
-                            .filter(|var| *var != omitted)
+                            .filter(|var| *var != target)
                             .map(|var| (*var, "1"))
                             .collect();
-                        assert_ne!(
-                            infer_from(&rest),
-                            Some(case.vendor),
-                            "{} needs {omitted}",
+                        assert_eq!(infer_from(&omitted), None, "{} needs {target}", case.name);
+
+                        let emptied: Vec<(&str, &str)> = vars
+                            .iter()
+                            .map(|var| (*var, if var == target { "" } else { "1" }))
+                            .collect();
+                        assert_eq!(
+                            infer_from(&emptied),
+                            None,
+                            "{} requires non-empty {target}",
+                            case.name
+                        );
+
+                        let lowered = target.to_ascii_lowercase();
+                        let wrong_case: Vec<(&str, &str)> = vars
+                            .iter()
+                            .map(|var| {
+                                (
+                                    if var == target {
+                                        lowered.as_str()
+                                    } else {
+                                        *var
+                                    },
+                                    "1",
+                                )
+                            })
+                            .collect();
+                        assert_eq!(
+                            infer_from(&wrong_case),
+                            None,
+                            "{} requires exact casing for {target}",
                             case.name
                         );
                     }
@@ -729,37 +678,122 @@ mod tests {
                         "{var}={value} should infer {}",
                         case.name
                     );
-                    assert_ne!(
-                        infer_from(&[(var, "other")]),
-                        Some(case.vendor),
-                        "{var} must equal {value}"
-                    );
+                    let padded = format!(" {value} ");
+                    let upper_value = value.to_ascii_uppercase();
+                    let lower_key = var.to_ascii_lowercase();
+                    for bad in [
+                        (var, ""),
+                        (var, "other"),
+                        (var, padded.as_str()),
+                        (var, upper_value.as_str()),
+                        (lower_key.as_str(), value),
+                    ] {
+                        assert_eq!(
+                            infer_from(&[bad]),
+                            None,
+                            "{bad:?} must not infer {}",
+                            case.name
+                        );
+                    }
                 }
             }
         }
     }
 
     #[test]
-    fn vendor_infer_in_keeps_declaration_order_when_rules_overlap() {
-        assert_eq!(
-            infer_from(&[("CI_NAME", "codeship"), ("GITHUB_ACTIONS", "true")]),
-            Some(Vendor::Codeship)
-        );
-        assert_eq!(
-            infer_from(&[
-                ("HUDSON", "1"),
-                ("JENKINS_URL", "https://ci.example"),
-                ("BUILD_ID", "1")
-            ]),
-            Some(Vendor::Hudson)
-        );
-        assert_eq!(
-            infer_from(&[("CI", "woodpecker"), ("GITHUB_ACTIONS", "true")]),
-            Some(Vendor::GitHubActions)
-        );
-        assert_eq!(
-            infer_from(&[("CI_NAME", "sourcehut"), ("TRAVIS", "true")]),
-            Some(Vendor::Sourcehut)
-        );
+    fn vendor_infer_in_resolves_overlaps_fallthroughs_and_ci_flag_contracts() {
+        let cases: &[(EnvPairs<'_>, bool, Option<Vendor>)] = &[
+            (&[], false, None),
+            (
+                &[("CI_NAME", "codeship"), ("GITHUB_ACTIONS", "true")],
+                true,
+                Some(Vendor::Codeship),
+            ),
+            (
+                &[
+                    ("HUDSON", "1"),
+                    ("JENKINS_URL", "https://ci.example"),
+                    ("BUILD_ID", "1"),
+                ],
+                true,
+                Some(Vendor::Hudson),
+            ),
+            (
+                &[("CI", "woodpecker"), ("GITHUB_ACTIONS", "true")],
+                true,
+                Some(Vendor::GitHubActions),
+            ),
+            (
+                &[("CI_NAME", "sourcehut"), ("TRAVIS", "true")],
+                true,
+                Some(Vendor::Sourcehut),
+            ),
+            (
+                &[
+                    ("JENKINS_URL", "https://ci.example"),
+                    ("BUILD_ID", "1"),
+                    ("VERCEL", "1"),
+                ],
+                true,
+                Some(Vendor::Jenkins),
+            ),
+            (
+                &[("GITHUB_ACTIONS", "true"), ("VERCEL", "1")],
+                false,
+                Some(Vendor::GitHubActions),
+            ),
+            (
+                &[("RUN_ID", "1"), ("VERCEL", "1")],
+                true,
+                Some(Vendor::TaskCluster),
+            ),
+            (
+                &[("GITHUB_ACTIONS", ""), ("VERCEL", "1")],
+                false,
+                Some(Vendor::Vercel),
+            ),
+            (
+                &[("JENKINS_URL", ""), ("BUILD_ID", "1"), ("VERCEL", "1")],
+                true,
+                Some(Vendor::Vercel),
+            ),
+            (
+                &[("CI_NAME", "other"), ("VERCEL", "1")],
+                true,
+                Some(Vendor::Vercel),
+            ),
+            (
+                &[("CI_NAME", "CODESHIP"), ("VERCEL", "1")],
+                true,
+                Some(Vendor::Vercel),
+            ),
+            (
+                &[("CI", "true"), ("VERCEL", "1")],
+                true,
+                Some(Vendor::Vercel),
+            ),
+            (
+                &[("CI_NAME", "sourcehut"), ("CI", "woodpecker")],
+                true,
+                Some(Vendor::Sourcehut),
+            ),
+            (
+                &[
+                    ("bamboo_planKey", ""),
+                    ("BAMBOO_PLANKEY", "1"),
+                    ("VERCEL", "1"),
+                ],
+                false,
+                Some(Vendor::Vercel),
+            ),
+            (&[("CI", "true")], true, None),
+            (&[("BUILD_ID", "1")], true, None),
+            (&[("CI", "woodpecker")], true, Some(Vendor::Woodpecker)),
+        ];
+
+        for &(pairs, expected_ci, expected_vendor) in cases {
+            assert_eq!(is_ci_from(pairs), expected_ci, "is_ci pairs={pairs:?}");
+            assert_eq!(infer_from(pairs), expected_vendor, "vendor pairs={pairs:?}");
+        }
     }
 }
