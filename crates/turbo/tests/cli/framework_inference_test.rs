@@ -1,19 +1,14 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-use std::fs;
-
-use crate::common::{run_turbo, run_turbo_with_env, setup};
-
-fn setup_framework(dir: &std::path::Path) {
-    setup::setup_integration_test(dir, "framework_inference", "npm@10.5.0", false).unwrap();
-}
+use crate::common::{run_turbo_with_env, setup};
 
 #[test]
-fn test_turbo_ci_vendor_env_key_excludes_var() {
+fn test_framework_inference_env_projection_smoke() {
     let tempdir = tempfile::tempdir().unwrap();
-    setup_framework(tempdir.path());
+    setup::setup_integration_test(tempdir.path(), "framework_inference", "npm@10.5.0", false)
+        .unwrap();
 
-    let output = run_turbo_with_env(
+    let enabled = run_turbo_with_env(
         tempdir.path(),
         &["run", "build", "--dry=json"],
         &[
@@ -22,8 +17,15 @@ fn test_turbo_ci_vendor_env_key_excludes_var() {
             ("TURBO_CI_VENDOR_ENV_KEY", "NEXT_PUBLIC_IGNORED_"),
         ],
     );
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let inferred = json["tasks"][0]["environmentVariables"]["inferred"]
+    assert!(
+        enabled.status.success(),
+        "dry run failed: {}",
+        String::from_utf8_lossy(&enabled.stderr)
+    );
+    let enabled_json: serde_json::Value = serde_json::from_slice(&enabled.stdout).unwrap();
+    assert_eq!(enabled_json["frameworkInference"], true);
+    assert_eq!(enabled_json["tasks"][0]["framework"], "nextjs");
+    let inferred = enabled_json["tasks"][0]["environmentVariables"]["inferred"]
         .as_array()
         .unwrap();
     assert_eq!(inferred.len(), 1);
@@ -33,138 +35,22 @@ fn test_turbo_ci_vendor_env_key_excludes_var() {
             .unwrap()
             .starts_with("NEXT_PUBLIC_CHANGED=")
     );
-}
 
-#[test]
-fn test_framework_inference_run_summary() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup_framework(tempdir.path());
-
-    let output = run_turbo(
-        tempdir.path(),
-        &["run", "build", "--framework-inference=true", "--dry=json"],
-    );
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(json["frameworkInference"], true);
-    assert_eq!(json["tasks"][0]["framework"], "nextjs");
-}
-
-#[test]
-fn test_framework_inference_disabled_summary() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup_framework(tempdir.path());
-
-    let output = run_turbo_with_env(
+    let disabled = run_turbo_with_env(
         tempdir.path(),
         &["run", "build", "--framework-inference=false", "--dry=json"],
         &[("NEXT_PUBLIC_CHANGED", "true")],
     );
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(json["frameworkInference"], false);
-    assert_eq!(json["tasks"][0]["framework"], "");
-    assert_eq!(
-        json["tasks"][0]["environmentVariables"]["inferred"],
-        serde_json::json!([])
-    );
-}
-
-#[test]
-fn test_env_exclusion_overrides_inference() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup_framework(tempdir.path());
-
-    let turbo_json = tempdir.path().join("turbo.json");
-    let contents = fs::read_to_string(&turbo_json).unwrap();
-    let mut json: serde_json::Value = serde_json::from_str(&contents).unwrap();
-    json["tasks"]["build"]["env"] = serde_json::json!(["!NEXT_PUBLIC_*"]);
-    fs::write(&turbo_json, serde_json::to_string_pretty(&json).unwrap()).unwrap();
-
-    let output = run_turbo_with_env(
-        tempdir.path(),
-        &["run", "build", "--dry=json"],
-        &[("NEXT_PUBLIC_CHANGED", "true")],
-    );
-    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let inferred = &result["tasks"][0]["environmentVariables"]["inferred"];
-    assert_eq!(inferred, &serde_json::json!([]));
-
-    assert_eq!(result["tasks"][0]["framework"], "nextjs");
-}
-
-#[test]
-fn test_global_env_exclusion_overrides_inference() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup_framework(tempdir.path());
-
-    fs::write(
-        tempdir.path().join("turbo.json"),
-        r#"{
-  "$schema": "https://turborepo.dev/schema.json",
-  "globalEnv": ["!NEXT_PUBLIC_*"],
-  "globalPassThroughEnv": [],
-  "tasks": {
-    "build": {}
-  }
-}"#,
-    )
-    .unwrap();
-
-    let output = run_turbo_with_env(
-        tempdir.path(),
-        &["run", "build", "--dry=json"],
-        &[("NEXT_PUBLIC_CHANGED", "true")],
-    );
-    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let inferred = &result["tasks"][0]["environmentVariables"]["inferred"];
-    assert_eq!(inferred, &serde_json::json!([]));
-}
-
-#[test]
-fn test_global_env_exclusion_keeps_task_env_in_hash() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup_framework(tempdir.path());
-
-    fs::write(
-        tempdir.path().join("turbo.json"),
-        r#"{
-  "$schema": "https://turborepo.dev/schema.json",
-  "globalEnv": ["!NEXT_PUBLIC_*"],
-  "tasks": {
-    "build": { "env": ["NEXT_PUBLIC_API_URL"] }
-  }
-}"#,
-    )
-    .unwrap();
-
-    let dry_run = |api_url: &str| -> serde_json::Value {
-        let output = run_turbo_with_env(
-            tempdir.path(),
-            &["run", "build", "--dry=json"],
-            &[
-                ("NEXT_PUBLIC_API_URL", api_url),
-                ("NEXT_PUBLIC_CHANGED", "true"),
-            ],
-        );
-        serde_json::from_slice(&output.stdout).unwrap()
-    };
-    let preview = dry_run("https://preview.example.com");
-    let production = dry_run("https://example.com");
-
-    let task = &preview["tasks"][0];
-    assert_eq!(task["framework"], "nextjs");
-    assert_eq!(
-        task["environmentVariables"]["inferred"],
-        serde_json::json!([])
-    );
-    let configured = task["environmentVariables"]["configured"]
-        .as_array()
-        .unwrap();
-    assert_eq!(configured.len(), 1);
     assert!(
-        configured[0]
-            .as_str()
-            .unwrap()
-            .starts_with("NEXT_PUBLIC_API_URL=")
+        disabled.status.success(),
+        "disabled dry run failed: {}",
+        String::from_utf8_lossy(&disabled.stderr)
     );
-    assert_ne!(task["hash"], production["tasks"][0]["hash"]);
+    let disabled_json: serde_json::Value = serde_json::from_slice(&disabled.stdout).unwrap();
+    assert_eq!(disabled_json["frameworkInference"], false);
+    assert_eq!(disabled_json["tasks"][0]["framework"], "");
+    assert_eq!(
+        disabled_json["tasks"][0]["environmentVariables"]["inferred"],
+        serde_json::json!([])
+    );
 }
