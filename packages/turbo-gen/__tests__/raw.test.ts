@@ -1,4 +1,4 @@
-import { describe, it, expect, jest } from "@jest/globals";
+import { describe, it, expect, jest, afterEach } from "@jest/globals";
 import * as logger from "@turbo/utils/logger";
 import type { RepoDescription } from "@turbo/utils/types";
 import { raw } from "../src/commands/raw";
@@ -6,6 +6,10 @@ import * as run from "../src/commands/run";
 import * as workspace from "../src/commands/workspace";
 
 describe("raw", () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
   const testMatrix = [
     {
       command: "run",
@@ -147,7 +151,6 @@ describe("raw", () => {
       const mockWorkspace = jest
         .spyOn(workspace, "workspace")
         .mockResolvedValue(undefined);
-
       const mockRun = jest.spyOn(run, "run").mockResolvedValue(undefined);
 
       await raw(command, { json: JSON.stringify(options) });
@@ -164,9 +167,6 @@ describe("raw", () => {
         );
         expect(mockRun).not.toHaveBeenCalled();
       }
-
-      mockWorkspace.mockRestore();
-      mockRun.mockRestore();
     }
   );
 
@@ -219,25 +219,39 @@ describe("raw", () => {
       { root: "/repo" },
       description
     );
-
-    mockWorkspace.mockRestore();
-    mockRun.mockRestore();
   });
 
-  it("rejects a malformed repoDescription", async () => {
+  it.each([
+    {
+      label: "malformed repoDescription",
+      command: "workspace",
+      json: JSON.stringify({ repo_description: { root: "/repo" } })
+    },
+    {
+      label: "non-object JSON array",
+      command: "run",
+      json: JSON.stringify(["not-an-object"])
+    },
+    {
+      label: "invalid JSON syntax",
+      command: "run",
+      json: "{invalid"
+    },
+    {
+      label: "unknown command",
+      command: "unknown",
+      json: "{}"
+    }
+  ])("exits with code 1 on $label", async ({ command, json }) => {
     const mockError = jest.spyOn(logger, "error").mockImplementation(() => {});
-    const mockExit = jest.spyOn(process, "exit").mockImplementation((() => {
-      throw new Error("process.exit");
+    const mockExit = jest.spyOn(process, "exit").mockImplementation(((
+      code?: number
+    ) => {
+      throw new Error(`process.exit(${code})`);
     }) as never);
 
-    await expect(
-      raw("workspace", {
-        json: JSON.stringify({ repo_description: { root: "/repo" } })
-      })
-    ).rejects.toThrow("process.exit");
+    await expect(raw(command, { json })).rejects.toThrow("process.exit(1)");
     expect(mockError).toHaveBeenCalled();
-
-    mockError.mockRestore();
-    mockExit.mockRestore();
+    expect(mockExit).toHaveBeenCalledWith(1);
   });
 });

@@ -363,6 +363,9 @@ const _: () = {
 };
 
 #[cfg(test)]
+mod task_identity_tests;
+
+#[cfg(test)]
 mod tests {
     use miette::Diagnostic;
     use turbopath::{AbsoluteSystemPathBuf, PathError};

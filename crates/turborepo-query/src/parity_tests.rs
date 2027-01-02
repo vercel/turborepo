@@ -6,11 +6,11 @@ use std::{
 use serde_json::Value;
 use turbopath::AbsoluteSystemPath;
 use turborepo_query_api::{
-    AffectedPackagesError, BoundariesFuture, Error, QueryPackage, QueryPackageDetail, QueryRun,
-    QueryTaskId, SCHEMA_QUERY, TaskHashesFuture,
+    AffectedPackagesError, AffectedQueryRequest, BoundariesFuture, Error, QueryPackage,
+    QueryPackageDetail, QueryRun, QueryTaskId, SCHEMA_QUERY, TaskHashesFuture,
 };
 use turborepo_repository::{
-    change_mapper::PackageInclusionReason,
+    change_mapper::{AllPackageChangeReason, PackageInclusionReason},
     discovery::{DiscoveryResponse, WorkspaceData},
     package_graph::{PackageGraph, PackageName},
     package_json::PackageJson,
@@ -20,11 +20,12 @@ use turborepo_repository::{
 use turborepo_run_context::Workspace;
 use turborepo_scm::SCM;
 use turborepo_style::ColorConfig;
+use turborepo_task_id::{TaskId, TaskName};
 use turborepo_turbo_json::{TurboJson, TurboJsonLoader};
 use turborepo_types::{TaskCommandOverride, TaskDefinition, TaskInputChanges};
 
 use crate::{
-    execute_query,
+    execute_affected_tasks, execute_query,
     graphql::{parser, schema},
     list_packages, package_details,
 };
@@ -72,6 +73,7 @@ struct NormalizedWorkspaceTask {
 struct ParityRun {
     workspace: Workspace,
     tasks: BTreeMap<QueryTaskId, TaskDefinition>,
+    affected_all: bool,
 }
 
 impl QueryRun for ParityRun {
@@ -115,7 +117,10 @@ impl QueryRun for ParityRun {
         unreachable!("task-graph traversal belongs to TaskPlan's QueryRun adapter in turborepo-run")
     }
 
-    fn collect_task_dependencies(&self, _task_ids: &HashSet<QueryTaskId>) -> HashSet<QueryTaskId> {
+    fn collect_task_dependencies(&self, task_ids: &HashSet<QueryTaskId>) -> HashSet<QueryTaskId> {
+        if self.affected_all {
+            return task_ids.clone();
+        }
         unreachable!("task-graph traversal belongs to TaskPlan's QueryRun adapter in turborepo-run")
     }
 
@@ -128,6 +133,18 @@ impl QueryRun for ParityRun {
         _base: Option<String>,
         _head: Option<String>,
     ) -> Result<HashMap<PackageName, PackageInclusionReason>, AffectedPackagesError> {
+        if self.affected_all {
+            return Ok(self
+                .tasks
+                .keys()
+                .map(|id| {
+                    (
+                        PackageName::from(id.package.as_str()),
+                        PackageInclusionReason::All(AllPackageChangeReason::ConservativeFallback),
+                    )
+                })
+                .collect());
+        }
         unreachable!("affected execution is tested by its dedicated suites")
     }
 
@@ -294,6 +311,7 @@ async fn make_parity_run(root: &AbsoluteSystemPath) -> Arc<ParityRun> {
     Arc::new(ParityRun {
         workspace,
         tasks: build_diamond_tasks(),
+        affected_all: false,
     })
 }
 
@@ -1065,5 +1083,272 @@ async fn schema_introspection_covers_typed_and_graphql_parity_contracts() {
             "TaskGlobalFileChanged",
             "TaskPackageDependencyChanged",
         ])
+    );
+}
+
+#[tokio::test]
+async fn graph_task_identity_matches_public_query_full_name_serialization() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+
+    let entries = [
+        (
+            root.join_components(&["apps", "web", "package.json"]),
+            serde_json::json!({
+                "name": "web",
+                "scripts": { "build": "echo web build" }
+            }),
+        ),
+        (
+            root.join_components(&["packages", "ui", "package.json"]),
+            serde_json::json!({
+                "name": "@scope/ui",
+                "scripts": { "build:prod": "echo scoped build" }
+            }),
+        ),
+        (
+            root.join_components(&["services", "api", "package.json"]),
+            serde_json::json!({
+                "name": "example.com/api",
+                "scripts": { "test": "echo api test" }
+            }),
+        ),
+    ];
+
+    let workspaces = entries
+        .iter()
+        .map(|(path, _)| WorkspaceData::new(path.clone(), None).unwrap())
+        .collect();
+    let discovery = StaticPackageDiscovery::from(DiscoveryResponse {
+        package_manager: JsPackageManager::npm(),
+        workspaces,
+    });
+    let manifests: HashMap<_, _> = entries
+        .into_iter()
+        .map(|(path, value)| (path, PackageJson::from_value(value).unwrap()))
+        .collect();
+    let root_manifest = PackageJson::from_value(serde_json::json!({
+        "name": "root",
+        "scripts": { "lint": "echo root lint" }
+    }))
+    .unwrap();
+
+    let graph = Arc::new(
+        turborepo_javascript::graph_builder(root, root_manifest)
+            .with_package_discovery(discovery)
+            .with_package_json_loader(move |path: &AbsoluteSystemPath| {
+                manifests.get(path).cloned().ok_or_else(|| {
+                    turborepo_repository::package_json::Error::Io {
+                        operation: "task_identity_manifest_loader",
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            format!("missing manifest for {path}"),
+                        ),
+                    }
+                })
+            })
+            .without_external_dependencies()
+            .build()
+            .await
+            .unwrap(),
+    );
+
+    // Representative root, plain, scoped, and slash-qualified graph tasks paired
+    // with independent expected wire strings.
+    let cases = [
+        (PackageName::Root, "lint", "//", "lint", "//#lint"),
+        (
+            PackageName::Root,
+            "@scope/ui#build:prod",
+            "@scope/ui",
+            "build:prod",
+            "@scope/ui#build:prod",
+        ),
+        (
+            PackageName::Other("web".to_string()),
+            "example.com/api#test",
+            "example.com/api",
+            "test",
+            "example.com/api#test",
+        ),
+        (
+            PackageName::Other("web".to_string()),
+            "build",
+            "web",
+            "build",
+            "web#build",
+        ),
+    ];
+
+    let mut tasks = BTreeMap::new();
+    for (workspace_pkg, authored_task, expected_pkg, expected_task, expected_full_name) in &cases {
+        let engine_id = TaskId::from_graph(workspace_pkg, &TaskName::from(*authored_task));
+        assert_eq!(engine_id.package(), *expected_pkg);
+        assert_eq!(engine_id.task(), *expected_task);
+        assert_eq!(engine_id.to_string(), *expected_full_name);
+
+        let query_id = QueryTaskId::new(engine_id.package(), engine_id.task());
+        assert_eq!(query_id.full_name(), *expected_full_name);
+        tasks.insert(query_id, TaskDefinition::default());
+    }
+
+    let root_turbo_json = TurboJson::default();
+    let workspace = Workspace {
+        repo_root: root.to_owned(),
+        color_config: ColorConfig::new(true),
+        version: "test",
+        scm: SCM::new(root),
+        pkg_dep_graph: graph,
+        turbo_json_loader: TurboJsonLoader::noop(HashMap::from([(
+            PackageName::Root,
+            root_turbo_json.clone(),
+        )])),
+        root_turbo_json,
+    };
+    let run: Arc<dyn QueryRun> = Arc::new(ParityRun {
+        workspace,
+        tasks,
+        affected_all: true,
+    });
+
+    let expected_full_names = vec![
+        "//#lint".to_string(),
+        "@scope/ui#build:prod".to_string(),
+        "example.com/api#test".to_string(),
+        "web#build".to_string(),
+    ];
+
+    let gql_tasks_response = execute_valid_graphql(
+        run.clone(),
+        r#"
+        query {
+            tasks {
+                items {
+                    name
+                    fullName
+                    package { name }
+                }
+                length
+            }
+            packages {
+                items {
+                    name
+                    tasks {
+                        items {
+                            name
+                            fullName
+                        }
+                        length
+                    }
+                }
+                length
+            }
+            affectedTasks {
+                items {
+                    name
+                    fullName
+                    package { name }
+                }
+                length
+            }
+        }
+        "#,
+        None,
+    )
+    .await;
+
+    let mut gql_root_full_names =
+        strings_from_items(&gql_tasks_response["data"]["tasks"], "fullName");
+    gql_root_full_names.sort();
+    assert_eq!(gql_root_full_names, expected_full_names);
+
+    let mut gql_package_full_names: Vec<String> = gql_tasks_response["data"]["packages"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|pkg| strings_from_items(&pkg["tasks"], "fullName"))
+        .collect();
+    gql_package_full_names.sort();
+    assert_eq!(gql_package_full_names, expected_full_names);
+
+    let mut gql_affected_full_names =
+        strings_from_items(&gql_tasks_response["data"]["affectedTasks"], "fullName");
+    gql_affected_full_names.sort();
+    assert_eq!(gql_affected_full_names, expected_full_names);
+
+    for (_, _, package_name, _, expected_full_name) in &cases {
+        let pkg_response = execute_valid_graphql(
+            run.clone(),
+            r#"
+            query($name: String!) {
+                package(name: $name) {
+                    name
+                    tasks {
+                        items {
+                            fullName
+                        }
+                        length
+                    }
+                }
+            }
+            "#,
+            Some(&serde_json::json!({ "name": *package_name }).to_string()),
+        )
+        .await;
+        assert_eq!(pkg_response["data"]["package"]["name"], *package_name);
+        let returned = strings_from_items(&pkg_response["data"]["package"]["tasks"], "fullName");
+        assert_eq!(returned, vec![(*expected_full_name).to_string()]);
+
+        let parsed = TaskId::try_from(returned[0].as_str()).unwrap();
+        assert_eq!(parsed.to_string(), *expected_full_name);
+    }
+
+    let typed_all = execute_affected_tasks(run.clone(), AffectedQueryRequest::default()).unwrap();
+    assert!(typed_all.errors.is_empty());
+    let typed_all_json: Value = serde_json::from_str(&typed_all.result_json).unwrap();
+    let mut typed_all_full_names =
+        strings_from_items(&typed_all_json["data"]["affectedTasks"], "fullName");
+    typed_all_full_names.sort();
+    assert_eq!(typed_all_full_names, expected_full_names);
+
+    let typed_filtered = execute_affected_tasks(
+        run.clone(),
+        AffectedQueryRequest {
+            tasks: vec!["@scope/ui#build:prod".to_string(), "//#lint".to_string()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(typed_filtered.errors.is_empty());
+    let typed_filtered_json: Value = serde_json::from_str(&typed_filtered.result_json).unwrap();
+    let mut typed_filtered_full_names =
+        strings_from_items(&typed_filtered_json["data"]["affectedTasks"], "fullName");
+    typed_filtered_full_names.sort();
+    assert_eq!(
+        typed_filtered_full_names,
+        vec!["//#lint".to_string(), "@scope/ui#build:prod".to_string()]
+    );
+
+    let gql_filtered = execute_valid_graphql(
+        run,
+        r#"
+        query {
+            affectedTasks(tasks: ["@scope/ui#build:prod", "//#lint"]) {
+                items {
+                    fullName
+                }
+                length
+            }
+        }
+        "#,
+        None,
+    )
+    .await;
+    let mut gql_filtered_full_names =
+        strings_from_items(&gql_filtered["data"]["affectedTasks"], "fullName");
+    gql_filtered_full_names.sort();
+    assert_eq!(
+        gql_filtered_full_names,
+        vec!["//#lint".to_string(), "@scope/ui#build:prod".to_string()]
     );
 }

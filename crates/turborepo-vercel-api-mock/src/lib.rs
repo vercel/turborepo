@@ -56,16 +56,65 @@ pub fn request_open_port() -> Option<u16> {
 
 #[cfg(test)]
 mod tests {
+    use std::{net::SocketAddr, sync::Arc};
+
+    use serde_json::{Value, json};
+    use tokio::{net::TcpListener, task::JoinHandle};
+    use turborepo_vercel_api::{
+        AnalyticsEvent, CacheEvent, CacheSource, CachingStatus, CachingStatusResponse,
+        TeamsResponse, UserResponse, VerificationResponse,
+    };
+
+    use super::*;
+
+    fn test_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .unwrap()
+    }
+
+    async fn spawn_local_router() -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(Arc::new(tempfile::tempdir().unwrap()));
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn header_str<'a>(resp: &'a reqwest::Response, name: &str) -> Option<&'a str> {
+        resp.headers().get(name).and_then(|v| v.to_str().ok())
+    }
+
     #[test]
     fn requests_ephemeral_port() {
-        assert_ne!(super::request_open_port().unwrap(), 0);
+        assert_ne!(request_open_port().unwrap(), 0);
+    }
+
+    #[test]
+    fn expected_fixture_constants_are_stable() {
+        assert_eq!(EXPECTED_TOKEN, "expected_token");
+        assert_eq!(EXPECTED_USER_ID, "expected_user_id");
+        assert_eq!(EXPECTED_USERNAME, "expected_username");
+        assert_eq!(EXPECTED_EMAIL, "expected_email");
+        assert_eq!(EXPECTED_TEAM_ID, "expected_team_id");
+        assert_eq!(EXPECTED_TEAM_SLUG, "expected_team_slug");
+        assert_eq!(EXPECTED_TEAM_NAME, "expected_team_name");
+        assert_eq!(EXPECTED_TEAM_CREATED_AT, 0);
+        assert_eq!(EXPECTED_SSO_TEAM_ID, "expected_sso_team_id");
+        assert_eq!(EXPECTED_CLIENT_ID, "cl_kyUx2zVvA4MGptBohkmtYHJly2XltXzD");
     }
 
     #[test]
     fn artifact_file_path_rejects_traversal() {
         let root = std::path::Path::new("/artifacts");
         assert_eq!(
-            super::artifact_file_path(root, "abc123"),
+            artifact_file_path(root, "abc123"),
             Some(std::path::PathBuf::from("/artifacts/abc123"))
         );
         for hash in [
@@ -79,8 +128,554 @@ mod tests {
             "foo/.",
             "foo/..",
         ] {
-            assert_eq!(super::artifact_file_path(root, hash), None, "{hash:?}");
+            assert_eq!(artifact_file_path(root, hash), None, "{hash:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn json_api_routes_serialize_expected_wire_records() {
+        let (base_url, handle) = spawn_local_router().await;
+        let client = test_client();
+
+        let user_resp = client
+            .get(format!("{base_url}/v2/user"))
+            .header("authorization", "Bearer synthetic_legacy_token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(user_resp.status(), StatusCode::OK);
+        let user_body = user_resp.bytes().await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&user_body).unwrap(),
+            json!({
+                "user": {
+                    "id": "expected_user_id",
+                    "username": "expected_username",
+                    "email": "expected_email",
+                    "name": null,
+                }
+            })
+        );
+        let decoded_user: UserResponse = serde_json::from_slice(&user_body).unwrap();
+        assert_eq!(decoded_user.user.id, EXPECTED_USER_ID);
+        assert_eq!(decoded_user.user.name, None);
+
+        let vca_user = client
+            .get(format!("{base_url}/v2/user"))
+            .header("authorization", "Bearer vca_synthetic")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(vca_user.status(), StatusCode::NOT_FOUND);
+
+        let teams_resp = client
+            .get(format!("{base_url}/v2/teams"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(teams_resp.status(), StatusCode::OK);
+        let teams_body = teams_resp.bytes().await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&teams_body).unwrap(),
+            json!({
+                "teams": [{
+                    "id": "expected_team_id",
+                    "slug": "expected_team_slug",
+                    "name": "expected_team_name",
+                    "createdAt": 0,
+                    "created": "1970-01-01T00:00:00Z",
+                    "membership": { "role": "OWNER" },
+                }]
+            })
+        );
+        let decoded_teams: TeamsResponse = serde_json::from_slice(&teams_body).unwrap();
+        assert_eq!(decoded_teams.teams.len(), 1);
+        assert!(decoded_teams.teams[0].is_owner());
+
+        let status_resp = client
+            .get(format!("{base_url}/v8/artifacts/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_body = status_resp.bytes().await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&status_body).unwrap(),
+            json!({ "status": "enabled", "readOnly": false })
+        );
+        let decoded_status: CachingStatusResponse = serde_json::from_slice(&status_body).unwrap();
+        assert!(matches!(decoded_status.status, CachingStatus::Enabled));
+        assert!(!decoded_status.read_only);
+
+        let verify_resp = client
+            .get(format!("{base_url}/registration/verify"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(verify_resp.status(), StatusCode::OK);
+        let verify_body = verify_resp.bytes().await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&verify_body).unwrap(),
+            json!({
+                "token": "expected_token",
+                "teamId": "expected_sso_team_id",
+            })
+        );
+        let decoded_verify: VerificationResponse = serde_json::from_slice(&verify_body).unwrap();
+        assert_eq!(decoded_verify.token.expose(), EXPECTED_TOKEN);
+        assert_eq!(
+            decoded_verify.team_id.as_deref(),
+            Some(EXPECTED_SSO_TEAM_ID)
+        );
+        assert!(!format!("{decoded_verify:?}").contains(EXPECTED_TOKEN));
+
+        let analytics_payload = serde_json::to_vec(&json!([
+            {
+                "source": "LOCAL",
+                "event": "HIT",
+                "hash": "hash-without-session",
+                "duration": 10,
+            },
+            {
+                "sessionId": "session-1",
+                "source": "REMOTE",
+                "event": "MISS",
+                "hash": "hash-with-session",
+                "duration": 25,
+            }
+        ]))
+        .unwrap();
+        let post_events = client
+            .post(format!("{base_url}/v8/artifacts/events"))
+            .header("content-type", "application/json")
+            .body(analytics_payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(post_events.status(), StatusCode::OK);
+
+        let get_events = client
+            .get(format!("{base_url}/v8/artifacts/events"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get_events.status(), StatusCode::OK);
+        let events_body = get_events.bytes().await.unwrap();
+        let events_json: Value = serde_json::from_slice(&events_body).unwrap();
+        assert_eq!(
+            events_json,
+            json!([
+                {
+                    "source": "LOCAL",
+                    "event": "HIT",
+                    "hash": "hash-without-session",
+                    "duration": 10,
+                },
+                {
+                    "sessionId": "session-1",
+                    "source": "REMOTE",
+                    "event": "MISS",
+                    "hash": "hash-with-session",
+                    "duration": 25,
+                }
+            ])
+        );
+        let decoded_events: Vec<AnalyticsEvent> = serde_json::from_slice(&events_body).unwrap();
+        assert_eq!(decoded_events.len(), 2);
+        assert_eq!(decoded_events[0].session_id, None);
+        assert_eq!(decoded_events[0].source, CacheSource::Local);
+        assert_eq!(decoded_events[0].event, CacheEvent::Hit);
+        assert_eq!(decoded_events[1].session_id.as_deref(), Some("session-1"));
+        assert_eq!(decoded_events[1].source, CacheSource::Remote);
+        assert_eq!(decoded_events[1].event, CacheEvent::Miss);
+
+        let telemetry_payload = serde_json::to_vec(&json!([
+            {
+                "task": {
+                    "id": "t1",
+                    "package": "web",
+                    "task": "build",
+                    "key": "framework",
+                    "value": "nextjs",
+                    "parent_id": null
+                }
+            },
+            {
+                "command": {
+                    "id": "c1",
+                    "command": "run",
+                    "key": "flag",
+                    "value": "filter",
+                    "parent_id": null
+                }
+            },
+            {
+                "repo": {
+                    "id": "r1",
+                    "repo": "repo-hash",
+                    "key": "pm",
+                    "value": "pnpm",
+                    "parent_id": null
+                }
+            },
+            {
+                "generic": {
+                    "id": "g1",
+                    "key": "ci",
+                    "value": "true",
+                    "parent_id": "c1"
+                }
+            },
+            {
+                "package": {
+                    "id": "p1",
+                    "key": "option",
+                    "value": "example",
+                    "package_name": "create-turbo",
+                    "package_version": "1.0.0"
+                }
+            }
+        ]))
+        .unwrap();
+        let telemetry_ok = client
+            .post(format!("{base_url}/api/turborepo/v1/events"))
+            .header("content-type", "application/json")
+            .body(telemetry_payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(telemetry_ok.status(), StatusCode::OK);
+
+        let telemetry_bad = client
+            .post(format!("{base_url}/api/turborepo/v1/events"))
+            .header("content-type", "application/json")
+            .body(br#"[{"unknown":{"id":"u1"}}]"#.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(telemetry_bad.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn artifact_routes_enforce_wire_headers_omitted_metadata_and_traversal() {
+        let (base_url, handle) = spawn_local_router().await;
+        let client = test_client();
+
+        let missing_duration = client
+            .put(format!("{base_url}/v8/artifacts/missing-duration"))
+            .header("x-artifact-duration-v2", "456")
+            .body(Vec::new())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_duration.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            missing_duration.text().await.unwrap(),
+            "x-artifact-duration header is missing"
+        );
+
+        let empty_stream = futures_util::stream::empty::<std::io::Result<Vec<u8>>>();
+        let missing_content_length = client
+            .put(format!("{base_url}/v8/artifacts/missing-length"))
+            .header("x-artifact-duration", "12")
+            .body(reqwest::Body::wrap_stream(empty_stream))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_content_length.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            missing_content_length.text().await.unwrap(),
+            "content-length header is missing"
+        );
+
+        let plain_put = client
+            .put(format!("{base_url}/v8/artifacts/plain-hash"))
+            .header("x-artifact-duration", "42")
+            .body(b"plain-artifact-bytes".to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(plain_put.status(), StatusCode::CREATED);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&plain_put.bytes().await.unwrap()).unwrap(),
+            json!("plain-hash")
+        );
+
+        let plain_head = client
+            .head(format!("{base_url}/v8/artifacts/plain-hash"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(plain_head.status(), StatusCode::OK);
+        assert_eq!(header_str(&plain_head, "x-artifact-duration"), Some("42"));
+        assert!(!plain_head.headers().contains_key("x-artifact-sha"));
+        assert!(!plain_head.headers().contains_key("x-artifact-dirty-hash"));
+
+        let plain_get = client
+            .get(format!("{base_url}/v8/artifacts/plain-hash"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(plain_get.status(), StatusCode::FOUND);
+        assert_eq!(header_str(&plain_get, "x-artifact-duration"), Some("42"));
+        assert!(!plain_get.headers().contains_key("x-artifact-sha"));
+        assert!(!plain_get.headers().contains_key("x-artifact-dirty-hash"));
+        assert_eq!(
+            plain_get.bytes().await.unwrap().as_ref(),
+            b"plain-artifact-bytes"
+        );
+
+        let scm_put = client
+            .put(format!("{base_url}/v8/artifacts/scm-hash"))
+            .header("x-artifact-duration", "99")
+            .header("x-artifact-sha", "deadbeef")
+            .header("x-artifact-dirty-hash", "cafebabe")
+            .body(b"scm-artifact-bytes".to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(scm_put.status(), StatusCode::CREATED);
+
+        let scm_head = client
+            .head(format!("{base_url}/v8/artifacts/scm-hash"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(scm_head.status(), StatusCode::OK);
+        assert_eq!(header_str(&scm_head, "x-artifact-duration"), Some("99"));
+        assert_eq!(header_str(&scm_head, "x-artifact-sha"), Some("deadbeef"));
+        assert_eq!(
+            header_str(&scm_head, "x-artifact-dirty-hash"),
+            Some("cafebabe")
+        );
+
+        let scm_get = client
+            .get(format!("{base_url}/v8/artifacts/scm-hash"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(scm_get.status(), StatusCode::FOUND);
+        assert_eq!(header_str(&scm_get, "x-artifact-sha"), Some("deadbeef"));
+        assert_eq!(
+            header_str(&scm_get, "x-artifact-dirty-hash"),
+            Some("cafebabe")
+        );
+        assert_eq!(
+            scm_get.bytes().await.unwrap().as_ref(),
+            b"scm-artifact-bytes"
+        );
+
+        let query_body =
+            serde_json::to_vec(&json!({ "hashes": ["plain-hash", "scm-hash", "absent-hash"] }))
+                .unwrap();
+        let query_resp = client
+            .post(format!("{base_url}/v8/artifacts"))
+            .header("content-type", "application/json")
+            .body(query_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(query_resp.status(), StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&query_resp.bytes().await.unwrap()).unwrap(),
+            json!({
+                "plain-hash": {
+                    "size": 0,
+                    "taskDurationMs": 42,
+                    "sha": null,
+                    "dirtyHash": null,
+                },
+                "scm-hash": {
+                    "size": 0,
+                    "taskDurationMs": 99,
+                    "sha": "deadbeef",
+                    "dirtyHash": "cafebabe",
+                },
+                "absent-hash": null,
+            })
+        );
+
+        assert_eq!(
+            client
+                .get(format!("{base_url}/v8/artifacts/absent-hash"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            client
+                .head(format!("{base_url}/v8/artifacts/absent-hash"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        for encoded in ["%2Fetc%2Fpasswd", "..%2Fsecret", "a%2Fb"] {
+            let url = format!("{base_url}/v8/artifacts/{encoded}");
+            assert_eq!(
+                client.get(&url).send().await.unwrap().status(),
+                StatusCode::BAD_REQUEST,
+                "GET {url}"
+            );
+            assert_eq!(
+                client
+                    .put(&url)
+                    .header("x-artifact-duration", "1")
+                    .body(Vec::new())
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::BAD_REQUEST,
+                "PUT {url}"
+            );
+        }
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn oauth_and_preflight_routes_serialize_wire_contracts() {
+        let (base_url, handle) = spawn_local_router().await;
+        let client = test_client();
+
+        let unauth = client
+            .get(format!("{base_url}/login/oauth/userinfo"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let userinfo = client
+            .get(format!("{base_url}/login/oauth/userinfo"))
+            .header("authorization", "Bearer vca_synthetic")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(userinfo.status(), StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&userinfo.bytes().await.unwrap()).unwrap(),
+            json!({
+                "sub": "expected_user_id",
+                "email": "expected_email",
+                "preferred_username": "expected_username",
+            })
+        );
+
+        let missing_email = client
+            .get(format!("{base_url}/login/oauth/userinfo"))
+            .header("authorization", "Bearer vca_missing_email")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_email.status(), StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&missing_email.bytes().await.unwrap()).unwrap(),
+            json!({
+                "sub": "expected_user_id",
+                "preferred_username": "expected_username",
+            })
+        );
+
+        let active_introspect = client
+            .post(format!("{base_url}/login/oauth/token/introspect"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body("token=vca_synthetic")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(active_introspect.status(), StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&active_introspect.bytes().await.unwrap()).unwrap(),
+            json!({
+                "active": true,
+                "scope": "openid",
+                "exp": 1700000000u64,
+                "iat": 1690000000u64,
+                "client_id": "cl_kyUx2zVvA4MGptBohkmtYHJly2XltXzD",
+            })
+        );
+
+        let inactive_introspect = client
+            .post(format!("{base_url}/login/oauth/token/introspect"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body("token=synthetic_legacy")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(inactive_introspect.status(), StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&inactive_introspect.bytes().await.unwrap()).unwrap(),
+            json!({ "active": false })
+        );
+
+        let revoke_ok = client
+            .post(format!("{base_url}/login/oauth/token/revoke"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!(
+                "token=vca_synthetic&client_id={EXPECTED_CLIENT_ID}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoke_ok.status(), StatusCode::OK);
+
+        let revoke_bad = client
+            .post(format!("{base_url}/login/oauth/token/revoke"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body("token=vca_synthetic&client_id=wrong_client")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoke_bad.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&revoke_bad.bytes().await.unwrap()).unwrap(),
+            json!({ "error": "Client not allowed to revoke the token" })
+        );
+
+        for (path, header_name, expected_value) in [
+            (
+                "/preflight/absolute-location",
+                "location",
+                "http://example.com/about",
+            ),
+            ("/preflight/relative-location", "location", "/about/me"),
+            (
+                "/preflight/allow-auth",
+                "access-control-allow-headers",
+                "Authorization, Location, Access-Control-Allow-Headers",
+            ),
+            (
+                "/preflight/no-allow-auth",
+                "access-control-allow-headers",
+                "x-authorization-foo, Location",
+            ),
+            (
+                "/preflight/wildcard-allow-auth",
+                "access-control-allow-headers",
+                "*",
+            ),
+        ] {
+            let resp = client
+                .request(reqwest::Method::OPTIONS, format!("{base_url}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "OPTIONS {path}");
+            assert_eq!(
+                header_str(&resp, header_name),
+                Some(expected_value),
+                "OPTIONS {path} {header_name}"
+            );
+        }
+
+        handle.abort();
     }
 }
 
@@ -120,10 +715,7 @@ struct ArtifactQueryRequest {
     hashes: Vec<String>,
 }
 
-pub async fn start_test_server(
-    port: u16,
-    ready_tx: Option<tokio::sync::oneshot::Sender<()>>,
-) -> Result<()> {
+fn build_router(artifact_root: Arc<tempfile::TempDir>) -> Router {
     let get_durations_ref = Arc::new(Mutex::new(HashMap::new()));
     let head_durations_ref = get_durations_ref.clone();
     let put_durations_ref = get_durations_ref.clone();
@@ -133,7 +725,7 @@ pub async fn start_test_server(
     let head_metadata_ref = get_metadata_ref.clone();
     let put_metadata_ref = get_metadata_ref.clone();
     let query_metadata_ref = get_metadata_ref.clone();
-    let put_tempdir_ref = Arc::new(tempfile::tempdir()?);
+    let put_tempdir_ref = artifact_root;
     let get_tempdir_ref = put_tempdir_ref.clone();
 
     let get_analytics_events_ref = Arc::new(Mutex::new(Vec::new()));
@@ -141,7 +733,7 @@ pub async fn start_test_server(
 
     let telemetry_events_ref = Arc::new(Mutex::new(Vec::new()));
 
-    let app = Router::new()
+    Router::new()
         .route(
             "/v2/user",
             get(|headers: HeaderMap| async move {
@@ -526,7 +1118,14 @@ pub async fn start_test_server(
                     StatusCode::OK
                 },
             ),
-        );
+        )
+}
+
+pub async fn start_test_server(
+    port: u16,
+    ready_tx: Option<tokio::sync::oneshot::Sender<()>>,
+) -> Result<()> {
+    let app = build_router(Arc::new(tempfile::tempdir()?));
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = TcpListener::bind(addr).await?;

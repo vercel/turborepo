@@ -276,15 +276,81 @@ pub fn run_turbo_with_env(test_dir: &Path, args: &[&str], env: &[(&str, &str)]) 
 }
 
 #[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use std::{
-        collections::HashMap,
+        collections::BTreeMap,
         ffi::{OsStr, OsString},
-        path::Path,
-        process::Command,
+        fs,
+        path::{Path, PathBuf},
     };
 
-    use super::{apply_turbo_env, is_ambient_turbo_env_key, test_env_edits};
+    use super::{
+        TEST_ENV_LOCK, ambient_turbo_env_keys, is_ambient_turbo_env_key, test_env_edits,
+        turbo_command_with_binary,
+    };
+    use crate::setup::require_tool;
+
+    const CHILD_DUMP_SCRIPT: &str = r#"
+const keys = JSON.parse(process.argv[1]);
+const env = {};
+for (const key of keys) {
+  env[key] = Object.prototype.hasOwnProperty.call(process.env, key)
+    ? process.env[key]
+    : null;
+}
+process.stdout.write(JSON.stringify({
+  cwd: process.cwd(),
+  path: process.env.PATH || "",
+  env,
+}));
+"#;
+
+    fn sibling_corepack_path(test_dir: &Path) -> PathBuf {
+        let name = test_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("test dir has UTF-8 file name");
+        test_dir.with_file_name(format!("{name}-corepack"))
+    }
+
+    fn is_valid_corepack_home(value: &OsStr) -> bool {
+        let path = Path::new(value);
+        let temp_dir = std::env::temp_dir();
+        if path.parent() != Some(temp_dir.as_path()) {
+            return false;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        let Some(suffix) = name.strip_prefix("turborepo-test-corepack-") else {
+            return false;
+        };
+        !suffix.is_empty()
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    }
+
+    fn sentinel_path_entries() -> Vec<PathBuf> {
+        if cfg!(windows) {
+            vec![
+                PathBuf::from(r"C:\sentinel\alpha"),
+                PathBuf::from(r"C:\sentinel\beta"),
+            ]
+        } else {
+            vec![
+                PathBuf::from("/sentinel/alpha"),
+                PathBuf::from("/sentinel/beta"),
+            ]
+        }
+    }
+
+    fn join_path_entries(entries: &[PathBuf]) -> OsString {
+        std::env::join_paths(entries).expect("join sentinel PATH entries")
+    }
 
     #[test]
     fn classifies_ambient_turbo_env_keys() {
@@ -292,6 +358,9 @@ mod tests {
             "TURBO_TEAM",
             "TURBO_TOKEN",
             "TURBO_API",
+            "TURBO_CONFIG_DIR_PATH",
+            "TURBO_GLOBAL_WARNING_DISABLED",
+            "TURBO_",
             "RUSTC_WRAPPER",
             "VERCEL_ARTIFACTS_OWNER",
             "VERCEL_ARTIFACTS_TOKEN",
@@ -302,7 +371,17 @@ mod tests {
             );
         }
 
-        for key in ["PATH", "HOME", "CARGO_HOME", "VERCEL_URL", "NODE_ENV"] {
+        for key in [
+            "PATH",
+            "HOME",
+            "CARGO_HOME",
+            "VERCEL_URL",
+            "NODE_ENV",
+            "TURBO",
+            "MY_TURBO_VAR",
+            "turbo_team",
+            "VERCEL_ARTIFACTS_OTHER",
+        ] {
             assert!(
                 !is_ambient_turbo_env_key(OsStr::new(key)),
                 "expected {key} not to be classified as ambient turbo env"
@@ -311,99 +390,398 @@ mod tests {
     }
 
     #[test]
-    fn in_process_edits_match_the_spawned_command_environment() {
-        let dir = tempfile::tempdir().unwrap();
-        let ambient = [
-            "TURBO_TEAM",
-            "TURBO_GLOBAL_WARNING_DISABLED",
-            "RUSTC_WRAPPER",
-        ]
-        .into_iter()
-        .map(OsString::from);
-        let mut cmd = Command::new(Path::new("fake-turbo"));
-        apply_turbo_env(&mut cmd, dir.path(), ambient.clone());
-        let command_envs: HashMap<OsString, Option<OsString>> = cmd
-            .get_envs()
-            .map(|(k, v)| (k.to_os_string(), v.map(ToOwned::to_owned)))
-            .collect();
+    fn in_process_and_subprocess_env_isolation_matches_explicit_cases() -> anyhow::Result<()> {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !require_tool("node") {
+            return Ok(());
+        }
+        let node = which::which("node")?;
 
-        let mut run_envs: HashMap<OsString, Option<OsString>> = HashMap::new();
-        for (key, value) in test_env_edits(dir.path(), ambient) {
-            run_envs.insert(key, value);
+        let outer = tempfile::tempdir()?;
+        let plain_dir = outer.path().join("plain");
+        let corepack_root = outer.path().join("with-corepack");
+        let config_dir = outer.path().join("config");
+        let expected_corepack_dir = sibling_corepack_path(&corepack_root);
+        fs::create_dir_all(&plain_dir)?;
+        fs::create_dir_all(&corepack_root)?;
+        fs::create_dir_all(&config_dir)?;
+        fs::create_dir_all(&expected_corepack_dir)?;
+
+        let config_dir_str = config_dir.to_string_lossy().into_owned();
+        let sentinel_entries = sentinel_path_entries();
+        let sentinel_path = join_path_entries(&sentinel_entries);
+        let corepack_path_entries = vec![
+            expected_corepack_dir.clone(),
+            sentinel_entries[0].clone(),
+            sentinel_entries[1].clone(),
+        ];
+
+        struct ExplicitCase<'a> {
+            name: &'a str,
+            test_dir: &'a Path,
+            with_config_dir: bool,
+            expect_corepack: bool,
+            overrides: &'a [(&'a str, &'a str)],
+            expected_absent: &'a [&'a str],
+            expected_present: &'a [(&'a str, &'a str)],
+            expected_path: &'a [PathBuf],
         }
 
-        assert_eq!(command_envs, run_envs);
-    }
+        let cases = [
+            ExplicitCase {
+                name: "plain fixture strips ambient leaks and preserves passthrough",
+                test_dir: &plain_dir,
+                with_config_dir: false,
+                expect_corepack: false,
+                overrides: &[],
+                expected_absent: &[
+                    "TURBO_TOKEN",
+                    "TURBO_TEAM",
+                    "TURBO_CUSTOM_LEAK",
+                    "TURBO_CONFIG_DIR_PATH",
+                    "RUSTC_WRAPPER",
+                    "VERCEL_ARTIFACTS_OWNER",
+                    "VERCEL_ARTIFACTS_TOKEN",
+                    "CI",
+                    "GITHUB_ACTIONS",
+                    "COREPACK_HOME",
+                    "CALLER_ONLY",
+                ],
+                expected_present: &[
+                    ("TURBO_GLOBAL_WARNING_DISABLED", "1"),
+                    ("TURBO_PRINT_VERSION_DISABLED", "1"),
+                    ("DO_NOT_TRACK", "1"),
+                    ("NPM_CONFIG_UPDATE_NOTIFIER", "false"),
+                    ("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0"),
+                    ("TESTKIT_KEEP", "sentinel-keep"),
+                    ("TURBO", "not-prefixed"),
+                ],
+                expected_path: &sentinel_entries,
+            },
+            ExplicitCase {
+                name: "sibling corepack dir wires PATH and COREPACK_HOME alongside config dir",
+                test_dir: &corepack_root,
+                with_config_dir: true,
+                expect_corepack: true,
+                overrides: &[],
+                expected_absent: &[
+                    "TURBO_TOKEN",
+                    "TURBO_TEAM",
+                    "TURBO_CUSTOM_LEAK",
+                    "RUSTC_WRAPPER",
+                    "VERCEL_ARTIFACTS_OWNER",
+                    "VERCEL_ARTIFACTS_TOKEN",
+                    "CI",
+                    "GITHUB_ACTIONS",
+                    "CALLER_ONLY",
+                ],
+                expected_present: &[
+                    ("TURBO_GLOBAL_WARNING_DISABLED", "1"),
+                    ("TURBO_PRINT_VERSION_DISABLED", "1"),
+                    ("DO_NOT_TRACK", "1"),
+                    ("NPM_CONFIG_UPDATE_NOTIFIER", "false"),
+                    ("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0"),
+                    ("TURBO_CONFIG_DIR_PATH", &config_dir_str),
+                    ("TESTKIT_KEEP", "sentinel-keep"),
+                    ("TURBO", "not-prefixed"),
+                ],
+                expected_path: &corepack_path_entries,
+            },
+            ExplicitCase {
+                name: "caller overrides win over ambient values and defaults",
+                test_dir: &corepack_root,
+                with_config_dir: true,
+                expect_corepack: true,
+                overrides: &[
+                    ("TURBO_TEAM", "override-team"),
+                    ("CI", "override-ci"),
+                    ("TURBO_GLOBAL_WARNING_DISABLED", "0"),
+                    ("DO_NOT_TRACK", "0"),
+                    ("TESTKIT_KEEP", "override-keep"),
+                    ("CALLER_ONLY", "from-caller"),
+                ],
+                expected_absent: &[
+                    "TURBO_TOKEN",
+                    "TURBO_CUSTOM_LEAK",
+                    "RUSTC_WRAPPER",
+                    "VERCEL_ARTIFACTS_OWNER",
+                    "VERCEL_ARTIFACTS_TOKEN",
+                    "GITHUB_ACTIONS",
+                ],
+                expected_present: &[
+                    ("TURBO_TEAM", "override-team"),
+                    ("CI", "override-ci"),
+                    ("TURBO_GLOBAL_WARNING_DISABLED", "0"),
+                    ("TURBO_PRINT_VERSION_DISABLED", "1"),
+                    ("DO_NOT_TRACK", "0"),
+                    ("NPM_CONFIG_UPDATE_NOTIFIER", "false"),
+                    ("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0"),
+                    ("TURBO_CONFIG_DIR_PATH", &config_dir_str),
+                    ("TESTKIT_KEEP", "override-keep"),
+                    ("TURBO", "not-prefixed"),
+                    ("CALLER_ONLY", "from-caller"),
+                ],
+                expected_path: &corepack_path_entries,
+            },
+            ExplicitCase {
+                name: "plain fixture caller overrides replace config dir and remaining defaults",
+                test_dir: &plain_dir,
+                with_config_dir: true,
+                expect_corepack: false,
+                overrides: &[
+                    ("TURBO_CONFIG_DIR_PATH", "/caller/config"),
+                    ("TURBO_PRINT_VERSION_DISABLED", "0"),
+                    ("NPM_CONFIG_UPDATE_NOTIFIER", "true"),
+                    ("COREPACK_ENABLE_DOWNLOAD_PROMPT", "1"),
+                ],
+                expected_absent: &[
+                    "TURBO_TOKEN",
+                    "TURBO_TEAM",
+                    "TURBO_CUSTOM_LEAK",
+                    "RUSTC_WRAPPER",
+                    "VERCEL_ARTIFACTS_OWNER",
+                    "VERCEL_ARTIFACTS_TOKEN",
+                    "CI",
+                    "GITHUB_ACTIONS",
+                    "COREPACK_HOME",
+                    "CALLER_ONLY",
+                ],
+                expected_present: &[
+                    ("TURBO_GLOBAL_WARNING_DISABLED", "1"),
+                    ("TURBO_PRINT_VERSION_DISABLED", "0"),
+                    ("DO_NOT_TRACK", "1"),
+                    ("NPM_CONFIG_UPDATE_NOTIFIER", "true"),
+                    ("COREPACK_ENABLE_DOWNLOAD_PROMPT", "1"),
+                    ("TURBO_CONFIG_DIR_PATH", "/caller/config"),
+                    ("TESTKIT_KEEP", "sentinel-keep"),
+                    ("TURBO", "not-prefixed"),
+                ],
+                expected_path: &sentinel_entries,
+            },
+        ];
 
-    #[test]
-    fn suppression_policy_wins_over_removed_ambient_keys() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut cmd = Command::new(Path::new("fake-turbo"));
-        apply_turbo_env(
-            &mut cmd,
-            dir.path(),
-            [
-                "TURBO_TEAM",
-                "TURBO_TOKEN",
-                "RUSTC_WRAPPER",
-                "VERCEL_ARTIFACTS_OWNER",
-                "VERCEL_ARTIFACTS_TOKEN",
-                "TURBO_GLOBAL_WARNING_DISABLED",
-                "TURBO_PRINT_VERSION_DISABLED",
-            ]
-            .into_iter()
-            .map(OsString::from),
-        );
-
-        let envs: HashMap<OsString, Option<OsString>> = cmd
-            .get_envs()
-            .map(|(k, v)| (k.to_os_string(), v.map(ToOwned::to_owned)))
-            .collect();
-
-        for removed in [
-            "TURBO_TEAM",
+        let tracked_keys = [
             "TURBO_TOKEN",
+            "TURBO_TEAM",
+            "TURBO_CUSTOM_LEAK",
+            "TURBO_CONFIG_DIR_PATH",
+            "TURBO_GLOBAL_WARNING_DISABLED",
+            "TURBO_PRINT_VERSION_DISABLED",
             "RUSTC_WRAPPER",
             "VERCEL_ARTIFACTS_OWNER",
             "VERCEL_ARTIFACTS_TOKEN",
             "CI",
             "GITHUB_ACTIONS",
-        ] {
-            assert_eq!(
-                envs.get(OsStr::new(removed)),
-                Some(&None),
-                "expected {removed} to be removed"
-            );
-        }
-        assert_eq!(
-            envs.get(OsStr::new("TURBO_GLOBAL_WARNING_DISABLED")),
-            Some(&Some(OsString::from("1")))
-        );
-        assert_eq!(
-            envs.get(OsStr::new("TURBO_PRINT_VERSION_DISABLED")),
-            Some(&Some(OsString::from("1")))
-        );
+            "DO_NOT_TRACK",
+            "NPM_CONFIG_UPDATE_NOTIFIER",
+            "COREPACK_ENABLE_DOWNLOAD_PROMPT",
+            "COREPACK_HOME",
+            "TESTKIT_KEEP",
+            "TURBO",
+            "CALLER_ONLY",
+        ];
+        let tracked_keys_json = serde_json::to_string(&tracked_keys)?;
+
+        temp_env::with_vars(
+            [
+                ("PATH", Some(sentinel_path.as_os_str())),
+                ("TURBO_TOKEN", Some(OsStr::new("ambient-token"))),
+                ("TURBO_TEAM", Some(OsStr::new("ambient-team"))),
+                ("TURBO_CUSTOM_LEAK", Some(OsStr::new("ambient-custom"))),
+                ("TURBO_CONFIG_DIR_PATH", Some(OsStr::new("/ambient/config"))),
+                ("TURBO_GLOBAL_WARNING_DISABLED", Some(OsStr::new("0"))),
+                ("TURBO_PRINT_VERSION_DISABLED", Some(OsStr::new("0"))),
+                ("RUSTC_WRAPPER", Some(OsStr::new("ambient-sccache"))),
+                ("VERCEL_ARTIFACTS_OWNER", Some(OsStr::new("ambient-owner"))),
+                ("VERCEL_ARTIFACTS_TOKEN", Some(OsStr::new("ambient-tok"))),
+                ("CI", Some(OsStr::new("1"))),
+                ("GITHUB_ACTIONS", Some(OsStr::new("true"))),
+                ("DO_NOT_TRACK", Some(OsStr::new("0"))),
+                ("NPM_CONFIG_UPDATE_NOTIFIER", Some(OsStr::new("true"))),
+                ("COREPACK_ENABLE_DOWNLOAD_PROMPT", Some(OsStr::new("1"))),
+                ("COREPACK_HOME", None),
+                ("TESTKIT_KEEP", Some(OsStr::new("sentinel-keep"))),
+                ("TURBO", Some(OsStr::new("not-prefixed"))),
+                ("CALLER_ONLY", None),
+            ],
+            || -> anyhow::Result<()> {
+                for case in &cases {
+                    let mut cmd = turbo_command_with_binary(&node, case.test_dir);
+                    if case.with_config_dir {
+                        cmd.env("TURBO_CONFIG_DIR_PATH", &config_dir);
+                    }
+                    for (key, value) in case.overrides {
+                        cmd.env(key, value);
+                    }
+                    cmd.args(["-e", CHILD_DUMP_SCRIPT, &tracked_keys_json]);
+                    let output = cmd.output()?;
+                    assert!(
+                        output.status.success(),
+                        "case `{}`: child failed: {}",
+                        case.name,
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    let child: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+                    assert_eq!(
+                        Path::new(child["cwd"].as_str().unwrap_or_default()).canonicalize()?,
+                        case.test_dir.canonicalize()?,
+                        "case `{}`: child cwd mismatch",
+                        case.name
+                    );
+                    let child_path: Vec<PathBuf> =
+                        std::env::split_paths(child["path"].as_str().unwrap_or_default()).collect();
+                    assert_eq!(
+                        child_path, case.expected_path,
+                        "case `{}`: child PATH mismatch",
+                        case.name
+                    );
+
+                    let mut in_process_edits =
+                        test_env_edits(case.test_dir, ambient_turbo_env_keys());
+                    if case.with_config_dir {
+                        in_process_edits.push((
+                            OsString::from("TURBO_CONFIG_DIR_PATH"),
+                            Some(config_dir.as_os_str().to_os_string()),
+                        ));
+                    }
+                    for (key, value) in case.overrides {
+                        in_process_edits.push((OsString::from(key), Some(OsString::from(value))));
+                    }
+
+                    let (in_process_env, in_process_path) =
+                        temp_env::with_vars(in_process_edits, || {
+                            let observed: BTreeMap<&str, Option<OsString>> = tracked_keys
+                                .iter()
+                                .map(|&k| (k, std::env::var_os(k)))
+                                .collect();
+                            let path: Vec<PathBuf> = std::env::split_paths(
+                                &std::env::var_os("PATH").unwrap_or_default(),
+                            )
+                            .collect();
+                            (observed, path)
+                        });
+
+                    assert_eq!(
+                        in_process_path, case.expected_path,
+                        "case `{}`: in-process PATH mismatch",
+                        case.name
+                    );
+
+                    for &key in case.expected_absent {
+                        assert_eq!(
+                            child["env"][key],
+                            serde_json::Value::Null,
+                            "case `{}`: expected child {key} to be absent",
+                            case.name
+                        );
+                        assert_eq!(
+                            in_process_env[key], None,
+                            "case `{}`: expected in-process {key} to be absent",
+                            case.name
+                        );
+                    }
+
+                    for &(key, expected_value) in case.expected_present {
+                        assert_eq!(
+                            child["env"][key].as_str(),
+                            Some(expected_value),
+                            "case `{}`: child {key} mismatch",
+                            case.name
+                        );
+                        assert_eq!(
+                            in_process_env[key].as_deref(),
+                            Some(OsStr::new(expected_value)),
+                            "case `{}`: in-process {key} mismatch",
+                            case.name
+                        );
+                    }
+
+                    if case.expect_corepack {
+                        let child_home = child["env"]["COREPACK_HOME"]
+                            .as_str()
+                            .expect("child COREPACK_HOME set");
+                        let in_process_home = in_process_env["COREPACK_HOME"]
+                            .as_deref()
+                            .expect("in-process COREPACK_HOME set");
+                        assert!(
+                            is_valid_corepack_home(OsStr::new(child_home)),
+                            "case `{}`: invalid child COREPACK_HOME {child_home}",
+                            case.name
+                        );
+                        assert_eq!(
+                            in_process_home,
+                            OsStr::new(child_home),
+                            "case `{}`: child and in-process COREPACK_HOME differ",
+                            case.name
+                        );
+                    }
+                }
+
+                assert_eq!(
+                    std::env::var_os("TURBO_TOKEN").as_deref(),
+                    Some(OsStr::new("ambient-token"))
+                );
+                assert_eq!(std::env::var_os("CI").as_deref(), Some(OsStr::new("1")));
+                assert_eq!(
+                    std::env::var_os("TESTKIT_KEEP").as_deref(),
+                    Some(OsStr::new("sentinel-keep"))
+                );
+                assert_eq!(std::env::var_os("PATH"), Some(sentinel_path.clone()));
+                assert_eq!(std::env::var_os("CALLER_ONLY"), None);
+                Ok(())
+            },
+        )
     }
 
     #[test]
     fn binary_build_forwards_selected_features() {
-        assert!(super::turbo_build_feature_args(false, false, false).is_empty());
-        assert_eq!(
-            super::turbo_build_feature_args(true, false, false),
-            ["--no-default-features", "--features", "native-tls"]
-        );
-        assert_eq!(
-            super::turbo_build_feature_args(false, true, true),
-            ["--features", "heap-dhat,pprof"]
-        );
-        assert_eq!(
-            super::turbo_build_feature_args(true, true, true),
-            [
-                "--no-default-features",
-                "--features",
-                "native-tls,heap-dhat,pprof"
-            ]
-        );
+        let cases: [(bool, bool, bool, &[&str]); 8] = [
+            (false, false, false, &[]),
+            (
+                true,
+                false,
+                false,
+                &["--no-default-features", "--features", "native-tls"],
+            ),
+            (false, true, false, &["--features", "heap-dhat"]),
+            (false, false, true, &["--features", "pprof"]),
+            (
+                true,
+                true,
+                false,
+                &[
+                    "--no-default-features",
+                    "--features",
+                    "native-tls,heap-dhat",
+                ],
+            ),
+            (
+                true,
+                false,
+                true,
+                &["--no-default-features", "--features", "native-tls,pprof"],
+            ),
+            (false, true, true, &["--features", "heap-dhat,pprof"]),
+            (
+                true,
+                true,
+                true,
+                &[
+                    "--no-default-features",
+                    "--features",
+                    "native-tls,heap-dhat,pprof",
+                ],
+            ),
+        ];
+
+        for (native_tls, heap_dhat, pprof, expected) in cases {
+            assert_eq!(
+                super::turbo_build_feature_args(native_tls, heap_dhat, pprof),
+                expected,
+                "unexpected feature args for native_tls={native_tls}, heap_dhat={heap_dhat}, \
+                 pprof={pprof}"
+            );
+        }
     }
 
     #[test]
