@@ -2,6 +2,13 @@
 
 use crate::common::{run_turbo, setup, turbo_output_filters};
 
+fn dry_run_field<'a>(section: &'a str, key: &str) -> Option<&'a str> {
+    section.lines().find_map(|line| {
+        let (field, value) = line.split_once('=')?;
+        (field.trim() == key).then_some(value.trim())
+    })
+}
+
 #[test]
 fn test_single_package_dry_run() {
     let tempdir = tempfile::tempdir().unwrap();
@@ -29,26 +36,38 @@ fn test_single_package_dry_run() {
     let (build_section, test_section) = tasks_section
         .split_once("\ntest\n")
         .expect("expected build and test sections in --dry output");
-    let build_dependents = build_section
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("Dependents"))
-        .and_then(|rest| rest.split_once('='))
-        .map(|(_, value)| value.trim());
+
+    assert_eq!(dry_run_field(build_section, "Task"), Some("build"));
     assert_eq!(
-        build_dependents,
-        Some("test"),
-        "expected unqualified build dependent in --dry output, got:\n{build_section}"
+        dry_run_field(build_section, "Command"),
+        Some("echo building > foo.txt")
     );
-    let test_dependencies = test_section
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("Dependencies"))
-        .and_then(|rest| rest.split_once('='))
-        .map(|(_, value)| value.trim());
-    assert_eq!(
-        test_dependencies,
-        Some("build"),
-        "expected unqualified test dependency in --dry output, got:\n{test_section}"
-    );
+    assert_eq!(dry_run_field(build_section, "Outputs"), Some("foo.txt"));
+    assert_eq!(dry_run_field(build_section, "Dependencies"), Some(""));
+    assert_eq!(dry_run_field(build_section, "Dependents"), Some("test"));
+    let build_def: serde_json::Value = serde_json::from_str(
+        dry_run_field(build_section, "Resolved Task Definition")
+            .expect("expected build Resolved Task Definition"),
+    )
+    .expect("valid build Resolved Task Definition JSON");
+    assert_eq!(build_def["outputs"], serde_json::json!(["foo.txt"]));
+    assert_eq!(build_def["dependsOn"], serde_json::json!([]));
+    assert_eq!(build_def["cache"], true);
+
+    assert_eq!(dry_run_field(test_section, "Task"), Some("test"));
+    assert_eq!(dry_run_field(test_section, "Command"), Some("cat foo.txt"));
+    assert_eq!(dry_run_field(test_section, "Outputs"), Some(""));
+    assert_eq!(dry_run_field(test_section, "Dependencies"), Some("build"));
+    assert_eq!(dry_run_field(test_section, "Dependents"), Some(""));
+    let test_def: serde_json::Value = serde_json::from_str(
+        dry_run_field(test_section, "Resolved Task Definition")
+            .expect("expected test Resolved Task Definition"),
+    )
+    .expect("valid test Resolved Task Definition JSON");
+    assert_eq!(test_def["outputs"], serde_json::json!([]));
+    assert_eq!(test_def["dependsOn"], serde_json::json!(["build"]));
+    assert_eq!(test_def["cache"], true);
+
     assert!(
         !tasks_section.contains("//#build") && !tasks_section.contains("//#test"),
         "single-package --dry output should use unqualified task names, got:\n{tasks_section}"
