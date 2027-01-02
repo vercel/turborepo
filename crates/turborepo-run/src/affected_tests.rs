@@ -39,6 +39,7 @@ pub enum Narrowed {
         args: Vec<String>,
         binaries: std::collections::BTreeMap<String, Vec<String>>,
         libraries: std::collections::BTreeMap<String, turborepo_types::CargoLibraryTests>,
+        filter: Option<turborepo_types::CargoTestExecutionFilter>,
     },
     Skip,
 }
@@ -113,10 +114,12 @@ fn narrow_definition(definition: &mut TaskDefinition, narrowed: Narrowed) {
             args,
             binaries,
             libraries,
+            filter,
         } => {
             definition.added_args = args;
             definition.cargo_test_binaries = binaries;
             definition.cargo_test_libraries = libraries;
+            definition.cargo_test_execution_filter = filter;
         }
         Narrowed::Skip => definition.command = Some(TaskCommandOverride::OptOut),
     }

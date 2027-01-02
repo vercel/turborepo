@@ -402,6 +402,7 @@ impl From<TaskDefinition> for TaskSummaryTaskDefinition {
             added_args,
             cargo_test_binaries,
             cargo_test_libraries,
+            cargo_test_execution_filter: _,
         } = value;
 
         let mut outputs = inclusions;
@@ -1036,5 +1037,42 @@ mod test {
                 }
             }
         }
+    }
+
+    #[test]
+    fn runtime_cargo_test_execution_filter_does_not_publish_cargo_test_skip_exact() {
+        use std::collections::BTreeSet;
+
+        use turborepo_types::{CargoTestExecutionFilter, CargoTestPackageSelection};
+
+        let filter = CargoTestExecutionFilter {
+            packages: BTreeMap::from([("client".to_owned(), CargoTestPackageSelection::All)]),
+            skip_exact: BTreeSet::from(["tests::untouched".to_owned()]),
+            total_crates: 3,
+            full_workspace_build: true,
+        };
+
+        let runtime_only = TaskSummaryTaskDefinition::from(TaskDefinition {
+            cargo_test_execution_filter: Some(filter.clone()),
+            ..Default::default()
+        });
+        assert!(
+            runtime_only.cargo_test_skip_exact.is_empty(),
+            "runtime execution filter skips must not be serialized into cargoTestSkipExact"
+        );
+
+        let with_argv = TaskSummaryTaskDefinition::from(TaskDefinition {
+            added_args: vec![
+                "--".to_owned(),
+                "--exact".to_owned(),
+                "--skip=tests::from_argv".to_owned(),
+            ],
+            cargo_test_execution_filter: Some(filter),
+            ..Default::default()
+        });
+        assert_eq!(
+            with_argv.cargo_test_skip_exact,
+            vec!["tests::from_argv".to_owned()]
+        );
     }
 }

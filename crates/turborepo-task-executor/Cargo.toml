@@ -60,8 +60,10 @@ tokio = { workspace = true, features = ["sync", "rt"] }
 # Async utilities
 futures = { workspace = true }
 
-# Serialization (for config)
+# Serialization (for config, Cargo.toml manifests, and Cargo JSON output)
 serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
 
 # Error handling
 miette = { workspace = true }

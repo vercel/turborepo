@@ -340,10 +340,75 @@ impl Child {
         Ok(status)
     }
 
+    /// Wait for the `Child` to exit and pipe stdout and stderr to separate
+    /// writers. Requires a piped child (such as one spawned via
+    /// [`crate::ProcessManager::spawn_piped`]); on a PTY child, all output goes
+    /// to `stderr_pipe`.
+    #[tracing::instrument(skip_all)]
+    pub async fn wait_with_split_outputs<W1: Write, W2: Write>(
+        &mut self,
+        stdout_pipe: W1,
+        stderr_pipe: W2,
+    ) -> Result<Option<ChildExit>, std::io::Error> {
+        match self.outputs() {
+            Some(ChildOutput::Std { stdout, stderr }) => {
+                self.wait_with_async_sinks(
+                    OutputSink::Split {
+                        stdout: stdout_pipe,
+                        stderr: stderr_pipe,
+                    },
+                    Some(BufReader::new(stdout)),
+                    Some(BufReader::new(stderr)),
+                )
+                .await
+            }
+            Some(ChildOutput::Pty(output)) => {
+                let drop_stdin = {
+                    let mut slot = self
+                        .stdin
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let (next, _) = apply_stdin_op(
+                        StdinSlot::from_input(slot.as_ref()),
+                        StdinOp::DrainPtyOutput,
+                        TargetPlatform::current(),
+                    );
+                    matches!(next, StdinSlot::Empty)
+                        .then(|| slot.take())
+                        .flatten()
+                };
+                drop(drop_stdin);
+                self.wait_with_piped_sync_output(stderr_pipe, std::io::BufReader::new(output))
+                    .await
+            }
+            None => Ok(self.wait().await),
+        }
+    }
+
     #[tracing::instrument(skip_all)]
     async fn wait_with_piped_async_outputs<R1: AsyncBufRead + Unpin, R2: AsyncBufRead + Unpin>(
         &mut self,
-        mut stdout_pipe: impl Write,
+        stdout_pipe: impl Write,
+        stdout_lines: Option<R1>,
+        stderr_lines: Option<R2>,
+    ) -> Result<Option<ChildExit>, std::io::Error> {
+        self.wait_with_async_sinks(
+            OutputSink::<_, std::io::Sink>::Merged(stdout_pipe),
+            stdout_lines,
+            stderr_lines,
+        )
+        .await
+    }
+
+    #[tracing::instrument(skip_all)]
+    async fn wait_with_async_sinks<
+        W1: Write,
+        W2: Write,
+        R1: AsyncBufRead + Unpin,
+        R2: AsyncBufRead + Unpin,
+    >(
+        &mut self,
+        mut sink: OutputSink<W1, W2>,
         mut stdout_lines: Option<R1>,
         mut stderr_lines: Option<R2>,
     ) -> Result<Option<ChildExit>, std::io::Error> {
@@ -387,13 +452,13 @@ impl Child {
                 Some(result) = next_chunk(&mut stdout_lines, &mut stdout_buffer) => {
                     trace!("processing stdout chunk");
                     result?;
-                    stdout_pipe.write_all(&stdout_buffer)?;
+                    sink.write_stdout(&stdout_buffer)?;
                     stdout_ends_with_newline = stdout_buffer.last() == Some(&b'\n');
                 }
                 Some(result) = next_chunk(&mut stderr_lines, &mut stderr_buffer) => {
                     trace!("processing stderr chunk");
                     result?;
-                    stdout_pipe.write_all(&stderr_buffer)?;
+                    sink.write_stderr(&stderr_buffer)?;
                     stderr_ends_with_newline = stderr_buffer.last() == Some(&b'\n');
                 }
                 status = self.wait(), if !is_exited => {
@@ -407,10 +472,10 @@ impl Child {
                 else => {
                     trace!("flushing child stdout/stderr buffers");
                     if !stdout_ends_with_newline {
-                        stdout_pipe.write_all(b"\n")?;
+                        sink.write_stdout(b"\n")?;
                     }
                     if !stderr_ends_with_newline {
-                        stdout_pipe.write_all(b"\n")?;
+                        sink.write_stderr(b"\n")?;
                     }
                     break;
                 }
@@ -419,6 +484,26 @@ impl Child {
 
         self.cleanup_if_successful(exit_status);
         Ok(exit_status)
+    }
+}
+
+enum OutputSink<W1, W2> {
+    Merged(W1),
+    Split { stdout: W1, stderr: W2 },
+}
+
+impl<W1: Write, W2: Write> OutputSink<W1, W2> {
+    fn write_stdout(&mut self, bytes: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Merged(writer) | Self::Split { stdout: writer, .. } => writer.write_all(bytes),
+        }
+    }
+
+    fn write_stderr(&mut self, bytes: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Merged(writer) => writer.write_all(bytes),
+            Self::Split { stderr, .. } => stderr.write_all(bytes),
+        }
     }
 }
 

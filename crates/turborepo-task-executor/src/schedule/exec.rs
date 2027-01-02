@@ -1,9 +1,10 @@
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use turborepo_env::{EnvironmentVariableMap, platform::PlatformEnv};
 use turborepo_process::ProcessManager;
 use turborepo_run_cache::TaskCache;
 use turborepo_task_id::TaskId;
+use turborepo_types::CargoTestExecutionFilter;
 
 use super::{
     Scheduler,
@@ -15,6 +16,7 @@ pub(crate) struct ExecContextFactory<'a> {
     scheduler: &'a Scheduler<'a>,
     manager: ProcessManager,
     command_factory: CommandFactory<'a>,
+    cargo_test_execution_filters: HashMap<TaskId<'static>, CargoTestExecutionFilter>,
 }
 
 impl<'a> ExecContextFactory<'a> {
@@ -35,6 +37,17 @@ impl<'a> ExecContextFactory<'a> {
             .filter_map(|task_id| {
                 let added_args = &engine.task_definition(task_id)?.added_args;
                 (!added_args.is_empty()).then(|| (task_id.clone(), added_args.clone()))
+            })
+            .collect();
+        let cargo_test_execution_filters = engine
+            .task_ids()
+            .filter_map(|task_id| {
+                let def = engine.task_definition(task_id)?;
+                if def.command.is_some() {
+                    return None;
+                }
+                let filter = def.cargo_test_execution_filter.clone()?;
+                Some((task_id.clone(), filter))
             })
             .collect();
         let pkg_graph_provider = ToolchainCommandProvider::new(
@@ -68,6 +81,7 @@ impl<'a> ExecContextFactory<'a> {
             scheduler,
             manager,
             command_factory,
+            cargo_test_execution_filters,
         })
     }
 
@@ -94,11 +108,14 @@ impl<'a> ExecContextFactory<'a> {
             return Ok(None);
         };
 
+        let cargo_test_execution_filter = self.cargo_test_execution_filters.get(&task_id).cloned();
+
         Ok(Some(TaskExecutor {
             task_id,
             task_id_for_display,
             task_hash,
             cmd,
+            cargo_test_execution_filter,
             execution_env,
             manager: self.manager.clone(),
             managed_environment: self.scheduler.managed_environment.clone(),

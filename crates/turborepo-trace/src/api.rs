@@ -550,7 +550,7 @@ pub fn affected(repo: &Repo<'_>, req: &AffectedRequest) -> Result<AffectedTests,
 }
 
 pub(crate) mod cargo;
-pub use cargo::{CargoSelection, CargoTests, affected_cargo_packages};
+pub use cargo::{CargoBuildPlan, CargoSelection, CargoTests, affected_cargo_packages};
 
 fn everything(
     repo: &Repo<'_>,

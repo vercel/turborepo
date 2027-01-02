@@ -589,6 +589,7 @@ impl TaskConfig {
             added_args: Vec::new(),
             cargo_test_binaries: Default::default(),
             cargo_test_libraries: Default::default(),
+            cargo_test_execution_filter: None,
         })
     }
 

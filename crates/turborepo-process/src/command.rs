@@ -111,6 +111,26 @@ impl Command {
         &self.program
     }
 
+    /// Arguments for the command
+    pub fn get_args(&self) -> &[OsString] {
+        &self.args
+    }
+
+    /// Working directory for the command, if explicitly configured
+    pub fn get_cwd(&self) -> Option<&AbsoluteSystemPathBuf> {
+        self.cwd.as_ref()
+    }
+
+    /// Explicit environment variable overrides for the command
+    pub fn get_env(&self) -> &BTreeMap<OsString, OsString> {
+        &self.env
+    }
+
+    /// Whether the parent process environment is cleared before applying `env`
+    pub fn is_env_clear(&self) -> bool {
+        self.env_clear
+    }
+
     /// Mark this command as part of a mutually-exclusive execution group:
     /// the executor runs at most one command per group at a time. Used for
     /// tools that hold global locks (e.g. Cargo's build-directory lock),

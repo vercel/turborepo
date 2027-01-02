@@ -39,6 +39,21 @@ impl CargoTests {
     }
 }
 
+/// Whether Cargo's build command may be narrowed with `--exclude` / `--lib` /
+/// `--test` or must preserve the full workspace compilation context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CargoBuildPlan {
+    /// Same-revision Cargo unit-graph parity verified that `cargo_args` keeps
+    /// identical compilation features and target resolution for every retained
+    /// unit.
+    #[default]
+    Narrowed,
+    /// Shrinking the Cargo build was not proven equivalent (unit-graph parity
+    /// mismatch or proof unavailable). Preserve the full workspace compilation
+    /// context and apply this selection at test execution time.
+    FullWorkspace,
+}
+
 /// Test targets and the package features Cargo enabled for them in the
 /// workspace.
 #[derive(Debug, Default)]
@@ -53,14 +68,18 @@ pub struct CargoSelection {
     pub packages: BTreeMap<String, CargoTests>,
     /// Non-default features, qualified by package for Cargo's `--features`.
     pub features: BTreeSet<String>,
+    /// Whether the build command itself may be narrowed or must preserve the
+    /// full workspace build.
+    pub build_plan: CargoBuildPlan,
 }
 
 impl CargoSelection {
     /// Cargo flags before `--` that narrow the workspace test invocation for
-    /// `crates`. Shared between same-revision parity verification and CLI
-    /// execution so both inspect the exact same Cargo command.
+    /// `crates`. Returns an empty list when [`Self::build_plan`] is
+    /// [`CargoBuildPlan::FullWorkspace`], preventing unverified `--exclude`
+    /// flags from altering Cargo feature unification.
     pub fn cargo_args(&self, crates: &BTreeSet<String>) -> Vec<String> {
-        if self.packages.is_empty() {
+        if self.packages.is_empty() || self.build_plan == CargoBuildPlan::FullWorkspace {
             return Vec::new();
         }
         let mut args: Vec<_> = crates
@@ -179,41 +198,48 @@ pub fn affected_cargo_packages(
                 .map(move |feature| format!("{package}/{feature}"))
         })
         .collect();
-    let selection = CargoSelection {
+    let mut selection = CargoSelection {
         skip_exact: doc.skip_exact,
         harness_names: doc.harness_names,
         source_only: doc.source_only,
         packages: selected,
         features,
+        build_plan: CargoBuildPlan::Narrowed,
     };
     let proposed_args = selection.cargo_args(&eligible);
     if !proposed_args.is_empty() {
-        let Ok(proposed) = UnitGraph::load_with_args(
+        match UnitGraph::load_with_args(
             &plan.cargo_root,
             &plan.cargo_root.join("Cargo.toml"),
             &plan.probe_env,
             &plan.excluded,
             &proposed_args,
-        ) else {
-            tracing::debug!(
-                args = ?proposed_args,
-                "same-revision Cargo unit-graph proof unavailable; keeping full build"
-            );
-            return Ok(None);
-        };
-        if let Err(mismatch) = parity::verify(
-            &plan.graph,
-            &proposed,
-            &plan.cargo_root,
-            members,
-            &selection,
         ) {
-            tracing::debug!(
-                args = ?proposed_args,
-                reason = %mismatch,
-                "same-revision Cargo unit-graph parity mismatch; keeping full build"
-            );
-            return Ok(None);
+            Ok(proposed) => {
+                if let Err(mismatch) = parity::verify(
+                    &plan.graph,
+                    &proposed,
+                    &plan.cargo_root,
+                    members,
+                    &selection,
+                ) {
+                    tracing::debug!(
+                        args = ?proposed_args,
+                        reason = %mismatch,
+                        "same-revision Cargo unit-graph parity mismatch; keeping full build and \
+                         filtering test execution"
+                    );
+                    selection.build_plan = CargoBuildPlan::FullWorkspace;
+                }
+            }
+            Err(_) => {
+                tracing::debug!(
+                    args = ?proposed_args,
+                    "same-revision Cargo unit-graph proof unavailable; keeping full build and \
+                     filtering test execution"
+                );
+                selection.build_plan = CargoBuildPlan::FullWorkspace;
+            }
         }
     }
     Ok(Some(selection))

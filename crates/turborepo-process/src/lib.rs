@@ -419,6 +419,42 @@ impl ProcessManager {
         })
     }
 
+    /// Spawn a new child process always using piped stdio (never a PTY),
+    /// while still registering it with this process manager for shutdown and
+    /// signal handling. Used when stdout carries structured machine-readable
+    /// data (such as Cargo JSON messages) that must stay separate from stderr
+    /// diagnostics.
+    pub fn spawn_piped(
+        &self,
+        command: Command,
+        stop_timeout: Duration,
+        task_id: TaskId<'static>,
+    ) -> Option<io::Result<child::Child>> {
+        let label = tracing::enabled!(tracing::Level::TRACE)
+            .then(|| command.label())
+            .unwrap_or_default();
+        self.spawn_with(&label, task_id, |_| {
+            #[cfg(unix)]
+            {
+                child::Child::spawn_with_termios(
+                    command,
+                    child::ShutdownStyle::Graceful(Some(stop_timeout)),
+                    None,
+                    None,
+                )
+            }
+            #[cfg(not(unix))]
+            {
+                child::Child::spawn_with_wrapper(
+                    command,
+                    child::ShutdownStyle::Graceful(Some(stop_timeout)),
+                    None,
+                    self.wrapper_ctrl_c,
+                )
+            }
+        })
+    }
+
     /// Stop the process manager, closing all child processes. On posix systems
     /// this will send SIGINT to the process group for non-PTY children and to
     /// the direct child for PTY children. On Windows, children spawned under
