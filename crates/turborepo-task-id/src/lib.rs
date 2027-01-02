@@ -315,32 +315,4 @@ impl<'a> TaskName<'a> {
 }
 
 #[cfg(test)]
-mod test {
-    use test_case::test_case;
-
-    use super::*;
-
-    #[test_case("foo#build" ; "workspace task")]
-    #[test_case("//#root" ; "root task")]
-    #[test_case("@scope/foo#build" ; "workspace with scope")]
-    fn test_roundtrip(input: &str) {
-        assert_eq!(input, TaskId::try_from(input).unwrap().to_string());
-    }
-
-    #[test_case("foo", "build", "foo#build" ; "normal task")]
-    #[test_case("foo", "bar#build", "bar#build" ; "workspace specific task")]
-    #[test_case("foo", "//#build", "//#build" ; "root task")]
-    fn test_new_task_id(package_name: &str, task_name: &str, expected: &str) {
-        let expected = TaskId::try_from(expected).unwrap();
-        let actual = TaskId::new(package_name, task_name);
-        assert_eq!(actual, expected);
-    }
-
-    #[test_case("build" ; "global task")]
-    #[test_case("foo#build" ; "workspace task")]
-    #[test_case("//#build" ; "root task")]
-    #[test_case("#build" ; "empty workspace")]
-    fn test_task_name_roundtrip(input: &str) {
-        assert_eq!(input, TaskName::from(input).to_string());
-    }
-}
+mod identity_tests;
