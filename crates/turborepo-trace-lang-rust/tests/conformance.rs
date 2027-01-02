@@ -22,6 +22,9 @@ const CONFIG: Config = Config {
         "#[template(path = \"index.html\")] struct T;",
         "fn main() { println!(\"cargo:rerun-if-changed=build.rs\"); }",
         "static M: Migrator = sqlx::migrate!();",
+        "#[cfg(feature = \"x\")] mod cfg_mod;",
+        "#[cfg_attr(feature = \"x\", path = \"x.rs\")] mod cfg_path;",
+        "cfg_if::cfg_if! { if #[cfg(feature = \"x\")] { mod cfg_if_mod; } }",
     ],
     comments: &[
         Wrapper::new("// ", "\n"),
