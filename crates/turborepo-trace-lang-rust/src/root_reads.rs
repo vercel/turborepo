@@ -110,8 +110,25 @@ pub struct ExternalRootUses {
     pub has_unmatched_mention: bool,
 }
 
+/// Result of extracting `use` and `pub use` bindings from a Rust source file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UseBindings {
+    /// Extracted `use` and `pub use` bindings.
+    pub bindings: Vec<UseBinding>,
+    /// True when parsing hit a nesting or size budget and may have omitted
+    /// bindings.
+    pub incomplete: bool,
+}
+
+const MAX_USE_GROUP_DEPTH: usize = 64;
+const MAX_USE_BINDINGS: usize = 4096;
+const MAX_USE_PATH_SEGMENTS: usize = 16_384;
+
 /// Extract all `use` and `pub use` bindings from `src`.
-pub fn extract_use_bindings(src: &[u8]) -> Vec<UseBinding> {
+pub fn extract_use_bindings(src: &[u8]) -> UseBindings {
+    if memchr::memmem::find(src, b"use").is_none() {
+        return UseBindings::default();
+    }
     let mut toks = Vec::new();
     let mut issues = Vec::new();
     tokenize(src, &mut toks, &mut issues);
@@ -119,8 +136,9 @@ pub fn extract_use_bindings(src: &[u8]) -> Vec<UseBinding> {
     extract_use_bindings_of(&scan)
 }
 
-fn extract_use_bindings_of(scan: &Scan<'_>) -> Vec<UseBinding> {
-    let mut out = Vec::new();
+fn extract_use_bindings_of(scan: &Scan<'_>) -> UseBindings {
+    let mut out = UseBindings::default();
+    let mut total_segments = 0usize;
     let mut i = 0;
     while i < scan.toks.len() {
         let mut is_pub = false;
@@ -147,97 +165,154 @@ fn extract_use_bindings_of(scan: &Scan<'_>) -> Vec<UseBinding> {
         while end < scan.toks.len() && !scan.punct(end, b';') {
             end += 1;
         }
-        if end < scan.toks.len() {
-            let mut prefix = Vec::new();
-            parse_use_tree(scan, use_tok + 1, end, &mut prefix, is_pub, &mut out);
+        if end < scan.toks.len()
+            && !parse_use_tree(
+                scan,
+                use_tok + 1,
+                end,
+                is_pub,
+                &mut out.bindings,
+                &mut total_segments,
+            )
+        {
+            out.incomplete = true;
+            break;
         }
         i = end + 1;
     }
     out
 }
 
+fn push_use_binding(
+    out: &mut Vec<UseBinding>,
+    total_segments: &mut usize,
+    binding: UseBinding,
+) -> bool {
+    let added = binding.path.len().saturating_add(1);
+    if out.len() >= MAX_USE_BINDINGS || total_segments.saturating_add(added) > MAX_USE_PATH_SEGMENTS
+    {
+        return false;
+    }
+    *total_segments += added;
+    out.push(binding);
+    true
+}
+
 fn parse_use_tree(
     scan: &Scan<'_>,
-    mut at: usize,
+    start: usize,
     end: usize,
-    prefix: &mut Vec<String>,
     is_pub: bool,
     out: &mut Vec<UseBinding>,
-) {
-    let saved = prefix.len();
-    if at < end && scan.punct(at, b':') && scan.punct(at + 1, b':') {
-        at += 2;
-    }
+    total_segments: &mut usize,
+) -> bool {
+    let mut prefix: Vec<String> = Vec::new();
+    let mut group_lens: Vec<usize> = Vec::new();
+    let mut at = start;
+
     while at < end {
-        if scan.punct(at, b'*') {
-            out.push(UseBinding {
-                path: prefix.clone(),
-                imported: "*".to_owned(),
-                local: "*".to_owned(),
-                is_pub,
-                is_glob: true,
-            });
-            break;
-        }
-        if scan.punct(at, b'{') {
-            let close = scan.matching(at).min(end);
-            let mut item_start = at + 1;
-            let mut depth = 0usize;
-            let mut k = item_start;
-            while k <= close {
-                let at_sep = k == close || (depth == 0 && scan.punct(k, b','));
-                if at_sep {
-                    if item_start < k {
-                        parse_use_tree(scan, item_start, k, prefix, is_pub, out);
-                    }
-                    item_start = k + 1;
-                } else {
-                    match scan.toks[k].kind {
-                        TokKind::Punct(b'{' | b'(' | b'[') => depth += 1,
-                        TokKind::Punct(b'}' | b')' | b']') => depth = depth.saturating_sub(1),
-                        _ => {}
-                    }
-                }
-                k += 1;
-            }
-            break;
-        }
-        let Some(seg) = scan.ident(at) else {
-            break;
-        };
-        if at + 2 < end && scan.punct(at + 1, b':') && scan.punct(at + 2, b':') {
-            prefix.push(seg.to_owned());
-            at += 3;
+        if at + 1 < end && scan.punct(at, b':') && scan.punct(at + 1, b':') {
+            at += 2;
             continue;
         }
-        let local = if at + 2 < end && scan.ident(at + 1) == Some("as") {
-            scan.ident(at + 2).unwrap_or(seg).to_owned()
-        } else {
-            seg.to_owned()
-        };
-        if seg == "self" {
-            if let Some((last, rest)) = prefix.split_last() {
-                let local_name = if local == "self" { last.clone() } else { local };
-                out.push(UseBinding {
-                    path: rest.to_vec(),
-                    imported: last.clone(),
-                    local: local_name,
+        if at + 1 < end && scan.punct(at, b'#') && scan.punct(at + 1, b'[') {
+            at = scan.matching(at + 1).min(end) + 1;
+            continue;
+        }
+        if scan.punct(at, b',') {
+            prefix.truncate(group_lens.last().copied().unwrap_or(0));
+            at += 1;
+            continue;
+        }
+        if scan.punct(at, b'{') {
+            if group_lens.len() >= MAX_USE_GROUP_DEPTH {
+                return false;
+            }
+            group_lens.push(prefix.len());
+            at += 1;
+            continue;
+        }
+        if scan.punct(at, b'}') {
+            group_lens.pop();
+            prefix.truncate(group_lens.last().copied().unwrap_or(0));
+            at += 1;
+            continue;
+        }
+        if scan.punct(at, b'*') {
+            if !push_use_binding(
+                out,
+                total_segments,
+                UseBinding {
+                    path: prefix.clone(),
+                    imported: "*".to_owned(),
+                    local: "*".to_owned(),
+                    is_pub,
+                    is_glob: true,
+                },
+            ) {
+                return false;
+            }
+            at += 1;
+            continue;
+        }
+        if let Some(seg) = scan.ident(at) {
+            if at + 2 < end && scan.punct(at + 1, b':') && scan.punct(at + 2, b':') {
+                if prefix.len() >= MAX_USE_GROUP_DEPTH {
+                    return false;
+                }
+                prefix.push(seg.to_owned());
+                at += 3;
+                continue;
+            }
+            let (local, next_at) = if at + 2 < end && scan.ident(at + 1) == Some("as") {
+                if let Some(alias) = scan.ident(at + 2) {
+                    (alias.to_owned(), at + 3)
+                } else {
+                    (seg.to_owned(), at + 2)
+                }
+            } else {
+                (seg.to_owned(), at + 1)
+            };
+            if seg == "self" {
+                if let Some((last, rest)) = prefix.split_last() {
+                    let local_name = if local == "self" { last.clone() } else { local };
+                    if !push_use_binding(
+                        out,
+                        total_segments,
+                        UseBinding {
+                            path: rest.to_vec(),
+                            imported: last.clone(),
+                            local: local_name,
+                            is_pub,
+                            is_glob: false,
+                        },
+                    ) {
+                        return false;
+                    }
+                }
+            } else if !push_use_binding(
+                out,
+                total_segments,
+                UseBinding {
+                    path: prefix.clone(),
+                    imported: seg.to_owned(),
+                    local,
                     is_pub,
                     is_glob: false,
-                });
+                },
+            ) {
+                return false;
             }
-        } else {
-            out.push(UseBinding {
-                path: prefix.clone(),
-                imported: seg.to_owned(),
-                local,
-                is_pub,
-                is_glob: false,
-            });
+            at = next_at;
+            continue;
         }
-        break;
+        if matches!(scan.toks[at].kind, TokKind::Punct(b'(' | b'[')) {
+            at = scan.matching(at).min(end) + 1;
+        } else {
+            at += 1;
+        }
     }
-    prefix.truncate(saved);
+    true
 }
 
 /// Trace how `src` consumes the given external root helpers.
@@ -853,7 +928,9 @@ mod tests {
             use crate::setup::workspace_root as ws_root;
             use turborepo_testkit::*;
         "#;
-        let uses = extract_use_bindings(src);
+        let extracted = extract_use_bindings(src);
+        assert!(!extracted.incomplete);
+        let uses = &extracted.bindings;
         assert!(uses.iter().any(|u| u.is_pub
             && u.path == ["setup"]
             && u.imported == "workspace_root"
@@ -1042,5 +1119,50 @@ mod tests {
             paths,
             vec!["packages/turbo/package.json", "packages/turbo/bin/turbo"]
         );
+    }
+
+    #[test]
+    fn deeply_nested_use_groups_are_bounded_and_marked_incomplete() {
+        let depth = 10_000;
+        let src = format!("pub use a::{}b{};\n", "{".repeat(depth), "}".repeat(depth));
+        let res = extract_use_bindings(src.as_bytes());
+        assert!(res.incomplete);
+    }
+
+    #[test]
+    fn whitespace_separated_pub_use_reexports_are_extracted() {
+        let src = b"pub\nuse\ncrate::setup::workspace_root as ws_root;\npub(crate)\nuse\ncrate::setup::\n*;\n";
+        let res = extract_use_bindings(src);
+        assert!(!res.incomplete);
+        assert!(res.bindings.iter().any(|u| u.is_pub
+            && u.path == ["crate", "setup"]
+            && u.imported == "workspace_root"
+            && u.local == "ws_root"));
+        assert!(
+            res.bindings
+                .iter()
+                .any(|u| u.is_pub && u.path == ["crate", "setup"] && u.is_glob)
+        );
+    }
+
+    #[test]
+    fn oversized_constant_joins_mark_unmatched_mention() {
+        let seg = "a".repeat(512);
+        let joins = ".join(BIG)".repeat(32);
+        let src = format!(
+            "use crate::setup::workspace_root;\nconst BIG: &str = \"{seg}\";\nfn f() {{ let p = \
+             workspace_root(){joins}; std::fs::read(p); }}\n"
+        );
+        let res = trace_external_root_uses(
+            src.as_bytes(),
+            false,
+            &[ExternalHelper {
+                bare: Some("workspace_root"),
+                qualified_roots: &["crate", "setup"],
+                fn_name: "workspace_root",
+                rel: "",
+            }],
+        );
+        assert!(res.has_unmatched_mention);
     }
 }

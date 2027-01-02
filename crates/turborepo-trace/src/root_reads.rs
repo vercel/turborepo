@@ -28,7 +28,7 @@ use turborepo_trace_core::{
 };
 use turborepo_trace_graph::{Engine, GraphView, NodeId, PackageId, RefKind};
 use turborepo_trace_lang_rust::root_reads::{
-    ExternalHelper, RootUse, extract_use_bindings, trace_external_root_uses,
+    ExternalHelper, RootUse, UseBindings, extract_use_bindings, trace_external_root_uses,
 };
 use turborepo_trace_store::Graph;
 
@@ -239,6 +239,7 @@ pub(crate) fn resolve<V: GraphView>(
     let ws = WorkspaceIndex::build(g, engine, root);
     let canon_root = std::fs::canonicalize(root).ok();
     let mut source_cache: HashMap<NodeId, Option<Arc<Vec<u8>>>> = HashMap::new();
+    let mut use_cache: HashMap<NodeId, UseBindings> = HashMap::new();
     let mut rename_cache: HashMap<(PackageId, String), Vec<String>> = HashMap::new();
     let mut symlink_cache: HashMap<String, SymlinkScan> = HashMap::new();
 
@@ -314,6 +315,7 @@ pub(crate) fn resolve<V: GraphView>(
                 &ws,
                 initial,
                 &mut source_cache,
+                &mut use_cache,
                 &mut rename_cache,
                 &mut symlink_cache,
             ) else {
@@ -461,6 +463,7 @@ fn trace_helper_worklist(
     ws: &WorkspaceIndex,
     initial: WorkItem,
     source_cache: &mut HashMap<NodeId, Option<Arc<Vec<u8>>>>,
+    use_cache: &mut HashMap<NodeId, UseBindings>,
     rename_cache: &mut HashMap<(PackageId, String), Vec<String>>,
     symlink_cache: &mut HashMap<String, SymlinkScan>,
 ) -> Option<Vec<ConsumerAttribution>> {
@@ -530,80 +533,77 @@ fn trace_helper_worklist(
                     }
                     return None;
                 };
-                let mentions_name = contains_bytes(&src, item.exported_name.as_bytes());
-                let may_reexport = contains_bytes(&src, b"pub ")
-                    && contains_bytes(&src, b"use ")
-                    && (mentions_name
-                        || contains_bytes(&src, b"::*")
-                        || item
-                            .mod_hint
-                            .as_deref()
-                            .is_some_and(|m| contains_bytes(&src, m.as_bytes())));
-
-                if !mentions_name && !may_reexport {
-                    continue;
+                let uses = use_cache
+                    .entry(consumer)
+                    .or_insert_with(|| extract_use_bindings(&src));
+                if uses.incomplete {
+                    if trace_enabled() {
+                        turborepo_stdio::stderrln!(
+                            "root-reads: incomplete use bindings in {} for {}",
+                            g.path(consumer),
+                            item.exported_name
+                        );
+                    }
+                    return None;
                 }
 
-                let uses = extract_use_bindings(&src);
-
                 // Propagate `pub use` re-exports to dependent packages.
-                if may_reexport {
-                    for u in uses.iter().filter(|u| u.is_pub) {
-                        let matches_origin = use_targets_origin(
-                            &u.path,
-                            same_pkg,
-                            &crate_roots,
-                            item.mod_hint.as_deref(),
-                        );
-                        if !matches_origin {
-                            continue;
+                for u in uses.bindings.iter().filter(|u| u.is_pub) {
+                    let matches_origin = use_targets_origin(
+                        &u.path,
+                        same_pkg,
+                        &crate_roots,
+                        item.mod_hint.as_deref(),
+                    );
+                    if !matches_origin {
+                        continue;
+                    }
+                    if u.is_glob {
+                        let next = WorkItem {
+                            origin_pkg: pkg,
+                            exported_name: item.exported_name.clone(),
+                            mod_hint: module_hint(g.path(consumer)),
+                            base_rel: item.base_rel.clone(),
+                            from_node: consumer,
+                        };
+                        if visited.insert(next.clone()) {
+                            if visited.len() > MAX_WORKLIST {
+                                return None;
+                            }
+                            queue.push_back(next);
                         }
-                        if u.is_glob {
-                            let next = WorkItem {
-                                origin_pkg: pkg,
-                                exported_name: item.exported_name.clone(),
-                                mod_hint: module_hint(g.path(consumer)),
-                                base_rel: item.base_rel.clone(),
-                                from_node: consumer,
-                            };
-                            if visited.insert(next.clone()) {
-                                if visited.len() > MAX_WORKLIST {
-                                    return None;
-                                }
-                                queue.push_back(next);
+                    } else if u.imported == item.exported_name {
+                        let next = WorkItem {
+                            origin_pkg: pkg,
+                            exported_name: u.local.clone(),
+                            mod_hint: module_hint(g.path(consumer)),
+                            base_rel: item.base_rel.clone(),
+                            from_node: consumer,
+                        };
+                        if visited.insert(next.clone()) {
+                            if visited.len() > MAX_WORKLIST {
+                                return None;
                             }
-                        } else if u.imported == item.exported_name {
-                            let next = WorkItem {
-                                origin_pkg: pkg,
-                                exported_name: u.local.clone(),
-                                mod_hint: module_hint(g.path(consumer)),
-                                base_rel: item.base_rel.clone(),
-                                from_node: consumer,
-                            };
-                            if visited.insert(next.clone()) {
-                                if visited.len() > MAX_WORKLIST {
-                                    return None;
-                                }
-                                queue.push_back(next);
+                            queue.push_back(next);
+                        }
+                    } else if item.mod_hint.as_deref().is_some_and(|m| u.imported == m) {
+                        let next = WorkItem {
+                            origin_pkg: pkg,
+                            exported_name: item.exported_name.clone(),
+                            mod_hint: Some(u.local.clone()),
+                            base_rel: item.base_rel.clone(),
+                            from_node: consumer,
+                        };
+                        if visited.insert(next.clone()) {
+                            if visited.len() > MAX_WORKLIST {
+                                return None;
                             }
-                        } else if item.mod_hint.as_deref().is_some_and(|m| u.imported == m) {
-                            let next = WorkItem {
-                                origin_pkg: pkg,
-                                exported_name: item.exported_name.clone(),
-                                mod_hint: Some(u.local.clone()),
-                                base_rel: item.base_rel.clone(),
-                                from_node: consumer,
-                            };
-                            if visited.insert(next.clone()) {
-                                if visited.len() > MAX_WORKLIST {
-                                    return None;
-                                }
-                                queue.push_back(next);
-                            }
+                            queue.push_back(next);
                         }
                     }
                 }
 
+                let mentions_name = contains_bytes(&src, item.exported_name.as_bytes());
                 if !mentions_name {
                     continue;
                 }
@@ -624,7 +624,7 @@ fn trace_helper_worklist(
                         qual_roots.push(root_ident.clone());
                     }
                 }
-                for u in &uses {
+                for u in &uses.bindings {
                     if u.is_glob
                         && use_targets_origin(
                             &u.path,

@@ -634,3 +634,146 @@ fn reads_only_alpha() {
             .contains(&"crates/consumer/tests/exact.rs".to_string())
     );
 }
+
+#[test]
+fn newline_separated_aliased_reexport_propagates_to_downstream_consumer() {
+    let r = Repo::new();
+    r.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/rootkit\", \"crates/consumer\"]\nresolver = \"2\"\n",
+    );
+    r.write("LICENSE", "MIT\n");
+    r.write("fixtures/alpha.json", "{}\n");
+    r.write(
+        "crates/rootkit/Cargo.toml",
+        "[package]\nname = \"rootkit\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    r.write(
+        "crates/rootkit/src/setup.rs",
+        r#"use std::path::{Path, PathBuf};
+
+pub fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+"#,
+    );
+    // Whitespace-separated `pub\nuse\n...` with no `"pub "` or `"use "` substring.
+    r.write(
+        "crates/rootkit/src/lib.rs",
+        "pub mod setup;\npub\nuse\nsetup::workspace_root as ws_root;\n",
+    );
+    r.write(
+        "crates/consumer/Cargo.toml",
+        "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \
+         \"2021\"\n\n[dev-dependencies]\nrootkit = { path = \"../rootkit\" }\n",
+    );
+    r.write("crates/consumer/src/lib.rs", "");
+    r.write(
+        "crates/consumer/tests/aliased.rs",
+        r#"#[test]
+fn reads_alpha_via_alias() {
+    let _ = std::fs::read_to_string(rootkit::ws_root().join("fixtures/alpha.json")).unwrap();
+}
+"#,
+    );
+    r.build();
+
+    assert!(r.affected("LICENSE").is_empty());
+    assert!(
+        r.affected("fixtures/alpha.json")
+            .contains(&"crates/consumer/tests/aliased.rs".to_string()),
+        "newline-separated aliased pub use must propagate to downstream consumers"
+    );
+}
+
+#[test]
+fn deeply_nested_use_group_retains_conservative_producer_fallback() {
+    let r = Repo::new();
+    r.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/rootkit\", \"crates/consumer\"]\nresolver = \"2\"\n",
+    );
+    r.write("LICENSE", "MIT\n");
+    r.write(
+        "crates/rootkit/Cargo.toml",
+        "[package]\nname = \"rootkit\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    r.write(
+        "crates/rootkit/src/lib.rs",
+        r#"use std::path::{Path, PathBuf};
+
+pub fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+"#,
+    );
+    r.write(
+        "crates/consumer/Cargo.toml",
+        "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \
+         \"2021\"\n\n[dev-dependencies]\nrootkit = { path = \"../rootkit\" }\n",
+    );
+    let nested_use = format!(
+        "use rootkit::{}workspace_root{};\n",
+        "{".repeat(200),
+        "}".repeat(200)
+    );
+    r.write("crates/consumer/src/lib.rs", &nested_use);
+    r.write(
+        "crates/consumer/tests/nested.rs",
+        r#"#[test]
+fn smoke() {
+    let _ = std::fs::read(rootkit::workspace_root().join("fixtures/alpha.json"));
+}
+"#,
+    );
+    r.build();
+
+    let on_license = r.affected("LICENSE");
+    assert!(
+        on_license.contains(&"crates/consumer/tests/nested.rs".to_string()),
+        "incomplete use parsing must preserve conservative root fallback: {on_license:?}"
+    );
+}
+
+#[test]
+fn oversized_constant_join_retains_conservative_fallback() {
+    let r = Repo::new();
+    r.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/rootkit\", \"crates/consumer\"]\nresolver = \"2\"\n",
+    );
+    r.write("LICENSE", "MIT\n");
+    r.write(
+        "crates/rootkit/Cargo.toml",
+        "[package]\nname = \"rootkit\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    r.write(
+        "crates/rootkit/src/lib.rs",
+        r#"use std::path::{Path, PathBuf};
+
+pub fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+"#,
+    );
+    r.write(
+        "crates/consumer/Cargo.toml",
+        "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \
+         \"2021\"\n\n[dev-dependencies]\nrootkit = { path = \"../rootkit\" }\n",
+    );
+    r.write("crates/consumer/src/lib.rs", "");
+    let seg = "a".repeat(512);
+    let joins = ".join(BIG)".repeat(32);
+    let test_src = format!(
+        "use rootkit::workspace_root;\nconst BIG: &str = \"{seg}\";\n#[test]\nfn oversized_join() \
+         {{\n    let _ = std::fs::read(workspace_root(){joins});\n}}\n"
+    );
+    r.write("crates/consumer/tests/oversized.rs", &test_src);
+    r.build();
+
+    let on_license = r.affected("LICENSE");
+    assert!(
+        on_license.contains(&"crates/consumer/tests/oversized.rs".to_string()),
+        "oversized constant join must stay conservative: {on_license:?}"
+    );
+}

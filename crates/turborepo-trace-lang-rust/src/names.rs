@@ -232,6 +232,8 @@ const DIR_READ_SINKS: &[&str] = &["read_dir"];
 const WORKSPACE_DIR: &str = "CARGO_WORKSPACE_DIR";
 
 const MAX_EXPANDED_PATHS: usize = 64;
+const MAX_EXPANDED_PATH_BYTES: usize = 4096;
+const MAX_EXPANDED_TOTAL_BYTES: usize = 64 * 1024;
 
 const LOCATION_ONLY: &[&str] = &[
     "std",
@@ -498,6 +500,12 @@ pub(crate) struct Followed {
 enum PathMatch {
     None,
     Paths(Vec<String>, bool, usize, bool),
+    Overflow,
+}
+
+enum MovedMatch {
+    None,
+    Moved(Vec<String>, Option<usize>, usize),
     Overflow,
 }
 
@@ -1600,22 +1608,29 @@ impl<'a> Scan<'a> {
                     }
                 }
             }
-            if let Some(moved) = self.moved(i, &cx) {
-                let (rels, argument, end) = moved;
-                if let Some(l) = self
-                    .ident(i)
-                    .and_then(|name| cx.locals.iter_mut().rev().find(|l| l.0 == name))
-                {
-                    l.1 = rels;
-                }
-                for k in [Some(i + 2), argument].into_iter().flatten() {
-                    if let Some(u) = out.used.get_mut(k) {
-                        *u = true;
+            match self.moved(i, &cx) {
+                MovedMatch::Moved(rels, argument, end) => {
+                    if let Some(l) = self
+                        .ident(i)
+                        .and_then(|name| cx.locals.iter_mut().rev().find(|l| l.0 == name))
+                    {
+                        l.1 = rels;
                     }
+                    for k in [Some(i + 2), argument].into_iter().flatten() {
+                        if let Some(u) = out.used.get_mut(k) {
+                            *u = true;
+                        }
+                    }
+                    out.sites.push(i);
+                    i = end;
+                    continue;
                 }
-                out.sites.push(i);
-                i = end;
-                continue;
+                MovedMatch::Overflow => {
+                    out.overflow.push(i);
+                    i += 1;
+                    continue;
+                }
+                MovedMatch::None => {}
             }
             let mut used = Vec::new();
             let (mut rels, exact, end, from_ext) = match self.path(start, &cx, &mut used) {
@@ -2003,30 +2018,41 @@ impl<'a> Scan<'a> {
         self.punct(next, b'{').then_some((name, next))
     }
 
-    fn moved(&self, i: usize, cx: &Bindings<'_>) -> Option<(Vec<String>, Option<usize>, usize)> {
+    fn moved(&self, i: usize, cx: &Bindings<'_>) -> MovedMatch {
         if cx.locals.is_empty() {
-            return None;
+            return MovedMatch::None;
         }
-        let name = self.ident(i)?;
+        let Some(name) = self.ident(i) else {
+            return MovedMatch::None;
+        };
         if self.qualified(i) || !self.punct(i + 1, b'.') || !self.punct(i + 3, b'(') {
-            return None;
+            return MovedMatch::None;
         }
-        let rels = cx.locals.iter().rev().find(|l| l.0 == name).map(|l| &l.1)?;
-        match self.ident(i + 2)? {
-            "pop" if self.punct(i + 4, b')') => {
-                Some((rels.iter().map(|r| join(r, "..")).collect(), None, i + 5))
+        let Some(rels) = cx.locals.iter().rev().find(|l| l.0 == name).map(|l| &l.1) else {
+            return MovedMatch::None;
+        };
+        match self.ident(i + 2) {
+            Some("pop") if self.punct(i + 4, b')') => {
+                let mut next = rels.clone();
+                if !try_join_all(&mut next, "..") {
+                    return MovedMatch::Overflow;
+                }
+                MovedMatch::Moved(next, None, i + 5)
             }
-            "push" if self.is_str(i + 4) && self.punct(i + 5, b')') => {
-                let segment = self.text(i + 4)?;
-                (!segment.starts_with('/')).then(|| {
-                    (
-                        rels.iter().map(|r| join(r, &segment)).collect(),
-                        Some(i + 4),
-                        i + 6,
-                    )
-                })
+            Some("push") if self.is_str(i + 4) && self.punct(i + 5, b')') => {
+                let Some(segment) = self.text(i + 4) else {
+                    return MovedMatch::None;
+                };
+                if segment.starts_with('/') {
+                    return MovedMatch::None;
+                }
+                let mut next = rels.clone();
+                if !try_join_all(&mut next, &segment) {
+                    return MovedMatch::Overflow;
+                }
+                MovedMatch::Moved(next, Some(i + 4), i + 6)
             }
-            _ => None,
+            _ => MovedMatch::None,
         }
     }
 
@@ -2531,17 +2557,22 @@ impl<'a> Scan<'a> {
         };
 
         loop {
-            self.methods(&mut rels, &mut exact, &mut end, cx, used);
+            if !self.methods(&mut rels, &mut exact, &mut end, cx, used) {
+                return PathMatch::Overflow;
+            }
             match frames.pop() {
                 None => return PathMatch::Paths(rels, exact, end, from_ext),
                 Some(PathFrame::Group(open)) => {
                     (rels, exact, end) = self.closed(rels, exact, end, self.matching(open));
                 }
                 Some(PathFrame::Concat(open)) => {
-                    let Some(next) = self.concat_tail(rels, exact, end, open, used) else {
-                        return PathMatch::None;
-                    };
-                    (rels, exact, end) = next;
+                    match self.concat_tail(rels, exact, end, open, used) {
+                        PathMatch::Paths(next_rels, next_exact, next_end, _) => {
+                            (rels, exact, end) = (next_rels, next_exact, next_end);
+                        }
+                        PathMatch::Overflow => return PathMatch::Overflow,
+                        PathMatch::None => return PathMatch::None,
+                    }
                 }
             }
         }
@@ -2577,7 +2608,7 @@ impl<'a> Scan<'a> {
         at: &mut usize,
         cx: &Bindings<'_>,
         used: &mut Vec<usize>,
-    ) {
+    ) -> bool {
         while *exact {
             if self.punct(*at, b'?') {
                 *at += 1;
@@ -2599,14 +2630,14 @@ impl<'a> Scan<'a> {
                 .flatten();
             match (method, literal) {
                 (name, Some(segment)) if JOIN_FNS.contains(&name) && !segment.starts_with('/') => {
-                    for rel in rels.iter_mut() {
-                        *rel = join(rel, &segment);
+                    if !try_join_all(rels, &segment) {
+                        return false;
                     }
                     used.push(argument);
                 }
                 ("parent", None) if close == argument => {
-                    for rel in rels.iter_mut() {
-                        *rel = join(rel, "..");
+                    if !try_join_all(rels, "..") {
+                        return false;
                     }
                     used.push(*at + 1);
                 }
@@ -2616,8 +2647,8 @@ impl<'a> Scan<'a> {
                         && self.punct(argument + 2, b':')
                         && self.ident(argument + 3) == Some("parent") =>
                 {
-                    for rel in rels.iter_mut() {
-                        *rel = join(rel, "..");
+                    if !try_join_all(rels, "..") {
+                        return false;
                     }
                     used.push(argument + 3);
                 }
@@ -2631,8 +2662,8 @@ impl<'a> Scan<'a> {
                         && let Some(const_seg) = cx.const_strings.get(var)
                         && !const_seg.starts_with('/')
                     {
-                        for rel in rels.iter_mut() {
-                            *rel = join(rel, const_seg);
+                        if !try_join_all(rels, const_seg) {
+                            return false;
                         }
                         *at = close + 1;
                         continue;
@@ -2644,8 +2675,17 @@ impl<'a> Scan<'a> {
                         && variants.iter().all(|v| !v.starts_with('/'))
                     {
                         let mut expanded = Vec::with_capacity(rels.len() * variants.len());
+                        let mut total = 0usize;
                         for rel in rels.iter() {
                             for v in variants {
+                                let bound = rel.len().saturating_add(v.len()).saturating_add(1);
+                                if bound > MAX_EXPANDED_PATH_BYTES {
+                                    return false;
+                                }
+                                total = total.saturating_add(bound);
+                                if total > MAX_EXPANDED_TOTAL_BYTES {
+                                    return false;
+                                }
                                 expanded.push(join(rel, v));
                             }
                         }
@@ -2653,10 +2693,10 @@ impl<'a> Scan<'a> {
                         *at = close + 1;
                         continue;
                     }
-                    if let Some(prefix) = self.format_prefix(argument) {
-                        for rel in rels.iter_mut() {
-                            *rel = join(rel, &prefix);
-                        }
+                    if let Some(prefix) = self.format_prefix(argument)
+                        && !try_join_all(rels, &prefix)
+                    {
+                        return false;
                     }
                     *exact = false;
                     break;
@@ -2668,6 +2708,7 @@ impl<'a> Scan<'a> {
             }
             *at = close + 1;
         }
+        true
     }
 
     fn concat_tail(
@@ -2677,12 +2718,18 @@ impl<'a> Scan<'a> {
         mut at: usize,
         open: usize,
         used: &mut Vec<usize>,
-    ) -> Option<(Vec<String>, bool, usize)> {
+    ) -> PathMatch {
         let close = self.matching(open);
         let mut rest = String::new();
         let mut literals = Vec::new();
         while exact && self.punct(at, b',') && self.is_str(at + 1) {
-            rest.push_str(&self.text(at + 1)?);
+            let Some(piece) = self.text(at + 1) else {
+                return PathMatch::None;
+            };
+            if rest.len().saturating_add(piece.len()) > MAX_EXPANDED_PATH_BYTES {
+                return PathMatch::Overflow;
+            }
+            rest.push_str(&piece);
             literals.push(at + 1);
             at += 2;
         }
@@ -2690,19 +2737,17 @@ impl<'a> Scan<'a> {
             at += 1;
         }
         if at != close || !rest.starts_with('/') {
-            if !rest.is_empty() && !rest.starts_with('/') {
-                for rel in &mut rels {
-                    *rel = join(rel, "..");
-                }
+            if !rest.is_empty() && !rest.starts_with('/') && !try_join_all(&mut rels, "..") {
+                return PathMatch::Overflow;
             }
-            return Some((rels, false, if at == close { close + 1 } else { at }));
+            return PathMatch::Paths(rels, false, if at == close { close + 1 } else { at }, false);
         }
         used.extend(literals);
         let trimmed = rest.trim_start_matches('/');
-        for rel in &mut rels {
-            *rel = join(rel, trimmed);
+        if !try_join_all(&mut rels, trimmed) {
+            return PathMatch::Overflow;
         }
-        Some((rels, true, close + 1))
+        PathMatch::Paths(rels, true, close + 1, false)
     }
 
     fn manifest_format(&self, open: usize) -> Option<(String, bool)> {
@@ -2786,6 +2831,24 @@ pub(crate) fn join(rel: &str, segment: &str) -> String {
         }
     }
     out.join("/")
+}
+
+fn try_join_all(rels: &mut [String], segment: &str) -> bool {
+    let mut total = 0usize;
+    for rel in rels.iter() {
+        let bound = rel.len().saturating_add(segment.len()).saturating_add(1);
+        if bound > MAX_EXPANDED_PATH_BYTES {
+            return false;
+        }
+        total = total.saturating_add(bound);
+        if total > MAX_EXPANDED_TOTAL_BYTES {
+            return false;
+        }
+    }
+    for rel in rels.iter_mut() {
+        *rel = join(rel, segment);
+    }
+    true
 }
 
 fn placeholders_to_holes(s: &str) -> String {
@@ -3618,5 +3681,17 @@ fn f() {
         let n = names(normal.as_bytes(), false);
         assert!(!n.overflow);
         assert_eq!(anchored(normal), ["fixtures/a"]);
+    }
+
+    #[test]
+    fn repeated_constant_joins_emit_overflow_without_unbounded_expansion() {
+        let seg = "a".repeat(512);
+        let joins = ".join(BIG)".repeat(32);
+        let src = format!(
+            "const BIG: &str = \"{seg}\";\nfn f() {{ let p = \
+             std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")){joins}; std::fs::read(p); }}\n"
+        );
+        let n = names(src.as_bytes(), false);
+        assert!(n.overflow);
     }
 }
