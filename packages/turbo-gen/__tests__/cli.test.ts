@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from "@jest/globals";
-import { execFile, execSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import fs from "node:fs";
 import path from "node:path";
@@ -9,14 +9,30 @@ const CLI = path.resolve(__dirname, "..", "dist", "cli.js");
 const cliExists = fs.existsSync(CLI);
 const execFileAsync = promisify(execFile);
 
-function run(args: string[], cwd?: string): string {
-  const escaped = args.map((a) => `'${a.replace(/'/g, "'\\''")}'`).join(" ");
-  return execSync(`node '${CLI}' ${escaped}`, {
-    cwd: cwd ?? os.tmpdir(),
+function runSync(
+  args: string[],
+  options?: { cwd?: string; input?: string }
+): string {
+  return execFileSync(process.execPath, [CLI, ...args], {
+    cwd: options?.cwd ?? os.tmpdir(),
+    input: options?.input,
     timeout: 30000,
     encoding: "utf-8",
     stdio: ["pipe", "pipe", "pipe"]
   });
+}
+
+async function runAsync(
+  args: string[],
+  options?: { cwd?: string; env?: NodeJS.ProcessEnv }
+): Promise<string> {
+  const { stdout } = await execFileAsync(process.execPath, [CLI, ...args], {
+    cwd: options?.cwd ?? os.tmpdir(),
+    env: options?.env,
+    timeout: 30000,
+    encoding: "utf-8"
+  });
+  return stdout;
 }
 
 function createProject(
@@ -26,6 +42,7 @@ function createProject(
     configFile: string;
     configContent: string;
     generatorPkgType?: string;
+    workspaces?: string[];
   }
 ) {
   const genDir = path.join(root, "turbo", "generators");
@@ -37,6 +54,7 @@ function createProject(
     packageManager: "npm@10.9.0"
   };
   if (opts.type) pkg.type = opts.type;
+  if (opts.workspaces) pkg.workspaces = opts.workspaces;
   fs.writeFileSync(path.join(root, "package.json"), JSON.stringify(pkg));
   fs.writeFileSync(path.join(root, "turbo.json"), "{}");
   fs.writeFileSync(
@@ -121,31 +139,19 @@ export default function generator(plop) {
 }
 `;
 
-const TS_CONFIG_WITH_EXTERNAL_IMPORT = (name: string) => `
-import { helper } from "test-external-pkg";
-
-export default function generator(plop: any): void {
-  plop.setGenerator("${name}", {
-    description: helper("${name}"),
-    prompts: [],
-    actions: [{ type: "add", path: "out/${name}.md", template: "# ${name}" }]
-  });
-}
-`;
-
 // Config that imports @inquirer/prompts, which is a dependency of @turbo/gen
 // but NOT installed in the user's node_modules.
 // Regression test for https://github.com/vercel/turborepo/issues/11855
 const TS_CONFIG_WITH_CLI_MODULE_IMPORT = (name: string) => `
 import { Separator } from "@inquirer/prompts";
 
-const sep = new Separator();
+const sep = new Separator("cli-sep");
 
 export default function generator(plop: any): void {
   plop.setGenerator("${name}", {
-    description: "${name}",
+    description: sep.separator,
     prompts: [],
-    actions: [{ type: "add", path: "out/${name}.md", template: "# ${name}" }]
+    actions: [{ type: "add", path: "out/${name}.md", template: "# ${name} " + sep.separator }]
   });
 }
 `;
@@ -154,21 +160,20 @@ const TS_CONFIG_WITH_EXTERNAL_AND_CLI_MODULE = (name: string) => `
 import { helper } from "test-external-pkg";
 import { Separator } from "@inquirer/prompts";
 
-const sep = new Separator();
+const sep = new Separator("cli-sep");
 
 export default function generator(plop: any): void {
   plop.setGenerator("${name}", {
     description: helper("${name}"),
     prompts: [],
-    actions: [{ type: "add", path: "out/${name}.md", template: "# ${name}" }]
+    actions: [{ type: "add", path: "out/${name}.md", template: "# " + helper("${name}") + " " + sep.separator }]
   });
 }
 `;
 
 // Config that delegates to a sub-generator file which imports an external
-// npm package. The package is installed at the project root's node_modules/
-// (NOT next to the sub-generator). This is the exact scenario from #11882:
-// turbo/generators/config.ts -> turbo/generators/sub-gen/generator.ts -> slugify
+// npm package installed at the project root's node_modules/.
+// Regression test for https://github.com/vercel/turborepo/issues/11882
 const TS_CONFIG_WITH_SUB_GENERATOR = (name: string) => `
 import { subGenerator } from "./sub-gen/generator";
 
@@ -183,8 +188,25 @@ import { helper } from "test-external-pkg";
 export const subGenerator = {
   description: helper("${name}"),
   prompts: [],
-  actions: [{ type: "add", path: "out/${name}.md", template: "# ${name}" }]
+  actions: [{ type: "add", path: "out/${name}.md", template: "# " + helper("${name}") }]
 };
+`;
+
+const TS_WORKSPACE_GENERATOR = `
+export default function generator(plop: any): void {
+  plop.setGenerator("component", {
+    description: "Create a workspace component",
+    prompts: [
+      { type: "input", name: "name", message: "Component name" },
+      { type: "input", name: "dir", message: "Subdirectory" }
+    ],
+    actions: [{
+      type: "add",
+      path: "src/{{dir}}/{{name}}.txt",
+      template: "cwd={{turbo.paths.cwd}}\\nroot={{turbo.paths.root}}\\nworkspace={{turbo.paths.workspace}}\\nname={{name}}"
+    }]
+  });
+}
 `;
 
 function createFakePackage(
@@ -215,337 +237,260 @@ describeIfBuilt("@turbo/gen CLI", () => {
   });
 
   describe("cli basics", () => {
-    it("--version returns the package version", () => {
-      const out = run(["--version"]);
+    it.concurrent("--version returns the package version", async () => {
+      const out = await runAsync(["--version"]);
       expect(out.trim()).toMatch(/^\d+\.\d+\.\d+/);
     });
 
-    it("--help lists commands", () => {
-      const out = run(["--help"]);
+    it.concurrent("--help lists commands", async () => {
+      const out = await runAsync(["--help"]);
       expect(out).toContain("Extend your Turborepo");
       expect(out).toContain("run");
       expect(out).toContain("workspace");
     });
   });
 
-  it("reports when no actions were taken", () => {
-    const projectDir = path.join(tmpDir, "no-actions");
-    fs.mkdirSync(projectDir, { recursive: true });
-    createProject(projectDir, {
-      configFile: "config.ts",
-      configContent: TS_CONFIG_WITH_NO_ACTIONS
+  describe("action reporting and bundle isolation", () => {
+    it.concurrent("reports when no actions were taken", async () => {
+      const projectDir = path.join(tmpDir, "no-actions");
+      createProject(projectDir, {
+        configFile: "config.ts",
+        configContent: TS_CONFIG_WITH_NO_ACTIONS
+      });
+
+      const output = await runAsync(
+        [
+          "raw",
+          "run",
+          "--json",
+          JSON.stringify({
+            root: projectDir,
+            generator_name: "no-actions"
+          })
+        ],
+        { cwd: projectDir }
+      );
+
+      expect(output).toContain("No actions were taken.");
+      expect(output).not.toContain("Actions completed:");
     });
 
-    const output = run(
-      [
+    // Regression test for https://github.com/vercel/turborepo/issues/13909
+    it.concurrent("does not report a no-op append as a change", async () => {
+      const projectDir = path.join(tmpDir, "no-op-append");
+      createProject(projectDir, {
+        configFile: "config.ts",
+        configContent: TS_CONFIG_WITH_NO_OP_APPEND
+      });
+      fs.writeFileSync(path.join(projectDir, "target.txt"), "unchanged\n");
+
+      const output = await runAsync(
+        [
+          "raw",
+          "run",
+          "--json",
+          JSON.stringify({
+            root: projectDir,
+            generator_name: "no-op-append"
+          })
+        ],
+        { cwd: projectDir }
+      );
+
+      expect(output).toContain("Actions completed:");
+      expect(output).not.toContain("Changes made:");
+      expect(fs.readFileSync(path.join(projectDir, "target.txt"), "utf8")).toBe(
+        "unchanged\n"
+      );
+    });
+
+    // Regression test for https://github.com/vercel/turborepo/issues/13735
+    it.concurrent("uses independent bundles for concurrent invocations", async () => {
+      const projectDir = path.join(tmpDir, "concurrent-invocations");
+      createProject(projectDir, {
+        configFile: "config.ts",
+        configContent: TS_CONFIG_RECORDING_FILENAME
+      });
+
+      const outputs = ["first.txt", "second.txt"].map((file) =>
+        path.join(projectDir, file)
+      );
+      const args = [
         "raw",
         "run",
         "--json",
-        JSON.stringify({
-          root: projectDir,
-          generator_name: "no-actions"
-        })
-      ],
-      projectDir
-    );
+        JSON.stringify({ root: projectDir, generator_name: "race" })
+      ];
 
-    expect(output).toContain("No actions were taken.");
-    expect(output).not.toContain("Actions completed:");
-  });
+      await Promise.all(
+        outputs.map((output) =>
+          runAsync(args, {
+            cwd: projectDir,
+            env: { ...process.env, TURBO_GEN_OUTPUT: output }
+          })
+        )
+      );
 
-  // Regression test for https://github.com/vercel/turborepo/issues/13909
-  it("does not report a no-op append as a change", () => {
-    const projectDir = path.join(tmpDir, "no-op-append");
-    fs.mkdirSync(projectDir, { recursive: true });
-    createProject(projectDir, {
-      configFile: "config.ts",
-      configContent: TS_CONFIG_WITH_NO_OP_APPEND
+      const bundlePaths = outputs.map((output) =>
+        fs.readFileSync(output, "utf8")
+      );
+      expect(bundlePaths[0]).not.toBe(bundlePaths[1]);
+      expect(
+        bundlePaths.every((bundlePath) => !fs.existsSync(bundlePath))
+      ).toBe(true);
     });
-    fs.writeFileSync(path.join(projectDir, "target.txt"), "unchanged\n");
-
-    const output = run(
-      [
-        "raw",
-        "run",
-        "--json",
-        JSON.stringify({
-          root: projectDir,
-          generator_name: "no-op-append"
-        })
-      ],
-      projectDir
-    );
-
-    expect(output).toContain("Actions completed:");
-    expect(output).not.toContain("Changes made:");
-    expect(fs.readFileSync(path.join(projectDir, "target.txt"), "utf8")).toBe(
-      "unchanged\n"
-    );
   });
 
-  // Regression test for https://github.com/vercel/turborepo/issues/13735
-  it("uses independent bundles for concurrent invocations", async () => {
-    const projectDir = path.join(tmpDir, "concurrent-invocations");
-    fs.mkdirSync(projectDir, { recursive: true });
-    createProject(projectDir, {
-      configFile: "config.ts",
-      configContent: TS_CONFIG_RECORDING_FILENAME
-    });
+  describe("config module formats", () => {
+    it.concurrent.each([
+      {
+        label: 'CJS project + .ts config ("type":"commonjs")',
+        type: "commonjs" as const,
+        configFile: "config.ts",
+        configContent: TS_CONFIG,
+        generatorPkgType: "commonjs"
+      },
+      {
+        label: 'ESM project + .ts config ("type":"module", gen has "commonjs")',
+        type: "module" as const,
+        configFile: "config.ts",
+        configContent: TS_CONFIG,
+        generatorPkgType: "commonjs"
+      },
+      {
+        label: "ESM project + .ts config (no generator package.json)",
+        type: "module" as const,
+        configFile: "config.ts",
+        configContent: TS_CONFIG,
+        generatorPkgType: undefined
+      },
+      {
+        label: "No type field + .js CJS config",
+        type: undefined,
+        configFile: "config.js",
+        configContent: JS_CJS_CONFIG,
+        generatorPkgType: undefined
+      },
+      {
+        label: "CJS project + .cjs config",
+        type: "commonjs" as const,
+        configFile: "config.cjs",
+        configContent: JS_CJS_CONFIG,
+        generatorPkgType: undefined
+      },
+      {
+        label: 'ESM project + .js CJS config (gen dir "commonjs")',
+        type: "module" as const,
+        configFile: "config.js",
+        configContent: JS_CJS_CONFIG,
+        generatorPkgType: "commonjs"
+      },
+      {
+        label: "ESM project + .cjs config",
+        type: "module" as const,
+        configFile: "config.cjs",
+        configContent: JS_CJS_CONFIG,
+        generatorPkgType: undefined
+      },
+      {
+        label: 'ESM project + .mjs config ("type":"module")',
+        type: "module" as const,
+        configFile: "config.mjs",
+        configContent: JS_ESM_CONFIG,
+        generatorPkgType: undefined
+      },
+      {
+        label: "No type field + .mjs config",
+        type: undefined,
+        configFile: "config.mjs",
+        configContent: JS_ESM_CONFIG,
+        generatorPkgType: undefined
+      },
+      {
+        label: 'CJS project + .mts config ("type":"commonjs")',
+        type: "commonjs" as const,
+        configFile: "config.mts",
+        configContent: TS_CONFIG,
+        generatorPkgType: undefined
+      },
+      {
+        label: 'ESM project + .mts config ("type":"module")',
+        type: "module" as const,
+        configFile: "config.mts",
+        configContent: TS_CONFIG,
+        generatorPkgType: undefined
+      },
+      {
+        label:
+          'ESM project + .js ESM config ("type":"module", no gen dir override)',
+        type: "module" as const,
+        configFile: "config.js",
+        configContent: JS_ESM_CONFIG,
+        generatorPkgType: undefined
+      }
+    ])(
+      "loads $label and writes generated output",
+      async ({ label, type, configFile, configContent, generatorPkgType }) => {
+        const genName = label
+          .replace(/[^a-zA-Z0-9]+/g, "-")
+          .toLowerCase()
+          .substring(0, 40);
+        const projectDir = path.join(tmpDir, genName);
 
-    const outputs = ["first.txt", "second.txt"].map((file) =>
-      path.join(projectDir, file)
-    );
-    const args = [
-      CLI,
-      "raw",
-      "run",
-      "--json",
-      JSON.stringify({ root: projectDir, generator_name: "race" })
-    ];
-
-    await Promise.all(
-      outputs.map((output) =>
-        execFileAsync(process.execPath, args, {
-          cwd: projectDir,
-          env: { ...process.env, TURBO_GEN_OUTPUT: output }
-        })
-      )
-    );
-
-    const bundlePaths = outputs.map((output) =>
-      fs.readFileSync(output, "utf8")
-    );
-    expect(bundlePaths[0]).not.toBe(bundlePaths[1]);
-    expect(bundlePaths.every((bundlePath) => !fs.existsSync(bundlePath))).toBe(
-      true
-    );
-  });
-
-  describe.each([
-    {
-      label: 'CJS project + .ts config ("type":"commonjs")',
-      type: "commonjs" as const,
-      configFile: "config.ts",
-      configContent: TS_CONFIG,
-      generatorPkgType: "commonjs"
-    },
-    {
-      label: 'ESM project + .ts config ("type":"module", gen has "commonjs")',
-      type: "module" as const,
-      configFile: "config.ts",
-      configContent: TS_CONFIG,
-      generatorPkgType: "commonjs"
-    },
-    {
-      label: "ESM project + .ts config (no generator package.json)",
-      type: "module" as const,
-      configFile: "config.ts",
-      configContent: TS_CONFIG,
-      generatorPkgType: undefined
-    },
-    {
-      label: "No type field + .js CJS config",
-      type: undefined,
-      configFile: "config.js",
-      configContent: JS_CJS_CONFIG,
-      generatorPkgType: undefined
-    },
-    {
-      label: "CJS project + .cjs config",
-      type: "commonjs" as const,
-      configFile: "config.cjs",
-      configContent: JS_CJS_CONFIG,
-      generatorPkgType: undefined
-    },
-    {
-      label: 'ESM project + .js CJS config (gen dir "commonjs")',
-      type: "module" as const,
-      configFile: "config.js",
-      configContent: JS_CJS_CONFIG,
-      generatorPkgType: "commonjs"
-    },
-    {
-      label: "ESM project + .cjs config",
-      type: "module" as const,
-      configFile: "config.cjs",
-      configContent: JS_CJS_CONFIG,
-      generatorPkgType: undefined
-    },
-    {
-      label: 'ESM project + .mjs config ("type":"module")',
-      type: "module" as const,
-      configFile: "config.mjs",
-      configContent: JS_ESM_CONFIG,
-      generatorPkgType: undefined
-    },
-    {
-      label: "No type field + .mjs config",
-      type: undefined,
-      configFile: "config.mjs",
-      configContent: JS_ESM_CONFIG,
-      generatorPkgType: undefined
-    },
-    {
-      label: 'CJS project + .mts config ("type":"commonjs")',
-      type: "commonjs" as const,
-      configFile: "config.mts",
-      configContent: TS_CONFIG,
-      generatorPkgType: undefined
-    },
-    {
-      label: 'ESM project + .mts config ("type":"module")',
-      type: "module" as const,
-      configFile: "config.mts",
-      configContent: TS_CONFIG,
-      generatorPkgType: undefined
-    },
-    {
-      label:
-        'ESM project + .js ESM config ("type":"module", no gen dir override)',
-      type: "module" as const,
-      configFile: "config.js",
-      configContent: JS_ESM_CONFIG,
-      generatorPkgType: undefined
-    }
-  ])(
-    "$label",
-    ({ label, type, configFile, configContent, generatorPkgType }) => {
-      let projectDir: string;
-      const genName = label
-        .replace(/[^a-zA-Z0-9]+/g, "-")
-        .toLowerCase()
-        .substring(0, 40);
-
-      beforeAll(() => {
-        projectDir = path.join(tmpDir, genName);
-        fs.mkdirSync(projectDir, { recursive: true });
         createProject(projectDir, {
           type,
           configFile,
           configContent: configContent(genName),
           generatorPkgType
         });
-      });
 
-      it("loads the generator and runs actions", () => {
-        fs.rmSync(path.join(projectDir, "out"), {
-          recursive: true,
-          force: true
-        });
-
-        run(
+        await runAsync(
           [
             "raw",
             "run",
             "--json",
             JSON.stringify({ root: projectDir, generator_name: genName })
           ],
-          projectDir
+          { cwd: projectDir }
         );
 
         const outFile = path.join(projectDir, "out", `${genName}.md`);
         expect(fs.existsSync(outFile)).toBe(true);
         expect(fs.readFileSync(outFile, "utf-8")).toContain(`# ${genName}`);
-      });
-    }
-  );
-
-  // Regression test for https://github.com/vercel/turborepo/issues/11855
-  describe("config importing external npm packages", () => {
-    let projectDir: string;
-    const genName = "ext-import-test";
-
-    beforeAll(() => {
-      projectDir = path.join(tmpDir, "external-import");
-      fs.mkdirSync(projectDir, { recursive: true });
-      createProject(projectDir, {
-        type: "commonjs",
-        configFile: "config.ts",
-        configContent: TS_CONFIG_WITH_EXTERNAL_IMPORT(genName),
-        generatorPkgType: "commonjs"
-      });
-      createFakePackage(
-        projectDir,
-        "test-external-pkg",
-        'module.exports.helper = function(name) { return name + " via external"; };'
-      );
-    });
-
-    it("resolves npm packages from the project node_modules", () => {
-      fs.rmSync(path.join(projectDir, "out"), {
-        recursive: true,
-        force: true
-      });
-
-      run(
-        [
-          "raw",
-          "run",
-          "--json",
-          JSON.stringify({
-            root: projectDir,
-            generator_name: genName
-          })
-        ],
-        projectDir
-      );
-
-      const outFile = path.join(projectDir, "out", `${genName}.md`);
-      expect(fs.existsSync(outFile)).toBe(true);
-      expect(fs.readFileSync(outFile, "utf-8")).toContain(`# ${genName}`);
-    });
+      }
+    );
   });
 
-  // Regression test for https://github.com/vercel/turborepo/issues/11855
-  // @inquirer/prompts is a dependency of @turbo/gen but NOT in the test
-  // project's node_modules — the CLI's resolve fallback must find it.
-  describe("config importing CLI-provided modules (@inquirer/prompts)", () => {
-    let projectDir: string;
-    const genName = "cli-module-test";
-
-    beforeAll(() => {
-      projectDir = path.join(tmpDir, "cli-module-import");
-      fs.mkdirSync(projectDir, { recursive: true });
+  describe("config module resolution", () => {
+    // Regression test for https://github.com/vercel/turborepo/issues/11855
+    it.concurrent("resolves @inquirer/prompts from @turbo/gen when project has no node_modules", async () => {
+      const genName = "cli-module-test";
+      const projectDir = path.join(tmpDir, "cli-module-import");
       createProject(projectDir, {
         type: "commonjs",
         configFile: "config.ts",
         configContent: TS_CONFIG_WITH_CLI_MODULE_IMPORT(genName),
         generatorPkgType: "commonjs"
       });
-    });
 
-    it("resolves @inquirer/prompts from @turbo/gen dependencies", () => {
-      fs.rmSync(path.join(projectDir, "out"), {
-        recursive: true,
-        force: true
-      });
-
-      run(
+      await runAsync(
         [
           "raw",
           "run",
           "--json",
-          JSON.stringify({
-            root: projectDir,
-            generator_name: genName
-          })
+          JSON.stringify({ root: projectDir, generator_name: genName })
         ],
-        projectDir
+        { cwd: projectDir }
       );
 
       const outFile = path.join(projectDir, "out", `${genName}.md`);
-      expect(fs.existsSync(outFile)).toBe(true);
-      expect(fs.readFileSync(outFile, "utf-8")).toContain(`# ${genName}`);
+      expect(fs.readFileSync(outFile, "utf-8")).toBe(`# ${genName} cli-sep`);
     });
-  });
 
-  describe("config importing external package AND @inquirer/prompts together", () => {
-    let projectDir: string;
-    const genName = "combined-import-test";
-
-    beforeAll(() => {
-      projectDir = path.join(tmpDir, "combined-import");
-      fs.mkdirSync(projectDir, { recursive: true });
+    // Regression test for https://github.com/vercel/turborepo/issues/11855
+    it.concurrent("resolves both project npm packages and @inquirer/prompts together", async () => {
+      const genName = "combined-import-test";
+      const projectDir = path.join(tmpDir, "combined-import");
       createProject(projectDir, {
         type: "commonjs",
         configFile: "config.ts",
@@ -557,43 +502,27 @@ describeIfBuilt("@turbo/gen CLI", () => {
         "test-external-pkg",
         'module.exports.helper = function(name) { return name + " via external"; };'
       );
-    });
 
-    it("resolves both the npm package and @inquirer/prompts", () => {
-      fs.rmSync(path.join(projectDir, "out"), {
-        recursive: true,
-        force: true
-      });
-
-      run(
+      await runAsync(
         [
           "raw",
           "run",
           "--json",
-          JSON.stringify({
-            root: projectDir,
-            generator_name: genName
-          })
+          JSON.stringify({ root: projectDir, generator_name: genName })
         ],
-        projectDir
+        { cwd: projectDir }
       );
 
       const outFile = path.join(projectDir, "out", `${genName}.md`);
-      expect(fs.existsSync(outFile)).toBe(true);
-      expect(fs.readFileSync(outFile, "utf-8")).toContain(`# ${genName}`);
+      expect(fs.readFileSync(outFile, "utf-8")).toBe(
+        `# ${genName} via external cli-sep`
+      );
     });
-  });
 
-  // Regression test for https://github.com/vercel/turborepo/issues/11882
-  // The package is in ROOT/node_modules/ but the importing file is in
-  // turbo/generators/sub-gen/ — resolution must walk up the directory tree.
-  describe("sub-generator importing from ancestor node_modules", () => {
-    let projectDir: string;
-    const genName = "sub-gen-import-test";
-
-    beforeAll(() => {
-      projectDir = path.join(tmpDir, "sub-gen-import");
-      fs.mkdirSync(projectDir, { recursive: true });
+    // Regression test for https://github.com/vercel/turborepo/issues/11882
+    it.concurrent("resolves packages from ancestor node_modules for nested sub-generators", async () => {
+      const genName = "sub-gen-import-test";
+      const projectDir = path.join(tmpDir, "sub-gen-import");
       createProject(projectDir, {
         type: "commonjs",
         configFile: "config.ts",
@@ -611,62 +540,117 @@ describeIfBuilt("@turbo/gen CLI", () => {
         "test-external-pkg",
         'module.exports.helper = function(name) { return name + " via external"; };'
       );
-    });
 
-    it("resolves packages from ancestor node_modules", () => {
-      fs.rmSync(path.join(projectDir, "out"), {
-        recursive: true,
-        force: true
-      });
-
-      run(
+      await runAsync(
         [
           "raw",
           "run",
           "--json",
-          JSON.stringify({
-            root: projectDir,
-            generator_name: genName
-          })
+          JSON.stringify({ root: projectDir, generator_name: genName })
         ],
-        projectDir
+        { cwd: projectDir }
       );
 
       const outFile = path.join(projectDir, "out", `${genName}.md`);
-      expect(fs.existsSync(outFile)).toBe(true);
-      expect(fs.readFileSync(outFile, "utf-8")).toContain(`# ${genName}`);
+      expect(fs.readFileSync(outFile, "utf-8")).toBe(
+        `# ${genName} via external`
+      );
+    });
+  });
+
+  describe("workspace-relative cwd and argv invocation", () => {
+    it.concurrent("runs a workspace generator from a nested workspace cwd and forwards --args", async () => {
+      const projectDir = path.join(tmpDir, "nested-workspace-run");
+      const appDir = path.join(projectDir, "packages", "app");
+      fs.mkdirSync(path.join(appDir, "turbo", "generators"), {
+        recursive: true
+      });
+      fs.writeFileSync(
+        path.join(projectDir, "package.json"),
+        JSON.stringify({
+          name: "nested-run-repo",
+          private: true,
+          packageManager: "npm@10.9.0",
+          workspaces: ["packages/*"]
+        })
+      );
+      fs.writeFileSync(path.join(projectDir, "turbo.json"), "{}");
+      fs.writeFileSync(
+        path.join(projectDir, "package-lock.json"),
+        '{"lockfileVersion":3}'
+      );
+      fs.writeFileSync(
+        path.join(appDir, "package.json"),
+        JSON.stringify({ name: "app", version: "1.0.0" })
+      );
+      fs.writeFileSync(
+        path.join(appDir, "turbo", "generators", "config.ts"),
+        TS_WORKSPACE_GENERATOR
+      );
+
+      await runAsync(["run", "app/component", "--args", "Button", "ui"], {
+        cwd: appDir
+      });
+
+      const generated = fs.readFileSync(
+        path.join(appDir, "src", "ui", "Button.txt"),
+        "utf-8"
+      );
+      const realProjectDir = fs.realpathSync(projectDir);
+      const realAppDir = fs.realpathSync(appDir);
+      expect(generated).toBe(
+        [
+          `cwd=${realAppDir}`,
+          `root=${realProjectDir}`,
+          `workspace=${realAppDir}`,
+          "name=Button"
+        ].join("\n")
+      );
     });
   });
 
   describe("SIGINT handling", () => {
-    let projectDir: string;
-
-    beforeAll(() => {
-      projectDir = path.join(tmpDir, "sigint-test");
-      fs.mkdirSync(projectDir, { recursive: true });
+    it("exits cleanly on SIGINT without ExitPromptError stack trace", (done) => {
+      const projectDir = path.join(tmpDir, "sigint-test");
       createProject(projectDir, {
         type: "commonjs",
         configFile: "config.ts",
         configContent: TS_CONFIG("sigint-gen"),
         generatorPkgType: "commonjs"
       });
-    });
 
-    it("exits cleanly on SIGINT without ExitPromptError stack trace", (done) => {
-      const child = spawn("node", [CLI, "run"], {
+      const child = spawn(process.execPath, [CLI, "run"], {
         cwd: projectDir,
         stdio: ["pipe", "pipe", "pipe"],
         env: { ...process.env }
       });
 
+      let stdout = "";
       let stderr = "";
+      let killed = false;
+      const sendSigint = () => {
+        if (!killed) {
+          killed = true;
+          child.kill("SIGINT");
+        }
+      };
+
+      const fallbackTimer = setTimeout(sendSigint, 2000);
+
+      child.stdout.on("data", (data: Buffer) => {
+        stdout += data.toString();
+        if (stdout.includes("Select generator to run")) {
+          clearTimeout(fallbackTimer);
+          sendSigint();
+        }
+      });
+
       child.stderr.on("data", (data: Buffer) => {
         stderr += data.toString();
       });
 
-      setTimeout(() => child.kill("SIGINT"), 500);
-
       child.on("close", () => {
+        clearTimeout(fallbackTimer);
         expect(stderr).not.toContain("ExitPromptError");
         expect(stderr).not.toContain("Unexpected error");
         done();
@@ -675,58 +659,58 @@ describeIfBuilt("@turbo/gen CLI", () => {
   });
 
   describe("raw command (Rust CLI handoff)", () => {
-    let projectDir: string;
+    it("raw workspace creates files at a workspace-relative destination", () => {
+      const projectDir = path.join(tmpDir, "raw-workspace-handoff");
+      const packagesDir = path.join(projectDir, "packages");
+      const existingDir = path.join(packagesDir, "existing");
+      fs.mkdirSync(existingDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(projectDir, "package.json"),
+        JSON.stringify({
+          name: "raw-workspace-repo",
+          private: true,
+          packageManager: "npm@10.9.0",
+          workspaces: ["packages/*"]
+        })
+      );
+      fs.writeFileSync(path.join(projectDir, "turbo.json"), "{}");
+      fs.writeFileSync(
+        path.join(projectDir, "package-lock.json"),
+        '{"lockfileVersion":3}'
+      );
+      fs.writeFileSync(
+        path.join(existingDir, "package.json"),
+        JSON.stringify({ name: "existing", version: "1.0.0" })
+      );
 
-    beforeAll(() => {
-      projectDir = path.join(tmpDir, "raw-handoff");
-      fs.mkdirSync(projectDir, { recursive: true });
-      createProject(projectDir, {
-        type: "commonjs",
-        configFile: "config.ts",
-        configContent: TS_CONFIG("raw-handoff"),
-        generatorPkgType: "commonjs"
-      });
-    });
-
-    it("raw run dispatches to the correct generator", () => {
-      run(
+      runSync(
         [
           "raw",
-          "run",
+          "workspace",
           "--json",
           JSON.stringify({
             root: projectDir,
-            generator_name: "raw-handoff"
+            type: "package",
+            name: "created-pkg",
+            destination: "created-pkg",
+            empty: true
           })
         ],
-        projectDir
+        { cwd: packagesDir, input: "n\n" }
       );
 
-      const outFile = path.join(projectDir, "out", "raw-handoff.md");
-      expect(fs.existsSync(outFile)).toBe(true);
+      const destDir = path.join(packagesDir, "created-pkg");
+      const pkgJson = JSON.parse(
+        fs.readFileSync(path.join(destDir, "package.json"), "utf-8")
+      ) as { name: string; private: boolean };
+      expect(pkgJson.name).toBe("created-pkg");
+      expect(pkgJson.private).toBe(true);
+      expect(fs.readFileSync(path.join(destDir, "README.md"), "utf-8")).toBe(
+        "# `created-pkg`"
+      );
     });
 
-    it("raw workspace does not crash with module errors", () => {
-      try {
-        run(
-          [
-            "raw",
-            "workspace",
-            "--json",
-            JSON.stringify({ root: projectDir, empty: true })
-          ],
-          projectDir
-        );
-      } catch (e: any) {
-        const output = (e.stdout ?? "") + (e.stderr ?? "");
-        expect(output).not.toMatch(/Cannot find module/);
-        expect(output).not.toMatch(/ERR_REQUIRE_ESM/);
-        expect(output).not.toMatch(/ERR_MODULE_NOT_FOUND/);
-        expect(output).not.toMatch(/SyntaxError.*import/);
-      }
-    });
-
-    it("raw run uses the repo description instead of resolving the repository", () => {
+    it.concurrent("raw run uses the repo description instead of resolving the repository", async () => {
       const payloadDir = path.join(tmpDir, "raw-payload");
       const genDir = path.join(payloadDir, "turbo", "generators");
       fs.mkdirSync(genDir, { recursive: true });
@@ -736,7 +720,7 @@ describeIfBuilt("@turbo/gen CLI", () => {
         JS_CJS_CONFIG("payload-generator")
       );
 
-      run(
+      await runAsync(
         [
           "raw",
           "run",
@@ -757,11 +741,14 @@ describeIfBuilt("@turbo/gen CLI", () => {
             }
           })
         ],
-        payloadDir
+        { cwd: payloadDir }
       );
 
       const outFile = path.join(payloadDir, "out", "payload-generator.md");
       expect(fs.existsSync(outFile)).toBe(true);
+      expect(fs.readFileSync(outFile, "utf-8")).toContain(
+        "# payload-generator"
+      );
     });
   });
 });
