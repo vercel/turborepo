@@ -3,15 +3,20 @@
 #[macro_use]
 mod testkit;
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::OnceLock};
 
-use testkit::{Gen, Mode, Prop, SyntheticRepo, assert_no_failures, iters, run_registry};
+use testkit::{Failure, Gen, Mode, Prop, SyntheticRepo, assert_no_failures, iters, run_registry};
 use turborepo_trace_tasks::registry::registry;
 
-fn only(prop: Prop, mode: Mode, per_program: usize) {
-    let (fails, n) = run_registry(mode, per_program);
-    let fails: Vec<_> = fails.into_iter().filter(|f| f.prop == prop).collect();
-    assert_no_failures(&format!("{prop:?} ({mode:?})"), &fails, n);
+fn confined_run() -> &'static (Vec<Failure>, usize) {
+    static RUN: OnceLock<(Vec<Failure>, usize)> = OnceLock::new();
+    RUN.get_or_init(|| run_registry(Mode::Confined, iters(12)))
+}
+
+fn only_confined(prop: Prop) {
+    let (fails, n) = confined_run();
+    let fails: Vec<_> = fails.iter().filter(|f| f.prop == prop).cloned().collect();
+    assert_no_failures(&format!("{prop:?} (Confined)"), &fails, *n);
 }
 
 #[test]
@@ -53,7 +58,7 @@ fn specs_are_in_the_registry() {
 
 #[test]
 fn random_argv_never_panics() {
-    only(Prop::NoPanic, Mode::Confined, iters(12));
+    only_confined(Prop::NoPanic);
 }
 
 #[test]
@@ -83,17 +88,18 @@ fn huge_args_never_panic_and_stay_fast() {
 
 #[test]
 fn output_is_deterministic() {
-    only(Prop::Deterministic, Mode::Confined, iters(12));
+    only_confined(Prop::Deterministic);
 }
 
 #[test]
 fn paths_are_absolute_and_inside_the_repo() {
-    let (fails, n) = run_registry(Mode::Confined, iters(12));
+    let (fails, n) = confined_run();
     let fails: Vec<_> = fails
-        .into_iter()
+        .iter()
         .filter(|f| matches!(f.prop, Prop::AbsoluteNormalized | Prop::InsideRepo))
+        .cloned()
         .collect();
-    assert_no_failures("paths", &fails, n);
+    assert_no_failures("paths", &fails, *n);
 }
 
 #[test]
@@ -108,17 +114,17 @@ fn outside_paths_are_absolute_and_normalized() {
 
 #[test]
 fn full_never_has_unknown_command() {
-    only(Prop::FullNotUnknown, Mode::Confined, iters(12));
+    only_confined(Prop::FullNotUnknown);
 }
 
 #[test]
 fn recognizers_claim_only_declared_programs() {
-    only(Prop::DeclaredPrograms, Mode::Confined, iters(12));
+    only_confined(Prop::DeclaredPrograms);
 }
 
 #[test]
 fn calls_are_time_bounded() {
-    only(Prop::BoundedTime, Mode::Confined, iters(12));
+    only_confined(Prop::BoundedTime);
 }
 
 #[test]
