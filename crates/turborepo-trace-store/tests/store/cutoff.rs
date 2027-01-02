@@ -1021,249 +1021,235 @@ fn apply(r: &Path, e: &Edit) {
     }
 }
 
-fn regressions() -> Vec<(&'static str, Vec<Edit>)> {
-    vec![
-        (
-            "a mocked module that a file without edges to it resolved is uninstalled",
-            vec![Edit::Jest(None), Edit::Uninstall],
-        ),
-        (
-            "the same with an edit of another file in between",
-            vec![
-                Edit::Jest(None),
-                Edit::Write(2, vec![7, 3, 15]),
-                Edit::Uninstall,
-            ],
-        ),
-        (
-            "a manual mock appears, then the mocked package is uninstalled",
-            vec![Edit::Mock(0, true), Edit::Uninstall],
-        ),
-        (
-            "a module a test mocks is uninstalled",
-            vec![Edit::Write(9, vec![15]), Edit::Uninstall],
-        ),
-        (
-            "a workspace link goes, comes back and leads elsewhere",
-            vec![
-                Edit::Link(1, false),
-                Edit::Link(1, true),
-                Edit::Link(3, true),
-            ],
-        ),
-        (
-            "the link of the root to a workspace package goes",
-            vec![Edit::Link(0, false), Edit::Link(2, false)],
-        ),
-        (
-            "a link that a failed lookup went through leads elsewhere, then goes",
-            vec![Edit::Link(3, true), Edit::Link(1, false)],
-        ),
-        (
-            "a link that a failed lookup went through leads to another package",
-            vec![Edit::Link(3, true), Edit::Link(1, true)],
-        ),
-        (
-            "the main file of a linked package goes, then the link",
-            vec![Edit::Delete(13), Edit::Link(1, false)],
-        ),
-        (
-            "the first mock of an imported package in a project without tests",
-            vec![Edit::Jest(Some(3)), Edit::Mock(2, true)],
-        ),
-        (
-            "a file that a helper mocks by path is deleted",
-            vec![
-                Edit::Jest(None),
-                Edit::Write(12, vec![19]),
-                Edit::Delete(1),
-                Edit::Write(1, vec![]),
-            ],
-        ),
-        (
-            "a linked source directory that an import crossed goes",
-            vec![
-                Edit::Link(4, true),
-                Edit::Write(4, vec![20]),
-                Edit::Link(4, false),
-                Edit::Link(4, true),
-            ],
-        ),
-        (
-            "a file a test mocks by path is deleted and written again",
-            vec![
-                Edit::Write(9, vec![14]),
-                Edit::Delete(1),
-                Edit::Write(1, vec![]),
-            ],
-        ),
-        (
-            "a file that a test mocks by path is deleted, no jest config left",
-            vec![Edit::Jest(None), Edit::Delete(1)],
-        ),
-        (
-            "a link that a walk-up stopped at goes",
-            vec![
-                Edit::ManifestA(3),
-                Edit::Write(0, vec![17]),
-                Edit::Link(0, false),
-            ],
-        ),
-        (
-            "a manual mock that a file without tests registered is deleted",
-            vec![Edit::Mock(1, true), Edit::Jest(None), Edit::Mock(1, false)],
-        ),
-        (
-            "the same with the mock made after the jest config went",
-            vec![
-                Edit::Jest(None),
-                Edit::Mock(1, true),
-                Edit::Turbo(1),
-                Edit::Mock(1, false),
-            ],
-        ),
-        (
-            "a manual mock next to a module of another package is deleted",
-            vec![
-                Edit::Jest(None),
-                Edit::Write(4, vec![21]),
-                Edit::Mock(3, true),
-                Edit::Mock(3, false),
-            ],
-        ),
-        (
-            "a module that only a mocking helper resolved is uninstalled",
-            vec![Edit::Jest(None), Edit::Write(0, vec![]), Edit::Uninstall],
-        ),
-        (
-            "a module of another package that only a mocking helper resolved is deleted",
-            vec![
-                Edit::Jest(None),
-                Edit::Write(12, vec![21]),
-                Edit::Delete(14),
-            ],
-        ),
-        (
-            "a mock of an imported package appears in the haste map of a root project",
-            vec![
-                Edit::ConfigAt(0, Some(2)),
-                Edit::Mock(4, true),
-                Edit::Mock(5, true),
-                Edit::Mock(4, false),
-            ],
-        ),
-        (
-            "a directory that a lookup stopped at appears",
-            vec![
-                Edit::Write(13, vec![9]),
-                Edit::ConfigAt(0, Some(2)),
-                Edit::ConfigAt(1, Some(0)),
-            ],
-        ),
-        (
-            "a linked package comes to export a subpath that was searched from another place",
-            vec![Edit::Write(13, vec![29]), Edit::ManifestA(3)],
-        ),
-        (
-            "the same next to the package's own entry",
-            vec![
-                Edit::Write(13, vec![29, 27]),
-                Edit::ManifestA(3),
-                Edit::ManifestA(0),
-            ],
-        ),
-        (
-            "the manifest of the place a search started in goes and comes back",
-            vec![
-                Edit::Write(12, vec![22]),
-                Edit::PackageC(false),
-                Edit::PackageC(true),
-            ],
-        ),
-        (
-            "the manifest of the package a link leads to goes and comes back",
-            vec![
-                Edit::Link(3, true),
-                Edit::PackageC(false),
-                Edit::PackageC(true),
-            ],
-        ),
-        (
-            "the package a link leads to comes to answer",
-            vec![
-                Edit::Link(3, true),
-                Edit::ManifestC(0),
-                Edit::PackageC(true),
-            ],
-        ),
-        (
-            "the name appears a level above a package directory that does not answer",
-            vec![Edit::Link(3, true), Edit::Link(5, true)],
-        ),
-        (
-            "a package directory that a walk went through comes to answer",
-            vec![
-                Edit::Link(3, true),
-                Edit::Link(5, true),
-                Edit::ManifestC(0),
-                Edit::PackageC(false),
-                Edit::Write(20, vec![]),
-                Edit::Delete(20),
-                Edit::PackageC(true),
-                Edit::ManifestC(1),
-            ],
-        ),
-        (
-            "the name above goes while the nearer directory does not answer",
-            vec![
-                Edit::Link(5, true),
-                Edit::Link(3, true),
-                Edit::PackageC(false),
-                Edit::Link(5, false),
-                Edit::PackageC(true),
-            ],
-        ),
-        (
-            "the setup file of a project that a config above lists is deleted",
-            vec![Edit::ConfigAt(0, Some(1)), Edit::Delete(12)],
-        ),
-        (
-            "a mapped file comes to be a link",
-            vec![Edit::RootManifest(2), Edit::FileLink(0)],
-        ),
-        (
-            "a link appears below a package whose config names a preset that is not there",
-            vec![Edit::Jest(Some(6)), Edit::Link(4, true)],
-        ),
-        (
-            "the file a linked setup file leads to is deleted, below a config at the root",
-            vec![
-                Edit::FileLink(1),
-                Edit::ConfigAt(0, Some(0)),
-                Edit::Delete(4),
-            ],
-        ),
-        (
-            "a setup file comes to be a link that leads nowhere",
-            vec![
-                Edit::Delete(4),
-                Edit::ConfigAt(0, Some(0)),
-                Edit::FileLink(1),
-            ],
-        ),
-        (
-            "an exported file comes to be a link",
-            vec![Edit::Lock(true), Edit::ManifestB(3), Edit::FileLink(0)],
-        ),
-        (
-            "an imported file comes to be a link, and a file again",
-            vec![
-                Edit::Write(4, vec![6]),
-                Edit::FileLink(0),
-                Edit::Write(14, vec![]),
-            ],
-        ),
-    ]
+macro_rules! cutoff_regressions {
+    ($(($name:ident, $what:expr, [$($edit:expr),* $(,)?])),* $(,)?) => {
+        mod regressions {
+            use super::*;
+
+            mod young {
+                use super::*;
+                $(
+                    #[test]
+                    fn $name() {
+                        replay($what, &[$($edit),*]);
+                    }
+                )*
+            }
+
+            mod old {
+                use super::*;
+                $(
+                    #[test]
+                    fn $name() {
+                        replay_old($what, &[$($edit),*]);
+                    }
+                )*
+            }
+        }
+    };
+}
+
+cutoff_regressions! {
+    (
+        mocked_module_without_edges_uninstalled,
+        "a mocked module that a file without edges to it resolved is uninstalled",
+        [Edit::Jest(None), Edit::Uninstall]
+    ),
+    (
+        mocked_module_without_edges_uninstalled_with_intervening_edit,
+        "the same with an edit of another file in between",
+        [Edit::Jest(None), Edit::Write(2, vec![7, 3, 15]), Edit::Uninstall]
+    ),
+    (
+        manual_mock_appears_then_mocked_package_uninstalled,
+        "a manual mock appears, then the mocked package is uninstalled",
+        [Edit::Mock(0, true), Edit::Uninstall]
+    ),
+    (
+        module_mocked_by_test_uninstalled,
+        "a module a test mocks is uninstalled",
+        [Edit::Write(9, vec![15]), Edit::Uninstall]
+    ),
+    (
+        workspace_link_goes_returns_and_retargets,
+        "a workspace link goes, comes back and leads elsewhere",
+        [Edit::Link(1, false), Edit::Link(1, true), Edit::Link(3, true)]
+    ),
+    (
+        root_link_to_workspace_package_goes,
+        "the link of the root to a workspace package goes",
+        [Edit::Link(0, false), Edit::Link(2, false)]
+    ),
+    (
+        failed_lookup_link_retargets_then_goes,
+        "a link that a failed lookup went through leads elsewhere, then goes",
+        [Edit::Link(3, true), Edit::Link(1, false)]
+    ),
+    (
+        failed_lookup_link_retargets_to_another_package,
+        "a link that a failed lookup went through leads to another package",
+        [Edit::Link(3, true), Edit::Link(1, true)]
+    ),
+    (
+        linked_package_main_goes_then_link,
+        "the main file of a linked package goes, then the link",
+        [Edit::Delete(13), Edit::Link(1, false)]
+    ),
+    (
+        first_mock_of_imported_package_without_tests,
+        "the first mock of an imported package in a project without tests",
+        [Edit::Jest(Some(3)), Edit::Mock(2, true)]
+    ),
+    (
+        file_mocked_by_helper_path_deleted,
+        "a file that a helper mocks by path is deleted",
+        [Edit::Jest(None), Edit::Write(12, vec![19]), Edit::Delete(1), Edit::Write(1, vec![])]
+    ),
+    (
+        linked_source_dir_crossed_by_import_goes,
+        "a linked source directory that an import crossed goes",
+        [Edit::Link(4, true), Edit::Write(4, vec![20]), Edit::Link(4, false), Edit::Link(4, true)]
+    ),
+    (
+        file_mocked_by_test_path_deleted_and_rewritten,
+        "a file a test mocks by path is deleted and written again",
+        [Edit::Write(9, vec![14]), Edit::Delete(1), Edit::Write(1, vec![])]
+    ),
+    (
+        file_mocked_by_test_path_deleted_without_jest_config,
+        "a file that a test mocks by path is deleted, no jest config left",
+        [Edit::Jest(None), Edit::Delete(1)]
+    ),
+    (
+        link_stopped_at_by_walk_up_goes,
+        "a link that a walk-up stopped at goes",
+        [Edit::ManifestA(3), Edit::Write(0, vec![17]), Edit::Link(0, false)]
+    ),
+    (
+        manual_mock_registered_without_tests_deleted,
+        "a manual mock that a file without tests registered is deleted",
+        [Edit::Mock(1, true), Edit::Jest(None), Edit::Mock(1, false)]
+    ),
+    (
+        manual_mock_created_after_jest_config_removed_deleted,
+        "the same with the mock made after the jest config went",
+        [Edit::Jest(None), Edit::Mock(1, true), Edit::Turbo(1), Edit::Mock(1, false)]
+    ),
+    (
+        manual_mock_next_to_other_package_module_deleted,
+        "a manual mock next to a module of another package is deleted",
+        [Edit::Jest(None), Edit::Write(4, vec![21]), Edit::Mock(3, true), Edit::Mock(3, false)]
+    ),
+    (
+        module_resolved_only_by_mocking_helper_uninstalled,
+        "a module that only a mocking helper resolved is uninstalled",
+        [Edit::Jest(None), Edit::Write(0, vec![]), Edit::Uninstall]
+    ),
+    (
+        other_package_module_resolved_only_by_mocking_helper_deleted,
+        "a module of another package that only a mocking helper resolved is deleted",
+        [Edit::Jest(None), Edit::Write(12, vec![21]), Edit::Delete(14)]
+    ),
+    (
+        mock_of_imported_package_in_root_project_haste_map,
+        "a mock of an imported package appears in the haste map of a root project",
+        [Edit::ConfigAt(0, Some(2)), Edit::Mock(4, true), Edit::Mock(5, true), Edit::Mock(4, false)]
+    ),
+    (
+        directory_stopped_at_by_lookup_appears,
+        "a directory that a lookup stopped at appears",
+        [Edit::Write(13, vec![9]), Edit::ConfigAt(0, Some(2)), Edit::ConfigAt(1, Some(0))]
+    ),
+    (
+        linked_package_exports_subpath_searched_elsewhere,
+        "a linked package comes to export a subpath that was searched from another place",
+        [Edit::Write(13, vec![29]), Edit::ManifestA(3)]
+    ),
+    (
+        linked_package_exports_subpath_next_to_own_entry,
+        "the same next to the package's own entry",
+        [Edit::Write(13, vec![29, 27]), Edit::ManifestA(3), Edit::ManifestA(0)]
+    ),
+    (
+        manifest_of_search_start_goes_and_returns,
+        "the manifest of the place a search started in goes and comes back",
+        [Edit::Write(12, vec![22]), Edit::PackageC(false), Edit::PackageC(true)]
+    ),
+    (
+        manifest_of_link_target_package_goes_and_returns,
+        "the manifest of the package a link leads to goes and comes back",
+        [Edit::Link(3, true), Edit::PackageC(false), Edit::PackageC(true)]
+    ),
+    (
+        link_target_package_comes_to_answer,
+        "the package a link leads to comes to answer",
+        [Edit::Link(3, true), Edit::ManifestC(0), Edit::PackageC(true)]
+    ),
+    (
+        name_appears_above_non_answering_package_dir,
+        "the name appears a level above a package directory that does not answer",
+        [Edit::Link(3, true), Edit::Link(5, true)]
+    ),
+    (
+        package_dir_walked_through_comes_to_answer,
+        "a package directory that a walk went through comes to answer",
+        [
+            Edit::Link(3, true),
+            Edit::Link(5, true),
+            Edit::ManifestC(0),
+            Edit::PackageC(false),
+            Edit::Write(20, vec![]),
+            Edit::Delete(20),
+            Edit::PackageC(true),
+            Edit::ManifestC(1),
+        ]
+    ),
+    (
+        name_above_goes_while_nearer_dir_does_not_answer,
+        "the name above goes while the nearer directory does not answer",
+        [
+            Edit::Link(5, true),
+            Edit::Link(3, true),
+            Edit::PackageC(false),
+            Edit::Link(5, false),
+            Edit::PackageC(true),
+        ]
+    ),
+    (
+        setup_file_listed_by_parent_config_deleted,
+        "the setup file of a project that a config above lists is deleted",
+        [Edit::ConfigAt(0, Some(1)), Edit::Delete(12)]
+    ),
+    (
+        mapped_file_becomes_a_link,
+        "a mapped file comes to be a link",
+        [Edit::RootManifest(2), Edit::FileLink(0)]
+    ),
+    (
+        link_appears_below_package_with_missing_preset,
+        "a link appears below a package whose config names a preset that is not there",
+        [Edit::Jest(Some(6)), Edit::Link(4, true)]
+    ),
+    (
+        linked_setup_file_target_deleted_below_root_config,
+        "the file a linked setup file leads to is deleted, below a config at the root",
+        [Edit::FileLink(1), Edit::ConfigAt(0, Some(0)), Edit::Delete(4)]
+    ),
+    (
+        setup_file_becomes_dangling_link,
+        "a setup file comes to be a link that leads nowhere",
+        [Edit::Delete(4), Edit::ConfigAt(0, Some(0)), Edit::FileLink(1)]
+    ),
+    (
+        exported_file_becomes_a_link,
+        "an exported file comes to be a link",
+        [Edit::Lock(true), Edit::ManifestB(3), Edit::FileLink(0)]
+    ),
+    (
+        imported_file_becomes_link_then_file_again,
+        "an imported file comes to be a link, and a file again",
+        [Edit::Write(4, vec![6]), Edit::FileLink(0), Edit::Write(14, vec![])]
+    ),
 }
 
 fn replay(what: &str, edits: &[Edit]) -> BuildReport {
@@ -1321,38 +1307,6 @@ fn replay_old(what: &str, edits: &[Edit]) -> BuildReport {
         ));
     }
     last.expect("at least one edit")
-}
-
-#[test]
-fn the_sequences_that_once_failed_in_an_old_tree() {
-    let mut failed = 0;
-    let only = std::env::var("TURBO_TRACE_DEBUG_CUTOFF_ONLY").ok();
-    for (what, edits) in regressions() {
-        if only.as_ref().is_some_and(|o| !what.contains(o.as_str())) {
-            continue;
-        }
-        if let Err(e) = std::panic::catch_unwind(|| replay_old(what, &edits)) {
-            failed += 1;
-            eprintln!("FAILED {what}: {:?}", e.downcast_ref::<String>());
-        }
-    }
-    assert_eq!(failed, 0, "sequences in an old tree");
-}
-
-#[test]
-fn the_sequences_that_once_failed() {
-    let mut failed = 0;
-    let only = std::env::var("TURBO_TRACE_DEBUG_CUTOFF_ONLY").ok();
-    for (what, edits) in regressions() {
-        if only.as_ref().is_some_and(|o| !what.contains(o.as_str())) {
-            continue;
-        }
-        if let Err(e) = std::panic::catch_unwind(|| replay(what, &edits)) {
-            failed += 1;
-            eprintln!("FAILED {what}: {:?}", e.downcast_ref::<String>());
-        }
-    }
-    assert_eq!(failed, 0);
 }
 
 #[test]
@@ -2173,10 +2127,13 @@ fn a_directory_next_to_the_base_of_a_linked_package_config() {
 mod random {
     use proptest::{
         prelude::*,
-        test_runner::{Config, RngAlgorithm, TestCaseError, TestRng, TestRunner},
+        test_runner::{Config, contextualize_config},
     };
 
     use super::*;
+
+    const DEFAULT_CASES: u32 = 8;
+    const EXTENDED_CASES: u32 = 256;
 
     fn edit() -> impl Strategy<Value = Edit> {
         prop_oneof![
@@ -2218,89 +2175,50 @@ mod random {
         ]
     }
 
-    fn env_number(name: &str, default: u64) -> u64 {
-        std::env::var(name)
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(default)
-    }
-
-    fn config(cases: u32) -> Config {
-        Config {
+    fn proptest_config(cases: u32) -> Config {
+        contextualize_config(Config {
             cases,
             source_file: Some(file!()),
             ..Config::default()
-        }
-    }
-
-    fn check(edits: &[Edit], default: &str) {
-        let tree =
-            std::env::var("TURBO_TRACE_DEBUG_CUTOFF_TREE").unwrap_or_else(|_| default.into());
-        if tree != "old" {
-            replay("a random sequence", edits);
-        }
-        if tree != "young" {
-            replay_old("a random sequence", edits);
-        }
+        })
     }
 
     proptest! {
-        #![proptest_config(config(env_number("TURBO_TRACE_DEBUG_CUTOFF_CASES", 48) as u32))]
+        #![proptest_config(proptest_config(DEFAULT_CASES))]
 
         #[test]
         fn a_refresh_equals_a_cold_build_after_every_edit(
             edits in proptest::collection::vec(edit(), 1..7),
         ) {
-            check(&edits, "both");
+            replay("a random sequence", &edits);
+        }
+
+        #[test]
+        fn a_refresh_equals_a_cold_build_after_every_edit_in_an_old_tree(
+            edits in proptest::collection::vec(edit(), 1..7),
+        ) {
+            replay_old("a random sequence", &edits);
         }
     }
 
-    #[test]
-    #[ignore = "long: run it explicitly, see its documentation"]
-    fn long_run() {
-        let cases = env_number("TURBO_TRACE_DEBUG_CUTOFF_CASES", 2000);
-        let jobs = env_number("TURBO_TRACE_DEBUG_CUTOFF_JOBS", 8).max(1);
-        let seed = env_number(
-            "TURBO_TRACE_DEBUG_CUTOFF_SEED",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(1, |d| d.as_secs()),
-        );
-        eprintln!("cutoff long run: seed {seed}, {cases} cases over {jobs} threads");
-        let failures: Vec<String> = std::thread::scope(|scope| {
-            let threads: Vec<_> = (0..jobs)
-                .map(|job| {
-                    scope.spawn(move || {
-                        let mut bytes = [0u8; 32];
-                        bytes[..8].copy_from_slice(&seed.to_le_bytes());
-                        bytes[8..16].copy_from_slice(&job.to_le_bytes());
-                        let rng = TestRng::from_seed(RngAlgorithm::ChaCha, &bytes);
-                        let mut runner =
-                            TestRunner::new_with_rng(config((cases / jobs).max(1) as u32), rng);
-                        runner
-                            .run(&proptest::collection::vec(edit(), 1..7), |edits| {
-                                check(&edits, "young");
-                                Ok::<(), TestCaseError>(())
-                            })
-                            .err()
-                            .map(|e| format!("thread {job} (seed {seed}): {e}"))
-                    })
-                })
-                .collect();
-            threads
-                .into_iter()
-                .filter_map(|t| {
-                    t.join()
-                        .unwrap_or_else(|_| Some("a thread panicked".into()))
-                })
-                .collect()
-        });
-        eprintln!(
-            "cutoff long run: seed {seed}, {} cases, {} failure(s)",
-            (cases / jobs).max(1) * jobs,
-            failures.len()
-        );
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    proptest! {
+        #![proptest_config(proptest_config(EXTENDED_CASES))]
+
+        #[test]
+        #[ignore = "extended trace-store sweep"]
+        fn a_refresh_equals_a_cold_build_after_every_edit_extended(
+            edits in proptest::collection::vec(edit(), 1..7),
+        ) {
+            replay("a random sequence", &edits);
+        }
+
+        #[test]
+        #[ignore = "extended trace-store sweep"]
+        fn a_refresh_equals_a_cold_build_after_every_edit_in_an_old_tree_extended(
+            edits in proptest::collection::vec(edit(), 1..7),
+        ) {
+            replay_old("a random sequence", &edits);
+        }
     }
 }
 
@@ -3377,10 +3295,10 @@ mod probes_tasks {
         assert!(ok, "{what}: failed");
     }
 
-    fn cold_twice(alias: bool, tool: bool) -> (usize, String) {
+    fn cold_twice(alias: bool, tool: bool, rounds: usize) -> (usize, String) {
         let mut differ = 0;
         let mut first = String::new();
-        for _ in 0..40 {
+        for _ in 0..rounds {
             let (_t, base) = canonical_tmp();
             let (r, env) = (base.join("repo"), base.join("env"));
             std::fs::create_dir_all(env.join("cargo")).unwrap();
@@ -3421,21 +3339,30 @@ mod probes_tasks {
         (differ, first)
     }
 
-    #[test]
-    fn cold_builds_of_a_cargo_workspace_are_equal() {
+    fn assert_cold_builds_equal(rounds: usize) {
         let mut out = Vec::new();
         for (alias, tool) in [(false, true), (false, false)] {
-            let (n, first) = cold_twice(alias, tool);
+            let (n, first) = cold_twice(alias, tool, rounds);
             out.push(format!(
-                "COLD alias={alias} tool={tool}: {n}/40 differ; {first}"
+                "COLD alias={alias} tool={tool}: {n}/{rounds} differ; {first}"
             ));
         }
-        eprintln!("{}", out.join("\n"));
         assert!(
-            out.iter().all(|l| l.contains(": 0/40")),
+            out.iter().all(|l| l.contains(&format!(": 0/{rounds}"))),
             "{}",
             out.join("\n")
         );
+    }
+
+    #[test]
+    fn cold_builds_of_a_cargo_workspace_are_equal() {
+        assert_cold_builds_equal(4);
+    }
+
+    #[test]
+    #[ignore = "extended trace-store sweep"]
+    fn cold_builds_of_a_cargo_workspace_are_equal_extended() {
+        assert_cold_builds_equal(40);
     }
 
     #[test]

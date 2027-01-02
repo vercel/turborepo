@@ -764,19 +764,31 @@ mod tests {
     #[test]
     fn a_cache_write_guard_waits_for_its_write() {
         let written = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
         let (release, released) = std::sync::mpsc::channel::<()>();
         let w = Arc::clone(&written);
         let mut writes = spawn_cache_write(
             move || {
+                started_tx.send(()).unwrap();
                 let _ = released.recv();
-                std::thread::sleep(std::time::Duration::from_millis(50));
                 w.store(true, Ordering::SeqCst);
             },
             || {},
         );
+        started_rx.recv().unwrap();
         assert!(!written.load(Ordering::SeqCst));
-        release.send(()).unwrap();
-        writes.wait();
+        let waited = Arc::new(AtomicBool::new(false));
+        std::thread::scope(|s| {
+            let waited = Arc::clone(&waited);
+            let waiter = s.spawn(move || {
+                writes.wait();
+                waited.store(true, Ordering::SeqCst);
+            });
+            assert!(!written.load(Ordering::SeqCst));
+            release.send(()).unwrap();
+            waiter.join().unwrap();
+        });
+        assert!(waited.load(Ordering::SeqCst));
         assert!(written.load(Ordering::SeqCst));
         let w = Arc::new(AtomicBool::new(false));
         let w2 = Arc::clone(&w);
@@ -796,9 +808,16 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let p = t.path().join("f");
         assert!(write_if_changed(&p, b"one").unwrap());
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        let _ = std::fs::File::open(t.path()).and_then(|d| d.set_modified(past));
         let file = std::fs::metadata(&p).unwrap().modified().unwrap();
         let dir = std::fs::metadata(t.path()).unwrap().modified().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
         assert!(!write_if_changed(&p, b"one").unwrap());
         assert_eq!(std::fs::metadata(&p).unwrap().modified().unwrap(), file);
         assert_eq!(
@@ -806,6 +825,10 @@ mod tests {
             dir
         );
         assert!(write_if_changed(&p, b"two").unwrap());
+        assert!(
+            std::fs::metadata(&p).unwrap().modified().unwrap() > file,
+            "a real rewrite advances the file mtime"
+        );
         assert!(write_if_changed(&p, b"owt").unwrap());
         assert_eq!(std::fs::read(&p).unwrap(), b"owt");
     }

@@ -5,13 +5,24 @@ use std::{
     sync::Arc,
 };
 
-use proptest::prelude::*;
+use proptest::{prelude::*, test_runner::contextualize_config};
 use turborepo_trace_core::Language;
 use turborepo_trace_store::{
     Externals, Graph, GraphOptions,
     artifact::{self, ArtifactError, Header, PackOptions},
     build,
 };
+
+const DEFAULT_CASES: u32 = 8;
+const EXTENDED_CASES: u32 = 48;
+
+fn proptest_config(cases: u32) -> ProptestConfig {
+    contextualize_config(ProptestConfig {
+        cases,
+        source_file: Some(file!()),
+        ..ProptestConfig::default()
+    })
+}
 
 fn langs() -> Vec<Arc<dyn Language>> {
     vec![Arc::new(turborepo_trace_lang_js::JsLanguage)]
@@ -1128,8 +1139,23 @@ fn gc_removes_an_interrupted_store_write_and_leaves_checkout_files() {
     assert_eq!(std::fs::read(&foreign).unwrap(), b"not ours");
 }
 
+fn check_restored_then_refreshed_equals_fresh(before: &[Edit], after: &[Edit], caches: bool) {
+    let p = Packed::new(fixture);
+    let file = p.pack("graph.tta", caches);
+    let there = p.elsewhere("b");
+    for e in before {
+        apply(&there, e);
+    }
+    unpack(&file, &there, &there.join(".turbotrace")).unwrap();
+    refreshed_equals_cold(&there, &format!("restored after {before:?}"));
+    for e in after {
+        apply(&there, e);
+        refreshed_equals_cold(&there, &format!("restored after {before:?}, then {e:?}"));
+    }
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 24, ..ProptestConfig::default() })]
+    #![proptest_config(proptest_config(DEFAULT_CASES))]
 
     #[test]
     fn restored_then_refreshed_equals_fresh(
@@ -1137,17 +1163,20 @@ proptest! {
         after in proptest::collection::vec(edit(), 0..3),
         caches in any::<bool>(),
     ) {
-        let p = Packed::new(fixture);
-        let file = p.pack("graph.tta", caches);
-        let there = p.elsewhere("b");
-        for e in &before {
-            apply(&there, e);
-        }
-        unpack(&file, &there, &there.join(".turbotrace")).unwrap();
-        refreshed_equals_cold(&there, &format!("restored after {before:?}"));
-        for e in &after {
-            apply(&there, e);
-            refreshed_equals_cold(&there, &format!("restored after {before:?}, then {e:?}"));
-        }
+        check_restored_then_refreshed_equals_fresh(&before, &after, caches);
+    }
+}
+
+proptest! {
+    #![proptest_config(proptest_config(EXTENDED_CASES))]
+
+    #[test]
+    #[ignore = "extended trace-store sweep"]
+    fn restored_then_refreshed_equals_fresh_extended(
+        before in proptest::collection::vec(edit(), 0..5),
+        after in proptest::collection::vec(edit(), 0..3),
+        caches in any::<bool>(),
+    ) {
+        check_restored_then_refreshed_equals_fresh(&before, &after, caches);
     }
 }
