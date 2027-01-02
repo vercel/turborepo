@@ -143,7 +143,7 @@ fn get_tag_from_version(pre: &semver::Prerelease) -> VersionTag {
 
 fn should_skip_notification_in(
     config_no_update: bool,
-    is_terminal: bool,
+    is_terminal: impl FnOnce() -> bool,
     lookup: impl Fn(&str) -> Option<String>,
 ) -> bool {
     if config_no_update {
@@ -158,14 +158,14 @@ fn should_skip_notification_in(
         return true;
     }
 
-    !is_terminal
+    !is_terminal()
 }
 
 #[allow(clippy::disallowed_methods)]
 fn should_skip_notification(config_no_update: bool) -> bool {
     should_skip_notification_in(
         config_no_update,
-        turborepo_stdio::stdout().is_terminal(),
+        || turborepo_stdio::stdout().is_terminal(),
         |var| std::env::var(var).ok(),
     )
 }
@@ -405,11 +405,15 @@ mod tests {
     type EnvPairs<'a> = &'a [(&'a str, &'a str)];
 
     fn skip_from(config_no_update: bool, is_terminal: bool, vars: EnvPairs<'_>) -> bool {
-        should_skip_notification_in(config_no_update, is_terminal, |name| {
-            vars.iter()
-                .find(|(key, _)| *key == name)
-                .map(|(_, value)| (*value).to_owned())
-        })
+        should_skip_notification_in(
+            config_no_update,
+            || is_terminal,
+            |name| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned())
+            },
+        )
     }
 
     #[test]
@@ -464,6 +468,32 @@ mod tests {
                 skip_from(config_no_update, is_terminal, vars),
                 expected,
                 "config_no_update={config_no_update}, is_terminal={is_terminal}, vars={vars:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn update_notification_opt_outs_skip_terminal_probe() {
+        let cases: &[(bool, EnvPairs<'_>)] = &[
+            (true, &[]),
+            (false, &[("NO_UPDATE_NOTIFIER", "1")]),
+            (false, &[("NO_UPDATE_NOTIFIER", "")]),
+            (false, &[("CI", "true")]),
+            (false, &[("CI", "")]),
+        ];
+
+        for &(config_no_update, vars) in cases {
+            assert!(
+                should_skip_notification_in(
+                    config_no_update,
+                    || panic!("terminal probe should not run when opted out"),
+                    |name| {
+                        vars.iter()
+                            .find(|(key, _)| *key == name)
+                            .map(|(_, value)| (*value).to_owned())
+                    },
+                ),
+                "config_no_update={config_no_update}, vars={vars:?}"
             );
         }
     }
