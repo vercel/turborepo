@@ -1106,6 +1106,173 @@ snapshots:
     }
 
     #[test]
+    fn shared_corpus_pnpm_lockfile_reformat_keeps_fingerprint_while_bump_changes_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
+        let observations = [
+            ("@fx/app", "packages", "app"),
+            ("@fx/lib", "packages", "lib"),
+        ]
+        .map(|(name, parent, dir)| PackageScopeObservation {
+            identity: Some(name.to_string()),
+            name_source: None,
+            definition_path: root.join_components(&[parent, dir, "package.json"]),
+            toolchain: ToolchainId::JAVASCRIPT,
+            scope_kind: ScopeKind::Package,
+            task_contract: turborepo_repository::task_contracts::ScopeTaskContract::javascript(),
+        });
+        let knowledge = RepositoryKnowledge::build(
+            root,
+            Some(Some("root".to_string())),
+            &observations,
+            &[WorkspaceRootObservation::new(
+                WorkspaceRoot::new("pnpm", root.to_owned()),
+                ToolchainId::JAVASCRIPT,
+            )],
+        )
+        .unwrap();
+
+        let dependencies: HashMap<String, BTreeMap<String, String>> = HashMap::from([
+            (
+                "".to_string(),
+                BTreeMap::from([("typescript".to_string(), "^5.4.0".to_string())]),
+            ),
+            (
+                "packages/app".to_string(),
+                BTreeMap::from([
+                    ("debug".to_string(), "4.3.4".to_string()),
+                    ("react".to_string(), "catalog:".to_string()),
+                    ("react-dom".to_string(), "^18.3.1".to_string()),
+                    (
+                        "string-width-cjs".to_string(),
+                        "npm:string-width@4.2.3".to_string(),
+                    ),
+                    ("fsevents".to_string(), "^2.3.3".to_string()),
+                ]),
+            ),
+            (
+                "packages/lib".to_string(),
+                BTreeMap::from([
+                    ("left-pad".to_string(), "1.3.0".to_string()),
+                    ("ms".to_string(), "^2.1.3".to_string()),
+                    (
+                        "tarball-pkg".to_string(),
+                        "https://codeload.github.com/fx/tarball-pkg/tar.gz/abc123".to_string(),
+                    ),
+                ]),
+            ),
+        ]);
+
+        let resolve = |yaml: &str| {
+            let lockfile = PnpmLockfile::from_bytes(yaml.as_bytes()).unwrap();
+            let domain = resolution_domain(
+                root,
+                &test_members(&knowledge),
+                dependencies.clone(),
+                Some(&lockfile),
+                AnchoredSystemPathBuf::try_from("pnpm-lock.yaml").unwrap(),
+            )
+            .unwrap();
+            test_resolution_data(&knowledge, domain)
+        };
+
+        let base_yaml =
+            include_str!("../../turborepo-trace-testkit/fixtures/lockfile/pnpm/v9/pnpm-lock.yaml");
+        let reformatted_yaml = format!(
+            "# resolution-preserving formatting edit\r\n{}",
+            base_yaml
+                .replace(
+                    "  ms@2.1.2:\n    resolution: {integrity: sha512-ms212==}",
+                    "  'ms@2.1.2':\n    # comment inside packages\n    resolution:\n      \
+                     integrity: \"sha512-ms212==\""
+                )
+                .replace(
+                    "  debug@4.3.4:\n    dependencies:\n      ms: 2.1.2",
+                    "  \"debug@4.3.4\":\n    dependencies: {ms: '2.1.2'}"
+                )
+                .replace('\n', "\r\n")
+        );
+        assert_ne!(reformatted_yaml, base_yaml);
+
+        let bumped_yaml = base_yaml
+            .replace("ms@2.1.2:", "ms@2.1.4:")
+            .replace("sha512-ms212==", "sha512-ms214==")
+            .replace("      ms: 2.1.2", "      ms: 2.1.4");
+        assert_ne!(bumped_yaml, base_yaml);
+
+        let base = resolve(base_yaml);
+        let reformatted = resolve(&reformatted_yaml);
+        let bumped = resolve(&bumped_yaml);
+
+        let fingerprint = |data: &ExternalResolutionData, workspace: &str| {
+            data.package_resolution(workspace)
+                .unwrap()
+                .fingerprint()
+                .unwrap()
+                .as_str()
+                .to_string()
+        };
+
+        let root_fp = fingerprint(&base, "//");
+        let app_fp = fingerprint(&base, "@fx/app");
+        let lib_fp = fingerprint(&base, "@fx/lib");
+        let bumped_app_fp = fingerprint(&bumped, "@fx/app");
+
+        for workspace in ["//", "@fx/app", "@fx/lib"] {
+            assert_eq!(
+                fingerprint(&reformatted, workspace),
+                fingerprint(&base, workspace),
+                "formatting-only edit changed fingerprint for {workspace}"
+            );
+            assert_eq!(
+                reformatted
+                    .package_resolution(workspace)
+                    .unwrap()
+                    .identities(),
+                base.package_resolution(workspace).unwrap().identities(),
+            );
+        }
+
+        assert_eq!(fingerprint(&bumped, "//"), root_fp);
+        assert_eq!(fingerprint(&bumped, "@fx/lib"), lib_fp);
+        assert_ne!(bumped_app_fp, app_fp);
+
+        assert_eq!(
+            compare_resolution_data(&reformatted, &base, false, ROOT_PKG_NAME).unwrap(),
+            ExternalResolutionChanges::Packages(Vec::new())
+        );
+        let ExternalResolutionChanges::Packages(changes) =
+            compare_resolution_data(&bumped, &base, false, ROOT_PKG_NAME).unwrap()
+        else {
+            panic!("a transitive dependency bump must not invalidate every workspace");
+        };
+        assert_eq!(
+            changes
+                .iter()
+                .map(|change| change.package.as_str())
+                .collect::<Vec<_>>(),
+            ["@fx/app"]
+        );
+
+        assert_eq!(root_fp, "fe9de287e5a2568c");
+        assert_eq!(app_fp, "1aa40369fb6c8da4");
+        assert_eq!(lib_fp, "a7181077e9447c44");
+        assert_eq!(bumped_app_fp, "415d4afc9e31545f");
+
+        fn app_keys(data: &ExternalResolutionData) -> Vec<&str> {
+            data.package_resolution("@fx/app")
+                .unwrap()
+                .identities()
+                .iter()
+                .map(|identity| identity.key())
+                .collect()
+        }
+        assert!(app_keys(&base).contains(&"ms@2.1.2"));
+        assert!(app_keys(&bumped).contains(&"ms@2.1.4"));
+        assert!(!app_keys(&bumped).contains(&"ms@2.1.2"));
+    }
+
+    #[test]
     fn bun_nested_child_of_a_duplicate_install_invalidates_its_consumer() {
         let temp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();

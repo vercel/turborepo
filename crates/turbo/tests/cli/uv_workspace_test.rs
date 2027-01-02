@@ -78,18 +78,18 @@ fn append_manifest(dir: &Path, relative: &str, contents: &str) {
     file.write_all(contents.as_bytes()).unwrap();
 }
 
-const CONCURRENCY_BARRIER: &str = r#"import os
+const CONCURRENCY_BARRIER: &str = r#"from pathlib import Path
 import sys
 import time
 
-starts = os.path.join(os.path.dirname(os.path.abspath(__file__)), "starts")
-with open(starts, "a") as handle:
-    handle.write("started\n")
-deadline = time.time() + 30
-while time.time() < deadline:
-    with open(starts) as handle:
-        if len(handle.readlines()) >= 2:
-            sys.exit(0)
+# Concurrent appends to a shared file can overwrite each other on Windows.
+starts = Path(__file__).resolve().parent / "starts"
+starts.mkdir(exist_ok=True)
+(starts / Path.cwd().name).touch()
+deadline = time.monotonic() + 30
+while time.monotonic() < deadline:
+    if (starts / "a").exists() and (starts / "b").exists():
+        sys.exit(0)
     time.sleep(0.05)
 sys.exit("the peer task never started: turbo ran the tasks one at a time")
 "#;

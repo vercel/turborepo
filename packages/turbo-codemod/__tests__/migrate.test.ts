@@ -1,13 +1,15 @@
 import childProcess from "node:child_process";
+import isGitClean from "is-git-clean";
 import * as managers from "@turbo/utils/managers";
+import type { PackageManager } from "@turbo/utils/types";
 import * as turboWorkspaces from "@turbo/workspaces";
 import { setupTestFixtures, spyExit } from "@turbo/test-utils";
-import { describe, it, expect, jest } from "@jest/globals";
+import { afterEach, describe, expect, it, jest } from "@jest/globals";
 import { migrate } from "../src/commands/migrate";
-import * as checkGitStatus from "../src/utils/check-git-status";
 import * as getCurrentVersion from "../src/commands/migrate/steps/get-current-version";
 import * as getLatestVersion from "../src/commands/migrate/steps/get-latest-version";
 import * as getTurboUpgradeCommand from "../src/commands/migrate/steps/get-turbo-upgrade-command";
+import type { MigrateCommandOptions } from "../src/commands/migrate/types";
 import { getWorkspaceDetailsMockReturnValue } from "./test-utils";
 
 jest.mock<typeof import("@turbo/workspaces")>("@turbo/workspaces", () => ({
@@ -38,6 +40,93 @@ function expectedPackageJsonWithPackageManager({
   };
 }
 
+function availablePackageManagers(
+  packageManager: PackageManager,
+  version: string
+) {
+  return {
+    pnpm: packageManager === "pnpm" ? version : undefined,
+    npm: packageManager === "npm" ? version : undefined,
+    yarn: packageManager === "yarn" ? version : undefined,
+    bun: packageManager === "bun" ? version : undefined,
+    nub: packageManager === "nub" ? version : undefined,
+    aube: packageManager === "aube" ? version : undefined,
+    vlt: packageManager === "vlt" ? version : undefined
+  };
+}
+
+interface MigrationBoundaryOptions {
+  root?: string;
+  packageManager?: PackageManager;
+  packageManagerVersion?: string;
+  gitClean?: boolean;
+  currentVersion?: string | Array<string | undefined> | "real";
+  latestVersion?:
+    | string
+    | null
+    | ((options: MigrateCommandOptions) => Promise<string | undefined>);
+  upgradeCommand?: string | null;
+}
+
+function stubMigrationBoundaries({
+  root,
+  packageManager = "pnpm",
+  packageManagerVersion = "1.2.3",
+  gitClean = true,
+  currentVersion,
+  latestVersion = null,
+  upgradeCommand = "pnpm install -g turbo@latest"
+}: MigrationBoundaryOptions = {}) {
+  jest.spyOn(isGitClean, "sync").mockReturnValue(gitClean);
+  const execSync = jest
+    .spyOn(childProcess, "execSync")
+    .mockReturnValue("installed");
+
+  if (root) {
+    jest.spyOn(turboWorkspaces, "getWorkspaceDetails").mockResolvedValue(
+      getWorkspaceDetailsMockReturnValue({
+        root,
+        packageManager
+      })
+    );
+  }
+
+  jest
+    .spyOn(managers, "getAvailablePackageManagers")
+    .mockResolvedValue(
+      availablePackageManagers(packageManager, packageManagerVersion)
+    );
+
+  if (currentVersion !== "real") {
+    const spy = jest.spyOn(getCurrentVersion, "getCurrentVersion");
+    if (Array.isArray(currentVersion)) {
+      for (const version of currentVersion) {
+        spy.mockReturnValueOnce(version);
+      }
+    } else if (currentVersion !== undefined) {
+      spy.mockReturnValue(currentVersion);
+    } else {
+      spy.mockReturnValue(undefined);
+    }
+  }
+
+  if (typeof latestVersion === "function") {
+    jest
+      .spyOn(getLatestVersion, "getLatestVersion")
+      .mockImplementation(latestVersion);
+  } else {
+    jest
+      .spyOn(getLatestVersion, "getLatestVersion")
+      .mockResolvedValue(latestVersion ?? undefined);
+  }
+
+  jest
+    .spyOn(getTurboUpgradeCommand, "getTurboUpgradeCommand")
+    .mockResolvedValue(upgradeCommand ?? undefined);
+
+  return { execSync };
+}
+
 describe("migrate", () => {
   const mockExit = spyExit();
   const { useFixture } = setupTestFixtures({
@@ -45,487 +134,32 @@ describe("migrate", () => {
     test: "migrate"
   });
 
-  it("migrates from 1.0.0 to 1.7.0", async () => {
-    const { root, readJson, readJsonOptional } = useFixture({
-      fixture: "old-turbo"
-    });
-
-    const packageManager = "pnpm";
-    const packageManagerVersion = "1.2.3";
-
-    const mockedCheckGitStatus = jest
-      .spyOn(checkGitStatus, "checkGitStatus")
-      .mockReturnValue(undefined);
-    const mockedGetCurrentVersion = jest
-      .spyOn(getCurrentVersion, "getCurrentVersion")
-      .mockReturnValue("1.0.0");
-    const mockedGetLatestVersion = jest
-      .spyOn(getLatestVersion, "getLatestVersion")
-      .mockResolvedValue("1.7.0");
-    const mockedGetTurboUpgradeCommand = jest
-      .spyOn(getTurboUpgradeCommand, "getTurboUpgradeCommand")
-      .mockResolvedValue("pnpm install -g turbo@latest");
-    const mockedGetAvailablePackageManagers = jest
-      .spyOn(managers, "getAvailablePackageManagers")
-      .mockResolvedValue({
-        pnpm: packageManagerVersion,
-        npm: undefined,
-        yarn: undefined,
-        bun: undefined,
-        nub: undefined,
-        aube: undefined,
-        vlt: undefined
-      });
-    const mockedGetWorkspaceDetails = jest
-      .spyOn(turboWorkspaces, "getWorkspaceDetails")
-      .mockResolvedValue(
-        getWorkspaceDetailsMockReturnValue({
-          root,
-          packageManager
-        })
-      );
-
-    await migrate(root, {
-      force: false,
-      dryRun: false,
-      print: false,
-      install: false
-    });
-
-    expect(readJson("package.json")).toStrictEqual(
-      expectedPackageJsonWithPackageManager({
-        name: "no-turbo-json",
-        turboVersion: "1.0.0"
-      })
-    );
-    expect(readJson("turbo.json")).toStrictEqual({
-      $schema: "https://turborepo.dev/schema.json",
-      pipeline: {
-        build: {
-          outputs: [".next/**", "!.next/cache/**"]
-        },
-        dev: {
-          cache: false
-        },
-        lint: {},
-        test: {
-          outputs: ["dist/**", "build/**"]
-        }
-      }
-    });
-
-    expect(mockedCheckGitStatus).toHaveBeenCalled();
-    expect(mockedGetCurrentVersion).toHaveBeenCalled();
-    expect(mockedGetLatestVersion).toHaveBeenCalled();
-    expect(mockedGetTurboUpgradeCommand).toHaveBeenCalled();
-    expect(mockedGetAvailablePackageManagers).toHaveBeenCalled();
-    expect(mockedGetWorkspaceDetails).toHaveBeenCalled();
-
-    mockedCheckGitStatus.mockRestore();
-    mockedGetCurrentVersion.mockRestore();
-    mockedGetLatestVersion.mockRestore();
-    mockedGetTurboUpgradeCommand.mockRestore();
-    mockedGetAvailablePackageManagers.mockRestore();
-    mockedGetWorkspaceDetails.mockRestore();
+  afterEach(() => {
+    jest.restoreAllMocks();
   });
 
-  it("migrates from 1.0.0 to 1.2.0 (dry run)", async () => {
-    const { root, readJson, readJsonOptional } = useFixture({
+  it("migrates legacy package.json config from 1.0.0 to 1.7.0 with explicit from/to options without installing", async () => {
+    const { root, readJson } = useFixture({
       fixture: "old-turbo"
     });
 
-    const packageManager = "pnpm";
-    const packageManagerVersion = "1.2.3";
-
-    const mockedCheckGitStatus = jest
-      .spyOn(checkGitStatus, "checkGitStatus")
-      .mockReturnValue(undefined);
-    const mockedGetCurrentVersion = jest
-      .spyOn(getCurrentVersion, "getCurrentVersion")
-      .mockReturnValue("1.0.0");
-    const mockedGetLatestVersion = jest
-      .spyOn(getLatestVersion, "getLatestVersion")
-      .mockResolvedValue("1.2.0");
-    const mockedGetTurboUpgradeCommand = jest
-      .spyOn(getTurboUpgradeCommand, "getTurboUpgradeCommand")
-      .mockResolvedValue("pnpm install -g turbo@latest");
-    const mockedGetAvailablePackageManagers = jest
-      .spyOn(managers, "getAvailablePackageManagers")
-      .mockResolvedValue({
-        pnpm: packageManagerVersion,
-        npm: undefined,
-        yarn: undefined,
-        bun: undefined,
-        nub: undefined,
-        aube: undefined,
-        vlt: undefined
-      });
-    const mockedGetWorkspaceDetails = jest
-      .spyOn(turboWorkspaces, "getWorkspaceDetails")
-      .mockResolvedValue(
-        getWorkspaceDetailsMockReturnValue({
-          root,
-          packageManager
-        })
-      );
-
-    const packageJson = readJson("package.json");
-    const turboJson = readJsonOptional("turbo.json");
-
-    await migrate(root, {
-      force: false,
-      dryRun: true,
-      print: false,
-      install: true
+    const { execSync } = stubMigrationBoundaries({
+      root,
+      currentVersion: "real",
+      latestVersion: async ({ to }) => to,
+      upgradeCommand: "pnpm install -g turbo@1.7.0"
     });
-
-    expect(readJson("package.json")).toStrictEqual(packageJson);
-    expect(readJsonOptional("turbo.json")).toStrictEqual(turboJson);
-
-    expect(mockedCheckGitStatus).not.toHaveBeenCalled();
-    expect(mockedGetCurrentVersion).toHaveBeenCalled();
-    expect(mockedGetLatestVersion).toHaveBeenCalled();
-    expect(mockedGetTurboUpgradeCommand).toHaveBeenCalled();
-    expect(mockedGetAvailablePackageManagers).toHaveBeenCalled();
-    expect(mockedGetWorkspaceDetails).toHaveBeenCalled();
-
-    mockedCheckGitStatus.mockRestore();
-    mockedGetCurrentVersion.mockRestore();
-    mockedGetLatestVersion.mockRestore();
-    mockedGetTurboUpgradeCommand.mockRestore();
-    mockedGetAvailablePackageManagers.mockRestore();
-    mockedGetWorkspaceDetails.mockRestore();
-  });
-
-  it("next version can be passed as an option", async () => {
-    const { root, readJson, readJsonOptional } = useFixture({
-      fixture: "old-turbo"
-    });
-
-    const packageManager = "pnpm";
-    const packageManagerVersion = "1.2.3";
-
-    const mockedCheckGitStatus = jest
-      .spyOn(checkGitStatus, "checkGitStatus")
-      .mockReturnValue(undefined);
-    const mockedGetCurrentVersion = jest
-      .spyOn(getCurrentVersion, "getCurrentVersion")
-      .mockReturnValue("1.0.0");
-    const mockedGetLatestVersion = jest
-      .spyOn(getLatestVersion, "getLatestVersion")
-      .mockResolvedValue("1.7.0");
-    const mockedGetTurboUpgradeCommand = jest
-      .spyOn(getTurboUpgradeCommand, "getTurboUpgradeCommand")
-      .mockResolvedValue("pnpm install -g turbo@latest");
-    const mockedGetAvailablePackageManagers = jest
-      .spyOn(managers, "getAvailablePackageManagers")
-      .mockResolvedValue({
-        pnpm: packageManagerVersion,
-        npm: undefined,
-        yarn: undefined,
-        bun: undefined,
-        nub: undefined,
-        aube: undefined,
-        vlt: undefined
-      });
-    const mockedGetWorkspaceDetails = jest
-      .spyOn(turboWorkspaces, "getWorkspaceDetails")
-      .mockResolvedValue(
-        getWorkspaceDetailsMockReturnValue({
-          root,
-          packageManager
-        })
-      );
 
     await migrate(root, {
       force: false,
       dryRun: false,
       print: false,
       install: false,
+      from: "1.0.0",
       to: "1.7.0"
     });
 
-    expect(readJson("package.json")).toStrictEqual(
-      expectedPackageJsonWithPackageManager({
-        name: "no-turbo-json",
-        turboVersion: "1.0.0"
-      })
-    );
-    expect(readJson("turbo.json")).toStrictEqual({
-      $schema: "https://turborepo.dev/schema.json",
-      pipeline: {
-        build: {
-          outputs: [".next/**", "!.next/cache/**"]
-        },
-        dev: {
-          cache: false
-        },
-        test: {
-          outputs: ["dist/**", "build/**"]
-        },
-        lint: {}
-      }
-    });
-
-    expect(mockedCheckGitStatus).toHaveBeenCalled();
-    expect(mockedGetCurrentVersion).toHaveBeenCalled();
-    expect(mockedGetLatestVersion).toHaveBeenCalled();
-    expect(mockedGetTurboUpgradeCommand).toHaveBeenCalled();
-    expect(mockedGetAvailablePackageManagers).toHaveBeenCalled();
-    expect(mockedGetWorkspaceDetails).toHaveBeenCalled();
-
-    mockedCheckGitStatus.mockRestore();
-    mockedGetCurrentVersion.mockRestore();
-    mockedGetLatestVersion.mockRestore();
-    mockedGetTurboUpgradeCommand.mockRestore();
-    mockedGetAvailablePackageManagers.mockRestore();
-    mockedGetWorkspaceDetails.mockRestore();
-  });
-
-  it("current version can be passed as an option", async () => {
-    const { root, readJson, readJsonOptional } = useFixture({
-      fixture: "old-turbo"
-    });
-
-    const packageManager = "pnpm";
-    const packageManagerVersion = "1.2.3";
-
-    const mockedCheckGitStatus = jest
-      .spyOn(checkGitStatus, "checkGitStatus")
-      .mockReturnValue(undefined);
-    const mockedGetLatestVersion = jest
-      .spyOn(getLatestVersion, "getLatestVersion")
-      .mockResolvedValue("1.7.0");
-    const mockedGetTurboUpgradeCommand = jest
-      .spyOn(getTurboUpgradeCommand, "getTurboUpgradeCommand")
-      .mockResolvedValue("pnpm install -g turbo@latest");
-    const mockedGetAvailablePackageManagers = jest
-      .spyOn(managers, "getAvailablePackageManagers")
-      .mockResolvedValue({
-        pnpm: packageManagerVersion,
-        npm: undefined,
-        yarn: undefined,
-        bun: undefined,
-        nub: undefined,
-        aube: undefined,
-        vlt: undefined
-      });
-    const mockedGetWorkspaceDetails = jest
-      .spyOn(turboWorkspaces, "getWorkspaceDetails")
-      .mockResolvedValue(
-        getWorkspaceDetailsMockReturnValue({
-          root,
-          packageManager
-        })
-      );
-
-    await migrate(root, {
-      force: false,
-      dryRun: false,
-      print: false,
-      install: false,
-      from: "1.0.0"
-    });
-
-    expect(readJson("package.json")).toStrictEqual(
-      expectedPackageJsonWithPackageManager({
-        name: "no-turbo-json",
-        turboVersion: "1.0.0"
-      })
-    );
-    expect(readJson("turbo.json")).toStrictEqual({
-      $schema: "https://turborepo.dev/schema.json",
-      pipeline: {
-        build: {
-          outputs: [".next/**", "!.next/cache/**"]
-        },
-        dev: {
-          cache: false
-        },
-        lint: {},
-        test: {
-          outputs: ["dist/**", "build/**"]
-        }
-      }
-    });
-
-    expect(mockedCheckGitStatus).toHaveBeenCalled();
-    expect(mockedGetLatestVersion).toHaveBeenCalled();
-    expect(mockedGetTurboUpgradeCommand).toHaveBeenCalled();
-    expect(mockedGetAvailablePackageManagers).toHaveBeenCalled();
-    expect(mockedGetWorkspaceDetails).toHaveBeenCalled();
-
-    mockedCheckGitStatus.mockRestore();
-    mockedGetLatestVersion.mockRestore();
-    mockedGetTurboUpgradeCommand.mockRestore();
-    mockedGetAvailablePackageManagers.mockRestore();
-    mockedGetWorkspaceDetails.mockRestore();
-  });
-
-  it("exits if the current version is the same as the new version", async () => {
-    const { root } = useFixture({
-      fixture: "old-turbo"
-    });
-
-    const packageManager = "pnpm";
-
-    const mockedCheckGitStatus = jest
-      .spyOn(checkGitStatus, "checkGitStatus")
-      .mockReturnValue(undefined);
-    const mockedGetCurrentVersion = jest
-      .spyOn(getCurrentVersion, "getCurrentVersion")
-      .mockReturnValue("1.7.0");
-    const mockedGetLatestVersion = jest
-      .spyOn(getLatestVersion, "getLatestVersion")
-      .mockResolvedValue("1.7.0");
-    const mockedGetWorkspaceDetails = jest
-      .spyOn(turboWorkspaces, "getWorkspaceDetails")
-      .mockResolvedValue(
-        getWorkspaceDetailsMockReturnValue({
-          root,
-          packageManager
-        })
-      );
-
-    await migrate(root, {
-      force: false,
-      dryRun: false,
-      print: false,
-      install: false
-    });
-
     expect(mockExit.exit).toHaveBeenCalledWith(0);
-
-    expect(mockedCheckGitStatus).toHaveBeenCalled();
-    expect(mockedGetCurrentVersion).toHaveBeenCalled();
-    expect(mockedGetLatestVersion).toHaveBeenCalled();
-    expect(mockedGetWorkspaceDetails).toHaveBeenCalled();
-
-    mockedCheckGitStatus.mockRestore();
-    mockedGetCurrentVersion.mockRestore();
-    mockedGetWorkspaceDetails.mockRestore();
-  });
-
-  it("continues when migration doesn't require codemods", async () => {
-    const { root } = useFixture({
-      fixture: "old-turbo"
-    });
-
-    const packageManager = "npm";
-
-    const mockedCheckGitStatus = jest
-      .spyOn(checkGitStatus, "checkGitStatus")
-      .mockReturnValue(undefined);
-    const mockedGetCurrentVersion = jest
-      .spyOn(getCurrentVersion, "getCurrentVersion")
-      .mockReturnValueOnce("1.3.0")
-      .mockReturnValueOnce("1.3.1");
-    const mockedGetLatestVersion = jest
-      .spyOn(getLatestVersion, "getLatestVersion")
-      .mockResolvedValue("1.3.1");
-    const mockedGetTurboUpgradeCommand = jest
-      .spyOn(getTurboUpgradeCommand, "getTurboUpgradeCommand")
-      .mockResolvedValue("npm install turbo@1.3.1");
-    const mockedExecSync = jest
-      .spyOn(childProcess, "execSync")
-      .mockReturnValue("installed");
-    const mockedGetWorkspaceDetails = jest
-      .spyOn(turboWorkspaces, "getWorkspaceDetails")
-      .mockResolvedValue(
-        getWorkspaceDetailsMockReturnValue({
-          root,
-          packageManager
-        })
-      );
-
-    await migrate(root, {
-      force: false,
-      dryRun: false,
-      print: false,
-      install: true
-    });
-
-    expect(mockedCheckGitStatus).toHaveBeenCalled();
-    expect(mockedGetCurrentVersion).toHaveBeenCalled();
-    expect(mockedGetLatestVersion).toHaveBeenCalled();
-    expect(mockedGetTurboUpgradeCommand).toHaveBeenCalled();
-    expect(mockedGetWorkspaceDetails).toHaveBeenCalled();
-    expect(mockedExecSync).toHaveBeenNthCalledWith(1, "turbo bin", {
-      cwd: root,
-      stdio: "ignore"
-    });
-    expect(mockedExecSync).toHaveBeenNthCalledWith(2, "turbo daemon stop", {
-      cwd: root,
-      stdio: "ignore"
-    });
-    expect(mockedExecSync).toHaveBeenNthCalledWith(
-      3,
-      "npm install turbo@1.3.1",
-      {
-        cwd: root,
-        stdio: "pipe"
-      }
-    );
-
-    mockedCheckGitStatus.mockRestore();
-    mockedGetCurrentVersion.mockRestore();
-    mockedGetLatestVersion.mockRestore();
-    mockedGetTurboUpgradeCommand.mockRestore();
-    mockedGetWorkspaceDetails.mockRestore();
-    mockedExecSync.mockRestore();
-  });
-
-  it("installs the correct turbo version", async () => {
-    const { root, readJson, readJsonOptional } = useFixture({
-      fixture: "old-turbo"
-    });
-
-    const packageManager = "pnpm";
-    const packageManagerVersion = "1.2.3";
-
-    const mockedCheckGitStatus = jest
-      .spyOn(checkGitStatus, "checkGitStatus")
-      .mockReturnValue(undefined);
-    const mockedGetCurrentVersion = jest
-      .spyOn(getCurrentVersion, "getCurrentVersion")
-      .mockReturnValueOnce("1.0.0")
-      .mockReturnValueOnce("1.7.0");
-    const mockedGetLatestVersion = jest
-      .spyOn(getLatestVersion, "getLatestVersion")
-      .mockResolvedValue("1.7.0");
-    const mockedGetTurboUpgradeCommand = jest
-      .spyOn(getTurboUpgradeCommand, "getTurboUpgradeCommand")
-      .mockResolvedValue("pnpm install -g turbo@1.7.0");
-    const mockedGetAvailablePackageManagers = jest
-      .spyOn(managers, "getAvailablePackageManagers")
-      .mockResolvedValue({
-        pnpm: packageManagerVersion,
-        npm: undefined,
-        yarn: undefined,
-        bun: undefined,
-        nub: undefined,
-        aube: undefined,
-        vlt: undefined
-      });
-    const mockedGetWorkspaceDetails = jest
-      .spyOn(turboWorkspaces, "getWorkspaceDetails")
-      .mockResolvedValue(
-        getWorkspaceDetailsMockReturnValue({
-          root,
-          packageManager
-        })
-      );
-    const mockedExecSync = jest
-      .spyOn(childProcess, "execSync")
-      .mockReturnValue("installed");
-
-    await migrate(root, {
-      force: false,
-      dryRun: false,
-      print: false,
-      install: true
-    });
-
     expect(readJson("package.json")).toStrictEqual(
       expectedPackageJsonWithPackageManager({
         name: "no-turbo-json",
@@ -547,316 +181,25 @@ describe("migrate", () => {
         }
       }
     });
-
-    expect(mockedCheckGitStatus).toHaveBeenCalled();
-    expect(mockedGetCurrentVersion).toHaveBeenCalled();
-    expect(mockedGetLatestVersion).toHaveBeenCalled();
-    expect(mockedGetTurboUpgradeCommand).toHaveBeenCalled();
-    expect(mockedGetAvailablePackageManagers).toHaveBeenCalled();
-    expect(mockedGetWorkspaceDetails).toHaveBeenCalled();
-    expect(mockedExecSync).toHaveBeenCalled();
-    expect(mockedExecSync).toHaveBeenNthCalledWith(1, "turbo bin", {
-      cwd: root,
-      stdio: "ignore"
-    });
-    expect(mockedExecSync).toHaveBeenNthCalledWith(2, "turbo daemon stop", {
-      cwd: root,
-      stdio: "ignore"
-    });
-    expect(mockedExecSync).toHaveBeenNthCalledWith(
-      3,
+    expect(execSync).not.toHaveBeenCalledWith(
       "pnpm install -g turbo@1.7.0",
-      {
-        cwd: root,
-        stdio: "pipe"
-      }
+      expect.anything()
     );
-
-    mockedCheckGitStatus.mockRestore();
-    mockedGetCurrentVersion.mockRestore();
-    mockedGetLatestVersion.mockRestore();
-    mockedGetTurboUpgradeCommand.mockRestore();
-    mockedGetAvailablePackageManagers.mockRestore();
-    mockedGetWorkspaceDetails.mockRestore();
-    mockedExecSync.mockRestore();
   });
 
-  it("fails when the package manager does not install the expected version", async () => {
-    const { root, readJson } = useFixture({
-      fixture: "turbo-2"
-    });
-
-    const packageManager = "pnpm";
-    const packageJson = readJson("package.json");
-    const turboJson = readJson("turbo.json");
-
-    const mockedCheckGitStatus = jest
-      .spyOn(checkGitStatus, "checkGitStatus")
-      .mockReturnValue(undefined);
-    const mockedGetCurrentVersion = jest
-      .spyOn(getCurrentVersion, "getCurrentVersion")
-      .mockReturnValue("2.8.0");
-    const mockedGetLatestVersion = jest
-      .spyOn(getLatestVersion, "getLatestVersion")
-      .mockResolvedValue("2.9.3");
-    const mockedGetTurboUpgradeCommand = jest
-      .spyOn(getTurboUpgradeCommand, "getTurboUpgradeCommand")
-      .mockResolvedValue("pnpm add turbo@latest --save-dev -w");
-    const mockedGetWorkspaceDetails = jest
-      .spyOn(turboWorkspaces, "getWorkspaceDetails")
-      .mockResolvedValue(
-        getWorkspaceDetailsMockReturnValue({
-          root,
-          packageManager
-        })
-      );
-    const mockedExecSync = jest
-      .spyOn(childProcess, "execSync")
-      .mockReturnValue("installed");
-
-    await migrate(root, {
-      force: false,
-      dryRun: false,
-      print: false,
-      install: true
-    });
-
-    expect(mockExit.exit).toHaveBeenCalledWith(1);
-    expect(readJson("package.json")).toStrictEqual(packageJson);
-    expect(readJson("turbo.json")).toStrictEqual(turboJson);
-
-    mockedCheckGitStatus.mockRestore();
-    mockedGetCurrentVersion.mockRestore();
-    mockedGetLatestVersion.mockRestore();
-    mockedGetTurboUpgradeCommand.mockRestore();
-    mockedGetWorkspaceDetails.mockRestore();
-    mockedExecSync.mockRestore();
-  });
-
-  it("fails gracefully when the correct upgrade command cannot be found", async () => {
-    const { root, readJson, readJsonOptional } = useFixture({
+  it("preserves files and skips git and shell commands on dry run", async () => {
+    const { root, read, readJsonOptional } = useFixture({
       fixture: "old-turbo"
     });
 
-    const packageManager = "pnpm";
-    const packageJson = readJson("package.json");
-    const turboJson = readJsonOptional("turbo.json");
-
-    const mockedCheckGitStatus = jest
-      .spyOn(checkGitStatus, "checkGitStatus")
-      .mockReturnValue(undefined);
-    const mockedGetCurrentVersion = jest
-      .spyOn(getCurrentVersion, "getCurrentVersion")
-      .mockReturnValue("1.0.0");
-    const mockedGetLatestVersion = jest
-      .spyOn(getLatestVersion, "getLatestVersion")
-      .mockResolvedValue("1.7.0");
-    const mockedGetTurboUpgradeCommand = jest
-      .spyOn(getTurboUpgradeCommand, "getTurboUpgradeCommand")
-      .mockResolvedValue(undefined);
-    const mockedGetWorkspaceDetails = jest
-      .spyOn(turboWorkspaces, "getWorkspaceDetails")
-      .mockResolvedValue(
-        getWorkspaceDetailsMockReturnValue({
-          root,
-          packageManager
-        })
-      );
-    const mockedExecSync = jest
-      .spyOn(childProcess, "execSync")
-      .mockReturnValue("installed");
-
-    await migrate(root, {
-      force: false,
-      dryRun: false,
-      print: false,
-      install: true
+    const { execSync } = stubMigrationBoundaries({
+      root,
+      gitClean: false,
+      currentVersion: "1.0.0",
+      latestVersion: "1.2.0"
     });
 
-    expect(readJson("package.json")).toStrictEqual(packageJson);
-    expect(readJsonOptional("turbo.json")).toStrictEqual(turboJson);
-
-    expect(mockExit.exit).toHaveBeenCalledWith(1);
-
-    expect(mockedCheckGitStatus).toHaveBeenCalled();
-    expect(mockedGetCurrentVersion).toHaveBeenCalled();
-    expect(mockedGetLatestVersion).toHaveBeenCalled();
-    expect(mockedGetTurboUpgradeCommand).toHaveBeenCalled();
-    expect(mockedGetWorkspaceDetails).toHaveBeenCalled();
-    expect(mockedExecSync).toHaveBeenCalledTimes(2);
-    expect(mockedExecSync).toHaveBeenNthCalledWith(1, "turbo bin", {
-      cwd: root,
-      stdio: "ignore"
-    });
-    expect(mockedExecSync).toHaveBeenNthCalledWith(2, "turbo daemon stop", {
-      cwd: root,
-      stdio: "ignore"
-    });
-
-    mockedCheckGitStatus.mockRestore();
-    mockedGetCurrentVersion.mockRestore();
-    mockedGetLatestVersion.mockRestore();
-    mockedGetTurboUpgradeCommand.mockRestore();
-    mockedGetWorkspaceDetails.mockRestore();
-    mockedExecSync.mockRestore();
-  });
-
-  it("exits if current version is not passed and cannot be inferred", async () => {
-    const { root } = useFixture({
-      fixture: "old-turbo"
-    });
-
-    const packageManager = "pnpm";
-
-    const mockedCheckGitStatus = jest
-      .spyOn(checkGitStatus, "checkGitStatus")
-      .mockReturnValue(undefined);
-    const mockedGetCurrentVersion = jest
-      .spyOn(getCurrentVersion, "getCurrentVersion")
-      .mockReturnValue(undefined);
-    const mockedGetWorkspaceDetails = jest
-      .spyOn(turboWorkspaces, "getWorkspaceDetails")
-      .mockResolvedValue(
-        getWorkspaceDetailsMockReturnValue({
-          root,
-          packageManager
-        })
-      );
-
-    await migrate(root, {
-      force: false,
-      dryRun: false,
-      print: false,
-      install: false
-    });
-
-    expect(mockExit.exit).toHaveBeenCalledWith(1);
-
-    expect(mockedCheckGitStatus).toHaveBeenCalled();
-    expect(mockedGetCurrentVersion).toHaveBeenCalled();
-    expect(mockedGetWorkspaceDetails).toHaveBeenCalled();
-
-    mockedCheckGitStatus.mockRestore();
-    mockedGetCurrentVersion.mockRestore();
-    mockedGetWorkspaceDetails.mockRestore();
-  });
-
-  it("exits if latest version is not passed and cannot be inferred", async () => {
-    const { root } = useFixture({
-      fixture: "old-turbo"
-    });
-
-    const packageManager = "npm";
-
-    const mockedCheckGitStatus = jest
-      .spyOn(checkGitStatus, "checkGitStatus")
-      .mockReturnValue(undefined);
-    const mockedGetCurrentVersion = jest
-      .spyOn(getCurrentVersion, "getCurrentVersion")
-      .mockReturnValue("1.5.0");
-    const mockedGetLatestVersion = jest
-      .spyOn(getLatestVersion, "getLatestVersion")
-      .mockResolvedValue(undefined);
-    const mockedGetWorkspaceDetails = jest
-      .spyOn(turboWorkspaces, "getWorkspaceDetails")
-      .mockResolvedValue(
-        getWorkspaceDetailsMockReturnValue({
-          root,
-          packageManager
-        })
-      );
-
-    await migrate(root, {
-      force: false,
-      dryRun: false,
-      print: false,
-      install: false
-    });
-
-    expect(mockExit.exit).toHaveBeenCalledWith(1);
-
-    expect(mockedCheckGitStatus).toHaveBeenCalled();
-    expect(mockedGetCurrentVersion).toHaveBeenCalled();
-    expect(mockedGetLatestVersion).toHaveBeenCalled();
-    expect(mockedGetWorkspaceDetails).toHaveBeenCalled();
-
-    mockedCheckGitStatus.mockRestore();
-    mockedGetCurrentVersion.mockRestore();
-    mockedGetLatestVersion.mockRestore();
-    mockedGetWorkspaceDetails.mockRestore();
-  });
-
-  it("exits if latest version throws", async () => {
-    const { root } = useFixture({
-      fixture: "old-turbo"
-    });
-
-    const packageManager = "yarn";
-    const mockedCheckGitStatus = jest
-      .spyOn(checkGitStatus, "checkGitStatus")
-      .mockReturnValue(undefined);
-    const mockedGetCurrentVersion = jest
-      .spyOn(getCurrentVersion, "getCurrentVersion")
-      .mockReturnValue("1.5.0");
-    const mockedGetLatestVersion = jest
-      .spyOn(getLatestVersion, "getLatestVersion")
-      .mockRejectedValue(new Error("failed to fetch version"));
-    const mockedGetWorkspaceDetails = jest
-      .spyOn(turboWorkspaces, "getWorkspaceDetails")
-      .mockResolvedValue(
-        getWorkspaceDetailsMockReturnValue({
-          root,
-          packageManager
-        })
-      );
-
-    await migrate(root, {
-      force: false,
-      dryRun: false,
-      print: false,
-      install: false
-    });
-
-    expect(mockExit.exit).toHaveBeenCalledWith(1);
-
-    expect(mockedCheckGitStatus).toHaveBeenCalled();
-    expect(mockedGetCurrentVersion).toHaveBeenCalled();
-    expect(mockedGetLatestVersion).toHaveBeenCalled();
-    expect(mockedGetWorkspaceDetails).toHaveBeenCalled();
-
-    mockedCheckGitStatus.mockRestore();
-    mockedGetCurrentVersion.mockRestore();
-    mockedGetLatestVersion.mockRestore();
-    mockedGetWorkspaceDetails.mockRestore();
-  });
-
-  it("exits if any transforms encounter an error", async () => {
-    const { root } = useFixture({
-      fixture: "old-turbo"
-    });
-
-    const packageManager = "pnpm";
-
-    const mockedCheckGitStatus = jest
-      .spyOn(checkGitStatus, "checkGitStatus")
-      .mockReturnValue(undefined);
-    const mockedGetCurrentVersion = jest
-      .spyOn(getCurrentVersion, "getCurrentVersion")
-      .mockReturnValue("1.0.0");
-    const mockedGetLatestVersion = jest
-      .spyOn(getLatestVersion, "getLatestVersion")
-      .mockResolvedValue("1.7.0");
-    const mockedGetTurboUpgradeCommand = jest
-      .spyOn(getTurboUpgradeCommand, "getTurboUpgradeCommand")
-      .mockResolvedValue("pnpm add turbo@latest --save-dev -w");
-    const mockedGetWorkspaceDetails = jest
-      .spyOn(turboWorkspaces, "getWorkspaceDetails")
-      .mockResolvedValue(
-        getWorkspaceDetailsMockReturnValue({
-          root,
-          packageManager
-        })
-      );
+    const packageJsonBefore = read<string>("package.json");
 
     await migrate(root, {
       force: false,
@@ -865,114 +208,127 @@ describe("migrate", () => {
       install: true
     });
 
-    expect(mockExit.exit).toHaveBeenCalledWith(1);
-
-    expect(mockedCheckGitStatus).not.toHaveBeenCalled();
-    expect(mockedGetCurrentVersion).toHaveBeenCalled();
-    expect(mockedGetLatestVersion).toHaveBeenCalled();
-    expect(mockedGetTurboUpgradeCommand).toHaveBeenCalled();
-    expect(mockedGetWorkspaceDetails).toHaveBeenCalled();
-
-    mockedCheckGitStatus.mockRestore();
-    mockedGetCurrentVersion.mockRestore();
-    mockedGetLatestVersion.mockRestore();
-    mockedGetTurboUpgradeCommand.mockRestore();
-    mockedGetWorkspaceDetails.mockRestore();
+    expect(mockExit.exit).toHaveBeenCalledTimes(1);
+    expect(mockExit.exit).toHaveBeenCalledWith(0);
+    expect(read<string>("package.json")).toBe(packageJsonBefore);
+    expect(readJsonOptional("turbo.json")).toBeUndefined();
+    expect(execSync).not.toHaveBeenCalled();
   });
 
-  it("exits if invalid directory is passed", async () => {
-    useFixture({
+  it("installs the target turbo version before applying codemods", async () => {
+    const { root, readJson } = useFixture({
       fixture: "old-turbo"
     });
 
-    const mockedCheckGitStatus = jest
-      .spyOn(checkGitStatus, "checkGitStatus")
-      .mockReturnValue(undefined);
-
-    await migrate("~/path/that/does/not/exist", {
-      force: false,
-      dryRun: false,
-      print: false,
-      install: false
+    const { execSync } = stubMigrationBoundaries({
+      root,
+      currentVersion: ["1.0.0", "1.7.0"],
+      latestVersion: "1.7.0",
+      upgradeCommand: "pnpm install -g turbo@1.7.0"
     });
-
-    expect(mockExit.exit).toHaveBeenCalledWith(1);
-
-    expect(mockedCheckGitStatus).toHaveBeenCalled();
-
-    mockedCheckGitStatus.mockRestore();
-  });
-
-  it("exits if directory with no repo is passed", async () => {
-    const { root } = useFixture({
-      fixture: "no-repo"
-    });
-
-    const mockedCheckGitStatus = jest
-      .spyOn(checkGitStatus, "checkGitStatus")
-      .mockReturnValue(undefined);
 
     await migrate(root, {
       force: false,
       dryRun: false,
       print: false,
-      install: false
+      install: true
     });
 
-    expect(mockExit.exit).toHaveBeenCalledWith(1);
-
-    expect(mockedCheckGitStatus).toHaveBeenCalled();
-
-    mockedCheckGitStatus.mockRestore();
+    expect(mockExit.exit).toHaveBeenCalledWith(0);
+    expect(readJson("package.json")).toStrictEqual(
+      expectedPackageJsonWithPackageManager({
+        name: "no-turbo-json",
+        turboVersion: "1.0.0"
+      })
+    );
+    expect(readJson("turbo.json")).toStrictEqual({
+      $schema: "https://turborepo.dev/schema.json",
+      pipeline: {
+        build: {
+          outputs: [".next/**", "!.next/cache/**"]
+        },
+        dev: {
+          cache: false
+        },
+        lint: {},
+        test: {
+          outputs: ["dist/**", "build/**"]
+        }
+      }
+    });
+    expect(execSync).toHaveBeenNthCalledWith(1, "turbo bin", {
+      cwd: root,
+      stdio: "ignore"
+    });
+    expect(execSync).toHaveBeenNthCalledWith(2, "turbo daemon stop", {
+      cwd: root,
+      stdio: "ignore"
+    });
+    expect(execSync).toHaveBeenNthCalledWith(3, "pnpm install -g turbo@1.7.0", {
+      cwd: root,
+      stdio: "pipe"
+    });
   });
 
-  it("migrates across majors with all required codemods", async () => {
-    const { root, readJson } = useFixture({
+  it("continues with install when no codemods are required", async () => {
+    const { root, read, readJsonOptional } = useFixture({
+      fixture: "old-turbo"
+    });
+
+    const packageJsonBefore = read<string>("package.json");
+    const { execSync } = stubMigrationBoundaries({
+      root,
+      packageManager: "npm",
+      currentVersion: ["1.3.0", "1.3.1"],
+      latestVersion: "1.3.1",
+      upgradeCommand: "npm install turbo@1.3.1"
+    });
+
+    await migrate(root, {
+      force: false,
+      dryRun: false,
+      print: false,
+      install: true
+    });
+
+    expect(mockExit.exit).toHaveBeenCalledWith(0);
+    expect(read<string>("package.json")).toBe(packageJsonBefore);
+    expect(readJsonOptional("turbo.json")).toBeUndefined();
+    expect(execSync).toHaveBeenNthCalledWith(1, "turbo bin", {
+      cwd: root,
+      stdio: "ignore"
+    });
+    expect(execSync).toHaveBeenNthCalledWith(2, "turbo daemon stop", {
+      cwd: root,
+      stdio: "ignore"
+    });
+    expect(execSync).toHaveBeenNthCalledWith(3, "npm install turbo@1.3.1", {
+      cwd: root,
+      stdio: "pipe"
+    });
+  });
+
+  it("migrates across majors, preserves JSONC comments, and is a no-op on a second run", async () => {
+    const { root, read, readJson } = useFixture({
       fixture: "turbo-1"
     });
 
-    const packageManager = "pnpm";
-    const packageManagerVersion = "1.2.3";
+    stubMigrationBoundaries({
+      root,
+      currentVersion: "1.99.99",
+      latestVersion: "2.9.3"
+    });
 
-    const mockedCheckGitStatus = jest
-      .spyOn(checkGitStatus, "checkGitStatus")
-      .mockReturnValue(undefined);
-    const mockedGetCurrentVersion = jest
-      .spyOn(getCurrentVersion, "getCurrentVersion")
-      .mockReturnValue("1.99.99");
-    const mockedGetLatestVersion = jest
-      .spyOn(getLatestVersion, "getLatestVersion")
-      .mockResolvedValue("2.9.3");
-    const mockedGetTurboUpgradeCommand = jest
-      .spyOn(getTurboUpgradeCommand, "getTurboUpgradeCommand")
-      .mockResolvedValue("pnpm install -g turbo@latest");
-    const mockedGetAvailablePackageManagers = jest
-      .spyOn(managers, "getAvailablePackageManagers")
-      .mockResolvedValue({
-        pnpm: packageManagerVersion,
-        npm: undefined,
-        yarn: undefined,
-        bun: undefined,
-        nub: undefined,
-        aube: undefined,
-        vlt: undefined
-      });
-    const mockedGetWorkspaceDetails = jest
-      .spyOn(turboWorkspaces, "getWorkspaceDetails")
-      .mockResolvedValue(
-        getWorkspaceDetailsMockReturnValue({
-          root,
-          packageManager
-        })
-      );
-
-    await migrate(root, {
+    const options: MigrateCommandOptions = {
       force: false,
       dryRun: false,
       print: false,
       install: false
-    });
+    };
 
+    await migrate(root, options);
+
+    expect(mockExit.exit).toHaveBeenCalledWith(0);
     expect(readJson("package.json")).toStrictEqual(
       expectedPackageJsonWithPackageManager({
         name: "turbo-1",
@@ -998,56 +354,42 @@ describe("migrate", () => {
       }
     });
 
-    expect(mockedCheckGitStatus).toHaveBeenCalled();
-    expect(mockedGetCurrentVersion).toHaveBeenCalled();
-    expect(mockedGetLatestVersion).toHaveBeenCalled();
-    expect(mockedGetTurboUpgradeCommand).toHaveBeenCalled();
-    expect(mockedGetAvailablePackageManagers).toHaveBeenCalled();
-    expect(mockedGetWorkspaceDetails).toHaveBeenCalled();
+    const packageJsonAfterFirst = read<string>("package.json");
+    const turboJsonAfterFirst = read<string>("turbo.json");
+    expect(turboJsonAfterFirst).toContain("// A comment which we allow");
 
-    mockedCheckGitStatus.mockRestore();
-    mockedGetCurrentVersion.mockRestore();
-    mockedGetLatestVersion.mockRestore();
-    mockedGetTurboUpgradeCommand.mockRestore();
-    mockedGetAvailablePackageManagers.mockRestore();
-    mockedGetWorkspaceDetails.mockRestore();
-  }, 10000);
+    mockExit.exit?.mockClear();
+    await migrate(root, options);
 
-  it("updates $schema URL during same-major migration", async () => {
-    const { root, readJson } = useFixture({
+    expect(mockExit.exit).toHaveBeenCalledWith(0);
+    expect(read<string>("package.json")).toBe(packageJsonAfterFirst);
+    expect(read<string>("turbo.json")).toBe(turboJsonAfterFirst);
+  });
+
+  it("updates $schema URL during same-major migration and is a no-op on a second run", async () => {
+    const { root, read, readJson } = useFixture({
       fixture: "turbo-2"
     });
 
-    const packageManager = "pnpm";
+    const packageJsonBefore = read<string>("package.json");
+    stubMigrationBoundaries({
+      root,
+      currentVersion: "2.8.0",
+      latestVersion: "2.9.3",
+      upgradeCommand: "pnpm install turbo@2.9.3"
+    });
 
-    const mockedCheckGitStatus = jest
-      .spyOn(checkGitStatus, "checkGitStatus")
-      .mockReturnValue(undefined);
-    const mockedGetCurrentVersion = jest
-      .spyOn(getCurrentVersion, "getCurrentVersion")
-      .mockReturnValue("2.8.0");
-    const mockedGetLatestVersion = jest
-      .spyOn(getLatestVersion, "getLatestVersion")
-      .mockResolvedValue("2.9.3");
-    const mockedGetTurboUpgradeCommand = jest
-      .spyOn(getTurboUpgradeCommand, "getTurboUpgradeCommand")
-      .mockResolvedValue("pnpm install turbo@2.9.3");
-    const mockedGetWorkspaceDetails = jest
-      .spyOn(turboWorkspaces, "getWorkspaceDetails")
-      .mockResolvedValue(
-        getWorkspaceDetailsMockReturnValue({
-          root,
-          packageManager
-        })
-      );
-
-    await migrate(root, {
+    const options: MigrateCommandOptions = {
       force: false,
       dryRun: false,
       print: false,
       install: false
-    });
+    };
 
+    await migrate(root, options);
+
+    expect(mockExit.exit).toHaveBeenCalledWith(0);
+    expect(read<string>("package.json")).toBe(packageJsonBefore);
     expect(readJson("turbo.json")).toStrictEqual({
       $schema: "https://v2-9-3.turborepo.dev/schema.json",
       tasks: {
@@ -1061,16 +403,276 @@ describe("migrate", () => {
       }
     });
 
-    expect(mockedCheckGitStatus).toHaveBeenCalled();
-    expect(mockedGetCurrentVersion).toHaveBeenCalled();
-    expect(mockedGetLatestVersion).toHaveBeenCalled();
-    expect(mockedGetTurboUpgradeCommand).toHaveBeenCalled();
-    expect(mockedGetWorkspaceDetails).toHaveBeenCalled();
+    const turboJsonAfterFirst = read<string>("turbo.json");
 
-    mockedCheckGitStatus.mockRestore();
-    mockedGetCurrentVersion.mockRestore();
-    mockedGetLatestVersion.mockRestore();
-    mockedGetTurboUpgradeCommand.mockRestore();
-    mockedGetWorkspaceDetails.mockRestore();
+    mockExit.exit?.mockClear();
+    await migrate(root, options);
+
+    expect(mockExit.exit).toHaveBeenCalledWith(0);
+    expect(read<string>("package.json")).toBe(packageJsonBefore);
+    expect(read<string>("turbo.json")).toBe(turboJsonAfterFirst);
+  });
+
+  it("exits cleanly without changes when current and target versions match", async () => {
+    const { root, read, readJsonOptional } = useFixture({
+      fixture: "old-turbo"
+    });
+
+    const packageJsonBefore = read<string>("package.json");
+    const { execSync } = stubMigrationBoundaries({
+      root,
+      currentVersion: "1.7.0",
+      latestVersion: "1.7.0"
+    });
+
+    await migrate(root, {
+      force: false,
+      dryRun: false,
+      print: false,
+      install: false
+    });
+
+    expect(mockExit.exit).toHaveBeenCalledWith(0);
+    expect(read<string>("package.json")).toBe(packageJsonBefore);
+    expect(readJsonOptional("turbo.json")).toBeUndefined();
+    expect(execSync).not.toHaveBeenCalled();
+  });
+
+  it("fails without modifying files when the package manager does not install the expected version", async () => {
+    const { root, read } = useFixture({
+      fixture: "turbo-2"
+    });
+
+    const packageJsonBefore = read<string>("package.json");
+    const turboJsonBefore = read<string>("turbo.json");
+
+    stubMigrationBoundaries({
+      root,
+      currentVersion: "2.8.0",
+      latestVersion: "2.9.3",
+      upgradeCommand: "pnpm add turbo@latest --save-dev -w"
+    });
+
+    await migrate(root, {
+      force: false,
+      dryRun: false,
+      print: false,
+      install: true
+    });
+
+    expect(mockExit.exit).toHaveBeenCalledWith(1);
+    expect(read<string>("package.json")).toBe(packageJsonBefore);
+    expect(read<string>("turbo.json")).toBe(turboJsonBefore);
+  });
+
+  it("fails without modifying files when the upgrade command throws", async () => {
+    const { root, read } = useFixture({
+      fixture: "turbo-2"
+    });
+
+    const packageJsonBefore = read<string>("package.json");
+    const turboJsonBefore = read<string>("turbo.json");
+    const consoleSpy = jest.spyOn(console, "log").mockReturnValue(undefined);
+
+    const { execSync } = stubMigrationBoundaries({
+      root,
+      currentVersion: ["2.8.0", "2.9.3"],
+      latestVersion: "2.9.3",
+      upgradeCommand: "pnpm add turbo@2.9.3 --save-dev -w"
+    });
+    execSync.mockImplementation((command: string) => {
+      if (command === "pnpm add turbo@2.9.3 --save-dev -w") {
+        throw new Error("install failed");
+      }
+      return "ok";
+    });
+
+    await migrate(root, {
+      force: false,
+      dryRun: false,
+      print: false,
+      install: true
+    });
+
+    expect(execSync).toHaveBeenCalledWith(
+      "pnpm add turbo@2.9.3 --save-dev -w",
+      {
+        cwd: root,
+        stdio: "pipe"
+      }
+    );
+    expect(mockExit.exit).toHaveBeenCalledWith(1);
+    expect(consoleSpy.mock.calls.flat().map(String).join("\n")).toContain(
+      "Unable to upgrade turbo: Error: install failed"
+    );
+    expect(read<string>("package.json")).toBe(packageJsonBefore);
+    expect(read<string>("turbo.json")).toBe(turboJsonBefore);
+  });
+
+  it("fails without installing or modifying files when the upgrade command cannot be found", async () => {
+    const { root, read, readJsonOptional } = useFixture({
+      fixture: "old-turbo"
+    });
+
+    const packageJsonBefore = read<string>("package.json");
+    const { execSync } = stubMigrationBoundaries({
+      root,
+      currentVersion: "1.0.0",
+      latestVersion: "1.7.0",
+      upgradeCommand: null
+    });
+
+    await migrate(root, {
+      force: false,
+      dryRun: false,
+      print: false,
+      install: true
+    });
+
+    expect(mockExit.exit).toHaveBeenCalledWith(1);
+    expect(read<string>("package.json")).toBe(packageJsonBefore);
+    expect(readJsonOptional("turbo.json")).toBeUndefined();
+    expect(execSync).toHaveBeenCalledTimes(2);
+    expect(execSync).toHaveBeenNthCalledWith(1, "turbo bin", {
+      cwd: root,
+      stdio: "ignore"
+    });
+    expect(execSync).toHaveBeenNthCalledWith(2, "turbo daemon stop", {
+      cwd: root,
+      stdio: "ignore"
+    });
+  });
+
+  it.each<{
+    name: string;
+    packageManager: PackageManager;
+    currentVersion: string | undefined;
+    latestVersion:
+      | string
+      | null
+      | ((options: MigrateCommandOptions) => Promise<string | undefined>);
+  }>([
+    {
+      name: "current version cannot be inferred",
+      packageManager: "pnpm",
+      currentVersion: undefined,
+      latestVersion: "1.7.0"
+    },
+    {
+      name: "latest version cannot be inferred",
+      packageManager: "npm",
+      currentVersion: "1.5.0",
+      latestVersion: null
+    },
+    {
+      name: "latest version lookup throws",
+      packageManager: "yarn",
+      currentVersion: "1.5.0",
+      latestVersion: async () => {
+        throw new Error("failed to fetch version");
+      }
+    }
+  ])(
+    "fails without modifying files when $name",
+    async ({ packageManager, currentVersion, latestVersion }) => {
+      const { root, read, readJsonOptional } = useFixture({
+        fixture: "old-turbo"
+      });
+
+      const packageJsonBefore = read<string>("package.json");
+      const { execSync } = stubMigrationBoundaries({
+        root,
+        packageManager,
+        currentVersion,
+        latestVersion
+      });
+
+      await migrate(root, {
+        force: false,
+        dryRun: false,
+        print: false,
+        install: false
+      });
+
+      expect(mockExit.exit).toHaveBeenCalledWith(1);
+      expect(read<string>("package.json")).toBe(packageJsonBefore);
+      expect(readJsonOptional("turbo.json")).toBeUndefined();
+      expect(execSync).not.toHaveBeenCalled();
+    }
+  );
+
+  it("fails without modifying files when any transform encounters an error", async () => {
+    const { root, read, readJsonOptional } = useFixture({
+      fixture: "old-turbo"
+    });
+
+    const packageJsonBefore = read<string>("package.json");
+    const { execSync } = stubMigrationBoundaries({
+      root,
+      currentVersion: "1.0.0",
+      latestVersion: "1.7.0",
+      upgradeCommand: "pnpm add turbo@latest --save-dev -w"
+    });
+
+    await migrate(root, {
+      force: false,
+      dryRun: true,
+      print: false,
+      install: true
+    });
+
+    expect(mockExit.exit).toHaveBeenCalledWith(1);
+    expect(read<string>("package.json")).toBe(packageJsonBefore);
+    expect(readJsonOptional("turbo.json")).toBeUndefined();
+    expect(execSync).not.toHaveBeenCalled();
+  });
+
+  it("fails when given a nonexistent directory", async () => {
+    const missingRoot = "~/path/that/does/not/exist";
+    const consoleSpy = jest.spyOn(console, "log").mockReturnValue(undefined);
+    stubMigrationBoundaries({
+      root: missingRoot,
+      currentVersion: "1.0.0",
+      latestVersion: "1.0.0"
+    });
+
+    await migrate(missingRoot, {
+      force: false,
+      dryRun: false,
+      print: false,
+      install: false
+    });
+
+    expect(mockExit.exit).toHaveBeenCalledWith(1);
+    expect(consoleSpy.mock.calls.flat().map(String).join("\n")).toContain(
+      "does not exist"
+    );
+  });
+
+  it("fails when given a directory that is not a repository", async () => {
+    const { root, read } = useFixture({
+      fixture: "no-repo"
+    });
+
+    const readmeBefore = read<string>("README.md");
+    const consoleSpy = jest.spyOn(console, "log").mockReturnValue(undefined);
+    stubMigrationBoundaries({
+      root,
+      currentVersion: "1.0.0",
+      latestVersion: "1.0.0"
+    });
+
+    await migrate(root, {
+      force: false,
+      dryRun: false,
+      print: false,
+      install: false
+    });
+
+    expect(mockExit.exit).toHaveBeenCalledWith(1);
+    expect(consoleSpy.mock.calls.flat().map(String).join("\n")).toContain(
+      "does not appear to be a repository"
+    );
+    expect(read<string>("README.md")).toBe(readmeBefore);
   });
 });

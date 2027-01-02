@@ -341,6 +341,21 @@ fn discovery_response(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RootWatchSignal {
+    RootPathChanged { root_exists: bool },
+    OtherPathChanged,
+    WatchError { is_invalidation: bool },
+}
+
+fn should_shutdown_on_root_signal(signal: RootWatchSignal) -> bool {
+    match signal {
+        RootWatchSignal::RootPathChanged { root_exists } => !root_exists,
+        RootWatchSignal::OtherPathChanged => false,
+        RootWatchSignal::WatchError { is_invalidation } => !is_invalidation,
+    }
+}
+
 async fn watch_root<W: PackageChangesWatcher + 'static>(
     filewatching_access: FileWatching<W>,
     root: AbsoluteSystemPathBuf,
@@ -359,6 +374,12 @@ async fn watch_root<W: PackageChangesWatcher + 'static>(
 
     tracing::debug!("watching root: {:?}", root);
 
+    if !root.exists() {
+        warn!("Root directory missing after watcher subscription; triggering shutdown");
+        let _ = trigger_shutdown.send(()).await;
+        return Ok(());
+    }
+
     loop {
         select! {
             _ = &mut exit_signal => break,
@@ -367,12 +388,18 @@ async fn watch_root<W: PackageChangesWatcher + 'static>(
                     break;
                 };
                 tracing::debug!("root watcher received event: {:?}", event);
-                let should_trigger_shutdown = match event {
-                    Ok(event) if event.paths.iter().any(|p| p == (&root as &AbsoluteSystemPath)) => !root.exists(),
-                    Ok(_) => false,
-                    Err(error) => !error.is_invalidation()
+                let signal = match event {
+                    Ok(event) if event.paths.iter().any(|p| p == (&root as &AbsoluteSystemPath)) => {
+                        RootWatchSignal::RootPathChanged {
+                            root_exists: root.exists(),
+                        }
+                    }
+                    Ok(_) => RootWatchSignal::OtherPathChanged,
+                    Err(error) => RootWatchSignal::WatchError {
+                        is_invalidation: error.is_invalidation(),
+                    },
                 };
-                if should_trigger_shutdown {
+                if should_shutdown_on_root_signal(signal) {
                     warn!("Root watcher triggering shutdown");
                     let _ = trigger_shutdown.send(()).await;
                     break;
@@ -496,11 +523,54 @@ mod test {
     use tokio::sync::{broadcast, oneshot};
     use turbopath::AbsoluteSystemPathBuf;
 
-    use super::compare_versions;
+    use super::{RootWatchSignal, compare_versions, should_shutdown_on_root_signal};
     use crate::{
         CloseReason, PackageChangeEvent, PackageChangesWatcher, Paths, TurboGrpcService,
+        connector::{WaitAction, wait_for_file},
         proto::VersionRange,
     };
+
+    async fn wait_for_server_ready(paths: &Paths) {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_file(&paths.pid_file, WaitAction::Exists),
+        )
+        .await
+        .expect("timed out waiting for daemon pid file")
+        .expect("watching daemon pid file failed");
+
+        #[cfg(not(target_os = "windows"))]
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_file(&paths.sock_file, WaitAction::Exists),
+        )
+        .await
+        .expect("timed out waiting for daemon socket file")
+        .expect("watching daemon socket file failed");
+    }
+
+    #[test]
+    fn root_watch_shutdown_decision_table() {
+        assert!(should_shutdown_on_root_signal(
+            RootWatchSignal::RootPathChanged { root_exists: false }
+        ));
+        assert!(!should_shutdown_on_root_signal(
+            RootWatchSignal::RootPathChanged { root_exists: true }
+        ));
+        assert!(!should_shutdown_on_root_signal(
+            RootWatchSignal::OtherPathChanged
+        ));
+        assert!(!should_shutdown_on_root_signal(
+            RootWatchSignal::WatchError {
+                is_invalidation: true,
+            }
+        ));
+        assert!(should_shutdown_on_root_signal(
+            RootWatchSignal::WatchError {
+                is_invalidation: false,
+            }
+        ));
+    }
 
     struct MockPackageChangesWatcher {
         tx: broadcast::Sender<PackageChangeEvent>,
@@ -604,14 +674,15 @@ mod test {
 
         let handle = tokio::task::spawn(service.serve());
 
-        tokio::time::sleep(Duration::from_millis(2000)).await;
+        wait_for_server_ready(&paths).await;
         assert!(
             paths.pid_file.exists(),
             "pid file must be present at {:?}",
             paths.pid_file
         );
         tx.send(CloseReason::Interrupt).unwrap();
-        handle.await.unwrap().unwrap();
+        let close_reason = handle.await.unwrap().unwrap();
+        assert_matches!(close_reason, CloseReason::Interrupt);
 
         tracing::info!("yay we are done");
 
@@ -693,23 +764,47 @@ mod test {
 
         let (_tx, rx) = oneshot::channel::<CloseReason>();
         let exit_signal = rx.map(|_result| CloseReason::Interrupt);
+        let (watch_source_tx, watch_source_rx) =
+            oneshot::channel::<turborepo_filewatch::WatchSource>();
+        let watch_source_tx = std::sync::Mutex::new(Some(watch_source_tx));
 
         let server = TurboGrpcService::new(
             repo_root.clone(),
-            paths,
+            paths.clone(),
             Duration::from_secs(60 * 60),
             exit_signal,
             None,
             false,
-            MockPackageChangesWatcher::new,
+            move |args| {
+                if let Some(tx) = watch_source_tx.lock().unwrap().take() {
+                    let _ = tx.send(args.file_events.clone());
+                }
+                MockPackageChangesWatcher::new(args)
+            },
         );
 
         let handle = tokio::task::spawn(server.serve());
 
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        wait_for_server_ready(&paths).await;
+        let mut client = crate::DaemonConnector::new(false, false, &repo_root, None)
+            .unwrap()
+            .connect()
+            .await
+            .expect("client should connect to daemon server");
+        let _ = client.discover_packages_blocking().await;
+        let watch_source = tokio::time::timeout(Duration::from_secs(5), watch_source_rx)
+            .await
+            .expect("watcher factory should capture WatchSource")
+            .expect("WatchSource channel should stay open");
+        tokio::time::timeout(Duration::from_secs(5), watch_source.ready())
+            .await
+            .expect("file watcher should become ready")
+            .expect("file watcher startup failed");
+        drop(client);
+
         repo_root.remove_dir_all().unwrap();
 
-        let close_reason = tokio::time::timeout(Duration::from_secs(1), handle)
+        let close_reason = tokio::time::timeout(Duration::from_secs(5), handle)
             .await
             .expect("no timeout")
             .expect("server exited");
@@ -763,17 +858,12 @@ mod test {
 
         let handle = tokio::task::spawn(service.serve());
 
+        wait_for_server_ready(&paths).await;
         let connector = crate::DaemonConnector::new(false, false, &repo_root, None).unwrap();
-        let mut client = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                match connector.clone().connect().await {
-                    Ok(client) => break client,
-                    Err(_) => tokio::time::sleep(Duration::from_millis(25)).await,
-                }
-            }
-        })
-        .await
-        .expect("client should connect to daemon server");
+        let mut client = tokio::time::timeout(Duration::from_secs(5), connector.connect())
+            .await
+            .expect("timed out connecting to daemon server")
+            .expect("client should connect to daemon server");
 
         let status = client.status().await.unwrap();
         assert_eq!(status.log_file, paths.log_file.to_string());
