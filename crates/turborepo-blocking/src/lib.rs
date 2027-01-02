@@ -63,42 +63,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scale_thread_count_always_at_least_one() {
+    fn scale_thread_count_clamps_to_safe_bounds() {
         assert_eq!(scale_thread_count(0), 1);
-        assert_eq!(scale_thread_count(1), 1);
-    }
-
-    #[test]
-    fn scale_thread_count_preserves_small_values() {
-        assert_eq!(scale_thread_count(2), 2);
-        assert_eq!(scale_thread_count(4), 4);
-        assert_eq!(scale_thread_count(8), 8);
-        assert_eq!(scale_thread_count(16), 16);
-    }
-
-    #[test]
-    fn scale_thread_count_caps_at_max() {
-        assert_eq!(scale_thread_count(72), MAX_RAYON_THREADS);
-        assert_eq!(scale_thread_count(96), MAX_RAYON_THREADS);
-        assert_eq!(scale_thread_count(128), MAX_RAYON_THREADS);
-        assert_eq!(scale_thread_count(256), MAX_RAYON_THREADS);
+        for cpus in 1..=MAX_RAYON_THREADS {
+            assert_eq!(scale_thread_count(cpus), cpus);
+        }
+        for cpus in (MAX_RAYON_THREADS + 1)..=256 {
+            assert_eq!(scale_thread_count(cpus), MAX_RAYON_THREADS);
+        }
+        assert_eq!(scale_thread_count(usize::MAX), MAX_RAYON_THREADS);
     }
 
     #[test]
     fn block_in_place_works_outside_runtime() {
-        let result = block_in_place(|| 42);
-        assert_eq!(result, 42);
+        let caller = std::thread::current().id();
+        let value = String::from("borrowed");
+        let (worker, len) = block_in_place(|| (std::thread::current().id(), value.len()));
+        assert_eq!(worker, caller);
+        assert_eq!(len, 8);
     }
 
     #[tokio::test]
     async fn block_in_place_works_on_current_thread_runtime() {
-        let result = block_in_place(|| 42);
-        assert_eq!(result, 42);
+        let caller = std::thread::current().id();
+        let value = String::from("borrowed");
+        let (worker, len) = block_in_place(|| (std::thread::current().id(), value.len()));
+        assert_eq!(worker, caller);
+        assert_eq!(len, 8);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn block_in_place_works_on_multi_thread_runtime() {
-        let result = block_in_place(|| 42);
+        // Running on the sole worker thread proves tokio::task::block_in_place
+        // exits the async context and yields the worker so the spawned task runs.
+        let result = tokio::spawn(async {
+            block_in_place(|| {
+                tokio::runtime::Handle::current()
+                    .block_on(async { tokio::spawn(async { 42 }).await.unwrap() })
+            })
+        })
+        .await
+        .unwrap();
         assert_eq!(result, 42);
     }
 
@@ -146,7 +151,22 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn spawn_blocking_works_on_multi_thread_runtime() {
-        let result = spawn_blocking(|| 42).await;
-        assert_eq!(result.ok(), Some(42));
+        let current = std::thread::current().id();
+        let (worker, nested) = spawn_blocking(|| {
+            let nested = tokio::runtime::Handle::current().block_on(async { 42 });
+            (std::thread::current().id(), nested)
+        })
+        .await
+        .unwrap();
+        assert_ne!(worker, current);
+        assert_eq!(nested, 42);
+    }
+
+    #[tokio::test]
+    async fn spawn_blocking_propagates_panics_as_join_error() {
+        let err = spawn_blocking(|| -> () { panic!("expected blocking panic") })
+            .await
+            .expect_err("panicking blocking closure should return JoinError");
+        assert!(err.is_panic());
     }
 }
