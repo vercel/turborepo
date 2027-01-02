@@ -733,3 +733,334 @@ fn jest_resolver_that_only_changes_conditions() {
     let d = repo("module.exports = (request, options) => require('./lookup')(request, options);\n");
     assert_eq!(affected(d.path(), "jest", &["README.md"]), all);
 }
+
+#[test]
+fn jest_unknown_test_and_explain_agree_without_a_config() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    write(
+        r,
+        "package.json",
+        r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+    );
+    write(
+        r,
+        "packages/math/package.json",
+        r#"{"name":"math","version":"1.0.0","scripts":{"test":"jest"},"devDependencies":{"jest":"29.7.0"}}"#,
+    );
+    write(
+        r,
+        "packages/math/src/add.js",
+        "function add(a, b) {\n  return a + b;\n}\nmodule.exports = { add };\n",
+    );
+    write(
+        r,
+        "packages/math/test/add.test.js",
+        "const { add } = require('../src/add');\ntest('adds', () => { expect(add(1, 2)).toBe(3); \
+         });\n",
+    );
+    let git = |args: &[&str]| {
+        let o = Command::new("git")
+            .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+            .args(args)
+            .current_dir(r)
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "jest defaults"]);
+
+    let test = "packages/math/test/add.test.js";
+    let o = Command::new(support::harness())
+        .args([
+            "affected",
+            "--tests",
+            "all",
+            "--format",
+            "selection",
+            "--changed",
+            "packages/math/src/add.js",
+        ])
+        .current_dir(r)
+        .output()
+        .expect("run the harness");
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let doc: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let math = doc["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "math")
+        .unwrap();
+    assert!(
+        math["unknown"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p.as_str() == Some(test)),
+        "{math}"
+    );
+
+    let o = Command::new(support::harness())
+        .args([
+            "affected",
+            "--tests",
+            "all",
+            "--since",
+            "HEAD",
+            "--explain",
+            test,
+        ])
+        .current_dir(r)
+        .output()
+        .expect("run the harness");
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        !text.contains(&format!("unaffected {test}")),
+        "`affected` lists {test}, --explain says:\n{text}"
+    );
+
+    write(
+        r,
+        test,
+        "const { add } = require('../src/add');\ntest('adds', () => { expect(add(2, 2)).toBe(4); \
+         });\n",
+    );
+    let o = Command::new(support::harness())
+        .args([
+            "affected",
+            "--tests",
+            "all",
+            "--format",
+            "selection",
+            "--since",
+            "HEAD",
+        ])
+        .current_dir(r)
+        .output()
+        .expect("run the harness");
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let doc: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let math = doc["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "math")
+        .unwrap();
+    assert!(
+        math["unknown"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p.as_str() == Some(test)),
+        "a changed test file is not selected:\n{math}"
+    );
+}
+
+#[test]
+fn jest_default_test_files_without_a_config_are_listed() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    write(
+        r,
+        "package.json",
+        r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+    );
+    write(
+        r,
+        "packages/math/package.json",
+        r#"{"name":"math","version":"1.0.0","scripts":{"test":"jest"},"devDependencies":{"jest":"29.7.0"}}"#,
+    );
+    write(
+        r,
+        "packages/math/src/add.js",
+        "function add(a, b) {\n  return a + b;\n}\nmodule.exports = { add };\n",
+    );
+    let shapes = [
+        "packages/math/__tests__/sum.js",
+        "packages/math/test.js",
+        "packages/math/spec.js",
+    ];
+    for shape in shapes {
+        write(
+            r,
+            shape,
+            "const { add } = require('./src/add');\ntest('adds', () => { expect(add(1, \
+             2)).toBe(3); });\n",
+        );
+    }
+    let o = Command::new(support::harness())
+        .args([
+            "affected",
+            "--tests",
+            "all",
+            "--format",
+            "selection",
+            "--changed",
+            "README.md",
+        ])
+        .current_dir(r)
+        .output()
+        .expect("run the harness");
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let doc: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let math = doc["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "math")
+        .unwrap();
+    let unknown: Vec<&str> = math["unknown"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    for shape in shapes {
+        assert!(unknown.contains(&shape), "{shape} not in {unknown:?}");
+    }
+}
+
+#[test]
+fn a_test_file_outside_the_configured_pattern_is_listed() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    write(
+        r,
+        "package.json",
+        r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+    );
+    write(
+        r,
+        "packages/math/package.json",
+        r#"{"name":"math","version":"1.0.0","scripts":{"test":"jest"},"devDependencies":{"jest":"29.7.0"}}"#,
+    );
+    write(
+        r,
+        "packages/math/jest.config.js",
+        "module.exports = { testMatch: ['<rootDir>/test/add.test.js'] };\n",
+    );
+    write(r, "packages/math/test/add.test.js", A_TEST);
+    write(r, "packages/math/test/mul.test.js", B_TEST);
+    let mul = "packages/math/test/mul.test.js";
+    let o = Command::new(support::harness())
+        .args([
+            "affected",
+            "--tests",
+            "all",
+            "--format",
+            "selection",
+            "--changed",
+            mul,
+        ])
+        .current_dir(r)
+        .output()
+        .expect("run the harness");
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let doc: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let math = doc["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "math")
+        .unwrap();
+    assert!(
+        math["unknown"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p.as_str() == Some(mul)),
+        "{math}"
+    );
+}
+
+#[test]
+fn a_runner_started_as_a_node_script_is_no_node_test_run() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    write(
+        r,
+        "package.json",
+        r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+    );
+    write(
+        r,
+        "packages/math/package.json",
+        r#"{"name":"math","version":"1.0.0","scripts":{"test":"node ./node_modules/.bin/jest"},"devDependencies":{"jest":"29.7.0"}}"#,
+    );
+    write(
+        r,
+        "packages/math/jest.config.js",
+        "module.exports = { testMatch: ['<rootDir>/test/**/*.test.js'] };\n",
+    );
+    let mul = "packages/math/test/mul.test.js";
+    write(r, mul, B_TEST);
+    let o = Command::new(support::harness())
+        .args([
+            "affected",
+            "--tests",
+            "all",
+            "--format",
+            "selection",
+            "--changed",
+            mul,
+        ])
+        .current_dir(r)
+        .output()
+        .expect("run the harness");
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let doc: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let math = doc["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "math")
+        .unwrap();
+    let selected = math["selected"].as_array().unwrap();
+    assert_eq!(selected.len(), 1, "{math}");
+    assert_eq!(selected[0]["path"], mul);
+    assert_eq!(selected[0]["frameworks"], serde_json::json!(["jest"]));
+    assert!(math["tasks"][0]["unmapped"].is_null(), "{math}");
+}
+
+#[test]
+fn a_file_name_that_starts_outside_ascii_does_not_crash() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    write(r, "package.json", r#"{"name":"r","version":"1.0.0"}"#);
+    write(r, "jest.config.js", "module.exports = {};\n");
+    write(r, "src/é.js", "module.exports = { v: 1 };\n");
+    write(
+        r,
+        "test/e.test.js",
+        "const p = require('../src/é');\ntest('p', () => { expect(p.v).toBe(1); });\n",
+    );
+    assert_eq!(affected(r, "jest", &["src/é.js"]), ["test/e.test.js"]);
+}
+
+/// `require("../src/q?")` loads `q?.js` in Node's CommonJS loader.
+#[cfg(unix)]
+#[test]
+#[ignore = "known gap: a `?` in a CommonJS specifier is read as a query, so an edit of `q?.js` \
+            does not select the test that requires it"]
+fn a_file_name_with_a_question_mark_is_followed() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    write(r, "package.json", r#"{"name":"r","version":"1.0.0"}"#);
+    write(r, "jest.config.js", "module.exports = {};\n");
+    write(r, "src/q?.js", "module.exports = { v: 1 };\n");
+    write(
+        r,
+        "test/q.test.js",
+        "const p = require('../src/q?');\ntest('p', () => { expect(p.v).toBe(1); });\n",
+    );
+    assert_eq!(affected(r, "jest", &["src/q?.js"]), ["test/q.test.js"]);
+}
