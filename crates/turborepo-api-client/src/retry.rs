@@ -1328,6 +1328,41 @@ mod test {
         }
     }
 
+    async fn spawn_stalled_server() -> (
+        String,
+        tokio::sync::mpsc::UnboundedReceiver<()>,
+        tokio::sync::mpsc::UnboundedReceiver<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (accepted_tx, accepted_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (closed_tx, closed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let accepted_tx = accepted_tx.clone();
+                let closed_tx = closed_tx.clone();
+                tokio::spawn(async move {
+                    let mut buffer = [0; 1024];
+                    let bytes_read = stream.read(&mut buffer).await.unwrap();
+                    assert!(bytes_read > 0, "expected HTTP request bytes");
+                    let _ = accepted_tx.send(());
+                    // Keep the socket open without replying until the client
+                    // drops it on timeout.
+                    loop {
+                        match stream.read(&mut buffer).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                    }
+                    let _ = closed_tx.send(());
+                });
+            }
+        });
+        (url, accepted_rx, closed_rx, server)
+    }
+
     #[tokio::test(start_paused = true)]
     async fn handles_too_many_failures() {
         // Keep the runtime runnable so paused time advances only when driven,
@@ -1340,22 +1375,7 @@ mod test {
             }
         });
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let (accepted_tx, mut accepted_rx) = tokio::sync::mpsc::unbounded_channel();
-        let server = tokio::spawn(async move {
-            let mut held_streams = Vec::new();
-            loop {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut buffer = [0; 1024];
-                let bytes_read = stream.read(&mut buffer).await.unwrap();
-                assert!(bytes_read > 0, "expected HTTP request bytes");
-                accepted_tx.send(()).unwrap();
-                // Keep the socket open without replying so reqwest hits its timeout.
-                held_streams.push(stream);
-            }
-        });
-
+        let (url, mut accepted_rx, mut closed_rx, server) = spawn_stalled_server().await;
         let request_timeout = Duration::from_secs(1);
         let client = reqwest::Client::builder()
             .timeout(request_timeout)
@@ -1364,52 +1384,18 @@ mod test {
         let start = Instant::now();
         let req = tokio::spawn(make_request(client.get(&url), RetryStrategy::Timeout, None));
 
-        let step = Duration::from_millis(200);
         for attempt in 0..RETRY_MAX {
-            // Wait until the loopback server receives this attempt's HTTP request.
-            if attempt == 0 {
-                accepted_rx.recv().await.unwrap();
-            } else {
-                let mut received = false;
-                for _ in 0..50 {
-                    if accepted_rx.try_recv().is_ok() {
-                        received = true;
-                        break;
-                    }
-                    tokio::time::advance(step).await;
-                    for _ in 0..16 {
-                        tokio::task::yield_now().await;
-                    }
-                }
-                assert!(
-                    received,
-                    "loopback server did not receive attempt {}",
-                    attempt + 1
-                );
-            }
-            // Drive virtual time past the request timeout so reqwest fails the attempt.
-            for _ in 0..6 {
-                tokio::time::advance(step).await;
-                for _ in 0..8 {
-                    tokio::task::yield_now().await;
-                }
-            }
-        }
-
-        // Advance past the final backoff sleep until make_request completes.
-        for _ in 0..30 {
-            if req.is_finished() {
-                break;
-            }
-            tokio::time::advance(step).await;
-            for _ in 0..8 {
+            accepted_rx.recv().await.unwrap();
+            tokio::time::advance(request_timeout + Duration::from_millis(1)).await;
+            closed_rx.recv().await.unwrap();
+            for _ in 0..16 {
                 tokio::task::yield_now().await;
             }
+            tokio::time::advance(Duration::from_millis(
+                EXPECTED_BACKOFF_MS[attempt as usize] + 1,
+            ))
+            .await;
         }
-        assert!(
-            req.is_finished(),
-            "make_request did not finish within budget"
-        );
 
         match req.await.unwrap() {
             Err(Error::TooManyFailures(err)) => {
@@ -1436,36 +1422,52 @@ mod test {
         let url = format!("http://{}", listener.local_addr().unwrap());
         drop(listener);
 
+        // Windows retries TCP SYN on refused loopback ports for ~1-2s before
+        // returning WSAECONNREFUSED; a shorter connect_timeout fires first and
+        // marks the error as both a connect error and a timeout.
         let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_millis(50))
+            .connect_timeout(Duration::from_secs(10))
             .build()
             .unwrap();
 
         let err = client.get(url).send().await.unwrap_err();
+        assert!(
+            err.is_connect() && !err.is_timeout(),
+            "expected connection refused error, got {err}"
+        );
         assert!(RetryStrategy::Connection.should_retry(&err));
         assert!(!RetryStrategy::Timeout.should_retry(&err));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn handles_connection_timeout_retries() {
+        // Keep the runtime runnable so paused time advances only when driven,
+        // preventing timers from firing while loopback TCP I/O is pending.
+        let keep_running = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let keep_running_task = keep_running.clone();
+        let keepalive = tokio::spawn(async move {
+            while keep_running_task.load(std::sync::atomic::Ordering::Relaxed) {
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let (url, mut accepted_rx, mut closed_rx, server) = spawn_stalled_server().await;
+        let request_timeout = Duration::from_secs(1);
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_millis(20))
-            .connect_timeout(Duration::from_millis(10))
+            .timeout(request_timeout)
             .build()
             .unwrap();
+        let req = tokio::spawn(make_request(
+            client.get(&url),
+            RetryStrategy::Connection,
+            None,
+        ));
 
-        let mock = httpmock::MockServer::start_async().await;
-        let req = mock
-            .mock_async(|when, then| {
-                when.method(httpmock::Method::GET);
-                then.delay(Duration::from_secs(100));
-            })
-            .await;
+        accepted_rx.recv().await.unwrap();
+        tokio::time::advance(request_timeout + Duration::from_millis(1)).await;
+        closed_rx.recv().await.unwrap();
 
-        let request_builder = client.get(mock.url("/"));
-        let result = make_request(request_builder, RetryStrategy::Connection, None).await;
-
-        match result {
+        match req.await.unwrap() {
             Err(Error::ReqwestError(err)) => {
                 assert!(err.is_timeout(), "expected timeout error, got {err}");
                 assert!(RetryStrategy::Timeout.should_retry(&err));
@@ -1473,7 +1475,14 @@ mod test {
             }
             other => panic!("expected immediate ReqwestError, got {other:?}"),
         }
-        req.assert_calls_async(1).await;
+        assert!(
+            accepted_rx.try_recv().is_err(),
+            "expected exactly one attempt without retry"
+        );
+
+        server.abort();
+        keep_running.store(false, std::sync::atomic::Ordering::Relaxed);
+        keepalive.await.unwrap();
     }
 
     #[derive(Clone, Debug)]
