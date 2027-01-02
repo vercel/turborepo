@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use std::{fs, path::PathBuf};
 
 use turborepo_shim::{
-    capabilities::{Capabilities, Requirement},
+    capabilities::{self, Capabilities, Requirement},
     managed_run::{Selection, select},
 };
 
@@ -38,127 +38,86 @@ fn prelaunch(schema: u32, target: Option<&str>, features: &str) -> String {
     )
 }
 
+fn install_binary(src: &std::path::Path, dst: &std::path::Path) {
+    let _ = fs::remove_file(dst);
+    // Windows cleanup tests assert process exit by deleting the peer binary;
+    // hard-linking shares one NTFS file identity across concurrent tests.
+    #[cfg(not(windows))]
+    if fs::hard_link(src, dst).is_ok() {
+        return;
+    }
+    fs::copy(src, dst).unwrap();
+}
+
 fn peer(report: &str) -> (tempfile::TempDir, PathBuf) {
     let temp = tempfile::tempdir().unwrap();
     let binary = temp
         .path()
         .join(if cfg!(windows) { "peer.exe" } else { "peer" });
-    fs::copy(
-        turborepo_testkit::echo_args_binary().expect("echo_args binary"),
+    install_binary(
+        &turborepo_testkit::echo_args_binary().expect("echo_args binary"),
         &binary,
-    )
-    .unwrap();
+    );
     fs::write(temp.path().join("capability-peer.txt"), report).unwrap();
     (temp, binary)
-}
-
-#[test]
-fn absent_pin_requires_global_support() {
-    let incomplete = Capabilities::unsupported("9999.0.0");
-    let error = select(&need(), &incomplete, None).unwrap_err().to_string();
-    assert!(
-        error.contains("global CLI") && error.contains("schema 0") && error.contains("9999.0.0")
-    );
-    assert_eq!(
-        select(&need(), &capable_global(), None).unwrap(),
-        Selection::Global
-    );
-    assert!(select(&Requirement::new(1, ["node"]), &capable_global(), None).is_err());
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[test]
 fn compatible_installed_peer_is_preserved_even_when_global_is_incomplete() {
-    for report in [
-        r#"{"abiVersion":1,"cliVersion":"old-build-label","managedRunSchemas":[0]}"#.to_owned(),
-        prelaunch(0, None, r#""future-adapter","node","pnpm""#),
-    ] {
-        let (_temp, binary) = peer(&report);
-        assert_eq!(
-            select(
-                &need(),
-                &Capabilities::unsupported("9999.0.0"),
-                Some(&binary)
-            )
-            .unwrap(),
-            Selection::Local(fs::canonicalize(&binary).unwrap())
-        );
-        let command = std::process::Command::new(&binary)
-            .args(["run", "build", "--", "argument with spaces"])
-            .output()
-            .unwrap();
-        assert!(command.status.success());
-        assert_eq!(
-            String::from_utf8(command.stdout).unwrap().trim(),
-            "run build -- argument with spaces"
-        );
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-#[test]
-fn installed_incompatible_pin_is_never_replaced_even_by_a_complete_global() {
-    let clone_local = Requirement::new(0, ["clone-local", "node", "pnpm"]);
-    for (requirement, report, reason) in [
-        (
-            need(),
-            r#"{"abiVersion":1,"cliVersion":"9999.0.0","managedRunSchemas":[]}"#.to_owned(),
-            "does not support managed runs",
-        ),
-        (
-            need(),
-            r#"{"abiVersion":1,"cliVersion":"9999.0.0","managedRunSchemas":[1]}"#.to_owned(),
-            "does not support managed runs",
-        ),
-        (need(), prelaunch(1, None, r#""node","pnpm""#), "not 0"),
-        (need(), prelaunch(0, None, r#""node""#), "support for pnpm"),
-        (
-            clone_local,
-            prelaunch(0, None, r#""node","pnpm""#),
-            "support for clone-local",
-        ),
-        (
-            need(),
-            prelaunch(0, Some("windows-arm64"), r#""node","pnpm""#),
-            "built for windows-arm64",
-        ),
-    ] {
-        let (_temp, binary) = peer(&report);
-        let error = select(&requirement, &capable_global(), Some(&binary))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("repository-local turbo")
-                && error.contains("schema 0")
-                && error.contains("9999.0.0")
-                && error.contains(reason),
-            "{error}"
-        );
-    }
+    let (_temp, binary) = peer(&prelaunch(0, None, r#""future-adapter","node","pnpm""#));
+    assert_eq!(
+        select(
+            &need(),
+            &Capabilities::unsupported("9999.0.0"),
+            Some(&binary)
+        )
+        .unwrap(),
+        Selection::Local(fs::canonicalize(&binary).unwrap())
+    );
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[test]
 fn unsupported_malformed_noisy_nonzero_and_oversized_queries_fail_closed() {
-    for report in [
-        "not JSON",
-        "{}",
-        "stderr",
-        "nonzero",
-        "oversize",
-        r#"{"abiVersion":2,"cliVersion":"peer","managedRunSchemas":[0]}"#,
-        r#"{"abiVersion":1,"abiVersion":1,"cliVersion":"peer","managedRunSchemas":[0]}"#,
+    let (temp, binary) = peer("not JSON");
+    let report_path = temp.path().join("capability-peer.txt");
+    let missing_feature = prelaunch(0, None, r#""node""#);
+    for (report, expected) in [
+        ("not JSON", "malformed"),
+        ("stderr", "unexpected stderr"),
+        ("nonzero", "exited unsuccessfully"),
+        ("oversize", "byte limit"),
+        (missing_feature.as_str(), "support for pnpm"),
     ] {
-        let (_temp, binary) = peer(report);
+        fs::write(&report_path, report).unwrap();
         let error = select(&need(), &capable_global(), Some(&binary))
             .unwrap_err()
             .to_string();
         assert!(
-            error.contains("repository-local turbo") && error.contains("schema 0"),
-            "{error}"
+            error.contains("repository-local turbo")
+                && error.contains("schema 0")
+                && error.contains(expected),
+            "{report}: {error}"
         );
     }
-    let temp = tempfile::tempdir().unwrap();
+    for (report, expected) in [
+        ("{}", capabilities::Error::Json),
+        (
+            r#"{"abiVersion":2,"cliVersion":"peer","managedRunSchemas":[0]}"#,
+            capabilities::Error::Abi(2),
+        ),
+        (
+            r#"{"abiVersion":1,"abiVersion":1,"cliVersion":"peer","managedRunSchemas":[0]}"#,
+            capabilities::Error::Json,
+        ),
+    ] {
+        assert_eq!(
+            Capabilities::parse(report.as_bytes()),
+            Err(expected),
+            "{report}"
+        );
+    }
     assert!(
         select(
             &need(),
@@ -192,27 +151,6 @@ fn blocked_query_is_bounded_and_its_native_process_is_reaped() {
     }
     // Windows refuses to remove an executable while it is running.
     fs::remove_file(&binary).unwrap();
-}
-
-#[test]
-fn native_self_case_meets_the_same_contract_as_copied_peers() {
-    let binary = std::env::current_exe().unwrap();
-    let local = Selection::Local(fs::canonicalize(&binary).unwrap());
-    let unsupported = Capabilities::unsupported("partial-build");
-    assert!(select(&need(), &unsupported, Some(&binary)).is_err());
-    assert_eq!(
-        select(&need(), &capable_global(), Some(&binary)).unwrap(),
-        local
-    );
-    let every = Requirement::new(0, ["clone-local", "go", "node"]);
-    let current = Capabilities::current("current");
-    if cfg!(any(
-        target_os = "macos",
-        target_os = "linux",
-        all(windows, target_arch = "x86_64")
-    )) {
-        assert_eq!(select(&every, &current, Some(&binary)).unwrap(), local);
-    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]

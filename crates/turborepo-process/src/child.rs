@@ -51,6 +51,11 @@ pub(crate) use self::{
     },
     shutdown::ShutdownStyle,
 };
+#[cfg(test)]
+pub(crate) use self::{
+    handle::PROCESS_TREE_DRAIN_POLL_INTERVAL,
+    state::{LifecycleHandle, PtyResizer, WaitOutcome},
+};
 use super::{Command, PtySize};
 
 /// A child process that can be interacted with asynchronously.
@@ -149,8 +154,37 @@ impl Child {
 
         let pid = child.pid();
 
-        let (command_tx, command_rx) = ChildCommandChannel::new();
+        Ok(Self::from_lifecycle_parts(
+            pid,
+            #[cfg(unix)]
+            target_identity,
+            #[cfg(windows)]
+            root_identity,
+            stdin,
+            output,
+            label,
+            shutdown_style,
+            child,
+            controller,
+            #[cfg(test)]
+            pty_test_guard,
+        ))
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn from_lifecycle_parts<H: state::LifecycleHandle, R: state::PtyResizer>(
+        pid: Option<u32>,
+        #[cfg(unix)] target_identity: Option<TargetIdentity>,
+        #[cfg(windows)] root_identity: Option<Arc<super::job_object::ProcessIdentity>>,
+        stdin: Option<ChildInput>,
+        output: Option<ChildOutput>,
+        label: String,
+        shutdown_style: ShutdownStyle,
+        child: H,
+        controller: Option<R>,
+        #[cfg(test)] pty_test_guard: Option<Arc<PtyTestGuard>>,
+    ) -> Self {
+        let (command_tx, command_rx) = ChildCommandChannel::new();
         let (exit_tx, exit_rx) = watch::channel(None);
 
         let _task = tokio::spawn(run_child_lifecycle(
@@ -161,7 +195,7 @@ impl Child {
             controller,
         ));
 
-        Ok(Self {
+        Self {
             pid,
             #[cfg(unix)]
             target_identity,
@@ -176,7 +210,36 @@ impl Child {
             closing: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             _pty_test_guard: pty_test_guard,
-        })
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_test_handle<H: state::LifecycleHandle, R: state::PtyResizer>(
+        label: impl Into<String>,
+        shutdown_style: ShutdownStyle,
+        handle: H,
+        controller: Option<R>,
+    ) -> Self {
+        let pid = handle.pid();
+        Self::from_lifecycle_parts(
+            pid,
+            #[cfg(unix)]
+            None,
+            #[cfg(windows)]
+            None,
+            None,
+            None,
+            label.into(),
+            shutdown_style,
+            handle,
+            controller,
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exit_receiver(&self) -> watch::Receiver<Option<ChildExit>> {
+        self.exit_channel.clone()
     }
 
     /// Wait for the `Child` to exit, returning the exit code.
