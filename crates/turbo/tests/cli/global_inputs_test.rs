@@ -322,7 +322,7 @@ fn test_global_input_exclusion_keeps_root_dependency_affectedness() {
 }
 
 #[test]
-fn test_git_range_filter_keeps_global_inputs_without_filter_using_tasks() {
+fn test_affected_using_task_inputs_without_filter_using_tasks() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_fixture(
         tempdir.path(),
@@ -359,36 +359,6 @@ fn test_git_range_filter_keeps_global_inputs_without_filter_using_tasks() {
         filtered.contains("app-a#build") && filtered.contains("app-b#build"),
         "Git-range filtering stays package-level, so app-b#build remains affected by config.txt: \
          {filtered:?}"
-    );
-}
-
-#[test]
-fn test_affected_using_task_inputs_alone_applies_exclusions() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup_fixture(
-        tempdir.path(),
-        r#"{
-  "futureFlags": {
-    "globalConfiguration": true,
-    "affectedUsingTaskInputs": true
-  },
-  "global": {
-    "inputs": ["config.txt"]
-  },
-  "tasks": {
-    "build": {
-      "outputs": []
-    }
-  }
-}"#,
-    );
-    let base = head_sha(tempdir.path());
-
-    fs::write(tempdir.path().join("config.txt"), "changed value").unwrap();
-    git(tempdir.path(), &["add", "."]);
-    git(
-        tempdir.path(),
-        &["commit", "-m", "change global input", "--quiet"],
     );
 
     let affected = dry_run_task_ids(
