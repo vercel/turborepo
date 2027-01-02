@@ -8094,6 +8094,7 @@ name = "turborepo-query-api"
 version = "0.1.0"
 dependencies = [
  "miette",
+ "proptest",
  "serde_json",
  "thiserror 2.0.18",
  "turbopath",
@@ -8776,6 +8777,7 @@ dependencies = [
 name = "turborepo-task-id"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "schemars",
  "serde",
  "serde_json",
