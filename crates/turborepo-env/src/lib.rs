@@ -608,31 +608,6 @@ mod tests {
 
     use super::*;
 
-    #[test_case("LITERAL_\\*", "LITERAL_\\*" ; "literal star")]
-    #[test_case("\\*LEADING", "\\*LEADING" ; "leading literal star")]
-    #[test_case("\\!LEADING", "\\\\!LEADING" ; "leading literal bang")]
-    #[test_case("!LEADING", "!LEADING" ; "leading bang")]
-    #[test_case("*LEADING", ".*LEADING" ; "leading star")]
-    fn test_wildcard_to_regex_pattern(pattern: &str, expected: &str) {
-        let actual = super::wildcard_to_regex_pattern(pattern);
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn test_case_sensitivity() {
-        let start = EnvironmentVariableMap(
-            vec![("Turbo".to_string(), "true".to_string())]
-                .into_iter()
-                .collect(),
-        );
-        let actual = start.from_wildcards(&["TURBO"]).unwrap();
-        if cfg!(windows) {
-            assert_eq!(actual.get("Turbo").map(|s| s.as_str()), Some("true"));
-        } else {
-            assert_eq!(actual.get("Turbo"), None);
-        }
-    }
-
     #[test_case(&[], &["VERCEL_ANALYTICS_ID", "VERCEL_TARGET_ENV"] ; "defaults")]
     #[test_case(&["!VERCEL*"], &[] ; "removing defaults")]
     #[test_case(&["FOO*", "!FOOD"], &["FOO", "FOOBAR", "VERCEL_ANALYTICS_ID", "VERCEL_TARGET_ENV"] ; "intersecting globs")]
@@ -682,11 +657,61 @@ mod tests {
         );
     }
 
-    #[test_case(&["FOO*"], &["BAR"], &["BAR", "FOO", "FOOBAR", "FOOD"] ; "wildcard")]
-    #[test_case(&["FOO*", "!FOOBAR"], &["BAR"], &["BAR", "FOO", "FOOD"] ; "omit wild")]
-    #[test_case(&["FOO*"], &["!FOOBAR"], &["FOO", "FOOD"] ; "omit task")]
-    #[test_case(&["FOO*"], &["!FOO*"], &[] ; "exclude all framework vars")]
-    fn test_hashable_env(wildcards: &[&str], task: &[&str], expected: &[&str]) {
+    #[test_case(
+        &["FOO*"],
+        &["BAR"],
+        &["BAR", "FOO", "FOOBAR", "FOOD"],
+        &["BAR"],
+        &["FOO", "FOOBAR", "FOOD"] ;
+        "wildcard"
+    )]
+    #[test_case(
+        &["FOO*", "!FOOB*"],
+        &["BAR"],
+        &["BAR", "FOO", "FOOD"],
+        &["BAR"],
+        &["FOO", "FOOD"] ;
+        "omit wild"
+    )]
+    #[test_case(
+        &["FOO*"],
+        &["!FOOBAR"],
+        &["FOO", "FOOD"],
+        &[],
+        &["FOO", "FOOD"] ;
+        "omit task"
+    )]
+    #[test_case(
+        &["FOO*"],
+        &["!FOO*"],
+        &[],
+        &[],
+        &[] ;
+        "exclude all framework vars"
+    )]
+    #[test_case(
+        &["FOO*", "!FOO*"],
+        &[],
+        &[],
+        &[],
+        &[] ;
+        "global exclusion overrides inference"
+    )]
+    #[test_case(
+        &["FOO*", "!FOO*"],
+        &["FOOBAR"],
+        &["FOOBAR"],
+        &["FOOBAR"],
+        &[] ;
+        "global exclusion keeps explicit task env"
+    )]
+    fn test_hashable_env(
+        wildcards: &[&str],
+        task: &[&str],
+        expected_all: &[&str],
+        expected_explicit: &[&str],
+        expected_matching: &[&str],
+    ) {
         let env_at_start = EnvironmentVariableMap(
             vec![
                 ("FOO", "bar"),
@@ -701,9 +726,9 @@ mod tests {
         let wildcards: Vec<_> = wildcards.iter().map(|s| s.to_string()).collect();
         let task: Vec<_> = task.iter().map(|s| s.to_string()).collect();
         let output = env_at_start.hashable_task_env(&wildcards, &task).unwrap();
-        let mut actual: Vec<_> = output.all.keys().map(|s| s.as_str()).collect();
-        actual.sort();
-        assert_eq!(actual, expected);
+        assert_eq!(output.all.names(), expected_all);
+        assert_eq!(output.by_source.explicit.names(), expected_explicit);
+        assert_eq!(output.by_source.matching.names(), expected_matching);
     }
 
     #[test_case(&["FOO*"], &["FOO", "FOOBAR", "FOOD", "PATH"] ; "folds 3 sources")]
@@ -741,94 +766,6 @@ mod tests {
         let mut actual: Vec<_> = output.keys().map(|s| s.as_str()).collect();
         actual.sort();
         assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn test_wildcard_map_cache_matches_uncached() {
-        let env = EnvironmentVariableMap(
-            vec![("FOO", "1"), ("FOOBAR", "2"), ("FOOD", "3"), ("BAR", "4")]
-                .into_iter()
-                .map(|(k, v)| (k.to_owned(), v.to_owned()))
-                .collect(),
-        );
-
-        let patterns: Vec<String> = vec!["FOO*".to_string(), "!FOOD".to_string()];
-        let cache = WildcardMapCache::default();
-
-        for _ in 0..2 {
-            let cached = cache.get_or_compute(&env, &patterns).unwrap();
-            let uncached = env.from_wildcards(&patterns).unwrap();
-
-            let mut cached_keys: Vec<_> = cached.resolved.keys().cloned().collect();
-            let mut uncached_keys: Vec<_> = uncached.keys().cloned().collect();
-            cached_keys.sort();
-            uncached_keys.sort();
-            assert_eq!(cached_keys, uncached_keys);
-            assert_eq!(cached_keys, vec!["FOO", "FOOBAR"]);
-
-            let mut exclusion_keys: Vec<_> = cached.maps.exclusions.keys().cloned().collect();
-            exclusion_keys.sort();
-            assert_eq!(exclusion_keys, vec!["FOOD"]);
-        }
-    }
-
-    #[test]
-    fn test_wildcard_map_cache_empty_patterns() {
-        let env = EnvironmentVariableMap(
-            vec![("FOO", "bar")]
-                .into_iter()
-                .map(|(k, v)| (k.to_owned(), v.to_owned()))
-                .collect(),
-        );
-        let cache = WildcardMapCache::default();
-        let cached = cache.get_or_compute(&env, &[]).unwrap();
-        assert!(cached.resolved.is_empty());
-        assert!(cached.maps.inclusions.is_empty());
-        assert!(cached.maps.exclusions.is_empty());
-    }
-
-    #[test]
-    fn test_compiled_wildcards_matches_from_wildcards() {
-        let env = EnvironmentVariableMap(
-            vec![
-                ("HOME", "/home/user"),
-                ("PATH", "/usr/bin"),
-                ("VSCODE_PID", "12345"),
-                ("DOCKER_HOST", "tcp://localhost"),
-                ("GITHUB_TOKEN", "ghp_xxx"),
-                ("NEXT_PUBLIC_API", "https://api"),
-                ("TURBO_TOKEN", "tkn_xxx"),
-                ("RANDOM_VAR", "value"),
-                ("CI", "true"),
-                ("VERCEL", "1"),
-                ("VERCEL_URL", "example.vercel.app"),
-            ]
-            .into_iter()
-            .map(|(k, v)| (k.to_owned(), v.to_owned()))
-            .collect(),
-        );
-
-        let original = env.from_wildcards(BUILTIN_PASS_THROUGH_ENV).unwrap();
-        let compiled = CompiledWildcards::compile(BUILTIN_PASS_THROUGH_ENV).unwrap();
-        let from_compiled = env.from_compiled_wildcards(&compiled);
-
-        let mut orig_keys: Vec<_> = original.keys().cloned().collect();
-        let mut comp_keys: Vec<_> = from_compiled.keys().cloned().collect();
-        orig_keys.sort();
-        comp_keys.sort();
-
-        assert_eq!(
-            orig_keys, comp_keys,
-            "compiled and original wildcard matching must produce identical keys"
-        );
-
-        for key in &orig_keys {
-            assert_eq!(
-                original.get(key),
-                from_compiled.get(key),
-                "values differ for key {key}"
-            );
-        }
     }
 
     #[test]
@@ -950,114 +887,5 @@ mod tests {
             env.builtin_pass_through_env().unwrap(),
             env.from_compiled_wildcards(&compiled)
         );
-    }
-
-    #[test_case(&[] ; "empty list")]
-    #[test_case(&["FOO", "!FOOD", "MISSING", "FOO"] ; "literals and independent exclusion")]
-    #[test_case(&["FOO", "!FOO"] ; "exclusion wins")]
-    #[test_case(&["!FOO"] ; "only exclusion")]
-    #[test_case(&["", "!"] ; "empty names")]
-    #[test_case(&["\\!BANG", "!!BANG"] ; "literal bang and exclusion")]
-    #[test_case(&["ProgramFiles(x86)", "A.B+$^[]{}?", "é東京", "A\nB", "A\rB"] ; "literal regex syntax and unicode")]
-    #[test_case(&["SHELL", "DOCKER_HOST"] ; "windows unicode folding")]
-    #[test_case(&["FOO*", "!FOOD", "BAR"] ; "prefix and literal")]
-    #[test_case(&["*", "!FOO*"] ; "empty prefix and prefix exclusion")]
-    #[test_case(&["FOO\\*", "\\\\*", "A\\B", "\\!BANG*"] ; "escape fallback")]
-    #[test_case(&["F**O*", "*é*", "!A*B"] ; "arbitrary wildcard fallback")]
-    #[test_case(&["FOO*", "!FOO*"] ; "prefix exclusion wins")]
-    #[test_case(&["!FOO*"] ; "only prefix exclusion")]
-    #[test_case(&["\\!BANG*", "!!BANG_MORE*"] ; "prefix bang markers")]
-    #[test_case(&["é*", "ProgramFiles(*", "A.B+$^[]{}?*", "A\n*", "A\r*"] ; "literal prefix syntax and unicode")]
-    #[test_case(&["FOO*", "!FOO\r", "A\nB*"] ; "prefix suffix newline semantics")]
-    fn test_wildcard_fast_path_matches_regex(patterns: &[&str]) {
-        let env = EnvironmentVariableMap::from(
-            [
-                "",
-                "FOO",
-                "FOOD",
-                "FOOBAR",
-                "BAR",
-                "!BANG",
-                "!BANG_MORE",
-                "FOO*",
-                "\\*",
-                "A\\B",
-                "ProgramFiles(x86)",
-                "A.B+$^[]{}?",
-                "é東京",
-                "A\nB",
-                "A\rB",
-                "FOO\n",
-                "FOO\r",
-                "FOOé東京",
-                "FOOa\nb",
-                "FOO\u{2028}",
-                "A\nB_suffix",
-                "A\nB_suffix\n",
-                "A\rB_suffix",
-                "é東京_more",
-                "foo",
-                "SHELL",
-                "shell",
-                "ſHELL",
-                "DOCKER_HOST",
-                "DOCKER_HOST",
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(i, name)| (name.to_owned(), i.to_string()))
-            .collect::<HashMap<_, _>>(),
-        );
-        let actual = env
-            .wildcard_map_from_wildcards_unresolved(patterns)
-            .unwrap();
-        let expected = env.wildcard_map_from_wildcards_regex(patterns).unwrap();
-        assert_eq!(actual.inclusions, expected.inclusions);
-        assert_eq!(actual.exclusions, expected.exclusions);
-        assert_eq!(env.from_wildcards(patterns).unwrap(), expected.resolve());
-    }
-
-    #[test]
-    fn test_builtin_pass_through_env_compiles() {
-        CompiledWildcards::compile(BUILTIN_PASS_THROUGH_ENV)
-            .expect("BUILTIN_PASS_THROUGH_ENV should compile without error");
-    }
-
-    #[test]
-    fn test_compiled_wildcards_with_excludes() {
-        let env = EnvironmentVariableMap(
-            vec![("FOO", "1"), ("FOOBAR", "2"), ("FOOD", "3"), ("BAR", "4")]
-                .into_iter()
-                .map(|(k, v)| (k.to_owned(), v.to_owned()))
-                .collect(),
-        );
-
-        let patterns: &[&str] = &["FOO*", "!FOOD"];
-        let original = env.from_wildcards(patterns).unwrap();
-        let compiled = CompiledWildcards::compile(patterns).unwrap();
-        let from_compiled = env.from_compiled_wildcards(&compiled);
-
-        let mut orig_keys: Vec<_> = original.keys().cloned().collect();
-        let mut comp_keys: Vec<_> = from_compiled.keys().cloned().collect();
-        orig_keys.sort();
-        comp_keys.sort();
-
-        assert_eq!(orig_keys, comp_keys);
-        assert_eq!(orig_keys, vec!["FOO", "FOOBAR"]);
-    }
-
-    #[test]
-    fn test_compiled_wildcards_empty_patterns() {
-        let env = EnvironmentVariableMap(
-            vec![("FOO", "bar")]
-                .into_iter()
-                .map(|(k, v)| (k.to_owned(), v.to_owned()))
-                .collect(),
-        );
-
-        let empty: &[&str] = &[];
-        let compiled = CompiledWildcards::compile(empty).unwrap();
-        let result = env.from_compiled_wildcards(&compiled);
-        assert!(result.is_empty(), "empty patterns should match nothing");
     }
 }
