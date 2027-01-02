@@ -524,8 +524,10 @@ struct EquivalenceHarness {
 impl EquivalenceHarness {
     async fn new(mode: RepoMode) -> Self {
         let temp_dir = TempDir::new().unwrap();
-        let canonical = fs::canonicalize(temp_dir.path()).unwrap();
-        let repo_root = AbsoluteSystemPathBuf::try_from(canonical).unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(temp_dir.path())
+            .unwrap()
+            .to_realpath()
+            .unwrap();
 
         write_rel(
             &repo_root,
@@ -1539,8 +1541,10 @@ async fn regression_removed_and_excluded_workspaces_return_unknown_package() {
 #[tokio::test]
 async fn regression_pnpm_workspace_manifest_changes() {
     let temp_dir = TempDir::new().unwrap();
-    let canonical = fs::canonicalize(temp_dir.path()).unwrap();
-    let repo_root = AbsoluteSystemPathBuf::try_from(canonical).unwrap();
+    let repo_root = AbsoluteSystemPathBuf::try_from(temp_dir.path())
+        .unwrap()
+        .to_realpath()
+        .unwrap();
 
     write_rel(
         &repo_root,

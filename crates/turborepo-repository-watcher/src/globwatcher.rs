@@ -253,6 +253,338 @@ pub(crate) fn event_may_be_directory(kind: EventKind, path: &std::path::Path) ->
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiskEntryKind {
+    File,
+    Directory,
+    Missing,
+}
+
+fn disk_entry_kind(path: &std::path::Path) -> DiskEntryKind {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let file_type = meta.file_type();
+            if file_type.is_dir() {
+                DiskEntryKind::Directory
+            } else if file_type.is_file() {
+                DiskEntryKind::File
+            } else if file_type.is_symlink() {
+                match std::fs::metadata(path) {
+                    Ok(target) if target.is_dir() => DiskEntryKind::Directory,
+                    Ok(_) => DiskEntryKind::File,
+                    Err(_) => DiskEntryKind::Missing,
+                }
+            } else {
+                DiskEntryKind::File
+            }
+        }
+        Err(_) => DiskEntryKind::Missing,
+    }
+}
+
+fn event_disk_entry_kind(kind: EventKind, path: &std::path::Path) -> DiskEntryKind {
+    match kind {
+        EventKind::Create(CreateKind::File)
+        | EventKind::Remove(RemoveKind::File)
+        | EventKind::Modify(ModifyKind::Data(_)) => DiskEntryKind::File,
+        EventKind::Create(CreateKind::Folder) => DiskEntryKind::Directory,
+        _ => disk_entry_kind(path),
+    }
+}
+
+fn path_matches_prefix(path: &str, prefix: &std::path::Path) -> bool {
+    let mut path_parts = path.split('/').filter(|part| !part.is_empty());
+    for component in prefix.components() {
+        let std::path::Component::Normal(component) = component else {
+            continue;
+        };
+        let Some(part) = path_parts.next() else {
+            return false;
+        };
+        if component.to_str() != Some(part) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_under_physical_prefix_str(path: &str, physical_prefixes: &HashMap<PathBuf, usize>) -> bool {
+    physical_prefixes
+        .keys()
+        .any(|prefix| path_matches_prefix(path, prefix))
+}
+
+#[derive(Default)]
+struct KnownDirectories {
+    paths: HashSet<String>,
+}
+
+impl KnownDirectories {
+    fn contains(&self, path: &RelativeUnixPath) -> bool {
+        self.paths.contains(path.as_str())
+    }
+
+    fn contains_str(&self, path: &str) -> bool {
+        self.paths.contains(path)
+    }
+
+    fn insert_str(&mut self, path: &str) {
+        let mut current = path;
+        while !current.is_empty() {
+            if !self.paths.insert(current.to_owned()) {
+                break;
+            }
+            match current.rsplit_once('/') {
+                Some((parent, _)) => current = parent,
+                None => break,
+            }
+        }
+    }
+
+    fn insert(&mut self, path: &RelativeUnixPath) {
+        self.insert_str(path.as_str());
+    }
+
+    fn insert_ancestors(&mut self, path: &RelativeUnixPath) {
+        if let Some((parent, _)) = path.as_str().rsplit_once('/') {
+            self.insert_str(parent);
+        }
+    }
+
+    fn extend(&mut self, paths: impl IntoIterator<Item = String>) {
+        self.paths.extend(paths);
+    }
+
+    fn remove_subtree(&mut self, path: &RelativeUnixPath) {
+        let target = path.as_str();
+        if target.is_empty() {
+            return;
+        }
+        self.paths.remove(target);
+        let prefix = format!("{target}/");
+        self.paths.retain(|entry| !entry.starts_with(&prefix));
+    }
+
+    fn prune_unwatched(&mut self, physical_prefixes: &HashMap<PathBuf, usize>) {
+        if physical_prefixes.is_empty() {
+            self.paths.clear();
+            return;
+        }
+        if physical_prefixes
+            .keys()
+            .any(|prefix| prefix.as_os_str().is_empty())
+        {
+            return;
+        }
+        self.paths
+            .retain(|entry| is_under_physical_prefix_str(entry, physical_prefixes));
+    }
+}
+
+fn event_may_be_directory_from_known(
+    kind: EventKind,
+    disk: DiskEntryKind,
+    relative_path: &RelativeUnixPath,
+    known_directories: &KnownDirectories,
+) -> bool {
+    match kind {
+        EventKind::Create(CreateKind::File)
+        | EventKind::Remove(RemoveKind::File)
+        | EventKind::Modify(ModifyKind::Data(_)) => false,
+        EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder) => true,
+        _ => match disk {
+            DiskEntryKind::Directory => true,
+            DiskEntryKind::File => false,
+            DiskEntryKind::Missing => known_directories.contains(relative_path),
+        },
+    }
+}
+
+fn directory_to_record_on_event(
+    kind: EventKind,
+    disk: DiskEntryKind,
+    relative_path: &RelativeUnixPath,
+    known_directories: &KnownDirectories,
+    physical_prefixes: &HashMap<PathBuf, usize>,
+) -> Option<String> {
+    if matches!(kind, EventKind::Remove(_)) {
+        return None;
+    }
+    if matches!(kind, EventKind::Create(CreateKind::Folder)) || disk == DiskEntryKind::Directory {
+        let dir = relative_path.as_str();
+        if !dir.is_empty()
+            && !known_directories.contains_str(dir)
+            && is_under_physical_prefix_str(dir, physical_prefixes)
+        {
+            return Some(dir.to_owned());
+        }
+    } else if disk == DiskEntryKind::File
+        && let Some((parent, _)) = relative_path.as_str().rsplit_once('/')
+        && !parent.is_empty()
+        && !known_directories.contains_str(parent)
+        && is_under_physical_prefix_str(parent, physical_prefixes)
+    {
+        return Some(parent.to_owned());
+    }
+    None
+}
+
+fn update_known_directories_after_event(
+    state: &mut GlobState,
+    kind: EventKind,
+    disk: DiskEntryKind,
+    path: &RelativeUnixPath,
+) {
+    let under_watched_prefix =
+        is_under_physical_prefix_str(path.as_str(), &state.physical_prefixes);
+    match kind {
+        EventKind::Create(CreateKind::Folder) => {
+            if under_watched_prefix {
+                state.known_directories.insert(path);
+            }
+        }
+        EventKind::Remove(_) => {
+            if disk == DiskEntryKind::Directory {
+                if under_watched_prefix {
+                    state.known_directories.insert(path);
+                }
+            } else {
+                state.known_directories.remove_subtree(path);
+            }
+        }
+        EventKind::Create(CreateKind::File) | EventKind::Modify(ModifyKind::Data(_)) => {
+            state.known_directories.remove_subtree(path);
+            if under_watched_prefix {
+                state.known_directories.insert_ancestors(path);
+            }
+        }
+        _ => match disk {
+            DiskEntryKind::Directory => {
+                if under_watched_prefix {
+                    state.known_directories.insert(path);
+                }
+            }
+            DiskEntryKind::File => {
+                state.known_directories.remove_subtree(path);
+                if under_watched_prefix {
+                    state.known_directories.insert_ancestors(path);
+                }
+            }
+            DiskEntryKind::Missing => {
+                state.known_directories.remove_subtree(path);
+            }
+        },
+    }
+}
+
+fn glob_directory_tracking_depth(raw_glob: &str) -> Option<Option<usize>> {
+    if raw_glob.contains("**") {
+        return Some(None);
+    }
+    let prefix_components = literal_prefix_components(raw_glob).count();
+    let glob_components = raw_glob
+        .split('/')
+        .filter(|component| !component.is_empty() && *component != ".")
+        .count();
+    let max_depth = glob_components.saturating_sub(prefix_components + 1);
+    if max_depth == 0 {
+        None
+    } else {
+        Some(Some(max_depth))
+    }
+}
+
+fn collect_directories_for_glob_set(
+    root: &turbopath::AbsoluteSystemPath,
+    cookie_root: &turbopath::AbsoluteSystemPath,
+    glob_set: &GlobSet,
+) -> Vec<String> {
+    let mut prefix_depths: HashMap<PathBuf, Option<usize>> = HashMap::new();
+    for raw_glob in glob_set.include.keys() {
+        let Some(depth) = glob_directory_tracking_depth(raw_glob) else {
+            continue;
+        };
+        let prefix = literal_prefix(raw_glob);
+        prefix_depths
+            .entry(prefix)
+            .and_modify(|existing| {
+                *existing = match (*existing, depth) {
+                    (None, _) | (_, None) => None,
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                };
+            })
+            .or_insert(depth);
+    }
+
+    let mut discovered = Vec::new();
+    for (prefix, max_depth) in prefix_depths {
+        let start_dir = if prefix.as_os_str().is_empty() {
+            root.as_std_path().to_owned()
+        } else {
+            root.as_std_path().join(&prefix)
+        };
+        if !std::fs::metadata(&start_dir).is_ok_and(|meta| meta.is_dir()) {
+            continue;
+        }
+        let start_unix = prefix
+            .components()
+            .filter_map(|component| match component {
+                std::path::Component::Normal(part) => part.to_str(),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        if !start_unix.is_empty() {
+            discovered.push(start_unix.clone());
+        }
+
+        let mut stack = vec![(start_dir, start_unix, 0usize)];
+        while let Some((dir, dir_unix, depth)) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let next_depth = depth + 1;
+            for entry in entries.flatten() {
+                let entry_path = entry.path();
+                if entry_path == cookie_root.as_std_path() {
+                    continue;
+                }
+                let file_name = entry.file_name();
+                let Some(name_str) = file_name.to_str() else {
+                    continue;
+                };
+                if name_str == ".git" {
+                    continue;
+                }
+                let child_unix = if dir_unix.is_empty() {
+                    name_str.to_owned()
+                } else {
+                    format!("{dir_unix}/{name_str}")
+                };
+                if let Ok(rel) = RelativeUnixPath::new(&child_unix)
+                    && glob_set.is_excluded(rel)
+                {
+                    continue;
+                }
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if file_type.is_dir() {
+                    discovered.push(child_unix.clone());
+                    if max_depth.is_none_or(|limit| next_depth < limit) {
+                        stack.push((entry_path, child_unix, next_depth));
+                    }
+                } else if file_type.is_symlink()
+                    && std::fs::metadata(&entry_path).is_ok_and(|meta| meta.is_dir())
+                {
+                    discovered.push(child_unix);
+                }
+            }
+        }
+    }
+    discovered
+}
+
 fn glob_affected_by_directory(
     raw_glob: &str,
     path: &RelativeUnixPath,
@@ -432,6 +764,14 @@ struct GlobState {
     active_ids: HashMap<RegistrationId, Hash>,
     routing_index: GlobRoutingIndex,
     physical_prefixes: HashMap<PathBuf, usize>,
+    known_directories: KnownDirectories,
+}
+
+impl GlobState {
+    fn prune_unwatched_directories(&mut self) {
+        self.known_directories
+            .prune_unwatched(&self.physical_prefixes);
+    }
 }
 
 enum Control {
@@ -548,6 +888,22 @@ impl GlobWatcher {
         let added_paths = self.add_pending(registration.clone());
         self.physical_interest.extend(added_paths);
         self.physical_interest.flush().await;
+        let discovered_dirs = collect_directories_for_glob_set(
+            &self.root,
+            self.cookie_writer.root(),
+            &registration.glob_set,
+        );
+        if !discovered_dirs.is_empty() {
+            let mut state = self
+                .state
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.pending.contains_key(&registration.id)
+                || state.active_ids.contains_key(&registration.id)
+            {
+                state.known_directories.extend(discovered_dirs);
+            }
+        }
         let req = Query::WatchGlobs {
             registration: registration.clone(),
             resp: tx,
@@ -743,7 +1099,11 @@ fn commit_registration_state(
     let removed_path = if let Some(previous) = &previous {
         state.active_ids.remove(&previous.id);
         state.routing_index.remove(&previous.glob_set);
-        remove_physical_prefixes(state, &previous.glob_set)
+        let removed = remove_physical_prefixes(state, &previous.glob_set);
+        if removed {
+            state.prune_unwatched_directories();
+        }
+        removed
     } else {
         false
     };
@@ -778,6 +1138,9 @@ fn remove_registration_state(
     let (hash, glob_set) = registration?;
     state.routing_index.remove(&glob_set);
     let removed_path = remove_physical_prefixes(state, &glob_set);
+    if removed_path {
+        state.prune_unwatched_directories();
+    }
     Some(RemovedRegistration {
         hash,
         glob_set,
@@ -805,13 +1168,38 @@ fn dynamic_watch_scope(
                 return false;
             };
             let relative_path = relative_path.to_unix();
-            let may_be_directory = event_may_be_directory(kind, path.as_std_path());
-            let state = state
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state
-                .routing_index
-                .matches_event(&relative_path, may_be_directory)
+            let disk = event_disk_entry_kind(kind, path.as_std_path());
+            let (matched, dir_to_record) = {
+                let state = state
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let may_be_directory = event_may_be_directory_from_known(
+                    kind,
+                    disk,
+                    &relative_path,
+                    &state.known_directories,
+                );
+                let matched = state
+                    .routing_index
+                    .matches_event(&relative_path, may_be_directory);
+                let dir_to_record = directory_to_record_on_event(
+                    kind,
+                    disk,
+                    &relative_path,
+                    &state.known_directories,
+                    &state.physical_prefixes,
+                );
+                (matched, dir_to_record)
+            };
+            if let Some(dir) = dir_to_record {
+                let mut state = state
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if is_under_physical_prefix_str(&dir, &state.physical_prefixes) {
+                    state.known_directories.insert_str(&dir);
+                }
+            }
+            matched
         });
     })
 }
@@ -979,11 +1367,12 @@ impl GlobTracker {
                         }
                         return;
                     }
-                    let may_be_directory = event_may_be_directory(kind, path.as_std_path());
-                    let Ok(to_match) = self.root.anchor(path) else {
+                    let Ok(to_match) = self.root.anchor(&path) else {
                         return;
                     };
-                    self.handle_path_change(&to_match.to_unix(), may_be_directory);
+                    let relative_path = to_match.to_unix();
+                    let disk = event_disk_entry_kind(kind, path.as_std_path());
+                    self.handle_path_event(kind, &relative_path, disk);
                 }
             }
         }
@@ -1017,6 +1406,7 @@ impl GlobTracker {
                 state.routing_index.remove(&registration.glob_set);
                 remove_physical_prefixes(&mut state, &registration.glob_set);
             }
+            state.prune_unwatched_directories();
         }
         self.glob_statuses.clear();
         replace_physical_interest(
@@ -1027,19 +1417,23 @@ impl GlobTracker {
         );
     }
 
-    fn handle_path_change(&mut self, path: &RelativeUnixPath, may_be_directory: bool) {
+    fn handle_path_event(&mut self, kind: EventKind, path: &RelativeUnixPath, disk: DiskEntryKind) {
         let summary = {
             let mut state = self
                 .state
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            invalidate_path_candidates_with_dir_hint(
+            let may_be_directory =
+                event_may_be_directory_from_known(kind, disk, path, &state.known_directories);
+            let summary = invalidate_path_candidates_with_dir_hint(
                 &mut state,
                 &mut self.glob_statuses,
                 path,
                 &self.root,
                 may_be_directory,
-            )
+            );
+            update_known_directories_after_event(&mut state, kind, disk, path);
+            summary
         };
         debug!(
             "file change at {} inspected {} candidate globs across {} registration transitions",
@@ -1163,11 +1557,12 @@ fn invalidate_path_candidates_with_dir_hint(
         if let Some(next) = next {
             state.routing_index.insert(next.clone());
             added_paths.extend(add_physical_prefixes(state, root, &next));
-        } else {
-            if let Some(active) = state.active.remove(&hash) {
-                state.active_ids.remove(&active.id);
-            }
+        } else if let Some(active) = state.active.remove(&hash) {
+            state.active_ids.remove(&active.id);
         }
+    }
+    if removed_path {
+        state.prune_unwatched_directories();
     }
 
     InvalidationSummary {
@@ -1190,7 +1585,10 @@ mod test {
     };
 
     use globwalk::{Matcher, PatternSet, WalkError};
-    use notify::{Event, EventKind, event::CreateKind};
+    use notify::{
+        Event, EventKind,
+        event::{CreateKind, ModifyKind, RemoveKind, RenameMode},
+    };
     use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, RelativeUnixPath};
     use turborepo_filewatch::{FileSystemWatcher, WatchSource, cookies::CookieWriter};
 
@@ -2403,6 +2801,157 @@ mod test {
         assert_eq!(
             changed, expected,
             "deleting a directory under a globstar prefix must still invalidate the glob"
+        );
+    }
+
+    async fn emit_cookie_when_written(
+        event_sender: &turborepo_filewatch::WatchEventSender,
+        cookie_root: &AbsoluteSystemPath,
+        serial: usize,
+    ) {
+        let cookie_path = cookie_root.join_component(&format!("{serial}.cookie"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !cookie_path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for cookie {cookie_path}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        event_sender
+            .send(Ok(Event::new(EventKind::Create(CreateKind::File))
+                .add_path(cookie_path.as_std_path().to_owned())))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn untyped_removal_and_rename_preserve_file_vs_directory_invalidation() {
+        let (repo_root, _tmp_dir) = temp_dir();
+        let artifact = repo_root.join_components(&["dist", "nested", "artifact.js"]);
+        artifact.ensure_dir().unwrap();
+        artifact.create_with_contents("artifact").unwrap();
+        let readme = repo_root.join_components(&["dist", "README.md"]);
+        readme.create_with_contents("notes").unwrap();
+        let renamed_file = repo_root.join_components(&["dist", "NOTES.md"]);
+        renamed_file.create_with_contents("notes").unwrap();
+        let renamed_dir = repo_root.join_components(&["dist", "renamed-dir"]);
+        renamed_dir.create_dir_all().unwrap();
+
+        let (event_sender, source) = WatchSource::channel();
+        let cookie_root = repo_root.join_components(&[".turbo", "cookies"]);
+        cookie_root.create_dir_all().unwrap();
+        let timeout = Duration::from_secs(2);
+        let cookie_writer = CookieWriter::new(&cookie_root, timeout, source.clone());
+        let glob_watcher = GlobWatcher::new(repo_root.clone(), cookie_writer, source);
+
+        let hash = "artifact-hash".to_string();
+        let include_globs = strings(&["dist/**/artifact.js"]);
+        let glob_set = make_glob_set(include_globs.clone(), vec![]).unwrap();
+        let candidates: HashSet<String> = include_globs.into_iter().collect();
+
+        let (watch_res, ()) = tokio::join!(
+            glob_watcher.watch_globs(hash.clone(), glob_set.clone(), timeout),
+            emit_cookie_when_written(&event_sender, &cookie_root, 1),
+        );
+        watch_res.unwrap();
+
+        readme.remove_file().unwrap();
+        event_sender
+            .send(Ok(Event::new(EventKind::Remove(RemoveKind::Any))
+                .add_path(readme.as_std_path().to_owned())))
+            .await
+            .unwrap();
+        let (changed_res, ()) = tokio::join!(
+            glob_watcher.get_changed_globs(hash.clone(), candidates.clone(), timeout),
+            emit_cookie_when_written(&event_sender, &cookie_root, 2),
+        );
+        assert!(
+            changed_res.unwrap().is_empty(),
+            "untyped removal of a nonmatching file must not invalidate the glob"
+        );
+
+        renamed_file.remove_file().unwrap();
+        event_sender
+            .send(Ok(Event::new(EventKind::Modify(ModifyKind::Name(
+                RenameMode::From,
+            )))
+            .add_path(renamed_file.as_std_path().to_owned())))
+            .await
+            .unwrap();
+        let (changed_res, ()) = tokio::join!(
+            glob_watcher.get_changed_globs(hash.clone(), candidates.clone(), timeout),
+            emit_cookie_when_written(&event_sender, &cookie_root, 3),
+        );
+        assert!(
+            changed_res.unwrap().is_empty(),
+            "untyped rename-from of a nonmatching file must not invalidate the glob"
+        );
+
+        let nested_dir = repo_root.join_components(&["dist", "nested"]);
+        nested_dir.remove_dir_all().unwrap();
+        event_sender
+            .send(Ok(Event::new(EventKind::Remove(RemoveKind::Any))
+                .add_path(nested_dir.as_std_path().to_owned())))
+            .await
+            .unwrap();
+        let (changed_res, ()) = tokio::join!(
+            glob_watcher.get_changed_globs(hash.clone(), candidates.clone(), timeout),
+            emit_cookie_when_written(&event_sender, &cookie_root, 4),
+        );
+        assert_eq!(
+            changed_res.unwrap(),
+            candidates,
+            "untyped removal of a known directory must invalidate the glob"
+        );
+
+        let (watch_res, ()) = tokio::join!(
+            glob_watcher.watch_globs(hash.clone(), glob_set.clone(), timeout),
+            emit_cookie_when_written(&event_sender, &cookie_root, 5),
+        );
+        watch_res.unwrap();
+
+        renamed_dir.remove_dir_all().unwrap();
+        event_sender
+            .send(Ok(Event::new(EventKind::Modify(ModifyKind::Name(
+                RenameMode::From,
+            )))
+            .add_path(renamed_dir.as_std_path().to_owned())))
+            .await
+            .unwrap();
+        let (changed_res, ()) = tokio::join!(
+            glob_watcher.get_changed_globs(hash.clone(), candidates.clone(), timeout),
+            emit_cookie_when_written(&event_sender, &cookie_root, 6),
+        );
+        assert_eq!(
+            changed_res.unwrap(),
+            candidates,
+            "untyped rename-from of a known directory must invalidate the glob"
+        );
+
+        let replaced_with_file = repo_root.join_components(&["dist", "renamed-dir"]);
+        replaced_with_file
+            .create_with_contents("now a file")
+            .unwrap();
+        let (watch_res, ()) = tokio::join!(
+            glob_watcher.watch_globs(hash.clone(), glob_set, timeout),
+            emit_cookie_when_written(&event_sender, &cookie_root, 7),
+        );
+        watch_res.unwrap();
+
+        replaced_with_file.remove_file().unwrap();
+        event_sender
+            .send(Ok(Event::new(EventKind::Remove(RemoveKind::Any))
+                .add_path(replaced_with_file.as_std_path().to_owned())))
+            .await
+            .unwrap();
+        let (changed_res, ()) = tokio::join!(
+            glob_watcher.get_changed_globs(hash, candidates, timeout),
+            emit_cookie_when_written(&event_sender, &cookie_root, 8),
+        );
+        assert!(
+            changed_res.unwrap().is_empty(),
+            "untyped removal of a file replacing a former directory must not invalidate the glob"
         );
     }
 }
