@@ -80,151 +80,154 @@ describe("checkCommit()", () => {
   });
 
   describe("override decisions", () => {
-    it.each([
-      {
-        name: "continues when no override token is present",
-        workspace: "test-workspace",
-        message: "fixing a test in test-workspace",
-        expected: {
+    const cases: Array<
+      [string, string, string, ReturnType<typeof checkCommit>]
+    > = [
+      [
+        "continues when no override token is present",
+        "test-workspace",
+        "fixing a test in test-workspace",
+        {
           result: "continue",
           scope: "global",
           reason: "No deploy or skip string found in commit message."
         }
-      },
-      {
-        name: "skips globally for [vercel skip]",
-        workspace: "test-workspace",
-        message: "skip deployment [vercel skip]",
-        expected: {
+      ],
+      [
+        "skips globally for [vercel skip]",
+        "test-workspace",
+        "skip deployment [vercel skip]",
+        {
           result: "skip",
           scope: "global",
           reason: "Found commit message: [vercel skip]"
         }
-      },
-      {
-        name: "skips globally for [skip ci]",
-        workspace: "test-workspace",
-        message: "docs: typo [skip ci]",
-        expected: {
+      ],
+      [
+        "skips globally for [skip ci]",
+        "test-workspace",
+        "docs: typo [skip ci]",
+        {
           result: "skip",
           scope: "global",
           reason: "Found commit message: [skip ci]"
         }
-      },
-      {
-        name: "deploys globally for [vercel deploy]",
-        workspace: "test-workspace",
-        message: "deploying [vercel deploy]",
-        expected: {
+      ],
+      [
+        "deploys globally for [vercel deploy]",
+        "test-workspace",
+        "deploying [vercel deploy]",
+        {
           result: "deploy",
           scope: "global",
           reason: "Found commit message: [vercel deploy]"
         }
-      },
-      {
-        name: "deploys globally for [vercel build]",
-        workspace: "test-workspace",
-        message: "deploying [vercel build]",
-        expected: {
+      ],
+      [
+        "deploys globally for [vercel build]",
+        "test-workspace",
+        "deploying [vercel build]",
+        {
           result: "deploy",
           scope: "global",
           reason: "Found commit message: [vercel build]"
         }
-      },
-      {
-        name: "reports global conflict when global deploy and skip are both present",
-        workspace: "test-workspace",
-        message: "deploying [vercel deploy] and skipping [vercel skip]",
-        expected: {
+      ],
+      [
+        "reports global conflict when global deploy and skip are both present",
+        "test-workspace",
+        "deploying [vercel deploy] and skipping [vercel skip]",
+        {
           result: "conflict",
           scope: "global",
           reason:
             "Conflicting commit messages found: [vercel deploy] and [vercel skip]"
         }
-      },
-      {
-        name: "deploys matching workspace for [vercel deploy <workspace>]",
-        workspace: "test-workspace",
-        message: "deploying [vercel deploy test-workspace]",
-        expected: {
+      ],
+      [
+        "deploys matching workspace for [vercel deploy <workspace>]",
+        "test-workspace",
+        "deploying [vercel deploy test-workspace]",
+        {
           result: "deploy",
           scope: "workspace",
           reason: "Found commit message: [vercel deploy test-workspace]"
         }
-      },
-      {
-        name: "deploys matching workspace for [vercel build <workspace>]",
-        workspace: "test-workspace",
-        message: "deploying [vercel build test-workspace]",
-        expected: {
+      ],
+      [
+        "deploys matching workspace for [vercel build <workspace>]",
+        "test-workspace",
+        "deploying [vercel build test-workspace]",
+        {
           result: "deploy",
           scope: "workspace",
           reason: "Found commit message: [vercel build test-workspace]"
         }
-      },
-      {
-        name: "skips matching workspace for [vercel skip <workspace>]",
-        workspace: "test-workspace",
-        message: "skip deployment [vercel skip test-workspace]",
-        expected: {
+      ],
+      [
+        "skips matching workspace for [vercel skip <workspace>]",
+        "test-workspace",
+        "skip deployment [vercel skip test-workspace]",
+        {
           result: "skip",
           scope: "workspace",
           reason: "Found commit message: [vercel skip test-workspace]"
         }
-      },
-      {
-        name: "reports workspace conflict when workspace deploy and skip are both present",
-        workspace: "test-workspace",
-        message:
-          "deploying [vercel deploy test-workspace] and skipping [vercel skip test-workspace]",
-        expected: {
+      ],
+      [
+        "reports workspace conflict when workspace deploy and skip are both present",
+        "test-workspace",
+        "deploying [vercel deploy test-workspace] and skipping [vercel skip test-workspace]",
+        {
           result: "conflict",
           scope: "workspace",
           reason:
             "Conflicting commit messages found: [vercel deploy test-workspace] and [vercel skip test-workspace]"
         }
-      },
-      {
-        name: "deploys matching workspace for [vercel only <workspace>]",
-        workspace: "test-workspace",
-        message: "deploying [vercel only test-workspace]",
-        expected: {
+      ],
+      [
+        "deploys matching workspace for [vercel only <workspace>]",
+        "test-workspace",
+        "deploying [vercel only test-workspace]",
+        {
           result: "deploy",
           scope: "workspace",
           reason: "Found commit message: [vercel only test-workspace]"
         }
-      },
-      {
-        name: "skips non-matching workspace for [vercel only <workspace>]",
-        workspace: "test-workspace2",
-        message: "deploying [vercel only test-workspace]",
-        expected: {
+      ],
+      [
+        "skips non-matching workspace for [vercel only <workspace>]",
+        "test-workspace2",
+        "deploying [vercel only test-workspace]",
+        {
           result: "skip",
           scope: "workspace",
           reason: "Found commit message: [vercel only test-workspace]"
         }
-      },
-      {
-        name: "prefers workspace override over global override",
-        workspace: "test-workspace",
-        message: "[vercel deploy test-workspace] [vercel skip]",
-        expected: {
+      ],
+      [
+        "prefers workspace override over global override",
+        "test-workspace",
+        "[vercel deploy test-workspace] [vercel skip]",
+        {
           result: "deploy",
           scope: "workspace",
           reason: "Found commit message: [vercel deploy test-workspace]"
         }
-      },
-      {
-        name: "prefers [vercel only <workspace>] over workspace skip on a separate line",
-        workspace: "test-workspace",
-        message: "[vercel only test-workspace]\n[vercel skip test-workspace]",
-        expected: {
+      ],
+      [
+        "prefers [vercel only <workspace>] over workspace skip on a separate line",
+        "test-workspace",
+        "[vercel only test-workspace]\n[vercel skip test-workspace]",
+        {
           result: "deploy",
           scope: "workspace",
           reason: "Found commit message: [vercel only test-workspace]"
         }
-      }
-    ])("$name", ({ workspace, message, expected }) => {
+      ]
+    ];
+
+    it.each(cases)("%s", (_name, workspace, message, expected) => {
       process.env.VERCEL = "1";
       process.env.VERCEL_GIT_COMMIT_MESSAGE = message;
 
