@@ -1908,6 +1908,94 @@ fn selection_report_records_fallback_cause_on_no_changes() {
     assert_eq!(json["fallback"]["kind"], "no_changes");
 }
 
+#[test]
+fn selection_report_jsonl_appends_distinct_workspace_reports() {
+    let (tmp_a, root_a) = temp_repo();
+    let (_tmp_b, root_b) = temp_repo();
+    workspace(
+        &root_a,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    write(
+        &root_a,
+        "crates/lib-a/src/lib.rs",
+        "pub fn greeting() -> &'static str { \"hi\" }\n#[test] fn unit() { assert_eq!(greeting(), \
+         \"hi\"); }\n",
+    );
+    commit(&root_a, "ws a");
+    write(
+        &root_a,
+        "crates/lib-a/src/lib.rs",
+        "pub fn greeting() -> &'static str { \"hello\" }\n#[test] fn unit() { \
+         assert_eq!(greeting(), \"hello\"); }\n",
+    );
+
+    write(&root_b, "turbo.json", "{\"tasks\":{\"test\":{}}}\n");
+    write(
+        &root_b,
+        "Cargo.toml",
+        "[workspace]\nmembers = ['crates/lib-b']\nresolver = '2'\n",
+    );
+    write(
+        &root_b,
+        "crates/lib-b/Cargo.toml",
+        "[package]\nname = 'lib-b'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    write(
+        &root_b,
+        "crates/lib-b/src/lib.rs",
+        "pub fn b() -> i32 { 2 }\n#[test] fn t_b() { assert_eq!(b(), 2); }\n",
+    );
+    git(&root_b, &["init", "-q"]);
+    commit(&root_b, "ws b");
+
+    let report_path = tmp_a.path().join("selection-report.jsonl");
+    let env = ProbeEnv::from_managed_overrides([
+        (
+            "CARGO_HOME".to_owned(),
+            tmp_a.path().to_str().unwrap().to_owned(),
+        ),
+        (
+            "TURBO_TRACE_CARGO_SELECTION_REPORT".to_owned(),
+            report_path.to_str().unwrap().to_owned(),
+        ),
+    ]);
+    let ws_a = members(&root_a, &env);
+    let ws_b = members(&root_b, &env);
+
+    assert!(selection(&root_a, &env).is_some());
+    assert!(selection(&root_b, &env).is_none());
+
+    let text = std::fs::read_to_string(&report_path).unwrap();
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert_eq!(
+        lines[0]["workspace_members"],
+        serde_json::json!(["app", "lib-a"])
+    );
+    let mut expected_ids_a: Vec<&String> = ws_a.keys().collect();
+    expected_ids_a.sort();
+    assert_eq!(
+        lines[0]["workspace_member_ids"],
+        serde_json::json!(expected_ids_a)
+    );
+    assert_eq!(lines[0]["outcome"], "selected");
+    assert!(lines[0]["selected_packages"]["lib-a"].is_object());
+
+    assert_eq!(lines[1]["workspace_members"], serde_json::json!(["lib-b"]));
+    let mut expected_ids_b: Vec<&String> = ws_b.keys().collect();
+    expected_ids_b.sort();
+    assert_eq!(
+        lines[1]["workspace_member_ids"],
+        serde_json::json!(expected_ids_b)
+    );
+    assert_eq!(lines[1]["outcome"], "fallback");
+    assert_eq!(lines[1]["fallback"]["kind"], "no_changes");
+}
+
 fn run_cargo_test(root: &Path, cargo_home: &Path, args: &[&str]) -> (bool, String, String) {
     std::fs::create_dir_all(cargo_home).unwrap();
     let out = Command::new("cargo")

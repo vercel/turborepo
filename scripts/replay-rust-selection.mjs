@@ -530,11 +530,11 @@ function transitiveClosure(units, rootIndex, pkgNamesById) {
       continue;
     }
     const pkg = pkgNamesById.get(unit.pkg_id) ?? pkgNameFromId(unit.pkg_id);
-    const unitId = `${pkg}|${unit.target.kind.join(",")}|${unit.target.name}|${unit.mode}`;
+    const unitId = `${unit.pkg_id}|${unit.target.kind.join(",")}|${unit.target.name}|${unit.mode}`;
     depIds.add(unitId);
-    const existing = featuresByUnit.get(unitId) ?? new Set();
+    const existing = featuresByUnit.get(unitId) ?? { pkg, features: new Set() };
     for (const feat of unit.features ?? []) {
-      existing.add(feat);
+      existing.features.add(feat);
     }
     featuresByUnit.set(unitId, existing);
     for (const dep of unit.dependencies ?? []) {
@@ -608,12 +608,13 @@ export function compareCompilationGraphs(
         rootExtraDep = true;
       }
     }
-    for (const [unitId, fullFeats] of fullClosure.featuresByUnit.entries()) {
-      const narrowedFeats = narrowedClosure.featuresByUnit.get(unitId);
-      if (!narrowedFeats) {
+    for (const [unitId, fullEntry] of fullClosure.featuresByUnit.entries()) {
+      const narrowedEntry = narrowedClosure.featuresByUnit.get(unitId);
+      if (!narrowedEntry) {
         continue;
       }
-      const pkg = unitId.split("|")[0];
+      const { pkg, features: fullFeats } = fullEntry;
+      const narrowedFeats = narrowedEntry.features;
       for (const feat of fullFeats) {
         if (!narrowedFeats.has(feat)) {
           rootLost = true;
@@ -664,11 +665,22 @@ export function classifyCliTaskCommand(
   commandText,
   cliNotes,
   configuredExclusions,
-  eligiblePackages
+  eligiblePackages,
+  taskId = null
 ) {
-  const skippedNote = (cliNotes ?? []).some((line) =>
-    line.includes("it does not run")
-  );
+  const skippedNote = (cliNotes ?? []).some((line) => {
+    const trimmed = line.trim();
+    if (taskId) {
+      return (
+        trimmed ===
+          `affected tests: no test of ${taskId} is selected; it does not run` ||
+        trimmed === `no test of ${taskId} is selected; it does not run`
+      );
+    }
+    return (
+      !commandText?.startsWith("cargo ") && trimmed.includes("it does not run")
+    );
+  });
   if (skippedNote || commandText === "<NONEXISTENT>") {
     return {
       mode: "skipped",
@@ -942,7 +954,10 @@ function aggregateSlice(rows, hasInventory) {
     (r) => r.compilation?.feature_changed
   ).length;
   const narrowedCommits = rows.filter(
-    (r) => r.exact.narrowed_exclusions.length > 0 || r.exact.exact_skip_count > 0
+    (r) =>
+      r.exact.narrowed_exclusions.length > 0 ||
+      r.exact.exact_skip_count > 0 ||
+      r.exact.command_targets_count < r.exact.full_targets_count
   ).length;
   const exactSkipCommits = rows.filter((r) => r.exact.exact_skip_count > 0).length;
   const fallbackCommits = rows.filter((r) => r.fallback !== null).length;
@@ -1466,7 +1481,124 @@ function loadCargoMetadata(worktree) {
     }
   }
   memberNames.sort();
-  return { memberNames, pkgNamesById, memberDirByName };
+  return {
+    memberNames,
+    memberIds: [...memberIds].sort(),
+    pkgNamesById,
+    memberDirByName
+  };
+}
+
+export function buildSnapshotCliEnv(
+  baseEnv,
+  { parentSha, sha, reportFile = null, extraEnv = null }
+) {
+  const env = {
+    ...baseEnv,
+    TURBO_SCM_BASE: parentSha,
+    TURBO_SCM_HEAD: sha,
+    TURBO_TELEMETRY_DISABLED: "1",
+    ...(extraEnv ?? {})
+  };
+  if (reportFile) {
+    env[CARGO_SELECTION_REPORT_ENV] = reportFile;
+  }
+  return env;
+}
+
+function sameSortedStrings(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+    return false;
+  }
+  const left = [...a].sort();
+  const right = [...b].sort();
+  return left.every((value, idx) => value === right[idx]);
+}
+
+export function selectWorkspaceSelectionReport(
+  rawText,
+  { memberIds = [], memberNames = [], reportPath = "<report>" }
+) {
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    throw new Error(`Empty Cargo selection report (${reportPath}).`);
+  }
+
+  let reports;
+  try {
+    const parsed = JSON.parse(trimmed);
+    reports = Array.isArray(parsed) ? parsed : [parsed];
+  } catch {
+    reports = trimmed
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+  }
+
+  const matching = reports.filter((report) => {
+    if (Array.isArray(report.workspace_member_ids) && memberIds.length > 0) {
+      return sameSortedStrings(report.workspace_member_ids, memberIds);
+    }
+    if (Array.isArray(report.workspace_members) && memberNames.length > 0) {
+      return sameSortedStrings(report.workspace_members, memberNames);
+    }
+    return reports.length === 1;
+  });
+
+  if (matching.length === 0) {
+    throw new Error(
+      `No Cargo selection report matched workspace members [${memberNames.join(", ")}] in ${reportPath} (saw ${reports.length} report(s)).`
+    );
+  }
+
+  return matching[matching.length - 1];
+}
+
+export function findMissedOwnerCrates({
+  eligiblePackages,
+  memberDirByName,
+  changedFiles,
+  targets,
+  selectedPackages
+}) {
+  const selectedPkgSet = new Set(selectedPackages);
+  const packagesWithTargets = new Set();
+  for (const target of targets) {
+    packagesWithTargets.add(target.package);
+  }
+
+  const normalizedDirs = [];
+  for (const [pkg, rawDir] of memberDirByName.entries()) {
+    if (typeof rawDir !== "string") {
+      continue;
+    }
+    const dir = rawDir === "." ? "" : rawDir.replace(/\/+$/, "");
+    normalizedDirs.push({ pkg, dir });
+  }
+  normalizedDirs.sort((a, b) => b.dir.length - a.dir.length);
+
+  const editedOwners = new Set();
+  for (const file of changedFiles) {
+    if (!file.endsWith(".rs")) {
+      continue;
+    }
+    for (const { pkg, dir } of normalizedDirs) {
+      if (dir === "" || file.startsWith(`${dir}/`)) {
+        editedOwners.add(pkg);
+        break;
+      }
+    }
+  }
+
+  return eligiblePackages
+    .filter(
+      (pkg) =>
+        editedOwners.has(pkg) &&
+        packagesWithTargets.has(pkg) &&
+        !selectedPkgSet.has(pkg)
+    )
+    .sort();
 }
 
 function loadUnitGraph(worktree, args, { offline }) {
@@ -1500,12 +1632,11 @@ function readChangedFiles(checkoutDir, parentSha, sha) {
     .filter(Boolean);
 }
 
-function runSplitTaskCheck(turboBin, worktree, packageName, parentSha) {
-  const env = {
-    ...process.env,
-    TURBO_SCM_BASE: parentSha,
-    TURBO_TELEMETRY_DISABLED: "1"
-  };
+function runSplitTaskCheck(turboBin, worktree, packageName, parentSha, tipSha) {
+  const env = buildSnapshotCliEnv(process.env, {
+    parentSha,
+    sha: tipSha
+  });
   const { stdout, stderr } = runCommandWithStderr(
     turboBin,
     ["run", ...SPLIT_TASK_NAMES, `--filter=${packageName}`, "--dry=json"],
@@ -1696,7 +1827,8 @@ export function runReplay(options) {
           turboBin,
           worktree,
           packageName,
-          revList[1]
+          revList[1],
+          tipSha
         );
       } catch (error) {
         splitTasksAtTip = { error: error.message };
@@ -1757,7 +1889,7 @@ export function runReplay(options) {
         "utf8"
       );
       const wsConfig = parseWorkspaceTestConfig(cargoTomlText);
-      const { memberNames, pkgNamesById, memberDirByName } =
+      const { memberNames, memberIds, pkgNamesById, memberDirByName } =
         loadCargoMetadata(worktree);
       const configuredExclusions = expandExcludedPackages(
         memberNames,
@@ -1788,13 +1920,12 @@ export function runReplay(options) {
       if (!/^[0-9a-f]{40,64}$/i.test(sha)) {
         throw new Error(`Unexpected commit SHA format: ${sha}`);
       }
-      const reportFile = path.join(reportsDir, `${sha}.report.json`);
-      const cliEnv = {
-        ...process.env,
-        TURBO_SCM_BASE: parent,
-        TURBO_TELEMETRY_DISABLED: "1",
-        [CARGO_SELECTION_REPORT_ENV]: reportFile
-      };
+      const reportFile = path.join(reportsDir, `${sha}.report.jsonl`);
+      const cliEnv = buildSnapshotCliEnv(process.env, {
+        parentSha: parent,
+        sha,
+        reportFile
+      });
       const { stdout: dryStdout, stderr: dryStderr } = runCommandWithStderr(
         turboBin,
         ["run", "test", `--filter=${packageName}`, "--dry=json"],
@@ -1813,7 +1944,10 @@ export function runReplay(options) {
           `Opt-in Cargo selection report was not written at ${sha.slice(0, 10)} (${reportFile}).`
         );
       }
-      const selectionReport = JSON.parse(fs.readFileSync(reportFile, "utf8"));
+      const selectionReport = selectWorkspaceSelectionReport(
+        fs.readFileSync(reportFile, "utf8"),
+        { memberIds, memberNames, reportPath: reportFile }
+      );
       const cliNotes = dryStderr
         .split(/\r?\n/)
         .map((line) => line.trim())
@@ -1822,7 +1956,8 @@ export function runReplay(options) {
         cliTask.command ?? "",
         cliNotes,
         configuredExclusions,
-        eligiblePackages
+        eligiblePackages,
+        taskId
       );
       const skippedWholeTask = commandMode === "skipped";
       const configuredSet = new Set(configuredExclusions);
@@ -1837,20 +1972,11 @@ export function runReplay(options) {
 
       const { commandTargets, binaryOnlyTargets } = skippedWholeTask
         ? { commandTargets: [], binaryOnlyTargets: [] }
-        : commandMode === "full_aggregate"
-          ? {
-              commandTargets: [...fullInv.targets.values()].sort((a, b) =>
-                a.key.localeCompare(b.key)
-              ),
-              binaryOnlyTargets: [...fullInv.targets.values()].sort((a, b) =>
-                a.key.localeCompare(b.key)
-              )
-            }
-          : extractCommandTargets(
-              fullInv.targets,
-              parsedCommand,
-              selectionReport
-            );
+        : extractCommandTargets(
+            fullInv.targets,
+            parsedCommand,
+            selectionReport
+          );
 
       // Step 3: Additional readers via `turbo trace why --summary`.
       let additionalReaders = null;
@@ -1865,15 +1991,17 @@ export function runReplay(options) {
             "cargo-test",
             "--base",
             parent,
+            "--head",
+            sha,
             "--json"
           ],
           {
             cwd: worktree,
-            env: {
-              ...process.env,
-              TURBO_EXPERIMENTAL_TRACE: "1",
-              TURBO_TELEMETRY_DISABLED: "1"
-            }
+            env: buildSnapshotCliEnv(process.env, {
+              parentSha: parent,
+              sha,
+              extraEnv: { TURBO_EXPERIMENTAL_TRACE: "1" }
+            })
           }
         );
         const whyDoc = JSON.parse(whyStdout);
@@ -1963,7 +2091,6 @@ export function runReplay(options) {
       const selectedTargetPaths = new Set(
         commandTargets.map((target) => target.src_path)
       );
-      const selectedPkgSet = new Set(selectedPackages);
       const directEditedRoots = [...fullInv.targets.values()]
         .filter((target) => changedSet.has(target.src_path))
         .map((target) => target.key)
@@ -1976,23 +2103,13 @@ export function runReplay(options) {
         )
         .map((target) => target.key)
         .sort();
-      const missedOwnerCrates = [];
-      for (const pkg of eligiblePackages) {
-        const dir = memberDirByName.get(pkg);
-        if (!dir) {
-          continue;
-        }
-        const prefix = dir === "." ? "" : `${dir}/`;
-        const editedRs = changedFiles.some(
-          (file) => file.startsWith(prefix) && file.endsWith(".rs")
-        );
-        const hasTargets = [...fullInv.targets.values()].some(
-          (target) => target.package === pkg
-        );
-        if (editedRs && hasTargets && !selectedPkgSet.has(pkg)) {
-          missedOwnerCrates.push(pkg);
-        }
-      }
+      const missedOwnerCrates = findMissedOwnerCrates({
+        eligiblePackages,
+        memberDirByName,
+        changedFiles,
+        targets: fullInv.targets.values(),
+        selectedPackages
+      });
 
       const tipWeightedEstimate = tipWeights
         ? {

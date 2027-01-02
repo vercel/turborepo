@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    io::Write as _,
     path::{Path, PathBuf},
 };
 
@@ -33,6 +34,8 @@ struct CargoSelectionReport {
     head: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     changed_file_count: Option<usize>,
+    workspace_members: Vec<String>,
+    workspace_member_ids: Vec<String>,
     configured_exclusions: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     graph_freshness: Option<GraphFreshness>,
@@ -126,6 +129,23 @@ fn write_selection_report(path: Option<&Path>, report: &CargoSelectionReport) ->
             source,
         })?;
     }
+    if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
+        let mut body = serde_json::to_vec(report)
+            .map_err(|err| Error::Failed(format!("serialize cargo selection report: {err}")))?;
+        body.push(b'\n');
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|source| Error::Io {
+                operation: "open cargo selection report",
+                source,
+            })?;
+        return file.write_all(&body).map_err(|source| Error::Io {
+            operation: "append cargo selection report",
+            source,
+        });
+    }
     let body = serde_json::to_vec_pretty(report)
         .map_err(|err| Error::Failed(format!("serialize cargo selection report: {err}")))?;
     std::fs::write(path, body).map_err(|source| Error::Io {
@@ -137,8 +157,21 @@ fn write_selection_report(path: Option<&Path>, report: &CargoSelectionReport) ->
 fn base_report(
     base: Option<&str>,
     head: Option<&str>,
+    members: &HashMap<String, String>,
     excluded: &[String],
 ) -> CargoSelectionReport {
+    let workspace_members: Vec<String> = members
+        .values()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let workspace_member_ids: Vec<String> = members
+        .keys()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
     CargoSelectionReport {
         schema: SELECTION_REPORT_SCHEMA,
         version: SELECTION_REPORT_VERSION,
@@ -147,6 +180,8 @@ fn base_report(
         base: base.map(str::to_owned),
         head: head.map(str::to_owned),
         changed_file_count: None,
+        workspace_members,
+        workspace_member_ids,
         configured_exclusions: excluded.to_vec(),
         graph_freshness: None,
         source_only: false,
@@ -259,7 +294,7 @@ pub fn affected_cargo_packages(
     let report_path = selection_report_path(probe_env);
     let mut report = report_path
         .as_ref()
-        .map(|_| base_report(base.as_deref(), head.as_deref(), excluded));
+        .map(|_| base_report(base.as_deref(), head.as_deref(), members, excluded));
 
     if !cfg!(windows)
         && let Err(err) = supported()

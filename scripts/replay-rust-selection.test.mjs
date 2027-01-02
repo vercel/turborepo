@@ -6,12 +6,14 @@ import test from "node:test";
 
 import {
   applyTipCaseWeights,
+  buildSnapshotCliEnv,
   classifyCliTaskCommand,
   compareCompilationGraphs,
   csvEscape,
   expandExcludedPackages,
   extractCommandTargets,
   extractUnitGraphInventory,
+  findMissedOwnerCrates,
   formatCsv,
   formatMarkdownReport,
   loadTipInventory,
@@ -20,6 +22,7 @@ import {
   parseRustToolchainChannel,
   parseWorkspaceTestConfig,
   prepareOutputDir,
+  selectWorkspaceSelectionReport,
   summarizeReplay,
   validateToolchain
 } from "./replay-rust-selection.mjs";
@@ -631,4 +634,347 @@ test("csvEscape and formatCsv neutralize spreadsheet formulas while preserving J
     /^aaaaaaaaaa,bbbbbbbbbb,"'=HYPERLINK\(""https:\/\/evil\.example"", ""click""\)",false,/
   );
   assert.equal(row.subject, rawSubject);
+});
+
+test("compareCompilationGraphs keeps multiple versions of the same dependency distinct", () => {
+  const repoRoot = "/tmp/fake-repo";
+  const fullGraph = {
+    version: 1,
+    roots: [0, 1],
+    units: [
+      {
+        pkg_id: "path+file:///tmp/fake-repo/crates/app#app@0.1.0",
+        target: {
+          kind: ["lib"],
+          name: "app",
+          src_path: "/tmp/fake-repo/crates/app/src/lib.rs"
+        },
+        mode: "test",
+        features: ["default"],
+        dependencies: [{ index: 2 }, { index: 3 }]
+      },
+      {
+        pkg_id: "path+file:///tmp/fake-repo/crates/other#other@0.1.0",
+        target: {
+          kind: ["lib"],
+          name: "other",
+          src_path: "/tmp/fake-repo/crates/other/src/lib.rs"
+        },
+        mode: "test",
+        features: ["default"],
+        dependencies: [{ index: 2 }]
+      },
+      {
+        pkg_id: "registry+https://github.com/rust-lang/crates.io-index#dep@1.0.0",
+        target: {
+          kind: ["lib"],
+          name: "dep",
+          src_path: "/cargo/dep-1.0.0/src/lib.rs"
+        },
+        mode: "build",
+        features: ["default", "extra"],
+        dependencies: []
+      },
+      {
+        pkg_id: "registry+https://github.com/rust-lang/crates.io-index#dep@2.0.0",
+        target: {
+          kind: ["lib"],
+          name: "dep",
+          src_path: "/cargo/dep-2.0.0/src/lib.rs"
+        },
+        mode: "build",
+        features: ["default", "extra"],
+        dependencies: []
+      }
+    ]
+  };
+  const narrowedGraph = {
+    version: 1,
+    roots: [0],
+    units: [
+      {
+        pkg_id: "path+file:///tmp/fake-repo/crates/app#app@0.1.0",
+        target: {
+          kind: ["lib"],
+          name: "app",
+          src_path: "/tmp/fake-repo/crates/app/src/lib.rs"
+        },
+        mode: "test",
+        features: ["default"],
+        dependencies: [{ index: 1 }, { index: 2 }]
+      },
+      {
+        pkg_id: "registry+https://github.com/rust-lang/crates.io-index#dep@1.0.0",
+        target: {
+          kind: ["lib"],
+          name: "dep",
+          src_path: "/cargo/dep-1.0.0/src/lib.rs"
+        },
+        mode: "build",
+        features: ["default"],
+        dependencies: []
+      },
+      {
+        pkg_id: "registry+https://github.com/rust-lang/crates.io-index#dep@2.0.0",
+        target: {
+          kind: ["lib"],
+          name: "dep",
+          src_path: "/cargo/dep-2.0.0/src/lib.rs"
+        },
+        mode: "build",
+        features: ["default", "extra"],
+        dependencies: []
+      }
+    ]
+  };
+
+  const diff = compareCompilationGraphs(fullGraph, narrowedGraph, repoRoot);
+  assert.equal(diff.transitive_feature_lost_roots, 1);
+  assert.equal(diff.feature_changed, true);
+  assert.deepEqual(diff.sample_lost_features, ["dep/extra"]);
+});
+
+test("classifyCliTaskCommand scopes skip notes to the requested taskId", () => {
+  const otherSkippedNotes = [
+    "affected tests: no test of other#test is selected; it does not run",
+    "affected tests: demo#test runs the tests of 1 of 2 crates"
+  ];
+
+  const running = classifyCliTaskCommand(
+    "cargo test --workspace --locked --exclude lib-a",
+    otherSkippedNotes,
+    [],
+    ["app", "lib-a"],
+    "demo#test"
+  );
+  assert.equal(running.mode, "cargo");
+  assert.deepEqual(running.parsedCommand.excluded, ["lib-a"]);
+
+  const runningNoTaskId = classifyCliTaskCommand(
+    "cargo test --workspace --locked --exclude lib-a",
+    otherSkippedNotes,
+    [],
+    ["app", "lib-a"]
+  );
+  assert.equal(runningNoTaskId.mode, "cargo");
+
+  const aggregateWithOtherSkipped = classifyCliTaskCommand(
+    "<AGGREGATE>",
+    ["affected tests: no test of other#test is selected; it does not run"],
+    ["trace-a"],
+    ["app", "lib-a"],
+    "demo#test"
+  );
+  assert.equal(aggregateWithOtherSkipped.mode, "full_aggregate");
+  assert.deepEqual(aggregateWithOtherSkipped.parsedCommand.excluded, ["trace-a"]);
+
+  const selfSkipped = classifyCliTaskCommand(
+    "<NONEXISTENT>",
+    ["affected tests: no test of demo#test is selected; it does not run"],
+    ["trace-a"],
+    ["app", "lib-a"],
+    "demo#test"
+  );
+  assert.equal(selfSkipped.mode, "skipped");
+});
+
+test("extractCommandTargets preserves selected_roots for <AGGREGATE> binary-only estimates", () => {
+  const fullTargets = new Map([
+    [
+      "app|lib|app",
+      {
+        key: "app|lib|app",
+        package: "app",
+        kind: "lib",
+        target: "app",
+        src_path: "crates/app/src/lib.rs"
+      }
+    ],
+    [
+      "app|test|smoke",
+      {
+        key: "app|test|smoke",
+        package: "app",
+        kind: "test",
+        target: "smoke",
+        src_path: "crates/app/tests/smoke.rs"
+      }
+    ]
+  ]);
+  const { parsedCommand } = classifyCliTaskCommand(
+    "<AGGREGATE>",
+    [],
+    [],
+    ["app"],
+    "demo#test"
+  );
+  const { commandTargets, binaryOnlyTargets } = extractCommandTargets(
+    fullTargets,
+    parsedCommand,
+    {
+      outcome: "selected",
+      selected_roots: [{ path: "crates/app/src/lib.rs" }],
+      unmapped_packages: []
+    }
+  );
+  assert.deepEqual(
+    commandTargets.map((t) => t.key),
+    ["app|lib|app", "app|test|smoke"]
+  );
+  assert.deepEqual(
+    binaryOnlyTargets.map((t) => t.key),
+    ["app|lib|app"]
+  );
+});
+
+test("summarizeReplay counts target-only narrowing in narrowed_commits", () => {
+  const summary = summarizeReplay({
+    meta: {
+      checkout: "/tmp/repo",
+      rev: "HEAD",
+      tip_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      oldest_parent_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      count: 1,
+      package_name: "demo",
+      toolchain: { rustc_version: "rustc 1.98.0-nightly", cargo_version: "cargo 1.98.0-nightly" },
+      inventory_path: null,
+      check_compilation: true,
+      additional_readers: false
+    },
+    rows: [
+      {
+        sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        parent: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        subject: "lib-only narrowing",
+        touches_rust: true,
+        touches_cargo_lock: false,
+        touches_cargo_toml: false,
+        command: "cargo test --workspace --locked --lib",
+        exact: {
+          eligible_packages_count: 1,
+          selected_packages_count: 1,
+          selected_packages: ["app"],
+          configured_exclusions: [],
+          narrowed_exclusions: [],
+          exact_skip_count: 0,
+          full_targets_count: 2,
+          command_targets_count: 1,
+          binary_only_targets_count: 1,
+          full_harnesses_count: 2,
+          command_harnesses_count: 1,
+          binary_only_harnesses_count: 1,
+          full_doctests_count: 0,
+          command_doctests_count: 0
+        },
+        tip_weighted_estimate: null,
+        direct_reasons: { by_target: {}, by_tip_cases: null, selected_roots: [] },
+        additional_readers: null,
+        fallback: null,
+        graph_freshness: { mode: "reused", shards_traced: 0, shards_reused: 1 },
+        compilation: {
+          full_compile_units: 10,
+          narrowed_compile_units: 6,
+          feature_changed: false
+        },
+        safety: {
+          direct_edited_roots: [],
+          missed_edited_roots: [],
+          missed_owner_crates: []
+        }
+      }
+    ],
+    splitTasksAtTip: null
+  });
+  assert.equal(summary.slices.all.compilation.narrowed_commits, 1);
+  assert.equal(summary.slices.rust_edits.compilation.narrowed_commits, 1);
+});
+
+test("findMissedOwnerCrates includes workspace-root packages and uses longest-prefix ownership", () => {
+  const missedRoot = findMissedOwnerCrates({
+    eligiblePackages: ["root-pkg", "sub-pkg"],
+    memberDirByName: new Map([
+      ["root-pkg", ""],
+      ["sub-pkg", "crates/sub"]
+    ]),
+    changedFiles: ["src/helper.rs"],
+    targets: [
+      { package: "root-pkg", src_path: "src/lib.rs" },
+      { package: "sub-pkg", src_path: "crates/sub/src/lib.rs" }
+    ],
+    selectedPackages: []
+  });
+  assert.deepEqual(missedRoot, ["root-pkg"]);
+
+  const editedNestedOnly = findMissedOwnerCrates({
+    eligiblePackages: ["root-pkg", "sub-pkg"],
+    memberDirByName: new Map([
+      ["root-pkg", "."],
+      ["sub-pkg", "crates/sub"]
+    ]),
+    changedFiles: ["crates/sub/src/lib.rs"],
+    targets: [
+      { package: "root-pkg", src_path: "src/lib.rs" },
+      { package: "sub-pkg", src_path: "crates/sub/src/lib.rs" }
+    ],
+    selectedPackages: ["sub-pkg"]
+  });
+  assert.deepEqual(editedNestedOnly, []);
+});
+
+test("buildSnapshotCliEnv pins TURBO_SCM_HEAD and overrides inherited CI values", () => {
+  const env = buildSnapshotCliEnv(
+    {
+      PATH: "/usr/bin",
+      TURBO_SCM_BASE: "origin/main",
+      TURBO_SCM_HEAD: "ffffffffffffffffffffffffffffffffffffffff"
+    },
+    {
+      parentSha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      reportFile: "/tmp/reports/aaa.report.jsonl"
+    }
+  );
+  assert.equal(env.TURBO_SCM_BASE, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+  assert.equal(env.TURBO_SCM_HEAD, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+  assert.equal(
+    env.TURBO_TRACE_CARGO_SELECTION_REPORT,
+    "/tmp/reports/aaa.report.jsonl"
+  );
+  assert.equal(env.TURBO_TELEMETRY_DISABLED, "1");
+});
+
+test("selectWorkspaceSelectionReport matches the target workspace in multi-workspace JSONL files", () => {
+  const reportA = {
+    schema: "turbotrace-cargo-selection-report",
+    outcome: "selected",
+    workspace_members: ["app", "lib-a"],
+    workspace_member_ids: ["path+file:///repo/app#0.1.0", "path+file:///repo/lib-a#0.1.0"],
+    selected_roots: [{ path: "crates/app/src/lib.rs" }]
+  };
+  const reportB = {
+    schema: "turbotrace-cargo-selection-report",
+    outcome: "fallback",
+    workspace_members: ["other-ws"],
+    workspace_member_ids: ["path+file:///repo/other#0.1.0"],
+    fallback: { kind: "no_changes" }
+  };
+  const jsonl = `${JSON.stringify(reportA)}\n${JSON.stringify(reportB)}\n`;
+
+  const matched = selectWorkspaceSelectionReport(jsonl, {
+    memberIds: ["path+file:///repo/app#0.1.0", "path+file:///repo/lib-a#0.1.0"],
+    memberNames: ["app", "lib-a"],
+    reportPath: "test.report.jsonl"
+  });
+  assert.equal(matched.outcome, "selected");
+  assert.deepEqual(matched.workspace_members, ["app", "lib-a"]);
+
+  assert.throws(
+    () =>
+      selectWorkspaceSelectionReport(JSON.stringify(reportB), {
+        memberIds: ["path+file:///repo/app#0.1.0"],
+        memberNames: ["app"],
+        reportPath: "wrong.report.jsonl"
+      }),
+    /No Cargo selection report matched workspace members/
+  );
 });
