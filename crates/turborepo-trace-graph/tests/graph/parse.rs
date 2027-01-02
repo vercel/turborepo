@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
 use turborepo_trace_graph::{ExprKind, parse};
 
 fn canon(src: &str) -> String {

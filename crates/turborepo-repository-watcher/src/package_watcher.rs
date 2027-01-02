@@ -880,18 +880,25 @@ mod test {
         let data = package_watcher.discover_packages_blocking().await.unwrap();
         assert_eq!(data.workspaces[0].turbo_json(), None);
 
+        let mut discovery = package_watcher.watch_discovery();
+        let mut expect_config = async |expected: Option<&turbopath::AbsoluteSystemPath>| {
+            tokio::time::timeout(Duration::from_secs(2), discovery.wait_for(|state| {
+                matches!(state, Some(Ok(data)) if data.workspaces[0].turbo_json() == expected)
+            }))
+            .await
+            .unwrap_or_else(|_| panic!("discovery did not publish {expected:?}"))
+            .unwrap();
+        };
+
         turbo_json.create_with_contents("{}").unwrap();
-        let data = package_watcher.discover_packages_blocking().await.unwrap();
-        assert_eq!(data.workspaces[0].turbo_json(), Some(&*turbo_json));
+        expect_config(Some(&turbo_json)).await;
 
         turbo_json.remove_file().unwrap();
         turbo_jsonc.create_with_contents("{}").unwrap();
-        let data = package_watcher.discover_packages_blocking().await.unwrap();
-        assert_eq!(data.workspaces[0].turbo_json(), Some(&*turbo_jsonc));
+        expect_config(Some(&turbo_jsonc)).await;
 
         turbo_jsonc.remove_file().unwrap();
-        let data = package_watcher.discover_packages_blocking().await.unwrap();
-        assert_eq!(data.workspaces[0].turbo_json(), None);
+        expect_config(None).await;
     }
 
     #[tokio::test]

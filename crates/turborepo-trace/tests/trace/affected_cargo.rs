@@ -1779,3 +1779,433 @@ fn integration_test_body_edits_preserve_constant_directory_readers() {
         "directory reader with a constant path must not be skipped: {selected:?}"
     );
 }
+
+fn run_cargo_test(root: &Path, cargo_home: &Path, args: &[&str]) -> (bool, String, String) {
+    std::fs::create_dir_all(cargo_home).unwrap();
+    let out = Command::new("cargo")
+        .current_dir(root)
+        .env("CARGO_HOME", cargo_home)
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn canary_common(root: &Path) {
+    write(
+        root,
+        "common/Cargo.toml",
+        "[package]\nname = 'common'\nversion = '0.1.0'\nedition = '2021'\n\n[features]\nextra = \
+         []\n",
+    );
+    write(
+        root,
+        "common/src/lib.rs",
+        "pub fn scale() -> i32 {\n    if cfg!(feature = \"extra\") { 2 } else { 1 }\n}\n",
+    );
+}
+
+fn canary_provider(root: &Path, extra_feature: bool) {
+    let dep = if extra_feature {
+        "common = { path = '../../common', features = ['extra'] }\n"
+    } else {
+        "common = { path = '../../common' }\n"
+    };
+    write(
+        root,
+        "crates/provider/Cargo.toml",
+        &format!(
+            "[package]\nname = 'provider'\nversion = '0.1.0'\nedition = \
+             '2021'\n\n[dev-dependencies]\n{dep}"
+        ),
+    );
+    write(
+        root,
+        "crates/provider/src/lib.rs",
+        "#[test] fn provider_ok() { assert!(common::scale() >= 1); }\n",
+    );
+}
+
+#[test]
+fn feature_canary_direct_dev_dependency_keeps_full_build_and_detects_failure() {
+    let (tmp, root) = temp_repo();
+    write(&root, "turbo.json", "{\"tasks\":{\"test\":{}}}\n");
+    write(
+        &root,
+        "Cargo.toml",
+        "[workspace]\nmembers = ['crates/client', 'crates/provider']\nexclude = \
+         ['common']\nresolver = '2'\n",
+    );
+    canary_common(&root);
+    canary_provider(&root, true);
+    write(
+        &root,
+        "crates/client/Cargo.toml",
+        "[package]\nname = 'client'\nversion = '0.1.0'\nedition = \
+         '2021'\n\n[dependencies]\ncommon = { path = '../../common' }\n",
+    );
+    write(
+        &root,
+        "crates/client/src/lib.rs",
+        "pub fn double(x: i32) -> i32 { x * common::scale() }\n#[test] fn double_scales() { \
+         assert_eq!(double(3), 3 * common::scale()); }\n",
+    );
+    git(&root, &["init", "-q"]);
+    commit(&root, "canary");
+
+    // Deliberately bad edit: returns `x` instead of scaling by `common::scale()`.
+    write(
+        &root,
+        "crates/client/src/lib.rs",
+        "pub fn double(x: i32) -> i32 { x }\n#[test] fn double_scales() { assert_eq!(double(3), 3 \
+         * common::scale()); }\n",
+    );
+
+    let cargo_home = tmp.path().join("cargo-home");
+    let (ok, stdout, stderr) = run_cargo_test(
+        &root,
+        &cargo_home,
+        &["test", "--workspace", "--locked", "--offline"],
+    );
+    assert!(
+        !ok && stdout.contains("test double_scales ... FAILED"),
+        "full workspace graph must detect the bug when common/extra is \
+         unified\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let (ok, stdout, stderr) = run_cargo_test(
+        &root,
+        &cargo_home,
+        &[
+            "test",
+            "--workspace",
+            "--locked",
+            "--offline",
+            "--exclude",
+            "provider",
+        ],
+    );
+    assert!(
+        ok && stdout.contains("test double_scales ... ok"),
+        "naive --exclude provider drops common/extra and silently hides the \
+         bug\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+
+    let env = ProbeEnv::from_managed_overrides([(
+        "CARGO_HOME".to_owned(),
+        cargo_home.to_str().unwrap().to_owned(),
+    )]);
+    let narrowed = selection(&root, &env);
+    assert!(
+        narrowed.is_none(),
+        "parity mismatch must keep the full build instead of emitting unsafe exclusions: \
+         {narrowed:?}"
+    );
+    let crates: std::collections::BTreeSet<String> = ["client", "provider"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let extra = narrowed
+        .as_ref()
+        .map(|s| s.cargo_args(&crates))
+        .unwrap_or_default();
+    let mut cmd = vec!["test", "--workspace", "--locked", "--offline"];
+    cmd.extend(extra.iter().map(String::as_str));
+    let (ok, stdout, stderr) = run_cargo_test(&root, &cargo_home, &cmd);
+    assert!(
+        !ok && stdout.contains("test double_scales ... FAILED"),
+        "fixed selector path must still detect the bug\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn feature_canary_transitive_dependency_keeps_full_build_and_detects_failure() {
+    let (tmp, root) = temp_repo();
+    write(&root, "turbo.json", "{\"tasks\":{\"test\":{}}}\n");
+    write(
+        &root,
+        "Cargo.toml",
+        "[workspace]\nmembers = ['crates/client', 'crates/mid', 'crates/provider']\nexclude = \
+         ['common']\nresolver = '2'\n",
+    );
+    canary_common(&root);
+    canary_provider(&root, true);
+    write(
+        &root,
+        "crates/mid/Cargo.toml",
+        "[package]\nname = 'mid'\nversion = '0.1.0'\nedition = '2021'\n\n[dependencies]\ncommon = \
+         { path = '../../common' }\n",
+    );
+    write(
+        &root,
+        "crates/mid/src/lib.rs",
+        "pub fn scale() -> i32 { common::scale() }\n",
+    );
+    write(
+        &root,
+        "crates/client/Cargo.toml",
+        "[package]\nname = 'client'\nversion = '0.1.0'\nedition = '2021'\n\n[dependencies]\nmid = \
+         { path = '../mid' }\n",
+    );
+    write(
+        &root,
+        "crates/client/src/lib.rs",
+        "pub fn double(x: i32) -> i32 { x * mid::scale() }\n#[test] fn double_scales() { \
+         assert_eq!(double(3), 3 * mid::scale()); }\n",
+    );
+    git(&root, &["init", "-q"]);
+    commit(&root, "transitive canary");
+
+    write(
+        &root,
+        "crates/client/src/lib.rs",
+        "pub fn double(x: i32) -> i32 { x }\n#[test] fn double_scales() { assert_eq!(double(3), 3 \
+         * mid::scale()); }\n",
+    );
+
+    let cargo_home = tmp.path().join("cargo-home");
+    let (ok, stdout, stderr) = run_cargo_test(
+        &root,
+        &cargo_home,
+        &["test", "--workspace", "--locked", "--offline"],
+    );
+    assert!(
+        !ok && stdout.contains("test double_scales ... FAILED"),
+        "full workspace graph must detect the transitive feature \
+         bug\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let (ok, stdout, stderr) = run_cargo_test(
+        &root,
+        &cargo_home,
+        &[
+            "test",
+            "--workspace",
+            "--locked",
+            "--offline",
+            "--exclude",
+            "mid",
+            "--exclude",
+            "provider",
+        ],
+    );
+    assert!(
+        ok && stdout.contains("test double_scales ... ok"),
+        "naive exclusion drops transitive common/extra and hides the \
+         bug\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+
+    let env = ProbeEnv::from_managed_overrides([(
+        "CARGO_HOME".to_owned(),
+        cargo_home.to_str().unwrap().to_owned(),
+    )]);
+    assert!(
+        selection(&root, &env).is_none(),
+        "transitive dependency feature loss must reject narrowing"
+    );
+}
+
+#[test]
+fn feature_canary_renamed_dependency_edge_keeps_full_build_and_detects_failure() {
+    let (tmp, root) = temp_repo();
+    write(&root, "turbo.json", "{\"tasks\":{\"test\":{}}}\n");
+    write(
+        &root,
+        "Cargo.toml",
+        "[workspace]\nmembers = ['crates/client', 'crates/provider']\nexclude = \
+         ['common']\nresolver = '2'\n",
+    );
+    canary_common(&root);
+    canary_provider(&root, true);
+    write(
+        &root,
+        "crates/client/Cargo.toml",
+        "[package]\nname = 'client'\nversion = '0.1.0'\nedition = \
+         '2021'\n\n[dependencies]\ncommon_alias = { package = 'common', path = '../../common' }\n",
+    );
+    write(
+        &root,
+        "crates/client/src/lib.rs",
+        "pub fn double(x: i32) -> i32 { x * common_alias::scale() }\n#[test] fn double_scales() { \
+         assert_eq!(double(3), 3 * common_alias::scale()); }\n",
+    );
+    git(&root, &["init", "-q"]);
+    commit(&root, "renamed edge canary");
+
+    write(
+        &root,
+        "crates/client/src/lib.rs",
+        "pub fn double(x: i32) -> i32 { x }\n#[test] fn double_scales() { assert_eq!(double(3), 3 \
+         * common_alias::scale()); }\n",
+    );
+
+    let cargo_home = tmp.path().join("cargo-home");
+    let (ok, stdout, stderr) = run_cargo_test(
+        &root,
+        &cargo_home,
+        &["test", "--workspace", "--locked", "--offline"],
+    );
+    assert!(
+        !ok && stdout.contains("test double_scales ... FAILED"),
+        "full workspace graph must detect the bug across a renamed \
+         edge\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let (ok, stdout, stderr) = run_cargo_test(
+        &root,
+        &cargo_home,
+        &[
+            "test",
+            "--workspace",
+            "--locked",
+            "--offline",
+            "--exclude",
+            "provider",
+        ],
+    );
+    assert!(
+        ok && stdout.contains("test double_scales ... ok"),
+        "naive --exclude provider hides the bug across a renamed \
+         edge\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+
+    let env = ProbeEnv::from_managed_overrides([(
+        "CARGO_HOME".to_owned(),
+        cargo_home.to_str().unwrap().to_owned(),
+    )]);
+    assert!(
+        selection(&root, &env).is_none(),
+        "renamed dependency edge feature loss must reject narrowing"
+    );
+}
+
+#[test]
+fn feature_equivalent_control_still_narrows_with_exclude() {
+    let (tmp, root) = temp_repo();
+    write(&root, "turbo.json", "{\"tasks\":{\"test\":{}}}\n");
+    write(
+        &root,
+        "Cargo.toml",
+        "[workspace]\nmembers = ['crates/client', 'crates/provider']\nexclude = \
+         ['common']\nresolver = '2'\n",
+    );
+    canary_common(&root);
+    canary_provider(&root, false);
+    write(
+        &root,
+        "crates/client/Cargo.toml",
+        "[package]\nname = 'client'\nversion = '0.1.0'\nedition = \
+         '2021'\n\n[dependencies]\ncommon = { path = '../../common' }\n",
+    );
+    write(
+        &root,
+        "crates/client/src/lib.rs",
+        "pub fn double(x: i32) -> i32 { x * common::scale() }\n#[test] fn double_scales() { \
+         assert_eq!(double(3), 3 * common::scale()); }\n",
+    );
+    git(&root, &["init", "-q"]);
+    commit(&root, "feature-equivalent control");
+
+    write(
+        &root,
+        "crates/client/src/lib.rs",
+        "pub fn double(x: i32) -> i32 { x * common::scale() }\n#[test] fn double_scales() { \
+         assert_eq!(double(4), 4 * common::scale()); }\n",
+    );
+
+    let cargo_home = tmp.path().join("cargo-home");
+    let env = ProbeEnv::from_managed_overrides([(
+        "CARGO_HOME".to_owned(),
+        cargo_home.to_str().unwrap().to_owned(),
+    )]);
+    let narrowed = selection(&root, &env).expect("feature-equivalent control must still narrow");
+    assert_eq!(
+        narrowed.packages,
+        BTreeMap::from([("client".to_owned(), CargoTests::Package)])
+    );
+    let crates: std::collections::BTreeSet<String> = ["client", "provider"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(narrowed.cargo_args(&crates), ["--exclude", "provider"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn unavailable_proposed_unit_graph_proof_keeps_full_build() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (tmp, root) = temp_repo();
+    write(&root, "turbo.json", "{\"tasks\":{\"test\":{}}}\n");
+    write(
+        &root,
+        "Cargo.toml",
+        "[workspace]\nmembers = ['crates/client', 'crates/provider']\nexclude = \
+         ['common']\nresolver = '2'\n",
+    );
+    canary_common(&root);
+    canary_provider(&root, false);
+    write(
+        &root,
+        "crates/client/Cargo.toml",
+        "[package]\nname = 'client'\nversion = '0.1.0'\nedition = \
+         '2021'\n\n[dependencies]\ncommon = { path = '../../common' }\n",
+    );
+    write(
+        &root,
+        "crates/client/src/lib.rs",
+        "pub fn double(x: i32) -> i32 { x * common::scale() }\n#[test] fn double_scales() { \
+         assert_eq!(double(3), 3 * common::scale()); }\n",
+    );
+    git(&root, &["init", "-q"]);
+    commit(&root, "unavailable proof control");
+
+    write(
+        &root,
+        "crates/client/src/lib.rs",
+        "pub fn double(x: i32) -> i32 { x * common::scale() }\n#[test] fn double_scales() { \
+         assert_eq!(double(4), 4 * common::scale()); }\n",
+    );
+
+    let real_cargo =
+        String::from_utf8(Command::new("which").arg("cargo").output().unwrap().stdout).unwrap();
+    let real_cargo = real_cargo.trim();
+    let bin_dir = tmp.path().join("fake-bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let shim = bin_dir.join("cargo");
+    std::fs::write(
+        &shim,
+        format!(
+            "#!/bin/sh\nhas_ug=0\nhas_ex=0\nfor a in \"$@\"; do\ncase \"$a\" in\n--unit-graph) \
+             has_ug=1 ;;\n--exclude) has_ex=1 ;;\nesac\ndone\nif [ \"$has_ug\" = 1 ] && [ \
+             \"$has_ex\" = 1 ]; then\necho 'simulated unavailable proposed unit-graph' >&2\nexit \
+             1\nfi\nexec '{real_cargo}' \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&shim).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&shim, perms).unwrap();
+
+    let cargo_home = tmp.path().join("cargo-home");
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        ProbeEnv::default()
+            .var_os("PATH")
+            .and_then(|v| v.into_string().ok())
+            .unwrap_or_default()
+    );
+    let env = ProbeEnv::from_managed_overrides([
+        (
+            "CARGO_HOME".to_owned(),
+            cargo_home.to_str().unwrap().to_owned(),
+        ),
+        ("PATH".to_owned(), path_env),
+    ]);
+    assert!(
+        selection(&root, &env).is_none(),
+        "unavailable proposed unit-graph proof must keep the full build"
+    );
+}

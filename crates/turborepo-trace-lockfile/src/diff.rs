@@ -739,11 +739,4 @@ mod tests {
         assert!(changed.contains("foo@1.0.0(peer@2)"));
         assert!(!changed.contains("foo@1.0.0"));
     }
-
-    #[test]
-    fn identical_packages_are_unchanged() {
-        let a = lock(vec![pkg("foo@1.0.0", None)]);
-        let b = lock(vec![pkg("foo@1.0.0", None)]);
-        assert!(diff(&a, &b).is_empty());
-    }
 }

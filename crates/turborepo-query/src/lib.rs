@@ -8,6 +8,8 @@ mod file_trace;
 mod graphql;
 mod package;
 mod package_graph;
+#[cfg(test)]
+mod parity_tests;
 mod server;
 mod task;
 mod test_selection;

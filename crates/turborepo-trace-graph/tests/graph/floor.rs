@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
 use turborepo_trace_graph::{
     AffectedOptions, ChangeSet, EdgeFilter, EdgeSpec, Effect, Engine, EngineOptions, FloorOrder,
     FloorReport, GraphBuilder, GraphView, MemGraph, NodeId, NodeSet, Origin, RefFlags, RefKind,
@@ -283,47 +281,6 @@ fn strict_options_open_more_records() {
 }
 
 #[test]
-fn follows_the_traversal_filter() {
-    let mut b = MemGraph::builder();
-    let typed = b.file("test/typed.test.ts");
-    let direct = b.file("test/direct.test.ts");
-    let site = b.file("src/site.ts");
-    b.add_edge(
-        typed,
-        EdgeSpec::new(Some(site), RefKind::Import).flags(RefFlags::TYPE_ONLY),
-    );
-    b.edge(direct, site, RefKind::Import);
-    open(
-        &mut b,
-        site,
-        UncertaintyKind::ComputedSpecifier,
-        1,
-        "require(x)",
-    );
-    let g = b.build().unwrap();
-    let opts = AffectedOptions::default();
-
-    let all = Engine::new(&g);
-    let r = all.floor(&tests(&g), &opts, 25);
-    assert_eq!((r.floor, r.sites[0].reached), (2, 2));
-
-    let runtime = Engine::with_options(
-        &g,
-        EngineOptions {
-            traversal: EdgeFilter::ALL.without_flags(RefFlags::TYPE_ONLY),
-            ..EngineOptions::default()
-        },
-    );
-    let r = runtime.floor(&tests(&g), &opts, 25);
-    assert_eq!(
-        (r.floor, r.sites[0].reached, r.sites[0].exclusive),
-        (1, 1, 1)
-    );
-    assert_eq!(r.floor, selected_without_a_change(&g, &runtime, &opts));
-    assert_eq!(greedy(&g, &r), [s("src/site.ts", 1, 0)]);
-}
-
-#[test]
 fn runtime_entries_skip_type_only_edges() {
     let mut b = MemGraph::builder();
     let isolated = b.file("test/isolated.test.ts");
@@ -371,7 +328,20 @@ fn runtime_entries_skip_type_only_edges() {
             ..EngineOptions::default()
         },
     );
-    assert_eq!(runtime_only.floor(&entries, &opts, 25).floor, 1);
+    let r_traversal = runtime_only.floor(&entries, &opts, 25);
+    assert_eq!(
+        (
+            r_traversal.floor,
+            r_traversal.sites[0].reached,
+            r_traversal.sites[0].exclusive,
+        ),
+        (1, 1, 1)
+    );
+    assert_eq!(
+        r_traversal.floor,
+        selected_without_a_change(&g, &runtime_only, &opts)
+    );
+    assert_eq!(greedy(&g, &r_traversal), [s("src/site.ts", 1, 0)]);
     let assume = FloorAssumptions {
         cut: vec!["src/site.ts".to_owned()],
         ..FloorAssumptions::default()
