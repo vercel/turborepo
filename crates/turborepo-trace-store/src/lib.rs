@@ -766,6 +766,8 @@ mod tests {
         let written = Arc::new(AtomicBool::new(false));
         let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
         let (release, released) = std::sync::mpsc::channel::<()>();
+        let (entering_wait_tx, entering_wait_rx) = std::sync::mpsc::channel::<()>();
+        let (wait_returned_tx, wait_returned_rx) = std::sync::mpsc::channel::<bool>();
         let w = Arc::clone(&written);
         let mut writes = spawn_cache_write(
             move || {
@@ -777,18 +779,32 @@ mod tests {
         );
         started_rx.recv().unwrap();
         assert!(!written.load(Ordering::SeqCst));
-        let waited = Arc::new(AtomicBool::new(false));
         std::thread::scope(|s| {
-            let waited = Arc::clone(&waited);
+            let written_at_wait = Arc::clone(&written);
             let waiter = s.spawn(move || {
+                entering_wait_tx.send(()).unwrap();
                 writes.wait();
-                waited.store(true, Ordering::SeqCst);
+                wait_returned_tx
+                    .send(written_at_wait.load(Ordering::SeqCst))
+                    .unwrap();
+                writes
             });
+            entering_wait_rx.recv().unwrap();
             assert!(!written.load(Ordering::SeqCst));
+            assert!(
+                matches!(
+                    wait_returned_rx.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                ),
+                "wait returned before the write was released"
+            );
             release.send(()).unwrap();
-            waiter.join().unwrap();
+            assert!(
+                wait_returned_rx.recv().unwrap(),
+                "write was not complete when wait returned"
+            );
+            let _writes = waiter.join().unwrap();
         });
-        assert!(waited.load(Ordering::SeqCst));
         assert!(written.load(Ordering::SeqCst));
         let w = Arc::new(AtomicBool::new(false));
         let w2 = Arc::clone(&w);
