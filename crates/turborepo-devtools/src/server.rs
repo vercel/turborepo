@@ -3,7 +3,9 @@
 //! Provides a WebSocket endpoint that clients can connect to receive
 //! real-time graph updates as the repository changes.
 
-use std::{io::ErrorKind, net::SocketAddr, sync::Arc, time::Duration};
+#[cfg(test)]
+use std::net::SocketAddr;
+use std::{io::ErrorKind, sync::Arc, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rand::{
@@ -12,10 +14,12 @@ use rand::{
 };
 use sha1::{Digest, Sha1};
 use thiserror::Error;
+#[cfg(test)]
+use tokio::sync::oneshot;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::{RwLock, broadcast, mpsc, oneshot},
+    sync::{RwLock, broadcast, mpsc},
 };
 use tracing::{debug, error, info, warn};
 use turbopath::AbsoluteSystemPathBuf;
@@ -88,6 +92,13 @@ pub struct DevtoolsServer<T: RepositoryGraphBuilder> {
     allowed_origin: String,
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+struct ServerReady {
+    addr: SocketAddr,
+    refresh_ready: bool,
+}
+
 impl<T: RepositoryGraphBuilder + 'static> DevtoolsServer<T> {
     /// Creates a server that watches additional exact configuration paths.
     pub fn new_with_paths(
@@ -113,50 +124,50 @@ impl<T: RepositoryGraphBuilder + 'static> DevtoolsServer<T> {
     }
 
     /// Run the server until shutdown
-    pub async fn run(self) -> Result<(), ServerError> {
-        self.run_until_shutdown(None).await
+    pub async fn run(mut self) -> Result<(), ServerError> {
+        let watcher_paths = std::mem::take(&mut self.watcher_paths);
+        let watcher = DevtoolsWatcher::new_with_paths(self.repo_root.clone(), watcher_paths)?;
+        #[cfg(test)]
+        {
+            self.run_with_watcher(watcher, None).await
+        }
+        #[cfg(not(test))]
+        {
+            self.run_with_watcher(watcher).await
+        }
     }
 
+    #[cfg(test)]
     async fn run_until_shutdown(
-        self,
-        ready_tx: Option<oneshot::Sender<SocketAddr>>,
+        mut self,
+        ready_tx: Option<oneshot::Sender<ServerReady>>,
     ) -> Result<(), ServerError> {
+        let watcher_paths = std::mem::take(&mut self.watcher_paths);
+        let watcher = DevtoolsWatcher::new_with_paths(self.repo_root.clone(), watcher_paths)?;
+        self.run_with_watcher(watcher, ready_tx).await
+    }
+
+    async fn run_with_watcher(
+        self,
+        watcher: DevtoolsWatcher,
+        #[cfg(test)] ready_tx: Option<oneshot::Sender<ServerReady>>,
+    ) -> Result<(), ServerError> {
+        let mut watch_rx = watcher.subscribe();
+        let refresh_ready = match watcher.wait_ready().await {
+            Ok(()) => true,
+            Err(error) => {
+                warn!("Devtools file watching unavailable, serving initial graph only: {error}");
+                false
+            }
+        };
+
         let initial_state = build_graph_state(&self.repo_root, &self.task_graph_builder).await?;
         let graph_state = Arc::new(RwLock::new(initial_state));
         let (update_tx, _) = broadcast::channel::<()>(16);
 
-        let watcher = DevtoolsWatcher::new_with_paths(self.repo_root.clone(), self.watcher_paths)?;
-        let mut watch_rx = watcher.subscribe();
-        watcher.wait_ready().await;
-
-        let graph_state_clone = graph_state.clone();
-        let update_tx_clone = update_tx.clone();
-        let repo_root_clone = self.repo_root.clone();
-        let task_graph_builder = self.task_graph_builder;
-        tokio::spawn(async move {
-            while let Ok(event) = watch_rx.recv().await {
-                match event {
-                    WatchEvent::FilesChanged => {
-                        info!("Files changed, rebuilding graph...");
-                        match build_graph_state(&repo_root_clone, &task_graph_builder).await {
-                            Ok(new_state) => {
-                                *graph_state_clone.write().await = new_state;
-                                let _ = update_tx_clone.send(());
-                                info!("Graph rebuilt successfully");
-                            }
-                            Err(e) => {
-                                warn!("Failed to rebuild graph: {}", e);
-                            }
-                        }
-                    }
-                }
-            }
-            debug!("File watcher task ended");
-        });
-
         let app_state = AppState {
-            graph_state,
-            update_tx,
+            graph_state: graph_state.clone(),
+            update_tx: update_tx.clone(),
             auth_token: self.auth_token,
             allowed_origin: self.allowed_origin,
         };
@@ -172,8 +183,43 @@ impl<T: RepositoryGraphBuilder + 'static> DevtoolsServer<T> {
             operation: "local_addr",
             source: e,
         })?;
+
+        let _watcher = if refresh_ready {
+            let repo_root_clone = self.repo_root.clone();
+            let task_graph_builder = self.task_graph_builder;
+            tokio::spawn(async move {
+                while let Ok(WatchEvent::FilesChanged)
+                | Err(broadcast::error::RecvError::Lagged(_)) = watch_rx.recv().await
+                {
+                    info!("Files changed, rebuilding graph...");
+                    match build_graph_state(&repo_root_clone, &task_graph_builder).await {
+                        Ok(new_state) => {
+                            *graph_state.write().await = new_state;
+                            let _ = update_tx.send(());
+                            info!("Graph rebuilt successfully");
+                        }
+                        Err(e) => {
+                            warn!("Failed to rebuild graph: {}", e);
+                        }
+                    }
+                }
+                debug!("File watcher task ended");
+            });
+            Some(watcher)
+        } else {
+            drop(watch_rx);
+            drop(update_tx);
+            drop(self.task_graph_builder);
+            drop(watcher);
+            None
+        };
+
+        #[cfg(test)]
         if let Some(ready_tx) = ready_tx {
-            let _ = ready_tx.send(bound_addr);
+            let _ = ready_tx.send(ServerReady {
+                addr: bound_addr,
+                refresh_ready,
+            });
         }
 
         info!("Devtools server listening on ws://{}", bound_addr);
@@ -835,7 +881,32 @@ mod tests {
     struct ScriptedGraphBuilder {
         next: Arc<Mutex<Result<GraphData, String>>>,
         builds: mpsc::UnboundedSender<Result<(), ()>>,
+        first_build_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
         dropped: Option<oneshot::Sender<()>>,
+    }
+
+    impl ScriptedGraphBuilder {
+        fn new(
+            next: Arc<Mutex<Result<GraphData, String>>>,
+            builds: mpsc::UnboundedSender<Result<(), ()>>,
+            dropped: Option<oneshot::Sender<()>>,
+        ) -> Self {
+            Self {
+                next,
+                builds,
+                first_build_gate: Mutex::new(None),
+                dropped,
+            }
+        }
+
+        fn with_first_build_gate(
+            mut self,
+            started_tx: oneshot::Sender<()>,
+            release_rx: oneshot::Receiver<()>,
+        ) -> Self {
+            self.first_build_gate = Mutex::new(Some((started_tx, release_rx)));
+            self
+        }
     }
 
     impl Drop for ScriptedGraphBuilder {
@@ -856,10 +927,20 @@ mod tests {
                 .expect("lock scripted graph state")
                 .clone()
                 .map_err(TaskGraphError::BuildError);
-            let _ = self
-                .builds
-                .send(result.as_ref().map(|_| ()).map_err(|_| ()));
-            Box::pin(async move { result })
+            let gate = self
+                .first_build_gate
+                .lock()
+                .expect("lock first build gate")
+                .take();
+            let builds = self.builds.clone();
+            Box::pin(async move {
+                if let Some((started_tx, release_rx)) = gate {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.await;
+                }
+                let _ = builds.send(result.as_ref().map(|_| ()).map_err(|_| ()));
+                result
+            })
         }
     }
 
@@ -1096,22 +1177,14 @@ mod tests {
         let first = DevtoolsServer::new_with_paths(
             root.clone(),
             0,
-            ScriptedGraphBuilder {
-                next: next.clone(),
-                builds: builds_tx.clone(),
-                dropped: None,
-            },
+            ScriptedGraphBuilder::new(next.clone(), builds_tx.clone(), None),
             ALLOWED_ORIGIN,
             Vec::new(),
         );
         let second = DevtoolsServer::new_with_paths(
             root,
             0,
-            ScriptedGraphBuilder {
-                next,
-                builds: builds_tx,
-                dropped: None,
-            },
+            ScriptedGraphBuilder::new(next, builds_tx, None),
             ALLOWED_ORIGIN,
             Vec::new(),
         );
@@ -1445,11 +1518,7 @@ mod tests {
         let server = DevtoolsServer::new_with_paths(
             repo_root.clone(),
             0,
-            ScriptedGraphBuilder {
-                next: scripted.clone(),
-                builds: builds_tx,
-                dropped: Some(dropped_tx),
-            },
+            ScriptedGraphBuilder::new(scripted.clone(), builds_tx, Some(dropped_tx)),
             ALLOWED_ORIGIN,
             Vec::new(),
         );
@@ -1457,10 +1526,15 @@ mod tests {
         let (ready_tx, ready_rx) = oneshot::channel();
         let server_task = tokio::spawn(server.run_until_shutdown(Some(ready_tx)));
 
-        let bound_addr = tokio::time::timeout(Duration::from_secs(5), ready_rx)
+        let ready = tokio::time::timeout(Duration::from_secs(5), ready_rx)
             .await
             .expect("server readiness timeout")
             .expect("server bound address");
+        assert!(
+            ready.refresh_ready,
+            "watcher should report refresh readiness"
+        );
+        let bound_addr = ready.addr;
         assert!(matches!(builds_rx.recv().await, Some(Ok(()))));
 
         let valid_handshake = handshake_request(Some(&token), Some(ALLOWED_ORIGIN));
@@ -1570,11 +1644,11 @@ mod tests {
         let server = DevtoolsServer::new_with_paths(
             repo_root,
             port,
-            ScriptedGraphBuilder {
-                next: Arc::new(Mutex::new(Ok(make_graph(&[], &[], &[])))),
-                builds: builds_tx,
-                dropped: Some(dropped_tx),
-            },
+            ScriptedGraphBuilder::new(
+                Arc::new(Mutex::new(Ok(make_graph(&[], &[], &[])))),
+                builds_tx,
+                Some(dropped_tx),
+            ),
             ALLOWED_ORIGIN,
             Vec::new(),
         );
@@ -1593,5 +1667,166 @@ mod tests {
             .expect("builder drop timeout after bind failure")
             .expect("watcher and rebuild task must exit after bind failure");
         drop(occupied);
+    }
+
+    #[tokio::test]
+    async fn refreshes_graph_when_workspace_changes_during_initial_build() {
+        let tempdir = tempfile::tempdir().expect("create temporary repository");
+        let repo_root = AbsoluteSystemPathBuf::try_from(tempdir.path())
+            .expect("absolute repository root")
+            .to_realpath()
+            .expect("canonical repository root");
+        let pkg_json = repo_root.join_component("package.json");
+        fs::write(pkg_json.as_std_path(), r#"{"name":"root","version":"1"}"#)
+            .expect("write initial package.json");
+
+        let gen1 = make_graph(
+            &[("web", "packages/web", &["build"])],
+            &[],
+            &[("web", "build", "next build")],
+        );
+        let gen2 = make_graph(
+            &[("docs", "packages/docs", &["test"])],
+            &[],
+            &[("docs", "test", "vitest")],
+        );
+        let gen1_packages = BTreeSet::from(["__ROOT__", "web"]);
+        let gen2_packages = BTreeSet::from(["__ROOT__", "docs"]);
+
+        let scripted = Arc::new(Mutex::new(Ok(gen1)));
+        let (builds_tx, _builds_rx) = mpsc::unbounded_channel();
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let (dropped_tx, dropped_rx) = oneshot::channel();
+        let watcher = DevtoolsWatcher::new_with_paths(repo_root.clone(), Vec::new())
+            .expect("create devtools watcher");
+        let mut watcher_probe = watcher.subscribe();
+        let builder = ScriptedGraphBuilder::new(scripted.clone(), builds_tx, Some(dropped_tx))
+            .with_first_build_gate(started_tx, release_rx);
+        let server =
+            DevtoolsServer::new_with_paths(repo_root, 0, builder, ALLOWED_ORIGIN, Vec::new());
+        let token = server.auth_token().to_string();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let server_task = tokio::spawn(server.run_with_watcher(watcher, Some(ready_tx)));
+
+        tokio::time::timeout(Duration::from_secs(5), started_rx)
+            .await
+            .expect("initial build start timeout")
+            .expect("initial build should start after watcher readiness");
+
+        *scripted.lock().expect("lock scripted state") = Ok(gen2);
+        fs::write(pkg_json.as_std_path(), r#"{"name":"root","version":"2"}"#)
+            .expect("modify workspace during initial build");
+        let observed_event = tokio::time::timeout(Duration::from_secs(5), watcher_probe.recv())
+            .await
+            .expect("watcher should emit event while initial build is in flight")
+            .expect("watcher probe should stay open");
+        assert!(matches!(observed_event, WatchEvent::FilesChanged));
+        release_tx.send(()).expect("release initial graph build");
+
+        let ready = tokio::time::timeout(Duration::from_secs(5), ready_rx)
+            .await
+            .expect("server readiness timeout")
+            .expect("server ready");
+        assert!(ready.refresh_ready);
+
+        let valid_handshake = handshake_request(Some(&token), Some(ALLOWED_ORIGIN));
+        let (mut client, head, mut buf) = connect_ws(ready.addr, &valid_handshake).await;
+        assert!(head.starts_with("HTTP/1.1 101 Switching Protocols"));
+        let ServerMessage::Init { data: init } = read_server_message(&mut client, &mut buf).await
+        else {
+            panic!("expected Init message on connect");
+        };
+        let observed = if package_ids(&init) == gen2_packages {
+            init
+        } else {
+            assert_eq!(package_ids(&init), gen1_packages);
+            read_until_update(&mut client, &mut buf, &gen1_packages, &gen2_packages).await
+        };
+        assert_eq!(package_ids(&observed), gen2_packages);
+        assert_eq!(task_ids(&observed), BTreeSet::from(["docs#test"]));
+
+        server_task.abort();
+        let _ = server_task.await;
+        read_until_eof(&mut client).await;
+        drop(client);
+
+        tokio::time::timeout(Duration::from_secs(2), dropped_rx)
+            .await
+            .expect("builder drop timeout")
+            .expect("builder should be released on shutdown");
+    }
+
+    #[tokio::test]
+    async fn serves_initial_graph_without_refresh_readiness_when_watcher_subscription_fails() {
+        let tempdir = tempfile::tempdir().expect("create temporary repository");
+        let repo_root = AbsoluteSystemPathBuf::try_from(tempdir.path())
+            .expect("absolute repository root")
+            .to_realpath()
+            .expect("canonical repository root");
+        let repository_ignore = Arc::new(turborepo_repository_watcher::RepositoryIgnore::new(
+            repo_root.as_std_path(),
+        ));
+        let file_watcher = turborepo_filewatch::FileSystemWatcher::new_with_default_cookie_dir(
+            &repo_root,
+            repository_ignore,
+        )
+        .expect("create underlying file watcher");
+        let closed_source = file_watcher.source();
+        drop(file_watcher);
+
+        let watcher =
+            DevtoolsWatcher::from_watch_source(repo_root.clone(), closed_source, Vec::new(), None);
+        let gen1 = make_graph(
+            &[("web", "packages/web", &["build"])],
+            &[],
+            &[("web", "build", "next build")],
+        );
+        let (builds_tx, _) = mpsc::unbounded_channel();
+        let (dropped_tx, dropped_rx) = oneshot::channel();
+        let server = DevtoolsServer::new_with_paths(
+            repo_root,
+            0,
+            ScriptedGraphBuilder::new(Arc::new(Mutex::new(Ok(gen1))), builds_tx, Some(dropped_tx)),
+            ALLOWED_ORIGIN,
+            Vec::new(),
+        );
+        let token = server.auth_token().to_string();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let server_task = tokio::spawn(server.run_with_watcher(watcher, Some(ready_tx)));
+
+        let ready = tokio::time::timeout(Duration::from_secs(5), ready_rx)
+            .await
+            .expect("server readiness timeout")
+            .expect("server ready");
+        assert!(
+            !ready.refresh_ready,
+            "server must not claim refresh readiness when watcher subscription failed"
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), dropped_rx)
+            .await
+            .expect("builder drop timeout")
+            .expect("builder should be dropped once fallback mode skips the rebuild loop");
+
+        let valid_handshake = handshake_request(Some(&token), Some(ALLOWED_ORIGIN));
+        let (mut client, head, mut buf) = connect_ws(ready.addr, &valid_handshake).await;
+        assert!(head.starts_with("HTTP/1.1 101 Switching Protocols"));
+        let ServerMessage::Init { data: init } = read_server_message(&mut client, &mut buf).await
+        else {
+            panic!("expected Init message on connect");
+        };
+        assert_eq!(package_ids(&init), BTreeSet::from(["__ROOT__", "web"]));
+        assert_eq!(task_ids(&init), BTreeSet::from(["web#build"]));
+
+        server_task.abort();
+        let _ = server_task.await;
+        read_until_eof(&mut client).await;
+        drop(client);
+
+        let rebound = TcpListener::bind(ready.addr)
+            .await
+            .expect("server port must be released on shutdown");
+        drop(rebound);
     }
 }

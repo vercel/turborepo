@@ -61,7 +61,7 @@ pub struct DevtoolsWatcher {
     _exit_tx: oneshot::Sender<()>,
     event_rx: broadcast::Receiver<WatchEvent>,
     ready_rx: watch::Receiver<bool>,
-    _file_watcher: FileSystemWatcher,
+    _file_watcher: Option<FileSystemWatcher>,
 }
 
 impl DevtoolsWatcher {
@@ -74,6 +74,21 @@ impl DevtoolsWatcher {
         let repository_ignore = Arc::new(RepositoryIgnore::new(repo_root.as_std_path()));
         let file_watcher =
             FileSystemWatcher::new_with_default_cookie_dir(&repo_root, repository_ignore)?;
+        let source = file_watcher.source();
+        Ok(Self::from_watch_source(
+            repo_root,
+            source,
+            exact_paths,
+            Some(file_watcher),
+        ))
+    }
+
+    pub(crate) fn from_watch_source(
+        repo_root: AbsoluteSystemPathBuf,
+        source: WatchSource,
+        exact_paths: Vec<AbsoluteSystemPathBuf>,
+        file_watcher: Option<FileSystemWatcher>,
+    ) -> Self {
         let exact_paths = exact_watch_paths(&repo_root, exact_paths);
 
         let (exit_tx, exit_rx) = oneshot::channel();
@@ -82,19 +97,19 @@ impl DevtoolsWatcher {
 
         tokio::spawn(watch_loop(
             repo_root,
-            file_watcher.source(),
+            source,
             exact_paths,
             event_tx,
             ready_tx,
             exit_rx,
         ));
 
-        Ok(Self {
+        Self {
             _exit_tx: exit_tx,
             event_rx,
             ready_rx,
             _file_watcher: file_watcher,
-        })
+        }
     }
 
     /// Subscribe to watch events
@@ -102,9 +117,13 @@ impl DevtoolsWatcher {
         self.event_rx.resubscribe()
     }
 
-    pub(crate) async fn wait_ready(&self) {
+    pub(crate) async fn wait_ready(&self) -> Result<(), WatchError> {
         let mut ready = self.ready_rx.clone();
-        let _ = ready.wait_for(|is_ready| *is_ready).await;
+        ready
+            .wait_for(|is_ready| *is_ready)
+            .await
+            .map(|_| ())
+            .map_err(|_| WatchError::WatchingStopped)
     }
 }
 
@@ -319,11 +338,16 @@ mod tests {
         let mut watch_rx = watcher.subscribe();
         let mut source_sub = watcher
             ._file_watcher
+            .as_ref()
+            .expect("watcher holds underlying file watcher")
             .source()
             .subscribe(WatchScope::all())
             .await
             .expect("subscribe to underlying file watcher");
-        watcher.wait_ready().await;
+        watcher
+            .wait_ready()
+            .await
+            .expect("watcher should become ready");
 
         fs::write(target.as_std_path(), contents).expect("write watched file");
         let event = tokio::time::timeout(Duration::from_secs(5), watch_rx.recv())
@@ -365,5 +389,28 @@ mod tests {
             assert_watches_and_releases(&[".turbo", "custom.config"], true, r#"{"custom":true}"#,),
             assert_watches_and_releases(&[".turbo", "config.json"], false, r#"{"team":"acme"}"#),
         );
+    }
+
+    #[tokio::test]
+    async fn wait_ready_reports_error_when_subscription_is_unavailable() {
+        let tempdir = tempfile::tempdir().expect("create temporary repository");
+        let repo_root = AbsoluteSystemPathBuf::try_from(tempdir.path())
+            .expect("absolute repository root")
+            .to_realpath()
+            .expect("canonical repository root");
+        let repository_ignore = Arc::new(RepositoryIgnore::new(repo_root.as_std_path()));
+        let file_watcher =
+            FileSystemWatcher::new_with_default_cookie_dir(&repo_root, repository_ignore)
+                .expect("create underlying file watcher");
+        let closed_source = file_watcher.source();
+        drop(file_watcher);
+
+        let watcher =
+            DevtoolsWatcher::from_watch_source(repo_root, closed_source, Vec::new(), None);
+        let err = tokio::time::timeout(Duration::from_secs(2), watcher.wait_ready())
+            .await
+            .expect("wait_ready should complete promptly when subscription fails")
+            .expect_err("wait_ready must fail when subscription is unavailable");
+        assert!(matches!(err, WatchError::WatchingStopped));
     }
 }
