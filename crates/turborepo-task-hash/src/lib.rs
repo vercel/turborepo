@@ -1968,6 +1968,8 @@ mod test {
         let pkg_a = hash_for(Some(CargoTestExecutionFilter {
             packages: BTreeMap::from([("a".to_owned(), CargoTestPackageSelection::All)]),
             skip_exact: BTreeSet::new(),
+            total_crates: 2,
+            full_workspace_build: true,
         }));
         let pkg_a_lib_no_doc = hash_for(Some(CargoTestExecutionFilter {
             packages: BTreeMap::from([(
@@ -1975,6 +1977,8 @@ mod test {
                 CargoTestPackageSelection::Library { doctests: false },
             )]),
             skip_exact: BTreeSet::new(),
+            total_crates: 2,
+            full_workspace_build: true,
         }));
         let pkg_a_lib_doc = hash_for(Some(CargoTestExecutionFilter {
             packages: BTreeMap::from([(
@@ -1982,10 +1986,14 @@ mod test {
                 CargoTestPackageSelection::Library { doctests: true },
             )]),
             skip_exact: BTreeSet::new(),
+            total_crates: 2,
+            full_workspace_build: true,
         }));
         let pkg_a_skip = hash_for(Some(CargoTestExecutionFilter {
             packages: BTreeMap::from([("a".to_owned(), CargoTestPackageSelection::All)]),
             skip_exact: BTreeSet::from(["unit_unrelated".to_owned()]),
+            total_crates: 2,
+            full_workspace_build: true,
         }));
         let pkg_a_integ = hash_for(Some(CargoTestExecutionFilter {
             packages: BTreeMap::from([(
@@ -1993,6 +2001,8 @@ mod test {
                 CargoTestPackageSelection::Integration(BTreeSet::from(["smoke".to_owned()])),
             )]),
             skip_exact: BTreeSet::new(),
+            total_crates: 2,
+            full_workspace_build: true,
         }));
 
         let all = [

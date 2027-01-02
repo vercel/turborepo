@@ -292,30 +292,32 @@ struct BuildArtifacts {
     build_finished_ok: bool,
 }
 
-/// Attempts separated build + filtered execution for a Cargo workspace test
-/// task.
+/// Validated state after the executor accepts a runtime Cargo test execution
+/// filter.
+pub(crate) struct PreparedCargoTestFilter {
+    parsed: ParsedCargoTestCommand,
+    target_directory: PathBuf,
+    packages_by_id: HashMap<String, MetadataPackage>,
+    ids_by_name: HashMap<String, Vec<String>>,
+}
+
+/// Validates whether the executor can safely apply `filter` to `cmd`.
 ///
-/// Returns `Ok(None)` before running any build or test process whenever the
-/// command or workspace metadata is unsupported, so the caller executes the
-/// original unfiltered command unchanged.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn try_execute_filtered<W: Write>(
+/// Returns `Err(reason)` before running any build or test process whenever the
+/// command or workspace metadata is unsupported, so the caller logs the
+/// fallback and runs the original unfiltered command unchanged.
+pub(crate) async fn prepare_filtered_execution(
     cmd: &Command,
     filter: &CargoTestExecutionFilter,
-    manager: &ProcessManager,
-    managed_environment: Option<&Arc<dyn crate::ManagedEnvironment>>,
     task_id: &TaskId<'static>,
-    task_id_for_display: &str,
-    takes_input: bool,
-    stdout_writer: &mut W,
-) -> Result<Option<StepOutcome>, InternalError> {
+) -> Result<PreparedCargoTestFilter, &'static str> {
     let Some(parsed) = parse_cargo_workspace_test_command(cmd) else {
         tracing::debug!(
             task = %task_id,
             command = %cmd.label(),
             "cargo test execution filter skipped: unsupported command shape; running original command"
         );
-        return Ok(None);
+        return Err("unsupported Cargo command configuration");
     };
 
     let Some(metadata) = load_cargo_metadata(cmd, &parsed).await else {
@@ -323,7 +325,7 @@ pub(crate) async fn try_execute_filtered<W: Write>(
             task = %task_id,
             "cargo test execution filter skipped: cargo metadata unavailable; running original command"
         );
-        return Ok(None);
+        return Err("cargo metadata unavailable");
     };
 
     let mut packages_by_id: HashMap<String, MetadataPackage> = HashMap::new();
@@ -344,8 +346,53 @@ pub(crate) async fn try_execute_filtered<W: Write>(
                 "cargo test execution filter skipped: selected package missing or ambiguous in \
                  cargo metadata; running original command"
             );
-            return Ok(None);
+            return Err("selected package missing or ambiguous in cargo metadata");
         }
+    }
+
+    Ok(PreparedCargoTestFilter {
+        parsed,
+        target_directory: metadata.target_directory,
+        packages_by_id,
+        ids_by_name,
+    })
+}
+
+/// Executes separated build + filtered test execution for a prepared Cargo
+/// workspace test task.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_filtered<W: Write>(
+    prepared: PreparedCargoTestFilter,
+    cmd: &Command,
+    filter: &CargoTestExecutionFilter,
+    manager: &ProcessManager,
+    managed_environment: Option<&Arc<dyn crate::ManagedEnvironment>>,
+    task_id: &TaskId<'static>,
+    task_id_for_display: &str,
+    takes_input: bool,
+    stdout_writer: &mut W,
+) -> Result<StepOutcome, InternalError> {
+    let PreparedCargoTestFilter {
+        parsed,
+        target_directory,
+        packages_by_id,
+        ids_by_name,
+    } = prepared;
+
+    let total_crates = filter.total_crates.max(filter.packages.len());
+    if filter.full_workspace_build {
+        let _ = writeln!(
+            stdout_writer,
+            "affected tests: {task_id} runs the tests of {} of {total_crates} crates (full \
+             workspace build preserved)",
+            filter.packages.len(),
+        );
+    } else {
+        let _ = writeln!(
+            stdout_writer,
+            "affected tests: {task_id} runs the tests of {} of {total_crates} crates",
+            filter.packages.len(),
+        );
     }
 
     let rustc_sysroot_lib = resolve_rustc_sysroot_lib(cmd, &parsed.cwd).await;
@@ -382,17 +429,17 @@ pub(crate) async fn try_execute_filtered<W: Write>(
             label,
             is_closing,
         } => {
-            return Ok(Some(StepOutcome::Failed {
+            return Ok(StepOutcome::Failed {
                 exit,
                 label,
                 is_closing,
-            }));
+            });
         }
         ProcessStep::SpawnError(err) => {
-            return Ok(Some(StepOutcome::SpawnError(err)));
+            return Ok(StepOutcome::SpawnError(err));
         }
         ProcessStep::Canceled => {
-            return Ok(Some(StepOutcome::Canceled));
+            return Ok(StepOutcome::Canceled);
         }
     }
 
@@ -453,7 +500,7 @@ pub(crate) async fn try_execute_filtered<W: Write>(
             cmd,
             pkg,
             manifest_abs,
-            &metadata.target_directory,
+            &target_directory,
             bin,
             &artifacts,
             &all_linked_paths,
@@ -468,7 +515,7 @@ pub(crate) async fn try_execute_filtered<W: Write>(
         };
         test_cmd.args(args);
 
-        let banner = format_running_banner(bin, &parsed.cwd, &metadata.target_directory);
+        let banner = format_running_banner(bin, &parsed.cwd, &target_directory);
         let _ = writeln!(stdout_writer, "{banner}");
 
         match run_streaming(
@@ -499,10 +546,10 @@ pub(crate) async fn try_execute_filtered<W: Write>(
                 }
             }
             ProcessStep::SpawnError(err) => {
-                return Ok(Some(StepOutcome::SpawnError(err)));
+                return Ok(StepOutcome::SpawnError(err));
             }
             ProcessStep::Canceled => {
-                return Ok(Some(StepOutcome::Canceled));
+                return Ok(StepOutcome::Canceled);
             }
         }
     }
@@ -547,10 +594,10 @@ pub(crate) async fn try_execute_filtered<W: Write>(
                 }
             }
             ProcessStep::SpawnError(err) => {
-                return Ok(Some(StepOutcome::SpawnError(err)));
+                return Ok(StepOutcome::SpawnError(err));
             }
             ProcessStep::Canceled => {
-                return Ok(Some(StepOutcome::Canceled));
+                return Ok(StepOutcome::Canceled);
             }
         }
     }
@@ -576,13 +623,13 @@ pub(crate) async fn try_execute_filtered<W: Write>(
     );
 
     if let Some((exit, label, is_closing)) = first_failure {
-        Ok(Some(StepOutcome::Failed {
+        Ok(StepOutcome::Failed {
             exit,
             label,
             is_closing,
-        }))
+        })
     } else {
-        Ok(Some(StepOutcome::Success))
+        Ok(StepOutcome::Success)
     }
 }
 
@@ -1688,6 +1735,8 @@ harness = false
                 ),
             ]),
             skip_exact: BTreeSet::new(),
+            total_crates: 3,
+            full_workspace_build: true,
         };
         let retained: Vec<&str> = artifacts
             .test_binaries
@@ -1742,18 +1791,24 @@ harness = false
         let manager = ProcessManager::new(false, false);
         let task_id = TaskId::new("workspace", "test").into_owned();
         let mut output = Vec::new();
-        let outcome = try_execute_filtered(
-            &cmd,
-            filter,
-            &manager,
-            None,
-            &task_id,
-            "workspace#test",
-            false,
-            &mut output,
-        )
-        .await
-        .expect("executor must not return internal error");
+        let outcome = match prepare_filtered_execution(&cmd, filter, &task_id).await {
+            Ok(prepared) => Some(
+                execute_filtered(
+                    prepared,
+                    &cmd,
+                    filter,
+                    &manager,
+                    None,
+                    &task_id,
+                    "workspace#test",
+                    false,
+                    &mut output,
+                )
+                .await
+                .expect("executor must not return internal error"),
+            ),
+            Err(_) => None,
+        };
         let _ = manager.stop().await;
         (outcome, String::from_utf8_lossy(&output).into_owned())
     }
@@ -1941,6 +1996,8 @@ fn checks_bin_exe_and_tmpdir() {
                 ),
             ]),
             skip_exact: set(&["tests::skip_by_exact_id"]),
+            total_crates: 3,
+            full_workspace_build: true,
         };
         let (outcome, log) = run_filtered(
             root,
@@ -1989,6 +2046,8 @@ fn checks_bin_exe_and_tmpdir() {
                 CargoTestPackageSelection::Library { doctests: false },
             )]),
             skip_exact: BTreeSet::new(),
+            total_crates: 3,
+            full_workspace_build: true,
         };
         let (outcome, log) = run_filtered(
             root,
@@ -2019,6 +2078,8 @@ fn checks_bin_exe_and_tmpdir() {
                 CargoTestPackageSelection::Library { doctests: true },
             )]),
             skip_exact: set(&["tests::skip_by_exact_id"]),
+            total_crates: 3,
+            full_workspace_build: true,
         };
         let (outcome, log) = run_filtered(
             root,
@@ -2058,6 +2119,8 @@ fn checks_bin_exe_and_tmpdir() {
                 ),
             ]),
             skip_exact: BTreeSet::new(),
+            total_crates: 3,
+            full_workspace_build: true,
         };
         let _ = std::fs::remove_file(root.join("crates/beta/beta_keep.ran"));
         let (outcome, log) = run_filtered(
@@ -2108,6 +2171,8 @@ fn checks_bin_exe_and_tmpdir() {
                     CargoTestPackageSelection::Integration(set(&["beta_keep"])),
                 )]),
                 skip_exact: BTreeSet::new(),
+                total_crates: 3,
+                full_workspace_build: true,
             },
         )
         .await;

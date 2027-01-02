@@ -389,72 +389,77 @@ impl TaskExecutor {
 
         task_handle.started(self.task_cache.output_logs());
 
+        let mut cargo_filter_fallback_reason = None;
         if let Some(filter) = &self.cargo_test_execution_filter {
-            let filtered = {
-                let writer = task_handle.writer(turborepo_log::OutputChannel::Stdout);
-                let mut stdout_writer =
-                    self.task_cache.output_writer(writer).inspect_err(|_| {
-                        self.record_error(TrackedErrors::FailedToCaptureOutputs);
-                    })?;
-                let result = crate::cargo_test::try_execute_filtered(
-                    &cmd,
-                    filter,
-                    &self.manager,
-                    self.managed_environment.as_ref(),
-                    &self.task_id,
-                    &self.task_id_for_display,
-                    self.takes_input,
-                    &mut stdout_writer,
-                )
-                .await?;
-                if result.is_some()
-                    && let Err(e) = stdout_writer.flush()
-                {
-                    turborepo_log::error(
-                        turborepo_log::Source::turbo(turborepo_log::Subsystem::Logs),
-                        format!("error flushing logs: {e}"),
-                    )
-                    .emit();
-                }
-                result
-            };
-            if let Some(step_outcome) = filtered {
-                return match step_outcome {
-                    crate::cargo_test::StepOutcome::Success => {
-                        if let Some(cache) = compiler_cache {
-                            cache.finish(&mut self.task_cache);
+            match crate::cargo_test::prepare_filtered_execution(&cmd, filter, &self.task_id).await {
+                Ok(prepared) => {
+                    let step_outcome = {
+                        let writer = task_handle.writer(turborepo_log::OutputChannel::Stdout);
+                        let mut stdout_writer =
+                            self.task_cache.output_writer(writer).inspect_err(|_| {
+                                self.record_error(TrackedErrors::FailedToCaptureOutputs);
+                            })?;
+                        let result = crate::cargo_test::execute_filtered(
+                            prepared,
+                            &cmd,
+                            filter,
+                            &self.manager,
+                            self.managed_environment.as_ref(),
+                            &self.task_id,
+                            &self.task_id_for_display,
+                            self.takes_input,
+                            &mut stdout_writer,
+                        )
+                        .await?;
+                        if let Err(e) = stdout_writer.flush() {
+                            turborepo_log::error(
+                                turborepo_log::Source::turbo(turborepo_log::Subsystem::Logs),
+                                format!("error flushing logs: {e}"),
+                            )
+                            .emit();
                         }
-                        Ok(ExecOutcome::Success(SuccessOutcome::Run))
-                    }
-                    crate::cargo_test::StepOutcome::Canceled => {
-                        Ok(ExecOutcome::Canceled(CancelReason::Shutdown))
-                    }
-                    crate::cargo_test::StepOutcome::SpawnError(e) => {
-                        task_handle.emit(turborepo_log::LogEvent::new(
-                            turborepo_log::Level::Error,
-                            turborepo_log::Source::task(&self.task_id_for_display),
-                            format!("command finished with error: {e}"),
-                        ));
-                        let error_string = e.to_string();
-                        errors.push(TaskError::from_spawn(self.task_id_for_display.clone(), e));
-                        Ok(ExecOutcome::Task {
-                            exit_code: None,
-                            message: error_string,
-                        })
-                    }
-                    crate::cargo_test::StepOutcome::Failed {
-                        exit,
-                        label,
-                        is_closing,
-                    } => Ok(self.finish_child_exit(
-                        exit,
-                        &label,
-                        is_closing,
-                        compiler_cache,
-                        task_handle,
-                        errors,
-                    )),
-                };
+                        result
+                    };
+                    return match step_outcome {
+                        crate::cargo_test::StepOutcome::Success => {
+                            if let Some(cache) = compiler_cache {
+                                cache.finish(&mut self.task_cache);
+                            }
+                            Ok(ExecOutcome::Success(SuccessOutcome::Run))
+                        }
+                        crate::cargo_test::StepOutcome::Canceled => {
+                            Ok(ExecOutcome::Canceled(CancelReason::Shutdown))
+                        }
+                        crate::cargo_test::StepOutcome::SpawnError(e) => {
+                            task_handle.emit(turborepo_log::LogEvent::new(
+                                turborepo_log::Level::Error,
+                                turborepo_log::Source::task(&self.task_id_for_display),
+                                format!("command finished with error: {e}"),
+                            ));
+                            let error_string = e.to_string();
+                            errors.push(TaskError::from_spawn(self.task_id_for_display.clone(), e));
+                            Ok(ExecOutcome::Task {
+                                exit_code: None,
+                                message: error_string,
+                            })
+                        }
+                        crate::cargo_test::StepOutcome::Failed {
+                            exit,
+                            label,
+                            is_closing,
+                        } => Ok(self.finish_child_exit(
+                            exit,
+                            &label,
+                            is_closing,
+                            compiler_cache,
+                            task_handle,
+                            errors,
+                        )),
+                    };
+                }
+                Err(reason) => {
+                    cargo_filter_fallback_reason = Some(reason);
+                }
             }
         }
 
@@ -524,6 +529,14 @@ impl TaskExecutor {
             let mut stdout_writer = self.task_cache.output_writer(writer).inspect_err(|_| {
                 self.record_error(TrackedErrors::FailedToCaptureOutputs);
             })?;
+            if let Some(reason) = cargo_filter_fallback_reason {
+                let _ = writeln!(
+                    stdout_writer,
+                    "affected tests: {} could not apply test execution filter ({reason}); running \
+                     original Cargo command",
+                    self.task_id,
+                );
+            }
 
             let mut exit_observer = process.clone();
             let log =

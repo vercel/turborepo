@@ -1339,6 +1339,12 @@ pub struct CargoTestExecutionFilter {
     pub packages: std::collections::BTreeMap<String, CargoTestPackageSelection>,
     /// Exact libtest IDs proven safe to skip across standard harnesses.
     pub skip_exact: std::collections::BTreeSet<String>,
+    /// Total testable workspace crates before narrowing, used for executor
+    /// diagnostics once the filter is accepted.
+    pub total_crates: usize,
+    /// Whether the build preserves the full workspace compilation context
+    /// without narrowing `--exclude` flags.
+    pub full_workspace_build: bool,
 }
 
 impl CargoTestExecutionFilter {

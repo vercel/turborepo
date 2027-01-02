@@ -1048,6 +1048,8 @@ mod test {
         let filter = CargoTestExecutionFilter {
             packages: BTreeMap::from([("client".to_owned(), CargoTestPackageSelection::All)]),
             skip_exact: BTreeSet::from(["tests::untouched".to_owned()]),
+            total_crates: 3,
+            full_workspace_build: true,
         };
 
         let runtime_only = TaskSummaryTaskDefinition::from(TaskDefinition {

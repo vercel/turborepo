@@ -4697,6 +4697,18 @@ fn test_separated_cargo_build_preserves_features_and_skips_unrelated_tests() {
         "failing canary diagnostic must appear in output\nstdout:\n{fail_stdout}"
     );
     assert!(
+        fail_stdout.contains(
+            "affected tests: acme#test runs the tests of 1 of 5 crates (full workspace build \
+             preserved)"
+        ),
+        "accepted runtime filter must report selected crate count\nstdout:\n{fail_stdout}"
+    );
+    assert!(
+        !fail_stderr.contains("affected tests: acme#test runs the tests of"),
+        "CLI must not prematurely report crate count before executor accepts \
+         filter\nstderr:\n{fail_stderr}"
+    );
+    assert!(
         fail_stdout.contains("turbo: cargo test filter ran 1/5 test binaries (4 skipped"),
         "must report filtered binary counts and build/test timing\nstdout:\n{fail_stdout}"
     );
@@ -4869,7 +4881,144 @@ fn test_separated_cargo_build_filters_mixed_lib_and_integration_targets() {
         "both selected targets must execute\nstdout:\n{stdout}"
     );
     assert!(
+        stdout.contains("affected tests: acme#test runs the tests of 2 of 3 crates"),
+        "accepted runtime filter must report selected crate count\nstdout:\n{stdout}"
+    );
+    assert!(
+        !stderr.contains("affected tests: acme#test runs the tests of"),
+        "CLI must not prematurely report crate count before executor accepts \
+         filter\nstderr:\n{stderr}"
+    );
+    assert!(
         stdout.contains("turbo: cargo test filter ran 2/"),
         "only 2 test binaries should execute\nstdout:\n{stdout}"
+    );
+}
+
+#[test]
+fn test_separated_cargo_build_fallback_reports_original_command_and_runs_unselected_tests() {
+    let tempdir = cargo_tempdir();
+    let dir = tempdir.path();
+    for member in ["common", "mid", "client", "provider", "unrelated"] {
+        fs::create_dir_all(dir.join("crates").join(member).join("src")).unwrap();
+    }
+    fs::write(dir.join(".gitignore"), "/target\n.turbo\n.test-home\n").unwrap();
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/common\", \"crates/mid\", \"crates/client\", \
+         \"crates/provider\", \"crates/unrelated\"]\nresolver = \
+         \"2\"\n\n[workspace.metadata]\nname = \"acme\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("turbo.json"),
+        r#"{
+        "futureFlags":{"experimentalCargoWorkspaces":true,"affectedUsingTaskInputs":true},
+        "tasks":{"acme#test":{"passThroughEnv":["CARGO_TARGET_DUMMY_RUNNER"]}}
+    }"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("crates/common/Cargo.toml"),
+        "[package]\nname = \"common\"\nversion = \"0.1.0\"\nedition = \
+         \"2021\"\n\n[features]\nextra = []\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("crates/common/src/lib.rs"),
+        "pub fn scale() -> u32 {\n    let mut v = 1;\n    if cfg!(feature = \"extra\") { v += 1; \
+         }\n    v\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("crates/mid/Cargo.toml"),
+        "[package]\nname = \"mid\"\nversion = \"0.1.0\"\nedition = \
+         \"2021\"\n\n[dependencies]\ncommon = { path = \"../common\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("crates/mid/src/lib.rs"),
+        "pub fn scaled(n: u32) -> u32 { n * common::scale() }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("crates/client/Cargo.toml"),
+        "[package]\nname = \"client\"\nversion = \"0.1.0\"\nedition = \
+         \"2021\"\n\n[dependencies]\nmid = { path = \"../mid\" }\n",
+    )
+    .unwrap();
+    let initial_client = "pub fn value() -> u32 { mid::scaled(2) }\n#[test] fn checks_value() { \
+                          assert_eq!(value(), 4); }\n";
+    let edited_client = "pub fn value() -> u32 { mid::scaled(3) }\n#[test] fn checks_value() { \
+                         assert_eq!(value(), 6); }\n";
+    fs::write(dir.join("crates/client/src/lib.rs"), initial_client).unwrap();
+    fs::write(
+        dir.join("crates/provider/Cargo.toml"),
+        "[package]\nname = \"provider\"\nversion = \"0.1.0\"\nedition = \
+         \"2021\"\n\n[dev-dependencies]\ncommon = { path = \"../common\", features = [\"extra\"] \
+         }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("crates/provider/src/lib.rs"),
+        "#[test] fn provider_ok() { assert_eq!(common::scale(), 2); }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("crates/unrelated/Cargo.toml"),
+        "[package]\nname = \"unrelated\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("crates/unrelated/src/lib.rs"),
+        "#[test] fn unrelated_runs_on_fallback() {\n    std::fs::write(\"unrelated.ran\", \
+         \"ran\").unwrap();\n}\n",
+    )
+    .unwrap();
+
+    let lock = std::process::Command::new("cargo")
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert_command_success(&lock, "generate fallback canary lockfile");
+    setup::setup_git(dir).unwrap();
+
+    // Edit `client` so selection needs a runtime execution filter (full workspace
+    // build preserved, 1 of 5 crates selected).
+    fs::write(dir.join("crates/client/src/lib.rs"), edited_client).unwrap();
+
+    // Trigger an unsupported executor configuration via `CARGO_TARGET_*_RUNNER`.
+    let fallback_run = inferred_test_run_with_env(
+        dir,
+        &["run", "acme#test"],
+        &[("CARGO_TARGET_DUMMY_RUNNER", "true")],
+    );
+    let stdout = String::from_utf8_lossy(&fallback_run.stdout);
+    let stderr = String::from_utf8_lossy(&fallback_run.stderr);
+    assert!(
+        fallback_run.status.success(),
+        "fallback to original Cargo command must succeed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !stdout.contains("affected tests: acme#test runs the tests of")
+            && !stderr.contains("affected tests: acme#test runs the tests of"),
+        "must not claim narrowed crate count when executor falls back to original Cargo \
+         command\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains(
+            "affected tests: acme#test could not apply test execution filter (unsupported Cargo \
+             command configuration); running original Cargo command"
+        ),
+        "must report fallback to original Cargo command\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !stdout.contains("turbo: cargo test filter ran"),
+        "filtered execution summary must not appear on fallback\nstdout:\n{stdout}"
+    );
+    assert!(
+        dir.join("crates/unrelated/unrelated.ran").exists(),
+        "otherwise excluded test must run when executor falls back to original Cargo command"
     );
 }

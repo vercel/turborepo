@@ -117,30 +117,19 @@ impl AffectedTests for CargoAffectedTests {
                                 continue;
                             }
                             match &result {
-                                Narrowed::Args(_) => note(format!(
-                                    "affected tests: {} runs the tests of {} of {} crates",
-                                    task.id,
-                                    selected.packages.len(),
-                                    crates.len()
-                                )),
-                                Narrowed::Cargo { filter, args, .. } => {
-                                    if filter.is_some() && args.is_empty() {
-                                        note(format!(
-                                            "affected tests: {} runs the tests of {} of {} crates \
-                                             (full workspace build preserved)",
-                                            task.id,
-                                            selected.packages.len(),
-                                            crates.len()
-                                        ));
-                                    } else {
-                                        note(format!(
-                                            "affected tests: {} runs the tests of {} of {} crates",
-                                            task.id,
-                                            selected.packages.len(),
-                                            crates.len()
-                                        ));
-                                    }
+                                Narrowed::Args(_) | Narrowed::Cargo { filter: None, .. } => {
+                                    note(format!(
+                                        "affected tests: {} runs the tests of {} of {} crates",
+                                        task.id,
+                                        selected.packages.len(),
+                                        crates.len()
+                                    ))
                                 }
+                                // Defer reporting until the executor accepts the runtime filter
+                                // or falls back to running the original Cargo command.
+                                Narrowed::Cargo {
+                                    filter: Some(_), ..
+                                } => {}
                                 Narrowed::Skip => note(format!(
                                     "affected tests: no test of {} is selected; it does not run",
                                     task.id
@@ -292,6 +281,8 @@ fn narrow_cargo_test(crates: &BTreeSet<String>, selection: &CargoSelection) -> N
                 })
                 .collect(),
             skip_exact: selection.skip_exact.clone(),
+            total_crates: crates.len(),
+            full_workspace_build: args.is_empty(),
         };
         return Narrowed::Cargo {
             args,
@@ -384,6 +375,8 @@ mod tests {
                         ("b".into(), CargoTestPackageSelection::All),
                     ]),
                     skip_exact: BTreeSet::new(),
+                    total_crates: 2,
+                    full_workspace_build: true,
                 }),
             }
         );
@@ -412,6 +405,8 @@ mod tests {
                         ),
                     ]),
                     skip_exact: BTreeSet::new(),
+                    total_crates: 2,
+                    full_workspace_build: false,
                 }),
             }
         );
@@ -432,6 +427,8 @@ mod tests {
                 filter: Some(CargoTestExecutionFilter {
                     packages: BTreeMap::from([("client".into(), CargoTestPackageSelection::All)]),
                     skip_exact: set(&["unit_unrelated"]),
+                    total_crates: 3,
+                    full_workspace_build: true,
                 }),
             }
         );
