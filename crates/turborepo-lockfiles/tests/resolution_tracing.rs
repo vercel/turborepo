@@ -1,5 +1,7 @@
 // Keep the tracing callsites isolated from concurrent lockfile resolution in
 // the unit tests.
+#![allow(clippy::unwrap_used)]
+
 use std::{
     str::FromStr,
     sync::{Arc, Mutex},
