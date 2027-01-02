@@ -16,12 +16,17 @@ function summarize(packages: Package[]): PackageReduced[] {
 }
 
 describe("affectedPackages", () => {
-  const monorepoPromise = Workspace.find(
-    path.resolve(__dirname, "./fixtures/monorepo")
-  );
-  const polyglotPromise = Workspace.find(
-    path.resolve(__dirname, "./fixtures/polyglot-monorepo")
-  );
+  const workspaces = new Map<string, Promise<Workspace>>();
+  const getWorkspace = (fixture: string): Promise<Workspace> => {
+    let pending = workspaces.get(fixture);
+    if (!pending) {
+      pending = Workspace.find(
+        path.resolve(__dirname, `./fixtures/${fixture}`)
+      );
+      workspaces.set(fixture, pending);
+    }
+    return pending;
+  };
 
   const tests: AffectedPackagesTestParams[] = [
     {
@@ -54,15 +59,14 @@ describe("affectedPackages", () => {
 
   for (const { description, files, expected } of tests) {
     it(description, async () => {
-      const workspace = await monorepoPromise;
+      const workspace = await getWorkspace("monorepo");
       const reduced = summarize(await workspace.affectedPackages(files));
       assert.deepEqual(reduced, expected);
     });
   }
 
   it("supports devEngines.packageManager for npm", async () => {
-    const dir = path.resolve(__dirname, "./fixtures/npm-monorepo");
-    const workspace = await Workspace.find(dir);
+    const workspace = await getWorkspace("npm-monorepo");
 
     const reduced = summarize(
       await workspace.affectedPackages([path.join("apps", "app", "file.txt")])
@@ -74,7 +78,7 @@ describe("affectedPackages", () => {
   });
 
   it("maps changed files to active toolchain packages", async () => {
-    const workspace = await polyglotPromise;
+    const workspace = await getWorkspace("polyglot-monorepo");
     const reduced = summarize(
       await workspace.affectedPackages([
         path.join("python", "shared", "py_shared.py")
@@ -87,7 +91,7 @@ describe("affectedPackages", () => {
   });
 
   it("treats active toolchain lockfiles as global changes", async () => {
-    const workspace = await polyglotPromise;
+    const workspace = await getWorkspace("polyglot-monorepo");
     const reduced = summarize(await workspace.affectedPackages(["uv.lock"]));
 
     assert.deepEqual(reduced, [
@@ -100,7 +104,7 @@ describe("affectedPackages", () => {
 
   describe("optimizedLockfileUpdates", () => {
     it("errors if not provided comparison ref", async () => {
-      const workspace = await monorepoPromise;
+      const workspace = await getWorkspace("monorepo");
       await assert.rejects(
         () => workspace.affectedPackages(["pnpm-lock.yaml"], null, true),
         /no base commit given/
@@ -108,7 +112,7 @@ describe("affectedPackages", () => {
     });
 
     it("still considers root file changes as global", async () => {
-      const workspace = await monorepoPromise;
+      const workspace = await getWorkspace("monorepo");
       const reduced = summarize(
         await workspace.affectedPackages(
           ["file-we-do-not-understand.txt"],

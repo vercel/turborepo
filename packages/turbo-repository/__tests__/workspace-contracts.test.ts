@@ -69,38 +69,17 @@ function familyName(manager: string): Family {
   return name as Family;
 }
 
-function detectFallbackFromFiles(
-  files: Record<string, string | object>
-): string | null {
-  const detected: string[] = [];
-  if ("package-lock.json" in files) {
-    detected.push("npm");
-  }
-  if ("pnpm-lock.yaml" in files) {
-    detected.push("pnpm");
-  }
-  if ("vlt-lock.json" in files) {
-    detected.push("vlt");
-  }
-  if ("bun.lock" in files) {
-    detected.push("bun");
-  }
-  if ("aube-lock.yaml" in files) {
-    detected.push("aube:pnpm9");
-  }
-  if ("yarn.lock" in files) {
-    const content = files["yarn.lock"];
-    if (
-      typeof content === "string" &&
-      (content.includes("yarn lockfile v1") || content.includes("__metadata:"))
-    ) {
-      detected.push(content.includes("__metadata:") ? "berry" : "yarn");
-    } else {
-      return null;
-    }
-  }
-  return detected.length === 1 ? detected[0]! : null;
-}
+// Explicit expected native outcomes for unresolved cases in cases.json that do
+// not declare rust.detect. @turbo/repository applies DetectKeepingDeclaration
+// when strict declaration resolution fails, falling back to an unambiguous
+// lockfile on disk.
+const UNDECLARED_DETECT_OUTCOMES: Record<string, string | "rejected"> = {
+  "yarn url declaration errors on unrecognized lockfile": "rejected",
+  "devEngines missing name is not replaced by a lockfile": "pnpm",
+  "devEngines missing version is not replaced by a lockfile": "pnpm",
+  "an invalid devEngines declaration fails instead of guessing": "rejected",
+  "an invalid devEngines declaration is not replaced by a lockfile": "npm"
+};
 
 function expectedNativeOutcome(
   rawCase: ConformanceCase
@@ -119,8 +98,6 @@ function expectedNativeOutcome(
     };
   }
 
-  // @turbo/repository applies DetectKeepingDeclaration when strict declaration
-  // resolution fails, falling back to an unambiguous lockfile on disk.
   if (typeof rawCase.rust.detect === "string") {
     return {
       workspaceManager: configName(rawCase.rust.detect),
@@ -131,8 +108,13 @@ function expectedNativeOutcome(
     return "rejected";
   }
 
-  const fallback = detectFallbackFromFiles(rawCase.files);
-  if (fallback === null) {
+  const fallback = UNDECLARED_DETECT_OUTCOMES[rawCase.name];
+  if (fallback === undefined) {
+    throw new Error(
+      `${rawCase.name} omits rust.detect and has no explicit native fallback expectation`
+    );
+  }
+  if (fallback === "rejected") {
     return "rejected";
   }
   return {
