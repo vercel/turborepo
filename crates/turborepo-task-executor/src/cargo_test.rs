@@ -692,6 +692,7 @@ pub(crate) async fn execute_filtered<W: Write>(
             &workspace_doc_pkgs,
             &packages_by_id,
             listed_doctests.as_deref(),
+            filter.full_workspace_build,
         );
         if let Some(doc_args) = build_doctest_command_args(&parsed, &doctest_plan, &packages_by_id)
         {
@@ -1071,8 +1072,20 @@ fn cargo_home_dirs(cmd: &Command, cwd: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RawCargoEnvEntry {
+    String(OsString),
+    Table {
+        value: Option<(String, PathBuf)>,
+        relative: Option<bool>,
+        force: Option<bool>,
+    },
+}
+
 fn cargo_config_file_in_dir(dir: &Path) -> Result<Option<PathBuf>, &'static str> {
-    for name in ["config.toml", "config"] {
+    // Cargo prefers the legacy extensionless `config` file over `config.toml`
+    // when both exist in the same directory.
+    for name in ["config", "config.toml"] {
         let candidate = dir.join(name);
         match std::fs::symlink_metadata(&candidate) {
             Ok(_) => return Ok(Some(candidate)),
@@ -1110,11 +1123,39 @@ fn load_cargo_config(cmd: &Command, cwd: &Path) -> Result<CargoConfig, &'static 
     }
 
     let mut config = CargoConfig::default();
+    let mut raw_env: BTreeMap<String, RawCargoEnvEntry> = BTreeMap::new();
     let mut visited_files: HashSet<PathBuf> = HashSet::new();
     for dir in ordered_dirs {
         if let Some(file) = cargo_config_file_in_dir(&dir)? {
-            load_cargo_config_file(&file, &mut config, &mut visited_files)?;
+            load_cargo_config_file(&file, &mut config, &mut raw_env, &mut visited_files)?;
         }
+    }
+    for (key, raw_entry) in raw_env {
+        let entry = match raw_entry {
+            RawCargoEnvEntry::String(value) => CargoConfigEnvEntry {
+                value,
+                force: false,
+            },
+            RawCargoEnvEntry::Table {
+                value,
+                relative,
+                force,
+            } => {
+                let Some((raw, rel_base)) = value else {
+                    return Err("unsupported Cargo command configuration");
+                };
+                let resolved = if relative.unwrap_or(false) {
+                    rel_base.join(raw).into_os_string()
+                } else {
+                    OsString::from(raw)
+                };
+                CargoConfigEnvEntry {
+                    value: resolved,
+                    force: force.unwrap_or(false),
+                }
+            }
+        };
+        config.env.insert(key, entry);
     }
     Ok(config)
 }
@@ -1122,6 +1163,7 @@ fn load_cargo_config(cmd: &Command, cwd: &Path) -> Result<CargoConfig, &'static 
 fn load_cargo_config_file(
     path: &Path,
     config: &mut CargoConfig,
+    raw_env: &mut BTreeMap<String, RawCargoEnvEntry>,
     visited: &mut HashSet<PathBuf>,
 ) -> Result<(), &'static str> {
     let canonical = normalize_path(path);
@@ -1162,7 +1204,7 @@ fn load_cargo_config_file(
             };
             let include_path = include_dir.join(rel_path);
             match std::fs::symlink_metadata(&include_path) {
-                Ok(_) => load_cargo_config_file(&include_path, config, visited)?,
+                Ok(_) => load_cargo_config_file(&include_path, config, raw_env, visited)?,
                 Err(err) if err.kind() == io::ErrorKind::NotFound && optional => {}
                 Err(_) => return Err("unsupported Cargo command configuration"),
             }
@@ -1201,46 +1243,75 @@ fn load_cargo_config_file(
             return Err("unsupported Cargo command configuration");
         };
         // Cargo resolves `[env]` `relative = true` paths against the parent of
-        // the directory containing the config file (for example `/repo` for
-        // `/repo/.cargo/config.toml`).
+        // the directory containing the config file that defined `value` (for
+        // example `/repo` for `/repo/.cargo/config.toml`).
         let rel_base = path
             .parent()
             .and_then(Path::parent)
             .or_else(|| path.parent())
             .unwrap_or_else(|| Path::new(""));
         for (key, value) in env_table {
-            let entry = match value {
-                toml::Value::String(s) => CargoConfigEnvEntry {
-                    value: OsString::from(s),
-                    force: false,
-                },
-                toml::Value::Table(t) => {
-                    let Some(raw) = t.get("value").and_then(toml::Value::as_str) else {
+            match value {
+                toml::Value::String(s) => {
+                    if matches!(raw_env.get(key), Some(RawCargoEnvEntry::Table { .. })) {
                         return Err("unsupported Cargo command configuration");
-                    };
-                    let relative = match t.get("relative") {
-                        None => false,
-                        Some(toml::Value::Boolean(b)) => *b,
+                    }
+                    raw_env.insert(key.clone(), RawCargoEnvEntry::String(OsString::from(s)));
+                }
+                toml::Value::Table(t) => {
+                    for field in t.keys() {
+                        if !matches!(field.as_str(), "value" | "relative" | "force") {
+                            return Err("unsupported Cargo command configuration");
+                        }
+                    }
+                    let new_value = match t.get("value") {
+                        None => None,
+                        Some(toml::Value::String(raw)) => {
+                            Some((raw.clone(), rel_base.to_path_buf()))
+                        }
                         Some(_) => return Err("unsupported Cargo command configuration"),
                     };
-                    let force = match t.get("force") {
-                        None => false,
-                        Some(toml::Value::Boolean(b)) => *b,
+                    let new_relative = match t.get("relative") {
+                        None => None,
+                        Some(toml::Value::Boolean(b)) => Some(*b),
                         Some(_) => return Err("unsupported Cargo command configuration"),
                     };
-                    let resolved = if relative {
-                        rel_base.join(raw).into_os_string()
-                    } else {
-                        OsString::from(raw)
+                    let new_force = match t.get("force") {
+                        None => None,
+                        Some(toml::Value::Boolean(b)) => Some(*b),
+                        Some(_) => return Err("unsupported Cargo command configuration"),
                     };
-                    CargoConfigEnvEntry {
-                        value: resolved,
-                        force,
+                    match raw_env.entry(key.clone()) {
+                        std::collections::btree_map::Entry::Vacant(slot) => {
+                            slot.insert(RawCargoEnvEntry::Table {
+                                value: new_value,
+                                relative: new_relative,
+                                force: new_force,
+                            });
+                        }
+                        std::collections::btree_map::Entry::Occupied(mut slot) => {
+                            let RawCargoEnvEntry::Table {
+                                value: cur_value,
+                                relative: cur_relative,
+                                force: cur_force,
+                            } = slot.get_mut()
+                            else {
+                                return Err("unsupported Cargo command configuration");
+                            };
+                            if let Some(v) = new_value {
+                                *cur_value = Some(v);
+                            }
+                            if let Some(r) = new_relative {
+                                *cur_relative = Some(r);
+                            }
+                            if let Some(f) = new_force {
+                                *cur_force = Some(f);
+                            }
+                        }
                     }
                 }
                 _ => return Err("unsupported Cargo command configuration"),
-            };
-            config.env.insert(key.clone(), entry);
+            }
         }
     }
 
@@ -1721,6 +1792,7 @@ fn plan_doctest_invocation(
     workspace_pkgs: &BTreeSet<String>,
     packages_by_id: &HashMap<String, MetadataPackage>,
     listed_doctests: Option<&[String]>,
+    full_workspace_build: bool,
 ) -> DoctestPlan {
     if parsed.has_target_selector || selected_pkgs.is_empty() {
         return DoctestPlan::Skip;
@@ -1731,19 +1803,32 @@ fn plan_doctest_invocation(
         };
     }
 
+    // When `full_workspace_build` is required, narrowing to `-p <pkg>` would
+    // drop transitive features contributed by unselected workspace members, so
+    // any fallback must keep `--workspace --doc` intact.
+    let fallback = || {
+        if full_workspace_build {
+            DoctestPlan::RunWorkspace {
+                extra_skip_paths: Vec::new(),
+            }
+        } else {
+            DoctestPlan::RunScopedPackages(selected_pkgs.clone())
+        }
+    };
+
     let Some(listed) = listed_doctests else {
-        return DoctestPlan::RunScopedPackages(selected_pkgs.clone());
+        return fallback();
     };
 
     let mut selected_names: Vec<&str> = Vec::new();
     let mut unselected_paths: BTreeSet<String> = BTreeSet::new();
     for entry in listed {
         let Some((file_path, _)) = entry.split_once(" - ") else {
-            return DoctestPlan::RunScopedPackages(selected_pkgs.clone());
+            return fallback();
         };
         let Some(owner) = owner_package_for_doctest(file_path, workspace_root, packages_by_id)
         else {
-            return DoctestPlan::RunScopedPackages(selected_pkgs.clone());
+            return fallback();
         };
         if selected_pkgs.contains(owner) {
             selected_names.push(entry.as_str());
@@ -1787,7 +1872,7 @@ fn plan_doctest_invocation(
             extra_skip_paths: unselected_paths.into_iter().collect(),
         }
     } else {
-        DoctestPlan::RunScopedPackages(selected_pkgs.clone())
+        fallback()
     }
 }
 
@@ -3330,6 +3415,10 @@ fn checks_cargo_config_env() {
     assert_eq!(std::env::var("FORCE_CFG").unwrap(), "forced_value");
     assert_eq!(std::env::var("NO_FORCE_CFG").unwrap(), "caller_wins");
     assert_eq!(std::env::var("OVERRIDE_CFG").unwrap(), "ws_overrides_home");
+    assert_eq!(std::env::var("MERGED_FORCE").unwrap(), env!("MERGED_FORCE"));
+    assert_eq!(std::env::var("MERGED_FORCE").unwrap(), "workspace");
+    assert_eq!(std::env::var("LEGACY_CFG").unwrap(), env!("LEGACY_CFG"));
+    assert_eq!(std::env::var("LEGACY_CFG").unwrap(), "from_legacy_config");
 
     let ws_root = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap())
         .parent()
@@ -3356,6 +3445,18 @@ fn checks_cargo_config_env() {
         );
 
         write_file(
+            outer,
+            ".cargo/config.toml",
+            "[env]\nMERGED_FORCE = { value = \"parent\", force = true }\nLEGACY_CFG = \
+             \"from_toml_ignored\"\n",
+        );
+        write_file(
+            outer,
+            ".cargo/config",
+            "[env]\nMERGED_FORCE = { value = \"parent\", force = true }\nLEGACY_CFG = \
+             \"from_legacy_config\"\n",
+        );
+        write_file(
             &inc_dir,
             "inc.toml",
             "[env]\nINC_REL_CFG = { value = \"inc_rel\", relative = true }\n",
@@ -3373,7 +3474,8 @@ fn checks_cargo_config_env() {
                 "include = [\"{}\"]\n[env]\nPLAIN_CFG = \"from_ws\"\nREL_CFG = {{ value = \
                  \"fixtures\", relative = true }}\nFORCE_CFG = {{ value = \"forced_value\", force \
                  = true }}\nNO_FORCE_CFG = {{ value = \"config_loses\", force = false \
-                 }}\nOVERRIDE_CFG = \"ws_overrides_home\"\n",
+                 }}\nOVERRIDE_CFG = \"ws_overrides_home\"\nMERGED_FORCE = {{ value = \
+                 \"workspace\" }}\n",
                 inc_dir
                     .join("inc.toml")
                     .to_string_lossy()
@@ -3401,6 +3503,7 @@ fn checks_cargo_config_env() {
         let mut cmd = cargo_cmd(&root, &["test", "--workspace", "--locked", "--offline"]);
         cmd.env("CARGO_HOME", &cargo_home);
         cmd.env("FORCE_CFG", "caller_overridden");
+        cmd.env("MERGED_FORCE", "caller_overridden");
         cmd.env("NO_FORCE_CFG", "caller_wins");
 
         let (outcome, log) = run_filtered_cmd(cmd, &filter).await;
@@ -3746,6 +3849,197 @@ fn lib_test_runs() {
         assert!(
             matches!(outcome, ProbeResult::Canceled(CancelReason::Shutdown)),
             "stopped doctest-list probe must cancel with Shutdown"
+        );
+    }
+
+    #[test]
+    fn doctest_fallback_preserves_workspace_features_when_full_workspace_required() {
+        let workspace_root = Path::new("/repo");
+        let packages_by_id: HashMap<String, MetadataPackage> = HashMap::from([
+            (
+                "client".to_owned(),
+                MetadataPackage {
+                    id: "client".to_owned(),
+                    name: "client".to_owned(),
+                    version: "0.1.0".to_owned(),
+                    manifest_path: PathBuf::from("/repo/crates/client/Cargo.toml"),
+                    authors: Vec::new(),
+                    description: None,
+                    homepage: None,
+                    license: None,
+                    license_file: None,
+                    readme: None,
+                    repository: None,
+                    rust_version: None,
+                    targets: Vec::new(),
+                },
+            ),
+            (
+                "provider".to_owned(),
+                MetadataPackage {
+                    id: "provider".to_owned(),
+                    name: "provider".to_owned(),
+                    version: "0.1.0".to_owned(),
+                    manifest_path: PathBuf::from("/repo/crates/my provider/Cargo.toml"),
+                    authors: Vec::new(),
+                    description: None,
+                    homepage: None,
+                    license: None,
+                    license_file: None,
+                    readme: None,
+                    repository: None,
+                    rust_version: None,
+                    targets: Vec::new(),
+                },
+            ),
+        ]);
+        let selected = set(&["client"]);
+        let workspace = set(&["client", "provider"]);
+        let cwd =
+            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
+        let base_parsed = ParsedCargoTestCommand {
+            cargo_args: vec![OsString::from("test"), OsString::from("--workspace")],
+            harness_args: Vec::new(),
+            no_fail_fast: false,
+            has_target_selector: false,
+            cwd: cwd.clone(),
+        };
+
+        // Unselected doctest path containing a space cannot be safely passed
+        // via `--skip`; when full_workspace_build is true, fallback must keep
+        // `--workspace --doc` rather than narrowing with `-p`.
+        let listed_with_space = vec![
+            "crates/client/src/lib.rs - ok (line 1)".to_owned(),
+            "crates/my provider/src/lib.rs - f (line 1)".to_owned(),
+        ];
+        assert_eq!(
+            plan_doctest_invocation(
+                &base_parsed,
+                workspace_root,
+                &selected,
+                &workspace,
+                &packages_by_id,
+                Some(&listed_with_space),
+                true,
+            ),
+            DoctestPlan::RunWorkspace {
+                extra_skip_paths: Vec::new(),
+            }
+        );
+        assert_eq!(
+            plan_doctest_invocation(
+                &base_parsed,
+                workspace_root,
+                &selected,
+                &workspace,
+                &packages_by_id,
+                Some(&listed_with_space),
+                false,
+            ),
+            DoctestPlan::RunScopedPackages(selected.clone())
+        );
+
+        // Listing failure and `--exact` harness flag also preserve `--workspace`
+        // whenever full_workspace_build is required.
+        assert_eq!(
+            plan_doctest_invocation(
+                &base_parsed,
+                workspace_root,
+                &selected,
+                &workspace,
+                &packages_by_id,
+                None,
+                true,
+            ),
+            DoctestPlan::RunWorkspace {
+                extra_skip_paths: Vec::new(),
+            }
+        );
+        let exact_parsed = ParsedCargoTestCommand {
+            harness_args: vec![OsString::from("--exact")],
+            ..base_parsed
+        };
+        assert_eq!(
+            plan_doctest_invocation(
+                &exact_parsed,
+                workspace_root,
+                &selected,
+                &workspace,
+                &packages_by_id,
+                Some(&listed_with_space),
+                true,
+            ),
+            DoctestPlan::RunWorkspace {
+                extra_skip_paths: Vec::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn cargo_config_merges_inherited_env_fields_and_rejects_type_mismatch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("parent");
+        let child = parent.join("ws");
+        let cargo_home = tmp.path().join("empty_home");
+        std::fs::create_dir_all(&cargo_home).unwrap();
+
+        write_file(
+            &parent,
+            ".cargo/config.toml",
+            "[env]\nFORCE_INHERIT = { value = \"p\", force = true }\nREL_CHILD_VAL = { value = \
+             \"p_rel\", relative = true, force = true }\nREL_PARENT_VAL = { value = \"p_rel\", \
+             relative = true }\nREL_CLEARED = { value = \"p_raw\", relative = true }\n",
+        );
+        write_file(
+            &child,
+            ".cargo/config.toml",
+            "[env]\nFORCE_INHERIT = { value = \"c\" }\nREL_CHILD_VAL = { value = \"c_rel\" \
+             }\nREL_PARENT_VAL = { force = true }\nREL_CLEARED = { relative = false }\n",
+        );
+
+        let mut cmd = cargo_cmd(&child, &["test", "--workspace"]);
+        cmd.env("CARGO_HOME", &cargo_home);
+        let cfg = load_cargo_config(&cmd, &child).expect("merged env config should load");
+
+        assert_eq!(
+            cfg.env.get("FORCE_INHERIT"),
+            Some(&CargoConfigEnvEntry {
+                value: OsString::from("c"),
+                force: true,
+            })
+        );
+        assert_eq!(
+            cfg.env.get("REL_CHILD_VAL"),
+            Some(&CargoConfigEnvEntry {
+                value: child.join("c_rel").into_os_string(),
+                force: true,
+            })
+        );
+        assert_eq!(
+            cfg.env.get("REL_PARENT_VAL"),
+            Some(&CargoConfigEnvEntry {
+                value: parent.join("p_rel").into_os_string(),
+                force: true,
+            })
+        );
+        assert_eq!(
+            cfg.env.get("REL_CLEARED"),
+            Some(&CargoConfigEnvEntry {
+                value: OsString::from("p_raw"),
+                force: false,
+            })
+        );
+
+        // Merging a string entry over a table entry is an error in Cargo and
+        // must fall back to the original Cargo invocation.
+        write_file(
+            &child,
+            ".cargo/config.toml",
+            "[env]\nFORCE_INHERIT = \"string_conflicts_with_table\"\n",
+        );
+        assert!(
+            load_cargo_config(&cmd, &child).is_err(),
+            "string overriding table in [env] must fall back"
         );
     }
 }
