@@ -980,6 +980,8 @@ mod tests {
         assert!(enabled);
         let root = GenericEventBuilder::new(handle.telemetry());
         root.track_start();
+        let command = CommandEventBuilder::new("bin", handle.telemetry()).with_parent(&root);
+        command.track_call();
         root.track_end();
 
         handle.close_with_timeout().await;
@@ -1005,8 +1007,38 @@ mod tests {
         );
 
         let events: Vec<TelemetryEvent> = serde_json::from_str(&body).unwrap();
-        assert_eq!(events.len(), 2);
-        assert!(req_rx.try_recv().is_err(), "expected a single wire flush");
+        assert_eq!(events.len(), 3);
+        match &events[0] {
+            TelemetryEvent::Generic(event) => {
+                assert_eq!(event.key, "execution");
+                assert_eq!(event.value, "started");
+                assert_eq!(event.parent_id, None);
+            }
+            other => panic!("expected execution/started first, got {other:?}"),
+        }
+        match &events[1] {
+            TelemetryEvent::Command(event) => {
+                assert_eq!(event.command, "bin");
+                assert_eq!(event.key, "command");
+                assert_eq!(event.value, "called");
+                assert_eq!(event.parent_id.as_deref(), Some(root.get_id().as_str()));
+            }
+            other => panic!("expected bin command/called second, got {other:?}"),
+        }
+        match &events[2] {
+            TelemetryEvent::Generic(event) => {
+                assert_eq!(event.key, "execution");
+                assert_eq!(event.value, "ended");
+                assert_eq!(event.parent_id, None);
+            }
+            other => panic!("expected execution/ended third, got {other:?}"),
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), req_rx.recv())
+                .await
+                .is_err(),
+            "expected final batch to be sent once over HTTP"
+        );
         server.abort();
     }
 

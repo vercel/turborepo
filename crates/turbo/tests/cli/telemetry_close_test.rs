@@ -4,6 +4,12 @@ use std::{fs, net::TcpListener, path::Path};
 
 use serde_json::Value;
 
+#[cfg(all(
+    feature = "rustls-tls",
+    not(feature = "native-tls"),
+    any(target_os = "linux", target_os = "macos")
+))]
+use crate::common::docs_upstream::{CA_PATH, DocsUpstream};
 use crate::common::{setup, turbo_command};
 
 const AGENT_ENV: &[&str] = &[
@@ -31,6 +37,15 @@ fn run_with_telemetry(repo: &Path, args: &[&str], env: &[(&str, &str)]) -> Telem
     let proxy = TcpListener::bind("127.0.0.1:0").expect("bind telemetry proxy");
     proxy.set_nonblocking(true).expect("nonblocking proxy");
     let proxy_url = format!("http://{}", proxy.local_addr().expect("proxy address"));
+    run_with_telemetry_proxy(repo, args, env, &proxy_url)
+}
+
+fn run_with_telemetry_proxy(
+    repo: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+    proxy_url: &str,
+) -> TelemetryRun {
     let config = tempfile::tempdir().expect("create telemetry config directory");
     let mut command = turbo_command(repo);
     command
@@ -40,9 +55,9 @@ fn run_with_telemetry(repo: &Path, args: &[&str], env: &[(&str, &str)]) -> Telem
         .env("VERCEL_CONFIG_DIR_PATH", config.path())
         .env("DO_NOT_TRACK", "0")
         .env("TURBO_TELEMETRY_DEBUG", "1")
-        .env("HTTP_PROXY", &proxy_url)
-        .env("HTTPS_PROXY", &proxy_url)
-        .env("ALL_PROXY", &proxy_url)
+        .env("HTTP_PROXY", proxy_url)
+        .env("HTTPS_PROXY", proxy_url)
+        .env("ALL_PROXY", proxy_url)
         .env("NO_PROXY", "")
         .args(args);
     for variable in AGENT_ENV {
@@ -175,6 +190,47 @@ fn telemetry_closes_after_a_successful_command() {
     );
     assert!(run.stderr.is_empty(), "{}", run.stderr);
     assert_single_execution_telemetry(&run, "bin");
+}
+
+#[cfg(all(
+    feature = "rustls-tls",
+    not(feature = "native-tls"),
+    any(target_os = "linux", target_os = "macos")
+))]
+#[test]
+fn telemetry_closes_after_docs_succeeds() {
+    let upstream = DocsUpstream::new(
+        r#"[{"content":"Configuration","url":"/reference/configuration","type":"page"}]"#,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let run = run_with_telemetry_proxy(
+        dir.path(),
+        &[
+            "--skip-infer",
+            "docs",
+            "configuration",
+            "--docs-version",
+            "2.7.5",
+        ],
+        &[("SSL_CERT_FILE", CA_PATH)],
+        upstream.proxy(),
+    );
+
+    assert_eq!(run.status, Some(0), "{}", run.stderr);
+    assert!(
+        run.stdout.contains("Found 1 result for 'configuration':"),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stderr.is_empty(), "{}", run.stderr);
+    assert_eq!(upstream.requests(), 1);
+    let paths = upstream.paths();
+    assert_eq!(paths.len(), 1, "{paths:?}");
+    assert!(
+        paths[0].starts_with("/api/search?") && paths[0].contains("query=configuration"),
+        "{paths:?}"
+    );
+    assert_single_execution_telemetry(&run, "docs");
 }
 
 #[test]
