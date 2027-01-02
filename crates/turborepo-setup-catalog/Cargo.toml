@@ -33,6 +33,7 @@ zstd = { workspace = true }
 aqua-registry = "=2026.11.1"
 flate2 = { workspace = true }
 lzma-rust2 = { workspace = true, features = ["encoder"] }
+proptest = { workspace = true }
 sha2 = { workspace = true }
 tar = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "net", "io-util"] }

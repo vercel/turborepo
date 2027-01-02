@@ -280,4 +280,13 @@ impl Registry<'_> {
     pub(super) fn names(&self) -> &BTreeMap<String, String> {
         self.names.as_ref().expect("the built-in registry")
     }
+
+    pub(super) fn into_recipes(self) -> Result<Recipes, Error> {
+        self.recipes()?;
+        Ok(self
+            .recipes
+            .into_inner()
+            .expect("initialized above")
+            .expect("verified Ok above"))
+    }
 }

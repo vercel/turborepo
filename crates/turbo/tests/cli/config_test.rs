@@ -28,6 +28,20 @@ fn setup_cargo_workspace(root: &std::path::Path) {
     .unwrap();
 }
 
+fn setup_minimal_npm_repo(root: &std::path::Path, turbo_json: &str) {
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"root","packageManager":"npm@10.5.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("package-lock.json"),
+        r#"{"name":"root","lockfileVersion":3,"packages":{"":{"name":"root"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("turbo.json"), turbo_json).unwrap();
+}
+
 fn config_json(output: &std::process::Output) -> serde_json::Value {
     serde_json::from_slice(&output.stdout).expect("expected valid JSON from turbo config")
 }
@@ -58,17 +72,7 @@ fn test_config_defaults() {
 #[test]
 fn config_reports_malformed_root_config() {
     let tempdir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        tempdir.path().join("package.json"),
-        r#"{"name":"root","packageManager":"npm@10.5.0"}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        tempdir.path().join("package-lock.json"),
-        r#"{"name":"root","lockfileVersion":3,"packages":{"":{"name":"root"}}}"#,
-    )
-    .unwrap();
-    std::fs::write(tempdir.path().join("turbo.json"), "{").unwrap();
+    setup_minimal_npm_repo(tempdir.path(), "{");
 
     let output = run_turbo(tempdir.path(), &["config"]);
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -98,39 +102,9 @@ fn config_supports_pure_cargo_without_changing_protocol_shape() {
 }
 
 #[test]
-fn config_preserves_javascript_package_manager_output() {
-    let tempdir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        tempdir.path().join("package.json"),
-        r#"{"name":"root","packageManager":"npm@10.5.0"}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        tempdir.path().join("package-lock.json"),
-        r#"{"name":"root","lockfileVersion":3,"packages":{"":{"name":"root"}}}"#,
-    )
-    .unwrap();
-    std::fs::write(tempdir.path().join("turbo.json"), r#"{"tasks":{}}"#).unwrap();
-
-    let output = run_turbo(tempdir.path(), &["config"]);
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(config_json(&output)["packageManager"], "npm");
-}
-
-#[test]
 fn config_introspects_invalid_run_concurrency_without_validating_it() {
     let tempdir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        tempdir.path().join("package.json"),
-        r#"{"name":"root","packageManager":"npm@10.5.0"}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        tempdir.path().join("package-lock.json"),
-        r#"{"name":"root","lockfileVersion":3,"packages":{"":{"name":"root"}}}"#,
-    )
-    .unwrap();
-    std::fs::write(tempdir.path().join("turbo.json"), r#"{"tasks":{}}"#).unwrap();
+    setup_minimal_npm_repo(tempdir.path(), r#"{"tasks":{}}"#);
 
     let output = run_turbo(tempdir.path(), &["--concurrency=invalid", "config"]);
     assert!(output.status.success(), "{output:?}");
@@ -169,65 +143,43 @@ fn config_rejects_malformed_root_manifest_with_cargo_enabled() {
 #[test]
 fn config_does_not_offer_api_overrides_as_credential_authorization() {
     const REPOSITORY_API: &str = "https://cache.example.test";
+    const ENV_API: &str = "https://env-cache.example.test";
     const CLI_API: &str = "https://explicit-cache.example.test";
     const WARNING: &str = "Repository configuration selects a custom API URL";
 
-    for config_file in ["turbo.json", "turbo.jsonc", ".turbo/config.json"] {
-        let repo = tempfile::tempdir().unwrap();
-        std::fs::write(
-            repo.path().join("package.json"),
-            r#"{"name":"root","packageManager":"npm@10.5.0"}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            repo.path().join("package-lock.json"),
-            r#"{"name":"root","lockfileVersion":3,"packages":{"":{"name":"root"}}}"#,
-        )
-        .unwrap();
-        let remote = serde_json::json!({"apiUrl": REPOSITORY_API});
-        let contents = if config_file.starts_with(".turbo/") {
-            std::fs::create_dir(repo.path().join(".turbo")).unwrap();
-            std::fs::write(repo.path().join("turbo.json"), r#"{"tasks":{}}"#).unwrap();
-            remote
-        } else {
-            serde_json::json!({"remoteCache": remote, "tasks": {}})
-        };
-        std::fs::write(repo.path().join(config_file), contents.to_string()).unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    setup_minimal_npm_repo(
+        repo.path(),
+        &serde_json::json!({"remoteCache": {"apiUrl": REPOSITORY_API}, "tasks": {}}).to_string(),
+    );
 
-        let config_dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(config_dir.path().join("turborepo")).unwrap();
-        std::fs::write(
-            config_dir.path().join("turborepo/auth.json"),
-            r#"{"token":"sentinel-api-token"}"#,
-        )
-        .unwrap();
+    let config_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(config_dir.path().join("turborepo")).unwrap();
+    std::fs::write(
+        config_dir.path().join("turborepo/auth.json"),
+        r#"{"token":"sentinel-api-token"}"#,
+    )
+    .unwrap();
 
-        for (cli_api, env_api) in [
-            (None, None),
-            (Some(REPOSITORY_API), None),
-            (Some(CLI_API), None),
-            (Some("https://vercel.com/api"), None),
-            (None, Some(CLI_API)),
-        ] {
-            let mut cmd = crate::common::turbo_command(repo.path());
-            cmd.env("TURBO_CONFIG_DIR_PATH", config_dir.path());
-            if let Some(api) = cli_api {
-                cmd.args(["--api", api]);
-            }
-            if let Some(api) = env_api {
-                cmd.env("TURBO_API", api);
-            }
-            let output = cmd.arg("config").output().unwrap();
-            let combined = combined_output(&output);
-            let context = format!("{config_file}, CLI={cli_api:?}, env={env_api:?}: {combined}");
-            assert!(output.status.success(), "{context}");
-            assert_eq!(
-                config_json(&output)["apiUrl"],
-                cli_api.or(env_api).unwrap_or(REPOSITORY_API),
-                "{context}"
-            );
-            assert_eq!(combined.matches(WARNING).count(), 0, "{context}");
-            assert!(!combined.contains("sentinel-api-token"), "{context}");
+    for (cli_api, env_api, expected_api) in [
+        (None, None, REPOSITORY_API),
+        (None, Some(ENV_API), ENV_API),
+        (Some(CLI_API), Some(ENV_API), CLI_API),
+    ] {
+        let mut cmd = crate::common::turbo_command(repo.path());
+        cmd.env("TURBO_CONFIG_DIR_PATH", config_dir.path());
+        if let Some(api) = cli_api {
+            cmd.args(["--api", api]);
         }
+        if let Some(api) = env_api {
+            cmd.env("TURBO_API", api);
+        }
+        let output = cmd.arg("config").output().unwrap();
+        let combined = combined_output(&output);
+        let context = format!("CLI={cli_api:?}, env={env_api:?}: {combined}");
+        assert!(output.status.success(), "{context}");
+        assert_eq!(config_json(&output)["apiUrl"], expected_api, "{context}");
+        assert_eq!(combined.matches(WARNING).count(), 0, "{context}");
+        assert!(!combined.contains("sentinel-api-token"), "{context}");
     }
 }

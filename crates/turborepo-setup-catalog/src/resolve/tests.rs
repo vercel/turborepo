@@ -156,12 +156,106 @@ async fn a_host_without_a_download_fails_with_the_reason() {
         "{message}"
     );
     let musl = run(&server, "raw", "26.1", None, Platform::LinuxX64Musl).await;
-    assert!(matches!(musl, Err(Error::Host { .. })), "{musl:?}");
+    assert!(
+        matches!(
+            &musl,
+            Err(Error::Host { platform, reason, .. })
+                if platform == "linux-x64-musl" && reason == &Unavailable::Platform
+        ),
+        "{musl:?}"
+    );
     assert!(
         run(&server, "raw", "26.1", None, Platform::MacosArm64)
             .await
             .is_ok()
     );
+}
+
+#[tokio::test]
+async fn missing_platform_skips_excluded_targets_and_rejects_excluded_hosts() {
+    let fixture_registry = r#"
+packages:
+  - type: http
+    repo_owner: example
+    repo_name: scoped
+    url: https://downloads.example.test/scoped/{{trimV .Version}}/scoped_{{.OS}}_{{.Arch}}.tar.gz
+    supported_envs:
+      - darwin
+      - linux/amd64
+  - type: http
+    repo_owner: example
+    repo_name: foreign
+    url: https://downloads.example.test/foreign-{{.OS}}-{{.Arch}}.tar.gz
+    supported_envs:
+      - freebsd
+"#;
+    let fixture_catalog = Catalog::new(vec![Registry::aqua_for_tests(
+        "scoped\texample/scoped\nforeign\texample/foreign\n",
+        fixture_registry,
+    )]);
+    let archive = tar_gz(&[("scoped", "#!/bin/sh\necho scoped\n", 0o755)]);
+    let server = serve(&[
+        ("/scoped/2.0.0/scoped_linux_amd64.tar.gz", archive.clone()),
+        ("/scoped/2.0.0/scoped_darwin_arm64.tar.gz", archive),
+    ]);
+    let req = request("scoped", "2.0.0", None);
+    let plan = fixture_catalog.plan(&req).unwrap();
+    let transport = CatalogTransport::loopback_http_for_tests(server.origin()).unwrap();
+
+    let resolved = resolve(&req, &plan, HOST, &transport).await.unwrap();
+    assert_eq!(
+        resolved.skipped,
+        BTreeMap::from([
+            (Platform::MacosX64, Unavailable::Missing),
+            (Platform::LinuxArm64Gnu, Unavailable::Platform),
+            (Platform::WindowsX64, Unavailable::Platform),
+        ])
+    );
+    let requests = server.requests();
+    assert!(
+        requests
+            .iter()
+            .all(|path| !path.contains("linux_arm64") && !path.contains("windows_amd64")),
+        "{requests:?}"
+    );
+
+    for (excluded_host, expected_spelling) in [
+        (Platform::WindowsX64, "windows-x64"),
+        (Platform::LinuxArm64Gnu, "linux-arm64-gnu"),
+        (Platform::LinuxX64Musl, "linux-x64-musl"),
+    ] {
+        let error = resolve(&req, &plan, excluded_host, &transport)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                Error::Host { tool, platform, reason, .. }
+                    if tool == "scoped"
+                        && platform == expected_spelling
+                        && reason == &Unavailable::Platform
+            ),
+            "{excluded_host:?}: {error:?}"
+        );
+    }
+
+    let empty_server = serve(&[]);
+    let foreign_req = request("foreign", "1.0.0", None);
+    let foreign_plan = fixture_catalog.plan(&foreign_req).unwrap();
+    let empty_transport = CatalogTransport::loopback_http_for_tests(empty_server.origin()).unwrap();
+    let error = resolve(&foreign_req, &foreign_plan, HOST, &empty_transport)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            Error::NoPlatform { platforms, .. }
+                if platforms.len() == 5
+                    && platforms.values().all(|reason| reason == &Unavailable::Platform)
+        ),
+        "{error:?}"
+    );
+    assert_eq!(empty_server.hits(), 0);
 }
 
 #[tokio::test]

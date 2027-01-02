@@ -15,6 +15,122 @@ use super::{Child, ChildExit};
 /// piped and PTY output.
 const OUTPUT_CHUNK_BYTES: usize = 8 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TargetPlatform {
+    Unix,
+    Windows,
+}
+
+impl TargetPlatform {
+    pub(crate) const fn current() -> Self {
+        if cfg!(windows) {
+            Self::Windows
+        } else {
+            Self::Unix
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChildTransport {
+    Pipe,
+    Pty,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StdioSetup {
+    Null,
+    Piped,
+}
+
+pub(crate) const fn stdio_setup(open_stdin: bool) -> StdioSetup {
+    if open_stdin {
+        StdioSetup::Piped
+    } else {
+        StdioSetup::Null
+    }
+}
+
+pub(crate) const fn should_expose_pty_stdin(open_stdin: bool) -> bool {
+    open_stdin
+}
+
+pub(crate) const fn closing_stdin_ends_process(
+    transport: ChildTransport,
+    platform: TargetPlatform,
+) -> bool {
+    // Processes spawned hooked up to ConPTY on Windows immediately exit if
+    // their stdin is closed.
+    matches!(
+        (transport, platform),
+        (ChildTransport::Pty, TargetPlatform::Windows)
+    )
+}
+
+pub(crate) const fn should_drop_pty_stdin_on_output_drain(platform: TargetPlatform) -> bool {
+    // On Unix, drop untaken PTY stdin before reading so the master writer sends
+    // EOT and releases its fd once the child exits. On Windows ConPTY, closing
+    // stdin terminates the child immediately (#11808).
+    matches!(platform, TargetPlatform::Unix)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StdinSlot {
+    Empty,
+    PipeOpen,
+    PtyOpen,
+}
+
+impl StdinSlot {
+    fn from_input(input: Option<&ChildInput>) -> Self {
+        match input {
+            None => Self::Empty,
+            Some(ChildInput::Std(_)) => Self::PipeOpen,
+            Some(ChildInput::Pty(_)) => Self::PtyOpen,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StdinOp {
+    TakeWritable,
+    TakeGuardOrWritable,
+    DrainPtyOutput,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StdinOutcome {
+    None,
+    Writable,
+    Guard,
+}
+
+pub(super) const fn apply_stdin_op(
+    slot: StdinSlot,
+    op: StdinOp,
+    platform: TargetPlatform,
+) -> (StdinSlot, StdinOutcome) {
+    match (slot, op) {
+        (StdinSlot::Empty, _) => (StdinSlot::Empty, StdinOutcome::None),
+        (StdinSlot::PipeOpen, StdinOp::TakeWritable) => (StdinSlot::Empty, StdinOutcome::None),
+        (StdinSlot::PtyOpen, StdinOp::TakeWritable) => (StdinSlot::Empty, StdinOutcome::Writable),
+        (StdinSlot::PipeOpen, StdinOp::TakeGuardOrWritable) => {
+            (StdinSlot::Empty, StdinOutcome::Guard)
+        }
+        (StdinSlot::PtyOpen, StdinOp::TakeGuardOrWritable) => {
+            (StdinSlot::Empty, StdinOutcome::Writable)
+        }
+        (StdinSlot::PipeOpen, StdinOp::DrainPtyOutput) => (StdinSlot::PipeOpen, StdinOutcome::None),
+        (StdinSlot::PtyOpen, StdinOp::DrainPtyOutput) => {
+            if should_drop_pty_stdin_on_output_drain(platform) {
+                (StdinSlot::Empty, StdinOutcome::None)
+            } else {
+                (StdinSlot::PtyOpen, StdinOutcome::None)
+            }
+        }
+    }
+}
+
 pub(super) struct ChildIO {
     pub(super) stdin: Option<ChildInput>,
     pub(super) output: Option<ChildOutput>,
@@ -75,6 +191,7 @@ impl fmt::Debug for ChildOutput {
 }
 
 impl Child {
+    #[cfg(test)]
     pub(super) fn stdin_inner(&mut self) -> Option<ChildInput> {
         self.stdin
             .lock()
@@ -90,20 +207,47 @@ impl Child {
     }
 
     pub fn stdin(&mut self) -> Option<Box<dyn Write + Send>> {
-        let stdin = self.stdin_inner()?;
-        match stdin {
-            ChildInput::Std(_) => None,
-            ChildInput::Pty(stdin) => Some(stdin),
+        let mut slot = self
+            .stdin
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (next, outcome) = apply_stdin_op(
+            StdinSlot::from_input(slot.as_ref()),
+            StdinOp::TakeWritable,
+            TargetPlatform::current(),
+        );
+        let taken = matches!(next, StdinSlot::Empty)
+            .then(|| slot.take())
+            .flatten();
+        match (outcome, taken) {
+            (StdinOutcome::Writable, Some(ChildInput::Pty(stdin))) => Some(stdin),
+            _ => None,
         }
     }
 
     pub fn take_stdin(&mut self) -> Option<ChildStdin> {
-        let stdin = self.stdin_inner()?;
-        match stdin {
-            ChildInput::Std(stdin) => Some(ChildStdin::Guard(ChildStdinGuard {
-                _stdin: ChildInput::Std(stdin),
-            })),
-            ChildInput::Pty(stdin) => Some(ChildStdin::Writable(stdin)),
+        let mut slot = self
+            .stdin
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (next, outcome) = apply_stdin_op(
+            StdinSlot::from_input(slot.as_ref()),
+            StdinOp::TakeGuardOrWritable,
+            TargetPlatform::current(),
+        );
+        let taken = matches!(next, StdinSlot::Empty)
+            .then(|| slot.take())
+            .flatten();
+        match (outcome, taken) {
+            (StdinOutcome::Guard, Some(ChildInput::Std(stdin))) => {
+                Some(ChildStdin::Guard(ChildStdinGuard {
+                    _stdin: ChildInput::Std(stdin),
+                }))
+            }
+            (StdinOutcome::Writable, Some(ChildInput::Pty(stdin))) => {
+                Some(ChildStdin::Writable(stdin))
+            }
+            _ => None,
         }
     }
 
@@ -124,16 +268,21 @@ impl Child {
                 .await
             }
             Some(ChildOutput::Pty(output)) => {
-                // On Unix, drop stdin before reading so the master PTY writer
-                // sends EOT and releases its fd, allowing the reader to reach
-                // EOF once the controller is dropped after the child exits.
-                //
-                // On Windows, do NOT drop stdin here: ConPTY treats a closed
-                // stdin pipe as the session ending and immediately terminates
-                // the child process.
-                if !cfg!(windows) {
-                    drop(self.stdin_inner());
-                }
+                let drop_stdin = {
+                    let mut slot = self
+                        .stdin
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let (next, _) = apply_stdin_op(
+                        StdinSlot::from_input(slot.as_ref()),
+                        StdinOp::DrainPtyOutput,
+                        TargetPlatform::current(),
+                    );
+                    matches!(next, StdinSlot::Empty)
+                        .then(|| slot.take())
+                        .flatten()
+                };
+                drop(drop_stdin);
                 self.wait_with_piped_sync_output(stdout_pipe, std::io::BufReader::new(output))
                     .await
             }
@@ -385,5 +534,142 @@ mod tests {
         }
         expected.push(b'\n');
         assert_eq!(output.0, expected);
+    }
+
+    #[test]
+    fn stdin_policy_single_step_transition_table() {
+        assert_eq!(stdio_setup(false), StdioSetup::Null);
+        assert_eq!(stdio_setup(true), StdioSetup::Piped);
+        assert!(!should_expose_pty_stdin(false));
+        assert!(should_expose_pty_stdin(true));
+
+        for transport in [ChildTransport::Pipe, ChildTransport::Pty] {
+            for platform in [TargetPlatform::Unix, TargetPlatform::Windows] {
+                let expected = matches!(
+                    (transport, platform),
+                    (ChildTransport::Pty, TargetPlatform::Windows)
+                );
+                assert_eq!(closing_stdin_ends_process(transport, platform), expected);
+            }
+        }
+
+        for platform in [TargetPlatform::Unix, TargetPlatform::Windows] {
+            assert_eq!(
+                should_drop_pty_stdin_on_output_drain(platform),
+                platform == TargetPlatform::Unix
+            );
+            for slot in [StdinSlot::Empty, StdinSlot::PipeOpen, StdinSlot::PtyOpen] {
+                for op in [
+                    StdinOp::TakeWritable,
+                    StdinOp::TakeGuardOrWritable,
+                    StdinOp::DrainPtyOutput,
+                ] {
+                    let (next, outcome) = apply_stdin_op(slot, op, platform);
+                    match (slot, op, platform) {
+                        (StdinSlot::Empty, _, _) => {
+                            assert_eq!((next, outcome), (StdinSlot::Empty, StdinOutcome::None));
+                        }
+                        (StdinSlot::PipeOpen, StdinOp::TakeWritable, _) => {
+                            assert_eq!((next, outcome), (StdinSlot::Empty, StdinOutcome::None));
+                        }
+                        (StdinSlot::PtyOpen, StdinOp::TakeWritable, _) => {
+                            assert_eq!((next, outcome), (StdinSlot::Empty, StdinOutcome::Writable));
+                        }
+                        (StdinSlot::PipeOpen, StdinOp::TakeGuardOrWritable, _) => {
+                            assert_eq!((next, outcome), (StdinSlot::Empty, StdinOutcome::Guard));
+                        }
+                        (StdinSlot::PtyOpen, StdinOp::TakeGuardOrWritable, _) => {
+                            assert_eq!((next, outcome), (StdinSlot::Empty, StdinOutcome::Writable));
+                        }
+                        (StdinSlot::PipeOpen, StdinOp::DrainPtyOutput, _) => {
+                            assert_eq!((next, outcome), (StdinSlot::PipeOpen, StdinOutcome::None));
+                        }
+                        (StdinSlot::PtyOpen, StdinOp::DrainPtyOutput, TargetPlatform::Unix) => {
+                            assert_eq!((next, outcome), (StdinSlot::Empty, StdinOutcome::None));
+                        }
+                        (StdinSlot::PtyOpen, StdinOp::DrainPtyOutput, TargetPlatform::Windows) => {
+                            assert_eq!((next, outcome), (StdinSlot::PtyOpen, StdinOutcome::None));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod stdin_proptest {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn initial_slot_strategy() -> impl Strategy<Value = StdinSlot> {
+            prop_oneof![
+                Just(StdinSlot::Empty),
+                Just(StdinSlot::PipeOpen),
+                Just(StdinSlot::PtyOpen),
+            ]
+        }
+
+        fn op_strategy() -> impl Strategy<Value = StdinOp> {
+            prop_oneof![
+                Just(StdinOp::TakeWritable),
+                Just(StdinOp::TakeGuardOrWritable),
+                Just(StdinOp::DrainPtyOutput),
+            ]
+        }
+
+        fn platform_strategy() -> impl Strategy<Value = TargetPlatform> {
+            prop_oneof![Just(TargetPlatform::Unix), Just(TargetPlatform::Windows)]
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(256))]
+
+            #[test]
+            fn stdin_op_histories_never_duplicate_handles_or_close_windows_conpty_on_drain(
+                initial in initial_slot_strategy(),
+                platform in platform_strategy(),
+                ops in prop::collection::vec(op_strategy(), 1..20),
+            ) {
+                let mut slot = initial;
+                let mut handles_taken = 0usize;
+
+                for op in ops {
+                    let prev = slot;
+                    let (next, outcome) = apply_stdin_op(slot, op, platform);
+                    slot = next;
+
+                    if outcome != StdinOutcome::None {
+                        handles_taken += 1;
+                        prop_assert_eq!(next, StdinSlot::Empty);
+                    }
+                    // Once empty, stdin never becomes open again.
+                    if prev == StdinSlot::Empty {
+                        prop_assert_eq!(next, StdinSlot::Empty);
+                        prop_assert_eq!(outcome, StdinOutcome::None);
+                    }
+                    // Windows ConPTY output drain never drops an untaken PTY stdin (#11808).
+                    if prev == StdinSlot::PtyOpen
+                        && op == StdinOp::DrainPtyOutput
+                        && platform == TargetPlatform::Windows
+                    {
+                        prop_assert_eq!(next, StdinSlot::PtyOpen);
+                    }
+                    // Unix PTY output drain always drops untaken PTY stdin so readers reach EOF.
+                    if prev == StdinSlot::PtyOpen
+                        && op == StdinOp::DrainPtyOutput
+                        && platform == TargetPlatform::Unix
+                    {
+                        prop_assert_eq!(next, StdinSlot::Empty);
+                    }
+                    // Pipe stdin is never writable; TakeGuardOrWritable yields Guard while
+                    // TakeWritable drops it (sending EOF to blocked/persistent processes).
+                    if prev == StdinSlot::PipeOpen {
+                        prop_assert_ne!(outcome, StdinOutcome::Writable);
+                    }
+                }
+
+                prop_assert!(handles_taken <= 1);
+            }
+        }
     }
 }

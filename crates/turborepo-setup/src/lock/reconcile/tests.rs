@@ -3,6 +3,9 @@ use std::{collections::BTreeMap, fs, path::Path};
 use super::*;
 use crate::lock::{Artifact, Document, Ecosystems, Format, Platform, SCHEMA_VERSION};
 
+#[path = "property_tests.rs"]
+mod property_tests;
+
 fn root(manager: Option<&str>) -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
     crate::git::fake_repository(root.path()).unwrap();
@@ -117,168 +120,6 @@ fn exports(tool: &mut Tool, bundled: bool) {
 }
 
 #[test]
-fn first_lock_repeat_force_is_not_a_resolution_control_and_offline_reuse() {
-    let root = root(Some("pnpm@24.0.0"));
-    let lock = first(root.path());
-    let before = bytes(root.path());
-    let source = snapshot(root.path());
-    for mode in [Mode::Local, Mode::Frozen, Mode::NoLock] {
-        let result = reconcile(&source, mode, true, never).unwrap();
-        assert_eq!(result.lock, lock);
-        assert_eq!(
-            result.publication,
-            if mode == Mode::Local {
-                Some(WriteOutcome::Unchanged)
-            } else {
-                None
-            }
-        );
-        assert_eq!(bytes(root.path()), before);
-    }
-}
-
-#[test]
-fn frozen_missing_and_drift_and_no_lock_stale_fail_before_callback_or_writer() {
-    let root = root(None);
-    assert!(matches!(
-        reconcile(&snapshot(root.path()), Mode::Frozen, false, never),
-        Err(Error::Missing)
-    ));
-    assert!(!root.path().join(".turbo").exists());
-    first(root.path());
-    let before = bytes(root.path());
-    for file in [".nvmrc", ".node-version"] {
-        fs::write(root.path().join(file), "24.1.0").unwrap();
-        for mode in [Mode::Frozen, Mode::NoLock] {
-            assert!(matches!(
-                reconcile(&snapshot(root.path()), mode, false, never),
-                Err(Error::Drift(_))
-            ));
-        }
-        assert_eq!(bytes(root.path()), before);
-    }
-}
-
-#[test]
-fn no_lock_first_selection_is_ephemeral_and_resolution_failure_preserves_state() {
-    let root = root(None);
-    let source = snapshot(root.path());
-    let result = reconcile(&source, Mode::NoLock, true, |input| {
-        assert!(input.offline());
-        Ok(selection(input.snapshot(), "24.0.0"))
-    })
-    .unwrap();
-    assert_eq!(result.publication, None);
-    assert!(!root.path().join("turbo.lock").exists());
-    assert!(!root.path().join(".turbo").exists());
-    first(root.path());
-    let before = bytes(root.path());
-    fs::write(root.path().join(".nvmrc"), "25.x").unwrap();
-    for offline in [false, true] {
-        let error = reconcile(&snapshot(root.path()), Mode::Local, offline, |input| {
-            assert_eq!(input.offline(), offline);
-            Err(Error::Resolution(
-                "metadata unavailable in injected cache".into(),
-            ))
-        })
-        .unwrap_err();
-        assert!(matches!(error, Error::Resolution(_)));
-        assert_eq!(bytes(root.path()), before);
-        assert!(!root.path().join(".turbo/setup-lock/staged").exists());
-    }
-}
-
-#[test]
-fn proposals_select_like_local_and_refresh_but_never_write() {
-    let root = root(Some("pnpm@24.0.0"));
-    let source = snapshot(root.path());
-    let created = propose(
-        &source,
-        Mode::Local,
-        false,
-        |input| {
-            assert_eq!(input.version_ids().len(), 2);
-            Ok(selection(input.snapshot(), "24.0.0"))
-        },
-        |_| Ok(()),
-        || Ok(()),
-    )
-    .unwrap();
-    assert_eq!(created.publication, None);
-    assert!(!root.path().join("turbo.lock").exists());
-    assert!(!root.path().join(".turbo").exists());
-
-    let old = first(root.path());
-    let before = bytes(root.path());
-    let newer = edit(&old, |doc| {
-        doc.tools.get_mut("node").unwrap().version = "24.1.0".into()
-    });
-    let refreshed = propose(
-        &snapshot(root.path()),
-        Mode::Refresh,
-        false,
-        |input| {
-            assert_eq!(input.version_ids().len(), 2);
-            Ok(newer.clone())
-        },
-        |_| Ok(()),
-        || Ok(()),
-    )
-    .unwrap();
-    assert_eq!((refreshed.lock, refreshed.publication), (newer, None));
-    fs::write(root.path().join(".nvmrc"), "25.x").unwrap();
-    let source = snapshot(root.path());
-    let mut candidate = selection(&source, "25.0.0").document().clone();
-    candidate
-        .tools
-        .insert("pnpm".into(), old.tools()["pnpm"].clone());
-    let candidate = Lock::new(candidate).unwrap();
-    let resolve = |input: Resolution<'_>| {
-        assert_eq!(input.version_ids(), &BTreeSet::from(["node".into()]));
-        Ok(candidate.clone())
-    };
-    let drifted = propose(&source, Mode::Local, false, resolve, |_| Ok(()), || Ok(())).unwrap();
-    assert_eq!(drifted.lock.tools()["pnpm"], old.tools()["pnpm"]);
-    let invalid = |_: &Lock| Err(std::io::Error::other("host plan rejected"));
-    assert!(propose(&source, Mode::Local, false, resolve, invalid, || Ok(())).is_err());
-    assert_eq!(bytes(root.path()), before);
-    assert!(!root.path().join(".turbo/setup-lock/staged").exists());
-}
-
-#[test]
-fn changed_node_preserves_unaffected_manager_selection_bytes_and_rejects_tampering() {
-    let root = root(Some("pnpm@24.0.0"));
-    let old = first(root.path());
-    let manager_bytes = serde_json::to_vec(&old.tools()["pnpm"]).unwrap();
-    fs::write(root.path().join(".nvmrc"), "25.x").unwrap();
-    let source = snapshot(root.path());
-    let mut candidate = selection(&source, "25.0.0").document().clone();
-    candidate
-        .tools
-        .insert("pnpm".into(), old.tools()["pnpm"].clone());
-    let candidate = Lock::new(candidate).unwrap();
-    let tampered = edit(&candidate, |doc| {
-        doc.tools.get_mut("pnpm").unwrap().version = "24.1.0".into()
-    });
-    assert!(matches!(
-        reconcile(&source, Mode::Local, false, |_| Ok(tampered)),
-        Err(Error::Unaffected(_))
-    ));
-    assert_eq!(bytes(root.path()), old.canonical_bytes().unwrap());
-    let result = reconcile(&source, Mode::Local, false, |input| {
-        assert_eq!(input.version_ids(), &BTreeSet::from(["node".into()]));
-        assert!(input.ownership_ids().is_empty());
-        assert_eq!(input.snapshot().previous_lock().unwrap(), &old);
-        Ok(candidate)
-    })
-    .unwrap();
-    assert_eq!(
-        serde_json::to_vec(&result.lock.tools()["pnpm"]).unwrap(),
-        manager_bytes
-    );
-}
-
-#[test]
 fn manager_identity_integrity_and_policy_changes_are_detected_without_node_refresh() {
     for new in [
         serde_json::json!({"packageManager":"npm@24.0.0"}),
@@ -309,28 +150,6 @@ fn manager_identity_integrity_and_policy_changes_are_detected_without_node_refre
         assert_eq!(result.lock.tools()["node"], old.tools()["node"]);
         assert!(result.lock.matches_native(source.declarations()).unwrap());
     }
-}
-
-#[test]
-fn removals_need_no_version_resolution_but_manager_removal_can_restore_node_exports() {
-    let root = root(Some("npm@24.0.0"));
-    let old = first(root.path());
-    manifest(root.path(), None);
-    let source = snapshot(root.path());
-    let candidate = edit(&old, |doc| {
-        doc.tools.remove("npm");
-        exports(doc.tools.get_mut("node").unwrap(), true);
-    });
-    let result = reconcile(&source, Mode::Local, false, |input| {
-        assert!(input.version_ids().is_empty());
-        assert_eq!(input.ownership_ids(), &BTreeSet::from(["node".into()]));
-        Ok(candidate)
-    })
-    .unwrap();
-    assert_eq!(result.lock.tools()["node"].version, "24.0.0");
-    fs::remove_file(root.path().join(".nvmrc")).unwrap();
-    let result = reconcile(&snapshot(root.path()), Mode::Local, false, never).unwrap();
-    assert!(result.lock.tools().is_empty());
 }
 
 #[test]
@@ -412,43 +231,6 @@ fn bundled_node_to_pinned_npm_requires_complete_noncolliding_cohort_without_new_
 }
 
 #[test]
-fn refresh_is_explicit_noop_is_stable_and_repeated_local_retains_floating_pin() {
-    let root = root(Some("pnpm@24.0.0"));
-    let old = first(root.path());
-    let source = snapshot(root.path());
-    let before = fs::metadata(root.path().join("turbo.lock"))
-        .unwrap()
-        .modified()
-        .unwrap();
-    let result = reconcile(&source, Mode::Refresh, false, |input| {
-        assert_eq!(
-            input.version_ids(),
-            &BTreeSet::from(["node".into(), "pnpm".into()])
-        );
-        Ok(old.clone())
-    })
-    .unwrap();
-    assert_eq!(result.publication, Some(WriteOutcome::Unchanged));
-    assert_eq!(
-        fs::metadata(root.path().join("turbo.lock"))
-            .unwrap()
-            .modified()
-            .unwrap(),
-        before
-    );
-    let newer = edit(&old, |doc| {
-        doc.tools.get_mut("node").unwrap().version = "24.1.0".into()
-    });
-    reconcile(&source, Mode::Refresh, false, |_| Ok(newer.clone())).unwrap();
-    assert_eq!(
-        reconcile(&snapshot(root.path()), Mode::Local, true, never)
-            .unwrap()
-            .lock,
-        newer
-    );
-}
-
-#[test]
 fn source_cas_including_config_presence_and_no_lock_after_resolution() {
     for mode in [Mode::Local, Mode::NoLock] {
         for file in [
@@ -479,28 +261,6 @@ fn source_cas_including_config_presence_and_no_lock_after_resolution() {
         reconcile(&source, Mode::Local, false, never),
         Err(Error::Storage(StorageError::Conflict))
     ));
-}
-
-#[test]
-fn reordered_provenance_preserves_pins_and_native_removal_preserves_other_tool() {
-    let root = root(Some("pnpm@24.0.0"));
-    fs::write(root.path().join(".node-version"), "24.x").unwrap();
-    let old = first(root.path());
-    let reordered = edit(&old, |doc| {
-        doc.tools.get_mut("node").unwrap().declarations.reverse()
-    });
-    let compact = serde_json::to_vec(reordered.document()).unwrap();
-    fs::write(root.path().join("turbo.lock"), &compact).unwrap();
-    for mode in [Mode::Frozen, Mode::NoLock, Mode::Local] {
-        let result = reconcile(&snapshot(root.path()), mode, true, never).unwrap();
-        assert_eq!(result.lock.tools()["node"].version, "24.0.0");
-        assert_eq!(bytes(root.path()), compact);
-    }
-    fs::remove_file(root.path().join(".nvmrc")).unwrap();
-    fs::remove_file(root.path().join(".node-version")).unwrap();
-    let result = reconcile(&snapshot(root.path()), Mode::Local, true, never).unwrap();
-    assert_eq!(result.lock.tools().len(), 1);
-    assert_eq!(result.lock.tools()["pnpm"], old.tools()["pnpm"]);
 }
 
 #[test]

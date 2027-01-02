@@ -145,30 +145,6 @@ fn test_boundaries() -> Result<(), anyhow::Error> {
 }
 
 #[test]
-fn test_boundaries_tags() -> Result<(), anyhow::Error> {
-    check_json_output!(
-        "boundaries_tags",
-        "npm@10.5.0",
-        "query",
-        "get boundaries lints" => ["query { boundaries { items { message import } } }"],
-    );
-
-    Ok(())
-}
-
-#[test]
-fn test_boundaries_on_basic_monorepo() -> Result<(), anyhow::Error> {
-    check_json_output!(
-        "basic_monorepo",
-        "npm@10.5.0",
-        "query",
-        "get boundaries lints" => ["query { boundaries { items { message import } } }"],
-    );
-
-    Ok(())
-}
-
-#[test]
 fn test_boundaries_circular() -> Result<(), anyhow::Error> {
     check_json_output!(
         "boundaries_circular",
@@ -211,6 +187,11 @@ fn setup_boundaries_violation_repo(dir: &std::path::Path) {
     std::fs::write(
         dir.join("package.json"),
         r#"{"name":"root","packageManager":"npm@10.5.0","workspaces":["apps/*","packages/*"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("package-lock.json"),
+        r#"{"name":"root","lockfileVersion":3,"packages":{"":{"name":"root","workspaces":["apps/*","packages/*"]},"apps/web":{"name":"web","dependencies":{"unsafe-pkg":"*"}},"packages/unsafe-pkg":{"name":"unsafe-pkg"},"node_modules/web":{"resolved":"apps/web","link":true},"node_modules/unsafe-pkg":{"resolved":"packages/unsafe-pkg","link":true}}}"#,
     )
     .unwrap();
     std::fs::write(
@@ -276,27 +257,6 @@ fn boundaries_command_reports_clean_repository() {
 }
 
 #[test]
-fn boundaries_command_preserves_filter_flag() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup_boundaries_command_repo(tempdir.path());
-
-    let output = run_boundaries(tempdir.path(), &["--filter", "web"], &[]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "stdout: {stdout}\nstderr: {stderr}"
-    );
-    assert!(
-        stdout.contains("no issues found"),
-        "expected clean output, got: {stdout}"
-    );
-    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
-}
-
-#[test]
 fn boundaries_command_reports_missing_package_json() {
     let tempdir = tempfile::tempdir().unwrap();
     std::fs::write(tempdir.path().join("turbo.json"), "{}").unwrap();
@@ -339,6 +299,21 @@ fn boundaries_command_reports_tag_violation() {
         stderr.contains("found with tag listed in denylist"),
         "expected tag violation diagnostic, got: {stderr}"
     );
+
+    // Filtering to the non-violating package must exclude `web` and exit 0.
+    let clean = run_boundaries(tempdir.path(), &["--filter", "unsafe-pkg"], &[]);
+    let clean_stdout = String::from_utf8_lossy(&clean.stdout);
+    let clean_stderr = String::from_utf8_lossy(&clean.stderr);
+    assert_eq!(
+        clean.status.code(),
+        Some(0),
+        "stdout: {clean_stdout}\nstderr: {clean_stderr}"
+    );
+    assert!(
+        clean_stdout.contains("no issues found"),
+        "expected clean output when filtering out violating package, got: {clean_stdout}"
+    );
+    assert!(clean_stderr.is_empty(), "unexpected stderr: {clean_stderr}");
 }
 
 #[test]

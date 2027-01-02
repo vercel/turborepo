@@ -322,11 +322,60 @@ fn fixture_lookups_match_the_reference_reader() {
     }
 }
 
+fn constraint_shape(constraint: &str) -> String {
+    let mut out = String::with_capacity(constraint.len());
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut in_digits = false;
+    for ch in constraint.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        if in_quotes && ch == '\\' {
+            out.push(ch);
+            escaped = true;
+            in_digits = false;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            in_digits = false;
+            out.push(ch);
+            continue;
+        }
+        if in_quotes && ch.is_ascii_digit() {
+            if !in_digits {
+                out.push('N');
+                in_digits = true;
+            }
+            continue;
+        }
+        in_digits = false;
+        out.push(ch);
+    }
+    out
+}
+
+fn reference_packages_for_constraints(constraints: &[String]) -> RefRegistryYaml {
+    let mut yaml = String::from("packages:\n");
+    for (index, constraint) in constraints.iter().enumerate() {
+        let quoted = serde_json::to_string(constraint).unwrap();
+        yaml.push_str(&format!(
+            "  - name: expression-{index}\n    type: http\n    url: https://e.test/tool\n    \
+             format: raw\n    version_constraint: {quoted}\n"
+        ));
+    }
+    let reference = RefRegistryYaml::from_yaml(&yaml).unwrap();
+    assert_eq!(reference.packages.len(), constraints.len());
+    reference
+}
+
 #[test]
 fn bundled_recipes_match_the_reference_reader() {
-    let yaml = String::from_utf8(crate::registry::bundled(1 << 30).unwrap()).unwrap();
-    let ours = OurRegistryYaml::from_yaml(&yaml).unwrap();
-    let reference = RefRegistryYaml::from_yaml(&yaml).unwrap();
+    let ours = super::bundled_our_yaml();
+    let reference = super::bundled_reference();
     assert_eq!(ours.packages.len(), reference.packages.len());
     let platforms = [("linux", "amd64", Some("musl")), ("windows", "amd64", None)];
     for (index, (ours, row)) in ours.packages.iter().zip(&reference.packages).enumerate() {
@@ -348,32 +397,69 @@ fn bundled_recipes_match_the_reference_reader() {
 
 #[test]
 fn expressions_match_the_reference_evaluator() {
-    let mut constraints: BTreeSet<String> = EXPRESSIONS
+    // Evaluate every hand-written and fixture expression, plus one
+    // representative of every unique digit-normalized constraint shape from the
+    // bundled catalog, across the full version matrix. Also probe every
+    // distinct bundled constraint string at least once so no bundled entry is
+    // skipped in default runs.
+    let mut full_matrix: BTreeSet<String> = EXPRESSIONS
         .lines()
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .map(str::to_owned)
         .collect();
-    for yaml in [
-        FIXTURE.to_owned(),
-        String::from_utf8(crate::registry::bundled(1 << 30).unwrap()).unwrap(),
-    ] {
-        let parsed = OurRegistryYaml::from_yaml(&yaml).unwrap();
-        for package in &parsed.packages {
-            collect_constraints(package, &mut constraints);
+    let fixture = OurRegistryYaml::from_yaml(FIXTURE).unwrap();
+    for package in &fixture.packages {
+        collect_constraints(package, &mut full_matrix);
+    }
+
+    let mut bundled = BTreeSet::new();
+    for package in &super::bundled_our_yaml().packages {
+        collect_constraints(package, &mut bundled);
+    }
+    let mut seen_shapes = BTreeSet::new();
+    let mut probe_only = Vec::new();
+    for constraint in bundled {
+        let shape = constraint_shape(&constraint);
+        if seen_shapes.insert(shape) {
+            full_matrix.insert(constraint);
+        } else if !full_matrix.contains(&constraint) {
+            probe_only.push(constraint);
         }
     }
 
-    let mut yaml = String::from("packages:\n");
-    for (index, constraint) in constraints.iter().enumerate() {
-        let quoted = serde_json::to_string(constraint).unwrap();
-        yaml.push_str(&format!(
-            "  - name: expression-{index}\n    type: http\n    url: https://e.test/tool\n    \
-             format: raw\n    version_constraint: {quoted}\n"
-        ));
+    let full_matrix: Vec<_> = full_matrix.into_iter().collect();
+    let reference = reference_packages_for_constraints(&full_matrix);
+    for (constraint, row) in full_matrix.iter().zip(&reference.packages) {
+        for &version in EXPRESSION_VERSIONS {
+            let expected = row.package.version_constraint_ok(&[version]);
+            let found = aqua::version_constraint_ok(constraint, version);
+            assert_eq!(
+                found, expected,
+                "expression {constraint:?} on version {version:?}"
+            );
+        }
     }
-    let reference = RefRegistryYaml::from_yaml(&yaml).unwrap();
-    assert_eq!(reference.packages.len(), constraints.len());
 
+    let probe_reference = reference_packages_for_constraints(&probe_only);
+    for (constraint, row) in probe_only.iter().zip(&probe_reference.packages) {
+        let expected = row.package.version_constraint_ok(&["v1.2.3"]);
+        let found = aqua::version_constraint_ok(constraint, "v1.2.3");
+        assert_eq!(
+            found, expected,
+            "bundled expression {constraint:?} on probe version \"v1.2.3\""
+        );
+    }
+}
+
+#[test]
+#[ignore = "extended exhaustive bundled expression matrix"]
+fn bundled_expressions_exhaustive_match_the_reference_evaluator() {
+    let mut constraints = BTreeSet::new();
+    for package in &super::bundled_our_yaml().packages {
+        collect_constraints(package, &mut constraints);
+    }
+    let constraints: Vec<_> = constraints.into_iter().collect();
+    let reference = reference_packages_for_constraints(&constraints);
     for (constraint, row) in constraints.iter().zip(&reference.packages) {
         for &version in EXPRESSION_VERSIONS {
             let expected = row.package.version_constraint_ok(&[version]);

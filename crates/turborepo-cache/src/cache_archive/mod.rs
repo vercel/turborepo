@@ -4,6 +4,8 @@ mod restore_directory;
 mod restore_manifest;
 mod restore_regular;
 mod restore_symlink;
+#[cfg(test)]
+mod roundtrip_tests;
 mod zstd_sink;
 
 use std::backtrace::Backtrace;
