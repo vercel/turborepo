@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import {
   chmod,
   mkdtemp,
@@ -53,7 +53,13 @@ test("packages versioned archives with one root-level executable per target", as
 
     assert.deepEqual(
       archives.map((archive) => basename(archive)),
-      STANDALONE_TARGETS.map(({ triple }) => archiveName(version, triple))
+      [
+        "turbo-2.11.5-canary.4-x86_64-apple-darwin.tar.gz",
+        "turbo-2.11.5-canary.4-aarch64-apple-darwin.tar.gz",
+        "turbo-2.11.5-canary.4-x86_64-unknown-linux-musl.tar.gz",
+        "turbo-2.11.5-canary.4-aarch64-unknown-linux-musl.tar.gz",
+        "turbo-2.11.5-canary.4-x86_64-pc-windows-msvc.tar.gz"
+      ]
     );
     for (const { triple, executable } of STANDALONE_TARGETS) {
       const archive = join(outputDirectory, archiveName(version, triple));
@@ -120,30 +126,50 @@ test("writes workflow artifacts when given relative directories", async () => {
   }
 });
 
-test("fails if a supported target binary is missing", async () => {
+test("fails if a supported target binary is missing without writing SHA256SUMS", async () => {
   const root = await mkdtemp(join(tmpdir(), "turbo-standalone-archives-"));
   try {
     const { artifactsDirectory } = await createFixtures(
       root,
       STANDALONE_TARGETS.slice(0, -1)
     );
+    const outputDirectory = join(root, "standalone-artifacts");
     assert.throws(
       () =>
         packageStandaloneArchives({
           version: "2.11.5-canary.4",
           artifactsDirectory,
-          outputDirectory: join(root, "standalone-artifacts")
+          outputDirectory
         }),
       /Missing release binary for x86_64-pc-windows-msvc/
     );
+    assert.equal(existsSync(join(outputDirectory, "SHA256SUMS")), false);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 });
 
-test("rejects versions that cannot be safely used in asset names", () => {
+test("rejects versions that cannot be safely used in asset names without writing output", async () => {
   assert.throws(
     () => archiveName("../../latest", "x86_64-apple-darwin"),
     /Invalid release version/
   );
+
+  const root = await mkdtemp(join(tmpdir(), "turbo-standalone-archives-"));
+  try {
+    const { artifactsDirectory } = await createFixtures(root);
+    const outputDirectory = join(root, "standalone-artifacts");
+    assert.throws(
+      () =>
+        packageStandaloneArchives({
+          version: "../../latest",
+          artifactsDirectory,
+          outputDirectory
+        }),
+      /Invalid release version/
+    );
+    assert.equal(existsSync(outputDirectory), false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
