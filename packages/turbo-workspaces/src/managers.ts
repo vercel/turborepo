@@ -206,10 +206,13 @@ function logLockConversion(spec: ManagerSpec, args: ConvertArgs): void {
   );
 }
 
-async function importLockfileWithPnpm(args: ConvertArgs): Promise<void> {
+async function importLockfileWithPnpm(
+  args: ConvertArgs,
+  lockfile = args.project.paths.lockfile
+): Promise<void> {
   const { project, options } = args;
 
-  if (!options?.dry && fs.existsSync(project.paths.lockfile)) {
+  if (!options?.dry && fs.existsSync(lockfile)) {
     try {
       await execa("pnpm", ["import"], {
         stdio: "ignore",
@@ -220,7 +223,7 @@ async function importLockfileWithPnpm(args: ConvertArgs): Promise<void> {
     } catch {
       // do nothing
     } finally {
-      removeLockFile({ project, options });
+      fs.rmSync(lockfile, { force: true });
     }
   }
 }
@@ -239,11 +242,15 @@ async function convertBunToPnpm(
 ): Promise<void> {
   const { project, options } = args;
   logLockConversion(spec, args);
-  await bunLockToYarnLock({ project, options });
-  await importLockfileWithPnpm(args);
+  const yarnLock = path.join(project.paths.root, "yarn.lock");
   if (!options?.dry) {
-    fs.rmSync(path.join(project.paths.root, "yarn.lock"), { force: true });
+    // don't import a stale one if bun can't write the intermediate lockfile
+    fs.rmSync(yarnLock, { force: true });
   }
+  // This replaces the bun lockfile with an intermediate yarn lockfile, so that
+  // is the one to import and remove
+  await bunLockToYarnLock({ project, options });
+  await importLockfileWithPnpm(args, yarnLock);
 }
 
 async function convertBunToYarn(
