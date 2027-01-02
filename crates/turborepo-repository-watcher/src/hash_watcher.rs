@@ -2010,15 +2010,22 @@ mod tests {
             .unwrap();
 
         rt.block_on(async move {
-            const PKG_PATHS: [&str; 2] = ["packages/foo", "packages/bar"];
             const PKG_NAMES: [&str; 2] = ["foo", "bar"];
+            let pkg_paths: [AnchoredSystemPathBuf; 2] = [
+                repo_root
+                    .anchor(repo_root.join_components(&["packages", PKG_NAMES[0]]))
+                    .unwrap(),
+                repo_root
+                    .anchor(repo_root.join_components(&["packages", PKG_NAMES[1]]))
+                    .unwrap(),
+            ];
             let specs: [HashSpec; 2] = [
                 HashSpec {
-                    package_path: AnchoredSystemPathBuf::try_from(PKG_PATHS[0]).unwrap(),
+                    package_path: pkg_paths[0].clone(),
                     inputs: InputGlobs::Default,
                 },
                 HashSpec {
-                    package_path: AnchoredSystemPathBuf::try_from(PKG_PATHS[1]).unwrap(),
+                    package_path: pkg_paths[1].clone(),
                     inputs: InputGlobs::Default,
                 },
             ];
@@ -2034,8 +2041,9 @@ mod tests {
 
             let (started_tx, mut started_rx) = mpsc::unbounded_channel::<GatedJob>();
             let hook_epochs = [edit_epochs[0].clone(), edit_epochs[1].clone()];
+            let bar_path = pkg_paths[1].clone();
             let hook = Arc::new(move |spec: HashSpec, version: RefreshVersion| {
-                let pkg = usize::from(spec.package_path.as_str() == PKG_PATHS[1]);
+                let pkg = usize::from(spec.package_path == bar_path);
                 let epoch_ref = hook_epochs[pkg].clone();
                 let started_tx = started_tx.clone();
                 Box::pin(async move {
@@ -2228,8 +2236,7 @@ mod tests {
                     }
                     HashWatcherStep::DeliverPendingUpdate => {
                         if let Ok(update) = hash_update_rx.try_recv() {
-                            let pkg =
-                                usize::from(update.spec.package_path.as_str() == PKG_PATHS[1]);
+                            let pkg = usize::from(update.spec.package_path == pkg_paths[1]);
                             let update_version = update.version;
                             let update_is_ok = update.result.is_ok();
                             let update_epoch =

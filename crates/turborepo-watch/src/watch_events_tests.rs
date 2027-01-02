@@ -1042,7 +1042,13 @@ fn verify_plan_case(fixture: &PlanFixture, case: GeneratedPlanCase) -> Result<()
     let changed_files: HashSet<AnchoredSystemPathBuf> = case
         .changed_file_indices
         .iter()
-        .map(|&idx| AnchoredSystemPathBuf::try_from(PLAN_FILE_CANDIDATES[idx]).unwrap())
+        .map(|&idx| {
+            let components: Vec<&str> = PLAN_FILE_CANDIDATES[idx].split('/').collect();
+            fixture
+                .root
+                .anchor(fixture.root.join_components(&components))
+                .unwrap()
+        })
         .collect();
     let watched_packages: HashSet<PackageName> = (0..PLAN_PKGS.len())
         .filter(|bit| (case.watched_pkg_mask & (1 << bit)) != 0)
@@ -1135,15 +1141,15 @@ fn verify_plan_case(fixture: &PlanFixture, case: GeneratedPlanCase) -> Result<()
 
     let (expected_stoppable_indices, expected_package_indices): (HashSet<usize>, HashSet<usize>) =
         if case.task_inputs && !changed_files.is_empty() {
-            let existing_files: HashSet<&str> = changed_files
+            let existing_files: HashSet<String> = changed_files
                 .iter()
-                .map(|p| p.as_str())
+                .map(|p| p.to_unix().to_string())
                 .filter(|p| !p.ends_with("deleted.txt"))
                 .collect();
 
             let is_global = existing_files
                 .iter()
-                .any(|f| *f == "turbo.json" || *f == "package-lock.json");
+                .any(|f| f == "turbo.json" || f == "package-lock.json");
 
             let mut direct: HashSet<usize> = HashSet::new();
             if is_global {
