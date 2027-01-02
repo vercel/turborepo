@@ -1,10 +1,18 @@
 #![allow(clippy::needless_range_loop)]
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    fs,
+    path::Path,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use proptest::{
     prelude::*,
-    test_runner::{Config as ProptestConfig, contextualize_config},
+    test_runner::{
+        Config as ProptestConfig, FailurePersistence, FileFailurePersistence, TestRunner,
+        contextualize_config,
+    },
 };
 use turborepo_trace_core::glob::Glob;
 use turborepo_trace_graph::{
@@ -782,4 +790,71 @@ proptest! {
     fn json_round_trips_extended(s in spec()) {
         check_json_round_trip(&s)?;
     }
+}
+
+#[test]
+fn failure_persistence_resolves_beside_graph_target_and_replays_saved_seeds() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    assert!(
+        !manifest_dir
+            .join("tests/props.proptest-regressions")
+            .exists(),
+        "legacy pre-consolidation persistence file should not sit at \
+         tests/props.proptest-regressions"
+    );
+    assert!(manifest_dir.join("tests/graph/main.rs").is_file());
+    assert_eq!(proptest_config(DEFAULT_CASES).source_file, Some(file!()));
+    let _ = FileFailurePersistence::default().load_persisted_failures2(Some(file!()));
+
+    let dir = tempfile::tempdir().unwrap();
+    let graph_dir = dir.path().join("tests/graph");
+    fs::create_dir_all(&graph_dir).unwrap();
+    fs::write(graph_dir.join("main.rs"), "mod props;\n").unwrap();
+    let props_path = graph_dir.join("props.rs");
+    fs::write(&props_path, "").unwrap();
+
+    let source_file: &'static str =
+        Box::leak(props_path.to_string_lossy().into_owned().into_boxed_str());
+    let mut runner = TestRunner::new(ProptestConfig {
+        cases: 32,
+        source_file: Some(source_file),
+        failure_persistence: Some(Box::new(FileFailurePersistence::default())),
+        ..ProptestConfig::default()
+    });
+    assert!(
+        runner
+            .run(&(0u32..100), |x| {
+                prop_assert!(x < 10);
+                Ok(())
+            })
+            .is_err()
+    );
+
+    let expected_corpus = dir.path().join("tests/proptest-regressions/props.txt");
+    assert!(
+        expected_corpus.is_file(),
+        "expected FileFailurePersistence::default() to resolve beside tests/graph/main.rs at {}",
+        expected_corpus.display()
+    );
+    let seeds = FileFailurePersistence::default().load_persisted_failures2(Some(source_file));
+    assert_eq!(seeds.len(), 1);
+
+    let replayed = AtomicUsize::new(0);
+    let mut replay_runner = TestRunner::new(ProptestConfig {
+        cases: 0,
+        source_file: Some(source_file),
+        failure_persistence: Some(Box::new(FileFailurePersistence::default())),
+        ..ProptestConfig::default()
+    });
+    let err = replay_runner
+        .run(&(0u32..100), |x| {
+            replayed.fetch_add(1, Ordering::Relaxed);
+            prop_assert!(x < 10);
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(
+        replayed.load(Ordering::Relaxed) >= 1,
+        "expected persisted seed to replay: {err:?}"
+    );
 }
