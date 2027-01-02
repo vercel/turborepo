@@ -778,6 +778,11 @@ fn jest_unknown_test_and_explain_agree_without_a_config() {
     git(&["commit", "-qm", "jest defaults"]);
 
     let test = "packages/math/test/add.test.js";
+    write(
+        r,
+        "packages/math/src/add.js",
+        "function add(a, b) {\n  return b + a;\n}\nmodule.exports = { add };\n",
+    );
     let o = Command::new(support::harness())
         .args([
             "affected",
@@ -785,8 +790,8 @@ fn jest_unknown_test_and_explain_agree_without_a_config() {
             "all",
             "--format",
             "selection",
-            "--changed",
-            "packages/math/src/add.js",
+            "--since",
+            "HEAD",
         ])
         .current_dir(r)
         .output()
@@ -824,10 +829,11 @@ fn jest_unknown_test_and_explain_agree_without_a_config() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let text = String::from_utf8_lossy(&o.stdout);
     assert!(
-        !text.contains(&format!("unaffected {test}")),
+        text.contains(&format!("affected {test}: an unknown test")),
         "`affected` lists {test}, --explain says:\n{text}"
     );
 
+    git(&["checkout", "--quiet", "--", "."]);
     write(
         r,
         test,
