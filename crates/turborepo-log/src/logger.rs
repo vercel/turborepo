@@ -570,22 +570,6 @@ mod tests {
     }
 
     #[test]
-    fn log_event_with_fields() {
-        let (collector, logger) = CollectorSink::with_logger();
-
-        let mut event = LogEvent::new(Level::Warn, Source::turbo(Subsystem::Cache), "cache miss");
-        event.fields.push(("hash", Value::from("abc123")));
-        event.fields.push(("task", Value::from("web#build")));
-        logger.emit(&event);
-
-        let events = collector.events();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].fields.len(), 2);
-        assert_eq!(events[0].fields[0].0, "hash");
-        assert!(matches!(&events[0].fields[0].1, Value::String(s) if s == "abc123"));
-    }
-
-    #[test]
     fn log_handle_all_levels() {
         let (collector, logger) = CollectorSink::with_logger();
 
@@ -603,8 +587,37 @@ mod tests {
 
     #[test]
     fn flush_propagates_to_sinks() {
-        let (_, logger) = CollectorSink::with_logger();
+        #[derive(Clone, Default)]
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+        impl std::io::Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buf = SharedBuf::default();
+        let sink = crate::sinks::file::FileSink::new(buf.clone());
+        let logger = Logger::new(vec![Box::new(sink)]);
+
+        logger.emit(&LogEvent::new(
+            Level::Warn,
+            Source::turbo(Subsystem::Cache),
+            "buffered event",
+        ));
+        assert!(
+            buf.0.lock().unwrap().is_empty(),
+            "event stays buffered before flush"
+        );
+
         logger.flush();
+        let written = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(written.trim()).unwrap();
+        assert_eq!(parsed["message"], "buffered event");
     }
 
     #[test]

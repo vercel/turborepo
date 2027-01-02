@@ -125,108 +125,101 @@ impl<W: Write + Send + 'static> LogSink for FileSink<W> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{
+        sync::Arc,
+        time::{Duration, SystemTime},
+    };
 
     use super::*;
-    use crate::event::{Level, Source, Subsystem, Value};
+    use crate::{
+        Logger,
+        event::{Level, Scalar, Source, Subsystem},
+    };
 
-    #[test]
-    fn writes_valid_jsonl() {
-        let sink = FileSink::new(Vec::new());
-        let event = LogEvent::new(Level::Warn, Source::turbo(Subsystem::Cache), "cache miss");
-        sink.emit(&event);
-        sink.flush();
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
 
-        let writer = sink.writer.lock().unwrap();
-        let output = String::from_utf8(writer.get_ref().clone()).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(output.trim()).unwrap();
-        assert_eq!(parsed["message"], "cache miss");
-        assert_eq!(parsed["level"], "WARN");
+    impl SharedBuf {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
     }
 
-    #[test]
-    fn writes_multiple_events_as_jsonl() {
-        let sink = FileSink::new(Vec::new());
-        sink.emit(&LogEvent::new(
-            Level::Info,
-            Source::turbo(Subsystem::Cache),
-            "first",
-        ));
-        sink.emit(&LogEvent::new(
-            Level::Warn,
-            Source::turbo(Subsystem::Run),
-            "second",
-        ));
-        sink.emit(&LogEvent::new(
-            Level::Error,
-            Source::turbo(Subsystem::Scm),
-            "third",
-        ));
-        sink.flush();
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
 
-        let writer = sink.writer.lock().unwrap();
-        let output = String::from_utf8(writer.get_ref().clone()).unwrap();
-        let lines: Vec<&str> = output.trim().lines().collect();
-        assert_eq!(lines.len(), 3);
-        for line in &lines {
-            let parsed: serde_json::Value = serde_json::from_str(line).unwrap();
-            assert!(parsed["message"].is_string());
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
         }
     }
 
     #[test]
-    fn serializes_fields_as_map() {
-        let sink = FileSink::new(Vec::new());
-        let mut event = LogEvent::new(Level::Info, Source::task("web#build"), "started");
-        event.fields.push(("hash", Value::from("abc123")));
-        event.fields.push(("duration_ms", Value::from(42i64)));
-        sink.emit(&event);
-        sink.flush();
-
-        let writer = sink.writer.lock().unwrap();
-        let output = String::from_utf8(writer.get_ref().clone()).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(output.trim()).unwrap();
-        assert_eq!(parsed["fields"]["hash"], "abc123");
-        assert_eq!(parsed["fields"]["duration_ms"], 42);
-    }
-
-    #[test]
-    fn omits_fields_when_empty() {
-        let sink = FileSink::new(Vec::new());
-        let event = LogEvent::new(Level::Warn, Source::turbo(Subsystem::Cache), "no fields");
-        sink.emit(&event);
-        sink.flush();
-
-        let writer = sink.writer.lock().unwrap();
-        let output = String::from_utf8(writer.get_ref().clone()).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(output.trim()).unwrap();
-        assert!(parsed.get("fields").is_none());
-    }
-
-    #[test]
-    fn tracks_dropped_count_starts_at_zero() {
-        let sink = FileSink::new(Vec::new());
+    fn writes_escaped_jsonl_with_task_association_and_redacted_secrets() {
+        let buf = SharedBuf::default();
+        let sink = Arc::new(FileSink::new(buf.clone()));
         assert_eq!(sink.dropped_count(), 0);
-        sink.emit(&LogEvent::new(
-            Level::Info,
+        assert_eq!(sink.bytes_written(), 0);
+
+        let logger = Arc::new(Logger::new(vec![Box::new(Arc::clone(&sink))]));
+
+        let ts = SystemTime::UNIX_EPOCH + Duration::from_millis(1_710_345_600_000);
+        logger.emit(&LogEvent::with_timestamp(
+            Level::Warn,
             Source::turbo(Subsystem::Cache),
-            "ok",
+            "\x1b[32m\"quoted\" \\ path\nline2\x1b[0m",
+            ts,
         ));
+        logger
+            .handle(Source::task("@scope/web#build"))
+            .info("started task")
+            .field("hash", "hash-sentinel")
+            .field("duration_ms", 42i64)
+            .field("escaped", "a\"b\\c")
+            .field("list", vec![Scalar::from("ok"), Scalar::Redacted])
+            .field_redacted("authorization")
+            .emit();
+        logger
+            .handle(Source::turbo(Subsystem::Scm))
+            .error("scm failure")
+            .emit();
+        logger.flush();
+
+        let output = buf.text();
         assert_eq!(sink.dropped_count(), 0);
-    }
+        assert_eq!(sink.bytes_written(), output.len() as u64);
+        assert!(!output.contains('\x1b'));
 
-    #[test]
-    fn redacted_fields_serialize_as_null() {
-        let sink = FileSink::new(Vec::new());
-        let mut event = LogEvent::new(Level::Info, Source::turbo(Subsystem::Cache), "token used");
-        event.fields.push(("token", Value::Redacted));
-        sink.emit(&event);
-        sink.flush();
+        let lines: Vec<serde_json::Value> = output
+            .trim()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3);
 
-        let writer = sink.writer.lock().unwrap();
-        let output = String::from_utf8(writer.get_ref().clone()).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(output.trim()).unwrap();
-        assert!(parsed["fields"]["token"].is_null());
+        assert_eq!(lines[0]["level"], "WARN");
+        assert_eq!(lines[0]["source"], serde_json::json!({ "Turbo": "cache" }));
+        assert_eq!(lines[0]["timestamp"], 1_710_345_600_000u64);
+        assert_eq!(lines[0]["message"], "\"quoted\" \\ path\nline2");
+        assert!(lines[0].get("fields").is_none());
+
+        assert_eq!(lines[1]["level"], "INFO");
+        assert_eq!(
+            lines[1]["source"],
+            serde_json::json!({ "Task": "@scope/web#build" })
+        );
+        assert_eq!(lines[1]["message"], "started task");
+        assert_eq!(lines[1]["fields"]["hash"], "hash-sentinel");
+        assert_eq!(lines[1]["fields"]["duration_ms"], 42);
+        assert_eq!(lines[1]["fields"]["escaped"], "a\"b\\c");
+        assert_eq!(lines[1]["fields"]["list"], serde_json::json!(["ok", null]));
+        assert!(lines[1]["fields"]["authorization"].is_null());
+
+        assert_eq!(lines[2]["level"], "ERROR");
+        assert_eq!(lines[2]["source"], serde_json::json!({ "Turbo": "scm" }));
+        assert_eq!(lines[2]["message"], "scm failure");
     }
 
     #[test]
@@ -243,18 +236,6 @@ mod tests {
 
         assert!(sink.bytes_written() <= 400 + 200);
         assert!(sink.dropped_count() > 0);
-    }
-
-    #[test]
-    fn bytes_written_tracks_output_size() {
-        let sink = FileSink::new(Vec::new());
-        assert_eq!(sink.bytes_written(), 0);
-        sink.emit(&LogEvent::new(
-            Level::Info,
-            Source::turbo(Subsystem::Cache),
-            "msg",
-        ));
-        assert!(sink.bytes_written() > 0);
     }
 
     #[test]
@@ -284,7 +265,8 @@ mod tests {
 
     #[test]
     fn concurrent_writes_produce_valid_jsonl() {
-        let sink = Arc::new(FileSink::new(Vec::new()));
+        let buf = SharedBuf::default();
+        let sink = Arc::new(FileSink::new(buf.clone()));
         let mut handles = vec![];
         for i in 0..10 {
             let s = Arc::clone(&sink);
@@ -303,8 +285,7 @@ mod tests {
         }
         sink.flush();
 
-        let writer = sink.writer.lock().unwrap();
-        let output = String::from_utf8(writer.get_ref().clone()).unwrap();
+        let output = buf.text();
         let lines: Vec<&str> = output.trim().lines().collect();
         assert_eq!(lines.len(), 1000);
         for line in &lines {

@@ -634,136 +634,193 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn switchable_writer_starts_as_stderr() {
-        let writer = SwitchableWriter::new();
-        let handle = writer.handle();
-        assert!(handle.is_stderr());
-        assert!(handle.redirect_path().is_none());
+    struct CursorWriter(Arc<Mutex<Cursor<Vec<u8>>>>);
+
+    impl Write for CursorWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.lock().unwrap().flush()
+        }
+    }
+
+    #[derive(Clone)]
+    struct SharedMakeWriter(Arc<Mutex<Vec<u8>>>);
+
+    struct SharedGuardWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedGuardWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for SharedMakeWriter {
+        type Writer = SharedGuardWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            SharedGuardWriter(Arc::clone(&self.0))
+        }
+    }
+
+    fn take_output(buf: &Arc<Mutex<Vec<u8>>>) -> String {
+        let bytes = std::mem::take(&mut *buf.lock().unwrap());
+        String::from_utf8(bytes).unwrap()
     }
 
     #[test]
-    fn suppress_switches_to_null() {
+    fn formatter_emits_level_formats_and_omits_non_message_fields() {
         let writer = SwitchableWriter::new();
         let handle = writer.handle();
-
-        handle.suppress();
-
-        assert!(!handle.is_stderr());
-        assert!(handle.redirect_path().is_none());
-    }
-
-    #[test]
-    fn suppress_drops_writes() {
-        let writer = SwitchableWriter::new();
-        let handle = writer.handle();
-        handle.suppress();
-
-        let mut output = writer.make_writer();
-        let result = output.write(b"should be dropped");
-        assert_eq!(result.unwrap(), 17);
-    }
-
-    #[test]
-    fn redirect_to_file_captures_writes() {
-        let writer = SwitchableWriter::new();
-        let handle = writer.handle();
-
-        let buffer = Arc::new(Mutex::new(Cursor::new(Vec::new())));
-        handle.redirect_to_file(
-            Box::new(CursorWriter(buffer.clone())),
-            "/fake/path.log".to_string(),
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = Registry::default().with(
+            fmt::layer()
+                .with_writer(SharedMakeWriter(Arc::clone(&output)))
+                .event_format(TurboFormatter::new(false, handle)),
         );
 
-        assert!(!handle.is_stderr());
-        assert_eq!(handle.redirect_path().unwrap(), "/fake/path.log");
+        tracing::subscriber::with_default(subscriber, || {
+            let _span = tracing::info_span!(
+                "task_run",
+                task = "@scope/web#build",
+                secret = "synthetic-span-secret"
+            )
+            .entered();
+            tracing::error!(token = "synthetic-tracing-secret", "err \"quoted\" \\ path");
+            tracing::warn!(api_key = "synthetic-tracing-secret", "warn sentinel");
+            tracing::info!(secret = "synthetic-tracing-secret", "info sentinel");
+            tracing::debug!(secret = "synthetic-tracing-secret", "debug sentinel");
+            tracing::trace!(secret = "synthetic-tracing-secret", "trace sentinel");
+        });
 
-        let mut output = writer.make_writer();
-        output.write_all(b"hello file").unwrap();
-        output.flush().unwrap();
-
-        let content = buffer.lock().unwrap().get_ref().clone();
-        assert_eq!(content, b"hello file");
+        let rendered = take_output(&output);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines.len(), 5, "unexpected output:\n{rendered}");
+        assert_eq!(lines[0], " ERROR  err \"quoted\" \\ path");
+        assert_eq!(lines[1], " WARNING  warn sentinel");
+        assert_eq!(lines[2], "info sentinel");
+        assert!(
+            lines[3].contains(" [DEBUG] turborepo_tracing::tests: debug sentinel"),
+            "unexpected debug line: {}",
+            lines[3]
+        );
+        assert!(
+            lines[4].contains(" [TRACE] turborepo_tracing::tests: trace sentinel"),
+            "unexpected trace line: {}",
+            lines[4]
+        );
+        assert!(!rendered.contains('\x1b'));
+        assert!(!rendered.contains("synthetic-tracing-secret"));
+        assert!(!rendered.contains("synthetic-span-secret"));
+        assert!(!rendered.contains("@scope/web#build"));
     }
 
     #[test]
-    fn restore_returns_to_stderr() {
+    fn formatter_ansi_output_tracks_stderr_target() {
         let writer = SwitchableWriter::new();
         let handle = writer.handle();
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = Registry::default().with(
+            fmt::layer()
+                .with_writer(SharedMakeWriter(Arc::clone(&output)))
+                .event_format(TurboFormatter::new(true, handle.clone())),
+        );
 
-        handle.suppress();
-        assert!(!handle.is_stderr());
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::error!("stderr error");
+            let stderr_line = take_output(&output);
+            assert!(
+                stderr_line.contains('\x1b') && stderr_line.contains(" ERROR "),
+                "expected ANSI-styled error on stderr: {stderr_line:?}"
+            );
 
-        handle.restore();
+            let file_buf = Arc::new(Mutex::new(Cursor::new(Vec::new())));
+            handle.redirect_to_file(
+                Box::new(CursorWriter(file_buf)),
+                "/tmp/test.log".to_string(),
+            );
+            tracing::error!("file error");
+            assert_eq!(take_output(&output), " ERROR  file error\n");
+
+            handle.suppress();
+            tracing::warn!("suppressed warn");
+            assert_eq!(take_output(&output), " WARNING  suppressed warn\n");
+
+            handle.restore();
+            tracing::warn!("restored warn");
+            let restored_line = take_output(&output);
+            assert!(
+                restored_line.contains('\x1b') && restored_line.contains(" WARNING "),
+                "expected ANSI-styled warning after restore: {restored_line:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn switchable_writer_routes_events_across_redirect_suppress_and_restore() {
+        let writer = SwitchableWriter::new();
+        let handle = writer.handle();
+        let shared = handle.clone();
+
         assert!(handle.is_stderr());
         assert!(handle.redirect_path().is_none());
-    }
 
-    #[test]
-    fn restore_clears_redirect_path() {
-        let writer = SwitchableWriter::new();
-        let handle = writer.handle();
-
-        let buffer = Arc::new(Mutex::new(Cursor::new(Vec::new())));
-        handle.redirect_to_file(Box::new(CursorWriter(buffer)), "/some/path.log".to_string());
-        assert!(handle.redirect_path().is_some());
-
-        handle.restore();
+        shared.suppress();
+        assert!(!handle.is_stderr());
         assert!(handle.redirect_path().is_none());
-    }
-
-    #[test]
-    fn handle_clone_shares_state() {
-        let writer = SwitchableWriter::new();
-        let handle1 = writer.handle();
-        let handle2 = handle1.clone();
-
-        handle1.suppress();
-        assert!(!handle2.is_stderr());
-
-        handle2.restore();
-        assert!(handle1.is_stderr());
-    }
-
-    #[test]
-    fn formatter_reports_ansi_only_when_stderr() {
-        let writer = SwitchableWriter::new();
-        let handle = writer.handle();
-
-        let formatter = TurboFormatter::new(true, handle.clone());
-        assert!(formatter.is_ansi());
-
-        handle.suppress();
-        assert!(!formatter.is_ansi());
+        assert_eq!(
+            writer.make_writer().write(b"should be dropped").unwrap(),
+            17
+        );
 
         handle.restore();
-        assert!(formatter.is_ansi());
+        assert!(shared.is_stderr());
+        assert!(shared.redirect_path().is_none());
+
+        let subscriber = Registry::default().with(
+            fmt::layer()
+                .with_writer(writer.clone())
+                .event_format(TurboFormatter::new(true, handle.clone())),
+        );
+
+        let buf1 = Arc::new(Mutex::new(Cursor::new(Vec::new())));
+        let buf2 = Arc::new(Mutex::new(Cursor::new(Vec::new())));
+
+        tracing::subscriber::with_default(subscriber, || {
+            handle.redirect_to_file(Box::new(CursorWriter(buf1.clone())), "buf1.log".to_string());
+            assert!(!handle.is_stderr());
+            assert_eq!(handle.redirect_path().as_deref(), Some("buf1.log"));
+            tracing::warn!("to buf1");
+
+            handle.redirect_to_file(Box::new(CursorWriter(buf2.clone())), "buf2.log".to_string());
+            assert_eq!(handle.redirect_path().as_deref(), Some("buf2.log"));
+            tracing::error!("to buf2");
+
+            handle.suppress();
+            tracing::error!("dropped event");
+
+            handle.restore();
+            assert!(handle.is_stderr());
+            assert!(handle.redirect_path().is_none());
+        });
+
+        assert_eq!(
+            String::from_utf8(buf1.lock().unwrap().get_ref().clone()).unwrap(),
+            " WARNING  to buf1\n"
+        );
+        assert_eq!(
+            String::from_utf8(buf2.lock().unwrap().get_ref().clone()).unwrap(),
+            " ERROR  to buf2\n"
+        );
     }
 
     #[test]
-    fn formatter_respects_default_ansi_false() {
-        let writer = SwitchableWriter::new();
-        let handle = writer.handle();
-
-        let formatter = TurboFormatter::new(false, handle);
-        assert!(!formatter.is_ansi());
-    }
-
-    #[test]
-    fn formatter_no_ansi_when_redirected_to_file() {
-        let writer = SwitchableWriter::new();
-        let handle = writer.handle();
-
-        let formatter = TurboFormatter::new(true, handle.clone());
-        assert!(formatter.is_ansi());
-
-        let buffer = Arc::new(Mutex::new(Cursor::new(Vec::new())));
-        handle.redirect_to_file(Box::new(CursorWriter(buffer)), "/tmp/test.log".to_string());
-        assert!(!formatter.is_ansi());
-    }
-
-    #[test]
-    fn redirect_to_file_then_write_then_read_back() {
+    fn redirect_to_file_persists_formatted_output_to_disk() {
         let tmp = tempfile::tempdir().unwrap();
         let log_path = tmp.path().join("test.log");
 
@@ -776,45 +833,53 @@ mod tests {
             log_path.to_string_lossy().into_owned(),
         );
 
-        let mut output = writer.make_writer();
-        output.write_all(b"line one\nline two\n").unwrap();
-        output.flush().unwrap();
-        drop(output);
+        let subscriber = Registry::default().with(
+            fmt::layer()
+                .with_writer(writer)
+                .event_format(TurboFormatter::new(true, handle.clone())),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!("line one");
+            tracing::warn!("line two");
+        });
         handle.restore();
 
         let content = std::fs::read_to_string(&log_path).unwrap();
-        assert_eq!(content, "line one\nline two\n");
+        assert_eq!(content, "line one\n WARNING  line two\n");
     }
 
     #[test]
-    fn switching_targets_mid_stream() {
-        let writer = SwitchableWriter::new();
-        let handle = writer.handle();
+    fn inject_trace_metadata_inserts_process_entries_into_chrome_trace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let trace_path = tmp.path().join("trace.json");
+        std::fs::write(
+            &trace_path,
+            "[\n{\"ph\":\"X\",\"name\":\"@scope/web#build\",\"ts\":100,\"dur\":50}\n]\n",
+        )
+        .unwrap();
 
-        let buf1 = Arc::new(Mutex::new(Cursor::new(Vec::new())));
-        let buf2 = Arc::new(Mutex::new(Cursor::new(Vec::new())));
+        inject_trace_metadata(&trace_path, "2.5.0-sentinel").unwrap();
 
-        handle.redirect_to_file(Box::new(CursorWriter(buf1.clone())), "buf1".to_string());
-        writer.make_writer().write_all(b"to buf1").unwrap();
-
-        handle.redirect_to_file(Box::new(CursorWriter(buf2.clone())), "buf2".to_string());
-        writer.make_writer().write_all(b"to buf2").unwrap();
-
-        handle.suppress();
-        writer.make_writer().write_all(b"dropped").unwrap();
-
-        assert_eq!(buf1.lock().unwrap().get_ref().as_slice(), b"to buf1");
-        assert_eq!(buf2.lock().unwrap().get_ref().as_slice(), b"to buf2");
-    }
-
-    struct CursorWriter(Arc<Mutex<Cursor<Vec<u8>>>>);
-
-    impl Write for CursorWriter {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().write(buf)
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            self.0.lock().unwrap().flush()
-        }
+        let content = std::fs::read_to_string(&trace_path).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.first().copied(), Some("["));
+        assert_eq!(lines.last().copied(), Some("]"));
+        assert_eq!(
+            lines[1],
+            "{\"ph\":\"M\",\"pid\":1,\"name\":\"process_name\",\"args\":{\"name\":\"turbo \
+             2.5.0-sentinel\"}},"
+        );
+        assert!(
+            lines[2].starts_with(&format!(
+                "{{\"ph\":\"M\",\"pid\":1,\"name\":\"process_labels\",\"args\":{{\"labels\":\"{}, ",
+                std::env::consts::OS
+            )) && lines[2].ends_with(" CPUs\"}},"),
+            "unexpected process_labels line: {}",
+            lines[2]
+        );
+        assert_eq!(
+            lines[3],
+            "{\"ph\":\"X\",\"name\":\"@scope/web#build\",\"ts\":100,\"dur\":50}"
+        );
     }
 }
