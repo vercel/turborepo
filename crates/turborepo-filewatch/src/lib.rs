@@ -2161,6 +2161,7 @@ mod test {
             .await
             .unwrap();
         let cookie_path = cookie_dir.join_component(".turbo-cookie");
+        let barrier = cookie_dir.join_component("1.cookie");
 
         let external_ignore = Arc::new(ExternalControlIgnore {
             git_config: git_config.as_std_path().to_owned(),
@@ -2236,23 +2237,48 @@ mod test {
             "changes in a sibling directory under $HOME must not emit events or invalidations"
         );
 
+        // A poll may observe both truncation and the subsequent write. Require a
+        // spontaneous invalidation, then fence off any others before the next edit.
+        let expect_edit = async |sub: &mut super::WatchSubscription| {
+            expect_invalidation(sub).await;
+            event_tx
+                .send(Ok(Event::new(EventKind::Create(
+                    notify::event::CreateKind::File,
+                ))
+                .add_path(barrier.as_std_path().to_owned())))
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    match sub.recv().await.unwrap() {
+                        Err(err) => assert!(err.is_invalidation()),
+                        Ok(event) => {
+                            assert_eq!(event.paths, [barrier.as_std_path()]);
+                            break;
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("control watcher did not deliver the barrier");
+        };
+
         global_ignore.create_with_contents("bbb/\n").unwrap();
-        expect_invalidation(&mut subscription).await;
+        expect_edit(&mut subscription).await;
 
         let staging = home.join_component(".gitignore_global.tmp");
         staging.create_with_contents("ccc/\n").unwrap();
         std::fs::rename(staging.as_std_path(), global_ignore.as_std_path()).unwrap();
-        expect_invalidation(&mut subscription).await;
+        expect_edit(&mut subscription).await;
 
         global_ignore.remove_file().unwrap();
-        expect_invalidation(&mut subscription).await;
+        expect_edit(&mut subscription).await;
 
         global_ignore.create_with_contents("ddd/\n").unwrap();
-        expect_invalidation(&mut subscription).await;
+        expect_edit(&mut subscription).await;
 
         missing_control.ensure_dir().unwrap();
         missing_control.create_with_contents("ignored/\n").unwrap();
-        expect_invalidation(&mut subscription).await;
+        expect_edit(&mut subscription).await;
 
         event_tx
             .send(Ok(Event::new(EventKind::Modify(ModifyKind::Any))
@@ -2275,7 +2301,7 @@ mod test {
         );
 
         next_global_ignore.create_with_contents("v3/\n").unwrap();
-        expect_invalidation(&mut subscription).await;
+        expect_edit(&mut subscription).await;
         assert_eq!(
             external_ignore.loaded_next_rules.read().unwrap().as_deref(),
             Some("v3/\n")
