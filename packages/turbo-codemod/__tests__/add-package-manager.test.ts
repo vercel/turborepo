@@ -75,6 +75,16 @@ const TEST_CASES: Array<TestCase> = [
     expectedAction: "skipped"
   },
   {
+    name: "prints diff and preserves package.json on dry run with print",
+    fixture: "no-package-manager",
+    existingPackageManagerString: undefined,
+    existingDevEnginesPackageManager: undefined,
+    packageManager: "pnpm",
+    packageManagerVersion: "1.2.3",
+    options: { force: false, dryRun: true, print: true },
+    expectedAction: "skipped"
+  },
+  {
     name: "preserves existing packageManager field",
     fixture: "has-package-manager",
     existingPackageManagerString: "npm@1.2.3",
@@ -154,8 +164,23 @@ describe("add-package-manager", () => {
         existingDevEnginesPackageManager
       );
 
+      const stdoutSpy = jest
+        .spyOn(process.stdout, "write")
+        .mockReturnValue(true);
+
       const firstResult = await transformer({ root, options });
       expect(firstResult.fatalError).toBeUndefined();
+
+      if (options.print) {
+        const printed = stdoutSpy.mock.calls
+          .map(([chunk]) => String(chunk))
+          .join("");
+        expect(printed).toContain('"devEngines"');
+        expect(printed).toContain(`"name": "${packageManager}"`);
+        expect(printed).toContain(`"version": "${packageManagerVersion}"`);
+      } else {
+        expect(stdoutSpy).not.toHaveBeenCalled();
+      }
 
       const afterRaw = read<string>("package.json");
       const afterPackageJson = JSON.parse(afterRaw);
