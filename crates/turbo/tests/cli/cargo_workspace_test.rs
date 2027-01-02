@@ -4586,7 +4586,7 @@ fn test_separated_cargo_build_preserves_features_and_skips_unrelated_tests() {
     fs::create_dir_all(dir.join("crates/client/src")).unwrap();
     fs::create_dir_all(dir.join("crates/provider/src")).unwrap();
     fs::create_dir_all(dir.join("crates/unrelated/src")).unwrap();
-    fs::write(dir.join(".gitignore"), "/target\n.turbo\n.test-home\n").unwrap();
+    fs::write(dir.join(".gitignore"), "/target\n.turbo\n.test-home/\n").unwrap();
     fs::write(
         dir.join("Cargo.toml"),
         "[workspace]\nmembers = [\"crates/common\", \"crates/mid\", \"crates/client\", \
@@ -4682,7 +4682,6 @@ fn test_separated_cargo_build_preserves_features_and_skips_unrelated_tests() {
         filtered_cmd, "cargo test --workspace --locked",
         "full-workspace build plan must not emit --exclude: {filtered_cmd}"
     );
-    let filtered_hash = dry_filtered["hash"].as_str().unwrap().to_owned();
 
     let fail_run = inferred_test_run(dir, &["run", "acme#test"]);
     let fail_stdout = String::from_utf8_lossy(&fail_run.stdout);
@@ -4723,6 +4722,10 @@ fn test_separated_cargo_build_preserves_features_and_skips_unrelated_tests() {
         .replace("scaled(3)", "scaled(4)")
         .replace("3 * mid", "4 * mid");
     fs::write(dir.join("crates/client/src/lib.rs"), &fixed_client).unwrap();
+    let filtered_hash = workspace_test_task(dir)["hash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let pass_run = inferred_test_run(dir, &["run", "acme#test"]);
     let pass_stdout = String::from_utf8_lossy(&pass_run.stdout);
     let pass_stderr = String::from_utf8_lossy(&pass_run.stderr);
@@ -4744,27 +4747,21 @@ fn test_separated_cargo_build_preserves_features_and_skips_unrelated_tests() {
         "unrelated test binary must NOT execute on passing edit"
     );
 
-    // 3. Cache identity: unfiltered run must have a distinct hash and MUST NOT hit
-    //    the filtered cache entry (it runs `unrelated` and fails).
-    let unfiltered_dry = run_turbo(dir, &["run", "acme#test", "--dry=json"]);
-    assert_command_success(&unfiltered_dry, "unfiltered dry run");
-    let unfiltered_json: serde_json::Value =
-        serde_json::from_slice(&unfiltered_dry.stdout).unwrap();
-    let unfiltered_hash = unfiltered_json["tasks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["taskId"] == "acme#test")
-        .unwrap()["hash"]
+    // 3. Cache identity: committing the exact same working tree clears the SCM diff
+    //    so the run is unfiltered regardless of ambient Cargo toolchain. It must
+    //    hash differently from Step 2 and MUST NOT hit the filtered cache entry (it
+    //    runs `unrelated` and fails).
+    commit_changes(dir);
+    let unfiltered_hash = workspace_test_task(dir)["hash"]
         .as_str()
         .unwrap()
         .to_owned();
     assert_ne!(
         filtered_hash, unfiltered_hash,
-        "filtered and unfiltered runs must have distinct cache hashes"
+        "filtered and unfiltered runs for identical source files must have distinct cache hashes"
     );
 
-    let unfiltered_run = run_turbo(dir, &["run", "acme#test"]);
+    let unfiltered_run = inferred_test_run(dir, &["run", "acme#test"]);
     assert!(
         !unfiltered_run.status.success(),
         "unfiltered run must miss filtered cache and execute unrelated_sentinel"

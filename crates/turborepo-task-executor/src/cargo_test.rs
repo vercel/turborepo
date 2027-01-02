@@ -765,11 +765,30 @@ fn is_cargo_program(program: &OsStr) -> bool {
         })
 }
 
+fn find_env_entry<'a>(cmd: &'a Command, name: &str) -> Option<(&'a OsStr, &'a OsStr)> {
+    if cfg!(windows) {
+        cmd.get_env()
+            .iter()
+            .find(|(k, _)| k.to_str().is_some_and(|s| s.eq_ignore_ascii_case(name)))
+            .map(|(k, v)| (k.as_os_str(), v.as_os_str()))
+    } else {
+        cmd.get_env()
+            .get_key_value(OsStr::new(name))
+            .map(|(k, v)| (k.as_os_str(), v.as_os_str()))
+    }
+}
+
 fn has_cargo_runner_env(cmd: &Command) -> bool {
     cmd.get_env().iter().any(|(k, v)| {
         !v.is_empty()
-            && k.to_str()
-                .is_some_and(|s| s.starts_with("CARGO_TARGET_") && s.ends_with("_RUNNER"))
+            && k.to_str().is_some_and(|s| {
+                if cfg!(windows) {
+                    let upper = s.to_ascii_uppercase();
+                    upper.starts_with("CARGO_TARGET_") && upper.ends_with("_RUNNER")
+                } else {
+                    s.starts_with("CARGO_TARGET_") && s.ends_with("_RUNNER")
+                }
+            })
     })
 }
 
@@ -897,10 +916,8 @@ async fn load_cargo_metadata(
 }
 
 async fn resolve_rustc_sysroot_lib(cmd: &Command, cwd: &AbsoluteSystemPathBuf) -> Option<PathBuf> {
-    let rustc_prog = cmd
-        .get_env()
-        .get(OsStr::new("RUSTC"))
-        .cloned()
+    let rustc_prog = find_env_entry(cmd, "RUSTC")
+        .map(|(_, value)| value.to_os_string())
         .unwrap_or_else(|| OsString::from("rustc"));
     let mut rustc_cmd = std::process::Command::new(rustc_prog);
     rustc_cmd.current_dir(cwd.as_std_path());
@@ -1092,8 +1109,8 @@ fn build_dylib_search_path(
     executable: &Path,
     linked_paths: &[PathBuf],
     rustc_sysroot_lib: Option<&Path>,
-) -> Option<OsString> {
-    let key = OsStr::new(dylib_path_env_var());
+) -> Option<(OsString, OsString)> {
+    let default_key = dylib_path_env_var();
     let mut paths: Vec<PathBuf> = Vec::new();
     if let Some(deps_dir) = executable.parent() {
         paths.push(deps_dir.to_path_buf());
@@ -1111,18 +1128,22 @@ fn build_dylib_search_path(
     {
         paths.push(sysroot_lib.to_path_buf());
     }
-    let existing = base_cmd.get_env().get(key).cloned();
+    let existing = find_env_entry(base_cmd, default_key);
     if cfg!(windows) && !base_cmd.is_env_clear() && existing.is_none() {
         return None;
     }
-    if let Some(existing) = existing {
-        for path in std::env::split_paths(&existing) {
+    let env_key = existing
+        .map(|(k, _)| k.to_os_string())
+        .unwrap_or_else(|| OsString::from(default_key));
+    if let Some((_, existing_value)) = existing {
+        for path in std::env::split_paths(existing_value) {
             if !path.as_os_str().is_empty() && !paths.contains(&path) {
                 paths.push(path);
             }
         }
     }
-    std::env::join_paths(paths).ok()
+    let joined = std::env::join_paths(paths).ok()?;
+    Some((env_key, joined))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1215,13 +1236,13 @@ fn build_test_binary_command(
         }
     }
 
-    if let Some(dylib_path) = build_dylib_search_path(
+    if let Some((dylib_key, dylib_path)) = build_dylib_search_path(
         base_cmd,
         &bin.executable,
         all_linked_paths,
         rustc_sysroot_lib,
     ) {
-        test_cmd.env(dylib_path_env_var(), dylib_path);
+        test_cmd.env(dylib_key, dylib_path);
     }
 
     test_cmd
