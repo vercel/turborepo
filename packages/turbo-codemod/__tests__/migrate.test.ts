@@ -472,10 +472,11 @@ describe("migrate", () => {
 
     const packageJsonBefore = read<string>("package.json");
     const turboJsonBefore = read<string>("turbo.json");
+    const consoleSpy = jest.spyOn(console, "log").mockReturnValue(undefined);
 
     const { execSync } = stubMigrationBoundaries({
       root,
-      currentVersion: "2.8.0",
+      currentVersion: ["2.8.0", "2.9.3"],
       latestVersion: "2.9.3",
       upgradeCommand: "pnpm add turbo@2.9.3 --save-dev -w"
     });
@@ -493,7 +494,17 @@ describe("migrate", () => {
       install: true
     });
 
+    expect(execSync).toHaveBeenCalledWith(
+      "pnpm add turbo@2.9.3 --save-dev -w",
+      {
+        cwd: root,
+        stdio: "pipe"
+      }
+    );
     expect(mockExit.exit).toHaveBeenCalledWith(1);
+    expect(consoleSpy.mock.calls.flat().map(String).join("\n")).toContain(
+      "Unable to upgrade turbo: Error: install failed"
+    );
     expect(read<string>("package.json")).toBe(packageJsonBefore);
     expect(read<string>("turbo.json")).toBe(turboJsonBefore);
   });
@@ -617,9 +628,15 @@ describe("migrate", () => {
   });
 
   it("fails when given a nonexistent directory", async () => {
-    stubMigrationBoundaries();
+    const missingRoot = "~/path/that/does/not/exist";
+    const consoleSpy = jest.spyOn(console, "log").mockReturnValue(undefined);
+    stubMigrationBoundaries({
+      root: missingRoot,
+      currentVersion: "1.0.0",
+      latestVersion: "1.0.0"
+    });
 
-    await migrate("~/path/that/does/not/exist", {
+    await migrate(missingRoot, {
       force: false,
       dryRun: false,
       print: false,
@@ -627,6 +644,9 @@ describe("migrate", () => {
     });
 
     expect(mockExit.exit).toHaveBeenCalledWith(1);
+    expect(consoleSpy.mock.calls.flat().map(String).join("\n")).toContain(
+      "does not exist"
+    );
   });
 
   it("fails when given a directory that is not a repository", async () => {
@@ -635,7 +655,12 @@ describe("migrate", () => {
     });
 
     const readmeBefore = read<string>("README.md");
-    stubMigrationBoundaries();
+    const consoleSpy = jest.spyOn(console, "log").mockReturnValue(undefined);
+    stubMigrationBoundaries({
+      root,
+      currentVersion: "1.0.0",
+      latestVersion: "1.0.0"
+    });
 
     await migrate(root, {
       force: false,
@@ -645,6 +670,9 @@ describe("migrate", () => {
     });
 
     expect(mockExit.exit).toHaveBeenCalledWith(1);
+    expect(consoleSpy.mock.calls.flat().map(String).join("\n")).toContain(
+      "does not appear to be a repository"
+    );
     expect(read<string>("README.md")).toBe(readmeBefore);
   });
 });
