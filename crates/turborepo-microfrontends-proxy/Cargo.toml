@@ -35,5 +35,6 @@ turborepo-microfrontends = { workspace = true }
 url = "2.2.2"
 
 [dev-dependencies]
+proptest = { workspace = true }
 serial_test = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

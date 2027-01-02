@@ -1387,6 +1387,43 @@ mod tests {
         .unwrap()
     }
 
+    async fn start_hash_watcher(
+        repo_root: &AbsoluteSystemPath,
+    ) -> (FileSystemWatcher, PackageWatcher, HashWatcher) {
+        let watcher = fs_watcher(repo_root);
+
+        let recv = watcher.watch();
+        let cookie_writer = CookieWriter::new(
+            watcher.cookie_dir(),
+            Duration::from_millis(100),
+            recv.clone(),
+        );
+
+        let scm = SCM::new(repo_root);
+        assert!(!scm.is_manual());
+        let package_watcher =
+            PackageWatcher::new(repo_root.to_owned(), recv, cookie_writer, false).unwrap();
+        let mut package_discovery = package_watcher.watch_discovery();
+        // Don't spend the hash assertion's timeout on initial package discovery.
+        {
+            let initial = tokio::time::timeout(
+                Duration::from_secs(10),
+                package_discovery.wait_for(Option::is_some),
+            )
+            .await
+            .expect("initial package discovery timed out")
+            .expect("package watcher closed before discovery");
+            assert_matches!(&*initial, Some(Ok(_)));
+        }
+        let hash_watcher = HashWatcher::new(
+            repo_root.to_owned(),
+            package_discovery,
+            watcher.watch(),
+            scm,
+        );
+        (watcher, package_watcher, hash_watcher)
+    }
+
     fn commit_all(repo_root: &AbsoluteSystemPath) {
         let status = Command::new("git")
             .args(["add", "."])
@@ -1611,22 +1648,7 @@ mod tests {
     async fn test_basic_file_changes() {
         let (_tmp, repo_root) = setup_fixture();
 
-        let watcher = fs_watcher(&repo_root);
-
-        let recv = watcher.watch();
-        let cookie_writer = CookieWriter::new(
-            watcher.cookie_dir(),
-            Duration::from_millis(100),
-            recv.clone(),
-        );
-
-        let scm = SCM::new(&repo_root);
-        assert!(!scm.is_manual());
-        let package_watcher =
-            PackageWatcher::new(repo_root.clone(), recv, cookie_writer, false).unwrap();
-        let package_discovery = package_watcher.watch_discovery();
-        let hash_watcher =
-            HashWatcher::new(repo_root.clone(), package_discovery, watcher.watch(), scm);
+        let (_watcher, _package_watcher, hash_watcher) = start_hash_watcher(&repo_root).await;
 
         let foo_path = repo_root.join_components(&["packages", "foo"]);
         retry_get_hash(
@@ -1700,20 +1722,7 @@ mod tests {
             .create_with_contents(vec![0u8; 8 * 1024 * 1024])
             .unwrap();
 
-        let watcher = fs_watcher(&repo_root);
-        let recv = watcher.watch();
-        let cookie_writer = CookieWriter::new(
-            watcher.cookie_dir(),
-            Duration::from_millis(100),
-            recv.clone(),
-        );
-        let scm = SCM::new(&repo_root);
-        assert!(!scm.is_manual());
-        let package_watcher =
-            PackageWatcher::new(repo_root.clone(), recv, cookie_writer, false).unwrap();
-        let package_discovery = package_watcher.watch_discovery();
-        let hash_watcher =
-            HashWatcher::new(repo_root.clone(), package_discovery, watcher.watch(), scm);
+        let (_watcher, _package_watcher, hash_watcher) = start_hash_watcher(&repo_root).await;
 
         let foo_path = repo_root.join_components(&["packages", "foo"]);
         let spec = HashSpec {
@@ -1741,22 +1750,7 @@ mod tests {
     async fn test_switch_branch() {
         let (_tmp, repo_root) = setup_fixture();
 
-        let watcher = fs_watcher(&repo_root);
-
-        let recv = watcher.watch();
-        let cookie_writer = CookieWriter::new(
-            watcher.cookie_dir(),
-            Duration::from_millis(100),
-            recv.clone(),
-        );
-
-        let scm = SCM::new(&repo_root);
-        assert!(!scm.is_manual());
-        let package_watcher =
-            PackageWatcher::new(repo_root.clone(), recv, cookie_writer, false).unwrap();
-        let package_discovery = package_watcher.watch_discovery();
-        let hash_watcher =
-            HashWatcher::new(repo_root.clone(), package_discovery, watcher.watch(), scm);
+        let (_watcher, _package_watcher, hash_watcher) = start_hash_watcher(&repo_root).await;
 
         let bar_path = repo_root.join_components(&["packages", "bar"]);
         let bar_spec = HashSpec {
@@ -1794,22 +1788,7 @@ mod tests {
     async fn test_non_existent_package() {
         let (_tmp, repo_root) = setup_fixture();
 
-        let watcher = fs_watcher(&repo_root);
-
-        let recv = watcher.watch();
-        let cookie_writer = CookieWriter::new(
-            watcher.cookie_dir(),
-            Duration::from_millis(100),
-            recv.clone(),
-        );
-
-        let scm = SCM::new(&repo_root);
-        assert!(!scm.is_manual());
-        let package_watcher =
-            PackageWatcher::new(repo_root.clone(), recv, cookie_writer, false).unwrap();
-        let package_discovery = package_watcher.watch_discovery();
-        let hash_watcher =
-            HashWatcher::new(repo_root.clone(), package_discovery, watcher.watch(), scm);
+        let (_watcher, _package_watcher, hash_watcher) = start_hash_watcher(&repo_root).await;
 
         let foo_path = repo_root.join_components(&["packages", "foo"]);
         retry_get_hash(
@@ -2076,22 +2055,7 @@ mod tests {
     async fn test_basic_file_changes_with_inputs() {
         let (_tmp, repo_root) = setup_fixture();
 
-        let watcher = fs_watcher(&repo_root);
-
-        let recv = watcher.watch();
-        let cookie_writer = CookieWriter::new(
-            watcher.cookie_dir(),
-            Duration::from_millis(100),
-            recv.clone(),
-        );
-
-        let scm = SCM::new(&repo_root);
-        assert!(!scm.is_manual());
-        let package_watcher =
-            PackageWatcher::new(repo_root.clone(), recv, cookie_writer, false).unwrap();
-        let package_discovery = package_watcher.watch_discovery();
-        let hash_watcher =
-            HashWatcher::new(repo_root.clone(), package_discovery, watcher.watch(), scm);
+        let (_watcher, _package_watcher, hash_watcher) = start_hash_watcher(&repo_root).await;
 
         let foo_path = repo_root.join_components(&["packages", "foo"]);
         let foo_inputs = make_glob_set(vec!["*-file".to_string()], vec![]);
@@ -2131,22 +2095,7 @@ mod tests {
     async fn test_switch_branch_with_inputs() {
         let (_tmp, repo_root) = setup_fixture();
 
-        let watcher = fs_watcher(&repo_root);
-
-        let recv = watcher.watch();
-        let cookie_writer = CookieWriter::new(
-            watcher.cookie_dir(),
-            Duration::from_millis(100),
-            recv.clone(),
-        );
-
-        let scm = SCM::new(&repo_root);
-        assert!(!scm.is_manual());
-        let package_watcher =
-            PackageWatcher::new(repo_root.clone(), recv, cookie_writer, false).unwrap();
-        let package_discovery = package_watcher.watch_discovery();
-        let hash_watcher =
-            HashWatcher::new(repo_root.clone(), package_discovery, watcher.watch(), scm);
+        let (_watcher, _package_watcher, hash_watcher) = start_hash_watcher(&repo_root).await;
 
         let bar_path = repo_root.join_components(&["packages", "bar"]);
 
@@ -2192,22 +2141,7 @@ mod tests {
             .create_with_contents("included in inputs")
             .unwrap();
 
-        let watcher = fs_watcher(&repo_root);
-
-        let recv = watcher.watch();
-        let cookie_writer = CookieWriter::new(
-            watcher.cookie_dir(),
-            Duration::from_millis(100),
-            recv.clone(),
-        );
-
-        let scm = SCM::new(&repo_root);
-        assert!(!scm.is_manual());
-        let package_watcher =
-            PackageWatcher::new(repo_root.clone(), recv, cookie_writer, false).unwrap();
-        let package_discovery = package_watcher.watch_discovery();
-        let hash_watcher =
-            HashWatcher::new(repo_root.clone(), package_discovery, watcher.watch(), scm);
+        let (_watcher, _package_watcher, hash_watcher) = start_hash_watcher(&repo_root).await;
 
         let extra_foo_inputs = make_glob_set(vec!["out/*-file".to_string()], vec![]);
         let foo_spec = HashSpec {
@@ -2277,22 +2211,7 @@ mod tests {
     async fn test_negative_inputs() {
         let (_tmp, repo_root) = setup_fixture();
 
-        let watcher = fs_watcher(&repo_root);
-
-        let recv = watcher.watch();
-        let cookie_writer = CookieWriter::new(
-            watcher.cookie_dir(),
-            Duration::from_millis(100),
-            recv.clone(),
-        );
-
-        let scm = SCM::new(&repo_root);
-        assert!(!scm.is_manual());
-        let package_watcher =
-            PackageWatcher::new(repo_root.clone(), recv, cookie_writer, false).unwrap();
-        let package_discovery = package_watcher.watch_discovery();
-        let hash_watcher =
-            HashWatcher::new(repo_root.clone(), package_discovery, watcher.watch(), scm);
+        let (_watcher, _package_watcher, hash_watcher) = start_hash_watcher(&repo_root).await;
 
         let foo_path = repo_root.join_components(&["packages", "foo"]);
         let dist_path = foo_path.join_component("dist");

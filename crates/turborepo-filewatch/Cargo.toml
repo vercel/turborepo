@@ -28,6 +28,7 @@ fsevent-sys = "4"
 libc = { workspace = true }
 
 [dev-dependencies]
+proptest = { workspace = true }
 tempfile = { workspace = true }
 tokio-scoped = "0.2.0"
 tracing-test = { workspace = true }

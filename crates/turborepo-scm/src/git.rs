@@ -3232,77 +3232,6 @@ mod tests {
     }
 
     #[test]
-    fn test_dirty_hash_clean_tree_returns_none() {
-        let (repo_root, repo_path) = setup_repository(None).unwrap();
-        let file = repo_root.path().join("foo.txt");
-        fs::write(&file, "initial").unwrap();
-        commit_file(&repo_path, Path::new("foo.txt"), None);
-
-        let git_root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
-        let scm = SCM::new(&git_root);
-        assert_eq!(scm.get_dirty_hash(), None);
-    }
-
-    #[test]
-    fn test_dirty_hash_unstaged_changes() {
-        let (repo_root, repo_path) = setup_repository(None).unwrap();
-        let file = repo_root.path().join("foo.txt");
-        fs::write(&file, "initial").unwrap();
-        commit_file(&repo_path, Path::new("foo.txt"), None);
-
-        fs::write(&file, "modified").unwrap();
-
-        let git_root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
-        let scm = SCM::new(&git_root);
-        assert!(scm.get_dirty_hash().is_some());
-    }
-
-    #[test]
-    fn test_dirty_hash_staged_changes() {
-        let (repo_root, repo_path) = setup_repository(None).unwrap();
-        let file = repo_root.path().join("foo.txt");
-        fs::write(&file, "initial").unwrap();
-        commit_file(&repo_path, Path::new("foo.txt"), None);
-
-        fs::write(&file, "staged content").unwrap();
-        run_git(repo_root.path(), &["add", "foo.txt"]);
-
-        let git_root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
-        let scm = SCM::new(&git_root);
-        assert!(scm.get_dirty_hash().is_some());
-    }
-
-    #[test]
-    fn test_dirty_hash_untracked_file() {
-        let (repo_root, repo_path) = setup_repository(None).unwrap();
-        let file = repo_root.path().join("foo.txt");
-        fs::write(&file, "initial").unwrap();
-        commit_file(&repo_path, Path::new("foo.txt"), None);
-
-        fs::write(repo_root.path().join("untracked.txt"), "new file").unwrap();
-
-        let git_root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
-        let scm = SCM::new(&git_root);
-        assert!(scm.get_dirty_hash().is_some());
-    }
-
-    #[test]
-    fn test_dirty_hash_deterministic() {
-        let (repo_root, repo_path) = setup_repository(None).unwrap();
-        let file = repo_root.path().join("foo.txt");
-        fs::write(&file, "initial").unwrap();
-        commit_file(&repo_path, Path::new("foo.txt"), None);
-
-        fs::write(&file, "dirty").unwrap();
-
-        let git_root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
-        let scm = SCM::new(&git_root);
-        let hash1 = scm.get_dirty_hash();
-        let hash2 = scm.get_dirty_hash();
-        assert_eq!(hash1, hash2);
-    }
-
-    #[test]
     fn test_dirty_hash_different_content_produces_different_hash() {
         let (repo_root, repo_path) = setup_repository(None).unwrap();
         let file = repo_root.path().join("foo.txt");
@@ -3406,19 +3335,22 @@ mod tests {
             ),
         ];
 
+        let (repo_root, _repo_path) = setup_repository(None).unwrap();
+        fs::write(repo_root.path().join("foo.txt"), "initial").unwrap();
+        fs::write(repo_root.path().join(".gitignore"), "*.tmp\n").unwrap();
+        run_git(repo_root.path(), &["add", "foo.txt", ".gitignore"]);
+        run_git(repo_root.path(), &["commit", "-q", "-m", "initial"]);
+
+        let git_root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
+        let scm = SCM::new(&git_root);
+        let git = make_git_repo(&git_root);
+
         for (name, mutate, expected_dirty) in cases {
-            let (repo_root, repo_path) = setup_repository(None).unwrap();
-            fs::write(repo_root.path().join("foo.txt"), "initial").unwrap();
-            fs::write(repo_root.path().join(".gitignore"), "*.tmp\n").unwrap();
-            commit_file(&repo_path, Path::new("foo.txt"), None);
-            run_git(repo_root.path(), &["add", ".gitignore"]);
-            run_git(repo_root.path(), &["commit", "-q", "-m", "gitignore"]);
+            run_git(repo_root.path(), &["reset", "--hard", "-q", "HEAD"]);
+            run_git(repo_root.path(), &["clean", "-fdx", "-q"]);
 
             mutate(repo_root.path());
 
-            let git_root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
-            let scm = SCM::new(&git_root);
-            let git = make_git_repo(&git_root);
             let repo_index = RepoGitIndex::new(&git).unwrap();
 
             let old = scm.get_dirty_hash();
@@ -3434,6 +3366,11 @@ mod tests {
                 *expected_dirty,
                 "{name}: repo-index path expected dirty={expected_dirty}, got {new:?}"
             );
+            assert_eq!(
+                old,
+                scm.get_dirty_hash(),
+                "{name}: status-based dirty hash must be deterministic"
+            );
 
             let repo_index2 = RepoGitIndex::new(&git).unwrap();
             let new2 = scm.get_dirty_hash_from_repo_index(&repo_index2);
@@ -3442,26 +3379,6 @@ mod tests {
                 "{name}: repo-index dirty hash must be deterministic"
             );
         }
-    }
-
-    #[test]
-    fn test_dirty_hash_from_repo_index_unstaged_modification() {
-        let (repo_root, repo_path) = setup_repository(None).unwrap();
-        let file = repo_root.path().join("foo.txt");
-        fs::write(&file, "initial").unwrap();
-        commit_file(&repo_path, Path::new("foo.txt"), None);
-
-        fs::write(&file, "modified but not staged").unwrap();
-
-        let git_root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
-        let scm = SCM::new(&git_root);
-        let git = make_git_repo(&git_root);
-        let repo_index = RepoGitIndex::new(&git).unwrap();
-
-        assert!(
-            scm.get_dirty_hash_from_repo_index(&repo_index).is_some(),
-            "unstaged modification must produce a dirty hash"
-        );
     }
 
     #[test]
@@ -3523,56 +3440,6 @@ mod tests {
             new, broken,
             "different symlink names must produce different hashes"
         );
-    }
-
-    #[test]
-    fn test_dirty_hash_from_repo_index_clean_tree_returns_none() {
-        let (repo_root, repo_path) = setup_repository(None).unwrap();
-        let file = repo_root.path().join("foo.txt");
-        fs::write(&file, "initial").unwrap();
-        commit_file(&repo_path, Path::new("foo.txt"), None);
-
-        let git_root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
-        let scm = SCM::new(&git_root);
-        let git = make_git_repo(&git_root);
-        let repo_index = RepoGitIndex::new(&git).unwrap();
-
-        assert_eq!(scm.get_dirty_hash_from_repo_index(&repo_index), None);
-    }
-
-    #[test]
-    fn test_dirty_hash_from_repo_index_untracked_file() {
-        let (repo_root, repo_path) = setup_repository(None).unwrap();
-        let file = repo_root.path().join("foo.txt");
-        fs::write(&file, "initial").unwrap();
-        commit_file(&repo_path, Path::new("foo.txt"), None);
-
-        fs::write(repo_root.path().join("untracked.txt"), "new file").unwrap();
-
-        let git_root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
-        let scm = SCM::new(&git_root);
-        let git = make_git_repo(&git_root);
-        let repo_index = RepoGitIndex::new(&git).unwrap();
-
-        assert!(scm.get_dirty_hash_from_repo_index(&repo_index).is_some());
-    }
-
-    #[test]
-    fn test_dirty_hash_from_repo_index_staged_changes() {
-        let (repo_root, repo_path) = setup_repository(None).unwrap();
-        let file = repo_root.path().join("foo.txt");
-        fs::write(&file, "initial").unwrap();
-        commit_file(&repo_path, Path::new("foo.txt"), None);
-
-        fs::write(&file, "staged content").unwrap();
-        run_git(repo_root.path(), &["add", "foo.txt"]);
-
-        let git_root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
-        let scm = SCM::new(&git_root);
-        let git = make_git_repo(&git_root);
-        let repo_index = RepoGitIndex::new(&git).unwrap();
-
-        assert!(scm.get_dirty_hash_from_repo_index(&repo_index).is_some());
     }
 
     #[test]

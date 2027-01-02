@@ -1,4 +1,4 @@
-use super::{redirects::redirect, *};
+use super::*;
 
 fn status(code: u16) -> String {
     format!("HTTP/1.1 {code} Status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -15,7 +15,7 @@ async fn an_expired_redirect_is_asked_for_again_at_the_first_url() -> TestResult
     // What a GitHub release download does when `github.com` hands out a
     // redirect that its CDN no longer accepts, and then a fresh one.
     let target = Fixture::sequence(&[&status(618), OK]).await?;
-    let source = Fixture::new(&redirect(302, &target.url()), "", Duration::ZERO).await?;
+    let source = Fixture::new(&redirect_response(302, &target.url()), "", Duration::ZERO).await?;
     let artifact = source
         .client()?
         .with_https_redirects()
@@ -33,13 +33,29 @@ async fn an_expired_redirect_is_asked_for_again_at_the_first_url() -> TestResult
 #[tokio::test]
 async fn only_a_status_that_a_new_request_can_clear_is_retried() -> TestResult {
     for code in [408, 500, 502, 503, 504, 618] {
-        let fixture = Fixture::sequence(&[&status(code), OK]).await?;
-        let result = fixture
-            .client()?
-            .read_metadata(&fixture.url(), roomy(3)?)
-            .await;
-        assert_eq!(result, Ok(b"abc".to_vec()), "status {code}");
-        assert_eq!(fixture.hits(), 2, "status {code}");
+        assert!(transient(StatusCode::from_u16(code)?), "status {code}");
+    }
+    for code in [200, 302, 400, 403, 404, 407, 429] {
+        assert!(!transient(StatusCode::from_u16(code)?), "status {code}");
+    }
+    let mut handles = Vec::new();
+    for code in [408, 500, 502, 503, 504, 618] {
+        handles.push(tokio::spawn(async move {
+            let fixture = Fixture::sequence(&[&status(code), OK])
+                .await
+                .map_err(|e| e.to_string())?;
+            let result = fixture
+                .client()
+                .map_err(|e| e.to_string())?
+                .read_metadata(&fixture.url(), roomy(3).map_err(|e| e.to_string())?)
+                .await;
+            assert_eq!(result, Ok(b"abc".to_vec()), "status {code}");
+            assert_eq!(fixture.hits(), 2, "status {code}");
+            Ok::<_, String>(())
+        }));
+    }
+    for handle in handles {
+        handle.await??;
     }
     let final_statuses = [
         (400, Error::HttpStatus(400)),
