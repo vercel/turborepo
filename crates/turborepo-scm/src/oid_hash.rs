@@ -1,4 +1,8 @@
-/// A fixed-size, stack-allocated git OID hex string (40 bytes, SHA-1).
+/// A fixed-size, stack-allocated git OID hex string (40 bytes).
+///
+/// Holds a SHA-1 object id, or the first 40 digits of a SHA-256 one. Those
+/// identify contents as well as a SHA-1 does, but are only an abbreviated id
+/// of the object in a SHA-256 repository.
 ///
 /// Avoids heap allocation for the ~10K+ file hashes created during index
 /// building and per-package hash computation. Implements `Deref<Target=str>`
@@ -12,6 +16,14 @@ impl OidHash {
     pub fn from_hex_buf(buf: [u8; 40]) -> Self {
         assert_ascii_hex(&buf);
         Self(buf)
+    }
+
+    /// Create from an object id as git prints it, in either object format.
+    /// Returns `None` when `object_id` is not a full object id.
+    pub(crate) fn from_object_id(object_id: &str) -> Option<Self> {
+        let is_object_id = matches!(object_id.len(), 40 | 64)
+            && object_id.bytes().all(|byte| byte.is_ascii_hexdigit());
+        is_object_id.then(|| Self::from_hex_str(&object_id[..40]))
     }
 
     /// Create from a hex-encoded string slice.

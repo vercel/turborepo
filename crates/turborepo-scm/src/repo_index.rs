@@ -5,6 +5,7 @@ use crate::{
     Error, GitHashes, GitRepo, IgnoreSnapshot, OidHash,
     git_path::{UnsupportedGitPath, parse_git_path, parse_path, path_to_git_path_bytes},
     ls_tree::SortedGitHashes,
+    object_format::ObjectFormat,
     status::RepoStatusEntry,
 };
 
@@ -53,6 +54,13 @@ impl RepoGitIndex {
 
         if !index_path.exists() {
             return Err(Error::git_error("no git index file found"));
+        }
+
+        // Read as SHA-1, a SHA-256 index yields garbage entries or a panic.
+        if git.object_format() != ObjectFormat::Sha1 {
+            return Err(Error::git_error(
+                "the index of a SHA-256 repository is not supported",
+            ));
         }
 
         let index = gix_index::File::at(

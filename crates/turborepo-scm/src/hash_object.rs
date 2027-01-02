@@ -1,7 +1,7 @@
 use tracing::{debug, info};
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf, RelativeUnixPath, RelativeUnixPathBuf};
 
-use crate::{Error, GitHashes};
+use crate::{Error, GitHashes, object_format::ObjectFormat};
 
 const MAX_RETRIES: u32 = 10;
 const BASE_DELAY_MS: u64 = 10;
@@ -44,6 +44,7 @@ pub(crate) fn hash_objects(
     pkg_path: &AbsoluteSystemPath,
     to_hash: Vec<RelativeUnixPathBuf>,
     hashes: &mut GitHashes,
+    object_format: ObjectFormat,
     cached_attrs: Option<&crate::crlf::GitAttrs>,
     slowest_files: Option<&std::sync::Arc<crate::SlowestFiles>>,
 ) -> Result<(), Error> {
@@ -54,17 +55,20 @@ pub(crate) fn hash_objects(
         to_hash,
         hashes,
         MissingFiles::Error,
+        object_format,
         cached_attrs,
         slowest_files,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn hash_discovered_objects(
     root: &AbsoluteSystemPath,
     git_root: &AbsoluteSystemPath,
     pkg_path: &AbsoluteSystemPath,
     to_hash: Vec<RelativeUnixPathBuf>,
     hashes: &mut GitHashes,
+    object_format: ObjectFormat,
     cached_attrs: Option<&crate::crlf::GitAttrs>,
     slowest_files: Option<&std::sync::Arc<crate::SlowestFiles>>,
 ) -> Result<(), Error> {
@@ -75,6 +79,7 @@ pub(crate) fn hash_discovered_objects(
         to_hash,
         hashes,
         MissingFiles::Ignore,
+        object_format,
         cached_attrs,
         slowest_files,
     )
@@ -88,6 +93,7 @@ fn hash_objects_inner(
     to_hash: Vec<RelativeUnixPathBuf>,
     hashes: &mut GitHashes,
     missing_files: MissingFiles,
+    object_format: ObjectFormat,
     cached_attrs: Option<&crate::crlf::GitAttrs>,
     slowest_files: Option<&std::sync::Arc<crate::SlowestFiles>>,
 ) -> Result<(), Error> {
@@ -110,7 +116,7 @@ fn hash_objects_inner(
 
             let _guard = slowest_files.map(|sf| sf.start(filename.clone()));
             let hash_result = with_emfile_retry(|| {
-                crate::crlf::hash_file_as_git_blob(root, &full_file_path, text_attr)
+                crate::crlf::hash_file_as_git_blob(root, &full_file_path, text_attr, object_format)
             });
             drop(_guard);
 
@@ -170,7 +176,7 @@ mod test {
     use turbopath::{AbsoluteSystemPathBuf, RelativeUnixPathBuf, RelativeUnixPathBufTestExt};
 
     use super::{hash_discovered_objects, hash_objects};
-    use crate::{GitHashes, OidHash, find_git_root};
+    use crate::{GitHashes, OidHash, find_git_root, object_format::ObjectFormat};
 
     #[test]
     fn test_read_object_hashes() {
@@ -219,7 +225,16 @@ mod test {
             let expected_hashes = GitHashes::from_iter(file_hashes);
             let mut hashes = GitHashes::new();
             let to_hash = expected_hashes.keys().map(|k| pkg_prefix.join(k)).collect();
-            hash_objects(&git_root, pkg_path, to_hash, &mut hashes, None, None).unwrap();
+            hash_objects(
+                &git_root,
+                pkg_path,
+                to_hash,
+                &mut hashes,
+                ObjectFormat::Sha1,
+                None,
+                None,
+            )
+            .unwrap();
             assert_eq!(hashes, expected_hashes);
         }
     }
@@ -241,6 +256,7 @@ mod test {
             &git_root,
             to_hash,
             &mut hashes,
+            ObjectFormat::Sha1,
             None,
             None,
         )
@@ -255,8 +271,16 @@ mod test {
         let missing = RelativeUnixPathBuf::new("missing.json").unwrap();
 
         let mut hashes = GitHashes::new();
-        let error =
-            hash_objects(&git_root, &git_root, vec![missing], &mut hashes, None, None).unwrap_err();
+        let error = hash_objects(
+            &git_root,
+            &git_root,
+            vec![missing],
+            &mut hashes,
+            ObjectFormat::Sha1,
+            None,
+            None,
+        )
+        .unwrap_err();
 
         assert!(error.to_string().contains("missing.json"));
     }
@@ -279,6 +303,7 @@ mod test {
             &git_root,
             vec![RelativeUnixPathBuf::new("socket-link").unwrap()],
             &mut hashes,
+            ObjectFormat::Sha1,
             None,
             None,
         )

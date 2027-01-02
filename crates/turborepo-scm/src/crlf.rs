@@ -2,10 +2,11 @@ use std::io::{Read, Seek, SeekFrom};
 
 use gix_attributes::{Search, search::MetadataCollection};
 use sha1::{Digest, Sha1};
+use sha2::Sha256;
 use tracing::warn;
 use turbopath::AbsoluteSystemPath;
 
-use crate::OidHash;
+use crate::{OidHash, object_format::ObjectFormat};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TextAttr {
@@ -372,33 +373,53 @@ fn stream_normalized(reader: &mut impl Read, mut update: impl FnMut(&[u8])) -> s
     Ok(())
 }
 
-struct BlobHasher(Sha1);
+enum BlobHasher {
+    Sha1(Sha1),
+    Sha256(Sha256),
+}
 
 impl BlobHasher {
-    fn new() -> Self {
-        Self(Sha1::new())
+    fn new(object_format: ObjectFormat) -> Self {
+        match object_format {
+            ObjectFormat::Sha1 => Self::Sha1(Sha1::new()),
+            ObjectFormat::Sha256 => Self::Sha256(Sha256::new()),
+        }
     }
 
     fn write_blob_header(&mut self, blob_len: u64) {
-        self.0.update(b"blob ");
-        self.0.update(blob_len.to_string().as_bytes());
-        self.0.update(*b"\0");
+        self.update(b"blob ");
+        self.update(blob_len.to_string().as_bytes());
+        self.update(b"\0");
     }
 
     fn update(&mut self, data: &[u8]) {
-        self.0.update(data);
+        match self {
+            Self::Sha1(hasher) => hasher.update(data),
+            Self::Sha256(hasher) => hasher.update(data),
+        }
     }
 
     fn finalize(self) -> Result<OidHash, std::io::Error> {
-        let result = self.0.finalize();
         let mut hex_buf = [0u8; 40];
-        hex::encode_to_slice(result, &mut hex_buf).map_err(std::io::Error::other)?;
+        match self {
+            Self::Sha1(hasher) => hex::encode_to_slice(hasher.finalize(), &mut hex_buf),
+            // The digits `OidHash::from_object_id` keeps.
+            Self::Sha256(hasher) => hex::encode_to_slice(&hasher.finalize()[..20], &mut hex_buf),
+        }
+        .map_err(std::io::Error::other)?;
         Ok(OidHash::from_hex_buf(hex_buf))
     }
 }
 
 pub(crate) fn hash_bytes_as_blob(bytes: &[u8]) -> Result<OidHash, std::io::Error> {
-    let mut hasher = BlobHasher::new();
+    hash_bytes_in_format(bytes, ObjectFormat::Sha1)
+}
+
+fn hash_bytes_in_format(
+    bytes: &[u8],
+    object_format: ObjectFormat,
+) -> Result<OidHash, std::io::Error> {
+    let mut hasher = BlobHasher::new(object_format);
     hasher.write_blob_header(bytes.len() as u64);
     hasher.update(bytes);
     hasher.finalize()
@@ -427,8 +448,9 @@ fn hash_file_normalized(
     file: &mut std::fs::File,
     file_len: u64,
     attr: TextAttr,
+    object_format: ObjectFormat,
 ) -> Result<(OidHash, HashOutcome), std::io::Error> {
-    let mut raw_hasher = BlobHasher::new();
+    let mut raw_hasher = BlobHasher::new(object_format);
     raw_hasher.write_blob_header(file_len);
     let scan = scan_file_and_feed(file, attr == TextAttr::Auto, |data| {
         raw_hasher.update(data);
@@ -445,7 +467,7 @@ fn hash_file_normalized(
     file.seek(SeekFrom::Start(0))?;
     let normalized_len = scan.byte_count.saturating_sub(scan.crlf_count);
 
-    let mut hasher = BlobHasher::new();
+    let mut hasher = BlobHasher::new(object_format);
     hasher.write_blob_header(normalized_len);
     let mut bytes_hashed: u64 = 0;
     stream_normalized(file, |data| {
@@ -477,6 +499,7 @@ fn hash_file_for_cache(
     file: &mut std::fs::File,
     file_len: u64,
     attr: TextAttr,
+    object_format: ObjectFormat,
 ) -> Result<OidHash, std::io::Error> {
     if path.as_std_path().file_name() == Some(std::ffi::OsStr::new(".env.local"))
         && file_len <= 1024 * 1024
@@ -491,7 +514,7 @@ fn hash_file_for_cache(
             let normalize_crlf = should_normalize(attr, &scan);
             const DOMAIN: &[u8] = b"turborepo:env-local-oidc:v1\0";
             let len = normalized.len() as u64 - if normalize_crlf { scan.crlf_count } else { 0 };
-            let mut hasher = BlobHasher::new();
+            let mut hasher = BlobHasher::new(object_format);
             hasher.write_blob_header(DOMAIN.len() as u64 + len);
             hasher.update(DOMAIN);
             if normalize_crlf {
@@ -504,18 +527,19 @@ fn hash_file_for_cache(
         }
         file.seek(SeekFrom::Start(0))?;
     }
-    Ok(hash_file_normalized(file, file_len, attr)?.0)
+    Ok(hash_file_normalized(file, file_len, attr, object_format)?.0)
 }
 
 pub(crate) fn hash_file_as_git_blob(
     root: &AbsoluteSystemPath,
     path: &AbsoluteSystemPath,
     attr: TextAttr,
+    object_format: ObjectFormat,
 ) -> Result<Option<OidHash>, std::io::Error> {
     let is_link = std::fs::symlink_metadata(path)?.is_symlink();
     let link_blob = || {
         let target = std::fs::read_link(path)?;
-        hash_bytes_as_blob(target.as_os_str().as_encoded_bytes()).map(Some)
+        hash_bytes_in_format(target.as_os_str().as_encoded_bytes(), object_format).map(Some)
     };
     let metadata = std::fs::metadata(path)?;
     if is_link && metadata.is_dir() {
@@ -562,6 +586,7 @@ pub(crate) fn hash_file_as_git_blob(
         &mut file,
         metadata.len(),
         attr,
+        object_format,
     )?))
 }
 
@@ -572,7 +597,7 @@ pub(crate) fn hash_file_for_verification(
     let mut file = std::fs::File::open(path)?;
     let metadata = file.metadata()?;
     validate_file_type(path, &metadata)?;
-    hash_file_normalized(&mut file, metadata.len(), attr)
+    hash_file_normalized(&mut file, metadata.len(), attr, ObjectFormat::Sha1)
 }
 
 pub(crate) fn manual_hash_file_maybe_normalized(
@@ -594,11 +619,13 @@ pub(crate) fn manual_hash_file_maybe_normalized(
         source,
         backtrace: std::backtrace::Backtrace::capture(),
     })?;
-    hash_file_for_cache(path, &mut file, metadata.len(), attr).map_err(|source| crate::Error::Io {
-        operation: "manual_hash_file_maybe_normalized",
-        source,
-        backtrace: std::backtrace::Backtrace::capture(),
-    })
+    hash_file_for_cache(path, &mut file, metadata.len(), attr, ObjectFormat::Sha1).map_err(
+        |source| crate::Error::Io {
+            operation: "manual_hash_file_maybe_normalized",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        },
+    )
 }
 
 #[cfg(test)]
@@ -610,7 +637,7 @@ mod tests {
         path: &AbsoluteSystemPath,
         attr: TextAttr,
     ) -> Result<Option<OidHash>, std::io::Error> {
-        super::hash_file_as_git_blob(path.parent().unwrap(), path, attr)
+        super::hash_file_as_git_blob(path.parent().unwrap(), path, attr, ObjectFormat::Sha1)
     }
 
     #[test]

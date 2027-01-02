@@ -20,6 +20,12 @@ impl TestRepo {
         TestRepo { _tmp: tmp, root }
     }
 
+    fn new_with_object_format(object_format: &str) -> Self {
+        let (tmp, root) = test_utils::tmp_dir();
+        test_utils::init_repo_with_object_format(&root, object_format);
+        TestRepo { _tmp: tmp, root }
+    }
+
     fn create_file(&self, rel_path: &str, content: &str) {
         let full = self.root.join_unix_path(path(rel_path));
         full.ensure_dir().unwrap();
@@ -1093,4 +1099,132 @@ fn test_oidc_token_rotation_invalidates_ordinary_env_filenames() {
         rotated,
         oidc_hashes_across_scm_paths(&repo, "apps/web", &filenames, false),
     );
+}
+
+#[test]
+fn test_no_index_hashes_follow_the_files_in_both_object_formats() {
+    for object_format in ["sha1", "sha256"] {
+        let repo = TestRepo::new_with_object_format(object_format);
+        let hash = |inputs: &[&str]| {
+            let package = AnchoredSystemPathBuf::try_from("packages/a").unwrap();
+            repo.scm()
+                .get_package_file_hashes(&repo.root, &package, inputs, true, None)
+                .unwrap()
+        };
+        let sorted_paths = |hashes: &GitHashes| {
+            let mut paths: Vec<String> = hashes.keys().map(|path| path.to_string()).collect();
+            paths.sort();
+            paths
+        };
+        repo.git_cmd(&["config", "core.autocrlf", "false"]);
+        repo.create_gitignore(".gitignore", "*.log\n");
+        repo.create_file("packages/a/package.json", "{}\n");
+        repo.create_file("packages/a/src/index.ts", "index\n");
+        repo.create_file("packages/a/tests/index.test.ts", "test\n");
+        let untracked = hash(&[]);
+        repo.commit_all();
+
+        assert_eq!(
+            hash(&[]),
+            untracked,
+            "{object_format}: a first commit changes no hash"
+        );
+
+        repo.create_file("packages/a/tracked.log", "tracked but ignored\n");
+        repo.git_cmd(&["add", "--force", "packages/a/tracked.log"]);
+        repo.commit_all();
+        let clean = hash(&[]);
+        assert_eq!(
+            sorted_paths(&clean),
+            [
+                "package.json",
+                "src/index.ts",
+                "tests/index.test.ts",
+                "tracked.log"
+            ],
+            "{object_format}"
+        );
+        assert_eq!(
+            sorted_paths(&hash(&["!tests/**"])),
+            ["package.json", "src/index.ts", "tracked.log"],
+            "{object_format}: an exclusion matches committed files"
+        );
+
+        repo.create_file("packages/a/src/index.ts", "edited index\n");
+        let edited = hash(&[]);
+        assert_ne!(edited, clean, "{object_format}");
+        repo.commit_all();
+        assert_eq!(
+            hash(&[]),
+            edited,
+            "{object_format}: a commit changes no hash"
+        );
+
+        repo.delete_file("packages/a/src/index.ts");
+        assert_eq!(
+            sorted_paths(&hash(&[])),
+            ["package.json", "tests/index.test.ts", "tracked.log"],
+            "{object_format}: an uncommitted deletion leaves the hash"
+        );
+
+        repo.git_cmd(&["config", "core.autocrlf", "true"]);
+        repo.git_cmd(&["checkout", "--", "packages/a/src/index.ts"]);
+        assert_eq!(
+            hash(&[]),
+            edited,
+            "{object_format}: line endings converted on checkout change no hash"
+        );
+    }
+}
+
+#[test]
+fn test_no_index_tracked_output_keeps_its_input_hash_in_both_object_formats() {
+    for object_format in ["sha1", "sha256"] {
+        let repo = TestRepo::new_with_object_format(object_format);
+        repo.create_file("packages/a/gen/api.ts", "generated\n");
+        let as_input = repo.get_hashes_no_index("packages/a");
+        repo.git_cmd(&["add", "."]);
+
+        let package = AnchoredSystemPathBuf::try_from("packages/a").unwrap();
+        let as_tracked_output = repo
+            .scm()
+            .get_tracked_output_hashes(&repo.root, &package, &["gen/**".to_owned()], &[])
+            .unwrap();
+
+        assert_eq!(as_tracked_output, as_input, "{object_format}");
+    }
+}
+
+#[test]
+fn test_no_index_hashes_follow_the_submodule_revision_in_both_object_formats() {
+    for (object_format, object_id_len) in [("sha1", 40), ("sha256", 64)] {
+        let repo = TestRepo::new_with_object_format(object_format);
+        let submodule = repo.root.join_unix_path(path("packages/a/vendor"));
+        submodule.create_dir_all().unwrap();
+        let hash_at_revision = |digit: &str| {
+            let object_id = digit.repeat(object_id_len);
+            let cache_info = format!("160000,{object_id},packages/a/vendor");
+            repo.git_cmd(&["update-index", "--add", "--cacheinfo", &cache_info]);
+            repo.git_cmd(&["commit", "-m", "move the submodule"]);
+            repo.get_hashes_no_index("packages/a")
+        };
+
+        let before = hash_at_revision("1");
+        let after = hash_at_revision("2");
+
+        assert!(before.contains_key(&path("vendor")), "{object_format}");
+        assert_ne!(before, after, "{object_format}");
+    }
+}
+
+#[test]
+fn test_sha256_index_is_not_read_as_sha1() {
+    let repo = TestRepo::new_with_object_format("sha256");
+    // The SHA-1 reader takes bytes 20 and 21 of this id for the length of the
+    // path, and slices past the end of the index.
+    let object_id = format!("{}008d{}", "11".repeat(20), "11".repeat(10));
+    let cache_info = format!("100644,{object_id},package.json");
+    repo.git_cmd(&["update-index", "--add", "--cacheinfo", &cache_info]);
+
+    assert!(repo.scm().build_repo_index(16).is_none());
 }

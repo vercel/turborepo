@@ -314,7 +314,8 @@ impl GitRepo {
             self.root(),
             self.git_attrs(),
             self.slowest_files.as_ref(),
-        );
+        )
+        .with_object_format(self.object_format());
         // RepoGitIndex enumerates paths without following symlinks, so a package
         // reached through a symlink has no entries under its logical prefix.
         let use_repo_index = self.repo_index.as_deref().filter(|_| {
@@ -352,6 +353,7 @@ impl GitRepo {
             process_relative_to,
             to_hash,
             &mut hashes,
+            self.object_format(),
             self.git_attrs(),
             self.slowest_files.as_ref(),
         )?;
@@ -371,6 +373,7 @@ impl GitRepo {
             process_relative_to,
             to_hash,
             &mut hashes,
+            self.object_format(),
             self.git_attrs(),
             self.slowest_files.as_ref(),
         )?;
@@ -450,6 +453,7 @@ impl GitRepo {
                 full_pkg_path,
                 to_hash,
                 &mut new_hashes,
+                self.object_format(),
                 self.git_attrs(),
                 self.slowest_files.as_ref(),
             )?;

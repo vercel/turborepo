@@ -105,10 +105,13 @@ fn read_ls_tree<R: Read>(reader: R, hashes: &mut GitHashes) -> Result<(), Error>
         != 0
     {
         let entry = parse_ls_tree(&buffer)?;
-        let hash = std::str::from_utf8(entry.hash)
-            .map_err(|e| Error::git_error(format!("invalid utf8 in ls-tree hash: {e}")))?;
+        let object_id = std::str::from_utf8(entry.object_id)
+            .map_err(|e| Error::git_error(format!("invalid utf8 in ls-tree object id: {e}")))?;
+        let hash = OidHash::from_object_id(object_id).ok_or_else(|| {
+            Error::git_error(format!("invalid object id in git ls-tree: {object_id}"))
+        })?;
         let path = require_git_path(entry.filename, "git ls-tree filename")?;
-        hashes.insert(path, OidHash::from_hex_str(hash));
+        hashes.insert(path, hash);
         buffer.clear();
     }
     Ok(())
@@ -147,7 +150,7 @@ fn read_null_terminated_paths_with_unsupported<R: Read>(
 
 struct LsTreeEntry<'a> {
     filename: &'a [u8],
-    hash: &'a [u8],
+    object_id: &'a [u8],
 }
 
 fn parse_ls_tree(i: &[u8]) -> Result<LsTreeEntry<'_>, Error> {
@@ -166,16 +169,22 @@ fn nom_parse_ls_tree(i: &[u8]) -> nom::IResult<&[u8], LsTreeEntry<'_>> {
     let (i, _) = nom::character::complete::space1(i)?;
     let (i, _) = nom::bytes::complete::is_not(" ")(i)?;
     let (i, _) = nom::character::complete::space1(i)?;
-    let (i, hash) = nom::bytes::complete::take(40usize)(i)?;
+    let (i, object_id) = nom::bytes::complete::is_not("\t")(i)?;
     let (i, _) = nom::bytes::complete::take(1usize)(i)?;
     let (i, filename) = nom::bytes::complete::is_not("\0")(i)?;
     let (i, _) = nom::combinator::opt(nom::bytes::complete::tag(b"\0"))(i)?;
-    Ok((i, LsTreeEntry { filename, hash }))
+    Ok((
+        i,
+        LsTreeEntry {
+            filename,
+            object_id,
+        },
+    ))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::{assert_matches, collections::HashMap};
 
     use turbopath::RelativeUnixPathBuf;
 
@@ -237,6 +246,32 @@ mod tests {
             read_ls_tree(input_bytes, &mut hashes).unwrap();
             assert_eq!(hashes, expected);
         }
+    }
+
+    #[test]
+    fn test_ls_tree_reads_sha256_object_ids() {
+        let input = b"100644 blob \
+                      473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813\tsrc/a.ts\0\
+                      160000 commit \
+                      6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d\tvendor\0";
+        let mut hashes = GitHashes::new();
+        read_ls_tree(&input[..], &mut hashes).unwrap();
+
+        assert_eq!(
+            hashes,
+            to_hash_map(&[
+                ("src/a.ts", "473a0f4c3be8a93681a267e3b1e9a7dcda118543"),
+                ("vendor", "6e340b9cffb37a989ca544e6bb780a2c78901d3f"),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_ls_tree_rejects_an_incomplete_object_id() {
+        let input = b"100644 blob e69de29bb2d1d6434b8b29ae775ad8c2e48c53\tpackage.json\0";
+        let err = read_ls_tree(&input[..], &mut GitHashes::new()).unwrap_err();
+
+        assert_matches!(err, Error::Git(_, _));
     }
 
     #[test]

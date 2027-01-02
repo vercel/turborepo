@@ -3,7 +3,7 @@ use std::{collections::HashSet, io::ErrorKind, path::PathBuf, sync::Mutex};
 use tracing::info;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath};
 
-use crate::{Error, GitHashes, OidHash};
+use crate::{Error, GitHashes, OidHash, object_format::ObjectFormat};
 
 pub(crate) fn hash_files(
     root_path: &AbsoluteSystemPath,
@@ -61,7 +61,7 @@ pub(crate) fn hash_discovered_file(
     let text_attr = attrs
         .map(|attrs| attrs.resolve_text_attr(attr_path))
         .unwrap_or(crate::crlf::TextAttr::Unspecified);
-    match crate::crlf::hash_file_as_git_blob(root, path, text_attr) {
+    match crate::crlf::hash_file_as_git_blob(root, path, text_attr, ObjectFormat::Sha1) {
         Ok(Some(hash)) => Ok(Some(hash)),
         Ok(None) => {
             info!(%path, "skipping non-regular hash candidate");
@@ -195,7 +195,8 @@ pub(crate) fn get_input_file_hashes_without_git(
         effective_attrs_root,
         cached_attrs,
         None,
-    );
+    )
+    .with_object_format(git_root.map(ObjectFormat::detect).unwrap_or_default());
     let files = crate::input_selection::select(spec, &view)?;
     crate::input_selection::hash(&files, &view, &policy)
 }

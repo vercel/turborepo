@@ -42,6 +42,12 @@ pub(crate) fn init_repo(repo_root: &AbsoluteSystemPath) {
     }
 }
 
+pub(crate) fn init_repo_with_object_format(repo_root: &AbsoluteSystemPath, object_format: &str) {
+    let object_format = format!("--object-format={object_format}");
+    require_git_cmd(repo_root, &["init", &object_format, "."]);
+    init_repo(repo_root);
+}
+
 pub(crate) fn commit_all(repo_root: &AbsoluteSystemPath) {
     let cmds: &[&[&str]] = &[&["add", "."], &["commit", "-m", "test commit"]];
     for cmd in cmds {
