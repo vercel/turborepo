@@ -640,320 +640,233 @@ fn build_run_attributes(run: &RunCompleted, run_attributes: RunAttributesConfig)
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::{
+        collections::BTreeMap,
+        fmt::Write as _,
+        sync::{Arc, Mutex},
+    };
 
+    use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
     use turborepo_log::CompletedTask;
+    use turborepo_secret::Credential;
 
     use super::*;
 
-    #[test]
-    fn test_handle_try_new_empty_endpoint() {
-        let config = Config {
-            endpoint: "".to_string(),
-            protocol: Protocol::Grpc,
+    struct CaptureSubscriber(Arc<Mutex<Vec<String>>>);
+
+    struct CaptureVisitor(String);
+
+    impl tracing::field::Visit for CaptureVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            let _ = write!(self.0, "{}={value:?} ", field.name());
+        }
+    }
+
+    impl tracing::Subscriber for CaptureSubscriber {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = CaptureVisitor(format!("[{}] ", event.metadata().target()));
+            event.record(&mut visitor);
+            self.0.lock().unwrap().push(visitor.0);
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    fn base_config(endpoint: &str, protocol: Protocol) -> Config {
+        Config {
+            endpoint: endpoint.to_string(),
+            protocol,
             headers: BTreeMap::new(),
             timeout: Duration::from_secs(10),
             interval: Duration::from_secs(15),
             resource_attributes: BTreeMap::new(),
             metrics: MetricsConfig::default(),
-        };
-        let result = Handle::try_new(config);
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            Error::MissingEndpoint => {}
-            _ => panic!("Expected MissingEndpoint error"),
         }
     }
 
-    #[test]
-    fn test_handle_try_new_whitespace_endpoint() {
-        let config = Config {
-            endpoint: "   ".to_string(),
-            protocol: Protocol::Grpc,
-            headers: BTreeMap::new(),
-            timeout: Duration::from_secs(10),
-            interval: Duration::from_secs(15),
-            resource_attributes: BTreeMap::new(),
-            metrics: MetricsConfig::default(),
-        };
-        let result = Handle::try_new(config);
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            Error::MissingEndpoint => {}
-            _ => panic!("Expected MissingEndpoint error"),
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handle_try_new_validates_endpoint_and_redacts_secrets_in_errors_and_diagnostics() {
+        for empty in ["", "   "] {
+            assert!(matches!(
+                Handle::try_new(base_config(empty, Protocol::Grpc)),
+                Err(Error::MissingEndpoint)
+            ));
         }
-    }
 
-    #[test]
-    fn test_validate_endpoint_unsupported_grpc_scheme() {
-        let result = validate_endpoint("grpc://localhost:4317");
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            Error::UnsupportedTransport(scheme) => {
-                assert_eq!(scheme, "grpc");
+        for (endpoint, expected_scheme) in [
+            (
+                "grpc://otel-user:otel-pass@localhost:4317?token=synthetic-query-secret",
+                "grpc",
+            ),
+            ("ftp://example.com", "ftp"),
+            ("localhost:4317", "localhost:4317"),
+        ] {
+            let err = Handle::try_new(base_config(endpoint, Protocol::Grpc)).unwrap_err();
+            match &err {
+                Error::UnsupportedTransport(scheme) => assert_eq!(scheme, expected_scheme),
+                other => panic!("expected UnsupportedTransport for {endpoint}, got {other:?}"),
             }
-            _ => panic!("Expected UnsupportedTransport error"),
-        }
-    }
-
-    #[test]
-    fn test_validate_endpoint_unsupported_ftp_scheme() {
-        let result = validate_endpoint("ftp://example.com");
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            Error::UnsupportedTransport(scheme) => {
-                assert_eq!(scheme, "ftp");
+            let rendered = err.to_string();
+            for secret in ["otel-user", "otel-pass", "synthetic-query-secret"] {
+                assert!(!rendered.contains(secret), "{rendered}");
             }
-            _ => panic!("Expected UnsupportedTransport error"),
         }
-    }
 
-    #[test]
-    fn test_validate_endpoint_no_scheme() {
-        let result = validate_endpoint("localhost:4317");
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            Error::UnsupportedTransport(scheme) => {
-                assert_eq!(scheme, "localhost:4317");
+        for (endpoint, expected_logged) in [
+            ("http://localhost:4318", "http://localhost:4318"),
+            ("HTTP://localhost:4318", "http://localhost:4318"),
+            ("Http://localhost:4318", "http://localhost:4318"),
+            (
+                "http://otel-user:otel-pass@collector.example.com:4318/v1/metrics?token=synthetic-query-secret#synthetic-fragment-secret",
+                "http://collector.example.com:4318",
+            ),
+            (
+                "http://[not a url?token=synthetic-query-secret",
+                "<configured otel endpoint>",
+            ),
+        ] {
+            let err = Handle::try_new(base_config(endpoint, Protocol::HttpProtobuf)).unwrap_err();
+            match &err {
+                Error::InsecureTransport(logged) => assert_eq!(logged, expected_logged),
+                other => panic!("expected InsecureTransport for {endpoint}, got {other:?}"),
             }
-            _ => panic!("Expected UnsupportedTransport error"),
-        }
-    }
-
-    #[test]
-    fn test_validate_endpoint_rejects_http() {
-        let result = validate_endpoint("http://localhost:4318");
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            Error::InsecureTransport(endpoint) => {
-                assert_eq!(endpoint, "http://localhost:4318");
+            let rendered = err.to_string();
+            for secret in [
+                "otel-user",
+                "otel-pass",
+                "v1/metrics",
+                "synthetic-query-secret",
+                "synthetic-fragment-secret",
+            ] {
+                assert!(!rendered.contains(secret), "{rendered}");
             }
-            _ => panic!("Expected InsecureTransport error"),
         }
-    }
 
-    #[test]
-    fn test_validate_endpoint_valid_https() {
-        let result = validate_endpoint("https://otel-collector.example.com:4317");
-        assert!(result.is_ok());
-    }
+        let mut config = base_config(
+            "HTTPS://otel-user:otel-pass@127.0.0.1:4318/v1/metrics?token=synthetic-query-secret#\
+             synthetic-fragment-secret",
+            Protocol::HttpProtobuf,
+        );
+        config.headers.insert(
+            "x-api-key".to_string(),
+            "synthetic-header-secret".to_string(),
+        );
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let handle =
+            tracing::subscriber::with_default(CaptureSubscriber(Arc::clone(&captured)), || {
+                Handle::try_new_with_credential(
+                    config,
+                    Some(Credential::generic("synthetic-otel-cred-sentinel".into())),
+                )
+            })
+            .expect("https endpoint initializes");
 
-    #[test]
-    fn test_validate_endpoint_case_insensitive() {
-        assert!(matches!(
-            validate_endpoint("HTTP://localhost:4318"),
-            Err(Error::InsecureTransport(_))
-        ));
-        assert!(validate_endpoint("HTTPS://localhost:4317").is_ok());
-        assert!(matches!(
-            validate_endpoint("Http://localhost:4318"),
-            Err(Error::InsecureTransport(_))
-        ));
-    }
-
-    #[test]
-    fn test_loggable_endpoint_strips_credentials_and_path() {
-        let endpoint =
-            "https://otel-user:otel-pass@collector.example.com:4318/v1/metrics?token=query-secret#fragment-secret";
-        let formatted = loggable_endpoint(endpoint);
-        assert_eq!(formatted, "https://collector.example.com:4318");
+        let debug_repr = format!("{handle:?}");
+        let logs = captured.lock().unwrap().join("\n");
+        assert!(
+            logs.contains("endpoint=https://127.0.0.1:4318"),
+            "expected redacted endpoint in init log: {logs}"
+        );
         for secret in [
             "otel-user",
             "otel-pass",
             "v1/metrics",
-            "query-secret",
-            "fragment-secret",
+            "synthetic-query-secret",
+            "synthetic-fragment-secret",
+            "synthetic-header-secret",
+            "synthetic-otel-cred-sentinel",
         ] {
-            assert!(!formatted.contains(secret), "{formatted}");
+            assert!(!logs.contains(secret), "secret leaked into logs: {logs}");
+            assert!(
+                !debug_repr.contains(secret),
+                "secret leaked into Debug: {debug_repr}"
+            );
         }
+
+        handle.shutdown();
     }
 
-    #[test]
-    fn test_loggable_endpoint_falls_back_for_unparseable_url() {
-        assert_eq!(
-            loggable_endpoint("not a url ?token=query-secret"),
-            "<configured otel endpoint>"
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handle_try_new_grpc_validates_headers_without_leaking_secret_values() {
+        let mut bad_key = base_config("https://127.0.0.1:4317", Protocol::Grpc);
+        bad_key
+            .headers
+            .insert("\0invalid".to_string(), "synthetic-grpc-secret".to_string());
+        let err = Handle::try_new(bad_key).unwrap_err();
+        assert!(matches!(&err, Error::InvalidHeader(k) if k == "\0invalid"));
+        assert!(!err.to_string().contains("synthetic-grpc-secret"));
+
+        let mut bad_val = base_config("https://127.0.0.1:4317", Protocol::Grpc);
+        bad_val.headers.insert(
+            "authorization".to_string(),
+            "Bearer \0synthetic-grpc-secret".to_string(),
         );
-    }
+        let err = Handle::try_new(bad_val).unwrap_err();
+        assert!(matches!(&err, Error::InvalidHeader(k) if k == "authorization"));
+        assert!(!err.to_string().contains("synthetic-grpc-secret"));
 
-    #[test]
-    fn test_validate_endpoint_rejects_http_without_leaking_query_token() {
-        let result = validate_endpoint("http://localhost:4318?token=synthetic-otel-token");
-        match result.unwrap_err() {
-            Error::InsecureTransport(endpoint) => {
-                assert_eq!(endpoint, "http://localhost:4318");
-                assert!(!endpoint.contains("synthetic-otel-token"));
-            }
-            _ => panic!("Expected InsecureTransport error"),
+        let mut valid = base_config(
+            "https://otel-user:otel-pass@127.0.0.1:4317/v1/metrics?token=synthetic-query-secret",
+            Protocol::Grpc,
+        );
+        valid.headers.insert(
+            "x-custom-header".to_string(),
+            "synthetic-grpc-header-secret".to_string(),
+        );
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let handle =
+            tracing::subscriber::with_default(CaptureSubscriber(Arc::clone(&captured)), || {
+                Handle::try_new_with_credential(
+                    valid,
+                    Some(Credential::generic("synthetic-grpc-cred-sentinel".into())),
+                )
+            })
+            .expect("valid grpc headers initialize");
+
+        let logs = captured.lock().unwrap().join("\n");
+        assert!(logs.contains("endpoint=https://127.0.0.1:4317"));
+        for secret in [
+            "otel-user",
+            "otel-pass",
+            "synthetic-query-secret",
+            "synthetic-grpc-header-secret",
+            "synthetic-grpc-cred-sentinel",
+        ] {
+            assert!(!logs.contains(secret), "secret leaked into logs: {logs}");
         }
-    }
 
-    #[test]
-    fn test_build_metadata_valid() {
-        let mut headers = BTreeMap::new();
-        headers.insert("authorization".to_string(), "Bearer token123".to_string());
-        headers.insert("x-custom-header".to_string(), "value".to_string());
-
-        let result = build_metadata(&headers);
-        assert!(result.is_ok());
-        let metadata = result.unwrap();
-        assert_eq!(metadata.len(), 2);
-    }
-
-    #[test]
-    fn test_build_metadata_invalid_key() {
-        let mut headers = BTreeMap::new();
-        headers.insert("\0invalid".to_string(), "value".to_string());
-
-        let result = build_metadata(&headers);
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            Error::InvalidHeader(key) => {
-                assert_eq!(key, "\0invalid");
-            }
-            _ => panic!("Expected InvalidHeader error"),
-        }
-    }
-
-    #[test]
-    fn test_build_metadata_invalid_value() {
-        let mut headers = BTreeMap::new();
-        headers.insert("valid-key".to_string(), "\0invalid-value".to_string());
-
-        let result = build_metadata(&headers);
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            Error::InvalidHeader(key) => {
-                assert_eq!(key, "valid-key");
-            }
-            _ => panic!("Expected InvalidHeader error"),
-        }
-    }
-
-    #[test]
-    fn test_duration_histogram_boundaries_cover_build_durations() {
-        assert!(
-            DURATION_HISTOGRAM_BOUNDARIES_MS
-                .windows(2)
-                .all(|w| w[0] < w[1])
-        );
-        assert!(DURATION_HISTOGRAM_BOUNDARIES_MS.contains(&10_000.0));
-        assert!(DURATION_HISTOGRAM_BOUNDARIES_MS.contains(&120_000.0));
-        assert!(DURATION_HISTOGRAM_BOUNDARIES_MS.contains(&300_000.0));
-        assert_eq!(DURATION_HISTOGRAM_BOUNDARIES_MS.last(), Some(&3_600_000.0));
-    }
-
-    #[test]
-    fn test_build_resource_default_service_name() {
-        let config = Config {
-            endpoint: "https://example.com".to_string(),
-            protocol: Protocol::Grpc,
-            headers: BTreeMap::new(),
-            timeout: Duration::from_secs(10),
-            interval: Duration::from_secs(15),
-            resource_attributes: BTreeMap::new(),
-            metrics: MetricsConfig::default(),
-        };
-        let resource = build_resource(&config);
-        let attrs: Vec<_> = resource
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        assert!(
-            attrs
-                .iter()
-                .any(|(k, v)| *k == SERVICE_NAME && *v == "turborepo")
-        );
-    }
-
-    #[test]
-    fn test_build_resource_custom_service_name() {
-        let mut resource_attrs = BTreeMap::new();
-        resource_attrs.insert("service.name".to_string(), "my-service".to_string());
-        let config = Config {
-            endpoint: "https://example.com".to_string(),
-            protocol: Protocol::Grpc,
-            headers: BTreeMap::new(),
-            timeout: Duration::from_secs(10),
-            interval: Duration::from_secs(15),
-            resource_attributes: resource_attrs,
-            metrics: MetricsConfig::default(),
-        };
-        let resource = build_resource(&config);
-        let attrs: Vec<_> = resource
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        assert!(
-            attrs
-                .iter()
-                .any(|(k, v)| *k == SERVICE_NAME && *v == "my-service")
-        );
-    }
-
-    #[test]
-    fn test_build_resource_additional_attributes() {
-        let mut resource_attrs = BTreeMap::new();
-        resource_attrs.insert("env".to_string(), "production".to_string());
-        resource_attrs.insert("version".to_string(), "1.0.0".to_string());
-        let config = Config {
-            endpoint: "https://example.com".to_string(),
-            protocol: Protocol::Grpc,
-            headers: BTreeMap::new(),
-            timeout: Duration::from_secs(10),
-            interval: Duration::from_secs(15),
-            resource_attributes: resource_attrs,
-            metrics: MetricsConfig::default(),
-        };
-        let resource = build_resource(&config);
-        let attrs: Vec<_> = resource
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        assert_eq!(attrs.len(), 3);
-        assert!(
-            attrs
-                .iter()
-                .any(|(k, v)| *k == SERVICE_NAME && *v == "turborepo")
-        );
-        assert!(attrs.iter().any(|(k, v)| *k == "env" && *v == "production"));
-        assert!(attrs.iter().any(|(k, v)| *k == "version" && *v == "1.0.0"));
-    }
-
-    #[test]
-    fn test_build_resource_no_duplicate_service_name() {
-        let mut resource_attrs = BTreeMap::new();
-        resource_attrs.insert("service.name".to_string(), "custom".to_string());
-        resource_attrs.insert("env".to_string(), "production".to_string());
-        let config = Config {
-            endpoint: "https://example.com".to_string(),
-            protocol: Protocol::Grpc,
-            headers: BTreeMap::new(),
-            timeout: Duration::from_secs(10),
-            interval: Duration::from_secs(15),
-            resource_attributes: resource_attrs,
-            metrics: MetricsConfig::default(),
-        };
-        let resource = build_resource(&config);
-        let attrs: Vec<_> = resource
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        let service_name_count = attrs.iter().filter(|(k, _)| *k == SERVICE_NAME).count();
-        assert_eq!(service_name_count, 1);
-        assert!(
-            attrs
-                .iter()
-                .any(|(k, v)| *k == SERVICE_NAME && *v == "custom")
-        );
+        handle.shutdown();
     }
 
     fn test_handle(
         metrics: MetricsConfig,
+        resource_attributes: BTreeMap<String, String>,
     ) -> (Handle, opentelemetry_sdk::metrics::InMemoryMetricExporter) {
+        let mut config = base_config("https://example.com", Protocol::Grpc);
+        config.resource_attributes = resource_attributes;
+        config.metrics = metrics;
+        let resource = build_resource(&config);
+
         let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
         let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
-        let provider = SdkMeterProvider::builder().with_reader(reader).build();
+        let provider = SdkMeterProvider::builder()
+            .with_resource(resource)
+            .with_reader(reader)
+            .build();
         let meter = provider.meter("turborepo");
         let instruments = Arc::new(create_instruments(&meter));
         (
@@ -970,34 +883,46 @@ mod tests {
 
     fn completed_run() -> RunCompleted {
         RunCompleted {
-            run_id: "run-1".to_string(),
+            run_id: "run-sentinel-1".to_string(),
             turbo_version: "2.0.0".to_string(),
             duration_ms: 1500,
             attempted_tasks: 3,
             failed_tasks: 1,
-            cached_tasks: 1,
+            cached_tasks: 2,
             exit_code: 1,
             scm_branch: Some("main".to_string()),
-            scm_revision: Some("abc123".to_string()),
+            scm_revision: Some("rev-sentinel-abc123".to_string()),
             tasks: vec![
                 CompletedTask {
-                    task_id: "pkg#build".to_string(),
+                    task_id: "@scope/pkg#build".to_string(),
                     task: "build".to_string(),
-                    package: "pkg".to_string(),
-                    hash: "task-hash".to_string(),
-                    external_inputs_hash: "deps-hash".to_string(),
-                    command: "echo build".to_string(),
+                    package: "@scope/pkg".to_string(),
+                    hash: "build-hash-sentinel".to_string(),
+                    external_inputs_hash: "deps-hash-sentinel".to_string(),
+                    command: "sh -c \"echo \\\"quoted\\\" \\\\ ok\"".to_string(),
                     duration_ms: Some(20),
                     cache_status: CacheOutcome::Hit,
                     cache_source: Some(turborepo_log::CacheSource::Local),
                     exit_code: Some(0),
                 },
                 CompletedTask {
-                    task_id: "pkg#test".to_string(),
+                    task_id: "@scope/pkg#lint".to_string(),
+                    task: "lint".to_string(),
+                    package: "@scope/pkg".to_string(),
+                    hash: "lint-hash-sentinel".to_string(),
+                    external_inputs_hash: "deps-hash-sentinel".to_string(),
+                    command: "eslint .".to_string(),
+                    duration_ms: Some(5),
+                    cache_status: CacheOutcome::Hit,
+                    cache_source: Some(turborepo_log::CacheSource::Remote),
+                    exit_code: None,
+                },
+                CompletedTask {
+                    task_id: "@scope/pkg#test".to_string(),
                     task: "test".to_string(),
-                    package: "pkg".to_string(),
-                    hash: "test-hash".to_string(),
-                    external_inputs_hash: "deps-hash".to_string(),
+                    package: "@scope/pkg".to_string(),
+                    hash: "test-hash-sentinel".to_string(),
+                    external_inputs_hash: "deps-hash-sentinel".to_string(),
                     command: "echo test".to_string(),
                     duration_ms: None,
                     cache_status: CacheOutcome::Miss,
@@ -1008,9 +933,7 @@ mod tests {
         }
     }
 
-    fn kv_map<'a>(
-        attrs: impl Iterator<Item = &'a KeyValue>,
-    ) -> std::collections::BTreeMap<String, String> {
+    fn kv_map<'a>(attrs: impl Iterator<Item = &'a KeyValue>) -> BTreeMap<String, String> {
         attrs
             .map(|kv| (kv.key.as_str().to_string(), kv.value.to_string()))
             .collect()
@@ -1022,8 +945,19 @@ mod tests {
             .collect()
     }
 
+    fn find_metric<'a>(
+        collected: &'a opentelemetry_sdk::metrics::data::ResourceMetrics,
+        name: &str,
+    ) -> &'a opentelemetry_sdk::metrics::data::Metric {
+        collected
+            .scope_metrics()
+            .flat_map(|scope| scope.metrics())
+            .find(|metric| metric.name() == name)
+            .unwrap_or_else(|| panic!("metric {name} was not exported"))
+    }
+
     #[test]
-    fn run_completed_event_records_metrics_without_duplicates() {
+    fn run_completed_event_records_metrics_and_resource_without_duplicates() {
         let metrics = MetricsConfig {
             run_summary: true,
             task_details: true,
@@ -1036,10 +970,19 @@ mod tests {
                 hashes: true,
             },
         };
-        let (handle, exporter) = test_handle(metrics);
+        let resource_attrs = BTreeMap::from([
+            ("env".to_string(), "production".to_string()),
+            ("version".to_string(), "1.0.0".to_string()),
+        ]);
+        let (handle, exporter) = test_handle(metrics, resource_attrs);
         let run = completed_run();
 
-        handle.run_event(&RunEvent::RunCompleted(run.clone()));
+        handle.emit(&LogEvent::new(
+            turborepo_log::Level::Info,
+            turborepo_log::Source::turbo(turborepo_log::Subsystem::Run),
+            "ignored log event",
+        ));
+        handle.run_event(&RunEvent::RunCompleted(run));
         handle.run_event(&RunEvent::CacheLookup {
             hash: "hash".to_string(),
             source: turborepo_log::CacheSource::Local,
@@ -1047,13 +990,23 @@ mod tests {
             duration: 1,
         });
         handle.run_event(&RunEvent::TaskStarted {
-            task: "pkg#build".to_string(),
+            task: "@scope/pkg#build".to_string(),
         });
-        drop(run);
 
         handle.inner.provider.force_flush().unwrap();
         let finished = exporter.get_finished_metrics().unwrap();
         let collected = finished.last().expect("metrics were exported");
+
+        let exported_resource: Vec<_> = collected
+            .resource()
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(exported_resource.len(), 3);
+        assert!(exported_resource.contains(&(SERVICE_NAME, "turborepo".into())));
+        assert!(exported_resource.contains(&("env", "production".into())));
+        assert!(exported_resource.contains(&("version", "1.0.0".into())));
+
         let names = metric_names(collected);
         for expected in [
             "turbo.run.duration_ms",
@@ -1066,41 +1019,38 @@ mod tests {
             assert!(names.contains(&expected.to_string()), "missing {expected}");
         }
 
-        use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
-
-        let find_metric = |name: &str| -> &opentelemetry_sdk::metrics::data::Metric {
-            collected
-                .scope_metrics()
-                .flat_map(|scope| scope.metrics())
-                .find(|metric| metric.name() == name)
-                .unwrap_or_else(|| panic!("metric {name} was not exported"))
-        };
-        let expected_run_attrs: std::collections::BTreeMap<String, String> = [
-            ("turbo.run.id", "run-1"),
+        let expected_run_attrs: BTreeMap<String, String> = [
+            ("turbo.run.id", "run-sentinel-1"),
             ("turbo.run.exit_code", "1"),
             ("turbo.version", "2.0.0"),
             ("turbo.scm.branch", "main"),
-            ("turbo.scm.revision", "abc123"),
+            ("turbo.scm.revision", "rev-sentinel-abc123"),
         ]
         .into_iter()
         .map(|(key, value)| (key.to_string(), value.to_string()))
         .collect();
 
-        let run_duration = find_metric("turbo.run.duration_ms");
+        let run_duration = find_metric(collected, "turbo.run.duration_ms");
         let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = run_duration.data() else {
             panic!("run duration is a histogram");
         };
         let points: Vec<_> = histogram.data_points().collect();
         assert_eq!(points.len(), 1, "one run point");
         assert_eq!(points[0].sum(), 1500.0);
+        let bounds: Vec<f64> = points[0].bounds().collect();
+        assert!(bounds.windows(2).all(|w| w[0] < w[1]));
+        assert!(bounds.contains(&10_000.0));
+        assert!(bounds.contains(&120_000.0));
+        assert!(bounds.contains(&300_000.0));
+        assert_eq!(bounds.last(), Some(&3_600_000.0));
         assert_eq!(kv_map(points[0].attributes()), expected_run_attrs);
 
         for (name, expected) in [
             ("turbo.run.tasks.attempted", 3u64),
             ("turbo.run.tasks.failed", 1),
-            ("turbo.run.tasks.cached", 1),
+            ("turbo.run.tasks.cached", 2),
         ] {
-            let metric = find_metric(name);
+            let metric = find_metric(collected, name);
             let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() else {
                 panic!("{name} is a sum");
             };
@@ -1110,66 +1060,274 @@ mod tests {
             assert_eq!(kv_map(points[0].attributes()), expected_run_attrs);
         }
 
-        let task_duration = find_metric("turbo.task.duration_ms");
+        let task_duration = find_metric(collected, "turbo.task.duration_ms");
         let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = task_duration.data() else {
             panic!("task duration is a histogram");
         };
         let points: Vec<_> = histogram.data_points().collect();
-        assert_eq!(points.len(), 1, "only the executed task has a duration");
-        assert_eq!(points[0].sum(), 20.0);
-        let mut expected_task_attrs = expected_run_attrs.clone();
-        expected_task_attrs.extend([
+        assert_eq!(points.len(), 2, "only tasks with durations emit histograms");
+        let build_duration = points
+            .iter()
+            .find(|p| {
+                kv_map(p.attributes())
+                    .get("turbo.task.name")
+                    .map(String::as_str)
+                    == Some("build")
+            })
+            .expect("build task duration point");
+        assert_eq!(build_duration.sum(), 20.0);
+        let task_bounds: Vec<f64> = build_duration.bounds().collect();
+        assert_eq!(task_bounds, bounds);
+
+        let mut expected_build_attrs = expected_run_attrs.clone();
+        expected_build_attrs.extend([
             ("turbo.task.name".to_string(), "build".to_string()),
-            ("turbo.task.package".to_string(), "pkg".to_string()),
-            ("turbo.task.command".to_string(), "echo build".to_string()),
-            ("turbo.task.id".to_string(), "pkg#build".to_string()),
-            ("turbo.task.hash".to_string(), "task-hash".to_string()),
+            ("turbo.task.package".to_string(), "@scope/pkg".to_string()),
+            (
+                "turbo.task.command".to_string(),
+                "sh -c \"echo \\\"quoted\\\" \\\\ ok\"".to_string(),
+            ),
+            ("turbo.task.id".to_string(), "@scope/pkg#build".to_string()),
+            (
+                "turbo.task.hash".to_string(),
+                "build-hash-sentinel".to_string(),
+            ),
             (
                 "turbo.task.external_inputs_hash".to_string(),
-                "deps-hash".to_string(),
+                "deps-hash-sentinel".to_string(),
             ),
             ("turbo.task.cache_status".to_string(), "hit".to_string()),
             ("turbo.task.cache_source".to_string(), "LOCAL".to_string()),
             ("turbo.task.exit_code".to_string(), "0".to_string()),
         ]);
-        assert_eq!(kv_map(points[0].attributes()), expected_task_attrs);
+        assert_eq!(kv_map(build_duration.attributes()), expected_build_attrs);
 
-        let task_cache = find_metric("turbo.task.cache.events");
+        let task_cache = find_metric(collected, "turbo.task.cache.events");
         let AggregatedMetrics::U64(MetricData::Sum(sum)) = task_cache.data() else {
             panic!("task cache events is a sum");
         };
         let points: Vec<_> = sum.data_points().collect();
-        assert_eq!(points.len(), 2, "one point per task cache status");
-        let hit = points
+        assert_eq!(points.len(), 3, "one point per task cache status");
+
+        let hit_local = points
             .iter()
-            .find(|point| {
-                kv_map(point.attributes()).get("turbo.task.name") == Some(&"build".to_string())
+            .find(|p| {
+                kv_map(p.attributes())
+                    .get("turbo.task.name")
+                    .map(String::as_str)
+                    == Some("build")
             })
-            .expect("hit task point");
-        assert_eq!(hit.value(), 1);
-        assert_eq!(kv_map(hit.attributes()), expected_task_attrs);
+            .expect("local hit task point");
+        assert_eq!(hit_local.value(), 1);
+        assert_eq!(kv_map(hit_local.attributes()), expected_build_attrs);
+
+        let hit_remote = points
+            .iter()
+            .find(|p| {
+                kv_map(p.attributes())
+                    .get("turbo.task.name")
+                    .map(String::as_str)
+                    == Some("lint")
+            })
+            .expect("remote hit task point");
+        assert_eq!(hit_remote.value(), 1);
+        let mut expected_remote_attrs = expected_run_attrs.clone();
+        expected_remote_attrs.extend([
+            ("turbo.task.name".to_string(), "lint".to_string()),
+            ("turbo.task.package".to_string(), "@scope/pkg".to_string()),
+            ("turbo.task.command".to_string(), "eslint .".to_string()),
+            ("turbo.task.id".to_string(), "@scope/pkg#lint".to_string()),
+            (
+                "turbo.task.hash".to_string(),
+                "lint-hash-sentinel".to_string(),
+            ),
+            (
+                "turbo.task.external_inputs_hash".to_string(),
+                "deps-hash-sentinel".to_string(),
+            ),
+            ("turbo.task.cache_status".to_string(), "hit".to_string()),
+            ("turbo.task.cache_source".to_string(), "REMOTE".to_string()),
+        ]);
+        assert_eq!(kv_map(hit_remote.attributes()), expected_remote_attrs);
+
         let miss = points
             .iter()
-            .find(|point| {
-                kv_map(point.attributes()).get("turbo.task.name") == Some(&"test".to_string())
+            .find(|p| {
+                kv_map(p.attributes())
+                    .get("turbo.task.name")
+                    .map(String::as_str)
+                    == Some("test")
             })
             .expect("miss task point");
         assert_eq!(miss.value(), 1);
         let mut expected_miss_attrs = expected_run_attrs;
         expected_miss_attrs.extend([
             ("turbo.task.name".to_string(), "test".to_string()),
-            ("turbo.task.package".to_string(), "pkg".to_string()),
+            ("turbo.task.package".to_string(), "@scope/pkg".to_string()),
             ("turbo.task.command".to_string(), "echo test".to_string()),
-            ("turbo.task.id".to_string(), "pkg#test".to_string()),
-            ("turbo.task.hash".to_string(), "test-hash".to_string()),
+            ("turbo.task.id".to_string(), "@scope/pkg#test".to_string()),
+            (
+                "turbo.task.hash".to_string(),
+                "test-hash-sentinel".to_string(),
+            ),
             (
                 "turbo.task.external_inputs_hash".to_string(),
-                "deps-hash".to_string(),
+                "deps-hash-sentinel".to_string(),
             ),
             ("turbo.task.cache_status".to_string(), "miss".to_string()),
         ]);
         assert_eq!(kv_map(miss.attributes()), expected_miss_attrs);
 
         drop(handle);
+    }
+
+    #[test]
+    fn exported_resource_uses_custom_service_name_without_duplicates() {
+        let resource_attrs = BTreeMap::from([
+            (
+                "service.name".to_string(),
+                "custom-otel-service".to_string(),
+            ),
+            ("env".to_string(), "staging".to_string()),
+        ]);
+        let metrics = MetricsConfig {
+            run_summary: true,
+            task_details: false,
+            run_attributes: RunAttributesConfig::default(),
+            task_attributes: TaskAttributesConfig::default(),
+        };
+        let (handle, exporter) = test_handle(metrics, resource_attrs);
+        handle.run_event(&RunEvent::RunCompleted(completed_run()));
+        handle.inner.provider.force_flush().unwrap();
+
+        let finished = exporter.get_finished_metrics().unwrap();
+        let collected = finished.last().expect("metrics were exported");
+        let attrs: Vec<_> = collected
+            .resource()
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(attrs.len(), 2);
+        assert_eq!(attrs.iter().filter(|(k, _)| *k == SERVICE_NAME).count(), 1);
+        assert!(attrs.contains(&(SERVICE_NAME, "custom-otel-service".into())));
+        assert!(attrs.contains(&("env", "staging".into())));
+    }
+
+    #[test]
+    fn run_completed_respects_metric_toggles_and_cardinality_gates() {
+        let mut run = completed_run();
+        run.scm_branch = None;
+
+        let gated_metrics = MetricsConfig {
+            run_summary: true,
+            task_details: true,
+            run_attributes: RunAttributesConfig {
+                id: false,
+                scm_revision: false,
+            },
+            task_attributes: TaskAttributesConfig {
+                id: false,
+                hashes: false,
+            },
+        };
+        let (handle, exporter) = test_handle(gated_metrics, BTreeMap::new());
+        handle.run_event(&RunEvent::RunCompleted(run.clone()));
+        handle.inner.provider.force_flush().unwrap();
+
+        let finished = exporter.get_finished_metrics().unwrap();
+        let collected = finished.last().expect("metrics were exported");
+        let omitted_keys = [
+            "turbo.run.id",
+            "turbo.scm.branch",
+            "turbo.scm.revision",
+            "turbo.task.id",
+            "turbo.task.hash",
+            "turbo.task.external_inputs_hash",
+        ];
+        let omitted_sentinels = [
+            "run-sentinel-1",
+            "rev-sentinel-abc123",
+            "@scope/pkg#build",
+            "build-hash-sentinel",
+            "deps-hash-sentinel",
+        ];
+
+        for metric in collected.scope_metrics().flat_map(|scope| scope.metrics()) {
+            match metric.data() {
+                AggregatedMetrics::F64(MetricData::Histogram(h)) => {
+                    for point in h.data_points() {
+                        let attrs = kv_map(point.attributes());
+                        for key in omitted_keys {
+                            assert!(
+                                !attrs.contains_key(key),
+                                "unexpected key {key} on {}",
+                                metric.name()
+                            );
+                        }
+                        for sentinel in omitted_sentinels {
+                            assert!(
+                                !attrs.values().any(|v| v.contains(sentinel)),
+                                "gated sentinel {sentinel} leaked on {}",
+                                metric.name()
+                            );
+                        }
+                    }
+                }
+                AggregatedMetrics::U64(MetricData::Sum(s)) => {
+                    for point in s.data_points() {
+                        let attrs = kv_map(point.attributes());
+                        for key in omitted_keys {
+                            assert!(
+                                !attrs.contains_key(key),
+                                "unexpected key {key} on {}",
+                                metric.name()
+                            );
+                        }
+                        for sentinel in omitted_sentinels {
+                            assert!(
+                                !attrs.values().any(|v| v.contains(sentinel)),
+                                "gated sentinel {sentinel} leaked on {}",
+                                metric.name()
+                            );
+                        }
+                    }
+                }
+                other => panic!("unexpected aggregation on {}: {other:?}", metric.name()),
+            }
+        }
+
+        let (tasks_only_handle, tasks_only_exporter) = test_handle(
+            MetricsConfig {
+                run_summary: false,
+                task_details: true,
+                ..MetricsConfig::default()
+            },
+            BTreeMap::new(),
+        );
+        tasks_only_handle.run_event(&RunEvent::RunCompleted(run.clone()));
+        tasks_only_handle.inner.provider.force_flush().unwrap();
+        let tasks_only_finished = tasks_only_exporter.get_finished_metrics().unwrap();
+        let tasks_only_names = metric_names(tasks_only_finished.last().unwrap());
+        assert!(
+            tasks_only_names
+                .iter()
+                .all(|n| n.starts_with("turbo.task."))
+        );
+        assert_eq!(tasks_only_names.len(), 2);
+
+        let (run_only_handle, run_only_exporter) = test_handle(
+            MetricsConfig {
+                run_summary: true,
+                task_details: false,
+                ..MetricsConfig::default()
+            },
+            BTreeMap::new(),
+        );
+        run_only_handle.run_event(&RunEvent::RunCompleted(run));
+        run_only_handle.inner.provider.force_flush().unwrap();
+        let run_only_finished = run_only_exporter.get_finished_metrics().unwrap();
+        let run_only_names = metric_names(run_only_finished.last().unwrap());
+        assert!(run_only_names.iter().all(|n| n.starts_with("turbo.run.")));
+        assert_eq!(run_only_names.len(), 4);
     }
 }

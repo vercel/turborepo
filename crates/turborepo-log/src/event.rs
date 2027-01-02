@@ -792,14 +792,11 @@ mod tests {
         let s = SanitizedString::from("with\nnewline");
         assert_eq!(s.as_str(), "withnewline");
 
+        let s = SanitizedString::from("a\x1b[5`b\x1b[0{c\x1b[0|d\x7Fe");
+        assert_eq!(s.as_str(), "abcde");
+
         let s = SanitizedString::from("clean string");
         assert_eq!(s.as_str(), "clean string");
-    }
-
-    #[test]
-    fn sanitized_string_from_trusted_preserves_content() {
-        let raw = SanitizedString::from_trusted("\x1b[31mred\x1b[0m".to_string());
-        assert!(raw.as_str().contains("\x1b[31m"));
     }
 
     #[test]
@@ -905,25 +902,13 @@ mod tests {
     }
 
     #[test]
-    fn value_list_holds_only_scalars() {
-        let list = Value::from(vec!["a", "b"]);
-        match list {
-            Value::List(items) => {
-                assert_eq!(items.len(), 2);
-                assert!(matches!(&items[0], Scalar::String(s) if s == "a"));
-            }
-            _ => panic!("expected List"),
-        }
-    }
-
-    #[test]
     fn message_preserves_ansi_strips_nul() {
         let event = LogEvent::new(
             Level::Warn,
             Source::turbo(Subsystem::Cache),
             "hello\x1b[31mworld\x00".to_string(),
         );
-        assert_eq!(event.message, "hello\x1b[31mworld");
+        assert_eq!(event.message(), "hello\x1b[31mworld");
     }
 
     #[test]
@@ -933,7 +918,7 @@ mod tests {
             Source::turbo(Subsystem::Cache),
             "before\x1b[2J\x1b[H\x1b[?25lafter".to_string(),
         );
-        assert_eq!(event.message, "beforeafter");
+        assert_eq!(event.message(), "beforeafter");
     }
 
     #[test]
@@ -943,7 +928,7 @@ mod tests {
             Source::turbo(Subsystem::Run),
             "before\x1b]0;spoofed title\x07after".to_string(),
         );
-        assert_eq!(event.message, "beforeafter");
+        assert_eq!(event.message(), "beforeafter");
     }
 
     #[test]
@@ -951,9 +936,9 @@ mod tests {
         let event = LogEvent::new(
             Level::Info,
             Source::turbo(Subsystem::Run),
-            "a\x1b7b\x1bcc\x00d\x7Fe\r\nf".to_string(),
+            "a\x1b7b\x1bcc\x00d\x7Fe\r\nf\x1b[5`g\x1b[0{h\x1b[0|i".to_string(),
         );
-        assert_eq!(event.message, "abcde\nf");
+        assert_eq!(event.message(), "abcde\nfghi");
     }
 
     #[test]
@@ -963,7 +948,7 @@ mod tests {
             Source::turbo(Subsystem::Summary),
             "\x1b[1m\x1b[38;2;1;2;3mhello\x1b[0m world".to_string(),
         );
-        assert_eq!(event.message, "\x1b[1m\x1b[38;2;1;2;3mhello\x1b[0m world");
+        assert_eq!(event.message(), "\x1b[1m\x1b[38;2;1;2;3mhello\x1b[0m world");
     }
 
     #[test]
@@ -973,7 +958,7 @@ mod tests {
             Source::turbo(Subsystem::Run),
             "before\x1b[?25m\x1b[>4;2mafter".to_string(),
         );
-        assert_eq!(event.message, "beforeafter");
+        assert_eq!(event.message(), "beforeafter");
     }
 
     #[test]
@@ -983,90 +968,46 @@ mod tests {
             Source::turbo(Subsystem::Cache),
             "line 1\nline 2".to_string(),
         );
-        assert_eq!(event.message, "line 1\nline 2");
+        assert_eq!(event.message(), "line 1\nline 2");
     }
 
     #[test]
-    fn serialization_omits_empty_fields() {
-        let event = LogEvent::new(Level::Warn, Source::turbo(Subsystem::Cache), "msg");
-        let json = serde_json::to_string(&event).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+    fn serialization_wire_shape_preserves_source_escaping_timestamp_and_redaction() {
+        let ts = SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(1_710_345_600_000);
+        let empty = LogEvent::with_timestamp(
+            Level::Warn,
+            Source::turbo(Subsystem::Cache),
+            "msg \"quoted\" \\ line1\nline2",
+            ts,
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&empty).unwrap()).unwrap();
+        assert_eq!(parsed["level"], "WARN");
+        assert_eq!(parsed["source"], serde_json::json!({ "Turbo": "cache" }));
+        assert_eq!(parsed["timestamp"], 1_710_345_600_000u64);
+        assert_eq!(parsed["message"], "msg \"quoted\" \\ line1\nline2");
         assert!(parsed.get("fields").is_none());
-    }
 
-    #[test]
-    fn serialization_fields_as_map() {
-        let mut event = LogEvent::new(Level::Error, Source::task("web#build"), "failed");
-        event.fields.push(("code", Value::from(137i64)));
-        event.fields.push(("signal", Value::from("SIGKILL")));
-        let json = serde_json::to_string(&event).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let mut with_fields =
+            LogEvent::with_timestamp(Level::Error, Source::task("@scope/web#build"), "failed", ts);
+        with_fields.push_field("code", Value::from(137i64));
+        with_fields.push_field("signal", Value::from("SIGKILL"));
+        with_fields.push_field("token", Value::Redacted);
+        with_fields.push_field(
+            "items",
+            Value::List(vec![Scalar::from("a"), Scalar::Redacted]),
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&with_fields).unwrap()).unwrap();
+        assert_eq!(parsed["level"], "ERROR");
+        assert_eq!(
+            parsed["source"],
+            serde_json::json!({ "Task": "@scope/web#build" })
+        );
         assert_eq!(parsed["fields"]["code"], 137);
         assert_eq!(parsed["fields"]["signal"], "SIGKILL");
-    }
-
-    #[test]
-    fn serialization_redacted_field_is_null() {
-        let mut event = LogEvent::new(Level::Info, Source::turbo(Subsystem::Cache), "token used");
-        event.fields.push(("token", Value::Redacted));
-        let json = serde_json::to_string(&event).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert!(parsed["fields"]["token"].is_null());
-    }
-
-    #[test]
-    fn serialization_timestamp_is_epoch_millis() {
-        let event = LogEvent::new(Level::Info, Source::turbo(Subsystem::Cache), "msg");
-        let json = serde_json::to_string(&event).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert!(parsed["timestamp"].is_u64());
-    }
-
-    #[test]
-    fn serialization_level_is_uppercase() {
-        let event = LogEvent::new(Level::Warn, Source::turbo(Subsystem::Cache), "msg");
-        let json = serde_json::to_string(&event).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed["level"], "WARN");
-    }
-
-    #[test]
-    fn with_timestamp_uses_provided_time() {
-        let ts = SystemTime::UNIX_EPOCH;
-        let event =
-            LogEvent::with_timestamp(Level::Info, Source::turbo(Subsystem::Cache), "msg", ts);
-        assert_eq!(event.timestamp, ts);
-    }
-
-    #[test]
-    fn strip_control_chars_fast_path() {
-        let input = "no control chars here";
-        assert!(matches!(
-            strip_control_chars(input, false),
-            Cow::Borrowed(_)
-        ));
-    }
-
-    #[test]
-    fn strip_control_chars_preserves_newlines_when_requested() {
-        assert_eq!(strip_control_chars("a\nb", true).as_ref(), "a\nb");
-        assert_eq!(strip_control_chars("a\nb", false).as_ref(), "ab");
-    }
-
-    #[test]
-    fn strip_c1_csi_consumes_parameter_bytes() {
-        assert_eq!(
-            strip_control_chars("\u{9b}31mred\u{9b}0m", false).as_ref(),
-            "red"
-        );
-    }
-
-    #[test]
-    fn strip_c1_csi_clear_screen() {
-        assert_eq!(
-            strip_control_chars("before\u{9b}2Jafter", false).as_ref(),
-            "beforeafter"
-        );
+        assert_eq!(parsed["fields"]["items"], serde_json::json!(["a", null]));
     }
 
     #[test]
@@ -1085,7 +1026,7 @@ mod tests {
             Source::turbo(Subsystem::Cache),
             "\u{9b}2Jred\u{9b}0m text",
         );
-        assert_eq!(event.message, "red text");
+        assert_eq!(event.message(), "red text");
     }
 
     #[test]
@@ -1093,46 +1034,6 @@ mod tests {
         assert_eq!(
             Value::from("\u{9b}31mred\u{9b}0m"),
             Value::String("red".into())
-        );
-    }
-
-    #[test]
-    fn strip_csi_with_backtick_terminator() {
-        assert_eq!(
-            strip_control_chars("before\x1b[5`after", true).as_ref(),
-            "beforeafter"
-        );
-    }
-
-    #[test]
-    fn strip_csi_with_curly_brace_terminator() {
-        assert_eq!(
-            strip_control_chars("before\x1b[0{after", true).as_ref(),
-            "beforeafter"
-        );
-    }
-
-    #[test]
-    fn strip_csi_with_pipe_terminator() {
-        assert_eq!(
-            strip_control_chars("before\x1b[0|after", true).as_ref(),
-            "beforeafter"
-        );
-    }
-
-    #[test]
-    fn strip_fp_escape_cursor_save() {
-        assert_eq!(
-            strip_control_chars("before\x1b7after", true).as_ref(),
-            "beforeafter"
-        );
-    }
-
-    #[test]
-    fn strip_fs_escape_ris() {
-        assert_eq!(
-            strip_control_chars("before\x1bcafter", true).as_ref(),
-            "beforeafter"
         );
     }
 
@@ -1156,14 +1057,6 @@ mod tests {
         assert_eq!(event.fields().len(), 1);
         assert_eq!(event.fields()[0].0, "key");
         assert_eq!(event.timestamp(), ts);
-    }
-
-    #[test]
-    fn strip_del_character() {
-        assert_eq!(
-            strip_control_chars("hello\x7Fworld", true).as_ref(),
-            "helloworld"
-        );
     }
 
     #[test]

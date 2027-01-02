@@ -91,21 +91,41 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(error, crate::Error::ProtectedGrpcCredential));
+        assert!(!error.to_string().contains("synthetic-otel-sentinel"));
     }
 
     #[tokio::test]
     async fn exporter_checks_actual_destination_and_preserves_generic_credentials() {
         let server = httpmock::MockServer::start_async().await;
-        let received = server
+        let any_metrics = server
             .mock_async(|when, then| {
-                when.header("authorization", "Bearer synthetic-otel-sentinel");
+                when.path("/v1/metrics");
+                then.status(500);
+            })
+            .await;
+        let unauth_with_header = server
+            .mock_async(|when, then| {
+                when.path("/unauth").header_exists("authorization");
+                then.status(500);
+            })
+            .await;
+        let unauth_ok = server
+            .mock_async(|when, then| {
+                when.path("/unauth");
                 then.status(200);
             })
             .await;
-        let request = || {
+        let error_endpoint = server
+            .mock_async(|when, then| {
+                when.path("/v1/fail")
+                    .header("authorization", "Bearer synthetic-otel-sentinel");
+                then.status(401);
+            })
+            .await;
+        let request = |path: &str| {
             Request::builder()
                 .method("POST")
-                .uri(server.url("/v1/metrics"))
+                .uri(server.url(path))
                 .body(Bytes::new())
                 .unwrap()
         };
@@ -114,7 +134,11 @@ mod tests {
             std::time::Duration::from_secs(10),
         )
         .unwrap();
-        let refused = protected.send_bytes(request()).await.unwrap_err();
+        assert!(!format!("{protected:?}").contains("synthetic-otel-sentinel"));
+        let refused = protected
+            .send_bytes(request("/v1/metrics"))
+            .await
+            .unwrap_err();
         assert!(
             matches!(
                 refused.downcast_ref::<turborepo_api_client::Error>(),
@@ -122,14 +146,36 @@ mod tests {
             ),
             "the destination rule refuses the request before a transport sees it: {refused}"
         );
-        received.assert_calls_async(0).await;
+        assert!(!refused.to_string().contains("synthetic-otel-sentinel"));
+        any_metrics.assert_calls_async(0).await;
+        any_metrics.delete_async().await;
+
+        let received = server
+            .mock_async(|when, then| {
+                when.path("/v1/metrics")
+                    .header("authorization", "Bearer synthetic-otel-sentinel");
+                then.status(200);
+            })
+            .await;
         let generic = CredentialHttpClient::new(
             Some(Credential::generic("synthetic-otel-sentinel".into())),
             std::time::Duration::from_secs(10),
         )
         .unwrap();
-        assert!(generic.send_bytes(request()).await.is_ok());
+        assert!(!format!("{generic:?}").contains("synthetic-otel-sentinel"));
+        assert!(generic.send_bytes(request("/v1/metrics")).await.is_ok());
         received.assert_calls_async(1).await;
+
+        let status_err = generic.send_bytes(request("/v1/fail")).await.unwrap_err();
+        assert!(!status_err.to_string().contains("synthetic-otel-sentinel"));
+        assert!(!format!("{status_err:?}").contains("synthetic-otel-sentinel"));
+        error_endpoint.assert_calls_async(1).await;
+
+        let unauthenticated =
+            CredentialHttpClient::new(None, std::time::Duration::from_secs(10)).unwrap();
+        assert!(unauthenticated.send_bytes(request("/unauth")).await.is_ok());
+        unauth_with_header.assert_calls_async(0).await;
+        unauth_ok.assert_calls_async(1).await;
     }
 
     #[tokio::test]

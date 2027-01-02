@@ -473,117 +473,223 @@ impl<A: Write, B: Write> Write for TeeWriter<A, B> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{sync::Arc, time::Duration};
 
     use super::*;
-    use crate::{Source, Subsystem};
+    use crate::{Logger, Source, Subsystem};
 
     #[test]
-    fn entry_from_log_event() {
-        let event = LogEvent::new(Level::Warn, Source::turbo(Subsystem::Cache), "cache miss");
-        let entry = StructuredLogEntry::from_log_event(&event);
-        assert_eq!(entry.source, "turbo");
-        assert_eq!(entry.level, "warn");
-        assert_eq!(entry.text, "cache miss");
-        assert!(entry.timestamp > 0);
+    fn emits_spec_log_and_task_records_to_file_and_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("structured.json");
+        let term_output = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+
+        let sink = StructuredLogSink::builder()
+            .file_path(&path)
+            .terminal(true)
+            .build_with_writer(VecWriter(term_output.clone()))
+            .unwrap();
+
+        let initial: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(initial, serde_json::json!([]));
+
+        let ts0 = SystemTime::UNIX_EPOCH + Duration::from_millis(1_710_345_600_000);
+        let ts1 = SystemTime::UNIX_EPOCH + Duration::from_millis(1_710_345_600_001);
+        let ts2 = SystemTime::UNIX_EPOCH + Duration::from_millis(1_710_345_600_002);
+        sink.emit(&LogEvent::with_timestamp(
+            Level::Info,
+            Source::turbo(Subsystem::Run),
+            "starting run",
+            ts0,
+        ));
+        sink.emit(&LogEvent::with_timestamp(
+            Level::Warn,
+            Source::turbo(Subsystem::Cache),
+            "cache miss",
+            ts1,
+        ));
+        sink.emit(&LogEvent::with_timestamp(
+            Level::Error,
+            Source::turbo(Subsystem::Scm),
+            "scm failure",
+            ts2,
+        ));
+        sink.flush();
+
+        let mid_file: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(mid_file.as_array().unwrap().len(), 3);
+
+        sink.task_output(
+            "@scope/web#build",
+            OutputChannel::Stdout,
+            b"\x1b[32mbuilt ok\x1b[0m\n",
+        );
+
+        let mut primary = Vec::new();
+        {
+            let mut tee = TeeWriter::new(
+                &mut primary,
+                sink.task_writer("api#test", OutputChannel::Stderr),
+            );
+            tee.write_all(b"\x1b[31mFAIL: test_foo\x1b[0m\n").unwrap();
+            tee.flush().unwrap();
+        }
+        assert_eq!(primary, b"\x1b[31mFAIL: test_foo\x1b[0m\n");
+        sink.flush();
+
+        let file_entries: Vec<serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let term_text = String::from_utf8(term_output.lock().unwrap().clone()).unwrap();
+        let term_entries: Vec<serde_json::Value> = term_text
+            .trim()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+
+        assert_eq!(file_entries, term_entries);
+        assert_eq!(file_entries.len(), 5);
+        for entry in &file_entries {
+            let obj = entry.as_object().unwrap();
+            assert_eq!(obj.len(), 4, "expected 4-key spec shape: {entry}");
+            assert!(obj["timestamp"].as_u64().unwrap() > 0);
+        }
+
+        assert_eq!(
+            file_entries[0],
+            serde_json::json!({
+                "source": "turbo",
+                "level": "info",
+                "timestamp": 1_710_345_600_000u64,
+                "text": "starting run",
+            })
+        );
+        assert_eq!(
+            file_entries[1],
+            serde_json::json!({
+                "source": "turbo",
+                "level": "warn",
+                "timestamp": 1_710_345_600_001u64,
+                "text": "cache miss",
+            })
+        );
+        assert_eq!(
+            file_entries[2],
+            serde_json::json!({
+                "source": "turbo",
+                "level": "error",
+                "timestamp": 1_710_345_600_002u64,
+                "text": "scm failure",
+            })
+        );
+
+        assert_eq!(file_entries[3]["source"], "@scope/web#build");
+        assert_eq!(file_entries[3]["level"], "stdout");
+        assert_eq!(file_entries[3]["text"], "built ok");
+
+        assert_eq!(file_entries[4]["source"], "api#test");
+        assert_eq!(file_entries[4]["level"], "stderr");
+        assert_eq!(file_entries[4]["text"], "FAIL: test_foo");
     }
 
     #[test]
-    fn entry_from_task_output_stdout() {
-        let entry = StructuredLogEntry::from_task_output(
+    fn escapes_json_strips_ansi_and_omits_log_fields_in_emitted_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("escaped.json");
+        let term_output = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+
+        let sink = Arc::new(
+            StructuredLogSink::builder()
+                .file_path(&path)
+                .terminal(true)
+                .build_with_writer(VecWriter(term_output.clone()))
+                .unwrap(),
+        );
+        let logger = Arc::new(Logger::new(vec![Box::new(Arc::clone(&sink))]));
+
+        logger
+            .handle(Source::turbo(Subsystem::Cache))
+            .warn("\x1b[32m\"quoted\" \\ path\x1b[0m\nline\x1b]0;title\x07\u{9b}2J\x7F2")
+            .field("api_key", "synthetic-structured-secret")
+            .field_redacted("token")
+            .emit();
+        sink.task_output(
+            "@scope/web#build",
+            OutputChannel::Stdout,
+            b"\x1b[32m\"raw\" \\ \xff\xfe\x1b[0m\n",
+        );
+        sink.flush();
+
+        let raw_file = std::fs::read_to_string(&path).unwrap();
+        let raw_term = String::from_utf8(term_output.lock().unwrap().clone()).unwrap();
+        for raw in [&raw_file, &raw_term] {
+            assert!(!raw.contains("synthetic-structured-secret"));
+            assert!(!raw.contains("api_key"));
+            assert!(!raw.contains('\x1b'));
+        }
+
+        let entries: Vec<serde_json::Value> = serde_json::from_str(&raw_file).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["source"], "turbo");
+        assert_eq!(entries[0]["level"], "warn");
+        assert_eq!(entries[0]["text"], "\"quoted\" \\ path\nline2");
+
+        assert_eq!(entries[1]["source"], "@scope/web#build");
+        assert_eq!(entries[1]["level"], "stdout");
+        assert_eq!(entries[1]["text"], "\"raw\" \\ \u{FFFD}\u{FFFD}");
+    }
+
+    #[test]
+    fn task_output_splits_lines_and_skips_empty_chunks() {
+        let output = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let sink = StructuredLogSink::builder()
+            .terminal(true)
+            .build_with_writer(VecWriter(output.clone()))
+            .unwrap();
+
+        sink.task_output("web#build", OutputChannel::Stdout, b"");
+        sink.task_output("web#build", OutputChannel::Stdout, b"\n");
+        sink.task_output(
             "web#build",
             OutputChannel::Stdout,
-            "built".into(),
+            b"line one\n\nline two\n",
         );
-        assert_eq!(entry.source, "web#build");
-        assert_eq!(entry.level, "stdout");
-        assert_eq!(entry.text, "built");
+        sink.flush();
+
+        let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        let lines: Vec<serde_json::Value> = text
+            .trim()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["text"], "line one");
+        assert_eq!(lines[1]["text"], "line two");
     }
 
     #[test]
-    fn entry_from_task_output_stderr() {
-        let entry = StructuredLogEntry::from_task_output(
-            "api#lint",
-            OutputChannel::Stderr,
-            "warning".into(),
-        );
-        assert_eq!(entry.source, "api#lint");
-        assert_eq!(entry.level, "stderr");
-    }
-
-    #[test]
-    fn entry_serializes_to_spec_shape() {
-        let entry = StructuredLogEntry {
-            source: "turbo".into(),
-            level: "info".into(),
-            timestamp: 1710345600000,
-            text: "hello".into(),
-        };
-        let json = serde_json::to_value(&entry).unwrap();
-        assert_eq!(json["source"], "turbo");
-        assert_eq!(json["level"], "info");
-        assert_eq!(json["timestamp"], 1710345600000u64);
-        assert_eq!(json["text"], "hello");
-        assert_eq!(json.as_object().unwrap().len(), 4);
-    }
-
-    #[test]
-    fn json_array_file_is_always_valid() {
+    fn file_sink_creates_parents_and_truncates_existing_file() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("test.json");
+        let nested = dir.path().join("nested").join("dir").join("test.json");
+        let _sink = StructuredLogSink::builder()
+            .file_path(&nested)
+            .build()
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&nested).unwrap(), "[\n]\n");
 
-        let mut file = JsonArrayFile::create(&path).unwrap();
-
-        let content = std::fs::read_to_string(&path).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&content).unwrap();
-        assert!(parsed.is_array());
-        assert_eq!(parsed.as_array().unwrap().len(), 0);
-
-        file.write_batch(&[
-            r#"{"source":"turbo","level":"info","timestamp":1,"text":"first"}"#.to_string(),
-        ])
-        .unwrap();
-        let content = std::fs::read_to_string(&path).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&content).unwrap();
-        assert_eq!(parsed.as_array().unwrap().len(), 1);
-
-        file.write_batch(&[
-            r#"{"source":"web#build","level":"stdout","timestamp":2,"text":"second"}"#.to_string(),
-            r#"{"source":"web#build","level":"stdout","timestamp":3,"text":"third"}"#.to_string(),
-        ])
-        .unwrap();
-        let content = std::fs::read_to_string(&path).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&content).unwrap();
-        let arr = parsed.as_array().unwrap();
-        assert_eq!(arr.len(), 3);
-        assert_eq!(arr[0]["text"], "first");
-        assert_eq!(arr[1]["text"], "second");
-        assert_eq!(arr[2]["text"], "third");
-    }
-
-    #[test]
-    fn json_array_file_creates_parent_dirs() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("nested").join("dir").join("test.json");
-        let _file = JsonArrayFile::create(&path).unwrap();
-        assert!(path.exists());
-    }
-
-    #[test]
-    fn json_array_file_truncates_existing_regular_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("existing.json");
-        std::fs::write(&path, r#"[{"stale":true}]"#).unwrap();
-
-        let _file = JsonArrayFile::create(&path).unwrap();
-
-        let content = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(content, "[\n]\n");
+        let existing = dir.path().join("existing.json");
+        std::fs::write(&existing, r#"[{"stale":true}]"#).unwrap();
+        let _sink = StructuredLogSink::builder()
+            .file_path(&existing)
+            .build()
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "[\n]\n");
     }
 
     #[cfg(any(unix, windows))]
     #[test]
-    fn json_array_file_rejects_symlinks() {
+    fn file_sink_rejects_symlinks() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("real.json");
         std::fs::write(&target, "do not overwrite").unwrap();
@@ -593,9 +699,11 @@ mod tests {
         #[cfg(windows)]
         std::os::windows::fs::symlink_file(&target, &link).unwrap();
 
-        let result = JsonArrayFile::create(&link);
-        assert!(result.is_err());
-        let err = result.unwrap_err();
+        let err = StructuredLogSink::builder()
+            .file_path(&link)
+            .build()
+            .err()
+            .expect("symlink must be rejected");
         assert!(err.to_string().contains("symlink"));
         assert_eq!(
             std::fs::read_to_string(&target).unwrap(),
@@ -605,7 +713,7 @@ mod tests {
 
     #[cfg(any(unix, windows))]
     #[test]
-    fn json_array_file_rejects_dangling_symlinks() {
+    fn file_sink_rejects_dangling_symlinks() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("missing.json");
         let link = dir.path().join("link.json");
@@ -614,10 +722,11 @@ mod tests {
         #[cfg(windows)]
         std::os::windows::fs::symlink_file(&target, &link).unwrap();
 
-        let result = JsonArrayFile::create(&link);
-
-        assert!(result.is_err());
-        let err = result.unwrap_err();
+        let err = StructuredLogSink::builder()
+            .file_path(&link)
+            .build()
+            .err()
+            .expect("dangling symlink must be rejected");
         assert!(err.to_string().contains("symlink"));
         assert!(!target.exists());
         assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
@@ -625,165 +734,16 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn json_array_file_permissions_owner_only() {
+    fn file_sink_permissions_owner_only() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("secure.json");
-        let _file = JsonArrayFile::create(&path).unwrap();
+        let _sink = StructuredLogSink::builder()
+            .file_path(&path)
+            .build()
+            .unwrap();
         let perms = std::fs::metadata(&path).unwrap().permissions();
         assert_eq!(perms.mode() & 0o777, 0o600);
-    }
-
-    #[test]
-    fn ndjson_terminal_output() {
-        let output = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-        let sink = StructuredLogSink::builder()
-            .terminal(true)
-            .build_with_writer(VecWriter(output.clone()))
-            .unwrap();
-
-        sink.emit(&LogEvent::new(
-            Level::Info,
-            Source::turbo(Subsystem::Run),
-            "starting",
-        ));
-        sink.emit(&LogEvent::new(
-            Level::Warn,
-            Source::turbo(Subsystem::Cache),
-            "miss",
-        ));
-        sink.flush();
-
-        let bytes = output.lock().unwrap().clone();
-        let text = String::from_utf8(bytes).unwrap();
-        let lines: Vec<&str> = text.trim().lines().collect();
-        assert_eq!(lines.len(), 2);
-        for line in &lines {
-            let parsed: serde_json::Value = serde_json::from_str(line).unwrap();
-            assert!(parsed["source"].is_string());
-            assert!(parsed["timestamp"].is_u64());
-        }
-    }
-
-    #[test]
-    fn task_output_strips_ansi() {
-        let output = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-        let sink = StructuredLogSink::builder()
-            .terminal(true)
-            .build_with_writer(VecWriter(output.clone()))
-            .unwrap();
-
-        sink.task_output(
-            "web#build",
-            OutputChannel::Stdout,
-            b"\x1b[32mSuccess\x1b[0m\n",
-        );
-        sink.flush();
-
-        let bytes = output.lock().unwrap().clone();
-        let text = String::from_utf8(bytes).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
-        assert_eq!(parsed["text"], "Success");
-        assert_eq!(parsed["source"], "web#build");
-        assert_eq!(parsed["level"], "stdout");
-    }
-
-    #[test]
-    fn task_output_skips_empty() {
-        let output = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-        let sink = StructuredLogSink::builder()
-            .terminal(true)
-            .build_with_writer(VecWriter(output.clone()))
-            .unwrap();
-
-        sink.task_output("web#build", OutputChannel::Stdout, b"");
-        sink.task_output("web#build", OutputChannel::Stdout, b"\n");
-        sink.flush();
-
-        let bytes = output.lock().unwrap().clone();
-        assert!(bytes.is_empty());
-    }
-
-    #[test]
-    fn task_output_splits_lines() {
-        let output = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-        let sink = StructuredLogSink::builder()
-            .terminal(true)
-            .build_with_writer(VecWriter(output.clone()))
-            .unwrap();
-
-        sink.task_output("web#build", OutputChannel::Stdout, b"line one\nline two\n");
-        sink.flush();
-
-        let bytes = output.lock().unwrap().clone();
-        let text = String::from_utf8(bytes).unwrap();
-        let lines: Vec<&str> = text.trim().lines().collect();
-        assert_eq!(lines.len(), 2);
-        let p1: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
-        let p2: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
-        assert_eq!(p1["text"], "line one");
-        assert_eq!(p2["text"], "line two");
-    }
-
-    #[test]
-    fn tee_writer_duplicates_output() {
-        let mut a = Vec::new();
-        let mut b = Vec::new();
-        {
-            let mut tee = TeeWriter::new(&mut a, &mut b);
-            tee.write_all(b"hello").unwrap();
-        }
-        assert_eq!(a, b"hello");
-        assert_eq!(b, b"hello");
-    }
-
-    #[test]
-    fn combined_file_and_terminal() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("combined.json");
-        let term_output = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-
-        let sink = StructuredLogSink::builder()
-            .file_path(&path)
-            .terminal(true)
-            .build_with_writer(VecWriter(term_output.clone()))
-            .unwrap();
-
-        sink.emit(&LogEvent::new(
-            Level::Info,
-            Source::turbo(Subsystem::Run),
-            "msg",
-        ));
-        sink.task_output("web#build", OutputChannel::Stdout, b"output\n");
-        sink.flush();
-
-        let file_content = std::fs::read_to_string(&path).unwrap();
-        let file_parsed: serde_json::Value = serde_json::from_str(&file_content).unwrap();
-        assert_eq!(file_parsed.as_array().unwrap().len(), 2);
-
-        let term_bytes = term_output.lock().unwrap().clone();
-        let term_text = String::from_utf8(term_bytes).unwrap();
-        assert_eq!(term_text.trim().lines().count(), 2);
-    }
-
-    #[test]
-    fn structured_task_writer_works() {
-        let term_output = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-        let sink = StructuredLogSink::builder()
-            .terminal(true)
-            .build_with_writer(VecWriter(term_output.clone()))
-            .unwrap();
-
-        let mut writer = sink.task_writer("api#test", OutputChannel::Stderr);
-        writer.write_all(b"FAIL: test_foo\n").unwrap();
-        sink.flush();
-
-        let bytes = term_output.lock().unwrap().clone();
-        let text = String::from_utf8(bytes).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
-        assert_eq!(parsed["source"], "api#test");
-        assert_eq!(parsed["level"], "stderr");
-        assert_eq!(parsed["text"], "FAIL: test_foo");
     }
 
     /// Helper writer that appends to a shared Vec.
