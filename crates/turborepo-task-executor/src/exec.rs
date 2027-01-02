@@ -408,8 +408,17 @@ impl TaskExecutor {
 
         let mut cargo_filter_fallback_reason = None;
         if let Some(filter) = &self.cargo_test_execution_filter {
-            match crate::cargo_test::prepare_filtered_execution(&cmd, filter, &self.task_id).await {
-                Ok(prepared) => {
+            match crate::cargo_test::prepare_filtered_execution(
+                &cmd,
+                filter,
+                &self.manager,
+                self.managed_environment.as_ref(),
+                &self.task_id,
+                &self.task_id_for_display,
+            )
+            .await?
+            {
+                crate::cargo_test::PrepareOutcome::Ready(prepared) => {
                     let step_outcome = {
                         let shared_handle = Mutex::new(&mut *task_handle);
                         let writer = SharedTaskWriter(&shared_handle);
@@ -424,7 +433,7 @@ impl TaskExecutor {
                             handle.offer_stdin(stdin)
                         };
                         let result = crate::cargo_test::execute_filtered(
-                            prepared,
+                            *prepared,
                             &cmd,
                             filter,
                             &self.manager,
@@ -452,8 +461,8 @@ impl TaskExecutor {
                             }
                             Ok(ExecOutcome::Success(SuccessOutcome::Run))
                         }
-                        crate::cargo_test::StepOutcome::Canceled => {
-                            Ok(ExecOutcome::Canceled(CancelReason::Shutdown))
+                        crate::cargo_test::StepOutcome::Canceled(reason) => {
+                            Ok(ExecOutcome::Canceled(reason))
                         }
                         crate::cargo_test::StepOutcome::SpawnError(e) => {
                             task_handle.emit(turborepo_log::LogEvent::new(
@@ -482,8 +491,11 @@ impl TaskExecutor {
                         )),
                     };
                 }
-                Err(reason) => {
+                crate::cargo_test::PrepareOutcome::Fallback(reason) => {
                     cargo_filter_fallback_reason = Some(reason);
+                }
+                crate::cargo_test::PrepareOutcome::Canceled(reason) => {
+                    return Ok(ExecOutcome::Canceled(reason));
                 }
             }
         }

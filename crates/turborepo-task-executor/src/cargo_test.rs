@@ -25,7 +25,7 @@ use turborepo_process::{ChildExit, ChildStdin, Command, ProcessManager};
 use turborepo_task_id::TaskId;
 use turborepo_types::{CargoTestExecutionFilter, CargoTestPackageSelection};
 
-use crate::exec::{InternalError, emit_output_wait_status, wait_for_output};
+use crate::exec::{CancelReason, InternalError, emit_output_wait_status, wait_for_output};
 
 const STOP_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -320,23 +320,38 @@ pub(crate) struct PreparedCargoTestFilter {
     ids_by_name: HashMap<String, Vec<String>>,
 }
 
+/// Result of validating whether the executor can run a filtered Cargo test
+/// task.
+pub(crate) enum PrepareOutcome {
+    Ready(Box<PreparedCargoTestFilter>),
+    Fallback(&'static str),
+    Canceled(CancelReason),
+}
+
 /// Validates whether the executor can safely apply `filter` to `cmd`.
 ///
-/// Returns `Err(reason)` before running any build or test process whenever the
-/// command or workspace metadata is unsupported, so the caller logs the
-/// fallback and runs the original unfiltered command unchanged.
+/// Returns `PrepareOutcome::Fallback(reason)` before running any build or test
+/// process whenever the command or workspace metadata is unsupported, so the
+/// caller logs the fallback and runs the original unfiltered command unchanged.
+/// Returns `PrepareOutcome::Canceled` if the metadata probe is stopped by the
+/// process manager.
 pub(crate) async fn prepare_filtered_execution(
     cmd: &Command,
     filter: &CargoTestExecutionFilter,
+    manager: &ProcessManager,
+    managed_environment: Option<&Arc<dyn crate::ManagedEnvironment>>,
     task_id: &TaskId<'static>,
-) -> Result<PreparedCargoTestFilter, &'static str> {
+    task_id_for_display: &str,
+) -> Result<PrepareOutcome, InternalError> {
     let Some(parsed) = parse_cargo_workspace_test_command(cmd) else {
         tracing::debug!(
             task = %task_id,
             command = %cmd.label(),
             "cargo test execution filter skipped: unsupported command shape; running original command"
         );
-        return Err("unsupported Cargo command configuration");
+        return Ok(PrepareOutcome::Fallback(
+            "unsupported Cargo command configuration",
+        ));
     };
 
     let config = match load_cargo_config(cmd, parsed.cwd.as_std_path()) {
@@ -347,16 +362,29 @@ pub(crate) async fn prepare_filtered_execution(
                 reason,
                 "cargo test execution filter skipped: unsupported Cargo config; running original command"
             );
-            return Err(reason);
+            return Ok(PrepareOutcome::Fallback(reason));
         }
     };
 
-    let Some(metadata) = load_cargo_metadata(cmd, &parsed).await else {
-        tracing::debug!(
-            task = %task_id,
-            "cargo test execution filter skipped: cargo metadata unavailable; running original command"
-        );
-        return Err("cargo metadata unavailable");
+    let metadata = match load_cargo_metadata(
+        cmd,
+        &parsed,
+        manager,
+        managed_environment,
+        task_id,
+        task_id_for_display,
+    )
+    .await?
+    {
+        ProbeResult::Value(Some(metadata)) => metadata,
+        ProbeResult::Value(None) => {
+            tracing::debug!(
+                task = %task_id,
+                "cargo test execution filter skipped: cargo metadata unavailable; running original command"
+            );
+            return Ok(PrepareOutcome::Fallback("cargo metadata unavailable"));
+        }
+        ProbeResult::Canceled(reason) => return Ok(PrepareOutcome::Canceled(reason)),
     };
 
     let mut packages_by_id: HashMap<String, MetadataPackage> = HashMap::new();
@@ -377,18 +405,20 @@ pub(crate) async fn prepare_filtered_execution(
                 "cargo test execution filter skipped: selected package missing or ambiguous in \
                  cargo metadata; running original command"
             );
-            return Err("selected package missing or ambiguous in cargo metadata");
+            return Ok(PrepareOutcome::Fallback(
+                "selected package missing or ambiguous in cargo metadata",
+            ));
         }
     }
 
-    Ok(PreparedCargoTestFilter {
+    Ok(PrepareOutcome::Ready(Box::new(PreparedCargoTestFilter {
         parsed,
         config,
         target_directory: metadata.target_directory,
         workspace_root: metadata.workspace_root,
         packages_by_id,
         ids_by_name,
-    })
+    })))
 }
 
 pub(crate) type StdinOffer<'a> =
@@ -434,7 +464,20 @@ pub(crate) async fn execute_filtered<W: Write>(
         );
     }
 
-    let rustc_lib_dirs = resolve_rustc_lib_dirs(cmd, &parsed.cwd, &config).await;
+    let rustc_lib_dirs = match resolve_rustc_lib_dirs(
+        cmd,
+        &parsed.cwd,
+        &config,
+        manager,
+        managed_environment,
+        task_id,
+        task_id_for_display,
+    )
+    .await?
+    {
+        ProbeResult::Value(dirs) => dirs,
+        ProbeResult::Canceled(reason) => return Ok(StepOutcome::Canceled(reason)),
+    };
 
     // Phase 1: Compile the workspace test targets preserving Cargo's full
     // compilation and discovery context.
@@ -461,6 +504,7 @@ pub(crate) async fn execute_filtered<W: Write>(
     match build_exit {
         ProcessStep::Exited {
             exit: ChildExit::Finished(Some(0)),
+            is_closing: false,
             ..
         } => {}
         ProcessStep::Exited {
@@ -468,6 +512,9 @@ pub(crate) async fn execute_filtered<W: Write>(
             label,
             is_closing,
         } => {
+            if let Some(reason) = cancel_reason_for_exit(exit, is_closing) {
+                return Ok(StepOutcome::Canceled(reason));
+            }
             return Ok(StepOutcome::Failed {
                 exit,
                 label,
@@ -478,7 +525,7 @@ pub(crate) async fn execute_filtered<W: Write>(
             return Ok(StepOutcome::SpawnError(err));
         }
         ProcessStep::Canceled => {
-            return Ok(StepOutcome::Canceled);
+            return Ok(StepOutcome::Canceled(CancelReason::Shutdown));
         }
     }
 
@@ -550,7 +597,18 @@ pub(crate) async fn execute_filtered<W: Write>(
         let args = if !bin.harness || filter.skip_exact.is_empty() {
             parsed.harness_args.clone()
         } else {
-            let listed = list_binary_tests_async(&test_cmd).await;
+            let listed = match list_binary_tests_async(
+                &test_cmd,
+                manager,
+                managed_environment,
+                task_id,
+                task_id_for_display,
+            )
+            .await?
+            {
+                ProbeResult::Value(listed) => listed,
+                ProbeResult::Canceled(reason) => return Ok(StepOutcome::Canceled(reason)),
+            };
             plan_libtest_args(&parsed.harness_args, &filter.skip_exact, || listed)
         };
         test_cmd.args(args);
@@ -572,6 +630,7 @@ pub(crate) async fn execute_filtered<W: Write>(
         {
             ProcessStep::Exited {
                 exit: ChildExit::Finished(Some(0)),
+                is_closing: false,
                 ..
             } => {}
             ProcessStep::Exited {
@@ -579,6 +638,9 @@ pub(crate) async fn execute_filtered<W: Write>(
                 label,
                 is_closing,
             } => {
+                if let Some(reason) = cancel_reason_for_exit(exit, is_closing) {
+                    return Ok(StepOutcome::Canceled(reason));
+                }
                 if first_failure.is_none() {
                     first_failure = Some((exit, label, is_closing));
                 }
@@ -590,7 +652,7 @@ pub(crate) async fn execute_filtered<W: Write>(
                 return Ok(StepOutcome::SpawnError(err));
             }
             ProcessStep::Canceled => {
-                return Ok(StepOutcome::Canceled);
+                return Ok(StepOutcome::Canceled(CancelReason::Shutdown));
             }
         }
     }
@@ -609,7 +671,19 @@ pub(crate) async fn execute_filtered<W: Write>(
         let listed_doctests = if selected_doc_pkgs == workspace_doc_pkgs {
             None
         } else {
-            list_doctests_async(cmd, &parsed).await
+            match list_doctests_async(
+                cmd,
+                &parsed,
+                manager,
+                managed_environment,
+                task_id,
+                task_id_for_display,
+            )
+            .await?
+            {
+                ProbeResult::Value(listed) => listed,
+                ProbeResult::Canceled(reason) => return Ok(StepOutcome::Canceled(reason)),
+            }
         };
         let doctest_plan = plan_doctest_invocation(
             &parsed,
@@ -639,6 +713,7 @@ pub(crate) async fn execute_filtered<W: Write>(
             {
                 ProcessStep::Exited {
                     exit: ChildExit::Finished(Some(0)),
+                    is_closing: false,
                     ..
                 } => {}
                 ProcessStep::Exited {
@@ -646,6 +721,9 @@ pub(crate) async fn execute_filtered<W: Write>(
                     label,
                     is_closing,
                 } => {
+                    if let Some(reason) = cancel_reason_for_exit(exit, is_closing) {
+                        return Ok(StepOutcome::Canceled(reason));
+                    }
                     if first_failure.is_none() {
                         first_failure = Some((exit, label, is_closing));
                     }
@@ -654,7 +732,7 @@ pub(crate) async fn execute_filtered<W: Write>(
                     return Ok(StepOutcome::SpawnError(err));
                 }
                 ProcessStep::Canceled => {
-                    return Ok(StepOutcome::Canceled);
+                    return Ok(StepOutcome::Canceled(CancelReason::Shutdown));
                 }
             }
         }
@@ -699,7 +777,58 @@ pub(crate) enum StepOutcome {
         is_closing: bool,
     },
     SpawnError(io::Error),
-    Canceled,
+    Canceled(CancelReason),
+}
+
+enum ProbeResult<T> {
+    Value(T),
+    Canceled(CancelReason),
+}
+
+fn cancel_reason_for_exit(exit: ChildExit, is_closing: bool) -> Option<CancelReason> {
+    if is_closing {
+        Some(CancelReason::Shutdown)
+    } else if matches!(exit, ChildExit::Killed | ChildExit::Interrupted) {
+        Some(CancelReason::Restarted)
+    } else {
+        None
+    }
+}
+
+async fn run_probe_stdout(
+    cmd: Command,
+    manager: &ProcessManager,
+    managed_environment: Option<&Arc<dyn crate::ManagedEnvironment>>,
+    task_id: &TaskId<'static>,
+    task_id_for_display: &str,
+) -> Result<ProbeResult<Option<Vec<u8>>>, InternalError> {
+    let mut stdout = Vec::new();
+    let mut stderr = io::sink();
+    match run_piped_split(
+        cmd,
+        manager,
+        managed_environment,
+        task_id,
+        task_id_for_display,
+        &mut stdout,
+        &mut stderr,
+    )
+    .await?
+    {
+        ProcessStep::Exited {
+            exit, is_closing, ..
+        } => {
+            if let Some(reason) = cancel_reason_for_exit(exit, is_closing) {
+                Ok(ProbeResult::Canceled(reason))
+            } else if matches!(exit, ChildExit::Finished(Some(0))) {
+                Ok(ProbeResult::Value(Some(stdout)))
+            } else {
+                Ok(ProbeResult::Value(None))
+            }
+        }
+        ProcessStep::SpawnError(_) => Ok(ProbeResult::Value(None)),
+        ProcessStep::Canceled => Ok(ProbeResult::Canceled(CancelReason::Shutdown)),
+    }
 }
 
 enum ProcessStep {
@@ -810,6 +939,22 @@ async fn run_streaming<W: Write>(
         Err(e) => Err(InternalError::Io(turbopath::IoError::new("run", e))),
         Ok(None) => Err(InternalError::UnknownChildExit),
     }
+}
+
+fn clone_probe_command(
+    program: &OsStr,
+    cwd: Option<AbsoluteSystemPathBuf>,
+    template: &Command,
+) -> Command {
+    let mut cmd = Command::new(program);
+    if let Some(cwd) = cwd {
+        cmd.current_dir(cwd);
+    }
+    if template.is_env_clear() {
+        cmd.env_clear();
+    }
+    cmd.envs(template.get_env().iter());
+    cmd
 }
 
 fn clone_base_command(template: &Command, cwd: AbsoluteSystemPathBuf) -> Command {
@@ -1225,33 +1370,50 @@ fn metadata_flags_from_cargo_args(cargo_args: &[OsString]) -> Vec<OsString> {
 async fn load_cargo_metadata(
     cmd: &Command,
     parsed: &ParsedCargoTestCommand,
-) -> Option<CargoMetadata> {
-    let mut meta_cmd = std::process::Command::new(cmd.program());
-    meta_cmd.current_dir(parsed.cwd.as_std_path());
-    if cmd.is_env_clear() {
-        meta_cmd.env_clear();
-    }
-    meta_cmd.envs(cmd.get_env().iter());
-    meta_cmd.args(["metadata", "--no-deps", "--format-version", "1"]);
-    meta_cmd.args(metadata_flags_from_cargo_args(&parsed.cargo_args));
+    manager: &ProcessManager,
+    managed_environment: Option<&Arc<dyn crate::ManagedEnvironment>>,
+    task_id: &TaskId<'static>,
+    task_id_for_display: &str,
+) -> Result<ProbeResult<Option<CargoMetadata>>, InternalError> {
+    let mut meta_cmd = clone_probe_command(cmd.program(), Some(parsed.cwd.clone()), cmd);
+    let mut meta_args = vec![
+        OsString::from("metadata"),
+        OsString::from("--no-deps"),
+        OsString::from("--format-version"),
+        OsString::from("1"),
+    ];
+    meta_args.extend(metadata_flags_from_cargo_args(&parsed.cargo_args));
+    meta_cmd.args(meta_args);
 
-    let output = tokio::task::spawn_blocking(move || meta_cmd.output())
-        .await
-        .ok()?
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let mut metadata: CargoMetadata = serde_json::from_slice(&output.stdout).ok()?;
+    let stdout = match run_probe_stdout(
+        meta_cmd,
+        manager,
+        managed_environment,
+        task_id,
+        task_id_for_display,
+    )
+    .await?
+    {
+        ProbeResult::Value(Some(stdout)) => stdout,
+        ProbeResult::Value(None) => return Ok(ProbeResult::Value(None)),
+        ProbeResult::Canceled(reason) => return Ok(ProbeResult::Canceled(reason)),
+    };
+    let Ok(mut metadata) = serde_json::from_slice::<CargoMetadata>(&stdout) else {
+        return Ok(ProbeResult::Value(None));
+    };
     populate_manifest_harnesses(&mut metadata.packages);
-    Some(metadata)
+    Ok(ProbeResult::Value(Some(metadata)))
 }
 
 async fn resolve_rustc_lib_dirs(
     cmd: &Command,
     cwd: &AbsoluteSystemPathBuf,
     config: &CargoConfig,
-) -> Vec<PathBuf> {
+    manager: &ProcessManager,
+    managed_environment: Option<&Arc<dyn crate::ManagedEnvironment>>,
+    task_id: &TaskId<'static>,
+    task_id_for_display: &str,
+) -> Result<ProbeResult<Vec<PathBuf>>, InternalError> {
     let config_env_value = |name: &str| {
         config.env.get(name).and_then(|entry| {
             if entry.force || effective_env_value(cmd, name).is_none() {
@@ -1268,12 +1430,7 @@ async fn resolve_rustc_lib_dirs(
         .or_else(|| effective_env_value(cmd, "CARGO_BUILD_RUSTC").filter(|v| !v.is_empty()))
         .or_else(|| config.rustc.clone())
         .unwrap_or_else(|| OsString::from("rustc"));
-    let mut rustc_cmd = std::process::Command::new(rustc_prog);
-    rustc_cmd.current_dir(cwd.as_std_path());
-    if cmd.is_env_clear() {
-        rustc_cmd.env_clear();
-    }
-    rustc_cmd.envs(cmd.get_env().iter());
+    let mut rustc_cmd = clone_probe_command(&rustc_prog, Some(cwd.clone()), cmd);
     for (key, entry) in &config.env {
         let existing = find_env_entry(cmd, key);
         if entry.force || effective_env_value(cmd, key).is_none() {
@@ -1285,16 +1442,23 @@ async fn resolve_rustc_lib_dirs(
     }
     rustc_cmd.args(["--print", "target-libdir", "--print", "sysroot"]);
 
-    let Ok(Ok(output)) = tokio::task::spawn_blocking(move || rustc_cmd.output()).await else {
-        return Vec::new();
+    let stdout = match run_probe_stdout(
+        rustc_cmd,
+        manager,
+        managed_environment,
+        task_id,
+        task_id_for_display,
+    )
+    .await?
+    {
+        ProbeResult::Value(Some(stdout)) => stdout,
+        ProbeResult::Value(None) => return Ok(ProbeResult::Value(Vec::new())),
+        ProbeResult::Canceled(reason) => return Ok(ProbeResult::Canceled(reason)),
     };
-    if !output.status.success() {
-        return Vec::new();
-    }
-    let Ok(stdout) = String::from_utf8(output.stdout) else {
-        return Vec::new();
+    let Ok(stdout) = String::from_utf8(stdout) else {
+        return Ok(ProbeResult::Value(Vec::new()));
     };
-    parse_rustc_lib_dirs(&stdout)
+    Ok(ProbeResult::Value(parse_rustc_lib_dirs(&stdout)))
 }
 
 fn parse_rustc_lib_dirs(stdout: &str) -> Vec<PathBuf> {
@@ -1492,31 +1656,39 @@ enum DoctestPlan {
 async fn list_doctests_async(
     cmd: &Command,
     parsed: &ParsedCargoTestCommand,
-) -> Option<Vec<String>> {
-    let mut list_cmd = std::process::Command::new(cmd.program());
-    list_cmd.current_dir(parsed.cwd.as_std_path());
-    if cmd.is_env_clear() {
-        list_cmd.env_clear();
-    }
-    list_cmd.envs(cmd.get_env().iter());
-    list_cmd.args(&parsed.cargo_args);
-    list_cmd.args(["--doc", "--", "--list"]);
+    manager: &ProcessManager,
+    managed_environment: Option<&Arc<dyn crate::ManagedEnvironment>>,
+    task_id: &TaskId<'static>,
+    task_id_for_display: &str,
+) -> Result<ProbeResult<Option<Vec<String>>>, InternalError> {
+    let mut list_cmd = clone_probe_command(cmd.program(), Some(parsed.cwd.clone()), cmd);
+    let mut list_args = parsed.cargo_args.clone();
+    list_args.extend(["--doc", "--", "--list"].into_iter().map(OsString::from));
+    list_cmd.args(list_args);
 
-    let output = tokio::task::spawn_blocking(move || list_cmd.output())
-        .await
-        .ok()?
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8(output.stdout).ok()?;
-    Some(
+    let stdout = match run_probe_stdout(
+        list_cmd,
+        manager,
+        managed_environment,
+        task_id,
+        task_id_for_display,
+    )
+    .await?
+    {
+        ProbeResult::Value(Some(stdout)) => stdout,
+        ProbeResult::Value(None) => return Ok(ProbeResult::Value(None)),
+        ProbeResult::Canceled(reason) => return Ok(ProbeResult::Canceled(reason)),
+    };
+    let Ok(stdout) = String::from_utf8(stdout) else {
+        return Ok(ProbeResult::Value(None));
+    };
+    Ok(ProbeResult::Value(Some(
         stdout
             .lines()
             .filter_map(|line| line.strip_suffix(": test"))
             .map(str::to_owned)
             .collect(),
-    )
+    )))
 }
 
 fn owner_package_for_doctest<'a>(
@@ -2006,25 +2178,32 @@ fn plan_libtest_args(
     args
 }
 
-async fn list_binary_tests_async(template: &Command) -> Option<BTreeSet<String>> {
-    let mut cmd = std::process::Command::new(template.program());
-    if let Some(cwd) = template.get_cwd() {
-        cmd.current_dir(cwd.as_std_path());
-    }
-    if template.is_env_clear() {
-        cmd.env_clear();
-    }
-    cmd.envs(template.get_env().iter());
+async fn list_binary_tests_async(
+    template: &Command,
+    manager: &ProcessManager,
+    managed_environment: Option<&Arc<dyn crate::ManagedEnvironment>>,
+    task_id: &TaskId<'static>,
+    task_id_for_display: &str,
+) -> Result<ProbeResult<Option<BTreeSet<String>>>, InternalError> {
+    let mut cmd = clone_probe_command(template.program(), template.get_cwd().cloned(), template);
     cmd.args(["--list", "--format=terse"]);
-    let output = tokio::task::spawn_blocking(move || cmd.output())
-        .await
-        .ok()?
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8(output.stdout).ok()?;
-    Some(parse_terse_test_list(&stdout))
+    let stdout = match run_probe_stdout(
+        cmd,
+        manager,
+        managed_environment,
+        task_id,
+        task_id_for_display,
+    )
+    .await?
+    {
+        ProbeResult::Value(Some(stdout)) => stdout,
+        ProbeResult::Value(None) => return Ok(ProbeResult::Value(None)),
+        ProbeResult::Canceled(reason) => return Ok(ProbeResult::Canceled(reason)),
+    };
+    let Ok(stdout) = String::from_utf8(stdout) else {
+        return Ok(ProbeResult::Value(None));
+    };
+    Ok(ProbeResult::Value(Some(parse_terse_test_list(&stdout))))
 }
 
 fn parse_terse_test_list(stdout: &str) -> BTreeSet<String> {
@@ -2481,10 +2660,20 @@ harness = false
         let manager = ProcessManager::new(false, false);
         let task_id = TaskId::new("workspace", "test").into_owned();
         let mut output = Vec::new();
-        let outcome = match prepare_filtered_execution(&cmd, filter, &task_id).await {
-            Ok(prepared) => Some(
+        let outcome = match prepare_filtered_execution(
+            &cmd,
+            filter,
+            &manager,
+            None,
+            &task_id,
+            "workspace#test",
+        )
+        .await
+        .expect("prepare must not return internal error")
+        {
+            PrepareOutcome::Ready(prepared) => Some(
                 execute_filtered(
-                    prepared,
+                    *prepared,
                     &cmd,
                     filter,
                     &manager,
@@ -2498,7 +2687,8 @@ harness = false
                 .await
                 .expect("executor must not return internal error"),
             ),
-            Err(_) => None,
+            PrepareOutcome::Fallback(_) => None,
+            PrepareOutcome::Canceled(reason) => Some(StepOutcome::Canceled(reason)),
         };
         let _ = manager.stop().await;
         (outcome, String::from_utf8_lossy(&output).into_owned())
@@ -3329,6 +3519,233 @@ fn lib_test_runs() {
         assert!(
             matches!(outcome, Some(StepOutcome::Success)),
             "RUSTFLAGS=-C prefer-dynamic test binary should find libstd in target-libdir:\n{log}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn filter_probes_are_managed_and_canceled_by_process_manager() {
+        use std::os::unix::fs::PermissionsExt;
+
+        fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).unwrap();
+            path
+        }
+
+        async fn wait_for_marker(path: &Path) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !path.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("probe process did not reach blocking point");
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cwd = AbsoluteSystemPathBuf::try_from(root).unwrap();
+        let task_id = TaskId::new("workspace", "test").into_owned();
+        let filter = CargoTestExecutionFilter {
+            packages: BTreeMap::from([("alpha".to_owned(), CargoTestPackageSelection::All)]),
+            skip_exact: BTreeSet::new(),
+            total_crates: 1,
+            full_workspace_build: true,
+        };
+
+        // 1. Metadata probe in prepare_filtered_execution cancels on manager.stop()
+        //    instead of hanging or falling back to the unfiltered command.
+        let meta_ready = root.join("meta.ready");
+        let fake_cargo_meta = write_script(
+            root,
+            "cargo",
+            &format!(
+                "#!/bin/sh\ntouch '{}'\nexec sleep 60\n",
+                meta_ready.display()
+            ),
+        );
+        let mut meta_cmd = Command::new(&fake_cargo_meta);
+        meta_cmd.current_dir(cwd.clone());
+        meta_cmd.args(["test", "--workspace"]);
+
+        let manager = Arc::new(ProcessManager::new(false, false));
+        let stop_mgr = manager.clone();
+        let meta_ready_wait = meta_ready.clone();
+        let stopper = tokio::spawn(async move {
+            wait_for_marker(&meta_ready_wait).await;
+            stop_mgr.stop().await;
+        });
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            prepare_filtered_execution(
+                &meta_cmd,
+                &filter,
+                &manager,
+                None,
+                &task_id,
+                "workspace#test",
+            ),
+        )
+        .await
+        .expect("prepare_filtered_execution hung during manager.stop()")
+        .expect("prepare must not return internal error");
+        stopper.await.unwrap();
+        assert!(
+            matches!(outcome, PrepareOutcome::Canceled(CancelReason::Shutdown)),
+            "stopped metadata probe must return Canceled(Shutdown), not Fallback"
+        );
+
+        // 2. Blocking RUSTC wrapper probe in execute_filtered cancels on manager.stop()
+        //    without starting the --no-run build.
+        let rustc_ready = root.join("rustc.ready");
+        let build_marker = root.join("build.ran");
+        let blocking_rustc = write_script(
+            root,
+            "blocking-rustc",
+            &format!(
+                "#!/bin/sh\ntouch '{}'\nexec sleep 60\n",
+                rustc_ready.display()
+            ),
+        );
+        let build_dir = root.join("bin");
+        std::fs::create_dir_all(&build_dir).unwrap();
+        let sentinel_cargo = write_script(
+            &build_dir,
+            "cargo",
+            &format!("#!/bin/sh\ntouch '{}'\nexit 1\n", build_marker.display()),
+        );
+        let mut rustc_test_cmd = Command::new(&sentinel_cargo);
+        rustc_test_cmd.current_dir(cwd.clone());
+        rustc_test_cmd.env("RUSTC", &blocking_rustc);
+        rustc_test_cmd.args(["test", "--workspace"]);
+
+        let prepared = PreparedCargoTestFilter {
+            parsed: parse_cargo_workspace_test_command(&rustc_test_cmd).unwrap(),
+            config: CargoConfig::default(),
+            target_directory: root.join("target"),
+            workspace_root: root.to_path_buf(),
+            packages_by_id: HashMap::new(),
+            ids_by_name: HashMap::new(),
+        };
+        let manager = Arc::new(ProcessManager::new(false, false));
+        let stop_mgr = manager.clone();
+        let rustc_ready_wait = rustc_ready.clone();
+        let stopper = tokio::spawn(async move {
+            wait_for_marker(&rustc_ready_wait).await;
+            stop_mgr.stop().await;
+        });
+        let mut output = Vec::new();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            execute_filtered(
+                prepared,
+                &rustc_test_cmd,
+                &filter,
+                &manager,
+                None,
+                &task_id,
+                "workspace#test",
+                false,
+                None,
+                &mut output,
+            ),
+        )
+        .await
+        .expect("execute_filtered hung while RUSTC probe blocked")
+        .expect("execute_filtered must not return internal error");
+        stopper.await.unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Canceled(CancelReason::Shutdown)),
+            "stopped RUSTC probe must cancel execute_filtered"
+        );
+        assert!(
+            !build_marker.exists(),
+            "build phase must not start after RUSTC probe is canceled"
+        );
+
+        // 3. Blocking test-binary --list probe cancels on both selective stop_tasks()
+        //    and full manager.stop().
+        let list_ready = root.join("list.ready");
+        let blocking_bin = write_script(
+            root,
+            "blocking-test-bin",
+            &format!(
+                "#!/bin/sh\ntouch '{}'\nexec sleep 60\n",
+                list_ready.display()
+            ),
+        );
+        let mut bin_template = Command::new(&blocking_bin);
+        bin_template.current_dir(cwd.clone());
+
+        let manager = Arc::new(ProcessManager::new(false, false));
+        let stop_mgr = manager.clone();
+        let task_to_stop = task_id.clone();
+        let list_ready_wait = list_ready.clone();
+        let stopper = tokio::spawn(async move {
+            wait_for_marker(&list_ready_wait).await;
+            stop_mgr.stop_tasks(&[task_to_stop]).await;
+        });
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            list_binary_tests_async(&bin_template, &manager, None, &task_id, "workspace#test"),
+        )
+        .await
+        .expect("list_binary_tests_async hung during stop_tasks")
+        .expect("list_binary_tests_async must not return internal error");
+        stopper.await.unwrap();
+        assert!(
+            matches!(outcome, ProbeResult::Canceled(CancelReason::Restarted)),
+            "selective stop_tasks must cancel test-list probe with Restarted"
+        );
+
+        // 4. Blocking doctest --doc -- --list probe cancels on manager.stop().
+        let doc_ready = root.join("doc.ready");
+        let blocking_doc_cargo = write_script(
+            &build_dir,
+            "cargo-doc",
+            &format!(
+                "#!/bin/sh\ntouch '{}'\nexec sleep 60\n",
+                doc_ready.display()
+            ),
+        );
+        let mut doc_cmd = Command::new(&blocking_doc_cargo);
+        doc_cmd.current_dir(cwd.clone());
+        let parsed_doc = ParsedCargoTestCommand {
+            cargo_args: vec![OsString::from("test"), OsString::from("--workspace")],
+            harness_args: Vec::new(),
+            no_fail_fast: false,
+            has_target_selector: false,
+            cwd,
+        };
+        let manager = Arc::new(ProcessManager::new(false, false));
+        let stop_mgr = manager.clone();
+        let doc_ready_wait = doc_ready.clone();
+        let stopper = tokio::spawn(async move {
+            wait_for_marker(&doc_ready_wait).await;
+            stop_mgr.stop().await;
+        });
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            list_doctests_async(
+                &doc_cmd,
+                &parsed_doc,
+                &manager,
+                None,
+                &task_id,
+                "workspace#test",
+            ),
+        )
+        .await
+        .expect("list_doctests_async hung during manager.stop()")
+        .expect("list_doctests_async must not return internal error");
+        stopper.await.unwrap();
+        assert!(
+            matches!(outcome, ProbeResult::Canceled(CancelReason::Shutdown)),
+            "stopped doctest-list probe must cancel with Shutdown"
         );
     }
 }
