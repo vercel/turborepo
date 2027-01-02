@@ -377,41 +377,54 @@ mod newline_tests {
     use super::*;
 
     #[test]
-    fn normalized_input_is_borrowed() {
-        assert!(matches!(
-            normalize_newlines(b"a\r\nb\r\n"),
-            Cow::Borrowed(_)
-        ));
-        assert!(matches!(normalize_newlines(b"a\nb"), Cow::Owned(_)));
-    }
+    fn normalize_newlines_borrows_clean_input_and_normalizes_bare_lf() {
+        let plain = normalize_newlines(b"hello");
+        assert!(matches!(plain, Cow::Borrowed(_)));
+        assert_eq!(&*plain, b"hello");
 
-    #[test]
-    fn no_newlines_passthrough() {
-        assert_eq!(&*normalize_newlines(b"hello"), b"hello");
-    }
+        let crlf = normalize_newlines(b"hello\r\nworld\r\n");
+        assert!(matches!(crlf, Cow::Borrowed(_)));
+        assert_eq!(&*crlf, b"hello\r\nworld\r\n");
 
-    #[test]
-    fn crlf_unchanged() {
-        assert_eq!(&*normalize_newlines(b"hello\r\nworld"), b"hello\r\nworld");
-    }
+        let bare = normalize_newlines(b"hello\nworld");
+        assert!(matches!(bare, Cow::Owned(_)));
+        assert_eq!(&*bare, b"hello\r\nworld");
 
-    #[test]
-    fn bare_lf_gets_cr() {
-        assert_eq!(&*normalize_newlines(b"hello\nworld"), b"hello\r\nworld");
-    }
-
-    #[test]
-    fn leading_lf_gets_cr() {
         assert_eq!(&*normalize_newlines(b"\nhello"), b"\r\nhello");
-    }
-
-    #[test]
-    fn mixed_lf_and_crlf() {
         assert_eq!(
             &*normalize_newlines(b"a\r\nb\nc\r\nd\n"),
             b"a\r\nb\r\nc\r\nd\r\n"
         );
     }
+
+    #[test]
+    fn bare_lf_aligns_following_line_to_column_zero_even_when_byte_chunked() -> Result<(), Error> {
+        let input = "hello\nworld\ncafé 中文 🚀\r\ndone".as_bytes();
+        let mut whole = TerminalOutput::<()>::new(6, 20, None, 16)?;
+        let mut by_byte = TerminalOutput::<()>::new(6, 20, None, 16)?;
+
+        whole.process(input);
+        for byte in input {
+            by_byte.process(std::slice::from_ref(byte));
+        }
+
+        let whole_vt = whole.parser.format_screen_vt().expect("whole vt");
+        let by_byte_vt = by_byte.parser.format_screen_vt().expect("by_byte vt");
+        assert_eq!(by_byte_vt, whole_vt);
+
+        let rendered = String::from_utf8(whole_vt).expect("utf8");
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines[0], "hello");
+        assert_eq!(lines[1], "world");
+        assert_eq!(lines[2], "café 中文 🚀");
+        assert_eq!(lines[3], "done");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
 
     #[test]
     fn mouse_drag_selection_can_be_copied() -> Result<(), Error> {
@@ -583,5 +596,284 @@ mod newline_tests {
         assert!(output.has_selection());
         assert!(!output.is_selecting());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use proptest::{
+        prelude::*,
+        test_runner::{Config as ProptestConfig, FileFailurePersistence, contextualize_config},
+    };
+    use ratatui::{
+        buffer::Buffer,
+        layout::{Position, Rect},
+        style::{Color, Modifier},
+        widgets::Widget,
+    };
+
+    use super::*;
+    use crate::{app::LayoutSections, pane::TerminalPane};
+
+    const DEFAULT_CASES: u32 = 48;
+    const EXTENDED_CASES: u32 = 384;
+
+    // Focused on newline normalization, spooling, and TerminalPane wrapping;
+    // the broad parser/widget CSI and resize matrix lives in turborepo-ghostty.
+    const STREAM_TOKENS: [&[u8]; 13] = [
+        b"ok",
+        b"task-output-0123456789",
+        b"\n",
+        b"\n\n",
+        b"\r\n",
+        b"\r",
+        b"caf\xc3\xa9",
+        b"\xe4\xb8\xad\xe6\x96\x87",
+        b"\xf0\x9f\x9a\x80",
+        b"e\xcc\x81",
+        b"\x1b[31m",
+        b"\x1b[1;4m",
+        b"\x1b[0m",
+    ];
+
+    fn proptest_config(cases: u32) -> ProptestConfig {
+        contextualize_config(ProptestConfig {
+            cases,
+            source_file: Some(file!()),
+            failure_persistence: Some(Box::new(FileFailurePersistence::WithSource(
+                "proptest-regressions",
+            ))),
+            ..ProptestConfig::default()
+        })
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct RenderedCell {
+        symbol: String,
+        fg: Color,
+        bg: Color,
+        modifier: Modifier,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct TermOutputSnapshot {
+        size: (u16, u16),
+        top_frame: Vec<Vec<RenderedCell>>,
+        bottom_frame: Vec<Vec<RenderedCell>>,
+        vt_screen: Vec<u8>,
+        scrollback_rows: usize,
+    }
+
+    fn render_pane_frame(output: &mut TerminalOutput<()>) -> Vec<Vec<RenderedCell>> {
+        let (rows, cols) = output.size();
+        // Reserve 1 top row and 1 bottom row for TerminalPane's Block title/footer
+        // so inner dimensions match the parser's (rows, cols).
+        let area = Rect::new(0, 0, cols, rows.saturating_add(2));
+        let mut buf = Buffer::empty(area);
+        let mut pane =
+            TerminalPane::new(output, "app#build", &LayoutSections::TaskList, false, false);
+        pane.render(area, &mut buf);
+
+        (0..area.height)
+            .map(|row| {
+                (0..area.width)
+                    .map(|col| {
+                        let cell = &buf[Position::new(col, row)];
+                        RenderedCell {
+                            symbol: cell.symbol().to_string(),
+                            fg: cell.fg,
+                            bg: cell.bg,
+                            modifier: cell.modifier,
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn capture_snapshot(output: &mut TerminalOutput<()>) -> TermOutputSnapshot {
+        let size = output.size();
+        let vt_screen = output.parser.format_screen_vt().expect("format vt");
+        let scrollback_rows = output
+            .parser
+            .terminal
+            .scrollback_rows()
+            .expect("scrollback rows");
+
+        output.scroll_to_top().expect("scroll to top");
+        let top_frame = render_pane_frame(output);
+
+        output.scroll_to_bottom().expect("scroll to bottom");
+        let bottom_frame = render_pane_frame(output);
+
+        TermOutputSnapshot {
+            size,
+            top_frame,
+            bottom_frame,
+            vt_screen,
+            scrollback_rows,
+        }
+    }
+
+    fn split_bytes<'a>(bytes: &'a [u8], chunk_sizes: &[usize]) -> Vec<&'a [u8]> {
+        let mut chunks = Vec::with_capacity(chunk_sizes.len() + 1);
+        let mut pos = 0;
+        for &size in chunk_sizes {
+            if pos >= bytes.len() {
+                if size == 0 {
+                    chunks.push(&bytes[pos..pos]);
+                }
+                break;
+            }
+            let end = (pos + size).min(bytes.len());
+            chunks.push(&bytes[pos..end]);
+            pos = end;
+        }
+        if pos < bytes.len() {
+            chunks.push(&bytes[pos..]);
+        }
+        chunks
+    }
+
+    fn chunks_split_crlf(chunks: &[&[u8]]) -> bool {
+        let mut prev_ended_cr = false;
+        for chunk in chunks {
+            if chunk.is_empty() {
+                continue;
+            }
+            if prev_ended_cr && chunk[0] == b'\n' {
+                return true;
+            }
+            prev_ended_cr = *chunk.last().unwrap() == b'\r';
+        }
+        false
+    }
+
+    fn stream_bytes_strategy(max_tokens: usize) -> impl Strategy<Value = Vec<u8>> {
+        prop::collection::vec(0..STREAM_TOKENS.len(), 0..=max_tokens).prop_map(|indices| {
+            let mut bytes = Vec::new();
+            for idx in indices {
+                bytes.extend_from_slice(STREAM_TOKENS[idx]);
+            }
+            bytes
+        })
+    }
+
+    fn chunk_sizes_strategy(max_chunks: usize) -> impl Strategy<Value = Vec<usize>> {
+        prop::collection::vec(
+            prop_oneof![
+                2 => Just(0usize),
+                5 => Just(1usize),
+                4 => 2usize..=4,
+                3 => 5usize..=16,
+            ],
+            1..=max_chunks,
+        )
+    }
+
+    fn assert_spool_invariants(output: &mut TerminalOutput<()>) -> Result<(), TestCaseError> {
+        let spooled = output.read_output_from(0);
+        prop_assert_eq!(output.output_len(), spooled.len());
+        prop_assert!(!has_bare_lf(&spooled));
+        let mid = spooled.len() / 2;
+        prop_assert_eq!(output.read_output_from(mid), &spooled[mid..]);
+        Ok(())
+    }
+
+    fn run_term_output_contract(
+        initial_size: (u16, u16),
+        next_size: (u16, u16),
+        scrollback_len: u64,
+        bytes: &[u8],
+        chunk_sizes: &[usize],
+        clear_after_resize: bool,
+    ) -> Result<(), TestCaseError> {
+        let mut whole =
+            TerminalOutput::<()>::new(initial_size.0, initial_size.1, None, scrollback_len)
+                .expect("whole");
+        let mut chunked =
+            TerminalOutput::<()>::new(initial_size.0, initial_size.1, None, scrollback_len)
+                .expect("chunked");
+
+        let chunks = split_bytes(bytes, chunk_sizes);
+        whole.process(bytes);
+        for chunk in &chunks {
+            chunked.process(chunk);
+        }
+
+        prop_assert_eq!(capture_snapshot(&mut chunked), capture_snapshot(&mut whole));
+        assert_spool_invariants(&mut whole)?;
+        assert_spool_invariants(&mut chunked)?;
+        if !chunks_split_crlf(&chunks) {
+            prop_assert_eq!(chunked.read_output_from(0), whole.read_output_from(0));
+        }
+
+        whole.resize(next_size.0, next_size.1);
+        chunked.resize(next_size.0, next_size.1);
+        let resized_whole = capture_snapshot(&mut whole);
+        let resized_chunked = capture_snapshot(&mut chunked);
+        prop_assert_eq!(resized_whole.size, next_size);
+        prop_assert_eq!(resized_chunked, resized_whole);
+
+        if clear_after_resize {
+            whole.clear_logs();
+            chunked.clear_logs();
+            prop_assert_eq!(whole.output_len(), 0);
+            prop_assert_eq!(chunked.output_len(), 0);
+            prop_assert!(whole.read_output_from(0).is_empty());
+            prop_assert!(chunked.read_output_from(0).is_empty());
+            prop_assert_eq!(capture_snapshot(&mut chunked), capture_snapshot(&mut whole));
+            prop_assert_eq!(
+                whole.parser.terminal.scrollback_rows().expect("scrollback"),
+                0
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn whole_vs_chunked_normalization_spool_and_pane_match() {
+        proptest!(
+            proptest_config(DEFAULT_CASES),
+            |(initial_size in (1u16..=12, 4u16..=40),
+              next_size in (1u16..=12, 4u16..=40),
+              scrollback in prop_oneof![Just(0u64), 1u64..=24],
+              bytes in stream_bytes_strategy(24),
+              chunk_sizes in chunk_sizes_strategy(36),
+              clear_after_resize in any::<bool>())| {
+                run_term_output_contract(
+                    initial_size,
+                    next_size,
+                    scrollback,
+                    &bytes,
+                    &chunk_sizes,
+                    clear_after_resize,
+                )?;
+            }
+        );
+    }
+
+    #[test]
+    #[ignore = "extended generated exploration; run with --ignored"]
+    fn whole_vs_chunked_normalization_spool_and_pane_match_extended() {
+        proptest!(
+            proptest_config(EXTENDED_CASES),
+            |(initial_size in (1u16..=16, 4u16..=48),
+              next_size in (1u16..=16, 4u16..=48),
+              scrollback in prop_oneof![Just(0u64), 1u64..=64],
+              bytes in stream_bytes_strategy(48),
+              chunk_sizes in chunk_sizes_strategy(72),
+              clear_after_resize in any::<bool>())| {
+                run_term_output_contract(
+                    initial_size,
+                    next_size,
+                    scrollback,
+                    &bytes,
+                    &chunk_sizes,
+                    clear_after_resize,
+                )?;
+            }
+        );
     }
 }
