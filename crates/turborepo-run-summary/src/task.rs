@@ -402,7 +402,7 @@ impl From<TaskDefinition> for TaskSummaryTaskDefinition {
             added_args,
             cargo_test_binaries,
             cargo_test_libraries,
-            cargo_test_execution_filter,
+            cargo_test_execution_filter: _,
         } = value;
 
         let mut outputs = inclusions;
@@ -425,9 +425,8 @@ impl From<TaskDefinition> for TaskSummaryTaskDefinition {
         let mut input_globs: Vec<_> = inputs.all_globs().map(str::to_owned).collect();
         input_globs.sort();
 
-        // Only the generated argv or structured execution filter is
-        // authoritative. Never parse a displayed command or copy filters
-        // supplied by the user into a CI shard.
+        // Only the generated argv is authoritative. Never parse a displayed
+        // command or copy filters supplied by the user into a CI shard.
         let cargo_test_skip_exact = added_args
             .iter()
             .position(|arg| arg == "--")
@@ -438,11 +437,6 @@ impl From<TaskDefinition> for TaskSummaryTaskDefinition {
                     .iter()
                     .map(|arg| arg.strip_prefix("--skip=").map(str::to_owned))
                     .collect::<Option<Vec<_>>>()
-            })
-            .or_else(|| {
-                cargo_test_execution_filter
-                    .filter(|filter| !filter.skip_exact.is_empty())
-                    .map(|filter| filter.skip_exact.into_iter().collect())
             })
             .unwrap_or_default();
         Self {
@@ -1043,5 +1037,40 @@ mod test {
                 }
             }
         }
+    }
+
+    #[test]
+    fn runtime_cargo_test_execution_filter_does_not_publish_cargo_test_skip_exact() {
+        use std::collections::BTreeSet;
+
+        use turborepo_types::{CargoTestExecutionFilter, CargoTestPackageSelection};
+
+        let filter = CargoTestExecutionFilter {
+            packages: BTreeMap::from([("client".to_owned(), CargoTestPackageSelection::All)]),
+            skip_exact: BTreeSet::from(["tests::untouched".to_owned()]),
+        };
+
+        let runtime_only = TaskSummaryTaskDefinition::from(TaskDefinition {
+            cargo_test_execution_filter: Some(filter.clone()),
+            ..Default::default()
+        });
+        assert!(
+            runtime_only.cargo_test_skip_exact.is_empty(),
+            "runtime execution filter skips must not be serialized into cargoTestSkipExact"
+        );
+
+        let with_argv = TaskSummaryTaskDefinition::from(TaskDefinition {
+            added_args: vec![
+                "--".to_owned(),
+                "--exact".to_owned(),
+                "--skip=tests::from_argv".to_owned(),
+            ],
+            cargo_test_execution_filter: Some(filter),
+            ..Default::default()
+        });
+        assert_eq!(
+            with_argv.cargo_test_skip_exact,
+            vec!["tests::from_argv".to_owned()]
+        );
     }
 }
