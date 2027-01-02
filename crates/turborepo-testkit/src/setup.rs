@@ -673,3 +673,251 @@ fn normalize_lockfile_on_windows(_dir: &Path, _filename: &str) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        panic::{AssertUnwindSafe, catch_unwind},
+        path::{Path, PathBuf},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        thread,
+        time::Duration,
+    };
+
+    use anyhow::Result;
+
+    use super::{
+        copy_dir_all, corepack_dir_for_test_dir, corepack_home, prepend_to_path,
+        read_package_manager_from_package_json, setup_package_manager_with_commit,
+        with_corepack_prepare_lock,
+    };
+
+    #[test]
+    fn corepack_dir_for_test_dir_isolates_siblings_and_rejects_root() -> Result<()> {
+        let outer = tempfile::tempdir()?;
+        let repo_a = outer.path().join("fixture-a");
+        let repo_b = outer.path().join("fixture-b");
+
+        let cp_a = corepack_dir_for_test_dir(&repo_a)?;
+        let cp_b = corepack_dir_for_test_dir(&repo_b)?;
+
+        assert_eq!(cp_a, outer.path().join("fixture-a-corepack"));
+        assert_eq!(cp_b, outer.path().join("fixture-b-corepack"));
+        assert_ne!(cp_a, cp_b);
+        assert!(!cp_a.starts_with(&repo_a));
+        assert!(!cp_b.starts_with(&repo_b));
+
+        let root = if cfg!(windows) {
+            Path::new(r"C:\")
+        } else {
+            Path::new("/")
+        };
+        assert!(corepack_dir_for_test_dir(root).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn prepend_to_path_places_dir_first_without_dropping_existing_entries() {
+        let dir = PathBuf::from(if cfg!(windows) {
+            r"C:\fake-corepack-shims"
+        } else {
+            "/fake-corepack-shims"
+        });
+        let existing: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|value| std::env::split_paths(&value).collect())
+            .unwrap_or_default();
+
+        let prepended = prepend_to_path(&dir);
+        let entries: Vec<PathBuf> = std::env::split_paths(&prepended).collect();
+
+        assert_eq!(entries.first(), Some(&dir));
+        assert_eq!(&entries[1..], existing.as_slice());
+    }
+
+    #[test]
+    fn corepack_home_is_deterministic_under_temp_dir() {
+        let first = corepack_home();
+        let second = corepack_home();
+        assert_eq!(first, second);
+        assert!(first.starts_with(std::env::temp_dir()));
+        let name = first
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default();
+        assert!(
+            name.starts_with("turborepo-test-corepack-"),
+            "unexpected corepack_home name: {name}"
+        );
+    }
+
+    #[test]
+    fn copy_dir_all_isolates_consecutive_copies_from_source_and_each_other() -> Result<()> {
+        let src = tempfile::tempdir()?;
+        let copy_a = tempfile::tempdir()?;
+        let copy_b = tempfile::tempdir()?;
+
+        fs::create_dir_all(src.path().join("apps/web"))?;
+        fs::write(src.path().join("package.json"), r#"{"name":"root"}"#)?;
+        fs::write(src.path().join("apps/web/data.txt"), "original")?;
+
+        copy_dir_all(src.path(), copy_a.path())?;
+        copy_dir_all(src.path(), copy_b.path())?;
+
+        fs::write(copy_a.path().join("apps/web/data.txt"), "mutated-by-a")?;
+        fs::write(copy_a.path().join("apps/web/only-a.txt"), "a-output")?;
+
+        assert_eq!(
+            fs::read_to_string(src.path().join("apps/web/data.txt"))?,
+            "original"
+        );
+        assert!(!src.path().join("apps/web/only-a.txt").exists());
+
+        assert_eq!(
+            fs::read_to_string(copy_b.path().join("apps/web/data.txt"))?,
+            "original"
+        );
+        assert!(!copy_b.path().join("apps/web/only-a.txt").exists());
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_dir_all_preserves_symlinks() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let src = tempfile::tempdir()?;
+        let dst = tempfile::tempdir()?;
+
+        fs::write(src.path().join("target.txt"), "data")?;
+        fs::create_dir(src.path().join("sub"))?;
+        fs::write(src.path().join("sub/nested.txt"), "nested")?;
+        symlink("target.txt", src.path().join("file_link"))?;
+        symlink("sub", src.path().join("dir_link"))?;
+
+        copy_dir_all(src.path(), dst.path())?;
+
+        let file_link = dst.path().join("file_link");
+        let dir_link = dst.path().join("dir_link");
+        assert!(fs::symlink_metadata(&file_link)?.file_type().is_symlink());
+        assert_eq!(fs::read_link(&file_link)?, PathBuf::from("target.txt"));
+        assert!(fs::symlink_metadata(&dir_link)?.file_type().is_symlink());
+        assert_eq!(fs::read_link(&dir_link)?, PathBuf::from("sub"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn corepack_prepare_lock_releases_across_success_error_panic_and_contention() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let lock_dir = home.path().join("prepare.lock");
+
+        with_corepack_prepare_lock(home.path(), || {
+            assert!(lock_dir.is_dir());
+            Ok(())
+        })?;
+        assert!(!lock_dir.exists());
+
+        let err = with_corepack_prepare_lock(home.path(), || anyhow::bail!("prepare failed"));
+        assert!(err.is_err());
+        assert!(!lock_dir.exists());
+
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _ = with_corepack_prepare_lock(home.path(), || -> Result<()> {
+                panic!("prepare panicked");
+            });
+        }));
+        assert!(panicked.is_err());
+        assert!(!lock_dir.exists());
+
+        let first_done = Arc::new(AtomicBool::new(false));
+        let release_first = Arc::new(AtomicBool::new(false));
+        let second_started = Arc::new(AtomicBool::new(false));
+        let second_saw_first_done = Arc::new(AtomicBool::new(false));
+
+        let home_for_first = home.path().to_path_buf();
+        let first_done_writer = Arc::clone(&first_done);
+        let release_first_reader = Arc::clone(&release_first);
+        let first_handle = thread::spawn(move || {
+            with_corepack_prepare_lock(&home_for_first, || {
+                let released =
+                    crate::wait_until(Duration::from_secs(5), Duration::from_millis(5), || {
+                        release_first_reader.load(Ordering::Acquire).then_some(())
+                    });
+                assert!(
+                    released.is_some(),
+                    "timed out waiting to release first lock"
+                );
+                first_done_writer.store(true, Ordering::Release);
+                Ok(())
+            })
+        });
+
+        let locked = crate::wait_until(Duration::from_secs(5), Duration::from_millis(5), || {
+            lock_dir.is_dir().then_some(())
+        });
+        assert!(locked.is_some(), "first thread never created prepare.lock");
+
+        let home_for_second = home.path().to_path_buf();
+        let first_done_reader = Arc::clone(&first_done);
+        let second_started_writer = Arc::clone(&second_started);
+        let second_saw_writer = Arc::clone(&second_saw_first_done);
+        let second_handle = thread::spawn(move || {
+            second_started_writer.store(true, Ordering::Release);
+            with_corepack_prepare_lock(&home_for_second, || {
+                second_saw_writer
+                    .store(first_done_reader.load(Ordering::Acquire), Ordering::Release);
+                Ok(())
+            })
+        });
+
+        let started = crate::wait_until(Duration::from_secs(5), Duration::from_millis(5), || {
+            second_started.load(Ordering::Acquire).then_some(())
+        });
+        assert!(started.is_some(), "second thread never started");
+
+        release_first.store(true, Ordering::Release);
+        first_handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("first lock thread panicked"))??;
+        second_handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("second lock thread panicked"))??;
+
+        assert!(second_saw_first_done.load(Ordering::Acquire));
+        assert!(!lock_dir.exists());
+
+        Ok(())
+    }
+
+    #[test]
+    fn setup_package_manager_normalizes_line_endings_and_preserves_other_fields() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(
+            dir.path().join("package.json"),
+            "{\r\n  \"name\": \"fixture\",\r\n  \"private\": true\r\n}\r\n",
+        )?;
+
+        assert_eq!(read_package_manager_from_package_json(dir.path())?, None);
+
+        setup_package_manager_with_commit(dir.path(), "pnpm@9.0.0", false)?;
+        let written = fs::read_to_string(dir.path().join("package.json"))?;
+        assert!(!written.contains("\r\n"));
+
+        let parsed: serde_json::Value = serde_json::from_str(&written)?;
+        assert_eq!(parsed["name"], "fixture");
+        assert_eq!(parsed["private"], true);
+        assert_eq!(parsed["packageManager"], "pnpm@9.0.0");
+        assert_eq!(
+            read_package_manager_from_package_json(dir.path())?.as_deref(),
+            Some("pnpm@9.0.0")
+        );
+
+        Ok(())
+    }
+}
