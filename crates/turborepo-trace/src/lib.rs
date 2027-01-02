@@ -51,6 +51,8 @@ mod names;
 mod nextconfigdiff;
 #[cfg(feature = "rust")]
 mod rust_functions;
+#[cfg(feature = "rust")]
+mod rust_macros;
 mod rustnames;
 mod selection;
 mod services;
@@ -69,7 +71,8 @@ pub use adapter::Packages;
 pub use api::{
     AffectedRequest, AffectedTest, AffectedTests, CargoSelection, CargoTests, Changes, Framework,
     LintRequest, Reason, Repo, RunnerSelection, UncoveredTask, WhyRequest, affected,
-    affected_cargo_packages, explain, lint, prefetch_requests, supported, why,
+    affected_cargo_packages, affected_cargo_packages_shadow, explain, lint, prefetch_requests,
+    supported, why,
 };
 pub use error::Error;
 pub use graph::evict_graph;

@@ -16,7 +16,9 @@ use oracle::{
 use turbopath::AbsoluteSystemPathBuf;
 use turborepo_repository::toolchain::ProbeEnv;
 use turborepo_scm::SCM;
-use turborepo_trace::{CargoSelection, Packages, Repo, affected_cargo_packages};
+use turborepo_trace::{
+    CargoSelection, Packages, Repo, affected_cargo_packages, affected_cargo_packages_shadow,
+};
 
 struct FixtureRepo {
     _tmp: tempfile::TempDir,
@@ -1541,4 +1543,1021 @@ fn conflicting_ignored_test_failure_is_retained_and_reported_as_gap() {
         "{:?}",
         err.report.evidence_gaps
     );
+}
+
+struct MacroFixtureRepo {
+    _tmp: tempfile::TempDir,
+    _cargo_home: tempfile::TempDir,
+    root: PathBuf,
+    probe_env: ProbeEnv,
+}
+
+impl MacroFixtureRepo {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let cargo_home = tempfile::tempdir().unwrap();
+        let probe_env = ProbeEnv::from_managed_overrides([(
+            "CARGO_HOME".to_owned(),
+            cargo_home.path().to_str().unwrap().to_owned(),
+        )]);
+
+        let repo = Self {
+            _tmp: tmp,
+            _cargo_home: cargo_home,
+            root,
+            probe_env,
+        };
+        repo.populate();
+        repo.git(&["init", "-q"]);
+        repo.commit("base");
+        repo
+    }
+
+    fn populate(&self) {
+        self.write("turbo.json", "{\"tasks\":{\"test\":{}}}\n");
+        self.write(
+            "Cargo.toml",
+            r#"[workspace]
+resolver = "2"
+members = [
+    "crates/macro-provider",
+    "crates/wrapper",
+    "crates/alpha",
+    "crates/beta",
+    "crates/indirect",
+    "crates/plain",
+    "crates/unrelated",
+]
+"#,
+        );
+
+        self.write(
+            "crates/macro-provider/Cargo.toml",
+            "[package]\nname = \"macro-provider\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        self.write(
+            "crates/macro-provider/src/lib.rs",
+            r#"#[macro_export]
+macro_rules! register {
+    () => {
+        pub const MACRO_VERSION: &str = "v1";
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/test_config.trs"));
+    };
+}
+
+pub fn helper() -> &'static str {
+    "helper"
+}
+"#,
+        );
+
+        self.write(
+            "crates/wrapper/Cargo.toml",
+            r#"[package]
+name = "wrapper"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+macro_provider = { package = "macro-provider", path = "../macro-provider" }
+"#,
+        );
+        self.write(
+            "crates/wrapper/src/lib.rs",
+            r#"pub use macro_provider;
+pub use macro_provider::register as register_alias;
+
+#[macro_export]
+macro_rules! register_via_wrapper {
+    () => {
+        $crate::macro_provider::register!();
+    };
+}
+"#,
+        );
+
+        self.write(
+            "crates/alpha/Cargo.toml",
+            r#"[package]
+name = "alpha"
+version = "0.1.0"
+edition = "2021"
+
+[dev-dependencies]
+macro_provider = { package = "macro-provider", path = "../macro-provider" }
+"#,
+        );
+        self.write("crates/alpha/src/lib.rs", "");
+        self.write(
+            "crates/alpha/tests/test_config.trs",
+            "pub const CONFIG_NAME: &str = \"alpha\";\n",
+        );
+        self.write(
+            "crates/alpha/tests/first.rs",
+            r#"macro_provider::register!();
+
+#[test]
+fn alpha_first_matches_config() {
+    assert_eq!(MACRO_VERSION, "v1");
+    assert_eq!(CONFIG_NAME, "alpha");
+}
+"#,
+        );
+        self.write(
+            "crates/alpha/tests/second/main.rs",
+            r#"mod setup;
+
+#[test]
+fn alpha_second_matches_config() {
+    assert_eq!(setup::version(), "v1");
+    assert_eq!(setup::config_name(), "alpha");
+}
+"#,
+        );
+        self.write(
+            "crates/alpha/tests/second/setup.rs",
+            r#"macro_provider::register!();
+
+pub fn version() -> &'static str {
+    MACRO_VERSION
+}
+
+pub fn config_name() -> &'static str {
+    CONFIG_NAME
+}
+"#,
+        );
+
+        self.write(
+            "crates/beta/Cargo.toml",
+            r#"[package]
+name = "beta"
+version = "0.1.0"
+edition = "2021"
+
+[dev-dependencies]
+macro_provider = { package = "macro-provider", path = "../macro-provider" }
+"#,
+        );
+        self.write("crates/beta/src/lib.rs", "");
+        self.write(
+            "crates/beta/tests/test_config.trs",
+            "pub const CONFIG_NAME: &str = \"beta\";\n",
+        );
+        self.write(
+            "crates/beta/tests/suite.rs",
+            r#"macro_provider::register!();
+
+#[test]
+fn beta_matches_config() {
+    assert_eq!(MACRO_VERSION, "v1");
+    assert_eq!(CONFIG_NAME, "beta");
+}
+"#,
+        );
+
+        self.write(
+            "crates/indirect/Cargo.toml",
+            r#"[package]
+name = "indirect"
+version = "0.1.0"
+edition = "2021"
+
+[dev-dependencies]
+wrapper = { path = "../wrapper" }
+"#,
+        );
+        self.write("crates/indirect/src/lib.rs", "");
+        self.write(
+            "crates/indirect/tests/test_config.trs",
+            "include!(\"extra_config.trs\");\n",
+        );
+        self.write(
+            "crates/indirect/tests/extra_config.trs",
+            "pub const CONFIG_NAME: &str = \"indirect\";\n",
+        );
+        self.write(
+            "crates/indirect/tests/reexport.rs",
+            r#"wrapper::register_alias!();
+
+#[test]
+fn indirect_reexport_matches_config() {
+    assert_eq!(MACRO_VERSION, "v1");
+    assert_eq!(CONFIG_NAME, "indirect");
+}
+"#,
+        );
+        self.write(
+            "crates/indirect/tests/suite.rs",
+            r#"wrapper::register_via_wrapper!();
+
+#[test]
+fn indirect_nested_matches_config() {
+    assert_eq!(MACRO_VERSION, "v1");
+    assert_eq!(CONFIG_NAME, "indirect");
+}
+"#,
+        );
+
+        self.write(
+            "crates/plain/Cargo.toml",
+            r#"[package]
+name = "plain"
+version = "0.1.0"
+edition = "2021"
+
+[dev-dependencies]
+macro_provider = { package = "macro-provider", path = "../macro-provider" }
+"#,
+        );
+        self.write("crates/plain/src/lib.rs", "");
+        self.write(
+            "crates/plain/tests/suite.rs",
+            r#"#[test]
+fn plain_uses_helper_only() {
+    assert_eq!(macro_provider::helper(), "helper");
+}
+"#,
+        );
+
+        self.write(
+            "crates/unrelated/Cargo.toml",
+            "[package]\nname = \"unrelated\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        self.write(
+            "crates/unrelated/src/lib.rs",
+            "pub fn value() -> i32 {\n    1\n}\n",
+        );
+        self.write(
+            "crates/unrelated/tests/suite.rs",
+            r#"#[test]
+fn unrelated_value_is_one() {
+    assert_eq!(unrelated::value(), 1);
+}
+"#,
+        );
+    }
+
+    fn write(&self, rel: &str, content: &str) {
+        let path = self.root.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, content).unwrap();
+    }
+
+    fn move_path(&self, from: &str, to: &str) {
+        let dst = self.root.join(to);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::rename(self.root.join(from), dst).unwrap();
+    }
+
+    fn git(&self, args: &[&str]) {
+        let out = Command::new("git")
+            .current_dir(&self.root)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?}: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn commit(&self, message: &str) {
+        let out = self
+            .probe_env
+            .command("cargo", &self.root)
+            .current_dir(&self.root)
+            .args(["generate-lockfile", "--offline"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "cargo generate-lockfile: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-qm", message]);
+    }
+
+    fn workspace_members(&self) -> HashMap<String, String> {
+        let out = self
+            .probe_env
+            .command("cargo", &self.root)
+            .current_dir(&self.root)
+            .args([
+                "metadata",
+                "--format-version",
+                "1",
+                "--no-deps",
+                "--offline",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "cargo metadata: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let ids: Vec<&str> = value["workspace_members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|id| id.as_str().unwrap())
+            .collect();
+        value["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|pkg| ids.contains(&pkg["id"].as_str().unwrap()))
+            .map(|pkg| {
+                (
+                    pkg["id"].as_str().unwrap().to_owned(),
+                    pkg["name"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    fn run_selector(&self, shadow: bool) -> Option<CargoSelection> {
+        let abs = AbsoluteSystemPathBuf::try_from(self.root.as_path()).unwrap();
+        let scm = SCM::new(&abs);
+        let packages = Packages::default();
+        let turbo_json = abs.join_component("turbo.json");
+        let cache = abs.join_components(&[".turbo", "cache"]);
+        let repo = Repo {
+            root: &abs,
+            cwd: &abs,
+            packages: &packages,
+            scm: &scm,
+            root_turbo_json: &turbo_json,
+            cache_dir: &cache,
+        };
+        if shadow {
+            affected_cargo_packages_shadow(
+                &repo,
+                &self.workspace_members(),
+                &[],
+                Some("HEAD".to_owned()),
+                None,
+                &self.probe_env,
+            )
+            .unwrap()
+        } else {
+            affected_cargo_packages(
+                &repo,
+                &self.workspace_members(),
+                &[],
+                Some("HEAD".to_owned()),
+                None,
+                &self.probe_env,
+            )
+            .unwrap()
+        }
+    }
+
+    fn evaluate_shadow(&self) -> (OracleRun, oracle::OracleReport, oracle::OracleReport) {
+        let config = TestConfig::default();
+        let normal_skips = NormalSkips::default();
+        let baseline_sel = self.run_selector(false);
+        let shadow_sel = self.run_selector(true);
+
+        let oracle_runner = OracleRunner::new(&self.root, &self.probe_env);
+        let inventory = oracle_runner.discover_inventory(&config);
+        let oracle_run = oracle_runner.run(config.clone(), normal_skips.clone());
+
+        let baseline_prop = SelectorProposal::from_cargo_selection(
+            &inventory,
+            &config,
+            baseline_sel.as_ref(),
+            &normal_skips,
+        );
+        let shadow_prop = SelectorProposal::from_cargo_selection(
+            &inventory,
+            &config,
+            shadow_sel.as_ref(),
+            &normal_skips,
+        );
+        let baseline_report = compare(&oracle_run, &baseline_prop);
+        let shadow_report = compare(&oracle_run, &shadow_prop);
+        (oracle_run, baseline_report, shadow_report)
+    }
+}
+
+#[test]
+fn shadow_oracle_macro_definition_edit_selects_all_failing_consumers() {
+    let repo = MacroFixtureRepo::new();
+    repo.write(
+        "crates/macro-provider/src/lib.rs",
+        r#"#[macro_export]
+macro_rules! register {
+    () => {
+        pub const MACRO_VERSION: &str = "v2";
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/test_config.trs"));
+    };
+}
+
+pub fn helper() -> &'static str {
+    "helper"
+}
+"#,
+    );
+
+    let (oracle_run, baseline, shadow) = repo.evaluate_shadow();
+    baseline
+        .verify()
+        .unwrap_or_else(|e| panic!("baseline: {e}"));
+    shadow.verify().unwrap_or_else(|e| panic!("shadow: {e}"));
+
+    assert_eq!(shadow.counts.failed_total, 5);
+    assert_eq!(shadow.counts.missed_failures, 0);
+    assert_eq!(shadow.counts.evidence_gaps, 0);
+
+    let unrelated = oracle_run
+        .find_key(
+            "unrelated",
+            TargetKind::IntegrationTest,
+            "suite",
+            &TestConfig::default(),
+            "unrelated_value_is_one",
+        )
+        .unwrap();
+    assert!(shadow.proposed_skip_ids.contains(&unrelated));
+}
+
+#[test]
+fn shadow_oracle_each_macro_config_edit_narrows_without_missing_failures() {
+    let config = TestConfig::default();
+
+    // 1. Alpha config edit breaks both alpha tests; skips beta, plain, unrelated,
+    //    indirect/reexport.
+    {
+        let repo = MacroFixtureRepo::new();
+        repo.write(
+            "crates/alpha/tests/test_config.trs",
+            "pub const CONFIG_NAME: &str = \"alpha-broken\";\n",
+        );
+        let (oracle_run, baseline, shadow) = repo.evaluate_shadow();
+        baseline
+            .verify()
+            .unwrap_or_else(|e| panic!("baseline: {e}"));
+        shadow.verify().unwrap_or_else(|e| panic!("shadow: {e}"));
+
+        assert_eq!(shadow.counts.failed_total, 2);
+        assert_eq!(shadow.counts.missed_failures, 0);
+        // Baseline keeps all 6 macro-provider consumer tests live (6 proposed_run vs 3
+        // in shadow).
+        assert_eq!(baseline.counts.proposed_run, 6);
+        assert_eq!(shadow.counts.proposed_run, 3);
+
+        let alpha_first = oracle_run
+            .find_key(
+                "alpha",
+                TargetKind::IntegrationTest,
+                "first",
+                &config,
+                "alpha_first_matches_config",
+            )
+            .unwrap();
+        let alpha_second = oracle_run
+            .find_key(
+                "alpha",
+                TargetKind::IntegrationTest,
+                "second",
+                &config,
+                "alpha_second_matches_config",
+            )
+            .unwrap();
+        let beta_suite = oracle_run
+            .find_key(
+                "beta",
+                TargetKind::IntegrationTest,
+                "suite",
+                &config,
+                "beta_matches_config",
+            )
+            .unwrap();
+        let plain_suite = oracle_run
+            .find_key(
+                "plain",
+                TargetKind::IntegrationTest,
+                "suite",
+                &config,
+                "plain_uses_helper_only",
+            )
+            .unwrap();
+        let indirect_reexport = oracle_run
+            .find_key(
+                "indirect",
+                TargetKind::IntegrationTest,
+                "reexport",
+                &config,
+                "indirect_reexport_matches_config",
+            )
+            .unwrap();
+        let indirect_nested = oracle_run
+            .find_key(
+                "indirect",
+                TargetKind::IntegrationTest,
+                "suite",
+                &config,
+                "indirect_nested_matches_config",
+            )
+            .unwrap();
+
+        assert!(shadow.failed_ids.contains(&alpha_first));
+        assert!(shadow.failed_ids.contains(&alpha_second));
+        assert!(shadow.proposed_run_ids.contains(&alpha_first));
+        assert!(shadow.proposed_run_ids.contains(&alpha_second));
+        assert!(shadow.proposed_run_ids.contains(&indirect_nested));
+        assert!(shadow.proposed_skip_ids.contains(&beta_suite));
+        assert!(shadow.proposed_skip_ids.contains(&plain_suite));
+        assert!(shadow.proposed_skip_ids.contains(&indirect_reexport));
+    }
+
+    // 2. Beta config edit breaks beta's test; skips alpha, plain, unrelated,
+    //    indirect/reexport.
+    {
+        let repo = MacroFixtureRepo::new();
+        repo.write(
+            "crates/beta/tests/test_config.trs",
+            "pub const CONFIG_NAME: &str = \"beta-broken\";\n",
+        );
+        let (oracle_run, baseline, shadow) = repo.evaluate_shadow();
+        baseline
+            .verify()
+            .unwrap_or_else(|e| panic!("baseline: {e}"));
+        shadow.verify().unwrap_or_else(|e| panic!("shadow: {e}"));
+
+        assert_eq!(shadow.counts.failed_total, 1);
+        assert_eq!(baseline.counts.proposed_run, 6);
+        assert_eq!(shadow.counts.proposed_run, 2);
+
+        let beta_suite = oracle_run
+            .find_key(
+                "beta",
+                TargetKind::IntegrationTest,
+                "suite",
+                &config,
+                "beta_matches_config",
+            )
+            .unwrap();
+        let alpha_first = oracle_run
+            .find_key(
+                "alpha",
+                TargetKind::IntegrationTest,
+                "first",
+                &config,
+                "alpha_first_matches_config",
+            )
+            .unwrap();
+        assert!(shadow.failed_ids.contains(&beta_suite));
+        assert!(shadow.proposed_run_ids.contains(&beta_suite));
+        assert!(shadow.proposed_skip_ids.contains(&alpha_first));
+    }
+
+    // 3. Indirect direct config edit (`tests/test_config.trs`) breaks both indirect
+    //    tests.
+    {
+        let repo = MacroFixtureRepo::new();
+        repo.write(
+            "crates/indirect/tests/test_config.trs",
+            "pub const CONFIG_NAME: &str = \"indirect-direct-broken\";\n",
+        );
+        let (oracle_run, baseline, shadow) = repo.evaluate_shadow();
+        baseline
+            .verify()
+            .unwrap_or_else(|e| panic!("baseline: {e}"));
+        shadow.verify().unwrap_or_else(|e| panic!("shadow: {e}"));
+
+        assert_eq!(shadow.counts.failed_total, 2);
+        assert_eq!(baseline.counts.proposed_run, 6);
+        assert_eq!(shadow.counts.proposed_run, 2);
+
+        let indirect_reexport = oracle_run
+            .find_key(
+                "indirect",
+                TargetKind::IntegrationTest,
+                "reexport",
+                &config,
+                "indirect_reexport_matches_config",
+            )
+            .unwrap();
+        let indirect_nested = oracle_run
+            .find_key(
+                "indirect",
+                TargetKind::IntegrationTest,
+                "suite",
+                &config,
+                "indirect_nested_matches_config",
+            )
+            .unwrap();
+        assert!(shadow.failed_ids.contains(&indirect_reexport));
+        assert!(shadow.failed_ids.contains(&indirect_nested));
+        assert!(shadow.proposed_run_ids.contains(&indirect_reexport));
+        assert!(shadow.proposed_run_ids.contains(&indirect_nested));
+    }
+
+    // 4. Indirect transitive config edit breaks both indirect tests; skips alpha,
+    //    beta, plain, unrelated.
+    {
+        let repo = MacroFixtureRepo::new();
+        repo.write(
+            "crates/indirect/tests/extra_config.trs",
+            "pub const CONFIG_NAME: &str = \"indirect-broken\";\n",
+        );
+        let (oracle_run, baseline, shadow) = repo.evaluate_shadow();
+        baseline
+            .verify()
+            .unwrap_or_else(|e| panic!("baseline: {e}"));
+        shadow.verify().unwrap_or_else(|e| panic!("shadow: {e}"));
+
+        assert_eq!(shadow.counts.failed_total, 2);
+        assert_eq!(baseline.counts.proposed_run, 6);
+        assert_eq!(shadow.counts.proposed_run, 2);
+
+        let indirect_reexport = oracle_run
+            .find_key(
+                "indirect",
+                TargetKind::IntegrationTest,
+                "reexport",
+                &config,
+                "indirect_reexport_matches_config",
+            )
+            .unwrap();
+        let indirect_nested = oracle_run
+            .find_key(
+                "indirect",
+                TargetKind::IntegrationTest,
+                "suite",
+                &config,
+                "indirect_nested_matches_config",
+            )
+            .unwrap();
+        assert!(shadow.failed_ids.contains(&indirect_reexport));
+        assert!(shadow.failed_ids.contains(&indirect_nested));
+        assert!(shadow.proposed_run_ids.contains(&indirect_reexport));
+        assert!(shadow.proposed_run_ids.contains(&indirect_nested));
+    }
+}
+
+#[test]
+fn shadow_oracle_unrelated_file_edit_skips_macro_consumers_except_nested_fallback() {
+    let repo = MacroFixtureRepo::new();
+    repo.write(
+        "crates/unrelated/src/lib.rs",
+        "pub fn value() -> i32 {\n    99\n}\n",
+    );
+
+    let (oracle_run, baseline, shadow) = repo.evaluate_shadow();
+    baseline
+        .verify()
+        .unwrap_or_else(|e| panic!("baseline: {e}"));
+    shadow.verify().unwrap_or_else(|e| panic!("shadow: {e}"));
+
+    assert_eq!(shadow.counts.failed_total, 1);
+    assert_eq!(shadow.counts.missed_failures, 0);
+    // Baseline runs all 7 tests (unrelated + 6 macro-provider consumers);
+    // shadow runs only 2 (unrelated + nested-expansion indirect/suite).
+    assert_eq!(baseline.counts.proposed_run, 7);
+    assert_eq!(shadow.counts.proposed_run, 2);
+
+    let config = TestConfig::default();
+    let unrelated = oracle_run
+        .find_key(
+            "unrelated",
+            TargetKind::IntegrationTest,
+            "suite",
+            &config,
+            "unrelated_value_is_one",
+        )
+        .unwrap();
+    let alpha_first = oracle_run
+        .find_key(
+            "alpha",
+            TargetKind::IntegrationTest,
+            "first",
+            &config,
+            "alpha_first_matches_config",
+        )
+        .unwrap();
+    let beta_suite = oracle_run
+        .find_key(
+            "beta",
+            TargetKind::IntegrationTest,
+            "suite",
+            &config,
+            "beta_matches_config",
+        )
+        .unwrap();
+    let plain_suite = oracle_run
+        .find_key(
+            "plain",
+            TargetKind::IntegrationTest,
+            "suite",
+            &config,
+            "plain_uses_helper_only",
+        )
+        .unwrap();
+    let indirect_reexport = oracle_run
+        .find_key(
+            "indirect",
+            TargetKind::IntegrationTest,
+            "reexport",
+            &config,
+            "indirect_reexport_matches_config",
+        )
+        .unwrap();
+    let indirect_nested = oracle_run
+        .find_key(
+            "indirect",
+            TargetKind::IntegrationTest,
+            "suite",
+            &config,
+            "indirect_nested_matches_config",
+        )
+        .unwrap();
+
+    assert!(shadow.failed_ids.contains(&unrelated));
+    assert!(shadow.proposed_run_ids.contains(&unrelated));
+    assert!(shadow.proposed_run_ids.contains(&indirect_nested));
+    assert!(shadow.proposed_skip_ids.contains(&alpha_first));
+    assert!(shadow.proposed_skip_ids.contains(&beta_suite));
+    assert!(shadow.proposed_skip_ids.contains(&plain_suite));
+    assert!(shadow.proposed_skip_ids.contains(&indirect_reexport));
+}
+
+#[test]
+fn shadow_oracle_macro_membership_invalidates_across_incremental_store_mutations() {
+    let config = TestConfig::default();
+    let repo = MacroFixtureRepo::new();
+
+    // Warm the persisted graph store on disk.
+    repo.write(
+        "crates/unrelated/src/lib.rs",
+        "pub fn value() -> i32 {\n    1\n}\n// warm\n",
+    );
+    let warm = repo.run_selector(true);
+    assert!(warm.is_some());
+    repo.commit("warm");
+
+    // 1. Add a new invoking test file in alpha, commit, then break alpha's config.
+    repo.write(
+        "crates/alpha/tests/third.rs",
+        r#"macro_provider::register!();
+
+#[test]
+fn alpha_third_matches_config() {
+    assert_eq!(MACRO_VERSION, "v1");
+    assert_eq!(CONFIG_NAME, "alpha");
+}
+"#,
+    );
+    repo.commit("add alpha third test");
+    repo.write(
+        "crates/alpha/tests/test_config.trs",
+        "pub const CONFIG_NAME: &str = \"alpha-broken-2\";\n",
+    );
+    let (oracle_add, _base_add, shadow_add) = repo.evaluate_shadow();
+    shadow_add.verify().unwrap_or_else(|e| panic!("add: {e}"));
+    assert_eq!(shadow_add.counts.failed_total, 3);
+    let alpha_third = oracle_add
+        .find_key(
+            "alpha",
+            TargetKind::IntegrationTest,
+            "third",
+            &config,
+            "alpha_third_matches_config",
+        )
+        .unwrap();
+    assert!(shadow_add.proposed_run_ids.contains(&alpha_third));
+    repo.write(
+        "crates/alpha/tests/test_config.trs",
+        "pub const CONFIG_NAME: &str = \"alpha\";\n",
+    );
+
+    // 2. Remove the macro invocation from third.rs, commit, then break alpha's
+    //    config: third.rs is now skipped while first + second still fail and are
+    //    caught.
+    repo.write(
+        "crates/alpha/tests/third.rs",
+        r#"#[test]
+fn alpha_third_plain() {
+    assert_eq!(macro_provider::helper(), "helper");
+}
+"#,
+    );
+    repo.commit("remove macro call from third");
+    repo.write(
+        "crates/alpha/tests/test_config.trs",
+        "pub const CONFIG_NAME: &str = \"alpha-broken-3\";\n",
+    );
+    let (oracle_rem, _base_rem, shadow_rem) = repo.evaluate_shadow();
+    shadow_rem
+        .verify()
+        .unwrap_or_else(|e| panic!("remove: {e}"));
+    assert_eq!(shadow_rem.counts.failed_total, 2);
+    let alpha_third_plain = oracle_rem
+        .find_key(
+            "alpha",
+            TargetKind::IntegrationTest,
+            "third",
+            &config,
+            "alpha_third_plain",
+        )
+        .unwrap();
+    assert!(shadow_rem.proposed_skip_ids.contains(&alpha_third_plain));
+    repo.write(
+        "crates/alpha/tests/test_config.trs",
+        "pub const CONFIG_NAME: &str = \"alpha\";\n",
+    );
+
+    // 3. Move transitive config and add a defining-crate decoy, commit, then break
+    //    moved config and beta config.
+    repo.move_path(
+        "crates/indirect/tests/extra_config.trs",
+        "crates/indirect/tests/sub/moved_extra.trs",
+    );
+    repo.write(
+        "crates/indirect/tests/test_config.trs",
+        "include!(\"sub/moved_extra.trs\");\n",
+    );
+    repo.write(
+        "crates/macro-provider/tests/test_config.trs",
+        "pub const CONFIG_NAME: &str = \"decoy\";\n",
+    );
+    repo.commit("move transitive config and add decoy");
+
+    repo.write(
+        "crates/indirect/tests/sub/moved_extra.trs",
+        "pub const CONFIG_NAME: &str = \"indirect-moved-broken\";\n",
+    );
+    let (_oracle_mv, _base_mv, shadow_mv) = repo.evaluate_shadow();
+    shadow_mv.verify().unwrap_or_else(|e| panic!("move: {e}"));
+    assert_eq!(shadow_mv.counts.failed_total, 2);
+    assert_eq!(shadow_mv.counts.proposed_run, 2);
+    repo.write(
+        "crates/indirect/tests/sub/moved_extra.trs",
+        "pub const CONFIG_NAME: &str = \"indirect\";\n",
+    );
+
+    // With defining-crate decoy present, editing beta's config must NOT miss beta's
+    // failure.
+    repo.write(
+        "crates/beta/tests/test_config.trs",
+        "pub const CONFIG_NAME: &str = \"beta-decoy-broken\";\n",
+    );
+    let (oracle_decoy, base_decoy, shadow_decoy) = repo.evaluate_shadow();
+    shadow_decoy
+        .verify()
+        .unwrap_or_else(|e| panic!("decoy shadow: {e}"));
+    assert_eq!(shadow_decoy.counts.failed_total, 1);
+    assert_eq!(shadow_decoy.counts.missed_failures, 0);
+    // Confirm the baseline without macro refinement missed beta when the decoy
+    // existed.
+    assert_eq!(base_decoy.counts.missed_failures, 1);
+    let beta_suite = oracle_decoy
+        .find_key(
+            "beta",
+            TargetKind::IntegrationTest,
+            "suite",
+            &config,
+            "beta_matches_config",
+        )
+        .unwrap();
+    assert!(shadow_decoy.proposed_run_ids.contains(&beta_suite));
+}
+
+#[test]
+fn shadow_oracle_fallbacks_and_independent_witness_keep_consumers_live() {
+    let config = TestConfig::default();
+
+    // 1. Unknown caller (`#[macro_use]`) stays live on unrelated edit while proven
+    //    callers skip.
+    {
+        let repo = MacroFixtureRepo::new();
+        repo.write(
+            "crates/plain/tests/suite.rs",
+            r#"#[macro_use]
+extern crate macro_provider;
+
+#[test]
+fn plain_uses_helper_only() {
+    assert_eq!(macro_provider::helper(), "helper");
+}
+"#,
+        );
+        repo.commit("add macro_use in plain");
+        repo.write(
+            "crates/unrelated/src/lib.rs",
+            "pub fn value() -> i32 {\n    77\n}\n",
+        );
+        let (oracle_run, _baseline, shadow) = repo.evaluate_shadow();
+        shadow
+            .verify()
+            .unwrap_or_else(|e| panic!("unknown caller: {e}"));
+        assert_eq!(shadow.counts.failed_total, 1);
+        assert_eq!(shadow.counts.proposed_run, 3);
+        let plain_suite = oracle_run
+            .find_key(
+                "plain",
+                TargetKind::IntegrationTest,
+                "suite",
+                &config,
+                "plain_uses_helper_only",
+            )
+            .unwrap();
+        let beta_suite = oracle_run
+            .find_key(
+                "beta",
+                TargetKind::IntegrationTest,
+                "suite",
+                &config,
+                "beta_matches_config",
+            )
+            .unwrap();
+        assert!(shadow.proposed_run_ids.contains(&plain_suite));
+        assert!(shadow.proposed_skip_ids.contains(&beta_suite));
+    }
+
+    // 2. Custom-path macro keeps every consumer live even on an unrelated edit.
+    {
+        let repo = MacroFixtureRepo::new();
+        repo.write(
+            "crates/macro-provider/src/lib.rs",
+            r#"#[macro_export]
+macro_rules! register {
+    ($rel:literal) => {
+        pub const MACRO_VERSION: &str = "v1";
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), $rel));
+    };
+    () => {
+        pub const MACRO_VERSION: &str = "v1";
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/test_config.trs"));
+    };
+}
+
+pub fn helper() -> &'static str {
+    "helper"
+}
+"#,
+        );
+        repo.commit("add custom-path arm");
+        repo.write(
+            "crates/unrelated/src/lib.rs",
+            "pub fn value() -> i32 {\n    88\n}\n",
+        );
+        let (_oracle_run, baseline, shadow) = repo.evaluate_shadow();
+        shadow
+            .verify()
+            .unwrap_or_else(|e| panic!("custom path: {e}"));
+        assert_eq!(shadow.counts.proposed_run, baseline.counts.proposed_run);
+        assert_eq!(shadow.counts.proposed_run, 7);
+    }
+
+    // 3. Independent open witness on `macro-provider/src/lib.rs` is retained after
+    //    macro drop.
+    {
+        let repo = MacroFixtureRepo::new();
+        repo.write(
+            "crates/macro-provider/src/lib.rs",
+            r#"#[macro_export]
+macro_rules! register {
+    () => {
+        pub const MACRO_VERSION: &str = "v1";
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/test_config.trs"));
+    };
+}
+
+#[cfg(feature = "nonexistent_extra_witness")]
+const EXTRA: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/never_exists.txt"));
+
+pub fn helper() -> &'static str {
+    "helper"
+}
+"#,
+        );
+        repo.commit("add independent witness");
+        repo.write(
+            "crates/unrelated/src/lib.rs",
+            "pub fn value() -> i32 {\n    55\n}\n",
+        );
+        let (_oracle_run, baseline, shadow) = repo.evaluate_shadow();
+        shadow
+            .verify()
+            .unwrap_or_else(|e| panic!("independent witness: {e}"));
+        assert_eq!(shadow.counts.proposed_run, baseline.counts.proposed_run);
+        assert_eq!(shadow.counts.proposed_run, 7);
+    }
 }
