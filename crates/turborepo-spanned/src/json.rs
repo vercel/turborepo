@@ -538,6 +538,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_valid_json_deserializes() {
+        let (config, diagnostics) = deserialize_from_json_str::<TestConfig>(
+            r#"{"name": "turbo"}"#,
+            JsonParserOptions::default(),
+            "test.json",
+        );
+        assert_eq!(diagnostics.len(), 0);
+        assert_eq!(
+            config,
+            Some(TestConfig {
+                name: Some("turbo".to_owned())
+            })
+        );
+    }
+
     // Regression tests for https://github.com/vercel/turborepo/issues/13197
     // Unterminated string literals used to panic inside biome instead of
     // producing parse errors.
