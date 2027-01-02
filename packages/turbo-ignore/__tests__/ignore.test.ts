@@ -21,9 +21,14 @@ import { turboIgnore } from "../src/ignore";
 
 type ExecFileSpy = jest.SpiedFunction<typeof childProcess.execFile>;
 
-function expectExit(mockExit: SpyExit, code: 0 | 1) {
+function expectBuild(mockExit: SpyExit) {
   expect(mockExit.exit).toHaveBeenCalledTimes(1);
-  expect(mockExit.exit).toHaveBeenCalledWith(code);
+  expect(mockExit.exit).toHaveBeenCalledWith(1);
+}
+
+function expectIgnore(mockExit: SpyExit) {
+  expect(mockExit.exit).toHaveBeenCalledTimes(1);
+  expect(mockExit.exit).toHaveBeenCalledWith(0);
 }
 
 function mockDryRun(
@@ -66,10 +71,31 @@ function setVercelEnv(opts: {
   }
 }
 
+function writeJson(filePath: string, data: Record<string, unknown>) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, JSON.stringify(data));
+}
+
 describe("turboIgnore()", () => {
   mockEnv();
   const mockExit = spyExit();
   const mockConsole = spyConsole();
+
+  const telemetry = new TurboIgnoreTelemetry({
+    api: "https://example.com",
+    packageInfo: {
+      name: "turbo-ignore",
+      version: "1.0.0"
+    },
+    config: new TelemetryConfig({
+      configPath: "test-config-path",
+      config: {
+        telemetry_enabled: false,
+        telemetry_id: "telemetry-test-id",
+        telemetry_salt: "telemetry-salt"
+      }
+    })
+  });
 
   let fixtureRoot: string;
   let repoRoot: string;
@@ -81,19 +107,6 @@ describe("turboIgnore()", () => {
   let execSyncSpy: jest.SpiedFunction<typeof childProcess.execSync>;
   let execFileSyncSpy: jest.SpiedFunction<typeof childProcess.execFileSync>;
   let execFileSpy: ExecFileSpy;
-
-  const telemetry = new TurboIgnoreTelemetry({
-    api: "https://example.com",
-    packageInfo: { name: "turbo-ignore", version: "1.0.0" },
-    config: new TelemetryConfig({
-      configPath: "test-config-path",
-      config: {
-        telemetry_enabled: false,
-        telemetry_id: "telemetry-test-id",
-        telemetry_salt: "telemetry-salt"
-      }
-    })
-  });
 
   function expectDryRun(opts: {
     filter: string;
@@ -129,43 +142,19 @@ describe("turboIgnore()", () => {
     missingAppDir = path.join(repoRoot, "apps", "missing");
     noVersionHintsRoot = path.join(fixtureRoot, "no-version-hints");
 
-    for (const dir of [
-      appDir,
-      invalidAppDir,
-      missingAppDir,
-      noVersionHintsRoot
-    ]) {
-      fs.mkdirSync(dir, { recursive: true });
-    }
-
-    fs.writeFileSync(
-      path.join(repoRoot, "package.json"),
-      JSON.stringify({
-        name: "test-monorepo",
-        private: true,
-        devDependencies: {}
-      })
-    );
-    fs.writeFileSync(
-      path.join(repoRoot, "turbo.json"),
-      JSON.stringify({ tasks: { build: {} } })
-    );
-    fs.writeFileSync(
-      path.join(appDir, "package.json"),
-      JSON.stringify({ name: "test-app" })
-    );
-    fs.writeFileSync(
-      path.join(invalidAppDir, "package.json"),
-      JSON.stringify({ version: "1.0.0" })
-    );
-    fs.writeFileSync(
-      path.join(noVersionHintsRoot, "package.json"),
-      JSON.stringify({ name: "test-app" })
-    );
-    fs.writeFileSync(
-      path.join(noVersionHintsRoot, "turbo.json"),
-      JSON.stringify({})
-    );
+    fs.mkdirSync(missingAppDir, { recursive: true });
+    writeJson(path.join(repoRoot, "package.json"), {
+      name: "test-monorepo",
+      private: true,
+      devDependencies: {}
+    });
+    writeJson(path.join(repoRoot, "turbo.json"), { tasks: { build: {} } });
+    writeJson(path.join(appDir, "package.json"), { name: "test-app" });
+    writeJson(path.join(invalidAppDir, "package.json"), { version: "1.0.0" });
+    writeJson(path.join(noVersionHintsRoot, "package.json"), {
+      name: "test-app"
+    });
+    writeJson(path.join(noVersionHintsRoot, "turbo.json"), {});
   });
 
   beforeEach(() => {
@@ -200,415 +189,405 @@ describe("turboIgnore()", () => {
     fs.rmSync(fixtureRoot, { recursive: true, force: true });
   });
 
-  describe("missing base and workspace prerequisites", () => {
-    it("builds (exit 1) without invoking turbo when no monorepo root is found", () => {
-      turboIgnore(undefined, { directory: path.parse(process.cwd()).root });
+  it("logs unknown error and allows build (exit 1) when exec fails", () => {
+    mockDryRun(execFileSpy, { error: "error details" });
 
-      expect(mockConsole.error).toHaveBeenCalledWith(
-        "≫  ",
-        "Monorepo root not found. turbo-ignore inferencing failed"
-      );
-      expect(execFileSpy).not.toHaveBeenCalled();
-      expectExit(mockExit, 1);
-    });
+    turboIgnore("test-workspace", { directory: appDir, telemetry });
 
-    it("builds (exit 1) without invoking turbo when workspace package.json is missing", () => {
-      turboIgnore(undefined, { directory: missingAppDir });
-
-      expect(mockConsole.error).toHaveBeenCalledWith(
-        "≫  ",
-        expect.stringContaining(
-          " could not be found. turbo-ignore inferencing failed"
-        )
-      );
-      expect(execFileSpy).not.toHaveBeenCalled();
-      expectExit(mockExit, 1);
-    });
-
-    it("builds (exit 1) without invoking turbo when workspace package.json has no name", () => {
-      turboIgnore(undefined, { directory: invalidAppDir });
-
-      expect(mockConsole.error).toHaveBeenCalledWith(
-        "≫  ",
-        expect.stringContaining(' is missing the "name" field (required).')
-      );
-      expect(execFileSpy).not.toHaveBeenCalled();
-      expectExit(mockExit, 1);
-    });
-
-    it("builds (exit 1) on Vercel when previous SHA is missing and no fallback is set", () => {
-      setVercelEnv({ sha: "", branch: "my-branch", message: "feat: update" });
-
-      turboIgnore("test-app", { directory: appDir });
-
-      expect(mockConsole.warn).toHaveBeenCalledWith(
-        "≫  ",
-        expect.stringContaining("Vercel's built-in project skipping")
-      );
-      expect(mockConsole.log).toHaveBeenCalledWith(
-        "≫  ",
-        'No previous deployments found for "test-app" on branch "my-branch"'
-      );
-      expect(execSyncSpy).not.toHaveBeenCalled();
-      expect(execFileSpy).not.toHaveBeenCalled();
-      expectExit(mockExit, 1);
-    });
-
-    it("builds (exit 1) on Vercel when previous SHA is unreachable and no fallback is set", () => {
-      setVercelEnv({
-        sha: "missing-sha",
-        branch: "my-branch",
-        message: "feat: update"
-      });
-      execFileSyncSpy.mockImplementation(() => {
-        throw new Error("fatal: Not a valid object name missing-sha");
-      });
-
-      turboIgnore("test-app", { directory: appDir });
-
-      expect(execFileSyncSpy).toHaveBeenCalledWith(
-        "git",
-        ["cat-file", "-t", "missing-sha"],
-        { stdio: "ignore" }
-      );
-      expect(execFileSpy).not.toHaveBeenCalled();
-      expectExit(mockExit, 1);
-    });
-  });
-
-  describe("explicit overrides", () => {
-    it("builds immediately (exit 1) when TURBO_FORCE is true without running git or turbo", () => {
-      process.env.TURBO_FORCE = "true";
-
-      turboIgnore(undefined, { directory: appDir });
-
-      expect(mockConsole.warn).toHaveBeenCalledWith(
-        "≫  ",
-        expect.stringContaining('Use "turbo query affected" instead.')
-      );
-      expect(mockConsole.log).toHaveBeenCalledWith(
-        "≫  ",
-        "`TURBO_FORCE` detected"
-      );
-      expect(execSyncSpy).not.toHaveBeenCalled();
-      expect(execFileSyncSpy).not.toHaveBeenCalled();
-      expect(execFileSpy).not.toHaveBeenCalled();
-      expectExit(mockExit, 1);
-    });
-
-    it("falls back to process.cwd when --directory does not exist", () => {
-      const cwdSpy = jest.spyOn(process, "cwd").mockReturnValue(appDir);
-      mockDryRun(execFileSpy, { stdout: '{"packages":[],"tasks":[]}' });
-
-      try {
-        const nonexistentDir = path.join(fixtureRoot, "does-not-exist");
-        turboIgnore(undefined, { directory: nonexistentDir });
-
-        expect(mockConsole.warn).toHaveBeenCalledWith(
-          "≫  ",
-          `Directory "${nonexistentDir}" does not exist, using current directory`
-        );
-        expectDryRun({ filter: "test-app...[HEAD^]" });
-        expectExit(mockExit, 0);
-      } finally {
-        cwdSpy.mockRestore();
-      }
-    });
-
-    it("uses process.cwd when --directory is omitted", () => {
-      const cwdSpy = jest.spyOn(process, "cwd").mockReturnValue(appDir);
-      mockDryRun(execFileSpy, { stdout: '{"packages":[],"tasks":[]}' });
-
-      try {
-        turboIgnore("explicit-workspace", {});
-
-        expectDryRun({ filter: "explicit-workspace...[HEAD^]" });
-        expectExit(mockExit, 0);
-      } finally {
-        cwdSpy.mockRestore();
-      }
-    });
-
-    it("skips build (exit 0) without invoking turbo for a skip commit override", () => {
-      setVercelEnv({ message: "[vercel skip]" });
-
-      turboIgnore(undefined, { directory: appDir });
-
-      expect(mockConsole.log).toHaveBeenCalledWith(
-        "≫  ",
-        "Found commit message: [vercel skip]"
-      );
-      expect(execSyncSpy).not.toHaveBeenCalled();
-      expect(execFileSyncSpy).not.toHaveBeenCalled();
-      expect(execFileSpy).not.toHaveBeenCalled();
-      expectExit(mockExit, 0);
-    });
-
-    it("builds (exit 1) without invoking turbo for a deploy commit override", () => {
-      setVercelEnv({ message: "[vercel deploy]" });
-
-      turboIgnore(undefined, { directory: appDir });
-
-      expect(mockConsole.log).toHaveBeenCalledWith(
-        "≫  ",
-        "Found commit message: [vercel deploy]"
-      );
-      expect(execSyncSpy).not.toHaveBeenCalled();
-      expect(execFileSyncSpy).not.toHaveBeenCalled();
-      expect(execFileSpy).not.toHaveBeenCalled();
-      expectExit(mockExit, 1);
-    });
-
-    it("runs dry-run comparison when commit message has conflicting overrides", () => {
-      setVercelEnv({
-        sha: "last-deployed-sha",
-        branch: "my-branch",
-        message: "[vercel deploy] [vercel skip]"
-      });
-      execFileSyncSpy.mockReturnValue(Buffer.from("commit\n"));
-      mockDryRun(execFileSpy, { stdout: '{"packages":[],"tasks":[]}' });
-
-      turboIgnore(undefined, { directory: appDir });
-
-      expect(mockConsole.log).toHaveBeenCalledWith(
-        "≫  ",
-        "Conflicting commit messages found: [vercel deploy] and [vercel skip]"
-      );
-      expectDryRun({ filter: "test-app...[last-deployed-sha]" });
-      expectExit(mockExit, 0);
-    });
-
-    it("uses fallback ref when previous deployment SHA is unreachable on Vercel", () => {
-      setVercelEnv({
-        sha: "last-deployed-sha",
-        branch: "my-branch",
-        message: "feat: update"
-      });
-      execFileSyncSpy.mockImplementation(() => {
-        throw new Error("fatal: Not a valid object name last-deployed-sha");
-      });
-      mockDryRun(execFileSpy, {
-        stdout: '{"packages":["test-app"],"tasks":[]}'
-      });
-
-      turboIgnore(undefined, {
-        task: "workspace#build",
-        fallback: "HEAD^2",
-        directory: appDir
-      });
-
-      expect(execFileSyncSpy).toHaveBeenCalledWith(
-        "git",
-        ["cat-file", "-t", "last-deployed-sha"],
-        { stdio: "ignore" }
-      );
-      expectDryRun({
-        task: "workspace#build",
-        filter: "test-app...[HEAD^2]"
-      });
-      expect(mockConsole.log).toHaveBeenCalledWith(
-        "≫  ",
-        'Analyzing results of `npx -y turbo@^2 run "workspace#build" --filter="test-app...[HEAD^2]" --dry=json`'
-      );
-      expectExit(mockExit, 1);
-    });
-  });
-
-  describe("workspace change decisions", () => {
-    it("skips build (exit 0) when dry-run reports no affected packages", () => {
-      setVercelEnv({
-        sha: "last-deployed-sha",
-        branch: "my-branch",
-        message: "feat: unrelated change"
-      });
-      execFileSyncSpy.mockReturnValue(Buffer.from("commit\n"));
-      mockDryRun(execFileSpy, { stdout: '{"packages":[],"tasks":[]}' });
-
-      turboIgnore(undefined, { directory: appDir, telemetry });
-
-      expect(execFileSyncSpy).toHaveBeenCalledWith(
-        "git",
-        ["cat-file", "-t", "last-deployed-sha"],
-        { stdio: "ignore" }
-      );
-      expectDryRun({ filter: "test-app...[last-deployed-sha]" });
-      expect(mockConsole.log).toHaveBeenCalledWith(
-        "≫  ",
-        "This project and its dependencies are not affected"
-      );
-      expectExit(mockExit, 0);
-    });
-
-    it.each<[string, string[], string]>([
-      [
-        "workspace itself changed",
-        ["test-app"],
-        'This commit affects "test-app"'
-      ],
-      [
-        "workspace and one dependency changed",
-        ["test-app", "ui"],
-        'This commit affects "test-app" and 1 dependency (ui)'
-      ],
-      [
-        "workspace and multiple dependencies changed",
-        ["test-app", "ui", "tsconfig"],
-        'This commit affects "test-app" and 2 dependencies (ui, tsconfig)'
-      ]
-    ])("builds (exit 1) when %s", (_name, packages, expectedLog) => {
-      setVercelEnv({
-        sha: "last-deployed-sha",
-        branch: "my-branch",
-        message: "feat: update"
-      });
-      execFileSyncSpy.mockReturnValue(Buffer.from("commit\n"));
-      mockDryRun(execFileSpy, {
-        stdout: JSON.stringify({ packages, tasks: [] })
-      });
-
-      turboIgnore(undefined, { directory: appDir });
-
-      expectDryRun({ filter: "test-app...[last-deployed-sha]" });
-      expect(mockConsole.log).toHaveBeenCalledWith("≫  ", expectedLog);
-      expectExit(mockExit, 1);
-    });
-
-    it("builds (exit 1) for single-package repos where dry-run omits packages", () => {
-      mockDryRun(execFileSpy, { stdout: '{"tasks":[]}' });
-
-      turboIgnore(undefined, { directory: appDir });
-
-      expect(mockConsole.log).toHaveBeenCalledWith(
-        "≫  ",
-        "Detected single package repo"
-      );
-      expectExit(mockExit, 1);
-    });
-  });
-
-  describe("turbo command arguments and options", () => {
-    it("forwards maxBuffer and passes unquoted task argument to execFile", () => {
-      mockDryRun(execFileSpy, { stdout: '{"packages":[],"tasks":[]}' });
-
-      turboIgnore(undefined, {
-        directory: appDir,
-        task: "workspace#build",
-        maxBuffer: 1024
-      });
-
-      expectDryRun({
-        task: "workspace#build",
-        filter: "test-app...[HEAD^]",
-        maxBuffer: 1024
-      });
-      expectExit(mockExit, 0);
-    });
-
-    it("defaults to unversioned turbo when no version hints exist", () => {
-      mockDryRun(execFileSpy, { stdout: '{"packages":[],"tasks":[]}' });
-
-      turboIgnore(undefined, { directory: noVersionHintsRoot });
-
-      expectDryRun({
-        turbo: "turbo",
-        filter: "test-app...[HEAD^]",
-        cwd: noVersionHintsRoot
-      });
-      expectExit(mockExit, 0);
-    });
-  });
-
-  describe("failure propagation", () => {
-    it("logs unknown error and builds (exit 1) when turbo execution fails", () => {
-      mockDryRun(execFileSpy, { error: "error details" });
-
-      turboIgnore("test-workspace", { directory: appDir, telemetry });
-
-      expectDryRun({ filter: "test-workspace...[HEAD^]" });
-      expect(mockConsole.error).toHaveBeenCalledWith(
-        "≫  ",
-        "UNKNOWN_ERROR: error details"
-      );
-      expectExit(mockExit, 1);
-    });
-
-    it.each<
-      [string, boolean, string | undefined, boolean, string, string, string]
-    >([
-      [
-        "missing package manager",
-        false,
-        undefined,
-        false,
-        "test-workspace...[HEAD^]",
-        "run failed: We did not detect an in-use package manager for your project",
-        'turbo-ignore could not complete - no package manager detected, please commit a lockfile, or set "devEngines.packageManager" in your root "package.json"'
-      ],
-      [
-        "missing previous SHA on Vercel",
-        true,
-        undefined,
-        true,
-        "test-workspace...[too-far-back]",
-        " ERROR  run failed: failed to resolve packages to run: commit too-far-back does not exist",
-        "turbo-ignore could not complete - a ref or SHA is invalid. It could have been removed from the branch history via a force push, or this could be a shallow clone with insufficient history"
-      ],
-      [
-        "unreachable fallback parent commit",
-        false,
-        "HEAD^",
-        false,
-        "test-workspace...[HEAD^]",
-        "ERROR run failed: failed to resolve packages to run: commit HEAD^ does not exist",
-        "turbo-ignore could not complete - parent commit does not exist or is unreachable"
-      ]
-    ])(
-      "warns and builds (exit 1) for known non-fatal turbo error (%s)",
-      (
-        _name,
-        vercel,
-        fallback,
-        useTelemetry,
-        expectedFilter,
-        errorMessage,
-        expectedWarning
-      ) => {
-        if (vercel) {
-          setVercelEnv({
-            sha: "too-far-back",
-            branch: "my-branch",
-            message: "feat: update"
-          });
-          execFileSyncSpy.mockReturnValue(Buffer.from("commit\n"));
-        }
-        mockDryRun(execFileSpy, { error: errorMessage });
-
-        turboIgnore("test-workspace", {
-          directory: appDir,
-          fallback,
-          telemetry: useTelemetry ? telemetry : undefined
-        });
-
-        expectDryRun({ filter: expectedFilter });
-        expect(mockConsole.warn).toHaveBeenCalledWith("≫  ", expectedWarning);
-        expectExit(mockExit, 1);
-      }
+    expectDryRun({ filter: "test-workspace...[HEAD^]" });
+    expect(mockConsole.error).toHaveBeenCalledWith(
+      "≫  ",
+      "UNKNOWN_ERROR: error details"
     );
+    expectBuild(mockExit);
+  });
 
-    it.each<[string, string | null]>([
-      ["invalid JSON stdout", "stdout"],
-      ["null stdout", null]
-    ])("logs parse error and builds (exit 1) on %s", (_name, stdout) => {
-      mockDryRun(execFileSpy, { stdout });
+  it.each<
+    [string, boolean, string | undefined, boolean, string, string, string]
+  >([
+    [
+      "missing package manager",
+      false,
+      undefined,
+      false,
+      "test-workspace...[HEAD^]",
+      "run failed: We did not detect an in-use package manager for your project",
+      'turbo-ignore could not complete - no package manager detected, please commit a lockfile, or set "devEngines.packageManager" in your root "package.json"'
+    ],
+    [
+      "missing previous SHA on Vercel",
+      true,
+      undefined,
+      true,
+      "test-workspace...[too-far-back]",
+      " ERROR  run failed: failed to resolve packages to run: commit too-far-back does not exist",
+      "turbo-ignore could not complete - a ref or SHA is invalid. It could have been removed from the branch history via a force push, or this could be a shallow clone with insufficient history"
+    ],
+    [
+      "unreachable fallback parent commit",
+      false,
+      "HEAD^",
+      false,
+      "test-workspace...[HEAD^]",
+      "ERROR run failed: failed to resolve packages to run: commit HEAD^ does not exist",
+      "turbo-ignore could not complete - parent commit does not exist or is unreachable"
+    ]
+  ])(
+    "warns and allows build (exit 1) for known non-fatal turbo error (%s)",
+    (
+      _name,
+      vercel,
+      fallback,
+      useTelemetry,
+      expectedFilter,
+      errorMessage,
+      expectedWarning
+    ) => {
+      if (vercel) {
+        setVercelEnv({
+          sha: "too-far-back",
+          branch: "my-branch",
+          message: "feat: update"
+        });
+        execFileSyncSpy.mockReturnValue(Buffer.from("commit\n"));
+      }
+      mockDryRun(execFileSpy, { error: errorMessage });
 
-      turboIgnore(undefined, { directory: appDir });
+      turboIgnore("test-workspace", {
+        directory: appDir,
+        fallback,
+        telemetry: useTelemetry ? telemetry : undefined
+      });
 
-      expectDryRun({ filter: "test-app...[HEAD^]" });
-      expect(mockConsole.error).toHaveBeenCalledWith(
-        "≫  ",
-        'Failed to parse JSON output from `npx -y turbo@^2 run build --filter="test-app...[HEAD^]" --dry=json`.'
-      );
-      expectExit(mockExit, 1);
+      expectDryRun({ filter: expectedFilter });
+      expect(mockConsole.warn).toHaveBeenCalledWith("≫  ", expectedWarning);
+      expectBuild(mockExit);
+    }
+  );
+
+  it("skips checks and allows build (exit 1) when no workspace can be found", () => {
+    turboIgnore(undefined, { directory: missingAppDir });
+
+    expect(mockConsole.error).toHaveBeenCalledWith(
+      "≫  ",
+      expect.stringContaining(
+        " could not be found. turbo-ignore inferencing failed"
+      )
+    );
+    expect(execFileSpy).not.toHaveBeenCalled();
+    expectBuild(mockExit);
+  });
+
+  it("skips checks and allows build (exit 1) when workspace package.json has no name", () => {
+    turboIgnore(undefined, { directory: invalidAppDir });
+
+    expect(mockConsole.error).toHaveBeenCalledWith(
+      "≫  ",
+      expect.stringContaining(' is missing the "name" field (required).')
+    );
+    expect(execFileSpy).not.toHaveBeenCalled();
+    expectBuild(mockExit);
+  });
+
+  it("skips checks and allows build (exit 1) when no monorepo root can be found", () => {
+    turboIgnore(undefined, { directory: path.parse(process.cwd()).root });
+
+    expect(mockConsole.error).toHaveBeenCalledWith(
+      "≫  ",
+      "Monorepo root not found. turbo-ignore inferencing failed"
+    );
+    expect(execFileSpy).not.toHaveBeenCalled();
+    expectBuild(mockExit);
+  });
+
+  it("skips checks and allows build (exit 1) when TURBO_FORCE is set", () => {
+    process.env.TURBO_FORCE = "true";
+
+    turboIgnore(undefined, { directory: appDir });
+
+    expect(mockConsole.warn).toHaveBeenCalledWith(
+      "≫  ",
+      expect.stringContaining('Use "turbo query affected" instead.')
+    );
+    expect(mockConsole.log).toHaveBeenCalledWith(
+      "≫  ",
+      "`TURBO_FORCE` detected"
+    );
+    expect(execSyncSpy).not.toHaveBeenCalled();
+    expect(execFileSyncSpy).not.toHaveBeenCalled();
+    expect(execFileSpy).not.toHaveBeenCalled();
+    expectBuild(mockExit);
+  });
+
+  it("allows build (exit 1) on Vercel when previous SHA is missing and no fallback is set", () => {
+    setVercelEnv({ sha: "", branch: "my-branch", message: "feat: update" });
+
+    turboIgnore("test-app", { directory: appDir });
+
+    expect(mockConsole.warn).toHaveBeenCalledWith(
+      "≫  ",
+      expect.stringContaining("Vercel's built-in project skipping")
+    );
+    expect(mockConsole.log).toHaveBeenCalledWith(
+      "≫  ",
+      'No previous deployments found for "test-app" on branch "my-branch"'
+    );
+    expect(execSyncSpy).not.toHaveBeenCalled();
+    expect(execFileSpy).not.toHaveBeenCalled();
+    expectBuild(mockExit);
+  });
+
+  it("allows build (exit 1) on Vercel when previous SHA is unreachable and no fallback is set", () => {
+    setVercelEnv({
+      sha: "missing-sha",
+      branch: "my-branch",
+      message: "feat: update"
     });
+    execFileSyncSpy.mockImplementation(() => {
+      throw new Error("fatal: Not a valid object name missing-sha");
+    });
+
+    turboIgnore("test-app", { directory: appDir });
+
+    expect(execFileSyncSpy).toHaveBeenCalledWith(
+      "git",
+      ["cat-file", "-t", "missing-sha"],
+      { stdio: "ignore" }
+    );
+    expect(execFileSpy).not.toHaveBeenCalled();
+    expectBuild(mockExit);
+  });
+
+  it("skips build (exit 0) for previousDeploy comparison with no affected packages", () => {
+    setVercelEnv({
+      sha: "last-deployed-sha",
+      branch: "my-branch",
+      message: "feat: unrelated change"
+    });
+    execFileSyncSpy.mockReturnValue(Buffer.from("commit\n"));
+    mockDryRun(execFileSpy, { stdout: '{"packages":[],"tasks":[]}' });
+
+    turboIgnore(undefined, { directory: appDir, telemetry });
+
+    expect(execFileSyncSpy).toHaveBeenCalledWith(
+      "git",
+      ["cat-file", "-t", "last-deployed-sha"],
+      { stdio: "ignore" }
+    );
+    expectDryRun({ filter: "test-app...[last-deployed-sha]" });
+    expect(mockConsole.log).toHaveBeenCalledWith(
+      "≫  ",
+      "This project and its dependencies are not affected"
+    );
+    expectIgnore(mockExit);
+  });
+
+  it.each<[string, string[], string]>([
+    [
+      "workspace itself changed",
+      ["test-app"],
+      'This commit affects "test-app"'
+    ],
+    [
+      "workspace and one dependency changed",
+      ["test-app", "ui"],
+      'This commit affects "test-app" and 1 dependency (ui)'
+    ],
+    [
+      "workspace and multiple dependencies changed",
+      ["test-app", "ui", "tsconfig"],
+      'This commit affects "test-app" and 2 dependencies (ui, tsconfig)'
+    ]
+  ])("allows build (exit 1) when %s", (_name, packages, expectedLog) => {
+    setVercelEnv({
+      sha: "last-deployed-sha",
+      branch: "my-branch",
+      message: "feat: update"
+    });
+    execFileSyncSpy.mockReturnValue(Buffer.from("commit\n"));
+    mockDryRun(execFileSpy, {
+      stdout: JSON.stringify({ packages, tasks: [] })
+    });
+
+    turboIgnore(undefined, { directory: appDir });
+
+    expectDryRun({ filter: "test-app...[last-deployed-sha]" });
+    expect(mockConsole.log).toHaveBeenCalledWith("≫  ", expectedLog);
+    expectBuild(mockExit);
+  });
+
+  it("allows build (exit 1) using fallback when previousDeploy SHA is unreachable", () => {
+    setVercelEnv({
+      sha: "last-deployed-sha",
+      branch: "my-branch",
+      message: "feat: update"
+    });
+    execFileSyncSpy.mockImplementation(() => {
+      throw new Error("fatal: Not a valid object name last-deployed-sha");
+    });
+    mockDryRun(execFileSpy, {
+      stdout: '{"packages":["test-app"],"tasks":[]}'
+    });
+
+    turboIgnore(undefined, {
+      task: "workspace#build",
+      fallback: "HEAD^2",
+      directory: appDir
+    });
+
+    expect(execFileSyncSpy).toHaveBeenCalledWith(
+      "git",
+      ["cat-file", "-t", "last-deployed-sha"],
+      { stdio: "ignore" }
+    );
+    expectDryRun({
+      task: "workspace#build",
+      filter: "test-app...[HEAD^2]"
+    });
+    expect(mockConsole.log).toHaveBeenCalledWith(
+      "≫  ",
+      'Analyzing results of `npx -y turbo@^2 run "workspace#build" --filter="test-app...[HEAD^2]" --dry=json`'
+    );
+    expectBuild(mockExit);
+  });
+
+  it.each<[string, string | null]>([
+    ["invalid JSON stdout", "stdout"],
+    ["null stdout", null]
+  ])("logs parse error and allows build (exit 1) on %s", (_name, stdout) => {
+    mockDryRun(execFileSpy, { stdout });
+
+    turboIgnore(undefined, { directory: appDir });
+
+    expectDryRun({ filter: "test-app...[HEAD^]" });
+    expect(mockConsole.error).toHaveBeenCalledWith(
+      "≫  ",
+      'Failed to parse JSON output from `npx -y turbo@^2 run build --filter="test-app...[HEAD^]" --dry=json`.'
+    );
+    expectBuild(mockExit);
+  });
+
+  it("skips build (exit 0) without invoking turbo for a skip commit override", () => {
+    setVercelEnv({ message: "[vercel skip]" });
+
+    turboIgnore(undefined, { directory: appDir });
+
+    expect(mockConsole.log).toHaveBeenCalledWith(
+      "≫  ",
+      "Found commit message: [vercel skip]"
+    );
+    expect(execSyncSpy).not.toHaveBeenCalled();
+    expect(execFileSyncSpy).not.toHaveBeenCalled();
+    expect(execFileSpy).not.toHaveBeenCalled();
+    expectIgnore(mockExit);
+  });
+
+  it("allows build (exit 1) without invoking turbo for a deploy commit override", () => {
+    setVercelEnv({ message: "[vercel deploy]" });
+
+    turboIgnore(undefined, { directory: appDir });
+
+    expect(mockConsole.log).toHaveBeenCalledWith(
+      "≫  ",
+      "Found commit message: [vercel deploy]"
+    );
+    expect(execSyncSpy).not.toHaveBeenCalled();
+    expect(execFileSyncSpy).not.toHaveBeenCalled();
+    expect(execFileSpy).not.toHaveBeenCalled();
+    expectBuild(mockExit);
+  });
+
+  it("runs dry-run comparison when commit message has conflicting overrides", () => {
+    setVercelEnv({
+      sha: "last-deployed-sha",
+      branch: "my-branch",
+      message: "[vercel deploy] [vercel skip]"
+    });
+    execFileSyncSpy.mockReturnValue(Buffer.from("commit\n"));
+    mockDryRun(execFileSpy, { stdout: '{"packages":[],"tasks":[]}' });
+
+    turboIgnore(undefined, { directory: appDir });
+
+    expect(mockConsole.log).toHaveBeenCalledWith(
+      "≫  ",
+      "Conflicting commit messages found: [vercel deploy] and [vercel skip]"
+    );
+    expectDryRun({ filter: "test-app...[last-deployed-sha]" });
+    expectIgnore(mockExit);
+  });
+
+  it("falls back to process.cwd when --directory does not exist", () => {
+    const cwdSpy = jest.spyOn(process, "cwd").mockReturnValue(appDir);
+    mockDryRun(execFileSpy, { stdout: '{"packages":[],"tasks":[]}' });
+
+    try {
+      const nonexistentDir = path.join(fixtureRoot, "does-not-exist");
+      turboIgnore(undefined, { directory: nonexistentDir });
+
+      expect(mockConsole.warn).toHaveBeenCalledWith(
+        "≫  ",
+        `Directory "${nonexistentDir}" does not exist, using current directory`
+      );
+      expectDryRun({ filter: "test-app...[HEAD^]" });
+      expectIgnore(mockExit);
+    } finally {
+      cwdSpy.mockRestore();
+    }
+  });
+
+  it("uses process.cwd when --directory is omitted", () => {
+    const cwdSpy = jest.spyOn(process, "cwd").mockReturnValue(appDir);
+    mockDryRun(execFileSpy, { stdout: '{"packages":[],"tasks":[]}' });
+
+    try {
+      turboIgnore("explicit-workspace", {});
+
+      expectDryRun({ filter: "explicit-workspace...[HEAD^]" });
+      expectIgnore(mockExit);
+    } finally {
+      cwdSpy.mockRestore();
+    }
+  });
+
+  it("forwards maxBuffer and passes unquoted task argument to execFile", () => {
+    mockDryRun(execFileSpy, { stdout: '{"packages":[],"tasks":[]}' });
+
+    turboIgnore(undefined, {
+      directory: appDir,
+      task: "workspace#build",
+      maxBuffer: 1024
+    });
+
+    expectDryRun({
+      task: "workspace#build",
+      filter: "test-app...[HEAD^]",
+      maxBuffer: 1024
+    });
+    expectIgnore(mockExit);
+  });
+
+  it("allows build (exit 1) for single-package repos where dry-run omits packages", () => {
+    mockDryRun(execFileSpy, { stdout: '{"tasks":[]}' });
+
+    turboIgnore(undefined, { directory: appDir });
+
+    expect(mockConsole.log).toHaveBeenCalledWith(
+      "≫  ",
+      "Detected single package repo"
+    );
+    expectBuild(mockExit);
+  });
+
+  it("defaults to unversioned turbo when no version hints exist", () => {
+    mockDryRun(execFileSpy, { stdout: '{"packages":[],"tasks":[]}' });
+
+    turboIgnore(undefined, { directory: noVersionHintsRoot });
+
+    expectDryRun({
+      turbo: "turbo",
+      filter: "test-app...[HEAD^]",
+      cwd: noVersionHintsRoot
+    });
+    expectIgnore(mockExit);
   });
 });
