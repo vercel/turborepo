@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync
 } from "node:fs";
@@ -67,7 +68,7 @@ describe("createProject", () => {
 
   beforeEach(() => {
     originalCwd = process.cwd();
-    baseDir = mkdtempSync(join(tmpdir(), "create-project-test-"));
+    baseDir = realpathSync(mkdtempSync(join(tmpdir(), "create-project-test-")));
     mockExecFileSync = jest
       .spyOn(childProcess, "execFileSync")
       .mockImplementation(() => {
