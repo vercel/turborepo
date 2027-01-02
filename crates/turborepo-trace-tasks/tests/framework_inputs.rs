@@ -47,10 +47,21 @@ fn copy_tree(src: &Path, dst: &Path) {
         let meta = std::fs::symlink_metadata(entry.path()).unwrap();
         let target = dst.join(entry.file_name());
         if meta.file_type().is_symlink() {
-            let link_target = std::fs::read_link(entry.path()).unwrap();
             #[cfg(unix)]
-            std::os::unix::fs::symlink(&link_target, &target).unwrap();
-            #[cfg(not(unix))]
+            {
+                let link_target = std::fs::read_link(entry.path()).unwrap();
+                std::os::unix::fs::symlink(&link_target, &target).unwrap();
+            }
+            #[cfg(windows)]
+            {
+                let link_target = std::fs::read_link(entry.path()).unwrap();
+                if entry.path().is_dir() {
+                    std::os::windows::fs::symlink_dir(&link_target, &target).unwrap();
+                } else {
+                    std::os::windows::fs::symlink_file(&link_target, &target).unwrap();
+                }
+            }
+            #[cfg(not(any(unix, windows)))]
             {
                 let resolved = entry.path().canonicalize().unwrap();
                 if resolved.is_dir() {
