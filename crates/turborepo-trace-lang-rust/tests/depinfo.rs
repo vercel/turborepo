@@ -2,14 +2,24 @@
 #![allow(clippy::disallowed_methods)]
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     process::{Command, Output},
     time::Instant,
 };
 
-use turborepo_trace_core::{RefFlags, RefKind, Target, Tracer, UncertaintyKind};
-use turborepo_trace_lang_rust::RustLanguage;
+use turborepo_trace_core::{
+    Fact, RefFlags, RefKind, Span, Target, TraceOptions, Tracer, UncertaintyKind,
+};
+use turborepo_trace_lang_rust::{
+    RustLanguage,
+    macros::{
+        FallbackReason, MacroFact, MacroFileNode, MacroRefinementPlan, MacroWorkspaceInput,
+        package_dir_from_manifest_path, parse_package_edge_ident, probe_path_on_disk,
+        resolve as resolve_macros,
+    },
+    manifest::Manifest,
+};
 
 struct DepInfo {
     root: PathBuf,
@@ -851,6 +861,255 @@ fn stays_independent() {
             open_uncertainties,
         }
     }
+
+    fn trace_snapshot_shadow(
+        &self,
+        oracle: &OracleSnapshot,
+        stale_graph: bool,
+    ) -> (TraceSnapshot, MacroRefinementPlan) {
+        let roots: Vec<PathBuf> = oracle.test_roots.iter().cloned().collect();
+        let tracer = Tracer::builder()
+            .base(&self.root)
+            .cwd(&self.root)
+            .confined(true)
+            .language(RustLanguage::new())
+            .build()
+            .expect("build tracer");
+        let trace = tracer.trace(&roots).expect("trace workspace test roots");
+
+        let rel = |p: &Path| -> String {
+            p.strip_prefix(&self.root)
+                .expect("traced path inside workspace")
+                .to_string_lossy()
+                .replace('\\', "/")
+        };
+
+        // Dense workspace file index for `macros::resolve`.
+        let mut idx_by_fid = HashMap::new();
+        let mut fids = Vec::new();
+        for fid in trace.file_ids() {
+            if let Some(p) = trace.path(fid)
+                && p.starts_with(&self.root)
+            {
+                let idx = fids.len();
+                idx_by_fid.insert(fid, idx);
+                fids.push((fid, p.to_path_buf(), rel(p)));
+            }
+        }
+
+        // Pre-group outgoing edges and uncertainties by dense index.
+        let n = fids.len();
+        let mut out_edges: Vec<Vec<&turborepo_trace_core::Edge>> = vec![Vec::new(); n];
+        for e in trace.edges() {
+            if let Some(&from) = idx_by_fid.get(&e.from) {
+                out_edges[from].push(e);
+            }
+        }
+        let mut uncs_by_idx: Vec<Vec<&turborepo_trace_core::Uncertainty>> = vec![Vec::new(); n];
+        for (fid, u, _) in trace.uncertainties() {
+            if let Some(&idx) = idx_by_fid.get(&fid) {
+                uncs_by_idx[idx].push(u);
+            }
+        }
+
+        let mut proc_macro_cache: HashMap<String, Option<bool>> = HashMap::new();
+        let mut files = Vec::with_capacity(n);
+        for (idx, &(fid, ref abs, ref path_rel)) in fids.iter().enumerate() {
+            let is_rust = trace.language(fid).is_some_and(|l| l.0 == "rust");
+            let facts: Vec<MacroFact> = if is_rust {
+                tracer
+                    .extract(abs)
+                    .map(|ex| {
+                        ex.facts
+                            .iter()
+                            .filter_map(|f| MacroFact::decode(f))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+
+            let mut macro_inc_spans: HashSet<Span> = HashSet::new();
+            for fact in &facts {
+                if let MacroFact::Def(d) = fact {
+                    for inc in &d.includes {
+                        macro_inc_spans.insert(inc.span());
+                    }
+                }
+            }
+
+            let mut package_dir = None;
+            let mut has_package_edge = false;
+            let mut package_deps = Vec::new();
+            let mut seen_deps = HashSet::new();
+            let mut mod_children = Vec::new();
+            let mut embed_children = Vec::new();
+
+            for e in &out_edges[idx] {
+                let Target::File(to_fid) = e.to else {
+                    continue;
+                };
+                let Some(&to_idx) = idx_by_fid.get(&to_fid) else {
+                    continue;
+                };
+                match e.kind {
+                    RefKind::Manifest if &*e.spec == "Cargo.toml" => {
+                        package_dir = package_dir_from_manifest_path(&fids[to_idx].2);
+                    }
+                    RefKind::Package => {
+                        has_package_edge = true;
+                        if let Some(ident) = parse_package_edge_ident(&e.spec)
+                            && seen_deps.insert((ident.clone(), to_idx))
+                        {
+                            package_deps.push((ident, to_idx));
+                        }
+                    }
+                    RefKind::Mod => {
+                        mod_children.push(to_idx);
+                        embed_children.push((to_idx, Some(e.span)));
+                    }
+                    RefKind::Embed => {
+                        embed_children.push((to_idx, Some(e.span)));
+                        let to_is_rust = trace.language(to_fid).is_some_and(|l| l.0 == "rust");
+                        if to_is_rust && !macro_inc_spans.contains(&e.span) {
+                            mod_children.push(to_idx);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut is_proc_macro_crate = false;
+            if is_rust && let Some(dir) = package_dir.as_deref() {
+                let parsed = *proc_macro_cache.entry(dir.to_owned()).or_insert_with(|| {
+                    let manifest_path = if dir.is_empty() {
+                        self.root.join("Cargo.toml")
+                    } else {
+                        self.root.join(dir).join("Cargo.toml")
+                    };
+                    let mdir = manifest_path.parent().unwrap_or(&self.root);
+                    std::fs::read_to_string(&manifest_path)
+                        .ok()
+                        .and_then(|text| Manifest::parse(mdir, &text).ok())
+                        .map(|m| m.lib.as_ref().is_some_and(|l| l.proc_macro))
+                });
+                match parsed {
+                    Some(is_pm) => is_proc_macro_crate = is_pm,
+                    None => package_dir = None,
+                }
+            }
+
+            let mut unresolved_spans = Vec::new();
+            let mut has_parse_incomplete = false;
+            for u in &uncs_by_idx[idx] {
+                match u.kind {
+                    UncertaintyKind::UnresolvedSpecifier => unresolved_spans.push(u.span),
+                    UncertaintyKind::ParseIncomplete => has_parse_incomplete = true,
+                    _ => {}
+                }
+            }
+
+            files.push(MacroFileNode {
+                path: path_rel.clone(),
+                is_rust,
+                is_crate_root: has_package_edge,
+                package_dir,
+                is_proc_macro_crate,
+                facts,
+                has_parse_incomplete,
+                package_deps,
+                mod_children,
+                embed_children,
+                unresolved_spans,
+            });
+        }
+
+        let probe = |p: &str| probe_path_on_disk(&self.root, p);
+        let plan = resolve_macros(&MacroWorkspaceInput {
+            stale_graph,
+            files,
+            options: TraceOptions::default(),
+            probe_file: &probe,
+        });
+
+        // Build refined open uncertainties: base uncertainties minus exact dropped
+        // spans, plus fallback uncertainties from the refinement plan.
+        let mut open_uncertainties = Vec::new();
+        let mut uncertain_files = BTreeSet::new();
+        for (idx, uncs) in uncs_by_idx.iter().enumerate() {
+            for u in uncs {
+                if u.scope.is_some() {
+                    continue;
+                }
+                if u.kind == UncertaintyKind::UnresolvedSpecifier
+                    && plan.drop_uncertainties.contains(&(idx, u.span))
+                {
+                    continue;
+                }
+                let file_rel = fids[idx].2.clone();
+                uncertain_files.insert(file_rel.clone());
+                open_uncertainties.push((file_rel, u.kind, u.detail.to_string()));
+            }
+        }
+        for (idx, _reason, detail) in &plan.fallback_uncertainties {
+            let file_rel = fids[*idx].2.clone();
+            uncertain_files.insert(file_rel.clone());
+            open_uncertainties.push((
+                file_rel,
+                UncertaintyKind::UnresolvedSpecifier,
+                detail.clone(),
+            ));
+        }
+
+        // Compute per-root file closure respecting cut decoy edges and attributed
+        // inputs.
+        let mut closure_by_root = BTreeMap::new();
+        let mut uncertain_roots = BTreeSet::new();
+        for root in &roots {
+            let root_fid = trace.file_id(root).expect("root file id");
+            let root_idx = idx_by_fid[&root_fid];
+            let root_rel = rel(root);
+
+            let mut visited = HashSet::new();
+            let mut queue = VecDeque::new();
+            visited.insert(root_idx);
+            queue.push_back(root_idx);
+            while let Some(cur) = queue.pop_front() {
+                for e in &out_edges[cur] {
+                    if let Target::File(to_fid) = e.to
+                        && let Some(&to_idx) = idx_by_fid.get(&to_fid)
+                        && !plan.cut_decoy_edges.contains(&(cur, to_idx))
+                        && visited.insert(to_idx)
+                    {
+                        queue.push_back(to_idx);
+                    }
+                }
+            }
+
+            let mut files_set: BTreeSet<String> =
+                visited.iter().map(|&idx| fids[idx].2.clone()).collect();
+            for &idx in &visited {
+                if let Some(attr) = plan.attributions.get(&idx) {
+                    files_set.extend(attr.inputs.iter().cloned());
+                    files_set.extend(attr.probes.iter().cloned());
+                }
+            }
+            if files_set.iter().any(|f| uncertain_files.contains(f)) {
+                uncertain_roots.insert(root_rel.clone());
+            }
+            closure_by_root.insert(root_rel, files_set);
+        }
+
+        (
+            TraceSnapshot {
+                closure_by_root,
+                uncertain_roots,
+                open_uncertainties,
+            },
+            plan,
+        )
+    }
 }
 
 fn set(items: &[&str]) -> BTreeSet<String> {
@@ -1543,5 +1802,489 @@ members = [
             ]),
             missed: set(&[]),
         }
+    );
+}
+
+#[test]
+fn shadow_macro_refinement_narrows_config_and_unrelated_edits_without_misses() {
+    let mut ws = MacroWorkspace::new();
+    let oracle = ws.compile_oracle();
+    let baseline = ws.trace_snapshot(&oracle);
+    let (shadow, plan) = ws.trace_snapshot_shadow(&oracle, false);
+
+    assert_eq!(plan.decisions.len(), 1);
+    assert_eq!(plan.decisions[0].macro_name, "register");
+    assert_eq!(plan.decisions[0].kept_live, None);
+    assert!(
+        plan.decisions[0].proven_sites >= 4,
+        "expected proven sites for alpha (first, second/setup), beta, and indirect/reexport, got \
+         {:?}",
+        plan.decisions[0]
+    );
+
+    // Baseline over-selects all 6 macro_provider consumers on an unrelated file.
+    assert_eq!(
+        baseline
+            .audit(&oracle, "crates/unrelated/src/lib.rs")
+            .conservative_extra
+            .len(),
+        6
+    );
+
+    // Shadow refinement drops macro_provider's open uncertainty while keeping the
+    // nested-expansion consumer (`indirect/tests/suite.rs` via
+    // `register_via_wrapper!`) conservatively live.
+    assert_eq!(
+        shadow.audit(&oracle, "crates/macro_provider/src/lib.rs"),
+        SelectionAudit {
+            must_run: set(&[
+                "crates/alpha/tests/first.rs",
+                "crates/alpha/tests/second/main.rs",
+                "crates/beta/tests/suite.rs",
+                "crates/indirect/tests/reexport.rs",
+                "crates/indirect/tests/suite.rs",
+                "crates/plain/tests/suite.rs",
+            ]),
+            trace_direct: set(&[
+                "crates/alpha/tests/first.rs",
+                "crates/alpha/tests/second/main.rs",
+                "crates/beta/tests/suite.rs",
+                "crates/indirect/tests/reexport.rs",
+                "crates/indirect/tests/suite.rs",
+                "crates/plain/tests/suite.rs",
+            ]),
+            conservative_extra: set(&[]),
+            missed: set(&[]),
+        }
+    );
+
+    assert_eq!(
+        shadow.audit(&oracle, "crates/alpha/tests/test_config.trs"),
+        SelectionAudit {
+            must_run: set(&[
+                "crates/alpha/tests/first.rs",
+                "crates/alpha/tests/second/main.rs",
+            ]),
+            trace_direct: set(&[
+                "crates/alpha/tests/first.rs",
+                "crates/alpha/tests/second/main.rs",
+            ]),
+            conservative_extra: set(&["crates/indirect/tests/suite.rs"]),
+            missed: set(&[]),
+        }
+    );
+
+    assert_eq!(
+        shadow.audit(&oracle, "crates/beta/tests/test_config.trs"),
+        SelectionAudit {
+            must_run: set(&["crates/beta/tests/suite.rs"]),
+            trace_direct: set(&["crates/beta/tests/suite.rs"]),
+            conservative_extra: set(&["crates/indirect/tests/suite.rs"]),
+            missed: set(&[]),
+        }
+    );
+
+    assert_eq!(
+        shadow.audit(&oracle, "crates/indirect/tests/test_config.trs"),
+        SelectionAudit {
+            must_run: set(&[
+                "crates/indirect/tests/reexport.rs",
+                "crates/indirect/tests/suite.rs",
+            ]),
+            trace_direct: set(&["crates/indirect/tests/reexport.rs"]),
+            conservative_extra: set(&[]),
+            missed: set(&[]),
+        }
+    );
+
+    assert_eq!(
+        shadow.audit(&oracle, "crates/indirect/tests/extra_config.trs"),
+        SelectionAudit {
+            must_run: set(&[
+                "crates/indirect/tests/reexport.rs",
+                "crates/indirect/tests/suite.rs",
+            ]),
+            trace_direct: set(&["crates/indirect/tests/reexport.rs"]),
+            conservative_extra: set(&[]),
+            missed: set(&[]),
+        }
+    );
+
+    assert_eq!(
+        shadow.audit(&oracle, "crates/unrelated/src/lib.rs"),
+        SelectionAudit {
+            must_run: set(&["crates/unrelated/tests/suite.rs"]),
+            trace_direct: set(&["crates/unrelated/tests/suite.rs"]),
+            conservative_extra: set(&["crates/indirect/tests/suite.rs"]),
+            missed: set(&[]),
+        }
+    );
+
+    assert_eq!(
+        shadow.audit(&oracle, "README.md"),
+        SelectionAudit {
+            must_run: set(&[]),
+            trace_direct: set(&[]),
+            conservative_extra: set(&["crates/indirect/tests/suite.rs"]),
+            missed: set(&[]),
+        }
+    );
+}
+
+#[test]
+fn shadow_macro_refinement_eliminates_defining_crate_decoy_misses() {
+    let mut ws = MacroWorkspace::new();
+    ws.write(
+        "crates/macro_provider/tests/test_config.trs",
+        "pub const LABEL: &str = \"defining-crate-decoy\";\n",
+    );
+
+    let oracle = ws.compile_oracle();
+    let baseline = ws.trace_snapshot(&oracle);
+    let (shadow, plan) = ws.trace_snapshot_shadow(&oracle, false);
+
+    // Baseline falsely resolves to the decoy and misses alpha/beta config edits.
+    assert_eq!(
+        baseline
+            .audit(&oracle, "crates/alpha/tests/test_config.trs")
+            .missed,
+        set(&[
+            "crates/alpha/tests/first.rs",
+            "crates/alpha/tests/second/main.rs",
+        ])
+    );
+    assert_eq!(
+        baseline
+            .audit(&oracle, "crates/beta/tests/test_config.trs")
+            .missed,
+        set(&["crates/beta/tests/suite.rs"])
+    );
+
+    // Shadow refinement cuts the false decoy edge and attributes every proven
+    // caller.
+    assert!(
+        !plan.cut_decoy_edges.is_empty(),
+        "expected false defining-crate decoy edge to be cut"
+    );
+    assert_eq!(
+        shadow.audit(&oracle, "crates/alpha/tests/test_config.trs"),
+        SelectionAudit {
+            must_run: set(&[
+                "crates/alpha/tests/first.rs",
+                "crates/alpha/tests/second/main.rs",
+            ]),
+            trace_direct: set(&[
+                "crates/alpha/tests/first.rs",
+                "crates/alpha/tests/second/main.rs",
+            ]),
+            conservative_extra: set(&["crates/indirect/tests/suite.rs"]),
+            missed: set(&[]),
+        }
+    );
+    assert_eq!(
+        shadow.audit(&oracle, "crates/beta/tests/test_config.trs"),
+        SelectionAudit {
+            must_run: set(&["crates/beta/tests/suite.rs"]),
+            trace_direct: set(&["crates/beta/tests/suite.rs"]),
+            conservative_extra: set(&["crates/indirect/tests/suite.rs"]),
+            missed: set(&[]),
+        }
+    );
+    // Editing the decoy itself no longer falsely pulls in alpha, beta, or plain.
+    assert_eq!(
+        shadow.audit(&oracle, "crates/macro_provider/tests/test_config.trs"),
+        SelectionAudit {
+            must_run: set(&[]),
+            trace_direct: set(&[]),
+            conservative_extra: set(&["crates/indirect/tests/suite.rs"]),
+            missed: set(&[]),
+        }
+    );
+}
+
+#[test]
+fn shadow_macro_refinement_invalidates_on_added_removed_and_moved_files_and_invocations() {
+    let mut ws = MacroWorkspace::new();
+
+    // 1. Add a new test target invoking the macro.
+    ws.write(
+        "crates/alpha/tests/third.rs",
+        r#"macro_provider::register!();
+
+#[test]
+fn alpha_third_reads_config() {
+    assert_eq!(CONFIG_NAME, "alpha");
+}
+"#,
+    );
+    let oracle_added = ws.compile_oracle();
+    let (shadow_added, _) = ws.trace_snapshot_shadow(&oracle_added, false);
+    assert_eq!(
+        shadow_added.audit(&oracle_added, "crates/alpha/tests/test_config.trs"),
+        SelectionAudit {
+            must_run: set(&[
+                "crates/alpha/tests/first.rs",
+                "crates/alpha/tests/second/main.rs",
+                "crates/alpha/tests/third.rs",
+            ]),
+            trace_direct: set(&[
+                "crates/alpha/tests/first.rs",
+                "crates/alpha/tests/second/main.rs",
+                "crates/alpha/tests/third.rs",
+            ]),
+            conservative_extra: set(&["crates/indirect/tests/suite.rs"]),
+            missed: set(&[]),
+        }
+    );
+
+    // 2. Remove the invocation from `third.rs`: membership drops `third.rs`.
+    ws.write(
+        "crates/alpha/tests/third.rs",
+        r#"#[test]
+fn alpha_third_plain() {
+    assert_eq!(macro_provider::helper(), "helper");
+}
+"#,
+    );
+    let oracle_removed = ws.compile_oracle();
+    let (shadow_removed, _) = ws.trace_snapshot_shadow(&oracle_removed, false);
+    assert_eq!(
+        shadow_removed.audit(&oracle_removed, "crates/alpha/tests/test_config.trs"),
+        SelectionAudit {
+            must_run: set(&[
+                "crates/alpha/tests/first.rs",
+                "crates/alpha/tests/second/main.rs",
+            ]),
+            trace_direct: set(&[
+                "crates/alpha/tests/first.rs",
+                "crates/alpha/tests/second/main.rs",
+            ]),
+            conservative_extra: set(&["crates/indirect/tests/suite.rs"]),
+            missed: set(&[]),
+        }
+    );
+
+    // 3. Move package `beta`, test target `first.rs`, and transitive config
+    //    `extra_config.trs`.
+    ws.move_path("crates/beta", "crates/beta_moved");
+    ws.write(
+        "Cargo.toml",
+        r#"[workspace]
+resolver = "2"
+members = [
+    "crates/macro_provider",
+    "crates/wrapper",
+    "crates/alpha",
+    "crates/beta_moved",
+    "crates/plain",
+    "crates/indirect",
+    "crates/unrelated",
+]
+"#,
+    );
+    ws.move_path(
+        "crates/alpha/tests/first.rs",
+        "crates/alpha/tests/nested_first/main.rs",
+    );
+    ws.move_path(
+        "crates/indirect/tests/extra_config.trs",
+        "crates/indirect/tests/sub/moved_extra.trs",
+    );
+    ws.write(
+        "crates/indirect/tests/test_config.trs",
+        "include!(\"sub/moved_extra.trs\");\n",
+    );
+
+    let oracle_moved = ws.compile_oracle();
+    let (shadow_moved, _) = ws.trace_snapshot_shadow(&oracle_moved, false);
+    assert_eq!(
+        shadow_moved.audit(&oracle_moved, "crates/beta_moved/tests/test_config.trs"),
+        SelectionAudit {
+            must_run: set(&["crates/beta_moved/tests/suite.rs"]),
+            trace_direct: set(&["crates/beta_moved/tests/suite.rs"]),
+            conservative_extra: set(&["crates/indirect/tests/suite.rs"]),
+            missed: set(&[]),
+        }
+    );
+    assert_eq!(
+        shadow_moved.audit(&oracle_moved, "crates/beta/tests/test_config.trs"),
+        SelectionAudit {
+            must_run: set(&[]),
+            trace_direct: set(&[]),
+            conservative_extra: set(&["crates/indirect/tests/suite.rs"]),
+            missed: set(&[]),
+        }
+    );
+    assert_eq!(
+        shadow_moved.audit(&oracle_moved, "crates/indirect/tests/sub/moved_extra.trs"),
+        SelectionAudit {
+            must_run: set(&[
+                "crates/indirect/tests/reexport.rs",
+                "crates/indirect/tests/suite.rs",
+            ]),
+            trace_direct: set(&["crates/indirect/tests/reexport.rs"]),
+            conservative_extra: set(&[]),
+            missed: set(&[]),
+        }
+    );
+    assert_eq!(
+        shadow_moved.audit(&oracle_moved, "crates/alpha/tests/test_config.trs"),
+        SelectionAudit {
+            must_run: set(&[
+                "crates/alpha/tests/nested_first/main.rs",
+                "crates/alpha/tests/second/main.rs",
+            ]),
+            trace_direct: set(&[
+                "crates/alpha/tests/nested_first/main.rs",
+                "crates/alpha/tests/second/main.rs",
+            ]),
+            conservative_extra: set(&["crates/indirect/tests/suite.rs"]),
+            missed: set(&[]),
+        }
+    );
+}
+
+#[test]
+fn shadow_macro_refinement_preserves_independent_witnesses_and_fallbacks() {
+    // 1. Stale graph forces full conservative fallback (drops nothing).
+    let mut ws = MacroWorkspace::new();
+    let oracle = ws.compile_oracle();
+    let (shadow_stale, plan_stale) = ws.trace_snapshot_shadow(&oracle, true);
+    assert!(plan_stale.drop_uncertainties.is_empty());
+    assert_eq!(
+        plan_stale.decisions[0].kept_live,
+        Some(FallbackReason::StaleEvidence)
+    );
+    assert_eq!(
+        shadow_stale
+            .audit(&oracle, "README.md")
+            .conservative_extra
+            .len(),
+        6
+    );
+
+    // 2. Unknown caller (`#[macro_use]`) stays live while proven callers still
+    //    narrow.
+    ws.write(
+        "crates/plain/tests/suite.rs",
+        r#"#[macro_use]
+extern crate macro_provider;
+
+#[test]
+fn plain_macro_use_is_opaque() {
+    assert_eq!(macro_provider::helper(), "helper");
+}
+"#,
+    );
+    let oracle_mu = ws.compile_oracle();
+    let (shadow_mu, plan_mu) = ws.trace_snapshot_shadow(&oracle_mu, false);
+    assert!(
+        plan_mu
+            .fallback_uncertainties
+            .iter()
+            .any(|(_, r, _)| *r == FallbackReason::UnknownCaller),
+        "expected UnknownCaller fallback for #[macro_use], got {:?}",
+        plan_mu.fallback_uncertainties
+    );
+    assert_eq!(
+        shadow_mu.audit(&oracle_mu, "README.md"),
+        SelectionAudit {
+            must_run: set(&[]),
+            trace_direct: set(&[]),
+            conservative_extra: set(&[
+                "crates/indirect/tests/suite.rs",
+                "crates/plain/tests/suite.rs",
+            ]),
+            missed: set(&[]),
+        }
+    );
+    // Alpha and beta are still cleanly narrowed.
+    assert_eq!(
+        shadow_mu
+            .audit(&oracle_mu, "crates/alpha/tests/test_config.trs")
+            .missed,
+        set(&[])
+    );
+    assert!(
+        !shadow_mu
+            .audit(&oracle_mu, "crates/alpha/tests/test_config.trs")
+            .conservative_extra
+            .contains("crates/beta/tests/suite.rs")
+    );
+
+    // 3. Independent witness on `macro_provider/src/lib.rs` (outside the macro) is
+    //    retained even though the macro's own `UnresolvedSpecifier` is dropped.
+    let mut ws_indep = MacroWorkspace::new();
+    ws_indep.write(
+        "crates/macro_provider/src/lib.rs",
+        r#"#[macro_export]
+macro_rules! register {
+    () => {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/test_config.trs"));
+    };
+}
+
+#[cfg(feature = "nonexistent_extra_witness")]
+const EXTRA: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/never_exists.txt"));
+
+pub fn helper() -> &'static str {
+    "helper"
+}
+"#,
+    );
+    let oracle_indep = ws_indep.compile_oracle();
+    let (shadow_indep, plan_indep) = ws_indep.trace_snapshot_shadow(&oracle_indep, false);
+    // The macro's span was dropped, but the independent witness stays open.
+    assert_eq!(plan_indep.drop_uncertainties.len(), 1);
+    assert!(
+        shadow_indep.open_uncertainties.iter().any(|(f, k, d)| {
+            f == "crates/macro_provider/src/lib.rs"
+                && *k == UncertaintyKind::UnresolvedSpecifier
+                && d.contains("never_exists.txt")
+        }),
+        "independent witness must remain open, got {:?}",
+        shadow_indep.open_uncertainties
+    );
+    // Every consumer stays live due to the independent witness.
+    assert_eq!(
+        shadow_indep
+            .audit(&oracle_indep, "README.md")
+            .conservative_extra
+            .len(),
+        6
+    );
+
+    // 4. Custom-path macro (metavariable in include path) stays completely live.
+    let mut ws_custom = MacroWorkspace::new();
+    ws_custom.write(
+        "crates/macro_provider/src/lib.rs",
+        r#"#[macro_export]
+macro_rules! register {
+    ($rel:literal) => {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), $rel));
+    };
+    () => {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/test_config.trs"));
+    };
+}
+
+pub fn helper() -> &'static str {
+    "helper"
+}
+"#,
+    );
+    let oracle_custom = ws_custom.compile_oracle();
+    let (shadow_custom, plan_custom) = ws_custom.trace_snapshot_shadow(&oracle_custom, false);
+    assert!(plan_custom.drop_uncertainties.is_empty());
+    assert_eq!(
+        plan_custom.decisions[0].kept_live,
+        Some(FallbackReason::CustomPath)
+    );
+    assert_eq!(
+        shadow_custom
+            .audit(&oracle_custom, "README.md")
+            .conservative_extra
+            .len(),
+        6
     );
 }

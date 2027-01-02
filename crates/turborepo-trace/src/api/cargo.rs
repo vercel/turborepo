@@ -9,7 +9,8 @@ use turborepo_repository::toolchain::ProbeEnv;
 use turborepo_trace_graph::{EdgeAttr, GraphView, NodeSet, Patch, Phase, RefFlags, RefKind};
 
 use super::{
-    ChangeInput, Error, Framework, Repo, run_selection, scm_source, supported, unsupported_config,
+    ChangeInput, Error, Framework, Repo, run_selection_with_macro_shadow, scm_source, supported,
+    unsupported_config,
 };
 use crate::{affected::Entries, selection::Run};
 
@@ -110,6 +111,34 @@ pub fn affected_cargo_packages(
     head: Option<String>,
     probe_env: &ProbeEnv,
 ) -> Result<Option<CargoSelection>, Error> {
+    affected_cargo_packages_inner(repo, members, excluded, base, head, probe_env, false)
+}
+
+/// Shadow-only variant of [`affected_cargo_packages`] that enables the
+/// conservative exported-macro manifest-relative include refinement.
+///
+/// Leaves default enforced selection untouched so callers can evaluate macro
+/// attribution against the unfiltered shadow oracle before any policy change.
+pub fn affected_cargo_packages_shadow(
+    repo: &Repo<'_>,
+    members: &HashMap<String, String>,
+    excluded: &[String],
+    base: Option<String>,
+    head: Option<String>,
+    probe_env: &ProbeEnv,
+) -> Result<Option<CargoSelection>, Error> {
+    affected_cargo_packages_inner(repo, members, excluded, base, head, probe_env, true)
+}
+
+fn affected_cargo_packages_inner(
+    repo: &Repo<'_>,
+    members: &HashMap<String, String>,
+    excluded: &[String],
+    base: Option<String>,
+    head: Option<String>,
+    probe_env: &ProbeEnv,
+    shadow_rust_macros: bool,
+) -> Result<Option<CargoSelection>, Error> {
     if !cfg!(windows) {
         supported()?;
     }
@@ -123,12 +152,13 @@ pub fn affected_cargo_packages(
         return Ok(None);
     }
     let plan = TestPlan::load(repo.root.as_std_path(), members, excluded, probe_env)?;
-    let Ok(mut doc) = crate::commands::finish_anyhow(run_selection(
+    let Ok(mut doc) = crate::commands::finish_anyhow(run_selection_with_macro_shadow(
         repo,
         ChangeInput::Source(source),
         vec![Framework::CargoTest.as_str().to_owned()],
         false,
         Some(&plan),
+        shadow_rust_macros,
     )) else {
         return Ok(None);
     };
@@ -366,6 +396,11 @@ pub(crate) struct TestPlan {
 }
 
 impl TestPlan {
+    #[cfg(feature = "rust")]
+    pub(crate) fn is_target_root(&self, path: &str) -> bool {
+        self.roots.contains_key(path) || self.deps.contains_key(path)
+    }
+
     #[cfg(feature = "rust")]
     pub(crate) fn runs_doctests(&self, target: &str) -> bool {
         self.roots[target].iter().any(|owner| owner.doctest)

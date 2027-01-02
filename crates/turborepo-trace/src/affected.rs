@@ -2203,6 +2203,7 @@ fn prepare_engine(
     no_refresh: bool,
     stats: bool,
     cargo: Option<&crate::api::cargo::TestPlan>,
+    shadow_rust_macros: bool,
 ) -> Result<EngineSetup> {
     let mut opts = selection_options(root, runtime_only, policy);
     opts.affected = opts.affected.strict_eval(strict_eval).strict(strict);
@@ -2222,6 +2223,12 @@ fn prepare_engine(
             plan.apply(g, &inventory, &mut patch)
         })
         .transpose()?;
+    #[cfg(feature = "rust")]
+    if shadow_rust_macros && !strict {
+        crate::rust_macros::refine_patch(root, g, no_refresh, cargo, &mut patch);
+    }
+    #[cfg(not(feature = "rust"))]
+    let _ = shadow_rust_macros;
     #[cfg(feature = "rust")]
     let cargo_spared = if no_refresh || strict || !crate::configdiff::enabled() {
         Vec::new()
@@ -2364,6 +2371,7 @@ fn affected<H: HarnessOptions + ?Sized>(
         no_refresh,
         stats,
         None,
+        false,
     )?;
     let dg = turborepo_trace_graph::Patched::new(&g, patch);
     turborepo_trace_core::timing::mark("affected: derived layer");
@@ -2621,6 +2629,7 @@ pub(crate) struct ProductInput<'a> {
     pub(crate) strict: bool,
     pub(crate) mode: ProductMode,
     pub(crate) cargo: Option<&'a crate::api::cargo::TestPlan>,
+    pub(crate) shadow_rust_macros: bool,
 }
 
 pub(crate) enum ProductOutput {
@@ -2638,6 +2647,7 @@ pub(crate) fn product(input: ProductInput<'_>, out: &mut dyn Write) -> Result<Pr
         strict,
         mode,
         cargo,
+        shadow_rust_macros,
     } = input;
     let (format, mut explain, why) = match mode {
         ProductMode::Selection => (AffectedFormat::Selection, Vec::new(), None),
@@ -2730,6 +2740,7 @@ pub(crate) fn product(input: ProductInput<'_>, out: &mut dyn Write) -> Result<Pr
         false,
         false,
         cargo,
+        shadow_rust_macros,
     )?;
     let dg = turborepo_trace_graph::Patched::new(&g, patch);
     turborepo_trace_core::timing::mark("affected: derived layer");

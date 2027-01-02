@@ -27,6 +27,8 @@
 //!
 //! - [`lexer`]: exact tokenizer (nested comments, raw/byte/C strings, chars vs
 //!   lifetimes).
+//! - [`macros`]: exported `macro_rules!` manifest-relative include facts and
+//!   conservative cross-workspace attribution.
 //! - [`cfg`]: `cfg` predicates evaluated for the target platform
 //!   (three-valued).
 //! - [`extract`]: the recognizer and partial evaluator.
@@ -57,6 +59,7 @@ mod equivalent;
 pub mod extract;
 pub mod functions;
 pub mod lexer;
+pub mod macros;
 pub mod manifest;
 pub mod names;
 pub mod project;
@@ -134,7 +137,7 @@ pub const ASSET_RULES: AssetRules = AssetRules {
     ..AssetRules::new(BOUNDARY)
 };
 
-const FACTS_VERSION: u32 = 23;
+const FACTS_VERSION: u32 = 24;
 
 /// Rust-specific options (cargo's flags). Including items and dependencies for
 /// every target is the shared [`TraceOptions::all_targets`] (`--all-targets`).

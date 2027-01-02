@@ -129,8 +129,12 @@ pub fn extract<'s>(src: &'s [u8], cx: &ExtractCx<'_>, out: &mut RefSink<'s>) {
         c == "tests" || c == "benches"
     });
     let test_file = in_test_dir || crate::names::has_tests(src);
+    let macro_syntax = memchr::memchr(b'!', src).is_some()
+        || memchr::memmem::find(src, b"use").is_some()
+        || memchr::memmem::find(src, b"extern").is_some();
     if !references
         && !test_file
+        && !macro_syntax
         && memchr::memchr(b'"', src).is_none()
         && ![
             "caller",
@@ -148,6 +152,7 @@ pub fn extract<'s>(src: &'s [u8], cx: &ExtractCx<'_>, out: &mut RefSink<'s>) {
         .iter()
         .any(|key| memchr::memmem::find(src, key.as_bytes()).is_some())
     {
+        out.fact(&crate::macros::MacroFact::Scanned);
         return;
     }
     SCRATCH.with(|s| {
@@ -156,6 +161,8 @@ pub fn extract<'s>(src: &'s [u8], cx: &ExtractCx<'_>, out: &mut RefSink<'s>) {
         issues.clear();
         tokenize(src, toks, issues);
         crate::equivalent::observers(src, toks, |fact| out.fact(&fact));
+        let cfg_env = CfgEnv::new(cx.options.platform()).with_all_targets(cx.options.all_targets);
+        let mut evaluated_includes = Vec::new();
         if references {
             for i in issues.iter() {
                 out.diagnostic(Uncertainty::new(
@@ -194,9 +201,14 @@ pub fn extract<'s>(src: &'s [u8], cx: &ExtractCx<'_>, out: &mut RefSink<'s>) {
                 transparent_open: None,
                 attr_work: 0,
                 retained_bytes: 0,
+                evaluated_includes: Vec::new(),
             };
             rec.run(out);
+            evaluated_includes = rec.evaluated_includes;
         }
+        crate::macros::scan_tokens(src, toks, &cfg_env, &evaluated_includes, |fact| {
+            out.fact(&fact)
+        });
         let (always, tests) = crate::names::names_by_build_of(src, toks, in_test_dir);
         if !always.is_empty() {
             out.fact(&always);
@@ -423,6 +435,7 @@ struct Rec<'a> {
     transparent_open: Option<usize>,
     attr_work: usize,
     retained_bytes: usize,
+    evaluated_includes: Vec<crate::macros::EvaluatedInclude>,
 }
 
 impl<'a> Rec<'a> {
@@ -1386,6 +1399,29 @@ impl<'a> Rec<'a> {
                     None => Ev::unknown(format!("{name}!()")),
                 };
                 let r = self.path_ref(RefKind::Embed, ev, RelBase::FileDir, span, flags);
+                if let Some(inc_kind) = match name {
+                    "include" => Some(crate::macros::IncludeKind::Include),
+                    "include_str" => Some(crate::macros::IncludeKind::IncludeStr),
+                    "include_bytes" => Some(crate::macros::IncludeKind::IncludeBytes),
+                    _ => None,
+                } {
+                    let has_metavar = (open + 1..close).any(|k| self.punct(k, b'$'));
+                    let literal = match &r.spec {
+                        Specifier::Literal(s) => Some(s.as_ref().to_owned()),
+                        _ => None,
+                    };
+                    self.evaluated_includes
+                        .push(crate::macros::EvaluatedInclude {
+                            tok_index: i,
+                            kind: inc_kind,
+                            span,
+                            manifest_relative: r.base == Base::Language(CRATE_ROOT),
+                            out_dir: r.base == Base::Language(OUT_DIR),
+                            literal,
+                            has_metavar,
+                            has_uncertainty: r.uncertainty.is_some(),
+                        });
+                }
                 if name == "include"
                     && r.base != Base::Language(OUT_DIR)
                     && !matches!(r.spec, Specifier::Unknown)

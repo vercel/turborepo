@@ -465,6 +465,7 @@ fn product_input<'a>(
     strict: bool,
     mode: ProductMode,
     cargo: Option<&'a cargo::TestPlan>,
+    shadow_rust_macros: bool,
 ) -> ProductInput<'a> {
     let (changed, change_source) = match changes {
         ChangeInput::Files(files) => (files, None),
@@ -485,6 +486,7 @@ fn product_input<'a>(
         strict,
         mode,
         cargo,
+        shadow_rust_macros,
     }
 }
 
@@ -495,7 +497,26 @@ pub(crate) fn run_selection(
     strict: bool,
     cargo: Option<&cargo::TestPlan>,
 ) -> anyhow::Result<Document> {
-    let input = product_input(repo, changes, tests, strict, ProductMode::Selection, cargo);
+    run_selection_with_macro_shadow(repo, changes, tests, strict, cargo, false)
+}
+
+pub(crate) fn run_selection_with_macro_shadow(
+    repo: &Repo<'_>,
+    changes: ChangeInput,
+    tests: Vec<String>,
+    strict: bool,
+    cargo: Option<&cargo::TestPlan>,
+    shadow_rust_macros: bool,
+) -> anyhow::Result<Document> {
+    let input = product_input(
+        repo,
+        changes,
+        tests,
+        strict,
+        ProductMode::Selection,
+        cargo,
+        shadow_rust_macros,
+    );
     let mut out = std::io::sink();
     match crate::affected::product(input, &mut out)? {
         ProductOutput::Selection(doc) => Ok(*doc),
@@ -550,7 +571,9 @@ pub fn affected(repo: &Repo<'_>, req: &AffectedRequest) -> Result<AffectedTests,
 }
 
 pub(crate) mod cargo;
-pub use cargo::{CargoSelection, CargoTests, affected_cargo_packages};
+pub use cargo::{
+    CargoSelection, CargoTests, affected_cargo_packages, affected_cargo_packages_shadow,
+};
 
 fn everything(
     repo: &Repo<'_>,
@@ -777,6 +800,7 @@ pub fn explain(
         req.strict,
         ProductMode::Explain(explain),
         None,
+        false,
     );
     crate::commands::finish_anyhow(crate::affected::product(input, out)).map_err(Error::from)?;
     Ok(())
@@ -849,6 +873,7 @@ pub fn why(repo: &Repo<'_>, req: &WhyRequest, out: &mut dyn Write) -> Result<i32
             req.affected.strict,
             ProductMode::Why(why),
             None,
+            false,
         );
         match crate::commands::finish_anyhow(crate::affected::product(input, out)) {
             Ok(ProductOutput::ExitCode(code)) => Ok(i32::from(code.0)),
