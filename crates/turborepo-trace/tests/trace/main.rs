@@ -37,6 +37,7 @@ mod affected_names_runner;
 mod affected_nextjest;
 mod affected_node_test;
 mod affected_patharg;
+mod affected_root_reads;
 mod affected_rustnames;
 mod affected_rusttests;
 mod affected_scan;
