@@ -1611,18 +1611,26 @@ mod tests {
         let path = root.path().join("project");
         tree.build(&path).unwrap();
 
-        let all_entries: Vec<String> = path
-            .walk()
-            .flatten()
-            .map(|entry| {
-                entry
-                    .root_relative_paths()
-                    .1
-                    .to_slash()
-                    .unwrap()
-                    .into_owned()
-            })
-            .collect();
+        let all_entries: &[&str] = &[
+            "",
+            "README.md",
+            "doc",
+            "doc/guide.md",
+            "empty",
+            "routes",
+            "routes/[id]",
+            "routes/[id]/page.tsx",
+            "routes/a]b.txt",
+            "routes/i",
+            "routes/i/page.tsx",
+            "src",
+            "src/glob.rs",
+            "src/lib.rs",
+            "tests",
+            "tests/harness",
+            "tests/harness/mod.rs",
+            "tests/walk.rs",
+        ];
 
         let cases: &[(&str, &[&str], &[&str])] = &[
             (
@@ -1684,7 +1692,8 @@ mod tests {
                 &[],
                 &["routes/[id]", "routes/a]b.txt", "routes/i"],
             ),
-            ("missing/**", &[], &[]),
+            ("**/missing/**", &[], &[]),
+            ("empty/*.rs", &[], &[]),
             ("**/*.txt", &["routes/**"], &[]),
             ("**", &["**"], &[]),
             (
@@ -1741,13 +1750,12 @@ mod tests {
 
             let matched: HashSet<String> = all_entries
                 .iter()
-                .filter(|rel| {
+                .copied()
+                .filter(|&rel| {
                     let os_rel = rel.replace('/', std::path::MAIN_SEPARATOR_STR);
                     let os_path = std::path::Path::new(&os_rel);
-                    let str_match = glob.is_match(rel.as_str())
-                        && !excluded
-                            .as_ref()
-                            .is_some_and(|ex| ex.is_match(rel.as_str()));
+                    let str_match =
+                        glob.is_match(rel) && !excluded.as_ref().is_some_and(|ex| ex.is_match(rel));
                     let path_match = glob.is_match(os_path)
                         && !excluded.as_ref().is_some_and(|ex| ex.is_match(os_path));
                     assert_eq!(
@@ -1757,15 +1765,17 @@ mod tests {
                     );
                     str_match
                 })
-                .cloned()
+                .map(str::to_owned)
                 .collect();
 
             let walked: HashSet<String> = glob
                 .walk(&path)
                 .not(exclude.iter().copied())
                 .unwrap()
-                .flatten()
-                .map(|entry| {
+                .map(|result| {
+                    let entry = result.unwrap_or_else(|err| {
+                        panic!("walk error for include={include:?} exclude={exclude:?}: {err}")
+                    });
                     entry
                         .path()
                         .strip_prefix(&path)
@@ -1785,5 +1795,13 @@ mod tests {
                 "walk mismatch for include={include:?} exclude={exclude:?}"
             );
         }
+
+        let missing_glob = Glob::new("missing/**").unwrap();
+        assert!(all_entries.iter().all(|rel| !missing_glob.is_match(*rel)));
+        let missing_results: Vec<_> = missing_glob.walk(&path).collect();
+        assert_eq!(missing_results.len(), 1);
+        let missing_err =
+            std::io::Error::from(missing_results.into_iter().next().unwrap().unwrap_err());
+        assert_eq!(missing_err.kind(), std::io::ErrorKind::NotFound);
     }
 }
