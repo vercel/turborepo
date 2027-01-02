@@ -979,10 +979,10 @@ mod tests {
         let (handle, _sender, enabled) = init(config, client, ColorConfig::new(false)).unwrap();
         assert!(enabled);
         let root = GenericEventBuilder::new(handle.telemetry());
-        root.track_start();
+        root.track_platform("linux");
         let command = CommandEventBuilder::new("bin", handle.telemetry()).with_parent(&root);
         command.track_call();
-        root.track_end();
+        root.track_version("2.0.0");
 
         handle.close_with_timeout().await;
 
@@ -1010,11 +1010,11 @@ mod tests {
         assert_eq!(events.len(), 3);
         match &events[0] {
             TelemetryEvent::Generic(event) => {
-                assert_eq!(event.key, "execution");
-                assert_eq!(event.value, "started");
+                assert_eq!(event.key, "platform");
+                assert_eq!(event.value, "linux");
                 assert_eq!(event.parent_id, None);
             }
-            other => panic!("expected execution/started first, got {other:?}"),
+            other => panic!("expected platform event first, got {other:?}"),
         }
         match &events[1] {
             TelemetryEvent::Command(event) => {
@@ -1027,11 +1027,11 @@ mod tests {
         }
         match &events[2] {
             TelemetryEvent::Generic(event) => {
-                assert_eq!(event.key, "execution");
-                assert_eq!(event.value, "ended");
+                assert_eq!(event.key, "turbo_version");
+                assert_eq!(event.value, "2.0.0");
                 assert_eq!(event.parent_id, None);
             }
-            other => panic!("expected execution/ended third, got {other:?}"),
+            other => panic!("expected turbo_version event third, got {other:?}"),
         }
         assert!(
             tokio::time::timeout(Duration::from_millis(50), req_rx.recv())
