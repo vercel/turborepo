@@ -2,7 +2,7 @@
 
 use std::fs;
 
-use crate::common::{run_turbo, setup};
+use crate::common::{git, run_turbo, setup};
 
 #[test]
 fn test_single_package_graph_stdout_and_dot_file() {
@@ -27,10 +27,27 @@ fn test_single_package_graph_stdout_and_dot_file() {
         "single-package graph should use unqualified task labels, got: {stdout}"
     );
 
+    fs::remove_file(tempdir.path().join("turbo.json")).unwrap();
+    git(
+        tempdir.path(),
+        &["commit", "-am", "Delete turbo config", "--quiet"],
+    );
+
     let file_output = run_turbo(tempdir.path(), &["build", "--graph=graph.dot"]);
-    assert!(file_output.status.success());
+    assert!(
+        file_output.status.success(),
+        "config-less single-package --graph should succeed, stderr: {}",
+        String::from_utf8_lossy(&file_output.stderr)
+    );
 
     let dot = fs::read_to_string(tempdir.path().join("graph.dot")).unwrap();
     assert!(dot.contains("digraph {"));
-    assert!(dot.contains(r#""[root] build" -> "[root] ___ROOT___""#));
+    assert!(
+        dot.contains(r#""[root] build" -> "[root] ___ROOT___""#),
+        "expected build -> ROOT edge in config-less DOT output, got: {dot}"
+    );
+    assert!(
+        !dot.contains("//#build"),
+        "config-less single-package DOT output should use unqualified task labels, got: {dot}"
+    );
 }
