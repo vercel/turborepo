@@ -8,6 +8,7 @@ import {
   applyTipCaseWeights,
   classifyCliTaskCommand,
   compareCompilationGraphs,
+  csvEscape,
   expandExcludedPackages,
   extractCommandTargets,
   extractUnitGraphInventory,
@@ -18,6 +19,7 @@ import {
   parseCargoTestCommand,
   parseRustToolchainChannel,
   parseWorkspaceTestConfig,
+  prepareOutputDir,
   summarizeReplay,
   validateToolchain
 } from "./replay-rust-selection.mjs";
@@ -500,4 +502,133 @@ test("summarizeReplay fails visibly on missing rows and separates Rust vs non-Ru
   });
   assert.equal(allRustSummary.slices.non_rust_edits.tip_weighted_case_estimates.full_cases, 0);
   assert.match(formatMarkdownReport(allRustSummary), /Tip-weighted case estimates/);
+});
+
+test("prepareOutputDir creates a fresh private directory and rejects existing paths and symlinks", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "replay-outdir-"));
+  try {
+    const checkoutDir = path.join(root, "checkout");
+    const outsideDir = path.join(root, "outside");
+    const outsideTarget = path.join(outsideDir, "host-file.txt");
+    fs.mkdirSync(checkoutDir, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.writeFileSync(outsideTarget, "original-content");
+
+    const freshOut = path.join(root, "nested", "new-out");
+    const created = prepareOutputDir(freshOut, checkoutDir);
+    assert.equal(created.outDir, path.resolve(freshOut));
+    assert.equal(created.reportsDir, path.join(path.resolve(freshOut), "reports"));
+    assert.equal(fs.lstatSync(created.outDir).isDirectory(), true);
+    assert.equal(fs.lstatSync(created.reportsDir).isDirectory(), true);
+    if (process.platform !== "win32") {
+      assert.equal(fs.lstatSync(created.outDir).mode & 0o777, 0o700);
+      assert.equal(fs.lstatSync(created.reportsDir).mode & 0o777, 0o700);
+    }
+
+    const existingOut = path.join(checkoutDir, "planted-out");
+    fs.mkdirSync(existingOut, { recursive: true });
+    fs.symlinkSync(outsideTarget, path.join(existingOut, "summary.json"));
+    assert.throws(
+      () => prepareOutputDir(existingOut, checkoutDir),
+      /Output directory already exists/
+    );
+    assert.equal(fs.readFileSync(outsideTarget, "utf8"), "original-content");
+
+    const existingFile = path.join(root, "existing-file");
+    fs.writeFileSync(existingFile, "x");
+    assert.throws(
+      () => prepareOutputDir(existingFile, checkoutDir),
+      /Output directory already exists/
+    );
+
+    const liveSymlink = path.join(root, "live-link");
+    fs.symlinkSync(outsideDir, liveSymlink);
+    assert.throws(
+      () => prepareOutputDir(liveSymlink, checkoutDir),
+      /Output directory already exists \(symbolic link\)/
+    );
+
+    const danglingSymlink = path.join(root, "dangling-link");
+    fs.symlinkSync(path.join(outsideDir, "does-not-exist"), danglingSymlink);
+    assert.throws(
+      () => prepareOutputDir(danglingSymlink, checkoutDir),
+      /Output directory already exists \(symbolic link\)/
+    );
+
+    const checkoutSymlinkParent = path.join(checkoutDir, "linked-parent");
+    fs.symlinkSync(outsideDir, checkoutSymlinkParent);
+    assert.throws(
+      () =>
+        prepareOutputDir(
+          path.join(checkoutSymlinkParent, "fresh-child"),
+          checkoutDir
+        ),
+      /symbolic link inside the checkout/
+    );
+    assert.equal(fs.existsSync(path.join(outsideDir, "fresh-child")), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("csvEscape and formatCsv neutralize spreadsheet formulas while preserving JSON subjects", () => {
+  assert.equal(csvEscape("fix: normal subject"), "fix: normal subject");
+  assert.equal(csvEscape("fix: subject, with comma"), '"fix: subject, with comma"');
+  assert.equal(csvEscape(42), "42");
+  assert.equal(csvEscape(-5), "-5");
+  assert.equal(csvEscape(null), "");
+  assert.equal(csvEscape("=1+1"), "'=1+1");
+  assert.equal(csvEscape("+SUM(A1:A2)"), "'+SUM(A1:A2)");
+  assert.equal(csvEscape("-2+3"), "'-2+3");
+  assert.equal(csvEscape("@SUM(1+1)"), "'@SUM(1+1)");
+  assert.equal(csvEscape("  =1+1"), "'  =1+1");
+  assert.equal(csvEscape("\u00a0+1+1"), "'\u00a0+1+1");
+  assert.equal(csvEscape("\x00=1+1"), "'\x00=1+1");
+  assert.equal(csvEscape("\t=1+1"), "'\t=1+1");
+  assert.equal(csvEscape("\tplain"), "'\tplain");
+  assert.equal(csvEscape("\r=1+1"), "\"'\r=1+1\"");
+  assert.equal(csvEscape("\n@SUM(1,2)"), "\"'\n@SUM(1,2)\"");
+  assert.equal(
+    csvEscape('=HYPERLINK("https://evil.example", "click")'),
+    '"\'=HYPERLINK(""https://evil.example"", ""click"")"'
+  );
+
+  const rawSubject = '=HYPERLINK("https://evil.example", "click")';
+  const row = {
+    sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    parent: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    subject: rawSubject,
+    touches_rust: false,
+    touches_cargo_lock: false,
+    touches_cargo_toml: false,
+    exact: {
+      eligible_packages_count: 1,
+      selected_packages_count: 0,
+      configured_exclusions: [],
+      narrowed_exclusions: [],
+      full_targets_count: 1,
+      command_targets_count: 0,
+      binary_only_targets_count: 0,
+      full_harnesses_count: 1,
+      command_harnesses_count: 0,
+      binary_only_harnesses_count: 0,
+      full_doctests_count: 0,
+      command_doctests_count: 0,
+      exact_skip_count: 0
+    },
+    tip_weighted_estimate: null,
+    compilation: null,
+    fallback: null,
+    graph_freshness: { mode: "reused", shards_traced: 0, shards_reused: 1 },
+    additional_readers: null,
+    safety: { missed_edited_roots: [], missed_owner_crates: [] }
+  };
+
+  const csv = formatCsv([row]);
+  const dataLine = csv.trim().split("\n")[1];
+  assert.match(
+    dataLine,
+    /^aaaaaaaaaa,bbbbbbbbbb,"'=HYPERLINK\(""https:\/\/evil\.example"", ""click""\)",false,/
+  );
+  assert.equal(row.subject, rawSubject);
 });

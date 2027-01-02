@@ -39,7 +39,7 @@ export function usage() {
     "  --checkout <path>         Source git checkout (read-only; replayed in a disposable worktree)",
     "  --rev <revision>          Tip git revision to walk first-parent history from (default: HEAD)",
     "  --count <n>               Number of first-parent commits to replay (required positive integer)",
-    "  --out <dir>               Output directory for rows.jsonl, rows.csv, summary.json, report.md",
+    "  --out <dir>               New output directory for rows.jsonl, rows.csv, summary.json, report.md (must not exist)",
     "  --turbo <path>            Path to the turbo binary (default: <checkout>/target/release/turbo or PATH)",
     "  --package <name>          Turborepo package name for the Cargo workspace (default: Cargo.toml [workspace.metadata].name)",
     "  --inventory <path>        Optional tip case-inventory JSON for separate tip-weighted case estimates",
@@ -1159,8 +1159,13 @@ export function summarizeReplay({ meta, rows, splitTasksAtTip }) {
   };
 }
 
-function csvEscape(value) {
-  const str = value === null || value === undefined ? "" : String(value);
+const FORMULA_PREFIX_RE = /^(?:[\t\r]|[\s\u0000-\u001f\u007f-\u009f]*[=+\-@])/;
+
+export function csvEscape(value) {
+  let str = value === null || value === undefined ? "" : String(value);
+  if (typeof value !== "number" && FORMULA_PREFIX_RE.test(str)) {
+    str = `'${str}`;
+  }
   if (/[",\n\r]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }
@@ -1524,11 +1529,94 @@ function runSplitTaskCheck(turboBin, worktree, packageName, parentSha) {
   };
 }
 
+function assertNoCheckoutSymlinks(outDir, checkoutDir) {
+  const resolvedCheckout = path.resolve(checkoutDir);
+  const roots = [resolvedCheckout];
+  try {
+    const realCheckout = fs.realpathSync(resolvedCheckout);
+    if (realCheckout !== resolvedCheckout) {
+      roots.push(realCheckout);
+    }
+  } catch {
+    // Checkout path validation happens later when git runs.
+  }
+
+  for (const root of roots) {
+    const rel = path.relative(root, outDir);
+    if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) {
+      let current = root;
+      for (const segment of rel.split(path.sep).filter(Boolean)) {
+        current = path.join(current, segment);
+        let stat = null;
+        try {
+          stat = fs.lstatSync(current);
+        } catch (error) {
+          if (error?.code === "ENOENT") {
+            break;
+          }
+          throw error;
+        }
+        if (stat.isSymbolicLink()) {
+          throw new Error(
+            `Output directory path contains a symbolic link inside the checkout: ${current}`
+          );
+        }
+      }
+    }
+  }
+}
+
+export function prepareOutputDir(outPath, checkoutDir = null) {
+  const outDir = path.resolve(outPath);
+
+  if (checkoutDir) {
+    assertNoCheckoutSymlinks(outDir, checkoutDir);
+  }
+
+  let existingStat = null;
+  try {
+    existingStat = fs.lstatSync(outDir);
+  } catch (error) {
+    if (error?.code !== "ENOENT") {
+      throw error;
+    }
+  }
+  if (existingStat) {
+    const kind = existingStat.isSymbolicLink() ? "symbolic link" : "path";
+    throw new Error(
+      `Output directory already exists (${kind}): ${outDir}. Pass a new path for --out.`
+    );
+  }
+
+  const parentDir = path.dirname(outDir);
+  if (parentDir && parentDir !== outDir) {
+    fs.mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+  }
+
+  try {
+    fs.mkdirSync(outDir, { mode: 0o700 });
+  } catch (error) {
+    if (error?.code === "EEXIST") {
+      throw new Error(
+        `Output directory already exists: ${outDir}. Pass a new path for --out.`
+      );
+    }
+    throw error;
+  }
+
+  const reportsDir = path.join(outDir, "reports");
+  fs.mkdirSync(reportsDir, { mode: 0o700 });
+
+  return { outDir, reportsDir };
+}
+
+function writePrivateNewFile(filePath, content) {
+  fs.writeFileSync(filePath, content, { flag: "wx", mode: 0o600 });
+}
+
 export function runReplay(options) {
   const checkoutDir = path.resolve(options.checkout);
-  const outDir = path.resolve(options.out);
-  const reportsDir = path.join(outDir, "reports");
-  fs.mkdirSync(reportsDir, { recursive: true });
+  const { outDir, reportsDir } = prepareOutputDir(options.out, checkoutDir);
 
   const turboBin = resolveTurboBinary(options, checkoutDir);
   const tipWeights = options.inventory
@@ -1697,8 +1785,10 @@ export function runReplay(options) {
 
       // Step 2: Real production CLI entry point (`turbo run test --dry=json`)
       // with opt-in read-only Cargo selection report.
+      if (!/^[0-9a-f]{40,64}$/i.test(sha)) {
+        throw new Error(`Unexpected commit SHA format: ${sha}`);
+      }
       const reportFile = path.join(reportsDir, `${sha}.report.json`);
-      fs.rmSync(reportFile, { force: true });
       const cliEnv = {
         ...process.env,
         TURBO_SCM_BASE: parent,
@@ -1991,16 +2081,16 @@ export function runReplay(options) {
     };
 
     const summary = summarizeReplay({ meta, rows, splitTasksAtTip });
-    fs.writeFileSync(
+    writePrivateNewFile(
       path.join(outDir, "rows.jsonl"),
       `${rows.map((r) => JSON.stringify(r)).join("\n")}\n`
     );
-    fs.writeFileSync(path.join(outDir, "rows.csv"), formatCsv(rows));
-    fs.writeFileSync(
+    writePrivateNewFile(path.join(outDir, "rows.csv"), formatCsv(rows));
+    writePrivateNewFile(
       path.join(outDir, "summary.json"),
       `${JSON.stringify(summary, null, 2)}\n`
     );
-    fs.writeFileSync(
+    writePrivateNewFile(
       path.join(outDir, "report.md"),
       formatMarkdownReport(summary)
     );
