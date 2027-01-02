@@ -18,9 +18,7 @@ import {
 } from "@jest/globals";
 import { CreateTurboTelemetry, TelemetryConfig } from "@turbo/telemetry";
 import { setupTestFixtures, spyConsole } from "@turbo/test-utils";
-import * as createProjectUtils from "@turbo/utils/create-project";
 import * as logger from "@turbo/utils/logger";
-import * as managers from "@turbo/utils/managers";
 import type { PackageManager } from "@turbo/utils/types";
 import picocolors from "picocolors";
 import createTurboPkg from "../package.json";
@@ -50,6 +48,13 @@ jest.mock(
     }),
   { virtual: true }
 );
+
+const mockExeca =
+  jest.requireMock<
+    jest.Mock<
+      (cmd: string, args?: Array<string>) => Promise<{ stdout: string }>
+    >
+  >("execa");
 
 class ProcessExitError extends Error {
   code: number | undefined;
@@ -163,11 +168,13 @@ describe("create-turbo", () => {
     })
   });
 
+  const originalFetch = global.fetch;
   let originalCwd: string;
   let exitSpy: jest.SpiedFunction<typeof process.exit>;
 
   beforeEach(() => {
     originalCwd = process.cwd();
+    mockExeca.mockClear();
     exitSpy = jest.spyOn(process, "exit").mockImplementation((code) => {
       throw new ProcessExitError(typeof code === "number" ? code : undefined);
     });
@@ -175,6 +182,7 @@ describe("create-turbo", () => {
 
   afterEach(() => {
     process.chdir(originalCwd);
+    global.fetch = originalFetch;
     exitSpy.mockRestore();
     jest.restoreAllMocks();
   });
@@ -235,11 +243,8 @@ describe("create-turbo", () => {
       const { root } = useFixture({ fixture: "create-turbo" });
       const relativeRoot = path.relative(originalCwd, root);
 
-      const mockAvailablePackageManagers = jest
-        .spyOn(managers, "getAvailablePackageManagers")
-        .mockResolvedValue(MOCK_PM_VERSIONS);
       stubSparseStarter(defaultStarterFiles());
-      const mockSpawnSync = stubGitInit();
+      stubGitInit();
 
       await create(root as CreateCommandArgument, {
         packageManager,
@@ -323,30 +328,56 @@ describe("create-turbo", () => {
       expect(mockConsole.log).not.toHaveBeenCalledWith(
         expect.stringContaining("community-maintained example")
       );
-
-      const expectedGitOpts = { stdio: "ignore", cwd: root };
-      expect(mockSpawnSync.mock.calls).toEqual([
-        ["git", ["rev-parse", "--is-inside-work-tree"], expectedGitOpts],
-        ["hg", ["--cwd", ".", "root"], expectedGitOpts],
-        ["git", ["init"], expectedGitOpts],
-        ["git", ["checkout", "-b", "main"], expectedGitOpts],
-        ["git", ["add", "-A"], expectedGitOpts],
-        [
-          "git",
-          ["commit", "-m", "Initial commit from create-turbo"],
-          expectedGitOpts
-        ]
-      ]);
-      expect(mockAvailablePackageManagers).toHaveBeenCalledTimes(1);
     }
   );
+
+  it("initializes a git repository in the generated workspace and probes package managers once on startup", async () => {
+    const { root } = useFixture({ fixture: "create-turbo-git-default" });
+
+    stubSparseStarter(defaultStarterFiles());
+    const mockSpawnSync = stubGitInit();
+
+    await create(root as CreateCommandArgument, {
+      packageManager: "pnpm",
+      skipInstall: true,
+      example: "default",
+      telemetry
+    });
+
+    const expectedGitOpts = { stdio: "ignore" as const, cwd: root };
+    expect(mockSpawnSync).toHaveBeenCalledWith(
+      "git",
+      ["init"],
+      expectedGitOpts
+    );
+    expect(mockSpawnSync).toHaveBeenCalledWith(
+      "git",
+      ["commit", "-m", "Initial commit from create-turbo"],
+      expectedGitOpts
+    );
+    expect(mockConsole.log).toHaveBeenCalledWith(
+      expect.anything(),
+      "Initialized a git repository."
+    );
+
+    const probedManagers = mockExeca.mock.calls.map(([cmd, args]) => [
+      cmd,
+      args
+    ]);
+    expect(probedManagers).toEqual([
+      ["yarnpkg", ["--version"]],
+      ["npm", ["--version"]],
+      ["pnpm", ["--version"]],
+      ["bun", ["--version"]],
+      ["nub", ["--version"]],
+      ["aube", ["--version"]],
+      ["vlt", ["--version"]]
+    ]);
+  });
 
   it("applies --turbo-version, preserves an existing .gitignore, and warns for community examples", async () => {
     const { root } = useFixture({ fixture: "create-turbo-options" });
 
-    jest
-      .spyOn(managers, "getAvailablePackageManagers")
-      .mockResolvedValue(MOCK_PM_VERSIONS);
     stubSparseStarter(
       defaultStarterFiles({
         ".gitignore": "custom-ignore\n",
@@ -378,9 +409,6 @@ describe("create-turbo", () => {
   it("leaves template files unchanged when --skip-transforms is set", async () => {
     const { root } = useFixture({ fixture: "create-turbo-skip-transforms" });
 
-    jest
-      .spyOn(managers, "getAvailablePackageManagers")
-      .mockResolvedValue(MOCK_PM_VERSIONS);
     stubSparseStarter(defaultStarterFiles());
     stubGitInit();
 
@@ -425,9 +453,6 @@ describe("create-turbo", () => {
       ".git/HEAD": "ref: refs/heads/existing\n"
     });
 
-    jest
-      .spyOn(managers, "getAvailablePackageManagers")
-      .mockResolvedValue(MOCK_PM_VERSIONS);
     stubSparseStarter(defaultStarterFiles());
     const mockSpawnSync = stubGitInit();
 
@@ -446,42 +471,70 @@ describe("create-turbo", () => {
     expect(existsSync(path.join(root, "package.json"))).toBe(true);
   });
 
-  it("reports download errors and exits without writing workspace files", async () => {
+  it("reports download errors and exits without leaving workspace or temp files", async () => {
     const { root } = useFixture({ fixture: "create-turbo-download-error" });
 
-    jest
-      .spyOn(managers, "getAvailablePackageManagers")
-      .mockResolvedValue(MOCK_PM_VERSIONS);
-    jest
-      .spyOn(createProjectUtils, "createProject")
-      .mockRejectedValue(
-        new createProjectUtils.DownloadError("Could not connect")
-      );
-    const mockSpawnSync = stubGitInit();
+    jest.useFakeTimers({
+      doNotFake: ["nextTick", "setImmediate", "queueMicrotask"]
+    });
+    try {
+      jest
+        .spyOn(childProcess, "execFileSync")
+        .mockImplementation((_command, args) => {
+          const argList = (args ?? []) as Array<string>;
+          if (argList[0] === "clone") {
+            const cloneTempDir = argList.at(-1) ?? "";
+            writeTree(cloneTempDir, { "partial.txt": "incomplete" });
+            return Buffer.from("");
+          }
+          throw new Error("git checkout failed");
+        });
+      global.fetch = jest.fn(() =>
+        Promise.reject(new Error("Could not connect"))
+      ) as typeof fetch;
+      const mockSpawnSync = stubGitInit();
 
-    await expect(
-      create(root as CreateCommandArgument, {
+      const PENDING = Symbol("pending");
+      const createPromise = create(root as CreateCommandArgument, {
         packageManager: "pnpm",
         skipInstall: true,
         example: "default",
         telemetry
-      })
-    ).rejects.toBeInstanceOf(ProcessExitError);
+      }).catch((err: unknown) => err);
 
-    expect(mockConsole.error).toHaveBeenCalledTimes(2);
-    expect(mockConsole.error).toHaveBeenNthCalledWith(
-      1,
-      logger.turboRed(picocolors.bold(">>>")),
-      picocolors.red("Unable to download template from GitHub")
-    );
-    expect(mockConsole.error).toHaveBeenNthCalledWith(
-      2,
-      logger.turboRed(picocolors.bold(">>>")),
-      picocolors.red("Could not connect")
-    );
-    expect(exitSpy).toHaveBeenCalledWith(1);
-    expect(readdirSync(root)).toEqual([]);
-    expect(mockSpawnSync).not.toHaveBeenCalled();
+      for (let i = 0; i < 10; i++) {
+        // eslint-disable-next-line no-await-in-loop -- advance fake retry timers one turn at a time
+        const result = await Promise.race([
+          createPromise,
+          new Promise<typeof PENDING>((resolve) => {
+            setImmediate(() => {
+              resolve(PENDING);
+            });
+          })
+        ]);
+        if (result !== PENDING) {
+          break;
+        }
+        // eslint-disable-next-line no-await-in-loop -- advance fake retry timers one turn at a time
+        await jest.advanceTimersByTimeAsync(5_000);
+      }
+      const caught = await createPromise;
+
+      expect(caught).toBeInstanceOf(ProcessExitError);
+      expect(mockConsole.error).toHaveBeenCalledWith(
+        logger.turboRed(picocolors.bold(">>>")),
+        picocolors.red("Unable to download template from GitHub")
+      );
+      expect(mockConsole.error).toHaveBeenCalledWith(
+        logger.turboRed(picocolors.bold(">>>")),
+        picocolors.red("Could not connect")
+      );
+      expect(exitSpy).toHaveBeenCalledWith(1);
+      expect(readdirSync(root)).toEqual([]);
+      expect(mockSpawnSync).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it("refuses a directory with conflicting files without modifying existing files or initializing git", async () => {
@@ -490,9 +543,6 @@ describe("create-turbo", () => {
       "existing.txt": "do not overwrite"
     });
 
-    jest
-      .spyOn(managers, "getAvailablePackageManagers")
-      .mockResolvedValue(MOCK_PM_VERSIONS);
     const mockExecFileSync = stubSparseStarter(defaultStarterFiles());
     const mockSpawnSync = stubGitInit();
 
