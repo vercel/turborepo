@@ -6,10 +6,11 @@ import path from "node:path";
 import { afterEach, describe, it, mock } from "node:test";
 import {
   NPM_OUTPUT_BUFFER_BYTES,
-  NPM_REGISTRY,
   publishWithRetries,
   type NpmSpawn
 } from "./npm";
+
+const EXPECTED_NPM_REGISTRY = "https://registry.npmjs.org";
 
 const tempDirectories: Array<string> = [];
 
@@ -115,7 +116,7 @@ describe("publishWithRetries", () => {
           "dist-tags.canary",
           "--json",
           "--registry",
-          NPM_REGISTRY
+          EXPECTED_NPM_REGISTRY
         ]
       ]
     );
@@ -126,7 +127,7 @@ describe("publishWithRetries", () => {
           "publish",
           "-ddd",
           "--registry",
-          NPM_REGISTRY,
+          EXPECTED_NPM_REGISTRY,
           "--tag",
           "canary",
           tarball,
@@ -160,7 +161,7 @@ describe("publishWithRetries", () => {
           "publish",
           "-ddd",
           "--registry",
-          NPM_REGISTRY,
+          EXPECTED_NPM_REGISTRY,
           "--tag",
           "latest",
           tarball

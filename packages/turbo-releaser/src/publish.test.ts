@@ -16,13 +16,14 @@ import { after, afterEach, before, describe, it, mock } from "node:test";
 import * as tar from "tar";
 import {
   NPM_OUTPUT_BUFFER_BYTES,
-  NPM_REGISTRY,
   publishWithRetries,
   type NpmSpawn
 } from "./npm";
 import operations from "./operations";
 import { packRelease, publishRelease } from "./publish";
 import type { Platform } from "./types";
+
+const EXPECTED_NPM_REGISTRY = "https://registry.npmjs.org";
 
 const tempDirectories: Array<string> = [];
 
@@ -409,7 +410,7 @@ describe("publishRelease", () => {
         "publish",
         "-ddd",
         "--registry",
-        NPM_REGISTRY,
+        EXPECTED_NPM_REGISTRY,
         "--tag",
         "canary",
         path.join(tarballsDir, tarball),

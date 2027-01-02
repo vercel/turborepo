@@ -61,10 +61,10 @@ describe("prepareStage", () => {
       ({ arguments: args }) => args[0] === "pnpm"
     );
     assert.deepEqual(
-      versionCalls.map(({ arguments: args }) =>
-        path.relative(root, args[2].cwd)
-      ),
-      EXPECTED_PACKAGE_DIRECTORIES
+      versionCalls.map(({ arguments: args }) => args[2].cwd),
+      EXPECTED_PACKAGE_DIRECTORIES.map((directory) =>
+        path.join(root, directory)
+      )
     );
     for (const call of versionCalls) {
       assert.deepEqual(call.arguments[1], [
