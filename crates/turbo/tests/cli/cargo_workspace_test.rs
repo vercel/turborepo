@@ -4441,3 +4441,138 @@ fn test_affected_combines_simultaneous_javascript_and_cargo_lockfile_changes() {
         assert_eq!(combined, union, "combined range is the union: {context}");
     }
 }
+
+#[test]
+fn test_inferred_workspace_test_and_query_prevent_silent_feature_loss() {
+    let tempdir = cargo_tempdir();
+    let dir = tempdir.path();
+    fs::create_dir_all(dir.join("crates/common/src")).unwrap();
+    fs::create_dir_all(dir.join("crates/client/src")).unwrap();
+    fs::create_dir_all(dir.join("crates/provider/src")).unwrap();
+    fs::write(dir.join(".gitignore"), "/target\n.turbo\n.test-home\n").unwrap();
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/common\", \"crates/client\", \
+         \"crates/provider\"]\nresolver = \"2\"\n\n[workspace.metadata]\nname = \"acme\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("turbo.json"),
+        r#"{
+        "futureFlags":{"experimentalCargoWorkspaces":true,"affectedUsingTaskInputs":true},
+        "tasks":{"acme#test":{"tags":["ci"]}}
+    }"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("crates/common/Cargo.toml"),
+        "[package]\nname = \"common\"\nversion = \"0.1.0\"\nedition = \
+         \"2021\"\n\n[features]\nextra = []\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("crates/common/src/lib.rs"),
+        "pub fn scale() -> i32 {\n    if cfg!(feature = \"extra\") { 2 } else { 1 }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("crates/client/Cargo.toml"),
+        "[package]\nname = \"client\"\nversion = \"0.1.0\"\nedition = \
+         \"2021\"\n\n[dependencies]\ncommon = { path = \"../common\" }\n",
+    )
+    .unwrap();
+    let good_client = "pub fn double(x: i32) -> i32 { x * common::scale() }\n#[test] fn \
+                       double_scales() { assert_eq!(double(3), 3 * common::scale()); }\n";
+    let bad_client = "pub fn double(x: i32) -> i32 { x }\n#[test] fn double_scales() { \
+                      assert_eq!(double(3), 3 * common::scale()); }\n";
+    fs::write(dir.join("crates/client/src/lib.rs"), good_client).unwrap();
+    fs::write(
+        dir.join("crates/provider/Cargo.toml"),
+        "[package]\nname = \"provider\"\nversion = \"0.1.0\"\nedition = \
+         \"2021\"\n\n[dev-dependencies]\ncommon = { path = \"../common\", features = [\"extra\"] \
+         }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("crates/provider/src/lib.rs"),
+        "#[test] fn provider_ok() { assert!(common::scale() >= 1); }\n",
+    )
+    .unwrap();
+    let lock = std::process::Command::new("cargo")
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert_command_success(&lock, "generate canary lockfile");
+    setup::setup_git(dir).unwrap();
+
+    let query_affected = || {
+        let out = inferred_test_run(
+            dir,
+            &[
+                "query",
+                r#"query { affectedTasks(base:"HEAD", taskFilter:{has:{field:TAG,value:"ci"}}){withDependencies{items{fullName}}}}"#,
+            ],
+        );
+        assert_command_success(&out, "query affected tasks");
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        json["data"]["affectedTasks"]["withDependencies"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["fullName"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+
+    fs::write(dir.join("crates/client/src/lib.rs"), bad_client).unwrap();
+    let canary_command = workspace_test_command(dir);
+    assert!(
+        !canary_command.contains("--exclude provider"),
+        "parity mismatch must not emit --exclude provider: {canary_command}"
+    );
+    let canary_query = query_affected();
+    assert!(
+        canary_query.iter().any(|t| t.starts_with("acme#test")),
+        "query must keep acme#test affected on canary edit: {canary_query:?}"
+    );
+    let run_out = inferred_test_run(dir, &["run", "acme#test"]);
+    assert!(
+        !run_out.status.success(),
+        "turbo run acme#test must still detect the failing canary test"
+    );
+
+    fs::write(
+        dir.join("crates/client/src/lib.rs"),
+        format!("// prose\n{good_client}"),
+    )
+    .unwrap();
+    assert_eq!(workspace_test_command(dir), "<OPT OUT>");
+    let prose_query = query_affected();
+    assert!(
+        !prose_query.iter().any(|t| t.starts_with("acme#test")),
+        "query must still spare acme#test on prose-only edit: {prose_query:?}"
+    );
+
+    fs::write(dir.join("crates/client/src/lib.rs"), good_client).unwrap();
+    fs::write(
+        dir.join("crates/provider/Cargo.toml"),
+        "[package]\nname = \"provider\"\nversion = \"0.1.0\"\nedition = \
+         \"2021\"\n\n[dev-dependencies]\ncommon = { path = \"../common\" }\n",
+    )
+    .unwrap();
+    commit_changes(dir);
+    fs::write(
+        dir.join("crates/client/src/lib.rs"),
+        good_client.replace("3", "4"),
+    )
+    .unwrap();
+    assert_eq!(
+        workspace_test_command(dir),
+        "cargo test --workspace --locked --exclude common --exclude provider"
+    );
+    let control_query = query_affected();
+    assert!(
+        control_query.iter().any(|t| t.starts_with("acme#test")),
+        "query must keep acme#test affected on control edit: {control_query:?}"
+    );
+}
