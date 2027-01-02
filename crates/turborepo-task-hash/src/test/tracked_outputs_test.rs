@@ -392,3 +392,54 @@ async fn tracked_outputs_are_inputs_for_deferred_tasks() {
         assert_ne!(before, deferred_hash(&root, &graph, &task, &definition));
     }
 }
+
+#[tokio::test]
+async fn shared_declared_inputs_combine_with_distinct_tracked_outputs() {
+    let (_tmp, root, graph) = repository().await;
+    write(&root, "packages/app/coverage/lcov.info", "untracked\n");
+
+    let build = TaskId::new("app", "build").into_owned();
+    let docs = TaskId::new("app", "docs").into_owned();
+    let lint = TaskId::new("app", "lint").into_owned();
+    let test = TaskId::new("app", "test").into_owned();
+
+    let default_inputs = TaskInputs::default();
+    let make_def = |inclusions: &[&str], exclusions: &[&str]| TaskDefinition {
+        inputs: default_inputs.clone(),
+        outputs: TaskOutputs {
+            inclusions: inclusions.iter().map(|s| (*s).to_owned()).collect(),
+            exclusions: exclusions.iter().map(|s| (*s).to_owned()).collect(),
+        },
+        ..TaskDefinition::default()
+    };
+
+    let definitions = HashMap::from([
+        (
+            build.clone(),
+            make_def(&["dist/**"], &["dist/excluded.txt"]),
+        ),
+        (docs.clone(), make_def(&["dist/**"], &["dist/excluded.txt"])),
+        (lint.clone(), make_def(&[], &[])),
+        (test.clone(), make_def(&["coverage/**"], &[])),
+    ]);
+
+    let indexed = inputs(&root, &graph, &definitions, true, true);
+    let plain = inputs(&root, &graph, &definitions, false, true);
+    assert_eq!(indexed.hashes, plain.hashes);
+    assert_eq!(indexed.hashes[&build], indexed.hashes[&docs]);
+    assert_eq!(indexed.hashes[&lint], indexed.hashes[&test]);
+    assert_eq!(
+        indexed.expanded_hashes[&build].0,
+        indexed.expanded_hashes[&docs].0
+    );
+    assert_eq!(
+        indexed.expanded_hashes[&lint].0,
+        indexed.expanded_hashes[&test].0
+    );
+    assert!(
+        indexed.expanded_hashes[&build]
+            .0
+            .iter()
+            .any(|(path, _)| path.as_str() == "dist/LICENSE")
+    );
+}
