@@ -311,6 +311,9 @@ mod tests {
 
         parser.process(b"\r\nl1\r\nl2\r\nl3\r\nl4\r\nl5");
         assert!(parser.terminal.scrollback_rows().expect("scrollback") > 0);
+        let history = format_plain(&parser);
+        assert!(history.contains("hello"));
+        assert!(history.contains("l5"));
 
         parser.reset();
         assert_eq!(parser.terminal.scrollback_rows().expect("scrollback"), 0);

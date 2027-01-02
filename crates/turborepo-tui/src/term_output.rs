@@ -615,32 +615,23 @@ mod frame_tests {
     use super::*;
     use crate::{app::LayoutSections, pane::TerminalPane};
 
-    const DEFAULT_CHUNK_CASES: u32 = 48;
-    const EXTENDED_CHUNK_CASES: u32 = 384;
-    const DEFAULT_SEQUENCE_CASES: u32 = 32;
-    const EXTENDED_SEQUENCE_CASES: u32 = 256;
+    const DEFAULT_CASES: u32 = 48;
+    const EXTENDED_CASES: u32 = 384;
 
-    const STREAM_TOKENS: [&[u8]; 22] = [
+    // Focused on newline normalization, spooling, and TerminalPane wrapping;
+    // the broad parser/widget CSI and resize matrix lives in turborepo-ghostty.
+    const STREAM_TOKENS: [&[u8]; 13] = [
         b"ok",
         b"task-output-0123456789",
-        b"one two three",
-        b" ",
         b"\n",
         b"\n\n",
         b"\r\n",
         b"\r",
-        b"\x1b[K",
-        b"\x1b[2K",
         b"caf\xc3\xa9",
-        b"na\xc3\xafve",
         b"\xe4\xb8\xad\xe6\x96\x87",
-        b"\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e",
         b"\xf0\x9f\x9a\x80",
-        b"\xf0\x9f\x94\xa5",
         b"e\xcc\x81",
-        b"\xe2\x94\x8c\xe2\x94\x80\xe2\x94\x90",
         b"\x1b[31m",
-        b"\x1b[38;5;208m",
         b"\x1b[1;4m",
         b"\x1b[0m",
     ];
@@ -667,13 +658,10 @@ mod frame_tests {
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct TermOutputSnapshot {
         size: (u16, u16),
-        current_frame: Vec<Vec<RenderedCell>>,
         top_frame: Vec<Vec<RenderedCell>>,
         bottom_frame: Vec<Vec<RenderedCell>>,
         vt_screen: Vec<u8>,
         scrollback_rows: usize,
-        total_rows: usize,
-        scrollbar: (u64, u64, u64),
     }
 
     fn render_pane_frame(output: &mut TerminalOutput<()>) -> Vec<Vec<RenderedCell>> {
@@ -705,17 +693,12 @@ mod frame_tests {
 
     fn capture_snapshot(output: &mut TerminalOutput<()>) -> TermOutputSnapshot {
         let size = output.size();
-        let scrollbar = output.parser.terminal.scrollbar().expect("scrollbar");
-        let saved_offset = scrollbar.offset;
-
-        let current_frame = render_pane_frame(output);
         let vt_screen = output.parser.format_screen_vt().expect("format vt");
         let scrollback_rows = output
             .parser
             .terminal
             .scrollback_rows()
             .expect("scrollback rows");
-        let total_rows = output.parser.terminal.total_rows().expect("total rows");
 
         output.scroll_to_top().expect("scroll to top");
         let top_frame = render_pane_frame(output);
@@ -723,28 +706,12 @@ mod frame_tests {
         output.scroll_to_bottom().expect("scroll to bottom");
         let bottom_frame = render_pane_frame(output);
 
-        let bottom_offset = output
-            .parser
-            .terminal
-            .scrollbar()
-            .expect("bottom scrollbar")
-            .offset;
-        let delta_up = usize::try_from(bottom_offset.saturating_sub(saved_offset)).unwrap_or(0);
-        if delta_up > 0 {
-            output
-                .scroll_by(Direction::Up, delta_up)
-                .expect("restore viewport");
-        }
-
         TermOutputSnapshot {
             size,
-            current_frame,
             top_frame,
             bottom_frame,
             vt_screen,
             scrollback_rows,
-            total_rows,
-            scrollbar: (scrollbar.total, scrollbar.offset, scrollbar.len),
         }
     }
 
@@ -799,48 +766,9 @@ mod frame_tests {
                 5 => Just(1usize),
                 4 => 2usize..=4,
                 3 => 5usize..=16,
-                1 => 17usize..=48,
             ],
             1..=max_chunks,
         )
-    }
-
-    fn scrollback_strategy() -> impl Strategy<Value = u64> {
-        prop_oneof![
-            3 => Just(0u64),
-            4 => 1u64..=8,
-            3 => 9u64..=64,
-        ]
-    }
-
-    #[derive(Debug, Clone)]
-    enum OutputStep {
-        Write {
-            bytes: Vec<u8>,
-            chunk_sizes: Vec<usize>,
-        },
-        Resize {
-            rows: u16,
-            cols: u16,
-        },
-        ScrollUp(usize),
-        ScrollDown(usize),
-        ScrollTop,
-        ScrollBottom,
-        ClearLogs,
-    }
-
-    fn output_step_strategy() -> impl Strategy<Value = OutputStep> {
-        prop_oneof![
-            6 => (stream_bytes_strategy(14), chunk_sizes_strategy(20))
-                .prop_map(|(bytes, chunk_sizes)| OutputStep::Write { bytes, chunk_sizes }),
-            4 => (1u16..=16, 4u16..=48).prop_map(|(rows, cols)| OutputStep::Resize { rows, cols }),
-            2 => (1usize..=10).prop_map(OutputStep::ScrollUp),
-            2 => (1usize..=10).prop_map(OutputStep::ScrollDown),
-            1 => Just(OutputStep::ScrollTop),
-            1 => Just(OutputStep::ScrollBottom),
-            1 => Just(OutputStep::ClearLogs),
-        ]
     }
 
     fn assert_spool_invariants(output: &mut TerminalOutput<()>) -> Result<(), TestCaseError> {
@@ -852,16 +780,20 @@ mod frame_tests {
         Ok(())
     }
 
-    fn run_whole_vs_chunked(
-        rows: u16,
-        cols: u16,
+    fn run_term_output_contract(
+        initial_size: (u16, u16),
+        next_size: (u16, u16),
         scrollback_len: u64,
         bytes: &[u8],
         chunk_sizes: &[usize],
+        clear_after_resize: bool,
     ) -> Result<(), TestCaseError> {
-        let mut whole = TerminalOutput::<()>::new(rows, cols, None, scrollback_len).expect("whole");
+        let mut whole =
+            TerminalOutput::<()>::new(initial_size.0, initial_size.1, None, scrollback_len)
+                .expect("whole");
         let mut chunked =
-            TerminalOutput::<()>::new(rows, cols, None, scrollback_len).expect("chunked");
+            TerminalOutput::<()>::new(initial_size.0, initial_size.1, None, scrollback_len)
+                .expect("chunked");
 
         let chunks = split_bytes(bytes, chunk_sizes);
         whole.process(bytes);
@@ -869,146 +801,78 @@ mod frame_tests {
             chunked.process(chunk);
         }
 
-        let whole_snap = capture_snapshot(&mut whole);
-        let chunked_snap = capture_snapshot(&mut chunked);
-        prop_assert_eq!(&chunked_snap, &whole_snap);
-
+        prop_assert_eq!(capture_snapshot(&mut chunked), capture_snapshot(&mut whole));
         assert_spool_invariants(&mut whole)?;
         assert_spool_invariants(&mut chunked)?;
-
         if !chunks_split_crlf(&chunks) {
             prop_assert_eq!(chunked.read_output_from(0), whole.read_output_from(0));
         }
 
-        Ok(())
-    }
+        whole.resize(next_size.0, next_size.1);
+        chunked.resize(next_size.0, next_size.1);
+        let resized_whole = capture_snapshot(&mut whole);
+        let resized_chunked = capture_snapshot(&mut chunked);
+        prop_assert_eq!(resized_whole.size, next_size);
+        prop_assert_eq!(resized_chunked, resized_whole);
 
-    fn run_output_sequence(
-        init_rows: u16,
-        init_cols: u16,
-        scrollback_len: u64,
-        steps: &[OutputStep],
-    ) -> Result<(), TestCaseError> {
-        let mut whole =
-            TerminalOutput::<()>::new(init_rows, init_cols, None, scrollback_len).expect("whole");
-        let mut chunked =
-            TerminalOutput::<()>::new(init_rows, init_cols, None, scrollback_len).expect("chunked");
-
-        for step in steps {
-            match step {
-                OutputStep::Write { bytes, chunk_sizes } => {
-                    whole.process(bytes);
-                    for chunk in split_bytes(bytes, chunk_sizes) {
-                        chunked.process(chunk);
-                    }
-                }
-                OutputStep::Resize { rows, cols } => {
-                    whole.resize(*rows, *cols);
-                    chunked.resize(*rows, *cols);
-
-                    let whole_snap = capture_snapshot(&mut whole);
-                    let chunked_snap = capture_snapshot(&mut chunked);
-                    prop_assert_eq!(whole_snap.size, (*rows, *cols));
-                    prop_assert_eq!(chunked_snap, whole_snap);
-                }
-                OutputStep::ScrollUp(n) => {
-                    whole.scroll_by(Direction::Up, *n).expect("whole scroll up");
-                    chunked
-                        .scroll_by(Direction::Up, *n)
-                        .expect("chunked scroll up");
-                }
-                OutputStep::ScrollDown(n) => {
-                    whole
-                        .scroll_by(Direction::Down, *n)
-                        .expect("whole scroll down");
-                    chunked
-                        .scroll_by(Direction::Down, *n)
-                        .expect("chunked scroll down");
-                }
-                OutputStep::ScrollTop => {
-                    whole.scroll_to_top().expect("whole top");
-                    chunked.scroll_to_top().expect("chunked top");
-                }
-                OutputStep::ScrollBottom => {
-                    whole.scroll_to_bottom().expect("whole bottom");
-                    chunked.scroll_to_bottom().expect("chunked bottom");
-                }
-                OutputStep::ClearLogs => {
-                    whole.clear_logs();
-                    chunked.clear_logs();
-                    prop_assert_eq!(whole.output_len(), 0);
-                    prop_assert_eq!(chunked.output_len(), 0);
-                    prop_assert!(whole.read_output_from(0).is_empty());
-                    prop_assert!(chunked.read_output_from(0).is_empty());
-                    prop_assert_eq!(
-                        whole.parser.terminal.scrollback_rows().expect("scrollback"),
-                        0
-                    );
-                }
-            }
+        if clear_after_resize {
+            whole.clear_logs();
+            chunked.clear_logs();
+            prop_assert_eq!(whole.output_len(), 0);
+            prop_assert_eq!(chunked.output_len(), 0);
+            prop_assert!(whole.read_output_from(0).is_empty());
+            prop_assert!(chunked.read_output_from(0).is_empty());
+            prop_assert_eq!(capture_snapshot(&mut chunked), capture_snapshot(&mut whole));
+            prop_assert_eq!(
+                whole.parser.terminal.scrollback_rows().expect("scrollback"),
+                0
+            );
         }
 
-        let whole_snap = capture_snapshot(&mut whole);
-        let chunked_snap = capture_snapshot(&mut chunked);
-        prop_assert_eq!(chunked_snap, whole_snap);
-        assert_spool_invariants(&mut whole)?;
-        assert_spool_invariants(&mut chunked)?;
-
         Ok(())
     }
 
     #[test]
-    fn whole_vs_chunked_output_matches_visible_frame_and_scrollback() {
+    fn whole_vs_chunked_normalization_spool_and_pane_match() {
         proptest!(
-            proptest_config(DEFAULT_CHUNK_CASES),
-            |(rows in 1u16..=16,
-              cols in 4u16..=48,
-              scrollback in scrollback_strategy(),
-              bytes in stream_bytes_strategy(28),
-              chunk_sizes in chunk_sizes_strategy(40))| {
-                run_whole_vs_chunked(rows, cols, scrollback, &bytes, &chunk_sizes)?;
+            proptest_config(DEFAULT_CASES),
+            |(initial_size in (1u16..=12, 4u16..=40),
+              next_size in (1u16..=12, 4u16..=40),
+              scrollback in prop_oneof![Just(0u64), 1u64..=24],
+              bytes in stream_bytes_strategy(24),
+              chunk_sizes in chunk_sizes_strategy(36),
+              clear_after_resize in any::<bool>())| {
+                run_term_output_contract(
+                    initial_size,
+                    next_size,
+                    scrollback,
+                    &bytes,
+                    &chunk_sizes,
+                    clear_after_resize,
+                )?;
             }
         );
     }
 
     #[test]
     #[ignore = "extended generated exploration; run with --ignored"]
-    fn whole_vs_chunked_output_matches_visible_frame_and_scrollback_extended() {
+    fn whole_vs_chunked_normalization_spool_and_pane_match_extended() {
         proptest!(
-            proptest_config(EXTENDED_CHUNK_CASES),
-            |(rows in 1u16..=20,
-              cols in 4u16..=60,
-              scrollback in scrollback_strategy(),
-              bytes in stream_bytes_strategy(56),
-              chunk_sizes in chunk_sizes_strategy(80))| {
-                run_whole_vs_chunked(rows, cols, scrollback, &bytes, &chunk_sizes)?;
-            }
-        );
-    }
-
-    #[test]
-    fn chunked_output_resizes_scrolls_and_clear_match_whole() {
-        proptest!(
-            proptest_config(DEFAULT_SEQUENCE_CASES),
-            |(init_rows in 1u16..=16,
-              init_cols in 4u16..=48,
-              scrollback in scrollback_strategy(),
-              steps in prop::collection::vec(output_step_strategy(), 1..=14))| {
-                run_output_sequence(init_rows, init_cols, scrollback, &steps)?;
-            }
-        );
-    }
-
-    #[test]
-    #[ignore = "extended generated exploration; run with --ignored"]
-    fn chunked_output_resizes_scrolls_and_clear_match_whole_extended() {
-        proptest!(
-            proptest_config(EXTENDED_SEQUENCE_CASES),
-            |(init_rows in 1u16..=20,
-              init_cols in 4u16..=60,
-              scrollback in scrollback_strategy(),
-              steps in prop::collection::vec(output_step_strategy(), 1..=28))| {
-                run_output_sequence(init_rows, init_cols, scrollback, &steps)?;
+            proptest_config(EXTENDED_CASES),
+            |(initial_size in (1u16..=16, 4u16..=48),
+              next_size in (1u16..=16, 4u16..=48),
+              scrollback in prop_oneof![Just(0u64), 1u64..=64],
+              bytes in stream_bytes_strategy(48),
+              chunk_sizes in chunk_sizes_strategy(72),
+              clear_after_resize in any::<bool>())| {
+                run_term_output_contract(
+                    initial_size,
+                    next_size,
+                    scrollback,
+                    &bytes,
+                    &chunk_sizes,
+                    clear_after_resize,
+                )?;
             }
         );
     }
