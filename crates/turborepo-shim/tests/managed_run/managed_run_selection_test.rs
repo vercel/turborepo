@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use std::{fs, path::PathBuf};
 
 use turborepo_shim::{
-    capabilities::{Capabilities, Requirement},
+    capabilities::{self, Capabilities, Requirement},
     managed_run::{Selection, select},
 };
 
@@ -104,6 +104,23 @@ fn unsupported_malformed_noisy_nonzero_and_oversized_queries_fail_closed() {
                 && error.contains("schema 0")
                 && error.contains(expected),
             "{report}: {error}"
+        );
+    }
+    for (report, expected) in [
+        ("{}", capabilities::Error::Json),
+        (
+            r#"{"abiVersion":2,"cliVersion":"peer","managedRunSchemas":[0]}"#,
+            capabilities::Error::Abi(2),
+        ),
+        (
+            r#"{"abiVersion":1,"abiVersion":1,"cliVersion":"peer","managedRunSchemas":[0]}"#,
+            capabilities::Error::Json,
+        ),
+    ] {
+        assert_eq!(
+            Capabilities::parse(report.as_bytes()),
+            Err(expected),
+            "{report}"
         );
     }
     assert!(

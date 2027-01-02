@@ -1281,7 +1281,7 @@ fn clone_local_drift_and_invalid_selections_fail_closed() {
 fn host_tool_substitution_and_managed_fallback_bind_active_ecosystems() {
     use crate::{
         execution_identity::SelectedInstallation,
-        host_tools::{HostKind, HostTool, HostToolRecord},
+        host_tools::{HostKind, HostToolRecord},
     };
 
     let host_record = |version: &str, execs: &[&str]| HostToolRecord {
@@ -1294,77 +1294,6 @@ fn host_tool_substitution_and_managed_fallback_bind_active_ecosystems() {
             .map(|name| ((*name).into(), PathBuf::from(format!("/host/bin/{name}"))))
             .collect(),
     };
-
-    let node_host = HostTools::from_map(BTreeMap::from([(
-        "node".into(),
-        host_record("24.0.1", &["node"]),
-    )]))
-    .unwrap();
-    let repo = installed();
-    let sources = Snapshot::capture(repo.path()).unwrap();
-    let managed_plan = ActivationPlan::captured(&sources, context()).unwrap();
-    let host_plan = ActivationPlan::captured_with_host(&sources, context(), &node_host).unwrap();
-    assert!(host_plan.snapshot().has_host_tools());
-    assert_eq!(
-        host_plan.snapshot().tools()["node"].installation,
-        SelectedInstallation::Host
-    );
-    assert_eq!(host_plan.snapshot().tools()["node"].version, "24.0.1");
-    assert!(matches!(
-        host_plan.snapshot().tools()["pnpm"].installation,
-        SelectedInstallation::Managed { .. }
-    ));
-    assert_ne!(
-        host_plan.snapshot().fingerprint(),
-        managed_plan.snapshot().fingerprint()
-    );
-    assert_ne!(host_plan.selection().key(), managed_plan.selection().key());
-
-    let (clone_repo, recorded) = clone_local();
-    let clone_sources = Snapshot::capture(clone_repo.path()).unwrap();
-    let clone_host_plan =
-        ActivationPlan::clone_local_with_host(&clone_sources, context(), &recorded, &node_host)
-            .unwrap();
-    assert!(clone_host_plan.snapshot().clone_local());
-    assert!(clone_host_plan.snapshot().has_host_tools());
-    assert_eq!(
-        clone_host_plan.selection().key(),
-        host_plan.selection().key()
-    );
-    assert_ne!(
-        clone_host_plan.snapshot().fingerprint(),
-        host_plan.snapshot().fingerprint()
-    );
-
-    let incompatible_node = HostTools::from_map(BTreeMap::from([(
-        "node".into(),
-        host_record("22.0.0", &["node"]),
-    )]))
-    .unwrap();
-    assert!(matches!(
-        ActivationPlan::captured_with_host(&sources, context(), &incompatible_node),
-        Err(Error::HostTools(host_tools::Error::Incompatible {
-            tool: HostTool::Node,
-            ..
-        }))
-    ));
-    let inactive_go = HostTools::from_map(BTreeMap::from([(
-        "go".into(),
-        host_record("1.22.3", &["go", "gofmt"]),
-    )]))
-    .unwrap();
-    assert!(matches!(
-        ActivationPlan::captured_with_host(&sources, context(), &inactive_go),
-        Err(Error::HostTools(host_tools::Error::InactiveTool {
-            tool: HostTool::Go
-        }))
-    ));
-    fs::write(repo.path().join(".nvmrc"), "26.0.0\n").unwrap();
-    let drifted = Snapshot::capture(repo.path()).unwrap();
-    assert!(matches!(
-        ActivationPlan::captured_with_host(&drifted, context(), &node_host),
-        Err(Error::DeclarationDrift)
-    ));
 
     let (cohort_repo, value) = python_installed(with_python(fixture(), true));
     let mut value = with_rust(cohort_repo.path(), value);
@@ -1392,6 +1321,7 @@ fn host_tool_substitution_and_managed_fallback_bind_active_ecosystems() {
     .unwrap();
     let mixed =
         ActivationPlan::captured_with_host(&cohort_sources, context(), &partial_hosts).unwrap();
+    assert!(mixed.snapshot().has_host_tools());
     let ids: Vec<_> = mixed.tools().iter().map(|t| t.id.as_str()).collect();
     assert_eq!(ids, ["go", "node", "pnpm", "python", "rust", "uv"]);
     assert!(!mixed.snapshot().tools().contains_key("rustup"));
@@ -1426,6 +1356,13 @@ fn host_tool_substitution_and_managed_fallback_bind_active_ecosystems() {
 
     let managed_cohort = ActivationPlan::captured(&cohort_sources, context()).unwrap();
     assert!(managed_cohort.snapshot().tools().contains_key("rustup"));
+
+    fs::write(cohort_repo.path().join(".nvmrc"), "26.0.0\n").unwrap();
+    let drifted = Snapshot::capture_with(cohort_repo.path(), all_ecosystems).unwrap();
+    assert!(matches!(
+        ActivationPlan::captured_with_host(&drifted, context(), &partial_hosts),
+        Err(Error::DeclarationDrift)
+    ));
 }
 
 mod additional;

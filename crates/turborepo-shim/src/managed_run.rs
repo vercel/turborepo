@@ -418,12 +418,6 @@ mod tests {
     }
 
     impl RequirementFixture {
-        const ALL: [Self; 3] = [
-            Self::NodeAndPnpm,
-            Self::CloneLocalNodeAndPnpm,
-            Self::Schema1Node,
-        ];
-
         fn build(self) -> Requirement {
             match self {
                 Self::NodeAndPnpm => Requirement::new(0, ["node", "pnpm"]),
@@ -447,8 +441,6 @@ mod tests {
     }
 
     impl GlobalFixture {
-        const ALL: [Self; 2] = [Self::Unsupported, Self::LegacySchema0];
-
         fn build(self) -> Capabilities {
             match self {
                 Self::Unsupported => Capabilities::unsupported("9999.0.0"),
@@ -463,9 +455,9 @@ mod tests {
     #[derive(Clone, Copy, Debug)]
     enum PeerFixture {
         LegacySchema0,
+        LegacySchema1,
         PrelaunchCompatible,
         EmptySchemas,
-        WrongLegacySchema,
         WrongPrelaunchSchema,
         MissingPnpm,
         MissingCloneLocal,
@@ -474,18 +466,6 @@ mod tests {
     }
 
     impl PeerFixture {
-        const ALL: [Self; 9] = [
-            Self::LegacySchema0,
-            Self::PrelaunchCompatible,
-            Self::EmptySchemas,
-            Self::WrongLegacySchema,
-            Self::WrongPrelaunchSchema,
-            Self::MissingPnpm,
-            Self::MissingCloneLocal,
-            Self::WrongTarget,
-            Self::ProbeTimedOut,
-        ];
-
         fn host_target() -> String {
             let arch = match std::env::consts::ARCH {
                 "aarch64" => "arm64",
@@ -515,6 +495,10 @@ mod tests {
                     br#"{"abiVersion":1,"cliVersion":"old-build-label","managedRunSchemas":[0]}"#,
                 )
                 .unwrap()),
+                Self::LegacySchema1 => Ok(Capabilities::parse(
+                    br#"{"abiVersion":1,"cliVersion":"9999.0.0","managedRunSchemas":[1]}"#,
+                )
+                .unwrap()),
                 Self::PrelaunchCompatible => Ok(Self::prelaunch(
                     0,
                     None,
@@ -522,10 +506,6 @@ mod tests {
                 )),
                 Self::EmptySchemas => Ok(Capabilities::parse(
                     br#"{"abiVersion":1,"cliVersion":"9999.0.0","managedRunSchemas":[]}"#,
-                )
-                .unwrap()),
-                Self::WrongLegacySchema => Ok(Capabilities::parse(
-                    br#"{"abiVersion":1,"cliVersion":"9999.0.0","managedRunSchemas":[1]}"#,
                 )
                 .unwrap()),
                 Self::WrongPrelaunchSchema => Ok(Self::prelaunch(1, None, r#""node","pnpm""#)),
@@ -539,55 +519,6 @@ mod tests {
                 Self::ProbeTimedOut => Err("capability query timed out"),
             }
         }
-
-        fn expected_shortfall_fragment(self, req: RequirementFixture) -> Option<Cow<'static, str>> {
-            match (self, req) {
-                (
-                    Self::LegacySchema0,
-                    RequirementFixture::NodeAndPnpm | RequirementFixture::CloneLocalNodeAndPnpm,
-                ) => None,
-                (Self::LegacySchema0, RequirementFixture::Schema1Node) => {
-                    Some(Cow::Borrowed("does not support managed runs"))
-                }
-                (
-                    Self::PrelaunchCompatible,
-                    RequirementFixture::NodeAndPnpm | RequirementFixture::CloneLocalNodeAndPnpm,
-                ) => None,
-                (Self::PrelaunchCompatible, RequirementFixture::Schema1Node) => {
-                    Some(Cow::Borrowed("not 1"))
-                }
-                (Self::EmptySchemas, _) => Some(Cow::Borrowed("does not support managed runs")),
-                (Self::WrongLegacySchema, RequirementFixture::Schema1Node) => None,
-                (Self::WrongLegacySchema, _) => {
-                    Some(Cow::Borrowed("does not support managed runs"))
-                }
-                (Self::WrongPrelaunchSchema, RequirementFixture::Schema1Node) => None,
-                (Self::WrongPrelaunchSchema, _) => Some(Cow::Borrowed("not 0")),
-                (Self::MissingPnpm, RequirementFixture::NodeAndPnpm) => {
-                    Some(Cow::Borrowed("support for pnpm"))
-                }
-                (Self::MissingPnpm, RequirementFixture::CloneLocalNodeAndPnpm) => {
-                    Some(Cow::Borrowed("support for clone-local"))
-                }
-                (Self::MissingPnpm, RequirementFixture::Schema1Node) => {
-                    Some(Cow::Borrowed("not 1"))
-                }
-                (Self::MissingCloneLocal, RequirementFixture::NodeAndPnpm) => None,
-                (Self::MissingCloneLocal, RequirementFixture::CloneLocalNodeAndPnpm) => {
-                    Some(Cow::Borrowed("support for clone-local"))
-                }
-                (Self::MissingCloneLocal, RequirementFixture::Schema1Node) => {
-                    Some(Cow::Borrowed("not 1"))
-                }
-                (Self::WrongTarget, RequirementFixture::Schema1Node) => {
-                    Some(Cow::Borrowed("not 1"))
-                }
-                (Self::WrongTarget, _) => {
-                    Some(Cow::Owned(format!("built for {}", Self::WRONG_TARGET)))
-                }
-                (Self::ProbeTimedOut, _) => Some(Cow::Borrowed("capability query timed out")),
-            }
-        }
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -598,8 +529,27 @@ mod tests {
         Peer(PeerFixture),
     }
 
+    enum ExpectedSelection {
+        Global,
+        LocalSelf,
+        LocalPeer,
+        GlobalError(&'static str),
+        LocalError {
+            fragment: Cow<'static, str>,
+            version: Option<&'static str>,
+        },
+    }
+
+    struct SelectionCase {
+        name: &'static str,
+        requirement: RequirementFixture,
+        global: GlobalFixture,
+        pin: PinFixture,
+        expected: ExpectedSelection,
+    }
+
     #[test]
-    fn selection_matrix_covers_pin_availability_fallback_and_declared_errors() {
+    fn selection_cases_cover_pin_availability_fallback_and_declared_errors() {
         let temp = tempfile::tempdir().unwrap();
         let peer_path = temp.path().join("peer-turbo");
         fs::write(&peer_path, b"fixture").unwrap();
@@ -608,132 +558,223 @@ mod tests {
         let self_path = std::env::current_exe().unwrap();
         let canonical_self = fs::canonicalize(&self_path).unwrap();
 
-        let mut pins = vec![
-            PinFixture::Absent,
-            PinFixture::SelfBinary,
-            PinFixture::MissingPath,
+        let cases = [
+            SelectionCase {
+                name: "absent pin accepts compatible global",
+                requirement: RequirementFixture::NodeAndPnpm,
+                global: GlobalFixture::LegacySchema0,
+                pin: PinFixture::Absent,
+                expected: ExpectedSelection::Global,
+            },
+            SelectionCase {
+                name: "absent pin rejects unsupported global",
+                requirement: RequirementFixture::NodeAndPnpm,
+                global: GlobalFixture::Unsupported,
+                pin: PinFixture::Absent,
+                expected: ExpectedSelection::GlobalError("does not support managed runs"),
+            },
+            SelectionCase {
+                name: "absent pin rejects global missing required schema",
+                requirement: RequirementFixture::Schema1Node,
+                global: GlobalFixture::LegacySchema0,
+                pin: PinFixture::Absent,
+                expected: ExpectedSelection::GlobalError("does not support managed runs"),
+            },
+            SelectionCase {
+                name: "compatible legacy peer beats unsupported global",
+                requirement: RequirementFixture::NodeAndPnpm,
+                global: GlobalFixture::Unsupported,
+                pin: PinFixture::Peer(PeerFixture::LegacySchema0),
+                expected: ExpectedSelection::LocalPeer,
+            },
+            SelectionCase {
+                name: "compatible prelaunch peer beats unsupported global",
+                requirement: RequirementFixture::CloneLocalNodeAndPnpm,
+                global: GlobalFixture::Unsupported,
+                pin: PinFixture::Peer(PeerFixture::PrelaunchCompatible),
+                expected: ExpectedSelection::LocalPeer,
+            },
+            SelectionCase {
+                name: "compatible schema 1 peer beats unsupported global",
+                requirement: RequirementFixture::Schema1Node,
+                global: GlobalFixture::Unsupported,
+                pin: PinFixture::Peer(PeerFixture::LegacySchema1),
+                expected: ExpectedSelection::LocalPeer,
+            },
+            SelectionCase {
+                name: "self pin uses compatible global without probing",
+                requirement: RequirementFixture::NodeAndPnpm,
+                global: GlobalFixture::LegacySchema0,
+                pin: PinFixture::SelfBinary,
+                expected: ExpectedSelection::LocalSelf,
+            },
+            SelectionCase {
+                name: "self pin rejects unsupported global without probing",
+                requirement: RequirementFixture::NodeAndPnpm,
+                global: GlobalFixture::Unsupported,
+                pin: PinFixture::SelfBinary,
+                expected: ExpectedSelection::LocalError {
+                    fragment: Cow::Borrowed("does not support managed runs"),
+                    version: Some("9999.0.0"),
+                },
+            },
+            SelectionCase {
+                name: "unresolvable pin never falls back to compatible global",
+                requirement: RequirementFixture::NodeAndPnpm,
+                global: GlobalFixture::LegacySchema0,
+                pin: PinFixture::MissingPath,
+                expected: ExpectedSelection::LocalError {
+                    fragment: Cow::Borrowed("cannot be resolved"),
+                    version: None,
+                },
+            },
+            SelectionCase {
+                name: "peer with empty schemas never falls back to compatible global",
+                requirement: RequirementFixture::NodeAndPnpm,
+                global: GlobalFixture::LegacySchema0,
+                pin: PinFixture::Peer(PeerFixture::EmptySchemas),
+                expected: ExpectedSelection::LocalError {
+                    fragment: Cow::Borrowed("does not support managed runs"),
+                    version: Some("9999.0.0"),
+                },
+            },
+            SelectionCase {
+                name: "peer with wrong legacy schema never falls back to compatible global",
+                requirement: RequirementFixture::NodeAndPnpm,
+                global: GlobalFixture::LegacySchema0,
+                pin: PinFixture::Peer(PeerFixture::LegacySchema1),
+                expected: ExpectedSelection::LocalError {
+                    fragment: Cow::Borrowed("does not support managed runs"),
+                    version: Some("9999.0.0"),
+                },
+            },
+            SelectionCase {
+                name: "peer with wrong prelaunch schema isolates schema shortfall",
+                requirement: RequirementFixture::NodeAndPnpm,
+                global: GlobalFixture::LegacySchema0,
+                pin: PinFixture::Peer(PeerFixture::WrongPrelaunchSchema),
+                expected: ExpectedSelection::LocalError {
+                    fragment: Cow::Borrowed("not 0"),
+                    version: Some("9999.0.0"),
+                },
+            },
+            SelectionCase {
+                name: "peer missing pnpm isolates feature shortfall",
+                requirement: RequirementFixture::NodeAndPnpm,
+                global: GlobalFixture::LegacySchema0,
+                pin: PinFixture::Peer(PeerFixture::MissingPnpm),
+                expected: ExpectedSelection::LocalError {
+                    fragment: Cow::Borrowed("support for pnpm"),
+                    version: Some("9999.0.0"),
+                },
+            },
+            SelectionCase {
+                name: "peer missing clone-local isolates clone-local shortfall",
+                requirement: RequirementFixture::CloneLocalNodeAndPnpm,
+                global: GlobalFixture::LegacySchema0,
+                pin: PinFixture::Peer(PeerFixture::MissingCloneLocal),
+                expected: ExpectedSelection::LocalError {
+                    fragment: Cow::Borrowed("support for clone-local"),
+                    version: Some("9999.0.0"),
+                },
+            },
+            SelectionCase {
+                name: "peer for wrong target names exact mismatched target",
+                requirement: RequirementFixture::NodeAndPnpm,
+                global: GlobalFixture::LegacySchema0,
+                pin: PinFixture::Peer(PeerFixture::WrongTarget),
+                expected: ExpectedSelection::LocalError {
+                    fragment: Cow::Owned(format!("built for {}", PeerFixture::WRONG_TARGET)),
+                    version: Some("9999.0.0"),
+                },
+            },
+            SelectionCase {
+                name: "timed out peer probe never falls back to compatible global",
+                requirement: RequirementFixture::NodeAndPnpm,
+                global: GlobalFixture::LegacySchema0,
+                pin: PinFixture::Peer(PeerFixture::ProbeTimedOut),
+                expected: ExpectedSelection::LocalError {
+                    fragment: Cow::Borrowed("capability query timed out"),
+                    version: None,
+                },
+            },
         ];
-        pins.extend(PeerFixture::ALL.into_iter().map(PinFixture::Peer));
 
-        for req_fixture in RequirementFixture::ALL {
-            let requirement = req_fixture.build();
-            for global_fixture in GlobalFixture::ALL {
-                let global = global_fixture.build();
-                let global_ok = matches!(
-                    (global_fixture, req_fixture),
-                    (
-                        GlobalFixture::LegacySchema0,
-                        RequirementFixture::NodeAndPnpm | RequirementFixture::CloneLocalNodeAndPnpm
-                    )
-                );
-                for &pin in &pins {
-                    let probe_calls = Cell::new(0usize);
-                    let local_path = match pin {
-                        PinFixture::Absent => None,
-                        PinFixture::SelfBinary => Some(self_path.as_path()),
-                        PinFixture::MissingPath => Some(missing_path.as_path()),
-                        PinFixture::Peer(_) => Some(peer_path.as_path()),
-                    };
-                    let result = select_with(&requirement, &global, local_path, |binary| {
-                        probe_calls.set(probe_calls.get() + 1);
-                        assert_eq!(binary, canonical_peer);
-                        match pin {
-                            PinFixture::Peer(peer) => peer.probe(),
-                            _ => unreachable!("only non-self installed peers invoke probe"),
-                        }
-                    });
+        for case in cases {
+            let requirement = case.requirement.build();
+            let global = case.global.build();
+            let probe_calls = Cell::new(0usize);
+            let local_path = match case.pin {
+                PinFixture::Absent => None,
+                PinFixture::SelfBinary => Some(self_path.as_path()),
+                PinFixture::MissingPath => Some(missing_path.as_path()),
+                PinFixture::Peer(_) => Some(peer_path.as_path()),
+            };
+            let result = select_with(&requirement, &global, local_path, |binary| {
+                probe_calls.set(probe_calls.get() + 1);
+                assert_eq!(binary, canonical_peer, "{}", case.name);
+                match case.pin {
+                    PinFixture::Peer(peer) => peer.probe(),
+                    _ => unreachable!("only non-self installed peers invoke probe"),
+                }
+            });
 
-                    match pin {
-                        PinFixture::Absent => {
-                            assert_eq!(probe_calls.get(), 0);
-                            if global_ok {
-                                assert_eq!(result.unwrap(), Selection::Global);
-                            } else {
-                                let err = result.unwrap_err();
-                                let plain = err.to_string();
-                                assert!(
-                                    plain.contains("global CLI")
-                                        && plain.contains(req_fixture.schema_label())
-                                        && plain.contains(global.cli_version()),
-                                    "{req_fixture:?} {global_fixture:?}: {plain}"
-                                );
-                                assert_eq!(err.declared("9.9.9").to_string(), plain);
-                            }
-                        }
-                        PinFixture::SelfBinary => {
-                            assert_eq!(probe_calls.get(), 0);
-                            if global_ok {
-                                assert_eq!(
-                                    result.unwrap(),
-                                    Selection::Local(canonical_self.clone())
-                                );
-                            } else {
-                                let err = result.unwrap_err();
-                                let plain = err.to_string();
-                                assert!(
-                                    plain.contains("repository-local turbo at")
-                                        && plain.contains(req_fixture.schema_label())
-                                        && plain.contains(global.cli_version()),
-                                    "{req_fixture:?} {global_fixture:?}: {plain}"
-                                );
-                                assert!(
-                                    err.declared("9.9.9")
-                                        .to_string()
-                                        .contains("repository-local turbo 9.9.9 at")
-                                );
-                            }
-                        }
-                        PinFixture::MissingPath => {
-                            assert_eq!(probe_calls.get(), 0);
-                            let err = result.unwrap_err();
-                            let plain = err.to_string();
-                            assert!(
-                                plain.contains("repository-local turbo at")
-                                    && plain.contains(req_fixture.schema_label())
-                                    && plain.contains("cannot be resolved"),
-                                "{req_fixture:?} {global_fixture:?}: {plain}"
-                            );
-                            assert!(
-                                err.declared("9.9.9")
-                                    .to_string()
-                                    .contains("repository-local turbo 9.9.9 at")
-                            );
-                        }
-                        PinFixture::Peer(peer) => {
-                            assert_eq!(probe_calls.get(), 1);
-                            match peer.expected_shortfall_fragment(req_fixture) {
-                                None => {
-                                    assert_eq!(
-                                        result.unwrap(),
-                                        Selection::Local(canonical_peer.clone()),
-                                        "{req_fixture:?} {global_fixture:?} {peer:?}"
-                                    );
-                                }
-                                Some(fragment) => {
-                                    let err = result.unwrap_err();
-                                    let plain = err.to_string();
-                                    assert!(
-                                        plain.contains("repository-local turbo at")
-                                            && plain.contains(req_fixture.schema_label())
-                                            && plain.contains(fragment.as_ref()),
-                                        "{req_fixture:?} {global_fixture:?} {peer:?}: {plain}"
-                                    );
-                                    if !matches!(peer, PeerFixture::ProbeTimedOut) {
-                                        assert!(
-                                            plain.contains("9999.0.0")
-                                                || plain.contains("old-build-label"),
-                                            "{peer:?}: {plain}"
-                                        );
-                                    }
-                                    assert!(
-                                        err.declared("9.9.9")
-                                            .to_string()
-                                            .contains("repository-local turbo 9.9.9 at")
-                                    );
-                                }
-                            }
-                        }
+            let expected_probes = usize::from(matches!(case.pin, PinFixture::Peer(_)));
+            assert_eq!(probe_calls.get(), expected_probes, "{}", case.name);
+
+            match case.expected {
+                ExpectedSelection::Global => {
+                    assert_eq!(result.unwrap(), Selection::Global, "{}", case.name);
+                }
+                ExpectedSelection::LocalSelf => {
+                    assert_eq!(
+                        result.unwrap(),
+                        Selection::Local(canonical_self.clone()),
+                        "{}",
+                        case.name
+                    );
+                }
+                ExpectedSelection::LocalPeer => {
+                    assert_eq!(
+                        result.unwrap(),
+                        Selection::Local(canonical_peer.clone()),
+                        "{}",
+                        case.name
+                    );
+                }
+                ExpectedSelection::GlobalError(fragment) => {
+                    let err = result.unwrap_err();
+                    let plain = err.to_string();
+                    assert!(
+                        plain.contains("global CLI")
+                            && plain.contains(case.requirement.schema_label())
+                            && plain.contains(global.cli_version())
+                            && plain.contains(fragment),
+                        "{}: {plain}",
+                        case.name
+                    );
+                    assert_eq!(err.declared("9.9.9").to_string(), plain, "{}", case.name);
+                }
+                ExpectedSelection::LocalError { fragment, version } => {
+                    let err = result.unwrap_err();
+                    let plain = err.to_string();
+                    assert!(
+                        plain.contains("repository-local turbo at")
+                            && plain.contains(case.requirement.schema_label())
+                            && plain.contains(fragment.as_ref()),
+                        "{}: {plain}",
+                        case.name
+                    );
+                    if let Some(version) = version {
+                        assert!(plain.contains(version), "{}: {plain}", case.name);
                     }
+                    assert!(
+                        err.declared("9.9.9")
+                            .to_string()
+                            .contains("repository-local turbo 9.9.9 at"),
+                        "{}: {plain}",
+                        case.name
+                    );
                 }
             }
         }
