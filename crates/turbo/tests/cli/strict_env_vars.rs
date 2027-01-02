@@ -1,34 +1,8 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-use std::{fs, path::Path};
+use std::fs;
 
-use crate::common::{combined_output, replace_turbo_json, run_turbo, run_turbo_with_env, setup};
-
-fn all_task_hashes(dir: &Path, extra_args: &[&str]) -> String {
-    let mut args = vec!["run", "build", "--dry=json"];
-    args.extend_from_slice(extra_args);
-    let output = run_turbo(dir, &args);
-    assert!(
-        output.status.success(),
-        "dry run failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let mut hashes: Vec<String> = json["tasks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| {
-            format!(
-                "{}={}",
-                t["taskId"].as_str().unwrap(),
-                t["hash"].as_str().unwrap()
-            )
-        })
-        .collect();
-    hashes.sort();
-    hashes.join(",")
-}
+use crate::common::{combined_output, replace_turbo_json, run_turbo_with_env, setup};
 
 fn setup_strict_env() -> tempfile::TempDir {
     let tempdir = tempfile::tempdir().unwrap();
@@ -38,55 +12,6 @@ fn setup_strict_env() -> tempfile::TempDir {
     // of Git Bash.
     fs::write(tempdir.path().join(".npmrc"), "update-notifier=false\n").unwrap();
     tempdir
-}
-
-#[test]
-fn test_global_hash_strict() {
-    let tempdir = setup_strict_env();
-
-    let baseline = all_task_hashes(tempdir.path(), &[]);
-    let with_flag = all_task_hashes(tempdir.path(), &["--env-mode=strict"]);
-    assert_eq!(baseline, with_flag);
-
-    replace_turbo_json(tempdir.path(), "strict_env_vars/global_pt-empty.json");
-    let empty_global = all_task_hashes(tempdir.path(), &["--env-mode=strict"]);
-    assert_eq!(with_flag, empty_global);
-
-    replace_turbo_json(tempdir.path(), "strict_env_vars/global_pt.json");
-    let with_global = all_task_hashes(tempdir.path(), &["--env-mode=strict"]);
-    assert_ne!(empty_global, with_global);
-}
-
-#[test]
-fn test_global_hash_loose() {
-    let tempdir = setup_strict_env();
-
-    let baseline = all_task_hashes(tempdir.path(), &[]);
-    let with_flag = all_task_hashes(tempdir.path(), &["--env-mode=loose"]);
-    assert_ne!(baseline, with_flag);
-
-    replace_turbo_json(tempdir.path(), "strict_env_vars/global_pt-empty.json");
-    let empty_global = all_task_hashes(tempdir.path(), &["--env-mode=loose"]);
-    assert_eq!(with_flag, empty_global);
-
-    replace_turbo_json(tempdir.path(), "strict_env_vars/global_pt.json");
-    let with_global = all_task_hashes(tempdir.path(), &["--env-mode=loose"]);
-    assert_eq!(with_flag, with_global);
-}
-
-#[test]
-fn test_global_hash_default_mode() {
-    let tempdir = setup_strict_env();
-
-    let baseline = all_task_hashes(tempdir.path(), &[]);
-
-    replace_turbo_json(tempdir.path(), "strict_env_vars/global_pt-empty.json");
-    let empty_global = all_task_hashes(tempdir.path(), &[]);
-    assert_eq!(baseline, empty_global);
-
-    replace_turbo_json(tempdir.path(), "strict_env_vars/global_pt.json");
-    let with_global = all_task_hashes(tempdir.path(), &[]);
-    assert_ne!(empty_global, with_global);
 }
 
 #[test]
@@ -215,35 +140,4 @@ fn test_usage_does_not_require_bash() {
         assert!(out.contains(&format!("other: '{expected}'")), "{out}");
         fs::remove_file(&out_path).unwrap();
     }
-}
-
-#[test]
-fn test_strict_env_dry_json() {
-    let tempdir = setup_strict_env();
-
-    let output = run_turbo(tempdir.path(), &["run", "build", "--dry=json"]);
-    assert!(output.status.success());
-    let json: serde_json::Value =
-        serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
-    let env_vars = &json["tasks"][0]["environmentVariables"];
-    assert!(env_vars["passthrough"].is_null());
-    assert!(env_vars["globalPassthrough"].is_null());
-
-    replace_turbo_json(tempdir.path(), "strict_env_vars/all.json");
-    let output = run_turbo(tempdir.path(), &["run", "build", "--dry=json"]);
-    assert!(output.status.success());
-    let json: serde_json::Value =
-        serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
-    let task = json["tasks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["taskId"].as_str() == Some("my-app#build"))
-        .unwrap();
-    let env_vars = &task["environmentVariables"];
-    assert!(
-        env_vars["passthrough"].is_array(),
-        "passthrough should be array"
-    );
-    assert!(env_vars["globalPassthrough"].is_null());
 }

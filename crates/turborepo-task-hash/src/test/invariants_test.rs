@@ -102,6 +102,7 @@ const APP_INCLUSION_GLOBS: &[&str] = &[
     "docs/**",
     "tests/**",
     "../../root-shared.txt",
+    "../../root-cfg/**",
 ];
 
 const APP_EXCLUSION_GLOBS: &[&str] = &[
@@ -111,6 +112,14 @@ const APP_EXCLUSION_GLOBS: &[&str] = &[
     "!tests/**",
     "!dist/**",
     "!package.json",
+    "!../../root-shared.txt",
+    "!../../root-cfg/skip.txt",
+];
+
+const ROOT_APP_FILES: &[(&str, &str)] = &[
+    ("../../root-shared.txt", "root-shared.txt"),
+    ("../../root-cfg/keep.txt", "root-cfg/keep.txt"),
+    ("../../root-cfg/skip.txt", "root-cfg/skip.txt"),
 ];
 
 const ROOT_FILES: &[&str] = &[
@@ -282,10 +291,14 @@ fn oracle_selected_app_files(
                 selected.insert(file.to_string());
             }
         }
-        if inclusions.iter().any(|inc| inc == "../../root-shared.txt")
-            && !is_excluded("../../root-shared.txt")
-        {
-            selected.insert("../../root-shared.txt".to_string());
+        for &(pkg_rel, _) in ROOT_APP_FILES {
+            if inclusions
+                .iter()
+                .any(|inc| oracle_path_matches(inc, pkg_rel))
+                && !is_excluded(pkg_rel)
+            {
+                selected.insert(pkg_rel.to_string());
+            }
         }
         return selected;
     }
@@ -302,9 +315,10 @@ fn oracle_selected_app_files(
     selected.insert("package.json".to_string());
     for inc in inclusions {
         let is_glob = inc.contains('*');
-        if inc == "../../root-shared.txt" {
-            selected.insert("../../root-shared.txt".to_string());
-            continue;
+        for &(pkg_rel, _) in ROOT_APP_FILES {
+            if oracle_path_matches(inc, pkg_rel) && (!is_glob || !is_excluded(pkg_rel)) {
+                selected.insert(pkg_rel.to_string());
+            }
         }
         for &file in APP_FILES {
             if oracle_path_matches(inc, file) && (!is_glob || !is_excluded(file)) {
@@ -670,6 +684,34 @@ fn check_global_hash_invariants(
         );
     }
 
+    let empty_pass_through: [String; 0] = [];
+    let (_, none_pt_hashes, none_pt_task_env) = build_inputs(
+        &case.global_files,
+        &case.engines,
+        &case.env_pairs,
+        None,
+        case.root_internal_dep_hash.clone(),
+        case.root_external_dep_hash.clone(),
+    );
+    let (_, empty_pt_hashes, empty_pt_task_env) = build_inputs(
+        &case.global_files,
+        &case.engines,
+        &case.env_pairs,
+        Some(&empty_pass_through),
+        case.root_internal_dep_hash.clone(),
+        case.root_external_dep_hash.clone(),
+    );
+    prop_assert_eq!(
+        &none_pt_hashes,
+        &empty_pt_hashes,
+        "empty globalPassThroughEnv must hash identically to omitting it"
+    );
+    prop_assert_eq!(
+        &none_pt_task_env,
+        &empty_pt_task_env,
+        "empty globalPassThroughEnv must project the same task_env as omitting it"
+    );
+
     let toggled_pass_through = match &case.pass_through_env {
         Some(v) if !v.is_empty() => None,
         _ => Some(vec!["PASS_ONLY_A".to_string()]),
@@ -735,6 +777,8 @@ fn run_global_hash_property(cases: u32) {
 struct TaskEnvCase {
     env_pairs: Vec<(String, String)>,
     env_order: Vec<usize>,
+    global_env: Vec<String>,
+    global_pass_through_env: Option<Vec<String>>,
     task_env: Vec<String>,
     pass_through_env: Option<Vec<String>>,
     config_env_mode: EnvMode,
@@ -746,30 +790,38 @@ struct TaskEnvCase {
 
 fn task_env_case_strategy() -> impl Strategy<Value = TaskEnvCase> {
     (
-        env_pairs_strategy(),
-        permutation_strategy(ENV_KEYS.len()),
-        unique_subset_strategy(ENV_PATTERNS, 5),
-        prop::option::of(unique_subset_strategy(PASS_THROUGH_PATTERNS, 3)),
-        env_mode_strategy(),
-        prop::option::of(env_mode_strategy()),
-        any::<bool>(),
-        any::<bool>(),
-        any::<bool>(),
+        (
+            env_pairs_strategy(),
+            permutation_strategy(ENV_KEYS.len()),
+            unique_subset_strategy(ENV_PATTERNS, 3),
+            prop::option::of(unique_subset_strategy(PASS_THROUGH_PATTERNS, 3)),
+            unique_subset_strategy(ENV_PATTERNS, 5),
+        ),
+        (
+            prop::option::of(unique_subset_strategy(PASS_THROUGH_PATTERNS, 3)),
+            env_mode_strategy(),
+            prop::option::of(env_mode_strategy()),
+            any::<bool>(),
+            any::<bool>(),
+            any::<bool>(),
+        ),
     )
         .prop_map(
             |(
-                env_pairs,
-                env_order,
-                task_env,
-                pass_through_env,
-                config_env_mode,
-                task_env_mode,
-                framework_inference,
-                is_nextjs_package,
-                exclude_next_public_globally,
+                (env_pairs, env_order, global_env, global_pass_through_env, task_env),
+                (
+                    pass_through_env,
+                    config_env_mode,
+                    task_env_mode,
+                    framework_inference,
+                    is_nextjs_package,
+                    exclude_next_public_globally,
+                ),
             )| TaskEnvCase {
                 env_pairs,
                 env_order,
+                global_env,
+                global_pass_through_env,
                 task_env,
                 pass_through_env,
                 config_env_mode,
@@ -791,11 +843,10 @@ fn check_task_env_invariants(
     let package_ctx = graph
         .package_task_context(&PackageName::from(package))
         .unwrap();
-    let global_env_patterns: Vec<String> = if case.exclude_next_public_globally {
-        vec!["!NEXT_PUBLIC_*".to_string()]
-    } else {
-        Vec::new()
-    };
+    let mut global_env_patterns = case.global_env.clone();
+    if case.exclude_next_public_globally {
+        global_env_patterns.push("!NEXT_PUBLIC_*".to_string());
+    }
     let empty_file_hash = FileHashes::<OidHash>(Vec::new()).hash();
     let external_hashes = HashMap::from([
         ("web".to_string(), "1111111111111111".to_string()),
@@ -805,8 +856,29 @@ fn check_task_env_invariants(
     let run_once = |env_pairs: &[(String, String)],
                     config_env_mode: EnvMode,
                     task_env_mode: Option<EnvMode>,
+                    global_env_mode: EnvMode,
                     pass_through_env: Option<Vec<String>>| {
         let env_map = env_map_from_pairs(env_pairs);
+        let resolved_global =
+            turborepo_env::get_global_hashable_env_vars(&env_map, &global_env_patterns).unwrap();
+        let global_inputs = GlobalInputs::collect(
+            GlobalFileHashInputs {
+                global_file_hash_map: HashMap::new(),
+                global_hashable_env_vars: resolved_global,
+            },
+            None,
+            None,
+            GLOBAL_CACHE_KEY.to_string(),
+            GlobalConfig {
+                root_engines: &BTreeMap::new(),
+                env: &global_env_patterns,
+                pass_through_env: case.global_pass_through_env.as_deref(),
+                env_mode: global_env_mode,
+                framework_inference: case.framework_inference,
+                global_configuration: false,
+            },
+        );
+        let global_task_env = global_inputs.task_env(&env_map).unwrap();
         let definition = TaskDefinition {
             env: case.task_env.clone(),
             pass_through_env,
@@ -827,7 +899,7 @@ fn check_task_env_invariants(
             &env_map,
             &crate::global_hash::TEST_GLOBAL_HASHES,
             repo_root,
-            EnvironmentVariableMap::default(),
+            global_task_env,
             &global_env_patterns,
         );
         hasher.set_external_deps_hash_cache(external_hashes.clone());
@@ -852,6 +924,7 @@ fn check_task_env_invariants(
         &case.env_pairs,
         case.config_env_mode,
         case.task_env_mode,
+        case.config_env_mode,
         case.pass_through_env.clone(),
     );
     assert_valid_cache_key("task_env.base", &base_facts.hash)?;
@@ -861,6 +934,7 @@ fn check_task_env_invariants(
         &shuffled_env,
         case.config_env_mode,
         case.task_env_mode,
+        case.config_env_mode,
         case.pass_through_env.clone(),
     );
     prop_assert_eq!(
@@ -879,6 +953,7 @@ fn check_task_env_invariants(
         &case.env_pairs,
         effective_mode,
         None,
+        case.config_env_mode,
         case.pass_through_env.clone(),
     );
     prop_assert_eq!(
@@ -894,11 +969,15 @@ fn check_task_env_invariants(
         .iter()
         .filter_map(|p| p.strip_prefix('!'))
         .collect();
+    let global_exclusions: Vec<&str> = global_env_patterns
+        .iter()
+        .filter_map(|p| p.strip_prefix('!'))
+        .collect();
     let mut expected_hashed = BTreeMap::new();
     if case.framework_inference && case.is_nextjs_package {
         let mut inferred_patterns = vec!["NEXT_PUBLIC_*".to_string()];
-        if case.exclude_next_public_globally {
-            inferred_patterns.push("!NEXT_PUBLIC_*".to_string());
+        for exc in &global_exclusions {
+            inferred_patterns.push(format!("!{exc}"));
         }
         for (k, v) in oracle_match_env(&env_btree, &inferred_patterns) {
             if !user_exclusions.iter().any(|exc| wildcard_matches(exc, &k)) {
@@ -930,6 +1009,7 @@ fn check_task_env_invariants(
             &mutated,
             case.config_env_mode,
             case.task_env_mode,
+            case.config_env_mode,
             case.pass_through_env.clone(),
         );
         prop_assert_ne!(
@@ -951,6 +1031,7 @@ fn check_task_env_invariants(
         &non_hashed_mutated,
         case.config_env_mode,
         case.task_env_mode,
+        case.config_env_mode,
         case.pass_through_env.clone(),
     );
     prop_assert_eq!(
@@ -959,20 +1040,47 @@ fn check_task_env_invariants(
         "changing unrelated, excluded, or pass-through-only env values must not change task hash"
     );
 
+    let mutated_btree: BTreeMap<String, String> = non_hashed_mutated.iter().cloned().collect();
     match effective_mode {
         EnvMode::Strict => {
             prop_assert!(
                 unhashed_facts.env.get("UNRELATED_ADDED").is_none(),
                 "strict mode must not expose unrelated env vars in task execution env"
             );
+            let builtin_patterns: Vec<String> = turborepo_env::BUILTIN_PASS_THROUGH_ENV
+                .iter()
+                .map(|p| (*p).to_string())
+                .collect();
+            let mut expected_exposed = oracle_match_env(&mutated_btree, &builtin_patterns);
+            expected_exposed.extend(oracle_global_env(&mutated_btree, &global_env_patterns));
+            if case.config_env_mode == EnvMode::Strict
+                && let Some(global_pt) = &case.global_pass_through_env
+            {
+                expected_exposed.extend(oracle_match_env(&mutated_btree, global_pt));
+            }
             if let Some(pt) = &case.pass_through_env {
-                let pt_matched =
-                    oracle_match_env(&non_hashed_mutated.iter().cloned().collect(), pt);
-                for (k, v) in &pt_matched {
-                    prop_assert_eq!(
-                        unhashed_facts.env.get(k),
-                        Some(v),
-                        "strict mode must pass through `{}` without altering task hash",
+                expected_exposed.extend(oracle_match_env(&mutated_btree, pt));
+                let pt_exclusions: Vec<&str> =
+                    pt.iter().filter_map(|p| p.strip_prefix('!')).collect();
+                expected_exposed
+                    .retain(|k, _| !pt_exclusions.iter().any(|exc| wildcard_matches(exc, k)));
+            }
+            for (k, v) in &expected_hashed {
+                expected_exposed.insert(k.clone(), v.clone());
+            }
+            for (k, v) in &expected_exposed {
+                prop_assert_eq!(
+                    unhashed_facts.env.get(k),
+                    Some(v),
+                    "strict mode must expose `{}` in task execution env",
+                    k
+                );
+            }
+            for k in mutated_btree.keys() {
+                if !expected_exposed.contains_key(k) {
+                    prop_assert!(
+                        unhashed_facts.env.get(k).is_none(),
+                        "strict mode must not expose undeclared env var `{}`",
                         k
                     );
                 }
@@ -1756,7 +1864,9 @@ fn populate_app_fixture(repo_root: &AbsoluteSystemPathBuf) {
         write_repo_file(repo_root, &format!("packages/app/{file}"), &body);
     }
     write_repo_file(repo_root, "packages/other/src/index.ts", "other:v1\n");
-    write_repo_file(repo_root, "root-shared.txt", "root-shared:v1\n");
+    for &(_, repo_rel) in ROOT_APP_FILES {
+        write_repo_file(repo_root, repo_rel, &format!("baseline:{repo_rel}:v1\n"));
+    }
 }
 
 fn check_declared_vs_excluded_files_invariants(
@@ -1915,8 +2025,14 @@ fn check_declared_vs_excluded_files_invariants(
             write_repo_file(&repo_root, &format!("packages/app/{file}"), &body);
         }
     }
-    if !expected_paths.contains("../../root-shared.txt") {
-        write_repo_file(&repo_root, "root-shared.txt", "root-shared:excluded-edit\n");
+    for &(pkg_rel, repo_rel) in ROOT_APP_FILES {
+        if !expected_paths.contains(pkg_rel) {
+            write_repo_file(
+                &repo_root,
+                repo_rel,
+                &format!("mutated-excluded:{repo_rel}\n"),
+            );
+        }
     }
     write_repo_file(&repo_root, "packages/other/src/index.ts", "other:v2\n");
 
@@ -1928,15 +2044,18 @@ fn check_declared_vs_excluded_files_invariants(
     );
 
     if let Some(relevant) = expected_paths.iter().next() {
-        let repo_rel = if relevant == "../../root-shared.txt" {
-            "root-shared.txt".to_string()
-        } else {
-            format!("packages/app/{relevant}")
+        let root_file = ROOT_APP_FILES
+            .iter()
+            .find(|&&(pkg_rel, _)| pkg_rel == relevant)
+            .map(|&(_, repo_rel)| repo_rel);
+        let repo_rel = match root_file {
+            Some(repo_rel) => repo_rel.to_string(),
+            None => format!("packages/app/{relevant}"),
         };
         let original = if relevant == "package.json" {
             r#"{"name":"app","version":"1.0.0"}"#.to_string()
-        } else if relevant == "../../root-shared.txt" {
-            "root-shared:v1\n".to_string()
+        } else if let Some(repo_rel) = root_file {
+            format!("baseline:{repo_rel}:v1\n")
         } else {
             format!("baseline:{relevant}\n")
         };
