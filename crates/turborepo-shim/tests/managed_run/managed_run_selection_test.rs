@@ -40,9 +40,13 @@ fn prelaunch(schema: u32, target: Option<&str>, features: &str) -> String {
 
 fn install_binary(src: &std::path::Path, dst: &std::path::Path) {
     let _ = fs::remove_file(dst);
-    if fs::hard_link(src, dst).is_err() {
-        fs::copy(src, dst).unwrap();
+    // Windows cleanup tests assert process exit by deleting the peer binary;
+    // hard-linking shares one NTFS file identity across concurrent tests.
+    #[cfg(not(windows))]
+    if fs::hard_link(src, dst).is_ok() {
+        return;
     }
+    fs::copy(src, dst).unwrap();
 }
 
 fn peer(report: &str) -> (tempfile::TempDir, PathBuf) {
