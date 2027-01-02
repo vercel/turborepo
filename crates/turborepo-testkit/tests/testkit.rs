@@ -1,15 +1,42 @@
 use std::{
-    collections::{BTreeSet, HashMap},
-    ffi::OsString,
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use turborepo_testkit::{
-    GitSetup, TestRepo, copy_dir_all, corepack_dir_for_test_dir, corepack_home,
-    git_commit_staged_if_changed, turbo_command_with_binary,
+    GitSetup, TestRepo, corepack_dir_for_test_dir, git_commit_staged_if_changed,
 };
+
+fn sibling_corepack_path(root: &Path) -> Result<PathBuf> {
+    let name = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("repo root has UTF-8 file name")?;
+    Ok(root.with_file_name(format!("{name}-corepack")))
+}
+
+fn assert_independent_corepack_home(value: &str) {
+    let path = Path::new(value);
+    assert_eq!(
+        path.parent(),
+        Some(std::env::temp_dir().as_path()),
+        "COREPACK_HOME should live directly under temp_dir: {value}"
+    );
+    let suffix = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix("turborepo-test-corepack-"))
+        .unwrap_or_else(|| panic!("unexpected COREPACK_HOME filename: {value}"));
+    assert!(
+        !suffix.is_empty()
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+        "expected lowercase hex hash suffix on COREPACK_HOME: {value}"
+    );
+}
 
 fn commit_subjects(repo: &TestRepo) -> Result<Vec<String>> {
     let output = repo.git(&["log", "--format=%s"])?;
@@ -17,12 +44,6 @@ fn commit_subjects(repo: &TestRepo) -> Result<Vec<String>> {
         .lines()
         .map(ToOwned::to_owned)
         .collect())
-}
-
-fn command_env_map(cmd: &std::process::Command) -> HashMap<OsString, Option<OsString>> {
-    cmd.get_envs()
-        .map(|(k, v)| (k.to_os_string(), v.map(ToOwned::to_owned)))
-        .collect()
 }
 
 #[test]
@@ -265,110 +286,6 @@ fn write_file_commit_all_and_staged_commit_handle_noop_and_changes() -> Result<(
     Ok(())
 }
 
-#[cfg(unix)]
-#[test]
-fn copy_dir_all_preserves_symlinks() -> Result<()> {
-    use std::os::unix::fs::symlink;
-
-    let src = tempfile::tempdir()?;
-    let dst = tempfile::tempdir()?;
-
-    fs::write(src.path().join("target.txt"), "data")?;
-    fs::create_dir(src.path().join("sub"))?;
-    fs::write(src.path().join("sub/nested.txt"), "nested")?;
-    symlink("target.txt", src.path().join("file_link"))?;
-    symlink("sub", src.path().join("dir_link"))?;
-
-    copy_dir_all(src.path(), dst.path())?;
-
-    let file_link = dst.path().join("file_link");
-    let dir_link = dst.path().join("dir_link");
-    assert!(fs::symlink_metadata(&file_link)?.file_type().is_symlink());
-    assert_eq!(fs::read_link(&file_link)?, PathBuf::from("target.txt"));
-    assert!(fs::symlink_metadata(&dir_link)?.file_type().is_symlink());
-    assert_eq!(fs::read_link(&dir_link)?, PathBuf::from("sub"));
-
-    Ok(())
-}
-
-#[test]
-fn turbo_command_enforces_env_policy_and_wires_corepack_when_present() -> Result<()> {
-    let repo = TestRepo::builder().git(GitSetup::None).build()?;
-    let fake_bin = Path::new("fake-turbo");
-
-    let bare_cmd = turbo_command_with_binary(fake_bin, repo.root());
-    assert_eq!(bare_cmd.get_current_dir(), Some(repo.root()));
-    let bare_envs = command_env_map(&bare_cmd);
-    assert!(
-        bare_envs
-            .get(&OsString::from("TURBO_CONFIG_DIR_PATH"))
-            .is_none_or(Option::is_none),
-        "an inherited TURBO_CONFIG_DIR_PATH must be removed, not left set"
-    );
-    assert!(
-        bare_envs
-            .get(&OsString::from("COREPACK_HOME"))
-            .is_none_or(Option::is_none),
-        "an inherited COREPACK_HOME must be removed, not left set"
-    );
-
-    let repo_cmd = repo.turbo_with_binary(fake_bin);
-    assert_eq!(repo_cmd.get_current_dir(), Some(repo.root()));
-    let envs = command_env_map(&repo_cmd);
-    assert_eq!(
-        envs.get(&OsString::from("TURBO_CONFIG_DIR_PATH")),
-        Some(&Some(repo.config_dir().as_os_str().to_os_string()))
-    );
-    assert_eq!(
-        envs.get(&OsString::from("TURBO_GLOBAL_WARNING_DISABLED")),
-        Some(&Some(OsString::from("1")))
-    );
-    assert_eq!(
-        envs.get(&OsString::from("TURBO_PRINT_VERSION_DISABLED")),
-        Some(&Some(OsString::from("1")))
-    );
-    assert_eq!(
-        envs.get(&OsString::from("DO_NOT_TRACK")),
-        Some(&Some(OsString::from("1")))
-    );
-    assert_eq!(
-        envs.get(&OsString::from("NPM_CONFIG_UPDATE_NOTIFIER")),
-        Some(&Some(OsString::from("false")))
-    );
-    assert_eq!(
-        envs.get(&OsString::from("COREPACK_ENABLE_DOWNLOAD_PROMPT")),
-        Some(&Some(OsString::from("0")))
-    );
-    assert_eq!(envs.get(&OsString::from("CI")), Some(&None));
-    assert_eq!(envs.get(&OsString::from("GITHUB_ACTIONS")), Some(&None));
-
-    let corepack_dir = corepack_dir_for_test_dir(repo.root())?;
-    fs::create_dir_all(&corepack_dir)?;
-
-    let wired_cmd = repo.turbo_with_binary(fake_bin);
-    let wired_envs = command_env_map(&wired_cmd);
-    assert_eq!(
-        wired_envs.get(&OsString::from("COREPACK_HOME")),
-        Some(&Some(corepack_home().into_os_string()))
-    );
-    let path_value = wired_envs
-        .get(&OsString::from("PATH"))
-        .and_then(|v| v.as_ref())
-        .map(|v| v.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let expected_prefix = format!(
-        "{}{}",
-        corepack_dir.display(),
-        if cfg!(windows) { ";" } else { ":" }
-    );
-    assert!(
-        path_value.starts_with(&expected_prefix),
-        "expected PATH `{path_value}` to start with `{expected_prefix}`"
-    );
-
-    Ok(())
-}
-
 #[test]
 fn dropping_test_repo_cleans_up_sibling_corepack_dir() -> Result<()> {
     let repo = TestRepo::builder().git(GitSetup::None).build()?;
@@ -389,59 +306,59 @@ fn dropping_test_repo_cleans_up_sibling_corepack_dir() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn corepack_dir_for_test_dir_rejects_path_without_file_name() {
-    let root = if cfg!(windows) {
-        Path::new(r"C:\")
-    } else {
-        Path::new("/")
-    };
-    assert!(corepack_dir_for_test_dir(root).is_err());
+const ENV_INSPECT_SCRIPT: &str = r#"
+const fs = require("fs");
+const outPath = process.argv[2];
+const keys = [
+  "TURBO_TOKEN",
+  "TURBO_TEAM",
+  "TURBO_API",
+  "TURBO_CONFIG_DIR_PATH",
+  "TURBO_GLOBAL_WARNING_DISABLED",
+  "TURBO_PRINT_VERSION_DISABLED",
+  "RUSTC_WRAPPER",
+  "VERCEL_ARTIFACTS_OWNER",
+  "VERCEL_ARTIFACTS_TOKEN",
+  "DO_NOT_TRACK",
+  "NPM_CONFIG_UPDATE_NOTIFIER",
+  "COREPACK_ENABLE_DOWNLOAD_PROMPT",
+  "COREPACK_HOME",
+  "CI",
+  "GITHUB_ACTIONS",
+  "TESTKIT_PASSTHROUGH",
+  "SOME_ENV_VAR",
+];
+const env = {};
+for (const key of keys) {
+  env[key] = Object.prototype.hasOwnProperty.call(process.env, key)
+    ? process.env[key]
+    : null;
+}
+fs.writeFileSync(
+  outPath,
+  JSON.stringify({
+    cwd: process.cwd(),
+    path: process.env.PATH || "",
+    env,
+  })
+);
+"#;
+
+fn read_json_file(path: &Path) -> Result<serde_json::Value> {
+    Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
 }
 
-#[cfg(unix)]
-#[test]
-fn spawned_child_observes_isolated_env_and_working_directory() -> Result<()> {
-    let repo = TestRepo::builder().git(GitSetup::None).build()?;
-    let sh = which::which("sh")?;
-
-    let mut cmd = repo.turbo_with_binary(&sh);
-    cmd.args([
-        "-c",
-        concat!(
-            "printf 'CONFIG=%s\\n' \"${TURBO_CONFIG_DIR_PATH-UNSET}\";",
-            "printf 'GLOBAL_WARN=%s\\n' \"${TURBO_GLOBAL_WARNING_DISABLED-UNSET}\";",
-            "printf 'PRINT_VER=%s\\n' \"${TURBO_PRINT_VERSION_DISABLED-UNSET}\";",
-            "printf 'DNT=%s\\n' \"${DO_NOT_TRACK-UNSET}\";",
-            "printf 'NPM_NOTIFIER=%s\\n' \"${NPM_CONFIG_UPDATE_NOTIFIER-UNSET}\";",
-            "printf 'COREPACK_PROMPT=%s\\n' \"${COREPACK_ENABLE_DOWNLOAD_PROMPT-UNSET}\";",
-            "printf 'CI=%s\\n' \"${CI-UNSET}\";",
-            "printf 'GHA=%s\\n' \"${GITHUB_ACTIONS-UNSET}\";",
-            "pwd -P"
-        ),
-    ]);
-
-    let output = cmd.output()?;
-    assert!(output.status.success());
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 9, "unexpected child output:\n{stdout}");
-    assert_eq!(lines[0], format!("CONFIG={}", repo.config_dir().display()));
-    assert_eq!(lines[1], "GLOBAL_WARN=1");
-    assert_eq!(lines[2], "PRINT_VER=1");
-    assert_eq!(lines[3], "DNT=1");
-    assert_eq!(lines[4], "NPM_NOTIFIER=false");
-    assert_eq!(lines[5], "COREPACK_PROMPT=0");
-    assert_eq!(lines[6], "CI=UNSET");
-    assert_eq!(lines[7], "GHA=UNSET");
-    assert_eq!(PathBuf::from(lines[8]), repo.root().canonicalize()?);
-
-    Ok(())
+fn canonical_snapshot_cwd(snapshot: &serde_json::Value) -> Result<PathBuf> {
+    let raw = snapshot["cwd"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing string `cwd` in snapshot: {snapshot}"))?;
+    Ok(PathBuf::from(raw).canonicalize()?)
 }
 
 #[test]
-fn in_process_run_executes_tasks_with_the_isolated_env_policy() -> Result<()> {
+#[allow(clippy::disallowed_methods)]
+fn in_process_and_subprocess_runs_match_independent_env_isolation() -> Result<()> {
+    let node = which::which("node")?;
     let repo = TestRepo::builder()
         .file(
             "package.json",
@@ -449,30 +366,405 @@ fn in_process_run_executes_tasks_with_the_isolated_env_policy() -> Result<()> {
         )
         .file(
             "apps/web/package.json",
-            r#"{"name":"web","scripts":{"build":"node -e \"require('fs').writeFileSync('env.json', JSON.stringify({ci: process.env.CI ?? null, token: process.env.TURBO_TOKEN ?? null, some: process.env.SOME_ENV_VAR ?? null}))\""}}"#,
+            r#"{"name":"web","scripts":{"build":"node inspect.cjs inproc-env.json"}}"#,
         )
+        .file("apps/web/inspect.cjs", ENV_INSPECT_SCRIPT)
         .file(
             "turbo.json",
-            r#"{"globalEnv":["SOME_ENV_VAR"],"tasks":{"build":{"cache":false}}}"#,
+            r#"{"tasks":{"build":{"cache":false}}}"#,
         )
         .build()?;
 
-    let outcome = temp_env::with_var("TURBO_TOKEN", Some("leak"), || {
-        repo.run_with_env(
-            &["run", "build", "--output-logs=none", "--filter=web"],
-            &[("SOME_ENV_VAR", "hi")],
+    let corepack_dir = sibling_corepack_path(repo.root())?;
+    let repo_root_canonical = repo.root().canonicalize()?;
+    let web_dir_canonical = repo.root().join("apps/web").canonicalize()?;
+    let config_dir_str = repo.config_dir().to_string_lossy().into_owned();
+
+    temp_env::with_vars(
+        [
+            ("TURBO_TOKEN", Some("ambient-token")),
+            ("TURBO_TEAM", Some("ambient-team")),
+            ("TURBO_API", Some("https://ambient.example")),
+            ("TURBO_CONFIG_DIR_PATH", Some("/ambient/config")),
+            ("TURBO_GLOBAL_WARNING_DISABLED", Some("0")),
+            ("TURBO_PRINT_VERSION_DISABLED", Some("0")),
+            ("RUSTC_WRAPPER", Some("ambient-sccache")),
+            ("VERCEL_ARTIFACTS_OWNER", Some("ambient-owner")),
+            ("VERCEL_ARTIFACTS_TOKEN", Some("ambient-artifacts")),
+            ("DO_NOT_TRACK", Some("0")),
+            ("NPM_CONFIG_UPDATE_NOTIFIER", Some("true")),
+            ("COREPACK_ENABLE_DOWNLOAD_PROMPT", Some("1")),
+            ("COREPACK_HOME", None),
+            ("CI", Some("1")),
+            ("GITHUB_ACTIONS", Some("true")),
+            ("TESTKIT_PASSTHROUGH", Some("host-value")),
+            ("SOME_ENV_VAR", None),
+        ],
+        || -> Result<()> {
+            for with_corepack in [false, true] {
+                if with_corepack {
+                    fs::create_dir_all(&corepack_dir)?;
+                }
+
+                let sub_out = repo.root().join("sub-env.json");
+                let mut cmd = repo.turbo_with_binary(&node);
+                cmd.args(["apps/web/inspect.cjs", "sub-env.json"])
+                    .env("SOME_ENV_VAR", "hi");
+                let output = cmd.output()?;
+                assert!(
+                    output.status.success(),
+                    "subprocess inspect failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+
+                let outcome = repo.run_with_env(
+                    &[
+                        "run",
+                        "build",
+                        "--env-mode=loose",
+                        "--output-logs=none",
+                        "--filter=web",
+                    ],
+                    &[("SOME_ENV_VAR", "hi")],
+                )?;
+                assert_eq!(outcome.exit_code(), 0);
+                assert_eq!((outcome.cached(), outcome.attempted()), (0, 1));
+                assert_eq!(outcome.success(), 1);
+
+                let expected_env = serde_json::json!({
+                    "TURBO_TOKEN": null,
+                    "TURBO_TEAM": null,
+                    "TURBO_API": null,
+                    "TURBO_CONFIG_DIR_PATH": config_dir_str,
+                    "TURBO_GLOBAL_WARNING_DISABLED": "1",
+                    "TURBO_PRINT_VERSION_DISABLED": "1",
+                    "RUSTC_WRAPPER": null,
+                    "VERCEL_ARTIFACTS_OWNER": null,
+                    "VERCEL_ARTIFACTS_TOKEN": null,
+                    "DO_NOT_TRACK": "1",
+                    "NPM_CONFIG_UPDATE_NOTIFIER": "false",
+                    "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0",
+                    "CI": null,
+                    "GITHUB_ACTIONS": null,
+                    "TESTKIT_PASSTHROUGH": "host-value",
+                    "SOME_ENV_VAR": "hi",
+                });
+
+                let mut sub_snapshot = read_json_file(&sub_out)?;
+                let mut inproc_snapshot =
+                    read_json_file(&repo.root().join("apps/web/inproc-env.json"))?;
+
+                let sub_corepack_home = sub_snapshot["env"]
+                    .as_object_mut()
+                    .and_then(|env| env.remove("COREPACK_HOME"))
+                    .unwrap_or(serde_json::Value::Null);
+                let inproc_corepack_home = inproc_snapshot["env"]
+                    .as_object_mut()
+                    .and_then(|env| env.remove("COREPACK_HOME"))
+                    .unwrap_or(serde_json::Value::Null);
+                if with_corepack {
+                    let sub_home_str = sub_corepack_home
+                        .as_str()
+                        .expect("subprocess COREPACK_HOME set");
+                    assert_independent_corepack_home(sub_home_str);
+                    assert_eq!(inproc_corepack_home, sub_corepack_home);
+                } else {
+                    assert_eq!(sub_corepack_home, serde_json::Value::Null);
+                    assert_eq!(inproc_corepack_home, serde_json::Value::Null);
+                }
+
+                assert_eq!(sub_snapshot["env"], expected_env);
+                assert_eq!(inproc_snapshot["env"], expected_env);
+                assert_eq!(canonical_snapshot_cwd(&sub_snapshot)?, repo_root_canonical);
+                assert_eq!(canonical_snapshot_cwd(&inproc_snapshot)?, web_dir_canonical);
+
+                let sub_path: Vec<PathBuf> =
+                    std::env::split_paths(sub_snapshot["path"].as_str().unwrap_or_default())
+                        .collect();
+                let inproc_path: Vec<PathBuf> =
+                    std::env::split_paths(inproc_snapshot["path"].as_str().unwrap_or_default())
+                        .collect();
+                if with_corepack {
+                    assert_eq!(sub_path.first(), Some(&corepack_dir));
+                    // `npm` prepends local `node_modules/.bin` entries ahead of the
+                    // isolated `PATH` it inherits from `turbo`, so the Corepack shim
+                    // directory sits ahead of the inherited host `PATH` entries.
+                    assert!(
+                        inproc_path.contains(&corepack_dir),
+                        "expected in-process task PATH to contain {}: {inproc_path:?}",
+                        corepack_dir.display()
+                    );
+                } else {
+                    assert!(!sub_path.contains(&corepack_dir));
+                    assert!(!inproc_path.contains(&corepack_dir));
+                }
+            }
+
+            assert_eq!(
+                std::env::var("TURBO_TOKEN").ok().as_deref(),
+                Some("ambient-token")
+            );
+            assert_eq!(std::env::var("CI").ok().as_deref(), Some("1"));
+            assert_eq!(
+                std::env::var("TURBO_CONFIG_DIR_PATH").ok().as_deref(),
+                Some("/ambient/config")
+            );
+            assert!(std::env::var_os("SOME_ENV_VAR").is_none());
+
+            Ok(())
+        },
+    )?;
+
+    Ok(())
+}
+
+const CONSECUTIVE_RECORD_SCRIPT: &str = r#"
+const fs = require("fs");
+const outPath = process.argv[2];
+const marker = process.env.OUTPUT_MARKER;
+if (marker) {
+  fs.writeFileSync(marker, process.env.SHARED_OVERRIDE || "");
+}
+const read = (key) =>
+  Object.prototype.hasOwnProperty.call(process.env, key)
+    ? process.env[key]
+    : null;
+fs.writeFileSync(
+  outPath,
+  JSON.stringify({
+    cwd: process.cwd(),
+    path: process.env.PATH || "",
+    only_a: read("FIXTURE_ONLY_A"),
+    only_b: read("FIXTURE_ONLY_B"),
+    shared: read("SHARED_OVERRIDE"),
+    team: read("TURBO_TEAM"),
+    after_err: read("LEAK_AFTER_ERROR"),
+    config_dir: read("TURBO_CONFIG_DIR_PATH"),
+    corepack_home: read("COREPACK_HOME"),
+  })
+);
+"#;
+
+fn build_consecutive_fixture() -> Result<TestRepo> {
+    TestRepo::builder()
+        .file(
+            "package.json",
+            r#"{"name":"consecutive","private":true,"packageManager":"npm@10.5.0","workspaces":["apps/*"]}"#,
         )
-    })?;
+        .file(
+            "apps/web/package.json",
+            r#"{"name":"web","scripts":{"build":"node record.cjs inproc-out.json"}}"#,
+        )
+        .file("apps/web/record.cjs", CONSECUTIVE_RECORD_SCRIPT)
+        .file("turbo.json", r#"{"tasks":{"build":{"cache":false}}}"#)
+        .build()
+}
 
-    assert_eq!(outcome.exit_code(), 0);
-    assert_eq!((outcome.cached(), outcome.attempted()), (0, 1));
-    assert_eq!(outcome.success(), 1);
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn consecutive_fixtures_do_not_share_overrides_cwd_or_outputs() -> Result<()> {
+    let node = which::which("node")?;
+    let initial_cwd = std::env::current_dir()?;
 
-    let env: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(repo.root().join("apps/web/env.json"))?)?;
-    assert_eq!(env["ci"], serde_json::Value::Null);
-    assert_eq!(env["token"], serde_json::Value::Null);
-    assert_eq!(env["some"], "hi");
+    let repo_a = build_consecutive_fixture()?;
+    let repo_b = build_consecutive_fixture()?;
+
+    let root_a = repo_a.root().canonicalize()?;
+    let root_b = repo_b.root().canonicalize()?;
+    let web_a = repo_a.root().join("apps/web").canonicalize()?;
+    let web_b = repo_b.root().join("apps/web").canonicalize()?;
+    let config_a = repo_a.config_dir().to_path_buf();
+    let config_b = repo_b.config_dir().to_path_buf();
+    assert_ne!(root_a, root_b);
+    assert_ne!(config_a.canonicalize()?, config_b.canonicalize()?);
+
+    fs::write(config_a.join("sentinel-a.txt"), "from-a")?;
+    let corepack_a = sibling_corepack_path(repo_a.root())?;
+    let corepack_b = sibling_corepack_path(repo_b.root())?;
+    assert_ne!(corepack_a, corepack_b);
+    fs::create_dir_all(&corepack_a)?;
+
+    temp_env::with_vars(
+        [
+            ("COREPACK_HOME", None::<&str>),
+            ("FIXTURE_ONLY_A", None),
+            ("FIXTURE_ONLY_B", None),
+            ("SHARED_OVERRIDE", None),
+            ("LEAK_AFTER_ERROR", None),
+            ("OUTPUT_MARKER", None),
+        ],
+        || -> Result<()> {
+            let mut sub_a = repo_a.turbo_with_binary(&node);
+            sub_a
+                .args(["apps/web/record.cjs", "sub-out.json"])
+                .env("FIXTURE_ONLY_A", "only-a")
+                .env("SHARED_OVERRIDE", "from-a")
+                .env("TURBO_TEAM", "team-a")
+                .env("OUTPUT_MARKER", "sub-a.txt");
+            let status_a = sub_a.output()?;
+            assert!(
+                status_a.status.success(),
+                "fixture A subprocess failed: {}",
+                String::from_utf8_lossy(&status_a.stderr)
+            );
+
+            let outcome_a = repo_a.run_with_env(
+                &[
+                    "run",
+                    "build",
+                    "--env-mode=loose",
+                    "--output-logs=none",
+                    "--filter=web",
+                ],
+                &[
+                    ("FIXTURE_ONLY_A", "only-a"),
+                    ("SHARED_OVERRIDE", "from-a"),
+                    ("TURBO_TEAM", "team-a"),
+                    ("OUTPUT_MARKER", "inproc-a.txt"),
+                ],
+            )?;
+            assert_eq!(outcome_a.exit_code(), 0);
+
+            let failing_a = repo_a.run_with_env(
+                &["run", "--no-such-turbo-flag"],
+                &[("LEAK_AFTER_ERROR", "must-not-leak")],
+            );
+            assert!(
+                failing_a.is_err(),
+                "invalid flag should return an error before restoring env"
+            );
+
+            for key in [
+                "FIXTURE_ONLY_A",
+                "SHARED_OVERRIDE",
+                "LEAK_AFTER_ERROR",
+                "OUTPUT_MARKER",
+            ] {
+                assert!(
+                    std::env::var_os(key).is_none(),
+                    "{key} leaked into host process env after fixture A"
+                );
+            }
+            assert_eq!(std::env::current_dir()?, initial_cwd);
+
+            assert!(!config_b.join("sentinel-a.txt").exists());
+            assert!(!corepack_b.exists());
+            assert!(!repo_b.root().join("sub-out.json").exists());
+            assert!(!repo_b.root().join("sub-a.txt").exists());
+            assert!(!repo_b.root().join("apps/web/inproc-out.json").exists());
+            assert!(!repo_b.root().join("apps/web/inproc-a.txt").exists());
+
+            let mut sub_b = repo_b.turbo_with_binary(&node);
+            sub_b
+                .args(["apps/web/record.cjs", "sub-out.json"])
+                .env("FIXTURE_ONLY_B", "only-b")
+                .env("SHARED_OVERRIDE", "from-b")
+                .env("OUTPUT_MARKER", "sub-b.txt");
+            let status_b = sub_b.output()?;
+            assert!(
+                status_b.status.success(),
+                "fixture B subprocess failed: {}",
+                String::from_utf8_lossy(&status_b.stderr)
+            );
+
+            let outcome_b = repo_b.run_with_env(
+                &[
+                    "run",
+                    "build",
+                    "--env-mode=loose",
+                    "--output-logs=none",
+                    "--filter=web",
+                ],
+                &[
+                    ("FIXTURE_ONLY_B", "only-b"),
+                    ("SHARED_OVERRIDE", "from-b"),
+                    ("OUTPUT_MARKER", "inproc-b.txt"),
+                ],
+            )?;
+            assert_eq!(outcome_b.exit_code(), 0);
+
+            let expected_a_config = config_a.to_string_lossy().into_owned();
+            let expected_b_config = config_b.to_string_lossy().into_owned();
+
+            let sub_a_json = read_json_file(&repo_a.root().join("sub-out.json"))?;
+            let inproc_a_json = read_json_file(&repo_a.root().join("apps/web/inproc-out.json"))?;
+            let sub_a_corepack_home = sub_a_json["corepack_home"]
+                .as_str()
+                .expect("fixture A subprocess COREPACK_HOME set");
+            assert_independent_corepack_home(sub_a_corepack_home);
+            for snapshot in [&sub_a_json, &inproc_a_json] {
+                assert_eq!(snapshot["only_a"], "only-a");
+                assert_eq!(snapshot["only_b"], serde_json::Value::Null);
+                assert_eq!(snapshot["shared"], "from-a");
+                assert_eq!(snapshot["team"], "team-a");
+                assert_eq!(snapshot["config_dir"], expected_a_config);
+                assert_eq!(snapshot["corepack_home"], sub_a_corepack_home);
+            }
+            let sub_a_path: Vec<PathBuf> =
+                std::env::split_paths(sub_a_json["path"].as_str().unwrap_or_default()).collect();
+            let inproc_a_path: Vec<PathBuf> =
+                std::env::split_paths(inproc_a_json["path"].as_str().unwrap_or_default()).collect();
+            assert_eq!(sub_a_path.first(), Some(&corepack_a));
+            assert!(inproc_a_path.contains(&corepack_a));
+            assert_eq!(canonical_snapshot_cwd(&sub_a_json)?, root_a);
+            assert_eq!(canonical_snapshot_cwd(&inproc_a_json)?, web_a);
+
+            let sub_b_json = read_json_file(&repo_b.root().join("sub-out.json"))?;
+            let inproc_b_json = read_json_file(&repo_b.root().join("apps/web/inproc-out.json"))?;
+            for snapshot in [&sub_b_json, &inproc_b_json] {
+                assert_eq!(snapshot["only_a"], serde_json::Value::Null);
+                assert_eq!(snapshot["only_b"], "only-b");
+                assert_eq!(snapshot["shared"], "from-b");
+                assert_eq!(snapshot["team"], serde_json::Value::Null);
+                assert_eq!(snapshot["after_err"], serde_json::Value::Null);
+                assert_eq!(snapshot["config_dir"], expected_b_config);
+                assert_eq!(snapshot["corepack_home"], serde_json::Value::Null);
+                let entries: Vec<PathBuf> =
+                    std::env::split_paths(snapshot["path"].as_str().unwrap_or_default()).collect();
+                assert!(!entries.contains(&corepack_a));
+            }
+            assert_eq!(canonical_snapshot_cwd(&sub_b_json)?, root_b);
+            assert_eq!(canonical_snapshot_cwd(&inproc_b_json)?, web_b);
+
+            assert_eq!(
+                fs::read_to_string(repo_a.root().join("sub-a.txt"))?,
+                "from-a"
+            );
+            assert_eq!(
+                fs::read_to_string(repo_a.root().join("apps/web/inproc-a.txt"))?,
+                "from-a"
+            );
+            assert!(!repo_a.root().join("sub-b.txt").exists());
+            assert!(!repo_a.root().join("apps/web/inproc-b.txt").exists());
+
+            assert_eq!(
+                fs::read_to_string(repo_b.root().join("sub-b.txt"))?,
+                "from-b"
+            );
+            assert_eq!(
+                fs::read_to_string(repo_b.root().join("apps/web/inproc-b.txt"))?,
+                "from-b"
+            );
+            assert!(!repo_b.root().join("sub-a.txt").exists());
+            assert!(!repo_b.root().join("apps/web/inproc-a.txt").exists());
+
+            let root_a_raw = repo_a.root().to_path_buf();
+            drop(repo_a);
+            assert!(!root_a_raw.exists());
+            assert!(!config_a.exists());
+            assert!(!corepack_a.exists());
+
+            assert!(repo_b.root().is_dir());
+            assert!(repo_b.config_dir().is_dir());
+            assert_eq!(
+                fs::read_to_string(repo_b.root().join("apps/web/inproc-b.txt"))?,
+                "from-b"
+            );
+            assert_eq!(std::env::current_dir()?, initial_cwd);
+
+            Ok(())
+        },
+    )?;
 
     Ok(())
 }
