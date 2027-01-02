@@ -111,8 +111,7 @@ mod tests {
     #[derive(Debug, Serialize, Deserialize)]
     struct CredentialRecord {
         token: Credential,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        team_id: Option<String>,
+        team_id: String,
     }
 
     #[test]
@@ -133,10 +132,13 @@ mod tests {
 
             let record = CredentialRecord {
                 token: credential,
-                team_id: None,
+                team_id: "team_1".to_string(),
             };
             let serialized = serde_json::to_value(&record).unwrap();
-            assert_eq!(serialized, serde_json::json!({ "token": "***" }));
+            assert_eq!(
+                serialized,
+                serde_json::json!({ "token": "***", "team_id": "team_1" })
+            );
             assert!(!serialized.to_string().contains(sentinel));
         }
 

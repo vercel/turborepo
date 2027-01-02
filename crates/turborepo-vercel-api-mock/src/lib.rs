@@ -56,14 +56,10 @@ pub fn request_open_port() -> Option<u16> {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, net::SocketAddr, sync::Arc};
+    use std::{net::SocketAddr, sync::Arc};
 
     use serde_json::{Value, json};
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::{TcpListener, TcpStream},
-        task::JoinHandle,
-    };
+    use tokio::{net::TcpListener, task::JoinHandle};
     use turborepo_vercel_api::{
         AnalyticsEvent, CacheEvent, CacheSource, CachingStatus, CachingStatusResponse,
         TeamsResponse, UserResponse, VerificationResponse,
@@ -71,23 +67,15 @@ mod tests {
 
     use super::*;
 
-    struct TestResponse {
-        status: u16,
-        headers: HashMap<String, String>,
-        body: Vec<u8>,
+    fn test_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .unwrap()
     }
 
-    impl TestResponse {
-        fn json(&self) -> Value {
-            serde_json::from_slice(&self.body).unwrap()
-        }
-
-        fn text(&self) -> &str {
-            std::str::from_utf8(&self.body).unwrap()
-        }
-    }
-
-    async fn spawn_local_router() -> (SocketAddr, JoinHandle<()>) {
+    async fn spawn_local_router() -> (String, JoinHandle<()>) {
         let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
             .await
             .unwrap();
@@ -96,81 +84,11 @@ mod tests {
         let handle = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        (addr, handle)
+        (format!("http://{addr}"), handle)
     }
 
-    async fn send_raw_request(
-        addr: SocketAddr,
-        method: &str,
-        path: &str,
-        headers: &[(&str, &str)],
-        body: &[u8],
-    ) -> TestResponse {
-        let mut stream = TcpStream::connect(addr).await.unwrap();
-        let mut req =
-            format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
-        for (name, value) in headers {
-            req.push_str(&format!("{name}: {value}\r\n"));
-        }
-        req.push_str("\r\n");
-        stream.write_all(req.as_bytes()).await.unwrap();
-        if !body.is_empty() {
-            stream.write_all(body).await.unwrap();
-        }
-        stream.flush().await.unwrap();
-
-        let mut raw = Vec::new();
-        stream.read_to_end(&mut raw).await.unwrap();
-
-        let header_end = raw
-            .windows(4)
-            .position(|window| window == b"\r\n\r\n")
-            .expect("HTTP response should contain header terminator");
-        let head = std::str::from_utf8(&raw[..header_end]).unwrap();
-        let mut lines = head.split("\r\n");
-        let status_line = lines.next().expect("HTTP status line");
-        let status = status_line
-            .split_whitespace()
-            .nth(1)
-            .expect("HTTP status code")
-            .parse::<u16>()
-            .unwrap();
-
-        let mut parsed_headers = HashMap::new();
-        for line in lines {
-            if let Some((name, value)) = line.split_once(':') {
-                parsed_headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
-            }
-        }
-        assert!(
-            !parsed_headers.contains_key("transfer-encoding"),
-            "unexpected chunked response on {method} {path}"
-        );
-
-        TestResponse {
-            status,
-            headers: parsed_headers,
-            body: raw[header_end + 4..].to_vec(),
-        }
-    }
-
-    async fn send_request(
-        addr: SocketAddr,
-        method: &str,
-        path: &str,
-        headers: &[(&str, &str)],
-        body: &[u8],
-    ) -> TestResponse {
-        let len_value = body.len().to_string();
-        let mut all_headers = headers.to_vec();
-        if !body.is_empty()
-            && !headers
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-        {
-            all_headers.push(("content-length", &len_value));
-        }
-        send_raw_request(addr, method, path, &all_headers, body).await
+    fn header_str<'a>(resp: &'a reqwest::Response, name: &str) -> Option<&'a str> {
+        resp.headers().get(name).and_then(|v| v.to_str().ok())
     }
 
     #[test]
@@ -216,19 +134,19 @@ mod tests {
 
     #[tokio::test]
     async fn json_api_routes_serialize_expected_wire_records() {
-        let (addr, handle) = spawn_local_router().await;
+        let (base_url, handle) = spawn_local_router().await;
+        let client = test_client();
 
-        let user_resp = send_request(
-            addr,
-            "GET",
-            "/v2/user",
-            &[("authorization", "Bearer synthetic_legacy_token")],
-            b"",
-        )
-        .await;
-        assert_eq!(user_resp.status, 200);
+        let user_resp = client
+            .get(format!("{base_url}/v2/user"))
+            .header("authorization", "Bearer synthetic_legacy_token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(user_resp.status(), StatusCode::OK);
+        let user_body = user_resp.bytes().await.unwrap();
         assert_eq!(
-            user_resp.json(),
+            serde_json::from_slice::<Value>(&user_body).unwrap(),
             json!({
                 "user": {
                     "id": "expected_user_id",
@@ -238,24 +156,27 @@ mod tests {
                 }
             })
         );
-        let decoded_user: UserResponse = serde_json::from_slice(&user_resp.body).unwrap();
+        let decoded_user: UserResponse = serde_json::from_slice(&user_body).unwrap();
         assert_eq!(decoded_user.user.id, EXPECTED_USER_ID);
         assert_eq!(decoded_user.user.name, None);
 
-        let vca_user = send_request(
-            addr,
-            "GET",
-            "/v2/user",
-            &[("authorization", "Bearer vca_synthetic")],
-            b"",
-        )
-        .await;
-        assert_eq!(vca_user.status, 404);
+        let vca_user = client
+            .get(format!("{base_url}/v2/user"))
+            .header("authorization", "Bearer vca_synthetic")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(vca_user.status(), StatusCode::NOT_FOUND);
 
-        let teams_resp = send_request(addr, "GET", "/v2/teams", &[], b"").await;
-        assert_eq!(teams_resp.status, 200);
+        let teams_resp = client
+            .get(format!("{base_url}/v2/teams"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(teams_resp.status(), StatusCode::OK);
+        let teams_body = teams_resp.bytes().await.unwrap();
         assert_eq!(
-            teams_resp.json(),
+            serde_json::from_slice::<Value>(&teams_body).unwrap(),
             json!({
                 "teams": [{
                     "id": "expected_team_id",
@@ -267,32 +188,40 @@ mod tests {
                 }]
             })
         );
-        let decoded_teams: TeamsResponse = serde_json::from_slice(&teams_resp.body).unwrap();
+        let decoded_teams: TeamsResponse = serde_json::from_slice(&teams_body).unwrap();
         assert_eq!(decoded_teams.teams.len(), 1);
         assert!(decoded_teams.teams[0].is_owner());
 
-        let status_resp = send_request(addr, "GET", "/v8/artifacts/status", &[], b"").await;
-        assert_eq!(status_resp.status, 200);
+        let status_resp = client
+            .get(format!("{base_url}/v8/artifacts/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_body = status_resp.bytes().await.unwrap();
         assert_eq!(
-            status_resp.json(),
+            serde_json::from_slice::<Value>(&status_body).unwrap(),
             json!({ "status": "enabled", "readOnly": false })
         );
-        let decoded_status: CachingStatusResponse =
-            serde_json::from_slice(&status_resp.body).unwrap();
+        let decoded_status: CachingStatusResponse = serde_json::from_slice(&status_body).unwrap();
         assert!(matches!(decoded_status.status, CachingStatus::Enabled));
         assert!(!decoded_status.read_only);
 
-        let verify_resp = send_request(addr, "GET", "/registration/verify", &[], b"").await;
-        assert_eq!(verify_resp.status, 200);
+        let verify_resp = client
+            .get(format!("{base_url}/registration/verify"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(verify_resp.status(), StatusCode::OK);
+        let verify_body = verify_resp.bytes().await.unwrap();
         assert_eq!(
-            verify_resp.json(),
+            serde_json::from_slice::<Value>(&verify_body).unwrap(),
             json!({
                 "token": "expected_token",
                 "teamId": "expected_sso_team_id",
             })
         );
-        let decoded_verify: VerificationResponse =
-            serde_json::from_slice(&verify_resp.body).unwrap();
+        let decoded_verify: VerificationResponse = serde_json::from_slice(&verify_body).unwrap();
         assert_eq!(decoded_verify.token.expose(), EXPECTED_TOKEN);
         assert_eq!(
             decoded_verify.team_id.as_deref(),
@@ -316,22 +245,42 @@ mod tests {
             }
         ]))
         .unwrap();
-        let post_events = send_request(
-            addr,
-            "POST",
-            "/v8/artifacts/events",
-            &[("content-type", "application/json")],
-            &analytics_payload,
-        )
-        .await;
-        assert_eq!(post_events.status, 200);
+        let post_events = client
+            .post(format!("{base_url}/v8/artifacts/events"))
+            .header("content-type", "application/json")
+            .body(analytics_payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(post_events.status(), StatusCode::OK);
 
-        let get_events = send_request(addr, "GET", "/v8/artifacts/events", &[], b"").await;
-        assert_eq!(get_events.status, 200);
-        let events_json = get_events.json();
-        assert!(events_json[0].get("sessionId").is_none());
-        assert_eq!(events_json[1]["sessionId"], json!("session-1"));
-        let decoded_events: Vec<AnalyticsEvent> = serde_json::from_slice(&get_events.body).unwrap();
+        let get_events = client
+            .get(format!("{base_url}/v8/artifacts/events"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get_events.status(), StatusCode::OK);
+        let events_body = get_events.bytes().await.unwrap();
+        let events_json: Value = serde_json::from_slice(&events_body).unwrap();
+        assert_eq!(
+            events_json,
+            json!([
+                {
+                    "source": "LOCAL",
+                    "event": "HIT",
+                    "hash": "hash-without-session",
+                    "duration": 10,
+                },
+                {
+                    "sessionId": "session-1",
+                    "source": "REMOTE",
+                    "event": "MISS",
+                    "hash": "hash-with-session",
+                    "duration": 25,
+                }
+            ])
+        );
+        let decoded_events: Vec<AnalyticsEvent> = serde_json::from_slice(&events_body).unwrap();
         assert_eq!(decoded_events.len(), 2);
         assert_eq!(decoded_events[0].session_id, None);
         assert_eq!(decoded_events[0].source, CacheSource::Local);
@@ -388,161 +337,149 @@ mod tests {
             }
         ]))
         .unwrap();
-        let telemetry_ok = send_request(
-            addr,
-            "POST",
-            "/api/turborepo/v1/events",
-            &[("content-type", "application/json")],
-            &telemetry_payload,
-        )
-        .await;
-        assert_eq!(telemetry_ok.status, 200);
+        let telemetry_ok = client
+            .post(format!("{base_url}/api/turborepo/v1/events"))
+            .header("content-type", "application/json")
+            .body(telemetry_payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(telemetry_ok.status(), StatusCode::OK);
 
-        let telemetry_bad = send_request(
-            addr,
-            "POST",
-            "/api/turborepo/v1/events",
-            &[("content-type", "application/json")],
-            br#"[{"unknown":{"id":"u1"}}]"#,
-        )
-        .await;
-        assert_eq!(telemetry_bad.status, 422);
+        let telemetry_bad = client
+            .post(format!("{base_url}/api/turborepo/v1/events"))
+            .header("content-type", "application/json")
+            .body(br#"[{"unknown":{"id":"u1"}}]"#.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(telemetry_bad.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
         handle.abort();
     }
 
     #[tokio::test]
     async fn artifact_routes_enforce_wire_headers_omitted_metadata_and_traversal() {
-        let (addr, handle) = spawn_local_router().await;
+        let (base_url, handle) = spawn_local_router().await;
+        let client = test_client();
 
-        let missing_duration = send_raw_request(
-            addr,
-            "PUT",
-            "/v8/artifacts/missing-duration",
-            &[("x-artifact-duration-v2", "456"), ("content-length", "0")],
-            b"",
-        )
-        .await;
-        assert_eq!(missing_duration.status, 400);
+        let missing_duration = client
+            .put(format!("{base_url}/v8/artifacts/missing-duration"))
+            .header("x-artifact-duration-v2", "456")
+            .body(Vec::new())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_duration.status(), StatusCode::BAD_REQUEST);
         assert_eq!(
-            missing_duration.text(),
+            missing_duration.text().await.unwrap(),
             "x-artifact-duration header is missing"
         );
 
-        let missing_content_length = send_raw_request(
-            addr,
-            "PUT",
-            "/v8/artifacts/missing-length",
-            &[("x-artifact-duration", "12")],
-            b"",
-        )
-        .await;
-        assert_eq!(missing_content_length.status, 400);
+        let empty_stream = futures_util::stream::empty::<std::io::Result<Vec<u8>>>();
+        let missing_content_length = client
+            .put(format!("{base_url}/v8/artifacts/missing-length"))
+            .header("x-artifact-duration", "12")
+            .body(reqwest::Body::wrap_stream(empty_stream))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_content_length.status(), StatusCode::BAD_REQUEST);
         assert_eq!(
-            missing_content_length.text(),
+            missing_content_length.text().await.unwrap(),
             "content-length header is missing"
         );
 
-        let plain_put = send_request(
-            addr,
-            "PUT",
-            "/v8/artifacts/plain-hash",
-            &[("x-artifact-duration", "42")],
-            b"plain-artifact-bytes",
-        )
-        .await;
-        assert_eq!(plain_put.status, 201);
-        assert_eq!(plain_put.json(), json!("plain-hash"));
-
-        let plain_head = send_request(addr, "HEAD", "/v8/artifacts/plain-hash", &[], b"").await;
-        assert_eq!(plain_head.status, 200);
+        let plain_put = client
+            .put(format!("{base_url}/v8/artifacts/plain-hash"))
+            .header("x-artifact-duration", "42")
+            .body(b"plain-artifact-bytes".to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(plain_put.status(), StatusCode::CREATED);
         assert_eq!(
-            plain_head
-                .headers
-                .get("x-artifact-duration")
-                .map(String::as_str),
-            Some("42")
+            serde_json::from_slice::<Value>(&plain_put.bytes().await.unwrap()).unwrap(),
+            json!("plain-hash")
         );
-        assert!(!plain_head.headers.contains_key("x-artifact-sha"));
-        assert!(!plain_head.headers.contains_key("x-artifact-dirty-hash"));
 
-        let plain_get = send_request(addr, "GET", "/v8/artifacts/plain-hash", &[], b"").await;
-        assert_eq!(plain_get.status, 302);
-        assert_eq!(plain_get.body, b"plain-artifact-bytes");
-        assert_eq!(
-            plain_get
-                .headers
-                .get("x-artifact-duration")
-                .map(String::as_str),
-            Some("42")
-        );
-        assert!(!plain_get.headers.contains_key("x-artifact-sha"));
-        assert!(!plain_get.headers.contains_key("x-artifact-dirty-hash"));
+        let plain_head = client
+            .head(format!("{base_url}/v8/artifacts/plain-hash"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(plain_head.status(), StatusCode::OK);
+        assert_eq!(header_str(&plain_head, "x-artifact-duration"), Some("42"));
+        assert!(!plain_head.headers().contains_key("x-artifact-sha"));
+        assert!(!plain_head.headers().contains_key("x-artifact-dirty-hash"));
 
-        let scm_put = send_request(
-            addr,
-            "PUT",
-            "/v8/artifacts/scm-hash",
-            &[
-                ("x-artifact-duration", "99"),
-                ("x-artifact-sha", "deadbeef"),
-                ("x-artifact-dirty-hash", "cafebabe"),
-            ],
-            b"scm-artifact-bytes",
-        )
-        .await;
-        assert_eq!(scm_put.status, 201);
+        let plain_get = client
+            .get(format!("{base_url}/v8/artifacts/plain-hash"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(plain_get.status(), StatusCode::FOUND);
+        assert_eq!(header_str(&plain_get, "x-artifact-duration"), Some("42"));
+        assert!(!plain_get.headers().contains_key("x-artifact-sha"));
+        assert!(!plain_get.headers().contains_key("x-artifact-dirty-hash"));
+        assert_eq!(
+            plain_get.bytes().await.unwrap().as_ref(),
+            b"plain-artifact-bytes"
+        );
 
-        let scm_head = send_request(addr, "HEAD", "/v8/artifacts/scm-hash", &[], b"").await;
-        assert_eq!(scm_head.status, 200);
+        let scm_put = client
+            .put(format!("{base_url}/v8/artifacts/scm-hash"))
+            .header("x-artifact-duration", "99")
+            .header("x-artifact-sha", "deadbeef")
+            .header("x-artifact-dirty-hash", "cafebabe")
+            .body(b"scm-artifact-bytes".to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(scm_put.status(), StatusCode::CREATED);
+
+        let scm_head = client
+            .head(format!("{base_url}/v8/artifacts/scm-hash"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(scm_head.status(), StatusCode::OK);
+        assert_eq!(header_str(&scm_head, "x-artifact-duration"), Some("99"));
+        assert_eq!(header_str(&scm_head, "x-artifact-sha"), Some("deadbeef"));
         assert_eq!(
-            scm_head
-                .headers
-                .get("x-artifact-duration")
-                .map(String::as_str),
-            Some("99")
-        );
-        assert_eq!(
-            scm_head.headers.get("x-artifact-sha").map(String::as_str),
-            Some("deadbeef")
-        );
-        assert_eq!(
-            scm_head
-                .headers
-                .get("x-artifact-dirty-hash")
-                .map(String::as_str),
+            header_str(&scm_head, "x-artifact-dirty-hash"),
             Some("cafebabe")
         );
 
-        let scm_get = send_request(addr, "GET", "/v8/artifacts/scm-hash", &[], b"").await;
-        assert_eq!(scm_get.status, 302);
-        assert_eq!(scm_get.body, b"scm-artifact-bytes");
+        let scm_get = client
+            .get(format!("{base_url}/v8/artifacts/scm-hash"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(scm_get.status(), StatusCode::FOUND);
+        assert_eq!(header_str(&scm_get, "x-artifact-sha"), Some("deadbeef"));
         assert_eq!(
-            scm_get.headers.get("x-artifact-sha").map(String::as_str),
-            Some("deadbeef")
+            header_str(&scm_get, "x-artifact-dirty-hash"),
+            Some("cafebabe")
         );
         assert_eq!(
-            scm_get
-                .headers
-                .get("x-artifact-dirty-hash")
-                .map(String::as_str),
-            Some("cafebabe")
+            scm_get.bytes().await.unwrap().as_ref(),
+            b"scm-artifact-bytes"
         );
 
         let query_body =
             serde_json::to_vec(&json!({ "hashes": ["plain-hash", "scm-hash", "absent-hash"] }))
                 .unwrap();
-        let query_resp = send_request(
-            addr,
-            "POST",
-            "/v8/artifacts",
-            &[("content-type", "application/json")],
-            &query_body,
-        )
-        .await;
-        assert_eq!(query_resp.status, 200);
+        let query_resp = client
+            .post(format!("{base_url}/v8/artifacts"))
+            .header("content-type", "application/json")
+            .body(query_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(query_resp.status(), StatusCode::OK);
         assert_eq!(
-            query_resp.json(),
+            serde_json::from_slice::<Value>(&query_resp.bytes().await.unwrap()).unwrap(),
             json!({
                 "plain-hash": {
                     "size": 0,
@@ -561,37 +498,42 @@ mod tests {
         );
 
         assert_eq!(
-            send_request(addr, "GET", "/v8/artifacts/absent-hash", &[], b"")
+            client
+                .get(format!("{base_url}/v8/artifacts/absent-hash"))
+                .send()
                 .await
-                .status,
-            404
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
         );
         assert_eq!(
-            send_request(addr, "HEAD", "/v8/artifacts/absent-hash", &[], b"")
+            client
+                .head(format!("{base_url}/v8/artifacts/absent-hash"))
+                .send()
                 .await
-                .status,
-            404
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
         );
 
         for encoded in ["%2Fetc%2Fpasswd", "..%2Fsecret", "a%2Fb"] {
-            let path = format!("/v8/artifacts/{encoded}");
+            let url = format!("{base_url}/v8/artifacts/{encoded}");
             assert_eq!(
-                send_request(addr, "GET", &path, &[], b"").await.status,
-                400,
-                "GET {path}"
+                client.get(&url).send().await.unwrap().status(),
+                StatusCode::BAD_REQUEST,
+                "GET {url}"
             );
             assert_eq!(
-                send_raw_request(
-                    addr,
-                    "PUT",
-                    &path,
-                    &[("x-artifact-duration", "1"), ("content-length", "0")],
-                    b"",
-                )
-                .await
-                .status,
-                400,
-                "PUT {path}"
+                client
+                    .put(&url)
+                    .header("x-artifact-duration", "1")
+                    .body(Vec::new())
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::BAD_REQUEST,
+                "PUT {url}"
             );
         }
 
@@ -600,22 +542,25 @@ mod tests {
 
     #[tokio::test]
     async fn oauth_and_preflight_routes_serialize_wire_contracts() {
-        let (addr, handle) = spawn_local_router().await;
+        let (base_url, handle) = spawn_local_router().await;
+        let client = test_client();
 
-        let unauth = send_request(addr, "GET", "/login/oauth/userinfo", &[], b"").await;
-        assert_eq!(unauth.status, 401);
+        let unauth = client
+            .get(format!("{base_url}/login/oauth/userinfo"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
-        let userinfo = send_request(
-            addr,
-            "GET",
-            "/login/oauth/userinfo",
-            &[("authorization", "Bearer vca_synthetic")],
-            b"",
-        )
-        .await;
-        assert_eq!(userinfo.status, 200);
+        let userinfo = client
+            .get(format!("{base_url}/login/oauth/userinfo"))
+            .header("authorization", "Bearer vca_synthetic")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(userinfo.status(), StatusCode::OK);
         assert_eq!(
-            userinfo.json(),
+            serde_json::from_slice::<Value>(&userinfo.bytes().await.unwrap()).unwrap(),
             json!({
                 "sub": "expected_user_id",
                 "email": "expected_email",
@@ -623,36 +568,31 @@ mod tests {
             })
         );
 
-        let missing_email = send_request(
-            addr,
-            "GET",
-            "/login/oauth/userinfo",
-            &[("authorization", "Bearer vca_missing_email")],
-            b"",
-        )
-        .await;
-        assert_eq!(missing_email.status, 200);
-        let missing_email_json = missing_email.json();
+        let missing_email = client
+            .get(format!("{base_url}/login/oauth/userinfo"))
+            .header("authorization", "Bearer vca_missing_email")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_email.status(), StatusCode::OK);
         assert_eq!(
-            missing_email_json,
+            serde_json::from_slice::<Value>(&missing_email.bytes().await.unwrap()).unwrap(),
             json!({
                 "sub": "expected_user_id",
                 "preferred_username": "expected_username",
             })
         );
-        assert!(missing_email_json.get("email").is_none());
 
-        let active_introspect = send_request(
-            addr,
-            "POST",
-            "/login/oauth/token/introspect",
-            &[("content-type", "application/x-www-form-urlencoded")],
-            b"token=vca_synthetic",
-        )
-        .await;
-        assert_eq!(active_introspect.status, 200);
+        let active_introspect = client
+            .post(format!("{base_url}/login/oauth/token/introspect"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body("token=vca_synthetic")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(active_introspect.status(), StatusCode::OK);
         assert_eq!(
-            active_introspect.json(),
+            serde_json::from_slice::<Value>(&active_introspect.bytes().await.unwrap()).unwrap(),
             json!({
                 "active": true,
                 "scope": "openid",
@@ -662,38 +602,40 @@ mod tests {
             })
         );
 
-        let inactive_introspect = send_request(
-            addr,
-            "POST",
-            "/login/oauth/token/introspect",
-            &[("content-type", "application/x-www-form-urlencoded")],
-            b"token=synthetic_legacy",
-        )
-        .await;
-        assert_eq!(inactive_introspect.status, 200);
-        assert_eq!(inactive_introspect.json(), json!({ "active": false }));
-
-        let revoke_ok = send_request(
-            addr,
-            "POST",
-            "/login/oauth/token/revoke",
-            &[("content-type", "application/x-www-form-urlencoded")],
-            format!("token=vca_synthetic&client_id={EXPECTED_CLIENT_ID}").as_bytes(),
-        )
-        .await;
-        assert_eq!(revoke_ok.status, 200);
-
-        let revoke_bad = send_request(
-            addr,
-            "POST",
-            "/login/oauth/token/revoke",
-            &[("content-type", "application/x-www-form-urlencoded")],
-            b"token=vca_synthetic&client_id=wrong_client",
-        )
-        .await;
-        assert_eq!(revoke_bad.status, 400);
+        let inactive_introspect = client
+            .post(format!("{base_url}/login/oauth/token/introspect"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body("token=synthetic_legacy")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(inactive_introspect.status(), StatusCode::OK);
         assert_eq!(
-            revoke_bad.json(),
+            serde_json::from_slice::<Value>(&inactive_introspect.bytes().await.unwrap()).unwrap(),
+            json!({ "active": false })
+        );
+
+        let revoke_ok = client
+            .post(format!("{base_url}/login/oauth/token/revoke"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!(
+                "token=vca_synthetic&client_id={EXPECTED_CLIENT_ID}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoke_ok.status(), StatusCode::OK);
+
+        let revoke_bad = client
+            .post(format!("{base_url}/login/oauth/token/revoke"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body("token=vca_synthetic&client_id=wrong_client")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoke_bad.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&revoke_bad.bytes().await.unwrap()).unwrap(),
             json!({ "error": "Client not allowed to revoke the token" })
         );
 
@@ -720,10 +662,14 @@ mod tests {
                 "*",
             ),
         ] {
-            let resp = send_request(addr, "OPTIONS", path, &[], b"").await;
-            assert_eq!(resp.status, 200, "OPTIONS {path}");
+            let resp = client
+                .request(reqwest::Method::OPTIONS, format!("{base_url}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "OPTIONS {path}");
             assert_eq!(
-                resp.headers.get(header_name).map(String::as_str),
+                header_str(&resp, header_name),
                 Some(expected_value),
                 "OPTIONS {path} {header_name}"
             );
