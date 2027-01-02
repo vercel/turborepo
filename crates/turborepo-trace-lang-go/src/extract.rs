@@ -1289,17 +1289,32 @@ mod tests {
 
     #[test]
     fn a_call_that_changes_the_working_directory_is_a_record() {
-        let src = "package p\n\nimport \"os\"\n\nfunc TestMain(m *testing.M) \
-                   {\n\tos.Chdir(\"..\")\n\tos.Exit(m.Run())\n}\n";
-        let got: Vec<_> = refs_at(src, "/p/main_test.go")
-            .into_iter()
-            .filter(|r| r.kind == RefKind::FsRead)
-            .collect();
-        assert_eq!(got.len(), 1);
-        assert!(matches!(got[0].spec, Specifier::Unknown));
-        let u = got[0].uncertainty.as_ref().unwrap();
-        assert_eq!(u.kind, UncertaintyKind::CwdDependent);
-        assert_eq!(&*u.detail, CHDIR_DETAIL);
+        for (path, src) in [
+            (
+                "/p/main_test.go",
+                "package p\n\nimport \"os\"\n\nfunc TestMain(m *testing.M) \
+                 {\n\tos.Chdir(\"..\")\n\tos.Exit(m.Run())\n}\n",
+            ),
+            (
+                "/p/tchdir_test.go",
+                "package p\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) \
+                 {\n\tt.Chdir(\"../..\")\n}\n",
+            ),
+            (
+                "/p/init.go",
+                "package p\n\nimport \"os\"\n\nfunc init() {\n\t_ = os.Chdir(\"..\")\n}\n",
+            ),
+        ] {
+            let got: Vec<_> = refs_at(src, path)
+                .into_iter()
+                .filter(|r| r.kind == RefKind::FsRead)
+                .collect();
+            assert_eq!(got.len(), 1, "{path}");
+            assert!(matches!(got[0].spec, Specifier::Unknown), "{path}");
+            let u = got[0].uncertainty.as_ref().unwrap();
+            assert_eq!(u.kind, UncertaintyKind::CwdDependent, "{path}");
+            assert_eq!(&*u.detail, CHDIR_DETAIL, "{path}");
+        }
         let src = "package p\n\nfunc TestX(t *testing.T) {\n\tt.Chdir(t.TempDir())\n}\n";
         assert!(
             refs_at(src, "/p/x_test.go")
@@ -1366,6 +1381,8 @@ mod tests {
     #[test]
     fn constrained_files_are_conditional() {
         let r = refs("//go:build linux\n\npackage a\nimport \"x\"\n");
+        assert!(r[0].flags.contains(RefFlags::CONDITIONAL));
+        let r = refs("// +build linux,amd64\n\npackage a\nimport \"x\"\n");
         assert!(r[0].flags.contains(RefFlags::CONDITIONAL));
         let r = refs_at("package a\nimport \"x\"\n", "/p/a_windows_amd64.go");
         assert!(r[0].flags.contains(RefFlags::CONDITIONAL));

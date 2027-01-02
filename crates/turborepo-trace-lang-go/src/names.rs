@@ -1255,11 +1255,48 @@ func load(dir string) {
         ] {
             assert_eq!(strings(src.as_bytes()).parents, n, "{src}");
         }
+        assert_eq!(
+            climbing(
+                "package p\nvar a = filepath.Join(\"..\", \"..\", svc, \"..\", \"..\", \
+                 \"shared\", \"defaults.json\")\n"
+            ),
+            [own("shared/defaults.json", 4)]
+        );
+        assert_eq!(
+            climbing("package p\nvar a = \"../../../shared/app.\" + env + \".yaml\"\n"),
+            [own("shared/app.", 3)]
+        );
+        assert_eq!(
+            climbing("package p\nvar b = \"../../../schema\" + ext\n"),
+            [own("schema", 3)]
+        );
+        assert_eq!(
+            climbing(
+                "package p\nvar src = \"apps/web/src\"\nvar c = filepath.Join(src, \
+                 \"../settings.json\")\n"
+            ),
+            [own("apps/web/src", 0), own("settings.json", 1)]
+        );
+        let src = "package p\nconst root = \"../..\"\nvar a = filepath.Join(root, \
+                   \"../shared/case\") + \"_golden.json\"\n";
+        assert_eq!(
+            climbing(src),
+            [own("shared/case", 3), own("_golden.json", 0)]
+        );
+        assert!(names(src.as_bytes(), true).moves_base);
+        let fixtures = names(
+            b"package p\nconst Fixtures = \"../../../fixtures\"\n",
+            false,
+        );
+        assert_eq!(fixtures.ups, 3);
+        assert!(!fixtures.moves_base);
         for src in [
             "package p\nconst Root = \"../..\"\n",
             "package p\nvar r = filepath.Join(\"..\", \"..\")\n",
             "package p\nvar r, _ = filepath.Abs(\"../..\")\n",
             "package p\nfunc TestMain(m *testing.M) {\n\tos.Chdir(dir)\n}\n",
+            "package p\nfunc init() {\n\t_, file, _, _ := runtime.Caller(0)\n\t_ = \
+             os.Chdir(filepath.Join(filepath.Dir(file), \"..\"))\n}\n",
             "package p\nfunc root(d string) string {\n\tfor {\n\t\td = filepath.Dir(d)\n\t}\n}\n",
             "package p\nfunc root() string {\n\t_, file, _, _ := runtime.Caller(0)\n\treturn \
              filepath.Join(filepath.Dir(file), \"..\", \"..\")\n}\n",
@@ -1315,6 +1352,12 @@ var x = "fixtures/a.json"
             ),
             1
         );
+        let n = names(
+            b"package p\nfunc init() {\n\t_, file, _, _ := runtime.Caller(0)\n\t_ = \
+              os.Chdir(filepath.Join(filepath.Dir(file), \"..\"))\n}\n",
+            false,
+        );
+        assert!(n.chdir && n.moves_base);
         let n = names(
             b"package p\nfunc TestX(t *testing.T) {\n\tt.Chdir(dir)\n}\n",
             true,
