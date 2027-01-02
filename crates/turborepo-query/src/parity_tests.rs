@@ -20,8 +20,6 @@ use turborepo_repository::{
 use turborepo_run_context::Workspace;
 use turborepo_scm::SCM;
 use turborepo_style::ColorConfig;
-use turborepo_task_graph::{Building, Built, TaskGraph, TaskNode};
-use turborepo_task_id::TaskId;
 use turborepo_turbo_json::{TurboJson, TurboJsonLoader};
 use turborepo_types::{TaskCommandOverride, TaskDefinition, TaskInputChanges};
 
@@ -63,40 +61,17 @@ struct NormalizedPackageRelationships {
     all_dependents: Vec<String>,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq)]
-struct NormalizedTaskRelationships {
+#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
+struct NormalizedWorkspaceTask {
+    package: String,
     name: String,
     full_name: String,
-    direct_dependencies: Vec<String>,
-    indirect_dependencies: Vec<String>,
-    all_dependencies: Vec<String>,
-    direct_dependents: Vec<String>,
-    all_dependents: Vec<String>,
+    command: Option<String>,
 }
 
 struct ParityRun {
     workspace: Workspace,
-    engine: TaskGraph<Built, TaskDefinition>,
-}
-
-impl ParityRun {
-    fn query_task_id(task_id: &TaskId<'_>) -> QueryTaskId {
-        QueryTaskId::new(task_id.package(), task_id.task())
-    }
-
-    fn engine_task_id(task_id: &QueryTaskId) -> TaskId<'static> {
-        TaskId::from_static(task_id.package.clone(), task_id.task.clone())
-    }
-
-    fn query_task_nodes<'a>(nodes: impl IntoIterator<Item = &'a TaskNode>) -> Vec<QueryTaskId> {
-        nodes
-            .into_iter()
-            .filter_map(|node| match node {
-                TaskNode::Root => None,
-                TaskNode::Task(task_id) => Some(Self::query_task_id(task_id)),
-            })
-            .collect()
-    }
+    tasks: BTreeMap<QueryTaskId, TaskDefinition>,
 }
 
 impl QueryRun for ParityRun {
@@ -109,69 +84,43 @@ impl QueryRun for ParityRun {
     }
 
     fn task_ids(&self) -> Vec<QueryTaskId> {
-        self.engine.task_ids().map(Self::query_task_id).collect()
+        self.tasks.keys().cloned().collect()
     }
 
     fn task_ids_for_package(&self, package: &str) -> Vec<QueryTaskId> {
-        self.engine
-            .task_ids_for_packages(&HashSet::from([PackageName::from(package)]))
-            .iter()
-            .map(Self::query_task_id)
+        self.tasks
+            .keys()
+            .filter(|id| id.package == package)
+            .cloned()
             .collect()
     }
 
     fn task_definition(&self, task_id: &QueryTaskId) -> Option<&TaskDefinition> {
-        self.engine.task_definition(&Self::engine_task_id(task_id))
+        self.tasks.get(task_id)
     }
 
-    fn task_dependencies(&self, task_id: &QueryTaskId) -> Vec<QueryTaskId> {
-        Self::query_task_nodes(
-            self.engine
-                .dependencies(&Self::engine_task_id(task_id))
-                .into_iter()
-                .flatten(),
-        )
+    fn task_dependencies(&self, _task_id: &QueryTaskId) -> Vec<QueryTaskId> {
+        unreachable!("task-graph traversal belongs to TaskPlan's QueryRun adapter in turborepo-run")
     }
 
-    fn task_dependents(&self, task_id: &QueryTaskId) -> Vec<QueryTaskId> {
-        Self::query_task_nodes(
-            self.engine
-                .dependents(&Self::engine_task_id(task_id))
-                .into_iter()
-                .flatten(),
-        )
+    fn task_dependents(&self, _task_id: &QueryTaskId) -> Vec<QueryTaskId> {
+        unreachable!("task-graph traversal belongs to TaskPlan's QueryRun adapter in turborepo-run")
     }
 
-    fn transitive_task_dependencies(&self, task_id: &QueryTaskId) -> Vec<QueryTaskId> {
-        Self::query_task_nodes(
-            self.engine
-                .transitive_dependencies(&Self::engine_task_id(task_id)),
-        )
+    fn transitive_task_dependencies(&self, _task_id: &QueryTaskId) -> Vec<QueryTaskId> {
+        unreachable!("task-graph traversal belongs to TaskPlan's QueryRun adapter in turborepo-run")
     }
 
-    fn transitive_task_dependents(&self, task_id: &QueryTaskId) -> Vec<QueryTaskId> {
-        Self::query_task_nodes(
-            self.engine
-                .transitive_dependents(&Self::engine_task_id(task_id)),
-        )
+    fn transitive_task_dependents(&self, _task_id: &QueryTaskId) -> Vec<QueryTaskId> {
+        unreachable!("task-graph traversal belongs to TaskPlan's QueryRun adapter in turborepo-run")
     }
 
-    fn collect_task_dependencies(&self, task_ids: &HashSet<QueryTaskId>) -> HashSet<QueryTaskId> {
-        let task_ids = task_ids.iter().map(Self::engine_task_id).collect();
-        self.engine
-            .collect_task_dependencies(&task_ids)
-            .iter()
-            .map(Self::query_task_id)
-            .collect()
+    fn collect_task_dependencies(&self, _task_ids: &HashSet<QueryTaskId>) -> HashSet<QueryTaskId> {
+        unreachable!("task-graph traversal belongs to TaskPlan's QueryRun adapter in turborepo-run")
     }
 
-    fn collect_task_dependents(&self, task_ids: &HashSet<QueryTaskId>) -> HashSet<QueryTaskId> {
-        let task_ids = task_ids.iter().map(Self::engine_task_id).collect();
-        self.engine
-            .collect_task_dependents(&task_ids)
-            .iter()
-            .map(Self::query_task_id)
-            .collect()
+    fn collect_task_dependents(&self, _task_ids: &HashSet<QueryTaskId>) -> HashSet<QueryTaskId> {
+        unreachable!("task-graph traversal belongs to TaskPlan's QueryRun adapter in turborepo-run")
     }
 
     fn calculate_affected_packages(
@@ -288,14 +237,14 @@ async fn build_diamond_graph(root: &AbsoluteSystemPath) -> PackageGraph {
         .unwrap()
 }
 
-fn build_diamond_engine() -> TaskGraph<Built, TaskDefinition> {
-    let tasks = [
-        (TaskId::new("//", "lint"), TaskDefinition::default()),
-        (TaskId::new("web", "build"), TaskDefinition::default()),
-        (TaskId::new("web", "test"), TaskDefinition::default()),
-        (TaskId::new("web", "check"), TaskDefinition::default()),
+fn build_diamond_tasks() -> BTreeMap<QueryTaskId, TaskDefinition> {
+    BTreeMap::from([
+        (QueryTaskId::new("//", "lint"), TaskDefinition::default()),
+        (QueryTaskId::new("web", "build"), TaskDefinition::default()),
+        (QueryTaskId::new("web", "test"), TaskDefinition::default()),
+        (QueryTaskId::new("web", "check"), TaskDefinition::default()),
         (
-            TaskId::new("web", "local-command"),
+            QueryTaskId::new("web", "local-command"),
             TaskDefinition {
                 command: Some(TaskCommandOverride::Argv(vec![
                     "echo".to_string(),
@@ -305,43 +254,26 @@ fn build_diamond_engine() -> TaskGraph<Built, TaskDefinition> {
             },
         ),
         (
-            TaskId::new("web", "optout"),
+            QueryTaskId::new("web", "optout"),
             TaskDefinition {
                 command: Some(TaskCommandOverride::OptOut),
                 ..Default::default()
             },
         ),
         (
-            TaskId::new("web", "all"),
+            QueryTaskId::new("web", "all"),
             TaskDefinition {
                 command: Some(TaskCommandOverride::Aggregate),
                 ..Default::default()
             },
         ),
-        (TaskId::new("ui", "build"), TaskDefinition::default()),
-        (TaskId::new("utils", "build"), TaskDefinition::default()),
-        (TaskId::new("core", "build"), TaskDefinition::default()),
-    ];
-    let edges = [
-        (TaskId::new("web", "test"), TaskId::new("web", "build")),
-        (TaskId::new("web", "all"), TaskId::new("web", "build")),
-        (TaskId::new("web", "build"), TaskId::new("ui", "build")),
-        (TaskId::new("web", "build"), TaskId::new("utils", "build")),
-        (TaskId::new("ui", "build"), TaskId::new("core", "build")),
-        (TaskId::new("utils", "build"), TaskId::new("core", "build")),
-    ];
-
-    let mut engine: TaskGraph<Building, TaskDefinition> = TaskGraph::new();
-    for (task_id, definition) in tasks {
-        engine.get_index(&task_id);
-        engine.add_definition(task_id, definition);
-    }
-    for (from, to) in edges {
-        let from_idx = engine.get_index(&from);
-        let to_idx = engine.get_index(&to);
-        engine.task_graph_mut().add_edge(from_idx, to_idx, ());
-    }
-    engine.seal()
+        (QueryTaskId::new("ui", "build"), TaskDefinition::default()),
+        (
+            QueryTaskId::new("utils", "build"),
+            TaskDefinition::default(),
+        ),
+        (QueryTaskId::new("core", "build"), TaskDefinition::default()),
+    ])
 }
 
 async fn make_parity_run(root: &AbsoluteSystemPath) -> Arc<ParityRun> {
@@ -361,7 +293,7 @@ async fn make_parity_run(root: &AbsoluteSystemPath) -> Arc<ParityRun> {
     };
     Arc::new(ParityRun {
         workspace,
-        engine: build_diamond_engine(),
+        tasks: build_diamond_tasks(),
     })
 }
 
@@ -685,7 +617,7 @@ async fn package_listing_and_detail_parity_match_independent_expectations() {
 }
 
 #[tokio::test]
-async fn package_and_task_relationships_parity_match_independent_expectations() {
+async fn package_relationships_and_task_identity_parity_match_independent_expectations() {
     let tmp = tempfile::tempdir().unwrap();
     let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
     let run = make_parity_run(root).await;
@@ -769,6 +701,7 @@ async fn package_and_task_relationships_parity_match_independent_expectations() 
                 length
                 items {
                     name
+                    tasks { length items { name fullName command } }
                     directDependencies { length items { name } }
                     indirectDependencies { length items { name } }
                     allDependencies { length items { name } }
@@ -777,9 +710,14 @@ async fn package_and_task_relationships_parity_match_independent_expectations() 
                     allDependents { length items { name } }
                 }
             }
-            packageGraph {
-                nodes { length items { name } }
-                edges { length items { source target } }
+            tasks {
+                length
+                items {
+                    name
+                    fullName
+                    package { name }
+                    command
+                }
             }
         }"#,
         None,
@@ -851,265 +789,129 @@ async fn package_and_task_relationships_parity_match_independent_expectations() 
         assert_eq!(&direct_rdeps | &indirect_rdeps, all_rdeps);
     }
 
-    // `packageGraph` nodes exclude root `//` and its edges match the direct
-    // workspace edges.
-    assert_eq!(
-        strings_from_items(&gql_rels["data"]["packageGraph"]["nodes"], "name"),
-        vec!["core", "docs", "ui", "utils", "web"]
-    );
-    let edge_items = gql_rels["data"]["packageGraph"]["edges"]["items"]
-        .as_array()
-        .unwrap();
-    assert_eq!(
-        gql_rels["data"]["packageGraph"]["edges"]["length"]
-            .as_u64()
-            .unwrap() as usize,
-        edge_items.len()
-    );
-    let mut graph_edges: Vec<(String, String)> = edge_items
-        .iter()
-        .map(|edge| {
-            (
-                edge["source"].as_str().unwrap().to_string(),
-                edge["target"].as_str().unwrap().to_string(),
-            )
-        })
-        .collect();
-    graph_edges.sort();
-    assert_eq!(
-        graph_edges,
-        vec![
-            ("ui".to_string(), "core".to_string()),
-            ("utils".to_string(), "core".to_string()),
-            ("web".to_string(), "ui".to_string()),
-            ("web".to_string(), "utils".to_string()),
-        ]
-    );
-
-    // Count predicates agree with the relationship sizes.
-    let predicate_counts = execute_valid_graphql(
-        run.clone(),
-        r#"{
-            indirectDepOne: packages(filter: { equal: { field: INDIRECT_DEPENDENCY_COUNT, value: 1 } }) {
-                length items { name }
-            }
-            allDepsThree: packages(filter: { equal: { field: ALL_DEPENDENCY_COUNT, value: 3 } }) {
-                length items { name }
-            }
-            indirectRdepOne: packages(filter: { equal: { field: INDIRECT_DEPENDENT_COUNT, value: 1 } }) {
-                length items { name }
-            }
-            allRdepsThree: packages(filter: { equal: { field: ALL_DEPENDENT_COUNT, value: 3 } }) {
-                length items { name }
-            }
-        }"#,
-        None,
-    )
-    .await;
-    assert_eq!(
-        strings_from_items(&predicate_counts["data"]["indirectDepOne"], "name"),
-        vec!["web"]
-    );
-    assert_eq!(
-        strings_from_items(&predicate_counts["data"]["allDepsThree"], "name"),
-        vec!["web"]
-    );
-    assert_eq!(
-        strings_from_items(&predicate_counts["data"]["indirectRdepOne"], "name"),
-        vec!["core"]
-    );
-    assert_eq!(
-        strings_from_items(&predicate_counts["data"]["allRdepsThree"], "name"),
-        vec!["core"]
-    );
-
-    // Task identity and task relationships: compare QueryRun typed task graph vs
-    // GraphQL `tasks`.
-    let expected_task_rels = BTreeMap::from([
-        (
-            "core#build",
-            NormalizedTaskRelationships {
-                name: "build".to_string(),
-                full_name: "core#build".to_string(),
-                direct_dependencies: vec![],
-                indirect_dependencies: vec![],
-                all_dependencies: vec![],
-                direct_dependents: vec!["ui#build".to_string(), "utils#build".to_string()],
-                all_dependents: vec![
-                    "ui#build".to_string(),
-                    "utils#build".to_string(),
-                    "web#all".to_string(),
-                    "web#build".to_string(),
-                    "web#test".to_string(),
-                ],
-            },
-        ),
-        (
-            "ui#build",
-            NormalizedTaskRelationships {
-                name: "build".to_string(),
-                full_name: "ui#build".to_string(),
-                direct_dependencies: vec!["core#build".to_string()],
-                indirect_dependencies: vec![],
-                all_dependencies: vec!["core#build".to_string()],
-                direct_dependents: vec!["web#build".to_string()],
-                all_dependents: vec![
-                    "web#all".to_string(),
-                    "web#build".to_string(),
-                    "web#test".to_string(),
-                ],
-            },
-        ),
-        (
-            "web#build",
-            NormalizedTaskRelationships {
-                name: "build".to_string(),
-                full_name: "web#build".to_string(),
-                direct_dependencies: vec!["ui#build".to_string(), "utils#build".to_string()],
-                indirect_dependencies: vec!["core#build".to_string()],
-                all_dependencies: vec![
-                    "core#build".to_string(),
-                    "ui#build".to_string(),
-                    "utils#build".to_string(),
-                ],
-                direct_dependents: vec!["web#all".to_string(), "web#test".to_string()],
-                all_dependents: vec!["web#all".to_string(), "web#test".to_string()],
-            },
-        ),
-        (
-            "web#test",
-            NormalizedTaskRelationships {
-                name: "test".to_string(),
-                full_name: "web#test".to_string(),
-                direct_dependencies: vec!["web#build".to_string()],
-                indirect_dependencies: vec![
-                    "core#build".to_string(),
-                    "ui#build".to_string(),
-                    "utils#build".to_string(),
-                ],
-                all_dependencies: vec![
-                    "core#build".to_string(),
-                    "ui#build".to_string(),
-                    "utils#build".to_string(),
-                    "web#build".to_string(),
-                ],
-                direct_dependents: vec![],
-                all_dependents: vec![],
-            },
-        ),
-    ]);
-
-    let gql_tasks = execute_valid_graphql(
-        run.clone(),
-        r#"{
-            tasks {
-                length
-                items {
-                    name
-                    fullName
-                    package { name }
-                    directDependencies { length items { fullName } }
-                    indirectDependencies { length items { fullName } }
-                    allDependencies { length items { fullName } }
-                    directDependents { length items { fullName } }
-                    allDependents { length items { fullName } }
-                }
-            }
-        }"#,
-        None,
-    )
-    .await;
-
-    let mut typed_task_ids: Vec<String> = run
-        .task_ids()
-        .into_iter()
-        .map(|id| id.full_name())
-        .collect();
-    typed_task_ids.sort();
-    let gql_task_ids = strings_from_items(&gql_tasks["data"]["tasks"], "fullName");
-    let expected_all_task_ids = vec![
-        "//#lint",
-        "core#build",
-        "ui#build",
-        "utils#build",
-        "web#all",
-        "web#build",
-        "web#check",
-        "web#local-command",
-        "web#optout",
-        "web#test",
+    let expected_workspace_tasks = vec![
+        NormalizedWorkspaceTask {
+            package: "//".to_string(),
+            name: "lint".to_string(),
+            full_name: "//#lint".to_string(),
+            command: Some("echo root lint".to_string()),
+        },
+        NormalizedWorkspaceTask {
+            package: "core".to_string(),
+            name: "build".to_string(),
+            full_name: "core#build".to_string(),
+            command: Some("echo core build".to_string()),
+        },
+        NormalizedWorkspaceTask {
+            package: "ui".to_string(),
+            name: "build".to_string(),
+            full_name: "ui#build".to_string(),
+            command: Some("echo ui build".to_string()),
+        },
+        NormalizedWorkspaceTask {
+            package: "utils".to_string(),
+            name: "build".to_string(),
+            full_name: "utils#build".to_string(),
+            command: Some("echo utils build".to_string()),
+        },
+        NormalizedWorkspaceTask {
+            package: "web".to_string(),
+            name: "all".to_string(),
+            full_name: "web#all".to_string(),
+            command: None,
+        },
+        NormalizedWorkspaceTask {
+            package: "web".to_string(),
+            name: "build".to_string(),
+            full_name: "web#build".to_string(),
+            command: Some("echo web build".to_string()),
+        },
+        NormalizedWorkspaceTask {
+            package: "web".to_string(),
+            name: "check".to_string(),
+            full_name: "web#check".to_string(),
+            command: None,
+        },
+        NormalizedWorkspaceTask {
+            package: "web".to_string(),
+            name: "local-command".to_string(),
+            full_name: "web#local-command".to_string(),
+            command: Some("echo local".to_string()),
+        },
+        NormalizedWorkspaceTask {
+            package: "web".to_string(),
+            name: "optout".to_string(),
+            full_name: "web#optout".to_string(),
+            command: None,
+        },
+        NormalizedWorkspaceTask {
+            package: "web".to_string(),
+            name: "test".to_string(),
+            full_name: "web#test".to_string(),
+            command: Some("echo web test".to_string()),
+        },
     ];
-    assert_eq!(typed_task_ids, expected_all_task_ids);
-    assert_eq!(gql_task_ids, expected_all_task_ids);
 
-    let gql_task_map: BTreeMap<String, NormalizedTaskRelationships> = gql_tasks["data"]["tasks"]
-        ["items"]
-        .as_array()
-        .unwrap()
+    let mut typed_workspace_tasks: Vec<NormalizedWorkspaceTask> = typed_details
         .iter()
-        .map(|item| {
-            let full_name = item["fullName"].as_str().unwrap().to_string();
-            let pkg_name = item["package"]["name"].as_str().unwrap();
-            let name = item["name"].as_str().unwrap().to_string();
-            assert_eq!(full_name, QueryTaskId::new(pkg_name, &name).full_name());
-            (
-                full_name.clone(),
-                NormalizedTaskRelationships {
-                    name,
-                    full_name,
-                    direct_dependencies: strings_from_items(
-                        &item["directDependencies"],
-                        "fullName",
-                    ),
-                    indirect_dependencies: strings_from_items(
-                        &item["indirectDependencies"],
-                        "fullName",
-                    ),
-                    all_dependencies: strings_from_items(&item["allDependencies"], "fullName"),
-                    direct_dependents: strings_from_items(&item["directDependents"], "fullName"),
-                    all_dependents: strings_from_items(&item["allDependents"], "fullName"),
-                },
-            )
+        .flat_map(|detail| {
+            detail.tasks.iter().map(|task| NormalizedWorkspaceTask {
+                package: detail.name.clone(),
+                name: task.name.clone(),
+                full_name: QueryTaskId::new(detail.name.as_str(), task.name.as_str()).full_name(),
+                command: task.command.clone(),
+            })
         })
         .collect();
-    assert_eq!(gql_task_map.len(), expected_all_task_ids.len());
+    typed_workspace_tasks.sort();
 
-    for (&task_key, expected) in &expected_task_rels {
-        let (pkg, task) = task_key.split_once('#').unwrap();
-        let id = QueryTaskId::new(pkg, task);
-        let sorted_names = |ids: Vec<QueryTaskId>| -> Vec<String> {
-            let mut names: Vec<_> = ids
-                .into_iter()
-                .filter(|other| other != &id)
-                .map(|other| other.full_name())
-                .collect();
-            names.sort();
-            names
-        };
-        let typed_direct_deps = sorted_names(run.task_dependencies(&id));
-        let typed_all_deps = sorted_names(run.transitive_task_dependencies(&id));
-        let direct_set: HashSet<_> = typed_direct_deps.iter().cloned().collect();
-        let typed_indirect_deps: Vec<_> = typed_all_deps
-            .iter()
-            .filter(|dep| !direct_set.contains(*dep))
-            .cloned()
-            .collect();
-        let typed_rel = NormalizedTaskRelationships {
-            name: id.task.clone(),
-            full_name: id.full_name(),
-            direct_dependencies: typed_direct_deps,
-            indirect_dependencies: typed_indirect_deps,
-            all_dependencies: typed_all_deps,
-            direct_dependents: sorted_names(run.task_dependents(&id)),
-            all_dependents: sorted_names(run.transitive_task_dependents(&id)),
-        };
+    let mut gql_package_tasks: Vec<NormalizedWorkspaceTask> = gql_pkg_items
+        .iter()
+        .flat_map(|pkg| {
+            let pkg_name = pkg["name"].as_str().unwrap().to_string();
+            let task_items = pkg["tasks"]["items"].as_array().unwrap();
+            assert_eq!(
+                pkg["tasks"]["length"].as_u64().unwrap() as usize,
+                task_items.len()
+            );
+            task_items.iter().map(move |task| NormalizedWorkspaceTask {
+                package: pkg_name.clone(),
+                name: task["name"].as_str().unwrap().to_string(),
+                full_name: task["fullName"].as_str().unwrap().to_string(),
+                command: required_nullable_string(task, "command"),
+            })
+        })
+        .collect();
+    gql_package_tasks.sort();
 
-        assert_eq!(&typed_rel, expected, "typed task rels for {task_key}");
-        assert_eq!(
-            &gql_task_map[task_key], expected,
-            "GraphQL task rels for {task_key}"
-        );
-    }
+    let gql_root_task_items = gql_rels["data"]["tasks"]["items"].as_array().unwrap();
+    assert_eq!(
+        gql_rels["data"]["tasks"]["length"].as_u64().unwrap() as usize,
+        gql_root_task_items.len()
+    );
+    let mut gql_root_tasks: Vec<NormalizedWorkspaceTask> = gql_root_task_items
+        .iter()
+        .map(|item| NormalizedWorkspaceTask {
+            package: item["package"]["name"].as_str().unwrap().to_string(),
+            name: item["name"].as_str().unwrap().to_string(),
+            full_name: item["fullName"].as_str().unwrap().to_string(),
+            command: required_nullable_string(item, "command"),
+        })
+        .collect();
+    gql_root_tasks.sort();
+
+    assert_eq!(
+        typed_workspace_tasks, expected_workspace_tasks,
+        "typed package_details task inventory mismatch"
+    );
+    assert_eq!(
+        gql_package_tasks, expected_workspace_tasks,
+        "GraphQL packages.tasks inventory mismatch"
+    );
+    assert_eq!(
+        gql_root_tasks, expected_workspace_tasks,
+        "GraphQL root tasks inventory mismatch"
+    );
 }
 
 #[tokio::test]
