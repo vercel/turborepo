@@ -42,8 +42,60 @@ pub(super) enum ChildCommand {
     Resize(PtySize),
 }
 
+pub(crate) trait LifecycleHandle: Send + 'static {
+    fn pid(&self) -> Option<u32>;
+    fn interrupt_process_scope(&mut self);
+    fn interrupt_scope_survivors(&mut self);
+    fn is_scope_drained(&self) -> bool;
+    fn kill_process_scope(&self);
+    fn wait(&mut self) -> impl std::future::Future<Output = io::Result<Option<i32>>> + Send;
+    fn kill(&mut self) -> impl std::future::Future<Output = io::Result<()>> + Send;
+}
+
+impl LifecycleHandle for ChildHandle {
+    fn pid(&self) -> Option<u32> {
+        ChildHandle::pid(self)
+    }
+
+    fn interrupt_process_scope(&mut self) {
+        ChildHandle::interrupt_process_scope(self);
+    }
+
+    fn interrupt_scope_survivors(&mut self) {
+        ChildHandle::interrupt_scope_survivors(self);
+    }
+
+    fn is_scope_drained(&self) -> bool {
+        ChildHandle::is_scope_drained(self)
+    }
+
+    fn kill_process_scope(&self) {
+        ChildHandle::kill_process_scope(self);
+    }
+
+    fn wait(&mut self) -> impl std::future::Future<Output = io::Result<Option<i32>>> + Send {
+        ChildHandle::wait(self)
+    }
+
+    fn kill(&mut self) -> impl std::future::Future<Output = io::Result<()>> + Send {
+        ChildHandle::kill(self)
+    }
+}
+
+pub(crate) trait PtyResizer: Send + 'static {
+    fn resize(&self, size: PtySize) -> Result<(), String>;
+}
+
+impl PtyResizer for Box<dyn PtyController + Send> {
+    fn resize(&self, size: PtySize) -> Result<(), String> {
+        self.as_ref()
+            .resize(size.into())
+            .map_err(|err| err.to_string())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum WaitOutcome {
+pub(crate) enum WaitOutcome {
     Exited(Option<i32>),
     Failed,
 }
@@ -274,12 +326,12 @@ pub(super) fn should_cleanup_process_scope_after_exit(status: Option<ChildExit>)
     status == Some(ChildExit::Finished(Some(0)))
 }
 
-pub(super) async fn run_child_lifecycle(
+pub(super) async fn run_child_lifecycle<H: LifecycleHandle, R: PtyResizer>(
     default_shutdown: ShutdownStyle,
     mut command_rx: mpsc::UnboundedReceiver<ChildCommand>,
     exit_tx: watch::Sender<Option<ChildExit>>,
-    mut child: ChildHandle,
-    controller: Option<Box<dyn PtyController + Send>>,
+    mut child: H,
+    controller: Option<R>,
 ) {
     let pid = child.pid();
     debug!("waiting for task: {pid:?}");
@@ -334,7 +386,7 @@ pub(super) async fn run_child_lifecycle(
             ChildAction::None => {}
             ChildAction::ResizePty(size) => {
                 if let Some(controller) = controller.as_ref()
-                    && let Err(err) = controller.resize(size.into())
+                    && let Err(err) = controller.resize(size)
                 {
                     debug!("failed to resize PTY for task {pid:?}: {err}");
                 }

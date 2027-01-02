@@ -617,9 +617,27 @@ mod tests {
     #[test]
     fn managed_dispatch_preserves_compatible_peers_and_never_downloads_or_substitutes_pins() {
         use std::os::unix::fs::PermissionsExt;
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum ManagedDispatchFixture {
+            AbsentPin,
+            DamagedPin,
+            IncompatiblePeer,
+            CompatiblePeer,
+            MutatedRootDuringSelection,
+        }
+
+        const CASES: [ManagedDispatchFixture; 5] = [
+            ManagedDispatchFixture::AbsentPin,
+            ManagedDispatchFixture::DamagedPin,
+            ManagedDispatchFixture::IncompatiblePeer,
+            ManagedDispatchFixture::CompatiblePeer,
+            ManagedDispatchFixture::MutatedRootDuringSelection,
+        ];
+
         let config_dirs = turborepo_dirs::ConfigDirs::default();
         let ui = ColorConfig::new(true);
-        for case in 0..5 {
+        for case in CASES {
             let tmp = tempfile::tempdir().unwrap();
             let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
             root.join_component("package.json").create_with_contents(
@@ -635,14 +653,18 @@ mod tests {
             let binary =
                 package.join_components(&["bin", turborepo_build_info::TurboState::binary_name()]);
             let marker = root.join_component("peer-ran");
-            if case != 0 {
+            if case != ManagedDispatchFixture::AbsentPin {
                 std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
                 package
                     .join_component("package.json")
                     .create_with_contents(br#"{"version":"2.0.0"}"#)
                     .unwrap();
-                if case != 1 {
-                    let schemas = if case == 3 || case == 4 { "[0]" } else { "[]" };
+                if case != ManagedDispatchFixture::DamagedPin {
+                    let schemas = match case {
+                        ManagedDispatchFixture::CompatiblePeer
+                        | ManagedDispatchFixture::MutatedRootDuringSelection => "[0]",
+                        _ => "[]",
+                    };
                     let script = format!(
                         "#!/bin/sh\nif [ \"$1\" = '--__internal-managed-run-capabilities' ]; \
                          then\n  printf '%s\\n' \
@@ -669,7 +691,9 @@ mod tests {
                  _: ColorConfig|
                  -> Result<Option<Requirement>, std::io::Error> {
                     requirement_calls.set(requirement_calls.get() + 1);
-                    let current = if case == 4 && requirement_calls.get() > 1 {
+                    let current = if case == ManagedDispatchFixture::MutatedRootDuringSelection
+                        && requirement_calls.get() > 1
+                    {
                         None
                     } else {
                         Some(Requirement::new(0, ["node"]))
@@ -684,7 +708,7 @@ mod tests {
                 managed_run_requirement,
             );
             match case {
-                0 => {
+                ManagedDispatchFixture::AbsentPin => {
                     let Ok(Plan::RunHere {
                         repo_state: Some(state),
                         ..
@@ -694,12 +718,14 @@ mod tests {
                     };
                     assert_eq!(state.root, root);
                 }
-                1 => assert!(matches!(
+                ManagedDispatchFixture::DamagedPin => assert!(matches!(
                     result,
                     Err(PlanError::Shim(Error::LocalTurboPath(_)))
                 )),
-                2 => assert!(matches!(result, Err(PlanError::Shim(Error::ManagedRun(_))))),
-                3 => {
+                ManagedDispatchFixture::IncompatiblePeer => {
+                    assert!(matches!(result, Err(PlanError::Shim(Error::ManagedRun(_)))))
+                }
+                ManagedDispatchFixture::CompatiblePeer => {
                     let Ok(Plan::HandOff {
                         mut command, kind, ..
                     }) = result
@@ -716,7 +742,7 @@ mod tests {
                     let status = command.status().unwrap();
                     assert_eq!(status.code(), Some(17));
                 }
-                _ => {
+                ManagedDispatchFixture::MutatedRootDuringSelection => {
                     assert!(matches!(
                         result,
                         Err(PlanError::Shim(Error::LocalTurboPath(ref message)))
@@ -725,7 +751,10 @@ mod tests {
                     assert_eq!(requirement_calls.get(), 2);
                 }
             }
-            assert_eq!(marker.exists(), case == 3);
+            assert_eq!(
+                marker.exists(),
+                case == ManagedDispatchFixture::CompatiblePeer
+            );
         }
     }
 

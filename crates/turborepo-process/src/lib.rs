@@ -14,6 +14,8 @@
 
 mod child;
 mod command;
+#[cfg(test)]
+mod event_ordering_tests;
 #[cfg(windows)]
 mod job_object;
 #[cfg(any(windows, test))]
@@ -347,6 +349,34 @@ impl ProcessManager {
 }
 
 impl ProcessManager {
+    fn spawn_with<F>(
+        &self,
+        label: &str,
+        task_id: TaskId<'static>,
+        spawn_child: F,
+    ) -> Option<io::Result<child::Child>>
+    where
+        F: FnOnce(Option<PtySize>) -> io::Result<child::Child>,
+    {
+        trace!("acquiring lock for spawning {label}");
+        let mut lock = self.lock_state();
+        trace!("acquired lock for spawning {label}");
+        if lock.lifecycle.on_spawn() == SpawnDecision::RejectClosing {
+            debug!("process manager closing");
+            return None;
+        }
+        let pty_size = self.use_pty.then(|| lock.pty_size()).flatten();
+        let child = spawn_child(pty_size);
+        if let Ok(child) = &child {
+            lock.children
+                .entry(task_id)
+                .or_default()
+                .push(child.clone());
+        }
+        trace!("releasing lock for spawning {label}");
+        Some(child)
+    }
+
     /// Spawn a new child process to run the given command.
     ///
     /// The handle of the child can be either waited or stopped by the caller,
@@ -367,39 +397,26 @@ impl ProcessManager {
         let label = tracing::enabled!(tracing::Level::TRACE)
             .then(|| command.label())
             .unwrap_or_default();
-        trace!("acquiring lock for spawning {label}");
-        let mut lock = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        trace!("acquired lock for spawning {label}");
-        if lock.lifecycle.on_spawn() == SpawnDecision::RejectClosing {
-            debug!("process manager closing");
-            return None;
-        }
-        let pty_size = self.use_pty.then(|| lock.pty_size()).flatten();
-        #[cfg(unix)]
-        let child = child::Child::spawn_with_termios(
-            command,
-            child::ShutdownStyle::Graceful(Some(stop_timeout)),
-            pty_size,
-            self.pty_termios,
-        );
-        #[cfg(not(unix))]
-        let child = child::Child::spawn_with_wrapper(
-            command,
-            child::ShutdownStyle::Graceful(Some(stop_timeout)),
-            pty_size,
-            self.wrapper_ctrl_c,
-        );
-        if let Ok(child) = &child {
-            lock.children
-                .entry(task_id)
-                .or_default()
-                .push(child.clone());
-        }
-        trace!("releasing lock for spawning {label}");
-        Some(child)
+        self.spawn_with(&label, task_id, |pty_size| {
+            #[cfg(unix)]
+            {
+                child::Child::spawn_with_termios(
+                    command,
+                    child::ShutdownStyle::Graceful(Some(stop_timeout)),
+                    pty_size,
+                    self.pty_termios,
+                )
+            }
+            #[cfg(not(unix))]
+            {
+                child::Child::spawn_with_wrapper(
+                    command,
+                    child::ShutdownStyle::Graceful(Some(stop_timeout)),
+                    pty_size,
+                    self.wrapper_ctrl_c,
+                )
+            }
+        })
     }
 
     /// Stop the process manager, closing all child processes. On posix systems
@@ -599,7 +616,7 @@ impl Default for PtySize {
 
 #[cfg(test)]
 mod test {
-    use std::{fs, time::Instant};
+    use std::fs;
 
     use futures::{StreamExt, stream::FuturesUnordered};
     use test_case::test_case;
@@ -708,126 +725,6 @@ mod test {
         }
     }
 
-    mod manager_lifecycle_proptest {
-        use proptest::prelude::*;
-
-        use super::*;
-
-        #[derive(Debug, Clone, Copy)]
-        enum ManagerOp {
-            Spawn,
-            StopTasks,
-            SetPtySize(u16, u16),
-            Close(CloseMode),
-        }
-
-        fn close_mode_strategy() -> impl Strategy<Value = CloseMode> {
-            prop_oneof![
-                Just(CloseMode::Stop),
-                Just(CloseMode::Shutdown(None)),
-                Just(CloseMode::Shutdown(Some(Duration::from_millis(500)))),
-                Just(CloseMode::Kill),
-                Just(CloseMode::Wait),
-            ]
-        }
-
-        fn op_strategy() -> impl Strategy<Value = ManagerOp> {
-            prop_oneof![
-                Just(ManagerOp::Spawn),
-                Just(ManagerOp::StopTasks),
-                (1u16..=4u16, 1u16..=4u16).prop_map(|(r, c)| ManagerOp::SetPtySize(r, c)),
-                close_mode_strategy().prop_map(ManagerOp::Close),
-            ]
-        }
-
-        proptest! {
-            #![proptest_config(ProptestConfig::with_cases(256))]
-
-            #[test]
-            fn manager_lifecycle_histories_preserve_closing_monotonicity_and_close_escalation(
-                use_pty in any::<bool>(),
-                ops in prop::collection::vec(op_strategy(), 1..30),
-            ) {
-                let mut lifecycle = ManagerLifecycle::Open;
-                let mut recorded_size: Option<PtySize> = None;
-                let mut oracle_closing = false;
-
-                for op in ops {
-                    match op {
-                        ManagerOp::Spawn => {
-                            let decision = lifecycle.on_spawn();
-                            if oracle_closing {
-                                prop_assert_eq!(decision, SpawnDecision::RejectClosing);
-                            } else {
-                                prop_assert_eq!(decision, SpawnDecision::Allow);
-                            }
-                        }
-                        ManagerOp::StopTasks => {
-                            let decision = lifecycle.on_stop_tasks();
-                            if oracle_closing {
-                                prop_assert_eq!(decision, StopTasksDecision::IgnoreClosing);
-                            } else {
-                                prop_assert_eq!(decision, StopTasksDecision::RemoveAndStop);
-                            }
-                        }
-                        ManagerOp::SetPtySize(rows, cols) => {
-                            let next_size = PtySize::new(rows, cols);
-                            let changed = recorded_size != Some(next_size);
-                            let decision = lifecycle.on_pty_resize(use_pty, changed);
-                            if !changed {
-                                prop_assert_eq!(decision, PtyResizeDecision::Unchanged);
-                            } else {
-                                recorded_size = Some(next_size);
-                                if use_pty && !oracle_closing {
-                                    prop_assert_eq!(
-                                        decision,
-                                        PtyResizeDecision::RecordAndNotifyRunning
-                                    );
-                                } else {
-                                    prop_assert_eq!(decision, PtyResizeDecision::RecordOnly);
-                                }
-                            }
-                        }
-                        ManagerOp::Close(mode) => {
-                            let transition = lifecycle.on_close(mode);
-                            lifecycle = transition.next;
-                            oracle_closing = true;
-                            prop_assert_eq!(lifecycle, ManagerLifecycle::Closing);
-                            prop_assert!(lifecycle.is_closing());
-                            prop_assert!(transition.mark_children_closing);
-                            match mode {
-                                CloseMode::Stop => {
-                                    prop_assert_eq!(
-                                        transition.child_action,
-                                        ChildCloseAction::StopDefault
-                                    );
-                                }
-                                CloseMode::Shutdown(timeout) => {
-                                    prop_assert_eq!(
-                                        transition.child_action,
-                                        ChildCloseAction::Shutdown(timeout)
-                                    );
-                                }
-                                CloseMode::Kill => {
-                                    prop_assert_eq!(
-                                        transition.child_action,
-                                        ChildCloseAction::Kill
-                                    );
-                                }
-                                CloseMode::Wait => {
-                                    prop_assert_eq!(
-                                        transition.child_action,
-                                        ChildCloseAction::Wait
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     #[tokio::test]
     async fn test_basic() {
         let manager = ProcessManager::new(false, false);
@@ -877,31 +774,6 @@ mod test {
         assert!(manager.running_task_ids().is_empty());
     }
 
-    #[tokio::test]
-    async fn test_message_after_stop() {
-        let manager = ProcessManager::new(false, false);
-        let mut child = manager
-            .spawn(
-                get_script_command("hello_world.js"),
-                Duration::from_secs(2),
-                test_task_id(),
-            )
-            .unwrap()
-            .unwrap();
-
-        let exit = child.wait().await;
-        assert_eq!(exit, Some(ChildExit::Finished(Some(0))));
-        assert!(manager.running_task_ids().is_empty());
-
-        manager.stop().await;
-
-        let kill_code = child.kill().await;
-        assert_eq!(kill_code, Some(ChildExit::Finished(Some(0))));
-
-        let code = child.wait().await;
-        assert_eq!(code, Some(ChildExit::Finished(Some(0))));
-    }
-
     #[test_case("stop", "sleep_5_interruptable.js", STOPPED_EXIT)]
     #[test_case("wait", "hello_world.js", Some(ChildExit::Finished(Some(0))))]
     #[tokio::test]
@@ -936,35 +808,6 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_wait_multiple_tasks() {
-        let manager = ProcessManager::new(false, false);
-
-        let mut out = Vec::new();
-        let mut child = manager
-            .spawn(get_command(), Duration::from_secs(1), test_task_id())
-            .unwrap()
-            .unwrap();
-
-        let start_time = Instant::now();
-
-        let (exit, _, _) = join! {
-            child.wait_with_piped_outputs(&mut out),
-            manager.wait(),
-            manager.stop(),
-        };
-
-        assert_eq!(exit.unwrap(), STOPPED_EXIT);
-        assert_eq!(
-            out, b"",
-            "child process was stopped before any output was written"
-        );
-
-        let finish_time = Instant::now();
-
-        assert!((finish_time - start_time).lt(&Duration::from_secs(2)));
-    }
-
-    #[tokio::test]
     async fn test_stop_tasks_selective() {
         let manager = ProcessManager::new(false, false);
         let task_id_1 = TaskId::new("pkg-a", "build").into_owned();
@@ -988,26 +831,6 @@ mod test {
 
         assert_eq!(child2.wait().await, STOPPED_EXIT);
         assert!(child2.is_closing());
-    }
-
-    #[tokio::test]
-    async fn test_stop_tasks_during_close() {
-        let manager = ProcessManager::new(false, false);
-        let task_id = TaskId::new("pkg-a", "build").into_owned();
-
-        let mut child = manager
-            .spawn(get_command(), Duration::from_secs(2), task_id.clone())
-            .unwrap()
-            .unwrap();
-
-        let task_ids = [task_id];
-        let (_, _) = join! {
-            manager.stop(),
-            manager.stop_tasks(&task_ids),
-        };
-
-        assert_eq!(child.wait().await, STOPPED_EXIT);
-        assert!(child.is_closing());
     }
 
     #[cfg(unix)]
