@@ -431,9 +431,14 @@ mod tests {
 
     #[test]
     fn loose_mode_drops_pass_through_env_from_the_hash_and_the_task_env() {
+        assert_eq!(EnvMode::default(), EnvMode::Strict);
+
         let root_engines = root_engines();
         let pass_through_env = ["SECRET".to_string()];
+        let empty_pass_through: [String; 0] = [];
         let loose = global_inputs(EnvMode::Loose, Some(&pass_through_env), &root_engines);
+        let loose_empty = global_inputs(EnvMode::Loose, Some(&empty_pass_through), &root_engines);
+        let loose_none = global_inputs(EnvMode::Loose, None, &root_engines);
         assert_eq!(loose.pass_through_env, None);
 
         let env_at_execution_start =
@@ -447,11 +452,18 @@ mod tests {
         );
         assert_eq!(
             loose.calculate_global_hashes(),
-            global_inputs(EnvMode::Loose, None, &root_engines).calculate_global_hashes(),
+            loose_none.calculate_global_hashes(),
             "a loose run hashes the same whether or not globalPassThroughEnv is declared"
+        );
+        assert_eq!(
+            loose_empty.calculate_global_hashes(),
+            loose_none.calculate_global_hashes(),
+            "an empty globalPassThroughEnv hashes the same as omitting it in loose mode"
         );
 
         let strict = global_inputs(EnvMode::Strict, Some(&pass_through_env), &root_engines);
+        let strict_empty = global_inputs(EnvMode::Strict, Some(&empty_pass_through), &root_engines);
+        let strict_none = global_inputs(EnvMode::Strict, None, &root_engines);
         assert_eq!(
             strict.pass_through_env.as_deref(),
             Some(&pass_through_env[..])
@@ -464,9 +476,14 @@ mod tests {
             Some(&"1".to_string()),
             "strict mode passes SECRET through to tasks"
         );
+        assert_eq!(
+            strict_empty.calculate_global_hashes(),
+            strict_none.calculate_global_hashes(),
+            "an empty globalPassThroughEnv hashes the same as omitting it in strict mode"
+        );
         assert_ne!(
             strict.calculate_global_hashes(),
-            global_inputs(EnvMode::Strict, None, &root_engines).calculate_global_hashes(),
+            strict_none.calculate_global_hashes(),
             "a strict run hashes the declared pass-throughs"
         );
     }

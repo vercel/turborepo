@@ -29,6 +29,7 @@ mod bump_timeout_layer;
 mod client;
 mod connector;
 mod default_timeout_layer;
+mod duration;
 pub mod endpoint;
 mod lifecycle;
 mod package_changes_watcher;
@@ -38,6 +39,7 @@ use std::path::PathBuf;
 
 pub use client::{DaemonClient, DaemonError};
 pub use connector::{DaemonConnector, DaemonConnectorError};
+pub use duration::{format_duration, parse_duration};
 pub use lifecycle::{
     DaemonLifecycleCommand, DaemonLifecycleOutput, DaemonStatus, clean_daemon, clean_daemon_files,
     daemon_log_filename, follow_daemon_logs, run_lifecycle_command, serve,

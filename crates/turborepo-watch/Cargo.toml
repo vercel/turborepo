@@ -42,6 +42,7 @@ turborepo-tracing = { workspace = true }
 turborepo-tui = { workspace = true }
 
 [dev-dependencies]
+proptest = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

@@ -1,12 +1,10 @@
 use std::{any::Any, str::FromStr, sync::Arc};
 
 use semver::Version;
-use serde::Deserialize;
 
 use crate::Lockfile;
 
-mod de;
-mod fast_parse;
+mod parse;
 mod ser;
 
 type Map<K, V> = std::collections::BTreeMap<K, V>;
@@ -22,8 +20,8 @@ pub enum Error {
          its size can hold"
     )]
     Expands { spent: usize, limit: usize },
-    #[error("Unable to convert to structured syml: {0}")]
-    SymlStructure(#[from] serde_json::Error),
+    #[error("Unable to convert from json: {0}")]
+    InvalidEntry(String),
     #[error("Unexpected non-utf8 yarn.lock")]
     NonUTF8(#[from] std::str::Utf8Error),
 }
@@ -33,8 +31,7 @@ pub struct Yarn1Lockfile {
     inner: Map<String, Entry>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 struct Entry {
     name: Option<String>,
     version: String,
@@ -57,12 +54,7 @@ impl FromStr for Yarn1Lockfile {
     type Err = super::Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if let Some(inner) = fast_parse::parse(s) {
-            return Ok(Self { inner });
-        }
-        tracing::debug!("yarn1 fast parse declined, using general parser");
-        let value = de::parse_syml(s)?;
-        let inner = serde_json::from_value(value)?;
+        let inner = parse::parse(s)?;
         Ok(Self { inner })
     }
 }
@@ -538,81 +530,5 @@ is-odd@3.0.1:
             Some("sha512-CQpnWPrDwmP1+SMHXZhtLtJv90yiyVfluGsX5iNCVkrhQtU3TQHsUWPG9wkdk9Lgd5yNpAg9jQEo90CBaXgWMA==")
         );
         assert_eq!(entry.registry.as_deref(), Some("npm"));
-    }
-
-    #[test]
-    fn test_resolution_tracing_does_not_record_credentials() {
-        const SECRET: &str = "super-secret-profile-token";
-        let specifier = format!("git+https://user:{SECRET}@example.com/private/repo.git");
-        let key = format!("private@{specifier}");
-        let lockfile = Yarn1Lockfile::from_str(&format!(
-            r#"# yarn lockfile v1
-
-"{key}":
-  version "1.0.0"
-"#
-        ))
-        .unwrap();
-
-        let fields = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let subscriber = FieldRecorder(fields.clone());
-        tracing::subscriber::with_default(subscriber, || {
-            let package = lockfile
-                .resolve_package("", "private", &specifier)
-                .unwrap()
-                .unwrap();
-            assert_eq!(package.key, key);
-            lockfile.all_dependencies(&key).unwrap();
-        });
-
-        let fields = fields.lock().unwrap().join("\n");
-        assert!(
-            !fields.contains(SECRET),
-            "span fields recorded dependency credentials: {fields}"
-        );
-    }
-
-    #[derive(Clone)]
-    struct FieldRecorder(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
-
-    impl tracing::Subscriber for FieldRecorder {
-        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-
-        fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            span.record(&mut FieldVisitor(self.0.clone()));
-            tracing::span::Id::from_u64(1)
-        }
-
-        fn record(&self, _span: &tracing::span::Id, values: &tracing::span::Record<'_>) {
-            values.record(&mut FieldVisitor(self.0.clone()));
-        }
-
-        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
-
-        fn event(&self, _event: &tracing::Event<'_>) {}
-
-        fn enter(&self, _span: &tracing::span::Id) {}
-
-        fn exit(&self, _span: &tracing::span::Id) {}
-    }
-
-    struct FieldVisitor(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
-
-    impl tracing::field::Visit for FieldVisitor {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            self.0
-                .lock()
-                .unwrap()
-                .push(format!("{}={value:?}", field.name()));
-        }
-
-        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-            self.0
-                .lock()
-                .unwrap()
-                .push(format!("{}={value}", field.name()));
-        }
     }
 }

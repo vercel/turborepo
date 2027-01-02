@@ -214,25 +214,22 @@ impl ManagedEnvironment for ManagedRun {
 }
 
 pub fn discovery_probes_tools(flags: &FutureFlags) -> bool {
-    flags.experimental_setup
-        && (flags.experimental_cargo_workspaces
-            || flags.experimental_python_workspaces
-            || flags.experimental_go_workspaces)
+    let eligible = crate::setup::root::SourceEligibility::from_flags(*flags);
+    eligible.cargo() || eligible.python() || eligible.go()
 }
 
 /// Effective ecosystem capture policy: the workspace flag is on and the root
 /// `setup.tools` policy manages the toolchain's tools.
 pub fn ecosystems(flags: &FutureFlags, policy: &SetupPolicy) -> Ecosystems {
     use turborepo_repository::toolchain::ToolchainId;
+    let eligible = crate::setup::root::SourceEligibility::from_flags(*flags);
     let managed = |enabled: bool, id: ToolchainId| {
-        flags.experimental_setup
-            && enabled
-            && policy.toolchain(&id).tools.unwrap_or(ToolPolicy::Managed) == ToolPolicy::Managed
+        enabled && policy.toolchain(&id).tools.unwrap_or(ToolPolicy::Managed) == ToolPolicy::Managed
     };
     Ecosystems {
-        rust: managed(flags.experimental_cargo_workspaces, ToolchainId::RUST),
-        python: managed(flags.experimental_python_workspaces, ToolchainId::PYTHON),
-        go: managed(flags.experimental_go_workspaces, ToolchainId::GO),
+        rust: managed(eligible.cargo(), ToolchainId::RUST),
+        python: managed(eligible.python(), ToolchainId::PYTHON),
+        go: managed(eligible.go(), ToolchainId::GO),
     }
 }
 
@@ -449,11 +446,7 @@ pub fn context() -> Result<ExecutionContext, ManagedError> {
             cpu.insert(name.into());
         }
     }
-    use sysinfo::SystemExt;
-    let system = sysinfo::System::new();
-    let release = system
-        .kernel_version()
-        .ok_or(ManagedError::KernelUnavailable)?;
+    let release = kernel_version().ok_or(ManagedError::KernelUnavailable)?;
     ExecutionContext::new(
         turborepo_platform::Platform::current(),
         libc,
@@ -465,6 +458,49 @@ pub fn context() -> Result<ExecutionContext, ManagedError> {
         cpu,
     )
     .map_err(|error| ManagedError::Execution(Box::new(error)))
+}
+
+#[cfg(unix)]
+fn kernel_version() -> Option<String> {
+    let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
+    if unsafe { libc::uname(&mut uts) } != 0 {
+        return None;
+    }
+    // SAFETY: `uname` NUL-terminates `release`.
+    let release = unsafe { std::ffi::CStr::from_ptr(uts.release.as_ptr()) };
+    release.to_str().ok().map(str::to_owned)
+}
+
+#[cfg(windows)]
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn RtlGetVersion(info: *mut OsVersionInfoW) -> i32;
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct OsVersionInfoW {
+    size: u32,
+    major: u32,
+    minor: u32,
+    build: u32,
+    platform_id: u32,
+    csd_version: [u16; 128],
+}
+
+#[cfg(windows)]
+fn kernel_version() -> Option<String> {
+    let mut info = unsafe { std::mem::zeroed::<OsVersionInfoW>() };
+    info.size = std::mem::size_of::<OsVersionInfoW>() as u32;
+    let status = unsafe { RtlGetVersion(&mut info) };
+    // `sysinfo::SystemExt::kernel_version` reported only the Windows build
+    // number. Keep the execution target stable across this dependency drop.
+    (status >= 0).then(|| info.build.to_string())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn kernel_version() -> Option<String> {
+    None
 }
 
 /// The host's C library, not the one turbo was built against: released Linux

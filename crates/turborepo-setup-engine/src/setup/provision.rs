@@ -687,7 +687,7 @@ pub enum LockAction {
 pub fn run(
     discovery: &super::root::Discovery,
     snapshot: Snapshot,
-    request: &super::SetupRequest,
+    request: super::LockedProvisionRequest,
     host_config: &HostToolConfig,
     transports: Option<Transports>,
     catalog: &dyn super::CatalogResolver,
@@ -695,15 +695,12 @@ pub fn run(
     lock_status: &dyn Fn(Option<&str>),
     _session: &turborepo_setup::SetupSession,
 ) -> Result<ToolReport, Error> {
-    let (force, offline) = (request.force, request.offline);
+    let force = request.force();
+    let offline = request.is_offline();
+    let frozen = request.is_frozen();
+    let write_resolution = request.write_resolution();
     let mut lock_written = None;
     let mut replaced: Option<std::collections::BTreeMap<String, String>> = None;
-    let resolution_mode = if request.update_lock {
-        turborepo_setup::lock::reconcile::Mode::Refresh
-    } else {
-        turborepo_setup::lock::reconcile::Mode::Local
-    };
-    let write = request.lock == super::LockMode::Write && !force && !offline;
     let root = discovery.snapshot_root()?.as_std_path();
     let host = platform()?;
     if offline {
@@ -713,29 +710,32 @@ pub fn run(
         if !lock.matches_native(snapshot.declarations())? || !snapshot.matches_additional(lock) {
             return Err(Error::Unsupported(Unsupported::OfflineDeclarationsChanged));
         }
-    } else if request.lock == super::LockMode::Frozen {
+    } else if frozen {
         super::lock_diagnostics::frozen(&snapshot)?;
     }
-    if write {
+    if write_resolution.is_some() {
         resolvable(&snapshot)?;
     }
-    let lock_action = if !write {
-        None
-    } else if let Some(lock) = snapshot.previous_lock() {
-        if resolution_mode == turborepo_setup::lock::reconcile::Mode::Refresh
-            && lock.tools().iter().any(|(id, tool)| !supported(id, tool))
-        {
-            return Err(Error::Unsupported(Unsupported::ManagedToolsCohort));
+    let lock_action = match write_resolution {
+        None => None,
+        Some(resolution) => {
+            if let Some(lock) = snapshot.previous_lock() {
+                if resolution == super::CatalogResolution::Refresh
+                    && lock.tools().iter().any(|(id, tool)| !supported(id, tool))
+                {
+                    return Err(Error::Unsupported(Unsupported::ManagedToolsCohort));
+                }
+                let matching = resolution == super::CatalogResolution::Local
+                    && lock.matches_native(snapshot.declarations())?
+                    && snapshot.matches_additional(lock);
+                if matching {
+                    plans(&snapshot, lock)?;
+                }
+                (!matching).then_some(LockAction::Update)
+            } else {
+                Some(LockAction::Create)
+            }
         }
-        let matching = resolution_mode == turborepo_setup::lock::reconcile::Mode::Local
-            && lock.matches_native(snapshot.declarations())?
-            && snapshot.matches_additional(lock);
-        if matching {
-            plans(&snapshot, lock)?;
-        }
-        (!matching).then_some(LockAction::Update)
-    } else {
-        Some(LockAction::Create)
     };
     let tool_store = transports.as_ref().and_then(Transports::tool_store);
     let open_trust = || -> Result<super::trust::TrustStore, Error> {
@@ -753,8 +753,12 @@ pub fn run(
     let mut trust = None;
     let mut transports = transports;
     let mut resolved = Vec::new();
-    let snapshot = if write {
+    let snapshot = if let Some(catalog_resolution) = write_resolution {
         use turborepo_setup::lock::{WriteOutcome, reconcile};
+        let resolution_mode = match catalog_resolution {
+            super::CatalogResolution::Refresh => reconcile::Mode::Refresh,
+            super::CatalogResolution::Local => reconcile::Mode::Local,
+        };
         let trust = trust.insert(open_trust()?);
         let check = || {
             trust.preflight().map_err(|source| {
@@ -770,8 +774,8 @@ pub fn run(
         let policy = preflight()?;
         let fixture = transports.as_mut().and_then(Transports::catalog);
         let (snapshot, tools) = match fixture {
-            Some(fixture) => fixture.resolve(snapshot, request, &policy, lock_status)?,
-            None => catalog.resolve(snapshot, request, &policy, lock_status)?,
+            Some(fixture) => fixture.resolve(snapshot, catalog_resolution, &policy, lock_status)?,
+            None => catalog.resolve(snapshot, catalog_resolution, &policy, lock_status)?,
         };
         resolved = tools;
         let sources = transports
@@ -825,9 +829,7 @@ pub fn run(
         transports = Some(sources);
         published
     } else {
-        if request.lock == super::LockMode::Frozen
-            && let Some(lock) = snapshot.previous_lock()
-        {
+        if frozen && let Some(lock) = snapshot.previous_lock() {
             let drift = snapshot.additional_drift(lock);
             if !drift.is_empty() {
                 return Err(Error::AdditionalToolDrift(drift));
@@ -1103,3 +1105,11 @@ pub fn run(
     report.resolved = resolved;
     Ok(report)
 }
+
+#[cfg(all(
+    test,
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))
+))]
+#[path = "provision_tests.rs"]
+mod tests;

@@ -121,7 +121,7 @@ fn report(rows: Vec<ToolRow>) -> ToolReport {
 pub(super) fn run(
     discovery: &Discovery,
     sources: turborepo_setup::lock::Snapshot,
-    request: &super::SetupRequest,
+    request: super::OfflineProvisionRequest,
     host_config: &HostToolConfig,
     transports: Option<provision::Transports>,
     preflight: impl Fn() -> Result<ToolDownloadPolicy, SetupError>,
@@ -133,7 +133,7 @@ pub(super) fn run(
         host_config,
         transports.as_ref(),
         &preflight,
-        request.force,
+        request.force(),
     )? {
         return Ok(report(rows));
     }
@@ -169,7 +169,7 @@ pub(super) fn run(
     provision::run(
         discovery,
         sources,
-        request,
+        request.into(),
         host_config,
         transports,
         &super::catalog::Resolver,

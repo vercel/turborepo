@@ -15,7 +15,7 @@ use turborepo_setup::{
 use turborepo_tool_install::{Export, LaunchProgram, UserStore};
 
 use super::{
-    Error, LockMode, SetupRequest, Unsupported, check,
+    CatalogResolution, Error, PlanMode, PlanRequest, Unsupported, check,
     dependencies::Dependencies,
     output::{LeftOut, ResolvedTool},
     provision,
@@ -24,14 +24,12 @@ use super::{
 
 /// A missing lock, local declaration drift or `--update-lock` proposes the
 /// candidate setup would publish. `--force` only reinstalls locked selections.
-/// A missing lock, local declaration drift or `--update-lock` proposes the
-/// candidate setup would publish. `--force` only reinstalls locked selections.
 #[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub fn report(
     discovery: &Discovery,
     sources: Snapshot,
-    request: &SetupRequest,
+    request: PlanRequest,
     dependencies: &Dependencies,
     transports: Option<provision::Transports>,
     catalog: &dyn super::CatalogResolver,
@@ -57,7 +55,7 @@ pub fn report(
 pub fn report_with_host(
     discovery: &Discovery,
     sources: Snapshot,
-    request: &SetupRequest,
+    request: PlanRequest,
     host_config: &HostToolConfig,
     dependencies: &Dependencies,
     transports: Option<provision::Transports>,
@@ -66,33 +64,44 @@ pub fn report_with_host(
     status: &dyn Fn(Option<&str>),
     _session: &turborepo_setup::SetupSession,
 ) -> Result<String, Error> {
-    let proposed = request.update_lock
-        || match sources.previous_lock() {
-            None => true,
-            Some(lock) => {
-                request.lock == LockMode::Write
-                    && (!lock.matches_native(sources.declarations())?
-                        || !sources.matches_additional(lock))
+    let propose_mode = match request.mode() {
+        PlanMode::Force => None,
+        PlanMode::Refresh => Some(reconcile::Mode::Refresh),
+        PlanMode::Frozen => sources
+            .previous_lock()
+            .is_none()
+            .then_some(reconcile::Mode::Frozen),
+        PlanMode::Local => match sources.previous_lock() {
+            None => Some(reconcile::Mode::Local),
+            Some(lock)
+                if !lock.matches_native(sources.declarations())?
+                    || !sources.matches_additional(lock) =>
+            {
+                Some(reconcile::Mode::Local)
             }
-        };
-    if request.force || !proposed {
+            Some(_) => None,
+        },
+    };
+    let Some(reconcile_mode) = propose_mode else {
         let tool_store = transports
             .as_ref()
             .and_then(provision::Transports::tool_store);
         return inspect_with(
             discovery,
             sources,
-            request.force,
+            request.mode() == PlanMode::Force,
             host_config,
             dependencies,
             tool_store.as_deref(),
             preflight,
         );
-    }
+    };
     propose(
         discovery,
         sources,
-        request,
+        reconcile_mode,
+        request.offline(),
+        request.catalog_resolution(),
         host_config,
         dependencies,
         transports,
@@ -252,7 +261,9 @@ fn inspect_with(
 fn propose(
     discovery: &Discovery,
     sources: Snapshot,
-    request: &SetupRequest,
+    mode: reconcile::Mode,
+    offline: bool,
+    catalog_resolution: Option<CatalogResolution>,
     host_config: &HostToolConfig,
     dependencies: &Dependencies,
     mut transports: Option<provision::Transports>,
@@ -273,10 +284,12 @@ fn propose(
     };
     check()?;
     let policy = preflight()?;
-    let fixture = transports.as_mut().and_then(provision::Transports::catalog);
-    let (sources, catalog) = match fixture {
-        Some(fixture) => fixture.resolve(sources, request, &policy, status)?,
-        None => catalog.resolve(sources, request, &policy, status)?,
+    let (sources, catalog) = match catalog_resolution {
+        Some(resolution) => match transports.as_mut().and_then(provision::Transports::catalog) {
+            Some(fixture) => fixture.resolve(sources, resolution, &policy, status)?,
+            None => catalog.resolve(sources, resolution, &policy, status)?,
+        },
+        None => (sources, Vec::new()),
     };
     let upstream = transports.map(Ok).unwrap_or_else(|| {
         provision::Transports::official(&policy, discovery.policy().mirrors())
@@ -286,15 +299,10 @@ fn propose(
         .build()
         .map_err(|source| crate::setup::Error::Io(turbopath::IoError::new("propose", source)))?;
     let store = super::trust::user_store(tool_store.as_deref(), root)?;
-    let mode = match request.lock {
-        LockMode::Frozen => reconcile::Mode::Frozen,
-        _ if request.update_lock => reconcile::Mode::Refresh,
-        _ => reconcile::Mode::Local,
-    };
     let outcome = reconcile::propose(
         &sources,
         mode,
-        request.offline,
+        offline,
         |resolution| {
             provision::resolve(
                 &runtime,
@@ -542,3 +550,11 @@ fn recheck(
     sources.ensure_current()?;
     provision::storage(discovery.snapshot_root()?.as_std_path())
 }
+
+#[cfg(all(
+    test,
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))
+))]
+#[path = "plan_tests.rs"]
+mod tests;

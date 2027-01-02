@@ -53,7 +53,9 @@ use turborepo_trace_core::{
 };
 
 pub mod cfg;
+mod equivalent;
 pub mod extract;
+pub mod functions;
 pub mod lexer;
 pub mod manifest;
 pub mod names;
@@ -132,7 +134,7 @@ pub const ASSET_RULES: AssetRules = AssetRules {
     ..AssetRules::new(BOUNDARY)
 };
 
-const FACTS_VERSION: u32 = 13;
+const FACTS_VERSION: u32 = 23;
 
 /// Rust-specific options (cargo's flags). Including items and dependencies for
 /// every target is the shared [`TraceOptions::all_targets`] (`--all-targets`).

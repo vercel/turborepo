@@ -1,14 +1,21 @@
 mod command;
 mod exec;
+#[cfg(test)]
+mod history_tests;
 mod recursive_invocation;
 mod runner;
+mod state;
 
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
     error::Error as StdError,
     fmt,
-    sync::{Arc, Mutex},
+    future::Future,
+    num::NonZeroUsize,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
 };
 
 use convert_case::{Case, Casing};
@@ -18,12 +25,13 @@ use globwalk::{MatchPath, Matcher, PatternSet};
 use itertools::Itertools;
 use miette::{Diagnostic, NamedSource, SourceSpan};
 pub use recursive_invocation::command_invokes_turbo;
+use runner::StartedTask;
 pub use runner::TaskRunner;
-use tokio::{sync::Semaphore, task::JoinError};
+use state::{DispatchOutcome, ScheduleAction, ScheduleState, ScheduledTask, WaitFor};
+use tokio::{sync::mpsc, task::JoinError};
 use tracing::{Instrument, debug};
 use turbopath::{AnchoredSystemPath, AnchoredSystemPathBuf};
 use turborepo_env::{EnvironmentVariableMap, platform::PlatformEnv};
-use turborepo_graph_utils::Walker;
 use turborepo_log::{
     RunEventSender,
     grouping::{GroupingLayer, GroupingMode},
@@ -40,7 +48,7 @@ use turborepo_run_summary::{
 use turborepo_scm::OidHash;
 use turborepo_setup_engine::ManagedError;
 use turborepo_spanned::TURBO_SITE;
-use turborepo_task_graph::{TaskError, TaskNode};
+use turborepo_task_graph::TaskError;
 use turborepo_task_hash::{
     DependencyOutputHashes, Error as TaskHashError, GlobalHashes, HashConfig, HashPlan,
     PackageInputsHashes, PrecomputedTask, TaskHashTracker, TaskHasher,
@@ -54,34 +62,98 @@ use turborepo_types::{
 
 use crate::{
     ExecConfig, ExecOutcome, InternalError as TaskInternalError, SuccessOutcome, TaskGraph,
-    TaskHook, TaskOutcome,
+    TaskHook, TaskOutcome, TaskOutcomeResult,
 };
 
 pub(crate) type TaskJoinHandle = tokio::task::JoinHandle<Result<TaskOutcome, TaskInternalError>>;
 
-type TaskSignalCallback = Box<dyn FnOnce(Result<(), StopExecution>) + Send>;
+type TaskHandleResult = Result<Result<TaskOutcome, TaskInternalError>, JoinError>;
+
+struct TaskFuture {
+    task: ScheduledTask,
+    handle: TaskJoinHandle,
+}
+
+impl Future for TaskFuture {
+    type Output = (ScheduledTask, TaskHandleResult);
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.handle)
+            .poll(cx)
+            .map(|result| (self.task, result))
+    }
+}
+
+type TaskSignalCallback = Box<dyn FnOnce(TaskReport) + Send>;
+
+/// What a dispatched task told the scheduler when it released its slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TaskReport {
+    /// The executor reported the task's stop result.
+    Reported(Result<(), StopExecution>),
+    /// The task was dropped before it reported; the schedule continues as it
+    /// did for a dropped result sender.
+    Unreported,
+}
 
 pub(crate) struct TaskSignal {
     on_finish: Option<TaskSignalCallback>,
 }
 
 impl TaskSignal {
-    pub(crate) fn new(on_finish: impl FnOnce(Result<(), StopExecution>) + Send + 'static) -> Self {
+    pub(crate) fn new(on_finish: impl FnOnce(TaskReport) + Send + 'static) -> Self {
         Self {
             on_finish: Some(Box::new(on_finish)),
         }
     }
 
     pub(crate) fn finish(&mut self, result: Result<(), StopExecution>) {
+        self.report(TaskReport::Reported(result));
+    }
+
+    fn report(&mut self, report: TaskReport) {
         if let Some(on_finish) = self.on_finish.take() {
-            on_finish(result);
+            on_finish(report);
         }
     }
 }
 
 impl Drop for TaskSignal {
     fn drop(&mut self) {
-        self.finish(Ok(()));
+        self.report(TaskReport::Unreported);
+    }
+}
+
+#[cfg(test)]
+mod task_signal_tests {
+    use turborepo_types::StopExecution;
+
+    use super::{TaskReport, TaskSignal};
+
+    #[tokio::test]
+    async fn finished_signal_reports_once_and_drops_quietly() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut signal = TaskSignal::new(move |report| {
+            tx.send(report).ok();
+        });
+        signal.finish(Err(StopExecution::DependentTasks));
+        drop(signal);
+
+        assert_eq!(
+            rx.await.unwrap(),
+            TaskReport::Reported(Err(StopExecution::DependentTasks))
+        );
+    }
+
+    #[tokio::test]
+    async fn unreported_signal_reports_unreported_on_drop() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let signal = TaskSignal::new(move |report| {
+            tx.send(report).ok();
+        });
+        drop(signal);
+
+        assert_eq!(rx.await.unwrap(), TaskReport::Unreported);
     }
 }
 
@@ -174,8 +246,8 @@ pub enum Error {
          rejected it before execution"
     )]
     CyclicTaskGraph,
-    #[error("Error while executing engine: Semaphore closed before all tasks finished")]
-    Semaphore,
+    #[error("Error while executing engine: Concurrency must be at least 1")]
+    InvalidConcurrency,
     #[error(transparent)]
     TaskHash(#[from] TaskHashError),
     #[error(transparent)]
@@ -441,6 +513,7 @@ impl<'a> Scheduler<'a> {
             .compute_hashes(&self.hash_plan, &engine, telemetry)?;
 
         let concurrency = self.exec.concurrency as usize;
+        let capacity = NonZeroUsize::new(concurrency).ok_or(Error::InvalidConcurrency)?;
         let factory = ExecContextFactory::new(self, self.manager.clone(), &engine)?;
 
         if !self.runner.is_dry() {
@@ -462,104 +535,110 @@ impl<'a> Scheduler<'a> {
             );
         }
 
-        if petgraph::algo::is_cyclic_directed(engine.task_graph()) {
-            return Err(Error::CyclicTaskGraph);
-        }
-
-        let (walker, mut ready_nodes) = Walker::new(engine.task_graph()).walk();
-        let walker = Arc::new(Mutex::new(walker));
-        let semaphore = Arc::new(Semaphore::new(concurrency));
-        let mut tasks: FuturesUnordered<TaskJoinHandle> = FuturesUnordered::new();
+        let mut state = ScheduleState::new(engine.task_graph(), capacity)?;
+        let (report_tx, mut report_rx) = mpsc::unbounded_channel();
+        let mut tasks: FuturesUnordered<TaskFuture> = FuturesUnordered::new();
 
         let mut dispatch_error: Option<Error> = None;
+        let mut outcomes = Vec::new();
+        let mut internal_errors = Vec::new();
 
         loop {
-            let node = ready_nodes
-                .recv()
-                .instrument(tracing::info_span!("visit_recv_wait"))
-                .await;
-            let Some((node_id, done)) = node else {
-                break;
-            };
+            if !self.runner.is_dry() && self.manager.is_closing() {
+                state.cancel();
+            }
 
-            let task_id = match engine.task_graph().node_weight(node_id) {
-                Some(TaskNode::Task(task_id)) => task_id.clone(),
-                _ => {
-                    if done.send(true).is_err() {
-                        debug!(
-                            "Graph walker done callback receiver was closed before done signal \
-                             could be sent"
-                        );
-                    }
-                    continue;
-                }
-            };
-
-            let permit = match semaphore.clone().acquire_owned().await {
-                Ok(permit) => permit,
-                Err(_) => {
-                    dispatch_error = Some(Error::Semaphore);
-                    break;
-                }
-            };
-            let walker_for_node = walker.clone();
-            let signal = TaskSignal::new(move |result| {
-                let continue_walking_subgraph = match result {
-                    Err(StopExecution::AllTasks) => {
-                        if walker_for_node
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .cancel()
-                            .is_err()
-                        {
-                            debug!("Unable to cancel graph walk");
+            match state.next_action() {
+                ScheduleAction::Dispatch(ticket) => {
+                    let task = ticket.task();
+                    let task_id = ticket.task_id().clone();
+                    match self.runner.start(
+                        self,
+                        task_id,
+                        &engine,
+                        &mut task_hashes,
+                        &factory,
+                        telemetry,
+                        || {
+                            let report_tx = report_tx.clone();
+                            TaskSignal::new(move |report| {
+                                if report_tx.send((task, report)).is_err() {
+                                    debug!(
+                                        "Scheduler report receiver closed before task finished \
+                                         reporting"
+                                    );
+                                }
+                            })
+                        },
+                    ) {
+                        Ok(StartedTask::Running(handle)) => {
+                            tasks.push(TaskFuture { task, handle });
+                            state.on_dispatched(ticket, DispatchOutcome::Running);
                         }
-                        true
+                        Ok(StartedTask::DryRun(handle)) => {
+                            tasks.push(TaskFuture { task, handle });
+                            state.on_dispatched(ticket, DispatchOutcome::DryRun);
+                        }
+                        Ok(StartedTask::Completed) => {
+                            state.on_dispatched(ticket, DispatchOutcome::Completed);
+                        }
+                        Err(err) => {
+                            dispatch_error = Some(err);
+                            state.on_dispatched(ticket, DispatchOutcome::Failed);
+                        }
                     }
-                    Err(StopExecution::DependentTasks) => false,
-                    Ok(()) => true,
-                };
-                if done.send(continue_walking_subgraph).is_err() {
-                    debug!("Graph walk done receiver closed before node was finished processing");
                 }
-                drop(permit);
-            });
-
-            match self.runner.start(
-                self,
-                task_id,
-                &engine,
-                &mut task_hashes,
-                &factory,
-                telemetry,
-                signal,
-            ) {
-                Ok(Some(handle)) => tasks.push(handle),
-                Ok(None) => {}
-                Err(err) => {
-                    dispatch_error = Some(err);
-                    break;
-                }
+                ScheduleAction::Wait(wait_for) => match wait_for {
+                    WaitFor::ReportOrHandle => {
+                        let progressed = async {
+                            tokio::select! {
+                                biased;
+                                Some((task, report)) = report_rx.recv() => {
+                                    state.on_report(task, report);
+                                    true
+                                }
+                                Some((task, result)) = tasks.next() => {
+                                    state.on_handle_finished(task);
+                                    record_handle_result(result, &mut outcomes, &mut internal_errors);
+                                    true
+                                }
+                                else => false,
+                            }
+                        }
+                        .instrument(tracing::info_span!("visit_recv_wait"))
+                        .await;
+                        if !progressed {
+                            break;
+                        }
+                    }
+                    WaitFor::ReportOnly => {
+                        let Some((task, report)) = report_rx
+                            .recv()
+                            .instrument(tracing::info_span!("visit_recv_wait"))
+                            .await
+                        else {
+                            break;
+                        };
+                        state.on_report(task, report);
+                    }
+                    WaitFor::HandlesOnly => {
+                        let Some((task, result)) = tasks.next().await else {
+                            break;
+                        };
+                        state.on_handle_finished(task);
+                        record_handle_result(result, &mut outcomes, &mut internal_errors);
+                    }
+                },
+                ScheduleAction::Complete => break,
             }
         }
 
-        drop(ready_nodes);
+        drop(report_tx);
+        drop(report_rx);
         drop(factory);
 
-        let mut internal_errors = Vec::new();
-        while let Some(result) = tasks.next().await {
-            match result {
-                Ok(Ok(outcome)) => self.outcomes.push(outcome),
-                Ok(Err(e)) => {
-                    self.internal_attempts += 1;
-                    internal_errors.push(InternalScheduleError::Task(e));
-                }
-                Err(e) => {
-                    self.internal_attempts += 1;
-                    internal_errors.push(InternalScheduleError::TaskJoin(e));
-                }
-            }
-        }
+        self.outcomes.extend(outcomes);
+        self.internal_attempts += internal_errors.len();
 
         if let Some(err) = dispatch_error {
             return Err(err);
@@ -670,6 +749,18 @@ impl<'a> Scheduler<'a> {
     }
 }
 
+fn record_handle_result(
+    result: TaskHandleResult,
+    outcomes: &mut Vec<TaskOutcome>,
+    internal_errors: &mut Vec<InternalScheduleError>,
+) {
+    match result {
+        Ok(Ok(outcome)) => outcomes.push(outcome),
+        Ok(Err(e)) => internal_errors.push(InternalScheduleError::Task(e)),
+        Err(e) => internal_errors.push(InternalScheduleError::TaskJoin(e)),
+    }
+}
+
 fn summary_state_from_outcomes(outcomes: &[TaskOutcome], internal_attempts: usize) -> SummaryState {
     let mut state = SummaryState {
         attempted: internal_attempts,
@@ -677,13 +768,13 @@ fn summary_state_from_outcomes(outcomes: &[TaskOutcome], internal_attempts: usiz
     };
     for outcome in outcomes {
         match &outcome.result {
-            ExecOutcome::DryRun => {
+            TaskOutcomeResult::DryRun => {
                 state.tasks.push(TaskState {
                     task_id: outcome.task_id.clone(),
                     execution: None,
                 });
             }
-            ExecOutcome::Success(success) => {
+            TaskOutcomeResult::Executed(ExecOutcome::Success(success)) => {
                 state.attempted += 1;
                 match success {
                     SuccessOutcome::CacheHit => state.cached += 1,
@@ -694,7 +785,7 @@ fn summary_state_from_outcomes(outcomes: &[TaskOutcome], internal_attempts: usiz
                     execution: outcome.execution.clone(),
                 });
             }
-            ExecOutcome::Task { .. } => {
+            TaskOutcomeResult::Executed(ExecOutcome::Task { .. }) => {
                 state.attempted += 1;
                 state.failed += 1;
                 state.tasks.push(TaskState {
@@ -702,7 +793,7 @@ fn summary_state_from_outcomes(outcomes: &[TaskOutcome], internal_attempts: usiz
                     execution: outcome.execution.clone(),
                 });
             }
-            ExecOutcome::Shutdown | ExecOutcome::Restarted => {
+            TaskOutcomeResult::Executed(ExecOutcome::Canceled(_)) => {
                 state.attempted += 1;
             }
         }
@@ -775,7 +866,7 @@ mod outcome_summary_tests {
     use turborepo_types::HashTrackerInfo;
 
     use super::{ExecOutcome, SuccessOutcome, SummaryHashes, summary_state_from_outcomes};
-    use crate::{CacheRecord, TaskOutcome};
+    use crate::{CacheRecord, CancelReason, TaskOutcome, TaskOutcomeResult};
 
     fn task(name: &str) -> TaskId<'static> {
         TaskId::new("pkg", name).into_owned()
@@ -797,9 +888,20 @@ mod outcome_summary_tests {
     ) -> TaskOutcome {
         TaskOutcome {
             task_id: task(name),
-            result,
+            result: TaskOutcomeResult::Executed(result),
             cache: CacheRecord::default(),
             execution,
+            errors: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    fn dry_run_outcome(name: &str) -> TaskOutcome {
+        TaskOutcome {
+            task_id: task(name),
+            result: TaskOutcomeResult::DryRun,
+            cache: CacheRecord::default(),
+            execution: None,
             errors: Vec::new(),
             warnings: Vec::new(),
         }
@@ -808,7 +910,7 @@ mod outcome_summary_tests {
     #[test]
     fn outcomes_build_the_same_summary_counts_and_entries_as_task_events() {
         let outcomes = vec![
-            outcome("dry", ExecOutcome::DryRun, None),
+            dry_run_outcome("dry"),
             outcome(
                 "hit",
                 ExecOutcome::Success(SuccessOutcome::CacheHit),
@@ -827,7 +929,11 @@ mod outcome_summary_tests {
                 },
                 Some(execution(Some(2), Some("boom"))),
             ),
-            outcome("shutdown", ExecOutcome::Shutdown, None),
+            outcome(
+                "shutdown",
+                ExecOutcome::Canceled(CancelReason::Shutdown),
+                None,
+            ),
         ];
 
         let state = summary_state_from_outcomes(&outcomes, 1);
@@ -874,13 +980,27 @@ mod outcome_summary_tests {
 
     #[test]
     fn dry_run_outcomes_do_not_count_as_attempted() {
-        let outcomes = vec![outcome("dry", ExecOutcome::DryRun, None)];
+        let outcomes = vec![dry_run_outcome("dry")];
 
         let state = summary_state_from_outcomes(&outcomes, 0);
 
         assert_eq!(state.attempted, 0);
         assert_eq!(state.tasks.len(), 1);
         assert!(state.tasks[0].execution.is_none());
+    }
+
+    #[test]
+    fn restarted_task_counts_as_attempted_without_an_entry() {
+        let outcomes = vec![outcome(
+            "restarted",
+            ExecOutcome::Canceled(CancelReason::Restarted),
+            None,
+        )];
+
+        let state = summary_state_from_outcomes(&outcomes, 0);
+
+        assert_eq!(state.attempted, 1);
+        assert!(state.tasks.is_empty());
     }
 
     #[test]

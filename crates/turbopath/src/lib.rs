@@ -49,6 +49,8 @@ pub use regular_file::{
     read_regular_file_bounded, read_regular_file_bounded_bytes, write_regular_file_replacing,
     write_regular_file_replacing_under,
 };
+#[cfg(test)]
+mod path_properties_test;
 mod relative_unix_path;
 mod relative_unix_path_buf;
 

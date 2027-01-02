@@ -67,22 +67,28 @@ mod test {
 
     #[test]
     fn package_name_spelling_and_serde_are_stable() {
-        assert_eq!(PackageName::Root.as_str(), ROOT_PKG_NAME);
+        assert_eq!(ROOT_PKG_NAME, "//");
+        assert_eq!(PackageName::Root.as_str(), "//");
         assert_eq!(PackageName::Root.to_string(), "//");
         assert_eq!(PackageName::from("//"), PackageName::Root);
         assert_eq!(PackageName::from(String::from("//")), PackageName::Root);
-        assert_eq!(PackageName::from("web").to_string(), "web");
-        assert_eq!(PackageName::from("web").as_str(), "web");
         assert_eq!(AsRef::<str>::as_ref(&PackageName::Root), "//");
-        assert_eq!(AsRef::<str>::as_ref(&PackageName::from("web")), "web");
-        assert!(PackageName::Root < PackageName::from("a"));
         assert_eq!(
             serde_json::to_value(PackageName::Root).ok(),
             Some(serde_json::json!("//"))
         );
-        assert_eq!(
-            serde_json::to_value(PackageName::Other("web".to_string())).ok(),
-            Some(serde_json::json!("web"))
-        );
+
+        for name in ["web", "@scope/foo", "example.com/api", "//sub", "///"] {
+            let pkg = PackageName::from(name);
+            assert_eq!(pkg, PackageName::Other(name.to_string()));
+            assert_eq!(pkg.to_string(), name);
+            assert_eq!(pkg.as_str(), name);
+            assert_eq!(AsRef::<str>::as_ref(&pkg), name);
+            assert!(PackageName::Root < pkg);
+            assert_eq!(
+                serde_json::to_value(&pkg).ok(),
+                Some(serde_json::json!(name))
+            );
+        }
     }
 }

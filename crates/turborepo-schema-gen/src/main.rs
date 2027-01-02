@@ -171,15 +171,21 @@ fn write_output(content: &str, path: Option<&PathBuf>) -> Result<(), Box<dyn std
     Ok(())
 }
 
+fn schema_matches(existing: &str, generated: &RootSchema) -> Result<bool, serde_json::Error> {
+    let existing_value: serde_json::Value = serde_json::from_str(existing)?;
+    let generated_value = serde_json::to_value(generated)?;
+    Ok(existing_value == generated_value)
+}
+
+fn typescript_matches(existing: &str, generated: &str) -> bool {
+    existing.trim() == generated.trim()
+}
+
 /// Verify that the existing schema matches what we would generate
 fn verify_schema(path: &PathBuf) -> Result<bool, Box<dyn std::error::Error>> {
     let existing = fs::read_to_string(path)?;
-    let generated = serde_json::to_string_pretty(&generate_schema())?;
 
-    let existing_value: serde_json::Value = serde_json::from_str(&existing)?;
-    let generated_value: serde_json::Value = serde_json::from_str(&generated)?;
-
-    if existing_value == generated_value {
+    if schema_matches(&existing, &generate_schema())? {
         turborepo_stdio::stderrln!("Schema verification passed: {}", path.display());
         Ok(true)
     } else {
@@ -196,9 +202,8 @@ fn verify_schema(path: &PathBuf) -> Result<bool, Box<dyn std::error::Error>> {
 /// Verify that the existing TypeScript types match what we would generate
 fn verify_typescript(path: &PathBuf) -> Result<bool, Box<dyn std::error::Error>> {
     let existing = fs::read_to_string(path)?;
-    let generated = generate_typescript();
 
-    if existing.trim() == generated.trim() {
+    if typescript_matches(&existing, &generate_typescript()) {
         turborepo_stdio::stderrln!("TypeScript verification passed: {}", path.display());
         Ok(true)
     } else {
@@ -214,329 +219,99 @@ fn verify_typescript(path: &PathBuf) -> Result<bool, Box<dyn std::error::Error>>
 
 #[cfg(test)]
 mod cli_tests {
-    use std::{
-        collections::{BTreeMap, BTreeSet},
-        ffi::OsStr,
-        path::PathBuf,
+    use std::{ffi::OsStr, path::PathBuf};
+
+    use super::{
+        Cli, Commands, generate_schema, generate_typescript, schema_matches, typescript_matches,
     };
 
-    use super::{Cli, Commands};
-
-    struct TypeScriptInterface {
-        extends: Option<String>,
-        keys: BTreeSet<String>,
-    }
-
-    fn interface_property_name(line: &str) -> Option<String> {
-        let first = line.chars().next()?;
-        if !(first.is_ascii_alphabetic() || first == '_' || first == '$') {
-            return None;
-        }
-        for (index, character) in line.char_indices().skip(1) {
-            if character.is_ascii_alphanumeric() || character == '_' || character == '$' {
-                continue;
-            }
-            return (character == '?' || character == ':').then(|| line[..index].to_string());
-        }
-        None
-    }
-
-    fn parse_typescript_interfaces(typescript: &str) -> BTreeMap<String, TypeScriptInterface> {
-        let mut interfaces = BTreeMap::new();
-        let mut lines = typescript.lines();
-        let mut in_block_comment = false;
-
-        while let Some(line) = lines.next() {
-            let trimmed = line.trim();
-            if in_block_comment {
-                if trimmed.contains("*/") {
-                    in_block_comment = false;
-                }
-                continue;
-            }
-            if trimmed.starts_with("/*") {
-                if !trimmed.contains("*/") {
-                    in_block_comment = true;
-                }
-                continue;
-            }
-            if trimmed.starts_with("//") {
-                continue;
-            }
-
-            let header = trimmed.strip_prefix("export ").unwrap_or(trimmed);
-            let Some(rest) = header.strip_prefix("interface ") else {
-                continue;
-            };
-            let Some(header) = rest.strip_suffix('{') else {
-                continue;
-            };
-            let mut words = header.split_whitespace();
-            let name = words
-                .next()
-                .unwrap_or_else(|| panic!("interface without a name: {trimmed}"))
-                .to_string();
-            let extends = match (words.next(), words.next()) {
-                (None, _) => None,
-                (Some("extends"), Some(base)) => Some(base.to_string()),
-                (Some(word), _) => panic!("unexpected interface header: {word}"),
-            };
-
-            let mut keys = BTreeSet::new();
-            let mut depth = 1usize;
-            for body_line in lines.by_ref() {
-                let trimmed = body_line.trim();
-                if in_block_comment {
-                    if trimmed.contains("*/") {
-                        in_block_comment = false;
-                    }
-                    continue;
-                }
-                if trimmed.starts_with("/*") {
-                    if !trimmed.contains("*/") {
-                        in_block_comment = true;
-                    }
-                    continue;
-                }
-                if trimmed.starts_with("//") {
-                    continue;
-                }
-
-                if depth == 1
-                    && let Some(key) = interface_property_name(trimmed)
-                {
-                    keys.insert(key);
-                }
-                depth += body_line.matches('{').count();
-                depth -= body_line.matches('}').count();
-                if depth == 0 {
-                    break;
-                }
-            }
-
-            interfaces.insert(name, TypeScriptInterface { extends, keys });
-        }
-
-        interfaces
-    }
-
-    fn typescript_keys(
-        name: &str,
-        interfaces: &BTreeMap<String, TypeScriptInterface>,
-    ) -> BTreeSet<String> {
-        fn collect(
-            name: &str,
-            interfaces: &BTreeMap<String, TypeScriptInterface>,
-            visiting: &mut BTreeSet<String>,
-        ) -> BTreeSet<String> {
-            assert!(
-                visiting.insert(name.to_string()),
-                "TypeScript interface inheritance cycles at {name}"
-            );
-            let interface = interfaces
-                .get(name)
-                .unwrap_or_else(|| panic!("missing TypeScript interface {name}"));
-            let mut keys = interface.keys.clone();
-            if let Some(base) = &interface.extends {
-                keys.extend(collect(base, interfaces, visiting));
-            }
-            visiting.remove(name);
-            keys
-        }
-
-        collect(name, interfaces, &mut BTreeSet::new())
-    }
+    const CHECKED_IN_SCHEMA: &str =
+        include_str!("../../../packages/turbo-types/schemas/schema.json");
+    const CHECKED_IN_TYPESCRIPT: &str =
+        include_str!("../../../packages/turbo-types/src/types/config-v2.ts");
 
     #[test]
-    fn typescript_keys_match_schema_keys() {
-        let schema = serde_json::to_value(super::generate_schema()).unwrap();
-        let typescript = super::generate_typescript();
-        let interfaces = parse_typescript_interfaces(&typescript);
+    fn verify_comparators_match_checked_in_contracts_and_reject_drift() {
+        let generated_schema = generate_schema();
+        assert!(
+            schema_matches(CHECKED_IN_SCHEMA, &generated_schema).unwrap(),
+            "checked-in packages/turbo-types/schemas/schema.json must match generated schema"
+        );
 
-        let mut root_keys = typescript_keys("RootSchema", &interfaces);
-        root_keys.extend(typescript_keys("WorkspaceSchema", &interfaces));
-        let schema_root_keys = schema["properties"]
-            .as_object()
+        let parsed: serde_json::Value = serde_json::from_str(CHECKED_IN_SCHEMA).unwrap();
+        let minified = serde_json::to_string(&parsed).unwrap();
+        assert!(
+            schema_matches(&minified, &generated_schema).unwrap(),
+            "schema_matches must ignore JSON formatting differences"
+        );
+
+        let mut missing_key = parsed.clone();
+        missing_key["properties"]
+            .as_object_mut()
             .unwrap()
-            .keys()
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        assert_eq!(
-            root_keys, schema_root_keys,
-            "the root and workspace TypeScript interfaces must cover every top-level turbo.json \
-             key"
+            .remove("setup")
+            .expect("checked-in schema should define setup");
+        assert!(
+            !schema_matches(&missing_key.to_string(), &generated_schema).unwrap(),
+            "schema_matches must reject a missing top-level key"
         );
 
-        let mut object_definitions = BTreeSet::new();
-        for (name, definition) in schema["definitions"].as_object().unwrap() {
-            let Some(properties) = definition.get("properties").and_then(|p| p.as_object()) else {
-                continue;
-            };
-            object_definitions.insert(name.clone());
-            let schema_keys = properties.keys().cloned().collect::<BTreeSet<_>>();
-            let ts_keys = match name.as_str() {
-                "BoundariesConfig" => {
-                    let workspace_keys = typescript_keys("BoundariesConfig", &interfaces);
-                    let expected_workspace_keys = schema_keys
-                        .iter()
-                        .filter(|key| key.as_str() != "tags")
-                        .cloned()
-                        .collect::<BTreeSet<_>>();
-                    assert_eq!(
-                        workspace_keys, expected_workspace_keys,
-                        "workspace BoundariesConfig keys do not match the schema minus root-only \
-                         tags"
-                    );
-                    typescript_keys("RootBoundariesConfig", &interfaces)
-                }
-                "StructuredInput" => ["StartupInput", "JitInput", "DependencyOutputsInput"]
-                    .into_iter()
-                    .flat_map(|interface| typescript_keys(interface, &interfaces))
-                    .collect(),
-                _ => typescript_keys(name, &interfaces),
-            };
-            assert_eq!(
-                ts_keys, schema_keys,
-                "TypeScript keys for {name} do not match the schema"
+        let mut renamed_key = parsed.clone();
+        let future_flags = renamed_key["definitions"]["FutureFlags"]["properties"]
+            .as_object_mut()
+            .unwrap();
+        let value = future_flags
+            .remove("experimentalSetup")
+            .expect("checked-in schema should define experimentalSetup");
+        future_flags.insert("experimental_setup".to_string(), value);
+        assert!(
+            !schema_matches(&renamed_key.to_string(), &generated_schema).unwrap(),
+            "schema_matches must reject a renamed wire key"
+        );
+
+        let mut extra_key = parsed;
+        extra_key["definitions"]["Pipeline"]["properties"]
+            .as_object_mut()
+            .unwrap()
+            .insert(
+                "extraTaskKey".to_string(),
+                serde_json::json!({ "type": "string" }),
             );
-        }
-
-        let mut expected_interfaces = object_definitions;
-        expected_interfaces.remove("StructuredInput");
-        expected_interfaces.extend(
-            [
-                "BaseSchema",
-                "RootSchema",
-                "WorkspaceSchema",
-                "RootBoundariesConfig",
-                "StartupInput",
-                "JitInput",
-                "DependencyOutputsInput",
-            ]
-            .map(str::to_string),
-        );
-        assert_eq!(
-            interfaces.keys().cloned().collect::<BTreeSet<_>>(),
-            expected_interfaces,
-            "TypeScript interfaces must match the schema object definitions"
-        );
-    }
-
-    #[test]
-    fn experimental_setup_is_an_optional_boolean_future_flag() {
-        let schema = serde_json::to_value(super::generate_schema()).unwrap();
-        let flags = &schema["definitions"]["FutureFlags"];
-        let setup = &flags["properties"]["experimentalSetup"];
-        assert_eq!(setup["type"], "boolean");
-        assert_eq!(setup["default"], false);
         assert!(
-            flags["required"]
-                .as_array()
-                .is_none_or(|fields| !fields.contains(&serde_json::json!("experimentalSetup")))
+            !schema_matches(&extra_key.to_string(), &generated_schema).unwrap(),
+            "schema_matches must reject an extra nested key"
         );
-        let typescript = super::generate_typescript();
-        let interfaces = parse_typescript_interfaces(&typescript);
-        assert!(typescript.contains("experimentalSetup?: boolean;"));
-        assert!(!typescript_keys("WorkspaceSchema", &interfaces).contains("futureFlags"));
-    }
 
-    #[test]
-    fn hash_file_permissions_is_an_optional_boolean_future_flag() {
-        let schema = serde_json::to_value(super::generate_schema()).unwrap();
-        let flags = &schema["definitions"]["FutureFlags"];
-        let permissions = &flags["properties"]["hashFilePermissions"];
-        assert_eq!(permissions["type"], "boolean");
-        assert_eq!(permissions["default"], false);
+        let generated_typescript = generate_typescript();
         assert!(
-            flags["required"]
-                .as_array()
-                .is_none_or(|fields| !fields.contains(&serde_json::json!("hashFilePermissions")))
+            typescript_matches(CHECKED_IN_TYPESCRIPT, &generated_typescript),
+            "checked-in packages/turbo-types/src/types/config-v2.ts must match generated \
+             TypeScript"
         );
-        assert!(super::generate_typescript().contains("hashFilePermissions?: boolean;"));
-    }
+        assert!(typescript_matches(
+            &format!("\n{CHECKED_IN_TYPESCRIPT}\n"),
+            &generated_typescript
+        ));
 
-    #[test]
-    fn setup_policy_is_an_optional_root_object() {
-        let schema = serde_json::to_value(super::generate_schema()).unwrap();
-        let typescript = super::generate_typescript();
-        let interfaces = parse_typescript_interfaces(&typescript);
-        let setup = &schema["properties"]["setup"]["anyOf"][0]["$ref"];
-        assert_eq!(setup, "#/definitions/SetupPolicy");
-        let tools = &schema["definitions"]["ToolPolicy"]["enum"];
-        assert_eq!(tools, &serde_json::json!(["managed", "skip"]));
-        assert!(typescript.contains("export interface ToolchainSetupPolicy {"));
-        let tool = &schema["definitions"]["AdditionalTool"]["anyOf"];
-        assert_eq!(
-            tool[1]["$ref"], "#/definitions/AdditionalToolDeclaration",
-            "{tool}"
-        );
-        assert_eq!(
-            schema["definitions"]["AdditionalToolDeclaration"]["required"],
-            serde_json::json!(["version"])
-        );
-        assert_eq!(
-            schema["definitions"]["AdditionalToolArtifact"]["required"],
-            serde_json::json!(["executables", "format", "sha256", "url"])
-        );
-        assert!(typescript.contains("additionalTools?: Record<string, AdditionalTool>;"));
-        let registry = &schema["definitions"]["SetupRegistry"]["anyOf"];
-        assert_eq!(
-            registry[1]["$ref"], "#/definitions/SetupRegistryDeclaration",
-            "{registry}"
-        );
-        assert_eq!(
-            schema["definitions"]["BuiltinRegistry"]["enum"],
-            serde_json::json!(["aqua"])
-        );
-        assert_eq!(
-            schema["definitions"]["SetupRegistryDeclaration"]["required"],
-            serde_json::json!(["name", "path"])
-        );
-        assert!(typescript.contains("registries?: Array<SetupRegistry>;"));
-        assert!(typescript.contains("setup?: SetupPolicy;"));
-        assert!(typescript_keys("RootSchema", &interfaces).contains("setup"));
-        assert!(!typescript_keys("WorkspaceSchema", &interfaces).contains("setup"));
-    }
+        let missing_ts = CHECKED_IN_TYPESCRIPT.replacen("  setup?: SetupPolicy;\n", "", 1);
+        assert_ne!(missing_ts, CHECKED_IN_TYPESCRIPT);
+        assert!(!typescript_matches(&missing_ts, &generated_typescript));
 
-    #[test]
-    fn task_tags_are_optional_string_arrays() {
-        let schema = serde_json::to_value(super::generate_schema()).unwrap();
-        let typescript = super::generate_typescript();
-        let pipeline = &schema["definitions"]["Pipeline"];
-        let tags = &pipeline["properties"]["tags"];
-        assert_eq!(tags["type"], serde_json::json!(["array", "null"]));
-        assert_eq!(tags["items"]["$ref"], "#/definitions/String");
-        assert!(
-            pipeline["required"]
-                .as_array()
-                .is_none_or(|fields| { !fields.contains(&serde_json::json!("tags")) })
+        let renamed_ts = CHECKED_IN_TYPESCRIPT.replacen(
+            "  hashFilePermissions?: boolean;",
+            "  hash_file_permissions?: boolean;",
+            1,
         );
-        assert!(typescript.contains("tags?: Array<string>;"));
-        assert!(typescript.contains("`$TURBO_EXTENDS$`"));
-        assert!(
-            tags["description"]
-                .as_str()
-                .unwrap()
-                .contains("`$TURBO_EXTENDS$`")
-        );
-    }
+        assert_ne!(renamed_ts, CHECKED_IN_TYPESCRIPT);
+        assert!(!typescript_matches(&renamed_ts, &generated_typescript));
 
-    #[test]
-    fn package_tags_are_supported_in_root_and_workspace_types() {
-        let schema = serde_json::to_value(super::generate_schema()).unwrap();
-        let tags = &schema["properties"]["tags"];
-        assert_eq!(tags["anyOf"][0]["$ref"], "#/definitions/Array_of_String");
-        let description = tags["description"].as_str().unwrap();
-        assert!(description.contains("Arbitrary string labels"));
-        assert!(description.contains("root package"));
-        let typescript = super::generate_typescript();
-        let interfaces = parse_typescript_interfaces(&typescript);
-        for interface in ["RootSchema", "WorkspaceSchema"] {
-            assert!(typescript_keys(interface, &interfaces).contains("tags"));
-        }
-        assert!(typescript.contains("tags?: Array<string>;"));
-        assert!(typescript.contains("Arbitrary string labels"));
-        assert!(typescript.contains("root package"));
+        let extra_ts = CHECKED_IN_TYPESCRIPT.replacen(
+            "  setup?: SetupPolicy;\n",
+            "  setup?: SetupPolicy;\n  extraKey?: string;\n",
+            1,
+        );
+        assert_ne!(extra_ts, CHECKED_IN_TYPESCRIPT);
+        assert!(!typescript_matches(&extra_ts, &generated_typescript));
     }
 
     #[test]

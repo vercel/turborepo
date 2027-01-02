@@ -31,55 +31,56 @@ pub(crate) fn parse_port_from_host(host: &str) -> Option<u16> {
 
 #[cfg(test)]
 mod test {
-    use std::char;
-
     use super::*;
 
     #[test]
-    fn test_generate_port() {
-        assert_eq!(generate_port_from_name("test-450"), 7724);
-    }
+    fn generate_port_matches_independent_pins_and_bounds() {
+        let cases = [
+            ("", 3000),
+            ("a", 3097),
+            ("web", 5588),
+            ("docs", 6955),
+            ("test-450", 7724),
+            ("my-vercel-project", 4580),
+            ("my-very-long-application-name", 5253),
+            ("\u{10ffff}", 7111),
+            ("café-🚀", 5180),
+        ];
 
-    #[test]
-    fn test_generate_port_deterministic() {
-        let a = generate_port_from_name("my-vercel-project");
-        let b = generate_port_from_name("my-vercel-project");
-        assert_eq!(a, b);
-        assert!((MIN_PORT..MAX_PORT).contains(&a));
-    }
-
-    #[test]
-    fn test_generate_port_range() {
-        for name in ["a", "web", "docs", "my-very-long-application-name"] {
+        for (name, expected) in cases {
             let port = generate_port_from_name(name);
+            assert_eq!(port, expected, "unexpected port for '{name}'");
+            assert_eq!(
+                generate_port_from_name(name),
+                port,
+                "port should be deterministic for '{name}'"
+            );
             assert!(
                 (MIN_PORT..MAX_PORT).contains(&port),
-                "port {port} out of range for name '{name}'"
+                "port {port} out of range for '{name}'"
             );
         }
     }
 
     #[test]
-    fn test_char_as_i32() {
-        let max_char = u32::from(char::MAX);
-        assert!(
-            i32::try_from(max_char).is_ok(),
-            "max char should fit in i32"
-        );
-    }
+    fn parse_port_from_host_extracts_valid_u16_ports() {
+        let cases = [
+            ("localhost:3000", Some(3000)),
+            ("http://localhost:3000", Some(3000)),
+            ("https://127.0.0.1:8080", Some(8080)),
+            ("localhost", None),
+            ("http://localhost", None),
+            ("localhost:notaport", None),
+            ("localhost:70000", None),
+            ("", None),
+        ];
 
-    #[test]
-    fn test_parse_port_from_host_with_port() {
-        assert_eq!(parse_port_from_host("localhost:3000"), Some(3000));
-    }
-
-    #[test]
-    fn test_parse_port_from_host_with_protocol() {
-        assert_eq!(parse_port_from_host("http://localhost:3000"), Some(3000));
-    }
-
-    #[test]
-    fn test_parse_port_from_host_without_port() {
-        assert_eq!(parse_port_from_host("localhost"), None);
+        for (host, expected) in cases {
+            assert_eq!(
+                parse_port_from_host(host),
+                expected,
+                "unexpected port parsed from '{host}'"
+            );
+        }
     }
 }

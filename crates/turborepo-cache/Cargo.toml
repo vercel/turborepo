@@ -21,6 +21,7 @@ futures = { workspace = true }
 http = { workspace = true }
 httpmock = { workspace = true }
 insta = { workspace = true }
+proptest = { workspace = true }
 test-case = { workspace = true }
 turborepo-analytics = { workspace = true }
 turborepo-vercel-api-mock = { workspace = true }
@@ -29,7 +30,7 @@ turborepo-vercel-api-mock = { workspace = true }
 workspace = true
 
 [dependencies]
-base64 = "0.21.0"
+base64 = { workspace = true }
 bytes.workspace = true
 camino = { workspace = true, features = ["serde1"] }
 futures = { workspace = true }

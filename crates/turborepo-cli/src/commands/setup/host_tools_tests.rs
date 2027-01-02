@@ -101,17 +101,24 @@ echo "host-node-ran:$*"
     .unwrap();
     let snapshot = Snapshot::capture_with(root, Ecosystems::default()).unwrap();
     let session = turborepo_setup::SetupSession::new();
+    let ValidatedRequest::Plan(plan_request) = SetupRequest::new(
+        RequestFlags {
+            plan: true,
+            frozen: true,
+            tools_only: true,
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap()
+    .validate(true)
+    .unwrap() else {
+        unreachable!("validated plan request")
+    };
     let plan_text = plan::report_with_host(
         &discovery,
         snapshot,
-        &SetupRequest {
-            mode: Mode::Plan,
-            lock: LockMode::Frozen,
-            force: false,
-            offline: false,
-            tools_only: true,
-            update_lock: false,
-        },
+        plan_request,
         &host_config,
         &dependencies::Dependencies::tools_only(),
         Some(f.transports(server.origin())),
@@ -780,17 +787,24 @@ printf '%s|%s|%s\n' "$*" "${{RUSTUP_TOOLCHAIN:-unset}}" "${{RUSTUP_HOME:-unset}}
     )
     .unwrap();
     let session = turborepo_setup::SetupSession::new();
+    let ValidatedRequest::Plan(plan_request) = SetupRequest::new(
+        RequestFlags {
+            plan: true,
+            frozen: true,
+            tools_only: true,
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap()
+    .validate(true)
+    .unwrap() else {
+        unreachable!("validated plan request")
+    };
     let plan_text = plan::report_with_host(
         &discovery,
         snapshot,
-        &SetupRequest {
-            mode: Mode::Plan,
-            lock: LockMode::Frozen,
-            force: false,
-            offline: false,
-            tools_only: true,
-            update_lock: false,
-        },
+        plan_request,
         &host_config,
         &dependencies::Dependencies::tools_only(),
         Some(f.transports(server.origin())),

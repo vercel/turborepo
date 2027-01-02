@@ -29,6 +29,8 @@ use wax::{
     walk::{FileIterator, FilterAny, LinkBehavior, WalkBehavior},
 };
 
+#[cfg(test)]
+mod glob_properties_test;
 mod package_input;
 
 pub use package_input::{PACKAGE_CONFIG_INPUTS, PackageInput, resolve_package_path};
@@ -2142,7 +2144,7 @@ mod test {
     use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 
     use crate::{
-        Settings, ValidatedGlob, WalkError, WalkType, add_doublestar_to_dir, collapse_path,
+        PatternSet, Settings, ValidatedGlob, WalkError, WalkType, add_doublestar_to_dir,
         deduplicate_recursive_all_prefixes, directory_inclusion_tree, escape_glob_literals,
         exact_input_tree, fix_glob_pattern, globwalk, needs_path_cleaning, walk_exclusion_patterns,
     };
@@ -2155,16 +2157,6 @@ mod test {
     const GLOB_ROOT: &str = "/";
     #[cfg(windows)]
     const GLOB_ROOT: &str = "C\\:/";
-
-    #[test_case("a", "a" ; "no change")]
-    #[test_case("**/**", "**")]
-    #[test_case("**/**/**", "**" ; "Triple doublestar")]
-    #[test_case("**token/foo", "**/*token/foo")]
-    #[test_case("**token**", "**/*token*/**")]
-    fn test_fix_glob_pattern(input: &str, expected: &str) {
-        let output = fix_glob_pattern(input);
-        assert_eq!(output.as_ref(), expected);
-    }
 
     #[test]
     fn glob_normalization_fast_path_matches_original_rewrites() {
@@ -2245,33 +2237,6 @@ mod test {
         assert_eq!(output.as_ref(), "**");
     }
 
-    #[test_case("a/./././b", "a/b", 1 ; "test path with dot segments")]
-    #[test_case("a/../b", "b", 0 ; "test path with dotdot segments")]
-    #[test_case("a/./../b", "b", 0 ; "test path with mixed dot and dotdot segments")]
-    #[test_case("./a/b", "a/b", 0 ; "test path starting with dot segment")]
-    #[test_case("a/b/..", "a", 1 ; "test path ending with dotdot segment")]
-    #[test_case("a/b/.", "a/b", 2 ; "test path ending with dot segment")]
-    #[test_case("a/.././b", "b", 0 ; "test path with mixed and consecutive ./ and ../ segments")]
-    #[test_case("/a/./././b", "/a/b", 1 ; "test path with leading / and ./ segments")]
-    #[test_case("/a/../b", "/b", 0 ; "test path with leading / and dotdot segments")]
-    #[test_case("/a/./../b", "/b", 0 ; "test path with leading / and mixed dot and dotdot segments")]
-    #[test_case("/./a/b", "/a/b", 0 ; "test path with leading / and starting with dot segment")]
-    #[test_case("/a/b/..", "/a", 1 ; "test path with leading / and ending with dotdot segment")]
-    #[test_case("/a/b/.", "/a/b", 2 ; "test path with leading / and ending with dot segment")]
-    #[test_case("/a/.././b", "/b", 0 ; "test path with leading / and mixed and consecutive dot and dotdot segments")]
-    #[test_case("/a/b/c/../../d/e/f/g/h/i/../j", "/a/d/e/f/g/h/j", 1 ; "leading collapse followed by shorter one")]
-    fn test_collapse_path(glob: &str, expected: &str, earliest_collapsed_segment: usize) {
-        let (glob, segment) = collapse_path(glob).unwrap();
-        assert_eq!(glob, expected);
-        assert_eq!(segment, earliest_collapsed_segment);
-    }
-
-    #[test_case("../a/b" ; "test path starting with ../ segment should return None")]
-    #[test_case("/../a" ; "test path with leading dotdotdot segment should return None")]
-    fn test_collapse_path_not(glob: &str) {
-        assert_eq!(collapse_path(glob), None);
-    }
-
     #[test_case("a/b/c/d", &["/e/../../../f"], &[], "a/b", None, None ; "can traverse beyond the root")]
     #[test_case("a/b/c/d/", &["/e/../../../f"], &[], "a/b", None, None ; "can handle slash-trailing base path")]
     #[test_case("a/b/c/d/", &["e/../../../f"], &[], "a/b", None, None ; "can handle no slash on glob")]
@@ -2327,11 +2292,42 @@ mod test {
         }
     }
 
-    fn setup() -> tempfile::TempDir {
-        let tmp = tempfile::TempDir::with_prefix("globwalk").unwrap();
+    #[test]
+    fn bad_patterns_report_walk_error() {
+        let invalid = [
+            "[x-]", "[-x]", "[a-b-d]", "[a-b-x]", "[", "[^", "[^bc", "a[", "ad[", "ab{c,d}[",
+            "a{,bc}",
+        ];
+        for pattern in invalid {
+            assert!(
+                matches!(
+                    PatternSet::new(&[pattern], &[] as &[&str]).matcher(),
+                    Err(WalkError::BadPattern(_, _))
+                ),
+                "matcher should reject {pattern:?}"
+            );
+        }
 
+        let tmp = tempfile::TempDir::with_prefix("globwalk-bad-pattern").unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        for pattern in ["[x-]", "ab{c,d}[", "a{,bc}"] {
+            let validated = ValidatedGlob::from_str(pattern).unwrap();
+            assert!(
+                matches!(
+                    globwalk(&root, &[validated], &[], WalkType::All),
+                    Err(WalkError::BadPattern(_, _))
+                ),
+                "globwalk should reject {pattern:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn glob_walk_syntax_matches_expected_paths() {
+        use path_slash::PathExt as _;
+
+        let tmp = tempfile::TempDir::with_prefix("globwalk-syntax").unwrap();
         let directories = ["a/b/c", "a/c", "abc", "axbxcxdxe/xxx", "axbxcxdxexxx", "b"];
-
         let files = [
             "a/abc",
             "a/b/c/d",
@@ -2354,268 +2350,234 @@ mod test {
             "α",
             "abc/【test】.txt",
         ];
-
-        for dir in directories.iter() {
+        for dir in directories {
             std::fs::create_dir_all(tmp.path().join(dir)).unwrap();
         }
-
-        for file in files.iter() {
+        for file in files {
             std::fs::File::create(tmp.path().join(file)).unwrap();
         }
-
         #[cfg(unix)]
         {
             std::fs::File::create(tmp.path().join("-")).unwrap();
             std::fs::File::create(tmp.path().join("]")).unwrap();
-
-            std::os::unix::fs::symlink("../axbxcxdxe/", tmp.path().join("b/symlink-dir")).unwrap();
-            std::os::unix::fs::symlink(
-                "/tmp/nonexistant-file-20160902155705",
-                tmp.path().join("broken-symlink"),
-            )
-            .unwrap();
-            std::os::unix::fs::symlink("a/b", tmp.path().join("working-symlink")).unwrap();
         }
-        tmp
-    }
 
-    #[test_case("a*/**", 22, 22 => matches None ; "wildcard followed by doublestar")]
-    #[test_case("**/*f", 4, 4 => matches None ; "leading doublestar expansion")]
-    #[test_case("**f", 4, 4 => matches None ; "transform leading doublestar")]
-    #[test_case("a**", 22, 22 => matches None ; "transform trailing doublestar")]
-    #[test_case("abc", 3, 3 => matches None ; "exact match")]
-    #[test_case("*", 19, 15 => matches None ; "single star match")]
-    #[test_case("*c", 2, 2 => matches None ; "single star suffix match")]
-    #[test_case("a*", 9, 9 => matches None ; "single star prefix match")]
-    #[test_case("a*/b", 2, 2 => matches None ; "single star prefix with suffix match")]
-    #[test_case("a*b*c*d*e*", 3, 3 => matches None ; "multiple single stars match")]
-    #[test_case("a*b*c*d*e*/f", 2, 2 => matches None ; "single star and double star match")]
-    #[test_case("a*b?c*x", 2, 2 => matches None ; "single star and question mark match")]
-    #[test_case("ab[c]", 1, 1 => matches None ; "character class match")]
-    #[test_case("ab[b-d]", 1, 1 => matches None ; "character class range match")]
-    #[test_case("ab[e-g]", 0, 0 => matches None ; "character class range mismatch")]
-    #[test_case("a?b", 1, 1 => matches None ; "question mark unicode match")]
-    #[test_case("a[!a]b", 1, 1 => matches None ; "negated character class unicode match 2")]
-    #[test_case("a???b", 0, 0 => matches None ; "insufficient question marks mismatch")]
-    #[test_case("a[^a][^a][^a]b", 0, 0 => matches None ; "multiple negated character classes mismatch")]
-    #[test_case("a?b", 1, 1 => matches None ; "question mark not matching slash")]
-    #[test_case("a*b", 1, 1 => matches None ; "single star not matching slash 2")]
-    #[test_case("[x-]", 0, 0 => matches Some(WalkError::BadPattern(_, _)) ; "trailing dash in character class fail")]
-    #[test_case("[-x]", 0, 0 => matches Some(WalkError::BadPattern(_, _)) ; "leading dash in character class fail")]
-    #[test_case("[a-b-d]", 0, 0 => matches Some(WalkError::BadPattern(_, _)) ; "dash within character class range fail")]
-    #[test_case("[a-b-x]", 0, 0 => matches Some(WalkError::BadPattern(_, _)) ; "dash within character class range fail 2")]
-    #[test_case("[", 0, 0 => matches Some(WalkError::BadPattern(_, _)) ; "unclosed character class error")]
-    #[test_case("[^", 0, 0 => matches Some(WalkError::BadPattern(_, _)) ; "unclosed negated character class error")]
-    #[test_case("[^bc", 0, 0 => matches Some(WalkError::BadPattern(_, _)) ; "unclosed negated character class error 2")]
-    #[test_case("a[", 0, 0 => matches Some(WalkError::BadPattern(_, _)) ; "unclosed character class error after pattern")]
-    #[test_case("ad[", 0, 0 => matches Some(WalkError::BadPattern(_, _)) ; "unclosed character class error after pattern 2")]
-    #[test_case("*x", 4, 4 => matches None ; "star pattern match")]
-    #[test_case("[abc]", 3, 3 => matches None ; "single character class match")]
-    #[test_case("a/**", 7, 7 => matches None ; "a followed by double star match")]
-    #[test_case("**/c", 4, 4 => matches None ; "double star and single subdirectory match")]
-    #[test_case("a/**/b", 2, 2 => matches None ; "a followed by double star and single subdirectory match")]
-    #[test_case("a/**/c", 2, 2 => matches None ; "a followed by double star and multiple subdirectories match 2")]
-    #[test_case("a/**/d", 1, 1 => matches None ; "a followed by double star and multiple subdirectories with target match")]
-    #[test_case("a/b/c", 2, 2 => matches None ; "a followed by subdirectories and double slash mismatch")]
-    #[test_case("ab{c,d}", 1, 1 => matches None ; "pattern with curly braces match")]
-    #[test_case("ab{c,d,*}", 5, 5 => matches None ; "pattern with curly braces and wildcard match")]
-    #[test_case("ab{c,d}[", 0, 0 => matches Some(WalkError::BadPattern(_, _)))]
-    #[test_case("a{,bc}", 0, 0 => matches Some(WalkError::BadPattern(_, _)) ; "a followed by comma or b or c")]
-    #[test_case("a/{b/c,c/b}", 2, 2 => matches None)]
-    #[test_case("{a/{b,c},abc}", 3, 3 => matches None)]
-    #[test_case("{a/ab*}", 1, 1 => matches None)]
-    #[test_case("a/*", 3, 3 => matches None)]
-    #[test_case("{a/*}", 3, 3 => matches None ; "curly braces with single star match")]
-    #[test_case("{a/abc}", 1, 1 => matches None)]
-    #[test_case("{a/b,a/c}", 2, 2 => matches None)]
-    #[test_case("abc/**", 3, 3 => matches None ; "abc then doublestar")]
-    #[test_case("**/abc", 2, 2 => matches None)]
-    #[test_case("**/*.txt", 1, 1 => matches None)]
-    #[test_case("**/【*", 1, 1 => matches None ; "star with unicode")]
-    #[test_case("b/**/f", 0, 0 => matches None)]
-    fn glob_walk(
-        pattern: &str,
-        result_count: usize,
-        result_count_windows: usize,
-    ) -> Option<WalkError> {
-        glob_walk_inner(
-            pattern,
-            if cfg!(windows) {
-                result_count_windows
-            } else {
-                result_count
-            },
-        )
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        let all_entries: Vec<String> = walkdir::WalkDir::new(tmp.path())
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path() != tmp.path())
+            .map(|entry| {
+                entry
+                    .path()
+                    .strip_prefix(tmp.path())
+                    .unwrap()
+                    .to_slash()
+                    .unwrap()
+                    .into_owned()
+            })
+            .collect();
+
+        let all_a_star: &[&str] = &[
+            "a",
+            "a/abc",
+            "a/b",
+            "a/b/c",
+            "a/b/c/d",
+            "a/c",
+            "a/c/b",
+            "abc",
+            "abc/b",
+            "abc/【test】.txt",
+            "abcd",
+            "abcde",
+            "abxbbxdbxebxczzx",
+            "abxbbxdbxebxczzy",
+            "axbxcxdxe",
+            "axbxcxdxe/f",
+            "axbxcxdxe/xxx",
+            "axbxcxdxe/xxx/f",
+            "axbxcxdxexxx",
+            "axbxcxdxexxx/f",
+            "axbxcxdxexxx/fff",
+            "a☺b",
+        ];
+
+        let cases: &[(&str, &[&str])] = &[
+            ("a*/**", all_a_star),
+            ("a**", all_a_star),
+            (
+                "**/*f",
+                &[
+                    "axbxcxdxe/f",
+                    "axbxcxdxe/xxx/f",
+                    "axbxcxdxexxx/f",
+                    "axbxcxdxexxx/fff",
+                ],
+            ),
+            (
+                "**f",
+                &[
+                    "axbxcxdxe/f",
+                    "axbxcxdxe/xxx/f",
+                    "axbxcxdxexxx/f",
+                    "axbxcxdxexxx/fff",
+                ],
+            ),
+            ("abc", &["abc", "abc/b", "abc/【test】.txt"]),
+            ("abc/**", &["abc", "abc/b", "abc/【test】.txt"]),
+            ("**/abc", &["a/abc", "abc"]),
+            ("*c", &["abc", "c"]),
+            (
+                "a*",
+                &[
+                    "a",
+                    "abc",
+                    "abcd",
+                    "abcde",
+                    "abxbbxdbxebxczzx",
+                    "abxbbxdbxebxczzy",
+                    "axbxcxdxe",
+                    "axbxcxdxexxx",
+                    "a☺b",
+                ],
+            ),
+            ("a*/b", &["a/b", "abc/b"]),
+            ("a*b*c*d*e*", &["abcde", "axbxcxdxe", "axbxcxdxexxx"]),
+            ("a*b*c*d*e*/f", &["axbxcxdxe/f", "axbxcxdxexxx/f"]),
+            ("a*b?c*x", &["abxbbxdbxebxczzx", "axbxcxdxexxx"]),
+            ("ab[c]", &["abc"]),
+            ("ab[b-d]", &["abc"]),
+            ("ab[e-g]", &[]),
+            ("a?b", &["a☺b"]),
+            ("a[!a]b", &["a☺b"]),
+            ("a???b", &[]),
+            ("a[^a][^a][^a]b", &[]),
+            ("a*b", &["a☺b"]),
+            ("*x", &["abxbbxdbxebxczzx", "axbxcxdxexxx", "x", "xxx"]),
+            ("[abc]", &["a", "b", "c"]),
+            (
+                "a/**",
+                &["a", "a/abc", "a/b", "a/b/c", "a/b/c/d", "a/c", "a/c/b"],
+            ),
+            ("**/c", &["a/b/c", "a/c", "b/c", "c"]),
+            ("a/**/b", &["a/b", "a/c/b"]),
+            ("a/**/c", &["a/b/c", "a/c"]),
+            ("a/**/d", &["a/b/c/d"]),
+            ("a/b/c", &["a/b/c", "a/b/c/d"]),
+            ("ab{c,d}", &["abc"]),
+            (
+                "ab{c,d,*}",
+                &[
+                    "abc",
+                    "abcd",
+                    "abcde",
+                    "abxbbxdbxebxczzx",
+                    "abxbbxdbxebxczzy",
+                ],
+            ),
+            ("a/{b/c,c/b}", &["a/b/c", "a/c/b"]),
+            ("{a/{b,c},abc}", &["a/b", "a/c", "abc"]),
+            ("{a/ab*}", &["a/abc"]),
+            ("a/*", &["a/abc", "a/b", "a/c"]),
+            ("{a/*}", &["a/abc", "a/b", "a/c"]),
+            ("{a/abc}", &["a/abc"]),
+            ("{a/b,a/c}", &["a/b", "a/c"]),
+            ("**/*.txt", &["abc/【test】.txt"]),
+            ("**/【*", &["abc/【test】.txt"]),
+            ("b/**/f", &[]),
+            #[cfg(unix)]
+            (r"a\*b", &[]),
+            #[cfg(unix)]
+            (r"[\]a]", &["]", "a"]),
+            #[cfg(unix)]
+            (r"[\-]", &["-"]),
+            #[cfg(unix)]
+            (r"[x\-]", &["-", "x"]),
+            #[cfg(unix)]
+            (r"[\-x]", &["-", "x"]),
+            #[cfg(unix)]
+            (r"a/\**", &[]),
+            #[cfg(unix)]
+            (r"a/\[*\]", &[]),
+        ];
+
+        for &(pattern, expected) in cases {
+            let expected: HashSet<String> = expected.iter().map(|s| (*s).to_owned()).collect();
+            let validated = ValidatedGlob::from_str(pattern).unwrap();
+            let walked: HashSet<String> = globwalk(&root, &[validated], &[], WalkType::All)
+                .unwrap()
+                .into_iter()
+                .map(|path| {
+                    path.as_std_path()
+                        .strip_prefix(tmp.path())
+                        .unwrap()
+                        .to_slash()
+                        .unwrap()
+                        .into_owned()
+                })
+                .collect();
+            let matcher = PatternSet::new(&[pattern], &[] as &[&str])
+                .matcher()
+                .unwrap();
+            let matched: HashSet<String> = all_entries
+                .iter()
+                .filter(|rel| matcher.is_match(rel.as_str()))
+                .cloned()
+                .collect();
+
+            assert_eq!(walked, expected, "walk mismatch for {pattern:?}");
+            assert_eq!(matched, expected, "matcher mismatch for {pattern:?}");
+        }
     }
 
     #[cfg(unix)]
-    #[test_case("a\\*b", 0 => matches None ; "escaped star mismatch")]
-    #[test_case("[\\]a]", 2 => matches None ; "escaped bracket match")]
-    #[test_case("[\\-]", 1  => matches None; "escaped dash match")]
-    #[test_case("[x\\-]", 2  => matches None; "escaped dash in character class match")]
-    #[test_case("[\\-x]", 2  => matches None; "escaped dash and character match")]
-    #[test_case("a/\\**", 0  => matches None; "a followed by escaped double star and subdirectories mismatch")]
-    #[test_case("a/\\[*\\]", 0  => matches None; "a followed by escaped character class and pattern mismatch")]
-    #[test_case("broken-symlink", 1 => matches None ; "broken symlinks should be yielded")]
-    #[test_case("working-symlink/c/*", 0 => matches None ; "working symlink should not be followed")]
-    #[test_case("working-sym*/*", 0 => matches None ; "working symlink should not be followed 2")]
-    fn glob_walk_unix(pattern: &str, result_count: usize) -> Option<WalkError> {
-        glob_walk_inner(pattern, result_count)
+    #[test]
+    fn unfollowed_symlinks_match_entry_not_target() {
+        use path_slash::PathExt as _;
+
+        let tmp = tempfile::TempDir::with_prefix("globwalk-symlink-syntax").unwrap();
+        std::fs::create_dir_all(tmp.path().join("a/b/c")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("b")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("target")).unwrap();
+        std::fs::File::create(tmp.path().join("a/b/c/d")).unwrap();
+        std::fs::File::create(tmp.path().join("target/f")).unwrap();
+        std::os::unix::fs::symlink("../target/", tmp.path().join("b/symlink-dir")).unwrap();
+        std::os::unix::fs::symlink(
+            "/tmp/nonexistant-file-20160902155705",
+            tmp.path().join("broken-symlink"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("a/b", tmp.path().join("working-symlink")).unwrap();
+
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        for (pattern, expected) in [
+            ("broken-symlink", &["broken-symlink"][..]),
+            ("working-symlink/c/*", &[]),
+            ("working-sym*/*", &[]),
+            ("b/**/f", &[]),
+        ] {
+            let validated = ValidatedGlob::from_str(pattern).unwrap();
+            let walked: HashSet<String> = globwalk(&root, &[validated], &[], WalkType::All)
+                .unwrap()
+                .into_iter()
+                .map(|path| {
+                    path.as_std_path()
+                        .strip_prefix(tmp.path())
+                        .unwrap()
+                        .to_slash()
+                        .unwrap()
+                        .into_owned()
+                })
+                .collect();
+            let expected: HashSet<String> = expected.iter().map(|s| (*s).to_owned()).collect();
+            assert_eq!(walked, expected, "{pattern:?}");
+        }
     }
 
-    fn glob_walk_inner(pattern: &str, result_count: usize) -> Option<WalkError> {
-        let dir = setup();
-
-        let path = AbsoluteSystemPathBuf::try_from(dir.path()).unwrap();
-        let validated = ValidatedGlob::from_str(pattern).unwrap();
-        let success = match super::globwalk(&path, &[validated], &[], crate::WalkType::All) {
-            Ok(e) => e.into_iter(),
-            Err(e) => return Some(e),
-        };
-
-        assert_eq!(
-            success.len(),
-            result_count,
-            "{pattern}: expected {result_count} matches, but got {success:#?}"
-        );
-
-        None
-    }
-
-    #[test_case(
-        &["/test.txt"],
-        "/",
-        &["*.txt"],
-        &[],
-        &["/test.txt"],
-        &["/test.txt"],
-        Default::default()
-        ; "hello world"
-    )]
-    #[test_case(
-        &["/test.txt", "/subdir/test.txt", "/other/test.txt"],
-        "/",
-        &["subdir/test.txt", "test.txt"],
-        &[],
-        &["/subdir/test.txt", "/test.txt"],
-        &["/subdir/test.txt", "/test.txt"],
-        Default::default()
-        ; "bullet files"
-    )]
-    #[test_case(&[
-            "/external/file.txt",
-            "/repos/some-app/apps/docs/package.json",
-            "/repos/some-app/apps/web/package.json",
-            "/repos/some-app/bower_components/readline/package.json",
-            "/repos/some-app/examples/package.json",
-            "/repos/some-app/node_modules/gulp/bower_components/readline/package.json",
-            "/repos/some-app/node_modules/react/package.json",
-            "/repos/some-app/package.json",
-            "/repos/some-app/packages/colors/package.json",
-            "/repos/some-app/packages/faker/package.json",
-            "/repos/some-app/packages/left-pad/package.json",
-            "/repos/some-app/test/mocks/kitchen-sink/package.json",
-            "/repos/some-app/tests/mocks/kitchen-sink/package.json",
-        ],
-        "/repos/some-app/",
-        &["packages/*/package.json", "apps/*/package.json"], &["**/node_modules/", "**/bower_components/", "**/test/", "**/tests/"],
-        &[
-            "/repos/some-app/apps/docs/package.json",
-            "/repos/some-app/apps/web/package.json",
-            "/repos/some-app/packages/colors/package.json",
-            "/repos/some-app/packages/faker/package.json",
-            "/repos/some-app/packages/left-pad/package.json",
-        ],
-        &[
-            "/repos/some-app/apps/docs/package.json",
-            "/repos/some-app/apps/web/package.json",
-            "/repos/some-app/packages/colors/package.json",
-            "/repos/some-app/packages/faker/package.json",
-            "/repos/some-app/packages/left-pad/package.json",
-        ],
-        Default::default()
-        ; "finding workspace package.json files"
-    )]
-    #[test_case(&[
-            "/external/file.txt",
-            "/repos/some-app/apps/docs/package.json",
-            "/repos/some-app/apps/web/package.json",
-            "/repos/some-app/bower_components/readline/package.json",
-            "/repos/some-app/examples/package.json",
-            "/repos/some-app/node_modules/gulp/bower_components/readline/package.json",
-            "/repos/some-app/node_modules/react/package.json",
-            "/repos/some-app/package.json",
-            "/repos/some-app/packages/colors/package.json",
-            "/repos/some-app/packages/faker/package.json",
-            "/repos/some-app/packages/left-pad/package.json",
-            "/repos/some-app/test/mocks/spanish-inquisition/package.json",
-            "/repos/some-app/tests/mocks/spanish-inquisition/package.json",
-        ],
-        "/repos/some-app/",
-        &["**/package.json"],
-        &["**/node_modules/", "**/bower_components/", "**/test/", "**/tests/"],
-        &[
-            "/repos/some-app/apps/docs/package.json",
-            "/repos/some-app/apps/web/package.json",
-            "/repos/some-app/examples/package.json",
-            "/repos/some-app/package.json",
-            "/repos/some-app/packages/colors/package.json",
-            "/repos/some-app/packages/faker/package.json",
-            "/repos/some-app/packages/left-pad/package.json",
-        ],
-        &[
-            "/repos/some-app/apps/docs/package.json",
-            "/repos/some-app/apps/web/package.json",
-            "/repos/some-app/examples/package.json",
-            "/repos/some-app/package.json",
-            "/repos/some-app/packages/colors/package.json",
-            "/repos/some-app/packages/faker/package.json",
-            "/repos/some-app/packages/left-pad/package.json",
-        ],
-        Default::default()
-        ; "excludes unexpected workspace package.json files"
-    )]
-    #[test_case(&[
-            "/external/file.txt",
-            "/repos/some-app/apps/docs/package.json",
-            "/repos/some-app/apps/web/package.json",
-            "/repos/some-app/bower_components/readline/package.json",
-            "/repos/some-app/examples/package.json",
-            "/repos/some-app/node_modules/gulp/bower_components/readline/package.json",
-            "/repos/some-app/node_modules/react/package.json",
-            "/repos/some-app/package.json",
-            "/repos/some-app/packages/xzibit/package.json",
-            "/repos/some-app/packages/xzibit/node_modules/street-legal/package.json",
-            "/repos/some-app/packages/xzibit/node_modules/paint-colors/package.json",
-            "/repos/some-app/packages/xzibit/packages/yo-dawg/package.json",
-            "/repos/some-app/packages/xzibit/packages/yo-dawg/node_modules/meme/package.json",
-            "/repos/some-app/packages/xzibit/packages/yo-dawg/node_modules/yo-dawg/package.json",
-            "/repos/some-app/packages/colors/package.json",
-            "/repos/some-app/packages/faker/package.json",
-            "/repos/some-app/packages/left-pad/package.json",
-            "/repos/some-app/test/mocks/spanish-inquisition/package.json",
-            "/repos/some-app/tests/mocks/spanish-inquisition/package.json",
-        ],
-        "/repos/some-app/",
-        &["packages/**/package.json"],
-        &["**/node_modules/", "**/bower_components/", "**/test/", "**/tests/"],
-        &[
-            "/repos/some-app/packages/colors/package.json",
-            "/repos/some-app/packages/faker/package.json",
-            "/repos/some-app/packages/left-pad/package.json",
-            "/repos/some-app/packages/xzibit/package.json",
-            "/repos/some-app/packages/xzibit/packages/yo-dawg/package.json",
-        ],
-        &[
-            "/repos/some-app/packages/colors/package.json",
-            "/repos/some-app/packages/faker/package.json",
-            "/repos/some-app/packages/left-pad/package.json",
-            "/repos/some-app/packages/xzibit/package.json",
-            "/repos/some-app/packages/xzibit/packages/yo-dawg/package.json",
-        ],
-        Default::default()
-        ; "nested packages work")]
-    #[test_case(&[
+    #[test]
+    fn ignore_nested_packages_skips_nested_workspaces() {
+        let dir = setup_files(&[
             "/external/file.txt",
             "/repos/some-app/package.json",
             "/repos/some-app/index.js",
@@ -2624,500 +2586,32 @@ mod test {
             "/repos/some-app/packages/xzibit/index.js",
             "/repos/some-app/packages/colors/package.json",
             "/repos/some-app/packages/colors/index.js",
-        ],
-        "/repos/some-app/",
-        &["**/*.js"],
-        &[],
-        &["/repos/some-app/index.js", "/repos/some-app/just-a-dir/index.js"],
-        &["/repos/some-app/index.js", "/repos/some-app/just-a-dir/index.js"],
-        Settings::default().ignore_nested_packages()
-        ; "ignore nested workspaces setting only matches top level package")]
-    #[test_case(&[
-            "/external/file.txt",
-            "/repos/some-app/apps/docs/package.json",
-            "/repos/some-app/apps/web/package.json",
-            "/repos/some-app/bower_components/readline/package.json",
-            "/repos/some-app/examples/package.json",
-            "/repos/some-app/node_modules/gulp/bower_components/readline/package.json",
-            "/repos/some-app/node_modules/react/package.json",
-            "/repos/some-app/package.json",
-            "/repos/some-app/packages/xzibit/package.json",
-            "/repos/some-app/packages/xzibit/node_modules/street-legal/package.json",
-            "/repos/some-app/packages/xzibit/node_modules/paint-colors/package.json",
-            "/repos/some-app/packages/xzibit/packages/yo-dawg/package.json",
-            "/repos/some-app/packages/xzibit/packages/yo-dawg/node_modules/meme/package.json",
-            "/repos/some-app/packages/xzibit/packages/yo-dawg/node_modules/yo-dawg/package.json",
-            "/repos/some-app/packages/colors/package.json",
-            "/repos/some-app/packages/faker/package.json",
-            "/repos/some-app/packages/left-pad/package.json",
-            "/repos/some-app/test/mocks/spanish-inquisition/package.json",
-            "/repos/some-app/tests/mocks/spanish-inquisition/package.json",
-        ],
-        "/repos/some-app/",
-        &["packages/**/package.json", "tests/mocks/*/package.json"],
-        &["**/node_modules/", "**/bower_components/", "**/test/", "**/tests/"],
-        &[
-            "/repos/some-app/packages/colors/package.json",
-            "/repos/some-app/packages/faker/package.json",
-            "/repos/some-app/packages/left-pad/package.json",
-            "/repos/some-app/packages/xzibit/package.json",
-            "/repos/some-app/packages/xzibit/packages/yo-dawg/package.json",
-        ],
-        &[
-            "/repos/some-app/packages/colors/package.json",
-            "/repos/some-app/packages/faker/package.json",
-            "/repos/some-app/packages/left-pad/package.json",
-            "/repos/some-app/packages/xzibit/package.json",
-            "/repos/some-app/packages/xzibit/packages/yo-dawg/package.json",
-        ],
-        Default::default()
-        ; "includes do not override excludes")]
-    #[test_case(&[
-            "/external/file.txt",
-            "/repos/some-app/src/index.js",
-            "/repos/some-app/public/src/css/index.css",
-            "/repos/some-app/.turbo/turbo-build.log",
-            "/repos/some-app/.turbo/somebody-touched-this-file-into-existence.txt",
-            "/repos/some-app/.next/log.txt",
-            "/repos/some-app/.next/cache/db6a76a62043520e7aaadd0bb2104e78.txt",
-            "/repos/some-app/dist/index.html",
-            "/repos/some-app/dist/js/index.js",
-            "/repos/some-app/dist/js/lib.js",
-            "/repos/some-app/dist/js/node_modules/browserify.js",
-            "/repos/some-app/public/dist/css/index.css",
-            "/repos/some-app/public/dist/images/rick_astley.jpg",
-        ],
-        "/repos/some-app/",
-        &[".turbo/turbo-build.log", "dist/**", ".next/**", "public/dist/**"],
-        &[],
-        &[
-            "/repos/some-app/.next",
-            "/repos/some-app/.next/cache",
-            "/repos/some-app/.next/cache/db6a76a62043520e7aaadd0bb2104e78.txt",
-            "/repos/some-app/.next/log.txt",
-            "/repos/some-app/.turbo/turbo-build.log",
-            "/repos/some-app/dist",
-            "/repos/some-app/dist/index.html",
-            "/repos/some-app/dist/js",
-            "/repos/some-app/dist/js/index.js",
-            "/repos/some-app/dist/js/lib.js",
-            "/repos/some-app/dist/js/node_modules",
-            "/repos/some-app/dist/js/node_modules/browserify.js",
-            "/repos/some-app/public/dist",
-            "/repos/some-app/public/dist/css",
-            "/repos/some-app/public/dist/css/index.css",
-            "/repos/some-app/public/dist/images",
-            "/repos/some-app/public/dist/images/rick_astley.jpg",
-        ],
-        &[
-            "/repos/some-app/.next/cache/db6a76a62043520e7aaadd0bb2104e78.txt",
-            "/repos/some-app/.next/log.txt",
-            "/repos/some-app/.turbo/turbo-build.log",
-            "/repos/some-app/dist/index.html",
-            "/repos/some-app/dist/js/index.js",
-            "/repos/some-app/dist/js/lib.js",
-            "/repos/some-app/dist/js/node_modules/browserify.js",
-            "/repos/some-app/public/dist/css/index.css",
-            "/repos/some-app/public/dist/images/rick_astley.jpg",
-        ],
-        Default::default()
-        ; "output globbing grabs the desired content"
-    )]
-    #[test_case(&[
-            "/repos/some-app/dist/index.html",
-            "/repos/some-app/dist/js/index.js",
-            "/repos/some-app/dist/js/lib.js",
-            "/repos/some-app/dist/js/node_modules/browserify.js",
-        ], "/repos/some-app/",
-        &["dist/**"],
-        &[],
-        &[
-            "/repos/some-app/dist",
-            "/repos/some-app/dist/index.html",
-            "/repos/some-app/dist/js",
-            "/repos/some-app/dist/js/index.js",
-            "/repos/some-app/dist/js/lib.js",
-            "/repos/some-app/dist/js/node_modules",
-            "/repos/some-app/dist/js/node_modules/browserify.js",
-        ],
-        &[
-            "/repos/some-app/dist/index.html",
-            "/repos/some-app/dist/js/index.js",
-            "/repos/some-app/dist/js/lib.js",
-            "/repos/some-app/dist/js/node_modules/browserify.js",
-        ],
-        Default::default()
-        ; "passing ** captures all children")]
-    #[test_case(&[
-            "/repos/some-app/dist/index.html",
-            "/repos/some-app/dist/js/index.js",
-            "/repos/some-app/dist/js/lib.js",
-            "/repos/some-app/dist/js/node_modules/browserify.js",
-        ],
-        "/repos/some-app/",
-        &["dist"],
-        &[],
-        &[
-            "/repos/some-app/dist",
-            "/repos/some-app/dist/index.html",
-            "/repos/some-app/dist/js",
-            "/repos/some-app/dist/js/index.js",
-            "/repos/some-app/dist/js/lib.js",
-            "/repos/some-app/dist/js/node_modules",
-            "/repos/some-app/dist/js/node_modules/browserify.js",
-        ],
-        &[
-            "/repos/some-app/dist/index.html",
-            "/repos/some-app/dist/js/index.js",
-            "/repos/some-app/dist/js/lib.js",
-            "/repos/some-app/dist/js/node_modules/browserify.js",
-        ],
-        Default::default()
-        ; "passing just a directory captures no children")]
-    #[test_case(&[
-            "/repos/some-app/dist/index.html",
-            "/repos/some-app/dist/js/index.js",
-            "/repos/some-app/dist/js/lib.js",
-            "/repos/some-app/dist/js/node_modules/browserify.js",
-        ], "/repos/some-app/", &["**/*", "dist/**"], &[ ], &[
-            "/repos/some-app/dist",
-            "/repos/some-app/dist/index.html",
-            "/repos/some-app/dist/js",
-            "/repos/some-app/dist/js/index.js",
-            "/repos/some-app/dist/js/lib.js",
-            "/repos/some-app/dist/js/node_modules",
-            "/repos/some-app/dist/js/node_modules/browserify.js",
-        ], &[
-            "/repos/some-app/dist/index.html",
-            "/repos/some-app/dist/js/index.js",
-            "/repos/some-app/dist/js/lib.js",
-            "/repos/some-app/dist/js/node_modules/browserify.js",
-        ],
-        Default::default()
-        ; "redundant includes do not duplicate"
-    )]
-    #[test_case(&[
-            "/repos/some-app/dist/index.html",
-            "/repos/some-app/dist/js/index.js",
-            "/repos/some-app/dist/js/lib.js",
-            "/repos/some-app/dist/js/node_modules/browserify.js",
-        ], "/repos/some-app/", &["**"], &["**"], &[ ], &[ ], Default::default() ; "exclude everything, include everything")]
-    #[test_case(&[
-            "/repos/some-app/dist/index.html",
-            "/repos/some-app/dist/js/index.js",
-            "/repos/some-app/dist/js/lib.js",
-            "/repos/some-app/dist/js/node_modules/browserify.js",
-        ],
-        "/repos/some-app/",
-        &["dist/**"],
-        &["dist/js"],
-        &[
-            "/repos/some-app/dist",
-            "/repos/some-app/dist/index.html",
-        ],
-        &[
-            "/repos/some-app/dist/index.html",
-        ],
-        Default::default()
-        ; "passing just a directory to exclude prevents capture of children")]
-    #[test_case(&[
-            "/repos/some-app/dist/index.html",
-            "/repos/some-app/dist/js/index.js",
-            "/repos/some-app/dist/js/lib.js",
-            "/repos/some-app/dist/js/node_modules/browserify.js",
-        ],
-        "/repos/some-app/",
-        &["dist/**"],
-        &["dist/js/**"],
-        &[
-            "/repos/some-app/dist",
-            "/repos/some-app/dist/index.html",
-        ],
-        &["/repos/some-app/dist/index.html",],
-        Default::default()
-        ; "passing ** to exclude prevents capture of children")]
-    #[test_case(&[
-            "/repos/some-app/dist/index.html",
-            "/repos/some-app/dist/js/index.js",
-            "/repos/some-app/dist/js/lib.js",
-            "/repos/some-app/dist/js/node_modules/browserify.js",
-        ],
-        "/repos/some-app/",
-        &["**"],
-        &["./"],
-        &[],
-        &[],
-        Default::default()
-        ; "exclude everything with folder . applies at base path"
-    )]
-    #[test_case(&[
-            "/repos/some-app/dist/index.html",
-            "/repos/some-app/dist/js/index.js",
-            "/repos/some-app/dist/js/lib.js",
-            "/repos/some-app/dist/js/node_modules/browserify.js",
-        ],
-        "/repos/some-app/",
-        &["**"],
-        &["./dist"],
-        &["repos/some-app"],
-        &[],
-        Default::default()
-        ; "exclude everything with traversal applies at a non-base path"
-    )]
-    #[test_case(&[
-            "/repos/some-app/dist/index.html",
-            "/repos/some-app/dist/js/index.js",
-            "/repos/some-app/dist/js/lib.js",
-            "/repos/some-app/dist/js/node_modules/browserify.js",
-        ],
-        "/repos/some-app/",
-        &["**"],
-        &["dist/../"],
-        &[],
-        &[],
-        Default::default()
-        ; "exclude everything with folder traversal (..) applies at base path"
-    )]
-    #[test_case(&[
-            "/repos/some-app/dist/index.html",
-            "/repos/some-app/dist/js/index.js",
-            "/repos/some-app/dist/js/lib.js",
-            "/repos/some-app/dist/js/node_modules/browserify.js"
-        ],
-        "/repos/some-app/",
-        &["dist/js/../**"],
-        &[],
-        &[
-            "/repos/some-app/dist",
-            "/repos/some-app/dist/index.html",
-            "/repos/some-app/dist/js",
-            "/repos/some-app/dist/js/index.js",
-            "/repos/some-app/dist/js/lib.js",
-            "/repos/some-app/dist/js/node_modules",
-            "/repos/some-app/dist/js/node_modules/browserify.js"],
-        &[
-            "/repos/some-app/dist/index.html",
-            "/repos/some-app/dist/js/index.js",
-            "/repos/some-app/dist/js/lib.js",
-            "/repos/some-app/dist/js/node_modules/browserify.js",
-        ],
-        Default::default()
-        ; "traversal works within base path"
-    )]
-    #[test_case(&[
-            "/repos/some-app/dist/index.html",
-            "/repos/some-app/dist/js/index.js",
-            "/repos/some-app/dist/js/lib.js",
-            "/repos/some-app/dist/js/node_modules/browserify.js",
-        ],
-        "/repos/some-app/",
-        &["dist/./././**"],
-        &[],
-        &[
-            "/repos/some-app/dist",
-            "/repos/some-app/dist/index.html",
-            "/repos/some-app/dist/js",
-            "/repos/some-app/dist/js/index.js",
-            "/repos/some-app/dist/js/lib.js",
-            "/repos/some-app/dist/js/node_modules",
-            "/repos/some-app/dist/js/node_modules/browserify.js",
-        ],
-        &[
-            "/repos/some-app/dist/index.html",
-            "/repos/some-app/dist/js/index.js",
-            "/repos/some-app/dist/js/lib.js",
-            "/repos/some-app/dist/js/node_modules/browserify.js",
-        ],
-        Default::default()
-        ; "self references work (.)"
-    )]
-    #[test_case(&[
-            "/repos/some-app/package.json",
-            "/repos/some-app/dist/index.html",
-            "/repos/some-app/dist/js/index.js",
-            "/repos/some-app/dist/js/lib.js",
-            "/repos/some-app/dist/js/node_modules/browserify.js",
-        ], "/repos/some-app/", &["*"], &[ ], &[
-            "/repos/some-app/dist",
-            "/repos/some-app/package.json",
-        ], &["/repos/some-app/package.json"], Default::default() ; "depth of 1 includes handles folders properly")]
-    #[test_case(&[
-            "/repos/some-app/package.json",
-            "/repos/some-app/dist/index.html",
-            "/repos/some-app/dist/js/index.js",
-            "/repos/some-app/dist/js/lib.js",
-            "/repos/some-app/dist/js/node_modules/browserify.js",
-        ],
-        "/repos/some-app/",
-        &["**"],
-        &["dist/*"],
-        &[
-            "/repos/some-app",
-            "/repos/some-app/dist",
-            "/repos/some-app/package.json",
-        ],
-        &["/repos/some-app/package.json"],
-        Default::default()
-        ; "depth of 1 excludes prevents capturing folders")]
-    #[test_case(&[
-            "/repos/some-app/dist/index.html",
-            "/repos/some-app/dist/js/index.js",
-            "/repos/some-app/dist/js/lib.js",
-            "/repos/some-app/dist/js/node_modules/browserify.js",
-        ],
-        "/repos/some-app",
-        &["dist/**"],
-        &[],
-        &[
-            "/repos/some-app/dist",
-            "/repos/some-app/dist/index.html",
-            "/repos/some-app/dist/js",
-            "/repos/some-app/dist/js/index.js",
-            "/repos/some-app/dist/js/lib.js",
-            "/repos/some-app/dist/js/node_modules",
-            "/repos/some-app/dist/js/node_modules/browserify.js",
-        ],
-        &[
-            "/repos/some-app/dist/index.html",
-            "/repos/some-app/dist/js/index.js",
-            "/repos/some-app/dist/js/lib.js",
-            "/repos/some-app/dist/js/node_modules/browserify.js",
-        ],
-        Default::default()
-        ; "No-trailing slash basePath works")]
-    #[test_case(&[
-            "/repos/some-app/included.txt",
-            "/repos/some-app/excluded.txt",
-        ], "/repos/some-app", &["*.txt"], &["excluded.txt"], &[
-            "/repos/some-app/included.txt",
-        ], &[
-            "/repos/some-app/included.txt",
-        ], Default::default() ; "exclude single file")]
-    #[test_case(&[
-            "/repos/some-app/one/included.txt",
-            "/repos/some-app/one/two/included.txt",
-            "/repos/some-app/one/two/three/included.txt",
-            "/repos/some-app/one/excluded.txt",
-            "/repos/some-app/one/two/excluded.txt",
-            "/repos/some-app/one/two/three/excluded.txt",
-        ],
-        "/repos/some-app",
-        &["**"],
-        &["**/excluded.txt"],
-        &[
-            "/repos/some-app/one/included.txt",
-            "/repos/some-app/one/two/included.txt",
-            "/repos/some-app/one/two/three/included.txt",
-            "/repos/some-app/one",
-            "/repos/some-app",
-            "/repos/some-app/one/two",
-            "/repos/some-app/one/two/three",
-        ], &[
-            "/repos/some-app/one/included.txt",
-            "/repos/some-app/one/two/included.txt",
-            "/repos/some-app/one/two/three/included.txt",
-        ], Default::default() ; "exclude nested single file")]
-    #[test_case(&[
-            "/repos/some-app/one/included.txt",
-            "/repos/some-app/one/two/included.txt",
-            "/repos/some-app/one/two/three/included.txt",
-            "/repos/some-app/one/excluded.txt",
-            "/repos/some-app/one/two/excluded.txt",
-            "/repos/some-app/one/two/three/excluded.txt",
-        ], "/repos/some-app", &["**"], &["**"], &[], &[], Default::default() ; "exclude everything")]
-    #[test_case(&[
-            "/repos/some-app/one/included.txt",
-            "/repos/some-app/one/two/included.txt",
-            "/repos/some-app/one/two/three/included.txt",
-            "/repos/some-app/one/excluded.txt",
-            "/repos/some-app/one/two/excluded.txt",
-            "/repos/some-app/one/two/three/excluded.txt",
-        ], "/repos/some-app", &["**"], &["**/"], &[], &[], Default::default() ; "exclude everything with slash")]
-    #[test_case(&[
-            "/repos/some-app/foo/bar",
-            "/repos/some-app/some-foo/bar",
-            "/repos/some-app/included",
-        ],
-        "/repos/some-app",
-        &["**"],
-        &["*foo"],
-        &[
-            "repos/some-app",
-            "/repos/some-app/included",
-        ],
-        &[
-            "/repos/some-app/included",
-        ],
-        Default::default()
-        ; "exclude everything with leading star"
-    )]
-    #[test_case(&[
-            "/repos/some-app/foo/bar",
-            "/repos/some-app/foo-file",
-            "/repos/some-app/foo-dir/bar",
-            "/repos/some-app/included",
-        ],
-        "/repos/some-app",
-        &["**"],
-        &["foo*"],
-        &[
-            "repos/some-app",
-            "/repos/some-app/included",
-        ],
-        &[
-            "/repos/some-app/included",
-        ],
-        Default::default()
-        ; "exclude everything with trailing star"
-    )]
-    fn glob_walk_files(
-        files: &[&str],
-        base_path: &str,
-        include: &[&str],
-        exclude: &[&str],
-        expected: &[&str],
-        expected_files: &[&str],
-        settings: Settings,
-    ) {
-        let dir = setup_files(files);
-        let base_path = base_path.trim_start_matches('/');
-        let path = AbsoluteSystemPathBuf::try_from(dir.path().join(base_path)).unwrap();
-        let include: Vec<_> = include
-            .iter()
-            .map(|s| ValidatedGlob::from_str(s).expect("valid inputs"))
-            .collect();
-        let exclude: Vec<_> = exclude
-            .iter()
-            .map(|s| ValidatedGlob::from_str(s).expect("valid inputs"))
-            .collect();
+        ]);
+        let path = AbsoluteSystemPathBuf::try_from(dir.path().join("repos/some-app")).unwrap();
+        let include = [ValidatedGlob::from_str("**/*.js").unwrap()];
+        let expected: Vec<String> = [
+            "repos/some-app/index.js",
+            "repos/some-app/just-a-dir/index.js",
+        ]
+        .into_iter()
+        .map(|p| p.replace('/', std::path::MAIN_SEPARATOR_STR))
+        .sorted()
+        .collect();
 
-        for (walk_type, expected) in [
-            (crate::WalkType::Files, expected_files),
-            (crate::WalkType::All, expected),
-        ] {
-            let success =
-                super::globwalk_with_settings(&path, &include, &exclude, walk_type, settings)
-                    .unwrap();
-
-            let success = success
-                .iter()
-                .map(|p| p.as_path().strip_prefix(dir.path()).unwrap().as_str())
-                .sorted()
-                .collect::<Vec<_>>();
-
-            let expected = expected
-                .iter()
-                .map(|p| {
-                    p.trim_start_matches('/')
-                        .replace('/', std::path::MAIN_SEPARATOR_STR)
-                })
-                .sorted()
-                .collect::<Vec<_>>();
-
-            assert_eq!(
-                success, expected,
-                "\n\n{walk_type:?}: expected \n{expected:#?} but got \n{success:#?}"
-            );
+        for walk_type in [WalkType::Files, WalkType::All] {
+            let actual = super::globwalk_with_settings(
+                &path,
+                &include,
+                &[],
+                walk_type,
+                Settings::default().ignore_nested_packages(),
+            )
+            .unwrap()
+            .into_iter()
+            .map(|p| p.as_path().strip_prefix(dir.path()).unwrap().to_string())
+            .sorted()
+            .collect::<Vec<_>>();
+            assert_eq!(actual, expected, "{walk_type:?}");
         }
     }
 
@@ -3252,78 +2746,6 @@ mod test {
     }
 
     #[test]
-    fn workspace_globbing() {
-        let files = &[
-            "package.json",
-            "docs/package.json",
-            "apps/some-app/package.json",
-            "apps/ignored/package.json",
-            "node_modules/dep/package.json",
-            "apps/some-app/node_modules/dep/package.json",
-        ];
-        let tmp = setup_files(files);
-        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
-        let include = [
-            "apps/*/package.json",
-            "docs/package.json",
-            "empty/*/package.json",
-        ]
-        .into_iter()
-        .map(ValidatedGlob::from_str)
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
-        let exclude = ["apps/ignored", "**/node_modules/**"]
-            .into_iter()
-            .map(ValidatedGlob::from_str)
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        let iter = globwalk(&root, &include, &exclude, WalkType::Files).unwrap();
-        let paths = iter
-            .into_iter()
-            .map(|path| {
-                let relative = root.anchor(path).unwrap();
-                relative.to_string()
-            })
-            .collect::<HashSet<_>>();
-        let expected: HashSet<String> = HashSet::from_iter([
-            "docs/package.json"
-                .replace('/', std::path::MAIN_SEPARATOR_STR)
-                .to_string(),
-            "apps/some-app/package.json"
-                .replace('/', std::path::MAIN_SEPARATOR_STR)
-                .to_string(),
-        ]);
-        assert_eq!(paths, expected);
-    }
-
-    #[test]
-    fn workspace_globbing_includes_dotfiles() {
-        let files = &["apps/visible/package.json", "apps/.hidden/package.json"];
-        let tmp = setup_files(files);
-        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
-        let include = ["apps/*/package.json"]
-            .into_iter()
-            .map(ValidatedGlob::from_str)
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        let exclude: &[ValidatedGlob] = &[];
-        let iter = globwalk(&root, &include, exclude, WalkType::Files).unwrap();
-        let paths: HashSet<String> = iter
-            .into_iter()
-            .map(|path| root.anchor(path).unwrap().to_string())
-            .collect();
-        let expected: HashSet<String> = HashSet::from_iter([
-            "apps/visible/package.json"
-                .replace('/', std::path::MAIN_SEPARATOR_STR)
-                .to_string(),
-            "apps/.hidden/package.json"
-                .replace('/', std::path::MAIN_SEPARATOR_STR)
-                .to_string(),
-        ]);
-        assert_eq!(paths, expected);
-    }
-
-    #[test]
     fn recursive_all_preserves_folders_walk_behavior() {
         let tmp = setup_files(&["src/file.txt", "src/nested/file.txt"]);
         let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
@@ -3441,22 +2863,22 @@ mod test {
         let files = &["foo", "bar", "baz"];
         let tmp = setup_files_with_prefix("[path]", files);
         let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
-        let include = ["ba*"]
+        let patterns = PatternSet::new(&["ba*"], &[] as &[&str]);
+        let matcher = patterns.matcher().unwrap();
+        let walked: HashSet<String> = patterns
+            .walk(&root, WalkType::Files, Settings::default())
+            .unwrap()
             .into_iter()
-            .map(ValidatedGlob::from_str)
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        let exclude = &[];
-        let iter = globwalk(&root, &include, exclude, WalkType::Files).unwrap();
-        let paths = iter
-            .into_iter()
-            .map(|path| {
-                let relative = root.anchor(path).unwrap();
-                relative.to_string()
-            })
-            .collect::<HashSet<_>>();
+            .map(|path| root.anchor(path).unwrap().to_string())
+            .collect();
+        let matched: HashSet<String> = files
+            .iter()
+            .filter(|file| matcher.is_match(**file))
+            .map(|file| (*file).to_owned())
+            .collect();
         let expected: HashSet<String> = HashSet::from_iter(["bar".to_string(), "baz".to_string()]);
-        assert_eq!(paths, expected);
+        assert_eq!(walked, expected);
+        assert_eq!(matched, expected);
     }
 
     #[test]
@@ -3493,26 +2915,25 @@ mod test {
         );
     }
 
-    #[test_case("foo", false, "foo" ; "file")]
-    #[test_case("foo", true, "foo/**" ; "dir")]
-    #[test_case("foo/", true, "foo/**" ; "dir slash")]
-    #[test_case("f[o0]o", true, "f[o0]o" ; "non-literal")]
-    fn test_add_double_star(glob: &str, is_dir: bool, expected: &str) {
+    #[test]
+    fn test_add_double_star() {
         let tmpdir = TempDir::with_prefix("doublestar").unwrap();
         let base = AbsoluteSystemPath::new(tmpdir.path().to_str().unwrap()).unwrap();
+        base.join_component("dir").create_dir_all().unwrap();
+        base.join_component("file")
+            .create_with_contents(b"bar")
+            .unwrap();
 
-        let foo = base.join_component("foo");
-
-        match is_dir {
-            true => foo.create_dir_all().unwrap(),
-            false => foo.create_with_contents(b"bar").unwrap(),
+        for (input, expected) in [
+            ("file", "file"),
+            ("dir", "dir/**"),
+            ("dir/", "dir/**"),
+            ("d[i1]r", "d[i1]r"),
+        ] {
+            let mut glob = input.to_owned();
+            add_doublestar_to_dir(base, &mut glob, false);
+            assert_eq!(glob, expected, "{input:?}");
         }
-
-        let mut glob = glob.to_owned();
-
-        add_doublestar_to_dir(base, &mut glob, false);
-
-        assert_eq!(glob, expected);
     }
 
     #[test_case("pkg/dir", Some("pkg/dir/**") ; "directory")]
@@ -3527,27 +2948,6 @@ mod test {
     #[test_case(r"pkg/a\:b", None ; "escaped colon")]
     fn test_directory_inclusion_tree(glob: &str, expected: Option<&str>) {
         assert_eq!(directory_inclusion_tree(glob).as_deref(), expected);
-    }
-
-    #[test_case("", "." ; "empty and dot")]
-    #[test_case("", "./" ; "empty and dot slash")]
-    fn test_root_directory_inclusions_walk_the_whole_base(a: &str, b: &str) {
-        let tmpdir = TempDir::with_prefix("root-inclusion").unwrap();
-        let base = AbsoluteSystemPath::new(tmpdir.path().to_str().unwrap()).unwrap();
-        base.join_component("top.txt")
-            .create_with_contents(b"top")
-            .unwrap();
-        let nested = base.join_components(&["dir", "nested.txt"]);
-        nested.ensure_dir().unwrap();
-        nested.create_with_contents(b"nested").unwrap();
-
-        let walk = |include: &str| {
-            let include = ValidatedGlob::from_str(include).unwrap();
-            globwalk(base, &[include], &[], WalkType::Files).unwrap()
-        };
-        let expected = HashSet::from([base.join_component("top.txt"), nested]);
-        assert_eq!(walk(a), expected);
-        assert_eq!(walk(b), expected);
     }
 
     #[test_case("pkg/dist", &["pkg/dist/**", "pkg/dist"] ; "path")]
@@ -4550,9 +3950,12 @@ mod segment_exclusion_test {
             "packages/a/**/*.json",
         ];
         let exclusion_sets: &[&[&str]] = &[
-            &["**/node_modules/**", "**/bower_components/**"],
+            &[
+                "**/node_modules/**",
+                "**/bower_components/**",
+                "**/missing/**",
+            ],
             &["**/node_modules", "packages/a/**/src"],
-            &["**/node_modules/**", "**/test/**", "**/tests/**"],
         ];
         let settings_list = [
             Settings::default(),
@@ -4761,6 +4164,7 @@ mod pattern_set_test {
     fn setup() -> TempDir {
         let tmp = tempfile::tempdir().unwrap();
         for file in [
+            "README.md",
             "pkg/src/index.ts",
             "pkg/src/index.tsx",
             "pkg/src/.hidden",
@@ -4771,8 +4175,14 @@ mod pattern_set_test {
             "pkg/package.json",
             "pkg/dist/bundle.js",
             "pkg/dist/nested/map.json",
+            "pkg/dist-extra/keep.js",
             "pkg/node_modules/dep/index.js",
             "pkg/node_modules/dep/package.json",
+            "pkg/routes/[id]/page.tsx",
+            "pkg/routes/[...slug]/page.tsx",
+            "pkg/routes/i/page.tsx",
+            "pkg/routes/a]b.txt",
+            "pkg/.hidden-pkg/package.json",
             "other/src/index.ts",
             "other/package.json",
         ] {
@@ -4801,6 +4211,13 @@ mod pattern_set_test {
             .collect()
     }
 
+    fn file_entries(root: &Path) -> Vec<String> {
+        entries(root)
+            .into_iter()
+            .filter(|rel| root.join(rel).is_file())
+            .collect()
+    }
+
     fn walked(
         patterns: &PatternSet,
         root: &AbsoluteSystemPathBuf,
@@ -4821,48 +4238,555 @@ mod pattern_set_test {
             .collect()
     }
 
-    const CASES: &[(&[&str], &[&str])] = &[
-        (&["pkg/src/**/*"], &[]),
-        (&["pkg/src/**"], &[]),
-        (
-            &["pkg/src/**/*"],
-            &["pkg/src/.turbo", "pkg/src/excluded/**"],
-        ),
-        (&["pkg/src/**/*"], &["**/*.log", "pkg/src/inner"]),
-        (&["pkg/src/**"], &["**/node_modules/**"]),
-        (&["pkg/**"], &["**/node_modules/**"]),
-        (&["pkg/**"], &["**/node_modules/**", "**/.turbo/**"]),
-        (&["**/*"], &["**/node_modules/**", "**/.turbo/**"]),
-        (&["pkg/node_modules/dep/**"], &[]),
-        (&["**/src"], &[]),
-        (&["pkg/dist"], &[]),
-        (&["pkg/dist/"], &[]),
-        (&["pkg/**"], &["pkg/dist/"]),
-        (&["pkg/**"], &["pkg/package.json"]),
-        (&["pkg/package.json"], &[]),
-        (&["pkg/package.json/**/*"], &["missing/**/*"]),
-        (&["pkg"], &["pkg/empty"]),
-        (&["./pkg/src/**"], &[]),
-        (&["./pkg/src/**/*.ts"], &["./pkg/src/inner"]),
-        (&["/pkg/src/**"], &["./pkg/dist"]),
-        (&["pkg/./src/**"], &[]),
-    ];
+    struct AlignmentCase {
+        name: &'static str,
+        include: &'static [&'static str],
+        exclude: &'static [&'static str],
+        expected_files: &'static [&'static str],
+        expected_all: &'static [&'static str],
+    }
 
     #[test]
-    fn matcher_agrees_with_walk() {
+    fn matcher_and_walk_match_expected_paths() {
         let tmp = setup();
         let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
-        let candidates = entries(tmp.path());
-        for (include, exclude) in CASES {
-            let patterns = PatternSet::new(include, exclude);
+        let all_candidates = entries(tmp.path());
+        let file_candidates = file_entries(tmp.path());
+
+        let dist_files: &[&str] = &["pkg/dist/bundle.js", "pkg/dist/nested/map.json"];
+        let dist_all: &[&str] = &[
+            "pkg/dist",
+            "pkg/dist/bundle.js",
+            "pkg/dist/nested",
+            "pkg/dist/nested/map.json",
+        ];
+        let src_all_files: &[&str] = &[
+            "pkg/src/.hidden",
+            "pkg/src/.turbo/cache.json",
+            "pkg/src/excluded/a.ts",
+            "pkg/src/index.ts",
+            "pkg/src/index.tsx",
+            "pkg/src/inner/deep/x.log",
+            "pkg/src/inner/util.ts",
+        ];
+        let src_all_entries: &[&str] = &[
+            "pkg/src",
+            "pkg/src/.hidden",
+            "pkg/src/.turbo",
+            "pkg/src/.turbo/cache.json",
+            "pkg/src/excluded",
+            "pkg/src/excluded/a.ts",
+            "pkg/src/index.ts",
+            "pkg/src/index.tsx",
+            "pkg/src/inner",
+            "pkg/src/inner/deep",
+            "pkg/src/inner/deep/x.log",
+            "pkg/src/inner/util.ts",
+        ];
+        let pkg_without_dist_files: &[&str] = &[
+            "pkg/.hidden-pkg/package.json",
+            "pkg/dist-extra/keep.js",
+            "pkg/node_modules/dep/index.js",
+            "pkg/node_modules/dep/package.json",
+            "pkg/package.json",
+            "pkg/routes/[...slug]/page.tsx",
+            "pkg/routes/[id]/page.tsx",
+            "pkg/routes/a]b.txt",
+            "pkg/routes/i/page.tsx",
+            "pkg/src/.hidden",
+            "pkg/src/.turbo/cache.json",
+            "pkg/src/excluded/a.ts",
+            "pkg/src/index.ts",
+            "pkg/src/index.tsx",
+            "pkg/src/inner/deep/x.log",
+            "pkg/src/inner/util.ts",
+        ];
+        let pkg_without_dist_all: &[&str] = &[
+            "pkg",
+            "pkg/.hidden-pkg",
+            "pkg/.hidden-pkg/package.json",
+            "pkg/dist-extra",
+            "pkg/dist-extra/keep.js",
+            "pkg/empty",
+            "pkg/node_modules",
+            "pkg/node_modules/dep",
+            "pkg/node_modules/dep/index.js",
+            "pkg/node_modules/dep/package.json",
+            "pkg/package.json",
+            "pkg/routes",
+            "pkg/routes/[...slug]",
+            "pkg/routes/[...slug]/page.tsx",
+            "pkg/routes/[id]",
+            "pkg/routes/[id]/page.tsx",
+            "pkg/routes/a]b.txt",
+            "pkg/routes/i",
+            "pkg/routes/i/page.tsx",
+            "pkg/src",
+            "pkg/src/.hidden",
+            "pkg/src/.turbo",
+            "pkg/src/.turbo/cache.json",
+            "pkg/src/excluded",
+            "pkg/src/excluded/a.ts",
+            "pkg/src/index.ts",
+            "pkg/src/index.tsx",
+            "pkg/src/inner",
+            "pkg/src/inner/deep",
+            "pkg/src/inner/deep/x.log",
+            "pkg/src/inner/util.ts",
+        ];
+
+        let cases = [
+            AlignmentCase {
+                name: "bare directory exclusion does not spill into sibling prefix",
+                include: &["pkg/**"],
+                exclude: &["pkg/dist"],
+                expected_files: pkg_without_dist_files,
+                expected_all: pkg_without_dist_all,
+            },
+            AlignmentCase {
+                name: "trailing-slash directory exclusion matches bare directory exclusion",
+                include: &["pkg/**"],
+                exclude: &["pkg/dist/"],
+                expected_files: pkg_without_dist_files,
+                expected_all: pkg_without_dist_all,
+            },
+            AlignmentCase {
+                name: "tree directory exclusion matches bare directory exclusion",
+                include: &["pkg/**"],
+                exclude: &["pkg/dist/**"],
+                expected_files: pkg_without_dist_files,
+                expected_all: pkg_without_dist_all,
+            },
+            AlignmentCase {
+                name: "nested segment and dotdir directory exclusions",
+                include: &["pkg/src/**/*", "pkg/node_modules/**"],
+                exclude: &[
+                    "**/node_modules/**",
+                    "pkg/src/.turbo",
+                    "pkg/src/excluded/**",
+                ],
+                expected_files: &[
+                    "pkg/src/.hidden",
+                    "pkg/src/index.ts",
+                    "pkg/src/index.tsx",
+                    "pkg/src/inner/deep/x.log",
+                    "pkg/src/inner/util.ts",
+                ],
+                expected_all: &[
+                    "pkg/src/.hidden",
+                    "pkg/src/index.ts",
+                    "pkg/src/index.tsx",
+                    "pkg/src/inner",
+                    "pkg/src/inner/deep",
+                    "pkg/src/inner/deep/x.log",
+                    "pkg/src/inner/util.ts",
+                ],
+            },
+            AlignmentCase {
+                name: "depth-1 wildcard exclusion prunes children and keeps parent dir",
+                include: &["pkg/src/**"],
+                exclude: &["pkg/src/*"],
+                expected_files: &[],
+                expected_all: &["pkg/src"],
+            },
+            AlignmentCase {
+                name: "leading and trailing wildcard directory exclusions",
+                include: &["pkg/dist/**", "pkg/dist-extra/**", "pkg/package.json"],
+                exclude: &["pkg/*extra", "pkg/dist*"],
+                expected_files: &["pkg/package.json"],
+                expected_all: &["pkg/package.json"],
+            },
+            AlignmentCase {
+                name: "includes never override directory exclusions",
+                include: &["pkg/src/*.ts", "pkg/dist/**"],
+                exclude: &["pkg/dist/"],
+                expected_files: &["pkg/src/index.ts"],
+                expected_all: &["pkg/src/index.ts"],
+            },
+            AlignmentCase {
+                name: "single file and nested file exclusions",
+                include: &["**/package.json"],
+                exclude: &["pkg/package.json", "**/node_modules/"],
+                expected_files: &["other/package.json", "pkg/.hidden-pkg/package.json"],
+                expected_all: &["other/package.json", "pkg/.hidden-pkg/package.json"],
+            },
+            AlignmentCase {
+                name: "tree wildcard with segment and dotdir exclusions across whole tree",
+                include: &["**/*"],
+                exclude: &["**/node_modules/**", "**/.turbo/**"],
+                expected_files: &[
+                    "README.md",
+                    "other/package.json",
+                    "other/src/index.ts",
+                    "pkg/.hidden-pkg/package.json",
+                    "pkg/dist-extra/keep.js",
+                    "pkg/dist/bundle.js",
+                    "pkg/dist/nested/map.json",
+                    "pkg/package.json",
+                    "pkg/routes/[...slug]/page.tsx",
+                    "pkg/routes/[id]/page.tsx",
+                    "pkg/routes/a]b.txt",
+                    "pkg/routes/i/page.tsx",
+                    "pkg/src/.hidden",
+                    "pkg/src/excluded/a.ts",
+                    "pkg/src/index.ts",
+                    "pkg/src/index.tsx",
+                    "pkg/src/inner/deep/x.log",
+                    "pkg/src/inner/util.ts",
+                ],
+                expected_all: &[
+                    "README.md",
+                    "other",
+                    "other/package.json",
+                    "other/src",
+                    "other/src/index.ts",
+                    "pkg",
+                    "pkg/.hidden-pkg",
+                    "pkg/.hidden-pkg/package.json",
+                    "pkg/dist",
+                    "pkg/dist-extra",
+                    "pkg/dist-extra/keep.js",
+                    "pkg/dist/bundle.js",
+                    "pkg/dist/nested",
+                    "pkg/dist/nested/map.json",
+                    "pkg/empty",
+                    "pkg/package.json",
+                    "pkg/routes",
+                    "pkg/routes/[...slug]",
+                    "pkg/routes/[...slug]/page.tsx",
+                    "pkg/routes/[id]",
+                    "pkg/routes/[id]/page.tsx",
+                    "pkg/routes/a]b.txt",
+                    "pkg/routes/i",
+                    "pkg/routes/i/page.tsx",
+                    "pkg/src",
+                    "pkg/src/.hidden",
+                    "pkg/src/excluded",
+                    "pkg/src/excluded/a.ts",
+                    "pkg/src/index.ts",
+                    "pkg/src/index.tsx",
+                    "pkg/src/inner",
+                    "pkg/src/inner/deep",
+                    "pkg/src/inner/deep/x.log",
+                    "pkg/src/inner/util.ts",
+                ],
+            },
+            AlignmentCase {
+                name: "leading slash on include and exclude",
+                include: &["/pkg/src/**/*.ts"],
+                exclude: &["/pkg/src/inner", "/pkg/src/excluded"],
+                expected_files: &["pkg/src/index.ts"],
+                expected_all: &["pkg/src/index.ts"],
+            },
+            AlignmentCase {
+                name: "trailing slash on directory inclusion widens to tree",
+                include: &["pkg/dist/"],
+                exclude: &[],
+                expected_files: dist_files,
+                expected_all: dist_all,
+            },
+            AlignmentCase {
+                name: "bare directory inclusion widens to tree without sibling spill",
+                include: &["pkg/dist"],
+                exclude: &[],
+                expected_files: dist_files,
+                expected_all: dist_all,
+            },
+            AlignmentCase {
+                name: "dot-slash and inner dot segments",
+                include: &["./pkg/./src/**/*.ts"],
+                exclude: &["./pkg/src/inner/", "./pkg/src/excluded/"],
+                expected_files: &["pkg/src/index.ts"],
+                expected_all: &["pkg/src/index.ts"],
+            },
+            AlignmentCase {
+                name: "inner parent collapse within base",
+                include: &["pkg/dist/../src/inner/**"],
+                exclude: &["pkg/dist/../src/inner/deep"],
+                expected_files: &["pkg/src/inner/util.ts"],
+                expected_all: &["pkg/src/inner", "pkg/src/inner/util.ts"],
+            },
+            #[cfg(windows)]
+            AlignmentCase {
+                name: "windows backslash separators on include and exclude",
+                include: &[r"pkg\src\**\*.ts"],
+                exclude: &[r"pkg\src\inner\", r"pkg\src\excluded"],
+                expected_files: &["pkg/src/index.ts"],
+                expected_all: &["pkg/src/index.ts"],
+            },
+            AlignmentCase {
+                name: "tree glob yields literal bracket directories and filenames",
+                include: &["pkg/routes/**"],
+                exclude: &[],
+                expected_files: &[
+                    "pkg/routes/[...slug]/page.tsx",
+                    "pkg/routes/[id]/page.tsx",
+                    "pkg/routes/a]b.txt",
+                    "pkg/routes/i/page.tsx",
+                ],
+                expected_all: &[
+                    "pkg/routes",
+                    "pkg/routes/[...slug]",
+                    "pkg/routes/[...slug]/page.tsx",
+                    "pkg/routes/[id]",
+                    "pkg/routes/[id]/page.tsx",
+                    "pkg/routes/a]b.txt",
+                    "pkg/routes/i",
+                    "pkg/routes/i/page.tsx",
+                ],
+            },
+            AlignmentCase {
+                name: "unescaped bracket class matches single character dir not literal bracket \
+                       dir",
+                include: &["pkg/routes/[id]/*.tsx"],
+                exclude: &[],
+                expected_files: &["pkg/routes/i/page.tsx"],
+                expected_all: &["pkg/routes/i/page.tsx"],
+            },
+            #[cfg(not(windows))]
+            AlignmentCase {
+                name: "escaped literal bracket directory tree selects only literal bracket dir",
+                include: &[r"pkg/routes/\[id\]/**"],
+                exclude: &[],
+                expected_files: &["pkg/routes/[id]/page.tsx"],
+                expected_all: &["pkg/routes/[id]", "pkg/routes/[id]/page.tsx"],
+            },
+            #[cfg(not(windows))]
+            AlignmentCase {
+                name: "escaped literal bracket spread directory tree",
+                include: &[r"pkg/routes/\[...slug\]/**"],
+                exclude: &[],
+                expected_files: &["pkg/routes/[...slug]/page.tsx"],
+                expected_all: &["pkg/routes/[...slug]", "pkg/routes/[...slug]/page.tsx"],
+            },
+            #[cfg(not(windows))]
+            AlignmentCase {
+                name: "bare escaped bracket directory stays unwidened in matcher and walk",
+                include: &[r"pkg/routes/\[id\]"],
+                exclude: &[],
+                expected_files: &[],
+                expected_all: &["pkg/routes/[id]"],
+            },
+            #[cfg(not(windows))]
+            AlignmentCase {
+                name: "escaped literal bracket directory exclusion removes subtree",
+                include: &["pkg/routes/**"],
+                exclude: &[r"pkg/routes/\[id\]"],
+                expected_files: &[
+                    "pkg/routes/[...slug]/page.tsx",
+                    "pkg/routes/a]b.txt",
+                    "pkg/routes/i/page.tsx",
+                ],
+                expected_all: &[
+                    "pkg/routes",
+                    "pkg/routes/[...slug]",
+                    "pkg/routes/[...slug]/page.tsx",
+                    "pkg/routes/a]b.txt",
+                    "pkg/routes/i",
+                    "pkg/routes/i/page.tsx",
+                ],
+            },
+            #[cfg(not(windows))]
+            AlignmentCase {
+                name: "escaped literal closing bracket filename",
+                include: &[r"pkg/routes/a\]b.txt"],
+                exclude: &[],
+                expected_files: &["pkg/routes/a]b.txt"],
+                expected_all: &["pkg/routes/a]b.txt"],
+            },
+            AlignmentCase {
+                name: "empty include list selects nothing",
+                include: &[],
+                exclude: &[],
+                expected_files: &[],
+                expected_all: &[],
+            },
+            AlignmentCase {
+                name: "missing prefix and unmatched extension select nothing",
+                include: &["missing/**", "pkg/**/*.rs"],
+                exclude: &[],
+                expected_files: &[],
+                expected_all: &[],
+            },
+            AlignmentCase {
+                name: "file used as directory prefix selects nothing",
+                include: &["pkg/package.json/**/*"],
+                exclude: &["missing/**/*"],
+                expected_files: &[],
+                expected_all: &[],
+            },
+            AlignmentCase {
+                name: "empty directory yields empty files and directory entry in All",
+                include: &["pkg/empty/**"],
+                exclude: &[],
+                expected_files: &[],
+                expected_all: &["pkg/empty"],
+            },
+            AlignmentCase {
+                name: "exclude-all with double star",
+                include: &["**"],
+                exclude: &["**"],
+                expected_files: &[],
+                expected_all: &[],
+            },
+            AlignmentCase {
+                name: "exclude-all with trailing slash double star",
+                include: &["**"],
+                exclude: &["**/"],
+                expected_files: &[],
+                expected_all: &[],
+            },
+            AlignmentCase {
+                name: "exclude-all with dot slash",
+                include: &["**"],
+                exclude: &["./"],
+                expected_files: &[],
+                expected_all: &[],
+            },
+            AlignmentCase {
+                name: "exclude-all with parent traversal to base",
+                include: &["**"],
+                exclude: &["pkg/../"],
+                expected_files: &[],
+                expected_all: &[],
+            },
+            AlignmentCase {
+                name: "nested double stars",
+                include: &["pkg/**/inner/**/*.ts"],
+                exclude: &[],
+                expected_files: &["pkg/src/inner/util.ts"],
+                expected_all: &["pkg/src/inner/util.ts"],
+            },
+            AlignmentCase {
+                name: "nested src tree across packages with nested exclusions",
+                include: &["**/src/**/*.ts"],
+                exclude: &["**/excluded/**", "**/inner"],
+                expected_files: &["other/src/index.ts", "pkg/src/index.ts"],
+                expected_all: &["other/src/index.ts", "pkg/src/index.ts"],
+            },
+            AlignmentCase {
+                name: "brace alternation across packages",
+                include: &["{pkg/src,other/src}/*.ts"],
+                exclude: &[],
+                expected_files: &["other/src/index.ts", "pkg/src/index.ts"],
+                expected_all: &["other/src/index.ts", "pkg/src/index.ts"],
+            },
+            AlignmentCase {
+                name: "nested brace alternation with exclusion",
+                include: &["pkg/{src/{inner,excluded},dist}/*.{ts,js}"],
+                exclude: &["pkg/src/excluded/**"],
+                expected_files: &["pkg/dist/bundle.js", "pkg/src/inner/util.ts"],
+                expected_all: &["pkg/dist/bundle.js", "pkg/src/inner/util.ts"],
+            },
+            AlignmentCase {
+                name: "rewritten adjacent globstars agree across matcher and walk",
+                include: &["pkg/**/**/src/**/**/*.ts"],
+                exclude: &["pkg/src/excluded/**"],
+                expected_files: &["pkg/src/index.ts", "pkg/src/inner/util.ts"],
+                expected_all: &["pkg/src/index.ts", "pkg/src/inner/util.ts"],
+            },
+            AlignmentCase {
+                name: "workspace package discovery includes dotfiles and skips missing globs",
+                include: &[
+                    "*/package.json",
+                    "pkg/*/package.json",
+                    "empty/*/package.json",
+                ],
+                exclude: &["**/node_modules/**"],
+                expected_files: &[
+                    "other/package.json",
+                    "pkg/.hidden-pkg/package.json",
+                    "pkg/package.json",
+                ],
+                expected_all: &[
+                    "other/package.json",
+                    "pkg/.hidden-pkg/package.json",
+                    "pkg/package.json",
+                ],
+            },
+            AlignmentCase {
+                name: "redundant overlapping includes do not duplicate entries",
+                include: &["pkg/src/**", "pkg/src/**/*"],
+                exclude: &[],
+                expected_files: src_all_files,
+                expected_all: src_all_entries,
+            },
+            AlignmentCase {
+                name: "depth-1 wildcard selects top-level file and dirs in All and file in Files",
+                include: &["*"],
+                exclude: &[],
+                expected_files: &["README.md"],
+                expected_all: &["README.md", "other", "pkg"],
+            },
+        ];
+
+        for case in cases {
+            let patterns = PatternSet::new(case.include, case.exclude);
             let matcher = patterns.matcher().unwrap();
-            let matched: HashSet<String> = candidates
+
+            let expected_files: HashSet<String> = case
+                .expected_files
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+            let expected_all: HashSet<String> =
+                case.expected_all.iter().map(|s| (*s).to_owned()).collect();
+
+            let matched_files: HashSet<String> = file_candidates
+                .iter()
+                .filter(|path| {
+                    let unix = RelativeUnixPathBuf::new((*path).clone()).unwrap();
+                    let anchored = AnchoredSystemPathBuf::try_from(
+                        path.replace('/', std::path::MAIN_SEPARATOR_STR),
+                    )
+                    .unwrap();
+                    let text_match = matcher.is_match(path.as_str());
+                    assert_eq!(
+                        matcher.is_match(&unix),
+                        text_match,
+                        "{}: unix path mismatch for {path:?}",
+                        case.name
+                    );
+                    assert_eq!(
+                        matcher.is_match(&anchored),
+                        text_match,
+                        "{}: anchored path mismatch for {path:?}",
+                        case.name
+                    );
+                    text_match
+                })
+                .cloned()
+                .collect();
+            let walked_files = walked(&patterns, &root, WalkType::Files);
+
+            assert_eq!(
+                matched_files, expected_files,
+                "{}: matcher files mismatch ({:?} !{:?})",
+                case.name, case.include, case.exclude
+            );
+            assert_eq!(
+                walked_files, expected_files,
+                "{}: walk files mismatch ({:?} !{:?})",
+                case.name, case.include, case.exclude
+            );
+
+            let matched_all: HashSet<String> = all_candidates
                 .iter()
                 .filter(|path| matcher.is_match(path.as_str()))
                 .cloned()
                 .collect();
-            let walked = walked(&patterns, &root, WalkType::All);
-            assert_eq!(matched, walked, "{include:?} !{exclude:?}");
+            let walked_all = walked(&patterns, &root, WalkType::All);
+
+            assert_eq!(
+                matched_all, expected_all,
+                "{}: matcher all mismatch ({:?} !{:?})",
+                case.name, case.include, case.exclude
+            );
+            assert_eq!(
+                walked_all, expected_all,
+                "{}: walk all mismatch ({:?} !{:?})",
+                case.name, case.include, case.exclude
+            );
         }
     }
 
@@ -4870,7 +4794,16 @@ mod pattern_set_test {
     fn walk_is_globwalk_with_settings() {
         let tmp = setup();
         let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
-        for (include, exclude) in CASES {
+        let cases: &[(&[&str], &[&str])] = &[
+            (&["pkg/dist"], &[]),
+            (
+                &["pkg/src/**/*"],
+                &["pkg/src/.turbo", "pkg/src/excluded/**"],
+            ),
+            (&["./pkg/src/**/*.ts"], &["./pkg/src/inner"]),
+            (&["missing/**"], &[]),
+        ];
+        for (include, exclude) in cases {
             let include: Vec<_> = include
                 .iter()
                 .map(|glob| glob.parse().unwrap())
@@ -4973,7 +4906,7 @@ mod pattern_set_test {
             .filter(|path| tmp.path().join(path).is_file())
             .cloned()
             .collect();
-        for include in [&["."][..], &[""][..]] {
+        for include in [&["."][..], &[""][..], &["./"][..]] {
             let patterns = PatternSet::new(include, &[]);
             let matcher = patterns.matcher().unwrap();
             assert!(
@@ -4987,6 +4920,20 @@ mod pattern_set_test {
                 "{include:?}"
             );
         }
+
+        let root_only = PatternSet::new(&["**"], &["./pkg", "./other", "./README.md"]);
+        let root_matcher = root_only.matcher().unwrap();
+        assert!(root_matcher.is_match(""));
+        assert!(
+            candidates
+                .iter()
+                .all(|path| !root_matcher.is_match(path.as_str()))
+        );
+        assert!(walked(&root_only, &root, WalkType::Files).is_empty());
+        assert_eq!(
+            walked(&root_only, &root, WalkType::All),
+            HashSet::from([String::new()])
+        );
     }
 
     #[test]

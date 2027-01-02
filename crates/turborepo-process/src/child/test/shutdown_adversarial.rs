@@ -1,8 +1,8 @@
 //! Adversarial graceful-shutdown contracts for piped and PTY children.
 //!
-//! These tests drive `ChildHandle::send_graceful_interrupt` and its
-//! `send_interrupt_to_remaining_descendants` follow-up through the
-//! deterministic `test/scripts/shutdown_fixture.js` fixture.
+//! These tests drive `run_child_lifecycle` and its `ProcessScope`
+//! interrupt and remaining-descendant follow-up through the deterministic
+//! `test/scripts/shutdown_fixture.js` fixture.
 //!
 //! What we actually promise, and therefore assert:
 //!
@@ -26,10 +26,11 @@
 //! tests. Pipe cases, and PTY cases whose session leader stays alive, still
 //! require the final cleanup output.
 //!
-//! One focused regression pins down a duplicate that is ours, not a wrapper's:
-//! nested nonforwarding wrappers under PTY get the group SIGINT and then our
-//! remaining-descendant fallback signals the worker a second time. With every
-//! wrapper known nonforwarding, an exact-one worker assertion is legitimate.
+//! One focused regression pins down a duplicate that would be ours, not a
+//! wrapper's: nested nonforwarding wrappers under PTY get the group SIGINT and
+//! then our remaining-descendant fallback must not signal the worker again.
+//! With every wrapper known nonforwarding, an exact-one worker assertion is
+//! legitimate.
 
 use std::{
     assert_matches,
@@ -704,13 +705,13 @@ async fn test_shutdown_nested_forwarding_wrapper_exits_before_worker_cleanup(use
     }
 }
 
-/// Focused regression for OUR duplicate send. Nested nonforwarding wrappers
-/// under PTY receive the group SIGINT, then the root exits and
-/// `send_interrupt_to_remaining_descendants` signals the still-cleaning worker
-/// again. Because no wrapper forwards, the only way the worker sees a second
-/// SIGINT is our fallback. The root waits on the worker's file acknowledgment
-/// before exiting, so the second delivery cannot be coalesced with the first.
-/// Expected to stay red until the fallback stops re-signaling.
+/// Focused regression for a duplicate send that would be ours. Nested
+/// nonforwarding wrappers under PTY receive the group SIGINT, then the root
+/// exits and the remaining-descendant fallback must not signal the
+/// still-cleaning worker again. Because no wrapper forwards, the only way the
+/// worker could see a second SIGINT is our fallback. The root waits on the
+/// worker's file acknowledgment before exiting, so a duplicate delivery could
+/// not be coalesced with the first.
 #[tokio::test]
 #[traced_test]
 async fn test_nonforwarding_wrappers_resignal_worker_under_pty() {
@@ -741,8 +742,8 @@ async fn test_nonforwarding_wrappers_resignal_worker_under_pty() {
 }
 
 /// Passing pipe counterpart of the regression above. The process-group target
-/// makes `send_interrupt_to_remaining_descendants` a no-op, so the worker sees
-/// the group signal exactly once.
+/// makes the remaining-descendant fallback a no-op, so the worker sees the
+/// group signal exactly once.
 #[tokio::test]
 #[traced_test]
 async fn test_nonforwarding_wrappers_pipe_counterpart() {

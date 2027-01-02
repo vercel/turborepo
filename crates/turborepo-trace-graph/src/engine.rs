@@ -722,19 +722,24 @@ impl<'g, G: GraphView> Engine<'g, G> {
                 ChangeKind::Modified | ChangeKind::Added => {
                     if let Some(n) = node {
                         matched = true;
-                        if c.kind == ChangeKind::Modified
-                            && changes.test_only.contains(&n)
-                            && let Some(own) = test_seeds.as_deref_mut()
-                        {
-                            own.push(n);
-                        } else {
-                            add(
+                        match (
+                            c.kind,
+                            changes.source_edits.get(&n),
+                            test_seeds.as_deref_mut(),
+                        ) {
+                            (ChangeKind::Modified, Some(crate::SourceEdit::Text), _) => {}
+                            (
+                                ChangeKind::Modified,
+                                Some(crate::SourceEdit::Tests | crate::SourceEdit::TestBody),
+                                Some(own),
+                            ) => own.push(n),
+                            _ => add(
                                 n,
                                 &|| Cause::Modified {
                                     path: c.path.clone(),
                                 },
                                 &mut seeds,
-                            );
+                            ),
                         }
                     }
                 }
@@ -805,6 +810,24 @@ impl<'g, G: GraphView> Engine<'g, G> {
                 );
             });
             self.match_scopes(&c.path, &mut |n, dir, pattern| {
+                // Reading a directory observes its listing. A truncated
+                // listing is not evidence of a byte read of every descendant.
+                if (changes.text_edit(g, c) || changes.test_body_edit(g, c))
+                    && g.uncertainties(n)
+                        .filter(|u| {
+                            u.scope.is_some_and(|scope| {
+                                crate::mem::normalize(scope.dir) == dir && scope.pattern == pattern
+                            })
+                        })
+                        .all(|u| {
+                            u.span.is_some()
+                                && g.out_edges(n).any(|edge| {
+                                    edge.span == u.span && edge.attr.kind() == RefKind::FsReadDir
+                                })
+                        })
+                {
+                    return;
+                }
                 matched = true;
                 add(
                     n,
@@ -1040,7 +1063,11 @@ impl<'g, G: GraphView> Engine<'g, G> {
                 witness.reverse();
                 let first = witness[0];
                 let cause = cause_of.get(&first.0).map(|c| (*c).clone()).or_else(|| {
-                    changes.test_only.contains(&first).then(|| Cause::Modified {
+                    matches!(
+                        changes.source_edits.get(&first),
+                        Some(crate::SourceEdit::Tests | crate::SourceEdit::TestBody)
+                    )
+                    .then(|| Cause::Modified {
                         path: g.path(first).to_owned(),
                     })
                 });

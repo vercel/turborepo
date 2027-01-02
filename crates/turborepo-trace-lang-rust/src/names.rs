@@ -121,6 +121,7 @@ use turborepo_trace_core::names::{
     Anchored, Collector, EVERYTHING_BELOW, MAX_STRING, MAX_UPS, Names, separates, ups_of, words,
 };
 
+pub use crate::equivalent::{Observer, runtime_equivalent, test_equivalent};
 use crate::lexer::{Tok, TokKind, tokenize};
 
 const MESSAGE_MACROS: &[&str] = &[
@@ -387,6 +388,7 @@ struct Literal {
 
 #[derive(Default)]
 struct Found {
+    directories: Vec<(usize, Anchored)>,
     literals: Vec<Literal>,
     steps: Vec<(usize, u32)>,
     cwd: Vec<(usize, u32)>,
@@ -539,6 +541,14 @@ impl<'a> Scan<'a> {
         let mut names = c.finish();
         names.ups = parts.found.steps_in(0, self.toks.len());
         names.anchored = self.entries(&parts.followed, &parts.found, has);
+        names.anchored.extend(
+            parts
+                .found
+                .directories
+                .iter()
+                .filter(|(i, _)| has(*i))
+                .map(|(_, a)| a.clone()),
+        );
         names.cwd = parts
             .found
             .cwd
@@ -783,8 +793,114 @@ impl<'a> Scan<'a> {
         }
     }
 
+    fn simple_const_paths(&self) -> std::collections::HashMap<String, String> {
+        let mut out = std::collections::HashMap::new();
+        for i in 0..self.toks.len() {
+            if !matches!(self.ident(i), Some("const" | "static")) {
+                continue;
+            }
+            let Some((name, start)) = self.binding(i) else {
+                continue;
+            };
+            let limit = (start + 64).min(self.toks.len());
+            let mut depth = 0usize;
+            let mut end = None;
+            for k in start..limit {
+                match self.toks[k].kind {
+                    TokKind::Punct(b'(' | b'[' | b'{') => depth += 1,
+                    TokKind::Punct(b')' | b']' | b'}') => {
+                        if depth == 0 {
+                            break;
+                        }
+                        depth -= 1;
+                    }
+                    TokKind::Punct(b';') if depth == 0 => {
+                        end = Some(k);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let Some(end) = end else {
+                continue;
+            };
+            let mut at = start;
+            while self.punct(at, b'&') {
+                at += 1;
+            }
+            let value = if end == at + 1
+                && self
+                    .toks
+                    .get(at)
+                    .is_some_and(|t| matches!(t.kind, TokKind::Str(_)))
+            {
+                self.text(at)
+            } else if self.ident(at) == Some("concat")
+                && self.punct(at + 1, b'!')
+                && self.punct(at + 2, b'(')
+                && self.matching(at + 2) + 1 == end
+            {
+                let close = self.matching(at + 2);
+                let mut value = String::new();
+                let mut expect_literal = true;
+                let mut ok = true;
+                for k in at + 3..close {
+                    if expect_literal {
+                        if matches!(self.toks[k].kind, TokKind::Str(_)) {
+                            let Some(text) = self.text(k) else {
+                                ok = false;
+                                break;
+                            };
+                            value.push_str(&text);
+                            expect_literal = false;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    } else if self.punct(k, b',') {
+                        expect_literal = true;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                (ok && !expect_literal).then_some(value)
+            } else {
+                None
+            };
+            if let Some(value) = value
+                && !value.is_empty()
+                && value.len() <= MAX_STRING
+            {
+                out.insert(name, value);
+            }
+        }
+        out
+    }
+
     fn strings(&self, used: &[bool]) -> Found {
         let mut out = Found::default();
+        let constants = self.simple_const_paths();
+        // A wrapper around read_dir can receive a single path component.
+        // Treat literals at its call sites like direct read_dir arguments.
+        let reads: Vec<_> = self
+            .toks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, token)| {
+                (token.is_ident(self.src, "read_dir") && self.punct(i + 1, b'(')).then_some(i)
+            })
+            .collect();
+        let mut readers = std::collections::HashSet::new();
+        if !reads.is_empty() {
+            for function in self.functions() {
+                let first = reads.partition_point(|&i| i <= function.open);
+                if !function.no_parameters && reads.get(first).is_some_and(|&i| i < function.close)
+                {
+                    readers.insert(function.name);
+                }
+            }
+        }
         let mut groups: Vec<Group> = Vec::new();
         for (i, t) in self.toks.iter().enumerate() {
             match t.kind {
@@ -797,6 +913,26 @@ impl<'a> Scan<'a> {
                 }
                 TokKind::Ident if !used.get(i).copied().unwrap_or(false) => {
                     let name = self.ident(i).unwrap_or_default();
+                    if let Some(value) = constants.get(name)
+                        && !self.compared(i)
+                        && groups.last().is_some_and(|g| {
+                            self.callee(g.open).is_some_and(|(callee, is_macro, _)| {
+                                !is_macro && (callee == "read_dir" || readers.contains(callee))
+                            })
+                        })
+                    {
+                        out.directories.push((
+                            i,
+                            Anchored {
+                                cwd: true,
+                                line: self.line(t.start),
+                                rel: join("", value).into(),
+                                pattern: EVERYTHING_BELOW.into(),
+                                conditional: false,
+                                raised: false,
+                            },
+                        ));
+                    }
                     let called = (i > 0
                         && self.punct(i - 1, b'.')
                         && self.punct(i + 1, b'(')
@@ -860,6 +996,27 @@ impl<'a> Scan<'a> {
                         }
                     }
                     let path_arg = group.is_some_and(|g| g.role == Role::Path);
+                    if !value.is_empty()
+                        && value.len() <= MAX_STRING
+                        && !value.starts_with('/')
+                        && group.is_some_and(|g| {
+                            self.callee(g.open).is_some_and(|(name, is_macro, _)| {
+                                !is_macro && (name == "read_dir" || readers.contains(name))
+                            })
+                        })
+                    {
+                        out.directories.push((
+                            i,
+                            Anchored {
+                                cwd: true,
+                                line: self.line(t.start),
+                                rel: join("", &value).into(),
+                                pattern: EVERYTHING_BELOW.into(),
+                                conditional: false,
+                                raised: false,
+                            },
+                        ));
+                    }
                     let open = group.map_or(usize::MAX, |g| g.open);
                     if path_arg && self.continues(out.literals.last(), i, open) {
                         if let Some(last) = out.literals.last_mut() {
@@ -2035,6 +2192,18 @@ mod tests {
             .iter()
             .map(|a| a.rel.to_string())
             .collect()
+    }
+
+    #[test]
+    fn constant_read_dir_arguments_name_their_directory() {
+        for source in [
+            r#"const DIR: &str = "../lib-a/tests";
+               fn check() { for file in std::fs::read_dir(DIR).unwrap() { read(file); } }"#,
+            r#"const DIR: &str = concat!("../lib-a/", "tests");
+               fn check() { for file in std::fs::read_dir(DIR).unwrap() { read(file); } }"#,
+        ] {
+            assert_eq!(anchored(source), ["../lib-a/tests"], "{source}");
+        }
     }
 
     #[test]

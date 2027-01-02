@@ -12,6 +12,8 @@ use crate::WatchError;
 
 pub(crate) mod ancestors;
 #[cfg(any(not(target_os = "linux"), test))]
+pub(crate) mod control_files;
+#[cfg(any(not(target_os = "linux"), test))]
 pub(crate) mod recursive;
 
 #[cfg(target_os = "linux")]
@@ -45,6 +47,7 @@ impl<T: Watcher + Send> WatchHandle for T {
     }
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 pub(crate) fn allow_all_control_parents(
     _repo_root: &Path,
     _control: &Path,

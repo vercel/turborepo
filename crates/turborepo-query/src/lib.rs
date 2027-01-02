@@ -5,10 +5,14 @@ mod boundaries;
 mod external_package;
 mod file;
 mod file_trace;
+mod graphql;
 mod package;
 mod package_graph;
+#[cfg(test)]
+mod parity_tests;
 mod server;
 mod task;
+mod test_selection;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -16,12 +20,10 @@ use std::{
     sync::Arc,
 };
 
-use async_graphql::*;
-use axum::{response, response::IntoResponse};
 use external_package::ExternalPackage;
 use itertools::Itertools;
 use package::Package;
-use package_graph::{Edge, PackageGraph};
+use package_graph::PackageGraph;
 pub use server::run_server;
 use tokio::select;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
@@ -36,6 +38,7 @@ use turborepo_repository::{
 };
 use turborepo_signals::SignalHandler;
 
+#[derive(Clone)]
 pub struct RepositoryQuery {
     run: Arc<dyn QueryRun>,
 }
@@ -135,20 +138,13 @@ impl RepositoryQuery {
     }
 }
 
-#[derive(Debug, SimpleObject)]
-#[graphql(concrete(name = "RepositoryTasks", params(task::RepositoryTask)))]
-#[graphql(concrete(name = "Packages", params(Package)))]
-#[graphql(concrete(name = "ChangedPackages", params(ChangedPackage)))]
-#[graphql(concrete(name = "Files", params(file::File)))]
-#[graphql(concrete(name = "ExternalPackages", params(ExternalPackage)))]
-#[graphql(concrete(name = "Diagnostics", params(Diagnostic)))]
-#[graphql(concrete(name = "Edges", params(Edge)))]
-pub struct Array<T: OutputType> {
-    items: Vec<T>,
-    length: usize,
+#[derive(Debug, Clone)]
+pub struct Array<T> {
+    pub(crate) items: Vec<T>,
+    pub(crate) length: usize,
 }
 
-impl<T: ObjectType> From<Vec<T>> for Array<T> {
+impl<T> From<Vec<T>> for Array<T> {
     fn from(value: Vec<T>) -> Self {
         Self {
             length: value.len(),
@@ -157,20 +153,20 @@ impl<T: ObjectType> From<Vec<T>> for Array<T> {
     }
 }
 
-impl<T: OutputType> Deref for Array<T> {
+impl<T> Deref for Array<T> {
     type Target = [T];
     fn deref(&self) -> &Self::Target {
         &self.items
     }
 }
 
-impl<T: OutputType> DerefMut for Array<T> {
+impl<T> DerefMut for Array<T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.items
     }
 }
 
-impl<T: OutputType> FromIterator<T> for Array<T> {
+impl<T> FromIterator<T> for Array<T> {
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
         let items: Vec<_> = iter.into_iter().collect();
         let length = items.len();
@@ -178,8 +174,8 @@ impl<T: OutputType> FromIterator<T> for Array<T> {
     }
 }
 
-#[derive(Enum, Copy, Clone, Eq, PartialEq, Debug)]
-enum PackageFields {
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(crate) enum PackageFields {
     Name,
     TaskName,
     /// A package label (does not include labels on its tasks).
@@ -192,10 +188,10 @@ enum PackageFields {
     AllDependencyCount,
 }
 
-#[derive(InputObject)]
+#[derive(Clone)]
 struct FieldValuePair {
-    field: PackageFields,
-    value: Any,
+    pub(crate) field: PackageFields,
+    pub(crate) value: serde_json::Value,
 }
 
 /// Predicates are used to filter packages. If you include multiple predicates,
@@ -204,53 +200,55 @@ struct FieldValuePair {
 ///
 /// For pairs that do not obey type safety, e.g. `NAME` `greater_than` `10`, we
 /// default to `false`.
-#[derive(InputObject)]
-struct PackagePredicate {
-    and: Option<Vec<PackagePredicate>>,
-    or: Option<Vec<PackagePredicate>>,
-    equal: Option<FieldValuePair>,
-    not_equal: Option<FieldValuePair>,
-    greater_than: Option<FieldValuePair>,
-    less_than: Option<FieldValuePair>,
-    not: Option<Box<PackagePredicate>>,
-    has: Option<FieldValuePair>,
+#[derive(Clone)]
+pub(crate) struct PackagePredicate {
+    pub(crate) and: Option<Vec<PackagePredicate>>,
+    pub(crate) or: Option<Vec<PackagePredicate>>,
+    pub(crate) equal: Option<FieldValuePair>,
+    pub(crate) not_equal: Option<FieldValuePair>,
+    pub(crate) greater_than: Option<FieldValuePair>,
+    pub(crate) less_than: Option<FieldValuePair>,
+    pub(crate) not: Option<Box<PackagePredicate>>,
+    pub(crate) has: Option<FieldValuePair>,
 }
 
 impl PackagePredicate {
-    fn check_equals(pkg: &Package, field: &PackageFields, value: &Any) -> bool {
-        match (field, &value.0) {
-            (PackageFields::Name, Value::String(name)) => pkg.get_name().as_ref() == name,
-            (PackageFields::DirectDependencyCount, Value::Number(n)) => {
+    fn check_equals(pkg: &Package, field: &PackageFields, value: &serde_json::Value) -> bool {
+        match (field, value) {
+            (PackageFields::Name, serde_json::Value::String(name)) => {
+                pkg.get_name().as_ref() == name
+            }
+            (PackageFields::DirectDependencyCount, serde_json::Value::Number(n)) => {
                 let Some(n) = n.as_u64() else {
                     return false;
                 };
                 pkg.direct_dependencies_count() == n as usize
             }
-            (PackageFields::DirectDependentCount, Value::Number(n)) => {
+            (PackageFields::DirectDependentCount, serde_json::Value::Number(n)) => {
                 let Some(n) = n.as_u64() else {
                     return false;
                 };
                 pkg.direct_dependents_count() == n as usize
             }
-            (PackageFields::IndirectDependentCount, Value::Number(n)) => {
+            (PackageFields::IndirectDependentCount, serde_json::Value::Number(n)) => {
                 let Some(n) = n.as_u64() else {
                     return false;
                 };
                 pkg.indirect_dependents_count() == n as usize
             }
-            (PackageFields::IndirectDependencyCount, Value::Number(n)) => {
+            (PackageFields::IndirectDependencyCount, serde_json::Value::Number(n)) => {
                 let Some(n) = n.as_u64() else {
                     return false;
                 };
                 pkg.indirect_dependencies_count() == n as usize
             }
-            (PackageFields::AllDependentCount, Value::Number(n)) => {
+            (PackageFields::AllDependentCount, serde_json::Value::Number(n)) => {
                 let Some(n) = n.as_u64() else {
                     return false;
                 };
                 pkg.all_dependents_count() == n as usize
             }
-            (PackageFields::AllDependencyCount, Value::Number(n)) => {
+            (PackageFields::AllDependencyCount, serde_json::Value::Number(n)) => {
                 let Some(n) = n.as_u64() else {
                     return false;
                 };
@@ -260,29 +258,29 @@ impl PackagePredicate {
         }
     }
 
-    fn check_greater_than(pkg: &Package, field: &PackageFields, value: &Any) -> bool {
-        match (field, &value.0) {
-            (PackageFields::DirectDependencyCount, Value::Number(n)) => {
+    fn check_greater_than(pkg: &Package, field: &PackageFields, value: &serde_json::Value) -> bool {
+        match (field, value) {
+            (PackageFields::DirectDependencyCount, serde_json::Value::Number(n)) => {
                 let Some(n) = n.as_u64() else { return false };
                 pkg.direct_dependencies_count() > n as usize
             }
-            (PackageFields::DirectDependentCount, Value::Number(n)) => {
+            (PackageFields::DirectDependentCount, serde_json::Value::Number(n)) => {
                 let Some(n) = n.as_u64() else { return false };
                 pkg.direct_dependents_count() > n as usize
             }
-            (PackageFields::IndirectDependentCount, Value::Number(n)) => {
+            (PackageFields::IndirectDependentCount, serde_json::Value::Number(n)) => {
                 let Some(n) = n.as_u64() else { return false };
                 pkg.indirect_dependents_count() > n as usize
             }
-            (PackageFields::IndirectDependencyCount, Value::Number(n)) => {
+            (PackageFields::IndirectDependencyCount, serde_json::Value::Number(n)) => {
                 let Some(n) = n.as_u64() else { return false };
                 pkg.indirect_dependencies_count() > n as usize
             }
-            (PackageFields::AllDependentCount, Value::Number(n)) => {
+            (PackageFields::AllDependentCount, serde_json::Value::Number(n)) => {
                 let Some(n) = n.as_u64() else { return false };
                 pkg.all_dependents_count() > n as usize
             }
-            (PackageFields::AllDependencyCount, Value::Number(n)) => {
+            (PackageFields::AllDependencyCount, serde_json::Value::Number(n)) => {
                 let Some(n) = n.as_u64() else { return false };
                 pkg.all_dependencies_count() > n as usize
             }
@@ -290,29 +288,29 @@ impl PackagePredicate {
         }
     }
 
-    fn check_less_than(pkg: &Package, field: &PackageFields, value: &Any) -> bool {
-        match (field, &value.0) {
-            (PackageFields::DirectDependencyCount, Value::Number(n)) => {
+    fn check_less_than(pkg: &Package, field: &PackageFields, value: &serde_json::Value) -> bool {
+        match (field, value) {
+            (PackageFields::DirectDependencyCount, serde_json::Value::Number(n)) => {
                 let Some(n) = n.as_u64() else { return false };
                 pkg.direct_dependencies_count() < n as usize
             }
-            (PackageFields::DirectDependentCount, Value::Number(n)) => {
+            (PackageFields::DirectDependentCount, serde_json::Value::Number(n)) => {
                 let Some(n) = n.as_u64() else { return false };
                 pkg.direct_dependents_count() < n as usize
             }
-            (PackageFields::IndirectDependentCount, Value::Number(n)) => {
+            (PackageFields::IndirectDependentCount, serde_json::Value::Number(n)) => {
                 let Some(n) = n.as_u64() else { return false };
                 pkg.indirect_dependents_count() < n as usize
             }
-            (PackageFields::IndirectDependencyCount, Value::Number(n)) => {
+            (PackageFields::IndirectDependencyCount, serde_json::Value::Number(n)) => {
                 let Some(n) = n.as_u64() else { return false };
                 pkg.indirect_dependencies_count() < n as usize
             }
-            (PackageFields::AllDependentCount, Value::Number(n)) => {
+            (PackageFields::AllDependentCount, serde_json::Value::Number(n)) => {
                 let Some(n) = n.as_u64() else { return false };
                 pkg.all_dependents_count() < n as usize
             }
-            (PackageFields::AllDependencyCount, Value::Number(n)) => {
+            (PackageFields::AllDependencyCount, serde_json::Value::Number(n)) => {
                 let Some(n) = n.as_u64() else { return false };
                 pkg.all_dependencies_count() < n as usize
             }
@@ -320,11 +318,15 @@ impl PackagePredicate {
         }
     }
 
-    fn check_has(pkg: &Package, field: &PackageFields, value: &Any) -> bool {
-        match (field, &value.0) {
-            (PackageFields::Name, Value::String(name)) => pkg.get_name().as_str() == name,
-            (PackageFields::TaskName, Value::String(name)) => pkg.get_task_names().contains(name),
-            (PackageFields::Tag, Value::String(tag)) => pkg.get_tags().contains(tag),
+    fn check_has(pkg: &Package, field: &PackageFields, value: &serde_json::Value) -> bool {
+        match (field, value) {
+            (PackageFields::Name, serde_json::Value::String(name)) => {
+                pkg.get_name().as_str() == name
+            }
+            (PackageFields::TaskName, serde_json::Value::String(name)) => {
+                pkg.get_task_names().contains(name)
+            }
+            (PackageFields::Tag, serde_json::Value::String(tag)) => pkg.get_tags().contains(tag),
             _ => false,
         }
     }
@@ -377,7 +379,7 @@ impl PackagePredicate {
             or: None,
             equal: Some(FieldValuePair {
                 field: PackageFields::Name,
-                value: Any(Value::String(value)),
+                value: serde_json::Value::String(value),
             }),
             not_equal: None,
             greater_than: None,
@@ -401,72 +403,72 @@ impl PackagePredicate {
     }
 }
 
-#[derive(SimpleObject)]
+#[derive(Clone)]
 struct GlobalDepsChanged {
     file_path: String,
 }
 
-#[derive(SimpleObject)]
+#[derive(Clone)]
 struct DefaultGlobalFileChanged {
     file_path: String,
 }
 
-#[derive(SimpleObject)]
+#[derive(Clone)]
 struct LockfileChangeDetectionFailed {
     /// This is a nothing field
     empty: bool,
 }
 
-#[derive(SimpleObject)]
+#[derive(Clone)]
 struct LockfileChangedWithoutDetails {
     /// This is a nothing field
     empty: bool,
 }
 
-#[derive(SimpleObject)]
+#[derive(Clone)]
 struct RootInternalDepChanged {
     root_internal_dep: String,
 }
 
-#[derive(SimpleObject)]
+#[derive(Clone)]
 struct NonPackageFileChanged {
     file: String,
 }
 
-#[derive(SimpleObject)]
+#[derive(Clone)]
 struct GitRefNotFound {
     from_ref: Option<String>,
     to_ref: Option<String>,
 }
 
-#[derive(SimpleObject)]
+#[derive(Clone)]
 struct ScmError {
     error: String,
 }
 
-#[derive(SimpleObject)]
+#[derive(Clone)]
 struct AllPackagesChanged {
     /// This is a nothing field
     empty: bool,
 }
 
-#[derive(SimpleObject)]
+#[derive(Clone)]
 struct IncludedByFilter {
     filters: Vec<String>,
 }
 
-#[derive(SimpleObject)]
+#[derive(Clone)]
 struct RootTask {
     task_name: String,
 }
 
-#[derive(SimpleObject)]
+#[derive(Clone)]
 struct ConservativeRootLockfileChanged {
     /// This is a nothing field
     empty: bool,
 }
 
-#[derive(SimpleObject)]
+#[derive(Clone)]
 struct LockfileChanged {
     /// This is a nothing field
     empty: bool,
@@ -474,27 +476,28 @@ struct LockfileChanged {
     added: Array<ExternalPackage>,
 }
 
-#[derive(SimpleObject)]
+#[derive(Clone)]
 struct DependencyChanged {
     dependency_name: String,
 }
 
-#[derive(SimpleObject)]
+#[derive(Clone)]
 struct DependentChanged {
     dependent_name: String,
 }
 
-#[derive(SimpleObject)]
+#[derive(Clone)]
 struct FileChanged {
     file_path: String,
 }
 
-#[derive(SimpleObject)]
+#[derive(Clone)]
 struct InFilteredDirectory {
     directory_path: String,
 }
 
-#[derive(Union)]
+#[derive(Clone)]
+#[allow(dead_code)]
 enum PackageChangeReason {
     GlobalDepsChanged(GlobalDepsChanged),
     DefaultGlobalFileChanged(DefaultGlobalFileChanged),
@@ -576,45 +579,44 @@ fn project_affected_task_packages(
     packages
 }
 
-#[derive(SimpleObject)]
+#[derive(Clone)]
 struct ChangedPackage {
     reason: PackageChangeReason,
-    #[graphql(flatten)]
     package: Package,
 }
 
-#[derive(SimpleObject)]
+#[derive(Clone)]
 struct TaskFileChanged {
     file_path: String,
 }
 
-#[derive(SimpleObject)]
+#[derive(Clone)]
 struct TaskDependencyTaskChanged {
     task_name: String,
     package_name: String,
 }
 
-#[derive(SimpleObject)]
+#[derive(Clone)]
 struct TaskGlobalFileChanged {
     file_path: String,
 }
 
-#[derive(SimpleObject)]
+#[derive(Clone)]
 struct TaskGlobalDepsChanged {
     file_path: String,
 }
 
-#[derive(SimpleObject)]
+#[derive(Clone)]
 struct TaskAllChanged {
     description: String,
 }
 
-#[derive(SimpleObject)]
+#[derive(Clone)]
 struct TaskPackageDependencyChanged {
     package_name: String,
 }
 
-#[derive(Union)]
+#[derive(Clone)]
 #[allow(clippy::enum_variant_names)]
 enum TaskChangeReason {
     TaskFileChanged(TaskFileChanged),
@@ -625,27 +627,24 @@ enum TaskChangeReason {
     TaskAllChanged(TaskAllChanged),
 }
 
-#[derive(SimpleObject)]
+#[derive(Clone)]
 struct ChangedTask {
     reason: TaskChangeReason,
-    #[graphql(flatten)]
     task: task::RepositoryTask,
 }
 
-#[derive(SimpleObject)]
-#[graphql(complex)]
+#[derive(Clone)]
 struct ChangedTasks {
-    items: Vec<ChangedTask>,
-    length: usize,
+    pub(crate) items: Vec<ChangedTask>,
+    pub(crate) length: usize,
 }
 
-#[ComplexObject]
 impl ChangedTasks {
     /// The collection and all its transitive dependencies, with each task once.
     /// Includes non-executable task nodes and sorts by package name, then task
     /// name. The optional filter applies after expansion and does not prune
     /// traversal through non-matching tasks.
-    async fn with_dependencies(
+    pub(crate) fn with_dependencies(
         &self,
         filter: Option<task::TaskPredicate>,
     ) -> Result<Array<task::RepositoryTask>, Error> {
@@ -688,17 +687,15 @@ fn select_tasks(
     Ok(tasks.into())
 }
 
-#[derive(SimpleObject)]
-#[graphql(complex)]
+#[derive(Clone)]
 struct TaskSelection {
-    items: Vec<task::RepositoryTask>,
-    length: usize,
+    pub(crate) items: Vec<task::RepositoryTask>,
+    pub(crate) length: usize,
 }
 
-#[ComplexObject]
 impl TaskSelection {
     /// Include all prerequisites once, then apply the optional filter.
-    async fn with_dependencies(
+    pub(crate) fn with_dependencies(
         &self,
         filter: Option<task::TaskPredicate>,
     ) -> Result<Array<task::RepositoryTask>, Error> {
@@ -708,7 +705,7 @@ impl TaskSelection {
     /// All dependency paths from the selected tasks to matching targets,
     /// including both endpoints. Direct dependencies stay inside this
     /// subgraph.
-    async fn paths_to(
+    pub(crate) fn paths_to(
         &self,
         filter: task::TaskPredicate,
     ) -> Result<Array<task::RepositoryTask>, Error> {
@@ -784,6 +781,7 @@ impl RepositoryQuery {
                 base,
                 head,
                 &legacy_packages,
+                &mut HashSet::new(),
             )?;
             project_affected_task_packages(tasks, &legacy_packages, |reason| {
                 self.convert_change_reason(reason)
@@ -832,8 +830,17 @@ impl RepositoryQuery {
         filter: Option<PackagePredicate>,
         task_filter: Option<task::TaskPredicate>,
     ) -> Result<ChangedTasks, Error> {
-        let task_level_results =
-            affected_tasks::calculate_affected_tasks(&self.run, base.clone(), head.clone())?;
+        let affected_packages = self
+            .run
+            .calculate_affected_packages(base.clone(), head.clone())?;
+        let mut spared = HashSet::new();
+        let task_level_results = affected_tasks::calculate_affected_tasks_with_packages(
+            &self.run,
+            base,
+            head,
+            &affected_packages,
+            &mut spared,
+        )?;
         let mut reasons: HashMap<_, _> = task_level_results
             .into_iter()
             .map(|affected| (affected.task_id, affected.reason))
@@ -881,13 +888,19 @@ impl RepositoryQuery {
             }
         }
         if !task_level_affected {
-            let affected_packages: HashSet<_> = self
-                .run
-                .calculate_affected_packages(base, head)?
-                .into_keys()
-                .collect();
+            // Package fallback must not undo the graph's exclusion of an
+            // inferred command or a task reached only through that command.
+            let mut pending: Vec<_> = spared.iter().cloned().collect();
+            while let Some(id) = pending.pop() {
+                for dependent in self.run.task_dependents(&id) {
+                    if !reasons.contains_key(&dependent) && spared.insert(dependent.clone()) {
+                        pending.push(dependent);
+                    }
+                }
+            }
             for task_id in self.run.task_ids().into_iter().filter(|task_id| {
-                affected_packages.contains(&PackageName::from(task_id.package.as_str()))
+                !spared.contains(task_id)
+                    && affected_packages.contains_key(&PackageName::from(task_id.package.as_str()))
             }) {
                 reasons.entry(task_id).or_insert_with(|| {
                     affected_tasks::TaskChangeReason::AllTasksChanged {
@@ -985,7 +998,6 @@ impl RepositoryQuery {
     }
 }
 
-#[Object]
 impl RepositoryQuery {
     async fn affected_packages(
         &self,
@@ -1024,13 +1036,8 @@ impl RepositoryQuery {
         &self,
         base: Option<String>,
         head: Option<String>,
-        #[graphql(desc = "Filter to specific task names (e.g. [\"test\", \"typecheck\"])")]
         tasks: Option<Vec<String>>,
         filter: Option<PackagePredicate>,
-        #[graphql(
-            desc = "Task predicates applied before prerequisite expansion. TAG matches task or \
-                    package labels."
-        )]
         task_filter: Option<task::TaskPredicate>,
     ) -> Result<ChangedTasks, Error> {
         self.affected_tasks_result(base, head, tasks, filter, task_filter)
@@ -1135,10 +1142,8 @@ fn convert_task_change_reason(reason: affected_tasks::TaskChangeReason) -> TaskC
     }
 }
 
-pub async fn graphiql() -> impl IntoResponse {
-    // GraphiQLSource always rendered the same HTML for this fixed version and
-    // endpoint; embedding that output avoids compiling its template per request.
-    response::Html(include_str!("query_ide.html"))
+pub async fn graphiql() -> &'static str {
+    include_str!("query_ide.html")
 }
 
 pub async fn run_query_server(run: Arc<dyn QueryRun>, signal: SignalHandler) -> Result<(), Error> {
@@ -1165,7 +1170,7 @@ pub async fn run_query_server(run: Arc<dyn QueryRun>, signal: SignalHandler) -> 
     Ok(())
 }
 
-#[derive(SimpleObject, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Diagnostic {
     pub message: String,
     pub reason: Option<String>,
@@ -1180,35 +1185,46 @@ pub async fn execute_query(
     query: &str,
     variables_json: Option<&str>,
 ) -> Result<QueryResult, Error> {
-    let schema = Schema::new(RepositoryQuery::new(run), EmptyMutation, EmptySubscription);
-
-    let variables: Variables = variables_json
+    let variables: Option<serde_json::Value> = variables_json
         .map(serde_json::from_str)
         .transpose()
-        .map_err(Error::Serde)?
-        .unwrap_or_default();
-
-    let request = Request::new(query).variables(variables);
-    let result = schema.execute(request).await;
-
-    query_result_from_response(result)
+        .map_err(Error::Serde)?;
+    let response = graphql::execute(run, query, variables, None).await;
+    query_result_from_response(&response)
 }
 
-fn query_result_from_response(response: Response) -> Result<QueryResult, Error> {
-    let result_json = serde_json::to_string_pretty(&response).map_err(Error::Serde)?;
+fn query_result_from_response(response: &serde_json::Value) -> Result<QueryResult, Error> {
+    let result_json = serde_json::to_string_pretty(response).map_err(Error::Serde)?;
 
     let errors = response
-        .errors
-        .into_iter()
-        .filter_map(|e| {
-            let loc = e.locations.first()?;
-            Some(QueryErrorLocation {
-                message: e.message,
-                line: loc.line,
-                column: loc.column,
-            })
+        .get("errors")
+        .and_then(|value| value.as_array())
+        .map(|errors| {
+            errors
+                .iter()
+                .filter_map(|error| {
+                    let message = error.get("message")?.as_str()?.to_string();
+                    let location = error
+                        .get("locations")
+                        .and_then(|value| value.as_array())
+                        .and_then(|locations| locations.first());
+                    let line = location
+                        .and_then(|location| location.get("line"))
+                        .and_then(|value| value.as_u64())
+                        .map(|value| value as usize);
+                    let column = location
+                        .and_then(|location| location.get("column"))
+                        .and_then(|value| value.as_u64())
+                        .map(|value| value as usize);
+                    Some(QueryErrorLocation {
+                        message,
+                        line,
+                        column,
+                    })
+                })
+                .collect()
         })
-        .collect();
+        .unwrap_or_default();
 
     Ok(QueryResult {
         result_json,
@@ -1231,96 +1247,82 @@ fn package_name_filter(packages: &[String]) -> Option<PackagePredicate> {
 }
 
 fn query_result_from_error(field: &str, error: &Error) -> Result<QueryResult, Error> {
-    let server_error = ServerError::new(error.to_string(), Some(Pos { line: 1, column: 3 }))
-        .with_path(vec![PathSegment::Field(field.to_string())]);
-    query_result_from_response(Response::from_errors(vec![server_error]))
+    let response = serde_json::json!({
+        "data": serde_json::Value::Null,
+        "errors": [{
+            "message": error.to_string(),
+            "locations": [{ "line": 1, "column": 3 }],
+            "path": [field]
+        }]
+    });
+    query_result_from_response(&response)
 }
 
-fn package_change_reason_typename(reason: &PackageChangeReason) -> String {
-    let name = match reason {
-        PackageChangeReason::GlobalDepsChanged(_) => <GlobalDepsChanged as OutputType>::type_name(),
-        PackageChangeReason::DefaultGlobalFileChanged(_) => {
-            <DefaultGlobalFileChanged as OutputType>::type_name()
-        }
-        PackageChangeReason::LockfileChangeDetectionFailed(_) => {
-            <LockfileChangeDetectionFailed as OutputType>::type_name()
-        }
-        PackageChangeReason::LockfileChangedWithoutDetails(_) => {
-            <LockfileChangedWithoutDetails as OutputType>::type_name()
-        }
-        PackageChangeReason::RootInternalDepChanged(_) => {
-            <RootInternalDepChanged as OutputType>::type_name()
-        }
-        PackageChangeReason::NonPackageFileChanged(_) => {
-            <NonPackageFileChanged as OutputType>::type_name()
-        }
-        PackageChangeReason::GitRefNotFound(_) => <GitRefNotFound as OutputType>::type_name(),
-        PackageChangeReason::ScmError(_) => <ScmError as OutputType>::type_name(),
-        PackageChangeReason::AllPackagesChanged(_) => {
-            <AllPackagesChanged as OutputType>::type_name()
-        }
-        PackageChangeReason::IncludedByFilter(_) => <IncludedByFilter as OutputType>::type_name(),
-        PackageChangeReason::RootTask(_) => <RootTask as OutputType>::type_name(),
+fn package_change_reason_typename(reason: &PackageChangeReason) -> &'static str {
+    match reason {
+        PackageChangeReason::GlobalDepsChanged(_) => "GlobalDepsChanged",
+        PackageChangeReason::DefaultGlobalFileChanged(_) => "DefaultGlobalFileChanged",
+        PackageChangeReason::LockfileChangeDetectionFailed(_) => "LockfileChangeDetectionFailed",
+        PackageChangeReason::LockfileChangedWithoutDetails(_) => "LockfileChangedWithoutDetails",
+        PackageChangeReason::RootInternalDepChanged(_) => "RootInternalDepChanged",
+        PackageChangeReason::NonPackageFileChanged(_) => "NonPackageFileChanged",
+        PackageChangeReason::GitRefNotFound(_) => "GitRefNotFound",
+        PackageChangeReason::ScmError(_) => "ScmError",
+        PackageChangeReason::AllPackagesChanged(_) => "AllPackagesChanged",
+        PackageChangeReason::IncludedByFilter(_) => "IncludedByFilter",
+        PackageChangeReason::RootTask(_) => "RootTask",
         PackageChangeReason::ConservativeRootLockfileChanged(_) => {
-            <ConservativeRootLockfileChanged as OutputType>::type_name()
+            "ConservativeRootLockfileChanged"
         }
-        PackageChangeReason::LockfileChanged(_) => <LockfileChanged as OutputType>::type_name(),
-        PackageChangeReason::DependencyChanged(_) => <DependencyChanged as OutputType>::type_name(),
-        PackageChangeReason::DependentChanged(_) => <DependentChanged as OutputType>::type_name(),
-        PackageChangeReason::FileChanged(_) => <FileChanged as OutputType>::type_name(),
-        PackageChangeReason::InFilteredDirectory(_) => {
-            <InFilteredDirectory as OutputType>::type_name()
-        }
-    };
-    name.into_owned()
+        PackageChangeReason::LockfileChanged(_) => "LockfileChanged",
+        PackageChangeReason::DependencyChanged(_) => "DependencyChanged",
+        PackageChangeReason::DependentChanged(_) => "DependentChanged",
+        PackageChangeReason::FileChanged(_) => "FileChanged",
+        PackageChangeReason::InFilteredDirectory(_) => "InFilteredDirectory",
+    }
 }
 
-fn task_change_reason_typename(reason: &TaskChangeReason) -> String {
-    let name = match reason {
-        TaskChangeReason::TaskFileChanged(_) => <TaskFileChanged as OutputType>::type_name(),
-        TaskChangeReason::TaskDependencyTaskChanged(_) => {
-            <TaskDependencyTaskChanged as OutputType>::type_name()
-        }
-        TaskChangeReason::TaskPackageDependencyChanged(_) => {
-            <TaskPackageDependencyChanged as OutputType>::type_name()
-        }
-        TaskChangeReason::TaskGlobalFileChanged(_) => {
-            <TaskGlobalFileChanged as OutputType>::type_name()
-        }
-        TaskChangeReason::TaskGlobalDepsChanged(_) => {
-            <TaskGlobalDepsChanged as OutputType>::type_name()
-        }
-        TaskChangeReason::TaskAllChanged(_) => <TaskAllChanged as OutputType>::type_name(),
-    };
-    name.into_owned()
+fn task_change_reason_typename(reason: &TaskChangeReason) -> &'static str {
+    match reason {
+        TaskChangeReason::TaskFileChanged(_) => "TaskFileChanged",
+        TaskChangeReason::TaskDependencyTaskChanged(_) => "TaskDependencyTaskChanged",
+        TaskChangeReason::TaskPackageDependencyChanged(_) => "TaskPackageDependencyChanged",
+        TaskChangeReason::TaskGlobalFileChanged(_) => "TaskGlobalFileChanged",
+        TaskChangeReason::TaskGlobalDepsChanged(_) => "TaskGlobalDepsChanged",
+        TaskChangeReason::TaskAllChanged(_) => "TaskAllChanged",
+    }
 }
 
-fn affected_packages_response(packages: &Array<ChangedPackage>) -> Result<Response, Error> {
+fn affected_packages_response(
+    packages: &Array<ChangedPackage>,
+) -> Result<serde_json::Value, Error> {
     let items = packages
         .iter()
         .map(|changed| {
             let path = changed.package.path_string()?;
-            Ok(value!({
+            Ok(serde_json::json!({
                 "name": changed.package.get_name().to_string(),
                 "path": path,
                 "reason": { "__typename": package_change_reason_typename(&changed.reason) }
             }))
         })
         .collect::<Result<Vec<_>, Error>>()?;
-    Ok(Response::new(value!({
-        "affectedPackages": {
-            "items": items,
-            "length": packages.len()
+    Ok(serde_json::json!({
+        "data": {
+            "affectedPackages": {
+                "items": items,
+                "length": packages.len()
+            }
         }
-    })))
+    }))
 }
 
-fn affected_tasks_response(changed_tasks: &ChangedTasks) -> Response {
+fn affected_tasks_response(changed_tasks: &ChangedTasks) -> serde_json::Value {
     let items = changed_tasks
         .items
         .iter()
         .map(|changed| {
-            value!({
+            serde_json::json!({
                 "name": changed.task.name.as_str(),
                 "fullName": changed.task.full_name_string(),
                 "package": { "name": changed.task.package.get_name().to_string() },
@@ -1328,12 +1330,14 @@ fn affected_tasks_response(changed_tasks: &ChangedTasks) -> Response {
             })
         })
         .collect::<Vec<_>>();
-    Response::new(value!({
-        "affectedTasks": {
-            "items": items,
-            "length": changed_tasks.length
+    serde_json::json!({
+        "data": {
+            "affectedTasks": {
+                "items": items,
+                "length": changed_tasks.length
+            }
         }
-    }))
+    })
 }
 
 /// Answers `turbo query affected --packages` from a resolved run without a
@@ -1345,7 +1349,7 @@ pub fn execute_affected_packages(
     let query = RepositoryQuery::new(run);
     let filter = package_name_filter(&request.packages);
     match query.affected_packages_result(request.base, request.head, filter) {
-        Ok(packages) => query_result_from_response(affected_packages_response(&packages)?),
+        Ok(packages) => query_result_from_response(&affected_packages_response(&packages)?),
         Err(error) => query_result_from_error("affectedPackages", &error),
     }
 }
@@ -1360,7 +1364,7 @@ pub fn execute_affected_tasks(
     let filter = package_name_filter(&request.packages);
     let tasks = (!request.tasks.is_empty()).then_some(request.tasks);
     match query.affected_tasks_result(request.base, request.head, tasks, filter, None) {
-        Ok(changed_tasks) => query_result_from_response(affected_tasks_response(&changed_tasks)),
+        Ok(changed_tasks) => query_result_from_response(&affected_tasks_response(&changed_tasks)),
         Err(error) => query_result_from_error("affectedTasks", &error),
     }
 }
@@ -1524,5 +1528,26 @@ mod tests {
         let err = resolve_file_path(root, "link.txt".to_string()).unwrap_err();
 
         assert!(matches!(err, Error::FileOutsideRepository(_)));
+    }
+
+    #[test]
+    fn query_result_preserves_locationless_errors() {
+        let response = serde_json::json!({
+            "data": null,
+            "errors": [
+                { "message": "Query exceeded the maximum execution budget." },
+                { "message": "Located error", "locations": [{ "line": 2, "column": 3 }] }
+            ]
+        });
+        let result = super::query_result_from_response(&response).unwrap();
+        assert_eq!(result.errors.len(), 2);
+        assert_eq!(
+            result.errors[0].message,
+            "Query exceeded the maximum execution budget."
+        );
+        assert_eq!(result.errors[0].line, None);
+        assert_eq!(result.errors[0].column, None);
+        assert_eq!(result.errors[1].line, Some(2));
+        assert_eq!(result.errors[1].column, Some(3));
     }
 }

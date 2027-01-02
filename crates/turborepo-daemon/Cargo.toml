@@ -22,9 +22,7 @@ prost = "0.14"
 semver = { workspace = true }
 serde = { workspace = true }
 sha2 = { workspace = true }
-sysinfo = { workspace = true }
 thiserror = { workspace = true }
-time = { version = "0.3.20", features = ["formatting"] }
 tokio = { workspace = true, features = ["full", "time"] }
 tokio-stream = { workspace = true, features = ["net"] }
 tokio-util = { workspace = true, features = ["compat"] }
@@ -71,6 +69,7 @@ anyhow = { workspace = true }
 async-stream = "0.3.4"
 bytes.workspace = true
 http-body-util = { workspace = true }
+proptest = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
 tracing-test = { workspace = true, features = ["no-env-filter"] }

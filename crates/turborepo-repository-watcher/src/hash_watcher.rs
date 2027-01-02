@@ -22,8 +22,11 @@ use turborepo_repository::discovery::DiscoveryResponse;
 use turborepo_scm::{Error as SCMError, GitHashes, SCM};
 
 use crate::{
-    RepositoryIgnore, debouncer::Debouncer, globwatcher::GlobSet,
-    package_changes_watcher::path_is_under_prefix, package_watcher::DiscoveryData,
+    RepositoryIgnore,
+    debouncer::{Debouncer, PendingRefresh, RefreshCompletion, RefreshVersion},
+    globwatcher::GlobSet,
+    package_changes_watcher::path_is_under_prefix,
+    package_watcher::DiscoveryData,
     scm_resource::SCMResource,
 };
 
@@ -210,6 +213,17 @@ impl HashWatcher {
     }
 }
 
+#[cfg(test)]
+type HashHook = Arc<
+    dyn Fn(
+            HashSpec,
+            RefreshVersion,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<GitHashes, SCMError>> + Send>,
+        > + Send
+        + Sync,
+>;
+
 struct Subscriber {
     repo_root: AbsoluteSystemPathBuf,
     package_discovery: watch::Receiver<Option<DiscoveryData>>,
@@ -218,6 +232,8 @@ struct Subscriber {
     next_version: AtomicUsize,
     flushes: Arc<AtomicUsize>,
     ignore_prefixes: Arc<RwLock<Vec<String>>>,
+    #[cfg(test)]
+    hash_hook: Option<HashHook>,
 }
 
 #[derive(Debug)]
@@ -226,16 +242,11 @@ enum Query {
     SetPackagePaths(HashSet<AnchoredSystemPathBuf>, oneshot::Sender<()>),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct Version(usize);
-
 enum HashState {
     Hashes(Arc<GitHashes>),
     Pending {
-        version: Version,
-        debouncer: Arc<Debouncer>,
+        refresh: PendingRefresh,
         txs: Vec<oneshot::Sender<Result<Arc<GitHashes>, Error>>>,
-        rerun_after_current: bool,
     },
     Unavailable(String),
 }
@@ -519,7 +530,7 @@ impl FileHashes {
 
 struct HashUpdate {
     spec: HashSpec,
-    version: Version,
+    version: RefreshVersion,
     result: Result<GitHashes, SCMError>,
 }
 
@@ -539,6 +550,8 @@ impl Subscriber {
             next_version: AtomicUsize::new(0),
             flushes: Arc::new(AtomicUsize::new(0)),
             ignore_prefixes,
+            #[cfg(test)]
+            hash_hook: None,
         }
     }
 
@@ -709,14 +722,12 @@ impl Subscriber {
                     dynamic_scope.prepare_spec(&spec);
                     dynamic_scope.flush().await;
                     dynamic_scope.insert(&spec);
-                    let (version, debouncer) = self.queue_package_hash(&spec, hash_update_tx, true);
+                    let refresh = self.queue_package_hash(&spec, hash_update_tx, true);
                     hashes.insert(
                         spec,
                         HashState::Pending {
-                            version,
-                            debouncer,
+                            refresh,
                             txs: vec![tx],
-                            rerun_after_current: false,
                         },
                     );
                 } else {
@@ -748,29 +759,22 @@ impl Subscriber {
             version,
             result,
         } = update;
-        if let Some(state) = hashes.get_mut(&spec)
-            && let HashState::Pending {
-                version: existing_version,
-                txs: pending_queries,
-                rerun_after_current,
-                ..
-            } = state
-            && *existing_version == version
-        {
-            if *rerun_after_current {
-                let (new_version, new_debouncer) =
-                    self.queue_package_hash(&spec, hash_update_tx, false);
-                let mut txs = Vec::new();
-                std::mem::swap(pending_queries, &mut txs);
-                *state = HashState::Pending {
-                    version: new_version,
-                    debouncer: new_debouncer,
-                    txs,
-                    rerun_after_current: false,
-                };
-                return;
+        let Some(state) = hashes.get_mut(&spec) else {
+            return;
+        };
+        let HashState::Pending {
+            refresh,
+            txs: pending_queries,
+        } = state
+        else {
+            return;
+        };
+        match refresh.complete(version) {
+            RefreshCompletion::IgnoreStale => {}
+            RefreshCompletion::Rerun => {
+                *refresh = self.queue_package_hash(&spec, hash_update_tx, false);
             }
-            match result {
+            RefreshCompletion::Publish => match result {
                 Ok(hashes) => {
                     let hashes = Arc::new(hashes);
                     for pending_query in pending_queries.drain(..) {
@@ -785,7 +789,7 @@ impl Subscriber {
                     }
                     *state = HashState::Unavailable(error);
                 }
-            }
+            },
         }
     }
 
@@ -794,13 +798,13 @@ impl Subscriber {
         spec: &HashSpec,
         hash_update_tx: &mpsc::Sender<HashUpdate>,
         immediate: bool,
-    ) -> (Version, Arc<Debouncer>) {
+    ) -> PendingRefresh {
         let (versions, debouncer) =
             self.queue_package_hashes_batch(vec![spec.clone()], hash_update_tx, immediate);
         let Some(version) = versions.into_iter().next() else {
             unreachable!("one version per queued spec");
         };
-        (version, debouncer)
+        PendingRefresh::new(version, debouncer)
     }
 
     fn queue_package_hashes_batch(
@@ -808,10 +812,10 @@ impl Subscriber {
         specs: Vec<HashSpec>,
         hash_update_tx: &mpsc::Sender<HashUpdate>,
         immediate: bool,
-    ) -> (Vec<Version>, Arc<Debouncer>) {
-        let versions: Vec<Version> = specs
+    ) -> (Vec<RefreshVersion>, Arc<Debouncer>) {
+        let versions: Vec<RefreshVersion> = specs
             .iter()
-            .map(|_| Version(self.next_version.fetch_add(1, Ordering::SeqCst)))
+            .map(|_| RefreshVersion(self.next_version.fetch_add(1, Ordering::SeqCst)))
             .collect();
         let task_versions = versions.clone();
         let tx = hash_update_tx.clone();
@@ -827,8 +831,34 @@ impl Subscriber {
         let flushes = self.flushes.clone();
         let queued_at = flushes.load(Ordering::SeqCst);
         let is_flushed = move || flushes.load(Ordering::SeqCst) != queued_at;
+        #[cfg(test)]
+        let hash_hook = self.hash_hook.clone();
         tokio::task::spawn(async move {
             debouncer_copy.debounce().await;
+            #[cfg(test)]
+            if let Some(hook) = hash_hook {
+                if is_flushed() {
+                    return;
+                }
+                for (spec, version) in specs.into_iter().zip(task_versions) {
+                    if is_flushed() {
+                        break;
+                    }
+                    let result = hook(spec.clone(), version).await;
+                    if tx
+                        .send(HashUpdate {
+                            spec,
+                            version,
+                            result,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                return;
+            }
             let scm_permit = scm.acquire_scm().await;
             if is_flushed() {
                 return;
@@ -909,23 +939,13 @@ impl Subscriber {
                         .push(spec);
                 }
                 Some(entry) => {
-                    if let HashState::Pending {
-                        debouncer,
-                        rerun_after_current,
-                        ..
-                    } = entry
-                    {
-                        if !debouncer.bump() {
-                            *rerun_after_current = true;
-                        }
+                    if let HashState::Pending { refresh, .. } = entry {
+                        refresh.invalidate();
                     } else {
-                        let (version, debouncer) =
-                            self.queue_package_hash(&spec, hash_update_tx, immediate);
+                        let refresh = self.queue_package_hash(&spec, hash_update_tx, immediate);
                         *entry = HashState::Pending {
-                            version,
-                            debouncer,
+                            refresh,
                             txs: vec![],
-                            rerun_after_current: false,
                         };
                     }
                 }
@@ -939,10 +959,8 @@ impl Subscriber {
                 hashes.insert(
                     spec,
                     HashState::Pending {
-                        version,
-                        debouncer: debouncer.clone(),
+                        refresh: PendingRefresh::new(version, debouncer.clone()),
                         txs: vec![],
-                        rerun_after_current: false,
                     },
                 );
             }
@@ -989,10 +1007,8 @@ impl Subscriber {
                 hashes.insert(
                     spec,
                     HashState::Pending {
-                        version,
-                        debouncer: debouncer.clone(),
+                        refresh: PendingRefresh::new(version, debouncer.clone()),
                         txs: vec![],
-                        rerun_after_current: false,
                     },
                 );
             }
@@ -1022,10 +1038,10 @@ mod tests {
     use turborepo_filewatch::{FileSystemWatcher, WatchSource, cookies::CookieWriter};
     use turborepo_scm::{GitHashes, OidHash, SCM};
 
-    use super::{DynamicWatchScope, FileHashes, HashState, Query, Subscriber, Version};
+    use super::{DynamicWatchScope, FileHashes, HashState, Query, Subscriber};
     use crate::{
         RepositoryIgnore,
-        debouncer::Debouncer,
+        debouncer::{Debouncer, PendingRefresh, RefreshVersion},
         globwatcher::GlobSet,
         hash_watcher::{HashSpec, HashWatcher, InputGlobs},
         package_watcher::PackageWatcher,
@@ -1041,6 +1057,43 @@ mod tests {
             Arc::new(RepositoryIgnore::new(root.as_std_path())),
         )
         .unwrap()
+    }
+
+    async fn start_hash_watcher(
+        repo_root: &AbsoluteSystemPath,
+    ) -> (FileSystemWatcher, PackageWatcher, HashWatcher) {
+        let watcher = fs_watcher(repo_root);
+
+        let recv = watcher.watch();
+        let cookie_writer = CookieWriter::new(
+            watcher.cookie_dir(),
+            Duration::from_millis(100),
+            recv.clone(),
+        );
+
+        let scm = SCM::new(repo_root);
+        assert!(!scm.is_manual());
+        let package_watcher =
+            PackageWatcher::new(repo_root.to_owned(), recv, cookie_writer, false).unwrap();
+        let mut package_discovery = package_watcher.watch_discovery();
+        // Don't spend the hash assertion's timeout on initial package discovery.
+        {
+            let initial = tokio::time::timeout(
+                Duration::from_secs(10),
+                package_discovery.wait_for(Option::is_some),
+            )
+            .await
+            .expect("initial package discovery timed out")
+            .expect("package watcher closed before discovery");
+            assert_matches!(&*initial, Some(Ok(_)));
+        }
+        let hash_watcher = HashWatcher::new(
+            repo_root.to_owned(),
+            package_discovery,
+            watcher.watch(),
+            scm,
+        );
+        (watcher, package_watcher, hash_watcher)
     }
 
     fn commit_all(repo_root: &AbsoluteSystemPath) {
@@ -1267,22 +1320,7 @@ mod tests {
     async fn test_basic_file_changes() {
         let (_tmp, repo_root) = setup_fixture();
 
-        let watcher = fs_watcher(&repo_root);
-
-        let recv = watcher.watch();
-        let cookie_writer = CookieWriter::new(
-            watcher.cookie_dir(),
-            Duration::from_millis(100),
-            recv.clone(),
-        );
-
-        let scm = SCM::new(&repo_root);
-        assert!(!scm.is_manual());
-        let package_watcher =
-            PackageWatcher::new(repo_root.clone(), recv, cookie_writer, false).unwrap();
-        let package_discovery = package_watcher.watch_discovery();
-        let hash_watcher =
-            HashWatcher::new(repo_root.clone(), package_discovery, watcher.watch(), scm);
+        let (_watcher, _package_watcher, hash_watcher) = start_hash_watcher(&repo_root).await;
 
         let foo_path = repo_root.join_components(&["packages", "foo"]);
         retry_get_hash(
@@ -1356,20 +1394,7 @@ mod tests {
             .create_with_contents(vec![0u8; 8 * 1024 * 1024])
             .unwrap();
 
-        let watcher = fs_watcher(&repo_root);
-        let recv = watcher.watch();
-        let cookie_writer = CookieWriter::new(
-            watcher.cookie_dir(),
-            Duration::from_millis(100),
-            recv.clone(),
-        );
-        let scm = SCM::new(&repo_root);
-        assert!(!scm.is_manual());
-        let package_watcher =
-            PackageWatcher::new(repo_root.clone(), recv, cookie_writer, false).unwrap();
-        let package_discovery = package_watcher.watch_discovery();
-        let hash_watcher =
-            HashWatcher::new(repo_root.clone(), package_discovery, watcher.watch(), scm);
+        let (_watcher, _package_watcher, hash_watcher) = start_hash_watcher(&repo_root).await;
 
         let foo_path = repo_root.join_components(&["packages", "foo"]);
         let spec = HashSpec {
@@ -1397,22 +1422,7 @@ mod tests {
     async fn test_switch_branch() {
         let (_tmp, repo_root) = setup_fixture();
 
-        let watcher = fs_watcher(&repo_root);
-
-        let recv = watcher.watch();
-        let cookie_writer = CookieWriter::new(
-            watcher.cookie_dir(),
-            Duration::from_millis(100),
-            recv.clone(),
-        );
-
-        let scm = SCM::new(&repo_root);
-        assert!(!scm.is_manual());
-        let package_watcher =
-            PackageWatcher::new(repo_root.clone(), recv, cookie_writer, false).unwrap();
-        let package_discovery = package_watcher.watch_discovery();
-        let hash_watcher =
-            HashWatcher::new(repo_root.clone(), package_discovery, watcher.watch(), scm);
+        let (_watcher, _package_watcher, hash_watcher) = start_hash_watcher(&repo_root).await;
 
         let bar_path = repo_root.join_components(&["packages", "bar"]);
         let bar_spec = HashSpec {
@@ -1450,22 +1460,7 @@ mod tests {
     async fn test_non_existent_package() {
         let (_tmp, repo_root) = setup_fixture();
 
-        let watcher = fs_watcher(&repo_root);
-
-        let recv = watcher.watch();
-        let cookie_writer = CookieWriter::new(
-            watcher.cookie_dir(),
-            Duration::from_millis(100),
-            recv.clone(),
-        );
-
-        let scm = SCM::new(&repo_root);
-        assert!(!scm.is_manual());
-        let package_watcher =
-            PackageWatcher::new(repo_root.clone(), recv, cookie_writer, false).unwrap();
-        let package_discovery = package_watcher.watch_discovery();
-        let hash_watcher =
-            HashWatcher::new(repo_root.clone(), package_discovery, watcher.watch(), scm);
+        let (_watcher, _package_watcher, hash_watcher) = start_hash_watcher(&repo_root).await;
 
         let foo_path = repo_root.join_components(&["packages", "foo"]);
         retry_get_hash(
@@ -1654,10 +1649,8 @@ mod tests {
         hashes.insert(
             spec.clone(),
             HashState::Pending {
-                version: Version(0),
-                debouncer,
+                refresh: PendingRefresh::new(RefreshVersion(0), debouncer),
                 txs: vec![],
-                rerun_after_current: false,
             },
         );
 
@@ -1675,10 +1668,7 @@ mod tests {
         );
 
         match hashes.get_mut(&spec).expect("spec should still be tracked") {
-            HashState::Pending {
-                rerun_after_current,
-                ..
-            } => assert!(*rerun_after_current),
+            HashState::Pending { refresh, .. } => assert!(refresh.is_rerun_scheduled()),
             _ => panic!("expected pending hash"),
         }
         assert!(hash_update_rx.try_recv().is_err());
@@ -1721,7 +1711,9 @@ mod tests {
         while let Some(update) = hash_update_rx.recv().await {
             assert!(update.result.is_ok());
             match hashes.get_mut(&update.spec) {
-                Some(HashState::Pending { version, .. }) => assert_eq!(*version, update.version),
+                Some(HashState::Pending { refresh, .. }) => {
+                    assert_eq!(refresh.version(), update.version)
+                }
                 _ => panic!("expected pending hash"),
             }
             updated.push(update.spec.package_path);
@@ -1735,22 +1727,7 @@ mod tests {
     async fn test_basic_file_changes_with_inputs() {
         let (_tmp, repo_root) = setup_fixture();
 
-        let watcher = fs_watcher(&repo_root);
-
-        let recv = watcher.watch();
-        let cookie_writer = CookieWriter::new(
-            watcher.cookie_dir(),
-            Duration::from_millis(100),
-            recv.clone(),
-        );
-
-        let scm = SCM::new(&repo_root);
-        assert!(!scm.is_manual());
-        let package_watcher =
-            PackageWatcher::new(repo_root.clone(), recv, cookie_writer, false).unwrap();
-        let package_discovery = package_watcher.watch_discovery();
-        let hash_watcher =
-            HashWatcher::new(repo_root.clone(), package_discovery, watcher.watch(), scm);
+        let (_watcher, _package_watcher, hash_watcher) = start_hash_watcher(&repo_root).await;
 
         let foo_path = repo_root.join_components(&["packages", "foo"]);
         let foo_inputs = make_glob_set(vec!["*-file".to_string()], vec![]);
@@ -1790,22 +1767,7 @@ mod tests {
     async fn test_switch_branch_with_inputs() {
         let (_tmp, repo_root) = setup_fixture();
 
-        let watcher = fs_watcher(&repo_root);
-
-        let recv = watcher.watch();
-        let cookie_writer = CookieWriter::new(
-            watcher.cookie_dir(),
-            Duration::from_millis(100),
-            recv.clone(),
-        );
-
-        let scm = SCM::new(&repo_root);
-        assert!(!scm.is_manual());
-        let package_watcher =
-            PackageWatcher::new(repo_root.clone(), recv, cookie_writer, false).unwrap();
-        let package_discovery = package_watcher.watch_discovery();
-        let hash_watcher =
-            HashWatcher::new(repo_root.clone(), package_discovery, watcher.watch(), scm);
+        let (_watcher, _package_watcher, hash_watcher) = start_hash_watcher(&repo_root).await;
 
         let bar_path = repo_root.join_components(&["packages", "bar"]);
 
@@ -1851,22 +1813,7 @@ mod tests {
             .create_with_contents("included in inputs")
             .unwrap();
 
-        let watcher = fs_watcher(&repo_root);
-
-        let recv = watcher.watch();
-        let cookie_writer = CookieWriter::new(
-            watcher.cookie_dir(),
-            Duration::from_millis(100),
-            recv.clone(),
-        );
-
-        let scm = SCM::new(&repo_root);
-        assert!(!scm.is_manual());
-        let package_watcher =
-            PackageWatcher::new(repo_root.clone(), recv, cookie_writer, false).unwrap();
-        let package_discovery = package_watcher.watch_discovery();
-        let hash_watcher =
-            HashWatcher::new(repo_root.clone(), package_discovery, watcher.watch(), scm);
+        let (_watcher, _package_watcher, hash_watcher) = start_hash_watcher(&repo_root).await;
 
         let extra_foo_inputs = make_glob_set(vec!["out/*-file".to_string()], vec![]);
         let foo_spec = HashSpec {
@@ -1936,22 +1883,7 @@ mod tests {
     async fn test_negative_inputs() {
         let (_tmp, repo_root) = setup_fixture();
 
-        let watcher = fs_watcher(&repo_root);
-
-        let recv = watcher.watch();
-        let cookie_writer = CookieWriter::new(
-            watcher.cookie_dir(),
-            Duration::from_millis(100),
-            recv.clone(),
-        );
-
-        let scm = SCM::new(&repo_root);
-        assert!(!scm.is_manual());
-        let package_watcher =
-            PackageWatcher::new(repo_root.clone(), recv, cookie_writer, false).unwrap();
-        let package_discovery = package_watcher.watch_discovery();
-        let hash_watcher =
-            HashWatcher::new(repo_root.clone(), package_discovery, watcher.watch(), scm);
+        let (_watcher, _package_watcher, hash_watcher) = start_hash_watcher(&repo_root).await;
 
         let foo_path = repo_root.join_components(&["packages", "foo"]);
         let dist_path = foo_path.join_component("dist");
@@ -2006,5 +1938,586 @@ mod tests {
             ]),
         )
         .await;
+    }
+
+    #[derive(Debug, Clone)]
+    enum HashWatcherStep {
+        FileEdit(usize),
+        QueryHash(usize),
+        FlushAndRehash,
+        AdvanceMs(u64),
+        ReleaseGated { idx: usize, fail: bool },
+        DeliverPendingUpdate,
+        DeliverStaleUpdate(usize),
+    }
+
+    fn hash_watcher_step_strategy() -> impl proptest::strategy::Strategy<Value = HashWatcherStep> {
+        use proptest::prelude::*;
+        prop_oneof![
+            4 => (0usize..2usize).prop_map(HashWatcherStep::FileEdit),
+            3 => (0usize..2usize).prop_map(HashWatcherStep::QueryHash),
+            1 => Just(HashWatcherStep::FlushAndRehash),
+            5 => prop_oneof![Just(4u64), Just(10u64), Just(15u64)]
+                .prop_map(HashWatcherStep::AdvanceMs),
+            4 => (0usize..8usize, prop_oneof![3 => Just(false), 1 => Just(true)])
+                .prop_map(|(idx, fail)| HashWatcherStep::ReleaseGated { idx, fail }),
+            4 => Just(HashWatcherStep::DeliverPendingUpdate),
+            3 => (0usize..8usize).prop_map(HashWatcherStep::DeliverStaleUpdate),
+        ]
+    }
+
+    fn hash_watcher_proptest_config(cases: u32) -> proptest::test_runner::Config {
+        proptest::test_runner::contextualize_config(proptest::test_runner::Config {
+            cases,
+            source_file: Some(file!()),
+            failure_persistence: Some(Box::new(
+                proptest::test_runner::FileFailurePersistence::WithSource("proptest-regressions"),
+            )),
+            ..proptest::test_runner::Config::default()
+        })
+    }
+
+    fn encode_hash_tag(epoch: usize, version: usize) -> OidHash {
+        OidHash::from_hex_str(&format!("{epoch:020x}{version:020x}"))
+    }
+
+    fn parse_hash_epoch(oid: &str) -> Option<usize> {
+        if oid.len() != 40 {
+            return None;
+        }
+        usize::from_str_radix(&oid[..20], 16).ok()
+    }
+
+    fn verify_hash_watcher_sequence(
+        repo_root: &AbsoluteSystemPathBuf,
+        repository_ignore: &Arc<RepositoryIgnore>,
+        steps: Vec<HashWatcherStep>,
+    ) -> Result<(), proptest::test_runner::TestCaseError> {
+        use std::{
+            collections::HashMap,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        use proptest::{prop_assert, prop_assert_eq, prop_assert_ne};
+        use tokio::sync::{mpsc, oneshot};
+
+        use super::HashUpdate;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+
+        rt.block_on(async move {
+            const PKG_NAMES: [&str; 2] = ["foo", "bar"];
+            let pkg_paths: [AnchoredSystemPathBuf; 2] = [
+                repo_root
+                    .anchor(repo_root.join_components(&["packages", PKG_NAMES[0]]))
+                    .unwrap(),
+                repo_root
+                    .anchor(repo_root.join_components(&["packages", PKG_NAMES[1]]))
+                    .unwrap(),
+            ];
+            let specs: [HashSpec; 2] = [
+                HashSpec {
+                    package_path: pkg_paths[0].clone(),
+                    inputs: InputGlobs::Default,
+                },
+                HashSpec {
+                    package_path: pkg_paths[1].clone(),
+                    inputs: InputGlobs::Default,
+                },
+            ];
+            let package_paths: HashSet<AnchoredSystemPathBuf> =
+                specs.iter().map(|s| s.package_path.clone()).collect();
+            let edit_epochs = [Arc::new(AtomicUsize::new(1)), Arc::new(AtomicUsize::new(1))];
+
+            struct GatedJob {
+                version: RefreshVersion,
+                snapshot_epoch: usize,
+                release_tx: oneshot::Sender<bool>,
+            }
+
+            let (started_tx, mut started_rx) = mpsc::unbounded_channel::<GatedJob>();
+            let hook_epochs = [edit_epochs[0].clone(), edit_epochs[1].clone()];
+            let bar_path = pkg_paths[1].clone();
+            let hook = Arc::new(move |spec: HashSpec, version: RefreshVersion| {
+                let pkg = usize::from(spec.package_path == bar_path);
+                let epoch_ref = hook_epochs[pkg].clone();
+                let started_tx = started_tx.clone();
+                Box::pin(async move {
+                    let snapshot_epoch = epoch_ref.load(Ordering::SeqCst);
+                    let (release_tx, release_rx) = oneshot::channel::<bool>();
+                    let _ = started_tx.send(GatedJob {
+                        version,
+                        snapshot_epoch,
+                        release_tx,
+                    });
+                    let fail = release_rx.await.unwrap_or(false);
+                    if fail {
+                        Err(turborepo_scm::Error::GitVersion(format!(
+                            "err-epoch-{snapshot_epoch}"
+                        )))
+                    } else {
+                        let mut map = GitHashes::new();
+                        map.insert(
+                            RelativeUnixPathBuf::new("src.rs").unwrap(),
+                            encode_hash_tag(snapshot_epoch, version.0),
+                        );
+                        Ok(map)
+                    }
+                })
+                    as std::pin::Pin<
+                        Box<
+                            dyn std::future::Future<
+                                    Output = Result<GitHashes, turborepo_scm::Error>,
+                                > + Send,
+                        >,
+                    >
+            });
+
+            let (_package_discovery_tx, package_discovery_rx) = tokio::sync::watch::channel(None);
+            let (_query_tx, query_rx) = mpsc::channel(1);
+            let (hash_update_tx, mut hash_update_rx) = mpsc::channel(128);
+            let mut subscriber = Subscriber::new(
+                repo_root.clone(),
+                package_discovery_rx,
+                SCM::Manual(turborepo_scm::FileHashMode::ContentOnly),
+                query_rx,
+                Arc::new(RwLock::new(Vec::new())),
+            );
+            subscriber.hash_hook = Some(hook);
+
+            let (dynamic_scope, _watch_scope) = DynamicWatchScope::new(
+                repo_root.clone(),
+                repository_ignore.clone(),
+                Arc::new(RwLock::new(Vec::new())),
+            );
+            let mut hashes = FileHashes::new();
+            let mut graph_package_paths = package_paths.clone();
+            subscriber.handle_package_data_update(
+                &None,
+                &graph_package_paths,
+                &mut hashes,
+                &hash_update_tx,
+            );
+            dynamic_scope.replace(&hashes);
+
+            let yield_tasks = || async {
+                for _ in 0..6 {
+                    tokio::task::yield_now().await;
+                }
+            };
+
+            type HashQueryResult = Result<Arc<GitHashes>, super::Error>;
+            let mut gated: Vec<GatedJob> = Vec::new();
+            let mut pending_queries: Vec<(usize, usize, oneshot::Receiver<HashQueryResult>)> =
+                Vec::new();
+            let mut stale_pool: Vec<(usize, RefreshVersion)> = Vec::new();
+            let mut job_epochs: HashMap<RefreshVersion, usize> = HashMap::new();
+            let mut published_epochs = [0usize; 2];
+
+            let collect_started =
+                |started_rx: &mut mpsc::UnboundedReceiver<GatedJob>,
+                 gated: &mut Vec<GatedJob>,
+                 job_epochs: &mut HashMap<RefreshVersion, usize>| {
+                    while let Ok(job) = started_rx.try_recv() {
+                        job_epochs.insert(job.version, job.snapshot_epoch);
+                        gated.push(job);
+                    }
+                };
+
+            let snapshot_state = |hashes: &mut FileHashes, spec: &HashSpec| -> String {
+                match hashes.get_mut(spec) {
+                    Some(HashState::Hashes(map)) => format!(
+                        "Hashes({:?})",
+                        map.get(&RelativeUnixPathBuf::new("src.rs").unwrap())
+                            .map(|h| (**h).to_owned())
+                    ),
+                    Some(HashState::Unavailable(err)) => format!("Unavailable({err})"),
+                    Some(HashState::Pending { refresh, txs }) => format!(
+                        "Pending({:?},rerun={},txs={})",
+                        refresh.version(),
+                        refresh.is_rerun_scheduled(),
+                        txs.len()
+                    ),
+                    None => "None".to_owned(),
+                }
+            };
+
+            yield_tasks().await;
+            collect_started(&mut started_rx, &mut gated, &mut job_epochs);
+
+            for step in steps {
+                match step {
+                    HashWatcherStep::FileEdit(pkg) => {
+                        edit_epochs[pkg].fetch_add(1, Ordering::SeqCst);
+                        let changed =
+                            repo_root.join_components(&["packages", PKG_NAMES[pkg], "src.rs"]);
+                        subscriber.handle_file_event(
+                            notify::Event {
+                                kind: notify::EventKind::Modify(notify::event::ModifyKind::Data(
+                                    notify::event::DataChange::Content,
+                                )),
+                                paths: vec![changed.into()],
+                                attrs: Default::default(),
+                            },
+                            &mut hashes,
+                            &hash_update_tx,
+                        );
+                        yield_tasks().await;
+                    }
+                    HashWatcherStep::QueryHash(pkg) => {
+                        let min_epoch = match hashes.get_mut(&specs[pkg]) {
+                            Some(HashState::Hashes(_)) => published_epochs[pkg],
+                            _ => edit_epochs[pkg].load(Ordering::SeqCst),
+                        };
+                        let (tx, mut rx) = oneshot::channel();
+                        subscriber
+                            .handle_query(
+                                Query::GetHash(specs[pkg].clone(), tx),
+                                &None,
+                                &mut graph_package_paths,
+                                &mut hashes,
+                                &hash_update_tx,
+                                &dynamic_scope,
+                            )
+                            .await;
+                        if let Ok(resp) = rx.try_recv() {
+                            if let Ok(map) = resp {
+                                let tag = map
+                                    .get(&RelativeUnixPathBuf::new("src.rs").unwrap())
+                                    .map(|h| &**h)
+                                    .unwrap_or("");
+                                prop_assert_ne!(tag, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
+                                let epoch = parse_hash_epoch(tag).unwrap_or(0);
+                                prop_assert!(
+                                    epoch >= min_epoch,
+                                    "query for pkg {} returned stale epoch {} < {}",
+                                    pkg,
+                                    epoch,
+                                    min_epoch
+                                );
+                            }
+                        } else {
+                            pending_queries.push((pkg, min_epoch, rx));
+                        }
+                    }
+                    HashWatcherStep::FlushAndRehash => {
+                        subscriber.flush_and_rehash(
+                            &mut hashes,
+                            &hash_update_tx,
+                            &None,
+                            &graph_package_paths,
+                            "synthetic flush",
+                        );
+                        for (pkg, _, mut rx) in pending_queries.drain(..) {
+                            let resp = rx.try_recv();
+                            prop_assert!(
+                                matches!(resp, Ok(Err(super::Error::Unavailable(_)))),
+                                "flush_and_rehash must reject pre-flush query for pkg {}",
+                                pkg
+                            );
+                        }
+                        yield_tasks().await;
+                    }
+                    HashWatcherStep::AdvanceMs(ms) => {
+                        tokio::time::advance(Duration::from_millis(ms)).await;
+                        yield_tasks().await;
+                    }
+                    HashWatcherStep::ReleaseGated { idx, fail } => {
+                        if !gated.is_empty() {
+                            let pos = idx % gated.len();
+                            let job = gated.remove(pos);
+                            let _ = job.release_tx.send(fail);
+                            yield_tasks().await;
+                        }
+                    }
+                    HashWatcherStep::DeliverPendingUpdate => {
+                        if let Ok(update) = hash_update_rx.try_recv() {
+                            let pkg = usize::from(update.spec.package_path == pkg_paths[1]);
+                            let update_version = update.version;
+                            let update_is_ok = update.result.is_ok();
+                            let update_epoch =
+                                job_epochs.get(&update_version).copied().unwrap_or(0);
+                            stale_pool.push((pkg, update_version));
+
+                            let active_version = match hashes.get_mut(&specs[pkg]) {
+                                Some(HashState::Pending { refresh, .. }) => Some(refresh.version()),
+                                _ => None,
+                            };
+                            let before = snapshot_state(&mut hashes, &specs[pkg]);
+                            subscriber.handle_hash_update(update, &mut hashes, &hash_update_tx);
+                            yield_tasks().await;
+
+                            if active_version != Some(update_version) {
+                                prop_assert_eq!(
+                                    snapshot_state(&mut hashes, &specs[pkg]),
+                                    before,
+                                    "stale hash update must not mutate state"
+                                );
+                            } else {
+                                let latest_epoch = edit_epochs[pkg].load(Ordering::SeqCst);
+                                if update_epoch < latest_epoch {
+                                    prop_assert!(
+                                        matches!(
+                                            hashes.get_mut(&specs[pkg]),
+                                            Some(HashState::Pending { refresh, .. })
+                                                if refresh.version() != update_version
+                                        ),
+                                        "invalidated hash run from epoch {} must queue a fresh \
+                                         rerun at epoch {}",
+                                        update_epoch,
+                                        latest_epoch
+                                    );
+                                } else {
+                                    match hashes.get_mut(&specs[pkg]) {
+                                        Some(HashState::Hashes(_)) => {
+                                            prop_assert!(update_is_ok);
+                                            prop_assert!(update_epoch >= published_epochs[pkg]);
+                                            published_epochs[pkg] = update_epoch;
+                                        }
+                                        Some(HashState::Unavailable(_)) => {
+                                            prop_assert!(!update_is_ok);
+                                        }
+                                        Some(HashState::Pending { refresh, .. }) => {
+                                            // A shared-debouncer batch can receive an edit after
+                                            // debounce fired but before this spec's turn in the
+                                            // batch, conservatively queueing a fresh rerun.
+                                            prop_assert_ne!(refresh.version(), update_version);
+                                        }
+                                        None => {
+                                            prop_assert!(false, "spec disappeared after update");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    HashWatcherStep::DeliverStaleUpdate(idx) => {
+                        if !stale_pool.is_empty() {
+                            let (pkg, stale_version) = stale_pool[idx % stale_pool.len()];
+                            let active_version = match hashes.get_mut(&specs[pkg]) {
+                                Some(HashState::Pending { refresh, .. }) => Some(refresh.version()),
+                                _ => None,
+                            };
+                            if active_version != Some(stale_version) {
+                                let before = snapshot_state(&mut hashes, &specs[pkg]);
+                                let mut stale_map = GitHashes::new();
+                                stale_map.insert(
+                                    RelativeUnixPathBuf::new("src.rs").unwrap(),
+                                    OidHash::from_hex_str(
+                                        "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+                                    ),
+                                );
+                                subscriber.handle_hash_update(
+                                    HashUpdate {
+                                        spec: specs[pkg].clone(),
+                                        version: stale_version,
+                                        result: Ok(stale_map),
+                                    },
+                                    &mut hashes,
+                                    &hash_update_tx,
+                                );
+                                prop_assert_eq!(
+                                    snapshot_state(&mut hashes, &specs[pkg]),
+                                    before,
+                                    "re-delivered stale hash update must never overwrite state"
+                                );
+                            }
+                        }
+                    }
+                }
+
+                collect_started(&mut started_rx, &mut gated, &mut job_epochs);
+
+                let mut still_pending = Vec::new();
+                for (pkg, min_epoch, mut rx) in pending_queries.drain(..) {
+                    match rx.try_recv() {
+                        Ok(Ok(map)) => {
+                            let tag = map
+                                .get(&RelativeUnixPathBuf::new("src.rs").unwrap())
+                                .map(|h| &**h)
+                                .unwrap_or("");
+                            prop_assert_ne!(tag, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
+                            let epoch = parse_hash_epoch(tag).unwrap_or(0);
+                            prop_assert!(
+                                epoch >= min_epoch,
+                                "resolved pending query for pkg {} saw stale epoch {} < {}",
+                                pkg,
+                                epoch,
+                                min_epoch
+                            );
+                        }
+                        Ok(Err(_)) => {}
+                        Err(oneshot::error::TryRecvError::Empty) => {
+                            still_pending.push((pkg, min_epoch, rx));
+                        }
+                        Err(oneshot::error::TryRecvError::Closed) => {
+                            prop_assert!(
+                                false,
+                                "pending query sender was dropped without replying"
+                            );
+                        }
+                    }
+                }
+                pending_queries = still_pending;
+            }
+
+            // Quiescent drain: complete all pending work, recover any Unavailable
+            // state via a fresh edit, and confirm every package settles to Hashes.
+            for _ in 0..10 {
+                tokio::time::advance(Duration::from_millis(20)).await;
+                yield_tasks().await;
+                collect_started(&mut started_rx, &mut gated, &mut job_epochs);
+                for job in gated.drain(..) {
+                    let _ = job.release_tx.send(false);
+                }
+                yield_tasks().await;
+                while let Ok(update) = hash_update_rx.try_recv() {
+                    subscriber.handle_hash_update(update, &mut hashes, &hash_update_tx);
+                    yield_tasks().await;
+                }
+                collect_started(&mut started_rx, &mut gated, &mut job_epochs);
+
+                let mut recovered = false;
+                for (pkg, spec) in specs.iter().enumerate() {
+                    if matches!(hashes.get_mut(spec), Some(HashState::Unavailable(_))) {
+                        edit_epochs[pkg].fetch_add(1, Ordering::SeqCst);
+                        let changed =
+                            repo_root.join_components(&["packages", PKG_NAMES[pkg], "src.rs"]);
+                        subscriber.handle_file_event(
+                            notify::Event {
+                                kind: notify::EventKind::Modify(notify::event::ModifyKind::Data(
+                                    notify::event::DataChange::Content,
+                                )),
+                                paths: vec![changed.into()],
+                                attrs: Default::default(),
+                            },
+                            &mut hashes,
+                            &hash_update_tx,
+                        );
+                        recovered = true;
+                    }
+                }
+                if recovered {
+                    yield_tasks().await;
+                    continue;
+                }
+
+                let all_ready = specs
+                    .iter()
+                    .all(|spec| matches!(hashes.get_mut(spec), Some(HashState::Hashes(_))));
+                if all_ready && gated.is_empty() {
+                    break;
+                }
+            }
+
+            prop_assert!(
+                gated.is_empty(),
+                "gated hash jobs remained after quiescent drain: {}",
+                gated.len()
+            );
+            prop_assert!(
+                hash_update_rx.try_recv().is_err(),
+                "undelivered hash updates remained after quiescent drain"
+            );
+            for (pkg, spec) in specs.iter().enumerate() {
+                prop_assert!(
+                    matches!(hashes.get_mut(spec), Some(HashState::Hashes(_))),
+                    "spec for pkg {} failed to settle to Hashes after quiescent drain: {}",
+                    pkg,
+                    snapshot_state(&mut hashes, spec)
+                );
+            }
+
+            for (pkg, min_epoch, mut rx) in pending_queries.drain(..) {
+                let resp = rx.try_recv();
+                prop_assert!(
+                    matches!(resp, Ok(Ok(_)) | Ok(Err(super::Error::HashingError(_)))),
+                    "pending query for pkg {} failed to settle cleanly: {:?}",
+                    pkg,
+                    resp
+                );
+                if let Ok(Ok(map)) = resp {
+                    let tag = map
+                        .get(&RelativeUnixPathBuf::new("src.rs").unwrap())
+                        .map(|h| &**h)
+                        .unwrap_or("");
+                    let epoch = parse_hash_epoch(tag).unwrap_or(0);
+                    prop_assert!(epoch >= min_epoch);
+                }
+            }
+
+            for (pkg, spec) in specs.iter().enumerate() {
+                let (tx, mut rx) = oneshot::channel();
+                subscriber
+                    .handle_query(
+                        Query::GetHash(spec.clone(), tx),
+                        &None,
+                        &mut graph_package_paths,
+                        &mut hashes,
+                        &hash_update_tx,
+                        &dynamic_scope,
+                    )
+                    .await;
+                let reply = rx.try_recv();
+                prop_assert!(
+                    matches!(reply, Ok(Ok(_))),
+                    "final cached GetHash for pkg {} must reply immediately with Hashes, got {:?}",
+                    pkg,
+                    reply
+                );
+                let map = reply.unwrap().unwrap();
+                let tag = map
+                    .get(&RelativeUnixPathBuf::new("src.rs").unwrap())
+                    .map(|h| &**h)
+                    .unwrap_or("");
+                prop_assert_eq!(
+                    parse_hash_epoch(tag),
+                    Some(edit_epochs[pkg].load(Ordering::SeqCst)),
+                    "final hash for pkg {} must reflect latest edit epoch",
+                    pkg
+                );
+            }
+
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn hash_watcher_rejects_stale_updates_and_preserves_invalidation_freshness() {
+        let tmp = tempdir().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(tmp.path())
+            .unwrap()
+            .to_realpath()
+            .unwrap();
+        let repository_ignore = Arc::new(RepositoryIgnore::new(repo_root.as_std_path()));
+        let mut runner = proptest::test_runner::TestRunner::new(hash_watcher_proptest_config(64));
+        runner
+            .run(
+                &proptest::collection::vec(hash_watcher_step_strategy(), 1..35),
+                |steps| verify_hash_watcher_sequence(&repo_root, &repository_ignore, steps),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore = "extended hash watcher invalidation exploration"]
+    fn hash_watcher_invalidations_extended_exploration() {
+        let tmp = tempdir().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(tmp.path())
+            .unwrap()
+            .to_realpath()
+            .unwrap();
+        let repository_ignore = Arc::new(RepositoryIgnore::new(repo_root.as_std_path()));
+        let mut runner = proptest::test_runner::TestRunner::new(hash_watcher_proptest_config(512));
+        runner
+            .run(
+                &proptest::collection::vec(hash_watcher_step_strategy(), 1..50),
+                |steps| verify_hash_watcher_sequence(&repo_root, &repository_ignore, steps),
+            )
+            .unwrap();
     }
 }

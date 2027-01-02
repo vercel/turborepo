@@ -1,11 +1,6 @@
 use std::{future::Future, io, sync::Arc};
 
-#[cfg(not(test))]
-use console::Style;
 use console::StyledObject;
-use dialoguer::Confirm;
-#[cfg(not(test))]
-use dialoguer::FuzzySelect;
 use dirs_next::home_dir;
 #[cfg(test)]
 use rand::Rng;
@@ -17,12 +12,12 @@ use turborepo_json_rewrite::{RewriteError, set_path, unset_path};
 use turborepo_secret::Credential;
 #[cfg(not(test))]
 use turborepo_style::CYAN;
-use turborepo_style::{BOLD, DialoguerTheme, GREY};
+use turborepo_style::{BOLD, GREY};
 use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_vercel_api::{CachingStatus, Team};
 
 use crate::{
-    cli::{CliCommand, Error as CliError},
+    cli::{CliCommand, Error as CliError, prompt},
     commands::ConfigCtx,
     config,
 };
@@ -47,7 +42,7 @@ pub enum Error {
     #[error("Link cancelled.")]
     NotLinking,
     #[error("Canceled.")]
-    UserCanceled(#[source] dialoguer::Error),
+    UserCanceled(#[source] io::Error),
     #[error("Could not get user information: {0}")]
     UserNotFound(#[source] turborepo_api_client::Error),
     #[error("Could not get information for team: {1}")]
@@ -340,16 +335,11 @@ pub(crate) async fn link(
 }
 
 fn should_enable_caching() -> Result<bool, Error> {
-    let theme = DialoguerTheme::default();
-
-    Confirm::with_theme(&theme)
-        .with_prompt(
-            "Remote Caching was previously disabled for this team. Would you like to enable it \
-             now?",
-        )
-        .default(true)
-        .interact()
-        .map_err(Error::UserCanceled)
+    prompt::confirm(
+        "Remote Caching was previously disabled for this team. Would you like to enable it now?",
+        Some(true),
+    )
+    .map_err(Error::UserCanceled)
 }
 
 #[cfg(test)]
@@ -366,14 +356,6 @@ fn select_team<'a>(base: &ConfigCtx, teams: &'a [Team]) -> Result<SelectedTeam<'
         .map(|team| team.name.as_str())
         .collect::<Vec<_>>();
 
-    let theme = DialoguerTheme {
-        active_item_style: Style::new().cyan().bold(),
-        active_item_prefix: Style::new().cyan().bold().apply_to(">".to_string()),
-        prompt_prefix: Style::new().dim().bold().apply_to("?".to_string()),
-        values_style: Style::new().cyan(),
-        ..DialoguerTheme::default()
-    };
-
     let prompt = format!(
         "{}\n  {}",
         base.color_config.apply(BOLD.apply_to(
@@ -383,12 +365,7 @@ fn select_team<'a>(base: &ConfigCtx, teams: &'a [Team]) -> Result<SelectedTeam<'
             .apply(CYAN.apply_to("[Use arrows to move, type to filter]"))
     );
 
-    let selection = FuzzySelect::with_theme(&theme)
-        .with_prompt(prompt)
-        .items(&team_names)
-        .default(0)
-        .interact()
-        .map_err(Error::UserCanceled)?;
+    let selection = prompt::fuzzy_select(&prompt, &team_names, 0).map_err(Error::UserCanceled)?;
 
     Ok(SelectedTeam::Team(&teams[selection]))
 }
@@ -410,10 +387,7 @@ fn should_link_remote_cache(base: &ConfigCtx, location: &str) -> Result<bool, Er
         base.color_config.apply(BOLD.apply_to(" ?"))
     );
 
-    Confirm::new()
-        .with_prompt(prompt)
-        .interact()
-        .map_err(Error::UserCanceled)
+    prompt::confirm(&prompt, None).map_err(Error::UserCanceled)
 }
 
 /// Explains a failed team lookup when the API isn't Vercel's, since a

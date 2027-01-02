@@ -309,24 +309,300 @@ impl Config {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
+#[path = "../tests/support/config_cases.rs"]
+mod config_cases;
+
+#[cfg(test)]
 mod test {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::*;
+    use super::{
+        config_cases::{
+            CONFIG_CASES, ConfigCase, DIRECT_KEY_PRIORITY_CASE, ExpectedPathGroup, REFERENCE_CASES,
+            SchemaMode,
+        },
+        *,
+    };
 
-    #[test]
-    fn test_example_parses() {
-        let input = include_str!("../fixtures/vercel-package.jsonc");
-        let example_config = Config::from_str(input, "something.json");
-        assert!(example_config.is_ok());
+    fn assert_routing_eq(
+        actual: Option<&[PathGroup]>,
+        expected: Option<&[ExpectedPathGroup]>,
+        context: &str,
+    ) {
+        let expected_groups = expected.map(|groups| {
+            groups
+                .iter()
+                .map(|group| PathGroup {
+                    paths: group.paths.iter().map(|path| (*path).to_owned()).collect(),
+                    group: group.group.map(str::to_owned),
+                    flag: group.flag.map(str::to_owned),
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            actual,
+            expected_groups.as_deref(),
+            "routing mismatch for {context}"
+        );
+    }
+
+    fn assert_resolved_config_case(case: &ConfigCase) {
+        let lenient_mfe =
+            TurborepoMfeConfig::from_str_with_mfe_dep(case.input, case.filename, true)
+                .unwrap_or_else(|err| panic!("{}: lenient parse failed: {err}", case.name));
+        let config = Config::from_str(case.input, case.filename)
+            .unwrap_or_else(|err| panic!("{}: Config::from_str failed: {err}", case.name));
+
+        match case.schema {
+            SchemaMode::StrictAndLenient => {
+                let strict_mfe =
+                    TurborepoMfeConfig::from_str_with_mfe_dep(case.input, case.filename, false)
+                        .unwrap_or_else(|err| panic!("{}: strict parse failed: {err}", case.name));
+                assert_eq!(
+                    strict_mfe, lenient_mfe,
+                    "{}: strict and lenient configs should match",
+                    case.name
+                );
+            }
+            SchemaMode::LenientOnly => {
+                assert!(
+                    matches!(
+                        TurborepoMfeConfig::from_str_with_mfe_dep(case.input, case.filename, false),
+                        Err(Error::JsonParse(_))
+                    ),
+                    "{}: strict parser should reject lenient-only fields",
+                    case.name
+                );
+            }
+        }
+
+        assert_eq!(lenient_mfe.version(), "1", "{}: mfe version", case.name);
+        assert_eq!(config.version(), "1", "{}: config version", case.name);
+        assert_eq!(
+            config.filename(),
+            case.filename,
+            "{}: config filename",
+            case.name
+        );
+        assert_eq!(
+            config.local_proxy_port(),
+            case.local_proxy_port,
+            "{}: local_proxy_port",
+            case.name
+        );
+
+        let expected_apps = case
+            .apps
+            .iter()
+            .map(|app| Application {
+                application_name: app.application_name,
+                package: app.package,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            config.applications().collect::<Vec<_>>(),
+            expected_apps,
+            "{}: resolved applications",
+            case.name
+        );
+
+        let expected_dev_tasks = case
+            .apps
+            .iter()
+            .map(|app| DevelopmentTask {
+                application_name: app.application_name,
+                package: app.package,
+                task: app.development_task,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            lenient_mfe.development_tasks().collect::<Vec<_>>(),
+            expected_dev_tasks,
+            "{}: resolved development_tasks",
+            case.name
+        );
+
+        for app in case.apps {
+            let ctx = format!("{}:{}", case.name, app.application_name);
+            assert_eq!(
+                lenient_mfe.port(app.application_name),
+                Some(app.expected_port),
+                "mfe.port({ctx})"
+            );
+            assert_eq!(
+                config.port(app.application_name),
+                Some(app.expected_port),
+                "config.port({ctx})"
+            );
+            assert_eq!(
+                config.fallback(app.application_name),
+                app.fallback,
+                "config.fallback({ctx})"
+            );
+            assert_routing_eq(config.routing(app.application_name), app.routing, &ctx);
+        }
+
+        for lookup in case.lookups {
+            let ctx = format!("{}[{}]", case.name, lookup.query);
+            assert_eq!(
+                lenient_mfe.port(lookup.query),
+                lookup.expected_port,
+                "mfe.port({ctx})"
+            );
+            assert_eq!(
+                config.port(lookup.query),
+                lookup.expected_port,
+                "config.port({ctx})"
+            );
+            assert_eq!(
+                config.fallback(lookup.query),
+                lookup.expected_fallback,
+                "config.fallback({ctx})"
+            );
+            assert_routing_eq(config.routing(lookup.query), lookup.expected_routing, &ctx);
+        }
+
+        assert_eq!(
+            lenient_mfe.into_config(),
+            config,
+            "{}: into_config should match Config::from_str",
+            case.name
+        );
     }
 
     #[test]
-    fn test_turborepo_strict_config_parses() {
-        let input = include_str!("../fixtures/turborepo-only.jsonc");
-        let strict_config = TurborepoMfeConfig::from_str(input, "something.jsonc");
-        assert!(strict_config.is_ok());
+    fn shared_config_cases_resolve_applications_tasks_and_lookups() {
+        for case in CONFIG_CASES {
+            assert_resolved_config_case(case);
+        }
+        assert_resolved_config_case(&DIRECT_KEY_PRIORITY_CASE);
+    }
+
+    #[test]
+    fn shared_reference_cases_return_child_config_in_lenient_and_reject_in_strict() {
+        for case in REFERENCE_CASES {
+            let lenient_mfe =
+                TurborepoMfeConfig::from_str_with_mfe_dep(case.input, "microfrontends.json", true);
+            assert!(
+                matches!(
+                    lenient_mfe,
+                    Err(Error::ChildConfig { ref reference }) if reference == case.expected_reference
+                ),
+                "{}: lenient MfeConfig should return ChildConfig({}), got {lenient_mfe:?}",
+                case.name,
+                case.expected_reference
+            );
+
+            let config = Config::from_str(case.input, "microfrontends.json");
+            assert!(
+                matches!(
+                    config,
+                    Err(Error::ChildConfig { ref reference }) if reference == case.expected_reference
+                ),
+                "{}: Config::from_str should return ChildConfig({}), got {config:?}",
+                case.name,
+                case.expected_reference
+            );
+
+            let strict_mfe =
+                TurborepoMfeConfig::from_str_with_mfe_dep(case.input, "microfrontends.json", false);
+            let Err(Error::JsonParse(message)) = strict_mfe else {
+                panic!(
+                    "{}: strict mode should reject partOf, got {strict_mfe:?}",
+                    case.name
+                );
+            };
+            assert!(
+                message.contains("Found an unknown key `partOf`"),
+                "{}: unexpected strict error: {message}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn example_fixtures_resolve_expected_applications() {
+        let strict_input = include_str!("../fixtures/turborepo-only.jsonc");
+        let strict_mfe = TurborepoMfeConfig::from_str(strict_input, "turborepo-only.jsonc")
+            .expect("turborepo-only fixture should parse in strict mode");
+        assert_eq!(
+            strict_mfe.development_tasks().collect::<Vec<_>>(),
+            vec![
+                DevelopmentTask {
+                    application_name: "docs",
+                    package: "docs",
+                    task: None,
+                },
+                DevelopmentTask {
+                    application_name: "main-site",
+                    package: "web",
+                    task: None,
+                },
+                DevelopmentTask {
+                    application_name: "marketing",
+                    package: "marketing-site",
+                    task: None,
+                },
+            ]
+        );
+        let strict_cfg = strict_mfe.into_config();
+        assert_eq!(strict_cfg.local_proxy_port(), Some(3024));
+        assert_eq!(strict_cfg.port("web"), Some(3331));
+        assert_eq!(strict_cfg.port("marketing-site"), Some(3332));
+        assert_eq!(strict_cfg.port("docs"), Some(3333));
+        assert_eq!(
+            strict_cfg.fallback("main-site"),
+            Some("https://main-preview.vercel.app")
+        );
+        assert_eq!(
+            strict_cfg.fallback("marketing"),
+            Some("https://marketing-preview.vercel.app")
+        );
+        assert_eq!(strict_cfg.fallback("docs"), None);
+        assert_eq!(strict_cfg.routing("marketing").map(<[_]>::len), Some(2));
+        assert_eq!(strict_cfg.routing("docs").map(<[_]>::len), Some(1));
+
+        let vercel_input = include_str!("../fixtures/vercel-package.jsonc");
+        assert!(
+            matches!(
+                TurborepoMfeConfig::from_str(vercel_input, "vercel-package.jsonc"),
+                Err(Error::JsonParse(_))
+            ),
+            "vercel-package fixture should be rejected in strict mode"
+        );
+        let vercel_mfe =
+            TurborepoMfeConfig::from_str_with_mfe_dep(vercel_input, "vercel-package.jsonc", true)
+                .expect("vercel-package fixture should parse in lenient mode");
+        assert_eq!(
+            vercel_mfe.development_tasks().collect::<Vec<_>>(),
+            vec![
+                DevelopmentTask {
+                    application_name: "docs",
+                    package: "docs",
+                    task: Some("dev"),
+                },
+                DevelopmentTask {
+                    application_name: "main-site",
+                    package: "web",
+                    task: Some("dev"),
+                },
+                DevelopmentTask {
+                    application_name: "marketing",
+                    package: "marketing-site",
+                    task: Some("dev"),
+                },
+            ]
+        );
+        let vercel_cfg = Config::from_str(vercel_input, "vercel-package.jsonc")
+            .expect("vercel-package fixture should parse via Config::from_str");
+        assert_eq!(vercel_mfe.into_config(), vercel_cfg);
+        assert_eq!(vercel_cfg.local_proxy_port(), Some(3024));
+        assert_eq!(
+            vercel_cfg.routing("marketing").unwrap()[0].flag.as_deref(),
+            Some("enable_blog")
+        );
     }
 
     #[test]
@@ -336,121 +612,38 @@ mod test {
         assert_eq!(config.filename(), "something.json");
     }
 
-    #[test]
-    fn test_mfe_dependency_selects_lenient_parser() {
-        let input = r#"{
-        "version": "1",
-        "applications": {
-          "web": {
-            "development": {"local": 3000, "task": "dev"}
-          }
-        }
-    }"#;
-
-        let strict = TurborepoMfeConfig::from_str_with_mfe_dep(input, "microfrontends.json", false);
-        assert!(
-            strict.is_err(),
-            "strict parser should reject fields only @vercel/microfrontends understands"
-        );
-
-        let lenient = TurborepoMfeConfig::from_str_with_mfe_dep(input, "microfrontends.json", true)
-            .expect("lenient parser should accept @vercel/microfrontends fields");
-        let tasks = lenient.development_tasks().collect::<Vec<_>>();
-        assert_eq!(tasks.len(), 1);
-        assert_eq!(tasks[0].task, Some("dev"));
-    }
-
-    #[test]
-    fn test_invalid_local_value_rejected_in_both_modes() {
-        let input = r#"{"applications": {"web": {"development": {"local": true}}}}"#;
-
-        for has_mfe_dependency in [false, true] {
-            let result = TurborepoMfeConfig::from_str_with_mfe_dep(
-                input,
-                "microfrontends.json",
-                has_mfe_dependency,
-            );
-            assert!(
-                result.is_err(),
-                "invalid local value should be rejected with \
-                 has_mfe_dependency={has_mfe_dependency}"
-            );
-        }
-    }
-
-    fn add_v1_config(dir: &AbsoluteSystemPath) -> Result<(), std::io::Error> {
-        let path = dir.join_component(DEFAULT_MICROFRONTENDS_CONFIG_V1);
+    fn write_dir_config(
+        dir: &AbsoluteSystemPath,
+        filename: &str,
+        contents: &str,
+    ) -> Result<(), std::io::Error> {
+        let path = dir.join_component(filename);
         path.ensure_dir()?;
-        path.create_with_contents(r#"{"version": "1", "applications": {"web": {"development": {"task": "serve"}}, "docs": {}}}"#)
-    }
-
-    fn add_no_version_config(dir: &AbsoluteSystemPath) -> Result<(), std::io::Error> {
-        let path = dir.join_component(DEFAULT_MICROFRONTENDS_CONFIG_V1);
-        path.ensure_dir()?;
-        path.create_with_contents(
-            r#"{"applications": {"web": {"development": {"task": "serve"}}, "docs": {}}}"#,
-        )
-    }
-
-    fn add_v2_config(dir: &AbsoluteSystemPath) -> Result<(), std::io::Error> {
-        let path = dir.join_component(DEFAULT_MICROFRONTENDS_CONFIG_V1);
-        path.ensure_dir()?;
-        path.create_with_contents(r#"{"version": "2", "applications": {"web": {"development": {"task": "serve"}}, "docs": {}}}"#)
-    }
-
-    fn add_v1_alt_config(dir: &AbsoluteSystemPath) -> Result<(), std::io::Error> {
-        let path = dir.join_component(DEFAULT_MICROFRONTENDS_CONFIG_V1_ALT);
-        path.ensure_dir()?;
-        path.create_with_contents(r#"{"version": "1", "applications": {"web": {"development": {"task": "serve"}}, "docs": {}}}"#)
+        path.create_with_contents(contents)
     }
 
     struct LoadDirTest {
-        has_v1: bool,
-        has_alt_v1: bool,
-        has_versionless: bool,
         pkg_dir: &'static str,
-        expected_found: bool,
+        file: Option<(&'static str, &'static str)>,
         expected_filename: Option<&'static str>,
     }
 
     impl LoadDirTest {
-        pub(crate) const fn new(pkg_dir: &'static str) -> Self {
+        const fn new(pkg_dir: &'static str) -> Self {
             Self {
                 pkg_dir,
-                has_v1: false,
-                has_alt_v1: false,
-                has_versionless: false,
-                expected_found: false,
+                file: None,
                 expected_filename: None,
             }
         }
 
-        pub(crate) const fn has_v1(mut self) -> Self {
-            self.has_v1 = true;
-            self
-        }
-
-        pub(crate) const fn has_alt_v1(mut self) -> Self {
-            self.has_alt_v1 = true;
-            self
-        }
-
-        pub(crate) const fn has_versionless(mut self) -> Self {
-            self.has_versionless = true;
-            self
-        }
-
-        pub(crate) const fn expects_config(mut self) -> Self {
-            self.expected_found = true;
-            self
-        }
-
-        pub(crate) const fn with_filename(mut self, filename: &'static str) -> Self {
+        const fn with_file(mut self, filename: &'static str, contents: &'static str) -> Self {
+            self.file = Some((filename, contents));
             self.expected_filename = Some(filename);
             self
         }
 
-        pub(crate) fn expected_path(&self) -> Option<AnchoredSystemPathBuf> {
+        fn expected_path(&self) -> Option<AnchoredSystemPathBuf> {
             let filename = self.expected_filename?;
             Some(
                 AnchoredSystemPath::new(self.pkg_dir)
@@ -460,100 +653,46 @@ mod test {
         }
     }
 
-    const LOAD_V1: LoadDirTest = LoadDirTest::new("web")
-        .has_v1()
-        .expects_config()
-        .with_filename(DEFAULT_MICROFRONTENDS_CONFIG_V1);
+    const V1_CONTENTS: &str = r#"{"version": "1", "applications": {"web": {"development": {"task": "serve"}}, "docs": {}}}"#;
+    const VERSIONLESS_CONTENTS: &str =
+        r#"{"applications": {"web": {"development": {"task": "serve"}}, "docs": {}}}"#;
+    const V2_CONTENTS: &str = r#"{"version": "2", "applications": {"web": {"development": {"task": "serve"}}, "docs": {}}}"#;
 
-    const LOAD_V1_ALT: LoadDirTest = LoadDirTest::new("web")
-        .has_alt_v1()
-        .expects_config()
-        .with_filename(DEFAULT_MICROFRONTENDS_CONFIG_V1_ALT);
-
+    const LOAD_V1: LoadDirTest =
+        LoadDirTest::new("web").with_file(DEFAULT_MICROFRONTENDS_CONFIG_V1, V1_CONTENTS);
+    const LOAD_V1_ALT: LoadDirTest =
+        LoadDirTest::new("web").with_file(DEFAULT_MICROFRONTENDS_CONFIG_V1_ALT, V1_CONTENTS);
     const LOAD_NONE: LoadDirTest = LoadDirTest::new("web");
-
-    const LOAD_VERSIONLESS: LoadDirTest = LoadDirTest::new("web")
-        .has_versionless()
-        .expects_config()
-        .with_filename(DEFAULT_MICROFRONTENDS_CONFIG_V1);
+    const LOAD_VERSIONLESS: LoadDirTest =
+        LoadDirTest::new("web").with_file(DEFAULT_MICROFRONTENDS_CONFIG_V1, VERSIONLESS_CONTENTS);
+    const LOAD_V2: LoadDirTest =
+        LoadDirTest::new("web").with_file(DEFAULT_MICROFRONTENDS_CONFIG_V1, V2_CONTENTS);
+    const LOAD_NESTED_PACKAGE: LoadDirTest =
+        LoadDirTest::new("packages/web").with_file(DEFAULT_MICROFRONTENDS_CONFIG_V1, V1_CONTENTS);
 
     #[test_case(LOAD_V1)]
     #[test_case(LOAD_V1_ALT)]
     #[test_case(LOAD_NONE)]
     #[test_case(LOAD_VERSIONLESS)]
+    #[test_case(LOAD_V2)]
+    #[test_case(LOAD_NESTED_PACKAGE)]
     fn test_load_dir(case: LoadDirTest) {
         let dir = TempDir::new().unwrap();
         let repo_root = AbsoluteSystemPath::new(dir.path().to_str().unwrap()).unwrap();
         let pkg_dir = AnchoredSystemPath::new(case.pkg_dir).unwrap();
         let pkg_path = repo_root.resolve(pkg_dir);
-        if case.has_v1 {
-            add_v1_config(&pkg_path).unwrap();
-        }
-        if case.has_alt_v1 {
-            add_v1_alt_config(&pkg_path).unwrap();
-        }
-        if case.has_versionless {
-            add_no_version_config(&pkg_path).unwrap();
+        if let Some((filename, contents)) = case.file {
+            write_dir_config(&pkg_path, filename, contents).unwrap();
         }
 
         let config =
             TurborepoMfeConfig::load_from_dir_with_mfe_dep(repo_root, pkg_dir, true).unwrap();
-        assert_eq!(config.is_some(), case.expected_found);
+        assert_eq!(config.is_some(), case.expected_filename.is_some());
         let actual_path = config.as_ref().and_then(|config| config.path());
         assert_eq!(actual_path, case.expected_path().as_deref());
-    }
-
-    #[test]
-    fn test_unsupported_version_from_dir() {
-        let dir = TempDir::new().unwrap();
-        let repo_root = AbsoluteSystemPath::new(dir.path().to_str().unwrap()).unwrap();
-        let pkg_dir = AnchoredSystemPath::new("web").unwrap();
-        let pkg_path = repo_root.resolve(pkg_dir);
-        add_v2_config(&pkg_path).unwrap();
-        let config = TurborepoMfeConfig::load_from_dir_with_mfe_dep(repo_root, pkg_dir, true);
-
-        assert!(config.is_ok(), "Version 2 config should be accepted");
-        let cfg = config.unwrap().expect("Config should be loaded");
-        assert_eq!(cfg.version(), "1");
-        assert_eq!(cfg.into_config().version(), "1");
-    }
-
-    #[test]
-    fn test_fallback_accessor() {
-        let input = r#"{
-        "applications": {
-          "web": {
-            "development": {
-              "local": 3000,
-              "fallback": "web.example.com"
-            }
-          },
-          "docs": {
-            "development": {
-              "local": 3001
-            }
-          }
+        if let Some(cfg) = config {
+            assert_eq!(cfg.version(), "1");
+            assert_eq!(cfg.into_config().version(), "1");
         }
-      }"#;
-        let config = Config::from_str(input, "microfrontends.json").unwrap();
-
-        assert_eq!(config.fallback("web"), Some("web.example.com"));
-        assert_eq!(config.fallback("docs"), None);
-        assert_eq!(config.fallback("nonexistent"), None);
-    }
-
-    #[test]
-    fn test_valid_package_path() {
-        let dir = TempDir::new().unwrap();
-        let repo_root = AbsoluteSystemPath::new(dir.path().to_str().unwrap()).unwrap();
-
-        let pkg_dir = AnchoredSystemPath::new("packages/web").unwrap();
-        let pkg_path = repo_root.resolve(pkg_dir);
-        add_v1_config(&pkg_path).unwrap();
-
-        let result = TurborepoMfeConfig::load_from_dir_with_mfe_dep(repo_root, pkg_dir, true);
-
-        assert!(result.is_ok(), "Valid path within repo should be accepted");
-        assert!(result.unwrap().is_some(), "Config should be loaded");
     }
 }

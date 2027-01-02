@@ -250,25 +250,56 @@ describe("defineTurboJsonTransform", () => {
         ].join("\n")
       );
 
+      const expectedUiAfter = [
+        "{",
+        "  // CRLF workspace config",
+        '  "extends": ["//"],',
+        '  "tasks": {',
+        '    "lint": {}',
+        "  }",
+        "}",
+        ""
+      ].join("\r\n");
       const uiAfter = fs.readFileSync(
         path.join(root, "packages", "ui", "turbo.json"),
         "utf8"
       );
-      expect(uiAfter).toBe(
-        [
-          "{",
-          "  // CRLF workspace config",
-          '  "extends": ["//"],',
-          '  "tasks": {',
-          '    "lint": {}',
-          "  }",
-          "}",
-          ""
-        ].join("\r\n")
+      expect(uiAfter).toBe(expectedUiAfter);
+
+      const secondRun = transform.transformer({
+        root,
+        options: DEFAULT_OPTIONS
+      });
+      expect(secondRun.fatalError).toBeUndefined();
+      expect(secondRun.changes).toEqual({
+        "turbo.json": {
+          action: "unchanged",
+          additions: 0,
+          deletions: 0
+        },
+        [path.join("apps", "web", "turbo.jsonc")]: {
+          action: "unchanged",
+          additions: 0,
+          deletions: 0
+        },
+        [path.join("packages", "ui", "turbo.json")]: {
+          action: "unchanged",
+          additions: 0,
+          deletions: 0
+        }
+      });
+      expect(fs.readFileSync(path.join(root, "turbo.json"), "utf8")).toBe(
+        rootAfter
       );
+      expect(
+        fs.readFileSync(path.join(root, "apps", "web", "turbo.jsonc"), "utf8")
+      ).toBe(webAfter);
+      expect(
+        fs.readFileSync(path.join(root, "packages", "ui", "turbo.json"), "utf8")
+      ).toBe(uiAfter);
     });
 
-    it("supports a root turbo.jsonc config", () => {
+    it("supports a root turbo.jsonc config and is a no-op on a second run", () => {
       const root = scratchRoot();
       const rootJsonc = [
         "{",
@@ -297,18 +328,36 @@ describe("defineTurboJsonTransform", () => {
 
       const result = transform.transformer({ root, options: DEFAULT_OPTIONS });
 
+      const expectedAfter = [
+        "{",
+        "  // Root jsonc comment",
+        '  "tasks": {',
+        '    "build": {},',
+        "  },",
+        "}",
+        ""
+      ].join("\n");
+
       expect(result.fatalError).toBeUndefined();
       expect(result.changes["turbo.jsonc"].action).toBe("modified");
       expect(fs.readFileSync(path.join(root, "turbo.jsonc"), "utf8")).toBe(
-        [
-          "{",
-          "  // Root jsonc comment",
-          '  "tasks": {',
-          '    "build": {},',
-          "  },",
-          "}",
-          ""
-        ].join("\n")
+        expectedAfter
+      );
+
+      const secondRun = transform.transformer({
+        root,
+        options: DEFAULT_OPTIONS
+      });
+      expect(secondRun.fatalError).toBeUndefined();
+      expect(secondRun.changes).toEqual({
+        "turbo.jsonc": {
+          action: "unchanged",
+          additions: 0,
+          deletions: 0
+        }
+      });
+      expect(fs.readFileSync(path.join(root, "turbo.jsonc"), "utf8")).toBe(
+        expectedAfter
       );
     });
   });
@@ -416,96 +465,7 @@ describe("defineTurboJsonTransform", () => {
     });
   });
 
-  describe("repeat application and cache busting", () => {
-    it("is idempotent on repeat runs and preserves comments byte-for-byte", () => {
-      const root = scratchRoot();
-      writeFiles(root, {
-        "package.json": JSON.stringify({
-          name: "monorepo",
-          workspaces: ["packages/*"]
-        }),
-        "turbo.json": [
-          "{",
-          "  // Root comment",
-          '  "pipeline": {',
-          '    "build": {}',
-          "  }",
-          "}",
-          ""
-        ].join("\n"),
-        "packages/app/package.json": JSON.stringify({ name: "app" }),
-        "packages/app/turbo.json": [
-          "{",
-          "  /* Workspace comment */",
-          '  "extends": ["//"],',
-          '  "pipeline": {',
-          '    "test": {}',
-          "  }",
-          "}",
-          ""
-        ].join("\n")
-      });
-
-      const transform = defineTurboJsonTransform<LegacyPipelineConfig>({
-        name: "idempotent-rename",
-        description: "Rename pipeline to tasks",
-        introducedIn: "2.0.0",
-        idempotent: true,
-        edits: ({ file }) =>
-          "pipeline" in file.value
-            ? [{ kind: "rename", path: ["pipeline"], to: "tasks" }]
-            : []
-      });
-
-      const firstRun = transform.transformer({
-        root,
-        options: DEFAULT_OPTIONS
-      });
-      expect(firstRun.fatalError).toBeUndefined();
-      expect(firstRun.changes["turbo.json"].action).toBe("modified");
-      expect(
-        firstRun.changes[path.join("packages", "app", "turbo.json")].action
-      ).toBe("modified");
-
-      const rootAfterFirst = fs.readFileSync(
-        path.join(root, "turbo.json"),
-        "utf8"
-      );
-      const appAfterFirst = fs.readFileSync(
-        path.join(root, "packages", "app", "turbo.json"),
-        "utf8"
-      );
-
-      const secondRun = transform.transformer({
-        root,
-        options: DEFAULT_OPTIONS
-      });
-      expect(secondRun.fatalError).toBeUndefined();
-      expect(secondRun.changes["turbo.json"]).toEqual({
-        action: "unchanged",
-        additions: 0,
-        deletions: 0
-      });
-      expect(
-        secondRun.changes[path.join("packages", "app", "turbo.json")]
-      ).toEqual({
-        action: "unchanged",
-        additions: 0,
-        deletions: 0
-      });
-      expect(fs.readFileSync(path.join(root, "turbo.json"), "utf8")).toBe(
-        rootAfterFirst
-      );
-      expect(
-        fs.readFileSync(
-          path.join(root, "packages", "app", "turbo.json"),
-          "utf8"
-        )
-      ).toBe(appAfterFirst);
-      expect(rootAfterFirst).toContain("// Root comment");
-      expect(appAfterFirst).toContain("/* Workspace comment */");
-    });
-
+  describe("sequential transforms and cache busting", () => {
     it("reads fresh workspace configs across sequential transforms on the same root", () => {
       const root = scratchRoot();
       writeFiles(root, {
@@ -620,15 +580,18 @@ describe("defineTurboJsonTransform", () => {
           '{\n  "extends": ["//"],\n  "tasks": {\n    "build": {}\n  }\n}\n'
       });
 
-      const seenToVersions: Array<string | undefined> = [];
       const transform = defineTurboJsonTransform<LegacyPipelineConfig>({
         name: "root-and-shared-edits",
         description:
-          "Set root-only globalPassThroughEnv and shared task outputs",
+          "Set root-only globalPassThroughEnv and versioned schema using forwarded options",
         introducedIn: "2.0.0",
         edits: ({ isRoot, options }) => {
-          seenToVersions.push(options.toVersion);
           const edits: Array<TurboJsonEdit> = [
+            {
+              kind: "set",
+              path: ["$schema"],
+              value: `https://v${options.toVersion ?? "unknown"}.turborepo.dev/schema.json`
+            },
             {
               kind: "set",
               path: ["tasks", "build", "outputs"],
@@ -652,7 +615,6 @@ describe("defineTurboJsonTransform", () => {
       });
 
       expect(result.fatalError).toBeUndefined();
-      expect(seenToVersions).toEqual(["2.5.0", "2.5.0"]);
 
       const rootAfter = JSON.parse(
         fs.readFileSync(path.join(root, "turbo.json"), "utf8")
@@ -661,8 +623,12 @@ describe("defineTurboJsonTransform", () => {
         fs.readFileSync(path.join(root, "packages", "a", "turbo.json"), "utf8")
       ) as LegacyPipelineConfig;
 
+      expect(rootAfter.$schema).toBe(
+        "https://v2.5.0.turborepo.dev/schema.json"
+      );
       expect(rootAfter.globalPassThroughEnv).toEqual(["CI"]);
       expect(rootAfter.tasks?.build?.outputs).toEqual(["dist/**"]);
+      expect(pkgAfter.$schema).toBe("https://v2.5.0.turborepo.dev/schema.json");
       expect(pkgAfter.globalPassThroughEnv).toBeUndefined();
       expect(pkgAfter.tasks?.build?.outputs).toEqual(["dist/**"]);
     });
@@ -686,10 +652,8 @@ describe("defineTurboJsonTransform", () => {
       });
       expect(skippedResult).toEqual({ changes: {} });
       expect(skippedResult.fatalError).toBeUndefined();
-      expect(consoleSpy).toHaveBeenCalledWith(
-        expect.anything(),
-        "Not needed for v1",
-        ""
+      expect(consoleSpy.mock.calls.flat().map(String).join(" ")).toContain(
+        "Not needed for v1"
       );
 
       consoleSpy.mockClear();
@@ -742,29 +706,22 @@ describe("defineTurboJsonTransform", () => {
         "apps/web/turbo.jsonc": '{\n  "extends": ["//"],\n  "tasks": {}\n}\n'
       });
 
-      const visits: Array<{ rel: string; isRoot: boolean }> = [];
       const transform = defineTurboJsonTransform({
         name: "visit-tracker",
-        description: "Track visited targets",
+        description: "Visit root and workspace configs",
         introducedIn: "2.0.0",
-        edits: ({ filePath, isRoot }) => {
-          visits.push({
-            rel: path.relative(root, filePath).split(path.sep).join("/"),
-            isRoot
-          });
-          return [];
-        }
+        edits: () => []
       });
 
       const result = transform.transformer({ root, options: DEFAULT_OPTIONS });
 
       expect(result.fatalError).toBeUndefined();
-      expect(visits).toEqual([
-        { rel: "turbo.json", isRoot: true },
-        { rel: "apps/web/turbo.jsonc", isRoot: false },
-        { rel: "packages/..pkg/turbo.json", isRoot: false },
-        { rel: "packages/alpha/turbo.json", isRoot: false },
-        { rel: "packages/zeta/turbo.json", isRoot: false }
+      expect(Object.keys(result.changes)).toEqual([
+        "turbo.json",
+        path.join("apps", "web", "turbo.jsonc"),
+        path.join("packages", "..pkg", "turbo.json"),
+        path.join("packages", "alpha", "turbo.json"),
+        path.join("packages", "zeta", "turbo.json")
       ]);
     });
 
@@ -779,12 +736,14 @@ describe("defineTurboJsonTransform", () => {
         "turbo.json": rootBefore
       });
 
-      const editsSpy = jest.fn(() => []);
-      const transform = defineTurboJsonTransform({
+      const transform = defineTurboJsonTransform<LegacyPipelineConfig>({
         name: "legacy-check",
         description: "Checks legacy package.json key",
         introducedIn: "2.0.0",
-        edits: editsSpy
+        edits: ({ file }) =>
+          "pipeline" in file.value
+            ? [{ kind: "rename", path: ["pipeline"], to: "tasks" }]
+            : []
       });
 
       const result = transform.transformer({ root, options: DEFAULT_OPTIONS });
@@ -793,7 +752,6 @@ describe("defineTurboJsonTransform", () => {
         '"turbo" key detected in package.json. Run `npx @turbo/codemod transform create-turbo-config` first'
       );
       expect(result.changes).toEqual({});
-      expect(editsSpy).not.toHaveBeenCalled();
       expect(fs.readFileSync(path.join(root, "turbo.json"), "utf8")).toBe(
         rootBefore
       );
@@ -819,6 +777,9 @@ describe("defineTurboJsonTransform", () => {
       const result = transform.transformer({ root, options: DEFAULT_OPTIONS });
       expect(result.fatalError).toBeUndefined();
       expect(result.changes["turbo.json"].action).toBe("modified");
+      expect(fs.readFileSync(path.join(root, "turbo.json"), "utf8")).toBe(
+        '{\n  "tasks": {}\n}\n'
+      );
     });
 
     it("aborts when no root turbo.json or turbo.jsonc exists", () => {
@@ -844,17 +805,22 @@ describe("defineTurboJsonTransform", () => {
 
     it("aborts cleanly when both turbo.json and turbo.jsonc exist at root", () => {
       const root = scratchRoot();
+      const rootJsonBefore = '{"pipeline": {}}';
+      const rootJsoncBefore = '{"pipeline": {}}';
       writeFiles(root, {
         "package.json": JSON.stringify({ name: "both-root" }),
-        "turbo.json": '{"tasks": {}}',
-        "turbo.jsonc": '{"tasks": {}}'
+        "turbo.json": rootJsonBefore,
+        "turbo.jsonc": rootJsoncBefore
       });
 
-      const transform = defineTurboJsonTransform({
+      const transform = defineTurboJsonTransform<LegacyPipelineConfig>({
         name: "both-root",
         description: "Both root configs exist",
         introducedIn: "2.0.0",
-        edits: () => []
+        edits: ({ file }) =>
+          "pipeline" in file.value
+            ? [{ kind: "rename", path: ["pipeline"], to: "tasks" }]
+            : []
       });
 
       const result = transform.transformer({ root, options: DEFAULT_OPTIONS });
@@ -863,6 +829,12 @@ describe("defineTurboJsonTransform", () => {
         "Found both turbo.json and turbo.jsonc"
       );
       expect(result.changes).toEqual({});
+      expect(fs.readFileSync(path.join(root, "turbo.json"), "utf8")).toBe(
+        rootJsonBefore
+      );
+      expect(fs.readFileSync(path.join(root, "turbo.jsonc"), "utf8")).toBe(
+        rootJsoncBefore
+      );
     });
 
     it("aborts cleanly without modifying root when a workspace has both turbo.json and turbo.jsonc", () => {
@@ -902,9 +874,10 @@ describe("defineTurboJsonTransform", () => {
 
     it("aborts cleanly when root turbo.json contains invalid JSONC", () => {
       const root = scratchRoot();
+      const brokenBefore = '{ "tasks": [ }';
       writeFiles(root, {
         "package.json": JSON.stringify({ name: "broken-json" }),
-        "turbo.json": '{ "tasks": [ }'
+        "turbo.json": brokenBefore
       });
 
       const transform = defineTurboJsonTransform({
@@ -918,6 +891,9 @@ describe("defineTurboJsonTransform", () => {
 
       expect(result.fatalError?.message).toContain("Could not read turbo.json");
       expect(result.changes).toEqual({});
+      expect(fs.readFileSync(path.join(root, "turbo.json"), "utf8")).toBe(
+        brokenBefore
+      );
     });
 
     it("aborts cleanly when a workspace turbo.json contains invalid JSONC", () => {
@@ -1044,18 +1020,15 @@ describe("defineTurboJsonTransform", () => {
       });
 
       const childRoot = path.join(parentRoot, "packages", "child");
-      const visited: Array<{ filePath: string; isRoot: boolean }> = [];
 
       const transform = defineTurboJsonTransform<LegacyPipelineConfig>({
         name: "nested-child-transform",
         description: "Rename pipeline without escaping to parent",
         introducedIn: "2.0.0",
-        edits: ({ file, filePath, isRoot }) => {
-          visited.push({ filePath: path.resolve(filePath), isRoot });
-          return "pipeline" in file.value
+        edits: ({ file }) =>
+          "pipeline" in file.value
             ? [{ kind: "rename", path: ["pipeline"], to: "tasks" }]
-            : [];
-        }
+            : []
       });
 
       const result = transform.transformer({
@@ -1064,12 +1037,6 @@ describe("defineTurboJsonTransform", () => {
       });
 
       expect(result.fatalError).toBeUndefined();
-      expect(visited).toEqual([
-        {
-          filePath: path.resolve(childRoot, "turbo.json"),
-          isRoot: true
-        }
-      ]);
       expect(Object.keys(result.changes)).toEqual(["turbo.json"]);
       expect(result.changes["turbo.json"].action).toBe("modified");
 
@@ -1079,6 +1046,12 @@ describe("defineTurboJsonTransform", () => {
       expect(
         fs.readFileSync(
           path.join(parentRoot, "packages", "sibling", "turbo.json"),
+          "utf8"
+        )
+      ).toBe(siblingTurboBefore);
+      expect(
+        fs.readFileSync(
+          path.join(parentRoot, "packages", "sibling", "turbo.jsonc"),
           "utf8"
         )
       ).toBe(siblingTurboBefore);

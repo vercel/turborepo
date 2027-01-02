@@ -68,12 +68,9 @@ workspace = true
 camino = { workspace = true }
 console = { workspace = true }
 dhat = { workspace = true, optional = true }
-dialoguer = { workspace = true, features = ["fuzzy-select", "password"] }
 dirs-next = { workspace = true }
 dunce = { workspace = true }
 futures = { workspace = true }
-go-parse-duration = { workspace = true }
-humantime = { workspace = true }
 itertools = { workspace = true }
 libc = { workspace = true }
 miette = { workspace = true, features = ["fancy"] }
@@ -89,7 +86,6 @@ shared_child = { workspace = true }
 turborepo-cargo = { workspace = true }
 turborepo-ecosystems = { workspace = true }
 
-sysinfo = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full", "time"] }

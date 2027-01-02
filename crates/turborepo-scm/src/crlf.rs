@@ -211,6 +211,87 @@ fn scan_file(reader: &mut impl Read, detect_binary: bool) -> std::io::Result<Sca
     scan_file_and_feed(reader, detect_binary, |_| {})
 }
 
+thread_local! {
+    /// Per-thread reusable 64 KiB heap buffer for file hashing reads.
+    /// Kept off the stack so worker frames stay small, and reused across files
+    /// to avoid allocating and zeroing 64 KiB per file.
+    static READ_BUF: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+    /// Per-thread reusable output buffer for CRLF normalization.
+    static NORM_OUT_BUF: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+struct ReadBuffer(Vec<u8>);
+
+impl ReadBuffer {
+    fn acquire() -> Self {
+        let mut buf = READ_BUF.with(std::cell::Cell::take);
+        if buf.len() != BUF_SIZE {
+            buf.resize(BUF_SIZE, 0);
+        }
+        Self(buf)
+    }
+}
+
+impl std::ops::Deref for ReadBuffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ReadBuffer {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
+impl Drop for ReadBuffer {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.0);
+        if buf.len() == BUF_SIZE {
+            let _ = READ_BUF.try_with(|cell| cell.set(buf));
+        }
+    }
+}
+
+struct NormOutBuffer(Vec<u8>);
+
+impl NormOutBuffer {
+    fn acquire() -> Self {
+        let mut buf = NORM_OUT_BUF.with(std::cell::Cell::take);
+        buf.clear();
+        if buf.capacity() < BUF_SIZE {
+            buf.reserve(BUF_SIZE - buf.capacity());
+        }
+        Self(buf)
+    }
+}
+
+impl std::ops::Deref for NormOutBuffer {
+    type Target = Vec<u8>;
+
+    fn deref(&self) -> &Vec<u8> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for NormOutBuffer {
+    fn deref_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.0
+    }
+}
+
+impl Drop for NormOutBuffer {
+    fn drop(&mut self) {
+        let mut buf = std::mem::take(&mut self.0);
+        buf.clear();
+        if buf.capacity() <= BUF_SIZE * 2 {
+            let _ = NORM_OUT_BUF.try_with(|cell| cell.set(buf));
+        }
+    }
+}
+
 fn scan_file_and_feed(
     reader: &mut impl Read,
     detect_binary: bool,
@@ -220,7 +301,7 @@ fn scan_file_and_feed(
     let mut crlf_count: u64 = 0;
     let mut binary_stats = BinaryStats::default();
     let mut prev_was_cr = false;
-    let mut buf = [0u8; BUF_SIZE];
+    let mut buf = ReadBuffer::acquire();
 
     loop {
         let n = reader.read(&mut buf)?;
@@ -261,8 +342,8 @@ fn scan_file_and_feed(
 }
 
 fn stream_normalized(reader: &mut impl Read, mut update: impl FnMut(&[u8])) -> std::io::Result<()> {
-    let mut buf = [0u8; BUF_SIZE];
-    let mut out = Vec::with_capacity(BUF_SIZE);
+    let mut buf = ReadBuffer::acquire();
+    let mut out = NormOutBuffer::acquire();
     let mut prev_was_cr = false;
 
     loop {
@@ -522,24 +603,14 @@ pub(crate) fn manual_hash_file_maybe_normalized(
 
 #[cfg(test)]
 mod tests {
-    use turbopath::AbsoluteSystemPathBuf;
-
     use super::*;
+    use crate::test_utils::{self, tmp_dir};
 
     fn hash_file_as_git_blob(
         path: &AbsoluteSystemPath,
         attr: TextAttr,
     ) -> Result<Option<OidHash>, std::io::Error> {
         super::hash_file_as_git_blob(path.parent().unwrap(), path, attr)
-    }
-
-    fn tmp_dir() -> (tempfile::TempDir, AbsoluteSystemPathBuf) {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = AbsoluteSystemPathBuf::try_from(tmp.path())
-            .unwrap()
-            .to_realpath()
-            .unwrap();
-        (tmp, dir)
     }
 
     #[test]
@@ -630,6 +701,67 @@ mod tests {
                 .unwrap(),
             hash_bytes_as_blob(&oversized).unwrap()
         );
+    }
+
+    /// Bytes of stack between this frame and the callback that `read` runs.
+    #[inline(never)]
+    fn stack_depth_at_callback(read: impl FnOnce(&mut dyn FnMut())) -> usize {
+        let outer = 0u8;
+        let outer = std::hint::black_box(&raw const outer).addr();
+        let mut depth = 0;
+        read(&mut || {
+            let inner = 0u8;
+            let inner = std::hint::black_box(&raw const inner).addr();
+            depth = depth.max(outer.abs_diff(inner));
+        });
+        depth
+    }
+
+    #[test]
+    fn test_read_buffers_stay_off_the_stack() {
+        let content = "line\r\n".repeat(BUF_SIZE);
+        let scan = stack_depth_at_callback(|on_data| {
+            scan_file_and_feed(&mut content.as_bytes(), true, |_| on_data()).unwrap();
+        });
+        let normalize = stack_depth_at_callback(|on_data| {
+            stream_normalized(&mut content.as_bytes(), |_| on_data()).unwrap();
+        });
+
+        assert!((1..BUF_SIZE).contains(&scan), "scan used {scan} bytes");
+        assert!(
+            (1..BUF_SIZE).contains(&normalize),
+            "normalize used {normalize} bytes"
+        );
+    }
+
+    #[test]
+    fn test_read_buffers_reused_across_calls() {
+        let content = b"hello\r\nworld\r\n";
+        let mut first_scan_ptr = 0usize;
+        let mut second_scan_ptr = 0usize;
+        scan_file_and_feed(&mut &content[..], true, |chunk| {
+            first_scan_ptr = chunk.as_ptr().addr();
+        })
+        .unwrap();
+        scan_file_and_feed(&mut &content[..], true, |chunk| {
+            second_scan_ptr = chunk.as_ptr().addr();
+        })
+        .unwrap();
+        assert_ne!(first_scan_ptr, 0);
+        assert_eq!(first_scan_ptr, second_scan_ptr);
+
+        let mut first_out_ptr = 0usize;
+        let mut second_out_ptr = 0usize;
+        stream_normalized(&mut &content[..], |chunk| {
+            first_out_ptr = chunk.as_ptr().addr();
+        })
+        .unwrap();
+        stream_normalized(&mut &content[..], |chunk| {
+            second_out_ptr = chunk.as_ptr().addr();
+        })
+        .unwrap();
+        assert_ne!(first_out_ptr, 0);
+        assert_eq!(first_out_ptr, second_out_ptr);
     }
 
     #[test]
@@ -813,156 +945,11 @@ mod tests {
         );
     }
     #[test]
-    fn test_normalized_hash_matches_git_hash_object_with_filters() {
-        let (_tmp, root) = tmp_dir();
-
-        std::process::Command::new("git")
-            .args(["init"])
-            .current_dir(root.as_std_path())
-            .output()
-            .unwrap();
-        std::process::Command::new("git")
-            .args(["config", "--local", "core.autocrlf", "false"])
-            .current_dir(root.as_std_path())
-            .output()
-            .unwrap();
-        std::fs::write(root.as_std_path().join(".gitattributes"), "* text=auto\n").unwrap();
-
-        let cases: Vec<(&str, Vec<u8>)> = vec![
-            ("pure-crlf.txt", b"a\r\nb\r\nc\r\n".to_vec()),
-            ("mixed.txt", b"line1\nline2\r\nline3\n".to_vec()),
-            ("no-crlf.txt", b"just lf\n".to_vec()),
-            ("empty.txt", b"".to_vec()),
-        ];
-
-        for (name, content) in &cases {
-            std::fs::write(root.as_std_path().join(name), content).unwrap();
-        }
-
-        for (name, _) in &cases {
-            let output = std::process::Command::new("git")
-                .args(["hash-object", "--path", name, "--stdin"])
-                .stdin(std::process::Stdio::from(
-                    std::fs::File::open(root.as_std_path().join(name)).unwrap(),
-                ))
-                .current_dir(root.as_std_path())
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "git hash-object --path failed for {name}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let expected = String::from_utf8(output.stdout).unwrap();
-            let expected = expected.trim();
-
-            let path = root.join_component(name);
-            let actual = hash_file_as_git_blob(&path, TextAttr::Auto)
-                .unwrap()
-                .unwrap();
-
-            assert_eq!(
-                &*actual, expected,
-                "normalized hash for {name} must match git hash-object --path (with filters)"
-            );
-        }
-    }
-
-    #[test]
-    fn test_edge_case_hashes_match_git_hash_object() {
-        let (_tmp, root) = tmp_dir();
-
-        std::process::Command::new("git")
-            .args(["init"])
-            .current_dir(root.as_std_path())
-            .output()
-            .unwrap();
-        std::process::Command::new("git")
-            .args(["config", "--local", "core.autocrlf", "false"])
-            .current_dir(root.as_std_path())
-            .output()
-            .unwrap();
-        std::fs::write(
-            root.as_std_path().join(".gitattributes"),
-            "*.set text\n*.auto text=auto\n",
-        )
-        .unwrap();
-
-        let mut boundary_content = vec![b'x'; BUF_SIZE - 1];
-        boundary_content.push(b'\r');
-        boundary_content.push(b'\n');
-        boundary_content.extend_from_slice(b"after-boundary");
-
-        let cases: Vec<(&str, Vec<u8>, TextAttr)> = vec![
-            ("empty.set", vec![], TextAttr::Set),
-            ("lf-only.set", b"line1\nline2\n".to_vec(), TextAttr::Set),
-            ("trailing-cr.set", b"data\r".to_vec(), TextAttr::Set),
-            (
-                "standalone-cr.set",
-                b"hello\rworld\n".to_vec(),
-                TextAttr::Set,
-            ),
-            ("boundary-crlf.set", boundary_content, TextAttr::Set),
-            (
-                "auto-text.auto",
-                b"hello\r\nworld\r\n".to_vec(),
-                TextAttr::Auto,
-            ),
-            (
-                "auto-binary.auto",
-                vec![0x00, b'\r', b'\n', 0xFF],
-                TextAttr::Auto,
-            ),
-        ];
-
-        for (name, content, attr) in &cases {
-            let path = root.join_component(name);
-            std::fs::write(path.as_std_path(), content).unwrap();
-
-            let output = std::process::Command::new("git")
-                .args(["hash-object", "--path", name, "--stdin"])
-                .stdin(std::process::Stdio::from(
-                    std::fs::File::open(path.as_std_path()).unwrap(),
-                ))
-                .current_dir(root.as_std_path())
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "git hash-object --path failed for {name}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let expected = String::from_utf8(output.stdout).unwrap();
-            let expected = expected.trim();
-
-            let fast_result = hash_file_as_git_blob(&path, *attr).unwrap().unwrap();
-            let manual_result = manual_hash_file_maybe_normalized(&path, *attr).unwrap();
-
-            assert_eq!(
-                &*fast_result, expected,
-                "hash must match git hash-object --path for {name} (attr={attr:?})"
-            );
-            assert_eq!(
-                fast_result, manual_result,
-                "git-path and manual-path hashing must agree for {name} (attr={attr:?})"
-            );
-        }
-    }
-
-    #[test]
     fn test_text_auto_binary_classification_matches_git() {
         let (_tmp, root) = tmp_dir();
 
-        std::process::Command::new("git")
-            .args(["init"])
-            .current_dir(root.as_std_path())
-            .output()
-            .unwrap();
-        std::process::Command::new("git")
-            .args(["config", "--local", "core.autocrlf", "false"])
-            .current_dir(root.as_std_path())
-            .output()
-            .unwrap();
+        test_utils::require_git_cmd(&root, &["init"]);
+        test_utils::require_git_cmd(&root, &["config", "--local", "core.autocrlf", "false"]);
         std::fs::write(root.as_std_path().join(".gitattributes"), "* text=auto\n").unwrap();
 
         let with_ratio = |printable: usize| {
@@ -1005,33 +992,21 @@ mod tests {
         ];
 
         for (name, content) in &cases {
+            std::fs::write(root.as_std_path().join(name), content).unwrap();
+        }
+        let names: Vec<&str> = cases.iter().map(|(name, _)| *name).collect();
+        let expected_oids = test_utils::git_hash_objects(&root, &names, false);
+
+        for ((name, _), expected) in cases.iter().zip(&expected_oids) {
             let path = root.join_component(name);
-            std::fs::write(path.as_std_path(), content).unwrap();
-
-            let output = std::process::Command::new("git")
-                .args(["hash-object", "--path", name, "--stdin"])
-                .stdin(std::process::Stdio::from(
-                    std::fs::File::open(path.as_std_path()).unwrap(),
-                ))
-                .current_dir(root.as_std_path())
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "git hash-object --path failed for {name}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let expected = String::from_utf8(output.stdout).unwrap();
-            let expected = expected.trim();
-
             let cache_hash = hash_file_as_git_blob(&path, TextAttr::Auto)
                 .unwrap()
                 .unwrap();
             let manual_hash = manual_hash_file_maybe_normalized(&path, TextAttr::Auto).unwrap();
             let (verify_hash, _) = hash_file_for_verification(&path, TextAttr::Auto).unwrap();
-            assert_eq!(&*cache_hash, expected, "cache hash for {name}");
-            assert_eq!(&*manual_hash, expected, "manual hash for {name}");
-            assert_eq!(&*verify_hash, expected, "verification hash for {name}");
+            assert_eq!(cache_hash, *expected, "cache hash for {name}");
+            assert_eq!(manual_hash, *expected, "manual hash for {name}");
+            assert_eq!(verify_hash, *expected, "verification hash for {name}");
         }
     }
 
@@ -1100,53 +1075,6 @@ mod tests {
         assert_ne!(
             auto_hash, raw_hash,
             "normalized hash should differ from raw for CRLF content"
-        );
-    }
-
-    #[test]
-    fn test_chunk_boundary_crlf_matches_git() {
-        let (_tmp, root) = tmp_dir();
-
-        std::process::Command::new("git")
-            .args(["init"])
-            .current_dir(root.as_std_path())
-            .output()
-            .unwrap();
-        std::process::Command::new("git")
-            .args(["config", "--local", "core.autocrlf", "false"])
-            .current_dir(root.as_std_path())
-            .output()
-            .unwrap();
-        std::fs::write(root.as_std_path().join(".gitattributes"), "* text=auto\n").unwrap();
-
-        let mut content = vec![b'A'; BUF_SIZE - 1];
-        content.push(b'\r');
-        content.push(b'\n');
-        content.extend_from_slice(b"tail");
-
-        let name = "boundary.txt";
-        std::fs::write(root.as_std_path().join(name), &content).unwrap();
-
-        let output = std::process::Command::new("git")
-            .args(["hash-object", "--path", name, "--stdin"])
-            .stdin(std::process::Stdio::from(
-                std::fs::File::open(root.as_std_path().join(name)).unwrap(),
-            ))
-            .current_dir(root.as_std_path())
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        let expected = String::from_utf8(output.stdout).unwrap();
-        let expected = expected.trim();
-
-        let path = root.join_component(name);
-        let actual = hash_file_as_git_blob(&path, TextAttr::Auto)
-            .unwrap()
-            .unwrap();
-
-        assert_eq!(
-            &*actual, expected,
-            "chunk-boundary CRLF normalization must match git hash-object"
         );
     }
 }

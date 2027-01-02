@@ -16,53 +16,59 @@ fn version_txt() -> String {
 
 #[test]
 fn test_no_args_prints_help() {
-    let tempdir = tempfile::tempdir().unwrap();
-    let output = run_turbo(tempdir.path(), &[]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success());
-    assert!(
-        stderr.contains("The build system that makes ship happen")
-            && stderr.contains("Usage: turbo")
-            && stderr.contains("Commands:"),
-        "expected top-level help in stderr, got: {stderr}"
-    );
-}
+    let empty = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    fs::write(
+        workspace.path().join("package.json"),
+        r#"{"name":"root","packageManager":"npm@10.5.0"}"#,
+    )
+    .unwrap();
+    fs::write(
+        workspace.path().join("turbo.json"),
+        r#"{"tasks":{"build":{}}}"#,
+    )
+    .unwrap();
 
-#[test]
-fn test_version_flag_matches_version_txt() {
-    let tempdir = tempfile::tempdir().unwrap();
-    let output = run_turbo(tempdir.path(), &["--version"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let version = stdout.trim();
-    assert_eq!(version, version_txt());
-    assert_eq!(version, turborepo_build_info::TurboState::version());
-}
-
-#[test]
-fn test_parser_exits_before_starting_worker_pools() {
-    let tempdir = tempfile::tempdir().unwrap();
-    // Tokio rejects zero workers when constructing a runtime. Parser-only
-    // invocations must still succeed (or report their own argument error).
-    for (args, code, expected) in [
-        (vec!["--version"], 0, version_txt()),
-        (vec!["--help"], 0, "Usage: turbo".to_string()),
-        (vec!["run", "--help"], 0, "Usage:".to_string()),
-        (vec!["--bad-flag"], 1, "--bad-flag".to_string()),
+    for (label, dir, extra_env) in [
+        ("empty directory", empty.path(), None),
+        (
+            "workspace with run env",
+            workspace.path(),
+            Some(("TURBO_LOG_ORDER", "stream")),
+        ),
     ] {
-        let output = crate::common::run_turbo_with_env(
-            tempdir.path(),
-            &args,
-            &[
-                ("TOKIO_WORKER_THREADS", "0"),
-                ("TURBO_LOG_VERBOSITY", "info"),
-            ],
+        let mut env = vec![
+            ("TOKIO_WORKER_THREADS", "0"),
+            ("TURBO_LOG_VERBOSITY", "info"),
+        ];
+        if let Some(pair) = extra_env {
+            env.push(pair);
+        }
+        let output = run_turbo_with_env(dir, &[], &env);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{label}: stdout={stdout} stderr={stderr}"
         );
-        let combined = crate::common::combined_output(&output);
-        assert_eq!(output.status.code(), Some(code), "{args:?}: {combined}");
-        assert!(combined.contains(&expected), "{args:?}: {combined}");
+        assert!(stdout.is_empty(), "{label}: unexpected stdout: {stdout}");
+        assert_eq!(
+            stderr.lines().next().unwrap_or(""),
+            "The build system that makes ship happen",
+            "{label}: expected help text as first line of stderr, got: {stderr}"
+        );
         assert!(
-            !combined.contains("initializing rayon global pool"),
-            "parser-only invocation initialized rayon: {combined}"
+            stderr.contains("Usage: turbo") && stderr.contains("Commands:"),
+            "{label}: expected top-level help in stderr, got: {stderr}"
+        );
+        assert!(
+            !stderr.contains("initializing rayon global pool"),
+            "{label}: no-args invocation initialized rayon: {stderr}"
+        );
+        assert!(
+            !dir.join(".turbo/cache").exists(),
+            "{label}: no-args invocation opened a cache"
         );
     }
 }
@@ -71,6 +77,10 @@ fn test_parser_exits_before_starting_worker_pools() {
 fn test_parser_outcomes_print_to_their_streams_and_exit_early() {
     let tempdir = tempfile::tempdir().unwrap();
     let version = version_txt();
+    assert_eq!(version, turborepo_build_info::TurboState::version());
+    let mut explicit_run_help = None;
+    let mut leading_run_help = None;
+
     for (args, code, stdout_contains, stdout_empty, stderr_contains, stderr_empty) in [
         (
             vec!["--version"],
@@ -81,6 +91,15 @@ fn test_parser_outcomes_print_to_their_streams_and_exit_early() {
             true,
         ),
         (vec!["--help"], 0, Some("Usage: turbo"), false, None, true),
+        (vec!["run", "--help"], 0, Some("Usage:"), false, None, true),
+        (
+            vec!["-F", "web", "build", "--help"],
+            0,
+            Some("Usage:"),
+            false,
+            None,
+            true,
+        ),
         (
             vec!["--bad-flag"],
             1,
@@ -98,7 +117,7 @@ fn test_parser_outcomes_print_to_their_streams_and_exit_early() {
             false,
         ),
     ] {
-        let output = crate::common::run_turbo_with_env(
+        let output = run_turbo_with_env(
             tempdir.path(),
             &args,
             &[
@@ -113,11 +132,24 @@ fn test_parser_outcomes_print_to_their_streams_and_exit_early() {
             Some(code),
             "{args:?}: stdout={stdout} stderr={stderr}"
         );
-        if let Some(expected) = stdout_contains {
-            assert!(stdout.contains(expected), "{args:?}: {stdout}");
+        if args == ["--version"] {
+            assert_eq!(stdout.trim(), version);
         }
-        if stdout_empty {
-            assert!(stdout.is_empty(), "{args:?}: {stdout}");
+        if args == ["run", "--help"] {
+            explicit_run_help = Some(stdout.into_owned());
+        } else if args == ["-F", "web", "build", "--help"] {
+            leading_run_help = Some(stdout.into_owned());
+        } else {
+            if let Some(expected) = stdout_contains {
+                assert!(stdout.contains(expected), "{args:?}: {stdout}");
+            }
+            if stdout_empty {
+                assert!(stdout.is_empty(), "{args:?}: {stdout}");
+            }
+            assert!(
+                !stdout.contains("initializing rayon global pool"),
+                "parser-only invocation initialized rayon: {args:?}"
+            );
         }
         if let Some(expected) = stderr_contains {
             assert!(stderr.contains(expected), "{args:?}: {stderr}");
@@ -126,11 +158,19 @@ fn test_parser_outcomes_print_to_their_streams_and_exit_early() {
             assert!(stderr.is_empty(), "{args:?}: {stderr}");
         }
         assert!(
-            !stdout.contains("initializing rayon global pool")
-                && !stderr.contains("initializing rayon global pool"),
+            !stderr.contains("initializing rayon global pool"),
             "parser-only invocation initialized rayon: {args:?}"
         );
     }
+
+    let explicit_run_help = explicit_run_help.expect("explicit run --help output");
+    let leading_run_help = leading_run_help.expect("leading-flag run --help output");
+    assert!(explicit_run_help.contains("Usage:"), "{explicit_run_help}");
+    assert!(
+        !explicit_run_help.contains("initializing rayon global pool"),
+        "{explicit_run_help}"
+    );
+    assert_eq!(leading_run_help, explicit_run_help);
 }
 
 #[test]
@@ -152,28 +192,6 @@ fn test_leading_run_flags_execute_task() {
     let combined = crate::common::combined_output(&output);
     assert_eq!(output.status.code(), Some(0), "{combined}");
     assert!(combined.contains("1 successful, 1 total"), "{combined}");
-}
-
-#[test]
-fn test_leading_run_flags_help() {
-    let tempdir = tempfile::tempdir().unwrap();
-    let explicit = run_turbo(tempdir.path(), &["run", "--help"]);
-    assert!(explicit.status.success());
-    for args in [
-        vec!["-F", "web", "build", "--help"],
-        vec!["--filter=web", "build", "--help"],
-        vec!["--filter=web", "--help"],
-        vec!["--single-package", "-F", "web", "build", "--help"],
-    ] {
-        let output = run_turbo(tempdir.path(), &args);
-        assert_eq!(
-            output.status.code(),
-            Some(0),
-            "{args:?}: {}",
-            crate::common::combined_output(&output)
-        );
-        assert_eq!(output.stdout, explicit.stdout, "{args:?}");
-    }
 }
 
 #[test]
@@ -231,27 +249,6 @@ fn test_run_triggers_return_before_configuration_resolution() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-}
-
-#[test]
-fn test_login_test_run_from_the_environment() {
-    let tempdir = tempfile::tempdir().unwrap();
-    let output = run_turbo_with_env(tempdir.path(), &["login"], &[("TURBO_TEST_RUN", "1")]);
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "{}",
-        crate::common::combined_output(&output)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
-        "Login test run successful"
-    );
-    assert!(
-        output.stderr.is_empty(),
-        "the trigger returns before any setup output: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
 
 #[test]
@@ -485,25 +482,14 @@ fn test_bad_flag_implied_run() {
 }
 
 #[test]
-fn test_conflicting_daemon_flags() {
-    let tempdir = tempfile::tempdir().unwrap();
-    setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
-    let output = run_turbo(tempdir.path(), &["run", "build", "--daemon", "--no-daemon"]);
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("cannot be used with")
-            && stderr.contains("--daemon")
-            && stderr.contains("--no-daemon"),
-        "expected conflict error in stderr, got: {stderr}"
-    );
-}
-
-#[test]
 fn test_managed_repository_reports_argument_errors_like_the_normal_cli() {
     let tempdir = tempfile::tempdir().unwrap();
     let dir = tempdir.path();
-    setup::setup_integration_test(dir, "basic_monorepo", "npm@10.5.0", false).unwrap();
+    fs::write(
+        dir.join("package.json"),
+        r#"{"name":"root","packageManager":"npm@10.5.0"}"#,
+    )
+    .unwrap();
     fs::write(
         dir.join("turbo.json"),
         r#"{"futureFlags":{"experimentalSetup":true},"tasks":{"build":{}}}"#,
@@ -514,7 +500,10 @@ fn test_managed_repository_reports_argument_errors_like_the_normal_cli() {
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("cannot be used with") && !stderr.contains("managed setup"),
+        stderr.contains("cannot be used with")
+            && stderr.contains("--daemon")
+            && stderr.contains("--no-daemon")
+            && !stderr.contains("managed setup"),
         "{stderr}"
     );
 }

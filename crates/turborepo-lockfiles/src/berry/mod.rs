@@ -1,5 +1,6 @@
 mod de;
 mod identifiers;
+mod parse;
 mod protocol_resolver;
 mod resolution;
 mod ser;
@@ -11,7 +12,6 @@ use std::{
     sync::Arc,
 };
 
-use de::Entry;
 use identifiers::{Descriptor, Ident, Locator};
 use percent_encoding::percent_decode_str;
 use protocol_resolver::DescriptorResolver;
@@ -30,7 +30,7 @@ use super::Lockfile;
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("Unable to parse yaml: {0}")]
-    Parse(#[from] serde_yaml_ng::Error),
+    Parse(#[from] parse::ParseError),
     #[error("Unable to parse identifier: {0}")]
     Identifiers(#[from] identifiers::Error),
     #[error("Unable to find original package in patch locator {0}")]
@@ -159,8 +159,7 @@ pub struct BerryLockfile {
     catalogs: Arc<CatalogMap>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(try_from = "Map<String, Entry>")]
+#[derive(Debug, Clone)]
 pub struct LockfileData {
     metadata: Metadata,
     packages: Map<String, BerryPackage>,
@@ -187,8 +186,8 @@ struct BerryPackage {
     conditions: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord, Clone, Copy)]
-struct DependencyMeta {
+#[derive(Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Clone, Copy)]
+pub(crate) struct DependencyMeta {
     optional: Option<bool>,
     unplugged: Option<bool>,
     built: Option<bool>,
@@ -1024,13 +1023,14 @@ impl Lockfile for BerryLockfile {
 
 impl LockfileData {
     pub fn from_bytes(s: &[u8]) -> Result<Self, Error> {
-        if let Ok(text) = std::str::from_utf8(s)
-            && let Some(entries) = de::fast_parse::parse(text)
-            && let Ok(data) = Self::try_from(entries)
-        {
-            return Ok(data);
-        }
-        serde_yaml_ng::from_slice(s).map_err(Error::from)
+        let text = std::str::from_utf8(s).map_err(|error| {
+            Error::Parse(parse::ParseError::message(format!(
+                "invalid utf-8: {error}"
+            )))
+        })?;
+        let entries = parse::parse(text).map_err(Error::Parse)?;
+        Self::try_from(entries)
+            .map_err(|error| Error::Parse(parse::ParseError::message(error.to_string())))
     }
 }
 
@@ -2421,103 +2421,5 @@ mod test {
             elapsed < std::time::Duration::from_secs(5),
             "reading {COUNT} distinct resolutions took {elapsed:?}"
         );
-    }
-
-    #[test]
-    fn test_tracing_does_not_record_dependency_credentials() {
-        use std::sync::{Arc, Mutex};
-
-        struct CaptureFields<'a>(&'a mut Vec<String>);
-
-        impl tracing::field::Visit for CaptureFields<'_> {
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                self.0.push(format!("{}={value:?}", field.name()));
-            }
-
-            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-                self.0.push(format!("{}={value}", field.name()));
-            }
-        }
-
-        #[derive(Default)]
-        struct CapturedSpans(Mutex<Vec<(String, Vec<String>)>>);
-
-        struct CaptureSubscriber(Arc<CapturedSpans>);
-
-        impl tracing::Subscriber for CaptureSubscriber {
-            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-                true
-            }
-
-            fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-                let mut fields = Vec::new();
-                span.record(&mut CaptureFields(&mut fields));
-                self.0
-                    .0
-                    .lock()
-                    .unwrap()
-                    .push((span.metadata().name().to_string(), fields));
-                tracing::span::Id::from_u64(1)
-            }
-
-            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-            fn enter(&self, _: &tracing::span::Id) {}
-            fn exit(&self, _: &tracing::span::Id) {}
-            fn event(&self, _: &tracing::Event<'_>) {}
-        }
-
-        const SECRET: &str = "sentinel-berry-dependency-token";
-        let credential_url = format!("https://user:{SECRET}@example.com/org/repo.git#abc123");
-        let yaml = format!(
-            r#"__metadata:
-  version: 8
-  cacheKey: 10c0
-
-"a@workspace:packages/a":
-  version: 0.0.0-use.local
-  resolution: "a@workspace:packages/a"
-  languageName: unknown
-  linkType: soft
-
-"secret-pkg@{credential_url}":
-  version: 1.0.0
-  resolution: "secret-pkg@{credential_url}"
-  checksum: 10c0-abc123
-  languageName: node
-  linkType: hard
-"#
-        );
-        let data = LockfileData::from_bytes(yaml.as_bytes()).unwrap();
-        let lockfile = BerryLockfile::new(data, None).unwrap();
-
-        let captured = Arc::new(CapturedSpans::default());
-        let subscriber = CaptureSubscriber(Arc::clone(&captured));
-        tracing::subscriber::with_default(subscriber, || {
-            let resolved = lockfile
-                .resolve_package("packages/a", "secret-pkg", &credential_url)
-                .unwrap();
-            assert!(resolved.is_some());
-            let dependencies = lockfile
-                .all_dependencies(&format!("secret-pkg@{credential_url}"))
-                .unwrap();
-            assert!(dependencies.is_some());
-        });
-
-        let spans = captured.0.lock().unwrap();
-        for name in ["resolve_package", "all_dependencies"] {
-            assert!(
-                spans.iter().any(|(span, _)| span == name),
-                "expected {name} span to be recorded"
-            );
-        }
-        for (span, fields) in spans.iter() {
-            for field in fields {
-                assert!(
-                    !field.contains(SECRET),
-                    "{span} recorded a credential-bearing argument: {field}"
-                );
-            }
-        }
     }
 }

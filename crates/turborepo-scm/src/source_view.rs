@@ -166,26 +166,15 @@ impl<'a> DirectoryWalkView<'a> {
             git_root,
         }
     }
-}
 
-impl SourceView for DirectoryWalkView<'_> {
-    fn root(&self) -> &AbsoluteSystemPath {
-        self.turbo_root
-    }
-
-    fn default_files(
+    fn default_files_with_snapshot(
         &self,
         package_path: &AnchoredSystemPath,
+        ignore_snapshot: &IgnoreSnapshot,
     ) -> Result<Vec<RelativeUnixPathBuf>, Error> {
         let full_package_path = self.turbo_root.resolve(package_path);
         let effective_root = self.git_root.unwrap_or(self.turbo_root);
         let git_metadata_path = effective_root.join_component(".git");
-        let git = GitCli::new(effective_root.as_std_path()).ok();
-        let ignore_snapshot = IgnoreSnapshot::load_for_walk(
-            git.as_ref(),
-            self.turbo_root.as_std_path(),
-            full_package_path.as_std_path(),
-        );
         let walker = ignore_snapshot
             .walk(&full_package_path)
             .follow_links(true)
@@ -229,6 +218,27 @@ impl SourceView for DirectoryWalkView<'_> {
         files.dedup();
         Ok(files)
     }
+}
+
+impl SourceView for DirectoryWalkView<'_> {
+    fn root(&self) -> &AbsoluteSystemPath {
+        self.turbo_root
+    }
+
+    fn default_files(
+        &self,
+        package_path: &AnchoredSystemPath,
+    ) -> Result<Vec<RelativeUnixPathBuf>, Error> {
+        let full_package_path = self.turbo_root.resolve(package_path);
+        let effective_root = self.git_root.unwrap_or(self.turbo_root);
+        let git = GitCli::new(effective_root.as_std_path()).ok();
+        let ignore_snapshot = IgnoreSnapshot::load_for_walk(
+            git.as_ref(),
+            self.turbo_root.as_std_path(),
+            full_package_path.as_std_path(),
+        );
+        self.default_files_with_snapshot(package_path, &ignore_snapshot)
+    }
 
     fn known_hash(&self, _path: &RelativeUnixPathBuf) -> Option<OidHash> {
         None
@@ -236,6 +246,48 @@ impl SourceView for DirectoryWalkView<'_> {
 
     fn is_tracked(&self, _path: &RelativeUnixPathBuf) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct InProcessDirectoryWalkView<'a> {
+    inner: DirectoryWalkView<'a>,
+}
+
+#[cfg(test)]
+impl<'a> InProcessDirectoryWalkView<'a> {
+    pub(crate) fn new(turbo_root: &'a AbsoluteSystemPath) -> Self {
+        Self {
+            inner: DirectoryWalkView::new(turbo_root, Some(turbo_root)),
+        }
+    }
+}
+
+#[cfg(test)]
+impl SourceView for InProcessDirectoryWalkView<'_> {
+    fn root(&self) -> &AbsoluteSystemPath {
+        self.inner.root()
+    }
+
+    fn default_files(
+        &self,
+        package_path: &AnchoredSystemPath,
+    ) -> Result<Vec<RelativeUnixPathBuf>, Error> {
+        let full_package_path = self.inner.turbo_root.resolve(package_path);
+        let ignore_snapshot = IgnoreSnapshot::load_for_walk_without_git(
+            self.inner.turbo_root.as_std_path(),
+            full_package_path.as_std_path(),
+        );
+        self.inner
+            .default_files_with_snapshot(package_path, &ignore_snapshot)
+    }
+
+    fn known_hash(&self, path: &RelativeUnixPathBuf) -> Option<OidHash> {
+        self.inner.known_hash(path)
+    }
+
+    fn is_tracked(&self, path: &RelativeUnixPathBuf) -> bool {
+        self.inner.is_tracked(path)
     }
 }
 

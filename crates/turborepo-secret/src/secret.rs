@@ -74,55 +74,97 @@ impl<'de> Deserialize<'de> for SecretString {
 
 #[cfg(test)]
 mod tests {
+    use serde::Deserialize;
+
     use super::*;
 
-    #[test]
-    fn debug_does_not_leak_secret() {
-        let secret = SecretString::new("super-secret-token".to_string());
-        let debug_output = format!("{:?}", secret);
-        assert_eq!(debug_output, REDACTED);
-        assert!(!debug_output.contains("super-secret-token"));
+    #[derive(Debug, Deserialize)]
+    struct WireTokenRecord {
+        token: SecretString,
+        team_id: Option<String>,
     }
 
     #[test]
-    fn display_does_not_leak_secret() {
-        let secret = SecretString::new("super-secret-token".to_string());
-        let display_output = format!("{}", secret);
-        assert_eq!(display_output, REDACTED);
-        assert!(!display_output.contains("super-secret-token"));
+    fn redacted_constant_and_formatting_never_leak_secret() {
+        assert_eq!(REDACTED, "***");
+
+        for sentinel in [
+            "synthetic-secret-token",
+            "token with \"quotes\" and \\slash\\",
+            "",
+        ] {
+            let secret = SecretString::new(sentinel.to_string());
+            let debug_output = format!("{secret:?}");
+            let pretty_debug = format!("{secret:#?}");
+            let display_output = format!("{secret}");
+
+            assert_eq!(debug_output, "***");
+            assert_eq!(pretty_debug, "***");
+            assert_eq!(display_output, "***");
+            if !sentinel.is_empty() {
+                assert!(!debug_output.contains(sentinel));
+                assert!(!pretty_debug.contains(sentinel));
+                assert!(!display_output.contains(sentinel));
+            }
+        }
+
+        let record = WireTokenRecord {
+            token: SecretString::from("synthetic-nested-token"),
+            team_id: Some("team_123".to_string()),
+        };
+        let record_debug = format!("{record:?}");
+        assert!(!record_debug.contains("synthetic-nested-token"));
+        assert!(record_debug.contains("token: ***"));
+        assert!(record_debug.contains("team_123"));
     }
 
     #[test]
-    fn expose_returns_inner_value() {
-        let secret = SecretString::new("my-token".to_string());
-        assert_eq!(secret.expose(), "my-token");
+    fn constructors_clone_and_equality_operate_on_inner_value() {
+        let from_new = SecretString::new("synthetic-token".to_string());
+        let from_string: SecretString = "synthetic-token".to_string().into();
+        let from_str: SecretString = "synthetic-token".into();
+        let cloned = from_new.clone();
+        let different = SecretString::from("synthetic-other");
+
+        assert_eq!(from_new.expose(), "synthetic-token");
+        assert_eq!(from_string.expose(), "synthetic-token");
+        assert_eq!(from_str.expose(), "synthetic-token");
+        assert_eq!(cloned.expose(), "synthetic-token");
+        assert_eq!(format!("{cloned:?}"), "***");
+        assert_eq!(format!("{cloned}"), "***");
+
+        assert_eq!(from_new, from_string);
+        assert_eq!(from_new, from_str);
+        assert_eq!(from_new, cloned);
+        assert_ne!(from_new, different);
     }
 
     #[test]
-    fn deserialize_captures_value() {
-        let json = "\"my-secret-token\"";
-        let secret: SecretString = serde_json::from_str(json).unwrap();
-        assert_eq!(secret.expose(), "my-secret-token");
-    }
+    fn deserialize_captures_json_strings_and_rejects_non_strings() {
+        for (json, expected) in [
+            (r#""synthetic-secret-token""#, "synthetic-secret-token"),
+            (r#""""#, ""),
+            (
+                r#""escaped\"quote\\slash\nline""#,
+                "escaped\"quote\\slash\nline",
+            ),
+        ] {
+            let secret: SecretString = serde_json::from_str(json).unwrap();
+            assert_eq!(secret.expose(), expected);
+            assert_eq!(format!("{secret:?}"), "***");
+        }
 
-    #[test]
-    fn equality_compares_inner_values() {
-        let a = SecretString::new("token".to_string());
-        let b = SecretString::new("token".to_string());
-        let c = SecretString::new("other".to_string());
-        assert_eq!(a, b);
-        assert_ne!(a, c);
-    }
+        let record: WireTokenRecord =
+            serde_json::from_str(r#"{"token":"synthetic-wire-token","team_id":"team_9"}"#).unwrap();
+        assert_eq!(record.token.expose(), "synthetic-wire-token");
+        assert_eq!(record.team_id.as_deref(), Some("team_9"));
+        assert!(!format!("{record:?}").contains("synthetic-wire-token"));
 
-    #[test]
-    fn from_string_works() {
-        let secret: SecretString = "my-token".to_string().into();
-        assert_eq!(secret.expose(), "my-token");
-    }
-
-    #[test]
-    fn from_str_works() {
-        let secret: SecretString = "my-token".into();
-        assert_eq!(secret.expose(), "my-token");
+        for invalid in ["null", "123", "true", r#"{"token":"x"}"#, r#"["x"]"#] {
+            assert!(
+                serde_json::from_str::<SecretString>(invalid).is_err(),
+                "expected {invalid} to fail SecretString deserialization"
+            );
+        }
     }
 }

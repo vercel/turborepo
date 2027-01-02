@@ -65,6 +65,30 @@ impl IgnoreSnapshot {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn build_without_git(root: &Path, gitignore_paths: &[&str]) -> Self {
+        use rayon::prelude::*;
+
+        let matchers: HashMap<PathBuf, Arc<Gitignore>> = gitignore_paths
+            .par_iter()
+            .filter_map(|rel| gitignore_matcher(&root.join(rel)))
+            .collect();
+
+        Self {
+            info_exclude: None,
+            global_exclude: None,
+            info_exclude_path: None,
+            global_exclude_path: None,
+            matchers,
+            root: root.to_path_buf(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load_for_walk_without_git(root: &Path, walk_root: &Path) -> Self {
+        Self::load_scoped(None, root, walk_root, |_| false)
+    }
+
     /// Load every ignore rule git reads for `root`: each `.gitignore` from the
     /// worktree root down to `root`, every nested `.gitignore` below `root`
     /// that git would read, `info/exclude`, and the global excludes file.

@@ -104,7 +104,16 @@ fn oom_description(code: i32) -> Option<&'static str> {
     }
 }
 
-/// The outcome of task execution.
+/// Why a task was stopped before it produced a terminal result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelReason {
+    /// A shutdown stopped the task and stops every task in the run.
+    Shutdown,
+    /// The task was stopped so that it can restart; dependent tasks stop.
+    Restarted,
+}
+
+/// The outcome of an execution attempt.
 #[derive(Debug)]
 pub enum ExecOutcome {
     /// All operations during execution succeeded
@@ -114,11 +123,15 @@ pub enum ExecOutcome {
         exit_code: Option<i32>,
         message: String,
     },
-    /// Task didn't execute normally due to a shutdown being initiated by
-    /// another task
-    Shutdown,
-    /// Task was stopped to be restarted
-    Restarted,
+    /// The task was stopped before it produced a terminal result.
+    Canceled(CancelReason),
+}
+
+/// What a dispatched task produced for the run.
+#[derive(Debug)]
+pub enum TaskOutcomeResult {
+    /// The task ran and reached an execution result or was canceled in flight.
+    Executed(ExecOutcome),
     /// The task was only checked for cache existence in a dry run.
     DryRun,
 }
@@ -129,7 +142,7 @@ pub struct TaskOutcome {
     /// The task that produced this outcome.
     pub task_id: TaskId<'static>,
     /// What happened to the task.
-    pub result: ExecOutcome,
+    pub result: TaskOutcomeResult,
     /// The cache facts this task produced.
     pub cache: CacheRecord,
     /// The run-summary execution record, when the task was tracked.
@@ -243,50 +256,35 @@ impl TaskExecutor {
             .await;
         let task_duration = task_start.elapsed();
 
-        task_handle.finish(task_result_for_outcome(&result));
+        let CompletionPlan {
+            task_result,
+            stop,
+            save_outputs,
+            effect,
+        } = CompletionPlan::new(&result, self.continue_on_error);
 
-        match &result {
-            Ok(ExecOutcome::Success(_)) => on_result(Ok(())),
-            Ok(ExecOutcome::Task { .. }) => {
-                on_result(stop_execution_for_task_error(self.continue_on_error))
-            }
-            Ok(ExecOutcome::Shutdown | ExecOutcome::DryRun) | Err(_) => {
-                on_result(Err(StopExecution::AllTasks))
-            }
-            Ok(ExecOutcome::Restarted) => on_result(Err(StopExecution::DependentTasks)),
-        }
+        task_handle.finish(task_result);
+        on_result(stop);
 
-        let should_save = should_save_outputs_after_execute(&result);
-
-        let execution = match &result {
-            Ok(ExecOutcome::Success(SuccessOutcome::CacheHit)) => Some(tracker.cached().await),
-            Ok(ExecOutcome::Success(SuccessOutcome::Run | SuccessOutcome::RunOutputError)) => {
-                Some(tracker.build_succeeded(0).await)
-            }
-            Ok(ExecOutcome::Task { exit_code, message }) => {
-                let execution = tracker.build_failed(*exit_code, message).await;
-                match self.continue_on_error {
-                    ContinueMode::Always | ContinueMode::DependenciesSuccessful => (),
-                    ContinueMode::Never => self.manager.stop().await,
+        let execution = match effect {
+            CompletionEffect::CacheHit => Some(tracker.cached().await),
+            CompletionEffect::Succeeded => Some(tracker.build_succeeded(0).await),
+            CompletionEffect::Failed {
+                exit_code,
+                message,
+                stop_processes,
+            } => {
+                let execution = tracker.build_failed(exit_code, message).await;
+                if stop_processes {
+                    self.manager.stop().await;
                 }
                 Some(execution)
             }
-            Ok(ExecOutcome::Shutdown) => {
+            CompletionEffect::Canceled { stop_processes } => {
                 tracker.cancel();
-                self.manager.stop().await;
-                None
-            }
-            Ok(ExecOutcome::Restarted) => {
-                tracker.cancel();
-                None
-            }
-            Ok(ExecOutcome::DryRun) => {
-                tracker.cancel();
-                None
-            }
-            Err(_) => {
-                tracker.cancel();
-                self.manager.stop().await;
+                if stop_processes {
+                    self.manager.stop().await;
+                }
                 None
             }
         };
@@ -296,7 +294,7 @@ impl TaskExecutor {
             Err(e) => return Err(e),
         };
 
-        if should_save
+        if save_outputs
             && self
                 .task_hook
                 .can_cache(&self.task_hash, &self.task_id_for_display)
@@ -321,7 +319,7 @@ impl TaskExecutor {
 
         Ok(TaskOutcome {
             task_id: self.task_id.clone(),
-            result: outcome,
+            result: TaskOutcomeResult::Executed(outcome),
             cache: record,
             execution,
             errors,
@@ -413,7 +411,7 @@ impl TaskExecutor {
                     });
                 }
                 None => {
-                    return Ok(ExecOutcome::Shutdown);
+                    return Ok(ExecOutcome::Canceled(CancelReason::Shutdown));
                 }
             };
 
@@ -574,9 +572,9 @@ impl TaskExecutor {
             }
             ChildExit::Killed | ChildExit::Interrupted => {
                 if process.is_closing() {
-                    Ok(ExecOutcome::Shutdown)
+                    Ok(ExecOutcome::Canceled(CancelReason::Shutdown))
                 } else {
-                    Ok(ExecOutcome::Restarted)
+                    Ok(ExecOutcome::Canceled(CancelReason::Restarted))
                 }
             }
         }
@@ -629,20 +627,93 @@ fn stop_execution_for_task_error(continue_on_error: ContinueMode) -> Result<(), 
     }
 }
 
-fn task_result_for_outcome(
-    result: &Result<ExecOutcome, InternalError>,
-) -> turborepo_log::TaskResult {
-    match result {
-        Ok(ExecOutcome::Task { .. }) => turborepo_log::TaskResult::Failure,
-        Ok(ExecOutcome::Success(SuccessOutcome::CacheHit)) => turborepo_log::TaskResult::CacheHit,
-        Ok(ExecOutcome::Success(SuccessOutcome::Run | SuccessOutcome::RunOutputError))
-        | Ok(ExecOutcome::Shutdown | ExecOutcome::Restarted | ExecOutcome::DryRun)
-        | Err(_) => turborepo_log::TaskResult::Success,
-    }
+/// What a finished execution means for the run, decided before any effect
+/// runs.
+pub(crate) struct CompletionPlan<'a> {
+    task_result: turborepo_log::TaskResult,
+    pub(crate) stop: Result<(), StopExecution>,
+    save_outputs: bool,
+    effect: CompletionEffect<'a>,
 }
 
-fn should_save_outputs_after_execute(result: &Result<ExecOutcome, InternalError>) -> bool {
-    matches!(result, Ok(ExecOutcome::Success(SuccessOutcome::Run)))
+enum CompletionEffect<'a> {
+    CacheHit,
+    Succeeded,
+    Failed {
+        exit_code: Option<i32>,
+        message: &'a str,
+        stop_processes: bool,
+    },
+    Canceled {
+        stop_processes: bool,
+    },
+}
+
+impl<'a> CompletionPlan<'a> {
+    pub(crate) fn new(
+        result: &'a Result<ExecOutcome, InternalError>,
+        continue_on_error: ContinueMode,
+    ) -> Self {
+        match result {
+            Ok(ExecOutcome::Success(SuccessOutcome::CacheHit)) => Self {
+                task_result: turborepo_log::TaskResult::CacheHit,
+                stop: Ok(()),
+                save_outputs: false,
+                effect: CompletionEffect::CacheHit,
+            },
+            Ok(ExecOutcome::Success(SuccessOutcome::Run)) => Self {
+                task_result: turborepo_log::TaskResult::Success,
+                stop: Ok(()),
+                save_outputs: true,
+                effect: CompletionEffect::Succeeded,
+            },
+            Ok(ExecOutcome::Success(SuccessOutcome::RunOutputError)) => Self {
+                task_result: turborepo_log::TaskResult::Success,
+                stop: Ok(()),
+                save_outputs: false,
+                effect: CompletionEffect::Succeeded,
+            },
+            Ok(ExecOutcome::Task { exit_code, message }) => Self {
+                task_result: turborepo_log::TaskResult::Failure,
+                stop: stop_execution_for_task_error(continue_on_error),
+                save_outputs: false,
+                effect: CompletionEffect::Failed {
+                    exit_code: *exit_code,
+                    message,
+                    stop_processes: matches!(continue_on_error, ContinueMode::Never),
+                },
+            },
+            Ok(ExecOutcome::Canceled(CancelReason::Shutdown)) | Err(_) => Self {
+                task_result: turborepo_log::TaskResult::Success,
+                stop: Err(StopExecution::AllTasks),
+                save_outputs: false,
+                effect: CompletionEffect::Canceled {
+                    stop_processes: true,
+                },
+            },
+            Ok(ExecOutcome::Canceled(CancelReason::Restarted)) => Self {
+                task_result: turborepo_log::TaskResult::Success,
+                stop: Err(StopExecution::DependentTasks),
+                save_outputs: false,
+                effect: CompletionEffect::Canceled {
+                    stop_processes: false,
+                },
+            },
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stops_processes(&self) -> bool {
+        matches!(
+            self.effect,
+            CompletionEffect::Failed {
+                stop_processes: true,
+                ..
+            } | CompletionEffect::Canceled {
+                stop_processes: true,
+            }
+        )
+    }
 }
 
 /// Execution context for dry runs.
@@ -666,7 +737,7 @@ impl DryRunExecutor {
         });
         TaskOutcome {
             task_id: self.task_id.clone(),
-            result: ExecOutcome::DryRun,
+            result: TaskOutcomeResult::DryRun,
             cache: record,
             execution: None,
             errors: Vec::new(),
@@ -841,9 +912,8 @@ mod tests {
 
     #[test]
     fn only_successful_task_runs_save_outputs() {
-        assert!(should_save_outputs_after_execute(&Ok(
-            ExecOutcome::Success(SuccessOutcome::Run)
-        )));
+        let saves = |result| CompletionPlan::new(&result, ContinueMode::Never).save_outputs;
+        assert!(saves(Ok(ExecOutcome::Success(SuccessOutcome::Run))));
 
         for result in [
             Ok(ExecOutcome::Success(SuccessOutcome::CacheHit)),
@@ -852,12 +922,11 @@ mod tests {
                 exit_code: Some(1),
                 message: "failed".to_string(),
             }),
-            Ok(ExecOutcome::Shutdown),
-            Ok(ExecOutcome::Restarted),
-            Ok(ExecOutcome::DryRun),
+            Ok(ExecOutcome::Canceled(CancelReason::Shutdown)),
+            Ok(ExecOutcome::Canceled(CancelReason::Restarted)),
             Err(InternalError::UnknownChildExit),
         ] {
-            assert!(!should_save_outputs_after_execute(&result));
+            assert!(!saves(result));
         }
     }
 
@@ -909,37 +978,74 @@ mod tests {
 
     #[test]
     fn task_result_matches_execution_outcome() {
+        let task_result = |result| CompletionPlan::new(&result, ContinueMode::Never).task_result;
         assert_eq!(
-            task_result_for_outcome(&Ok(ExecOutcome::Success(SuccessOutcome::Run))),
+            task_result(Ok(ExecOutcome::Success(SuccessOutcome::Run))),
             turborepo_log::TaskResult::Success
         );
         assert_eq!(
-            task_result_for_outcome(&Ok(ExecOutcome::Success(SuccessOutcome::RunOutputError))),
+            task_result(Ok(ExecOutcome::Success(SuccessOutcome::RunOutputError))),
             turborepo_log::TaskResult::Success
         );
         assert_eq!(
-            task_result_for_outcome(&Ok(ExecOutcome::Success(SuccessOutcome::CacheHit))),
+            task_result(Ok(ExecOutcome::Success(SuccessOutcome::CacheHit))),
             turborepo_log::TaskResult::CacheHit
         );
         assert_eq!(
-            task_result_for_outcome(&Ok(ExecOutcome::Task {
+            task_result(Ok(ExecOutcome::Task {
                 exit_code: Some(1),
                 message: "failed".to_string(),
             })),
             turborepo_log::TaskResult::Failure
         );
         assert_eq!(
-            task_result_for_outcome(&Ok(ExecOutcome::Shutdown)),
+            task_result(Ok(ExecOutcome::Canceled(CancelReason::Shutdown))),
             turborepo_log::TaskResult::Success
         );
         assert_eq!(
-            task_result_for_outcome(&Ok(ExecOutcome::Restarted)),
+            task_result(Ok(ExecOutcome::Canceled(CancelReason::Restarted))),
             turborepo_log::TaskResult::Success
         );
         assert_eq!(
-            task_result_for_outcome(&Err(InternalError::UnknownChildExit)),
+            task_result(Err(InternalError::UnknownChildExit)),
             turborepo_log::TaskResult::Success
         );
+    }
+
+    #[test]
+    fn cancellation_plan_matches_cancel_reason() {
+        let shutdown = CompletionPlan::new(
+            &Ok(ExecOutcome::Canceled(CancelReason::Shutdown)),
+            ContinueMode::Never,
+        );
+        assert_eq!(shutdown.stop, Err(StopExecution::AllTasks));
+        assert!(matches!(
+            shutdown.effect,
+            CompletionEffect::Canceled {
+                stop_processes: true
+            }
+        ));
+
+        let restarted = CompletionPlan::new(
+            &Ok(ExecOutcome::Canceled(CancelReason::Restarted)),
+            ContinueMode::Never,
+        );
+        assert_eq!(restarted.stop, Err(StopExecution::DependentTasks));
+        assert!(matches!(
+            restarted.effect,
+            CompletionEffect::Canceled {
+                stop_processes: false
+            }
+        ));
+
+        let error = CompletionPlan::new(&Err(InternalError::UnknownChildExit), ContinueMode::Never);
+        assert_eq!(error.stop, Err(StopExecution::AllTasks));
+        assert!(matches!(
+            error.effect,
+            CompletionEffect::Canceled {
+                stop_processes: true
+            }
+        ));
     }
 
     #[derive(Clone, Copy, Default)]

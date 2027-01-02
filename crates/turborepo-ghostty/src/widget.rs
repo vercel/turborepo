@@ -205,70 +205,131 @@ mod tests {
         }
     }
 
-    #[test]
-    fn renders_ansi_palette_color() {
-        let (cols, rows): (u16, u16) = (20, 5);
+    fn render_buffer(
+        parser: &mut Parser,
+        cols: u16,
+        rows: u16,
+        focused: bool,
+    ) -> (Buffer, CursorState) {
         let backend = TestBackend::new(cols, rows);
         let mut terminal = Terminal::new(backend).expect("terminal");
-
-        let mut parser = Parser::try_new(rows, cols, 0).expect("parser");
-        parser.process(b"\x1b[31mRed\x1b[0m");
+        let mut cursor = CursorState::default();
         terminal
             .draw(|frame| {
                 let mut widget =
-                    TerminalWidget::new(&mut parser.terminal, &mut parser.render_state);
+                    TerminalWidget::new(&mut parser.terminal, &mut parser.render_state)
+                        .focused(focused);
                 widget.render(frame.area(), frame.buffer_mut());
+                cursor = widget.cursor().clone();
             })
             .expect("draw");
+        (terminal.backend().buffer().clone(), cursor)
+    }
 
-        let buf = terminal.backend().buffer();
-        let cell = &buf[ratatui::layout::Position::new(0, 0)];
-        assert_eq!(cell.symbol(), "R");
-        assert_eq!(cell.fg, Color::Indexed(1));
+    fn visible_row(buf: &Buffer, row: u16) -> String {
+        let width = buf.area().width;
+        let line: String = (0..width)
+            .map(|col| buf[Position::new(col, row)].symbol())
+            .collect();
+        line.trim_end().to_string()
     }
 
     #[test]
-    fn renders_truecolor() {
-        let (cols, rows): (u16, u16) = (20, 5);
-        let backend = TestBackend::new(cols, rows);
-        let mut terminal = Terminal::new(backend).expect("terminal");
-
+    fn renders_colors_modifiers_selection_and_cursor_state() {
+        let (cols, rows): (u16, u16) = (32, 6);
         let mut parser = Parser::try_new(rows, cols, 0).expect("parser");
-        parser.process(b"\x1b[38;2;12;34;56mColor\x1b[0m");
-        terminal
-            .draw(|frame| {
-                let mut widget =
-                    TerminalWidget::new(&mut parser.terminal, &mut parser.render_state);
-                widget.render(frame.area(), frame.buffer_mut());
-            })
-            .expect("draw");
+        parser.process(
+            b"Plain \x1b[31;44mPal\x1b[0m \x1b[38;2;12;34;56;48;2;90;80;70mRgb\x1b[0m\r\n\
+              \x1b[1;2;3;4;5;7;8;9mAll\x1b[0m\r\n\
+              \x1b[5 qselect-me",
+        );
+        parser.update_selection(2, 0, 2, 5).expect("selection");
+        parser.prepare_render().expect("prepare render");
 
-        let buf = terminal.backend().buffer();
-        let cell = &buf[ratatui::layout::Position::new(0, 0)];
-        assert_eq!(cell.symbol(), "C");
-        assert_eq!(cell.fg, Color::Rgb(12, 34, 56));
+        let (unfocused_buf, unfocused_cursor) = render_buffer(&mut parser, cols, rows, false);
+        assert_eq!(unfocused_cursor.position, None);
+
+        let plain = &unfocused_buf[Position::new(0, 0)];
+        assert_eq!(plain.symbol(), "P");
+        assert_eq!(plain.fg, Color::Reset);
+        assert_eq!(plain.bg, Color::Reset);
+        assert_eq!(plain.modifier, Modifier::empty());
+
+        let pal = &unfocused_buf[Position::new(6, 0)];
+        assert_eq!(pal.symbol(), "P");
+        assert_eq!(pal.fg, Color::Indexed(1));
+        assert_eq!(pal.bg, Color::Indexed(4));
+
+        let rgb = &unfocused_buf[Position::new(10, 0)];
+        assert_eq!(rgb.symbol(), "R");
+        assert_eq!(rgb.fg, Color::Rgb(12, 34, 56));
+        assert_eq!(rgb.bg, Color::Rgb(90, 80, 70));
+
+        let styled = &unfocused_buf[Position::new(0, 1)];
+        assert_eq!(styled.symbol(), "A");
+        assert_eq!(
+            styled.modifier,
+            Modifier::BOLD
+                | Modifier::DIM
+                | Modifier::ITALIC
+                | Modifier::UNDERLINED
+                | Modifier::SLOW_BLINK
+                | Modifier::REVERSED
+                | Modifier::HIDDEN
+                | Modifier::CROSSED_OUT
+        );
+
+        assert!(
+            unfocused_buf[Position::new(0, 2)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+        assert!(
+            unfocused_buf[Position::new(5, 2)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+        assert!(
+            !unfocused_buf[Position::new(6, 2)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+
+        let (_, focused_cursor) = render_buffer(&mut parser, cols, rows, true);
+        assert_eq!(focused_cursor.position, Some(Position::new(9, 2)));
+        assert_eq!(focused_cursor.style, CursorStyle::Bar);
+        assert!(focused_cursor.blinking);
+
+        let (_, clipped_cursor) = render_buffer(&mut parser, 4, 2, true);
+        assert_eq!(clipped_cursor.position, None);
+
+        parser.process(b"\x1b[?25l");
+        let (_, hidden_cursor) = render_buffer(&mut parser, cols, rows, true);
+        assert_eq!(hidden_cursor.position, None);
     }
 
     #[test]
-    fn leaves_default_colors_reset() {
-        let (cols, rows): (u16, u16) = (20, 5);
-        let backend = TestBackend::new(cols, rows);
-        let mut terminal = Terminal::new(backend).expect("terminal");
+    fn viewport_scroll_changes_rendered_widget_frame() {
+        let mut parser = Parser::try_new(2, 16, 16).expect("parser");
+        parser.process(b"line-0\r\nline-1\r\nline-2\r\nline-3");
 
-        let mut parser = Parser::try_new(rows, cols, 0).expect("parser");
-        parser.process(b"Plain");
-        terminal
-            .draw(|frame| {
-                let mut widget =
-                    TerminalWidget::new(&mut parser.terminal, &mut parser.render_state);
-                widget.render(frame.area(), frame.buffer_mut());
-            })
-            .expect("draw");
+        let (bottom, _) = render_buffer(&mut parser, 16, 2, false);
+        assert_eq!(visible_row(&bottom, 0), "line-2");
+        assert_eq!(visible_row(&bottom, 1), "line-3");
 
-        let buf = terminal.backend().buffer();
-        let cell = &buf[ratatui::layout::Position::new(0, 0)];
-        assert_eq!(cell.symbol(), "P");
-        assert_eq!(cell.fg, Color::Reset);
-        assert_eq!(cell.bg, Color::Reset);
+        parser.scroll_to_top().expect("scroll to top");
+        let (top, _) = render_buffer(&mut parser, 16, 2, false);
+        assert_eq!(visible_row(&top, 0), "line-0");
+        assert_eq!(visible_row(&top, 1), "line-1");
+
+        parser.scroll_by(false, 1).expect("scroll down 1");
+        let (mid, _) = render_buffer(&mut parser, 16, 2, false);
+        assert_eq!(visible_row(&mid, 0), "line-1");
+        assert_eq!(visible_row(&mid, 1), "line-2");
+
+        parser.scroll_to_bottom().expect("scroll to bottom");
+        let (back, _) = render_buffer(&mut parser, 16, 2, false);
+        assert_eq!(visible_row(&back, 0), "line-2");
+        assert_eq!(visible_row(&back, 1), "line-3");
     }
 }

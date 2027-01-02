@@ -437,7 +437,8 @@ pub(super) fn unwrap_flag_help(help: &str) -> String {
 }
 
 /// A parse outcome that leaves the process instead of running a command.
-enum ParseExit {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ParseExit {
     Help {
         text: String,
         stderr: bool,
@@ -543,10 +544,8 @@ impl Args {
         false
     }
 
-    #[tracing::instrument(skip_all)]
-    pub(crate) fn new(os_args: Vec<OsString>) -> Self {
-        let os_args = Self::trace_is_a_task_without_the_gate(os_args);
-        let outcome: Result<Args, ParseExit> = if os_args.len() == 1 {
+    pub(super) fn parse_outcome(os_args: &[OsString]) -> Result<Args, ParseExit> {
+        if os_args.len() == 1 {
             let help_args = [OsString::from("--help")];
             match Args::embedded_outcome(&help_args) {
                 usage::embedded::Outcome::Exit(exit) => Err(ParseExit::Help {
@@ -562,7 +561,7 @@ impl Args {
                 .take_while(|arg| *arg != "--")
                 .any(|arg| matches!(arg.to_str(), Some("-h" | "--help")));
             if help_requested {
-                let (_, words) = Self::remove_single_package(os_args.clone());
+                let (_, words) = Self::remove_single_package(os_args.to_vec());
                 let mut words: Vec<_> = words.collect();
                 Self::normalize_leading_run_flags(&mut words);
                 let help_args: Vec<_> = words.into_iter().skip(1).collect();
@@ -575,14 +574,19 @@ impl Args {
                     _ => unreachable!("a help flag must produce an exit outcome"),
                 }
             } else {
-                match Args::parse_args(os_args.clone()) {
+                match Args::parse_args(os_args.to_vec()) {
                     Ok(args) if args.version => Err(ParseExit::Version),
                     Ok(args) => Ok(args),
                     Err(error) => Err(ParseExit::Error(error)),
                 }
             }
-        };
-        let parsed_args = match outcome {
+        }
+    }
+
+    #[tracing::instrument(skip_all)]
+    pub(crate) fn new(os_args: Vec<OsString>) -> Self {
+        let os_args = Self::trace_is_a_task_without_the_gate(os_args);
+        let parsed_args = match Self::parse_outcome(&os_args) {
             Ok(args) => args,
             Err(exit) => exit.print_and_exit(&os_args),
         };

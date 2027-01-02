@@ -321,16 +321,18 @@ pub(super) fn manifest_alters_profile_dirs(repo_root: &AbsoluteSystemPath) -> bo
     let Ok(contents) = repo_root.join_component(CARGO_TOML).read_to_string() else {
         return true;
     };
-    let Ok(manifest) = contents.parse::<toml_edit::DocumentMut>() else {
+    let Ok(manifest) = contents.parse::<toml::Table>() else {
         return true;
     };
     manifest
         .get("profile")
-        .and_then(toml_edit::Item::as_table_like)
+        .and_then(toml::Value::as_table)
         .is_some_and(|profiles| {
-            profiles
-                .iter()
-                .any(|(_, profile)| profile.get("dir-name").is_some())
+            profiles.values().any(|profile| {
+                profile
+                    .as_table()
+                    .is_some_and(|profile| profile.contains_key("dir-name"))
+            })
         })
 }
 
@@ -383,27 +385,29 @@ fn config_alters_output_layout(
         Ok(contents) => contents,
         Err(_) => return Some((true, has_symlink)),
     };
-    let config = match contents.parse::<toml_edit::DocumentMut>() {
+    let config = match contents.parse::<toml::Table>() {
         Ok(config) => config,
         Err(_) => return Some((true, has_symlink)),
     };
-    let build = config.get("build");
+    let build = config.get("build").and_then(toml::Value::as_table);
     // Cargo metadata reports the effective target-dir as an absolute path, so
     // that key is resolved separately with repository containment checks.
     let profile_dir_name = config
         .get("profile")
-        .and_then(toml_edit::Item::as_table_like)
+        .and_then(toml::Value::as_table)
         .is_some_and(|profiles| {
-            profiles
-                .iter()
-                .any(|(_, profile)| profile.get("dir-name").is_some())
+            profiles.values().any(|profile| {
+                profile
+                    .as_table()
+                    .is_some_and(|profile| profile.contains_key("dir-name"))
+            })
         });
-    let includes = config.get("include").is_some();
+    let includes = config.contains_key("include");
     Some((
         build.is_some_and(|build| {
             ["target", "rustc", "artifact-dir"]
                 .iter()
-                .any(|key| build.get(key).is_some())
+                .any(|key| build.contains_key(*key))
         }) || profile_dir_name
             || includes,
         has_symlink || includes,
@@ -471,6 +475,21 @@ pub(super) fn cargo_config_influence(
         }
     }
 
+    influence.external_present = external_config_present(repo_root, environment);
+    influence
+}
+
+/// Cargo also loads ancestor and home configuration outside the repository.
+/// Only check presence: those files can contain private registry settings.
+pub fn has_external_cargo_config(repo_root: &AbsoluteSystemPath, env: &ProbeEnv) -> bool {
+    external_config_present(repo_root, &CargoHomeEnvironment::from_probe_env(env))
+}
+
+fn external_config_present(
+    repo_root: &AbsoluteSystemPath,
+    environment: &CargoHomeEnvironment,
+) -> bool {
+    let repository_cargo = repo_root.as_std_path().join(".cargo");
     let ancestor_cargo_homes = repo_root
         .as_std_path()
         .ancestors()
@@ -483,11 +502,11 @@ pub(super) fn cargo_config_influence(
         }
         for name in ["config.toml", "config"] {
             match std::fs::symlink_metadata(cargo_home.join(name)) {
-                Ok(_) => influence.external_present = true,
+                Ok(_) => return true,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => influence.external_present = true,
+                Err(_) => return true,
             }
         }
     }
-    influence
+    false
 }

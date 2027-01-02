@@ -10,8 +10,6 @@
 
 #![deny(clippy::all)]
 #![allow(clippy::disallowed_macros)]
-// the pest proc macro adds an empty doc comment.
-#![allow(clippy::empty_docs)]
 
 mod berry;
 mod bun;
@@ -22,6 +20,8 @@ mod error;
 pub mod js;
 mod npm;
 mod pnpm;
+#[cfg(test)]
+mod prune_closure_tests;
 mod uv;
 mod vlt;
 mod yarn1;

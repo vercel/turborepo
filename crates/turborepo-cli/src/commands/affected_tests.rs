@@ -102,6 +102,10 @@ impl AffectedTests for CargoAffectedTests {
                                     .split_once('/')
                                     .is_some_and(|(name, _)| contract.includes_tests(name))
                             });
+                            if cx.has_pass_through_args || !expand_skips(&task.argv, &mut selected)
+                            {
+                                selected.skip_exact.clear();
+                            }
                             let result = narrow_cargo_test(&crates, &selected);
                             if matches!(&result, Narrowed::Args(args) if args.is_empty()) {
                                 continue;
@@ -143,6 +147,35 @@ fn is_cargo_workspace_test(argv: &[String]) -> bool {
     matches!(argv, [cargo, test, scope, locked, ..] if cargo == "cargo" && test == "test" && scope == "--workspace" && locked == "--locked")
 }
 
+/// `--exact` affects every `--skip`. Expand the configured substrings
+/// across all harnesses sharing this command, or leave the command alone.
+fn expand_skips(argv: &[String], selection: &mut CargoSelection) -> bool {
+    let Some(separator) = argv.iter().position(|a| a == "--") else {
+        return true;
+    };
+    let Some(names) = &selection.harness_names else {
+        return false;
+    };
+    let mut filters = &argv[separator + 1..];
+    while let [flag, pattern, rest @ ..] = filters {
+        if flag != "--skip" {
+            return false;
+        }
+        selection
+            .skip_exact
+            .extend(names.iter().filter(|name| name.contains(pattern)).cloned());
+        filters = rest;
+    }
+    filters.is_empty()
+        && " -- --exact".len()
+            + selection
+                .skip_exact
+                .iter()
+                .map(|s| s.len() + " --skip=".len())
+                .sum::<usize>()
+            <= 8192
+}
+
 /// Cargo applies `--test` to every package in one invocation. Keep the
 /// per-package names for CI even when the workspace needs a full crate.
 fn narrow_cargo_test(crates: &BTreeSet<String>, selection: &CargoSelection) -> Narrowed {
@@ -150,16 +183,7 @@ fn narrow_cargo_test(crates: &BTreeSet<String>, selection: &CargoSelection) -> N
     if selected.is_empty() {
         return Narrowed::Skip;
     }
-    let mut args: Vec<_> = crates
-        .iter()
-        .filter(|name| !selected.contains_key(*name))
-        .flat_map(|name| ["--exclude".to_owned(), name.clone()])
-        .collect();
-    if !args.is_empty() {
-        for feature in &selection.features {
-            args.push(format!("--features={feature}"));
-        }
-    }
+    let mut args = selection.cargo_args(crates);
     let mut binaries = BTreeMap::new();
     let mut libraries = BTreeMap::new();
     for (package, tests) in selected {
@@ -178,17 +202,17 @@ fn narrow_cargo_test(crates: &BTreeSet<String>, selection: &CargoSelection) -> N
             CargoTests::Package => {}
         }
     }
+    if !selection.skip_exact.is_empty() {
+        args.extend(["--".to_owned(), "--exact".to_owned()]);
+        args.extend(
+            selection
+                .skip_exact
+                .iter()
+                .map(|name| format!("--skip={name}")),
+        );
+    }
     if binaries.is_empty() && libraries.is_empty() {
         return Narrowed::Args(args);
-    }
-    if binaries.len() == selected.len() {
-        for name in binaries.values().flatten().collect::<BTreeSet<_>>() {
-            args.extend(["--test".to_owned(), name.clone()]);
-        }
-    }
-    // Cargo cannot combine --lib and --doc in a single invocation.
-    if libraries.len() == selected.len() && libraries.values().all(|lib| !lib.doctests) {
-        args.push("--lib".to_owned());
     }
     Narrowed::Cargo {
         args,
@@ -227,6 +251,9 @@ mod tests {
 
     fn packages(names: &[&str]) -> CargoSelection {
         CargoSelection {
+            source_only: false,
+            skip_exact: BTreeSet::new(),
+            harness_names: None,
             packages: names
                 .iter()
                 .map(|name| ((*name).to_owned(), CargoTests::Package))

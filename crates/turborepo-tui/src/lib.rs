@@ -5,6 +5,8 @@ mod app;
 mod clipboard;
 mod debouncer;
 pub mod event;
+#[cfg(test)]
+mod event_invariants_test;
 mod handle;
 mod input;
 mod keymap;

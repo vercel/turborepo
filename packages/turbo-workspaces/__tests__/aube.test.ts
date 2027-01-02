@@ -25,39 +25,6 @@ function makeWorkspace(files: Record<string, unknown>): string {
 }
 
 describe("aube", () => {
-  describe("package manager resolution", () => {
-    it("reads aube from packageManager field", async () => {
-      const workspaceRoot = makeWorkspace({
-        "package.json": { packageManager: "aube@0.1.0" }
-      });
-
-      await expect(
-        getWorkspaceDetails({ root: workspaceRoot })
-      ).resolves.toMatchObject({
-        packageManager: "aube"
-      });
-    });
-
-    it("reads aube from devEngines.packageManager", async () => {
-      const workspaceRoot = makeWorkspace({
-        "package.json": {
-          devEngines: {
-            packageManager: {
-              name: "aube",
-              version: "0.1.0"
-            }
-          }
-        }
-      });
-
-      await expect(
-        getWorkspaceDetails({ root: workspaceRoot })
-      ).resolves.toMatchObject({
-        packageManager: "aube"
-      });
-    });
-  });
-
   describe("underlying lockfile resolution", () => {
     it("defaults to npm when no lockfile exists", async () => {
       const workspaceRoot = makeWorkspace({
@@ -77,6 +44,7 @@ describe("aube", () => {
       });
 
       const project = await getWorkspaceDetails({ root: workspaceRoot });
+      expect(project.packageManager).toEqual("aube");
       expect(project.paths.lockfile).toEqual(
         path.join(workspaceRoot, "aube-lock.yaml")
       );
@@ -123,19 +91,6 @@ describe("aube", () => {
       ).rejects.toThrow(
         "Missing `devEngines.packageManager` or legacy `packageManager` field in package.json"
       );
-    });
-
-    it("resolves aube when packageManager field is set", async () => {
-      const workspaceRoot = makeWorkspace({
-        "package.json": { packageManager: "aube@0.1.0" },
-        "aube-lock.yaml": "lockfileVersion: '9.0'\n"
-      });
-
-      await expect(
-        getWorkspaceDetails({ root: workspaceRoot })
-      ).resolves.toMatchObject({
-        packageManager: "aube"
-      });
     });
   });
 

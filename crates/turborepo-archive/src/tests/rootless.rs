@@ -10,30 +10,9 @@ fn rootless(files: &[&str], bytes: Vec<u8>, format: Format) -> Result<ExtractedA
 }
 
 #[test]
-fn top_level_entries_extract_below_one_root_with_their_resources() {
-    let tar = tar(&[
-        ("bin/", Directory, b""),
-        ("bin/tool", Regular, b"tool"),
-        ("include/google/any.proto", Regular, b"proto"),
-        ("readme.txt", Regular, b"readme"),
-    ]);
-    for (bytes, format) in [(tar.clone(), Tar), (gzip(&tar), TarGz)] {
-        let tree = rootless(&["bin/tool"], bytes, format).unwrap();
-        let root = tree.root_path();
-        assert_eq!(root.parent().unwrap(), tree.staging_path());
-        assert_eq!(fs::read(root.join("bin/tool")).unwrap(), b"tool");
-        assert_eq!(
-            fs::read(root.join("include/google/any.proto")).unwrap(),
-            b"proto"
-        );
-        assert_eq!(fs::read(root.join("readme.txt")).unwrap(), b"readme");
-    }
-    let error = rootless(&["tool"], tar, Tar).err().unwrap();
-    assert!(matches!(error, LayoutMismatch), "{error}");
-}
-
-#[test]
 fn entry_names_are_never_normalized() {
+    let bytes = tar(&[("bin/tool", Regular, b"tool")]);
+    assert_err(rootless(&["tool"], bytes, Tar), LayoutMismatch);
     for name in [
         "./bin/tool",
         "/bin/tool",
@@ -42,8 +21,7 @@ fn entry_names_are_never_normalized() {
         "bin//tool",
     ] {
         let bytes = tar(&[(name, Regular, b"tool")]);
-        let error = rootless(&["bin/tool"], bytes, Tar).err().unwrap();
-        assert!(matches!(error, UnsafePath), "{name}: {error}");
+        assert_err(rootless(&["bin/tool"], bytes, Tar), UnsafePath);
     }
     #[cfg(unix)]
     for target in ["../escape", "../root/bin/tool"] {
@@ -51,8 +29,7 @@ fn entry_names_are_never_normalized() {
             ("bin/tool", Regular, b"tool", ""),
             ("link", Kind::Symlink, b"", target),
         ]);
-        let error = rootless(&["bin/tool"], bytes, Tar).err().unwrap();
-        assert!(matches!(error, UnsafeLink), "{target}: {error}");
+        assert_err(rootless(&["bin/tool"], bytes, Tar), UnsafeLink);
     }
 }
 

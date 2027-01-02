@@ -917,6 +917,8 @@ struct EvaluateInput<'a, 'e, 'g> {
     steering_changes: &'a [Change],
     cargo_entries: Option<Entries>,
     #[cfg(feature = "rust")]
+    probe_env: Option<&'a turborepo_repository::toolchain::ProbeEnv>,
+    #[cfg(feature = "rust")]
     cargo_spared: Vec<(String, Vec<NodeId>)>,
     policy: Policy,
     aopts: &'a AffectedOptions,
@@ -983,6 +985,8 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
         cargo_entries,
         #[cfg(feature = "rust")]
         cargo_spared,
+        #[cfg(feature = "rust")]
+        probe_env,
         policy,
         aopts,
         strict,
@@ -1202,16 +1206,38 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
     };
 
     #[cfg(feature = "rust")]
+    // An explicit task request includes authored input globs. It needs byte
+    // changes even when Cargo would compile the same source tokens.
     if !strict
+        && tasks.is_empty()
+        && !all_tasks
         && !no_refresh
         && tests
             .iter()
             .any(|t| matches!(t.as_str(), "cargo-test" | "all"))
         && let Some(base) = git.as_ref()
     {
-        crate::rustnames::scope_test_edits(root, engine, base, &mut cs);
+        crate::rustnames::scope_source_edits(root, engine, base, &mut cs, g, probe_env);
     }
 
+    let scoped_source = |c: &Change| cs.text_edit(dg, c) || cs.test_body_edit(dg, c);
+    // The uncertainty floor covers unresolved executable changes. Concrete
+    // data readers remain seeds even if no compiler input changed. Ignore the
+    // floor only when the selection is exclusively Rust tests; other
+    // frameworks (and all-framework selection) can still read the bytes.
+    let rust_only = !tests.is_empty() && tests.iter().all(|t| t == "cargo-test");
+    let isolated_tests =
+        rust_only && !changes.is_empty() && changes.iter().all(|c| cs.test_body_edit(dg, c));
+    let eval_opts = if isolated_tests
+        || (rust_only
+            && !changes.is_empty()
+            && changes.iter().all(scoped_source)
+            && cs.seeds.is_empty())
+    {
+        eval_opts.policy(Policy::Ignore)
+    } else {
+        eval_opts
+    };
     let lock_elapsed = t_stage.elapsed();
     let mut specs = entry_specs.to_vec();
     specs.extend(entries_opt.iter().cloned());
@@ -1321,7 +1347,7 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
     );
     fx.notes.extend(svc.notes.iter().cloned());
     let names_stats = if aopts.named && !engine.named_sites(aopts).is_empty() {
-        let named_changes: Vec<Change> = changes
+        let mut named_changes: Vec<Change> = changes
             .iter()
             .filter(|c| !steer.is_steering(&c.path))
             .cloned()
@@ -1340,6 +1366,28 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
             closed,
             aopts.named_in_package && aopts.named_climbs_from_cwd,
         );
+        // A directory, working directory or stem alone is not evidence that
+        // a computed read consumes a source file as data. Keep explicit paths
+        // in code; Cargo manifests name the compiler's targets, not byte reads.
+        named_changes.retain(|change| {
+            if !scoped_source(change) {
+                return true;
+            }
+            let mut named = layer.names_source(&change.path);
+            layer.index.named(&change.path, &mut |at, by| {
+                use turborepo_trace_graph::NamedBy;
+                named |= match by {
+                    NamedBy::Path(_) => true,
+                    NamedBy::Shape(shape) => {
+                        !g.path(at.node).ends_with("Cargo.toml")
+                            && shape.contains('/')
+                            && change.path.ends_with(shape)
+                    }
+                    _ => false,
+                };
+            });
+            named
+        });
         let t = Instant::now();
         let runtime = pruned
             .runtime_entries
@@ -1485,7 +1533,7 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
     let loads_applied = {
         let load_paths: Vec<Change> = changes
             .iter()
-            .filter(|c| !steer.is_steering(&c.path))
+            .filter(|c| !scoped_source(c) && !steer.is_steering(&c.path))
             .cloned()
             .collect();
         let runtime = pruned
@@ -1575,6 +1623,7 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
 }
 
 struct SelectInput<'a> {
+    source_edits: &'a ChangeSet,
     root: &'a Path,
     cwd: &'a Path,
     graph: &'a Graph,
@@ -1611,6 +1660,7 @@ struct SelectOutput<'a> {
 
 fn select<'a>(input: SelectInput<'a>) -> Result<SelectOutput<'a>> {
     let SelectInput {
+        source_edits,
         root,
         cwd,
         graph: g,
@@ -1652,6 +1702,22 @@ fn select<'a>(input: SelectInput<'a>) -> Result<SelectOutput<'a>> {
         .iter()
         .map(|p| Glob::new(p).map_err(|e| anyhow::anyhow!("{p}: {e}")))
         .collect::<Result<Vec<_>>>()?;
+    let source_only = !changes.is_empty()
+        && changes.iter().all(|c| source_edits.text_edit(g, c))
+        && source_edits.seeds.is_empty()
+        && n_aff == 0
+        && n_unk == 0;
+    // Only a Rust-only request can treat the known tests as the complete set.
+    // With other frameworks (or `all`), unknown test files may read the edited
+    // Rust source.
+    let rust_only = !tests.is_empty() && tests.iter().all(|t| t == "cargo-test");
+    let known_tests_only = rust_only
+        && !changes.is_empty()
+        && changes
+            .iter()
+            .all(|c| source_edits.test_body_edit(g, c) && affected.contains(&c.path.as_str()))
+        && n_unk == 0
+        && n_aff == changes.len();
     let (unknown_tests, selection_entries): (NodeSet, NodeSet) = if explain.is_empty() && !why {
         (NodeSet::new(0), NodeSet::new(0))
     } else {
@@ -1662,8 +1728,10 @@ fn select<'a>(input: SelectInput<'a>) -> Result<SelectOutput<'a>> {
             selection.set.insert(n);
         }
         let mut unknown = NodeSet::new(g.node_count());
-        for n in crate::selection::unknown_tests(g, &selection.set, tests, &not_tests) {
-            unknown.insert(n);
+        if !source_only && !known_tests_only {
+            for n in crate::selection::unknown_tests(g, &selection.set, tests, &not_tests) {
+                unknown.insert(n);
+            }
         }
         (unknown, selection.set)
     };
@@ -1678,6 +1746,8 @@ fn select<'a>(input: SelectInput<'a>) -> Result<SelectOutput<'a>> {
             g,
             report,
             entries: &entries.set,
+            source_only,
+            known_tests_only,
             missing: &entries.missing,
             missing_verdict,
             changes,
@@ -2346,6 +2416,8 @@ fn affected<H: HarnessOptions + ?Sized>(
         cargo_entries,
         #[cfg(feature = "rust")]
         cargo_spared,
+        #[cfg(feature = "rust")]
+        probe_env: None,
         policy,
         aopts: &aopts,
         strict: cmd.strict,
@@ -2467,6 +2539,7 @@ fn affected<H: HarnessOptions + ?Sized>(
     }
 
     let selection = select(SelectInput {
+        source_edits: &cs,
         root: &root,
         cwd: &cwd,
         graph: &g,
@@ -2606,7 +2679,7 @@ pub(crate) fn product(input: ProductInput<'_>, out: &mut dyn Write) -> Result<Pr
 
     let OpenedGraph {
         graph: mut g,
-        report,
+        report: build_report,
     } = open_graph(OpenGraph {
         loc: &loc,
         no_refresh: false,
@@ -2624,7 +2697,7 @@ pub(crate) fn product(input: ProductInput<'_>, out: &mut dyn Write) -> Result<Pr
         cwd: &cwd,
         loc: &loc,
         graph: &g,
-        report: report.as_ref(),
+        report: build_report.as_ref(),
         git: git.as_ref(),
         tracked: None,
         changed: &changed,
@@ -2697,6 +2770,8 @@ pub(crate) fn product(input: ProductInput<'_>, out: &mut dyn Write) -> Result<Pr
         cargo_entries,
         #[cfg(feature = "rust")]
         cargo_spared,
+        #[cfg(feature = "rust")]
+        probe_env: cargo.map(|plan| &plan.probe_env),
         policy,
         aopts: &aopts,
         strict,
@@ -2729,6 +2804,7 @@ pub(crate) fn product(input: ProductInput<'_>, out: &mut dyn Write) -> Result<Pr
     });
     let missing_verdict = Some(Verdict::Affected);
     let selection = select(SelectInput {
+        source_edits: &cs,
         root: &root,
         cwd: &cwd,
         graph: &g,
@@ -2753,9 +2829,24 @@ pub(crate) fn product(input: ProductInput<'_>, out: &mut dyn Write) -> Result<Pr
         full_package: &[],
     })?;
     if format == AffectedFormat::Selection {
-        let doc = selection
+        let mut doc = selection
             .document
             .context("--format selection produced no document")?;
+        doc.graph_freshness = build_report
+            .as_ref()
+            .map(crate::selection::GraphFreshness::from_build_report);
+        #[cfg(feature = "rust")]
+        {
+            if !strict
+                && let Some(base) = git.as_ref()
+                && let Some(functions) =
+                    crate::rust_functions::refine(&root, &g, base, &changes, &cs, cargo, &doc)
+            {
+                doc.skip_exact = functions.skip;
+                doc.harness_names = functions.harness_names;
+                doc.functions = functions.selected;
+            }
+        }
         turborepo_trace_core::timing::mark("affected: output");
         return Ok(ProductOutput::Selection(Box::new(doc)));
     }

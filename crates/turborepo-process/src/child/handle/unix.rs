@@ -75,7 +75,7 @@ impl ChildHandle {
         let pty_controller_fd = controller.as_raw_fd();
         let PtyIo { stdin, output } = take_pty_io(controller.as_ref());
 
-        let stdin = if keep_stdin_open {
+        let stdin = if crate::child::should_expose_pty_stdin(keep_stdin_open) {
             stdin.map(ChildInput::Pty)
         } else {
             None

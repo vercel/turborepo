@@ -7,6 +7,8 @@ use crate::lock::{Document, Installation, SCHEMA_VERSION, Tool};
 
 #[path = "edge_tests.rs"]
 mod edge_tests;
+#[path = "property_tests.rs"]
+mod property_tests;
 
 pub(super) fn selection(declarations: DeclarationMap, version: &str) -> Lock {
     Lock::new(Document {

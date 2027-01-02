@@ -5,7 +5,7 @@ use turborepo_json_rewrite::set_path;
 use turborepo_types::APIClientOpts;
 
 use super::{Error, write_token};
-use crate::commands::ConfigCtx;
+use crate::{cli::prompt, commands::ConfigCtx};
 
 #[derive(Default, Debug, PartialEq)]
 struct ManualLoginOptions<'a> {
@@ -89,12 +89,12 @@ impl ManualLoginOptions<'_> {
             Some(TeamIdentifier::Id(id)) => TeamIdentifier::Id(id.to_string()),
             Some(TeamIdentifier::Slug(slug)) => TeamIdentifier::Slug(slug.to_string()),
             None => {
-                let ask_for_team_id = dialoguer::Select::new()
-                    .with_prompt("How do you want to specify your team?")
-                    .items(["id", "slug"])
-                    .default(0)
-                    .interact()?
-                    == 0;
+                let ask_for_team_id =
+                    prompt::select("How do you want to specify your team?", &["id", "slug"], 0)
+                        .map_err(|error| {
+                            turbopath::IoError::new("select_team_identifier", error)
+                        })?
+                        == 0;
                 if ask_for_team_id {
                     TeamIdentifier::Id(Self::ask("Team Id", false)?)
                 } else {
@@ -116,10 +116,11 @@ impl ManualLoginOptions<'_> {
 
     fn ask(prompt: &'static str, pass: bool) -> Result<String, Error> {
         Ok(if pass {
-            dialoguer::Password::new().with_prompt(prompt).interact()
+            prompt::password(prompt)
+                .map_err(|error| turbopath::IoError::new("read_password", error))?
         } else {
-            dialoguer::Input::new().with_prompt(prompt).interact_text()
-        }?)
+            prompt::input(prompt).map_err(|error| turbopath::IoError::new("read_input", error))?
+        })
     }
 }
 
@@ -266,5 +267,63 @@ mod test {
         .unwrap();
         let contents = root_turbo_json.read_existing_to_string().unwrap().unwrap();
         assert_snapshot!(contents, @r#"{"remoteCache": {"teamSlug":"slugworth","apiUrl":"http://example.com","enabled": true}}"#);
+    }
+
+    #[test]
+    fn test_write_remote_preserves_jsonc_comments_and_updates_existing_fields() {
+        let tmpdir = tempdir().unwrap();
+        let tmpdir_path = AbsoluteSystemPath::new(tmpdir.path().to_str().unwrap()).unwrap();
+        let root_turbo_jsonc = tmpdir_path.join_component("turbo.jsonc");
+        let before = "// root config comment\r\n{\r\n  /* task config */\r\n  \"tasks\": {\r\n    \"build\": {\r\n      \"outputs\": [\"dist/**\"],\r\n    },\r\n  },\r\n  \"remoteCache\": {\r\n    \"apiUrl\": \"https://old.example\",\r\n    \"teamId\": \"team_old\",\r\n    \"enabled\": true,\r\n  },\r\n}\r\n";
+        root_turbo_jsonc.create_with_contents(before).unwrap();
+
+        write_remote(
+            &root_turbo_jsonc,
+            "https://new.example",
+            TeamIdentifier::Id("team_new".into()),
+        )
+        .unwrap();
+
+        let after = root_turbo_jsonc.read_existing_to_string().unwrap().unwrap();
+        assert!(after.contains("// root config comment"), "{after}");
+        assert!(after.contains("/* task config */"), "{after}");
+        assert!(
+            !tmpdir_path.join_component("turbo.json").exists(),
+            "write_remote must update the selected turbo.jsonc rather than creating turbo.json"
+        );
+        let parsed = turborepo_turbo_json::RawRootTurboJson::parse(&after, "turbo.jsonc").unwrap();
+        let remote_cache = parsed.remote_cache.unwrap();
+        assert_eq!(
+            remote_cache.api_url.as_deref().map(String::as_str),
+            Some("https://new.example")
+        );
+        assert_eq!(
+            remote_cache.team_id.as_deref().map(String::as_str),
+            Some("team_new")
+        );
+        assert_eq!(remote_cache.enabled.as_deref().copied(), Some(true));
+        let tasks = parsed.tasks.unwrap();
+        assert!(tasks.contains_key(&turborepo_task_id::TaskName::from("build")));
+    }
+
+    #[test]
+    fn test_write_remote_leaves_malformed_file_unchanged_on_error() {
+        let tmpdir = tempdir().unwrap();
+        let tmpdir_path = AbsoluteSystemPath::new(tmpdir.path().to_str().unwrap()).unwrap();
+        let root_turbo_jsonc = tmpdir_path.join_component("turbo.jsonc");
+        let malformed = "{\n  // broken config\n  \"tasks\": [\n}";
+        root_turbo_jsonc.create_with_contents(malformed).unwrap();
+
+        let err = write_remote(
+            &root_turbo_jsonc,
+            "https://cache.example",
+            TeamIdentifier::Id("team_123".into()),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::JsonEdit(_)), "{err:?}");
+        assert_eq!(
+            root_turbo_jsonc.read_existing_to_string().unwrap().unwrap(),
+            malformed
+        );
     }
 }

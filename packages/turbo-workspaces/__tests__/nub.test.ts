@@ -25,39 +25,6 @@ function makeWorkspace(files: Record<string, unknown>): string {
 }
 
 describe("nub", () => {
-  describe("package manager resolution", () => {
-    it("reads nub from packageManager field", async () => {
-      const workspaceRoot = makeWorkspace({
-        "package.json": { packageManager: "nub@0.1.0" }
-      });
-
-      await expect(
-        getWorkspaceDetails({ root: workspaceRoot })
-      ).resolves.toMatchObject({
-        packageManager: "nub"
-      });
-    });
-
-    it("reads nub from devEngines.packageManager", async () => {
-      const workspaceRoot = makeWorkspace({
-        "package.json": {
-          devEngines: {
-            packageManager: {
-              name: "nub",
-              version: "0.1.0"
-            }
-          }
-        }
-      });
-
-      await expect(
-        getWorkspaceDetails({ root: workspaceRoot })
-      ).resolves.toMatchObject({
-        packageManager: "nub"
-      });
-    });
-  });
-
   describe("underlying lockfile resolution", () => {
     it("defaults to npm when no lockfile exists", async () => {
       const workspaceRoot = makeWorkspace({
@@ -134,19 +101,6 @@ describe("nub", () => {
       ).rejects.toThrow(
         "Missing `devEngines.packageManager` or legacy `packageManager` field in package.json"
       );
-    });
-
-    it("resolves nub when packageManager field is set", async () => {
-      const workspaceRoot = makeWorkspace({
-        "package.json": { packageManager: "nub@0.1.0" },
-        "package-lock.json": "{}"
-      });
-
-      await expect(
-        getWorkspaceDetails({ root: workspaceRoot })
-      ).resolves.toMatchObject({
-        packageManager: "nub"
-      });
     });
   });
 

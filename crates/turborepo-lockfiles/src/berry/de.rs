@@ -1,29 +1,23 @@
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
-
 use super::{BerryPackage, DependencyMeta, LockfileData, Metadata};
-
-#[path = "fast_parse.rs"]
-pub(crate) mod fast_parse;
 
 const METADATA_KEY: &str = "__metadata";
 
-#[derive(Debug, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Default)]
 pub(crate) struct Entry {
-    version: String,
-    language_name: Option<String>,
-    dependencies: Option<BTreeMap<String, String>>,
-    peer_dependencies: Option<BTreeMap<String, String>>,
-    dependencies_meta: Option<BTreeMap<String, DependencyMeta>>,
-    peer_dependencies_meta: Option<BTreeMap<String, DependencyMeta>>,
-    bin: Option<BTreeMap<String, String>>,
-    link_type: Option<String>,
-    resolution: Option<String>,
-    checksum: Option<String>,
-    conditions: Option<String>,
-    cache_key: Option<String>,
+    pub(crate) version: String,
+    pub(crate) language_name: Option<String>,
+    pub(crate) dependencies: Option<BTreeMap<String, String>>,
+    pub(crate) peer_dependencies: Option<BTreeMap<String, String>>,
+    pub(crate) dependencies_meta: Option<BTreeMap<String, DependencyMeta>>,
+    pub(crate) peer_dependencies_meta: Option<BTreeMap<String, DependencyMeta>>,
+    pub(crate) bin: Option<BTreeMap<String, String>>,
+    pub(crate) link_type: Option<String>,
+    pub(crate) resolution: Option<String>,
+    pub(crate) checksum: Option<String>,
+    pub(crate) conditions: Option<String>,
+    pub(crate) cache_key: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]

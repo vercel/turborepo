@@ -26,7 +26,13 @@ bench = false
 [features]
 default = ["go", "rust"]
 go = ["dep:turborepo-trace-lang-go", "turborepo-trace-frameworks/go"]
-rust = ["dep:turborepo-trace-lang-rust", "turborepo-trace-frameworks/rust"]
+rust = [
+  "dep:same-file",
+  "dep:turborepo-cargo",
+  "dep:turborepo-env",
+  "dep:turborepo-trace-lang-rust",
+  "turborepo-trace-frameworks/rust",
+]
 debug-knobs = ["turborepo-trace-core/debug-knobs"]
 lint-harness = ["dep:toml"]
 
@@ -43,6 +49,7 @@ oxc_semantic = { workspace = true }
 oxc_span = { workspace = true }
 oxc_transformer = { workspace = true }
 rayon = { workspace = true }
+same-file = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml_ng = { workspace = true }
@@ -54,9 +61,11 @@ tracing = { workspace = true }
 turbopath = { workspace = true }
 turborepo-blocking = { workspace = true }
 turborepo-cache = { workspace = true }
+turborepo-cargo = { workspace = true, optional = true }
 turborepo-ci = { workspace = true }
 turborepo-dirs = { workspace = true }
 turborepo-ecosystems = { workspace = true }
+turborepo-env = { workspace = true, optional = true }
 turborepo-lockfiles = { workspace = true }
 turborepo-microfrontends-config = { workspace = true }
 turborepo-repository = { workspace = true }

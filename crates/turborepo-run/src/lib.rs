@@ -1011,6 +1011,23 @@ fn query_boundary_diagnostic(
 }
 
 impl turborepo_query_api::QueryRun for TaskPlan {
+    fn test_trace_context(&self) -> Option<turborepo_query_api::TestTraceContext<'_>> {
+        let probe_env = match &self.managed_environment {
+            Some(tools) => tools.probe_env().ok()?,
+            None => Default::default(),
+        };
+        Some(turborepo_query_api::TestTraceContext {
+            config: &self.opts.repo_opts.root_turbo_json_path,
+            cache_dir: turbopath::AbsoluteSystemPathBuf::from_unknown(
+                self.repo_root(),
+                self.opts.cache_opts.cache_dir.clone(),
+            ),
+            probe_env,
+            cache_max_age: self.opts.cache_opts.cache_max_age,
+            cache_max_size: self.opts.cache_opts.cache_max_size,
+        })
+    }
+
     fn workspace(&self) -> &Workspace {
         &self.workspace
     }

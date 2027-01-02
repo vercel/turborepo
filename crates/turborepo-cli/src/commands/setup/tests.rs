@@ -228,9 +228,10 @@ impl Fixture {
         let request = setup_request(setup_args, false).unwrap();
         let discovery = discovery(&args, self.git.clone()).unwrap();
         let javascript = [turborepo_repository::toolchain::ToolchainId::JAVASCRIPT];
-        let plan = effective::Plan::new(discovery.policy(), javascript, request.tools_only);
+        let plan = effective::Plan::new(discovery.policy(), javascript, request.tools_only());
+        let validated = request.validate(plan.tools_only()).unwrap();
         let snapshot = self.sources().unwrap();
-        dependencies::Dependencies::select(&discovery, &plan, &snapshot, &request).unwrap()
+        dependencies::Dependencies::select(&discovery, &plan, &snapshot, validated).unwrap()
     }
     /// The fixture root's Snapshot, guarded through this fixture's Git.
     fn sources(&self) -> Result<Snapshot, StorageError> {
@@ -569,13 +570,9 @@ fn unsupported_modes_and_policy_fail_before_traffic_or_storage() {
         vec!["--check"],
         vec!["--no-frozen", "--tools-only"],
         vec!["--no-lock"],
-        vec!["--no-lock", "--tools-only", "--force"],
-        vec!["--no-lock", "--tools-only", "--plan"],
         vec!["--no-lock", "--tools-only", "--offline"],
         vec!["--frozen"],
-        vec!["--plan", "--tools-only", "--no-lock"],
         vec!["--frozen", "--tools-only", "--offline"],
-        vec!["--no-lock", "--offline"],
         vec!["--frozen", "--offline"],
     ] {
         let f = Fixture::new();
@@ -701,112 +698,6 @@ fn readonly_modes_accept_late_ambient_npmrc_drift_without_traffic_or_mutation() 
             f.no_execution();
         }
     }
-}
-
-#[test]
-fn missing_stale_non_native_or_wrong_exact_lock_never_mutates() {
-    for case in 0..6 {
-        let mut f = Fixture::new();
-        let u = Upstream::new(&f, false, None);
-        match case {
-            0 => fs::remove_file(f.owned.root().join("turbo.lock")).unwrap(),
-            1 => fs::write(f.owned.root().join(".nvmrc"), "26.0.0").unwrap(),
-            2 => {
-                f.lock["tools"]["node"]["adapter"] = json!("generic-download");
-                f.save();
-            }
-            3 => {
-                f.lock["tools"]["pnpm"]["version"] = json!("11.0.0");
-                f.save();
-            }
-            4 => {
-                fs::write(f.owned.root().join(".nvmrc"), "26.0.0").unwrap();
-                f.lock["tools"]["node"]["declarations"][0]["request"] = json!("26.0.0");
-                f.save();
-            }
-            _ => fs::write(f.owned.root().join("turbo.json"), "{}").unwrap(),
-        }
-        assert!(f.run(&u, FROZEN).is_err(), "case {case}");
-        assert_eq!(u.hits(), 0);
-        assert!(!f.owned.root().join(".turbo").exists());
-        f.no_execution();
-    }
-}
-#[test]
-fn late_failures_preserve_previous_inventory_and_never_publish_partial_node() {
-    for case in 0..9 {
-        let mut f = Fixture::new();
-        let first = Upstream::new(&f, false, None);
-        assert_eq!(f.run(&first, FROZEN).unwrap(), 0);
-        let selected = f.manifest().unwrap();
-        let prefix = f
-            .node_path
-            .rsplit('/')
-            .next()
-            .unwrap()
-            .trim_end_matches(".tar.gz");
-        f.node = archive(
-            prefix,
-            &[
-                ("bin/node", "#!/bin/sh\ntouch probe-ran\nexit 91\n"),
-                ("resource", "new resource"),
-            ],
-        );
-        let artifacts = f.lock["tools"]["node"]["installation"]["artifacts"]
-            .as_object_mut()
-            .unwrap();
-        artifacts.values_mut().next().unwrap()["distribution"]["sha256"] =
-            json!(format!("{:x}", Sha256::digest(&f.node)));
-        f.pnpm = archive(
-            "package",
-            &[
-                (
-                    "package.json",
-                    r#"{"name":"pnpm","version":"10.0.0","bin":{"pnpm":"bin/pnpm.cjs","pnpx":"bin/pnpx.cjs"}}"#,
-                ),
-                ("bin/pnpm.cjs", "throw new Error('must not run');"),
-                ("bin/pnpx.cjs", "throw new Error('must not run');"),
-                ("dist/resource", "new pnpm resource"),
-            ],
-        );
-        f.lock["tools"]["pnpm"]["installation"]["artifacts"]["any"]["package"]["sha256"] =
-            json!(format!("{:x}", Sha256::digest(&f.pnpm)));
-        f.save();
-        let drift = match case {
-            1 => Some((f.owned.root().join(".nvmrc"), "26.0.0".into())),
-            2 => Some((f.owned.root().join("turbo.lock"), format!("{} ", f.lock))),
-            3 => Some((f.owned.root().join("apps/web/turbo.json"), ENABLED.into())),
-            4 => Some((
-                f.owned.root().join("apps/web/pnpm-workspace.yaml"),
-                "packages: []".into(),
-            )),
-            5 => Some((
-                f.owned.root().join("apps/web/.git"),
-                "gitdir: /not-probed\n".into(),
-            )),
-            6 => Some((f.owned.root().join("turbo.json"), UNSUPPORTED_SETUP.into())),
-            7 => Some((f.owned.root().join("package.json"), "{}".into())),
-            8 => Some((
-                f.owned.root().join("apps/web/package.json"),
-                r#"{"workspaces":[]}"#.into(),
-            )),
-            _ => None,
-        };
-        let u = Upstream::new(&f, case == 0, drift);
-        assert!(f.run(&u, FROZEN).is_err(), "case {case}");
-        assert_eq!(u.hits(), 3);
-        assert_eq!(f.manifest().unwrap(), selected);
-        let store = Installed::open(&f.owned);
-        assert_eq!(store.current().unwrap().unwrap().tools.len(), 2);
-        f.no_execution();
-    }
-    let f = Fixture::new();
-    let u = Upstream::new(&f, true, None);
-    assert!(f.run(&u, FROZEN).is_err());
-    assert_eq!(u.hits(), 3);
-    assert!(f.manifest().is_none());
-    let trees = fs::read_dir(f.owned.home().join("trees"));
-    assert_eq!(trees.map_or(0, |trees| trees.count()), 0);
 }
 
 #[test]

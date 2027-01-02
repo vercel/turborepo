@@ -23,80 +23,80 @@ pub enum Error {
     NoCommand,
     #[error(transparent)]
     #[diagnostic(transparent)]
-    Setup(#[from] crate::commands::setup::Error),
+    Setup(Box<crate::commands::setup::Error>),
     #[error(transparent)]
     #[diagnostic(transparent)]
-    Exec(#[from] crate::commands::exec::Error),
+    Exec(Box<crate::commands::exec::Error>),
     #[error("Query server not available. The turbo query command requires the full turbo binary.")]
     QueryNotAvailable,
     #[error("{0}")]
-    Bin(#[from] bin::Error),
+    Bin(#[source] Box<bin::Error>),
     #[error(transparent)]
-    Boundaries(#[from] turborepo_boundaries::Error),
-    #[error(transparent)]
-    #[diagnostic(transparent)]
-    Trace(#[from] turborepo_trace::Error),
-    #[error(transparent)]
-    Path(#[from] turbopath::PathError),
+    Boundaries(Box<turborepo_boundaries::Error>),
     #[error(transparent)]
     #[diagnostic(transparent)]
-    Config(#[from] crate::config::Error),
+    Trace(Box<turborepo_trace::Error>),
     #[error(transparent)]
-    ChromeTracing(#[from] turborepo_tracing::Error),
-    #[error(transparent)]
-    #[diagnostic(transparent)]
-    BuildPackageGraph(#[from] package_graph::builder::Error),
-    #[error(transparent)]
-    Rewrite(#[from] RewriteError),
-    #[error(transparent)]
-    Auth(#[from] turborepo_auth::Error),
+    Path(Box<turbopath::PathError>),
     #[error(transparent)]
     #[diagnostic(transparent)]
-    Daemon(#[from] DaemonError),
+    Config(Box<crate::config::Error>),
     #[error(transparent)]
-    Docs(#[from] docs::Error),
-    #[error(transparent)]
-    Generate(#[from] generate::Error),
-    #[error(transparent)]
-    GetMfePort(#[from] get_mfe_port::Error),
+    ChromeTracing(Box<turborepo_tracing::Error>),
     #[error(transparent)]
     #[diagnostic(transparent)]
-    Ls(#[from] ls::Error),
+    BuildPackageGraph(Box<package_graph::builder::Error>),
     #[error(transparent)]
-    Login(#[from] login::Error),
+    Rewrite(Box<RewriteError>),
     #[error(transparent)]
-    Link(#[from] link::Error),
-    #[error(transparent)]
-    #[diagnostic(transparent)]
-    Prune(#[from] prune::Error),
+    Auth(Box<turborepo_auth::Error>),
     #[error(transparent)]
     #[diagnostic(transparent)]
-    PackageJson(#[from] turborepo_repository::package_json::Error),
+    Daemon(Box<DaemonError>),
+    #[error(transparent)]
+    Docs(Box<docs::Error>),
+    #[error(transparent)]
+    Generate(Box<generate::Error>),
+    #[error(transparent)]
+    GetMfePort(Box<get_mfe_port::Error>),
     #[error(transparent)]
     #[diagnostic(transparent)]
-    PackageManager(#[from] turborepo_repository::package_manager::Error),
+    Ls(Box<ls::Error>),
+    #[error(transparent)]
+    Login(Box<login::Error>),
+    #[error(transparent)]
+    Link(Box<link::Error>),
     #[error(transparent)]
     #[diagnostic(transparent)]
-    Run(#[from] run::Error),
+    Prune(Box<prune::Error>),
     #[error(transparent)]
     #[diagnostic(transparent)]
-    Query(#[from] turborepo_query_api::Error),
-    #[error(transparent)]
-    SerdeJson(#[from] serde_json::Error),
+    PackageJson(Box<turborepo_repository::package_json::Error>),
     #[error(transparent)]
     #[diagnostic(transparent)]
-    TurboJson(#[from] turborepo_turbo_json::Error),
+    PackageManager(Box<turborepo_repository::package_manager::Error>),
     #[error(transparent)]
     #[diagnostic(transparent)]
-    Watch(#[from] watch::Error),
+    Run(Box<run::Error>),
+    #[error(transparent)]
+    #[diagnostic(transparent)]
+    Query(Box<turborepo_query_api::Error>),
+    #[error(transparent)]
+    SerdeJson(Box<serde_json::Error>),
+    #[error(transparent)]
+    #[diagnostic(transparent)]
+    TurboJson(Box<turborepo_turbo_json::Error>),
+    #[error(transparent)]
+    #[diagnostic(transparent)]
+    Watch(Box<watch::Error>),
     #[error("Devtools error: {0}")]
     Devtools(Box<turborepo_devtools::ServerError>),
     #[error(transparent)]
-    Opts(#[from] turborepo_run::opts::Error),
+    Opts(Box<turborepo_run::opts::Error>),
     #[error(transparent)]
-    SignalListener(#[from] turborepo_signals::listeners::Error),
-    #[error(transparent)]
-    Dialoguer(#[from] dialoguer::Error),
+    SignalListener(Box<turborepo_signals::listeners::Error>),
+    #[error("Failed to read user input. {0}")]
+    UserInput(#[from] turbopath::IoError),
     #[error("Task picker failed: {0}")]
     Picker(#[source] std::io::Error),
     #[error("Failed to write query output: {source}")]
@@ -108,6 +108,47 @@ pub enum Error {
     #[error("Failed to build Tokio runtime: {0}")]
     Runtime(#[source] std::io::Error),
 }
+
+macro_rules! boxed_error_from {
+    ($variant:ident, $ty:ty) => {
+        impl From<$ty> for Error {
+            fn from(error: $ty) -> Self {
+                Self::$variant(Box::new(error))
+            }
+        }
+    };
+}
+
+boxed_error_from!(Setup, crate::commands::setup::Error);
+boxed_error_from!(Exec, crate::commands::exec::Error);
+boxed_error_from!(Bin, bin::Error);
+boxed_error_from!(Boundaries, turborepo_boundaries::Error);
+boxed_error_from!(Trace, turborepo_trace::Error);
+boxed_error_from!(Path, turbopath::PathError);
+boxed_error_from!(Config, crate::config::Error);
+boxed_error_from!(ChromeTracing, turborepo_tracing::Error);
+boxed_error_from!(BuildPackageGraph, package_graph::builder::Error);
+boxed_error_from!(Rewrite, RewriteError);
+boxed_error_from!(Auth, turborepo_auth::Error);
+boxed_error_from!(Daemon, DaemonError);
+boxed_error_from!(Docs, docs::Error);
+boxed_error_from!(Generate, generate::Error);
+boxed_error_from!(GetMfePort, get_mfe_port::Error);
+boxed_error_from!(Ls, ls::Error);
+boxed_error_from!(Login, login::Error);
+boxed_error_from!(Link, link::Error);
+boxed_error_from!(Prune, prune::Error);
+boxed_error_from!(PackageJson, turborepo_repository::package_json::Error);
+boxed_error_from!(PackageManager, turborepo_repository::package_manager::Error);
+boxed_error_from!(Run, run::Error);
+boxed_error_from!(Query, turborepo_query_api::Error);
+boxed_error_from!(SerdeJson, serde_json::Error);
+boxed_error_from!(TurboJson, turborepo_turbo_json::Error);
+boxed_error_from!(Watch, watch::Error);
+boxed_error_from!(Opts, turborepo_run::opts::Error);
+boxed_error_from!(SignalListener, turborepo_signals::listeners::Error);
+
+const _: () = assert!(std::mem::size_of::<Error>() <= 32);
 
 const MAX_CHARS_PER_TASK_LINE: usize = 100;
 
@@ -168,11 +209,13 @@ pub(crate) async fn potential_tasks(
     Ok(run.get_potential_tasks()?)
 }
 
-pub(crate) fn print_potential_tasks(
+pub(crate) fn format_potential_tasks(
     potential_tasks: std::collections::BTreeMap<String, Vec<String>>,
     color_config: turborepo_style::ColorConfig,
-) {
-    turborepo_stdio::stdoutln!("No tasks provided, here are some potential ones\n",);
+) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::from("No tasks provided, here are some potential ones\n\n");
 
     for (task, packages) in potential_tasks
         .into_iter()
@@ -202,8 +245,17 @@ pub(crate) fn print_potential_tasks(
 
         let packages = color!(color_config, GREY, "{}", packages_str);
 
-        turborepo_stdio::stdoutln!("  {task}\n    {packages}")
+        let _ = writeln!(out, "  {task}\n    {packages}");
     }
+
+    out
+}
+
+pub(crate) fn print_potential_tasks(
+    potential_tasks: std::collections::BTreeMap<String, Vec<String>>,
+    color_config: turborepo_style::ColorConfig,
+) {
+    turborepo_stdio::stdout!("{}", format_potential_tasks(potential_tasks, color_config));
 }
 
 #[cfg(test)]
@@ -231,7 +283,7 @@ mod tests {
         match cli_err {
             Error::GetMfePort(inner) => {
                 assert!(matches!(
-                    inner,
+                    inner.as_ref(),
                     get_mfe_port::Error::PortResolution(PortResolutionError::NoPackageJson)
                 ));
             }
@@ -239,10 +291,34 @@ mod tests {
         }
     }
     #[test]
+    fn test_bin_error_keeps_its_source_chain() {
+        let err: Error = bin::Error::NoCurrentExe {
+            operation: "print_current_exe",
+            source: std::io::Error::new(std::io::ErrorKind::NotFound, "gone"),
+        }
+        .into();
+        assert_eq!(
+            err.to_string(),
+            "Could not get path to `turbo` binary: gone"
+        );
+        let Some(source) = std::error::Error::source(&err) else {
+            panic!("bin error keeps its source");
+        };
+        assert_eq!(
+            source.to_string(),
+            "Could not get path to `turbo` binary: gone"
+        );
+        assert_eq!(
+            source.source().map(|cause| cause.to_string()),
+            Some("gone".to_string())
+        );
+    }
+
+    #[test]
     fn test_wrapped_diagnostics_are_forwarded() {
         use miette::{Diagnostic, NamedSource, SourceSpan};
 
-        let err = Error::Daemon(DaemonError::VersionMismatch("0.1.0".to_string()));
+        let err = Error::Daemon(Box::new(DaemonError::VersionMismatch("0.1.0".to_string())));
         assert_eq!(
             err.help().map(|help| help.to_string()),
             Some("try restarting the daemon with `turbo daemon restart`.".to_string())
@@ -251,7 +327,7 @@ mod tests {
         let parse_err =
             turborepo_repository::package_json::PackageJson::load_from_str("{", "package.json")
                 .unwrap_err();
-        let err = Error::PackageJson(parse_err);
+        let err = Error::PackageJson(Box::new(parse_err));
         assert_eq!(
             err.code().map(|code| code.to_string()),
             Some("package_json_parse_error".to_string())
@@ -266,7 +342,7 @@ mod tests {
             span: Some(SourceSpan::new(1.into(), 3)),
             text: NamedSource::new("package.json", "{\"packageManager\":\"bad\"}".to_string()),
         };
-        let err = Error::PackageManager(manager_err);
+        let err = Error::PackageManager(Box::new(manager_err));
         assert_eq!(
             err.code().map(|code| code.to_string()),
             Some("invalid_package_manager_field".to_string())
@@ -285,7 +361,7 @@ mod tests {
                 env_pipeline_delimiter: "_",
             },
         ));
-        let err = Error::TurboJson(turbo_err);
+        let err = Error::TurboJson(Box::new(turbo_err));
         assert_eq!(
             err.code().map(|code| code.to_string()),
             Some("invalid_env_prefix".to_string())
@@ -294,6 +370,211 @@ mod tests {
         assert!(
             err.labels()
                 .is_some_and(|mut labels| labels.next().is_some())
+        );
+    }
+
+    #[test]
+    fn format_potential_tasks_orders_truncates_and_escapes_terminal_controls() {
+        let color = turborepo_style::ColorConfig::new(true);
+        let many_packages: Vec<String> = (0..12)
+            .map(|idx| format!("pkg-{idx:02}-longname"))
+            .collect();
+        let potential = BTreeMap::from([
+            (
+                "z-small".to_owned(),
+                vec!["b-pkg".to_owned(), "a-pkg".to_owned()],
+            ),
+            ("a-big".to_owned(), many_packages),
+            (
+                "\u{1b}[2Kspoofed".to_owned(),
+                vec!["pkg-\u{1b}[31mred".to_owned()],
+            ),
+        ]);
+
+        let rendered = format_potential_tasks(potential, color);
+        assert!(rendered.starts_with("No tasks provided, here are some potential ones\n\n"));
+        let big_pos = rendered.find("  a-big\n").unwrap();
+        let small_pos = rendered.find("  z-small\n").unwrap();
+        let spoof_pos = rendered.find("  \\u{1b}[2Kspoofed\n").unwrap();
+        assert!(big_pos < small_pos && small_pos < spoof_pos, "{rendered}");
+        assert!(rendered.contains("    a-pkg, b-pkg\n"), "{rendered}");
+        assert!(rendered.contains(" and 6 more\n"), "{rendered}");
+        assert!(!rendered.contains('\u{1b}'), "raw escape in: {rendered:?}");
+        assert!(rendered.contains(r"pkg-\u{1b}[31mred"), "{rendered:?}");
+    }
+
+    fn test_run_ctx(dir: &std::path::Path, argv: &[&str]) -> RunCtx {
+        let repo_root = turbopath::AbsoluteSystemPathBuf::try_from(dir).unwrap();
+        let args =
+            crate::cli::Args::parse_args(argv.iter().map(std::ffi::OsString::from).collect())
+                .unwrap();
+        let env = crate::Env::default();
+        let mut resolved = None;
+        crate::cli::run_ctx(
+            &args,
+            repo_root,
+            "test",
+            turborepo_style::ColorConfig::new(true),
+            &env,
+            &mut resolved,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn discover_picker_tasks_tracks_hidden_root_tasks_excludes_unconfigured_scripts_and_skips_cache()
+     {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        std::fs::create_dir_all(dir.join("apps/my-app")).unwrap();
+        std::fs::create_dir_all(dir.join("packages/util")).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"root","private":true,"packageManager":"npm@10.5.0","workspaces":["apps/*","packages/*"],"scripts":{"lint":"echo root-lint"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("package-lock.json"),
+            r#"{"name":"root","lockfileVersion":3,"packages":{"":{"name":"root","workspaces":["apps/*","packages/*"]},"apps/my-app":{"name":"my-app","version":"1.0.0"},"packages/util":{"name":"util","version":"1.0.0"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("apps/my-app/package.json"),
+            r#"{"name":"my-app","version":"1.0.0","scripts":{"build":"echo build","lint":"echo lint","dev":"echo dev"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("packages/util/package.json"),
+            r#"{"name":"util","version":"1.0.0","scripts":{"lint":"echo lint"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("turbo.json"),
+            r#"{"tasks":{"build":{"outputs":[]},"lint":{},"//#lint":{}}}"#,
+        )
+        .unwrap();
+
+        let base = test_run_ctx(dir, &["turbo", "run"]);
+        let telemetry = CommandEventBuilder::new("run", turborepo_telemetry::Telemetry::default());
+        let discovered = discover_picker_tasks(&base, telemetry).await.unwrap();
+
+        assert!(!discovered.single_package);
+        assert!(discovered.root_tasks.contains("lint"));
+        assert_eq!(
+            discovered.tasks.get("lint"),
+            Some(&vec!["my-app".to_owned(), "util".to_owned()])
+        );
+        assert_eq!(
+            discovered.tasks.get("build"),
+            Some(&vec!["my-app".to_owned()])
+        );
+        assert!(
+            !discovered.tasks.contains_key("dev"),
+            "unconfigured scripts must be excluded from picker tasks: {:?}",
+            discovered.tasks
+        );
+        assert!(
+            discovered.potential_tasks.contains_key("dev"),
+            "potential_tasks should still report unconfigured scripts"
+        );
+        assert!(
+            !dir.join(".turbo/cache").exists(),
+            "task discovery must not open the cache"
+        );
+
+        let mut picker = crate::cli::picker::PickerState::new(
+            &discovered.tasks,
+            &discovered.root_tasks,
+            discovered.single_package,
+        );
+        for ch in "lint".chars() {
+            assert_eq!(
+                picker.handle_key(console::Key::Char(ch)),
+                crate::cli::picker::KeyOutcome::Continue
+            );
+        }
+        assert_eq!(
+            picker.handle_key(console::Key::Enter),
+            crate::cli::picker::KeyOutcome::Submit(vec![
+                "my-app#lint".to_owned(),
+                "util#lint".to_owned(),
+            ])
+        );
+        assert_eq!(
+            picker.handle_key(console::Key::Char(' ')),
+            crate::cli::picker::KeyOutcome::Continue
+        );
+        assert_eq!(
+            picker.handle_key(console::Key::Enter),
+            crate::cli::picker::KeyOutcome::Submit(vec![
+                "my-app#lint".to_owned(),
+                "util#lint".to_owned(),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_picker_tasks_uses_resolved_package_mode_in_cargo_workspace() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        std::fs::create_dir_all(dir.join("crates/lib-a/src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\nresolver = \
+             \"2\"\n\n[workspace.metadata]\nname = \"acme\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("Cargo.lock"), "version = 3\n").unwrap();
+        std::fs::write(
+            dir.join("crates/lib-a/Cargo.toml"),
+            "[package]\nname = \"lib-a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("crates/lib-a/src/lib.rs"), "").unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"root","private":true,"packageManager":"npm@10.5.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("package-lock.json"),
+            r#"{"name":"root","lockfileVersion":3,"packages":{"":{"name":"root"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("turbo.json"),
+            r#"{"futureFlags":{"experimentalCargoWorkspaces":true},"tasks":{"build":{"outputs":["dist/**"]}}}"#,
+        )
+        .unwrap();
+
+        let base = test_run_ctx(dir, &["turbo", "run", "--single-package"]);
+        let telemetry = CommandEventBuilder::new("run", turborepo_telemetry::Telemetry::default());
+        let discovered = discover_picker_tasks(&base, telemetry).await.unwrap();
+
+        assert!(
+            !discovered.single_package,
+            "cargo workspace should resolve multi-package mode even when --single-package is \
+             passed"
+        );
+        assert_eq!(
+            discovered.tasks.get("build"),
+            Some(&vec!["lib-a".to_owned()])
+        );
+
+        let mut picker = crate::cli::picker::PickerState::new(
+            &discovered.tasks,
+            &discovered.root_tasks,
+            discovered.single_package,
+        );
+        for ch in "lib-a#build".chars() {
+            assert_eq!(
+                picker.handle_key(console::Key::Char(ch)),
+                crate::cli::picker::KeyOutcome::Continue
+            );
+        }
+        assert_eq!(
+            picker.handle_key(console::Key::Enter),
+            crate::cli::picker::KeyOutcome::Submit(vec!["lib-a#build".to_owned()])
         );
     }
 }

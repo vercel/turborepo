@@ -1,5 +1,7 @@
 mod edit;
 mod format;
+#[cfg(test)]
+mod preservation_tests;
 
 pub use edit::{Edit, EditError, PathSegment, apply_edits};
 use jsonc_parser::{errors::ParseError, parse_to_ast};
@@ -325,7 +327,7 @@ fn find_all_paths<'a>(
 mod test {
     use pretty_assertions::assert_str_eq;
 
-    use crate::{set_path, unset_path};
+    use crate::{RewriteError, set_path, unset_path};
 
     macro_rules! set_tests {
         ($($name:ident: $value:expr,)*) => {
@@ -418,5 +420,84 @@ mod test {
             &[],
             None
         ),
+    }
+
+    #[test]
+    fn unset_path_respects_case_sensitivity() {
+        let doc = r#"{ "apiurl": "https://cache.example", "teamId": "t1", "TEAMID": "t2" }"#;
+
+        let sensitive = unset_path(doc, &["teamId"], true).unwrap().unwrap();
+        let jsonc_parser::JsonValue::Object(sensitive_obj) =
+            jsonc_parser::parse_to_value(&sensitive, &Default::default())
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("expected root object: {sensitive}");
+        };
+        assert_eq!(
+            sensitive_obj.get("apiurl"),
+            Some(&jsonc_parser::JsonValue::String(
+                "https://cache.example".into()
+            ))
+        );
+        assert!(sensitive_obj.get("teamId").is_none());
+        assert_eq!(
+            sensitive_obj.get("TEAMID"),
+            Some(&jsonc_parser::JsonValue::String("t2".into()))
+        );
+
+        let insensitive = unset_path(doc, &["teamid"], false).unwrap().unwrap();
+        let jsonc_parser::JsonValue::Object(insensitive_obj) =
+            jsonc_parser::parse_to_value(&insensitive, &Default::default())
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("expected root object: {insensitive}");
+        };
+        assert_eq!(
+            insensitive_obj.get("apiurl"),
+            Some(&jsonc_parser::JsonValue::String(
+                "https://cache.example".into()
+            ))
+        );
+        assert!(insensitive_obj.get("teamId").is_none());
+        assert!(insensitive_obj.get("TEAMID").is_none());
+    }
+
+    #[test]
+    fn set_and_unset_path_reject_malformed_or_empty_documents() {
+        for empty in ["", "   ", "// only a comment", "/* only a comment */"] {
+            assert!(
+                matches!(
+                    set_path(empty, &["teamId"], "\"t1\""),
+                    Err(RewriteError::NoRoot)
+                ),
+                "expected NoRoot for set_path({empty:?})"
+            );
+            assert!(
+                matches!(
+                    unset_path(empty, &["teamId"], false),
+                    Err(RewriteError::NoRoot)
+                ),
+                "expected NoRoot for unset_path({empty:?})"
+            );
+        }
+
+        for broken in ["{", "{ \"teamId\": ", "{ \"tasks\": [ }", "{\"a\" 1}"] {
+            assert!(
+                matches!(
+                    set_path(broken, &["teamId"], "\"t1\""),
+                    Err(RewriteError::ParseError(_))
+                ),
+                "expected ParseError for set_path({broken:?})"
+            );
+            assert!(
+                matches!(
+                    unset_path(broken, &["teamId"], false),
+                    Err(RewriteError::ParseError(_))
+                ),
+                "expected ParseError for unset_path({broken:?})"
+            );
+        }
     }
 }

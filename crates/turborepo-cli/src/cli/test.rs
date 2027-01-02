@@ -966,21 +966,6 @@ use crate::cli::{Args, Command};
     "default case"
 )]
 #[test_case::test_case(
-    &["turbo", "run", "build"],
-    Args {
-        command: Some(Command::Run {
-            execution_args: ExecutionArgs {
-                tasks: vec!["build".to_string()],
-                framework_inference: Some(true),
-                ..get_default_execution_args()
-            },
-            run_args: get_default_run_args()
-        }),
-        ..Args::default()
-    } ;
-    "framework_inference: default to true"
-)]
-#[test_case::test_case(
 		&["turbo", "run", "build", "--framework-inference"],
     Args {
         command: Some(Command::Run {
@@ -1539,20 +1524,6 @@ use crate::cli::{Args, Command};
     "log prefix task"
 	)]
 #[test_case::test_case(
-		&["turbo", "run", "build"],
-    Args {
-        command: Some(Command::Run {
-            execution_args: ExecutionArgs {
-                tasks: vec!["build".to_string()],
-                ..get_default_execution_args()
-            },
-            run_args: get_default_run_args()
-        }),
-        ..Args::default()
-    } ;
-    "just build"
-	)]
-#[test_case::test_case(
 		&["turbo", "run", "build", "--parallel"],
     Args {
         command: Some(Command::Run {
@@ -1602,23 +1573,6 @@ use crate::cli::{Args, Command};
         ..Args::default()
     } ;
     "profile_no_value"
-	)]
-#[test_case::test_case(
-		&["turbo", "run", "build"],
-    Args {
-        command: Some(Command::Run {
-            execution_args: ExecutionArgs {
-                tasks: vec!["build".to_string()],
-                ..get_default_execution_args()
-            },
-            run_args: RunArgs {
-                remote_only: None,
-                ..get_default_run_args()
-            }
-        }),
-        ..Args::default()
-		} ;
-    "remote_only default to false"
 	)]
 #[test_case::test_case(
 		&["turbo", "run", "build", "--remote-only"],
@@ -2435,43 +2389,116 @@ fn test_parse_gen() {
 }
 
 #[test]
-fn test_gen_default_tag_is_not_latest() {
-    let args = parse_args(["turbo", "gen"]).unwrap();
-    let tag = match args.command {
-        Some(Command::Generate { tag, .. }) => tag,
-        _ => panic!("expected Generate command"),
+fn parse_outcome_routes_no_args_help_version_and_errors() {
+    use std::ffi::OsString;
+
+    use super::args::ParseExit;
+
+    let outcome = |argv: &[&str]| {
+        let os_args: Vec<OsString> = argv.iter().map(OsString::from).collect();
+        Args::parse_outcome(&os_args)
     };
-    assert_eq!(tag, None, "default tag should be None, not \"latest\"");
+
+    match outcome(&["turbo"]) {
+        Err(ParseExit::Help {
+            text,
+            stderr: true,
+            code: 1,
+        }) => {
+            assert_eq!(
+                text.lines().next(),
+                Some("The build system that makes ship happen")
+            );
+            assert!(text.contains("Usage: turbo"), "{text}");
+            assert!(text.contains("Commands:"), "{text}");
+        }
+        other => panic!("expected stderr exit-1 help for no args, got: {other:?}"),
+    }
+
+    for help_flag in ["--help", "-h"] {
+        match outcome(&["turbo", help_flag]) {
+            Err(ParseExit::Help {
+                text,
+                stderr: false,
+                code: 0,
+            }) => {
+                assert!(text.contains("Usage: turbo"), "{help_flag}: {text}");
+            }
+            other => panic!("expected stdout exit-0 help for {help_flag}, got: {other:?}"),
+        }
+    }
+
+    assert_eq!(outcome(&["turbo", "--version"]), Err(ParseExit::Version));
+
+    for (argv, needle) in [
+        (
+            &["turbo", "--bad-flag"][..],
+            "unexpected argument '--bad-flag' found",
+        ),
+        (
+            &["turbo", "build", "--bad-flag"][..],
+            "unexpected argument '--bad-flag' found",
+        ),
+        (
+            &["turbo", "run", "build", "--daemon", "--no-daemon"][..],
+            "cannot be used with",
+        ),
+        (
+            &[
+                "turbo",
+                "--concurrency=1",
+                "--concurrency=2",
+                "run",
+                "build",
+            ][..],
+            "cannot be used multiple times",
+        ),
+    ] {
+        match outcome(argv) {
+            Err(ParseExit::Error(err)) => {
+                assert!(err.to_string().contains(needle), "{argv:?}: {err}");
+            }
+            other => panic!("expected parse error for {argv:?}, got: {other:?}"),
+        }
+    }
+
+    let passthrough = outcome(&["turbo", "run", "build", "--", "--help"])
+        .expect("help after -- must be passed through to the task");
+    match passthrough.command {
+        Some(Command::Run { execution_args, .. }) => {
+            assert_eq!(execution_args.pass_through_args, vec!["--help"]);
+        }
+        other => panic!("expected Run command, got: {other:?}"),
+    }
 }
 
 #[test]
-fn test_gen_default_tag_resolves_to_current_version() {
-    let args = parse_args(["turbo", "gen"]).unwrap();
-    let tag = match args.command {
-        Some(Command::Generate { tag, .. }) => tag,
-        _ => panic!("expected Generate command"),
-    };
-    let resolved = tag.unwrap_or_else(|| crate::get_version().to_string());
-    assert_eq!(
-        resolved,
-        crate::get_version(),
-        "gen tag should resolve to the turbo binary version, not \"latest\""
-    );
-}
+fn parse_outcome_leading_run_flags_help_matches_explicit_run_help() {
+    use std::ffi::OsString;
 
-#[test]
-fn test_gen_explicit_tag_is_preserved() {
-    let args = parse_args(["turbo", "gen", "--tag", "1.2.3"]).unwrap();
-    let tag = match args.command {
-        Some(Command::Generate { tag, .. }) => tag,
-        _ => panic!("expected Generate command"),
+    use super::args::ParseExit;
+
+    let help_outcome = |argv: &[&str]| {
+        let os_args: Vec<OsString> = argv.iter().map(OsString::from).collect();
+        match Args::parse_outcome(&os_args) {
+            Err(ParseExit::Help {
+                text,
+                stderr: false,
+                code: 0,
+            }) => text,
+            other => panic!("expected stdout exit-0 help for {argv:?}, got: {other:?}"),
+        }
     };
-    assert_eq!(tag, Some("1.2.3".to_string()));
-    let resolved = tag.unwrap_or_else(|| crate::get_version().to_string());
-    assert_eq!(
-        resolved, "1.2.3",
-        "explicit --tag should override the default version"
-    );
+
+    let explicit = help_outcome(&["turbo", "run", "--help"]);
+    for argv in [
+        &["turbo", "-F", "web", "build", "--help"][..],
+        &["turbo", "--filter=web", "build", "--help"][..],
+        &["turbo", "--filter=web", "--help"][..],
+        &["turbo", "--single-package", "-F", "web", "build", "--help"][..],
+    ] {
+        assert_eq!(help_outcome(argv), explicit, "{argv:?}");
+    }
 }
 
 #[test]

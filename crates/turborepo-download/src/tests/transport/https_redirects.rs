@@ -9,12 +9,16 @@ fn hop(location: &str) -> String {
     )
 }
 
-async fn client(source: &Local) -> Result<DownloadClient, Box<dyn StdError>> {
-    let approved = ApprovedOrigin::https(&source.https_origin())?;
-    Ok(
-        DownloadClient::with_http_builder(custom_root_builder()?, [approved])?
-            .with_https_redirects(),
-    )
+fn client(source: &Local) -> Result<DownloadClient, Error> {
+    Ok(source.https_client()?.with_https_redirects())
+}
+
+fn assert_clean_redirect_request(request: &str) {
+    let request = request.to_ascii_lowercase();
+    assert!(request.starts_with("get /cdn/artifact "), "{request}");
+    for header in ["cookie", "authorization", "referer"] {
+        assert!(!request.contains(&format!("\r\n{header}:")), "{request}");
+    }
 }
 
 #[tokio::test]
@@ -22,7 +26,7 @@ async fn verified_downloads_follow_https_redirects_to_unapproved_origins() -> Te
     let target = Local::listen(Some(SERVER), None, OK).await?;
     let location = format!("{}/cdn/artifact", target.https_origin());
     let source = Local::listen(Some(SERVER), None, &hop(&location)).await?;
-    let client = client(&source).await?;
+    let client = client(&source)?;
     let url = format!("{}/release/artifact", source.https_origin());
     let digest = || ExpectedSha256::from_hex(ABC_SHA256);
     assert_eq!(
@@ -47,11 +51,7 @@ async fn verified_downloads_follow_https_redirects_to_unapproved_origins() -> Te
     let requests = target.requests()?;
     assert_eq!(requests.len(), 2);
     for request in requests {
-        let request = request.to_ascii_lowercase();
-        assert!(request.starts_with("get /cdn/artifact "), "{request}");
-        for header in ["cookie", "authorization", "referer"] {
-            assert!(!request.contains(&format!("\r\n{header}:")), "{request}");
-        }
+        assert_clean_redirect_request(&request);
     }
     Ok(())
 }
@@ -60,6 +60,7 @@ async fn verified_downloads_follow_https_redirects_to_unapproved_origins() -> Te
 async fn https_redirects_never_downgrade_or_carry_credentials() -> TestResult {
     let plain = Local::listen(None, None, OK).await?;
     let port = plain.addr.port();
+    let digest = ExpectedSha256::from_hex(ABC_SHA256)?;
     for location in [
         format!("{}/artifact", plain.http_origin()),
         format!("http://localhost:{port}/artifact"),
@@ -67,17 +68,21 @@ async fn https_redirects_never_downgrade_or_carry_credentials() -> TestResult {
     ] {
         let source = Local::listen(Some(SERVER), None, &hop(&location)).await?;
         let url = format!("{}/artifact", source.https_origin());
-        let digest = ExpectedSha256::from_hex(ABC_SHA256)?;
+        let client = client(&source)?;
         assert_eq!(
-            client(&source)
-                .await?
+            client
                 .download_verified(&url, digest, limits(3)?)
                 .await
                 .err(),
             Some(Error::RedirectRejected),
-            "{location}"
+            "verified: {location}"
         );
-        assert_eq!(source.requests()?.len(), 1);
+        assert_eq!(
+            client.download_unpinned(&url, limits(3)?).await.err(),
+            Some(Error::RedirectRejected),
+            "unpinned: {location}"
+        );
+        assert_eq!(source.requests()?.len(), 2);
     }
     assert!(plain.requests()?.is_empty());
     Ok(())
@@ -88,18 +93,14 @@ async fn unpinned_downloads_follow_https_redirects_for_the_caller_to_pin() -> Te
     let target = Local::listen(Some(SERVER), None, OK).await?;
     let location = format!("{}/cdn/artifact", target.https_origin());
     let source = Local::listen(Some(SERVER), None, &hop(&location)).await?;
-    let client = client(&source).await?;
+    let client = client(&source)?;
     let url = format!("{}/release/artifact", source.https_origin());
     let (artifact, sha256) = client.download_unpinned(&url, limits(3)?).await?.pin();
     assert_eq!(artifact.as_bytes(), b"abc");
     assert_eq!(sha256, ABC_SHA256);
     let requests = target.requests()?;
     assert_eq!(requests.len(), 1);
-    let request = requests[0].to_ascii_lowercase();
-    assert!(request.starts_with("get /cdn/artifact "), "{request}");
-    for header in ["cookie", "authorization", "referer"] {
-        assert!(!request.contains(&format!("\r\n{header}:")), "{request}");
-    }
+    assert_clean_redirect_request(&requests[0]);
     assert_eq!(
         client.read_metadata(&url, limits(3)?).await,
         Err(Error::RedirectRejected)
@@ -108,8 +109,7 @@ async fn unpinned_downloads_follow_https_redirects_for_the_caller_to_pin() -> Te
         client.download_unpinned(&location, limits(3)?).await.err(),
         Some(Error::UnapprovedOrigin)
     );
-    let approved = ApprovedOrigin::https(&source.https_origin())?;
-    let strict = DownloadClient::with_http_builder(custom_root_builder()?, [approved])?;
+    let strict = source.https_client()?;
     assert_eq!(
         strict.download_unpinned(&url, limits(3)?).await.err(),
         Some(Error::RedirectRejected)
@@ -118,29 +118,7 @@ async fn unpinned_downloads_follow_https_redirects_for_the_caller_to_pin() -> Te
 }
 
 #[tokio::test]
-async fn unpinned_downloads_refuse_downgrades_credentials_and_long_chains() -> TestResult {
-    let plain = Local::listen(None, None, OK).await?;
-    let port = plain.addr.port();
-    for location in [
-        format!("{}/artifact", plain.http_origin()),
-        format!("http://localhost:{port}/artifact"),
-        format!("https://user:secret@localhost:{port}/artifact"),
-    ] {
-        let source = Local::listen(Some(SERVER), None, &hop(&location)).await?;
-        let url = format!("{}/artifact", source.https_origin());
-        assert_eq!(
-            client(&source)
-                .await?
-                .download_unpinned(&url, limits(3)?)
-                .await
-                .err(),
-            Some(Error::RedirectRejected),
-            "{location}"
-        );
-        assert_eq!(source.requests()?.len(), 1);
-    }
-    assert!(plain.requests()?.is_empty());
-
+async fn unpinned_downloads_enforce_the_https_redirect_hop_limit() -> TestResult {
     let target = Local::listen(Some(SERVER), None, OK).await?;
     let mut chain = vec![target];
     for _ in 0..4 {
@@ -151,7 +129,7 @@ async fn unpinned_downloads_refuse_downgrades_credentials_and_long_chains() -> T
         let source = &chain[hops];
         async move {
             let url = format!("{}/artifact", source.https_origin());
-            let client = client(source).await?;
+            let client = client(source)?;
             Ok::<_, Box<dyn StdError>>(client.download_unpinned(&url, limits(3)?).await)
         }
     };
@@ -171,8 +149,7 @@ async fn a_missing_unpinned_artifact_is_a_distinct_status() -> TestResult {
     let source = Local::listen(Some(SERVER), None, missing).await?;
     let url = format!("{}/artifact", source.https_origin());
     assert_eq!(
-        client(&source)
-            .await?
+        client(&source)?
             .download_unpinned(&url, limits(3)?)
             .await
             .err(),
