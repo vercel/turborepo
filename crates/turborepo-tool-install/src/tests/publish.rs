@@ -539,3 +539,18 @@ fn atomic_visibility_and_idempotent_retry_over_unsealed_target() {
     assert_eq!(staged_count.get(), 1);
     assert_eq!(store::entry_identity(&target), Some(converged_id));
 }
+
+#[test]
+fn publish_lock_leaves_store_root_and_tmp_clean() {
+    let f = fixture();
+    let repo = repo();
+    ensure(&f.store, repo.path(), &[tool("node")], &Cell::new(0));
+
+    let mut entries: Vec<_> = fs::read_dir(f.store.root())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, ["cargo", "envs", "repos", "tmp", "trees"]);
+    assert_eq!(count(&f.store, "tmp"), 0);
+}

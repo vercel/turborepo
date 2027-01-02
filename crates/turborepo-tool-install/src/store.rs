@@ -1044,111 +1044,224 @@ pub(crate) fn decide_publish_outcome(rename: RenameOutcome, target_valid: bool) 
 /// Exclusive store publish lock serializing target identity verification,
 /// optional retirement of an observed entry, and atomic rename across
 /// concurrent publishers in the same process or separate processes.
-pub(crate) struct PublishLock(fs::File);
+///
+/// Locks the existing `tmp` directory rather than creating a sidecar file so
+/// store directory listings and `tmp/` emptiness invariants stay clean.
+pub(crate) use publish_lock::PublishLock;
 
-#[cfg(unix)]
-fn open_publish_lock(path: &Path) -> Result<fs::File, Error> {
-    use std::os::unix::fs::MetadataExt;
+#[cfg(not(windows))]
+mod publish_lock {
+    use std::{fs, io, path::Path};
 
-    use rustix::fs::{CWD, Mode, OFlags, openat};
-    let fd = openat(
-        CWD,
-        path,
-        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::RUSR | Mode::WUSR,
-    )
-    .map_err(|source| {
-        if matches!(source, rustix::io::Errno::LOOP | rustix::io::Errno::ISDIR) {
-            Error::UnsafePath
-        } else {
-            Error::Io {
-                operation: "publish_lock",
-                source: io::Error::from(source),
+    use crate::Error;
+
+    pub(crate) struct PublishLock(fs::File);
+
+    #[cfg(unix)]
+    fn open_publish_lock(tmp: &Path) -> Result<fs::File, Error> {
+        use std::os::unix::fs::MetadataExt;
+
+        use rustix::fs::{CWD, Mode, OFlags, openat};
+        let fd = openat(
+            CWD,
+            tmp,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|source| {
+            if matches!(source, rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) {
+                Error::UnsafePath
+            } else {
+                Error::Io {
+                    operation: "publish_lock",
+                    source: io::Error::from(source),
+                }
             }
-        }
-    })?;
-    let file = fs::File::from(fd);
-    let metadata = file.metadata().map_err(|source| Error::Io {
-        operation: "publish_lock",
-        source,
-    })?;
-    if !metadata.is_file() || !crate::private_to_user(metadata.mode(), metadata.uid()) {
-        return Err(Error::UnsafePath);
-    }
-    Ok(file)
-}
-
-#[cfg(windows)]
-fn open_publish_lock(path: &Path) -> Result<fs::File, Error> {
-    use std::os::windows::fs::OpenOptionsExt;
-    const DIRECTORY: u32 = 0x10;
-    const REPARSE_POINT: u32 = 0x400;
-    // FILE_FLAG_OPEN_REPARSE_POINT avoids following symlinks or junctions.
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .custom_flags(0x0020_0000)
-        .open(path)
-        .map_err(|source| Error::Io {
+        })?;
+        let file = fs::File::from(fd);
+        let metadata = file.metadata().map_err(|source| Error::Io {
             operation: "publish_lock",
             source,
         })?;
-    let attributes = crate::dacl::information(&file)
-        .map_err(|source| Error::Io {
-            operation: "publish_lock",
-            source,
-        })?
-        .dwFileAttributes;
-    if attributes & (DIRECTORY | REPARSE_POINT) != 0 {
-        return Err(Error::UnsafePath);
+        if !metadata.is_dir() || !crate::private_to_user(metadata.mode(), metadata.uid()) {
+            return Err(Error::UnsafePath);
+        }
+        Ok(file)
     }
-    crate::store_object(&file)?;
-    Ok(file)
-}
 
-#[cfg(not(any(unix, windows)))]
-fn open_publish_lock(path: &Path) -> Result<fs::File, Error> {
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .open(path)
-        .map_err(|source| Error::Io {
+    #[cfg(not(unix))]
+    fn open_publish_lock(tmp: &Path) -> Result<fs::File, Error> {
+        fs::File::open(tmp).map_err(|source| Error::Io {
             operation: "publish_lock",
             source,
         })
-}
-
-impl PublishLock {
-    pub(crate) fn acquire(tmp: &Path) -> Result<Self, Error> {
-        let path = tmp.parent().ok_or(Error::UnsafePath)?.join(".publish-lock");
-        let file = open_publish_lock(&path)?;
-        file.lock().map_err(|source| Error::Io {
-            operation: "publish_lock",
-            source,
-        })?;
-        Ok(Self(file))
     }
 
-    #[cfg(test)]
-    pub(crate) fn try_acquire(tmp: &Path) -> Result<Option<Self>, Error> {
-        let path = tmp.parent().ok_or(Error::UnsafePath)?.join(".publish-lock");
-        let file = open_publish_lock(&path)?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(Self(file))),
-            Err(fs::TryLockError::WouldBlock) => Ok(None),
-            Err(fs::TryLockError::Error(source)) => Err(Error::Io {
+    impl PublishLock {
+        pub(crate) fn acquire(tmp: &Path) -> Result<Self, Error> {
+            let file = open_publish_lock(tmp)?;
+            file.lock().map_err(|source| Error::Io {
                 operation: "publish_lock",
                 source,
-            }),
+            })?;
+            Ok(Self(file))
+        }
+
+        #[cfg(test)]
+        pub(crate) fn try_acquire(tmp: &Path) -> Result<Option<Self>, Error> {
+            let file = open_publish_lock(tmp)?;
+            match file.try_lock() {
+                Ok(()) => Ok(Some(Self(file))),
+                Err(fs::TryLockError::WouldBlock) => Ok(None),
+                Err(fs::TryLockError::Error(source)) => Err(Error::Io {
+                    operation: "publish_lock",
+                    source,
+                }),
+            }
+        }
+    }
+
+    impl Drop for PublishLock {
+        fn drop(&mut self) {
+            let _ = self.0.unlock();
         }
     }
 }
 
-impl Drop for PublishLock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
+#[cfg(windows)]
+mod publish_lock {
+    use std::{
+        fs, io,
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        path::Path,
+        ptr::null,
+    };
+
+    use windows_sys::Win32::{
+        Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0},
+        System::Threading::{CreateMutexW, INFINITE, ReleaseMutex, WaitForSingleObject},
+    };
+
+    use crate::Error;
+
+    pub(crate) struct PublishLock {
+        handle: OwnedHandle,
+        _dir: fs::File,
+    }
+
+    fn open_mutex(tmp: &Path) -> Result<(OwnedHandle, fs::File), Error> {
+        let dir = match crate::dacl::open(tmp, true) {
+            Ok(file) => {
+                crate::store_object(&file)?;
+                file
+            }
+            Err(source) if source.kind() == io::ErrorKind::NotFound => {
+                return Err(Error::Io {
+                    operation: "publish_lock",
+                    source,
+                });
+            }
+            Err(_) => return Err(Error::UnsafePath),
+        };
+        let info = crate::dacl::information(&dir).map_err(|source| Error::Io {
+            operation: "publish_lock",
+            source,
+        })?;
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        let name: Vec<u16> = format!(
+            "Local\\turborepo-tool-install-publish-{:08x}-{:016x}\0",
+            info.dwVolumeSerialNumber, index
+        )
+        .encode_utf16()
+        .collect();
+        // SAFETY: `name` is NUL-terminated UTF-16 and lives across the call.
+        let handle = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
+        if handle.is_null() {
+            return Err(Error::Io {
+                operation: "publish_lock",
+                source: io::Error::last_os_error(),
+            });
+        }
+        // SAFETY: `handle` is a non-null mutex handle owned by this function.
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        Ok((handle, dir))
+    }
+
+    impl PublishLock {
+        pub(crate) fn acquire(tmp: &Path) -> Result<Self, Error> {
+            let (handle, dir) = open_mutex(tmp)?;
+            // SAFETY: `handle` is a valid mutex handle.
+            let status = unsafe { WaitForSingleObject(handle.as_raw_handle(), INFINITE) };
+            match status {
+                WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Self { handle, _dir: dir }),
+                _ => Err(Error::Io {
+                    operation: "publish_lock",
+                    source: io::Error::last_os_error(),
+                }),
+            }
+        }
+
+        #[cfg(test)]
+        pub(crate) fn try_acquire(tmp: &Path) -> Result<Option<Self>, Error> {
+            use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+
+            let (handle, dir) = open_mutex(tmp)?;
+            // SAFETY: `handle` is a valid mutex handle.
+            let status = unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) };
+            match status {
+                WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Some(Self { handle, _dir: dir })),
+                WAIT_TIMEOUT => Ok(None),
+                _ => Err(Error::Io {
+                    operation: "publish_lock",
+                    source: io::Error::last_os_error(),
+                }),
+            }
+        }
+    }
+
+    impl Drop for PublishLock {
+        fn drop(&mut self) {
+            // SAFETY: `handle` is a valid mutex handle acquired by this guard.
+            unsafe {
+                ReleaseMutex(self.handle.as_raw_handle());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod publish_lock_tests {
+    use super::*;
+
+    #[test]
+    fn publish_lock_leaves_no_files_and_excludes_concurrent_threads() {
+        let store_dir = tempfile::tempdir().unwrap();
+        let root = store_dir.path().join("store");
+        let outside = tempfile::tempdir().unwrap();
+        let store = crate::UserStore::at(&root, outside.path()).unwrap();
+        let _setup = store
+            .begin_setup(outside.path(), crate::Reuse::Sealed)
+            .unwrap();
+        let tmp = store.tmp();
+
+        let held = PublishLock::acquire(&tmp).unwrap();
+        let blocked = std::thread::scope(|scope| {
+            scope
+                .spawn(|| PublishLock::try_acquire(&tmp).unwrap().is_none())
+                .join()
+                .unwrap()
+        });
+        assert!(blocked);
+        drop(held);
+        assert!(PublishLock::try_acquire(&tmp).unwrap().is_some());
+
+        let mut entries: Vec<_> = fs::read_dir(store.root())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, ["cargo", "envs", "repos", "tmp", "trees"]);
+        assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
     }
 }
 
