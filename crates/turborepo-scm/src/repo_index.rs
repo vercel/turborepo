@@ -718,11 +718,23 @@ impl RepoGitIndex {
     }
 
     pub(crate) fn has_tracked_symlink_for_prefix(&self, prefix: &str) -> bool {
+        // `wax` matches case-insensitively on Windows, so a differently cased
+        // prefix can still walk through a tracked symlink.
+        self.has_tracked_symlink_for_prefix_with(prefix, cfg!(windows))
+    }
+
+    fn has_tracked_symlink_for_prefix_with(&self, prefix: &str, ignore_case: bool) -> bool {
         if self.tracked_symlinks.is_empty() {
             return false;
         }
         if prefix.is_empty() {
             return true;
+        }
+        if ignore_case {
+            return self
+                .tracked_symlinks
+                .iter()
+                .any(|link| may_overlap_ignoring_case(link.as_str(), prefix));
         }
         let mut current = prefix;
         loop {
@@ -1289,6 +1301,16 @@ fn cmp_prefix_slash(path: &str, prefix: &str) -> std::cmp::Ordering {
     }
 }
 
+/// Whether `link` may be `prefix`, one of its ancestors, or one of its
+/// descendants when names compare case-insensitively. `wax` folds Unicode
+/// case, which can equate non-ASCII and ASCII letters, so a non-ASCII
+/// component on the shared part of the paths counts as a match.
+fn may_overlap_ignoring_case(link: &str, prefix: &str) -> bool {
+    link.split('/')
+        .zip(prefix.split('/'))
+        .all(|(a, b)| !a.is_ascii() || !b.is_ascii() || a.eq_ignore_ascii_case(b))
+}
+
 fn has_prefix_slash(path: &str, prefix: &str) -> bool {
     path.as_bytes().starts_with(prefix.as_bytes())
         && path.as_bytes().get(prefix.len()) == Some(&b'/')
@@ -1582,6 +1604,38 @@ mod tests {
             "git {:?} failed: {}",
             args,
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn tracked_symlink_lookup_ignoring_case_covers_folded_aliases() {
+        let mut index = make_index(vec![], vec![]);
+        index.tracked_symlinks = vec![path("packages/app/alias"), path("vendor/\u{212A}it")];
+
+        for (prefix, expected) in [
+            ("packages/app/alias/sub", true),
+            ("packages/app/Alias/sub", true),
+            ("PACKAGES/APP/ALIAS", true),
+            ("Packages/App", true),
+            ("packages/app/\u{E9}lias/sub", true),
+            // U+212A KELVIN SIGN folds to `k`.
+            ("vendor/kit/sub", true),
+            ("packages/app/dist", false),
+            ("packages/app/aliases/sub", false),
+            ("packages/other/\u{E9}lias", false),
+        ] {
+            assert_eq!(
+                index.has_tracked_symlink_for_prefix_with(prefix, true),
+                expected,
+                "{prefix}"
+            );
+        }
+
+        assert!(index.has_tracked_symlink_for_prefix_with("packages/app/alias/sub", false));
+        assert!(!index.has_tracked_symlink_for_prefix_with("packages/app/Alias/sub", false));
+        assert_eq!(
+            index.has_tracked_symlink_for_prefix("packages/app/Alias/sub"),
+            cfg!(windows)
         );
     }
 

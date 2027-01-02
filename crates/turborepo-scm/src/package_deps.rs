@@ -993,6 +993,42 @@ mod tests {
     }
 
     #[test]
+    fn test_tracked_outputs_through_differently_cased_symlink() {
+        let (_tmp, root) = tmp_dir();
+        setup_repository(&root);
+        require_git_cmd(&root, &["config", "--local", "core.symlinks", "true"]);
+        let target = root.join_components(&["packages", "app", "shared", "sub", "input.txt"]);
+        target.ensure_dir().unwrap();
+        target.create_with_contents("input\n").unwrap();
+        root.join_components(&["packages", "app", "alias"])
+            .symlink_to_dir("shared")
+            .unwrap();
+        commit_all(&root);
+
+        let plain = SCM::new(&root);
+        let index = std::sync::Arc::new(plain.build_repo_index(usize::MAX).unwrap());
+        let indexed = plain.clone().with_repo_index(index);
+        let app = AnchoredSystemPath::new("packages/app").unwrap();
+        let linked = RelativeUnixPathBuf::new("alias/sub/input.txt").unwrap();
+
+        for (pattern, found) in [
+            ("alias/sub/**", true),
+            ("Alias/sub/**", cfg!(windows)),
+            ("ALIAS/SUB/**", cfg!(windows)),
+        ] {
+            let inc = [pattern.to_owned()];
+            let expected = plain
+                .get_tracked_output_hashes(&root, app, &inc, &[])
+                .unwrap();
+            let actual = indexed
+                .get_tracked_output_hashes(&root, app, &inc, &[])
+                .unwrap();
+            assert_eq!(expected.contains_key(&linked), found, "{pattern}");
+            assert_eq!(actual, expected, "{pattern}");
+        }
+    }
+
+    #[test]
     fn exact_inputs_do_not_inject_configs_or_defaults() {
         let (_tmp, root) = tmp_dir();
         setup_repository(&root);
