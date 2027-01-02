@@ -4,10 +4,39 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use turborepo_testkit::{
-    GitSetup, TestRepo, corepack_dir_for_test_dir, corepack_home, git_commit_staged_if_changed,
+    GitSetup, TestRepo, corepack_dir_for_test_dir, git_commit_staged_if_changed,
 };
+
+fn sibling_corepack_path(root: &Path) -> Result<PathBuf> {
+    let name = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("repo root has UTF-8 file name")?;
+    Ok(root.with_file_name(format!("{name}-corepack")))
+}
+
+fn assert_independent_corepack_home(value: &str) {
+    let path = Path::new(value);
+    assert_eq!(
+        path.parent(),
+        Some(std::env::temp_dir().as_path()),
+        "COREPACK_HOME should live directly under temp_dir: {value}"
+    );
+    let suffix = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix("turborepo-test-corepack-"))
+        .unwrap_or_else(|| panic!("unexpected COREPACK_HOME filename: {value}"));
+    assert!(
+        !suffix.is_empty()
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+        "expected lowercase hex hash suffix on COREPACK_HOME: {value}"
+    );
+}
 
 fn commit_subjects(repo: &TestRepo) -> Result<Vec<String>> {
     let output = repo.git(&["log", "--format=%s"])?;
@@ -346,11 +375,10 @@ fn in_process_and_subprocess_runs_match_independent_env_isolation() -> Result<()
         )
         .build()?;
 
-    let corepack_dir = corepack_dir_for_test_dir(repo.root())?;
+    let corepack_dir = sibling_corepack_path(repo.root())?;
     let repo_root_canonical = repo.root().canonicalize()?;
     let web_dir_canonical = repo.root().join("apps/web").canonicalize()?;
     let config_dir_str = repo.config_dir().to_string_lossy().into_owned();
-    let corepack_home_str = corepack_home().to_string_lossy().into_owned();
 
     temp_env::with_vars(
         [
@@ -416,20 +444,34 @@ fn in_process_and_subprocess_runs_match_independent_env_isolation() -> Result<()
                     "DO_NOT_TRACK": "1",
                     "NPM_CONFIG_UPDATE_NOTIFIER": "false",
                     "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0",
-                    "COREPACK_HOME": if with_corepack {
-                        serde_json::Value::String(corepack_home_str.clone())
-                    } else {
-                        serde_json::Value::Null
-                    },
                     "CI": null,
                     "GITHUB_ACTIONS": null,
                     "TESTKIT_PASSTHROUGH": "host-value",
                     "SOME_ENV_VAR": "hi",
                 });
 
-                let sub_snapshot = read_json_file(&sub_out)?;
-                let inproc_snapshot =
+                let mut sub_snapshot = read_json_file(&sub_out)?;
+                let mut inproc_snapshot =
                     read_json_file(&repo.root().join("apps/web/inproc-env.json"))?;
+
+                let sub_corepack_home = sub_snapshot["env"]
+                    .as_object_mut()
+                    .and_then(|env| env.remove("COREPACK_HOME"))
+                    .unwrap_or(serde_json::Value::Null);
+                let inproc_corepack_home = inproc_snapshot["env"]
+                    .as_object_mut()
+                    .and_then(|env| env.remove("COREPACK_HOME"))
+                    .unwrap_or(serde_json::Value::Null);
+                if with_corepack {
+                    let sub_home_str = sub_corepack_home
+                        .as_str()
+                        .expect("subprocess COREPACK_HOME set");
+                    assert_independent_corepack_home(sub_home_str);
+                    assert_eq!(inproc_corepack_home, sub_corepack_home);
+                } else {
+                    assert_eq!(sub_corepack_home, serde_json::Value::Null);
+                    assert_eq!(inproc_corepack_home, serde_json::Value::Null);
+                }
 
                 assert_eq!(sub_snapshot["env"], expected_env);
                 assert_eq!(inproc_snapshot["env"], expected_env);
@@ -537,8 +579,8 @@ fn consecutive_fixtures_do_not_share_overrides_cwd_or_outputs() -> Result<()> {
     assert_ne!(config_a.canonicalize()?, config_b.canonicalize()?);
 
     fs::write(config_a.join("sentinel-a.txt"), "from-a")?;
-    let corepack_a = corepack_dir_for_test_dir(repo_a.root())?;
-    let corepack_b = corepack_dir_for_test_dir(repo_b.root())?;
+    let corepack_a = sibling_corepack_path(repo_a.root())?;
+    let corepack_b = sibling_corepack_path(repo_b.root())?;
     assert_ne!(corepack_a, corepack_b);
     fs::create_dir_all(&corepack_a)?;
 
@@ -643,17 +685,20 @@ fn consecutive_fixtures_do_not_share_overrides_cwd_or_outputs() -> Result<()> {
 
             let expected_a_config = config_a.to_string_lossy().into_owned();
             let expected_b_config = config_b.to_string_lossy().into_owned();
-            let expected_corepack_home = corepack_home().to_string_lossy().into_owned();
 
             let sub_a_json = read_json_file(&repo_a.root().join("sub-out.json"))?;
             let inproc_a_json = read_json_file(&repo_a.root().join("apps/web/inproc-out.json"))?;
+            let sub_a_corepack_home = sub_a_json["corepack_home"]
+                .as_str()
+                .expect("fixture A subprocess COREPACK_HOME set");
+            assert_independent_corepack_home(sub_a_corepack_home);
             for snapshot in [&sub_a_json, &inproc_a_json] {
                 assert_eq!(snapshot["only_a"], "only-a");
                 assert_eq!(snapshot["only_b"], serde_json::Value::Null);
                 assert_eq!(snapshot["shared"], "from-a");
                 assert_eq!(snapshot["team"], "team-a");
                 assert_eq!(snapshot["config_dir"], expected_a_config);
-                assert_eq!(snapshot["corepack_home"], expected_corepack_home);
+                assert_eq!(snapshot["corepack_home"], sub_a_corepack_home);
             }
             let sub_a_path: Vec<PathBuf> =
                 std::env::split_paths(sub_a_json["path"].as_str().unwrap_or_default()).collect();

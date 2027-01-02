@@ -723,16 +723,31 @@ mod tests {
 
     #[test]
     fn prepend_to_path_places_dir_first_without_dropping_existing_entries() {
+        let _guard = crate::command::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = PathBuf::from(if cfg!(windows) {
             r"C:\fake-corepack-shims"
         } else {
             "/fake-corepack-shims"
         });
-        let existing: Vec<PathBuf> = std::env::var_os("PATH")
-            .map(|value| std::env::split_paths(&value).collect())
-            .unwrap_or_default();
+        let existing = vec![
+            PathBuf::from(if cfg!(windows) {
+                r"C:\existing\first"
+            } else {
+                "/existing/first"
+            }),
+            PathBuf::from(if cfg!(windows) {
+                r"C:\existing\second"
+            } else {
+                "/existing/second"
+            }),
+        ];
+        let joined = std::env::join_paths(&existing).expect("join sentinel PATH");
 
-        let prepended = prepend_to_path(&dir);
+        let prepended = temp_env::with_vars([("PATH", Some(joined.as_os_str()))], || {
+            prepend_to_path(&dir)
+        });
         let entries: Vec<PathBuf> = std::env::split_paths(&prepended).collect();
 
         assert_eq!(entries.first(), Some(&dir));
